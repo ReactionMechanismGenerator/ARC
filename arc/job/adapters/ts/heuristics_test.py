@@ -39,6 +39,9 @@ from arc.job.adapters.ts.heuristics import (BREAKING_BOND_LENGTHS,
                                             check_ts_bonds,
                                             h_abstraction,
                                             hydrolysis,
+                                            load_family_parameters,
+                                            check_sn2_ts_bonds,
+                                            has_nitrile_group,
                                             )
 from arc.job.adapters.ts.seed_hub import (H_ATOM_BOND_CUTOFF,
                                           _get_h_abs_atoms_from_xyz,
@@ -171,6 +174,50 @@ class TestHeuristicsAdapter(unittest.TestCase):
                                                                      H      -0.60052507   -0.86954495   -0.63086438
                                                                      H       0.30391344    2.59629139    0.17435159""")
 
+        cls.tma = ARCSpecies(label='TMA', smiles='C[N+](C)(C)C', xyz="""C   0.32629948   1.46357429  -0.26044001
+        N  -0.00000001  -0.00000004  -0.00000002
+        C  -0.53562668  -0.63505944  -1.27520715
+        C  -1.05144842  -0.09811020   1.09598369
+        C   1.26077561  -0.73040463   0.43966336
+        H  -0.58986326   1.97215483  -0.57490666
+        H   1.08232075   1.51488451  -1.04955136
+        H   0.70928106   1.90320241   0.66527590
+        H   0.23196131  -0.55558259  -2.05070036
+        H  -0.76441414  -1.68498288  -1.06974487
+        H  -1.44022261  -0.09831400  -1.57605350
+        H  -1.94912095   0.43142931   0.76331336
+        H  -0.64997572   0.36247710   2.00349483
+        H  -1.27331421  -1.15523964   1.26962329
+        H   1.63121642  -0.26133127   1.35598324
+        H   2.00425486  -0.64964994  -0.35884503
+        H   1.00787712  -1.77904796   0.62211151""")
+        cls.oh_d1 = ARCSpecies(label='OH_d1', smiles='[OH-].O', xyz="""O   0.09218386  -1.12466927   0.00000000
+        O  -0.30799026   1.48010372   0.00000000
+        H   0.14642271  -2.10188764   0.00000000
+        H  -0.56801745   0.50781377   0.00000000
+        H   0.63740113   1.23863942   0.00000000""")
+        cls.methanol_water = ARCSpecies(label='MeOH_water', smiles='CO.O', xyz="""C   0.18578383  -0.74379564   0.70625041
+        O   0.78804603  -1.78016323   1.46352191
+        O  -0.69121538   1.68322749  -1.41943841
+        H   0.80584717   0.15411066   0.76272470
+        H   0.08250090  -1.06654728  -0.33253152
+        H  -0.80226276  -0.52985803   1.12035918
+        H   0.84185459  -1.45954453   2.37979857
+        H  -1.32259038   1.59349278  -2.15004196
+        H  -0.70720706   2.63181294  -1.21844482""")
+        cls.trimethylamine = ARCSpecies(label='NMe3', smiles='CN(C)C', xyz="""C   1.31438808  -0.44451979   0.02289995
+        N   0.03378693   0.02743087  -0.50251848
+        C  -1.03831158  -0.90110194  -0.14590539
+        C  -0.26252131   1.36795188   0.00141230
+        H   1.56377815  -1.42582986  -0.39602755
+        H   2.12326729   0.23511663  -0.26774394
+        H   1.30947115  -0.52728195   1.11590377
+        H  -1.12822746  -0.98477449   0.94293767
+        H  -2.00872404  -0.58928786  -0.54914581
+        H  -0.81644887  -1.90672625  -0.52028739
+        H   0.49732543   2.10022805  -0.29512729
+        H  -1.23515940   1.71145197  -0.36824704
+        H  -0.32723290   1.36198629   1.09523222""")
         cls.water = ARCSpecies(label='H2O', smiles='O', xyz="""O      -0.00032700    0.39565700    0.00000000
         H      -0.75690800   -0.19845300    0.00000000
         H       0.75723500   -0.19720400    0.00000000""")
@@ -1459,6 +1506,120 @@ H      -0.00000000   -0.75477000   -0.47632400""")
             dihedral = calculate_dihedral_angle(coords=xyz['coords'], torsion=[3, 2, 1, 6])
             self.assertAlmostEqual(abs((dihedral + 180) % 360 - 180), 174, delta=0.5)
 
+    def test_load_family_parameters(self):
+        """
+        Test that load_family_parameters correctly loads QA SN2 and hydrolysis YAMLs.
+        """
+        sn2 = load_family_parameters("qa_sn2_parameters.yml")
+        self.assertIn('family_parameters', sn2)
+        self.assertIn('qa_sn2', sn2['family_parameters'])
+        qa = sn2['family_parameters']['qa_sn2']
+        self.assertEqual(len(qa['r_value']), 5)
+        self.assertEqual(len(qa['a_value']), 5)
+        self.assertEqual(len(qa['d_values']), 4)
+        for row in qa['d_values']:
+            self.assertEqual(len(row), 5)
+            self.assertEqual(row[1], 'scan')
+        self.assertEqual(qa['hr_dihedral_scan_values'], [-175.0, -128.0, -86.0, -18.0, 41.0, 99.0, 158.0])
+        self.assertIsInstance(qa['stretch'], float)
+
+        hydrolysis = load_family_parameters("hydrolysis_families_parameters.yml")
+        self.assertIn('family_parameters', hydrolysis)
+        self.assertIn('family_sets', hydrolysis)
+
+    def test_check_sn2_ts_bonds(self):
+        """
+        Test check_sn2_ts_bonds with passing and failing geometries.
+
+        The atom layout is 0=Ca, 1=N, 2=R1(H), 3=O_r, 4=H_r, 5=H1_w, 6=O_w, 7=H2_w,
+        so the atom indices are [O_r_seq=3, H_r_seq=4, Ca_xyz=0, H1_w_seq=5, O_w_seq=6].
+        The failing geometries are:
+            - N closer to O_r than Ca.
+            - H_r not bonded to O_r (Ca is closer to H_r).
+            - H1_w collapsed onto O_r, so its nearest atom is not O_w.
+            - O_r moved far away, so the second nearest atom to H1_w is not O_r (H-bond broken).
+            - H2_w on the O_r position, detached from O_w.
+            - H1_w and H2_w far away, so the two nearest atoms of O_w are not both water H's.
+        """
+        INDICES = [3, 4, 0, 5, 6]
+
+        def make_xyz(coords):
+            return {'symbols': ('C', 'N', 'H', 'O', 'H', 'H', 'O', 'H'),
+                    'isotopes': (12, 14, 1, 16, 1, 1, 16, 1),
+                    'coords': coords}
+
+        valid_coords = (
+            ( 0.0,   0.0,  0.0),
+            ( 1.5,   0.0,  0.0),
+            ( 0.0,   1.0,  0.0),
+            (-2.07,  0.0,  0.0),
+            (-2.07,  0.96, 0.0),
+            (-4.69,  0.0,  0.0),
+            (-5.696, 0.0,  0.0),
+            (-5.696, 0.958,0.0),
+        )
+        self.assertTrue(check_sn2_ts_bonds(make_xyz(valid_coords), INDICES))
+
+        fail_heavy = list(valid_coords)
+        fail_heavy[1] = (2.5, 0.0, 0.0)
+        fail_heavy[3] = (1.5, 0.0, 0.0)
+        fail_heavy[4] = (1.5, 0.96, 0.0)
+        fail_heavy[5] = (-1.12, 0.0, 0.0)
+        fail_heavy[6] = (-2.126, 0.0, 0.0)
+        self.assertFalse(check_sn2_ts_bonds(make_xyz(tuple(fail_heavy)), INDICES))
+
+        fail_hr = list(valid_coords)
+        fail_hr[4] = (-1.0, 0.0, 0.0)
+        self.assertFalse(check_sn2_ts_bonds(make_xyz(tuple(fail_hr)), INDICES))
+
+        fail_h1w_nearest = list(valid_coords)
+        fail_h1w_nearest[5] = (-3.0, 0.0, 0.0)
+        self.assertFalse(check_sn2_ts_bonds(make_xyz(tuple(fail_h1w_nearest)), INDICES))
+
+        fail_h1w_second = list(valid_coords)
+        fail_h1w_second[3] = (-8.0, 0.0, 0.0)
+        fail_h1w_second[4] = (-8.0, 0.96, 0.0)
+        self.assertFalse(check_sn2_ts_bonds(make_xyz(tuple(fail_h1w_second)), INDICES))
+
+        fail_h2w = list(valid_coords)
+        fail_h2w[7] = (-2.07, 0.0, 0.0)
+        self.assertFalse(check_sn2_ts_bonds(make_xyz(tuple(fail_h2w)), INDICES))
+
+        fail_ow = list(valid_coords)
+        fail_ow[5] = (-4.69, 5.0, 0.0)
+        fail_ow[7] = (-5.696, 5.0, 0.0)
+        self.assertFalse(check_sn2_ts_bonds(make_xyz(tuple(fail_ow)), INDICES))
+
+    def test_heuristics_for_qa_sn2(self):
+        """
+        Test heuristics for QA SN2: C[N+](C)(C)C + [OH-].O <=> CO.O + CN(C)C.
+        In the reaction centre of every guess, N is atom 1, the attacking O_r (the charged O of OH_d1) is atom 17,
+        and Ca is the methyl carbon nearest O_r.
+        """
+        rxn = ARCReaction(r_species=[self.tma, self.oh_d1],
+                          p_species=[self.methanol_water, self.trimethylamine],
+                          family='qa_sn2')
+        adapter = HeuristicsAdapter(job_type='tsg',
+                                    reactions=[rxn],
+                                    testing=True,
+                                    project='test',
+                                    project_directory=os.path.join(self.scratch_dir, 'heuristics_qasn2'))
+        adapter.execute_incore()
+        self.assertEqual(rxn.family, 'qa_sn2')
+        self.assertTrue(rxn.ts_species.is_ts)
+        self.assertGreater(len(rxn.ts_species.ts_guesses), 0)
+        symbols = rxn.ts_species.ts_guesses[0].initial_xyz['symbols']
+        self.assertEqual(len(symbols), 22)
+        self.assertEqual(sorted(symbols[17:]), ['H', 'H', 'H', 'O', 'O'])
+        n, o_r = 1, 17
+        r_ca_n = calculate_distance(self.tma.get_xyz()['coords'], [0, n], index=0)
+        for tsg in rxn.ts_species.ts_guesses:
+            coords = tsg.initial_xyz['coords']
+            ca = min([0, 2, 3, 4], key=lambda i: calculate_distance(coords, [i, o_r], index=0))
+            self.assertAlmostEqual(calculate_distance(coords, [ca, n], index=0), 1.3 * r_ca_n, delta=0.01)
+            self.assertAlmostEqual(calculate_distance(coords, [ca, o_r], index=0), 2.07, delta=0.01)
+            self.assertAlmostEqual(calculate_angle(coords, [n, ca, o_r], index=0), 166.0, delta=0.5)
+
     def test_keeping_atom_order_in_ts(self):
         """Test that the generated TS has the same atom order as in the reactants"""
         # reactant_reversed, products_reversed = False, False
@@ -2654,6 +2815,15 @@ H      -0.30139889    0.23142254    3.12085495"""
         self.assertIn('heuristics', merged.method_sources)
         self.assertIn('gcn', merged.method_sources)
         self.assertFalse(os.path.isfile(os.path.join(heuristics.local_path, 'Heuristics_0.xyz')))
+
+    def test_has_nitrile_group(self):
+        """Test has_nitrile_group detects C≡N correctly."""
+        self.assertTrue(has_nitrile_group(ARCSpecies(label='acetonitrile', smiles='CC#N')))
+        self.assertTrue(has_nitrile_group(ARCSpecies(label='HCN', smiles='[H]C#N')))
+        self.assertTrue(has_nitrile_group(ARCSpecies(label='acrylonitrile', smiles='C=CC#N')))
+        self.assertFalse(has_nitrile_group(ARCSpecies(label='TMA', smiles='CN(C)C')))
+        self.assertFalse(has_nitrile_group(ARCSpecies(label='acetylene', smiles='C#C')))
+        self.assertFalse(has_nitrile_group(ARCSpecies(label='methylamine', smiles='CN')))
 
 
 class TestHeuristicsHub(unittest.TestCase):
