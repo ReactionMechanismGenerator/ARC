@@ -329,6 +329,8 @@ ASE_CALCULATORS_ENV = {'torchani': 'TANI_PYTHON',
 # the newest checkpoint -- though here it also happens to be the latest small).
 UMA_LATEST_MODEL = 'uma-s-1p2'
 
+UMA_TS_GUESS_PREFILTER = False
+
 valid_chars = "-_[]=.,%s%s" % (string.ascii_letters, string.digits)
 
 # A scan with better resolution (lower number here) takes more time to compute,
