@@ -5,17 +5,25 @@
 This module contains unit tests of the arc.job.adapters.ts.heuristics module
 """
 
+import contextlib
 import copy
+import io
 import itertools
+import json
 import os
 import shutil
 import tempfile
+import subprocess
+import sys
 import unittest
+import unittest.mock
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from arc.common import almost_equal_coords, get_single_bond_length
 from arc.family import get_reaction_family_products
+from arc.imports import settings
+from arc.job.adapters.ts import uma_sp_worker
 from arc.job.adapters.ts.heuristics import (BREAKING_BOND_LENGTHS,
                                             DEFAULT_BOND_STRETCH,
                                             FORMING_BOND_LENGTHS,
@@ -42,6 +50,8 @@ from arc.job.adapters.ts.heuristics import (BREAKING_BOND_LENGTHS,
                                             load_family_parameters,
                                             check_sn2_ts_bonds,
                                             has_nitrile_group,
+                                            filter_ts_guesses_with_uma_sp,
+                                            remove_duplicate_ts_guesses,
                                             )
 from arc.job.adapters.ts.seed_hub import (H_ATOM_BOND_CUTOFF,
                                           _get_h_abs_atoms_from_xyz,
@@ -53,6 +63,7 @@ from arc.job.adapters.ts.seed_hub import (H_ATOM_BOND_CUTOFF,
                                           get_wrapper_constraints,
                                           )
 from arc.reaction import ARCReaction
+from arc.settings.settings import UMA_LATEST_MODEL
 from arc.species.converter import str_to_xyz, zmat_to_xyz, zmat_from_xyz
 from arc.species.species import ARCSpecies, TSGuess
 from arc.species.vectors import calculate_angle, calculate_dihedral_angle, calculate_distance
@@ -1604,7 +1615,8 @@ H      -0.00000000   -0.75477000   -0.47632400""")
                                     testing=True,
                                     project='test',
                                     project_directory=os.path.join(self.scratch_dir, 'heuristics_qasn2'))
-        adapter.execute_incore()
+        with unittest.mock.patch.dict(settings, {'UMA_TS_GUESS_PREFILTER': False}):
+            adapter.execute_incore()
         self.assertEqual(rxn.family, 'qa_sn2')
         self.assertTrue(rxn.ts_species.is_ts)
         self.assertGreater(len(rxn.ts_species.ts_guesses), 0)
@@ -2824,6 +2836,221 @@ H      -0.30139889    0.23142254    3.12085495"""
         self.assertFalse(has_nitrile_group(ARCSpecies(label='TMA', smiles='CN(C)C')))
         self.assertFalse(has_nitrile_group(ARCSpecies(label='acetylene', smiles='C#C')))
         self.assertFalse(has_nitrile_group(ARCSpecies(label='methylamine', smiles='CN')))
+
+    @staticmethod
+    def _uma_proc(returncode=0, stdout='', stderr=''):
+        """Build a stand-in for the ``subprocess.run`` CompletedProcess result."""
+        m = unittest.mock.Mock()
+        m.returncode = returncode
+        m.stdout = stdout
+        m.stderr = stderr
+        return m
+
+    def _uma_guesses(self, n):
+        """``n`` TS-guess xyz dicts of distinct geometries (an O-H bond stretched in steps) + their family labels."""
+        xyzs = list()
+        for i in range(n):
+            xyz = copy.deepcopy(self.h2o_xyz)
+            coords = [list(coord) for coord in xyz['coords']]
+            coords[1][0] += 0.1 * i
+            xyz['coords'] = tuple(tuple(coord) for coord in coords)
+            xyzs.append(xyz)
+        families = [f'qa_sn2_{i}' for i in range(n)]
+        return xyzs, families
+
+    def test_remove_duplicate_ts_guesses(self):
+        """
+        Test that only TS guesses of the same geometry, up to atom labels, are removed.
+        A mirror image is also removed.
+        The same geometry with an isotope label on a different atom is a different guess,
+        and guesses that differ by more than the tolerance are all kept.
+        """
+        xyzs, families = self._uma_guesses(3)
+        relabeled = {'symbols': ('O', 'H', 'H'), 'isotopes': (16, 1, 1),
+                     'coords': (xyzs[1]['coords'][0], xyzs[1]['coords'][2], xyzs[1]['coords'][1])}
+        out_xyzs, out_families = remove_duplicate_ts_guesses(xyzs + [copy.deepcopy(xyzs[0]), relabeled],
+                                                             families + ['dup_0', 'dup_1'])
+        self.assertEqual(out_xyzs, xyzs)
+        self.assertEqual(out_families, families)
+        mirror = {'symbols': xyzs[2]['symbols'], 'isotopes': xyzs[2]['isotopes'],
+                  'coords': tuple((-x, y, z) for x, y, z in xyzs[2]['coords'])}
+        out_xyzs, _ = remove_duplicate_ts_guesses(xyzs + [mirror], families + ['mirror'])
+        self.assertEqual(out_xyzs, xyzs)
+        labeled = dict(xyzs[1], isotopes=(16, 2, 1))
+        relabeled_d = dict(xyzs[1], isotopes=(16, 1, 2))
+        out_xyzs, _ = remove_duplicate_ts_guesses([labeled, copy.deepcopy(labeled), relabeled_d], ['a', 'b', 'c'])
+        self.assertEqual(len(out_xyzs), 2)
+        out_xyzs, _ = remove_duplicate_ts_guesses(xyzs, families, tol=0.05)
+        self.assertEqual(len(out_xyzs), 3)
+
+    @unittest.mock.patch.dict(settings, {'UMA_TS_GUESS_PREFILTER': True})
+    def test_filter_ts_guesses_with_uma_sp(self):
+        """
+        Test ``filter_ts_guesses_with_uma_sp`` behaviors, one ``subTest`` per case.
+            - With at most top_k guesses, the worker subprocess is never run.
+            - With the pre-filter off (the default) or without uma_env (UMA_PYTHON is None), all distinct guesses
+              are forwarded with a warning, and the worker subprocess is never run.
+            - If the worker result is unusable (nonzero exit, partial scoring, bad JSON, or a subprocess exception),
+              all guesses are forwarded.
+            - The top_k lowest-energy guesses are kept, in original index order.
+            - Isotope variants of one geometry are scored once, ranked as that geometry, and kept together.
+            - Charge and multiplicity are passed to the worker argv (UMA omol conditioning) in the positions the
+              worker reads them, checked with the worker's own argument parser.
+        """
+        mod = filter_ts_guesses_with_uma_sp.__module__
+
+        for case, n in (('no_cut_below_top_k', 4), ('no_cut_exactly_top_k', 5)):
+            with self.subTest(case=case):
+                xyzs, families = self._uma_guesses(n)
+                with unittest.mock.patch.dict(settings, {'UMA_PYTHON': '/fake/uma/python'}), \
+                        unittest.mock.patch(f'{mod}.subprocess.run') as run:
+                    out_xyzs, out_families = filter_ts_guesses_with_uma_sp(xyzs, families)
+                run.assert_not_called()
+                self.assertEqual(out_xyzs, xyzs)
+                self.assertEqual(out_families, families)
+
+        with self.subTest(case='off_by_default'):
+            xyzs, families = self._uma_guesses(8)
+            with unittest.mock.patch.dict(settings, {'UMA_TS_GUESS_PREFILTER': False}), \
+                    unittest.mock.patch.dict(settings, {'UMA_PYTHON': '/fake/uma/python'}), \
+                    unittest.mock.patch(f'{mod}.subprocess.run') as run, \
+                    self.assertLogs('arc', level='WARNING') as logs:
+                out_xyzs, out_families = filter_ts_guesses_with_uma_sp(xyzs, families)
+            run.assert_not_called()
+            self.assertEqual(out_xyzs, xyzs)
+            self.assertEqual(out_families, families)
+            self.assertTrue(any('UMA SP pre-filter is off' in line for line in logs.output))
+
+        with self.subTest(case='fail_safe_uma_absent'):
+            xyzs, families = self._uma_guesses(8)
+            with unittest.mock.patch.dict(settings, {'UMA_PYTHON': None}), \
+                    unittest.mock.patch(f'{mod}.subprocess.run') as run, \
+                    self.assertLogs('arc', level='WARNING') as logs:
+                out_xyzs, out_families = filter_ts_guesses_with_uma_sp(xyzs + [copy.deepcopy(xyzs[0])],
+                                                                       families + ['duplicate'])
+            run.assert_not_called()
+            self.assertEqual(out_xyzs, xyzs)
+            self.assertEqual(out_families, families)
+            self.assertTrue(any('Forwarding all 8 TS guesses unranked' in line for line in logs.output))
+
+        partial = json.dumps({f'guess_{i}': float(i) for i in range(5)})
+        for case, run_kwargs in (
+            ('fail_safe_nonzero_exit',
+             {'return_value': self._uma_proc(returncode=1, stderr='boom')}),
+            ('fail_safe_partial_scoring',
+             {'return_value': self._uma_proc(stdout=partial)}),
+            ('fail_safe_bad_json',
+             {'return_value': self._uma_proc(stdout='not json at all')}),
+            ('fail_safe_subprocess_exception',
+             {'side_effect': subprocess.TimeoutExpired(cmd='uma', timeout=1)}),
+        ):
+            with self.subTest(case=case):
+                xyzs, families = self._uma_guesses(8)
+                with unittest.mock.patch.dict(settings, {'UMA_PYTHON': '/fake/uma/python'}), \
+                        unittest.mock.patch(f'{mod}.subprocess.run', **run_kwargs):
+                    out_xyzs, out_families = filter_ts_guesses_with_uma_sp(xyzs, families)
+                self.assertEqual(out_xyzs, xyzs)
+                self.assertEqual(out_families, families)
+
+        with self.subTest(case='keeps_top_k_lowest_energy_in_original_order'):
+            xyzs, families = self._uma_guesses(8)
+            energies = {'guess_0': 0.0, 'guess_1': 9.0, 'guess_2': 1.0, 'guess_3': 2.0,
+                        'guess_4': 8.0, 'guess_5': 3.0, 'guess_6': 4.0, 'guess_7': 5.0}
+            with unittest.mock.patch.dict(settings, {'UMA_PYTHON': '/fake/uma/python'}), \
+                    unittest.mock.patch(f'{mod}.subprocess.run',
+                               return_value=self._uma_proc(stdout=json.dumps(energies))) as run:
+                out_xyzs, out_families = filter_ts_guesses_with_uma_sp(
+                    xyzs, families, charge=0, multiplicity=1)
+            run.assert_called_once()
+            kept = [0, 2, 3, 5, 6]
+            self.assertEqual(out_xyzs, [xyzs[i] for i in kept])
+            self.assertEqual(out_families, [families[i] for i in kept])
+
+        with self.subTest(case='isotope_variants_ranked_as_one_geometry'):
+            xyzs, families = self._uma_guesses(8)
+            variants = [dict(xyzs[2], isotopes=(16, 2, 1)), dict(xyzs[2], isotopes=(16, 1, 2)),
+                        dict(xyzs[3], isotopes=(16, 2, 1))]
+            energies = {'guess_0': 0.0, 'guess_1': 9.0, 'guess_2': 1.0, 'guess_3': 2.0,
+                        'guess_4': 8.0, 'guess_5': 3.0, 'guess_6': 4.0, 'guess_7': 5.0}
+            scored_files = list()
+
+            def score(argv, **kwargs):
+                scored_files.extend(sorted(os.listdir(argv[2])))
+                return self._uma_proc(stdout=json.dumps(energies))
+
+            with unittest.mock.patch.dict(settings, {'UMA_PYTHON': '/fake/uma/python'}), \
+                    unittest.mock.patch(f'{mod}.subprocess.run', side_effect=score):
+                out_xyzs, out_families = filter_ts_guesses_with_uma_sp(
+                    xyzs + variants, families + ['d_2a', 'd_2b', 'd_3'])
+            self.assertEqual(len(scored_files), 8)
+            kept = [0, 2, 3, 5, 6, 8, 9, 10]
+            self.assertEqual(out_xyzs, [(xyzs + variants)[i] for i in kept])
+            self.assertEqual(out_families, [(families + ['d_2a', 'd_2b', 'd_3'])[i] for i in kept])
+
+        with self.subTest(case='worker_invoked_with_charge_and_multiplicity'):
+            xyzs, families = self._uma_guesses(8)
+            energies = json.dumps({f'guess_{i}': float(i) for i in range(8)})
+            with unittest.mock.patch.dict(settings, {'UMA_PYTHON': '/fake/uma/python'}), \
+                    unittest.mock.patch(f'{mod}.subprocess.run',
+                               return_value=self._uma_proc(stdout=energies)) as run:
+                filter_ts_guesses_with_uma_sp(xyzs, families, charge=1, multiplicity=2, device='cuda')
+            argv = run.call_args[0][0]
+            self.assertEqual(argv[0], '/fake/uma/python')
+            self.assertEqual(os.path.realpath(argv[1]), os.path.realpath(uma_sp_worker.__file__))
+            self.assertEqual(argv[3:], ['1', '2', UMA_LATEST_MODEL, 'cuda'])
+            xyz_dir, charge, multiplicity, model, device = uma_sp_worker.parse_args(argv[1:])
+            self.assertEqual(xyz_dir, argv[2])
+            self.assertEqual(charge, 1)
+            self.assertEqual(multiplicity, 2)
+            self.assertEqual(model, UMA_LATEST_MODEL)
+            self.assertEqual(device, 'cuda')
+
+
+    @unittest.mock.patch.dict(settings, {'UMA_TS_GUESS_PREFILTER': True, 'UMA_PYTHON': '/fake/uma/python'})
+    def test_filter_ts_guesses_with_uma_sp_runs_the_worker(self):
+        """
+        Test that ``filter_ts_guesses_with_uma_sp`` and ``uma_sp_worker.main`` agree on the files, the arguments,
+        and the output, by running the worker on the files the filter writes. Only fairchem is replaced, by a
+        calculator whose energy is the first O-H distance and that records ``atoms.info``.
+        """
+        from ase.calculators.calculator import Calculator, all_changes
+
+        infos = list()
+
+        class StubCalculator(Calculator):
+            implemented_properties = ['energy']
+
+            def __init__(self, predictor, task_name):
+                super().__init__()
+                self.task_name = task_name
+
+            def calculate(self, atoms=None, properties=('energy',), system_changes=all_changes):
+                super().calculate(atoms, properties, system_changes)
+                infos.append((self.task_name, dict(atoms.info)))
+                self.results['energy'] = float(atoms.get_distance(0, 1))
+
+        fairchem_core = unittest.mock.MagicMock(FAIRChemCalculator=StubCalculator)
+
+        def run_worker(argv, **kwargs):
+            stdout = io.StringIO()
+            with unittest.mock.patch.object(sys, 'argv', argv[1:]), \
+                    unittest.mock.patch.dict(sys.modules, {'fairchem': unittest.mock.MagicMock(),
+                                                           'fairchem.core': fairchem_core}), \
+                    contextlib.redirect_stdout(stdout):
+                uma_sp_worker.main()
+            return self._uma_proc(stdout=stdout.getvalue())
+
+        xyzs, families = self._uma_guesses(8)
+        with unittest.mock.patch('arc.job.adapters.ts.heuristics.subprocess.run', side_effect=run_worker):
+            out_xyzs, out_families = filter_ts_guesses_with_uma_sp(xyzs, families, charge=-1, multiplicity=2)
+        self.assertEqual(out_xyzs, xyzs[3:])
+        self.assertEqual(out_families, families[3:])
+        self.assertEqual(len(infos), 8)
+        for task_name, info in infos:
+            self.assertEqual(task_name, 'omol')
+            self.assertEqual(info['charge'], -1)
+            self.assertEqual(info['spin'], 2)
+        fairchem_core.pretrained_mlip.get_predict_unit.assert_called_once_with(UMA_LATEST_MODEL, device='cpu')
 
 
 class TestHeuristicsHub(unittest.TestCase):
