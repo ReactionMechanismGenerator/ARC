@@ -42,7 +42,7 @@ dependencies:
   - conda-forge::pydantic >=2,<3
   - conda-forge::pydot
   - conda-forge::pytables
-  - conda-forge::pytest
+  - conda-forge::pytest>=8.2
   - conda-forge::pytest-cov
   - conda-forge::pytest-xdist
   - conda-forge::pyyaml
