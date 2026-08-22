@@ -4,11 +4,12 @@ This module contains unit tests for the arc.imports module.
 
 import logging
 import os
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from arc.imports import _report_unusable_overlay, resolve_overridden_dependents
+from arc.imports import _local_overlays_disabled, _report_unusable_overlay, resolve_overridden_dependents
 from arc.settings import external_paths
 
 # The finders consult these before ``repo_path``, and CI exports two of them
@@ -16,6 +17,45 @@ from arc.settings import external_paths
 # must clear them or they resolve CI's installed checkouts instead.
 _EXTERNAL_PATH_ENV_VARS = ('ARC_GOFLOW_REPO', 'ARC_GOFLOW_CKPT', 'ARC_GOFLOW_FEAT_DICT',
                            'ARC_RITS_REPO', 'ARC_RITS_CKPT')
+
+
+class TestLocalOverlaysDisabled(unittest.TestCase):
+    """_local_overlays_disabled() skips the ~/.arc overlays for an explicit opt-out or a running pytest session."""
+
+    def environment(self, **variables):
+        """Patch os.environ with neither trigger set, then the given variables."""
+        env_patch = patch.dict(os.environ, dict(), clear=False)
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        for name in ('ARC_IGNORE_LOCAL_SETTINGS', 'PYTEST_VERSION'):
+            os.environ.pop(name, None)
+        os.environ.update(variables)
+
+    def test_neither_trigger_loads_the_overlays(self):
+        """Without the opt-out and outside a pytest session the overlays are not skipped."""
+        self.environment()
+        self.assertFalse(_local_overlays_disabled())
+
+    def test_explicit_opt_out(self):
+        """ARC_IGNORE_LOCAL_SETTINGS=1 skips the overlays."""
+        self.environment(ARC_IGNORE_LOCAL_SETTINGS='1')
+        self.assertTrue(_local_overlays_disabled())
+
+    def test_opt_out_requires_the_value_one(self):
+        """Any other value of ARC_IGNORE_LOCAL_SETTINGS leaves the overlays loaded."""
+        self.environment(ARC_IGNORE_LOCAL_SETTINGS='0')
+        self.assertFalse(_local_overlays_disabled())
+
+    def test_running_pytest_session(self):
+        """A running pytest session, signalled by PYTEST_VERSION, skips the overlays."""
+        self.environment(PYTEST_VERSION='9.0.0')
+        self.assertTrue(_local_overlays_disabled())
+
+    def test_imported_pytest_is_not_a_session(self):
+        """Having pytest in sys.modules, as a program that merely imports it does, does not skip the overlays."""
+        self.environment()
+        self.assertIn('pytest', sys.modules)
+        self.assertFalse(_local_overlays_disabled())
 
 
 class TestResolveOverriddenDependents(unittest.TestCase):
