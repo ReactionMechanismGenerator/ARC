@@ -4,6 +4,7 @@ The ARC troubleshooting ("trsh") module
 
 import math
 import os
+from statistics import median
 
 import numpy as np
 import pandas as pd
@@ -30,6 +31,7 @@ from arc.species.conformers import determine_smallest_atom_index_in_scan
 from arc.species.converter import (displace_xyz, ics_to_scan_constraints)
 from arc.species.species import determine_rotor_symmetry
 from arc.species.vectors import calculate_dihedral_angle, calculate_distance
+from arc.parser.adapters.gaussian import _read_irc_geometry_table, extract_scf_done
 from arc.parser.parser import (determine_ess,
                                get_normal_mode_displacement,
                                parse_1d_scan_coords,
@@ -47,6 +49,198 @@ delete_command, gaussian_memory_headroom_fractions, inconsistency_ab, inconsiste
     settings['inconsistency_az'], settings['maximum_barrier'], settings['preserve_params_in_scan'], \
     settings['rotor_scan_resolution'], settings['servers'], settings['submit_filenames'], \
     settings['default_job_settings']
+
+
+def _gaussian_requested_memory_mw(lines) -> int | None:
+    """
+    Parse the memory Gaussian asks for in an out-of-memory message.
+
+    Gaussian ends such a failure with a line like ``Use %mem=2000MW to provide the minimum amount
+    of memory required to complete this step.``
+
+    Args:
+        lines (Iterable[str]): The output file lines to search.
+
+    Returns:
+        int | None: The requested memory in megawords (8 MB each), or ``None`` if there is no such message.
+    """
+    for line in lines:
+        match = re.search(r'Use %mem=(\d+)\s*MW', line)
+        if match:
+            return int(match.group(1))
+    return None
+
+
+def _parse_convergence_table(forward_lines: list[str], max_cycles: int = 10) -> list[dict]:
+    """
+    Parse the per-cycle convergence summary that Gaussian prints for an optimization
+    (the ``Item  Value  Threshold  Converged?`` table).
+
+    Args:
+        forward_lines (list[str]): The output file lines.
+        max_cycles (int, optional): The number of most recent cycles to return.
+
+    Returns:
+        list[dict]: The most recent cycles, oldest first. Each has the ``max_force``, ``rms_force``, ``max_disp``
+                    and ``rms_disp`` values, together with their ``<key>_thr`` thresholds and ``<key>_ok`` flags.
+                    The list is empty if no table could be parsed.
+    """
+    cycles = list()
+    fields = (('Maximum Force', 'max_force'),
+              ('RMS     Force', 'rms_force'),
+              ('Maximum Displacement', 'max_disp'),
+              ('RMS     Displacement', 'rms_disp'),
+              )
+    current = dict()
+    for line in forward_lines:
+        for tag, key in fields:
+            if line.lstrip().startswith(tag):
+                parts = line.split()
+                if len(parts) < 3 or not is_str_float(parts[-3]) or not is_str_float(parts[-2]):
+                    current = dict()
+                    break
+                current[key] = float(parts[-3])
+                current[key + '_thr'] = float(parts[-2])
+                current[key + '_ok'] = parts[-1].strip() == 'YES'
+                if key == 'rms_disp':
+                    cycles.append(current)
+                    current = dict()
+                break
+    return cycles[-max_cycles:]
+
+
+def _disp_only_unconverged(forward_lines: list[str]) -> bool:
+    """
+    Check whether an optimization that ran out of cycles failed on its displacement criteria alone.
+
+    This is the case where, over the last five cycles, the forces hover near their threshold (at most five
+    times above it, with a visit within 1.5 times or a median within 3 times), while the maximum displacement
+    stays at least five times above its threshold (and at least ten times above it in three of the cycles),
+    without clearly improving or while oscillating. That is the signature of a flat potential energy surface
+    under ``opt=tight``, as opposed to a geometry that is still far from converged.
+
+    Args:
+        forward_lines (list[str]): The output file lines.
+
+    Returns:
+        bool: Whether the failure matches that signature. ``False`` if fewer than five cycles were parsed.
+    """
+    cycles = _parse_convergence_table(forward_lines)
+    if len(cycles) < 5:
+        return False
+    recent = cycles[-5:]
+    force_ratios = [cycle['max_force'] / cycle['max_force_thr'] for cycle in recent if cycle.get('max_force_thr', 0) > 0]
+    disp_ratios = [cycle['max_disp'] / cycle['max_disp_thr'] for cycle in recent if cycle.get('max_disp_thr', 0) > 0]
+    if len(force_ratios) != len(recent) or len(disp_ratios) != len(recent):
+        return False
+    forces_near_threshold = max(force_ratios) <= 5.0 and (min(force_ratios) <= 1.5 or median(force_ratios) <= 3.0)
+    displacements_far_from_threshold = min(disp_ratios) >= 5.0 and sum(ratio >= 10.0 for ratio in disp_ratios) >= 3
+    displacement_not_clearly_improving = disp_ratios[-1] > 0.5 * disp_ratios[0]
+    deltas = [b - a for a, b in zip(disp_ratios, disp_ratios[1:])]
+    displacement_oscillatory = sum(1 for a, b in zip(deltas, deltas[1:]) if a * b < 0) >= 1
+    return forces_near_threshold and displacements_far_from_threshold \
+        and (displacement_not_clearly_improving or displacement_oscillatory)
+
+
+GAUSSIAN_SCF_FAILURE_KEYWORDS = ('SCF', 'no_xqc')
+GAUSSIAN_PROJECTION_FAILURES = ('unable to project read-in occupied orbitals', 'projection')
+
+
+def get_gaussian_opt_steps(lines: list[str]) -> list[dict]:
+    """
+    Split the log of a Gaussian optimization into its geometry steps.
+
+    A step starts at a ``Standard orientation:`` table, or at an ``Input orientation:`` table if the log has no
+    standard one, and carries the last ``SCF Done`` energy printed before the next step.
+
+    Args:
+        lines (list[str]): The log file lines.
+
+    Returns:
+        list[dict]: The steps in order, each with the index of its table ``line`` and its ``energy`` in Hartree
+                    (``None`` if its SCF did not converge).
+    """
+    header = 'Standard orientation:' if any('Standard orientation:' in line for line in lines) \
+        else 'Input orientation:'
+    steps = list()
+    for index, line in enumerate(lines):
+        if header in line:
+            steps.append({'line': index, 'energy': None})
+        elif steps and 'SCF Done:' in line:
+            energy = extract_scf_done(line)
+            if energy is not None:
+                steps[-1]['energy'] = energy
+    return steps
+
+
+def select_gaussian_restart_step(steps: list[dict],
+                                 keywords: list[str],
+                                 is_ts: bool,
+                                 energy_is_scf_energy: bool = True,
+                                 ) -> int | None:
+    """
+    Choose the geometry step a failed Gaussian optimization restarts from.
+
+    A transition state restarts from its last geometry only after running out of optimization cycles, and
+    otherwise from its input geometry. A minimum restarts, after an SCF failure (``SCF`` or ``no_xqc``), from the
+    last step whose SCF converged, after an ``Unconverged`` failure from the lowest-energy step, and after any
+    other failure from the last step. The lowest-energy step is chosen by the ``SCF Done`` energy, so it is used
+    only when that energy is the one the optimization lowers; otherwise the last step is used.
+
+    Args:
+        steps (list[dict]): The steps, see ``get_gaussian_opt_steps``.
+        keywords (list[str]): The error keywords of the failed job.
+        is_ts (bool): Whether the species is a transition state.
+        energy_is_scf_energy (bool, optional): Whether the ``SCF Done`` energy is the energy of the optimized
+                                               surface, which it is not for a correlated wavefunction method.
+
+    Returns:
+        int | None: The index of the step, or ``None`` if the job restarts from its input geometry.
+    """
+    if not steps or (is_ts and 'MaxOptCycles' not in keywords):
+        return None
+    if any(keyword in keywords for keyword in GAUSSIAN_SCF_FAILURE_KEYWORDS):
+        converged = [index for index, step in enumerate(steps) if step['energy'] is not None]
+        return converged[-1] if converged else None
+    if 'Unconverged' in keywords and 'MaxOptCycles' not in keywords and energy_is_scf_energy:
+        energies = [(step['energy'], index) for index, step in enumerate(steps) if step['energy'] is not None]
+        return min(energies)[1] if energies else None
+    return len(steps) - 1
+
+
+def get_gaussian_restart_xyz(log_path: str,
+                             keywords: list[str],
+                             is_ts: bool,
+                             energy_is_scf_energy: bool = True,
+                             ) -> dict | None:
+    """
+    Read the geometry a failed Gaussian optimization restarts from, see ``select_gaussian_restart_step``.
+
+    The geometry is the orientation table of the chosen step, or the last complete table before it if that one is
+    cut by the end of the log or malformed.
+
+    Args:
+        log_path (str): The path to the log of the failed job.
+        keywords (list[str]): The error keywords of the failed job.
+        is_ts (bool): Whether the species is a transition state.
+        energy_is_scf_energy (bool, optional): Whether the ``SCF Done`` energy is the energy of the optimized
+                                               surface, see ``select_gaussian_restart_step``.
+
+    Returns:
+        dict | None: The geometry, or ``None`` if the job restarts from its input geometry.
+    """
+    with open(log_path, 'r') as f:
+        lines = f.readlines()
+    steps = get_gaussian_opt_steps(lines)
+    index = select_gaussian_restart_step(steps, keywords=keywords, is_ts=is_ts,
+                                         energy_is_scf_energy=energy_is_scf_energy)
+    if index is None:
+        return None
+    for step in reversed(steps[:index + 1]):
+        xyz = _read_irc_geometry_table(lines, step['line'], x_column=3)[0]
+        if xyz is not None:
+            return xyz
+    return None
 
 
 def determine_ess_status(output_path: str,
@@ -96,7 +290,12 @@ def determine_ess_status(output_path: str,
                     return 'done', list(), '', ''
             for i, line in enumerate(reverse_lines):
                 if 'termination' in line:
-                    if 'l9999.exe' in line or 'link 9999' in line:
+                    requested_memory_mw = _gaussian_requested_memory_mw(reverse_lines[i + 1:i + 15])
+                    if requested_memory_mw is not None:
+                        keywords = ['Memory']
+                        error = f'Gaussian requires at least %mem={requested_memory_mw}MW to complete this step.'
+                        line = next(info for info in reverse_lines[i + 1:i + 15] if 'Use %mem=' in info).strip()
+                    elif 'l9999.exe' in line or 'link 9999' in line:
                         cycle_issue = False
                         neg_eigenvalues = False
                         for j in range(i, len_reversed_lines):
@@ -105,6 +304,10 @@ def determine_ess_status(output_path: str,
                                 error = 'Maximum optimization cycles reached.'
                                 cycle_issue = True
                                 line = 'Number of steps exceeded'
+                                if _disp_only_unconverged(forward_lines):
+                                    keywords.append('DispUnconverged')
+                                    error = 'Maximum optimization cycles reached; the forces are near their ' \
+                                            'threshold but the displacement criteria are not met.'
                                 break
                             elif "Wrong number of Negative eigenvalues" in reverse_lines[j]:
                                 keywords = ['NegEigenvalues', 'GL9999']
@@ -127,9 +330,17 @@ def determine_ess_status(output_path: str,
                         error = 'There are two blank lines between z-matrix and ' \
                                 'the variables, expected only one.'
                     elif 'l202.exe' in line:
-                        keywords = ['OptOrientation', 'GL202']
-                        error = 'During the optimization process, either the standard ' \
-                                'orientation or the point group of the molecule has changed.'
+                        close_atoms_line = next((info.strip() for info in reverse_lines[i + 1:i + 15]
+                                                 if 'Problem with the distance matrix' in info
+                                                 or 'Small interatomic distances' in info), None)
+                        if close_atoms_line is not None:
+                            keywords = ['CloseAtoms', 'GL202']
+                            error = 'Atoms are too close to each other, or the distance matrix is degenerate.'
+                            line = close_atoms_line
+                        else:
+                            keywords = ['OptOrientation', 'GL202', 'NoSymm']
+                            error = 'During the optimization process, either the standard ' \
+                                    'orientation or the point group of the molecule has changed.'
                     elif 'l301.exe' in line:
                         keywords = ['GL301']
                     elif 'l401.exe' in line:
@@ -147,6 +358,9 @@ def determine_ess_status(output_path: str,
                         if not inacc_quad:
                             keywords = ['SCF', 'GL502', 'NoSymm']
                             error = 'Unconverged SCF'
+                    elif 'l506.exe' in line:
+                        keywords = ['no_xqc', 'GL506']
+                        error = 'The restricted open-shell SCF (link 506) failed.'
                     elif 'l508.exe' in line:
                         keywords = ['no_xqc', 'GL508']
                         error = 'Unconverged'
@@ -159,8 +373,9 @@ def determine_ess_status(output_path: str,
                                 'Basis sets (CEP-121G*) that are used with polarization functions, ' \
                                 'where no polarization functions actually exist.'
                     elif 'l913.exe' in line:
-                        keywords = ['MaxOptCycles', 'GL913']
-                        error = 'Maximum optimization cycles reached.'
+                        keywords = ['CCMaxCycles', 'GL913']
+                        error = 'The coupled-cluster amplitude equations did not converge within the ' \
+                                'iteration limit.'
                     elif 'l123.exe' in line:
                         delta_x = False
                         gs2_opt = False
@@ -195,15 +410,26 @@ def determine_ess_status(output_path: str,
                                         'specified correctly. Alternatively, a specified atom does not match any ' \
                                         'standard atomic symbol.'
                         elif 'GL401' in keywords:
-                            keywords.append('BasisSet')
-                            error = 'The projection from the old to the new basis set has failed.'
+                            if any(phrase in additional_info.lower() for phrase in GAUSSIAN_PROJECTION_FAILURES):
+                                keywords = ['CheckFile']
+                                error = 'The projection from the old to the new basis set has failed; ' \
+                                        'removing the checkfile to restart from a fresh SCF guess.'
+                            else:
+                                keywords = ['GL401', 'InitialGuess']
+                                error = 'Gaussian terminated while generating the initial guess (link 401).'
                 elif 'Erroneous write' in line or 'Write error in NtrExt1' in line:
                     keywords = ['DiskSpace']
                     error = 'Ran out of disk space.'
                     line = ''
                 elif 'NtrErr' in line:
-                    keywords = ['CheckFile']
-                    error = 'An operation on the check file was specified, but a .chk was not found or is incomplete.'
+                    if any('Erroneous write' in info or 'Write error in NtrExt1' in info
+                           for info in reverse_lines[i + 1:i + 15]):
+                        keywords = ['DiskSpace']
+                        error = 'Ran out of disk space.'
+                    else:
+                        keywords = ['CheckFile']
+                        error = 'An operation on the check file was specified, but a .chk was not found ' \
+                                'or is incomplete.'
                     line = ''
                 elif 'malloc failed' in line or 'galloc' in line:
                     keywords = ['GaussianMemoryAllocation']
@@ -868,6 +1094,80 @@ def trsh_special_rotor(special_rotor: list,
     return to_freeze
 
 
+GAUSSIAN_NON_RETRYABLE_KEYWORDS = ('Syntax', 'InputError', 'MP2', 'Scratch', 'CloseAtoms', 'NegEigenvalues',
+                                   'InitialGuess')
+GAUSSIAN_OPT_JOB_TYPES = ('opt', 'conf_opt', 'optfreq', 'composite', 'scan')
+GAUSSIAN_CARTESIAN_JOB_TYPES = ('opt', 'conf_opt', 'optfreq', 'composite')
+GAUSSIAN_METHODS_WITHOUT_ANALYTIC_HESSIAN = ('rocbs-qb3',)
+CC_MAXCYC_LADDER = (100, 200)
+GAUSSIAN_CC_METHOD_PATTERN = r'(?P<name>(?:u|ro)?(?:ccsd|ccd|qcisd|bd|cisd|cid))(?:\((?P<options>[^)]*)\))?'
+GAUSSIAN_COMPOSITE_CC_STEPS = {'cbs-qb3': 'ccsd', 'rocbs-qb3': 'ccsd', 'cbs-qb3-paraskevas': 'ccsd',
+                               'g4': 'ccsd', 'g4mp2': 'ccsd',
+                               'cbs-apno': 'qcisd', 'g1': 'qcisd', 'g2': 'qcisd', 'g2mp2': 'qcisd', 'g3': 'qcisd',
+                               'g3mp2': 'qcisd', 'g3b3': 'qcisd', 'g3mp2b3': 'qcisd'}
+MEGAWORD_MIB = 8
+
+
+def gaussian_method_has_analytic_hessian(method: str) -> bool:
+    """
+    Check whether Gaussian can compute analytic second derivatives for a method.
+
+    Args:
+        method (str): The method name.
+
+    Returns:
+        bool: ``False`` for methods without analytic force constants (``rocbs-qb3``), where the Gaussian
+              adapter does not request ``calcfc`` and a Hessian-recompute remedy has no effect.
+    """
+    return method.lower() not in GAUSSIAN_METHODS_WITHOUT_ANALYTIC_HESSIAN
+
+
+def get_gaussian_cc_maxcyc_target(method: str) -> str | None:
+    """
+    Find where the iteration limit of a coupled-cluster, QCI, Brueckner or CI method is written.
+
+    Args:
+        method (str): The method name.
+
+    Returns:
+        str | None: ``'method'`` if the limit is an option of the method itself (``ccsd(t,maxcyc=100)``),
+                    ``'ccsd'`` or ``'qcisd'`` if the method is a composite one whose coupled-cluster or QCI step
+                    takes the limit as a separate route keyword (``ccsd=(maxcyc=100)``), and ``None`` if no iteration
+                    limit reaches the route of this method.
+    """
+    method = method.lower()
+    if re.fullmatch(GAUSSIAN_CC_METHOD_PATTERN, method):
+        return 'method'
+    return GAUSSIAN_COMPOSITE_CC_STEPS.get(method)
+
+
+def get_gaussian_non_retryable_keyword(keywords: list[str], job_type: str, method: str = '') -> str | None:
+    """
+    Find the keyword that makes a Gaussian failure impossible to fix by resubmitting.
+
+    Input, template and method errors, a failure to generate the initial guess, and a coupled-cluster
+    iteration failure of a method that takes no iteration limit are never retryable. A ``ZMat`` error is
+    retryable only for the job types that can switch to Cartesian optimization coordinates, which a frequency,
+    single point, scan or IRC job cannot.
+
+    Args:
+        keywords (list[str]): The error keywords of the failed job.
+        job_type (str): The job type.
+        method (str, optional): The method of the failed job.
+
+    Returns:
+        str | None: The non-retryable keyword, or ``None`` if the failure may be retried.
+    """
+    for keyword in GAUSSIAN_NON_RETRYABLE_KEYWORDS:
+        if keyword in keywords:
+            return keyword
+    if 'ZMat' in keywords and job_type not in GAUSSIAN_CARTESIAN_JOB_TYPES:
+        return 'ZMat'
+    if 'CCMaxCycles' in keywords and get_gaussian_cc_maxcyc_target(method) is None:
+        return 'CCMaxCycles'
+    return None
+
+
 def trsh_ess_job(label: str,
                  level_of_theory: Level | dict | str,
                  server: str,
@@ -881,6 +1181,7 @@ def trsh_ess_job(label: str,
                  ess_trsh_methods: list,
                  is_h: bool = False,
                  is_monoatomic: bool = False,
+                 is_ts: bool = False,
                  ) -> tuple:
     """
     Troubleshoot issues related to the electronic structure software, such as convergence.
@@ -900,6 +1201,8 @@ def trsh_ess_job(label: str,
         ess_trsh_methods (list): The troubleshooting methods tried for this job.
         is_h (bool): Whether the species is a hydrogen atom (or its isotope). e.g., H, D, T.
         is_monoatomic (bool): Whether the species is monoatomic (single atom).
+        is_ts (bool): Whether the species is a transition state. A fine transition-state optimization has the
+                      cartesian rung in its opt-cycle remedy ladder.
 
     Todo:
         - Change server to one that has the same ESS if running out of disk space.
@@ -941,8 +1244,18 @@ def trsh_ess_job(label: str,
                  or 'is not appropriate for the this chemistry' in job_status['error']):
         output_errors.append(f'Error: Could not recognize basis set {job_status["error"].split()[-1]} in {software}; ')
         couldnt_trsh = True
-        logger.info(f'Troubleshooting {job_type} job in {software} for {label} that failed with '
-                    '"Basis set data is not on the checkpoint file" by removing the checkfile.')
+        logger.error(f'Could not troubleshoot {job_type} job in {software} for {label}: the basis set is not '
+                     f'recognized or is not appropriate for this chemistry.')
+
+    elif software == 'gaussian' \
+            and get_gaussian_non_retryable_keyword(job_status['keywords'], job_type, level_of_theory.method) is not None:
+        non_retryable = get_gaussian_non_retryable_keyword(job_status['keywords'], job_type, level_of_theory.method)
+        output_errors.append(f'Error: Could not troubleshoot {job_type} for {label}! Gaussian reported a '
+                             f'non-retryable "{non_retryable}" error that resubmission cannot fix for a '
+                             f'{job_type} job ({job_status.get("error", "").strip() or "no further detail"}); ')
+        logger.error(f'Could not troubleshoot {job_type} job in {software} for {label}: non-retryable '
+                     f'"{non_retryable}" error for a {job_type} job. {job_status.get("error", "").strip()}')
+        couldnt_trsh = True
 
     elif software == 'gaussian':
         trsh_keyword = [] # initialize as a list
@@ -957,6 +1270,10 @@ def trsh_ess_job(label: str,
         remove_checkfile, ess_trsh_methods, couldnt_trsh = trsh_keyword_checkfile(job_status, ess_trsh_methods, couldnt_trsh)
         if remove_checkfile:
              logger_info.append('that failed with "Basis set data is not on the checkpoint file" by removing the checkfile.')
+
+        ess_trsh_methods, trsh_keyword, couldnt_trsh = trsh_keyword_no_qc(job_status, ess_trsh_methods, trsh_keyword, couldnt_trsh)
+        if 'no_xqc' in ess_trsh_methods:
+            logger_info.append('removed QC')
 
         # Check if InternalCoordinateError is in the keyword or opt=(cartesian)
         ess_trsh_methods, trsh_keyword, couldnt_trsh = trsh_keyword_cartesian(job_status, ess_trsh_methods, job_type, trsh_keyword,couldnt_trsh)
@@ -983,17 +1300,22 @@ def trsh_ess_job(label: str,
         if 'NoSymm' in ess_trsh_methods:
             logger_info.append('using nosymm')
 
-        # Check if unconverged is in the keyword
-        ess_trsh_methods, trsh_keyword, fine, couldnt_trsh = trsh_keyword_unconverged(job_status, ess_trsh_methods, trsh_keyword, couldnt_trsh, fine)
-        if fine:
-            logger_info.append('using a fine grid')
-            
-        # Check if NegEigenvalues is in the keyword
-        ess_trsh_methods, trsh_keyword, couldnt_trsh = trsh_keyword_neg_eigen(job_status, ess_trsh_methods, trsh_keyword, couldnt_trsh)
+        ess_trsh_methods, trsh_keyword, couldnt_trsh = trsh_keyword_loose_disp(job_status, ess_trsh_methods, trsh_keyword, couldnt_trsh)
+        if 'no_tight' in ess_trsh_methods:
+            logger_info.append('dropping opt=tight')
+            logger.warning(f'The optimization of {label} dropped opt=tight after ending with unmet displacement '
+                           f'criteria. If it converges, the frequencies of {label} come from a geometry converged to '
+                           f'the default (not tight) criteria.')
+
+        ess_trsh_methods, trsh_keyword, couldnt_trsh = trsh_keyword_cc_maxcyc(job_status, ess_trsh_methods, trsh_keyword, couldnt_trsh)
+        cc_list = [i for i in ess_trsh_methods if i.startswith('cc_maxcyc=')]
+        if cc_list:
+            logger_info.append(f'using {cc_list[-1]}')
 
         # Troubleshoot by increasing opt max cycles
         #P opt=(calcfc,maxstep=5,tight,maxcycle=200) guess=mix wb97xd/def2tzvp integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000) scf=(direct,tight,maxcycle=512) iop(3/33=1)
-        ess_trsh_methods, trsh_keyword, couldnt_trsh = trsh_keyword_opt_maxcycles(job_status, ess_trsh_methods, trsh_keyword, couldnt_trsh)
+        ess_trsh_methods, trsh_keyword, couldnt_trsh = trsh_keyword_opt_maxcycles(job_status, ess_trsh_methods, trsh_keyword, couldnt_trsh, is_ts, fine,
+                                                                                   job_type, level_of_theory.method)
         # print out any words that beging with 'opt='
         opt_list = [i for i in ess_trsh_methods if i.startswith('opt=')]
         if opt_list:
@@ -1011,12 +1333,6 @@ def trsh_ess_job(label: str,
                 formatted_string += f', {i}'
             logger_info.append(formatted_string)
             
-        # Remove qc from ess_trsh_methods if 'no_qc' is in the keywords
-        ess_trsh_methods, trsh_keyword, couldnt_trsh = trsh_keyword_no_qc(job_status, ess_trsh_methods, trsh_keyword, couldnt_trsh)
-        if 'no_qc' in ess_trsh_methods:
-            logger_info.append('removed QC')
-        
-
         # Gaussian ran out of memory within an already-granted queue allocation (galloc/malloc failure).
         # Hold the queue reservation (memory_gb) constant and instead give Gaussian more headroom by
         # stepping down the %mem fraction along a fixed ladder.
@@ -1049,23 +1365,37 @@ def trsh_ess_job(label: str,
             couldnt_trsh = False
             max_mem = servers[server].get('memory', 128)  # Node memory in GB, defaults to 128 if not specified
             max_mem_allocation = max_mem * default_job_settings.get('job_max_server_node_memory_allocation', 0.95)
-            memory = min(memory_gb * 2, max_mem_allocation)
-            if memory > memory_gb:
-                logger.info(f'Troubleshooting {job_type} job in {software} for {label} using more memory: {memory} GB '
-                            f'instead of {memory_gb} GB')
-                ess_trsh_methods.append('memory')
-            else:
+            requested_memory_gb = get_gaussian_requested_memory_gb(job_status['error'], ess_trsh_methods)
+            if requested_memory_gb is not None and requested_memory_gb > max_mem_allocation:
                 couldnt_trsh = True
                 output_errors.append(
-                    f'Error: Could not troubleshoot {job_type} for {label}! Gaussian exhausted memory even after ARC '
-                    f'reached the configured node-memory cap ({max_mem_allocation:.2f} GB total allocation) while '
-                    f'still reserving scheduler headroom. Use a higher-memory node or lower the job cost; '
+                    f'Error: Could not troubleshoot {job_type} for {label}! Gaussian requires about '
+                    f'{requested_memory_gb} GB of queue memory for this step, above the configured node-memory cap '
+                    f'({max_mem_allocation:.2f} GB total allocation). Use a higher-memory node or lower the job cost; '
                 )
-                logger.error(
-                    f'Could not troubleshoot {job_type} job in {software} for {label}. ARC already reached the '
-                    f'configured node-memory cap ({max_mem_allocation:.2f} GB total allocation) and still preserved '
-                    f'Gaussian headroom.'
-                )
+                logger.error(f'Could not troubleshoot {job_type} job in {software} for {label}. Gaussian requires '
+                             f'about {requested_memory_gb} GB, above the node-memory cap ({max_mem_allocation:.2f} GB).')
+            else:
+                if requested_memory_gb is not None and requested_memory_gb > memory_gb:
+                    memory = requested_memory_gb
+                else:
+                    memory = min(memory_gb * 2, max_mem_allocation)
+                if memory > memory_gb:
+                    logger.info(f'Troubleshooting {job_type} job in {software} for {label} using more memory: {memory} GB '
+                                f'instead of {memory_gb} GB')
+                    ess_trsh_methods.append('memory')
+                else:
+                    couldnt_trsh = True
+                    output_errors.append(
+                        f'Error: Could not troubleshoot {job_type} for {label}! Gaussian exhausted memory even after ARC '
+                        f'reached the configured node-memory cap ({max_mem_allocation:.2f} GB total allocation) while '
+                        f'still reserving scheduler headroom. Use a higher-memory node or lower the job cost; '
+                    )
+                    logger.error(
+                        f'Could not troubleshoot {job_type} job in {software} for {label}. ARC already reached the '
+                        f'configured node-memory cap ({max_mem_allocation:.2f} GB total allocation) and still preserved '
+                        f'Gaussian headroom.'
+                    )
 
         if attempted_ess_trsh_methods:
             if attempted_ess_trsh_methods == ess_trsh_methods:
@@ -1887,73 +2217,163 @@ def trsh_keyword_intaccuracy(ess_trsh_methods, trsh_keyword, couldnt_trsh) -> tu
 
 def trsh_keyword_cartesian(job_status, ess_trsh_methods, job_type, trsh_keyword: list, couldnt_trsh: bool) -> tuple[list, list, bool]:
     """
-    Check if the job requires change of cartesian coordinate
+    Switch an optimization to Cartesian coordinates (``opt=(cartesian)``) after an internal-coordinate failure.
+
+    Fires for both link 103 (``InternalCoordinateError``) and link 716 (``ZMat``, an angle driven outside
+    0 < x < 180), once, and carries the keyword through the later retries of the job. It applies only to the job
+    types in ``GAUSSIAN_CARTESIAN_JOB_TYPES``: a job that does not optimize never gains an ``opt=`` keyword, and
+    a relaxed scan (``opt=modredundant``) cannot use Cartesian coordinates. A repeated failure leaves
+    ``ess_trsh_methods`` unchanged, which ``trsh_ess_job()`` reports as ``all_attempted``.
     """
-    if 'InternalCoordinateError' in job_status['keywords'] \
-                and 'cartesian' not in ess_trsh_methods:
+    if job_type not in GAUSSIAN_CARTESIAN_JOB_TYPES:
+        return ess_trsh_methods, trsh_keyword, couldnt_trsh
+    if ('InternalCoordinateError' in job_status['keywords'] or 'ZMat' in job_status['keywords']) \
+            and 'cartesian' not in ess_trsh_methods:
         ess_trsh_methods.append('cartesian')
         trsh_keyword.append('opt=(cartesian)')
         couldnt_trsh = False
-    elif 'cartesian' in ess_trsh_methods and \
-            job_type == 'opt' and 'cartesian' not in trsh_keyword:
+    elif 'cartesian' in ess_trsh_methods and 'opt=(cartesian)' not in trsh_keyword:
         trsh_keyword.append('opt=(cartesian)')
         couldnt_trsh = False
 
     return ess_trsh_methods, trsh_keyword, couldnt_trsh
+
+
+def get_scf_route_parameters(ess_trsh_methods: list[str]) -> list[str]:
+    """
+    Collect the ``scf=(...)`` parameters of the attempted methods into one self-consistent set.
+
+    ``Fermi`` implies ``CDIIS`` and damping, so ``NoDIIS`` is left out of the set once ``Fermi`` is part of it.
+    ``CDIIS`` implies damping and uses DIIS, so ``NoDIIS`` replaces it with plain ``Damp``.
+
+    Args:
+        ess_trsh_methods (list[str]): The troubleshooting methods tried for the job.
+
+    Returns:
+        list[str]: The SCF parameters, in the order they were attempted.
+    """
+    parameters = list()
+    for method in ess_trsh_methods:
+        for match in re.findall(r"scf=\((.*?)\)", method):
+            for parameter in match.split(','):
+                if parameter not in parameters:
+                    parameters.append(parameter)
+    if 'Fermi' in parameters:
+        parameters = [parameter for parameter in parameters if parameter != 'NoDIIS']
+    if 'NoDIIS' in parameters and 'CDIIS' in parameters:
+        parameters = [parameter for parameter in parameters if parameter != 'CDIIS']
+        if 'Damp' not in parameters:
+            parameters.append('Damp')
+    return parameters
 
 
 def trsh_keyword_scf(job_status, ess_trsh_methods, trsh_keyword, couldnt_trsh) -> tuple[list, list, bool]:
     """
-    Check if the job requires change of scf
+    Advance the SCF convergence ladder by one rung, for a link 502 (``SCF``) or a link 506 or 508 (``no_xqc``)
+    failure.
+
+    The rungs, one per retry:
+
+    1. ``scf=(qc)``, which the Gaussian adapter upgrades to ``xqc``. It is skipped once ``no_xqc`` is recorded.
+    2. ``scf=(CDIIS,NDamp=30)``: CDIIS only, which implies damping, with damping for up to 30 iterations.
+    3. ``scf=(NoDIIS)``, which replaces ``CDIIS`` by ``Damp`` in the route.
+    4. ``guess=INDO``, which stays in the route of every later retry.
+    5. ``scf=(Fermi)``, ``scf=(Noincfock)`` and ``scf=(NoVarAcc)`` together. ``NoDIIS`` is not part of the
+       final set.
+
+    A recorded ``scf=(qc)`` counts as attempted for rung 5 whether it is still active or was dropped as
+    ``no_xqc``. The SCF parameters of the attempted rungs are merged into one ``scf=(...)`` keyword.
     """
-    scf_pattern = r"scf=\((.*?)\)" # e.g., scf=(xqc,MaxCycle=1000), will match xqc,MaxCycle=1000
-    if 'SCF' in job_status['keywords'] and 'scf=(qc)' not in ess_trsh_methods and 'no_qc' not in ess_trsh_methods:
-        # try both qc and nosymm
+    scf_failure = 'SCF' in job_status['keywords'] or 'no_xqc' in job_status['keywords']
+    if scf_failure and 'scf=(qc)' not in ess_trsh_methods and 'no_xqc' not in ess_trsh_methods:
         ess_trsh_methods.append('scf=(qc)')
         couldnt_trsh = False
-    elif 'SCF' in job_status['keywords'] and 'scf=(NDamp=30)' not in ess_trsh_methods:
-        # Switching off Pulay's Direct Inversion
-        ess_trsh_methods.append('scf=(NDamp=30)')
+    elif scf_failure and 'scf=(CDIIS,NDamp=30)' not in ess_trsh_methods:
+        ess_trsh_methods.append('scf=(CDIIS,NDamp=30)')
         couldnt_trsh = False
-    elif 'SCF' in job_status['keywords'] and 'scf=(NoDIIS)' not in ess_trsh_methods:
-        # DIIS is the default method for speeding up the SCF convergence, but sometimes it make SCF not converge. 
+    elif scf_failure and 'scf=(NoDIIS)' not in ess_trsh_methods:
         ess_trsh_methods.append('scf=(NoDIIS)')
         couldnt_trsh = False
-    elif 'SCF' in job_status['keywords'] and 'guess=INDO' not in ess_trsh_methods:
+    elif scf_failure and 'guess=INDO' not in ess_trsh_methods:
         ess_trsh_methods.append('guess=INDO')
         couldnt_trsh = False
-        trsh_keyword.append('guess=INDO')
-    # If we have attempted all scf methods above, then we will try last resort methods
-    if 'SCF' in job_status['keywords'] and 'scf=(qc)' in ess_trsh_methods and 'scf=(NDamp=30)' in ess_trsh_methods and 'scf=(NoDIIS)' in ess_trsh_methods and 'guess=INDO' in ess_trsh_methods \
-        and 'scf=(Fermi)' not in ess_trsh_methods and 'scf=(Noincfock)' not in ess_trsh_methods and 'scf=(NoVarAcc)' not in ess_trsh_methods:
-        # Uses Fermi broadening to help SCF convergence
+    elif scf_failure \
+            and ('scf=(qc)' in ess_trsh_methods or 'no_xqc' in ess_trsh_methods) \
+            and 'scf=(CDIIS,NDamp=30)' in ess_trsh_methods and 'scf=(NoDIIS)' in ess_trsh_methods \
+            and 'scf=(Fermi)' not in ess_trsh_methods and 'scf=(Noincfock)' not in ess_trsh_methods \
+            and 'scf=(NoVarAcc)' not in ess_trsh_methods:
         ess_trsh_methods.append('scf=(Fermi)')
-        # Gaussian uses Incremental Fock by default to construct the Fock matrix in an approximate manner to significantly save time at each step of the iterative process, but may thus hinder convergence
         ess_trsh_methods.append('scf=(Noincfock)')
         ess_trsh_methods.append('scf=(NoVarAcc)')
         couldnt_trsh = False
-    if 'no_qc' in ess_trsh_methods and 'scf=(qc)' in ess_trsh_methods:
-        ess_trsh_methods.remove('scf=(qc)')
-        couldnt_trsh = False
 
-    if any('scf' in keyword for keyword in ess_trsh_methods):
-        scf_list = [match for element in ess_trsh_methods for match in re.findall(scf_pattern, element)] if any(re.search(scf_pattern, element) for element in ess_trsh_methods) else []
-        trsh_keyword.append('scf=(' + ','.join(scf_list) + ')')
+    scf_parameters = get_scf_route_parameters(ess_trsh_methods)
+    if scf_parameters:
+        trsh_keyword.append('scf=(' + ','.join(scf_parameters) + ')')
+    if 'guess=INDO' in ess_trsh_methods and 'guess=INDO' not in trsh_keyword:
+        trsh_keyword.append('guess=INDO')
 
     return ess_trsh_methods, trsh_keyword, couldnt_trsh
 
 
-def trsh_keyword_unconverged(job_status, ess_trsh_methods, trsh_keyword, couldnt_trsh, fine) -> tuple[list, list, bool, bool]:
+def trsh_keyword_loose_disp(job_status, ess_trsh_methods, trsh_keyword, couldnt_trsh) -> tuple[list, list, bool]:
     """
-    Check if the job requires change of scf
-    """
-    if 'Unconverged' in job_status['keywords'] and 'fine' not in ess_trsh_methods and not fine:
-        # try a fine grid for SCF and integral
-        ess_trsh_methods.append('fine')
-        fine = True
-        couldnt_trsh = False
+    Drop ``opt=tight`` after an optimization ran out of cycles on its displacement criteria alone.
 
-    return ess_trsh_methods, trsh_keyword, fine, couldnt_trsh
+    A ``DispUnconverged`` failure (see ``_disp_only_unconverged``) has forces near their threshold while the
+    displacement criteria stay unmet. The remedy is recorded as ``no_tight``, which the Gaussian adapter reads to
+    omit ``tight`` while keeping the integration grid.
+    """
+    if 'DispUnconverged' in job_status['keywords'] and 'no_tight' not in ess_trsh_methods:
+        ess_trsh_methods.append('no_tight')
+        couldnt_trsh = False
+    return ess_trsh_methods, trsh_keyword, couldnt_trsh
+
+
+def trsh_keyword_cc_maxcyc(job_status, ess_trsh_methods, trsh_keyword, couldnt_trsh) -> tuple[list, list, bool]:
+    """
+    Raise the coupled-cluster iteration limit after the amplitude equations failed to converge (link 913).
+
+    The remedy is recorded as ``cc_maxcyc=N`` with N from ``CC_MAXCYC_LADDER``. The Gaussian adapter reads the
+    marker from the attempted methods and writes it as ``MaxCyc=N`` in the method's option list
+    (e.g., ``ccsd(t,maxcyc=100)``) or, for a composite method, as a ``ccsd=(maxcyc=N)`` or ``qcisd=(maxcyc=N)``
+    route keyword, so no route keyword is returned here. It applies to any job type. A method that takes no
+    iteration limit is refused before this function runs, see ``get_gaussian_non_retryable_keyword``.
+    """
+    if 'CCMaxCycles' in job_status['keywords']:
+        for cycles in CC_MAXCYC_LADDER:
+            if f'cc_maxcyc={cycles}' not in ess_trsh_methods:
+                ess_trsh_methods.append(f'cc_maxcyc={cycles}')
+                couldnt_trsh = False
+                break
+    return ess_trsh_methods, trsh_keyword, couldnt_trsh
+
+
+def get_gaussian_requested_memory_gb(error: str, ess_trsh_methods: list[str]) -> int | None:
+    """
+    Convert the memory Gaussian asked for into the queue memory, in GB, whose ``%mem`` covers it.
+
+    The queue memory is rounded up to a whole number of GB, and the submit-script memory is that many
+    ``MEMORY_GB_TO_MIB`` times the default overhead of ``arc.job.adapter``. The input's ``%mem`` is the
+    submit-script memory times the headroom fraction of the attempted methods. A megaword is 8 MiB.
+
+    Args:
+        error (str): The ``Memory`` error description, which names the request as ``%mem=<N>MW``.
+        ess_trsh_methods (list[str]): The troubleshooting methods tried, which fix the headroom fraction.
+
+    Returns:
+        int | None: The queue memory in GB, or ``None`` if the error names no request.
+    """
+    from arc.job.adapter import DEFAULT_JOB_MEMORY_OVERHEAD, MEMORY_GB_TO_MIB
+    match = re.search(r'%mem=(\d+)MW', error)
+    if match is None:
+        return None
+    needed_mib = int(match.group(1)) * MEGAWORD_MIB
+    headroom = get_memory_headroom_fraction(ess_trsh_methods)
+    memory_gb = max(1, math.ceil(needed_mib / (headroom * DEFAULT_JOB_MEMORY_OVERHEAD * MEMORY_GB_TO_MIB)))
+    while math.floor(math.ceil(memory_gb * MEMORY_GB_TO_MIB * DEFAULT_JOB_MEMORY_OVERHEAD) * headroom) < needed_mib:
+        memory_gb += 1
+    return memory_gb
 
 
 def trsh_keyword_nosymm(job_status, ess_trsh_methods, trsh_keyword, couldnt_trsh) -> tuple[list, list, bool]:
@@ -1971,39 +2391,64 @@ def trsh_keyword_nosymm(job_status, ess_trsh_methods, trsh_keyword, couldnt_trsh
     return ess_trsh_methods, trsh_keyword, couldnt_trsh
 
 
-def trsh_keyword_opt_maxcycles(job_status, ess_trsh_methods, trsh_keyword, couldnt_trsh) -> tuple[list, list, bool]:
+def trsh_keyword_opt_maxcycles(job_status,
+                               ess_trsh_methods,
+                               trsh_keyword,
+                               couldnt_trsh,
+                               is_ts=False,
+                               fine=False,
+                               job_type='opt',
+                               method='',
+                               ) -> tuple[list, list, bool]:
     """
-    Check if the job requires change of opt(maxcycle=200)
+    Escalate the remedy for an optimization that ran out of cycles (``MaxOptCycles``) or stopped without
+    converging (``Unconverged``), one rung per retry. The ladder applies only to the job types in
+    ``GAUSSIAN_OPT_JOB_TYPES``, so a job that does not optimize never gains an ``opt=`` keyword.
+
+    The rungs:
+
+    1. ``opt=(maxcycle=200)``, for ``MaxOptCycles`` only.
+    2. ``opt=(cartesian)``, for a fine TS optimization of a job type in ``GAUSSIAN_CARTESIAN_JOB_TYPES``.
+    3. ``opt=(recalcfc=5)``, which recomputes the Hessian every five steps.
+    4. ``opt=(calcall)``, which recomputes the Hessian at every step.
+
+    Rungs 3 and 4 are skipped for methods without analytic second derivatives
+    (``GAUSSIAN_METHODS_WITHOUT_ANALYTIC_HESSIAN``), for which the adapter requests no ``calcfc``.
+    The attempted rungs are merged into a single ``opt=(...)`` keyword.
     """
     opt_pattern = r"opt=\((.*?)\)"
-    if 'MaxOptCycles' in job_status['keywords'] and 'opt=(maxcycle=200)' not in ess_trsh_methods:
-        ess_trsh_methods.append('opt=(maxcycle=200)')
-        trsh_keyword.append('opt=(maxcycle=200)')
-        couldnt_trsh = False
-    elif 'MaxOptCycles' in job_status['keywords'] and 'opt=(RFO)' not in ess_trsh_methods:
-        ess_trsh_methods.append('opt=(RFO)')
-        trsh_keyword.append('opt=(RFO)')
-        couldnt_trsh = False
-    elif 'MaxOptCycles' in job_status['keywords']  and 'opt=(RFO)' in ess_trsh_methods and 'opt=(GDIIS)' not in ess_trsh_methods:
-        ess_trsh_methods.append('opt=(GDIIS)')
-        trsh_keyword.append('opt=(GDIIS)')
-        couldnt_trsh = False
-    elif 'MaxOptCycles' in job_status['keywords']  and 'opt=(RFO)' in ess_trsh_methods and 'opt=(GDIIS)' in ess_trsh_methods and 'opt=(GEDIIS)' not in ess_trsh_methods:
-        ess_trsh_methods.append('opt=(GEDIIS)')
-        trsh_keyword.append('opt=(GEDIIS)')
-        couldnt_trsh = False
-    
-    if any('opt' in keyword for keyword in ess_trsh_methods):
-        opt_list = [match for element in ess_trsh_methods for match in re.findall(opt_pattern, element)] if any(re.search(opt_pattern, element) for element in ess_trsh_methods) else []
+    ladder_applies = job_type in GAUSSIAN_OPT_JOB_TYPES
+    cartesian_applies = job_type in GAUSSIAN_CARTESIAN_JOB_TYPES
+    recompute_hessian = gaussian_method_has_analytic_hessian(method)
+    cycles_exceeded = 'MaxOptCycles' in job_status['keywords']
+    stalled = cycles_exceeded or 'Unconverged' in job_status['keywords']
+    if ladder_applies and stalled:
+        if cycles_exceeded and 'opt=(maxcycle=200)' not in ess_trsh_methods:
+            ess_trsh_methods.append('opt=(maxcycle=200)')
+            trsh_keyword.append('opt=(maxcycle=200)')
+            couldnt_trsh = False
+        elif is_ts and fine and cartesian_applies and 'cartesian' not in ess_trsh_methods:
+            ess_trsh_methods.append('cartesian')
+            trsh_keyword.append('opt=(cartesian)')
+            couldnt_trsh = False
+        elif recompute_hessian and 'opt=(recalcfc=5)' not in ess_trsh_methods:
+            ess_trsh_methods.append('opt=(recalcfc=5)')
+            trsh_keyword.append('opt=(recalcfc=5)')
+            couldnt_trsh = False
+        elif recompute_hessian and 'opt=(calcall)' not in ess_trsh_methods:
+            ess_trsh_methods.append('opt=(calcall)')
+            trsh_keyword.append('opt=(calcall)')
+            couldnt_trsh = False
 
+    if ladder_applies and any('opt' in keyword for keyword in ess_trsh_methods):
+        opt_list = [match for element in ess_trsh_methods for match in re.findall(opt_pattern, element)]
+        if cartesian_applies and 'cartesian' in ess_trsh_methods and 'cartesian' not in opt_list:
+            opt_list.insert(0, 'cartesian')
         if opt_list:
-
             filtered_methods = prioritize_opt_methods(opt_list)
-
             new_opt_keyword = 'opt=(' + ','.join(filtered_methods) + ')'
-
             trsh_keyword = [kw if not kw.startswith('opt') else new_opt_keyword for kw in trsh_keyword]
-    
+
     return ess_trsh_methods, trsh_keyword, couldnt_trsh
 
 
@@ -2037,17 +2482,10 @@ def trsh_keyword_inaccurate_quadrature(job_status, ess_trsh_methods, trsh_keywor
         ess_trsh_methods.append('guess=INDO')
         trsh_keyword.append('guess=INDO')
         couldnt_trsh = False
-    elif 'InaccurateQuadrature' in job_status['keywords'] and 'int=grid=300590' in ess_trsh_methods and 'scf=(NoVarAcc)' in ess_trsh_methods and 'guess=INDO' in ess_trsh_methods and 'int=ultrafine' not in ess_trsh_methods:
-        # Try all methods above
-        trsh_keyword.append('int=grid=300590')
-        trsh_keyword.append('guess=INDO')
-        # NoVarAcc is not included in trsh_keyword, because it will be in ess_trsh_methods
-        
-    scf_pattern = r"scf=\((.*?)\)" # e.g., scf=(xqc,MaxCycle=1000), will match xqc,MaxCycle=1000
-    if any('scf' in keyword for keyword in ess_trsh_methods):
-        scf_list = [match for element in ess_trsh_methods for match in re.findall(scf_pattern, element)] if any(re.search(scf_pattern, element) for element in ess_trsh_methods) else []
-        trsh_keyword.append('scf=(' + ','.join(scf_list) + ')')
-    
+    scf_parameters = get_scf_route_parameters(ess_trsh_methods)
+    if scf_parameters:
+        trsh_keyword.append('scf=(' + ','.join(scf_parameters) + ')')
+
     return ess_trsh_methods, trsh_keyword, couldnt_trsh
 
 
@@ -2078,43 +2516,40 @@ def trsh_keyword_l123(job_status, ess_trsh_methods, trsh_keyword, couldnt_trsh) 
     return ess_trsh_methods, trsh_keyword, couldnt_trsh
 
 
-def trsh_keyword_neg_eigen(job_status, ess_trsh_methods, trsh_keyword, couldnt_trsh) -> tuple[list, list, bool]:
-    """
-    Gaussian will check the number of negative frequency after finishing the TS optimization. 
-    If there is more than one negative frequency, Gaussian will stop the calculation.
-    """
-    if 'NegEigenvalues' in job_status['keywords'] and 'opt=(noeigen)' not in ess_trsh_methods:
-        ess_trsh_methods.append('opt=(noeigen)')
-        trsh_keyword.append('opt=(noeigen)')
-        couldnt_trsh = False
-    
-    return ess_trsh_methods, trsh_keyword, couldnt_trsh
-
-
 def prioritize_opt_methods(opt_methods):
+    """
+    Reduce an accumulated list of ``opt=(...)`` parameters to a single Hessian-recompute directive, the most
+    aggressive one: ``calcall``, then ``recalcfc=*``, then ``calcfc``. Other parameters are kept.
+    """
+    has_calcall = 'calcall' in opt_methods
+    has_recalcfc = any(method.startswith('recalcfc') for method in opt_methods)
 
-    preferred_order = ['GEDIIS', 'GDIIS', 'RFO']
-    selected_method = None
-    
-    for method in preferred_order:
-        if method in opt_methods:
-            selected_method = method
-            break
-    
-    filtered_methods = [method for method in opt_methods if method not in preferred_order or method == selected_method]
+    def _keep_fc(method: str) -> bool:
+        if method == 'calcfc':
+            return not (has_calcall or has_recalcfc)
+        if method.startswith('recalcfc'):
+            return not has_calcall
+        return True
 
-    return filtered_methods
+    return [method for method in opt_methods if _keep_fc(method)]
 
 
 def trsh_keyword_no_qc(job_status, ess_trsh_methods, trsh_keyword, couldnt_trsh) -> tuple[list, list, bool]:
     """
-    When a job fails with no qc, there are two possible solutions based upon the error message:
-    1. If SCF fails, then try to change the algorithm to LQA.
-    2. If SCF fails, then try to change the algorithm to LQA.
+    Record that the quadratically convergent SCF step failed after Gaussian terminated in link 508, or that the
+    restricted open-shell SCF failed after it terminated in link 506.
+
+    Gaussian runs link 508 for ``scf=(qc)``, ``xqc`` and ``yqc``, and after a failed link 502. Link 506 is the
+    restricted open-shell SCF, which the Gaussian adapter requests with ``use=L506`` in place of ``qc``. The failure is
+    recorded once as ``no_xqc``, and an active ``scf=(qc)`` is removed from the attempted methods. The SCF ladder
+    (``trsh_keyword_scf``) then continues from its next rung with a route that carries no ``qc``/``xqc``,
+    and the Gaussian adapter does not upgrade ``qc`` to ``xqc``.
     """
-    if 'no_xqc' in job_status['keywords'] and 'scf=(qc)' in ess_trsh_methods:
-        ess_trsh_methods.remove('scf=(qc)')
-        ess_trsh_methods.append('no_xqc')
+    if 'no_xqc' in job_status['keywords']:
+        if 'scf=(qc)' in ess_trsh_methods:
+            ess_trsh_methods.remove('scf=(qc)')
+        if 'no_xqc' not in ess_trsh_methods:
+            ess_trsh_methods.append('no_xqc')
         couldnt_trsh = False
 
     return ess_trsh_methods, trsh_keyword, couldnt_trsh
