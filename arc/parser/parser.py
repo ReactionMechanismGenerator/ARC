@@ -9,6 +9,7 @@ from collections.abc import Callable
 
 import numpy as np
 import pandas as pd
+import yaml
 
 from arc.common import get_angle_in_180_range, get_logger
 from arc.exceptions import InputError, ParserError
@@ -260,6 +261,12 @@ parse_irc_ts_energy = make_parser(
     error_message='Could not parse the energy of the IRC TS from {path}',
 )
 
+parse_irc_start_geometry = make_parser(
+    parse_method='parse_irc_start_geometry',
+    return_type=dict[str, tuple] | None,
+    error_message='Could not parse the starting geometry of the IRC from {path}',
+)
+
 parse_scan_conformers = make_parser(
     parse_method='parse_scan_conformers',
     return_type=pd.DataFrame | None,
@@ -295,6 +302,41 @@ parse_ess_version = make_parser(
     return_type=str | None,
     error_message='Could not parse ESS version from {path}',
 )
+
+parse_native_log = make_parser(
+    parse_method='parse_native_log',
+    return_type=str | None,
+    error_message='Could not parse the path of a native ESS log from {path}',
+)
+
+
+def determine_ess_software(log_file_path: str) -> str | None:
+    """
+    Determine the program whose results an output file holds.
+
+    This is the ESS ``determine_ess`` identifies, except for a file ARC wrote to hand an in-core
+    program's results over, which ``determine_ess`` identifies as ``'yaml'``: such a file gives
+    the program it names (``ESSAdapter.parse_ess_software``), e.g. ``'pyscf'``. It stays ``'yaml'``
+    when it names none, when it does not exist (returned at once, as ``determine_ess`` does, without
+    waiting for the file to appear), and when its content cannot be read as YAML, which is logged as
+    a warning. A file ``determine_ess`` raises for raises here too.
+
+    Args:
+        log_file_path (str): The disk location of the output file of interest.
+
+    Returns: str | None
+        ARC's lowercase name of the program, or ``None`` when it cannot be identified.
+    """
+    ess_name = determine_ess(log_file_path=log_file_path, raise_error=False)
+    if ess_name is None or not os.path.isfile(log_file_path):
+        return ess_name
+    try:
+        adapter = ess_factory(log_file_path=log_file_path, ess_adapter=ess_name)
+    except yaml.YAMLError as exc:
+        logger.warning(f'Could not read the program {log_file_path} names: {exc}')
+        return ess_name
+    return adapter.parse_ess_software() or ess_name
+
 
 parse_wavefunction_stability = make_parser(
     parse_method='parse_wavefunction_stability',

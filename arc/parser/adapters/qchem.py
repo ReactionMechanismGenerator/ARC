@@ -8,7 +8,7 @@ import numpy as np
 import re
 from typing import TYPE_CHECKING
 
-from arc.common import is_str_int
+from arc.common import is_str_float, is_str_int
 from arc.constants import E_h_kJmol, bohr_to_angstrom
 from arc.species.converter import xyz_from_data
 from arc.parser.adapter import ESSAdapter
@@ -17,6 +17,38 @@ from arc.parser.parser import _get_lines_from_file, s_squared_expected_from_mult
 
 if TYPE_CHECKING:
     import pandas as pd
+
+
+def _read_last_orientation(lines: list[str], stop: int) -> dict[str, tuple] | None:
+    """
+    Read the last complete 'Standard Nuclear Orientation' table that starts before line ``stop``.
+
+    A table is complete if every row is a numeric ``index, symbol, x, y, z`` row and the rows are closed by a dashed
+    line.
+
+    Args:
+        lines (list[str]): The lines of the output file.
+        stop (int): The index of the line before which the table starts.
+
+    Returns: dict[str, tuple] | None
+        The geometry, or ``None`` if there is no complete table.
+    """
+    for i in range(min(stop, len(lines)) - 1, -1, -1):
+        if 'Standard Nuclear Orientation' not in lines[i]:
+            continue
+        coords, symbols = list(), list()
+        j = i + 3
+        while j < len(lines) and lines[j].strip() and '---' not in lines[j]:
+            parts = lines[j].split()
+            if len(parts) >= 5 and is_str_int(parts[0]) and all(is_str_float(part) for part in parts[2:5]):
+                symbols.append(parts[1])
+                coords.append([float(part) for part in parts[2:5]])
+                j += 1
+            else:
+                break
+        if coords and j < len(lines) and '---' in lines[j]:
+            return xyz_from_data(coords=np.array(coords), symbols=symbols)
+    return None
 
 
 class QChemParser(ESSAdapter, ABC):
@@ -250,6 +282,23 @@ class QChemParser(ESSAdapter, ABC):
             The Cartesian coordinates for each scan point.
         """
         # Not implemented for Q-Chem.
+        return None
+
+    def parse_irc_start_geometry(self) -> dict[str, tuple] | None:
+        """
+        Parse the first geometry the job printed (the TS for an IRC log, the starting geometry for an optimization
+        log): the first ``Standard Nuclear Orientation`` table of the output, that of its first job, which in an IRC
+        output is the ``freq`` job that precedes the ``rpath`` job. Its rows are in the atom order of the job's
+        input, in a frame that differs from that of the input by a rigid-body motion where Q-Chem reorients the
+        molecule.
+
+        Returns: dict[str, tuple] | None
+            The Cartesian coordinates, or ``None`` when the log has no such table or its first table is incomplete.
+        """
+        lines = _get_lines_from_file(self.log_file_path)
+        for idx, line in enumerate(lines):
+            if 'Standard Nuclear Orientation' in line:
+                return _read_last_orientation(lines, idx + 1)
         return None
 
     def parse_scan_conformers(self) -> 'pd.DataFrame' | None:
