@@ -260,6 +260,12 @@ parse_irc_ts_energy = make_parser(
     error_message='Could not parse the energy of the IRC TS from {path}',
 )
 
+parse_irc_start_geometry = make_parser(
+    parse_method='parse_irc_start_geometry',
+    return_type=dict[str, tuple] | None,
+    error_message='Could not parse the starting geometry of the IRC from {path}',
+)
+
 parse_scan_conformers = make_parser(
     parse_method='parse_scan_conformers',
     return_type=pd.DataFrame | None,
