@@ -1,0 +1,807 @@
+
+Running Job 1 of 2 input.in
+qchem input.in_373363.0 /gtmp/calvin.p/qchem/5018552.zeus-master/scratch/qchem373363/ 1
+/usr/local/qchem/exe/qcprog.exe_s input.in_373363.0 /gtmp/calvin.p/qchem/5018552.zeus-master/scratch/qchem373363/
+                  Welcome to Q-Chem
+     A Quantum Leap Into The Future Of Chemistry
+
+
+ Q-Chem 6.1, Q-Chem, Inc., Pleasanton, CA (2022)
+
+ License issued to: SRG Alon Grinberg Dana, Technion
+
+ E. Epifanovsky,  A. T. B. Gilbert,  Xintian Feng,  Joonho Lee,  Yuezhi Mao,  
+ N. Mardirossian,  P. Pokhilko,  A. White,  M. Wormit,  M. P. Coons,  
+ A. L. Dempwolff,  Zhengting Gan,  D. Hait,  P. R. Horn,  L. D. Jacobson,  
+ I. Kaliman,  J. Kussmann,  A. W. Lange,  Ka Un Lao,  D. S. Levine,  Jie Liu,  
+ S. C. McKenzie,  A. F. Morrison,  K. D. Nanda,  F. Plasser,  D. R. Rehn,  
+ M. L. Vidal,  Zhi-Qiang You,  Ying Zhu,  B. Alam,  B. Albrecht,  
+ A. Aldossary,  E. Alguire,  J. H. Andersen,  V. Athavale,  D. Barton,  
+ K. Begam,  A. Behn,  N. Bellonzi,  Y. A. Bernard,  E. J. Berquist,  
+ H. Burton,  A. Carreras,  K. Carter-Fenk,  Mathew Chow,  Romit Chakraborty,  
+ Chandrima Chakravarty,  Junhan Chen,  A. D. Chien,  K. D. Closser,  
+ V. Cofer-Shabica,  L. Cunha,  S. Dasgupta,  Jia Deng,  M. de Wergifosse,  
+ M. Diedenhofen,  Hainam Do,  S. Ehlert,  Po-Tung Fang,  S. Fatehi,  
+ Qingguo Feng,  T. Friedhoff,  Thomas Froitzheim,  B. Ganoe,  J. Gayvert,  
+ Qinghui Ge,  G. Gidofalvi,  M. Gimferrer,  M. Goldey,  Montgomery Gray,  
+ J. Gomes,  C. Gonzalez-Espinoza,  S. Gulania,  A. Gunina,  J. A. Gyamfi,  
+ M. W. D. Hanson-Heine,  P. H. P. Harbach,  A. W. Hauser,  M. F. Herbst,  
+ M. Hernandez Vera,  M. Hodecker,  Z. C. Holden,  S. Houck,  Xunkun Huang,  
+ Kerwin Hui,  B. C. Huynh,  K. Ikeda,  M. Ivanov,  Hyunjun Ji,  Zuxin Jin,  
+ Hanjie Jiang,  Subrata Jana,  B. Kaduk,  S. Kaehler,  R. Kang,  
+ K. Khistyaev,  Jaehoon Kim,  Yongbin Kim,  P. Klunzinger,  Z. Koczor-Benda,  
+ Joong Hoon Koh,  D. Kosenkov,  Saikiran Kotaru,  L. Koulias,  T. Kowalczyk,  
+ C. M. Krauter,  K. Kue,  A. Kunitsa,  T. Kus,  A. Landau,  K. V. Lawler,  
+ D. Lefrancois,  S. Lehtola,  Rain Li,  Shaozhi Li,  Yi-Pei Li,  
+ Jiashu Liang,  M. Liebenthal,  Hung-Hsuan Lin,  You-Sheng Lin,  Fenglai Liu,  
+ Kuan-Yu Liu,  Xiao Liu,  M. Loipersberger,  A. Luenser,  C. Malbon,  
+ A. Manjanath,  P. Manohar,  E. Mansoor,  S. F. Manzer,  Shan-Ping Mao,  
+ A. V. Marenich,  T. Markovich,  S. Mason,  F. Matz,  S. A. Maurer,  
+ P. F. McLaughlin,  M. F. S. J. Menger,  J.-M. Mewes,  S. A. Mewes,  
+ P. Morgante,  Mohammad Mostafanejad,  J. W. Mullinax,  K. J. Oosterbaan,  
+ G. Paran,  V. Parravicini,  Alexander C. Paul,  Suranjan K. Paul,  
+ F. Pavosevic,  Zheng Pei,  S. Prager,  E. I. Proynov,  E. Ramos,  B. Rana,  
+ A. E. Rask,  A. Rettig,  R. M. Richard,  F. Rob,  E. Rossomme,  T. Scheele,  
+ M. Scheurer,  M. Schneider,  P. E. Schneider,  Tim K. Schramm,  N. Sergueev,  
+ S. M. Sharada,  M. Sharma,  Hengyuan Shen,  W. Skomorowski,  D. W. Small,  
+ C. J. Stein,  Alistair J. Sterling,  Yingli Su,  Yu-Chuan Su,  
+ E. J. Sundstrom,  J. Talbot,  Zhen Tao,  J. Thirman,  Hung-Yi Tsai,  
+ T. Tsuchimochi,  N. M. Tubman,  C. Utku,  S. P. Veccham,  O. Vydrov,  
+ J. Wenzel,  Jonathan Wong,  J. Witte,  A. Yamada,  Chou-Hsun Yang,  Kun Yao,  
+ S. Yeganeh,  S. R. Yost,  A. Zech,  F. Zeller,  Igor Ying Zhang,  
+ Xing Zhang,  Yu Zhang,  D. Zuev,  A. Aspuru-Guzik,  A. T. Bell,  
+ N. A. Besley,  K. B. Bravaya,  B. R. Brooks,  D. Casanova,  Jeng-Da Chai,  
+ Hsing-Ta Chen,  S. Coriani,  C. J. Cramer,  A. E. DePrince, III,  
+ R. A. DiStasio Jr.,  A. Dreuw,  B. D. Dunietz,  T. R. Furlani,  
+ W. A. Goddard III,  S. Grimme,  S. Hammes-Schiffer,  T. Head-Gordon,  
+ W. J. Hehre,  Chao-Ping Hsu,  T.-C. Jagau,  Yousung Jung,  A. Klamt,  
+ Jing Kong,  D. S. Lambrecht,  Xiangyuan Li,  WanZhen Liang,  N. J. Mayhall,  
+ C. W. McCurdy,  J. B. Neaton,  T. Neudecker,  C. Ochsenfeld,  
+ J. A. Parkhill,  R. Peverati,  V. A. Rassolov,  Haisheng Ren,  Yihan Shao,  
+ L. V. Slipchenko,  R. P. Steele,  J. E. Subotnik,  A. J. W. Thom,  
+ A. Tkatchenko,  D. G. Truhlar,  T. Van Voorhis,  Fan Wang,  
+ T. A. Wesolowski,  K. B. Whaley,  H. L. Woodcock III,  P. M. Zimmerman,  
+ S. Faraji,  P. M. W. Gill,  M. Head-Gordon,  J. M. Herbert,  A. I. Krylov
+
+ Contributors to earlier versions of Q-Chem not listed above: 
+ R. D. Adamson,  B. Austin,  R. Baer,  J. Baker,  G. J. O. Beran,  
+ K. Brandhorst,  S. T. Brown,  E. F. C. Byrd,  Arup K. Chakraborty,  
+ G. K. L. Chan,  Chun-Min Chang,  Yunqing Chen,  C.-L. Cheng,  
+ Siu Hung Chien,  D. M. Chipman,  D. L. Crittenden,  H. Dachsel,  
+ R. J. Doerksen,  A. D. Dutoi,  R. G. Edgar,  J. Fosso-Tande,  
+ L. Fusti-Molnar,  D. Ghosh,  A. Ghysels,  A. Golubeva-Zadorozhnaya,  
+ J. Gonthier,  M. S. Gordon,  S. R. Gwaltney,  G. Hawkins,  J. E. Herr,  
+ A. Heyden,  S. Hirata,  E. G. Hohenstein,  G. Kedziora,  F. J. Keil,  
+ C. Kelley,  Jihan Kim,  R. A. King,  R. Z. Khaliullin,  P. P. Korambath,  
+ W. Kurlancheek,  A. Laurent,  A. M. Lee,  M. S. Lee,  S. V. Levchenko,  
+ Ching Yeh Lin,  D. Liotard,  E. Livshits,  R. C. Lochan,  I. Lotan,  
+ L. A. Martinez-Martinez,  P. E. Maslen,  N. Nair,  D. P. O'Neill,  
+ D. Neuhauser,  E. Neuscamman,  C. M. Oana,  R. Olivares-Amaya,  R. Olson,  
+ T. M. Perrine,  B. Peters,  P. A. Pieniazek,  A. Prociuk,  Y. M. Rhee,  
+ J. Ritchie,  M. A. Rohrdanz,  E. Rosta,  N. J. Russ,  H. F. Schaefer III,  
+ M. W. Schmidt,  N. E. Schultz,  S. Sharma,  N. Shenvi,  C. D. Sherrill,  
+ A. C. Simmonett,  A. Sodt,  T. Stein,  D. Stuck,  K. S. Thanthiriwatte,  
+ V. Vanovschi,  L. Vogt,  Tao Wang,  A. Warshel,  M. A. Watson,  
+ C. F. Williams,  Q. Wu,  X. Xu,  Jun Yang,  W. Zhang,  Yan Zhao
+
+   Please cite Q-Chem as follows:
+  "Software for the frontiers of quantum chemistry:
+   An overview of developments in the Q-Chem 5 package"
+   J. Chem. Phys. 155, 084801 (2021)
+   https://doi.org/10.1063/5.0055522 (open access)
+
+ Q-Chem 6.1.0 for Intel X86 EM64T Linux
+
+ Parts of Q-Chem use Armadillo 9.900.5 (Nocturnal Misbehaviour).
+ http://arma.sourceforge.net/
+
+ Q-Chem begins on Sun Dec 13 13:28:49 2026  
+
+ Host: 
+0
+
+     Scratch files written to /gtmp/calvin.p/qchem/5018552.zeus-master/scratch/qchem373363//
+ Jul923 |scratch|qcdevops|jenkins|workspace|build_RNUM DZOC   
+ Processing $rem in /usr/local/qchem/config/preferences:
+ Processing $rem in /home/calvin.p/.qchemrc:
+
+ Checking the input file for inconsistencies... 	...done.
+
+--------------------------------------------------------------
+User input:
+--------------------------------------------------------------
+$molecule
+0 2
+C       0.48408056    0.32260108   -0.03877588
+O      -0.81288128   -0.12056469    0.11891514
+H       0.74905271    0.97948542    0.78662881
+H       0.70475444    0.76625073   -1.01363316
+H       1.30668613   -0.65139330    0.05330955
+H      -1.08284910   -0.60699693   -0.66173853
+H       1.92133573   -1.45743639    0.11670178
+$end
+$rem
+JOBTYPE       freq
+METHOD        wb97x-d3
+UNRESTRICTED  True
+BASIS         def2-tzvp
+XC_GRID 3
+MEM_TOTAL     38707
+$end
+
+
+--------------------------------------------------------------
+ Adding empirical dispersion correction 
+ ----------------------------------------------------------------
+ Doing -D3(0) with
+ s6  =   1.00000
+ s8  =   1.00000
+ rs6 =   1.28100
+ rs8 =   1.09400
+ ----------------------------------------------------------------
+ -D3 energy without 3body term =     -0.0007319707 hartrees
+ ----------------------------------------------------------------
+             Standard Nuclear Orientation (Angstroms)
+    I     Atom           X                Y                Z
+ ----------------------------------------------------------------
+    1      C       0.4840830187     0.3225034299    -0.0388453988
+    2      O      -0.8129174663    -0.1205251742     0.1189131823
+    3      H       0.7490576668     0.9796203723     0.7863733229
+    4      H       0.7048378532     0.7658415939    -1.0138260473
+    5      H       1.3066168056    -0.6515195028     0.0535786162
+    6      H      -1.0828783712    -0.6071760802    -0.6616065842
+    7      H       1.9212076636    -1.4575855689     0.1172476264
+ ----------------------------------------------------------------
+ Molecular Point Group                 C1    NOp =  1
+ Largest Abelian Subgroup              C1    NOp =  1
+ Nuclear Repulsion Energy =          44.16515429 hartrees
+ There are       10 alpha and        9 beta electrons
+ Requested basis set is def2-TZVP
+ There are 42 shells and 92 basis functions
+
+ Total QAlloc Memory Limit  38707 MB
+ Mega-Array Size       188 MB
+ MEM_STATIC part       192 MB
+
+
+                       Distance Matrix (Angstroms)
+             C (  1)   O (  2)   H (  3)   H (  4)   H (  5)   H (  6)
+   O (  2)  1.379628
+   H (  3)  1.087658  2.023756
+   H (  4)  1.093558  2.091011  1.813388
+   H (  5)  1.278212  2.186012  1.873093  1.873607
+   H (  6)  1.925488  0.958603  2.823218  2.281483  2.494623
+   H (  7)  2.293122  3.043546  2.785972  2.775340  1.015637  3.217817
+
+ 
+ A cutoff of  1.0D-12 yielded    900 shell pairs
+ There are      4390 function pairs (      5433 Cartesian)
+ Smallest overlap matrix eigenvalue = 1.07E-03
+ Guess from superposition of atomic densities
+ Warning:  Energy on first SCF cycle will be non-variational
+ SAD guess density has 19.000000 electrons
+
+ -----------------------------------------------------------------------
+  General SCF calculation program by
+  Eric Jon Sundstrom, Paul Horn, Yuezhi Mao, Dmitri Zuev, Alec White,
+  David Stuck, Shaama M.S., Shane Yost, Joonho Lee, David Small,
+  Daniel Levine, Susi Lehtola, Hugh Burton, Evgeny Epifanovsky,
+  Bang C. Huynh
+ -----------------------------------------------------------------------
+ Exchange:     0.1957 Hartree-Fock + 1.0000 wB97X-D3 + LR-HF
+ Correlation:  1.0000 wB97X-D3
+ Using SG-3 standard quadrature grid
+ Dispersion:   Grimme D3
+ using 12 threads for integral computing
+ -------------------------------------------------------
+ OpenMP Integral computing Module                
+ Release: version 1.0, May 2013, Q-Chem Inc. Pittsburgh 
+ -------------------------------------------------------
+ A unrestricted SCF calculation will be
+ performed using DIIS
+ SCF converges when DIIS error is below 1.0e-08
+ ---------------------------------------
+  Cycle       Energy         DIIS error
+ ---------------------------------------
+    1    -116.3695956689      2.55e-02  
+    2    -116.1861195156      3.39e-03  
+    3    -116.1909763762      3.54e-03  
+    4    -116.2251187880      3.39e-04  
+    5    -116.2257474122      1.10e-04  
+    6    -116.2259026014      5.15e-05  
+    7    -116.2259381656      2.55e-05  
+    8    -116.2259503286      7.47e-06  
+    9    -116.2259518020      2.26e-06  
+   10    -116.2259519182      5.81e-07  
+   11    -116.2259519240      1.55e-07  
+   12    -116.2259519244      4.60e-08  
+   13    -116.2259519244      1.22e-08  
+   14    -116.2259519244      2.71e-09  Convergence criterion met
+ ---------------------------------------
+ SCF time:   CPU 67.01s  wall 6.00s 
+<S^2> =          0.758219143
+ SCF   energy in the final basis set =     -116.2259519244
+ Total energy in the final basis set =     -116.2259519244
+ 
+ --------------------------------------------------------------
+ 
+                    Orbital Energies (a.u.)
+ --------------------------------------------------------------
+ 
+ Alpha MOs
+ -- Occupied --
+-19.2578 -10.3396  -1.1721  -0.8138  -0.6440  -0.5797  -0.5563  -0.4677
+ -0.4315  -0.2924
+ -- Virtual --
+  0.1104   0.1577   0.1918   0.2144   0.2302   0.2968   0.3172   0.3830
+  0.4089   0.4672   0.4813   0.5284   0.5463   0.5673   0.5932   0.6261
+  0.6564   0.7596   0.8381   0.8448   0.9723   1.0281   1.1234   1.3582
+  1.3893   1.4010   1.4956   1.5424   1.5888   1.6159   1.6497   1.7148
+  1.7485   1.7791   1.8506   1.9618   2.0427   2.0811   2.1166   2.2588
+  2.3024   2.3233   2.3502   2.4157   2.4840   2.5000   2.5627   2.6190
+  2.6961   2.7571   2.8372   2.8617   2.9559   3.0060   3.0712   3.1476
+  3.3052   3.3281   3.4206   3.5010   3.6068   3.6472   3.7310   3.9798
+  4.1594   4.1870   4.4088   4.5318   5.3280   5.4074   5.5415   5.8372
+  5.8407   6.0043   6.3581   6.5028   6.7255   6.7959   7.0140   7.2007
+ 22.3942  43.6599
+ 
+ Beta MOs
+ -- Occupied --
+-19.2560 -10.3332  -1.1662  -0.7950  -0.6347  -0.5527  -0.5429  -0.4540
+ -0.4018
+ -- Virtual --
+ -0.0034   0.1127   0.1618   0.1958   0.2199   0.2429   0.2988   0.3331
+  0.3986   0.4230   0.4713   0.4930   0.5327   0.5522   0.5727   0.6117
+  0.6403   0.6588   0.7684   0.8459   0.8464   0.9772   1.0400   1.1338
+  1.3675   1.4207   1.4328   1.5030   1.5496   1.6208   1.6266   1.6537
+  1.7400   1.7628   1.7966   1.8684   1.9683   2.0488   2.0837   2.1250
+  2.2626   2.3158   2.3390   2.3660   2.4246   2.4905   2.5120   2.5694
+  2.6339   2.7057   2.7841   2.8430   2.8764   2.9713   3.0235   3.0978
+  3.1667   3.3165   3.3450   3.4342   3.5123   3.6214   3.6603   3.7507
+  3.9885   4.1779   4.2020   4.4189   4.5379   5.3323   5.4118   5.5455
+  5.8446   5.8464   6.0075   6.3630   6.5098   6.7300   6.8029   7.0176
+  7.2028  22.4053  43.6619
+ --------------------------------------------------------------
+ 
+          Ground-State Mulliken Net Atomic Charges
+
+     Atom                 Charge (a.u.)    Spin (a.u.)
+  --------------------------------------------------------
+      1 C                    -0.076844       0.421455
+      2 O                    -0.431011       0.062841
+      3 H                     0.129646       0.000336
+      4 H                     0.116857       0.007694
+      5 H                     0.019453      -0.153516
+      6 H                     0.326726      -0.000406
+      7 H                    -0.084827       0.661596
+  --------------------------------------------------------
+  Sum of atomic charges =    -0.000000
+  Sum of spin   charges =     1.000000
+
+ -----------------------------------------------------------------
+                    Cartesian Multipole Moments
+ -----------------------------------------------------------------
+    Charge (ESU x 10^10)
+                -0.0000
+    Dipole Moment (Debye)
+         X      -0.2952      Y       0.5769      Z      -1.5096
+       Tot       1.6428
+    Quadrupole Moments (Debye-Ang)
+        XX     -16.8116     XY       3.1483     YY     -15.4812
+        XZ       1.7309     YZ       1.2769     ZZ     -13.5829
+    Octopole Moments (Debye-Ang^2)
+       XXX     -12.7324    XXY       2.9617    XYY      -5.4637
+       YYY       4.0048    XXZ      -2.3933    XYZ      -0.8210
+       YYZ      -0.6650    XZZ      -3.0135    YZZ       1.1160
+       ZZZ      -1.4059
+    Hexadecapole Moments (Debye-Ang^3)
+      XXXX    -102.5216   XXXY      16.6116   XXYY     -27.8994
+      XYYY      12.2339   YYYY     -51.4693   XXXZ       1.9171
+      XXYZ       1.9420   XYYZ       0.6843   YYYZ       2.1531
+      XXZZ     -18.6403   XYZZ       3.8862   YYZZ     -10.8780
+      XZZZ       0.9510   YZZZ       1.5470   ZZZZ     -21.7427
+ -----------------------------------------------------------------
+ Calculating MO derivatives via CPSCF
+    1     0    24    0.0428798  
+    2     0    24    0.0217199  
+    3     0    24    0.0050597  
+    4     0    24    0.0007572  
+    5     0    24    0.0001288  
+    6    12    12    0.0000211  
+    7    22     2    0.0000029  
+    8    24     0    0.0000003  Converged
+ Polarizability Matrix (a.u.)
+            1           2           3
+    1 -32.0865934  10.5741274  -1.5421932
+    2  10.5741274 -30.9665204   0.7259685
+    3  -1.5421932   0.7259685 -18.8392825
+ Calculating analytic Hessian of the SCF energy
+ 
+ Direct stationary perturbation theory relativistic correction:
+ 
+ rels  =       0.039122795675
+ relv  =      -0.154983804167
+ rel2e =       0.000000000000
+ E_rel =      -0.115861008492
+ 
+ **********************************************************************
+ **                                                                  **
+ **                       VIBRATIONAL ANALYSIS                       **
+ **                       --------------------                       **
+ **                                                                  **
+ **        VIBRATIONAL FREQUENCIES (CM**-1) AND NORMAL MODES         **
+ **     FORCE CONSTANTS (mDYN/ANGSTROM) AND REDUCED MASSES (AMU)     **
+ **                  INFRARED INTENSITIES (KM/MOL)                   **
+ **                                                                  **
+ **********************************************************************
+ 
+
+ Mode:                 1                      2                      3
+ Frequency:     -1347.98                 294.76                 361.35
+ Force Cnst:      1.1624                 0.0583                 0.0949
+ Red. Mass:       1.0857                 1.1381                 1.2332
+ IR Active:          YES                    YES                    YES
+ IR Intens:      179.512                 34.743                115.084
+ Raman Active:       YES                    YES                    YES
+               X      Y      Z        X      Y      Z        X      Y      Z
+ C          0.061 -0.055  0.003    0.002 -0.092 -0.009   -0.005  0.056 -0.044
+ O         -0.016  0.002  0.000   -0.038  0.028  0.011    0.053 -0.086  0.035
+ H         -0.060  0.077 -0.049    0.065 -0.107 -0.015    0.004  0.059 -0.048
+ H         -0.061  0.109  0.037    0.009 -0.090 -0.004   -0.107  0.091 -0.047
+ H         -0.568  0.720 -0.061    0.091 -0.020  0.007   -0.041  0.067  0.009
+ H          0.001 -0.018  0.012   -0.263  0.451 -0.174   -0.260  0.670 -0.325
+ H          0.208 -0.273  0.019    0.677  0.425  0.121   -0.374 -0.189  0.389
+ TransDip   0.398 -0.159  0.027   -0.153  0.075 -0.082   -0.080  0.285 -0.175
+
+ Mode:                 4                      5                      6
+ Frequency:       540.22                1086.64                1144.79
+ Force Cnst:      0.1821                 0.7744                 0.8952
+ Red. Mass:       1.0592                 1.1131                 1.1594
+ IR Active:          YES                    YES                    YES
+ IR Intens:       14.899                 74.325                 11.022
+ Raman Active:       YES                    YES                    YES
+               X      Y      Z        X      Y      Z        X      Y      Z
+ C         -0.003 -0.007 -0.065    0.018  0.030  0.060    0.075 -0.048  0.027
+ O         -0.002  0.018  0.005   -0.057 -0.016  0.001   -0.057  0.021 -0.009
+ H          0.179 -0.434  0.216    0.538  0.093 -0.163   -0.250  0.268 -0.112
+ H         -0.145  0.465  0.114   -0.323 -0.207 -0.122   -0.452  0.211  0.019
+ H         -0.020 -0.062 -0.324   -0.132 -0.099 -0.244    0.666  0.097 -0.122
+ H          0.033 -0.229  0.144    0.570  0.074 -0.281   -0.010 -0.002 -0.014
+ H          0.019  0.061  0.539    0.035  0.030  0.078    0.069 -0.339  0.059
+ TransDip   0.040 -0.116  0.015    0.270  0.048 -0.035    0.101 -0.032  0.002
+
+ Mode:                 7                      8                      9
+ Frequency:      1166.41                1308.37                1318.44
+ Force Cnst:      3.0116                 1.0505                 1.1052
+ Red. Mass:       3.7570                 1.0415                 1.0791
+ IR Active:          YES                    YES                    YES
+ IR Intens:      107.349                  3.190                  5.188
+ Raman Active:       YES                    YES                    YES
+               X      Y      Z        X      Y      Z        X      Y      Z
+ C         -0.287 -0.170  0.097   -0.003 -0.051 -0.009   -0.015  0.001 -0.074
+ O          0.278  0.119 -0.059   -0.013  0.009 -0.007    0.000  0.006  0.022
+ H         -0.244  0.063 -0.096    0.334 -0.295  0.076    0.050 -0.127  0.014
+ H         -0.772 -0.123 -0.001   -0.071 -0.103 -0.037   -0.260  0.343  0.030
+ H         -0.126  0.062 -0.171    0.356  0.562  0.288   -0.101 -0.181  0.742
+ H          0.196  0.082  0.010    0.016 -0.003 -0.011    0.281  0.054 -0.111
+ H         -0.039  0.059  0.045   -0.389  0.299 -0.094    0.203 -0.201 -0.138
+ TransDip  -0.330 -0.016  0.027    0.042 -0.030  0.025    0.062  0.038  0.006
+
+ Mode:                10                     11                     12
+ Frequency:      1389.72                1400.09                1494.67
+ Force Cnst:      1.3756                 1.4249                 1.4789
+ Red. Mass:       1.2089                 1.2338                 1.1235
+ IR Active:          YES                    YES                    YES
+ IR Intens:       12.546                 40.251                  7.733
+ Raman Active:       YES                    YES                    YES
+               X      Y      Z        X      Y      Z        X      Y      Z
+ C         -0.071 -0.028 -0.070    0.095 -0.098 -0.019    0.087  0.050 -0.016
+ O         -0.010  0.023  0.070   -0.019  0.008  0.026   -0.007  0.008  0.005
+ H         -0.350 -0.135  0.088   -0.339  0.240 -0.144   -0.446 -0.343  0.451
+ H          0.472 -0.066  0.023   -0.062  0.309  0.116   -0.403 -0.426 -0.320
+ H          0.228  0.183 -0.191   -0.243 -0.157 -0.020   -0.123 -0.037 -0.002
+ H          0.613  0.150 -0.243    0.218  0.051 -0.091    0.051  0.020 -0.022
+ H          0.045 -0.154  0.043   -0.402  0.606 -0.049   -0.012  0.060 -0.004
+ TransDip   0.069  0.047 -0.077    0.195 -0.057 -0.016    0.089 -0.010 -0.002
+
+ Mode:                13                     14                     15
+ Frequency:      3061.42                3178.05                3895.44
+ Force Cnst:      5.8404                 6.5920                 9.5329
+ Red. Mass:       1.0577                 1.1078                 1.0663
+ IR Active:          YES                    YES                    YES
+ IR Intens:       39.557                 20.310                 55.652
+ Raman Active:       YES                    YES                    YES
+               X      Y      Z        X      Y      Z        X      Y      Z
+ C          0.023  0.049 -0.040   -0.013 -0.032 -0.089    0.001 -0.001 -0.002
+ O          0.000  0.001  0.000    0.000  0.001  0.002   -0.020 -0.032 -0.050
+ H         -0.107 -0.243 -0.335    0.216  0.546  0.692    0.002  0.007  0.011
+ H         -0.176 -0.348  0.813   -0.074 -0.170  0.364    0.003  0.000  0.004
+ H         -0.006  0.006 -0.006    0.002 -0.003 -0.009    0.005 -0.003 -0.000
+ H          0.003 -0.001  0.003    0.005 -0.008 -0.014    0.296  0.507  0.807
+ H          0.003 -0.003  0.001   -0.001  0.002  0.002   -0.001  0.001 -0.000
+ TransDip   0.113  0.128 -0.108   -0.035 -0.033 -0.136    0.170  0.075  0.150
+
+ STANDARD THERMODYNAMIC QUANTITIES AT   298.15 K  AND     1.00 ATM
+
+   This Molecule has  1 Imaginary Frequencies
+   Zero point vibrational energy:       30.936 kcal/mol
+
+   Atom    1 Element C  Has Mass   12.00000
+   Atom    2 Element O  Has Mass   15.99491
+   Atom    3 Element H  Has Mass    1.00783
+   Atom    4 Element H  Has Mass    1.00783
+   Atom    5 Element H  Has Mass    1.00783
+   Atom    6 Element H  Has Mass    1.00783
+   Atom    7 Element H  Has Mass    1.00783
+   Molecular Mass:    33.034060 amu
+   Principal axes and moments of inertia in amu*Bohr^2:
+                             1           2           3
+    Eigenvalues --       28.71706    83.01685    95.26353
+          X              -0.99174     0.12188    -0.03987
+          Y              -0.12041    -0.99202    -0.03746
+          Z               0.04412     0.03235    -0.99850
+   Rotational Symmetry Number is   1
+   The Molecule is an Asymmetric Top
+   Translational Enthalpy:        0.889 kcal/mol
+   Rotational Enthalpy:           0.889 kcal/mol
+   Vibrational Enthalpy:         31.614 kcal/mol
+   gas constant (RT):             0.592 kcal/mol
+   Translational Entropy:        36.416  cal/mol.K
+   Rotational Entropy:           20.057  cal/mol.K
+   Vibrational Entropy:           3.393  cal/mol.K
+
+   Total Enthalpy:               33.984 kcal/mol
+   Total Entropy:                59.867  cal/mol.K
+
+   Quasi-RRHO corrections using alpha = 4, and omega = 100 cm^-1
+   QRRHO-Vib. Enthalpy:          31.605 kcal/mol
+   QRRHO-Vib. Entropy:            3.401  cal/mol.K
+   QRRHO-Total Enthalpy:         33.975 kcal/mol
+   QRRHO-Total Entropy:          59.875  cal/mol.K
+ Total job time:  87.80s(wall), 864.75s(cpu) 
+ Sun Dec 13 13:30:17 2026
+
+        *************************************************************
+        *                                                           *
+        *  Thank you very much for using Q-Chem.  Have a nice day.  *
+        *                                                           *
+        *************************************************************
+
+
+
+Running Job 2 of 2 input.in
+qchem input.in_373363.1 /gtmp/calvin.p/qchem/5018552.zeus-master/scratch/qchem373363/ 1
+/usr/local/qchem/exe/qcprog.exe_s input.in_373363.1 /gtmp/calvin.p/qchem/5018552.zeus-master/scratch/qchem373363/
+                  Welcome to Q-Chem
+     A Quantum Leap Into The Future Of Chemistry
+
+
+ Q-Chem 6.1, Q-Chem, Inc., Pleasanton, CA (2022)
+
+ License issued to: SRG Alon Grinberg Dana, Technion
+
+ E. Epifanovsky,  A. T. B. Gilbert,  Xintian Feng,  Joonho Lee,  Yuezhi Mao,  
+ N. Mardirossian,  P. Pokhilko,  A. White,  M. Wormit,  M. P. Coons,  
+ A. L. Dempwolff,  Zhengting Gan,  D. Hait,  P. R. Horn,  L. D. Jacobson,  
+ I. Kaliman,  J. Kussmann,  A. W. Lange,  Ka Un Lao,  D. S. Levine,  Jie Liu,  
+ S. C. McKenzie,  A. F. Morrison,  K. D. Nanda,  F. Plasser,  D. R. Rehn,  
+ M. L. Vidal,  Zhi-Qiang You,  Ying Zhu,  B. Alam,  B. Albrecht,  
+ A. Aldossary,  E. Alguire,  J. H. Andersen,  V. Athavale,  D. Barton,  
+ K. Begam,  A. Behn,  N. Bellonzi,  Y. A. Bernard,  E. J. Berquist,  
+ H. Burton,  A. Carreras,  K. Carter-Fenk,  Mathew Chow,  Romit Chakraborty,  
+ Chandrima Chakravarty,  Junhan Chen,  A. D. Chien,  K. D. Closser,  
+ V. Cofer-Shabica,  L. Cunha,  S. Dasgupta,  Jia Deng,  M. de Wergifosse,  
+ M. Diedenhofen,  Hainam Do,  S. Ehlert,  Po-Tung Fang,  S. Fatehi,  
+ Qingguo Feng,  T. Friedhoff,  Thomas Froitzheim,  B. Ganoe,  J. Gayvert,  
+ Qinghui Ge,  G. Gidofalvi,  M. Gimferrer,  M. Goldey,  Montgomery Gray,  
+ J. Gomes,  C. Gonzalez-Espinoza,  S. Gulania,  A. Gunina,  J. A. Gyamfi,  
+ M. W. D. Hanson-Heine,  P. H. P. Harbach,  A. W. Hauser,  M. F. Herbst,  
+ M. Hernandez Vera,  M. Hodecker,  Z. C. Holden,  S. Houck,  Xunkun Huang,  
+ Kerwin Hui,  B. C. Huynh,  K. Ikeda,  M. Ivanov,  Hyunjun Ji,  Zuxin Jin,  
+ Hanjie Jiang,  Subrata Jana,  B. Kaduk,  S. Kaehler,  R. Kang,  
+ K. Khistyaev,  Jaehoon Kim,  Yongbin Kim,  P. Klunzinger,  Z. Koczor-Benda,  
+ Joong Hoon Koh,  D. Kosenkov,  Saikiran Kotaru,  L. Koulias,  T. Kowalczyk,  
+ C. M. Krauter,  K. Kue,  A. Kunitsa,  T. Kus,  A. Landau,  K. V. Lawler,  
+ D. Lefrancois,  S. Lehtola,  Rain Li,  Shaozhi Li,  Yi-Pei Li,  
+ Jiashu Liang,  M. Liebenthal,  Hung-Hsuan Lin,  You-Sheng Lin,  Fenglai Liu,  
+ Kuan-Yu Liu,  Xiao Liu,  M. Loipersberger,  A. Luenser,  C. Malbon,  
+ A. Manjanath,  P. Manohar,  E. Mansoor,  S. F. Manzer,  Shan-Ping Mao,  
+ A. V. Marenich,  T. Markovich,  S. Mason,  F. Matz,  S. A. Maurer,  
+ P. F. McLaughlin,  M. F. S. J. Menger,  J.-M. Mewes,  S. A. Mewes,  
+ P. Morgante,  Mohammad Mostafanejad,  J. W. Mullinax,  K. J. Oosterbaan,  
+ G. Paran,  V. Parravicini,  Alexander C. Paul,  Suranjan K. Paul,  
+ F. Pavosevic,  Zheng Pei,  S. Prager,  E. I. Proynov,  E. Ramos,  B. Rana,  
+ A. E. Rask,  A. Rettig,  R. M. Richard,  F. Rob,  E. Rossomme,  T. Scheele,  
+ M. Scheurer,  M. Schneider,  P. E. Schneider,  Tim K. Schramm,  N. Sergueev,  
+ S. M. Sharada,  M. Sharma,  Hengyuan Shen,  W. Skomorowski,  D. W. Small,  
+ C. J. Stein,  Alistair J. Sterling,  Yingli Su,  Yu-Chuan Su,  
+ E. J. Sundstrom,  J. Talbot,  Zhen Tao,  J. Thirman,  Hung-Yi Tsai,  
+ T. Tsuchimochi,  N. M. Tubman,  C. Utku,  S. P. Veccham,  O. Vydrov,  
+ J. Wenzel,  Jonathan Wong,  J. Witte,  A. Yamada,  Chou-Hsun Yang,  Kun Yao,  
+ S. Yeganeh,  S. R. Yost,  A. Zech,  F. Zeller,  Igor Ying Zhang,  
+ Xing Zhang,  Yu Zhang,  D. Zuev,  A. Aspuru-Guzik,  A. T. Bell,  
+ N. A. Besley,  K. B. Bravaya,  B. R. Brooks,  D. Casanova,  Jeng-Da Chai,  
+ Hsing-Ta Chen,  S. Coriani,  C. J. Cramer,  A. E. DePrince, III,  
+ R. A. DiStasio Jr.,  A. Dreuw,  B. D. Dunietz,  T. R. Furlani,  
+ W. A. Goddard III,  S. Grimme,  S. Hammes-Schiffer,  T. Head-Gordon,  
+ W. J. Hehre,  Chao-Ping Hsu,  T.-C. Jagau,  Yousung Jung,  A. Klamt,  
+ Jing Kong,  D. S. Lambrecht,  Xiangyuan Li,  WanZhen Liang,  N. J. Mayhall,  
+ C. W. McCurdy,  J. B. Neaton,  T. Neudecker,  C. Ochsenfeld,  
+ J. A. Parkhill,  R. Peverati,  V. A. Rassolov,  Haisheng Ren,  Yihan Shao,  
+ L. V. Slipchenko,  R. P. Steele,  J. E. Subotnik,  A. J. W. Thom,  
+ A. Tkatchenko,  D. G. Truhlar,  T. Van Voorhis,  Fan Wang,  
+ T. A. Wesolowski,  K. B. Whaley,  H. L. Woodcock III,  P. M. Zimmerman,  
+ S. Faraji,  P. M. W. Gill,  M. Head-Gordon,  J. M. Herbert,  A. I. Krylov
+
+ Contributors to earlier versions of Q-Chem not listed above: 
+ R. D. Adamson,  B. Austin,  R. Baer,  J. Baker,  G. J. O. Beran,  
+ K. Brandhorst,  S. T. Brown,  E. F. C. Byrd,  Arup K. Chakraborty,  
+ G. K. L. Chan,  Chun-Min Chang,  Yunqing Chen,  C.-L. Cheng,  
+ Siu Hung Chien,  D. M. Chipman,  D. L. Crittenden,  H. Dachsel,  
+ R. J. Doerksen,  A. D. Dutoi,  R. G. Edgar,  J. Fosso-Tande,  
+ L. Fusti-Molnar,  D. Ghosh,  A. Ghysels,  A. Golubeva-Zadorozhnaya,  
+ J. Gonthier,  M. S. Gordon,  S. R. Gwaltney,  G. Hawkins,  J. E. Herr,  
+ A. Heyden,  S. Hirata,  E. G. Hohenstein,  G. Kedziora,  F. J. Keil,  
+ C. Kelley,  Jihan Kim,  R. A. King,  R. Z. Khaliullin,  P. P. Korambath,  
+ W. Kurlancheek,  A. Laurent,  A. M. Lee,  M. S. Lee,  S. V. Levchenko,  
+ Ching Yeh Lin,  D. Liotard,  E. Livshits,  R. C. Lochan,  I. Lotan,  
+ L. A. Martinez-Martinez,  P. E. Maslen,  N. Nair,  D. P. O'Neill,  
+ D. Neuhauser,  E. Neuscamman,  C. M. Oana,  R. Olivares-Amaya,  R. Olson,  
+ T. M. Perrine,  B. Peters,  P. A. Pieniazek,  A. Prociuk,  Y. M. Rhee,  
+ J. Ritchie,  M. A. Rohrdanz,  E. Rosta,  N. J. Russ,  H. F. Schaefer III,  
+ M. W. Schmidt,  N. E. Schultz,  S. Sharma,  N. Shenvi,  C. D. Sherrill,  
+ A. C. Simmonett,  A. Sodt,  T. Stein,  D. Stuck,  K. S. Thanthiriwatte,  
+ V. Vanovschi,  L. Vogt,  Tao Wang,  A. Warshel,  M. A. Watson,  
+ C. F. Williams,  Q. Wu,  X. Xu,  Jun Yang,  W. Zhang,  Yan Zhao
+
+   Please cite Q-Chem as follows:
+  "Software for the frontiers of quantum chemistry:
+   An overview of developments in the Q-Chem 5 package"
+   J. Chem. Phys. 155, 084801 (2021)
+   https://doi.org/10.1063/5.0055522 (open access)
+
+ Q-Chem 6.1.0 for Intel X86 EM64T Linux
+
+ Parts of Q-Chem use Armadillo 9.900.5 (Nocturnal Misbehaviour).
+ http://arma.sourceforge.net/
+
+ Q-Chem begins on Sun Dec 13 13:30:20 2026  
+
+ Host: 
+0
+
+     Scratch files written to /gtmp/calvin.p/qchem/5018552.zeus-master/scratch/qchem373363//
+ Jul923 |scratch|qcdevops|jenkins|workspace|build_RNUM DZOC   
+ Processing $rem in /usr/local/qchem/config/preferences:
+ Processing $rem in /home/calvin.p/.qchemrc:
+
+ Checking the input file for inconsistencies... 	...done.
+
+--------------------------------------------------------------
+User input:
+--------------------------------------------------------------
+$molecule
+read
+$end
+$rem
+JOBTYPE       rpath
+METHOD        wb97x-d3
+UNRESTRICTED  True
+BASIS         def2-tzvp
+XC_GRID 3
+SCF_GUESS     read
+MEM_TOTAL     38707
+RPATH_DIRECTION -1
+RPATH_MAX_CYCLES 100
+$end
+
+
+
+--------------------------------------------------------------
+ Adding empirical dispersion correction 
+ ----------------------------------------------------------------
+ Doing -D3(0) with
+ s6  =   1.00000
+ s8  =   1.00000
+ rs6 =   1.28100
+ rs8 =   1.09400
+ ----------------------------------------------------------------
+ -D3 energy without 3body term =     -0.0007319707 hartrees
+ ----------------------------------------------------------------
+             Standard Nuclear Orientation (Angstroms)
+    I     Atom           X                Y                Z
+ ----------------------------------------------------------------
+    1      C       0.4840830187     0.3225034299    -0.0388453988
+    2      O      -0.8129174663    -0.1205251742     0.1189131823
+    3      H       0.7490576668     0.9796203723     0.7863733229
+    4      H       0.7048378532     0.7658415939    -1.0138260473
+    5      H       1.3066168056    -0.6515195028     0.0535786162
+    6      H      -1.0828783712    -0.6071760802    -0.6616065842
+    7      H       1.9212076636    -1.4575855689     0.1172476264
+ ----------------------------------------------------------------
+ Molecular Point Group                 C1    NOp =  1
+ Largest Abelian Subgroup              C1    NOp =  1
+ Nuclear Repulsion Energy =          44.16515429 hartrees
+ There are       10 alpha and        9 beta electrons
+ Requested basis set is def2-TZVP
+ There are 42 shells and 92 basis functions
+
+ Total QAlloc Memory Limit  38707 MB
+ Mega-Array Size       188 MB
+ MEM_STATIC part       192 MB
+
+ Starting direction for rxn path = -1
+
+                       Distance Matrix (Angstroms)
+             C (  1)   O (  2)   H (  3)   H (  4)   H (  5)   H (  6)
+   O (  2)  1.379628
+   H (  3)  1.087658  2.023756
+   H (  4)  1.093558  2.091011  1.813388
+   H (  5)  1.278212  2.186012  1.873093  1.873607
+   H (  6)  1.925488  0.958603  2.823218  2.281483  2.494623
+   H (  7)  2.293122  3.043546  2.785972  2.775340  1.015637  3.217817
+
+ 
+ A cutoff of  1.0D-12 yielded    900 shell pairs
+ There are      4390 function pairs (      5433 Cartesian)
+ Smallest overlap matrix eigenvalue = 1.07E-03
+
+ Scale SEOQF with 1.000000e-01/1.000000e-01/1.000000e+00
+
+ Standard Electronic Orientation quadrupole field applied
+ Nucleus-field energy     =    -0.0000000015 hartrees
+ Guess MOs from SCF MO coefficient file
+
+ -----------------------------------------------------------------------
+  General SCF calculation program by
+  Eric Jon Sundstrom, Paul Horn, Yuezhi Mao, Dmitri Zuev, Alec White,
+  David Stuck, Shaama M.S., Shane Yost, Joonho Lee, David Small,
+  Daniel Levine, Susi Lehtola, Hugh Burton, Evgeny Epifanovsky,
+  Bang C. Huynh
+ -----------------------------------------------------------------------
+ Exchange:     0.1957 Hartree-Fock + 1.0000 wB97X-D3 + LR-HF
+ Correlation:  1.0000 wB97X-D3
+ Using SG-3 standard quadrature grid
+ Dispersion:   Grimme D3
+ using 12 threads for integral computing
+ -------------------------------------------------------
+ OpenMP Integral computing Module                
+ Release: version 1.0, May 2013, Q-Chem Inc. Pittsburgh 
+ -------------------------------------------------------
+ A unrestricted SCF calculation will be
+ performed using DIIS
+ SCF converges when DIIS error is below 1.0e-08
+ ---------------------------------------
+  Cycle       Energy         DIIS error
+ ---------------------------------------
+    1    -116.2259519217      6.92e-10  
+    2    -116.2259519217      3.20e-10  Convergence criterion met
+ ---------------------------------------
+ SCF time:   CPU 10.31s  wall 1.00s 
+<S^2> =          0.758219142
+ SCF   energy in the final basis set =     -116.2259519217
+ Total energy in the final basis set =     -116.2259519217
+ 
+ --------------------------------------------------------------
+ 
+                    Orbital Energies (a.u.)
+ --------------------------------------------------------------
+ 
+ Alpha MOs
+ -- Occupied --
+-19.2578 -10.3396  -1.1721  -0.8138  -0.6440  -0.5797  -0.5563  -0.4677
+ -0.4315  -0.2924
+ -- Virtual --
+  0.1104   0.1577   0.1918   0.2144   0.2302   0.2968   0.3172   0.3830
+  0.4089   0.4672   0.4813   0.5284   0.5463   0.5673   0.5932   0.6261
+  0.6564   0.7596   0.8381   0.8448   0.9723   1.0281   1.1234   1.3582
+  1.3893   1.4010   1.4956   1.5424   1.5888   1.6159   1.6497   1.7148
+  1.7485   1.7791   1.8506   1.9618   2.0427   2.0811   2.1166   2.2588
+  2.3024   2.3233   2.3502   2.4157   2.4840   2.5000   2.5627   2.6190
+  2.6961   2.7571   2.8372   2.8617   2.9559   3.0060   3.0712   3.1476
+  3.3052   3.3281   3.4206   3.5010   3.6068   3.6472   3.7310   3.9798
+  4.1594   4.1870   4.4088   4.5318   5.3280   5.4074   5.5415   5.8372
+  5.8407   6.0043   6.3581   6.5028   6.7255   6.7959   7.0140   7.2007
+ 22.3942  43.6599
+ 
+ Beta MOs
+ -- Occupied --
+-19.2560 -10.3332  -1.1662  -0.7950  -0.6347  -0.5527  -0.5429  -0.4540
+ -0.4018
+ -- Virtual --
+ -0.0034   0.1127   0.1618   0.1958   0.2199   0.2429   0.2988   0.3331
+  0.3986   0.4230   0.4713   0.4930   0.5327   0.5522   0.5727   0.6117
+  0.6403   0.6588   0.7684   0.8459   0.8464   0.9772   1.0400   1.1338
+  1.3675   1.4207   1.4328   1.5030   1.5496   1.6208   1.6266   1.6537
+  1.7400   1.7628   1.7966   1.8684   1.9683   2.0488   2.0837   2.1250
+  2.2626   2.3158   2.3390   2.3660   2.4246   2.4905   2.5120   2.5694
+  2.6339   2.7057   2.7841   2.8430   2.8764   2.9713   3.0235   3.0978
+  3.1667   3.3165   3.3450   3.4342   3.5123   3.6214   3.6603   3.7507
+  3.9885   4.1779   4.2020   4.4189   4.5379   5.3323   5.4118   5.5455
+  5.8446   5.8464   6.0075   6.3630   6.5098   6.7300   6.8029   7.0176
+  7.2028  22.4053  43.6619
+ --------------------------------------------------------------
+ 
+          Ground-State Mulliken Net Atomic Charges
+
+     Atom                 Charge (a.u.)    Spin (a.u.)
+  --------------------------------------------------------
+      1 C                    -0.076844       0.421454
+      2 O                    -0.431011       0.062842
+      3 H                     0.129646       0.000336
+      4 H                     0.116857       0.007694
+      5 H                     0.019453      -0.153516
+      6 H                     0.326726      -0.000406
+      7 H                    -0.084827       0.661596
+  --------------------------------------------------------
+  Sum of atomic charges =    -0.000000
+  Sum of spin   charges =     1.000000
+
+ -----------------------------------------------------------------
+                    Cartesian Multipole Moments
+ -----------------------------------------------------------------
+    Charge (ESU x 10^10)
+                -0.0000
+    Dipole Moment (Debye)
+         X      -0.2952      Y       0.5769      Z      -1.5096
+       Tot       1.6428
+    Quadrupole Moments (Debye-Ang)
+        XX     -16.8116     XY       3.1483     YY     -15.4812
+        XZ       1.7309     YZ       1.2769     ZZ     -13.5829
+    Octopole Moments (Debye-Ang^2)
+       XXX     -12.7324    XXY       2.9617    XYY      -5.4637
+       YYY       4.0048    XXZ      -2.3933    XYZ      -0.8210
+       YYZ      -0.6650    XZZ      -3.0135    YZZ       1.1160
+       ZZZ      -1.4059
+    Hexadecapole Moments (Debye-Ang^3)
+      XXXX    -102.5216   XXXY      16.6116   XXYY     -27.8994
+      XYYY      12.2339   YYYY     -51.4693   XXXZ       1.9171
+      XXYZ       1.9420   XYYZ       0.6843   YYYZ       2.1531
+      XXZZ     -18.6403   XYZZ       3.8862   YYZZ     -10.8780
+      XZZZ       0.9510   YZZZ       1.5470   ZZZZ     -21.7427
+ -----------------------------------------------------------------
+ Calculating analytic gradient of the SCF energy
+ Gradient of SCF Energy
+            1           2           3           4           5           6
+    1  -0.0000008   0.0000002  -0.0000014  -0.0000025   0.0000012   0.0000005
+    2  -0.0000009  -0.0000062  -0.0000150   0.0000169  -0.0000009   0.0000071
+    3   0.0000077   0.0000007   0.0000191   0.0000154  -0.0000102  -0.0000078
+            7
+    1   0.0000027
+    2  -0.0000009
+    3  -0.0000249
+ Max gradient component =       2.491E-05
+ RMS gradient           =       9.924E-06
+ Gradient time:  CPU 10.97 s  wall 0.96 s
+ ------------------------------------------------------------------------
+ Reaction path following.  The coordinates are cartesian              
+ Step   1 E=    -116.225952 |G|=  0.000045 S_lin= 0.0000 S_tot= 0.0000
+ ------------------------------------------------------------------------
+ IRC -- neg. force constant =  -9.204954188791183E-002
+ IRC -- max trans/rot const =  -7.441971778084022E-005
+ First IRC step, with rxn. path sign =           -1
+ Adding empirical dispersion correction 
+ ----------------------------------------------------------------
+ Doing -D3(0) with
+ s6  =   1.00000
+ s8  =   1.00000
+ rs6 =   1.28100
+ rs8 =   1.09400
+ ----------------------------------------------------------------
+ -D3 energy without 3body term =     -0.0007318422 hartrees
+ ----------------------------------------------------------------
+             Standard Nuclear Orientation (Angstroms)
+    I     Atom           X                Y                Z
+ ----------------------------------------------------------------
+    1      C       0.4656864007     0.3432400962    -0.0404143622
+    2      O      -0.8138500453    -0.1204144174     0.1194829477
+    3      H       0.7486704976     0.9808422077     0.7915019935
+    4      H       0.7041476808     0.7642794727    -1.0189382784
+    5      H       1.3485114841    -0.7011242442     0.0575452235
+    6      H      -1.0829935904    -0.6059407591    -0.6624265832
+    7      H       1.8998347445    -1.4297232822     0.1150837772
+ ----------------------------------------------------------------
+ Molecular Point Group                 C1    NOp =  1
+ Largest Abelian Subgroup              C1    NOp =  1
+ Nuclear Repulsion Energy =          44.14361401 hartrees
+ There are       10 alpha and        9 beta electrons
