@@ -161,6 +161,13 @@ class TestCommon(unittest.TestCase):
             ess_settings7 = {'gaussian': ['noserver']}
             common.check_ess_settings(ess_settings7)
 
+    def test_is_ring_bond(self):
+        """Test checking whether two atoms are bonded within a ring."""
+        mol = Molecule(smiles='C[N+]1(C)CCCC1')
+        self.assertTrue(common.is_ring_bond(mol, mol.atoms[3], mol.atoms[1]))
+        self.assertFalse(common.is_ring_bond(mol, mol.atoms[0], mol.atoms[1]))
+        self.assertFalse(common.is_ring_bond(mol, mol.atoms[3], mol.atoms[0]))
+
     def test_determine_top_group_indices(self):
         """Test determining the top group in a molecule"""
         spc_1 = ARCSpecies(label='spc_1', smiles='CCO', xyz="""C      -0.97459464    0.29181710    0.10303882
