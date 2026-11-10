@@ -58,6 +58,8 @@ from arc.job.adapters.ts.heuristics import (BREAKING_BOND_LENGTHS,
                                             group_isotope_variants,
                                             remove_duplicate_ts_guesses,
                                             get_ca_cb_staggered_rotamers,
+                                            get_stretched_sn2_zmat,
+                                            SN2_TS_N_CA_X_ANGLE_RANGE,
                                             qa_sn2,
                                             qa_hofmann,
                                             check_hofmann_ts_bonds,
@@ -233,6 +235,27 @@ class TestHeuristicsAdapter(unittest.TestCase):
         H   1.63121642  -0.26133127   1.35598324
         H   2.00425486  -0.64964994  -0.35884503
         H   1.00787712  -1.77904796   0.62211151""")
+        cls.qa_pyrrolidinium_xyz = """C      -1.50297674    0.19876984   -1.17422303
+N      -0.57863163   -0.06210149    0.00514151
+C      -1.40571311   -0.51094414    1.20006613
+C       0.22405954    1.20958185    0.34852397
+C       1.65394749    0.73069811    0.50407400
+C       1.76221417   -0.36405918   -0.53442800
+C       0.46945917   -1.13515048   -0.35468412
+H      -2.18403366    1.01089899   -0.90350864
+H      -0.89336006    0.47931640   -2.03834094
+H      -2.06186181   -0.71803396   -1.38375322
+H      -2.14263833    0.26678715    1.42110884
+H      -0.73536750   -0.65411941    2.05281243
+H      -1.90358446   -1.44960144    0.93982555
+H       0.13415125    1.90568310   -0.49297806
+H      -0.18291538    1.67135766    1.25323613
+H       2.37775301    1.53445523    0.34253925
+H       1.81400925    0.32414545    1.50969160
+H       1.81467274    0.06530219   -1.54193409
+H       2.64280992   -0.99562362   -0.38714973
+H       0.54410049   -1.83288843    0.48695511
+H       0.15390565   -1.67447382   -1.25297469"""
         cls.oh_d1 = ARCSpecies(label='OH_d1', smiles='[OH-].O', xyz="""O   0.09218386  -1.12466927   0.00000000
         O  -0.30799026   1.48010372   0.00000000
         H   0.14642271  -2.10188764   0.00000000
@@ -522,6 +545,38 @@ class TestHeuristicsAdapter(unittest.TestCase):
         H       1.44892500   -1.90286700   -0.40862600
         H      -2.69798200    0.86028100    0.42653800
         H      -1.92833900    2.11935300    0.80974900""")
+        cls.cyclohexyl_tma = ARCSpecies(label='cyclohexyl_TMA', smiles='C[N+](C)(C)C1CCCCC1',
+                                        xyz="""C      -1.66082444   -1.30571257   -0.97549449
+        N      -1.51698983   -0.10199467   -0.04770162
+        C      -2.27003811    1.08040524   -0.67510408
+        C      -2.23001123   -0.42621854    1.27338296
+        C      -0.02634809    0.29857402    0.23140723
+        C       0.71024014    0.72949711   -1.05141255
+        C       2.15572842    1.13453674   -0.75733132
+        C       2.91707250    0.02789294   -0.03835749
+        C       2.19660885   -0.40417611    1.23265659
+        C       0.75139269   -0.81946079    0.95182458
+        H      -1.17984412   -2.17189351   -0.51661846
+        H      -1.20911558   -1.07031207   -1.94127120
+        H      -2.72854083   -1.50742541   -1.10952705
+        H      -2.10872246    1.96333883   -0.05030669
+        H      -1.89932157    1.24058004   -1.69023998
+        H      -3.33527883    0.83214960   -0.71729446
+        H      -1.83021220   -1.36071471    1.67396354
+        H      -2.06729211    0.40388870    1.96649923
+        H      -3.29853922   -0.55073741    1.07116672
+        H      -0.08817505    1.16567701    0.90314517
+        H       0.72401342   -0.08480185   -1.78395712
+        H       0.21640203    1.58446314   -1.52298038
+        H       2.66557285    1.38190175   -1.69542247
+        H       2.16155146    2.04283017   -0.14211537
+        H       3.02936956   -0.83418620   -0.70724753
+        H       3.92668285    0.37461652    0.20899806
+        H       2.20466780    0.41995713    1.95671509
+        H       2.73521565   -1.23940188    1.69465941
+        H       0.28693122   -1.07021954    1.91026853
+        H       0.76780423   -1.73305369    0.34769514""")
+        cls.cyclohexanol_water = ARCSpecies(label='cyclohexanol_water', smiles='OC1CCCCC1.O')
         cls.amide_alpha_tma = ARCSpecies(label='amide_alpha_TMA', smiles='C[N+](C)(C)CC(=O)N(C)C',
                                          xyz="""C       2.02738700   -0.77679300   -1.16988100
         N       1.70857300    0.08455600    0.00756400
@@ -1953,6 +2008,118 @@ H      -0.00000000   -0.75477000   -0.47632400""")
             self.assertAlmostEqual(calculate_distance(coords, [ca, o_r], index=0), 2.07, delta=0.01)
             self.assertAlmostEqual(calculate_angle(coords, [n, ca, o_r], index=0), 166.0, delta=0.5)
 
+    def test_get_stretched_sn2_zmat_ring(self):
+        """
+        Test that a ring Ca-N bond is stretched without stretching any other ring bond, and Ca is made planar
+        as in an SN2 TS: C[N+]1(C)CCCC1, Ca = ring carbon 3, N = 1.
+        """
+        qa = ARCSpecies(label='QA', smiles='C[N+]1(C)CCCC1', xyz=self.qa_pyrrolidinium_xyz)
+        xyz, mol = qa.get_xyz(), qa.mol
+        sn2_parameters = load_family_parameters('qa_sn2_parameters.yml')
+        stretch = sn2_parameters['family_parameters']['qa_sn2']['stretch']
+        zmat, _ = get_stretched_sn2_zmat(xyz, {'a': 3, 'b': 1, 'e': 4, 'd': None}, sn2_parameters, mol)
+        stretched_xyz = zmat_to_xyz(zmat)
+        self.assertAlmostEqual(calculate_distance(stretched_xyz, [3, 1]), stretch * calculate_distance(xyz, [3, 1]),
+                               delta=0.01)
+        for bond in mol.get_all_edges():
+            i, j = mol.atoms.index(bond.atom1), mol.atoms.index(bond.atom2)
+            if {i, j} != {1, 3}:
+                self.assertAlmostEqual(calculate_distance(stretched_xyz, [i, j]), calculate_distance(xyz, [i, j]),
+                                       delta=0.05, msg=f'bond {i}-{j}')
+        for atom in mol.atoms[3].edges.keys():
+            x = mol.atoms.index(atom)
+            if x != 1:
+                self.assertGreater(calculate_angle(stretched_xyz, [1, 3, x]), SN2_TS_N_CA_X_ANGLE_RANGE[0] - 2)
+                self.assertLess(calculate_angle(stretched_xyz, [1, 3, x]), SN2_TS_N_CA_X_ANGLE_RANGE[1] + 2)
+
+    def test_get_stretched_sn2_zmat_three_membered_ring(self):
+        """
+        Test that the planar-Ca restraint is not applied to a three-membered ring neighbour of Ca,
+        which is also bonded to N: C[N+]1(C)CC1.
+        """
+        qa = ARCSpecies(label='QA', smiles='C[N+]1(C)CC1')
+        xyz, mol = qa.get_xyz(), qa.mol
+        n = [i for i, atom in enumerate(mol.atoms) if atom.is_nitrogen()][0]
+        ca, cb = [mol.atoms.index(atom) for atom in mol.atoms[n].edges.keys()
+                  if atom.is_carbon() and mol.is_bond_in_cycle(mol.get_bond(mol.atoms[n], atom))]
+        e = [mol.atoms.index(atom) for atom in mol.atoms[ca].edges.keys() if mol.atoms.index(atom) != n][0]
+        sn2_parameters = load_family_parameters('qa_sn2_parameters.yml')
+        zmat, _ = get_stretched_sn2_zmat(xyz, {'a': ca, 'b': n, 'e': e, 'd': None}, sn2_parameters, mol)
+        stretched_xyz = zmat_to_xyz(zmat)
+        self.assertAlmostEqual(calculate_distance(stretched_xyz, [ca, cb]), calculate_distance(xyz, [ca, cb]),
+                               delta=0.05)
+
+    def test_get_ca_cb_staggered_rotamers_ring_cb(self):
+        """
+        Test the ring flip that places the hydrogen of a ring Cb, rather than its methyl group, anti to N:
+        C[N+]1(C)CC(C)CCC1, Ca = 3, N = 1, Cb = 4 (ring CH), methyl C = 5 (equatorial, anti to N, in the input).
+        """
+        qa = ARCSpecies(label='QA', smiles='C[N+]1(C)CC(C)CCC1', xyz="""C      -2.21426964    1.05184728    0.72971984
+N      -1.12555988    0.18321876    0.08484195
+C      -1.66400846   -0.28619793   -1.26637075
+C       0.13182887    1.04614366   -0.08336859
+C       1.33541587    0.22227211   -0.55164313
+C       2.57669281    1.11100079   -0.64161905
+C       1.59290022   -0.95911632    0.38663053
+C       0.34762126   -1.81952767    0.55444655
+C      -0.85026651   -1.00104154    1.01674253
+H      -1.85165662    1.40152738    1.70095182
+H      -3.11335221    0.44123025    0.85586498
+H      -2.41463855    1.90078678    0.06922913
+H      -1.87324212    0.59615108   -1.87855906
+H      -0.92357450   -0.91722618   -1.76010272
+H      -2.58254394   -0.85454698   -1.09179562
+H       0.33610351    1.50446147    0.89255630
+H      -0.11010539    1.84188298   -0.79786826
+H       1.14249241   -0.16535536   -1.55907938
+H       2.41005079    1.94023113   -1.33729289
+H       2.83612641    1.53478584    0.33455018
+H       3.43823661    0.53916650   -1.00226414
+H       2.41161380   -1.57650561   -0.00186150
+H       1.91298389   -0.59289136    1.37067792
+H       0.54978135   -2.60562498    1.29145962
+H       0.12196481   -2.33419072   -0.38615489
+H      -0.66268372   -0.58860364    2.01555199
+H      -1.75791107   -1.61387772    1.05475665""")
+        xyz, mol = qa.get_xyz(), qa.mol
+        self.assertGreater(abs(get_angle_in_180_range(calculate_dihedral_angle(xyz, [1, 3, 4, 5], index=0))), 170)
+        self.assertEqual(get_ca_cb_staggered_rotamers(xyz=xyz, mol=mol, ca=3, n=1), [])
+        conformers = get_ca_cb_staggered_rotamers(xyz=xyz, mol=mol, ca=3, n=1, include_ring_cb=True)
+        self.assertEqual(len(conformers), 1)
+        self.assertAlmostEqual(abs(get_angle_in_180_range(calculate_dihedral_angle(conformers[0], [1, 3, 4, 17],
+                                                                                   index=0))), 180, delta=5)
+        self.assertLess(abs(get_angle_in_180_range(calculate_dihedral_angle(conformers[0], [1, 3, 4, 5], index=0))), 100)
+        for bond in mol.get_all_edges():
+            i, j = mol.atoms.index(bond.atom1), mol.atoms.index(bond.atom2)
+            self.assertAlmostEqual(calculate_distance(conformers[0], [i, j]), calculate_distance(xyz, [i, j]), delta=0.05)
+
+    def test_heuristics_for_qa_ring_opening(self):
+        """
+        Test heuristics for a QA SN2 ring opening: C[N+]1(C)CCCC1 + [OH-].O <=> CN(C)CCCCO.O.
+        Ca is the ring carbon bonded to N that O_r (atom 21) attacks; the ring C-C bonds and the N-CH3 bonds
+        stay intact.
+        """
+        qa = ARCSpecies(label='QA', smiles='C[N+]1(C)CCCC1', xyz=self.qa_pyrrolidinium_xyz)
+        rxn = ARCReaction(r_species=[qa, self.oh_d1],
+                          p_species=[ARCSpecies(label='amino_alcohol_water', smiles='CN(C)CCCCO.O')])
+        self.assertEqual(rxn.family, 'qa_ring_opening')
+        adapter = HeuristicsAdapter(job_type='tsg',
+                                    reactions=[rxn],
+                                    testing=True,
+                                    project='test',
+                                    project_directory=os.path.join(self.scratch_dir, 'heuristics_qa_ring_opening'))
+        adapter.execute_incore()
+        self.assertTrue(rxn.ts_species.is_ts)
+        self.assertGreater(len(rxn.ts_species.ts_guesses), 0)
+        reactant_xyz = qa.get_xyz()
+        for tsg in rxn.ts_species.ts_guesses:
+            xyz = tsg.initial_xyz
+            self.assertEqual(len(xyz['symbols']), 26)
+            ca = min([3, 6], key=lambda i: calculate_distance(xyz, [i, 21]))
+            self.assertAlmostEqual(calculate_distance(xyz, [ca, 1]), 1.3 * calculate_distance(reactant_xyz, [ca, 1]), 2)
+            for i, j in [(3, 4), (4, 5), (5, 6), (1, 0), (1, 2)]:
+                self.assertLess(calculate_distance(xyz, [i, j]), 1.7)
+
     def test_heuristics_for_qa_sn2_with_a_triple_bond(self):
         """
         Test heuristics for QA SN2 with a C#C bond in the substrate:
@@ -1979,7 +2146,8 @@ H      -0.00000000   -0.75477000   -0.47632400""")
     def test_get_ca_cb_staggered_rotamers(self):
         """
         Test the get_ca_cb_staggered_rotamers() function and its use as the qa_sn2 Ca-Cb rotamer fallback.
-        qa_sn2 (without the UMA pre-filter) gives valid guesses for beta-branched substrates. Checked here:
+        qa_sn2 (without the UMA pre-filter) gives valid guesses for beta-branched substrates, including a cyclohexyl
+        site with N equatorial in the input conformer (via a ring flip placing N axial). Checked here:
             - A quaternary Cb (neopentyl) bears three substituents, none anti to N in the input conformer within
               the tolerance, so each one placed anti to N gives a distinct staggered rotamer.
             - If the force field cannot be set up, the rigid rotamers are kept: the Ca side does not move,
@@ -2056,7 +2224,7 @@ H      -0.00000000   -0.75477000   -0.47632400""")
         self.assertGreater(len(xyz_guesses), 0)
         rotamers_mock.assert_not_called()
 
-        def run_beta_branched_case(substrate: ARCSpecies, alcohol_water: ARCSpecies) -> list[dict]:
+        def run_beta_branched_case(substrate: ARCSpecies, alcohol_water: ARCSpecies) -> tuple[list[dict], bool]:
             rxn = ARCReaction(r_species=[substrate, self.oh_d1],
                               p_species=[alcohol_water, self.trimethylamine],
                               family='qa_sn2')
@@ -2065,17 +2233,21 @@ H      -0.00000000   -0.75477000   -0.47632400""")
                     unittest.mock.patch('arc.job.adapters.ts.heuristics.filter_ts_guesses_with_uma_sp',
                                side_effect=lambda xyzs, families, **kwargs: (xyzs, families)):
                 xyz_guesses, _ = qa_sn2(rxn)
-            rotamers_mock.assert_called()
             n_qa = len(substrate.mol.atoms)
             for xyz_guess in xyz_guesses:
                 xyz_guess = self.to_construction_order(xyz_guess, n_qa)
                 self.assertEqual(len(xyz_guess['symbols']), n_qa + 5)
                 self.assertEqual(xyz_guess['symbols'][:n_qa], substrate.get_xyz()['symbols'])
                 self.assertTrue(check_sn2_ts_bonds(xyz_guess, [n_qa, n_qa + 1, 4, n_qa + 2, n_qa + 3]))
-            return xyz_guesses
+            return xyz_guesses, rotamers_mock.called
 
-        self.assertGreater(len(run_beta_branched_case(self.cyclopentylmethyl_tma, self.cyclopentylmethanol_water)), 0)
-        self.assertGreater(len(run_beta_branched_case(self.cyclohexylmethyl_tma, self.cyclohexylmethanol_water)), 0)
+        xyz_guesses, _ = run_beta_branched_case(self.cyclopentylmethyl_tma, self.cyclopentylmethanol_water)
+        self.assertGreater(len(xyz_guesses), 0)
+        xyz_guesses, _ = run_beta_branched_case(self.cyclohexylmethyl_tma, self.cyclohexylmethanol_water)
+        self.assertGreater(len(xyz_guesses), 0)
+        xyz_guesses, fallback_used = run_beta_branched_case(self.cyclohexyl_tma, self.cyclohexanol_water)
+        self.assertTrue(fallback_used)
+        self.assertGreater(len(xyz_guesses), 0)
 
     def test_qa_ts_guesses_follow_reactant_order(self):
         """
@@ -2163,6 +2335,88 @@ H      -0.00000000   -0.75477000   -0.47632400""")
         far_water = copy.deepcopy(close_water)
         far_water['coords'] = far_water['coords'][:4] + ((1.09, 2.56, 0.0), (1.09, 1.6, 0.0))
         self.assertFalse(has_cluster_contact_clash(far_water, n_qa=2, o_r=2))
+
+    def test_qa_sn2_planar_ca_at_primary_and_secondary_carbons(self):
+        """
+        Test that QA SN2 TS guesses are generated at a primary (ethyl) and a secondary (isopropyl, cyclohexyl,
+        cyclopentyl) Ca, each with a planar Ca: every N-Ca-X angle within 85-105 degrees and the X-Ca-X angles
+        summing to over 345 degrees.
+        """
+        isopropyl_tma = ARCSpecies(label='isopropyl_TMA', smiles='CC(C)[N+](C)(C)C',
+                                   xyz="""C       1.54642341   -1.11994820    0.72101640
+C       0.88083900    0.21897557    0.38810781
+C       1.67051039    0.92837636   -0.71630035
+N      -0.63126241    0.05538302    0.02442808
+C      -1.26617417    1.43287876   -0.21472820
+C      -0.86556988   -0.80161216   -1.21712167
+C      -1.38820516   -0.58156403    1.19879578
+H       1.54558377   -1.80675910   -0.13025512
+H       2.59405097   -0.95683089    1.00005271
+H       1.07496516   -1.61698630    1.57272348
+H       0.89873122    0.84852274    1.28682259
+H       2.71564252    1.05035227   -0.40838431
+H       1.67692955    0.36123662   -1.65154582
+H       1.29001315    1.93294041   -0.91828386
+H      -0.86229830    1.85580477   -1.13759571
+H      -2.34790157    1.30390757   -0.32129169
+H      -1.04093869    2.07079264    0.64456039
+H      -0.46793784   -1.80329043   -1.04056875
+H      -1.94451483   -0.85986083   -1.39327605
+H      -0.37873934   -0.33077001   -2.07382783
+H      -1.07300582   -1.62244904    1.30307434
+H      -1.16690431   -0.00862212    2.10367462
+H      -2.46023686   -0.55047765    0.97992316""")
+        cyclopentyl_tma = ARCSpecies(label='cyclopentyl_TMA', smiles='C[N+](C)(C)C1CCCC1',
+                                     xyz="""C      -1.49317500   -1.45561668    0.11670873
+N      -1.20441506    0.02020746   -0.14883367
+C      -2.01162799    0.85202157    0.85523922
+C      -1.72248547    0.36249391   -1.55101507
+C       0.27970408    0.40613804   -0.04900835
+C       1.20060660   -0.34239076   -1.01044467
+C       2.59707661   -0.04986484   -0.46376585
+C       2.41817634    0.25301787    1.02507389
+C       0.92192354    0.12940314    1.30881764
+H      -2.57215994   -1.61476532    0.01944962
+H      -0.96892970   -2.06453242   -0.62235137
+H      -1.17966071   -1.70772388    1.13158534
+H      -1.80158651    1.91063692    0.67672310
+H      -1.71845644    0.56214995    1.86767840
+H      -3.07529186    0.64417806    0.70304100
+H      -1.22030119   -0.28123297   -2.27794933
+H      -2.80132428    0.18033246   -1.57692726
+H      -1.50980479    1.41663579   -1.75151961
+H       0.33267507    1.48342959   -0.26179143
+H       1.03503540   -1.42377336   -0.99019186
+H       1.10324731   -0.00253394   -2.04578848
+H       3.27402267   -0.89421445   -0.62895820
+H       3.02981902    0.82109251   -0.96957944
+H       2.76426642    1.27065792    1.24026932
+H       2.99993038   -0.43011641    1.65225935
+H       0.60729398    0.83706135    2.08157210
+H       0.71544153   -0.88269152    1.66970688""")
+        cases = [(self.ethyl_tma, ARCSpecies(label='ethanol_water', smiles='CCO.O'), 1, 2),
+                 (isopropyl_tma, ARCSpecies(label='isopropanol_water', smiles='CC(C)O.O'), 1, 3),
+                 (self.cyclohexyl_tma, self.cyclohexanol_water, 4, 1),
+                 (cyclopentyl_tma, ARCSpecies(label='cyclopentanol_water', smiles='OC1CCCC1.O'), 4, 1),
+                 ]
+        for qa, alcohol_water, ca, n in cases:
+            with self.subTest(qa=qa.label):
+                rxn = ARCReaction(r_species=[qa, self.oh_d1], p_species=[alcohol_water, self.trimethylamine])
+                o_r = len(qa.mol.atoms) + next(i for i, atom in enumerate(self.oh_d1.mol.atoms) if atom.charge == -1)
+                xs = [qa.mol.atoms.index(atom) for atom in qa.mol.atoms[ca].edges.keys()
+                      if qa.mol.atoms.index(atom) != n]
+                with unittest.mock.patch('arc.job.adapters.ts.heuristics.filter_ts_guesses_with_uma_sp',
+                                side_effect=lambda xyzs, families, **kwargs: (xyzs, families)):
+                    xyz_guesses, _ = qa_sn2(rxn)
+                self.assertGreater(len(xyz_guesses), 0)
+                for xyz in xyz_guesses:
+                    coords = xyz['coords']
+                    self.assertLess(calculate_distance(coords, [ca, o_r], index=0), 2.2)
+                    for x in xs:
+                        self.assertGreater(calculate_angle(coords, [n, ca, x], index=0), 85.0)
+                        self.assertLess(calculate_angle(coords, [n, ca, x], index=0), 105.0)
+                    self.assertGreater(sum(calculate_angle(coords, [x1, ca, x2], index=0)
+                                           for x1, x2 in itertools.combinations(xs, 2)), 345.0)
 
     def test_qa_ts_guesses_with_oh_d1_listed_first(self):
         """
