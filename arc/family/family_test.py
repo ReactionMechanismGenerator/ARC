@@ -27,7 +27,7 @@ from arc.family.family import (ReactionFamily,
                                filter_products_by_reaction,
                                get_reaction_family_products,
                                get_all_families,
-                               get_non_ring_bonds,
+                               get_labeled_bonds,
                                get_rmg_family_directories,
                                get_entries,
                                split_entries,
@@ -1084,11 +1084,27 @@ H       1.24252625    0.91583948   -0.84155142"""
                            'ownReverse=True)', 'reversible = True']
         self.assertTrue(is_own_reverse(groups_as_lines))
 
-    def test_get_non_ring_bonds(self):
-        """Test parsing the labeled bonds that must not be in a ring."""
-        self.assertEqual(get_non_ring_bonds(["productNum = 3\n", "non_ring_bonds = [('*1', '*2')]\n"]), [('*1', '*2')])
-        self.assertEqual(get_non_ring_bonds(["productNum = 3\n"]), list())
+    def test_get_labeled_bonds(self):
+        """Test parsing the labeled bonds that must not be (non_ring_bonds) or must be (ring_bonds) in a ring."""
+        lines = ["productNum = 3\n", "non_ring_bonds = [('*1', '*2')]\n", "ring_bonds = [('*1', '*3')]\n"]
+        self.assertEqual(get_labeled_bonds(lines, 'non_ring_bonds', 'test'), [('*1', '*2')])
+        self.assertEqual(get_labeled_bonds(lines, 'ring_bonds', 'test'), [('*1', '*3')])
+        self.assertEqual(get_labeled_bonds(["productNum = 3\n"], 'non_ring_bonds', 'test'), list())
+        self.assertEqual(get_labeled_bonds(["non_ring_bonds = [('*1', '*2')]\n"], 'ring_bonds', 'test'), list())
+        multi_line = ["ring_bonds = [\n", "    ('*1', '*2'),\n", "    ('*2', '*3'),\n", "]\n"]
+        self.assertEqual(get_labeled_bonds(multi_line, 'ring_bonds', 'test'), [('*1', '*2'), ('*2', '*3')])
+        for bad_lines in (["ring_bonds = [('*1', '*2')\n"], ["ring_bonds = [('*1',)]\n"], ["ring_bonds = '*1'\n"]):
+            with self.assertRaises(RecipeError):
+                get_labeled_bonds(bad_lines, 'ring_bonds', 'test')
+        qa_sn2_lines = read_groups_file_lines('qa_sn2')
+        mistyped = [line.replace("non_ring_bonds = [('*1', '*2')]", "non_ring_bonds = [('*1', '*9')]")
+                    for line in qa_sn2_lines]
+        self.assertNotEqual(mistyped, list(qa_sn2_lines))
+        with mock.patch('arc.family.family.read_groups_file_lines', return_value=tuple(mistyped)):
+            with self.assertRaisesRegex(RecipeError, r"\*9"):
+                ReactionFamily('qa_sn2_mistyped_label')
         self.assertEqual(ReactionFamily('H_Abstraction').non_ring_bonds, list())
+        self.assertEqual(ReactionFamily('H_Abstraction').ring_bonds, list())
 
     def test_get_product_num(self):
         """Test getting the number of products from a family"""

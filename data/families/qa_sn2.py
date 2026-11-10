@@ -18,6 +18,9 @@ Charged substituents are not supported.
 Only quaternary ammonium species match: the three other N substituents must be carbon.
 Protonated amines (N-H) and N-O or N-N cations (alkoxyammonium, hydrazinium) do not match.
 
+The C-N bond must not be in a ring (see non_ring_bonds below). A ring-opening SN2 is the
+qa_ring_opening family.
+
 Atom labeling:
 *1 - reacting carbon adjacent to the quaternary ammonium group
 *2 - nitrogen of the quaternary ammonium leaving group
@@ -31,6 +34,8 @@ reversible = True
 reactantNum = 2
 
 productNum = 2
+
+non_ring_bonds = [('*1', '*2')]
 
 allowChargedSpecies = True
 
