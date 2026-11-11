@@ -2011,6 +2011,18 @@ class ARCSpecies(object):
             return count_electrons(symbols=xyz['symbols'], charge=charge, label=self.label)
         return None
 
+    def has_single_electron(self) -> bool:
+        """
+        Determine whether the species has exactly one electron, e.g., H, D, T, He+, H2+.
+
+        Follows :meth:`get_number_of_electrons`, so the net charge is accounted for (H- has two electrons)
+        and a species whose composition is not yet known has no single electron.
+
+        Returns:
+            bool: Whether the species has a single electron.
+        """
+        return self.get_number_of_electrons() == 1
+
     def check_multiplicity_parity(self):
         """
         Verify that the requested spin multiplicity is consistent with the electron count.

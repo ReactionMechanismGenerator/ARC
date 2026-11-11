@@ -66,6 +66,101 @@ ORCA_METHOD_ALIASES = {
     'wb97xd3': 'wb97x-d3',
 }
 
+ORCA_RI_COSX_KEYWORDS = frozenset({'ri', 'ri-j', 'splitrij', 'split-ri-j', 'rijonx', 'rijdx', 'rijcosx', 'rijk', 'ri-jk',
+                                   'nocosx', 'norijcosx'})
+ORCA_OFF_VALUES = frozenset({'off', 'false', '0', 'no'})
+
+
+def strip_orca_ri_cosx_keywords(args: dict) -> tuple[dict, list[str], list[str]]:
+    """
+    Remove the keywords that select an RI or COSX approximation of the Coulomb and exchange integrals
+    from the ``keyword`` entries and the ``!`` lines of the ``block`` entries of a level's args.
+
+    Keywords are matched token by token, case-insensitively, so a value holding several keywords loses only the
+    matching ones. An entry or a ``!`` line left without any token is removed. Also removes ``NoCOSX`` and
+    ``NoRIJCOSX``, which switch ORCA to RIJONX rather than to exact integrals.
+    All other keywords, and the lines of the ``block`` entries which do not start with ``!``, are kept as given.
+    A line of the latter kind that selects an RI or COSX approximation (e.g., ``RI on`` within a ``%method`` block)
+    is not rewritten; the key of its block entry is reported instead.
+
+    Args:
+        args (dict): The level's args, e.g. ``{'keyword': {'general': 'rijcosx tightpno'}, 'block': {}}``.
+
+    Returns:
+        tuple[dict, list[str], list[str]]: A new args dictionary (``args`` itself is not modified), the removed
+                                           keyword tokens as given in order of appearance, and the keys of the
+                                           ``block`` entries still selecting an RI or COSX approximation.
+    """
+    new_args = {key: (dict(val) if isinstance(val, dict) else val) for key, val in args.items()}
+    removed, unresolved_blocks = list(), list()
+    keywords = new_args.get('keyword')
+    if isinstance(keywords, dict):
+        for key, value in list(keywords.items()):
+            kept, removed_tokens = _split_orca_ri_cosx_tokens(str(value).split())
+            if not removed_tokens:
+                continue
+            removed.extend(removed_tokens)
+            if kept:
+                keywords[key] = ' '.join(kept)
+            else:
+                del keywords[key]
+    blocks = new_args.get('block')
+    if isinstance(blocks, dict):
+        for key, value in list(blocks.items()):
+            if not isinstance(value, str):
+                continue
+            lines = list()
+            for line in value.split('\n'):
+                stripped = line.strip()
+                if stripped.startswith('!'):
+                    kept, removed_tokens = _split_orca_ri_cosx_tokens(stripped[1:].split())
+                    removed.extend(removed_tokens)
+                    if removed_tokens and not kept:
+                        continue
+                    if removed_tokens:
+                        line = line[:len(line) - len(line.lstrip())] + '!' + ' '.join(kept)
+                elif _selects_orca_ri_cosx(stripped.split('#')[0].split()) and key not in unresolved_blocks:
+                    unresolved_blocks.append(key)
+                lines.append(line)
+            blocks[key] = '\n'.join(lines)
+    return new_args, removed, unresolved_blocks
+
+
+def _split_orca_ri_cosx_tokens(tokens: list[str]) -> tuple[list[str], list[str]]:
+    """
+    Split keyword tokens into those which are not and those which are an RI or COSX keyword.
+
+    Args:
+        tokens (list[str]): The keyword tokens.
+
+    Returns:
+        tuple[list[str], list[str]]: The kept tokens and the removed tokens, each in the given order.
+    """
+    kept = [token for token in tokens if token.lower() not in ORCA_RI_COSX_KEYWORDS]
+    removed = [token for token in tokens if token.lower() in ORCA_RI_COSX_KEYWORDS]
+    return kept, removed
+
+
+def _selects_orca_ri_cosx(tokens: list[str]) -> bool:
+    """
+    Determine whether the tokens of an ORCA input line select an RI or COSX approximation.
+
+    A ``RI`` token selects it unless it is followed by a value that switches it off (e.g., ``RI off``).
+
+    Args:
+        tokens (list[str]): The tokens of the line.
+
+    Returns:
+        bool: Whether an RI or COSX approximation is selected.
+    """
+    for i, token in enumerate(tokens):
+        if token.lower() not in ORCA_RI_COSX_KEYWORDS:
+            continue
+        if token.lower() == 'ri' and i + 1 < len(tokens) and tokens[i + 1].lower() in ORCA_OFF_VALUES:
+            continue
+        return True
+    return False
+
 
 def _format_orca_method(method: str) -> str:
     """

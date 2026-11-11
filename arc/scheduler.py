@@ -51,6 +51,7 @@ from arc.job.adapters.common import (adopted_reference_is_unrestricted,
                                       REFERENCE_CHANGE_AVAILABLE_KEY,
                                       ts_adapters_by_rmg_family,
                                       ts_adapters_for_unknown_unimolecular)
+from arc.job.adapters.orca import strip_orca_ri_cosx_keywords
 from arc.job.adapters.ts.linear_utils.postprocess import has_detached_hydrogen
 from arc.job.factory import job_factory
 from arc.job.input_options import job_input_options, set_recorded_input_options
@@ -1263,11 +1264,8 @@ class Scheduler(object):
         if torsions is None and rotor_index is not None:
             torsions = species.rotors_dict[rotor_index]['torsion']
             torsions = [torsions] if not isinstance(torsions[0], list) else torsions
-        if self.adaptive_levels is not None and label is not None:
-            spc = self.species_dict[label]
-            heavy_atoms = spc.adaptive_lot_n_heavy if spc.adaptive_lot_n_heavy is not None else spc.number_of_heavy_atoms
-            level_of_theory = self.determine_adaptive_level(original_level_of_theory=level_of_theory, job_type=job_type,
-                                                            heavy_atoms=heavy_atoms)
+        if label is not None:
+            level_of_theory = self.get_job_level(label=label, level_of_theory=level_of_theory, job_type=job_type)
         job_adapter = job_adapter.lower() if job_adapter is not None else \
             self.deduce_job_adapter(level=Level(repr=level_of_theory), job_type=job_type)
         args = {'keyword': {}, 'block': {}}
@@ -1383,6 +1381,82 @@ class Scheduler(object):
                 and 'scan_res' not in args.get('trsh', dict()):
             args.setdefault('trsh', dict())['scan_res'] = self.rotor_scan_resolution
         return args
+
+    def get_job_level(self,
+                      label: str | list[str],
+                      level_of_theory: Level | dict | str | None,
+                      job_type: str,
+                      ) -> Level | dict | str | None:
+        """
+        Get the level of theory a job of a species runs at: the adaptive level for the job type if one applies,
+        otherwise the given level. The level of a job of a species with a single electron is then adjusted
+        by :meth:`get_single_electron_level`.
+
+        Args:
+            label (str | list[str]): The species label.
+            level_of_theory (Level | dict | str): The level of theory requested for the job.
+            job_type (str): The job's type.
+
+        Returns:
+            Level | dict | str | None: The level of theory the job runs at.
+        """
+        if self.adaptive_levels is not None:
+            spc = self.species_dict[label]
+            heavy_atoms = spc.adaptive_lot_n_heavy if spc.adaptive_lot_n_heavy is not None \
+                else spc.number_of_heavy_atoms
+            level_of_theory = self.determine_adaptive_level(original_level_of_theory=level_of_theory,
+                                                            job_type=job_type,
+                                                            heavy_atoms=heavy_atoms)
+        return self.get_single_electron_level(label=label, level_of_theory=level_of_theory)
+
+    def get_single_electron_level(self,
+                                  label: str | list[str],
+                                  level_of_theory: Level | dict | str | None,
+                                  ) -> Level | dict | str | None:
+        """
+        Get the level of theory a job runs at if all of its species have a single electron and the level is a
+        DLPNO level, which needs electron pairs: the same level with the HF method, without any keyword selecting an
+        RI or COSX approximation of the Coulomb and exchange integrals (these do not cancel for a single electron).
+        Any other level is returned as given, the very same object.
+
+        The level of a multi-species job mixing species with a single electron and other species is returned as
+        given, and a warning names the species with a single electron, which cannot get an energy at a DLPNO level.
+
+        Args:
+            label (str | list[str]): The species label, or the labels of the species of a multi-species job.
+            level_of_theory (Level | dict | str): The level of theory requested for the job.
+
+        Returns:
+            Level | dict | str | None: The level of theory the job runs at.
+        """
+        if level_of_theory is None:
+            return level_of_theory
+        labels = [label] if isinstance(label, str) else label
+        single_electron_labels = [lbl for lbl in labels if self.species_dict[lbl].has_single_electron()]
+        if not single_electron_labels:
+            return level_of_theory
+        level = Level(repr=level_of_theory)
+        if 'dlpno' not in (level.method or ''):
+            return level_of_theory
+        if len(single_electron_labels) < len(labels):
+            logger.warning(f'The species {single_electron_labels} have a single electron and cannot get an energy '
+                           f'at the DLPNO level {level.simple()}, but share a multi-species job with other species '
+                           f'({labels}), which keeps that level.')
+            return level_of_theory
+        logger.info(f'Using HF/{level.basis} for {label} (single electron, no correlation).')
+        level_dict = level.as_dict()
+        level_dict.pop('method_type', None)
+        level_dict['method'] = 'hf'
+        if level_dict.get('args'):
+            level_dict['args'], dropped, block_keys = strip_orca_ri_cosx_keywords(level_dict['args'])
+            if dropped:
+                logger.info(f'Dropped the RI/COSX keywords {dropped} from the HF level of {label}, '
+                            f'since they make the integrals of a single electron inexact.')
+            for block_key in block_keys:
+                logger.warning(f'The {block_key} block in the args of the level of {label} selects an RI or COSX '
+                               f'approximation, which was left in place. It makes the integrals of a single '
+                               f'electron inexact.')
+        return Level(repr=level_dict)
 
     def deduce_job_adapter(self, level: Level, job_type: str) -> str:
         """
@@ -1943,15 +2017,6 @@ class Scheduler(object):
                              level_of_theory='ccsd/cc-pvdz',
                              job_type='sp')
                 return
-        if self.species_dict[label].is_monoatomic() and 'dlpno' in level.method \
-                and self.species_dict[label].get_number_of_electrons() == 1:
-            # DLPNO needs electron pairs; fall back to HF for single-electron atoms only.
-            # Heavier monoatomics (e.g. [O], [N]) run DLPNO fine in ORCA and are left alone.
-            logger.info(f'Using HF/{level.basis} for {label} (single electron, no correlation).')
-            level_dict = level.as_dict()
-            level_dict.pop('method_type', None)  # re-deduce after method change
-            level_dict['method'] = 'hf'
-            level = Level(repr=level_dict)
         if self.job_types['sp']:
             if self.species_dict[label].multi_species:
                 if self.output_multi_spc[self.species_dict[label].multi_species].get('sp', False):
@@ -5481,8 +5546,7 @@ class Scheduler(object):
                            f'(attempt number {next_attempt}).')
         job.ess_trsh_methods.append('trsh_attempt')
 
-        # Determine if the species has a single electron.
-        is_h = self.species_dict[label].get_number_of_electrons() == 1
+        is_h = self.species_dict[label].has_single_electron()
 
         output_errors, ess_trsh_methods, remove_checkfile, level_of_theory, \
             software, job_type, fine, trsh_keyword, memory, shift, cpu_cores, couldnt_trsh = \

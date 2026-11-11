@@ -17,11 +17,13 @@ from arc.job.adapters.orca import (MULTIREFERENCE_METHOD_TOKENS,
                                    ORBITALS_DOWNLOAD_JOB_TYPES,
                                    ORBITALS_GUESS_JOB_TYPES,
                                    SYMMETRY_BREAKING_JOB_TYPES,
+                                   ORCA_RI_COSX_KEYWORDS,
                                    OrcaAdapter,
                                    _format_orca_basis,
                                    _format_orca_basis_token,
                                    _format_orca_method,
                                    _keywords_carry_pno_threshold,
+                                   strip_orca_ri_cosx_keywords,
                                    )
 from arc.level import Level
 from arc.settings.settings import input_filenames, output_filenames
@@ -1253,6 +1255,83 @@ H      -1.30000    0.94000    0.00000"""
         content = self._input_file(self._job(job_type='stability', species=species))
         self.assertIn('\n%scf\nMaxIter 999\nSTABPerform true\nSTABRestartUHFifUnstable true\nend', content)
         self.assertNotIn('BrokenSym', content)
+
+
+class TestStripOrcaRiCosxKeywords(unittest.TestCase):
+    """
+    Tests for strip_orca_ri_cosx_keywords().
+    """
+
+    def test_every_keyword_in_the_set_is_removed_whatever_its_case(self):
+        """Test that each keyword in ORCA_RI_COSX_KEYWORDS is removed in lower, upper and mixed case"""
+        for keyword in sorted(ORCA_RI_COSX_KEYWORDS):
+            for variant in (keyword, keyword.upper(), keyword.title()):
+                args, removed, blocks = strip_orca_ri_cosx_keywords({'keyword': {'any_key': variant},
+                                                                     'block': dict()})
+                self.assertEqual(args, {'keyword': dict(), 'block': dict()})
+                self.assertEqual(removed, [variant])
+                self.assertEqual(blocks, list())
+
+    def test_the_set_holds_the_ri_and_cosx_keywords_removed(self):
+        """Test that the set holds the keywords that select RI, RI-J, RIJONX, RIJCOSX or RI-JK, and the NoCOSX ones"""
+        self.assertEqual(ORCA_RI_COSX_KEYWORDS,
+                         {'ri', 'ri-j', 'splitrij', 'split-ri-j', 'rijonx', 'rijdx', 'rijcosx', 'rijk', 'ri-jk',
+                          'nocosx', 'norijcosx'})
+
+    def test_other_keywords_are_kept_in_a_multi_keyword_value(self):
+        """Test that only the matching tokens of a value holding several keywords are removed"""
+        args, removed, blocks = strip_orca_ri_cosx_keywords({'keyword': {'general': 'TightPNO RIJCOSX DEFGRID3 uno'}})
+        self.assertEqual(args, {'keyword': {'general': 'TightPNO DEFGRID3 uno'}})
+        self.assertEqual(removed, ['RIJCOSX'])
+        self.assertEqual(blocks, list())
+
+    def test_similar_keywords_are_not_matched(self):
+        """Test that keywords which merely contain or resemble an RI/COSX keyword are kept"""
+        keywords = {'a': 'NoRI', 'b': 'RI-MP2', 'c': 'DLPNO-CCSD(T)', 'd': 'def2/J', 'e': 'NoSplitRIJ', 'f': 'COSX'}
+        args, removed, blocks = strip_orca_ri_cosx_keywords({'keyword': dict(keywords)})
+        self.assertEqual(args['keyword'], keywords)
+        self.assertEqual(removed, list())
+        self.assertEqual(blocks, list())
+
+    def test_the_input_args_are_not_modified(self):
+        """Test that the returned args are a new object and the input args keep their keywords"""
+        original = {'keyword': {'rijcosx': 'RIJCOSX', 'grid': 'DEFGRID3'}, 'block': {'bang': '! RIJK\n! TightSCF'}}
+        args, removed, blocks = strip_orca_ri_cosx_keywords(original)
+        self.assertEqual(original, {'keyword': {'rijcosx': 'RIJCOSX', 'grid': 'DEFGRID3'},
+                                    'block': {'bang': '! RIJK\n! TightSCF'}})
+        self.assertEqual(args, {'keyword': {'grid': 'DEFGRID3'}, 'block': {'bang': '! TightSCF'}})
+        self.assertIsNot(args['keyword'], original['keyword'])
+        self.assertIsNot(args['block'], original['block'])
+        self.assertEqual(removed, ['RIJCOSX', 'RIJK'])
+
+    def test_args_without_keywords_or_blocks_pass_through(self):
+        """Test that args lacking a keyword or a block dictionary are returned unchanged"""
+        for original in (dict(), {'block': {'scf': '%scf\nend'}}, {'keyword': None, 'block': None}):
+            args, removed, blocks = strip_orca_ri_cosx_keywords(original)
+            self.assertEqual(args, original)
+            self.assertEqual(removed, list())
+            self.assertEqual(blocks, list())
+
+    def test_bang_lines_of_blocks_lose_only_the_ri_cosx_tokens(self):
+        """Test that ! lines in block values are stripped token by token, and a line left empty is removed"""
+        block = {'cpcm': '\n!CPCM(water)\n', 'ri': '! RIJCOSX', 'mixed': '  !TightSCF NoCOSX uno\n%scf\n  maxiter 5\nend'}
+        args, removed, blocks = strip_orca_ri_cosx_keywords({'keyword': dict(), 'block': block})
+        self.assertEqual(args['block'], {'cpcm': '\n!CPCM(water)\n', 'ri': '',
+                                         'mixed': '  !TightSCF uno\n%scf\n  maxiter 5\nend'})
+        self.assertEqual(removed, ['RIJCOSX', 'NoCOSX'])
+        self.assertEqual(blocks, list())
+
+    def test_an_ri_switch_in_a_percent_block_is_reported_and_left_in_place(self):
+        """Test that a line selecting RI within a % block is not rewritten, and the key of its block is reported"""
+        block = {'method': '%method\n  RI on\nend',
+                 'inline': '%method RI true end',
+                 'cosx': '%method\n  RIJCOSX\nend',
+                 'off': '%method\n  RI off\nend',
+                 'scf': '%scf\n  maxiter 5\nend'}
+        args, removed, blocks = strip_orca_ri_cosx_keywords({'keyword': dict(), 'block': block})
+        self.assertEqual(args['block'], block)
+        self.assertEqual(removed, list())
+        self.assertEqual(blocks, ['method', 'inline', 'cosx'])
 
 
 if __name__ == '__main__':

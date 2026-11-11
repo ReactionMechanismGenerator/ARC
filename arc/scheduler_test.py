@@ -5,6 +5,7 @@
 This module contains unit tests for the arc.scheduler module
 """
 
+import copy
 import datetime
 import logging
 import math
@@ -34,6 +35,7 @@ from arc.job.adapters.common import (adopted_reference_is_unrestricted, default_
                                       derived_instability_breaks_spin_symmetry, is_restricted,
                                       REFERENCE_AGNOSTIC_METHOD_TYPES, REFERENCE_CHANGE_AVAILABLE_KEY,
                                       ts_adapters_by_rmg_family, ts_adapters_for_unknown_unimolecular)
+from arc.job.adapters.orca import ORCA_RI_COSX_KEYWORDS, OrcaAdapter
 from arc.job.adapters.ts.crest import engine_unavailable_reason as crest_engine_unavailable_reason
 from arc.job.factory import job_factory
 from arc.job.input_options import job_input_options
@@ -121,6 +123,10 @@ class TestHasPendingPipeWork(unittest.TestCase):
         sched.active_pipes['run_0'] = pipe
         self.assertTrue(Scheduler.has_pending_pipe_work(sched, label))
         self.assertFalse(Scheduler.has_pending_pipe_work(sched, 'a_label_no_pipe_holds'))
+
+
+class _TrshStop(Exception):
+    """Raised by a mocked trsh_ess_job to stop troubleshoot_ess right after the call."""
 
 
 class TestScheduler(unittest.TestCase):
@@ -3909,42 +3915,274 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         mock_check_all_done.assert_called_once_with(irc_label)
         self.assertEqual(sched.running_jobs, dict())
 
-    @patch('arc.scheduler.Scheduler.run_job')
-    def test_run_sp_monoatomic_dlpno(self, mock_run_job):
-        """Monoatomic H falls back to HF; heavier atoms (O) and the two-electron H- keep DLPNO intact."""
-        dlpno_level = Level(method='DLPNO-CCSD(T)-F12', basis='cc-pVTZ-F12',
-                            auxiliary_basis='aug-cc-pVTZ/C', cabs='cc-pVTZ-F12-CABS',
-                            software='orca')
-
-        for label, smiles in [('H_atom', '[H]'), ('O_atom', '[O]')]:
-            self.sched1.species_dict[label] = ARCSpecies(label=label, smiles=smiles)
-            self.sched1.job_dict[label] = {}
+    def _add_single_electron_test_species(self):
+        """Register the species of the single-electron tests with self.sched1, keyed by the label."""
+        h2_xyz = 'H 0.0 0.0 0.0\nH 0.0 0.0 1.06'
+        species = {'H': dict(smiles='[H]'),
+                   'H2_cation': dict(xyz=h2_xyz, charge=1, multiplicity=2),
+                   'He_cation': dict(xyz='He 0.0 0.0 0.0', charge=1, multiplicity=2),
+                   'H_anion': dict(xyz='H 0.0 0.0 0.0', charge=-1, multiplicity=1),
+                   'H2': dict(smiles='[H][H]'),
+                   'O_atom': dict(smiles='[O]'),
+                   }
+        for label, kwargs in species.items():
+            self.sched1.species_dict[label] = ARCSpecies(label=label, compute_thermo=False, **kwargs)
+            self.sched1.job_dict[label] = dict()
             self.sched1.output[label] = {'paths': {}, 'job_types': {},
                                          'errors': '', 'warnings': '', 'conformers': ''}
-        self.sched1.species_dict['H_anion'] = ARCSpecies(label='H_anion', xyz='H 0.0 0.0 0.0', charge=-1,
-                                                         multiplicity=1)
-        self.sched1.job_dict['H_anion'] = {}
-        self.sched1.output['H_anion'] = {'paths': {}, 'job_types': {}, 'errors': '', 'warnings': '', 'conformers': ''}
+        return list(species.keys())
 
-        # Single-electron atom → HF fallback, aux/cabs preserved.
-        self.sched1.run_sp_job(label='H_atom', level=dlpno_level)
-        h_level = mock_run_job.call_args.kwargs['level_of_theory']
+    @staticmethod
+    def _dlpno_f12_level(args=None, **kwargs):
+        """A DLPNO-F12 sp level in ORCA."""
+        return Level(method='DLPNO-CCSD(T)-F12', basis='cc-pVTZ-F12', auxiliary_basis='aug-cc-pVTZ/C',
+                     cabs='cc-pVTZ-F12-CABS', software='orca', args=args, **kwargs)
+
+    def test_a_single_electron_sp_job_runs_hf_with_the_aux_and_cabs_basis_sets(self):
+        """A DLPNO sp level becomes HF for H, H2+ and He+; H-, H2 and O keep it."""
+        self._add_single_electron_test_species()
+        dlpno_level = self._dlpno_f12_level()
+        for label in ['H', 'H2_cation', 'He_cation']:
+            level = self.sched1.get_job_level(label=label, level_of_theory=dlpno_level, job_type='sp')
+            self.assertEqual(level.method, 'hf', label)
+            self.assertEqual(level.basis, 'cc-pvtz-f12')
+            self.assertEqual(level.auxiliary_basis, 'aug-cc-pvtz/c')
+            self.assertEqual(level.cabs, 'cc-pvtz-f12-cabs')
+            self.assertEqual(dlpno_level.method, 'dlpno-ccsd(t)-f12')
+        for label in ['H_anion', 'H2', 'O_atom']:
+            level = self.sched1.get_job_level(label=label, level_of_theory=dlpno_level, job_type='sp')
+            self.assertEqual(level.method, 'dlpno-ccsd(t)-f12', label)
+            self.assertEqual(level.cabs, 'cc-pvtz-f12-cabs')
+
+    def test_a_single_electron_level_is_for_every_job_type_but_only_for_dlpno_levels(self):
+        """The DLPNO level of any job type becomes HF for a single-electron species, and no other level changes."""
+        self._add_single_electron_test_species()
+        dlpno_level = self._dlpno_f12_level()
+        for job_type in ['sp', 'opt', 'freq', 'optfreq', 'conf_opt', 'conf_sp', 'scan']:
+            level = self.sched1.get_job_level(label='H2_cation', level_of_theory=dlpno_level, job_type=job_type)
+            self.assertEqual(level.method, 'hf', job_type)
+            level = self.sched1.get_job_level(label='H2', level_of_theory=dlpno_level, job_type=job_type)
+            self.assertEqual(level.method, 'dlpno-ccsd(t)-f12', job_type)
+        self.assertIsNone(self.sched1.get_job_level(label='H', level_of_theory=None, job_type='sp'))
+        b3lyp_level = Level(repr='b3lyp/def2-tzvp')
+        for job_type in ['sp', 'opt']:
+            self.assertIs(self.sched1.get_job_level(label='H', level_of_theory=b3lyp_level, job_type=job_type),
+                          b3lyp_level)
+        self.assertEqual(self.sched1.get_job_level(label='H', level_of_theory='dlpno-ccsd(t)/def2-svp',
+                                                   job_type='sp').method, 'hf')
+
+    def test_a_multi_species_sp_job_changes_the_level_only_if_every_species_has_a_single_electron(self):
+        """The level of a multi-species sp job is changed only if all of its species have a single electron."""
+        self._add_single_electron_test_species()
+        dlpno_level = self._dlpno_f12_level()
+        self.assertEqual(self.sched1.get_job_level(label=['H', 'He_cation'], level_of_theory=dlpno_level,
+                                                   job_type='sp').method, 'hf')
+        with self.assertLogs('arc', level='WARNING') as logs:
+            level = self.sched1.get_job_level(label=['H', 'H2', 'He_cation'], level_of_theory=dlpno_level,
+                                              job_type='sp')
+        self.assertIs(level, dlpno_level)
+        warnings = [record.getMessage() for record in logs.records if record.levelno == logging.WARNING]
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("['H', 'He_cation']", warnings[0])
+        self.assertNotIn("'H2'", warnings[0].split('share')[0])
+
+    def test_a_multi_species_sp_job_without_single_electron_species_does_not_warn(self):
+        """No warning is logged for a multi-species sp job of species with electron pairs."""
+        self._add_single_electron_test_species()
+        with self.assertNoLogs('arc', level='WARNING'):
+            level = self.sched1.get_job_level(label=['H2', 'O_atom'], level_of_theory=self._dlpno_f12_level(),
+                                              job_type='sp')
+        self.assertEqual(level.method, 'dlpno-ccsd(t)-f12')
+
+    @patch('arc.scheduler.job_factory')
+    def test_run_sp_job_runs_the_hf_level_of_a_single_electron_species(self, mock_job_factory):
+        """run_sp_job of H hands the HF level without RI/COSX keywords to the job."""
+        self._add_single_electron_test_species()
+        mock_job_factory.return_value.server = None
+        dlpno_level = self._dlpno_f12_level(args={'keyword': {'rijcosx': 'RIJCOSX', 'uno': 'UNO'}, 'block': dict()})
+        self.sched1.run_sp_job(label='H', level=dlpno_level)
+        job_level = mock_job_factory.call_args.kwargs['level']
+        self.assertEqual(job_level.method, 'hf')
+        self.assertEqual(job_level.args['keyword'], {'uno': 'uno'})
+
+        mock_job_factory.reset_mock()
+        self.sched1.run_sp_job(label='H2', level=dlpno_level)
+        self.assertEqual(mock_job_factory.call_args.kwargs['level'].method, 'dlpno-ccsd(t)-f12')
+
+    def test_a_single_electron_level_drops_the_ri_cosx_keywords_and_keeps_the_other_args(self):
+        """The HF level of a single-electron species has no RI/COSX keyword, and the other args are kept."""
+        self._add_single_electron_test_species()
+        args = {'keyword': {'dlpno_threshold': 'TightPNO',
+                            'rijcosx': 'RIJCOSX',
+                            'grid': 'DEFGRID3',
+                            'uno': 'UNO',
+                            'mixed': 'RIJCOSX DEFGRID3',
+                            'solvent': 'CPCM(water)'},
+                'block': {'scf': '%scf\n  maxiter 500\nend'}}
+        dlpno_level = self._dlpno_f12_level(args=args)
+        original_args = copy.deepcopy(dlpno_level.args)
+
+        h_level = self.sched1.get_job_level(label='H', level_of_theory=dlpno_level, job_type='sp')
         self.assertEqual(h_level.method, 'hf')
-        self.assertEqual(h_level.basis, 'cc-pvtz-f12')
-        self.assertEqual(h_level.auxiliary_basis, 'aug-cc-pvtz/c')
-        self.assertEqual(h_level.cabs, 'cc-pvtz-f12-cabs')
+        self.assertEqual(h_level.args['keyword'], {'dlpno_threshold': 'tightpno',
+                                                   'grid': 'defgrid3',
+                                                   'uno': 'uno',
+                                                   'mixed': 'defgrid3',
+                                                   'solvent': 'cpcm(water)'})
+        self.assertEqual(h_level.args['block'], original_args['block'])
+        self.assertNotIn('rijcosx', h_level.string_representation().lower())
+        self.assertEqual(dlpno_level.args, original_args)
 
-        # Heavier monoatomic → DLPNO level unchanged.
-        mock_run_job.reset_mock()
-        self.sched1.run_sp_job(label='O_atom', level=dlpno_level)
-        o_level = mock_run_job.call_args.kwargs['level_of_theory']
-        self.assertEqual(o_level.method, 'dlpno-ccsd(t)-f12')
-        self.assertEqual(o_level.cabs, 'cc-pvtz-f12-cabs')
+        for label in ['H_anion', 'O_atom', 'H2']:
+            kept_level = self.sched1.get_job_level(label=label, level_of_theory=dlpno_level, job_type='sp')
+            self.assertEqual(kept_level.method, 'dlpno-ccsd(t)-f12')
+            self.assertEqual(kept_level.args, original_args)
 
-        mock_run_job.reset_mock()
-        self.sched1.run_sp_job(label='H_anion', level=dlpno_level)
-        anion_level = mock_run_job.call_args.kwargs['level_of_theory']
-        self.assertEqual(anion_level.method, 'dlpno-ccsd(t)-f12')
+    def test_a_single_electron_level_drops_ri_cosx_keywords_from_the_bang_lines_of_block_args(self):
+        """RI/COSX keywords on the ! lines of block args are dropped, and a line left empty is removed."""
+        self._add_single_electron_test_species()
+        args = {'keyword': dict(),
+                'block': {'bang': '! RIJCOSX',
+                          'mixed': '!CPCM(water) RIJK\n%scf\n  maxiter 500\nend'}}
+        h_level = self.sched1.get_job_level(label='H', level_of_theory=self._dlpno_f12_level(args=args), job_type='sp')
+        self.assertEqual(h_level.args['block']['bang'], '')
+        self.assertEqual(h_level.args['block']['mixed'], '!cpcm(water)\n%scf\n  maxiter 500\nend')
+
+    def test_a_single_electron_level_warns_about_an_ri_switch_in_a_percent_block(self):
+        """An RI switch within a % block is left in place, and a warning names the species and the block."""
+        self._add_single_electron_test_species()
+        args = {'keyword': dict(),
+                'block': {'method': '%method\n  RI on\nend', 'scf': '%scf\n  maxiter 500\nend',
+                          'off': '%method\n  RI off\nend'}}
+        with self.assertLogs('arc', level='WARNING') as logs:
+            h_level = self.sched1.get_job_level(label='H', level_of_theory=self._dlpno_f12_level(args=args),
+                                                job_type='sp')
+        self.assertEqual(h_level.args['block']['method'], '%method\n  ri on\nend')
+        warnings = [record.getMessage() for record in logs.records if record.levelno == logging.WARNING]
+        self.assertEqual(len(warnings), 1)
+        self.assertIn('method block', warnings[0])
+        self.assertIn('level of H ', warnings[0])
+
+    def test_an_adaptive_sp_level_of_a_single_electron_species_is_changed_too(self):
+        """An H atom whose adaptive sp level is DLPNO with RIJCOSX runs HF without RIJCOSX."""
+        self._add_single_electron_test_species()
+        adaptive_level = self._dlpno_f12_level(args={'keyword': {'rijcosx': 'RIJCOSX', 'uno': 'UNO'}, 'block': dict()})
+        original_level = Level(repr='b3lyp/def2-tzvp')
+        adaptive_levels = {(0, 1): {('sp',): original_level},
+                           (2, 'inf'): {('sp',): adaptive_level}}
+        with patch.object(self.sched1, 'adaptive_levels', adaptive_levels):
+            self.assertEqual(self.sched1.get_job_level(label='H', level_of_theory=original_level,
+                                                       job_type='sp').method, 'b3lyp')
+            self.sched1.species_dict['H'].adaptive_lot_n_heavy = 2
+            level = self.sched1.get_job_level(label='H', level_of_theory=original_level, job_type='sp')
+            self.assertEqual(level.method, 'hf')
+            self.assertEqual(level.args['keyword'], {'uno': 'uno'})
+            self.sched1.species_dict['H2'].adaptive_lot_n_heavy = 2
+            self.assertEqual(self.sched1.get_job_level(label='H2', level_of_theory=original_level,
+                                                       job_type='sp').method, 'dlpno-ccsd(t)-f12')
+
+    @patch('arc.scheduler.job_factory')
+    def test_run_job_hands_the_hf_level_to_the_job_of_a_single_electron_species_under_adaptive_levels(self,
+                                                                                                        mock_job_factory):
+        """run_job hands the HF level without RI/COSX keywords to the job of an H atom with an adaptive DLPNO level."""
+        self._add_single_electron_test_species()
+        mock_job_factory.return_value.server = None
+        adaptive_level = self._dlpno_f12_level(args={'keyword': {'rijcosx': 'RIJCOSX', 'uno': 'UNO'}, 'block': dict()})
+        with patch.object(self.sched1, 'adaptive_levels', {(0, 'inf'): {('sp',): adaptive_level}}):
+            self.sched1.run_job(label='H', xyz=self.sched1.species_dict['H'].get_xyz(generate=False),
+                                level_of_theory=Level(repr='b3lyp/def2-tzvp'), job_type='sp')
+        job_level = mock_job_factory.call_args.kwargs['level']
+        self.assertEqual(job_level.method, 'hf')
+        self.assertEqual(job_level.args['keyword'], {'uno': 'uno'})
+
+    def test_the_hf_orca_input_of_a_single_electron_species_has_no_ri_cosx_keyword(self):
+        """The ORCA input of the swapped level has hf on its ! line, no RI/COSX keyword, and keeps CPCM and TightSCF."""
+        self._add_single_electron_test_species()
+        args = {'keyword': {'dlpno_threshold': 'TightPNO', 'rijcosx': 'RIJCOSX', 'grid': 'DEFGRID3',
+                            'uno': 'UNO', 'mixed': 'RIJCOSX DEFGRID3'},
+                'block': {'bang': '! RIJK'}}
+        dlpno_level = self._dlpno_f12_level(args=args, solvation_method='cpcm', solvent='water')
+        level = self.sched1.get_job_level(label='H', level_of_theory=dlpno_level, job_type='sp')
+        project_directory = tempfile.mkdtemp(prefix='arc_test_scheduler_hf_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        job = OrcaAdapter(execution_type='queue',
+                          job_type='sp',
+                          level=level,
+                          args=level.get_args(),
+                          project='test_hf',
+                          project_directory=project_directory,
+                          species=[self.sched1.species_dict['H']],
+                          testing=True,
+                          )
+        job.write_input_file()
+        with open(os.path.join(job.local_path, input_filenames[job.job_adapter]), 'r') as f:
+            lines = f.read().splitlines()
+        bang_lines = [line for line in lines if line.startswith('!')]
+        self.assertIn('hf', bang_lines[0].split())
+        self.assertNotIn('dlpno-ccsd(t)-f12', bang_lines[0].split())
+        for token in ORCA_RI_COSX_KEYWORDS:
+            for line in bang_lines:
+                self.assertNotIn(token, line.lower().replace('!', ' ').split())
+        self.assertIn('!CPCM(water)', bang_lines)
+        self.assertIn('tightscf', bang_lines[0].split())
+        self.assertIn('tightpno', bang_lines[0].split())
+        self.assertIn('defgrid3', bang_lines[0].split())
+
+    @patch('arc.scheduler.trsh_ess_job', side_effect=_TrshStop)
+    def test_troubleshoot_ess_is_h_follows_electron_count(self, mock_trsh):
+        """is_h passed to trsh_ess_job is True for a species with a single electron and False otherwise."""
+        self._add_single_electron_test_species()
+        for label, expected in [('H', True), ('H2_cation', True), ('He_cation', True),
+                                ('H_anion', False), ('H2', False), ('O_atom', False)]:
+            job = MagicMock()
+            job.job_name, job.job_type, job.job_adapter = 'sp_a1', 'sp', 'orca'
+            job.job_status = ['done', {'status': 'errored', 'keywords': ['Memory'], 'error': 'e', 'line': ''}]
+            job.ess_trsh_methods = list()
+            with self.assertRaises(_TrshStop):
+                self.sched1.troubleshoot_ess(label=label, job=job, level_of_theory='dlpno-ccsd(t)/def2-svp')
+            self.assertEqual(mock_trsh.call_args.kwargs['is_h'], expected, label)
+
+    @patch('arc.scheduler.trsh_ess_job', side_effect=_TrshStop)
+    def test_the_dlpno_swap_and_the_trsh_flag_accept_the_same_species(self, mock_trsh):
+        """For every job type, a species gets the HF level for a DLPNO job iff trsh_ess_job is told it has one electron."""
+        dlpno_level = self._dlpno_f12_level()
+        for label in self._add_single_electron_test_species():
+            for job_type in ['sp', 'opt', 'freq', 'conf_opt', 'conf_sp']:
+                swapped = self.sched1.get_job_level(label=label, level_of_theory=dlpno_level,
+                                                    job_type=job_type).method == 'hf'
+                job = MagicMock()
+                job.job_name, job.job_type, job.job_adapter = f'{job_type}_a1', job_type, 'orca'
+                job.job_status = ['done', {'status': 'errored', 'keywords': ['Memory'], 'error': 'e', 'line': ''}]
+                job.ess_trsh_methods = list()
+                with self.assertRaises(_TrshStop):
+                    self.sched1.troubleshoot_ess(label=label, job=job, level_of_theory='dlpno-ccsd(t)/def2-svp')
+                self.assertEqual(swapped, mock_trsh.call_args.kwargs['is_h'], f'{label} {job_type}')
+                self.assertEqual(swapped, self.sched1.species_dict[label].get_number_of_electrons() == 1,
+                                 f'{label} {job_type}')
+
+    def test_the_hf_orca_opt_and_freq_inputs_of_a_single_electron_species_have_no_dlpno_additions(self):
+        """The ORCA opt and freq inputs of H2+ at the swapped level are plain HF jobs, without NUMGRAD."""
+        self._add_single_electron_test_species()
+        level = self.sched1.get_job_level(label='H2_cation', level_of_theory=self._dlpno_f12_level(), job_type='opt')
+        project_directory = tempfile.mkdtemp(prefix='arc_test_scheduler_hf_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        for job_type, expected_job_line in [('opt', '!Opt'), ('freq', '!Freq')]:
+            job = OrcaAdapter(execution_type='queue',
+                              job_type=job_type,
+                              level=level,
+                              args=level.get_args(),
+                              project=f'test_hf_{job_type}',
+                              project_directory=project_directory,
+                              species=[self.sched1.species_dict['H2_cation']],
+                              testing=True,
+                              )
+            job.write_input_file()
+            with open(os.path.join(job.local_path, input_filenames[job.job_adapter]), 'r') as f:
+                content = f.read()
+            bang_lines = [line.strip() for line in content.splitlines() if line.startswith('!')]
+            self.assertIn('hf', bang_lines[0].split(), job_type)
+            self.assertIn(expected_job_line, bang_lines, job_type)
+            self.assertNotIn('NUMGRAD', content.upper(), job_type)
 
     def test_check_directed_scan_job_skips_isomorphism_for_ts(self):
         """check_directed_scan_job must not call check_xyz_isomorphism for a TS; is_isomorphic is recorded as True."""

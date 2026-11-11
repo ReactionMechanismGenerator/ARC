@@ -5,6 +5,7 @@
 This module contains unit tests for the arc.job.pipe.pipe_planner module
 """
 
+import functools
 import shutil
 import tempfile
 import unittest
@@ -13,6 +14,7 @@ from unittest.mock import MagicMock, patch
 from arc.job.pipe.pipe_coordinator import PipeCoordinator
 from arc.job.pipe.pipe_planner import PipePlanner, rotor_scan_resolution
 from arc.level import Level
+from arc.scheduler import Scheduler
 from arc.species import ARCSpecies
 
 
@@ -68,6 +70,7 @@ def _make_mock_sched(project_directory):
     # A real Scheduler defaults this to None (the rotor_scan_resolution input key was not given);
     # spell it out, since a bare MagicMock attribute is truthy and would pose as a run-level value.
     sched.rotor_scan_resolution = None
+    sched.get_single_electron_level = functools.partial(Scheduler.get_single_electron_level, sched)
     return sched
 
 
@@ -278,6 +281,84 @@ class TestTryPipeRotorScans(unittest.TestCase):
         self.planner.try_pipe_rotor_scans_1d('H2O', list(range(12)))
         pipe = list(self.coord.active_pipes.values())[0]
         self.assertTrue(all(task.input_payload['scan_res'] == 4.0 for task in pipe.tasks))
+
+
+class TestSingleElectronSpeciesAreNotPiped(unittest.TestCase):
+    """Tests that species with a single electron stay out of the pipe batches, which carry the scheduler's level."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix='pipe_planner_one_electron_')
+        self.sched = _make_mock_sched(self.tmpdir)
+        dlpno_level = Level(method='dlpno-ccsd(t)', basis='def2-tzvp', auxiliary_basis='def2-tzvp/c')
+        for attr in ('conformer_opt_level', 'conformer_sp_level', 'sp_level', 'freq_level', 'scan_level', 'irc_level'):
+            setattr(self.sched, attr, dlpno_level)
+        self.sched.conformer_sp_level = Level(method='dlpno-ccsd(t)', basis='def2-qzvp', auxiliary_basis='def2-qzvp/c')
+        self.sched.species_dict['H2_cation'] = ARCSpecies(label='H2_cation', xyz='H 0.0 0.0 0.0\nH 0.0 0.0 1.06',
+                                                          charge=1, multiplicity=2, compute_thermo=False)
+        self.sched.species_dict['H2_cation'].conformers = [{'symbols': ('H', 'H'), 'isotopes': (1, 1),
+                                                           'coords': ((0.0, 0.0, 0.0), (0.0, 0.0, 1.0 + i / 100))}
+                                                          for i in range(12)]
+        self.sched.species_dict['H2_cation'].rotors_dict = {i: {'torsion': [0, 1, 2, 3], 'success': None}
+                                                            for i in range(12)}
+        for i in range(12):
+            lbl = f'spc_{i}'
+            self.sched.species_dict[lbl] = ARCSpecies(label=lbl, smiles='O')
+        self.labels = [f'spc_{i}' for i in range(12)]
+        self.coord = PipeCoordinator(self.sched)
+        self.planner = PipePlanner(self.sched, self.coord)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def piped_owners(self):
+        """The owner keys of all tasks in the active pipes."""
+        return {task.owner_key for pipe in self.coord.active_pipes.values() for task in pipe.tasks}
+
+    def test_species_sp_batch_omits_them(self):
+        """Test that a single-electron species is not in the species sp batch, and the others still are"""
+        handled = self.planner.try_pipe_species_sp(self.labels + ['H2_cation'])
+        self.assertEqual(handled, set(self.labels))
+        self.assertEqual(self.piped_owners(), set(self.labels))
+
+    def test_species_sp_batch_of_only_such_species_is_empty(self):
+        """Test that nothing is piped, and the others are left to run as individual jobs, if all have one electron"""
+        self.assertEqual(self.planner.try_pipe_species_sp(['H2_cation']), set())
+        self.assertEqual(len(self.coord.active_pipes), 0)
+
+    def test_species_freq_batch_omits_them(self):
+        """Test that a single-electron species is not in the species freq batch, and the others still are"""
+        handled = self.planner.try_pipe_species_freq(self.labels + ['H2_cation'])
+        self.assertEqual(handled, set(self.labels))
+        self.assertEqual(self.piped_owners(), set(self.labels))
+
+    def test_irc_batch_omits_them(self):
+        """Test that a single-electron species is not in the IRC batch, and the others still are"""
+        pairs = [(label, 'forward') for label in self.labels]
+        handled = self.planner.try_pipe_irc(pairs + [('H2_cation', 'forward')])
+        self.assertEqual(handled, set(pairs))
+        self.assertEqual(self.piped_owners(), set(self.labels))
+
+    def test_conformer_jobs_are_not_piped(self):
+        """Test that the conformer opt and sp jobs of a single-electron species are not piped"""
+        self.assertEqual(self.planner.try_pipe_conformers('H2_cation'), set())
+        self.assertEqual(self.planner.try_pipe_conf_sp('H2_cation', list(range(12))), set())
+        self.assertEqual(len(self.coord.active_pipes), 0)
+
+    def test_ts_opt_jobs_are_not_piped(self):
+        """Test that the opt jobs of a single-electron species are not piped"""
+        xyzs = self.sched.species_dict['H2_cation'].conformers
+        self.assertEqual(self.planner.try_pipe_ts_opt('H2_cation', xyzs, self.sched.sp_level), set())
+        self.assertEqual(len(self.coord.active_pipes), 0)
+
+    def test_rotor_scans_are_not_piped(self):
+        """Test that the rotor scans of a single-electron species are not piped"""
+        self.assertEqual(self.planner.try_pipe_rotor_scans_1d('H2_cation', list(range(12))), set())
+        self.assertEqual(len(self.coord.active_pipes), 0)
+
+    def test_the_same_jobs_of_other_species_are_piped_at_the_same_levels(self):
+        """Test that the levels above pipe the jobs of a species with electron pairs"""
+        self.assertEqual(self.planner.try_pipe_conformers('H2O'), set(range(12)))
+        self.assertEqual(self.planner.try_pipe_rotor_scans_1d('H2O', list(range(12))), set(range(12)))
 
 
 class TestTryPipeTsg(unittest.TestCase):

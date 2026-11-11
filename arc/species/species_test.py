@@ -730,6 +730,27 @@ H      -1.67091600   -1.35164600   -0.93286400"""
         spc_no_structure.most_stable_conformer, spc_no_structure.cheap_conformer = None, None
         self.assertIsNone(spc_no_structure.is_diatomic())
 
+    def test_has_single_electron(self):
+        """Test that has_single_electron follows the electron count, so the net charge is accounted for."""
+        h_atom = ARCSpecies(label='H', smiles='[H]', compute_thermo=False)
+        h2_cation = ARCSpecies(label='H2_cation', xyz='H 0.0 0.0 0.0\nH 0.0 0.0 1.06', charge=1, multiplicity=2,
+                               compute_thermo=False)
+        he_cation = ARCSpecies(label='He_cation', xyz='He 0.0 0.0 0.0', charge=1, multiplicity=2,
+                               compute_thermo=False)
+        h_anion = ARCSpecies(label='H_anion', xyz='H 0.0 0.0 0.0', charge=-1, multiplicity=1, compute_thermo=False)
+        h2 = ARCSpecies(label='H2', smiles='[H][H]', compute_thermo=False)
+        o_atom = ARCSpecies(label='O', smiles='[O]', compute_thermo=False)
+        for spc in (h_atom, h2_cation, he_cation):
+            self.assertTrue(spc.has_single_electron(), spc.label)
+        for spc in (h_anion, h2, o_atom):
+            self.assertFalse(spc.has_single_electron(), spc.label)
+        no_structure = ARCSpecies(label='no_structure', smiles='C', compute_thermo=False)
+        no_structure.mol, no_structure.mol_list = None, None
+        no_structure.conformers = list()
+        no_structure.final_xyz, no_structure.initial_xyz = None, None
+        no_structure.most_stable_conformer, no_structure.cheap_conformer = None, None
+        self.assertFalse(no_structure.has_single_electron())
+
     def test_check_multiplicity_parity_neutral(self):
         """Test that an impossible electron-count/multiplicity parity of a neutral species raises SpeciesError."""
         spc_even = ARCSpecies(label='ethylene', smiles='C=C', multiplicity=1, compute_thermo=False)
