@@ -631,6 +631,8 @@ class Scheduler(object):
         unbreakable_reference_ess (set): Names of adapters already reported as writing no symmetry-broken
                                          reference, so that an adopted unrestricted reference collapses in
                                          the jobs they compose. Reported once per adapter per run.
+        single_electron_levels (set): The species labels (a tuple) and the DLPNO level of each change to HF already
+                                      reported, reported once per pair per run. Not saved in the restart file.
         job_dict (dict): A dictionary of all scheduled jobs. Keys are species / TS labels,
                          values are dictionaries where keys are job names (corresponding to
                          'running_jobs' if job is running) and values are the Job objects.
@@ -813,6 +815,7 @@ class Scheduler(object):
         self.unique_species_labels = list()
         self.stability_unimplemented_ess = set()
         self.unbreakable_reference_ess = set()
+        self.single_electron_levels = set()
         self.save_restart = False
 
         if len(self.rxn_list):
@@ -1807,7 +1810,8 @@ class Scheduler(object):
         """
         Get the level of theory a job of a species runs at: the adaptive level for the job type if one applies,
         otherwise the given level. A conf_opt job tagged with a conformer isomorphism troubleshooting level runs at
-        the given level.
+        the given level. The level of a job of a species with a single electron is then adjusted
+        by :meth:`get_single_electron_level`.
 
         Args:
             label (str | list[str]): The species label.
@@ -1818,15 +1822,66 @@ class Scheduler(object):
         Returns:
             Level | dict | str | None: The level of theory the job runs at.
         """
-        if self.adaptive_levels is None:
+        if self.adaptive_levels is not None \
+                and not (job_type == 'conf_opt'
+                         and any(method.startswith(CONFORMER_TRSH_TAG_PREFIXES)
+                                 for method in ess_trsh_methods or list())):
+            spc = self.species_dict[label]
+            heavy_atoms = spc.adaptive_lot_n_heavy if spc.adaptive_lot_n_heavy is not None \
+                else spc.number_of_heavy_atoms
+            level_of_theory = self.determine_adaptive_level(original_level_of_theory=level_of_theory,
+                                                            job_type=job_type,
+                                                            heavy_atoms=heavy_atoms)
+        return self.get_single_electron_level(label=label, level_of_theory=level_of_theory)
+
+    def get_single_electron_level(self,
+                                  label: str | list[str],
+                                  level_of_theory: Level | dict | str | None,
+                                  ) -> Level | dict | str | None:
+        """
+        Get the level of theory a job runs at if all of its species have a single electron and the level is a
+        DLPNO level, which needs electron pairs: a new HF level with the basis set, software and solvation (method,
+        solvent and solvation scheme level) of the given level, and no auxiliary basis set, CABS or args.
+        Any other level is returned as given, the very same object.
+        The change is logged once per run for each species and DLPNO level. It is not logged for a single label of
+        a multi-species cluster, whose jobs run at the level determined for all the labels of the cluster.
+
+        The level of a multi-species job mixing species with a single electron and other species is returned as
+        given, and a warning names the species with a single electron, which cannot get an energy at a DLPNO level.
+
+        Args:
+            label (str | list[str]): The species label, or the labels of the species of a multi-species job.
+            level_of_theory (Level | dict | str): The level of theory requested for the job.
+
+        Returns:
+            Level | dict | str | None: The level of theory the job runs at.
+        """
+        if level_of_theory is None:
             return level_of_theory
-        if job_type == 'conf_opt' \
-                and any(method.startswith(CONFORMER_TRSH_TAG_PREFIXES) for method in ess_trsh_methods or list()):
+        labels = [label] if isinstance(label, str) else label
+        single_electron_labels = [lbl for lbl in labels if self.species_dict[lbl].has_single_electron()]
+        if not single_electron_labels:
             return level_of_theory
-        spc = self.species_dict[label]
-        heavy_atoms = spc.adaptive_lot_n_heavy if spc.adaptive_lot_n_heavy is not None else spc.number_of_heavy_atoms
-        return self.determine_adaptive_level(original_level_of_theory=level_of_theory, job_type=job_type,
-                                             heavy_atoms=heavy_atoms)
+        level = Level(repr=level_of_theory)
+        if 'dlpno' not in (level.method or ''):
+            return level_of_theory
+        if len(single_electron_labels) < len(labels):
+            logger.warning(f'The species {single_electron_labels} have a single electron and cannot get an energy '
+                           f'at the DLPNO level {level.simple()}, but share a multi-species job with other species '
+                           f'({labels}), which keeps that level.')
+            return level_of_theory
+        change = (tuple(labels), level.simple())
+        if change not in self.single_electron_levels \
+                and not (isinstance(label, str) and self.species_dict[label].multi_species):
+            self.single_electron_levels.add(change)
+            logger.info(f'Using HF/{level.basis} instead of {level.simple()} for {label} (single electron, '
+                        f'no correlation), without the args of the DLPNO level.')
+        return Level(method='hf',
+                     basis=level.basis,
+                     software=level.software,
+                     solvation_method=level.solvation_method,
+                     solvent=level.solvent,
+                     solvation_scheme_level=level.solvation_scheme_level)
 
     def deduce_job_adapter(self, level: Level, job_type: str) -> str:
         """
@@ -2636,15 +2691,6 @@ class Scheduler(object):
                              level_of_theory=prelim_level,
                              job_type='sp')
                 return
-        if self.species_dict[label].is_monoatomic() and 'dlpno' in level.method \
-                and self.species_dict[label].mol.atoms[0].element.symbol in ('H', 'D', 'T'):
-            # DLPNO needs electron pairs; fall back to HF for single-electron atoms only.
-            # Heavier monoatomics (e.g. [O], [N]) run DLPNO fine in ORCA and are left alone.
-            logger.info(f'Using HF/{level.basis} for {label} (single electron, no correlation).')
-            level_dict = level.as_dict()
-            level_dict.pop('method_type', None)  # re-deduce after method change
-            level_dict['method'] = 'hf'
-            level = Level(repr=level_dict)
         if self.job_types['sp']:
             if self.species_dict[label].multi_species:
                 if self.output_multi_spc[self.species_dict[label].multi_species].get('sp', False):
@@ -6499,7 +6545,8 @@ class Scheduler(object):
         Args:
             label (str): The species label.
             job (JobAdapter): The job object to troubleshoot.
-            level_of_theory (Level, dict, str): The level of theory to use.
+            level_of_theory (Level, dict, str): The level of theory to use, adjusted for a species with a single
+                                                electron by :meth:`get_single_electron_level`.
             conformer (int, optional): The conformer index.
         """
         if not self.trsh_ess_jobs or not self.trsh_rotors and job.job_type == 'scan':
@@ -6507,7 +6554,7 @@ class Scheduler(object):
                            f'To enable troubleshooting, set the "trsh_ess_jobs" argument to "True".')
             return None
 
-        level_of_theory = Level(repr=level_of_theory)
+        level_of_theory = Level(repr=self.get_single_electron_level(label=label, level_of_theory=level_of_theory))
         logger.info('\n')
         # log job failure information before troubleshooting
         warning_message = f'{label} Job {job.job_name} failed'
@@ -6554,9 +6601,7 @@ class Scheduler(object):
                            f'(attempt number {next_attempt}).')
         job.ess_trsh_methods.append('trsh_attempt')
 
-        # Determine if the species is a hydrogen atom (or its isotope).
-        is_h = self.species_dict[label].number_of_atoms == 1 and \
-            self.species_dict[label].mol.atoms[0].element.symbol in ['H', 'D', 'T']
+        is_h = self.species_dict[label].has_single_electron()
 
         output_errors, ess_trsh_methods, remove_checkfile, level_of_theory, \
             software, job_type, fine, trsh_keyword, memory, shift, cpu_cores, couldnt_trsh = \
