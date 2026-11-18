@@ -3,7 +3,7 @@
 UMA single-point energies for a directory of xyz files. Runs INSIDE ``uma_env``.
 
 This is a standalone worker invoked by the QA heuristics TS-guess pre-filter
-(``arc/job/adapters/ts/heuristics.py``) via the ``UMA_PYTHON`` interpreter.
+(``arc/job/adapters/ts/heuristics_qa.py``) via the ``UMA_PYTHON`` interpreter.
 It mirrors the UMA single-point path of ``arc/job/adapters/scripts/ase_script.py`` (fairchem-core
 ``uma-s-1p2`` by default, ``omol`` task, gas phase; total charge and spin conditioned on the
 ``ase.Atoms`` via ``atoms.info``).
