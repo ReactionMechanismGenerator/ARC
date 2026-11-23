@@ -359,6 +359,21 @@ def xyz_to_kinbot_list(xyz_dict: dict) -> list[str | float]:
     return kinbot_xyz
 
 
+def get_stereo_smiles(smiles: str | None) -> str | None:
+    """
+    Get a SMILES descriptor if it specifies stereochemistry.
+
+    Args:
+        smiles (str | None): The SMILES descriptor.
+
+    Returns:
+        str | None: ``smiles`` if it has stereo marks (``@``, ``/`` or ``\\``), otherwise ``None``.
+    """
+    if isinstance(smiles, str) and any(mark in smiles for mark in '@/\\'):
+        return smiles
+    return None
+
+
 def xyz_to_dmat(xyz_dict: dict) -> np.ndarray | None:
     """
     Convert Cartesian coordinates to a distance matrix.
