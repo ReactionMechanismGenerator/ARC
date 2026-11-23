@@ -42,6 +42,7 @@ from arc.species.converter import (check_isomorphism,
                                    check_xyz_dict,
                                    check_zmat_dict,
                                    compare_confs,
+                                   get_stereo_smiles,
                                    get_xyz_radius,
                                    modify_coords,
                                    order_atoms,
@@ -269,6 +270,8 @@ class ARCSpecies(object):
         mol (Molecule): An ``RMG Molecule`` object used for BAC determination.
                         Atom order corresponds to the order in .initial_xyz
         mol_list (list): A list of localized structures generated from 'mol', if possible.
+        stereo_smiles (str): The input SMILES if it specifies stereochemistry (``@``, ``/`` or ``\\`` marks),
+                             otherwise ``None``.
         bond_corrections (dict): The bond additivity corrections (BAC) to be used. Determined from the structure
                                  if not directly given.
         run_time (timedelta): Overall species execution time.
@@ -450,6 +453,7 @@ class ARCSpecies(object):
         self.symmetry_number = None
         self.index = None
         check_smiles(smiles=smiles, label=label)
+        self.stereo_smiles = get_stereo_smiles(smiles)
 
         if species_dict is not None:
             # Reading from a dictionary (it's possible that the dict contains only a 'yml_path' argument, check first)
@@ -881,6 +885,8 @@ class ARCSpecies(object):
             species_dict['bond_corrections'] = self.bond_corrections
         if self.mol is not None:
             species_dict['mol'] = rmg_mol_to_dict_repr(self.mol, reset_atom_ids=reset_atom_ids)
+        if self.stereo_smiles is not None:
+            species_dict['smiles'] = self.stereo_smiles
         if self.mol_list is not None and len(self.mol_list) > 1:
             species_dict['mol_list'] = [m.copy(deep=True).to_smiles() for m in self.mol_list]
         if self.initial_xyz is not None:
@@ -1042,6 +1048,7 @@ class ARCSpecies(object):
             self.mol = None
         smiles = species_dict['smiles'] if 'smiles' in species_dict else None
         check_smiles(smiles=smiles, label=self.label)
+        self.stereo_smiles = get_stereo_smiles(smiles)
         inchi = species_dict['inchi'] if 'inchi' in species_dict else None
         adjlist = species_dict['adjlist'] if 'adjlist' in species_dict else None
         if self.mol is None:

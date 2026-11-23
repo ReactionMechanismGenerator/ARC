@@ -1649,6 +1649,25 @@ H      -1.67091600   -1.35164600   -0.93286400"""
         self.assertIsNone(hnno.external_symmetry)
         self.assertEqual(hnno.statmech_derived, {'optical_isomers'})
 
+    def test_stereo_smiles(self):
+        """
+        Test that a SMILES with stereo marks is kept through as_dict(), from_dict() and copy(),
+        and for a species from an input dictionary (e.g., ARC's input file);
+        nothing is stored for a SMILES without stereo marks.
+        """
+        smiles = 'C[C@@H]1CCCC[C@H]1[N+](C)(C)C'
+        spc = ARCSpecies(label='trans', smiles=smiles)
+        self.assertEqual(spc.stereo_smiles, smiles)
+        self.assertEqual(spc.as_dict()['smiles'], smiles)
+        for restored in [ARCSpecies(species_dict=spc.as_dict()), spc.copy()]:
+            self.assertEqual(restored.stereo_smiles, smiles)
+            self.assertTrue(restored.mol.is_isomorphic(spc.mol))
+        self.assertEqual(ARCSpecies(species_dict={'label': 'trans', 'smiles': smiles, 'charge': 1}).stereo_smiles, smiles)
+        plain = ARCSpecies(label='plain', smiles='CC1CCCCC1[N+](C)(C)C')
+        self.assertIsNone(plain.stereo_smiles)
+        self.assertNotIn('smiles', plain.as_dict())
+        self.assertIsNone(plain.copy().stereo_smiles)
+
     def test_as_dict_keeps_isotopes(self):
         """Test that isotope labels survive as_dict() and from_dict(), as used for restarts and copies."""
         xyz = {'symbols': ('C', 'O', 'H', 'H', 'H', 'H'),
