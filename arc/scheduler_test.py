@@ -5600,6 +5600,38 @@ H 1.89 -0.93 0.0""")
                                        coords=coords)
         self.assertEqual(bonds, [[2, 7]])
 
+    def test_symmetry_classes_join_atoms_equivalent_by_resonance(self):
+        """Atoms exchanged only by resonance share a symmetry class, and inequivalent atoms do not"""
+        from arc.molecule.molecule import Molecule
+        from arc.scheduler import symmetry_classes
+        for smiles, equivalent, distinct in (('[CH2]C=C', [(0, 2)], [(0, 1)]),
+                                             ('CC1=CC=CC=C1', [(2, 6), (3, 5)], [(2, 3), (1, 4)]),
+                                             ('[O]N=O', [(0, 2)], [(0, 1)]),
+                                             ('CC(=O)[O-]', [(2, 3)], [(1, 2)])):
+            with self.subTest(smiles=smiles):
+                mol = Molecule(smiles=smiles)
+                classes = symmetry_classes(mol)
+                for i, j in equivalent:
+                    self.assertEqual(classes[i], classes[j])
+                for i, j in distinct:
+                    self.assertNotEqual(classes[i], classes[j])
+
+    def test_get_ts_reactive_bonds_follows_resonance(self):
+        """H adding to allyl forms its bond to the end carbon it approaches, also the one the atom map does not name"""
+        allyl = ARCSpecies(label='allyl', smiles='[CH2]C=C', xyz="""C -1.23 -0.21 0.0
+C 0.0 0.42 0.0
+C 1.23 -0.21 0.0
+H -2.15 0.36 0.0
+H -1.28 -1.30 0.0
+H 0.0 1.51 0.0
+H 2.15 0.36 0.0
+H 1.28 -1.30 0.0""")
+        self.assertEqual([atom.radical_electrons for atom in allyl.mol.atoms[:3]], [0, 0, 1])
+        coords = list(allyl.get_xyz()['coords']) + [(-1.23, -0.21, 1.9)]
+        bonds = self.reactive_bonds_of([allyl, ARCSpecies(label='H', smiles='[H]')], formed=[(2, 8)], broken=[],
+                                       coords=coords)
+        self.assertEqual(bonds, [[1, 9]])
+
     def test_get_ts_reactive_bonds_follows_the_transferred_atom(self):
         """Test that the reactive bonds follow the H a TS transfers, not an equivalent H the atom map names"""
         ch4_xyz = {'symbols': ('C', 'H', 'H', 'H', 'H'), 'isotopes': (12, 1, 1, 1, 1),

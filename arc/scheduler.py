@@ -67,6 +67,7 @@ from arc.job.trsh import (scan_quality_check,
                           trsh_scan_job,
                           )
 from arc.level import Level
+from arc.molecule.graph import Graph
 from arc.species.species import (ARCSpecies,
                                  are_coords_compliant_with_graph,
                                  check_label,
@@ -5904,8 +5905,9 @@ class Scheduler(object):
 def symmetry_classes(mol: 'Molecule') -> list[int]:
     """
     A symmetry class for each atom of a molecule: atoms of different classes are not exchanged by any automorphism
-    of its graph. The classes come from refining each atom's element, charge, radical electrons and lone pairs by its
-    neighbors' classes and bond orders until they no longer split.
+    of its graph of atoms and bonds, regardless of bond orders, charges, radicals and lone pairs. So atoms equivalent
+    only by resonance (the two ends of allyl, the ortho carbons of a Kekule toluene) share a class. The classes come
+    from refining each atom's element and isotope by its neighbors' classes until they no longer split.
 
     Args:
         mol (Molecule): The molecule, which may consist of several disconnected molecules.
@@ -5914,11 +5916,10 @@ def symmetry_classes(mol: 'Molecule') -> list[int]:
         list[int]: The class of each atom.
     """
     index = {atom: i for i, atom in enumerate(mol.atoms)}
-    labels = [(atom.element.symbol, atom.charge, atom.radical_electrons, atom.lone_pairs) for atom in mol.atoms]
+    labels = [(atom.element.symbol, atom.element.isotope) for atom in mol.atoms]
     classes = [sorted(set(labels)).index(label) for label in labels]
     while True:
-        signatures = [(classes[i], tuple(sorted((classes[index[neighbor]], bond.order)
-                                                for neighbor, bond in atom.edges.items())))
+        signatures = [(classes[i], tuple(sorted(classes[index[neighbor]] for neighbor in atom.edges)))
                       for i, atom in enumerate(mol.atoms)]
         refined = [sorted(set(signatures)).index(signature) for signature in signatures]
         if len(set(refined)) == len(set(classes)):
@@ -5938,7 +5939,9 @@ def relabel_reactive_atoms(mol: 'Molecule',
 
     Each reactive atom (an atom of ``formed`` or ``broken``) may be relabeled as any atom of its symmetry class
     (``symmetry_classes()``), as long as the reactive atoms keep their bonds to each other, and the relabeling extends
-    to an automorphism of ``mol`` (checked as an isomorphism with the relabeling as its initial map). Of these, the
+    to an automorphism of ``mol``'s graph regardless of bond orders and electrons (checked as a non-strict graph
+    isomorphism with the relabeling as its initial map; ``Molecule.is_isomorphic()`` would refuse an initial map
+    between atoms of different electrons), so that atoms equivalent by resonance may exchange. Of these, the
     one returned has the shortest forming bonds and the longest breaking bonds in the TS: the smallest sum of the
     forming bonds' TS distances less the breaking bonds', each relative to its single-bond length. The atom map's
     own labels win a tie.
@@ -5973,8 +5976,8 @@ def relabel_reactive_atoms(mol: 'Molecule',
                 return
             relabel = dict(zip(reactive, chosen))
             cost = sum(sign * distances[relabel[i], relabel[j]] / single_bonds[(i, j)] for (i, j), sign in bonds)
-            if cost < best_cost - 1e-9 and mol.is_isomorphic(
-                    copy, initial_map={mol.atoms[a]: copy.atoms[b] for a, b in relabel.items()}, save_order=True,
+            if cost < best_cost - 1e-9 and Graph.is_isomorphic(
+                    mol, copy, {mol.atoms[a]: copy.atoms[b] for a, b in relabel.items()}, False, save_order=True,
                     strict=False):
                 best, best_cost = relabel, cost
             return

@@ -1605,9 +1605,11 @@ def scan_quality_check(label: str,
         return invalidate, invalidation_reason, message, actions
 
     if preserve_params and trajectory and original_xyz is not None:
-        tolerance = preserve_params_in_scan.get('ts_bond', 0.2) if species is not None and species.is_ts \
-            else preserve_params_in_scan['bond']
-        message = check_preserved_distances(preserve_params, trajectory, original_xyz, tolerance=tolerance)
+        is_ts = species is not None and species.is_ts
+        tolerance = preserve_params_in_scan.get('ts_bond', 0.2) if is_ts else preserve_params_in_scan['bond']
+        transfer_tolerance = preserve_params_in_scan.get('ts_transfer', 0.1) if is_ts else None
+        message = check_preserved_distances(preserve_params, trajectory, original_xyz, tolerance=tolerance,
+                                            transfer_tolerance=transfer_tolerance)
         if message is not None:
             logger.warning(f'{message} Invalidating rotor {pivots} of {label}.')
             return True, message, message, dict()
@@ -1813,27 +1815,49 @@ def check_preserved_distances(preserve_params: list,
                               trajectory: list,
                               original_xyz: dict,
                               tolerance: float = preserve_params_in_scan['bond'],
+                              transfer_tolerance: float | None = None,
                               ) -> str | None:
     """
     Check that a rotor scan kept the distances it had to preserve, e.g., the bonds a TS forms and breaks.
+
+    With ``transfer_tolerance``, two preserved distances that share an atom (a-b and b-c, as of an atom b a TS
+    transfers from a to c) must also keep the difference d(a-b) - d(b-c): a scan that moves b toward c while each
+    distance stays within ``tolerance`` slides off the saddle.
 
     Args:
         preserve_params (list): Entries are length 2 lists of atom indices (1-indexed).
         trajectory (list): The geometry (an xyz dict) at each scan point.
         original_xyz (dict): The geometry the scan started from.
         tolerance (float, optional): The largest allowed change of a distance, relative to its original value.
+        transfer_tolerance (float, optional): The largest allowed change, in Angstrom, of the difference between
+                                              two preserved distances that share an atom.
 
     Returns:
         str | None: How the scan broke a preserved distance, or ``None`` if it kept all of them.
     """
-    for atoms in preserve_params:
-        original_distance = calculate_distance(coords=original_xyz, atoms=atoms, index=1)
-        for i, xyz in enumerate(trajectory):
-            distance = calculate_distance(coords=xyz, atoms=atoms, index=1)
-            if abs(distance - original_distance) > tolerance * original_distance:
+    original = [calculate_distance(coords=original_xyz, atoms=atoms, index=1) for atoms in preserve_params]
+    scanned = [[calculate_distance(coords=xyz, atoms=atoms, index=1) for atoms in preserve_params]
+               for xyz in trajectory]
+    for k, atoms in enumerate(preserve_params):
+        for i, distances in enumerate(scanned):
+            if abs(distances[k] - original[k]) > tolerance * original[k]:
                 return (f'The rotor breaks the TS around atoms {list(atoms)}: at scan point {i}, their distance is '
-                        f'{distance:.2f} Angstrom, {distance / original_distance:.2f} times the '
-                        f'{original_distance:.2f} Angstrom of the original geometry.')
+                        f'{distances[k]:.2f} Angstrom, {distances[k] / original[k]:.2f} times the '
+                        f'{original[k]:.2f} Angstrom of the original geometry.')
+    if transfer_tolerance is None:
+        return None
+    for k in range(len(preserve_params)):
+        for m in range(k + 1, len(preserve_params)):
+            shared = set(preserve_params[k]) & set(preserve_params[m])
+            if len(shared) != 1:
+                continue
+            for i, distances in enumerate(scanned):
+                shift = (distances[k] - distances[m]) - (original[k] - original[m])
+                if abs(shift) > transfer_tolerance:
+                    return (f'The rotor moves atom {shared.pop()} of the TS along its transfer between atoms '
+                            f'{list(preserve_params[k])} and {list(preserve_params[m])}: at scan point {i}, their '
+                            f'distances differ by {distances[k] - distances[m]:.2f} Angstrom instead of '
+                            f'{original[k] - original[m]:.2f} Angstrom.')
     return None
 
 

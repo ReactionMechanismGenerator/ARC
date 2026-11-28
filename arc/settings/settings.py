@@ -365,10 +365,14 @@ max_ess_trsh = 25       # maximum number of times to troubleshoot the same ESS j
 
 # Thresholds for identifying significant changes in bond distance, bond angle,
 # or torsion angle during a rotor scan. A TS's preserved distances (its forming and breaking bonds)
-# use 'ts_bond'; other species' use 'bond'.
+# use 'ts_bond' (a fraction of the original distance); other species' use 'bond'.
+# 'ts_transfer' is the largest change, in Angstrom, of the difference between the two preserved distances
+# of an atom they share, e.g., d(C-H) - d(H-O) of an H a TS transfers from C to O. Each distance may stay
+# within 'ts_bond' while the H slides from one side of the transfer to the other, off the saddle.
 preserve_params_in_scan = {
     'bond': 0.1,  # Default: 10% of the original bond length
-    'ts_bond': 0.2,  # Default: 20% of the original distance
+    'ts_bond': 0.2,
+    'ts_transfer': 0.1,
     'angle': 10,  # Default: 10 degrees
     'dihedral': 30,  # Default: 30 degrees
 }
