@@ -1136,7 +1136,7 @@ H       1.27889520   -0.81548721   -0.12940984"""
             energies=[10.0, -250000.0, 12.0, -250001.0, 14.0],
             running=[('conf_opt', 0), ('conf_sp', 1), ('conf_opt', 2)])
 
-    def _fresh_conf_sp_round(self, conformer_sp_level=None, try_pipe_conf_sp=None):
+    def _fresh_conf_sp_round(self, conformer_sp_level=None, try_pipe_conf_sp=None, initial_xyz=None, events=None):
         """
         Run a fresh (not restarted) first conformer round with conf_sp jobs on through ``schedule_jobs`` until no
         job is left. Conformer 0's conf_opt and conf_sp ended earlier; its conf_sp and conformer 1's conf_opt are
@@ -1146,6 +1146,10 @@ H       1.27889520   -0.81548721   -0.12940984"""
         Args:
             conformer_sp_level (Level, optional): The conformer sp level. Defaults to the sp level.
             try_pipe_conf_sp (MagicMock, optional): Replaces the pipe planner's ``try_pipe_conf_sp``.
+            initial_xyz (dict, optional): The species' ``initial_xyz`` when the round starts, as a later round leaves
+                                          it after ``troubleshoot_negative_freq`` replaced the conformers.
+            events (list, optional): Receives ``('decide', energies)`` at each decision, which sets ``initial_xyz``
+                                     to the lowest-energy conformer, and ``('opt', initial_xyz)`` at each opt job.
 
         Returns:
             tuple: The scheduler, the conformer energies at each decision, and the ``run_job`` calls' kwargs.
@@ -1155,6 +1159,8 @@ H       1.27889520   -0.81548721   -0.12940984"""
         spc.conformers = [str_to_xyz(self._METHYLAMINE_XYZ), str_to_xyz(self._METHYLAMINE_OPTIMIZED_XYZ)]
         spc.conformers_before_opt = [str_to_xyz(self._METHYLAMINE_XYZ)] * 2
         spc.conformer_energies = [None, None]
+        spc.initial_xyz = initial_xyz
+        events = events if events is not None else list()
         kwargs = self._conformer_test_kwargs([spc])
         kwargs['job_types'] = dict(self.job_types1, conf_sp=True)
         kwargs['conformer_sp_level'] = conformer_sp_level or Level(repr=default_levels_of_theory['sp'])
@@ -1191,6 +1197,11 @@ H       1.27889520   -0.81548721   -0.12940984"""
 
         def determine(label, sp_flag=False):
             energies_at_decision.append(list(spc.conformer_energies))
+            events.append(('decide', list(spc.conformer_energies)))
+            spc.initial_xyz = spc.conformers[spc.conformer_energies.index(min(spc.conformer_energies))]
+
+        def run_opt_job(label, fine=False):
+            events.append(('opt', spc.initial_xyz))
 
         def server_job_ids():
             sched.server_job_ids = list()
@@ -1199,7 +1210,7 @@ H       1.27889520   -0.81548721   -0.12940984"""
                    patch.object(Scheduler, 'run_job', side_effect=run_job),
                    patch.object(Scheduler, 'end_job', side_effect=end_job),
                    patch.object(Scheduler, 'parse_conformer', side_effect=parse_conformer),
-                   patch.object(Scheduler, 'run_opt_job'),
+                   patch.object(Scheduler, 'run_opt_job', side_effect=run_opt_job),
                    patch.object(Scheduler, 'spawn_ts_jobs'),
                    patch.object(Scheduler, 'get_server_job_ids', side_effect=server_job_ids),
                    patch('arc.scheduler.time.sleep')]
@@ -1223,6 +1234,45 @@ H       1.27889520   -0.81548721   -0.12940984"""
         self.assertEqual(energies_at_decision, [[-300000.0, -300001.0]])
         self.assertNotIn(label, sched._pending_pipe_conf_sp)
         self.assertNotIn(label, sched.running_jobs)
+
+    def test_a_later_round_with_a_stale_initial_xyz_opts_only_the_chosen_conformer(self):
+        """
+        A conformer round after ``troubleshoot_negative_freq`` starts with the previous conformer in ``initial_xyz``.
+        When its last conf_opt ends with a conf_sp owed, no opt job is spawned from that stale geometry: the one opt
+        follows the decision on conf_sp energies, and it optimizes the chosen conformer.
+        """
+        stale_xyz = str_to_xyz(self._METHYLAMINE_NON_ISOMORPHIC_XYZ)
+        events = list()
+        sched, energies_at_decision, run_job_calls = self._fresh_conf_sp_round(initial_xyz=stale_xyz, events=events)
+        chosen_xyz = sched.species_dict['methylamine'].conformers[1]
+        self.assertEqual([(c['job_type'], c['conformer']) for c in run_job_calls], [('conf_sp', 1)])
+        self.assertEqual(events, [('decide', [-300000.0, -300001.0]), ('opt', chosen_xyz)])
+        self.assertNotEqual(chosen_xyz, stale_xyz)
+
+    def test_a_later_round_with_a_stale_initial_xyz_leaves_the_opt_to_a_piped_conf_sp(self):
+        """
+        When the owed conf_sp of a round that starts with a stale ``initial_xyz`` is routed to a pipe, the main loop
+        spawns no opt job. The pipe's conf_sp ingestion then decides and spawns the one opt, of the chosen conformer.
+        """
+        label = 'methylamine'
+        stale_xyz = str_to_xyz(self._METHYLAMINE_NON_ISOMORPHIC_XYZ)
+        events = list()
+        sched, energies_at_decision, run_job_calls = self._fresh_conf_sp_round(
+            try_pipe_conf_sp=MagicMock(return_value={1}), initial_xyz=stale_xyz, events=events)
+        self.assertEqual(run_job_calls, [])
+        self.assertEqual(events, [])
+        spc = sched.species_dict[label]
+        spc.conformer_energies = [-300000.0, -300001.0]
+
+        def determine(label, sp_flag=False):
+            events.append(('decide', sp_flag))
+            spc.initial_xyz = spc.conformers[1]
+
+        with patch.object(Scheduler, 'determine_most_stable_conformer', side_effect=determine), \
+                patch.object(Scheduler, 'run_opt_job',
+                             side_effect=lambda label, fine=False: events.append(('opt', spc.initial_xyz))):
+            sched.pipe_coordinator._post_ingest_conf_sp(label)
+        self.assertEqual(events, [('decide', True), ('opt', spc.conformers[1])])
 
     def test_fresh_round_falls_back_to_a_conf_sp_job_when_the_pipe_planner_raises(self):
         """

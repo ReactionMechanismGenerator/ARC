@@ -918,7 +918,8 @@ class Scheduler(object):
                                     self.determine_most_likely_ts_conformer(label)
                                 elif label not in self._pending_pipe_conf_sp:
                                     self.determine_most_stable_conformer(label, sp_flag=True if self.job_types['conf_sp'] else False)  # also checks isomorphism
-                                if self.species_dict[label].initial_xyz is not None:
+                                if self.species_dict[label].initial_xyz is not None \
+                                        and (self.species_dict[label].is_ts or label not in self._pending_pipe_conf_sp):
                                     # if initial_xyz is None, then we're probably troubleshooting conformers, don't opt
                                     if not self.composite_method:
                                         self.run_opt_job(label, fine=self.fine_only)
