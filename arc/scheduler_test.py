@@ -1227,12 +1227,13 @@ H       1.27889520   -0.81548721   -0.12940984"""
     def test_fresh_round_falls_back_to_a_conf_sp_job_when_the_pipe_planner_raises(self):
         """
         A conf_sp pipe planner that raises does not abort the run: a warning names the species and the error, the
-        owed conf_sp is submitted as its own job, and the single decision sees conf_sp energies only.
+        owed conf_sp is submitted as its own job, and the single decision sees conf_sp energies only. The warning
+        names the first non-empty line of the error, as ``exception_summary_line`` does.
         """
         label = 'methylamine'
         with self.assertLogs('arc', level='WARNING') as logs:
             sched, energies_at_decision, run_job_calls = self._fresh_conf_sp_round(
-                try_pipe_conf_sp=MagicMock(side_effect=RuntimeError('pipe down\nsecond line')))
+                try_pipe_conf_sp=MagicMock(side_effect=RuntimeError('\npipe down\nsecond line')))
         warnings = [record.getMessage() for record in logs.records
                     if record.levelno == logging.WARNING and 'pipe mode' in record.getMessage()]
         self.assertEqual(len(warnings), 1)

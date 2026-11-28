@@ -830,8 +830,8 @@ class Scheduler(object):
             try:
                 piped = self.pipe_planner.try_pipe_conf_sp(label, sorted(conformer_indices))
             except Exception as e:
-                error = str(e).splitlines()[0] if str(e) else type(e).__name__
-                logger.warning(f'Could not route the conf_sp jobs of {label} to pipe mode ({error}); '
+                logger.warning(f'Could not route the conf_sp jobs of {label} to pipe mode '
+                               f'({exception_summary_line(e)}); '
                                f'submitting them as individual jobs.')
                 piped = set()
             for i in sorted(conformer_indices - piped):
