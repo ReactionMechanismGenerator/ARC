@@ -18,6 +18,7 @@ from arc.exceptions import AtomTypeError, InputError
 from arc.imports import incore_commands, settings
 from arc.molecule.converter import to_rdkit_mol
 from arc.molecule.molecule import Molecule
+from arc.molecule.resonance import generate_resonance_structures_safely
 from arc.job.env_run import rmg_env_command
 from arc.job.local import execute_command
 from arc.statmech.adapter import StatmechAdapter
@@ -739,10 +740,29 @@ def _get_aromatic_bonds(mol: Molecule) -> set[frozenset[int]]:
             if bond.GetIsAromatic()}
 
 
+def _get_rigid_bonds(mol: Molecule) -> set[frozenset[int]]:
+    """
+    Get the bonds of ``mol`` that are not single, or are aromatic (see ``_get_aromatic_bonds()``), in at least one
+    of its resonance structures, so that the set does not depend on the resonance structure ``mol`` holds.
+
+    Args:
+        mol (Molecule): The molecule.
+
+    Returns:
+        set[frozenset[int]]: The 0-indexed atom pairs of the bonds.
+    """
+    rigid_bonds = set()
+    for structure in generate_resonance_structures_safely(mol, keep_isomorphic=True) or [mol]:
+        rigid_bonds |= _get_aromatic_bonds(structure)
+        rigid_bonds |= {frozenset((structure.atoms.index(bond.atom1), structure.atoms.index(bond.atom2)))
+                        for bond in structure.get_all_edges() if not bond.is_single()}
+    return rigid_bonds
+
+
 def _ring_torsions(mol: Molecule) -> list[dict]:
     """
     List the torsions of ``mol`` that ``find_internal_rotors()`` skips because their bond is in a ring.
-    Aromatic bonds are not torsions, in any Kekulé structure.
+    A bond that is double or aromatic in any resonance structure of ``mol`` is not a torsion.
 
     Args:
         mol (Molecule): The molecule.
@@ -751,13 +771,13 @@ def _ring_torsions(mol: Molecule) -> list[dict]:
         list[dict]: Entries with 1-indexed ``pivots`` and ``scan``; ``scan`` is ``None`` when no dihedral about the
                     bond has four distinct atoms.
     """
-    aromatic_bonds = _get_aromatic_bonds(mol)
+    rigid_bonds = _get_rigid_bonds(mol)
     torsions = list()
     for bond in mol.get_all_edges():
         atom1, atom2 = sorted([bond.atom1, bond.atom2], key=mol.atoms.index)
         if atom1.is_non_hydrogen() and atom2.is_non_hydrogen() and bond.is_rotatable() \
                 and mol.is_bond_in_cycle(bond) and len(atom1.edges) > 1 and len(atom2.edges) > 1 \
-                and frozenset((mol.atoms.index(atom1), mol.atoms.index(atom2))) not in aromatic_bonds:
+                and frozenset((mol.atoms.index(atom1), mol.atoms.index(atom2))) not in rigid_bonds:
             end1, end2 = _pick_scan_end_atoms(mol, atom1, atom2)
             pivots = [mol.atoms.index(atom1) + 1, mol.atoms.index(atom2) + 1]
             scan = [mol.atoms.index(end1) + 1] + pivots + [mol.atoms.index(end2) + 1] if end1 is not None else None

@@ -1256,6 +1256,33 @@ class TestHarmonicFallbackTorsions(unittest.TestCase):
                 ring = [e for e in get_harmonic_fallback_torsions(spc) if e['cause'] == ROTOR_FALLBACK_RING]
                 self.assertEqual(len(ring), expected, msg=f'{smiles}: {structure.to_smiles()}')
 
+    def test_delocalized_radical_ring_bonds_are_not_ring_torsions(self):
+        """Test that the ring torsions of a delocalized radical do not depend on the resonance structure it is
+        entered as, from SMILES or from a geometry."""
+        for label, smiles_list, expected in [('benzyl', ['[CH2]c1ccccc1', 'C=C1C=CC=C[CH]1'], 0),
+                                             ('phenoxy', ['[O]c1ccccc1', 'O=C1C=CC=C[CH]1'], 0),
+                                             ('indenyl', ['[CH]1C=Cc2ccccc21', 'C1=CC2=CC=CC=C2[CH]1'], 0),
+                                             ('C5H5', ['[CH]1C=CC=C1'], 0),
+                                             ('cyclohexenyl', ['[CH]1C=CCCC1', 'C1=C[CH]CCC1'], 4)]:
+            for smiles in smiles_list:
+                spc = ARCSpecies(label=label, smiles=smiles)
+                from_xyz = ARCSpecies(label=label, smiles=smiles, xyz=spc.get_xyz())
+                for source, entry in [('smiles', spc), ('xyz', from_xyz)]:
+                    with self.subTest(smiles=smiles, source=source):
+                        ring = [e for e in get_harmonic_fallback_torsions(entry) if e['cause'] == ROTOR_FALLBACK_RING]
+                        self.assertEqual(len(ring), expected, msg=entry.mol.to_smiles())
+
+    def test_ring_torsions_without_resonance_structures_use_the_stored_structure(self):
+        """Test that the ring torsions are counted on the structure ``species.mol`` holds when resonance generation
+        fails or gives no structure."""
+        for result in [None, list()]:
+            with self.subTest(result=result), \
+                    patch('arc.statmech.arkane.generate_resonance_structures_safely', return_value=result):
+                for smiles, expected in [('C=C1C=CC=C[CH]1', 4), ('c1ccccc1', 0), ('C1CCCCC1', 6), ('C1=CCCCC1', 5)]:
+                    spc = ARCSpecies(label='no_resonance', smiles=smiles)
+                    ring = [e for e in get_harmonic_fallback_torsions(spc) if e['cause'] == ROTOR_FALLBACK_RING]
+                    self.assertEqual(len(ring), expected, msg=smiles)
+
     def test_ring_scan_has_four_distinct_atoms(self):
         """Test that every ring torsion's dihedral names four different atoms, also in a three-membered ring."""
         for smiles in ['C1CC1', 'C1CCCCC1', 'C1CC2CCC1C2']:
