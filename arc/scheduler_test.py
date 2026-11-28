@@ -702,13 +702,15 @@ H       4.27889520   -0.81548721   -0.22940984"""
         sched.running_jobs = dict()
         return sched
 
-    def _run_schedule_jobs_with_spawning_mocked(self, sched):
+    def _run_schedule_jobs_with_spawning_mocked(self, sched, reaches_main_loop=True):
         """
         Run ``schedule_jobs`` up to its first main-loop poll, with job spawning and restart saving mocked: each
         submitted conformer job is listed as running, as the real ``run_job`` does.
 
         Args:
             sched (Scheduler): The scheduler.
+            reaches_main_loop (bool, optional): Whether the run must reach the main loop. If ``False``, it must
+                                                return with no job to poll.
 
         Returns:
             MagicMock: The ``run_job`` mock.
@@ -725,10 +727,11 @@ H       4.27889520   -0.81548721   -0.22940984"""
         with patch.object(Scheduler, 'spawn_ts_jobs'), patch.object(Scheduler, 'run_job', side_effect=run_job) as rj, \
                 patch.object(Scheduler, 'save_restart_dict'), \
                 patch.object(Scheduler, 'get_server_job_ids', side_effect=_ReachedMainLoop):
-            try:
+            if reaches_main_loop:
+                with self.assertRaises(_ReachedMainLoop):
+                    sched.schedule_jobs()
+            else:
                 sched.schedule_jobs()
-            except _ReachedMainLoop:
-                pass
         return rj
 
     def test_restart_troubleshoots_non_isomorphic_conformers_with_no_conf_opt_jobs(self):
@@ -773,7 +776,7 @@ H       4.27889520   -0.81548721   -0.22940984"""
         second_note = sched.output[label]['conformers']
 
         sched = self._restarted_scheduler_with_non_isomorphic_conformers(conformers_note=second_note)
-        run_job = self._run_schedule_jobs_with_spawning_mocked(sched)
+        run_job = self._run_schedule_jobs_with_spawning_mocked(sched, reaches_main_loop=False)
         run_job.assert_not_called()
         self.assertIn('Error: No conformer was found to be isomorphic with the 2D graph representation!',
                       sched.output[label]['conformers'])
