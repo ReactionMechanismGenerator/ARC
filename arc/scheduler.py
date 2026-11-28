@@ -876,7 +876,7 @@ class Scheduler(object):
                             successful_server_termination = self.end_job(job=job, label=label, job_name=job_name)
                             if successful_server_termination:
                                 troubleshooting_conformer = self.parse_conformer(job=job, label=label, i=i)
-                                if 'conf_opt' in job_name and self.job_types['conf_sp'] and not troubleshooting_conformer:
+                                if 'conf_opt' in job_name and self.runs_conformer_sp() and not troubleshooting_conformer:
                                     # Accumulate for deferred pipe batching of conf_sp.
                                     self._pending_pipe_conf_sp.setdefault(label, set()).add(i)
                                 if troubleshooting_conformer:
@@ -900,7 +900,7 @@ class Scheduler(object):
                                 # All conformer jobs terminated.
                                 # Check isomorphism and run opt on most stable conformer geometry.
                                 logger.info(f'\nConformer jobs for {label} successfully terminated.\n')
-                                self.optimize_most_stable_conformer(label, sp_flag=bool(self.job_types['conf_sp']))
+                                self.optimize_most_stable_conformer(label, sp_flag=self.runs_conformer_sp())
                             self.timer = False
                             break
                     if 'tsg' in job_name:
@@ -1659,6 +1659,15 @@ class Scheduler(object):
                 paths_key, log_path = _ts_guess_path_provenance(chosen_tsg)
                 if paths_key and log_path:
                     self.output[label]['paths'][paths_key] = log_path
+
+    def runs_conformer_sp(self) -> bool:
+        """
+        Whether conformer single points (``conf_sp`` jobs) run after the conformer optimizations.
+
+        Returns:
+            bool: ``True`` if ``conf_sp`` is requested at a level other than the conformer optimization level.
+        """
+        return bool(self.job_types['conf_sp']) and self.conformer_sp_level != self.conformer_opt_level
 
     def optimize_most_stable_conformer(self, label: str, sp_flag: bool = False):
         """

@@ -5106,6 +5106,110 @@ class TestScanSoftwareStamp(unittest.TestCase):
         sched.run_opt_job.assert_not_called()
 
 
+    @staticmethod
+    def conformer_loop_scheduler(job_types: dict, sp_level: str, opt_done: bool = False, running: list | None = None):
+        """
+        A mock Scheduler, with its real conformer-decision methods bound, for one species whose last conformer
+        optimization (``conf_opt_0``) has just ended.
+
+        Args:
+            job_types (dict): The ``conf_sp`` job type flag.
+            sp_level (str): The conformer single-point level; ``'opt'`` makes it equal to the conformer opt level.
+            opt_done (bool): Whether the species already has a converged optimization.
+            running (list): The species' running job names.
+
+        Returns:
+            MagicMock: The scheduler.
+        """
+        from functools import partial
+        from arc.scheduler import Scheduler
+
+        sched = MagicMock()
+        for method in ('runs_conformer_sp', 'optimize_most_stable_conformer', 'has_pending_conformer_sp',
+                       'has_pending_pipe_work', '_flush_pending_pipe_conf_sp', 'flush_pending_pipe_batches'):
+            setattr(sched, method, partial(getattr(Scheduler, method), sched))
+        for method in ('_flush_pending_pipe_sp', '_flush_pending_pipe_freq', '_flush_pending_pipe_irc'):
+            setattr(sched, method, MagicMock())
+        sched.job_types = {'conf_opt': True, **job_types}
+        sched.conformer_opt_level = Level(method='b3lyp', basis='def2svp')
+        sched.conformer_sp_level = sched.conformer_opt_level if sp_level == 'opt' else Level(repr=sp_level)
+        sched.pipe_planner.try_pipe_conf_sp.return_value = set()
+        spc = MagicMock()
+        spc.label, spc.is_ts, spc.initial_xyz, spc.final_xyz, spc.conformers = 'spc', False, None, None, list()
+        spc.conformer_energies = list()
+
+        def pick_conformer(label, sp_flag=False):
+            """Set the species' initial geometry, as determine_most_stable_conformer does."""
+            spc.initial_xyz = {'symbols': ('H', 'H')}
+
+        sched.determine_most_stable_conformer.side_effect = pick_conformer
+        sched.species_dict = {'spc': spc}
+        sched.unique_species_labels = ['spc']
+        sched.output = {'spc': {'convergence': None, 'job_types': {'opt': opt_done, 'composite': False}}}
+        sched.running_jobs = {'spc': list(running)} if running is not None else dict()
+        sched.job_dict = {'spc': {'conf_opt': {0: SimpleNamespace(job_id=1)}, 'conf_sp': dict()}}
+        sched.server_job_ids, sched.completed_incore_jobs, sched.active_pipes = list(), list(), dict()
+        sched._pending_pipe_sp, sched._pending_pipe_freq, sched._pending_pipe_irc = set(), set(), set()
+        sched._pending_pipe_conf_sp = dict()
+        sched.composite_method = None
+        sched.report_time = time.time()
+
+        def end_job(job, label, job_name):
+            """Remove the ended job from the species' running jobs, as end_job does."""
+            sched.running_jobs[label].remove(job_name)
+            return True
+
+        def run_sp_job(label, level=None, conformer=None):
+            """Record a conformer single point as running, as run_job does."""
+            sched.running_jobs.setdefault(label, list()).append(f'conf_sp_{conformer}')
+            sched.job_dict[label]['conf_sp'][conformer] = SimpleNamespace(job_id=2)
+
+        def check_all_done(label):
+            """Drop the species' empty running-jobs entry, as the main loop does once a species is done."""
+            sched.running_jobs.pop(label, None)
+
+        sched.end_job.side_effect = end_job
+        sched.parse_conformer.return_value = False
+        sched.run_sp_job.side_effect = run_sp_job
+        sched.check_all_done.side_effect = check_all_done
+        return sched
+
+    def test_the_last_conformer_opt_waits_for_the_conformer_single_points(self):
+        """The main loop optimizes a species from its conformers after their single points, or at once if none run"""
+        from arc.scheduler import Scheduler
+
+        for job_types, sp_level, expected_sp_jobs in (({'conf_sp': True}, 'wb97xd/def2tzvp', 1),
+                                                      ({'conf_sp': True}, 'opt', 0),
+                                                      ({'conf_sp': False}, 'wb97xd/def2tzvp', 0)):
+            with self.subTest(job_types=job_types, sp_level=sp_level):
+                sched = self.conformer_loop_scheduler(job_types, sp_level, running=['conf_opt_0'])
+                opt_spawned_before_sp = list()
+                sched.run_opt_job.side_effect = lambda *args, **kwargs: opt_spawned_before_sp.append(
+                    not sched.run_sp_job.called)
+                Scheduler.schedule_jobs(sched)
+                self.assertEqual(sched.run_sp_job.call_count, expected_sp_jobs)
+                self.assertEqual(opt_spawned_before_sp, [not expected_sp_jobs])
+                sched.determine_most_stable_conformer.assert_called_once_with('spc', sp_flag=bool(expected_sp_jobs))
+
+    def test_a_restored_optimization_is_not_spawned_again_from_the_conformers(self):
+        """
+        At the start of a run, a species whose optimization converged or runs is not re-optimized from its
+        conformers, and one with neither is. A species with a running job is marked unconverged, so that the main
+        loop drops it at once and only the start of the run is tested.
+        """
+        from arc.scheduler import Scheduler
+
+        for opt_done, running, expect_opt in ((True, None, False), (False, ['opt_a5'], False), (False, None, True)):
+            with self.subTest(opt_done=opt_done, running=running):
+                sched = self.conformer_loop_scheduler({'conf_sp': False}, 'opt', opt_done=opt_done, running=running)
+                spc = sched.species_dict['spc']
+                spc.conformers, spc.conformer_energies = [{'symbols': ('H', 'H')}], [0.0]
+                if running:
+                    sched.output['spc']['convergence'] = False
+                Scheduler.schedule_jobs(sched)
+                self.assertEqual(sched.run_opt_job.called, expect_opt)
+
+
 class TestSchedulerIRCSpecies(unittest.TestCase):
     """
     Contains tests of the IRC endpoint species the Scheduler builds from IRC jobs.
