@@ -10738,8 +10738,11 @@ class TestTrackedWorkInTheMainLoop(unittest.TestCase):
                     self.assertEqual(spawn_directed_scan_jobs.call_count + run_job.call_count, 0 if held_in else 1)
 
     def test_a_held_scan_of_a_torsion_keeps_the_rotor_out_of_a_pipe_batch(self):
-        """A rotor whose ESS scan is running or held is not handed to the pipe planner."""
-        held_torsion, free_torsion = [2, 0, 1, 5], [2, 0, 1, 6]
+        """
+        A rotor whose ESS scan is running or held is not handed to the pipe planner, nor is a second torsion about
+        the same bond: both H-C-N-H torsions rotate the one C-N rotor of methylamine.
+        """
+        held_torsion, same_bond_torsion = [2, 0, 1, 5], [2, 0, 1, 6]
         self.sched.job_types['rotors'] = True
         self.sched.species_dict[self.label].final_xyz = str_to_xyz(TestScheduler._METHYLAMINE_XYZ)
         for held_in in ('running_jobs', 'deferred_jobs', 'stranded_jobs', None):
@@ -10747,7 +10750,7 @@ class TestTrackedWorkInTheMainLoop(unittest.TestCase):
                 self.sched.species_dict[self.label].rotors_dict = {
                     i: {'torsion': torsion, 'scan': [t + 1 for t in torsion], 'pivots': [1, 2], 'scan_path': '',
                         'success': None, 'invalidation_reason': '', 'directed_scan_type': 'ess'}
-                    for i, torsion in enumerate((held_torsion, free_torsion))}
+                    for i, torsion in enumerate((held_torsion, same_bond_torsion))}
                 job = self._scan_job('scan', held_torsion)
                 self.sched.job_dict[self.label] = {'scan': {job.job_name: job}}
                 self.sched.running_jobs[self.label] = list()
@@ -10760,7 +10763,7 @@ class TestTrackedWorkInTheMainLoop(unittest.TestCase):
                                      side_effect=lambda label, rotor_indices: set(rotor_indices)) as try_pipe:
                     self.sched.run_scan_jobs(self.label)
                 piped = [i for c in try_pipe.call_args_list for i in c.args[1]]
-                self.assertEqual(piped, [1] if held_in else [0, 1])
+                self.assertEqual(piped, [] if held_in else [0, 1])
                 self.assertEqual(run_job.call_count, 0)
 
     def test_a_scan_restored_from_the_restart_file_keeps_a_second_scan_of_its_torsion_from_spawning(self):
