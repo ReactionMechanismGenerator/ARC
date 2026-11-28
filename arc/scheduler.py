@@ -1713,7 +1713,8 @@ class Scheduler(object):
         If the running conf_opt jobs are at the last noted level, or a conf_sp job is running after a noted level,
         conformers with no energy and no running job are resubmitted at that level. With conf_sp jobs on, a
         conformer with an energy and no running job gets its conf_sp again with that energy cleared, since the
-        restart file does not tell a conf_sp energy from a conf_opt energy whose conf_sp was never submitted.
+        restart file does not tell a conf_sp energy from a conf_opt energy whose conf_sp was never submitted. The
+        energy of a conformer whose conf_sp is running is cleared, so a failed conf_sp leaves no conf_opt energy.
         If troubleshooting is disabled or exhausted, nothing is submitted, and a respawn caught midway clears the
         energies of the conformers without a running job; with conf_sp jobs on, so does a restart at a noted level.
 
@@ -1741,6 +1742,9 @@ class Scheduler(object):
                 conformers = [i for i in idle if i >= len(energies) or energies[i] is None]
                 conf_sp_on = self.job_types['conf_sp'] and self.conformer_sp_level != self.conformer_opt_level
                 owed_conf_sp = [i for i in idle if i not in conformers] if conf_sp_on else list()
+                for i in running_conf_sp if conf_sp_on else list():
+                    if i < len(energies):
+                        energies[i] = None
                 if conformers or owed_conf_sp:
                     refused = self.refuse_conformer_isomorphism_trsh_recovery(label)
                     if not refused:

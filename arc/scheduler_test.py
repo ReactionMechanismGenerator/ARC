@@ -2376,19 +2376,36 @@ H       1.27889520   -0.81548721   -0.12940984"""
         self.assertEqual(len(warnings), 1)
         self.assertIn(label, warnings[0])
 
+    def test_conformer_trsh_restart_leaves_no_opt_energy_on_a_running_conf_sp_that_fails(self):
+        """
+        A restart that finds conformer 0's conf_sp running after a noted troubleshooting round clears that
+        conformer's stored energy, which is its conf_opt energy. When the conf_sp then fails, ``parse_conformer``
+        sets no energy, so the decision does not rank a conf_opt energy against conf_sp energies.
+        """
+        label = 'methylamine'
+        restarted = self._conformer_trsh_conf_sp_restart(trsh_ess_jobs=False)
+        with patch.object(Scheduler, 'run_job'):
+            restarted.run_conformer_jobs(labels=[label])
+        job = restarted.job_dict[label]['conf_sp'][0]
+        job.job_status[1]['status'] = 'errored'
+        job.times_rerun = 1
+        with patch('arc.scheduler.logger'):
+            self.assertFalse(restarted.parse_conformer(job=job, label=label, i=0))
+        self.assertIsNone(restarted.species_dict[label].conformer_energies[0])
+
     def test_conformer_trsh_restart_with_trsh_off_clears_the_energy_of_an_owed_conf_sp(self):
         """
         With ESS troubleshooting off, a restart that finds only a conf_sp job running after a noted troubleshooting
         round submits nothing, and clears the energy of conformer 2, which has an energy and no running job: that
         energy may be a conf_opt energy whose conf_sp was never submitted, and must not be ranked against conf_sp
-        energies.
+        energies. Conformer 0's energy, the conf_opt energy under its running conf_sp, is cleared too.
         """
         label = 'methylamine'
         restarted = self._conformer_trsh_conf_sp_restart(trsh_ess_jobs=False)
         with patch.object(Scheduler, 'run_job') as run_job:
             restarted.run_conformer_jobs(labels=[label])
         run_job.assert_not_called()
-        self.assertEqual(restarted.species_dict[label].conformer_energies, [30.0, None, None])
+        self.assertEqual(restarted.species_dict[label].conformer_energies, [None, None, None])
 
     def test_conformer_trsh_restart_submits_a_conf_sp_owed_after_a_kill(self):
         """
