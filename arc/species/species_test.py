@@ -4218,7 +4218,7 @@ class TestTSGuessPermutedFold(unittest.TestCase):
         self.assertTrue(ts_a.almost_equal_tsgs(ts_b))
 
     def test_almost_equal_tsgs_keeps_renumbered_mirror_image_apart(self):
-        """A TS conformer and its renumbered mirror image do not fold."""
+        """A TS conformer and its renumbered mirror image do not fold, since they differ in atom order."""
         xyz = str_to_xyz(TS3_CONF_6)
         mirror = reflect_xyz(sort_xyz_using_indices(str_to_xyz(TS3_CONF_6), [0, 4, 5, 2, 1, 3]))
         ts_a = make_opt_tsg(0, 'goflow', xyz, 0.0)
@@ -4251,15 +4251,21 @@ class TestTSGuessPermutedFold(unittest.TestCase):
         self.assertEqual(map_order[0].opt_xyz, xyz)
         self.assertEqual(map_order[0].method_sources, ['heuristics'])
 
-    def test_cluster_tsgs_keeps_a_renumbered_mirror_image_apart(self):
-        """The C3 H abstraction TS of (S)-2-butanol + HO2 does not fold into its renumbered mirror listed first."""
+    def test_cluster_tsgs_folds_by_atom_order_not_by_handedness(self):
+        """Clustering compares the C3 H abstraction TS of (S)-2-butanol + HO2 in atom order, not by handedness.
+
+        A renumbered copy listed first stays apart whether or not it is also mirrored, because no atom map is
+        searched. The mirror image in the same atom order folds, because its distance matrix is the same.
+        """
         xyz = str_to_xyz(BUTANOL_C3_HO2_TS)
-        order = [0, 1, 2, 3, 4, 7, 6, 5, 8, 9, 11, 10, 14, 13, 12, 15, 16, 17]
-        mirror = reflect_xyz(sort_xyz_using_indices(str_to_xyz(BUTANOL_C3_HO2_TS), order))
-        ts = self.cluster([make_opt_tsg(0, 'rits', mirror, 0.0),
+        renumbered = sort_xyz_using_indices(xyz, [0, 1, 2, 3, 4, 7, 6, 5, 8, 9, 11, 10, 14, 13, 12, 15, 16, 17])
+        for first in (renumbered, reflect_xyz(renumbered)):
+            ts = self.cluster([make_opt_tsg(0, 'rits', first, 0.0),
+                               make_opt_tsg(1, 'heuristics', xyz, 0.0)])
+            self.assertEqual([tsg.method_sources for tsg in ts.ts_guesses], [['rits'], ['heuristics']])
+        ts = self.cluster([make_opt_tsg(0, 'rits', reflect_xyz(xyz), 0.0),
                            make_opt_tsg(1, 'heuristics', xyz, 0.0)])
-        self.assertEqual([tsg.index for tsg in ts.ts_guesses], [0, 1])
-        self.assertEqual([tsg.method_sources for tsg in ts.ts_guesses], [['rits'], ['heuristics']])
+        self.assertEqual([tsg.method_sources for tsg in ts.ts_guesses], [['rits', 'heuristics']])
 
 
 class TestTsAdapterFailuresPersistence(unittest.TestCase):
