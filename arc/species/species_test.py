@@ -4015,6 +4015,17 @@ class TestTSGuess(unittest.TestCase):
         tsg.add_method_source('Linear (w=0.35, 1)')
         self.assertEqual(tsg.method_sources, ['kinbot', 'goflow', 'linear (w=0.35, 1)'])
 
+    def test_other_method_sources(self):
+        """The sources a renamed guess reports besides its method name each method once, case-insensitively"""
+        tsg = TSGuess(method='Heuristics', success=True)
+        tsg.method += ' and GCN'
+        tsg.add_method_source('GCN')
+        self.assertEqual(tsg.method_sources, ['heuristics', 'gcn'])
+        self.assertEqual(tsg.other_method_sources(), [])
+        tsg.add_method_source('GoFlow')
+        self.assertEqual(tsg.other_method_sources(), ['goflow'])
+        self.assertEqual(TSGuess(method='Linear (w=0.35, 1)', success=True).other_method_sources(), [])
+
 TS0_CONF_0 = """O       1.29503100   -0.10783400    0.00000100
 H       1.38087500    0.85868300   -0.00000100
 C      -1.20395400    0.00755100    0.00000100
