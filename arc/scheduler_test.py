@@ -7913,8 +7913,9 @@ H       1.27889520   -0.81548721   -0.22940984"""
 
     def test_a_semicolon_list_that_ends_with_the_queue_command_is_not_warned_about(self):
         """
-        A ``;`` list whose last command is the queue command is not warned about, whatever runs before it. A ``|`` or ``;`` inside quotes is part of an argument, not a pipe or a
-        list. A list that ends with another command, a pipe, and an OR-list are still warned about.
+        A ``;`` list whose last command is the queue command is not warned about, whatever runs before it. A ``|`` or
+        ``;`` inside quotes is part of an argument, not a pipe or a list. A list that ends with another command, a pipe,
+        and an OR-list are still warned about.
         """
         for command, warns in ((settings['check_status_command']['OGE'], False),
                                ('export SGE_ROOT=/opt/sge; /opt/sge/bin/lx24-amd64/qstat -u $USER', False),

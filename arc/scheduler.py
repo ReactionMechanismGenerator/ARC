@@ -5445,20 +5445,19 @@ class Scheduler(object):
         Check job status on a specific server or on all active servers, get a list of relevant running job IDs.
 
         A server whose queue cannot be read reports the queue jobs ARC tracks there as still running, and it is not
-        queried again for ``QUEUE_QUERY_COOLDOWN`` seconds after the failed query round ends. The outage is timed from the start of its first failed round, and warned about at
-        most every ``QUEUE_OUTAGE_WARNING_INTERVAL`` seconds. A server past the outage limit is not queried at all
-        (see ``strand_unreadable_queue_jobs()``).
+        queried again for ``QUEUE_QUERY_COOLDOWN`` seconds after the failed query round ends. The outage is timed from
+        the start of its first failed round, and warned about at most every ``QUEUE_OUTAGE_WARNING_INTERVAL`` seconds. A
+        server past the outage limit is not queried at all (see ``strand_unreadable_queue_jobs()``).
 
         A check of all servers skips a server where ARC tracks no queue job. A check of a specific server (the job
         limit check before a submission) queries it anyway. A check of all servers also lists as running each job
         whose own status query failed less than ``QUEUE_QUERY_COOLDOWN`` seconds ago
         (see ``record_job_query_failure()``).
 
-        A missing queue command (exit status 127) on a server whose queue has not answered once in this run stops ARC
-        at once. Once a server has answered, a later 127 is an
-        outage like any other failure. On the local machine a 127 reads as an empty queue only while ARC tracks no
-        queue job there and the local server sets no ``max_simultaneous_jobs``; such a reading does not count as an
-        answer, while a real answer in that mode does.
+        A missing queue command (exit status 127) on a server whose queue has not answered once in this run stops ARC at
+        once. Once a server has answered, a later 127 is an outage like any other failure. On the local machine a 127
+        reads as an empty queue only while ARC tracks no queue job there and the local server sets no
+        ``max_simultaneous_jobs``; such a reading does not count as an answer, while a real answer in that mode does.
 
         Args:
             specific_server (str, optional): The server to check. If ``None``, check all active servers.
@@ -5684,9 +5683,9 @@ class Scheduler(object):
         Time a failed per-job status query on the job's server.
 
         A per-job query has its own outage clock in ``job_query_failures``, separate from the bulk query of the same
-        server, started at its first failure, with the IDs of the jobs whose query failed and the time of each one's last failed
-        query. A bulk answer does not stop it; it stops once each of those jobs has answered a per-job query (see
-        ``clear_job_query_failure()``). The record keeps the output and exit status of the job's last failed query,
+        server, started at its first failure, with the IDs of the jobs whose query failed and the time of each one's
+        last failed query. A bulk answer does not stop it; it stops once each of those jobs has answered a per-job query
+        (see ``clear_job_query_failure()``). The record keeps the output and exit status of the job's last failed query,
         which the outage ERROR and status.yml report. Past the outage limit ``strand_unreadable_queue_jobs()`` leaves
         the server's jobs for a restart, as it does for an unreadable queue. Each failed job is not queried again for
         ``QUEUE_QUERY_COOLDOWN`` seconds after its own last failure (see ``job_ids_in_query_cooldown()``), and the
@@ -6847,10 +6846,10 @@ class Scheduler(object):
         """
         Check if the number of running jobs on the server is not above the set server limit.
 
-        While the server's queue answers and is full, ARC waits for a slot. While the queue cannot be read, ARC does
-        not wait: the job is put off and the main loop goes on. Once the queue has been unreadable past the outage limit, the job is held
-        back for a restart. A job put off or held back leaves ``server_job_ids`` as the check found it, with no
-        query of the other servers.
+        While the server's queue answers and is full, ARC waits for a slot. While the queue cannot be read, ARC does not
+        wait: the job is put off and the main loop goes on. Once the queue has been unreadable past the outage limit,
+        the job is held back for a restart. A job put off or held back leaves ``server_job_ids`` as the check found it,
+        with no query of the other servers.
 
         Args:
             server (str): The server name.
