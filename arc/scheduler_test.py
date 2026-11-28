@@ -5024,7 +5024,7 @@ class TestScanSoftwareStamp(unittest.TestCase):
         self.assertIn('flat', rotor['invalidation_reason'])
 
     def test_run_conformer_jobs_skips_irc_species(self):
-        """An IRC endpoint species gets no conformers (its geometry is the IRC's), unlike a species in the same state"""
+        """An IRC endpoint species gets no conformers, and a species in the same state but not from an IRC does"""
         from arc.scheduler import Scheduler
 
         for irc_label, expect_conformers in (('TS0', False), (None, True)):

@@ -4434,8 +4434,7 @@ class Scheduler(object):
 
     def irc_species_awaiting_opt(self, label: str) -> bool:
         """
-        Whether an IRC endpoint species has no optimization running or converged, the state a restarted run leaves
-        it in when its optimization had not been spawned or had not been restored.
+        Whether an IRC endpoint species has no geometry and no optimization or composite job spawned or converged.
 
         Args:
             label (str): The species label.
