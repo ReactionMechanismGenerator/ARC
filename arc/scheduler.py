@@ -1715,7 +1715,7 @@ class Scheduler(object):
         conformer with an energy and no running job gets its conf_sp again with that energy cleared, since the
         restart file does not tell a conf_sp energy from a conf_opt energy whose conf_sp was never submitted.
         If troubleshooting is disabled or exhausted, nothing is submitted, and a respawn caught midway clears the
-        energies of the conformers without a running job.
+        energies of the conformers without a running job; with conf_sp jobs on, so does a restart at a noted level.
 
         Args:
             label (str): The species label.
@@ -1741,11 +1741,14 @@ class Scheduler(object):
                 conformers = [i for i in idle if i >= len(energies) or energies[i] is None]
                 conf_sp_on = self.job_types['conf_sp'] and self.conformer_sp_level != self.conformer_opt_level
                 owed_conf_sp = [i for i in idle if i not in conformers] if conf_sp_on else list()
-                if (conformers or owed_conf_sp) and not self.refuse_conformer_isomorphism_trsh_recovery(label):
-                    self.respawn_conformers(label=label, level_of_theory=noted_level, conformers=conformers)
+                if conformers or owed_conf_sp:
+                    refused = self.refuse_conformer_isomorphism_trsh_recovery(label)
+                    if not refused:
+                        self.respawn_conformers(label=label, level_of_theory=noted_level, conformers=conformers)
                     for i in owed_conf_sp:
                         energies[i] = None
-                        self.run_sp_job(label=label, level=self.conformer_sp_level, conformer=i)
+                        if not refused:
+                            self.run_sp_job(label=label, level=self.conformer_sp_level, conformer=i)
                 return True
             if conf_opt_jobs and not tagged_levels and not history:
                 logger.warning(f'No conformer isomorphism troubleshooting level is recorded for species {label}; '

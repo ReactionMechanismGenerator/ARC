@@ -2376,6 +2376,20 @@ H       1.27889520   -0.81548721   -0.12940984"""
         self.assertEqual(len(warnings), 1)
         self.assertIn(label, warnings[0])
 
+    def test_conformer_trsh_restart_with_trsh_off_clears_the_energy_of_an_owed_conf_sp(self):
+        """
+        With ESS troubleshooting off, a restart that finds only a conf_sp job running after a noted troubleshooting
+        round submits nothing, and clears the energy of conformer 2, which has an energy and no running job: that
+        energy may be a conf_opt energy whose conf_sp was never submitted, and must not be ranked against conf_sp
+        energies.
+        """
+        label = 'methylamine'
+        restarted = self._conformer_trsh_conf_sp_restart(trsh_ess_jobs=False)
+        with patch.object(Scheduler, 'run_job') as run_job:
+            restarted.run_conformer_jobs(labels=[label])
+        run_job.assert_not_called()
+        self.assertEqual(restarted.species_dict[label].conformer_energies, [30.0, None, None])
+
     def test_conformer_trsh_restart_submits_a_conf_sp_owed_after_a_kill(self):
         """
         Two troubleshooting-round conf_opt jobs end in one poll and the run is killed after the first one's conf_sp
