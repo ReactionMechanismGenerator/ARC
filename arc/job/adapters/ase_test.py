@@ -14,6 +14,7 @@ import tempfile
 import time
 import unittest
 import warnings
+from types import SimpleNamespace
 from unittest.mock import patch
 import numpy as np
 
@@ -28,6 +29,7 @@ from arc.parser.parser import parse_1d_scan_coords, parse_1d_scan_energies
 from arc.species.species import ARCSpecies
 from arc.job.adapters.scripts.ase_script import (apply_constraints,
                                                  claim_ticket,
+                                                 finish_ticket,
                                                  get_ticket_status,
                                                  is_linear,
                                                  live_tickets,
@@ -874,6 +876,7 @@ class TestASEWorker(unittest.TestCase):
         self.assertEqual(state, 'done')
         output = read_yaml_file(os.path.join(self.tmp.name, 'good', 'output.yml'))
         self.assertIn('sp', output)
+        self.assertEqual(output['ticket'], good)
         state, content = get_ticket_status(self.spool, bad)
         self.assertEqual(state, 'errored')
         self.assertIn('FileNotFoundError', content['error'])
@@ -1024,7 +1027,7 @@ class TestASEWorker(unittest.TestCase):
         withdraw_ticket(self.spool, job.job_id)
         with patch.object(ASEAdapter, 'run_directly') as run_directly, self.assertLogs('arc', level='WARNING'):
             self.assertEqual(job._check_job_server_status(), 'done')
-        self.assertEqual(job._check_job_server_status(), 'done')
+            self.assertEqual(job._check_job_server_status(), 'done')
         run_directly.assert_called_once()
 
     def test_a_ticket_past_its_deadline_errors(self):
@@ -1038,6 +1041,79 @@ class TestASEWorker(unittest.TestCase):
         with self.assertLogs('arc', level='ERROR'):
             self.assertEqual(job._check_job_server_status(), 'errored')
         self.assertEqual(os.listdir(os.path.join(self.spool, 'queue')), list())
+
+    def test_a_superseded_ticket_does_not_share_its_job_directory(self):
+        """
+        A job respawned under the same name, while its deleted predecessor still runs in a worker, waits for that
+        ticket to finish, and its status is not taken from the predecessor's output.yml if it fails without its own
+        """
+        from arc.job.trsh import determine_ess_status
+        self.beat('w1')
+        self.beat('w2')
+        old = self.make_job()
+        old.execute_queue()
+        claim_ticket(self.spool, 'w1')
+        with self.assertLogs('arc', level='WARNING'):
+            old.delete()
+        new = self.make_job()
+        self.assertEqual(new.local_path, old.local_path)
+        new.execute_queue()
+        self.assertIsNone(claim_ticket(self.spool, 'w2'))
+        save_yaml_file(old.local_path_to_output_file, {'sp': -79.0, 'ticket': old.job_id})
+        finish_ticket(self.spool, old.job_id, {'status': 'done'})
+        self.assertEqual(claim_ticket(self.spool, 'w2')[0], new.job_id)
+        finish_ticket(self.spool, new.job_id, {'status': 'errored', 'error': 'CUDA out of memory'})
+        with self.assertLogs('arc', level='WARNING'):
+            self.assertEqual(new._check_job_server_status(), 'done')
+        status, _, error, _ = determine_ess_status(output_path=new.local_path_to_output_file, species_label='ethane',
+                                                   job_type='sp', software='ase')
+        self.assertEqual((status, error), ('errored', 'CUDA out of memory'))
+
+    def test_a_running_ticket_of_a_dead_worker_does_not_hold_its_job_directory(self):
+        """A queued ticket waits only for a running ticket in its job directory whose worker is live"""
+        input_path = self.write_job('shared')
+        first = submit_ticket(self.spool, input_path)
+        self.beat('w1')
+        claim_ticket(self.spool, 'w1')
+        second = submit_ticket(self.spool, input_path)
+        self.beat('w2')
+        self.assertIsNone(claim_ticket(self.spool, 'w2'))
+        other = submit_ticket(self.spool, self.write_job('other'))
+        self.assertEqual(claim_ticket(self.spool, 'w2')[0], other)
+        self.beat('w1', age=600)
+        self.assertEqual(claim_ticket(self.spool, 'w2')[0], second)
+        self.assertEqual(get_ticket_status(self.spool, first)[0], 'running')
+
+    def test_a_merged_uma_predictor_serves_only_its_own_system(self):
+        """
+        A worker reuses a UMA predictor across systems, but one whose preset merges the mixture of experts only for
+        the composition, charge and spin it was merged for, and it keeps only the latest merged one
+        """
+        from arc.job.adapters.scripts.ase_script import get_calculator
+        loads = list()
+        fake_fairchem, fake_core, fake_inference = type(sys)('fairchem'), type(sys)('fairchem.core'), \
+            type(sys)('fairchem.core.units.mlip_unit.api.inference')
+        presets = {'turbo': SimpleNamespace(merge_mole=True), 'traineval': SimpleNamespace(merge_mole=False)}
+        fake_inference.guess_inference_settings = lambda name: presets[name]
+        fake_core.pretrained_mlip = SimpleNamespace(get_predict_unit=lambda model, **kwargs: loads.append(kwargs)
+                                                    or object())
+        fake_core.FAIRChemCalculator = lambda predictor, task_name: SimpleNamespace(predictor=predictor)
+        modules = {'fairchem': fake_fairchem, 'fairchem.core': fake_core,
+                   'fairchem.core.units.mlip_unit.api.inference': fake_inference}
+        ethane, water = ETHANE_XYZ['symbols'], ('O', 'H', 'H')
+        with patch.dict(sys.modules, modules):
+            for preset, systems, expected_loads in (
+                    ('turbo', ((ethane, 0, 1), (ethane, 0, 1), (water, 0, 1), (water, 1, 2), (ethane, 0, 1)), 4),
+                    ('traineval', ((ethane, 0, 1), (water, 0, 1), (water, 1, 2)), 1),
+            ):
+                with self.subTest(preset=preset):
+                    loads.clear()
+                    cache = dict()
+                    for symbols, charge, multiplicity in systems:
+                        get_calculator({'calculator': 'uma', 'inference_settings': preset}, charge, multiplicity,
+                                       cache=cache, symbols=symbols)
+                    self.assertEqual(len(loads), expected_loads)
+                    self.assertEqual(len(cache), 1)
 
     def test_submitting_to_a_worker_removes_an_earlier_output(self):
         """An output.yml left in the job directory by an earlier run is removed when the job is submitted"""

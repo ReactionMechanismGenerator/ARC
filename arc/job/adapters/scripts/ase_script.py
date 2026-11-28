@@ -19,6 +19,7 @@ import time
 import traceback
 import uuid
 import warnings
+from collections import Counter
 import yaml
 import numpy as np
 
@@ -91,21 +92,51 @@ def load_torchani_model(model_name: str, device, cache: dict | None = None, doub
     return model
 
 
-def load_uma_predictor(calc_config: dict, cache: dict | None = None):
+def merges_mole(preset) -> bool:
+    """
+    Whether a fairchem inference preset merges UMA's mixture of linear experts into one model on its first
+    prediction. In fairchem releases before 2.22, the merged model then refuses (by an ``assert``) any system whose
+    composition, charge or spin differs from that first one.
+
+    Args:
+        preset (str | InferenceSettings): The preset (``inference_settings``), or ``None`` for fairchem's default.
+
+    Returns:
+        bool: Whether the preset sets ``merge_mole``.
+    """
+    if not preset:
+        return False
+    if isinstance(preset, str):
+        from fairchem.core.units.mlip_unit.api.inference import guess_inference_settings
+        try:
+            preset = guess_inference_settings(preset)
+        except (AssertionError, ValueError):
+            return False
+    return bool(getattr(preset, 'merge_mole', False))
+
+
+def load_uma_predictor(calc_config: dict, cache: dict | None = None, system: tuple | None = None):
     """
     Load a UMA predictor, reusing it from ``cache`` if given (the persistent worker's model cache).
 
-    ``inference_settings`` optionally names a fairchem inference preset.
+    ``inference_settings`` optionally names a fairchem inference preset. A predictor of a preset that merges the
+    mixture of experts (see ``merges_mole()``) is reused only for the same ``system``, and the cache keeps only the
+    latest such predictor of a model.
 
     Args:
         calc_config (dict): The run settings.
         cache (dict, optional): Loaded models, kept across jobs by a persistent worker.
+        system (tuple, optional): The system the predictor serves: its element counts, charge, spin and task.
     """
     from fairchem.core import pretrained_mlip
     model = calc_config.get('model', 'uma-s-1p2')
     device = calc_config.get('device', 'cpu')
     preset = calc_config.get('inference_settings')
     key = ('uma', model, device, preset)
+    if cache is not None and merges_mole(preset):
+        for stale in [k for k in cache if isinstance(k, tuple) and k[:4] == key and k[4:] != (system,)]:
+            del cache[stale]
+        key += (system,)
     predictor = cache.get(key) if cache is not None else None
     if predictor is None:
         predict_kwargs = {'device': device}
@@ -117,7 +148,12 @@ def load_uma_predictor(calc_config: dict, cache: dict | None = None):
     return predictor
 
 
-def get_calculator(calc_config: dict, charge: int = 0, multiplicity: int = 1, cache: dict | None = None):
+def get_calculator(calc_config: dict,
+                   charge: int = 0,
+                   multiplicity: int = 1,
+                   cache: dict | None = None,
+                   symbols: list | tuple | None = None,
+                   ):
     """
     Initialize the ASE calculator based on settings.
 
@@ -127,6 +163,7 @@ def get_calculator(calc_config: dict, charge: int = 0, multiplicity: int = 1, ca
         multiplicity (int): The spin multiplicity.
         cache (dict, optional): Loaded models, kept across jobs by a persistent worker. A new calculator
                                 is still built for every job, so no results are carried over between jobs.
+        symbols (list | tuple, optional): The chemical symbols of the atoms the calculator serves.
     """
     name = calc_config.get('calculator', '').lower()
     kwargs = calc_config.get('calculator_kwargs', {})
@@ -157,8 +194,10 @@ def get_calculator(calc_config: dict, charge: int = 0, multiplicity: int = 1, ca
         # UMA (Meta FAIR fairchem-core). Total charge and spin (= multiplicity) are conditioned on
         # the ase.Atoms via atoms.info in main(); they are not calculator kwargs.
         from fairchem.core import FAIRChemCalculator
-        predictor = load_uma_predictor(calc_config, cache=cache)
-        return FAIRChemCalculator(predictor, task_name=calc_config.get('task', 'omol'))
+        task = calc_config.get('task', 'omol')
+        system = (tuple(sorted(Counter(symbols or list()).items())), charge, multiplicity, task)
+        predictor = load_uma_predictor(calc_config, cache=cache, system=system)
+        return FAIRChemCalculator(predictor, task_name=task)
 
 
     from ase.calculators.calculator import get_calculator_class
@@ -693,7 +732,11 @@ def resolve_input_path(yml_path: str) -> str:
     return input_path
 
 
-def run_job(input_path: str, input_dict: dict | None = None, cache: dict | None = None) -> dict:
+def run_job(input_path: str,
+            input_dict: dict | None = None,
+            cache: dict | None = None,
+            ticket: str | None = None,
+            ) -> dict:
     """
     Run one ASE job and write its output.yml next to its input.yml.
 
@@ -701,6 +744,7 @@ def run_job(input_path: str, input_dict: dict | None = None, cache: dict | None 
         input_path (str): The path to the job's input.yml.
         input_dict (dict, optional): The parsed input.yml. Read from ``input_path`` if not given.
         cache (dict, optional): Loaded models, kept across jobs by a persistent worker.
+        ticket (str, optional): The worker ticket the job runs for, recorded in the output as ``ticket``.
 
     Returns:
         dict: The output, as written to output.yml.
@@ -718,12 +762,14 @@ def run_job(input_path: str, input_dict: dict | None = None, cache: dict | None 
 
     atoms = Atoms(symbols=xyz['symbols'], positions=xyz['coords'])
     atoms.info.update({'charge': charge, 'spin': multiplicity})  # UMA (omol) conditions on these
-    calc = get_calculator(settings, charge, multiplicity, cache=cache)
+    calc = get_calculator(settings, charge, multiplicity, cache=cache, symbols=xyz['symbols'])
     atoms.calc = calc
     
     apply_constraints(atoms, input_dict.get('constraints'))
     
     output = {'schema_version': SCHEMA_VERSION}
+    if ticket is not None:
+        output['ticket'] = ticket
     
     def save_current_geometry(out_dict, atoms_obj, input_xyz):
         out_dict['opt_xyz'] = {
@@ -1001,12 +1047,29 @@ def live_tickets(spool_dir: str) -> list:
     return tickets
 
 
-def claim_ticket(spool_dir: str, worker_id: str) -> tuple | None:
+def busy_job_dirs(spool_dir: str) -> set:
     """
-    Claim the oldest queued ticket for a worker.
+    The job directories of a spool's running tickets whose workers are live.
 
     Returns:
-        tuple: The ticket ID and its content, or ``None`` if nothing is queued.
+        set: The directories of the tickets' input.yml files.
+    """
+    workers, busy = live_workers(spool_dir), set()
+    path = os.path.join(spool_dir, 'running')
+    for file_name in os.listdir(path) if os.path.isdir(path) else list():
+        content = read_json(os.path.join(path, file_name))
+        if content is not None and content.get('input_path') and content.get('worker') in workers:
+            busy.add(os.path.dirname(content['input_path']))
+    return busy
+
+
+def claim_ticket(spool_dir: str, worker_id: str) -> tuple | None:
+    """
+    Claim the oldest queued ticket for a worker. A ticket whose job directory is that of a running ticket of a live
+    worker is not claimed until that ticket finishes, since both jobs would write the same files.
+
+    Returns:
+        tuple: The ticket ID and its content, or ``None`` if no ticket can be claimed.
     """
     dirs = spool_dirs(spool_dir)
     queued = list()
@@ -1015,7 +1078,11 @@ def claim_ticket(spool_dir: str, worker_id: str) -> tuple | None:
             queued.append((os.path.getmtime(os.path.join(dirs['queue'], file_name)), file_name))
         except FileNotFoundError:
             continue
+    busy = busy_job_dirs(spool_dir) if queued else set()
     for _, file_name in sorted(queued):
+        queued_content = read_json(os.path.join(dirs['queue'], file_name)) or dict()
+        if queued_content.get('input_path') and os.path.dirname(queued_content['input_path']) in busy:
+            continue
         running_path = os.path.join(dirs['running'], file_name)
         try:
             os.rename(os.path.join(dirs['queue'], file_name), running_path)
@@ -1064,7 +1131,7 @@ def run_ticket(spool_dir: str, ticket: str, content: dict, worker_id: str, cache
     result = {'input_path': content.get('input_path'), 'worker': worker_id, 'status': 'done'}
     try:
         os.chdir(os.path.dirname(content['input_path']))
-        run_job(content['input_path'], cache=cache)
+        run_job(content['input_path'], cache=cache, ticket=ticket)
     except (Exception, SystemExit):
         result.update({'status': 'errored', 'error': traceback.format_exc()})
     finally:

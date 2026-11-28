@@ -441,6 +441,7 @@ class ASEAdapter(JobAdapter):
             if content.get('started') and content.get('finished'):
                 self.initial_time = datetime.datetime.fromtimestamp(content['started'])
                 self.final_time = datetime.datetime.fromtimestamp(content['finished'])
+            self.replace_foreign_output(content)
             return 'done'
         if state == 'missing':
             logger.warning(f'The ticket of {self.job_name} vanished from {spool}; running it directly.')
@@ -462,6 +463,26 @@ class ASEAdapter(JobAdapter):
             logger.warning(f"ASE worker {content.get('worker')} died while running {self.job_name}; "
                            f"running it directly.")
         return self.run_instead_of_worker()
+
+    def replace_foreign_output(self, content: dict) -> None:
+        """
+        Replace the job's output.yml with one that reports the ticket's error, unless this job's ticket wrote it or
+        the job was run directly. Jobs respawned under one name share a directory, so the output there can be that
+        of a superseded ticket, left to finish in its worker, when this job's ticket failed before writing its own.
+
+        Args:
+            content (dict): The content of the job's finished ticket.
+        """
+        if content.get('ran_directly'):
+            return
+        output = read_yaml_file(self.local_path_to_output_file) if os.path.isfile(self.local_path_to_output_file) \
+            else None
+        if isinstance(output, dict) and output.get('ticket') == self.job_id:
+            return
+        if output is not None:
+            logger.warning(f'The output of ASE job {self.job_name} was written by another worker ticket; ignoring it.')
+        save_yaml_file(self.local_path_to_output_file,
+                       {'ticket': self.job_id, 'error': content.get('error') or 'The worker wrote no output.'})
 
     def run_instead_of_worker(self) -> str:
         """
