@@ -10484,22 +10484,25 @@ class TestChangeConformerReopt(unittest.TestCase):
         sched.record_pending_conformer_changes()
         return sched
 
-    def test_check_change_conformer_reopt_energy_rise_below_tolerance_is_verified(self):
+    def test_check_change_conformer_reopt_energy_rise_at_an_unchanged_dihedral_is_not_verified(self):
         """
-        A re-opt that ends higher than before the conformer change by less than ``CONFORMER_ENERGY_RISE_TOLERANCE``
-        is judged by ``is_same_conformer`` alone: a 0.5 kJ/mol rise with an unchanged dihedral and a 3.2 kJ/mol gap,
-        and a 0.15 kJ/mol rise with a 60 deg dihedral change on a nearly free rotor (0.06 kJ/mol gap), are verified
-        and leave the species unflagged.
+        A re-opt that ends higher than before the conformer change, below ``CONFORMER_ENERGY_RISE_TOLERANCE``, with an
+        unchanged dihedral, returned to the old conformer: a 0.5 kJ/mol rise with a 3.2 kJ/mol gap is not verified
+        and flags the species. A 0.15 kJ/mol rise with a 60 deg dihedral change on a nearly free rotor (0.06 kJ/mol
+        gap) reached a new geometry, is verified and leaves the species unflagged.
         """
-        cases = [('cc_rise_small', 0.5, 3.2, 0.0), ('cc_rise_free_rotor', 0.15, 0.06, 60.0)]
-        for label, energy_rise, energy_gap, dihedral_change in cases:
-            with self.subTest(label=label):
-                sched = self.judge_reopt(label=label, energy_rise=energy_rise, energy_gap=energy_gap,
-                                         dihedral_change=dihedral_change)
-                self.assertIs(sched.species_dict[label].rotors_dict[0]['trsh_methods'][-1]['verified'], True)
-                self.assertIsNone(sched.output[label]['conformer_verified'])
-                self.assertEqual(sched.output[label]['warnings'], '')
-                self.assertEqual(not_verified_causes(label, sched.output), list())
+        sched = self.judge_reopt(label='cc_rise_small', energy_rise=0.5, energy_gap=3.2, dihedral_change=0.0)
+        self.assertIs(sched.species_dict['cc_rise_small'].rotors_dict[0]['trsh_methods'][-1]['verified'], False)
+        self.assertIs(sched.output['cc_rise_small']['conformer_verified'], False)
+        self.assertIn('returned to the previous geometry', sched.output['cc_rise_small']['conformer_verified_cause'])
+        self.assertIn('energy change 0.50 kJ/mol, dihedral change 0.0 deg',
+                      sched.output['cc_rise_small']['conformer_verified_cause'])
+        self.assertTrue(not_verified_causes('cc_rise_small', sched.output))
+        sched = self.judge_reopt(label='cc_rise_free_rotor', energy_rise=0.15, energy_gap=0.06, dihedral_change=60.0)
+        self.assertIs(sched.species_dict['cc_rise_free_rotor'].rotors_dict[0]['trsh_methods'][-1]['verified'], True)
+        self.assertIsNone(sched.output['cc_rise_free_rotor']['conformer_verified'])
+        self.assertEqual(sched.output['cc_rise_free_rotor']['warnings'], '')
+        self.assertEqual(not_verified_causes('cc_rise_free_rotor', sched.output), list())
 
     def check_reopt_without_dihedral(self, label: str, energy_shift: float) -> tuple[Scheduler, dict]:
         """

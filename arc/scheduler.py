@@ -4701,7 +4701,8 @@ class Scheduler(object):
         The same energy as before the change (or, without a comparable energy, the same scanned dihedral) means the
         lower conformer was not reached, and the species is flagged as not verified (see ``is_same_conformer``).
         An electronic energy higher than before the change by ``CONFORMER_ENERGY_RISE_TOLERANCE`` or more marks the
-        record as not verified and flags the species, whatever the dihedral.
+        record as not verified and flags the species, whatever the dihedral. A smaller rise at an unchanged dihedral
+        also means the lower conformer was not reached.
         The latest change (by ``change_index``) is judged, and its verdict closes every older pending change.
         A dihedral that cannot be computed (collinear atoms) counts as not compared. Only a job of the type the
         baseline energy came from (composite or opt) is compared; an opt troubleshooting a composite run is not.
@@ -4744,7 +4745,8 @@ class Scheduler(object):
                            f'conformer change; its conformer stays unverified.')
             return
         same_conformer = is_same_conformer(d_dihedral=d_dihedral, d_energy=d_energy,
-                                           energy_gap=record.get('energy_gap'))
+                                           energy_gap=record.get('energy_gap')) \
+            or (e_rise is not None and e_rise > 0 and d_dihedral is not None and d_dihedral < 2.0)
         energy_rose = e_rise is not None and e_rise >= CONFORMER_ENERGY_RISE_TOLERANCE
         for method in pending:
             method['verified'] = not same_conformer and not energy_rose
