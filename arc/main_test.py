@@ -17,10 +17,12 @@ from unittest.mock import patch
 from arc.common import ARC_INPUT_SCHEMA_VERSION, VERSION, get_logger
 from arc.exceptions import InputError
 from arc.imports import settings
+from arc.job.adapters.common import ts_adapters_by_rmg_family
 from arc.job.adapters.gaussian import GaussianAdapter
 from arc.job.ssh import SSHClient
 from arc.level import Level
 from arc.main import ARC, process_adaptive_levels, ts_adapter_failure_lines
+from arc.scheduler import Scheduler
 from arc.settings.settings import default_levels_of_theory as repo_default_levels_of_theory
 from arc.species.species import ARCSpecies
 
@@ -705,6 +707,22 @@ class TestARC(unittest.TestCase):
                        ts_adapters=['WRONG ADAPTER', 'AutoTST', 'GCN', 'xtb_gsm'],
                        )
 
+    def test_ts_adapter_listed_in_the_family_map_is_accepted_without_a_module(self):
+        """Test that a TS adapter the family map lists is accepted even when this build has no module for it.
+
+        Such an adapter is dropped for each reaction at TS search time with a named warning.
+        """
+        unregistered = 'absent_unregistered_ts_adapter'
+        family_map = {'H_Abstraction': ts_adapters_by_rmg_family['H_Abstraction'] + [unregistered]}
+        with patch.dict(ts_adapters_by_rmg_family, family_map):
+            arc0 = ARC(project='arc_test',
+                       job_types=self.job_types1,
+                       species=[ARCSpecies(label='spc1', smiles='CC', compute_thermo=False)],
+                       level_of_theory='ccsd(t)-f12/cc-pvdz-f12//b3lyp/6-311+g(3df,2p)',
+                       ts_adapters=[unregistered, 'linear'],
+                       )
+        self.assertEqual(arc0.ts_adapters, [unregistered, 'linear'])
+
     def test_summary_reports_the_warnings_of_a_converged_species(self):
         """Test that the run summary prints the warnings of a species that converged"""
         arc0 = ARC(project='arc_test',
@@ -758,6 +776,35 @@ class TestExecuteReleasesPooledConnections(unittest.TestCase):
         released.assert_called_once()
 
 
+class TestOutputYmlNebLevel(unittest.TestCase):
+    """
+    Contains unit tests for the NEB level that output.yml records.
+    """
+
+    def test_neb_level_follows_the_scheduler_ts_adapters(self):
+        """Test that the NEB level is resolved from the run's resolved adapters when the input sets none."""
+        scratch_dir = tempfile.mkdtemp(prefix='arc_test_neb_level_')
+        self.addCleanup(shutil.rmtree, scratch_dir, ignore_errors=True)
+        arc0 = ARC(project='arc_test_neb_level_from_scheduler', calc_freq_factor=False,
+                   project_directory=os.path.join(scratch_dir, 'arc_test_neb_level_from_scheduler'))
+        self.assertIsNone(arc0.ts_adapters)
+        scheduler = SimpleNamespace(ts_adapters=['heuristics', 'orca_neb'], ts_adapters_source='repo default',
+                                    output=dict(), species_dict=dict(), rxn_list=list(), remote_project_paths=dict(),
+                                    cleanable_remote_project_paths=lambda: dict(),
+                                    keeps_local_check_files=lambda: False)
+        neb_settings = dict(settings, orca_neb_settings={'level': 'wb97xd/def2svp'})
+        with patch('arc.main.Scheduler', return_value=scheduler), \
+                patch('arc.processor.settings', neb_settings), \
+                patch('arc.main.process_arc_project'), \
+                patch('arc.main.write_output_yml') as write_output_yml, \
+                patch.object(ARC, 'clean_check_files'), \
+                patch.object(ARC, 'summary', return_value=dict()):
+            arc0.execute()
+        neb_level = write_output_yml.call_args.kwargs['neb_level']
+        self.assertEqual(neb_level, Level(repr='wb97xd/def2svp'))
+        self.assertEqual(write_output_yml.call_args.kwargs['ts_adapters'], ['heuristics', 'orca_neb'])
+
+
 class TestServerMappingBorrowsItsConnection(unittest.TestCase):
     """The connection the ESS survey opens is the one the run's jobs then need."""
 
@@ -796,8 +843,17 @@ class ReachedTheCleanup(Exception):
 class SchedulerStub(object):
     """Stands in for a Scheduler that has finished running a project's jobs on a server."""
 
-    def __init__(self, remote_project_paths: dict):
+    cleanable_remote_project_paths = Scheduler.cleanable_remote_project_paths
+    keeps_local_check_files = Scheduler.keeps_local_check_files
+
+    def __init__(self,
+                 remote_project_paths: dict,
+                 unreadable_queue_servers: dict | None = None,
+                 stranded_jobs: dict | None = None,
+                 ):
         self.remote_project_paths = remote_project_paths
+        self.unreadable_queue_servers = unreadable_queue_servers or dict()
+        self.stranded_jobs = stranded_jobs or dict()
         self.output = dict()
         self.species_dict = dict()
         self.rxn_list = list()
@@ -955,6 +1011,42 @@ class TestCheckFileCleanup(unittest.TestCase):
         self.assertFalse(os.path.isfile(self.remote_check_path))
         self.assertTrue(os.path.isfile(self.remote_output_path))
         self.assertTrue(os.path.isfile(self.other_project_check_path))
+
+    def test_a_run_keeps_the_check_files_of_jobs_left_on_an_unreadable_queue(self):
+        """Jobs left on a remote queue that stayed unreadable keep both their remote and the local check files"""
+        arc0 = self.set_up_arc_and_check_files(keep_checks=False)
+        scheduler = SchedulerStub(remote_project_paths=self.remote_project_paths,
+                                  unreadable_queue_servers={self.server: dict()},
+                                  stranded_jobs={'spc': ['opt_a7']})
+        with patch('arc.main.Scheduler', return_value=scheduler), \
+                patch.object(ARC, 'delete_leftovers', side_effect=ReachedTheCleanup):
+            with self.assertRaises(ReachedTheCleanup):
+                arc0.execute()
+        self.assertTrue(os.path.isfile(self.remote_check_path))
+        self.assertTrue(os.path.isfile(self.local_check_path))
+
+    def test_a_run_keeps_the_local_check_file_a_held_back_job_names(self):
+        """A job held back before its server was recorded as unreadable still reads its checkpoint from calcs"""
+        arc0 = self.set_up_arc_and_check_files(keep_checks=False)
+        scheduler = SchedulerStub(remote_project_paths=self.remote_project_paths,
+                                  stranded_jobs={'spc': ['sp_a8']})
+        with patch('arc.main.Scheduler', return_value=scheduler), \
+                patch.object(ARC, 'delete_leftovers', side_effect=ReachedTheCleanup):
+            with self.assertRaises(ReachedTheCleanup):
+                arc0.execute()
+        self.assertTrue(os.path.isfile(self.local_check_path))
+
+    def test_a_run_keeps_the_local_check_files_when_the_local_queue_was_unreadable(self):
+        """Jobs left running on the local queue run from the project's calcs directory"""
+        arc0 = self.set_up_arc_and_check_files(keep_checks=False)
+        scheduler = SchedulerStub(remote_project_paths=self.remote_project_paths,
+                                  unreadable_queue_servers={'local': dict()})
+        with patch('arc.main.Scheduler', return_value=scheduler), \
+                patch.object(ARC, 'delete_leftovers', side_effect=ReachedTheCleanup):
+            with self.assertRaises(ReachedTheCleanup):
+                arc0.execute()
+        self.assertTrue(os.path.isfile(self.local_check_path))
+        self.assertFalse(os.path.isfile(self.remote_check_path))
 
     def tearDown(self):
         """

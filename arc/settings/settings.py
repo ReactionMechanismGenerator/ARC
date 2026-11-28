@@ -115,11 +115,9 @@ global_ess_settings = {
 # Electronic structure software ARC may access (use lowercase):
 supported_ess = ['cfour', 'gaussian', 'mockter', 'molpro', 'orca', 'qchem', 'terachem', 'onedmin', 'xtb', 'torchani', 'openbabel', 'ase', 'pyscf']
 
-# TS methods to try when appropriate for a reaction (other than user guesses which are always allowed):
-# Note: 'goflow' and 'rits' are intentionally NOT in the default — their envs
-# (goflow_env / rits_env + pretrained checkpoints) are heavyweight, so users
-# opt in explicitly via ``ts_adapters: ['goflow', ...]`` in their input.yml.
-ts_adapters = ['heuristics', 'linear', 'AutoTST', 'GCN', 'xtb_gsm', 'orca_neb']
+# TS methods to try when appropriate for a reaction (other than user guesses which are always allowed).
+# Every registered adapter in ts_adapters_by_rmg_family (arc/job/adapters/common.py) except common.opt_in_ts_adapters.
+ts_adapters = ['heuristics', 'linear', 'autotst', 'gcn', 'xtb_gsm', 'orca_neb', 'kinbot', 'goflow']
 
 # List here job types to execute by default
 default_job_types = {'conf_opt': True,        # defaults to True if not specified
@@ -155,6 +153,16 @@ levels_ess = {
     # PySCF is opt-in: request it explicitly (e.g. Level(..., software='pyscf')).
 }
 
+# Status commands. Exit status 0 is an answer, also for an empty queue; any other exit status is an unreadable queue.
+# Exit status 127 (command not installed) raises a SettingsError if the server's queue has not answered once in this
+# run; on the local machine it reads as no jobs while ARC tracks no local queue job and the local server sets no
+# `max_simultaneous_jobs`. A pipeline exits with its last command's status, e.g., `grep` exits with 1 on no match.
+# While a server's queue is unreadable, ARC keeps the jobs it tracks there running, and puts off new submissions there
+# if the server sets `max_simultaneous_jobs`.
+# After `queue_outage_limit_hrs` hours (default 4, e.g. `queue_outage_limit_hrs = 12` in ~/.arc/settings.py), ARC stops
+# polling that server and leaves its jobs in restart.yml for a restart.
+# A status command attempt that does not answer within `queue_query_timeout` seconds (default 120) is stopped and
+# counts as a failed attempt.
 check_status_command = {'OGE': 'export SGE_ROOT=/opt/sge; /opt/sge/bin/lx24-amd64/qstat -u $USER',
                         'Slurm': '/usr/bin/squeue -u $USER',
                         'PBS': '/usr/local/bin/qstat -u $USER',
