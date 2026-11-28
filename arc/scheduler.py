@@ -165,12 +165,11 @@ CONFORMER_ENERGY_RISE_TOLERANCE = 1.0
 """
 Energy tolerances in kJ/mol for judging a re-optimization after a conformer change.
 
-``CONFORMER_ENERGY_TOLERANCE`` is the largest electronic energy change between the geometry before the conformer
-change and the re-optimized one that counts as the same energy (see ``is_same_conformer``).
+An electronic energy change between the geometry before the conformer change and the re-optimized one that is
+smaller than ``CONFORMER_ENERGY_TOLERANCE`` counts as the same energy (see ``is_same_conformer``).
 
-``CONFORMER_ENERGY_RISE_TOLERANCE`` is the smallest rise of that energy that marks the re-optimized geometry as
-higher than the one it replaced. It is set above the geometry-dependent numerical noise of such an energy
-difference, about 0.4 kJ/mol for the COSX integration of ORCA's default RIJCOSX.
+A rise of that energy by ``CONFORMER_ENERGY_RISE_TOLERANCE`` or more marks the re-optimized geometry as higher than
+the one it replaced, whatever the dihedral (see ``Scheduler.check_change_conformer_reopt``).
 """
 
 IRC_MIN_ENERGY_DROP = 5.0
