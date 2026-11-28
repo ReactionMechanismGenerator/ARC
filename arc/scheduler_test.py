@@ -10504,6 +10504,21 @@ class TestChangeConformerReopt(unittest.TestCase):
         self.assertEqual(sched.output['cc_rise_free_rotor']['warnings'], '')
         self.assertEqual(not_verified_causes('cc_rise_free_rotor', sched.output), list())
 
+    def test_check_change_conformer_reopt_energy_rise_tolerance_is_1_kj_mol(self):
+        """
+        At a changed dihedral and a 3.2 kJ/mol gap, a 0.99 kJ/mol rise is verified, and a 1.01 kJ/mol rise is not
+        verified and flags the species as higher than the geometry it replaced.
+        """
+        for label, energy_rise, verified in [('cc_rise_099', 0.99, True), ('cc_rise_101', 1.01, False)]:
+            with self.subTest(energy_rise=energy_rise):
+                sched = self.judge_reopt(label=label, energy_rise=energy_rise, energy_gap=3.2, dihedral_change=60.0)
+                self.assertIs(sched.species_dict[label].rotors_dict[0]['trsh_methods'][-1]['verified'], verified)
+                if verified:
+                    self.assertEqual(not_verified_causes(label, sched.output), list())
+                else:
+                    self.assertIn(f'ended {energy_rise:.2f} kJ/mol above the energy before the conformer change',
+                                  sched.output[label]['conformer_verified_cause'])
+
     def check_reopt_without_dihedral(self, label: str, energy_shift: float) -> tuple[Scheduler, dict]:
         """
         Judge a re-opt whose scanned dihedral cannot be compared (no geometry recorded before the change).
