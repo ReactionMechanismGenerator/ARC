@@ -2373,6 +2373,40 @@ H       1.27889520   -0.81548721   -0.12940984"""
         self.assertEqual(len(warnings), 1)
         self.assertIn(label, warnings[0])
 
+    def test_conformer_trsh_restart_submits_a_conf_sp_owed_after_a_kill(self):
+        """
+        Two troubleshooting-round conf_opt jobs end in one poll and the run is killed after the first one's conf_sp
+        is submitted. The restart file then holds conformer 2's conf_opt energy, which is not at the conformer sp
+        level. The restart submits conformer 2's conf_sp at the conformer sp level and clears that energy, so the
+        decision ranks conf_sp energies only.
+        """
+        label = 'methylamine'
+        overrides = dict(conformer_sp_level=Level(repr=default_levels_of_theory['sp']),
+                         job_types=dict(self.job_types1, conf_sp=True))
+        sched = self._conformer_trsh_live_scheduler(**overrides)
+        self._conformer_trsh_end_conformer_jobs(sched, [0.0, 10.0, 20.0])
+        with patch.object(Scheduler, 'check_max_simultaneous_jobs_limit'), patch.object(JobAdapter, 'execute'):
+            sched.determine_most_stable_conformer(label)
+        self.assertEqual(get_conformer_isomorphism_trsh_history(sched.output[label]['conformers']),
+                         ['conformer wb97xd/def2TZVP'])
+        self._conformer_trsh_end_conformer_jobs(sched, [None, -250100.0, -250200.0])
+        with patch.object(Scheduler, 'check_max_simultaneous_jobs_limit'), patch.object(JobAdapter, 'execute'):
+            sched.run_sp_job(label=label, conformer=1)
+        sched.save_restart_dict()
+        restarted = self._conformer_trsh_restart(sched, **overrides)
+        restarted.trsh_ess_jobs = True
+        self.assertEqual(restarted.running_jobs[label], ['conf_sp_1'])
+        self.assertEqual(restarted.species_dict[label].conformer_energies, [None, -250100.0, -250200.0])
+        with patch.object(Scheduler, 'check_max_simultaneous_jobs_limit'), patch.object(JobAdapter, 'execute'):
+            restarted.run_conformer_jobs(labels=[label])
+        conf_sp_jobs = restarted.job_dict[label]['conf_sp']
+        self.assertEqual(sorted(conf_sp_jobs), [1, 2])
+        self.assertEqual(conf_sp_jobs[2].level, restarted.conformer_sp_level)
+        self.assertIsNone(restarted.species_dict[label].conformer_energies[2])
+        self.assertEqual([(i, self._conformer_trsh_level(job.level))
+                          for i, job in sorted(restarted.job_dict[label].get('conf_opt', dict()).items())],
+                         [(0, 'wb97xd/def2tzvp')])
+
     def _conformer_trsh_negative_freq_replacement(self, sched):
         """
         Replace the species' conformers with the real ``troubleshoot_negative_freq``, which submits the new set at
