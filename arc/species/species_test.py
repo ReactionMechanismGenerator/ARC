@@ -1127,6 +1127,18 @@ H      -1.67091600   -1.35164600   -0.93286400"""
                 self.assertEqual(spc.mol.multiplicity, multiplicity, msg=smiles)
             self.assertTrue(dict_spc.mol.is_isomorphic(kwargs_spc.mol), msg=smiles)
 
+    def test_from_dict_reads_a_ts_charge_from_the_given_structure(self):
+        """Test that a charged TS dict with no charge or multiplicity agrees with the keyword constructor"""
+        xyz = """N      0.00000000    0.00000000    0.11476900
+                 H      0.00000000    0.93800000   -0.26800000
+                 H      0.81200000   -0.46900000   -0.26800000
+                 H     -0.81200000   -0.46900000   -0.26800000
+                 H      0.00000000    0.00000000    1.12000000"""
+        kwargs_ts = ARCSpecies(label='TS0', is_ts=True, smiles='[NH4+]', xyz=xyz)
+        dict_ts = ARCSpecies(species_dict={'label': 'TS0', 'is_ts': True, 'smiles': '[NH4+]', 'xyz': xyz})
+        self.assertEqual((kwargs_ts.charge, kwargs_ts.multiplicity), (1, 1))
+        self.assertEqual((dict_ts.charge, dict_ts.multiplicity), (kwargs_ts.charge, kwargs_ts.multiplicity))
+
     def test_from_dict(self):
         """Test Species.from_dict()"""
         species_dict = self.spc2.as_dict()
