@@ -161,7 +161,7 @@ UNREACHABLE_REFERENCE_MESSAGE = 'the restricted reference is not the ground stat
 
 MAX_S_SQUARED_DEVIATION = 0.1
 CONFORMER_ENERGY_TOLERANCE = 0.1
-CONFORMER_ENERGY_RISE_TOLERANCE = 1.0
+CONFORMER_ENERGY_RISE_TOLERANCE = 0.5
 """
 Energy tolerances in kJ/mol for judging a re-optimization after a conformer change.
 

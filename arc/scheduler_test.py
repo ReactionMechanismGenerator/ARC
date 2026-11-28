@@ -10487,15 +10487,15 @@ class TestChangeConformerReopt(unittest.TestCase):
     def test_check_change_conformer_reopt_energy_rise_at_an_unchanged_dihedral_is_not_verified(self):
         """
         A re-opt that ends higher than before the conformer change, below ``CONFORMER_ENERGY_RISE_TOLERANCE``, with an
-        unchanged dihedral, returned to the old conformer: a 0.5 kJ/mol rise with a 3.2 kJ/mol gap is not verified
+        unchanged dihedral, returned to the old conformer: a 0.3 kJ/mol rise with a 3.2 kJ/mol gap is not verified
         and flags the species. A 0.15 kJ/mol rise with a 60 deg dihedral change on a nearly free rotor (0.06 kJ/mol
         gap) reached a new geometry, is verified and leaves the species unflagged.
         """
-        sched = self.judge_reopt(label='cc_rise_small', energy_rise=0.5, energy_gap=3.2, dihedral_change=0.0)
+        sched = self.judge_reopt(label='cc_rise_small', energy_rise=0.3, energy_gap=3.2, dihedral_change=0.0)
         self.assertIs(sched.species_dict['cc_rise_small'].rotors_dict[0]['trsh_methods'][-1]['verified'], False)
         self.assertIs(sched.output['cc_rise_small']['conformer_verified'], False)
         self.assertIn('returned to the previous geometry', sched.output['cc_rise_small']['conformer_verified_cause'])
-        self.assertIn('energy change 0.50 kJ/mol, dihedral change 0.0 deg',
+        self.assertIn('energy change 0.30 kJ/mol, dihedral change 0.0 deg',
                       sched.output['cc_rise_small']['conformer_verified_cause'])
         self.assertTrue(not_verified_causes('cc_rise_small', sched.output))
         sched = self.judge_reopt(label='cc_rise_free_rotor', energy_rise=0.15, energy_gap=0.06, dihedral_change=60.0)
@@ -10504,12 +10504,12 @@ class TestChangeConformerReopt(unittest.TestCase):
         self.assertEqual(sched.output['cc_rise_free_rotor']['warnings'], '')
         self.assertEqual(not_verified_causes('cc_rise_free_rotor', sched.output), list())
 
-    def test_check_change_conformer_reopt_energy_rise_tolerance_is_1_kj_mol(self):
+    def test_check_change_conformer_reopt_energy_rise_tolerance_is_0_5_kj_mol(self):
         """
-        At a changed dihedral and a 3.2 kJ/mol gap, a 0.99 kJ/mol rise is verified, and a 1.01 kJ/mol rise is not
+        At a changed dihedral and a 3.2 kJ/mol gap, a 0.3 kJ/mol rise is verified, and a 0.7 kJ/mol rise is not
         verified and flags the species as higher than the geometry it replaced.
         """
-        for label, energy_rise, verified in [('cc_rise_099', 0.99, True), ('cc_rise_101', 1.01, False)]:
+        for label, energy_rise, verified in [('cc_rise_03', 0.3, True), ('cc_rise_07', 0.7, False)]:
             with self.subTest(energy_rise=energy_rise):
                 sched = self.judge_reopt(label=label, energy_rise=energy_rise, energy_gap=3.2, dihedral_change=60.0)
                 self.assertIs(sched.species_dict[label].rotors_dict[0]['trsh_methods'][-1]['verified'], verified)
