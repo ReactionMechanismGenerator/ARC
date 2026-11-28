@@ -7915,7 +7915,7 @@ H       1.27889520   -0.81548721   -0.22940984"""
         """
         A ``;`` list whose last command is the queue command is not warned about, whatever runs before it. A ``|`` or
         ``;`` inside quotes is part of an argument, not a pipe or a list. A list that ends with another command, a pipe,
-        and an OR-list are still warned about.
+        and an OR-list are still warned about, also after a ``#`` inside a word.
         """
         for command, warns in ((settings['check_status_command']['OGE'], False),
                                ('export SGE_ROOT=/opt/sge; /opt/sge/bin/lx24-amd64/qstat -u $USER', False),
@@ -7932,7 +7932,10 @@ H       1.27889520   -0.81548721   -0.22940984"""
                                ('module load slurm; squeue -u $USER; true', True),
                                ('squeue -u $USER || true', True),
                                ('squeue -u $USER || echo', True),
-                               ("squeue -u $USER -o '%i|%t' | tail -n +2", True)):
+                               ("squeue -u $USER -o '%i|%t' | tail -n +2", True),
+                               ("squeue -h -u $USER -o %i#%t | awk -F# '{print $1}'", True),
+                               ('squeue -u $USER -o %i#%t || true', True),
+                               ('squeue -u $USER -o %i#%t; true', True)):
             with self.subTest(command=command), \
                     patch.dict(settings['check_status_command'], {'OGE': command}), \
                     self.assertLogs('arc', level='WARNING') as logs:

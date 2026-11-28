@@ -208,8 +208,8 @@ def hidden_failure_forms(command: str) -> list[str]:
     is found when the last command of the ``;`` list does not run a queue command (``QUEUE_COMMANDS``, by base name,
     after any variable assignments), as in ``qstat -u $USER; true``. A list that ends with the queue command, as in
     ``module load slurm; squeue -u $USER``, exits with its status and is not found. A word that is only operator
-    characters in quotes, e.g., ``';'``, reads as an operator. A command that cannot be split, e.g., one with an
-    unbalanced quote, has no forms.
+    characters in quotes, e.g., ``';'``, reads as an operator. A ``#`` is read as part of a word, also where the
+    shell would start a comment. A command that cannot be split, e.g., one with an unbalanced quote, has no forms.
 
     Args:
         command (str): The queue status command.
@@ -219,6 +219,7 @@ def hidden_failure_forms(command: str) -> list[str]:
     """
     lexer = shlex.shlex(command, posix=True, punctuation_chars=SHELL_OPERATOR_CHARS)
     lexer.whitespace_split = True
+    lexer.commenters = ''
     try:
         tokens = list(lexer)
     except ValueError:
