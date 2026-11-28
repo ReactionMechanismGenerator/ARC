@@ -382,9 +382,11 @@ def get_calculator(calc_config: dict,
     """
     Initialize the ASE calculator based on settings.
 
-    UMA, MACE-OMol (``mace`` with an ``omol`` model), the Orb ``omol`` models and the AIMNet2 NSE models are given
-    the charge and multiplicity; the other AIMNet2 models take the charge only, and MACE-OFF and the other Orb
-    models take neither, so a charged or open-shell species raises ``ValueError`` on them, as one does on MOPAC.
+    UMA's ``omol`` task, MACE-OMol (``mace`` with an ``omol`` model), the Orb ``omol`` models and the AIMNet2 NSE
+    models are given the charge and multiplicity; the other AIMNet2 models take the charge only, and the other UMA
+    tasks, MACE-OFF and the other Orb models take neither, so a charged or open-shell species raises ``ValueError``
+    on them, as one does on MOPAC. Whether an AIMNet2 model is an NSE model is read from the loaded model
+    (``AIMNet2Calculator.is_nse``, aimnet 0.2), or, before aimnet 0.2, from the model's file or registry name.
     Minimum versions: mace-torch 0.3.14, orb-models 0.6.0, aimnet 0.1.
 
     Args:
@@ -427,6 +429,8 @@ def get_calculator(calc_config: dict,
         # the ase.Atoms via atoms.info in main(); they are not calculator kwargs.
         from fairchem.core import FAIRChemCalculator
         task = calc_config.get('task', 'omol')
+        if task != 'omol':
+            require_neutral_singlet(f'UMA task {task}', charge, multiplicity)
         system = (tuple(sorted(Counter(symbols or list()).items())), charge, multiplicity, task)
         try:
             predictor = load_uma_predictor(calc_config, cache=cache, hessian=hessian, system=system)
@@ -452,9 +456,6 @@ def get_calculator(calc_config: dict,
 
     elif name == 'aimnet2':
         model = calc_config.get('model', 'aimnet2nse')
-        if 'nse' not in model.lower() and multiplicity != 1:
-            raise ValueError(f'AIMNet2 model {model} does not take the multiplicity ({multiplicity}); '
-                             f'use an NSE model (e.g., aimnet2nse).')
         from aimnet.calculators.aimnet2ase import AIMNet2ASE
         device = calc_config.get('device', 'cpu')
         key = ('aimnet2', model, device)
@@ -464,6 +465,12 @@ def get_calculator(calc_config: dict,
             base = AIMNet2Calculator(model, device=device)
             if cache is not None:
                 cache[key] = base
+        is_nse = getattr(base, 'is_nse', None)
+        if not isinstance(is_nse, bool):
+            is_nse = 'nse' in os.path.basename(str(model)).lower()
+        if not is_nse and multiplicity != 1:
+            raise ValueError(f'AIMNet2 model {model} does not take the multiplicity ({multiplicity}); '
+                             f'use an NSE model (e.g., aimnet2nse).')
         return AIMNet2ASE(base, charge=charge, mult=multiplicity)
 
     from ase.calculators.calculator import get_calculator_class

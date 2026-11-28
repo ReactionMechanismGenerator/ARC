@@ -1395,21 +1395,61 @@ class TestASECalculators(unittest.TestCase):
                 get_calculator({'calculator': 'orb'})
 
     def test_aimnet2_calculators(self):
-        """AIMNet2 runs on the job's device, and only an NSE model takes a multiplicity"""
+        """
+        AIMNet2 runs on the job's device, and only an NSE model takes a multiplicity, as the loaded model reports it,
+        or as its name does for an aimnet that does not report it
+        """
         from arc.job.adapters.scripts.ase_script import get_calculator
-        base, ase_calculator = MagicMock(name='AIMNet2Calculator'), MagicMock(name='AIMNet2ASE')
+
+        def aimnet2_calculator(model, device):
+            """A stand-in AIMNet2Calculator, an NSE model if its name says so, or without is_nse for 'old_*'."""
+            base = SimpleNamespace(model=model, device=device)
+            if not os.path.basename(model).startswith('old_'):
+                base.is_nse = model in ('aimnet2nse', '/models/my_open_shell_model.pt')
+            return base
+
+        base, ase_calculator = MagicMock(side_effect=aimnet2_calculator), MagicMock(name='AIMNet2ASE')
         with patch.dict(sys.modules, self.modules(**{'aimnet.calculators': {'AIMNet2Calculator': base},
                                                      'aimnet.calculators.aimnet2ase': {'AIMNet2ASE': ase_calculator}})):
-            with self.assertRaises(ValueError):
-                get_calculator({'calculator': 'aimnet2', 'model': 'aimnet2'}, charge=0, multiplicity=2)
-            get_calculator({'calculator': 'aimnet2', 'model': 'aimnet2'}, charge=1, multiplicity=1)
-            base.assert_called_once_with('aimnet2', device='cpu')
+            for model, multiplicity, accepted in (('aimnet2', 2, False),
+                                                  ('aimnet2', 1, True),
+                                                  ('/models/ensemble/aimnet2_wb97m_d3_0.pt', 2, False),
+                                                  ('/models/license/aimnet2_0.pt', 2, False),
+                                                  ('/models/my_open_shell_model.pt', 2, True),
+                                                  ('/models/old_aimnet2nse_0.pt', 2, True),
+                                                  ('/models/nse/old_aimnet2_0.pt', 2, False)):
+                with self.subTest(model=model, multiplicity=multiplicity):
+                    ase_calculator.reset_mock()
+                    if accepted:
+                        get_calculator({'calculator': 'aimnet2', 'model': model}, charge=1, multiplicity=multiplicity)
+                        self.assertEqual(ase_calculator.call_args.kwargs, {'charge': 1, 'mult': multiplicity})
+                    else:
+                        with self.assertRaises(ValueError):
+                            get_calculator({'calculator': 'aimnet2', 'model': model}, multiplicity=multiplicity)
+                        ase_calculator.assert_not_called()
+            base.reset_mock()
             cache = dict()
             get_calculator({'calculator': 'aimnet2'}, charge=0, multiplicity=2, cache=cache)
             get_calculator({'calculator': 'aimnet2', 'device': 'cuda'}, cache=cache)
             get_calculator({'calculator': 'aimnet2'}, cache=cache)
-            self.assertEqual([c.kwargs['device'] for c in base.call_args_list[1:]], ['cpu', 'cuda'])
-            self.assertEqual(ase_calculator.call_args_list[1].kwargs, {'charge': 0, 'mult': 2})
+            self.assertEqual([c.kwargs['device'] for c in base.call_args_list], ['cpu', 'cuda'])
+
+    def test_a_uma_task_other_than_omol_is_neutral_closed_shell_only(self):
+        """UMA reads the charge and spin only on its omol task, so a charged or open-shell species is refused on others"""
+        from arc.job.adapters.scripts.ase_script import get_calculator
+        modules, _ = self.fake_fairchem(np.zeros((3, 3)))
+        with patch.dict(sys.modules, modules), \
+                patch('arc.job.adapters.scripts.ase_script.package_version', return_value='2.25.0'):
+            for task, charge, multiplicity, accepted in (('omol', 1, 2, True), ('omat', 0, 1, True),
+                                                         ('omat', 1, 1, False), ('oc20', 0, 2, False),
+                                                         ('omc', -1, 1, False), ('odac', 0, 3, False)):
+                with self.subTest(task=task, charge=charge, multiplicity=multiplicity):
+                    settings = {'calculator': 'uma', 'task': task}
+                    if accepted:
+                        self.assertEqual(get_calculator(settings, charge, multiplicity).task_name, task)
+                    else:
+                        with self.assertRaisesRegex(ValueError, f'UMA task {task}'):
+                            get_calculator(settings, charge, multiplicity)
 
     def test_fairchem_hessian_support(self):
         """Autograd Hessians need fairchem-core 2.17, and 2.18 to 2.21 give them only with vmap"""
