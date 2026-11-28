@@ -7913,7 +7913,8 @@ H       1.27889520   -0.81548721   -0.22940984"""
 
     def test_a_semicolon_list_that_ends_with_the_queue_command_is_not_warned_about(self):
         """
-        A ``;`` list whose last command is the queue command is not warned about, whatever runs before it. A ``|`` or
+        A ``;`` list whose last command is the queue command, also run through ``timeout``, ``env`` or ``ssh``, is not
+        warned about, whatever runs before it. A ``|`` or
         ``;`` inside quotes is part of an argument, not a pipe or a list. A list that ends with another command, a pipe,
         and an OR-list are still warned about, also after a ``#`` inside a word.
         """
@@ -7935,7 +7936,15 @@ H       1.27889520   -0.81548721   -0.22940984"""
                                ("squeue -u $USER -o '%i|%t' | tail -n +2", True),
                                ("squeue -h -u $USER -o %i#%t | awk -F# '{print $1}'", True),
                                ('squeue -u $USER -o %i#%t || true', True),
-                               ('squeue -u $USER -o %i#%t; true', True)):
+                               ('squeue -u $USER -o %i#%t; true', True),
+                               ('module load slurm; timeout 60 squeue -u $USER', False),
+                               ('module load slurm; timeout -s KILL 60 squeue -u $USER', False),
+                               ('module load slurm; env SLURM_CONF=/x squeue -u $USER', False),
+                               ('module load slurm; ssh login1 squeue -u $USER', False),
+                               ('module load slurm; ssh -p 2222 login1 squeue -u $USER', False),
+                               ("module load slurm; ssh login1 'squeue -u $USER'", False),
+                               ('module load slurm; timeout 60 true', True),
+                               ('module load slurm; ssh login1 true', True)):
             with self.subTest(command=command), \
                     patch.dict(settings['check_status_command'], {'OGE': command}), \
                     self.assertLogs('arc', level='WARNING') as logs:

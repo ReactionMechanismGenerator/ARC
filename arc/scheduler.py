@@ -175,6 +175,12 @@ HELD_BACK_JOB_ERROR = 'Job {job_name} was not submitted to {server}, whose queue
 SUBMIT, DEFER, REFUSE = 'submit', 'defer', 'refuse'
 QUEUE_COMMANDS = ('squeue', 'qstat', 'condor_q')
 SHELL_OPERATOR_CHARS = ';|&'
+QUEUE_COMMAND_WRAPPERS = {'env': ('-u', '-C', '-S', '--unset', '--chdir', '--split-string'),
+                          'timeout': ('-s', '-k', '--signal', '--kill-after'),
+                          'ssh': tuple(f'-{flag}' for flag in 'BbcDEeFIiJLlmOoPpQRSWw')}
+"""
+Commands that run another command and exit with its status, each with its options that take a separate value.
+"""
 
 STABILITY_ANALYSIS_ADAPTERS = {'gaussian', 'orca'}
 SYMMETRY_BREAKING_ADAPTERS = {'gaussian', 'orca'}
@@ -206,8 +212,9 @@ def hidden_failure_forms(command: str) -> list[str]:
     The command is split into words and operators as the shell splits it, so a ``|`` or ``;`` inside a quoted
     argument is part of that argument. A pipe (``|`` or ``|&``) and an OR-list (``||``) are found anywhere. A ``;``
     is found when the last command of the ``;`` list does not run a queue command (``QUEUE_COMMANDS``, by base name,
-    after any variable assignments), as in ``qstat -u $USER; true``. A list that ends with the queue command, as in
-    ``module load slurm; squeue -u $USER``, exits with its status and is not found. A word that is only operator
+    after any variable assignments and ``QUEUE_COMMAND_WRAPPERS``), as in ``qstat -u $USER; true``. A list that ends
+    with the queue command, as in ``module load slurm; squeue -u $USER`` or ``module load slurm; timeout 60 squeue``,
+    exits with its status and is not found. A word that is only operator
     characters in quotes, e.g., ``';'``, reads as an operator. A ``#`` is read as part of a word, also where the
     shell would start a comment. A command that cannot be split, e.g., one with an unbalanced quote, has no forms.
 
@@ -236,9 +243,33 @@ def hidden_failure_forms(command: str) -> list[str]:
         last = tokens[len(tokens) - tokens[::-1].index(';'):]
         words = list(itertools.takewhile(lambda token: token not in operators, last))
         words = list(itertools.dropwhile(lambda word: re.match(r'[A-Za-z_]\w*=', word), words))
+        words = unwrap_queue_command(words)
         if not words or os.path.basename(words[0]) not in QUEUE_COMMANDS:
             forms.append('a ";"')
     return forms
+
+
+def unwrap_queue_command(words: list[str]) -> list[str]:
+    """
+    Drop the ``QUEUE_COMMAND_WRAPPERS`` a command starts with, with their options and arguments: the duration of
+    ``timeout``, the variable assignments of ``env``, and the host of ``ssh``. A remote ``ssh`` command given as one
+    quoted word is split into its words.
+
+    Args:
+        words (list[str]): The words of a simple command.
+
+    Returns:
+        list[str]: The words of the command the wrappers run.
+    """
+    while words and os.path.basename(words[0]) in QUEUE_COMMAND_WRAPPERS:
+        wrapper, words = os.path.basename(words[0]), words[1:]
+        while words and (words[0].startswith('-') or wrapper == 'env' and re.match(r'[A-Za-z_]\w*=', words[0])):
+            words = words[2:] if words[0] in QUEUE_COMMAND_WRAPPERS[wrapper] else words[1:]
+        if wrapper in ('timeout', 'ssh'):
+            words = words[1:]
+        if wrapper == 'ssh' and len(words) == 1:
+            words = words[0].split()
+    return words
 
 
 def exception_summary_line(exception: BaseException, max_length: int = 300) -> str:
