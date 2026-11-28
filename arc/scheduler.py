@@ -4689,8 +4689,9 @@ class Scheduler(object):
         The same energy as before the change (or, without a comparable energy, the same scanned dihedral) means the
         lower conformer was not reached, and the species is flagged as not verified (see ``is_same_conformer``).
         The latest change (by ``change_index``) is judged, and its verdict closes every older pending change.
-        A dihedral that cannot be computed (collinear atoms) counts as not compared. Only a job of the type the
-        baseline energy came from (composite or opt) is compared; an opt troubleshooting a composite run is not.
+        A dihedral that cannot be computed (collinear atoms), or a non-finite energy, counts as not compared.
+        Only a job of the type the baseline energy came from (composite or opt) is compared; an opt troubleshooting
+        a composite run is not.
         The energies are not compared when the jobs ran at different effective levels (``job_level_signature``).
         Records written before this check existed (no ``'verified'`` key) are not re-judged.
         Without a job, the energy and level staged by ``stage_change_conformer_reopt`` are used.
@@ -4724,6 +4725,8 @@ class Scheduler(object):
         if record.get('pre_level') is not None and record['pre_level'] != new_level:
             new_e_elect = None
         d_energy = abs(new_e_elect - pre_e_elect) if new_e_elect is not None and pre_e_elect is not None else None
+        if d_energy is not None and not np.isfinite(d_energy):
+            d_energy = None
         if d_dihedral is None and (d_energy is None or d_energy < 0.1):
             logger.warning(f'Could not compare the re-optimized geometry of {label} with the one before the '
                            f'conformer change; its conformer stays unverified.')
