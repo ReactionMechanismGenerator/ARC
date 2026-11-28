@@ -580,6 +580,16 @@ H      -3.45360689    0.15275707   -0.76116277""")
                           dihedral_increment=10).execute_incore()
         self.assertEqual(len([tsg for tsg in rxn.ts_species.ts_guesses if tsg.success]), 2)
 
+    def test_heuristics_skips_successful_earlier_guess_without_coordinates(self):
+        """An earlier successful guess with no coordinates does not stop Heuristics from adding its guesses."""
+        rxn = ARCReaction(r_species=[self.h2, self.o], p_species=[self.h, self.oh])
+        rxn.ts_species = ARCSpecies(label='TS', is_ts=True, multiplicity=rxn.multiplicity, charge=rxn.charge)
+        rxn.ts_species.ts_guesses.append(TSGuess(method='RitS', index=0, success=True))
+        HeuristicsAdapter(job_type='tsg', reactions=[rxn], testing=True, project='test',
+                          project_directory=os.path.join(self.scratch_dir, 'heuristics'),
+                          dihedral_increment=10).execute_incore()
+        self.assertEqual(len([tsg for tsg in rxn.ts_species.ts_guesses if tsg.initial_xyz is not None]), 2)
+
     def test_heuristics_failed_guess_does_not_absorb_new_guess(self):
         """A failed earlier guess that kept its coordinates does not absorb a successful Heuristics guess."""
         rxn = ARCReaction(r_species=[self.h2, self.o], p_species=[self.h, self.oh])
