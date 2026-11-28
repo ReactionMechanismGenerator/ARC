@@ -5177,7 +5177,7 @@ class TestSchedulerIRCSpecies(unittest.TestCase):
         self.assertIs(kwargs['level_of_theory'], sched.opt_level)
 
     def test_flag_incomplete_ase_irc(self):
-        """An ASE IRC job that reports an incomplete path adds a warning to the TS's output"""
+        """An ASE IRC job that reports an incomplete path adds a warning to the TS's checks and status, once"""
         from arc.common import save_yaml_file
         from arc.scheduler import Scheduler
 
@@ -5194,9 +5194,37 @@ class TestSchedulerIRCSpecies(unittest.TestCase):
                     job = SimpleNamespace(job_adapter=adapter, local_path_to_output_file=path, irc_direction='reverse')
                     sched = MagicMock()
                     sched.output = {'TS0': {'warnings': ''}}
+                    sched.species_dict = {'TS0': SimpleNamespace(ts_checks={'warnings': ''})}
                     Scheduler.flag_incomplete_ase_irc(sched, 'TS0', job)
                     Scheduler.flag_incomplete_ase_irc(sched, 'TS0', job)
                     self.assertEqual(sched.output['TS0']['warnings'], expected)
+                    self.assertEqual(sched.species_dict['TS0'].ts_checks['warnings'], expected)
+
+    @patch('arc.scheduler.plotter.save_irc_traj_animation')
+    def test_an_incomplete_ase_irc_is_reported_in_output_yml(self, mock_animation):
+        """An ended ASE IRC job whose path is incomplete puts its warning in the TS's ts_checks in output.yml"""
+        from functools import partial
+        from arc.common import save_yaml_file
+        from arc.output import _ts_checks_to_dict
+        from arc.scheduler import Scheduler
+
+        xyz = str_to_xyz('H 0.0 0.0 0.0\nH 0.0 0.0 0.74')
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'output.yml')
+            save_yaml_file(path, {'irc_complete': False, 'warnings': ['the IRC stopped after 3 points']})
+            ts = ARCSpecies(label='TS0', is_ts=True, xyz=xyz, multiplicity=1, charge=0, compute_thermo=False)
+            job = SimpleNamespace(job_adapter='ase', local_path_to_output_file=path, irc_direction='forward',
+                                  species=[ts])
+            sched = MagicMock()
+            sched.flag_incomplete_ase_irc = partial(Scheduler.flag_incomplete_ase_irc, sched)
+            sched.add_label_to_unique_species_labels.side_effect = lambda label: label
+            sched.species_dict, sched.species_list = {'TS0': ts}, [ts]
+            sched.output = {'TS0': {'paths': {'irc': list()}, 'job_types': {'irc': False}, 'warnings': ''}}
+            sched.project_directory = tmp
+            with patch('arc.scheduler.parser.parse_geometry', return_value=xyz):
+                Scheduler.spawn_post_irc_jobs(sched, label='TS0', job=job)
+            self.assertIn('the forward ASE IRC path is incomplete or untrustworthy (the IRC stopped after 3 points)',
+                          _ts_checks_to_dict(ts)['warnings'])
 
 
 class TestSchedulerReactionChargeBalance(unittest.TestCase):

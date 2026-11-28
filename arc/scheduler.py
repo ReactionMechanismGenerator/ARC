@@ -19,7 +19,8 @@ from typing import TYPE_CHECKING
 
 import arc.parser.parser as parser
 from arc import plotter
-from arc.checks.common import get_conformer_job_name, get_i_from_job_name, is_conformer_job, sum_time_delta
+from arc.checks.common import (get_conformer_job_name, get_i_from_job_name, is_conformer_job, record_ts_check_warning,
+                               sum_time_delta)
 from arc.checks.ts import check_imaginary_frequencies, check_ts, check_irc_species_and_rxn
 from arc.common import (extremum_list,
                         get_angle_in_180_range,
@@ -4387,8 +4388,9 @@ class Scheduler(object):
 
     def flag_incomplete_ase_irc(self, label: str, job: JobAdapter):
         """
-        Add a warning to the TS's output if its ASE IRC job reports a path that is incomplete or not a
-        trustworthy IRC (``irc_complete: False`` in the job's output.yml).
+        Add a warning to the TS's checks (``ts_checks['warnings']``, written to output.yml) and to its status if its
+        ASE IRC job reports a path that is incomplete or not a trustworthy IRC (``irc_complete: False`` in the job's
+        output.yml).
 
         Args:
             label (str): The TS label.
@@ -4403,6 +4405,7 @@ class Scheduler(object):
         issues = '; '.join(results.get('warnings') or list()) or 'no details reported'
         message = f'the {direction + " " if direction else ""}ASE IRC path is incomplete or untrustworthy ({issues}); '
         logger.warning(f'TS {label}: {message}')
+        record_ts_check_warning(self.species_dict[label], message)
         if message not in self.output[label]['warnings']:
             self.output[label]['warnings'] += message
 
