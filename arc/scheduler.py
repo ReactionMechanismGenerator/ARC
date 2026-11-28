@@ -4636,8 +4636,10 @@ class Scheduler(object):
 
     def get_latest_geo_job_e_elect(self, label: str) -> tuple[float | None, str | None]:
         """
-        Get the electronic energy of the latest successful opt (or composite) job of a species, and its level.
-        After a restart, which restores no completed job, the values stored by ``record_geo_job_e_elect`` are used.
+        Get the electronic energy of the opt (or composite) job whose geometry is the species ``final_xyz``, and its
+        level. The values stored by ``record_geo_job_e_elect`` are used, an explicit ``None`` included. Without them
+        (output written before they existed), only the latest successful job is read; an older job's energy is never
+        used, since it belongs to an older geometry.
 
         Args:
             label (str): The species label.
@@ -4646,15 +4648,14 @@ class Scheduler(object):
             tuple[float | None, str | None]: The electronic energy in kJ/mol and the job's level signature
                 (see ``job_level_signature``), both ``None`` if no such job output is available.
         """
-        job_type = 'composite' if self.composite_method else 'opt'
-        energies = [(parse_job_e_elect(job), job_level_signature(job))
-                    for job in self.job_dict.get(label, dict()).get(job_type, dict()).values()
-                    if job.job_status[1]['status'] == 'done']
-        energies = [energy for energy in energies if energy[0] is not None]
-        if energies:
-            return energies[-1]
         entry = self.output.get(label) or dict()
-        return entry.get('geo_e_elect'), entry.get('geo_level')
+        if 'geo_e_elect' in entry:
+            return entry['geo_e_elect'], entry.get('geo_level')
+        job_type = 'composite' if self.composite_method else 'opt'
+        done_jobs = [job for job in self.job_dict.get(label, dict()).get(job_type, dict()).values()
+                     if job.job_status[1]['status'] == 'done']
+        e_elect = parse_job_e_elect(done_jobs[-1]) if done_jobs else None
+        return (e_elect, job_level_signature(done_jobs[-1])) if e_elect is not None else (None, None)
 
     def pending_conformer_changes(self, label: str) -> list[dict]:
         """
@@ -4703,8 +4704,10 @@ class Scheduler(object):
         record as not verified and flags the species, whatever the dihedral. A smaller rise at an unchanged dihedral
         also means the lower conformer was not reached.
         The latest change (by ``change_index``) is judged, and its verdict closes every older pending change.
-        A dihedral that cannot be computed (collinear atoms) counts as not compared. Only a job of the type the
-        baseline energy came from (composite or opt) is compared; an opt troubleshooting a composite run is not.
+        A dihedral that cannot be computed (collinear atoms), or a non-finite energy, counts as not compared. Without
+        a dihedral, the change stays pending unless a known energy decides (see ``is_same_conformer``).
+        Only a job of the type the baseline energy came from (composite or opt) is compared; an opt troubleshooting
+        a composite run is not.
         The energies are not compared when the jobs ran at different effective levels (``job_level_signature``).
         Records written before this check existed (no ``'verified'`` key) are not re-judged.
         Without a job, the energy and level staged by ``stage_change_conformer_reopt`` are used.
@@ -4738,13 +4741,16 @@ class Scheduler(object):
         if record.get('pre_level') is not None and record['pre_level'] != new_level:
             new_e_elect = None
         e_rise = new_e_elect - pre_e_elect if new_e_elect is not None and pre_e_elect is not None else None
+        if e_rise is not None and not np.isfinite(e_rise):
+            e_rise = None
         d_energy = abs(e_rise) if e_rise is not None else None
-        if d_dihedral is None and (d_energy is None or d_energy < CONFORMER_ENERGY_TOLERANCE):
+        energy_gap = record.get('energy_gap')
+        energy_decides = d_energy is not None and (energy_gap is None or energy_gap >= CONFORMER_ENERGY_TOLERANCE)
+        if d_dihedral is None and not energy_decides and (d_energy is None or d_energy < CONFORMER_ENERGY_TOLERANCE):
             logger.warning(f'Could not compare the re-optimized geometry of {label} with the one before the '
                            f'conformer change; its conformer stays unverified.')
             return
-        same_conformer = is_same_conformer(d_dihedral=d_dihedral, d_energy=d_energy,
-                                           energy_gap=record.get('energy_gap')) \
+        same_conformer = is_same_conformer(d_dihedral=d_dihedral, d_energy=d_energy, energy_gap=energy_gap) \
             or (e_rise is not None and e_rise > 0 and d_dihedral is not None and d_dihedral < 2.0)
         energy_rose = e_rise is not None and e_rise >= CONFORMER_ENERGY_RISE_TOLERANCE
         for method in pending:
@@ -4759,12 +4765,12 @@ class Scheduler(object):
                       f'{job_type} level; the geometry used is higher than the one it replaced.')
         elif same_conformer:
             energy_txt = f'energy change {d_energy:.2f} kJ/mol' if d_energy is not None else 'energy not compared'
+            dihedral_txt = f'dihedral change {d_dihedral:.1f} deg' if d_dihedral is not None else 'dihedral not compared'
             self.flag_conformer_not_verified(
                 label=label,
                 cause=f'Re-optimization of {label} from the lower conformer found by the scan of torsion '
                       f'{record["torsion"]} returned to the previous geometry or a symmetry-equivalent copy of it '
-                      f'({energy_txt}, dihedral change '
-                      f'{d_dihedral:.1f} deg); the conformer {format_energy_gap(record.get("energy_gap"))} '
+                      f'({energy_txt}, {dihedral_txt}); the conformer {format_energy_gap(energy_gap)} '
                       f'was not reached.')
 
     def flag_unresolved_lower_conformer(self,

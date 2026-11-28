@@ -10626,7 +10626,8 @@ class TestChangeConformerReopt(unittest.TestCase):
         self.assertEqual(sched.output['cc_causes']['conformer_verified_cause'], 'cause A. cause B.')
 
     def test_check_change_conformer_reopt_without_comparison_stays_pending(self):
-        """A re-opt that can be compared neither by energy nor by geometry is left pending, not verified."""
+        """A re-opt that can be compared neither by energy nor by geometry is left pending, not verified; with no
+        geometry to compare, a known unchanged energy decides and the change is not verified."""
         sched = self.make_sched('cc_nocomp')
         method = {'change conformer': None, 'pre_xyz': None, 'pre_e_elect': None, 'torsion': self.scan,
                   'energy_gap': 3.2, 'verified': None}
@@ -10642,8 +10643,8 @@ class TestChangeConformerReopt(unittest.TestCase):
         method['pre_e_elect'] = parser.parse_e_elect(log_file_path=self.nc3h7_log)
         sched.check_change_conformer_reopt(label='cc_nocomp', job=SimpleNamespace(
             job_type='opt', local_path_to_xyz=None, local_path_to_output_file=self.nc3h7_log))
-        self.assertIsNone(method['verified'])
-        self.assertIsNone(sched.output['cc_nocomp']['conformer_verified'])
+        self.assertIs(method['verified'], False)
+        self.assertIs(sched.output['cc_nocomp']['conformer_verified'], False)
 
     def test_is_same_conformer(self):
         """
@@ -10881,6 +10882,49 @@ class TestChangeConformerReopt(unittest.TestCase):
         self.assertIsNotNone(record['pre_e_elect'])
         self.assertEqual(sched.get_latest_geo_job_e_elect(label), (None, None))
 
+    def test_latest_geo_job_without_energy_does_not_fall_back_to_an_older_job(self):
+        """A latest opt with no parseable energy gives no baseline, not the energy of an older geometry."""
+        label = 'cc_stale_e'
+        sched = self.make_sched(label)
+        level = Level(repr=default_levels_of_theory['opt'])
+        old_job = self.geo_job('opt', 'opt_a1', level)
+        old_job.local_path_to_output_file = os.path.join(ARC_TESTING_PATH, 'opt', 'iC3H7.out')
+        latest_job = self.geo_job('opt', 'opt_a2', level)
+        latest_job.local_path_to_output_file = os.path.join(sched.project_directory, 'no_energy.out')
+        sched.job_dict[label]['opt'] = {'opt_a1': old_job, 'opt_a2': latest_job}
+        sched.record_geo_job_e_elect(label=label, job=latest_job)
+        self.assertEqual(sched.get_latest_geo_job_e_elect(label), (None, None))
+
+        pre_xyz = sched.species_dict[label].final_xyz
+        self.change_conformer(sched, label, self.new_xyz(sched, label))
+        record = sched.species_dict[label].rotors_dict[0]['trsh_methods'][-1]
+        sched.species_dict[label].final_xyz = pre_xyz
+        sched.check_change_conformer_reopt(label=label, job=self.geo_job('opt', 'opt_a3', level))
+        self.assertIsNot(record['verified'], True, 'a re-opt back to the same geometry was verified')
+
+    def test_latest_geo_job_e_elect_is_the_same_before_and_after_a_restart(self):
+        """With two done opts, the latest without a parseable energy, the energy of the current geometry is
+        ``None`` both before and after a restart, which restores no completed job."""
+        label = 'cc_restart_same'
+        sched = self.make_sched(label)
+        level = Level(repr=default_levels_of_theory['opt'])
+        old_job = self.geo_job('opt', 'opt_a1', level)
+        latest_job = self.geo_job('opt', 'opt_a2', level)
+        latest_job.local_path_to_output_file = os.path.join(sched.project_directory, 'no_energy.out')
+        sched.job_dict[label]['opt'] = {'opt_a1': old_job, 'opt_a2': latest_job}
+        sched.output[label]['geo_e_elect'], sched.output[label]['geo_level'] = None, None
+        before = sched.get_latest_geo_job_e_elect(label)
+        sched.job_dict[label]['opt'] = dict()
+        after = sched.get_latest_geo_job_e_elect(label)
+        self.assertEqual(before, (None, None))
+        self.assertEqual(after, before)
+        del sched.output[label]['geo_e_elect'], sched.output[label]['geo_level']
+        sched.job_dict[label]['opt'] = {'opt_a1': old_job, 'opt_a2': latest_job}
+        self.assertEqual(sched.get_latest_geo_job_e_elect(label), (None, None))
+        sched.job_dict[label]['opt'] = {'opt_a1': old_job}
+        self.assertAlmostEqual(sched.get_latest_geo_job_e_elect(label)[0],
+                               parser.parse_e_elect(log_file_path=self.nc3h7_log))
+
     def test_check_change_conformer_reopt_waits_for_the_baseline_job_type(self):
         """An opt that troubleshoots a composite run (or the reverse) is not compared with the other level's energy."""
         log = self.nc3h7_log
@@ -11042,22 +11086,56 @@ class TestChangeConformerReopt(unittest.TestCase):
         self.assertFalse(sched.output[label]['conformer_verified'])
         self.assertIn('3.20 kJ/mol lower', sched.output[label]['conformer_verified_cause'])
 
-    def test_check_change_conformer_reopt_collinear_dihedral_stays_pending(self):
-        """With a dihedral over collinear atoms (NaN), an unchanged energy keeps the record pending."""
-        sched = self.make_sched('cc_nan')
-        label = 'cc_nan'
+    def test_check_change_conformer_reopt_non_finite_energy_is_not_compared(self):
+        """A non-finite re-opt energy is treated as a missing one: with an unchanged dihedral the change is not
+        verified, and with an undefined dihedral too the record stays pending."""
+        collinear_xyz = str_to_xyz("""C 0.0 0.0 0.0
+                                      C 0.0 0.0 1.2
+                                      N 0.0 0.0 2.4
+                                      H 1.0 0.0 3.0""")
+        for e_elect in [None, np.nan, np.inf, -np.inf]:
+            for collinear in [False, True]:
+                if e_elect is None and collinear:
+                    continue
+                with self.subTest(e_elect=e_elect, collinear=collinear):
+                    label = f'cc_nonfinite_{e_elect}_{int(collinear)}'.replace('-', 'm')
+                    sched = self.make_sched(label)
+                    record, old_xyz, _ = self.pending_change(sched, label)
+                    if collinear:
+                        old_xyz = collinear_xyz
+                        record['pre_xyz'], record['torsion'] = collinear_xyz, [1, 2, 3, 4]
+                    record['pre_e_elect'] = parser.parse_e_elect(log_file_path=self.nc3h7_log)
+                    sched.species_dict[label].final_xyz = old_xyz
+                    with patch('arc.scheduler.parse_job_e_elect', return_value=e_elect):
+                        sched.check_change_conformer_reopt(label=label, job=self.geo_job(
+                            'opt', 'opt_a2', Level(repr=default_levels_of_theory['opt'])))
+                    if collinear:
+                        self.assertIsNone(record['verified'])
+                    else:
+                        self.assertIs(record['verified'], False)
+
+    def test_check_change_conformer_reopt_collinear_dihedral_lets_the_energy_decide(self):
+        """With a dihedral over collinear atoms (NaN), an unchanged energy marks the change not verified, as
+        ``is_same_conformer`` decides; for a nearly free rotor, where the dihedral decides, the record stays pending."""
         xyz = str_to_xyz("""C 0.0 0.0 0.0
                             C 0.0 0.0 1.2
                             N 0.0 0.0 2.4
                             H 1.0 0.0 3.0""")
-        sched.species_dict[label].final_xyz = xyz
-        method = {'change conformer': xyz, 'pre_xyz': xyz, 'torsion': [1, 2, 3, 4], 'energy_gap': 3.2,
-                  'pre_e_elect': parser.parse_e_elect(log_file_path=self.nc3h7_log), 'verified': None}
-        sched.species_dict[label].rotors_dict[0]['trsh_methods'] = [method]
-        sched.check_change_conformer_reopt(label=label, job=SimpleNamespace(
-            job_type='opt', local_path_to_xyz=None, local_path_to_output_file=self.nc3h7_log))
-        self.assertIsNone(method['verified'])
-        self.assertIsNone(sched.output[label]['conformer_verified'])
+        for energy_gap, verified in [(3.2, False), (0.05, None)]:
+            with self.subTest(energy_gap=energy_gap):
+                label = f'cc_nan_{int(energy_gap * 100)}'
+                sched = self.make_sched(label)
+                sched.species_dict[label].final_xyz = xyz
+                method = {'change conformer': xyz, 'pre_xyz': xyz, 'torsion': [1, 2, 3, 4], 'energy_gap': energy_gap,
+                          'pre_e_elect': parser.parse_e_elect(log_file_path=self.nc3h7_log), 'verified': None}
+                sched.species_dict[label].rotors_dict[0]['trsh_methods'] = [method]
+                sched.check_change_conformer_reopt(label=label, job=SimpleNamespace(
+                    job_type='opt', local_path_to_xyz=None, local_path_to_output_file=self.nc3h7_log))
+                self.assertIs(method['verified'], verified)
+                self.assertIs(sched.output[label]['conformer_verified'], verified)
+                if verified is False:
+                    self.assertIn('energy change 0.00 kJ/mol, dihedral not compared',
+                                  sched.output[label]['conformer_verified_cause'])
 
     def test_check_scan_job_change_conformer_rescans_the_rotor(self):
         """After a successful conformer change the triggering rotor keeps no scan path and is scanned again."""
