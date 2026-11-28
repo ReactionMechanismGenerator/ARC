@@ -7,6 +7,7 @@ This module contains unit tests of the arc.job.trsh module
 
 import numpy as np
 import os
+import re
 import shutil
 import tempfile
 import unittest
@@ -16,7 +17,10 @@ import arc.job.trsh as trsh
 from arc.common import ARC_TESTING_PATH, save_yaml_file
 from arc.exceptions import TrshError
 from arc.imports import settings
+from arc.job.adapters.gaussian import GaussianAdapter
+from arc.level import Level
 from arc.parser.parser import parse_1d_scan_energies, parse_geometry, parse_normal_mode_displacement
+from arc.species import ARCSpecies
 
 supported_ess = settings["supported_ess"]
 
@@ -1208,6 +1212,73 @@ class TestTrsh(unittest.TestCase):
             self.assertEqual(error, 'Optimization failed: boom')
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+class TestGaussianCartesianTrshRoute(unittest.TestCase):
+    """The Gaussian input written after troubleshooting carries opt=cartesian exactly when troubleshooting added it."""
+
+    @classmethod
+    def setUpClass(cls):
+        """Create a scratch project directory."""
+        cls.project_directory = tempfile.mkdtemp(prefix='test_GaussianCartesianTrshRoute_')
+        cls.addClassCleanup(shutil.rmtree, cls.project_directory, ignore_errors=True)
+
+    def troubleshoot_and_write(self, name: str, keywords: list[str], ess_trsh_methods: list[str]) -> tuple[list, list[str]]:
+        """
+        Troubleshoot a failed Gaussian opt job and return the opt options of the route the adapter writes for the rerun.
+
+        Args:
+            name (str): A unique name for the job directory.
+            keywords (list[str]): The error keywords of the failed job.
+            ess_trsh_methods (list[str]): The troubleshooting methods used so far.
+
+        Returns:
+            tuple[list, list[str]]: The troubleshooting methods after this round, and the options of ``opt=(...)``.
+        """
+        result = trsh.trsh_ess_job(label='ethanol', level_of_theory={'method': 'wb97xd', 'basis': 'def2-TZVP'},
+                                   server='server1', job_status={'keywords': keywords}, job_type='opt',
+                                   software='gaussian', fine=False, memory_gb=16, num_heavy_atoms=3, cpu_cores=8,
+                                   ess_trsh_methods=ess_trsh_methods)
+        ess_trsh_methods, trsh_keyword = result[1], result[7]
+        job = GaussianAdapter(execution_type='incore',
+                              job_type='opt',
+                              level=Level(method='wb97xd', basis='def2-TZVP'),
+                              ess_trsh_methods=ess_trsh_methods,
+                              args={'keyword': {}, 'block': {}, 'trsh': {'trsh': trsh_keyword}},
+                              project='test',
+                              project_directory=os.path.join(self.project_directory, name),
+                              species=[ARCSpecies(label='ethanol', smiles='CCO')],
+                              testing=True,
+                              )
+        job.write_input_file()
+        with open(os.path.join(job.local_path, 'input.gjf'), 'r') as f:
+            route = next(line for line in f if line.startswith('#'))
+        options = re.search(r'opt=\(([^)]*)\)', route).group(1)
+        return ess_trsh_methods, [option.strip().lower() for option in options.split(',')]
+
+    def test_cartesian_added_after_earlier_opt_methods_reaches_the_route(self):
+        """An internal coordinate error after maxcycle=200 and RFO gives a route with cartesian and both options."""
+        methods, options = self.troubleshoot_and_write('first', ['InternalCoordinateError'],
+                                                       ['opt=(maxcycle=200)', 'opt=(RFO)'])
+        self.assertIn('cartesian', methods)
+        for option in ['cartesian', 'maxcycle=200', 'rfo']:
+            self.assertIn(option, options)
+
+    def test_cartesian_kept_when_a_later_opt_method_is_added(self):
+        """A MaxOptCycles round after cartesian was added keeps cartesian next to the new GDIIS option."""
+        methods, options = self.troubleshoot_and_write('later', ['MaxOptCycles'],
+                                                       ['cartesian', 'opt=(maxcycle=200)', 'opt=(RFO)'])
+        self.assertIn('opt=(GDIIS)', methods)
+        self.assertIn('cartesian', options)
+        self.assertIn('gdiis', options)
+
+    def test_no_cartesian_without_an_internal_coordinate_error(self):
+        """Opt troubleshooting that never added cartesian does not write it."""
+        for name, ess_trsh_methods in [('none', []), ('maxcycle', ['opt=(maxcycle=200)']),
+                                       ('rfo', ['opt=(maxcycle=200)', 'opt=(RFO)'])]:
+            methods, options = self.troubleshoot_and_write(name, ['MaxOptCycles'], list(ess_trsh_methods))
+            self.assertNotIn('cartesian', methods)
+            self.assertNotIn('cartesian', options)
 
 
 class TestTrshJobOnServerConnections(unittest.TestCase):

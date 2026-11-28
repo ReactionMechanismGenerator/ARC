@@ -1999,6 +1999,8 @@ def trsh_keyword_opt_maxcycles(job_status, ess_trsh_methods, trsh_keyword, could
         if opt_list:
 
             filtered_methods = prioritize_opt_methods(opt_list)
+            if 'opt=(cartesian)' in trsh_keyword and 'cartesian' not in filtered_methods:
+                filtered_methods.append('cartesian')
 
             new_opt_keyword = 'opt=(' + ','.join(filtered_methods) + ')'
 
