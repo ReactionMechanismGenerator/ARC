@@ -1800,7 +1800,7 @@ def resolve_input_path(yml_path: str) -> str:
 def run_job(input_path: str,
             input_dict: dict | None = None,
             cache: dict | None = None,
-            evaluator: 'BatchedEvaluator | None' = None,
+            evaluator: BatchedEvaluator | None = None,
             ticket: str | None = None,
             ) -> dict:
     """

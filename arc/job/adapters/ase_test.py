@@ -1138,6 +1138,26 @@ class TestASEAdapter(unittest.TestCase):
         self.assert_scan_reaches_its_dihedrals(result, torsion, start, 60.0)
         self.assertEqual(evaluator._clients, 0)
 
+    def test_a_ts_scan_keeps_the_converged_point_of_either_walk(self):
+        """
+        At a grid point where one walk of a TS scan did not converge, at a lower energy, the other walk's converged
+        point is kept, while a scan of a minimum keeps the lower energy
+        """
+        atoms, _, _ = self.toy_ts()
+        walks = {+1: ([0.0, 0.5, 2.0, 1.5, 0.0], [0.0, 1.0, 0.0, 0.0, 0.0]),
+                 -1: ([0.0, 1.6, 2.1, 1.0, 0.0], [0.0] * 5)}
+
+        def walk(atoms, torsion, step_deg, nsteps, top, fmax, steps, direction, optimizer, **kwargs):
+            """A walk with the energies and residual forces of ``walks``."""
+            energies, residuals = walks[direction]
+            return energies, residuals, [(direction, n) for n in range(nsteps + 1)]
+
+        for saddle, energy, coords in ((True, 1.0, (-1, 3)), (False, 0.5, (1, 1))):
+            with self.subTest(saddle=saddle), patch('arc.job.adapters.scripts.ase_script._scan_walk', walk):
+                result = relaxed_torsion_scan(atoms, [3, 0, 1, 5], step_deg=90.0, nsteps=4, saddle=saddle)
+                self.assertEqual(result['energies'][1], energy)
+                self.assertEqual(result['scan_coords'][1], coords)
+
     def test_a_failed_round_reaches_every_walk(self):
         """An error raised while a round is evaluated, even by the GPU memory release, ends every walk of the round"""
         for evaluate, release in ((MagicMock(side_effect=ValueError('bad batch')), None),
@@ -1156,7 +1176,7 @@ class TestASEAdapter(unittest.TestCase):
                     finally:
                         evaluator.leave()
 
-                threads = [threading.Thread(target=walk) for _ in range(2)]
+                threads = [threading.Thread(target=walk, daemon=True) for _ in range(2)]
                 for thread in threads:
                     thread.start()
                 for thread in threads:
@@ -1185,7 +1205,7 @@ class TestASEAdapter(unittest.TestCase):
                 outcome['error'] = exc
 
         with patch.object(ThreadPoolExecutor, 'submit', submit_once):
-            thread = threading.Thread(target=scan)
+            thread = threading.Thread(target=scan, daemon=True)
             thread.start()
             thread.join(timeout=60)
         self.assertFalse(thread.is_alive())
@@ -1246,7 +1266,9 @@ class TestASEAdapter(unittest.TestCase):
         coords_f = [('f', n) for n in range(nsteps + 1)]
         coords_b = [('b', n) for n in range(nsteps + 1)]
         merged, _, _, coords = merge_scan_branches(e_f, e_b, nsteps, coords_f, coords_b)
-        self.assertEqual(coords[1], ('f', 1))
+        self.assertEqual(coords[1], ('f', 1))  # forward won here (1.0 < 3.0)
+        self.assertEqual(coords[2], ('b', 2))  # backward won here (2.0 < 9.0)
+        self.assertEqual(coords[3], ('b', 1))  # backward index 1 folds onto grid point 3
         merged, _, _, coords = merge_scan_branches(e_f, e_b, nsteps, coords_f, coords_b,
                                                    converged_f=[True, False, True, True, True],
                                                    converged_b=[True] * 5)
@@ -1254,9 +1276,7 @@ class TestASEAdapter(unittest.TestCase):
         self.assertEqual(coords[1], ('b', 3))
         merged, _, _, _ = merge_scan_branches(e_f, e_b, nsteps, converged_f=[True, False, True, True, True],
                                               converged_b=[True, True, True, False, True])
-        self.assertEqual(merged[1], 1.0)  # forward won here (1.0 < 3.0)
-        self.assertEqual(coords[2], ('b', 2))  # backward won here (2.0 < 9.0)
-        self.assertEqual(coords[3], ('b', 1))  # backward index 1 folds onto grid point 3
+        self.assertEqual(merged[1], 1.0)
 
     def test_scan_coords_are_parseable(self):
         """Test that the relaxed scan geometries round-trip through ARC's YAML coords parser"""
@@ -1370,6 +1390,7 @@ class TestASEWorker(unittest.TestCase):
 
     def test_scans_run_together_share_each_force_call(self):
         """The walks of scans run as a group all reach the calculator together, and each scan finishes its ticket"""
+        from arc.job.adapters.scripts import ase_script
         group = list()
         for name in ('scan_1', 'scan_2'):
             submit_ticket(self.spool, self.write_scan(name), label=name)
@@ -1396,6 +1417,7 @@ class TestASEWorker(unittest.TestCase):
 
     def test_serve_groups_scans_and_runs_other_jobs_alone(self):
         """A worker that claims a groupable scan also claims the other queued scans with its key"""
+        from arc.job.adapters.scripts import ase_script
         for name in ('scan_1', 'scan_2'):
             submit_ticket(self.spool, self.write_scan(name), label=name)
         submit_ticket(self.spool, self.write_job('sp_1'), label='sp_1')

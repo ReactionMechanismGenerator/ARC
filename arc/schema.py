@@ -200,6 +200,7 @@ class Species(BaseModel):
     rxn_index: StrictInt | None = None
     rxn_label: str | None = None
     rxn_zone_atom_indices: list | None = None
+    scan_partial_bonds: list | None = None
     scf_references: dict | None = None
     smiles: str | None = None
     stability_analysis_ran: Flag = False

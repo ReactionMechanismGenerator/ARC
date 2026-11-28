@@ -682,6 +682,15 @@ class TestSpecies(unittest.TestCase):
         self.assertEqual(validated.stability_pending_opt_job, 'opt_a1234')
         self.assertIs(validated.stability_reoptimized, True)
 
+    def test_a_restart_ts_carrying_its_scan_partial_bonds_is_accepted(self):
+        """A restart dict of a TS whose rotor scans recorded its partial bonds validates, and keeps them"""
+        ts = ARCSpecies(label='TS0', is_ts=True, xyz='O 0 0 0\nH 0 0 1\nH 0 1 0')
+        ts.scan_partial_bonds = [[1, 2], [2, 3]]
+        restart_dict = yaml.safe_load(yaml.dump({'project': 'p', 'species': [ts.as_dict()]}))
+        validated = validate_input_dict(restart_dict)
+        self.assertEqual(validated['species'][0]['scan_partial_bonds'], [[1, 2], [2, 3]])
+        self.assertEqual(ARCSpecies(species_dict=validated['species'][0]).scan_partial_bonds, [[1, 2], [2, 3]])
+
     def test_a_species_with_only_a_cheap_conformer_is_rejected(self):
         """Test that a cheap_conformer alone is not accepted as a structure specification.
 
@@ -915,6 +924,7 @@ class TestSchemaDrift(unittest.TestCase):
         spc.stability_pending_opt_job = 'opt_a1234'
         spc.stability_reoptimized = True
         ts = ARCSpecies(label='TS0', is_ts=True, xyz='O 0 0 0\nH 0 0 1\nH 0 1 0')
+        ts.scan_partial_bonds = [[1, 2]]
         emitted_keys = set(spc.as_dict().keys()) | set(ts.as_dict().keys())
         self.assertTrue(emitted_keys.issubset(set(Species.model_fields)),
                         (f'ARC writes a species key the schema does not model — add it to arc/schema.py or '
