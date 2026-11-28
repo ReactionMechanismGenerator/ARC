@@ -31,7 +31,6 @@ from arc.job.adapters.ase_adapter import ASEAdapter, active_worker_tickets, serv
 from arc.job.trsh import determine_ess_status
 from arc.parser.parser import parse_1d_scan_coords, parse_1d_scan_energies
 from arc.species.species import ARCSpecies
-from arc.job.adapters.scripts import ase_script
 from arc.job.adapters.scripts.ase_script import (ImageCalculator,
                                                  apply_constraints,
                                                  claim_ticket,
@@ -1445,6 +1444,33 @@ class TestASEWorker(unittest.TestCase):
             kept, warning = relax_endpoint(image, attach_stretched, log, bonds=[(0, 1)])
             self.assertIn('broke', warning)
             np.testing.assert_allclose(kept.get_positions(), image.get_positions())
+
+    def test_each_fragment_of_an_endpoint_is_relaxed_with_its_own_charge_and_spin(self):
+        """A two-molecule endpoint's fragments are relaxed with their own charge and spin, not the whole system's"""
+        seen = set()
+
+        class RecordingCalculator(PairCalculator):
+            """A PairCalculator that records the size, charge and spin of every system it computes."""
+
+            def calculate(self, atoms=None, properties=('energy',), system_changes=all_changes):
+                super().calculate(atoms, properties, system_changes)
+                seen.add((len(self.atoms), self.atoms.info.get('charge'), self.atoms.info.get('spin')))
+
+        image = Atoms('H5', positions=[(0.0, 0.0, 0.0), (1.3, 0.0, 0.0), (4.3, 0.0, 0.0), (5.6, 0.0, 0.0),
+                                       (6.9, 0.0, 0.0)], tags=[1, 2, 3, 4, 5])
+        image.info.update({'charge': 1, 'spin': 2})
+        calc = RecordingCalculator({(1, 2): ('harmonic', 1.0, 10.0), (3, 4): ('harmonic', 1.0, 10.0),
+                                    (4, 5): ('harmonic', 1.0, 10.0)})
+
+        def attach(images):
+            for each in images:
+                each.calc = ImageCalculator(calc, dict())
+
+        fragments = [{'atoms': [0, 1], 'charge': 0, 'multiplicity': 1},
+                     {'atoms': [2, 3, 4], 'charge': 1, 'multiplicity': 2}]
+        with tempfile.TemporaryDirectory() as job_dir:
+            relax_endpoint(image, attach, os.path.join(job_dir, 'relax.log'), fragments=fragments)
+        self.assertEqual({entry for entry in seen if entry[0] < 5}, {(2, 0, 1), (3, 1, 2)})
 
 
 class PairCalculator(Calculator):

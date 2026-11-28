@@ -28,7 +28,7 @@ from arc.job.factory import register_job_adapter
 from arc.level import Level
 from arc.species import ARCSpecies
 from arc.species.converter import sort_xyz_using_indices
-from arc.species.vectors import calculate_angle, get_angle, unit_vector
+from arc.species.vectors import calculate_angle, calculate_distance, get_angle, unit_vector
 
 if TYPE_CHECKING:
     from arc.reaction import ARCReaction
@@ -134,28 +134,44 @@ def place_fragments(joined: np.ndarray, separated: np.ndarray, fragments: list[l
     return coords
 
 
-def fold_is_sound(xyz: dict, folded: dict, species: ARCSpecies) -> bool:
+def fold_is_sound(xyz: dict,
+                  folded: dict,
+                  species: ARCSpecies,
+                  forming: list[tuple[int, int]] | None = None,
+                  ) -> bool:
     """
     Whether a folded geometry is still the same molecule at sensible distances: every bond of ``species`` keeps its
     length to 0.05 A and every bond angle to 2 degrees, and no two atoms it does not bond, at least three bonds apart,
-    are closer than 1.6 A (either is H) or 2.2 A (two heavy atoms).
+    are closer than 1.6 A (either is H) or 2.2 A (two heavy atoms), except the atoms of a bond the fold forms, which
+    it brings together.
+
+    Args:
+        xyz (dict): The geometry before the fold.
+        folded (dict): The folded geometry.
+        species (ARCSpecies): The species, whose bonds are kept.
+        forming (list[tuple[int, int]], optional): The bonds the fold forms.
+
+    Returns:
+        bool: Whether the folded geometry is sound.
     """
-    before, after = np.array(xyz['coords'], dtype=float), np.array(folded['coords'], dtype=float)
+    before = np.asarray(xyz['coords'], dtype=float).tolist()
+    after = np.asarray(folded['coords'], dtype=float).tolist()
     symbols = xyz['symbols']
+    exempt = {frozenset(bond) for bond in forming or list()}
     adjacency = {i: {species.mol.atoms.index(n) for n in atom.edges} for i, atom in enumerate(species.mol.atoms)}
     for i, neighbors in adjacency.items():
         for j in neighbors:
-            if abs(np.linalg.norm(after[i] - after[j]) - np.linalg.norm(before[i] - before[j])) > 0.05:
+            if abs(calculate_distance(after, [i, j]) - calculate_distance(before, [i, j])) > 0.05:
                 return False
         for j in neighbors:
             for k in neighbors:
-                if j < k and abs(calculate_angle(before.tolist(), [j, i, k])
-                                 - calculate_angle(after.tolist(), [j, i, k])) > 2.0:
+                if j < k and abs(calculate_angle(before, [j, i, k]) - calculate_angle(after, [j, i, k])) > 2.0:
                     return False
     for i in range(len(symbols)):
         near = set(adjacency[i]) | {k for j in adjacency[i] for k in adjacency[j]}
         for j in range(i + 1, len(symbols)):
-            if j not in near and np.linalg.norm(after[i] - after[j]) < (1.6 if 'H' in (symbols[i], symbols[j]) else 2.2):
+            if j not in near and frozenset((i, j)) not in exempt \
+                    and calculate_distance(after, [i, j]) < (1.6 if 'H' in (symbols[i], symbols[j]) else 2.2):
                 return False
     return True
 
@@ -174,7 +190,7 @@ def near_attack(xyz: dict, species: ARCSpecies, forming: list[tuple[int, int]]) 
     except Exception as e:
         logger.debug(f'No near-attack conformation for {species.label}: {e}')
         return xyz
-    return folded if fold_is_sound(xyz, folded, species) else xyz
+    return folded if fold_is_sound(xyz, folded, species, forming) else xyz
 
 
 def h_transfers(reaction: 'ARCReaction', formed: list[tuple[int, int]], broken: list[tuple[int, int]],
@@ -392,8 +408,9 @@ def resolve_level(level: Level | None) -> Level:
 class ASENEBAdapter(ASEAdapter):
     """
     A class for TS guesses from an ASE nudged elastic band. Takes the same arguments as :class:`ASEAdapter`, and needs
-    ``reactions`` (one reaction). A reaction without a TS species gets a placeholder one, which the job runs for and
-    which receives its guesses. The level's args are merged under those given explicitly.
+    ``reactions`` (one reaction). A reaction without a TS species gets a placeholder one, with no geometry and the
+    number of atoms of its reactants, as the Scheduler makes it, which the job runs for and which receives its
+    guesses. The level's args are merged under those given explicitly.
     """
 
     def __init__(self,
@@ -416,7 +433,8 @@ class ASENEBAdapter(ASEAdapter):
         if reaction.ts_species is None:
             reaction.ts_species = ARCSpecies(label=reaction.ts_label or f'{reaction.label}_TS', is_ts=True,
                                              charge=reaction.charge, multiplicity=reaction.multiplicity,
-                                             xyz=reaction.r_species[0].get_xyz())
+                                             compute_thermo=False)
+            reaction.ts_species.number_of_atoms = sum(spc.number_of_atoms for spc in reaction.r_species)
         args = dict(args or dict())
         for key, value in (level.get_args() if level.args else dict()).items():
             args[key] = {**value, **(args.get(key) or dict())} if isinstance(value, dict) else args.get(key, value)

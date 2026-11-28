@@ -17,9 +17,12 @@ from arc.exceptions import DependencyError
 from arc.job.adapters.ts.ase_neb import (ASENEBAdapter,
                                          FRAGMENT_SEPARATION,
                                          candidate_endpoints,
+                                         endpoint_structure,
+                                         fold_is_sound,
                                          h_transfers,
                                          moved_h_product,
                                          kabsch_align,
+                                         near_attack,
                                          neb_endpoints,
                                          resolve_level,
                                          side_fragments,
@@ -147,6 +150,62 @@ class TestASENEB(unittest.TestCase):
         self.assertLessEqual(folded, unfolded + 1e-6)
         self.assertLess(folded, 3.0)
         self.assertEqual(r_xyz['symbols'], p_xyz['symbols'])
+
+    def test_a_peroxy_15_h_shift_keeps_its_fold(self):
+        """
+        RO2 -> QOOH 1,5-H shifts (6-membered TSs) keep the fold that brings the migrating H to its acceptor O, at about
+        the forming O-H distance of the TS, closer than the contact distance the fold otherwise keeps between atoms
+        """
+        for reactant, product in (('CCCO[O]', '[CH2]CCOO'), ('CCCCO[O]', 'C[CH]CCOO'), ('CC(C)CO[O]', '[CH2]C(C)COO')):
+            with self.subTest(reactant=reactant):
+                rxn = ARCReaction(r_species=[ARCSpecies(label='RO2', smiles=reactant)],
+                                  p_species=[ARCSpecies(label='QOOH', smiles=product)])
+                formed, _ = rxn.get_formed_and_broken_bonds()
+                xyz = rxn.r_species[0].get_xyz()
+                folded = near_attack(xyz, rxn.r_species[0], formed)
+                (i, j), = formed
+                self.assertNotEqual(folded, xyz)
+                self.assertLess(np.linalg.norm(np.array(folded['coords'][i]) - np.array(folded['coords'][j])), 1.6)
+                self.assertFalse(fold_is_sound(xyz, folded, rxn.r_species[0]))
+                self.assertTrue(fold_is_sound(xyz, folded, rxn.r_species[0], formed))
+
+    def test_a_fold_that_bends_a_bond_angle_is_not_used(self):
+        """
+        The fold of a cyclohexylperoxy 1,5-H shift from a ring C-H changes ring bond angles by more than 2 degrees, so
+        the reactant endpoint stays unfolded, although its bond lengths and contacts are sound
+        """
+        spc = ARCSpecies(label='cC6H11O2', smiles='[O]OC1CCCCC1')
+        mol, xyz = spc.mol, spc.get_xyz()
+        index = {atom: i for i, atom in enumerate(mol.atoms)}
+        radical = next(i for i, atom in enumerate(mol.atoms) if atom.radical_electrons)
+        attachment = next(i for i, atom in enumerate(mol.atoms) if atom.is_carbon() and mol.is_atom_in_cycle(atom)
+                          and any(not mol.is_atom_in_cycle(n) for n in atom.edges if not n.is_hydrogen()))
+        donor = next(index[n] for n in mol.atoms[attachment].edges if n.is_carbon() and mol.is_atom_in_cycle(n))
+        h_atom = next(index[n] for n in mol.atoms[donor].edges if n.is_hydrogen())
+        self.assertEqual(near_attack(xyz, spc, [(radical, h_atom)]), xyz)
+
+    def test_the_fragments_of_a_two_molecule_endpoint_keep_their_charge_and_multiplicity(self):
+        """C2H5 -> C2H4 + H: the product endpoint's fragments are C2H4 (singlet) and H (doublet)"""
+        fragments = endpoint_structure(self.dissociation, well=1)['fragments']
+        p_xyz = neb_endpoints(self.dissociation)[1]
+        by_formula = {''.join(sorted(p_xyz['symbols'][i] for i in f['atoms'])): (f['charge'], f['multiplicity'])
+                      for f in fragments}
+        self.assertEqual(by_formula, {'CCHHHH': (0, 1), 'H': (0, 2)})
+        self.assertEqual(endpoint_structure(self.dissociation, well=0).keys(), {'bonds'})
+
+    def test_a_reaction_without_a_ts_species_gets_one_of_all_its_atoms(self):
+        """A reaction given without a TS species gets a placeholder of all its reactants' atoms"""
+        for reactants, product, n_atoms in ((('C=C', '[H]'), 'C[CH2]', 7), (('[CH3]', 'C=C'), 'CC[CH2]', 10)):
+            with self.subTest(reactants=reactants):
+                rxn = ARCReaction(r_species=[ARCSpecies(label=f'R{i}', smiles=smiles)
+                                             for i, smiles in enumerate(reactants)],
+                                  p_species=[ARCSpecies(label='P', smiles=product)])
+                ASENEBAdapter(execution_type='incore', job_type='tsg', project='test_ase_neb',
+                              project_directory=os.path.join(self.project_directory, 'test_ase_neb_placeholder'),
+                              reactions=[rxn], level=self.uma, tsg=0, testing=True)
+                self.assertTrue(rxn.ts_species.is_ts)
+                self.assertEqual(rxn.ts_species.number_of_atoms, n_atoms)
+                self.assertEqual(rxn.ts_species.multiplicity, 2)
 
     def test_candidate_endpoints(self):
         """Several atom maps give distinct bands, shortest first, and the reaction keeps its own map."""
