@@ -10490,7 +10490,8 @@ class TestChangeConformerReopt(unittest.TestCase):
         self.assertEqual(sched.output['cc_causes']['conformer_verified_cause'], 'cause A. cause B.')
 
     def test_check_change_conformer_reopt_without_comparison_stays_pending(self):
-        """A re-opt that can be compared neither by energy nor by geometry is left pending, not verified."""
+        """A re-opt that can be compared neither by energy nor by geometry is left pending, not verified; with no
+        geometry to compare, a known unchanged energy decides and the change is not verified."""
         sched = self.make_sched('cc_nocomp')
         method = {'change conformer': None, 'pre_xyz': None, 'pre_e_elect': None, 'torsion': self.scan,
                   'energy_gap': 3.2, 'verified': None}
@@ -10506,8 +10507,8 @@ class TestChangeConformerReopt(unittest.TestCase):
         method['pre_e_elect'] = parser.parse_e_elect(log_file_path=self.nc3h7_log)
         sched.check_change_conformer_reopt(label='cc_nocomp', job=SimpleNamespace(
             job_type='opt', local_path_to_xyz=None, local_path_to_output_file=self.nc3h7_log))
-        self.assertIsNone(method['verified'])
-        self.assertIsNone(sched.output['cc_nocomp']['conformer_verified'])
+        self.assertIs(method['verified'], False)
+        self.assertIs(sched.output['cc_nocomp']['conformer_verified'], False)
 
     def test_is_same_conformer(self):
         """
@@ -10935,22 +10936,28 @@ class TestChangeConformerReopt(unittest.TestCase):
                     else:
                         self.assertIs(record['verified'], False)
 
-    def test_check_change_conformer_reopt_collinear_dihedral_stays_pending(self):
-        """With a dihedral over collinear atoms (NaN), an unchanged energy keeps the record pending."""
-        sched = self.make_sched('cc_nan')
-        label = 'cc_nan'
+    def test_check_change_conformer_reopt_collinear_dihedral_lets_the_energy_decide(self):
+        """With a dihedral over collinear atoms (NaN), an unchanged energy marks the change not verified, as
+        ``is_same_conformer`` decides; for a nearly free rotor, where the dihedral decides, the record stays pending."""
         xyz = str_to_xyz("""C 0.0 0.0 0.0
                             C 0.0 0.0 1.2
                             N 0.0 0.0 2.4
                             H 1.0 0.0 3.0""")
-        sched.species_dict[label].final_xyz = xyz
-        method = {'change conformer': xyz, 'pre_xyz': xyz, 'torsion': [1, 2, 3, 4], 'energy_gap': 3.2,
-                  'pre_e_elect': parser.parse_e_elect(log_file_path=self.nc3h7_log), 'verified': None}
-        sched.species_dict[label].rotors_dict[0]['trsh_methods'] = [method]
-        sched.check_change_conformer_reopt(label=label, job=SimpleNamespace(
-            job_type='opt', local_path_to_xyz=None, local_path_to_output_file=self.nc3h7_log))
-        self.assertIsNone(method['verified'])
-        self.assertIsNone(sched.output[label]['conformer_verified'])
+        for energy_gap, verified in [(3.2, False), (0.05, None)]:
+            with self.subTest(energy_gap=energy_gap):
+                label = f'cc_nan_{int(energy_gap * 100)}'
+                sched = self.make_sched(label)
+                sched.species_dict[label].final_xyz = xyz
+                method = {'change conformer': xyz, 'pre_xyz': xyz, 'torsion': [1, 2, 3, 4], 'energy_gap': energy_gap,
+                          'pre_e_elect': parser.parse_e_elect(log_file_path=self.nc3h7_log), 'verified': None}
+                sched.species_dict[label].rotors_dict[0]['trsh_methods'] = [method]
+                sched.check_change_conformer_reopt(label=label, job=SimpleNamespace(
+                    job_type='opt', local_path_to_xyz=None, local_path_to_output_file=self.nc3h7_log))
+                self.assertIs(method['verified'], verified)
+                self.assertIs(sched.output[label]['conformer_verified'], verified)
+                if verified is False:
+                    self.assertIn('energy change 0.00 kJ/mol, dihedral not compared',
+                                  sched.output[label]['conformer_verified_cause'])
 
     def test_check_scan_job_change_conformer_rescans_the_rotor(self):
         """After a successful conformer change the triggering rotor keeps no scan path and is scanned again."""

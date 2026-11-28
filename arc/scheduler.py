@@ -4689,7 +4689,8 @@ class Scheduler(object):
         The same energy as before the change (or, without a comparable energy, the same scanned dihedral) means the
         lower conformer was not reached, and the species is flagged as not verified (see ``is_same_conformer``).
         The latest change (by ``change_index``) is judged, and its verdict closes every older pending change.
-        A dihedral that cannot be computed (collinear atoms), or a non-finite energy, counts as not compared.
+        A dihedral that cannot be computed (collinear atoms), or a non-finite energy, counts as not compared. Without
+        a dihedral, the change stays pending unless a known energy decides (see ``is_same_conformer``).
         Only a job of the type the baseline energy came from (composite or opt) is compared; an opt troubleshooting
         a composite run is not.
         The energies are not compared when the jobs ran at different effective levels (``job_level_signature``).
@@ -4727,22 +4728,23 @@ class Scheduler(object):
         d_energy = abs(new_e_elect - pre_e_elect) if new_e_elect is not None and pre_e_elect is not None else None
         if d_energy is not None and not np.isfinite(d_energy):
             d_energy = None
-        if d_dihedral is None and (d_energy is None or d_energy < 0.1):
+        energy_gap = record.get('energy_gap')
+        energy_decides = d_energy is not None and (energy_gap is None or energy_gap >= 0.1)
+        if d_dihedral is None and not energy_decides and (d_energy is None or d_energy < 0.1):
             logger.warning(f'Could not compare the re-optimized geometry of {label} with the one before the '
                            f'conformer change; its conformer stays unverified.')
             return
-        same_conformer = is_same_conformer(d_dihedral=d_dihedral, d_energy=d_energy,
-                                           energy_gap=record.get('energy_gap'))
+        same_conformer = is_same_conformer(d_dihedral=d_dihedral, d_energy=d_energy, energy_gap=energy_gap)
         for method in pending:
             method['verified'] = not same_conformer
         if same_conformer:
             energy_txt = f'energy change {d_energy:.2f} kJ/mol' if d_energy is not None else 'energy not compared'
+            dihedral_txt = f'dihedral change {d_dihedral:.1f} deg' if d_dihedral is not None else 'dihedral not compared'
             self.flag_conformer_not_verified(
                 label=label,
                 cause=f'Re-optimization of {label} from the lower conformer found by the scan of torsion '
                       f'{record["torsion"]} returned to the previous geometry or a symmetry-equivalent copy of it '
-                      f'({energy_txt}, dihedral change '
-                      f'{d_dihedral:.1f} deg); the conformer {format_energy_gap(record.get("energy_gap"))} '
+                      f'({energy_txt}, {dihedral_txt}); the conformer {format_energy_gap(energy_gap)} '
                       f'was not reached.')
 
     def flag_unresolved_lower_conformer(self,
