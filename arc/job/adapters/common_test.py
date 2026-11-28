@@ -279,8 +279,9 @@ H      0.00000000   -0.76336400   -0.47261500"""
     def test_every_composite_is_written_bare_for_a_bi_rad_singlet(self):
         """Test that no composite, including those whose keyword names the reference, gets a u prefix"""
         species = ARCSpecies(label='O2_a1Dg', xyz=['O 0 0 0', 'O 0 0 1.2'], multiplicity=1, number_of_radicals=2)
-        for method in ['cbs-4m', 'cbs-qb3', 'rocbs-qb3', 'cbs-apno', 'w1u', 'w1ro', 'w1bd', 'g1', 'g2', 'g3',
-                       'g4', 'g2mp2', 'g3mp2', 'g3b3', 'g3mp2b3', 'g4mp2']:
+        written = {'cbs-qb3-paraskevas': 'cbs-qb3'}
+        for method in ['cbs-4m', 'cbs-qb3', 'cbs-qb3-paraskevas', 'rocbs-qb3', 'cbs-apno', 'w1u', 'w1ro', 'w1bd',
+                       'g1', 'g2', 'g3', 'g4', 'g2mp2', 'g3mp2', 'g3b3', 'g3mp2b3', 'g4mp2']:
             project_directory = tempfile.mkdtemp(prefix='arc_test_common_')
             self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
             job = GaussianAdapter(execution_type='incore', job_type='composite', level=Level(method=method),
@@ -291,8 +292,9 @@ H      0.00000000   -0.76336400   -0.47261500"""
             self.assertEqual(len(input_files), 1)
             with open(input_files[0], 'r') as f:
                 content = f.read().lower()
-            self.assertIn(f' {method}', content, msg=f'{method} was not written bare')
-            self.assertNotIn(f'u{method}', content, msg=f'{method} was written with a u prefix')
+            keyword = written.get(method, method)
+            self.assertIn(f' {keyword}', content, msg=f'{method} was not written bare')
+            self.assertNotIn(f'u{keyword}', content, msg=f'{method} was written with a u prefix')
 
     def test_a_correlated_single_point_is_not_flipped_by_an_adopted_verdict(self):
         """Test that an adopted verdict decides no reference for a correlated wavefunction level"""
