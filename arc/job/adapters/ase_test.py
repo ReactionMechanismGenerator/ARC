@@ -525,6 +525,26 @@ class TestASEAdapter(unittest.TestCase):
             self.assertEqual(len(results['freqs']), n_modes, atoms.get_chemical_formula())
             self.assertEqual(len(results['modes']), n_modes)
 
+    def test_a_nearly_linear_molecule_has_the_vibrations_arc_counts_for_it(self):
+        """
+        A CO2 bent by less or more than 0.1 degrees keeps 3N - 5 or 3N - 6 vibrations, as ARC's linearity test, which
+        decides its rotations in Arkane, counts them
+        """
+        from arc.common import is_xyz_linear
+        r = 1.16
+        for angle, n_modes in ((180.0, 4), (179.95, 4), (179.85, 3), (179.5, 3)):
+            with self.subTest(angle=angle):
+                half = np.radians(180.0 - angle) / 2
+                positions = np.array([(-r * np.cos(half), r * np.sin(half), 0.0), (0.0, 0.0, 0.0),
+                                      (r * np.cos(half), r * np.sin(half), 0.0)])
+                co2 = Atoms('OCO', positions=positions)
+                hessian = spring_hessian(positions, [(0, 1, 100.0), (1, 2, 100.0), (0, 2, 5.0)])
+                freqs = numpy_vibrational_analysis(co2.get_masses(), hessian, is_linear=is_linear(co2),
+                                                   positions=positions)['freqs']
+                self.assertEqual(len(freqs), n_modes)
+                self.assertEqual(len(freqs), 9 - (5 if is_xyz_linear({'symbols': ('O', 'C', 'O'),
+                                                                      'coords': positions.tolist()}) else 6))
+
     def test_uma_inference_settings(self):
         """Test that a Hessian predictor runs at full precision whatever the job's preset, and is cached apart"""
         self.assertEqual(uma_inference_settings({}), (None, None))
@@ -1396,7 +1416,9 @@ class TestASECalculators(unittest.TestCase):
         from importlib.metadata import PackageNotFoundError
         from arc.job.adapters.scripts.ase_script import fairchem_hessian_support
         for release, settings, supported in (('2.14.0', {}, False), ('2.16.0', {}, False), ('2.17.0', {}, True),
-                                             ('2.19.1', {}, False), ('2.21.0', {'hessian_vmap': True}, True),
+                                             ('2.18.0', {}, False), ('2.18.0', {'hessian_vmap': True}, True),
+                                             ('2.19.1', {}, False), ('2.21.0', {}, False),
+                                             ('2.21.0', {'hessian_vmap': True}, True),
                                              ('2.22.0', {}, True), ('2.25.0', {}, True)):
             with self.subTest(release=release, settings=settings), \
                     patch('arc.job.adapters.scripts.ase_script.package_version', return_value=release):
@@ -1509,6 +1531,26 @@ class TestASECalculators(unittest.TestCase):
             deuterated, plain = (call.args[0] for call in vibrations.call_args_list)
             np.testing.assert_allclose(deuterated.get_masses(), masses)
             self.assertAlmostEqual(plain.get_masses()[1], 1.008, places=3)
+
+    def test_torchani_frequencies_use_the_isotope_masses(self):
+        """TorchANI's vibrational analysis gets the atoms' masses, so a deuterated species is analysed as such"""
+        from arc.job.adapters.scripts.ase_script import run_vibrational_analysis
+
+        def tensor(data, device=None, dtype=None):
+            """A stand-in torch.tensor that keeps the data as a numpy array."""
+            return SimpleNamespace(unsqueeze=lambda dim: np.expand_dims(np.asarray(data, dtype=float), dim))
+
+        torch = MagicMock(name='torch', tensor=MagicMock(side_effect=tensor))
+        utils = MagicMock(name='torchani.utils')
+        utils.vibrational_analysis.return_value = tuple(MagicMock() for _ in range(4))
+        cd4 = Atoms('CH4', positions=[(0.0, 0.0, 0.0), (0.629, 0.629, 0.629), (-0.629, -0.629, 0.629),
+                                      (-0.629, 0.629, -0.629), (0.629, -0.629, -0.629)])
+        cd4.set_masses([12.0, 2.014, 2.014, 2.014, 2.014])
+        with patch.dict(sys.modules, {'torch': torch, 'torchani': MagicMock(utils=utils), 'torchani.utils': utils}), \
+                patch('arc.job.adapters.scripts.ase_script.load_torchani_model'):
+            results = run_vibrational_analysis(cd4, {'calculator': 'torchani'})
+        self.assertEqual(results['hessian_method'], 'analytic')
+        np.testing.assert_allclose(utils.vibrational_analysis.call_args.args[0], [[12.0, 2.014, 2.014, 2.014, 2.014]])
 
 
 if __name__ == '__main__':

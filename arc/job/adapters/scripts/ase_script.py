@@ -837,7 +837,10 @@ def internal_basis(masses: np.ndarray, positions: np.ndarray, is_linear: bool = 
     Returns:
         np.ndarray: A (3*n_atoms, 3*n_atoms - k) array, with k = 3 for an atom, 5 for a linear molecule,
                     and 6 otherwise. The k rigid motions removed are the first k left singular vectors of
-                    the rigid-motion vectors, with k taken from ``is_linear``.
+                    the rigid-motion vectors, with k taken from ``is_linear``. A molecule bent from linear by
+                    more than ``is_linear()``'s 0.1 degrees, which ARC's ``is_xyz_linear()`` then also calls
+                    nonlinear, so that Arkane gives it three rotations, keeps 3N - 6 vibrations: its rotation
+                    about the near-linear axis is removed, not kept as a second bend.
     """
     n_atoms = len(masses)
     n_rigid = 3 if n_atoms == 1 else 5 if is_linear or n_atoms == 2 else 6
@@ -877,7 +880,7 @@ def numpy_vibrational_analysis(masses: np.ndarray, hessian: np.ndarray, is_linea
     # H_mw = M^-1/2 * H * M^-1/2
     mass_scaled_hessian = hessian * inv_sqrt_mass[:, np.newaxis] * inv_sqrt_mass[np.newaxis, :]
 
-    # 2. Diagonalize, within the internal coordinates if the geometry is known
+    # 2. Diagonalize
     if positions is None:
         eigenvalues, eigenvectors = np.linalg.eigh(mass_scaled_hessian)
     else:
@@ -999,7 +1002,7 @@ def run_vibrational_analysis(atoms: Atoms, settings: dict, work_dir: str | None 
             
             species = torch.tensor(atoms.get_atomic_numbers(), device=device, dtype=torch.long).unsqueeze(0)
             coordinates = torch.from_numpy(atoms.get_positions()).unsqueeze(0).requires_grad_(True)
-            masses = torchani.utils.get_atomic_masses(species)
+            masses = torch.tensor(atom_masses, device=device, dtype=coordinates.dtype).unsqueeze(0)
             energies = model((species, coordinates)).energies
             hessian = torchani.utils.hessian(coordinates, energies=energies)
             freqs, modes, force_constants, reduced_masses = torchani.utils.vibrational_analysis(masses, hessian, mode_type='MDN')
