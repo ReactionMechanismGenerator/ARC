@@ -116,6 +116,9 @@ def load_torchani_model(model_name: str, device, cache: dict | None = None, doub
     return model
 
 
+PREDICTOR_LOCK = threading.Lock()
+
+
 def merges_mole(preset) -> bool:
     """
     Whether a fairchem inference preset merges UMA's mixture of linear experts into one model, fixed to the
@@ -133,10 +136,10 @@ def merges_mole(preset) -> bool:
     if isinstance(preset, dict):
         return bool(preset.get('merge_mole', False))
     if isinstance(preset, str):
-        from fairchem.core.units.mlip_unit.api.inference import guess_inference_settings
         try:
+            from fairchem.core.units.mlip_unit.api.inference import guess_inference_settings
             preset = guess_inference_settings(preset)
-        except (AssertionError, ValueError):
+        except (AssertionError, ImportError, ValueError):
             return False
     return bool(getattr(preset, 'merge_mole', False))
 
@@ -219,7 +222,7 @@ def load_uma_predictor(calc_config: dict,
     Load a UMA predictor, reusing it from ``cache`` if given (the persistent worker's model cache).
 
     A predictor whose settings merge the mixture of experts (see ``merges_mole()``) is reused only for the same
-    ``system``, and the cache keeps only the latest such predictor of a model.
+    ``system``, and the cache keeps only the latest such predictor of a model. Threads share the cache under a lock.
 
     Args:
         calc_config (dict): The run settings.
@@ -236,28 +239,29 @@ def load_uma_predictor(calc_config: dict,
     from fairchem.core import pretrained_mlip
     model = calc_config.get('model', 'uma-s-1p2')
     device = calc_config.get('device', 'cpu')
-    settings, settings_key = uma_inference_settings(calc_config, hessian=hessian)
-    key = ('uma', model, device, settings_key)
-    if cache is not None and merges_mole(settings):
-        for stale in [k for k in cache if isinstance(k, tuple) and k[:4] == key and k[4:] != (system,)]:
-            del cache[stale]
-        key += (system,)
-    predictor = cache.get(key) if cache is not None else None
-    if predictor is None:
-        predict_kwargs = {'device': device}
-        if hessian:
-            reason = fairchem_hessian_support(calc_config)
-            if reason is not None:
-                raise NotImplementedError(reason)
-        if isinstance(settings, dict):
-            from fairchem.core.units.mlip_unit.api.inference import InferenceSettings
-            settings = InferenceSettings(**{k: set(v) if k.startswith('predict_untrained_') else v
-                                            for k, v in settings.items()})
-        if settings:
-            predict_kwargs['inference_settings'] = settings
-        predictor = pretrained_mlip.get_predict_unit(model, **predict_kwargs)
-        if cache is not None:
-            cache[key] = predictor
+    with PREDICTOR_LOCK:
+        settings, settings_key = uma_inference_settings(calc_config, hessian=hessian)
+        key = ('uma', model, device, settings_key)
+        if cache is not None and merges_mole(settings):
+            for stale in [k for k in cache if isinstance(k, tuple) and k[:4] == key and k[4:] != (system,)]:
+                del cache[stale]
+            key += (system,)
+        predictor = cache.get(key) if cache is not None else None
+        if predictor is None:
+            predict_kwargs = {'device': device}
+            if hessian:
+                reason = fairchem_hessian_support(calc_config)
+                if reason is not None:
+                    raise NotImplementedError(reason)
+            if isinstance(settings, dict):
+                from fairchem.core.units.mlip_unit.api.inference import InferenceSettings
+                settings = InferenceSettings(**{k: set(v) if k.startswith('predict_untrained_') else v
+                                                for k, v in settings.items()})
+            if settings:
+                predict_kwargs['inference_settings'] = settings
+            predictor = pretrained_mlip.get_predict_unit(model, **predict_kwargs)
+            if cache is not None:
+                cache[key] = predictor
     return predictor
 
 
@@ -266,8 +270,9 @@ def uma_hessian(atoms: Atoms, settings: dict, cache: dict | None = None) -> np.n
     Compute a UMA model's Hessian by automatic differentiation, with the Hessian predictor of
     ``load_uma_predictor(..., hessian=True)``, separate from the predictor that computes energies and forces.
 
-    If a Hessian with ``hessian_vmap`` runs out of GPU memory, it is computed without vmap instead, and with
-    ``cache``, so is every later Hessian of as many atoms or more.
+    If a Hessian with ``hessian_vmap`` runs out of GPU memory, and the installed fairchem computes Hessians without
+    vmap (see ``fairchem_hessian_support()``), it is computed without vmap instead, and with ``cache``, so is every
+    later Hessian of as many atoms or more. Otherwise the error is raised.
 
     Args:
         atoms (Atoms): The structure, with its charge and spin in ``atoms.info``.
@@ -280,8 +285,9 @@ def uma_hessian(atoms: Atoms, settings: dict, cache: dict | None = None) -> np.n
     """
     from fairchem.core import FAIRChemCalculator
     too_large = ('uma_hessian_vmap_too_large', settings.get('model'), settings.get('device'))
+    without_vmap = dict(settings, hessian_vmap=False)
     if settings.get('hessian_vmap') and cache is not None and len(atoms) >= cache.get(too_large, np.inf):
-        return uma_hessian(atoms, dict(settings, hessian_vmap=False), cache)
+        return uma_hessian(atoms, without_vmap, cache)
     try:
         predictor = load_uma_predictor(settings, cache=cache, hessian=True)
     except NotImplementedError as exc:
@@ -293,13 +299,14 @@ def uma_hessian(atoms: Atoms, settings: dict, cache: dict | None = None) -> np.n
     try:
         hessian = hessian_atoms.calc.get_property('hessian', hessian_atoms)
     except Exception as exc:
-        if not settings.get('hessian_vmap') or not is_out_of_gpu_memory(exc):
+        if not settings.get('hessian_vmap') or not is_out_of_gpu_memory(exc) \
+                or fairchem_hessian_support(without_vmap) is not None:
             raise
         release_gpu_memory()
         print(f'The vectorized Hessian of {len(atoms)} atoms ran out of GPU memory; computing it without vmap.')
         if cache is not None:
             cache[too_large] = min(len(atoms), cache.get(too_large, np.inf))
-        return uma_hessian(atoms, dict(settings, hessian_vmap=False), cache)
+        return uma_hessian(atoms, without_vmap, cache)
     return np.asarray(hessian, dtype=float).reshape(n_coords, n_coords)
 
 
@@ -313,8 +320,9 @@ def sella_hessian_function(settings: dict, cache: dict | None = None):
         cache (dict, optional): Loaded models, kept across jobs by a persistent worker.
 
     Returns:
-        Callable | None: A function of the atoms returning the (3N, 3N) Hessian in eV/A^2, or ``None`` if the
-                         calculator has no autograd Hessian.
+        Callable | None: A function of the atoms returning the (3N, 3N) Hessian in eV/A^2, which raises
+                         ``RuntimeError`` if ``uma_hessian()`` gives none, or ``None`` if the calculator has no
+                         autograd Hessian.
     """
     if settings.get('calculator', '').lower() not in ('uma', 'fairchem') \
             or settings.get('hessian', 'autograd') != 'autograd':
@@ -326,7 +334,10 @@ def sella_hessian_function(settings: dict, cache: dict | None = None):
 
     def hessian_function(atoms: Atoms) -> np.ndarray:
         """The UMA Hessian of ``atoms``, in eV/A^2."""
-        return uma_hessian(atoms, settings, cache)
+        hessian = uma_hessian(atoms, settings, cache)
+        if hessian is None:
+            raise RuntimeError(f'UMA gave no Hessian for {atoms.get_chemical_formula()}.')
+        return hessian
 
     return hessian_function
 
@@ -2298,7 +2309,8 @@ def scan_group_key(input_path: str) -> str | None:
     """
     The key under which a worker runs a scan job together with other scans, or ``None`` for a job it runs alone.
 
-    Only UMA scans of the same model and settings are grouped.
+    Only UMA scans of the same model and settings are grouped, and, under inference settings that merge the mixture
+    of experts (see ``merges_mole()``), only scans of the same element counts, charge and multiplicity.
 
     Args:
         input_path (str): The path to the job's input.yml.
@@ -2310,8 +2322,12 @@ def scan_group_key(input_path: str) -> str | None:
     settings = input_dict.get('settings') or dict()
     if input_dict.get('job_type') != 'scan' or str(settings.get('calculator', '')).lower() not in ('uma', 'fairchem'):
         return None
-    return json.dumps({key: settings.get(key) for key in ('calculator', 'model', 'task', 'device', 'inference_settings',
-                                                          'hessian', 'hessian_vmap')}, sort_keys=True, default=str)
+    key = {name: settings.get(name) for name in ('calculator', 'model', 'task', 'device', 'inference_settings',
+                                                  'hessian', 'hessian_vmap')}
+    if merges_mole(uma_inference_settings(settings)[0]):
+        key['system'] = [sorted(Counter((input_dict.get('xyz') or dict()).get('symbols') or list()).items()),
+                         input_dict.get('charge', 0), input_dict.get('multiplicity', 1)]
+    return json.dumps(key, sort_keys=True, default=str)
 
 
 def scan_group_evaluator(input_paths: list, cache: dict) -> BatchedEvaluator:

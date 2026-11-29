@@ -142,6 +142,33 @@ class SpringNetwork(Calculator):
         self.results = {'energy': energy, 'free_energy': energy, 'forces': forces}
 
 
+class EigenvectorFollowingSearch:
+    """
+    A first-order saddle-point search with Sella's interface for tests: eigenvector following on the given Hessian,
+    a Newton step up along its lowest mode, and a damped one (curvature magnitude plus 10 eV/A^2) down along every
+    other mode whose curvature exceeds 0.1 eV/A^2 in magnitude, each step at most 0.1 A, with the atoms' constraints
+    applied to the forces and positions.
+    """
+
+    def __init__(self, atoms: Atoms, order: int = 1, logfile=None, hessian_function=None):
+        self.atoms, self.order, self.hessian_function = atoms, order, hessian_function
+
+    def run(self, fmax: float, steps: int) -> bool:
+        """Step until the largest atomic force is within ``fmax`` or ``steps`` steps were taken."""
+        for _ in range(steps):
+            forces = self.atoms.get_forces().ravel()
+            if np.sqrt((forces.reshape(-1, 3) ** 2).sum(axis=1)).max() <= fmax:
+                return True
+            curvatures, modes = np.linalg.eigh(self.hessian_function(self.atoms))
+            up = np.arange(len(curvatures)) == 0
+            stiff = np.abs(curvatures) > 0.1
+            scale = np.where(up, 1.0 / curvatures, 1.0 / (np.abs(curvatures) + 10.0))
+            step = modes[:, stiff] @ ((modes[:, stiff].T @ forces) * scale[stiff])
+            step *= min(1.0, 0.1 / max(np.linalg.norm(step), 1e-12))
+            self.atoms.set_positions(self.atoms.get_positions() + step.reshape(-1, 3))
+        return False
+
+
 def finite_difference_hessian(calc: Calculator, delta: float = 1e-3):
     """A Hessian function (eV/A^2) for Sella that differentiates the forces of ``calc`` by central differences."""
     def hessian(structure: Atoms) -> np.ndarray:
@@ -1098,15 +1125,20 @@ class TestASEAdapter(unittest.TestCase):
             self.assertAlmostEqual(((image.get_dihedral(*torsion) - start - n * step_deg + 180.0) % 360.0) - 180.0,
                                    0.0, delta=0.5)
 
-    @unittest.skipUnless(importlib.util.find_spec('sella'), 'Sella is not installed')
     def test_a_ts_scan_stays_on_the_saddle(self):
-        """A TS's walks search each point for a saddle point; minimizing each point instead slides off the saddle"""
+        """
+        A TS's walks search each point for a saddle point with the dihedral held, and keep the reactive bond at the
+        saddle's length; minimizing each point instead slides off the saddle. The search is Sella's order-1 search if
+        Sella is installed, and EigenvectorFollowingSearch otherwise.
+        """
         atoms, r0, hessian_function = self.toy_ts()
         torsion, start = [3, 0, 1, 5], atoms.get_dihedral(3, 0, 1, 5)
         drift = dict()
+        sella = None if importlib.util.find_spec('sella') else SimpleNamespace(Sella=EigenvectorFollowingSearch)
         for saddle in (False, True):
-            result = relaxed_torsion_scan(atoms, torsion, step_deg=20.0, nsteps=18, fmax=0.002, steps=300,
-                                          optimizer=FIRE, saddle=saddle, hessian_function=hessian_function)
+            with patch.dict(sys.modules, {'sella': sella} if sella is not None else dict()):
+                result = relaxed_torsion_scan(atoms, torsion, step_deg=20.0, nsteps=18, fmax=0.002, steps=300,
+                                              optimizer=FIRE, saddle=saddle, hessian_function=hessian_function)
             self.assertEqual(result['top'], [1, 5, 6, 7])
             self.assert_scan_reaches_its_dihedrals(result, torsion, start, 20.0)
             drift[saddle] = max(abs(np.linalg.norm(np.subtract(xyz[0], xyz[2])) - r0) for xyz in result['scan_coords'])
@@ -1379,6 +1411,27 @@ class TestASEWorker(unittest.TestCase):
         self.assertIsNone(scan_group_key(self.write_scan('e')))
         self.assertIsNone(scan_group_key(os.path.join(self.tmp.name, 'missing', 'input.yml')))
 
+    def test_scans_under_a_merged_preset_are_grouped_by_system(self):
+        """Under a preset that merges the experts, only UMA scans of the same composition, charge and spin share a key"""
+        inference = type(sys)('fairchem.core.units.mlip_unit.api.inference')
+        inference.guess_inference_settings = lambda name: SimpleNamespace(merge_mole=name == 'turbo')
+        methoxy = {'symbols': ('C', 'O', 'H', 'H', 'H'), 'isotopes': (12, 16, 1, 1, 1),
+                   'coords': ((0.0, 0.0, 0.0), (1.4, 0.0, 0.0), (-0.36, 1.03, 0.0), (-0.36, -0.51, 0.89),
+                              (-0.36, -0.51, -0.89))}
+        with patch.dict(sys.modules, {'fairchem': type(sys)('fairchem'), 'fairchem.core': type(sys)('fairchem.core'),
+                                      'fairchem.core.units.mlip_unit.api.inference': inference}):
+            for preset, same_system, other_spin, other_species in (('turbo', True, False, False),
+                                                                   ('default', True, True, True)):
+                with self.subTest(preset=preset):
+                    uma = {'calculator': 'uma', 'model': 'uma-s-1p2', 'inference_settings': preset}
+                    key = scan_group_key(self.write_job(f'{preset}_a', 'scan', settings=uma))
+                    self.assertEqual(scan_group_key(self.write_job(f'{preset}_b', 'scan', settings=uma)) == key,
+                                     same_system)
+                    self.assertEqual(scan_group_key(self.write_job(f'{preset}_c', 'scan', settings=uma,
+                                                                   charge=1, multiplicity=2)) == key, other_spin)
+                    self.assertEqual(scan_group_key(self.write_job(f'{preset}_d', 'scan', settings=uma, xyz=methoxy,
+                                                                   multiplicity=2)) == key, other_species)
+
     def test_a_ticket_claim_skips_what_it_does_not_accept(self):
         """A claim with a filter takes the oldest acceptable ticket and leaves the others queued"""
         first = submit_ticket(self.spool, '/a/input.yml')
@@ -1390,12 +1443,11 @@ class TestASEWorker(unittest.TestCase):
 
     def test_scans_run_together_share_each_force_call(self):
         """The walks of scans run as a group all reach the calculator together, and each scan finishes its ticket"""
-        from arc.job.adapters.scripts import ase_script
         group = list()
         for name in ('scan_1', 'scan_2'):
             submit_ticket(self.spool, self.write_scan(name), label=name)
             group.append(claim_ticket(self.spool, 'w1'))
-        batch_sizes, make_function = list(), ase_script.batch_evaluation_function
+        batch_sizes, make_function = list(), batch_evaluation_function
 
         def recording_function(calc):
             evaluate = make_function(calc)
@@ -1406,7 +1458,7 @@ class TestASEWorker(unittest.TestCase):
 
             return recording_evaluate
 
-        with patch.object(ase_script, 'batch_evaluation_function', recording_function):
+        with patch('arc.job.adapters.scripts.ase_script.batch_evaluation_function', recording_function):
             results = run_scan_group(self.spool, group, 'w1', dict())
         self.assertEqual([result['status'] for result in results], ['done', 'done'])
         self.assertEqual(max(batch_sizes), 4)
@@ -1417,18 +1469,17 @@ class TestASEWorker(unittest.TestCase):
 
     def test_serve_groups_scans_and_runs_other_jobs_alone(self):
         """A worker that claims a groupable scan also claims the other queued scans with its key"""
-        from arc.job.adapters.scripts import ase_script
         for name in ('scan_1', 'scan_2'):
             submit_ticket(self.spool, self.write_scan(name), label=name)
         submit_ticket(self.spool, self.write_job('sp_1'), label='sp_1')
-        groups, run_group = list(), ase_script.run_scan_group
+        groups, run_group = list(), run_scan_group
 
         def recording_run_group(spool_dir, group, worker_id, cache):
             groups.append(len(group))
             return run_group(spool_dir, group, worker_id, cache)
 
-        with patch.object(ase_script, 'scan_group_key', lambda path: 'emt' if 'scan' in path else None), \
-                patch.object(ase_script, 'run_scan_group', recording_run_group):
+        with patch('arc.job.adapters.scripts.ase_script.scan_group_key', lambda path: 'emt' if 'scan' in path else None), \
+                patch('arc.job.adapters.scripts.ase_script.run_scan_group', recording_run_group):
             self.assertEqual(serve(self.spool, max_jobs=3, scan_group_wait=0.1), 3)
         self.assertEqual(groups, [2])
         self.assertEqual(len(os.listdir(os.path.join(self.spool, 'done'))), 3)
@@ -2312,6 +2363,55 @@ class TestASECalculators(unittest.TestCase):
             calc = get_calculator(settings, cache=dict(), hessian=True)
             get_predict_unit.assert_called_once_with('uma-s-1p2', device='cpu')
             self.assertEqual(calc.task_name, 'omol')
+
+    def test_a_vmap_hessian_out_of_gpu_memory_is_computed_without_vmap_where_fairchem_can(self):
+        """
+        A vmap Hessian that runs out of GPU memory is computed again without vmap, and so is every later one of as many
+        atoms, on a fairchem that computes Hessians without vmap; on fairchem 2.18-2.21 the error is raised and no
+        later Hessian skips vmap
+        """
+        from arc.job.adapters.scripts.ase_script import uma_hessian
+        water = Atoms('OH2', positions=[(0.0, 0.0, 0.0), (0.757, 0.586, 0.0), (-0.757, 0.586, 0.0)])
+        modules, get_predict_unit = self.fake_fairchem(np.arange(81.0))
+        get_predict_unit.side_effect = lambda model, **kwargs: SimpleNamespace(
+            vmap=kwargs['inference_settings'].hessian_vmap)
+        hessian_calls = list()
+
+        class FAIRChemCalculator:
+            def __init__(self, predictor, task_name):
+                self.predictor = predictor
+
+            def get_property(self, name, atoms):
+                hessian_calls.append(self.predictor.vmap)
+                if self.predictor.vmap:
+                    raise RuntimeError('CUDA out of memory. Tried to allocate 13.00 GiB')
+                return np.arange(81.0)
+
+        modules['fairchem.core'].FAIRChemCalculator = FAIRChemCalculator
+        settings = {'calculator': 'uma', 'model': 'uma-s-1p2', 'hessian_vmap': True}
+        with patch.dict(sys.modules, modules):
+            with patch('arc.job.adapters.scripts.ase_script.package_version', return_value='2.25.0'):
+                cache = dict()
+                np.testing.assert_array_equal(uma_hessian(water, settings, cache), np.arange(81.0).reshape(9, 9))
+                uma_hessian(water, settings, cache)
+                self.assertEqual(hessian_calls, [True, False, False])
+            hessian_calls.clear()
+            with patch('arc.job.adapters.scripts.ase_script.package_version', return_value='2.20.0'):
+                cache = dict()
+                for _ in range(2):
+                    with self.assertRaisesRegex(RuntimeError, 'out of memory'):
+                        uma_hessian(water, settings, cache)
+                self.assertEqual(hessian_calls, [True, True])
+
+    def test_the_sella_hessian_function_raises_where_uma_gives_no_hessian(self):
+        """The Hessian function given to Sella raises where uma_hessian() gives no Hessian, and returns it otherwise"""
+        with patch('arc.job.adapters.scripts.ase_script.load_uma_predictor'):
+            hessian_function = sella_hessian_function({'calculator': 'uma'}, cache=dict())
+        with patch('arc.job.adapters.scripts.ase_script.uma_hessian', return_value=None):
+            with self.assertRaisesRegex(RuntimeError, 'UMA gave no Hessian for H2'):
+                hessian_function(Atoms('H2', positions=[(0.0, 0.0, 0.0), (0.0, 0.0, 0.74)]))
+        with patch('arc.job.adapters.scripts.ase_script.uma_hessian', return_value=np.eye(6)):
+            np.testing.assert_array_equal(hessian_function(Atoms('H2')), np.eye(6))
 
     def test_a_uma_ts_search_gives_sella_the_hessian(self):
         """A TS optimization passes the UMA Hessian function to Sella, and a minimization does not"""
