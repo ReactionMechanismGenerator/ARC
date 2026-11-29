@@ -3017,9 +3017,17 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         # The GCN guess, not a position, carries the error.
         self.assertIn('gcn', ts_spc.ts_guesses[0].method.lower())
 
-    @patch('arc.scheduler.Scheduler.switch_ts')
-    def test_troubleshoot_ess_failed_ts_scan_keeps_the_ts(self, mock_switch_ts):
-        """A TS rotor scan that cannot be troubleshot invalidates that rotor; it must not switch the TS guess."""
+    def troubleshoot_a_failed_ts_scan(self, job_type: str, directed_scan_type: str | None) -> tuple:
+        """
+        Run Scheduler.troubleshoot_ess() on a TS scan job of rotor 0 that cannot be troubleshot.
+
+        Args:
+            job_type (str): 'scan' or 'directed_scan'.
+            directed_scan_type (str): The directed scan type, or ``None``.
+
+        Returns:
+            tuple: The rotor, whether the TS guess was switched, and the log records.
+        """
         ts_spc = ARCSpecies(label='TS_trsh_scan', is_ts=True, multiplicity=2, charge=0, compute_thermo=False)
         ts_spc.rotors_dict = {0: {'pivots': [1, 2], 'top': [1, 3], 'scan': [3, 1, 2, 4], 'torsion': [2, 0, 1, 3],
                                   'success': None, 'invalidation_reason': '', 'dimensions': 1, 'trsh_methods': list(),
@@ -3038,17 +3046,32 @@ H      -0.38158795    1.01273118   -0.02607927""")),
                           )
         sched.running_jobs['TS_trsh_scan'] = list()
         job = MagicMock()
-        job.job_name, job.job_adapter, job.job_type, job.rotor_index = 'scan_a10', 'ase', 'scan', 0
+        job.job_name, job.job_adapter, job.job_type, job.rotor_index = 'scan_a10', 'ase', job_type, 0
         job.job_status = ['done', {'status': 'errored', 'keywords': ['Unknown'], 'error': 'unknown', 'line': ''}]
         job.ess_trsh_methods, job.fine, job.job_memory_gb, job.cpu_cores = ['change_node'], False, 8, 4
         job.level = Level(repr={'method': 'uma', 'software': 'ase'})
         job.args = {'keyword': dict(), 'block': dict(), 'trsh': dict()}
         job.times_rerun, job.job_id, job.server, job.conformer = 0, 1, 'local', None
-        job.torsions, job.dihedrals, job.directed_scan_type = [[2, 0, 1, 3]], None, None
-        sched.troubleshoot_ess(label='TS_trsh_scan', job=job, level_of_theory=job.level)
-        mock_switch_ts.assert_not_called()
-        self.assertFalse(ts_spc.rotors_dict[0]['success'])
-        self.assertIn('could not be troubleshot', ts_spc.rotors_dict[0]['invalidation_reason'])
+        job.torsions, job.dihedrals, job.directed_scan_type = [[2, 0, 1, 3]], [120.0], directed_scan_type
+        with patch('arc.scheduler.Scheduler.switch_ts') as switch_ts, self.assertLogs('arc', level='WARNING') as logs:
+            sched.troubleshoot_ess(label='TS_trsh_scan', job=job, level_of_theory=job.level)
+        return ts_spc.rotors_dict[0], switch_ts.called, [record.getMessage() for record in logs.records]
+
+    def test_troubleshoot_ess_failed_ts_scan_keeps_the_ts(self):
+        """
+        A TS rotor scan, or a point of a continuous directed scan, that cannot be troubleshot invalidates that rotor,
+        a point of a brute-force directed scan leaves the rotor to the rest of its scan, and the TS guess is kept
+        """
+        for job_type, directed_scan_type, success, reason, message in (
+                ('scan', None, False, 'The scan job failed', 'treating that torsion as a vibration'),
+                ('directed_scan', 'cont_opt', False, 'continuous directed scan failed', 'the scan stops there'),
+                ('directed_scan', 'brute_force_opt', None, '', 'the directed scan is processed without it')):
+            with self.subTest(job_type=job_type, directed_scan_type=directed_scan_type):
+                rotor, switched, messages = self.troubleshoot_a_failed_ts_scan(job_type, directed_scan_type)
+                self.assertFalse(switched)
+                self.assertIs(rotor['success'], success)
+                self.assertIn(reason, rotor['invalidation_reason'])
+                self.assertTrue(any(message in m for m in messages), messages)
 
     @patch('arc.scheduler.Scheduler.run_opt_job')
     def test_run_ts_conformer_jobs_single_success_provenance(self, mock_run_opt):

@@ -5369,8 +5369,17 @@ class Scheduler(object):
                            f'treating that torsion as a vibration.')
         elif job.job_type == 'directed_scan' and job.rotor_index is not None \
                 and job.rotor_index in self.species_dict[label].rotors_dict:
-            logger.warning(f'Could not troubleshoot the point {job.dihedrals} of the directed scan of rotor '
-                           f'{job.rotor_index} of {label}; the directed scan is processed without it.')
+            if 'cont' in (job.directed_scan_type or ''):
+                rotor = self.species_dict[label].rotors_dict[job.rotor_index]
+                rotor['success'] = False
+                rotor['invalidation_reason'] = (rotor.get('invalidation_reason') or '') + \
+                    'A point of the continuous directed scan failed and could not be troubleshot; '
+                logger.warning(f'Could not troubleshoot the point {job.dihedrals} of the continuous directed scan of '
+                               f'rotor {job.rotor_index} of {label}; the scan stops there, and that torsion is treated '
+                               f'as a vibration.')
+            else:
+                logger.warning(f'Could not troubleshoot the point {job.dihedrals} of the directed scan of rotor '
+                               f'{job.rotor_index} of {label}; the directed scan is processed without it.')
         elif self.species_dict[label].is_ts and not self.species_dict[label].ts_guesses_exhausted \
                 and conformer is None:
             # Only switch TS guess when a full optimization fails, not when a single
