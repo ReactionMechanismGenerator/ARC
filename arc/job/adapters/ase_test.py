@@ -1342,6 +1342,7 @@ class TestASEWorker(unittest.TestCase):
             save_yaml_file(input_path, input_dict)
             output = run_job(input_path, input_dict=input_dict)
             self.assertNotIn('error', output)
+            self.assertNotIn('energy', output['ts_guesses'][0])
             self.assertEqual(len(output['neb_energies']), 5)
             self.assertEqual(output['neb_energies'][0], 0.0)
             self.assertIn(output['neb_highest_image'], (1, 2, 3))
@@ -1444,6 +1445,86 @@ class TestASEWorker(unittest.TestCase):
             kept, warning = relax_endpoint(image, attach_stretched, log, bonds=[(0, 1)])
             self.assertIn('broke', warning)
             np.testing.assert_allclose(kept.get_positions(), image.get_positions())
+
+    def test_a_band_that_raises_leaves_the_other_bands(self):
+        """A NEB job whose second band raises keeps the first band's TS guess and reports the second band's error"""
+        from arc.job.adapters.scripts.ase_script import run_neb
+        good = {'ts_guesses': [{'method': 'ase_neb', 'success': True}], 'neb_energies': [0.0, 10.0, 0.0],
+                'neb_path': [], 'neb_highest_image': 1, 'neb_converged': True, 'neb_force_calls': 3, 'opt_xyz': None}
+        bands = [{'xyz': None, 'product_xyz': None}, {'xyz': None, 'product_xyz': None}]
+        with tempfile.TemporaryDirectory() as job_dir, \
+                patch('arc.job.adapters.scripts.ase_script.run_band',
+                      side_effect=[good, AssertionError('Compositions differ from merged model')]):
+            output = run_neb(Atoms('H'), {'bands': bands}, dict(), job_dir)
+        self.assertEqual([g['method_index'] for g in output['ts_guesses']], [0])
+        self.assertIn('Band 1: NEB failed: AssertionError: Compositions differ from merged model', output['warnings'])
+
+    def test_a_fragment_whose_relaxation_raises_is_kept_unrelaxed(self):
+        """
+        A fragment of a two-molecule endpoint whose relaxation raises keeps its geometry and is reported, the other
+        fragment is relaxed, and a fragment calculator, when given, serves each fragment with its charge and spin
+        """
+        image = Atoms('H4', positions=[(0.0, 0.0, 0.0), (1.3, 0.0, 0.0), (4.3, 0.0, 0.0), (5.6, 0.0, 0.0)],
+                      tags=[1, 2, 3, 4])
+        springs = {(1, 2): ('harmonic', 1.0, 10.0), (3, 4): ('harmonic', 1.0, 10.0)}
+
+        class MergedModel(PairCalculator):
+            """A PairCalculator that, like a merged UMA model, refuses any system but the four-atom one."""
+
+            def calculate(self, atoms=None, properties=('energy',), system_changes=all_changes):
+                if len(atoms) != 4:
+                    raise AssertionError('Compositions differ from merged model')
+                super().calculate(atoms, properties, system_changes)
+
+        def attach(images):
+            for each in images:
+                each.calc = ImageCalculator(MergedModel(springs), dict())
+
+        fragments = [{'atoms': [0, 1], 'charge': 0, 'multiplicity': 1},
+                     {'atoms': [2, 3], 'charge': 1, 'multiplicity': 2}]
+        built = list()
+
+        def fragment_calculator(piece, charge, multiplicity):
+            built.append((len(piece), charge, multiplicity))
+            return PairCalculator(springs)
+
+        with tempfile.TemporaryDirectory() as job_dir:
+            log = os.path.join(job_dir, 'relax.log')
+            kept, warning = relax_endpoint(image, attach, log, fragments=fragments)
+            np.testing.assert_allclose(kept.get_positions(), image.get_positions())
+            self.assertIn('[0, 1] (AssertionError: Compositions differ from merged model)', warning)
+            self.assertIn('[2, 3]', warning)
+            relaxed, warning = relax_endpoint(image, attach, log, fragments=fragments,
+                                              fragment_calculator=fragment_calculator)
+        self.assertIsNone(warning)
+        self.assertEqual(built, [(2, 0, 1), (2, 1, 2)])
+        self.assertAlmostEqual(relaxed.get_distance(0, 1), 1.0, delta=0.02)
+        self.assertAlmostEqual(relaxed.get_distance(2, 3), 1.0, delta=0.02)
+
+    def test_a_merged_uma_band_relaxes_each_fragment_on_its_own_calculator(self):
+        """A band on a UMA level whose preset merges the experts relaxes each fragment on a calculator of its own"""
+        from arc.job.adapters.scripts.ase_script import run_band
+        xyz = {'symbols': ('H', 'H', 'H', 'H'), 'isotopes': (1, 1, 1, 1),
+               'coords': ((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (4.3, 0.0, 0.0), (5.3, 0.0, 0.0))}
+        atoms = Atoms('H4', positions=xyz['coords'])
+        atoms.calc = PairCalculator({(0, 1): ('harmonic', 1.0, 10.0), (2, 3): ('harmonic', 1.0, 10.0)})
+        built = list()
+
+        def get_calculator(settings, charge, multiplicity, cache=None, symbols=None):
+            built.append((tuple(symbols), charge, multiplicity))
+            return PairCalculator({(0, 1): ('harmonic', 1.0, 10.0)})
+
+        structure = {'fragments': [{'atoms': [0, 1], 'charge': 0, 'multiplicity': 1},
+                                   {'atoms': [2, 3], 'charge': 0, 'multiplicity': 3}]}
+        for merged, expected in ((True, [(('H', 'H'), 0, 1), (('H', 'H'), 0, 3)] * 2), (False, list())):
+            with self.subTest(merged=merged), tempfile.TemporaryDirectory() as job_dir, \
+                    patch('arc.job.adapters.scripts.ase_script.merges_mole', return_value=merged), \
+                    patch('arc.job.adapters.scripts.ase_script.get_calculator', side_effect=get_calculator):
+                built.clear()
+                run_band(atoms, xyz, xyz, {'calculator': 'uma', 'inference_settings': 'turbo', 'neb_images': 1,
+                                           'neb_steps': 1}, job_dir, reactant_structure=structure,
+                         product_structure=structure)
+                self.assertEqual(built, expected)
 
     def test_each_fragment_of_an_endpoint_is_relaxed_with_its_own_charge_and_spin(self):
         """A two-molecule endpoint's fragments are relaxed with their own charge and spin, not the whole system's"""

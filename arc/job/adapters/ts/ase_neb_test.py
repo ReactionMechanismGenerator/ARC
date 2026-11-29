@@ -194,18 +194,20 @@ class TestASENEB(unittest.TestCase):
         self.assertEqual(endpoint_structure(self.dissociation, well=0).keys(), {'bonds'})
 
     def test_a_reaction_without_a_ts_species_gets_one_of_all_its_atoms(self):
-        """A reaction given without a TS species gets a placeholder of all its reactants' atoms"""
-        for reactants, product, n_atoms in ((('C=C', '[H]'), 'C[CH2]', 7), (('[CH3]', 'C=C'), 'CC[CH2]', 10)):
+        """A reaction given without a TS species gets a placeholder of all its reactant molecules' atoms"""
+        for reactants, product, n_atoms, multiplicity in ((('C=C', '[H]'), 'C[CH2]', 7, 2),
+                                                          (('[CH3]', 'C=C'), 'CC[CH2]', 10, 2),
+                                                          (('[CH3]', '[CH3]'), 'CC', 8, 1)):
             with self.subTest(reactants=reactants):
-                rxn = ARCReaction(r_species=[ARCSpecies(label=f'R{i}', smiles=smiles)
-                                             for i, smiles in enumerate(reactants)],
-                                  p_species=[ARCSpecies(label='P', smiles=product)])
+                species = {smiles: ARCSpecies(label=f'R{i}', smiles=smiles) for i, smiles in enumerate(reactants)}
+                rxn = ARCReaction(label=' + '.join(species[smiles].label for smiles in reactants) + ' <=> P',
+                                  r_species=list(species.values()), p_species=[ARCSpecies(label='P', smiles=product)])
                 ASENEBAdapter(execution_type='incore', job_type='tsg', project='test_ase_neb',
                               project_directory=os.path.join(self.project_directory, 'test_ase_neb_placeholder'),
                               reactions=[rxn], level=self.uma, tsg=0, testing=True)
                 self.assertTrue(rxn.ts_species.is_ts)
                 self.assertEqual(rxn.ts_species.number_of_atoms, n_atoms)
-                self.assertEqual(rxn.ts_species.multiplicity, 2)
+                self.assertEqual(rxn.ts_species.multiplicity, multiplicity)
 
     def test_candidate_endpoints(self):
         """Several atom maps give distinct bands, shortest first, and the reaction keeps its own map."""

@@ -408,9 +408,9 @@ def resolve_level(level: Level | None) -> Level:
 class ASENEBAdapter(ASEAdapter):
     """
     A class for TS guesses from an ASE nudged elastic band. Takes the same arguments as :class:`ASEAdapter`, and needs
-    ``reactions`` (one reaction). A reaction without a TS species gets a placeholder one, with no geometry and the
-    number of atoms of its reactants, as the Scheduler makes it, which the job runs for and which receives its
-    guesses. The level's args are merged under those given explicitly.
+    ``reactions`` (one reaction). A reaction without a TS species gets a placeholder one, without a geometry and with
+    the number of atoms of all its reactant molecules, which the job runs for and which receives its guesses. The
+    level's args are merged under those given explicitly.
     """
 
     def __init__(self,
@@ -434,7 +434,7 @@ class ASENEBAdapter(ASEAdapter):
             reaction.ts_species = ARCSpecies(label=reaction.ts_label or f'{reaction.label}_TS', is_ts=True,
                                              charge=reaction.charge, multiplicity=reaction.multiplicity,
                                              compute_thermo=False)
-            reaction.ts_species.number_of_atoms = sum(spc.number_of_atoms for spc in reaction.r_species)
+            reaction.ts_species.number_of_atoms = sum(spc.number_of_atoms for spc in side_species(reaction, 0))
         args = dict(args or dict())
         for key, value in (level.get_args() if level.args else dict()).items():
             args[key] = {**value, **(args.get(key) or dict())} if isinstance(value, dict) else args.get(key, value)
