@@ -4,6 +4,7 @@ A module for working with levels of theory.
 
 import copy
 import os
+import re
 from collections.abc import Iterable
 
 from arc.common import ARC_PATH, get_logger, get_ordered_intersection_of_two_lists, read_yaml_file
@@ -19,6 +20,15 @@ default_levels_of_theory = settings['default_levels_of_theory']
 # must not be lowercased along with the rest of a level's args. Consumed by the ASE job adapter when
 # running queue jobs (see ASEAdapter.determine_submit_config).
 CASE_SENSITIVE_BLOCK_ARGS = ('python', 'env_setup', 'queue', 'gpu_resource')
+
+# Dunning basis sets for which ORCA ships a matching /C correlation fitting set:
+# cc-pVnZ, aug-cc-pVnZ, cc-pwCVnZ, aug-cc-pwCVnZ, each optionally with a -PP suffix.
+# Orbital basis sets ORCA ships a /C correlation fitting set for. Valid for ORCA 5 and 6: taken from the ORCA 5.0.3
+# manual (Table 6.4) and the ORCA 6.0 manual ("Basis Sets"), whose lists match. ORCA 4 has fewer: its 4.0.1 and 4.1.2
+# manuals do not list def2-SVPD/C. If ORCA rejects a set chosen here, troubleshooting resubmits once with AutoAux.
+DEF2_WITH_C_FIT = {'def2-svp', 'def2-tzvp', 'def2-tzvpp', 'def2-qzvpp',
+                   'def2-svpd', 'def2-tzvpd', 'def2-tzvppd', 'def2-qzvppd'}
+DUNNING_WITH_C_FIT_REGEX = re.compile(r'^(aug-)?cc-p(v[dtq56]z|wcv[dtq5]z|(wc)?v[dtq]z-pp)$')
 
 
 class Level(object):
@@ -109,6 +119,7 @@ class Level(object):
             self.build()
 
         self.lower()
+        self.set_default_dlpno_auxiliary_basis()
 
         if self.method_type is None:
             self.deduce_method_type()
@@ -347,6 +358,36 @@ class Level(object):
 
         self.args = args
 
+    def set_default_dlpno_auxiliary_basis(self) -> None:
+        """
+        Set or repair the auxiliary basis set of a DLPNO level using ``repair_dlpno_auxiliary_basis``, logging one
+        warning when it changes. ORCA aborts a DLPNO job that has no correlation fitting set it can use.
+        Called after ``build()``, so the inner construction sets the value (and warns); the outer one and any later
+        rebuild or copy find a fitting set already in place and leave it.
+        The /C and AutoAux names are ORCA's, so a level explicitly set to run in another ESS is left alone
+        (a level with no software yet is repaired, since DLPNO levels are deduced to run in ORCA).
+        """
+        if 'dlpno' not in self.method or self.software not in (None, 'orca'):
+            return
+        new_auxiliary_basis = repair_dlpno_auxiliary_basis(basis=self.basis, auxiliary_basis=self.auxiliary_basis)
+        if new_auxiliary_basis is None or new_auxiliary_basis == self.auxiliary_basis:
+            return
+        old_auxiliary_basis, self.auxiliary_basis = self.auxiliary_basis, new_auxiliary_basis
+        if old_auxiliary_basis:
+            logger.warning(f'The auxiliary basis set {old_auxiliary_basis} given for the DLPNO level '
+                           f'{self.method}/{self.basis} is not a correlation fitting set (ORCA needs a /C set or '
+                           f'AutoAux). ARC will use {self.auxiliary_basis}. '
+                           f'Set `auxiliary_basis` in the level of theory to use a different one.')
+        elif self.auxiliary_basis == 'autoaux':
+            logger.warning(f'No auxiliary basis set was given for {self.method}/{self.basis}, and ORCA has no '
+                           f'matching /C fitting set for {self.basis}. ARC will use ORCA\'s AutoAux, which generates '
+                           f'one (up to twice the size of a hand-optimized /C set, so the job may run slower). '
+                           f'Set `auxiliary_basis` in the level of theory to use a different one.')
+        else:
+            logger.warning(f'No auxiliary basis set was given for the DLPNO level {self.method}/{self.basis}. '
+                           f'ARC will use {self.auxiliary_basis}, ORCA\'s matching correlation fitting set. '
+                           f'Set `auxiliary_basis` in the level of theory to use a different one.')
+
     def warn_if_year_set(self, attr_name: str):
         """
         Warn if ``year`` is set on this Level. The ``year`` attribute only affects Arkane
@@ -486,6 +527,70 @@ class Level(object):
             for ess in supported_ess:
                 if ess in ess_methods and self.method in ess_methods[ess]:
                     self.compatible_ess.append(ess)
+
+
+def get_default_dlpno_auxiliary_basis(basis: str) -> str:
+    """
+    Get the default auxiliary (correlation fitting) basis set for a DLPNO calculation in ORCA.
+    The /C list is valid for ORCA 5 and 6 (see ``DEF2_WITH_C_FIT``).
+
+    Args:
+        basis (str): The orbital basis set, e.g., 'def2-tzvp' or 'cc-pvtz'.
+
+    Returns:
+        str: ``'<basis>/c'`` for def2 and Dunning basis sets that ORCA ships a /C set for, ``'autoaux'`` otherwise.
+    """
+    basis_lower = basis.lower()
+    if basis_lower and _has_a_c_fitting_set(basis_lower):
+        return f'{basis_lower}/c'
+    return 'autoaux'
+
+
+def _has_a_c_fitting_set(basis: str) -> bool:
+    """
+    Whether ORCA ships a matching /C correlation fitting set for a (lowercase) orbital basis set.
+    Valid for ORCA 5 and 6; ORCA 4 lacks some of these sets (see ``DEF2_WITH_C_FIT``).
+
+    Args:
+        basis (str): The lowercase orbital basis set.
+
+    Returns:
+        bool: ``True`` for the sets in ``DEF2_WITH_C_FIT`` (with or without the dash after 'def2') and
+              ``DUNNING_WITH_C_FIT_REGEX``.
+    """
+    return re.sub(r'^def2(?!-)', 'def2-', basis) in DEF2_WITH_C_FIT or DUNNING_WITH_C_FIT_REGEX.match(basis) is not None
+
+
+def repair_dlpno_auxiliary_basis(basis: str | None, auxiliary_basis: str | None) -> str | None:
+    """
+    Get the auxiliary basis set a DLPNO calculation in ORCA should use, keeping the user's choice where it is usable.
+    The auxiliary basis set may hold several whitespace-separated sets (e.g., 'def2-tzvp/c def2/j').
+
+    Rules, in order:
+        - No auxiliary basis set: the default for the orbital basis set (see ``get_default_dlpno_auxiliary_basis``).
+        - Any correlation fitting set ('/c', '-mp2fit', 'autoaux'): kept as given.
+        - Any Coulomb fitting set ('/j', '/jk'): kept as given; ARC does not guess, troubleshooting is the net.
+        - Otherwise the first set is not a fitting set: it becomes '<set>/c' if ORCA ships one for it,
+          else the default for the orbital basis set.
+
+    Args:
+        basis (str, optional): The orbital basis set.
+        auxiliary_basis (str, optional): The auxiliary basis set(s) given.
+
+    Returns:
+        str | None: The auxiliary basis set to use, or ``None`` if there is no answer (no orbital basis set to go by).
+    """
+    tokens = auxiliary_basis.lower().split() if auxiliary_basis else list()
+    default = get_default_dlpno_auxiliary_basis(basis) if basis else None
+    if not tokens:
+        return default
+    if any(token.endswith(('/c', '-mp2fit')) or token == 'autoaux' for token in tokens):
+        return auxiliary_basis
+    if any(token.endswith(('/j', '/jk')) for token in tokens):
+        return auxiliary_basis
+    if _has_a_c_fitting_set(tokens[0]):
+        return ' '.join([f'{tokens[0]}/c'] + tokens[1:])
+    return default
 
 
 def get_freq_level_for_composite_method(composite_method: str | Level) -> str:
