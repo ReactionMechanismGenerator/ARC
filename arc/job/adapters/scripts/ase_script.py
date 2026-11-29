@@ -109,8 +109,8 @@ def merges_mole(preset) -> bool:
     composition, charge and spin of the first system it predicts.
 
     Args:
-        preset (str | dict | InferenceSettings): The settings (a preset name, a dict of ``InferenceSettings``
-                                                 fields, or ``None`` for fairchem's default).
+        preset (str | dict | InferenceSettings): The settings: a preset name, a dict of ``InferenceSettings`` fields, or
+                                                 ``None``, which leaves fairchem's default and counts as unmerged.
 
     Returns:
         bool: Whether the preset sets ``merge_mole``.
@@ -130,7 +130,13 @@ def merges_mole(preset) -> bool:
 
 def package_release(name: str) -> tuple | None:
     """
-    The (major, minor) release of an installed package, or ``None`` if it is not installed.
+    The (major, minor) release of an installed package.
+
+    Args:
+        name (str): The package's distribution name.
+
+    Returns:
+        tuple | None: The release, or ``None`` if the package is not installed.
     """
     try:
         return tuple(int(part) for part in re.findall(r'\d+', package_version(name))[:2])
@@ -141,9 +147,8 @@ def package_release(name: str) -> tuple | None:
 def fairchem_hessian_support(calc_config: dict) -> str | None:
     """
     Why the installed fairchem-core cannot give a UMA job its autograd Hessian, or ``None`` if it can.
-    Autograd Hessians need fairchem-core 2.17 or newer. fairchem-core 2.18 to 2.21 vectorize the Hessian's
-    backward passes (vmap) whatever ``InferenceSettings.hessian_vmap`` says, so there the Hessian is used
-    only if the job sets ``hessian_vmap: True``.
+    Autograd Hessians need fairchem-core 2.17 or newer, and on fairchem-core 2.18 to 2.21 a job that sets
+    ``hessian_vmap: True``.
 
     Args:
         calc_config (dict): The run settings.
@@ -208,6 +213,9 @@ def load_uma_predictor(calc_config: dict,
         cache (dict, optional): Loaded models, kept across jobs by a persistent worker.
         hessian (bool): Whether to load a predictor that also computes the Hessian (see ``uma_hessian()``).
         system (tuple, optional): The system the predictor serves: its element counts, charge, spin and task.
+
+    Returns:
+        The predictor.
 
     Raises:
         NotImplementedError: If a Hessian is requested and ``fairchem_hessian_support()`` gives a reason it cannot be.
@@ -872,9 +880,7 @@ def numpy_vibrational_analysis(masses: np.ndarray, hessian: np.ndarray, is_linea
         is_linear: Whether the molecule is linear.
         positions: (n_atoms, 3) array of Cartesian coordinates in Angstrom. If given, translations and
                    rotations are projected out exactly, and exactly 3N-6 (3N-5) modes are returned.
-                   Otherwise, the up to 6 (5) smallest modes are dropped if they are below 50 cm^-1, which
-                   keeps a spurious rotation above 50 cm^-1, such as a 2-point finite-difference Hessian
-                   gives, as a vibration.
+                   Otherwise, the up to 6 (5) smallest modes are dropped if they are below 50 cm^-1.
 
     Returns:
         dict: Containing freqs, modes, force_constants, reduced_masses.
@@ -935,10 +941,7 @@ def numpy_vibrational_analysis(masses: np.ndarray, hessian: np.ndarray, is_linea
     if positions is not None:
         filtered_indices = list(range(len(freqs)))
     else:
-        # Filter out translations and rotations (first 6 modes for non-linear, 5 for linear)
-        # Most ESS only report 3N-6 / 3N-5 modes.
-        # We'll filter modes with very small magnitude if they are in the first 6.
-        # Sorting by magnitude ensures we catch the smallest ones.
+        # Drop the smallest modes, up to 6 (5 for a linear molecule), whose magnitude is below the threshold.
         indices = np.argsort(np.abs(freqs))
 
         # Threshold for considering a mode as a translation/rotation (cm^-1)
@@ -984,6 +987,9 @@ def run_vibrational_analysis(atoms: Atoms, settings: dict, work_dir: str | None 
         work_dir (str, optional): The job's directory, which holds the finite-difference cache (``vib_tmp``),
                                   cleared before and after the run. Defaults to the current working directory.
         cache (dict, optional): Loaded models, kept across jobs by a persistent worker.
+
+    Returns:
+        dict: ``freqs``, ``modes``, ``force_constants``, ``reduced_masses`` and ``hessian_method``.
     """
     hessian_choice = settings.get('hessian', 'autograd')
     if hessian_choice not in ('autograd', 'finite_difference'):
