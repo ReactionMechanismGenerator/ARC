@@ -582,7 +582,10 @@ class TestASEAdapter(unittest.TestCase):
             uma_hessian.assert_called_once()
 
     def test_run_vibrational_analysis_chooses_the_hessian(self):
-        """Test that UMA uses its autograd Hessian unless told otherwise or unable, and other calculators use finite differences"""
+        """
+        UMA uses its autograd Hessian unless the settings ask for finite differences or fairchem cannot compute it, and
+        other calculators use finite differences
+        """
         water = Atoms('OH2', positions=[(0.0, 0.0, 0.0), (0.757, 0.586, 0.0), (-0.757, 0.586, 0.0)])
         water.calc = EMT()
         springs = spring_hessian(water.get_positions(), [(0, 1, 50.0), (0, 2, 50.0), (1, 2, 5.0)])
@@ -1548,32 +1551,34 @@ class TestASECalculators(unittest.TestCase):
         sella_hessian.assert_called_once()
 
     def test_isotope_masses(self):
-        """A job on a labelled species passes its isotope masses, which the script sets on the atoms"""
+        """
+        A job passes the isotope mass of each atom, its element's most common isotope where none is given, and the
+        script sets them on the atoms: CH3Cl and CH2DCl differ only in the mass of the labelled H
+        """
         from arc.job.adapters.scripts.ase_script import run_job
-        cd4_xyz = {'symbols': ('C', 'H', 'H', 'H', 'H'), 'isotopes': (12, 2, 2, 2, 2),
-                   'coords': ((0.0, 0.0, 0.0), (0.629, 0.629, 0.629), (-0.629, -0.629, 0.629),
-                              (-0.629, 0.629, -0.629), (0.629, -0.629, -0.629))}
-        ch4_xyz = dict(cd4_xyz, isotopes=(12, 1, 1, 1, 1))
+        ch3cl_xyz = {'symbols': ('C', 'Cl', 'H', 'H', 'H'), 'isotopes': (None, None, None, None, None),
+                     'coords': ((0.0, 0.0, 0.0), (0.0, 0.0, 1.78), (1.03, 0.0, -0.36), (-0.51, 0.89, -0.36),
+                                (-0.51, -0.89, -0.36))}
+        ch2dcl_xyz = dict(ch3cl_xyz, isotopes=(12, 35, 2, 1, 1))
         with tempfile.TemporaryDirectory() as tmp:
             jobs = [ASEAdapter(execution_type='incore', job_type='freq', project='test_isotopes',
                                project_directory=os.path.join(tmp, label), species=[ARCSpecies(label=label, xyz=xyz)],
                                args={'keyword': {'calculator': 'emt'}}, testing=True)
-                    for label, xyz in (('CD4', cd4_xyz), ('CH4', ch4_xyz))]
-            self.assertIsNone(jobs[1].isotope_masses())
-            masses = jobs[0].isotope_masses()
-            self.assertAlmostEqual(masses[1], 2.014, places=3)
+                    for label, xyz in (('CH2DCl', ch2dcl_xyz), ('CH3Cl', ch3cl_xyz))]
+            labelled, plain = (job.isotope_masses() for job in jobs)
+            np.testing.assert_allclose(plain, [12.0, 34.96885, 1.00783, 1.00783, 1.00783], atol=1e-5)
+            np.testing.assert_allclose(labelled, [12.0, 34.96885, 2.01410, 1.00783, 1.00783], atol=1e-5)
             with patch('arc.job.adapters.scripts.ase_script.run_vibrational_analysis',
                        return_value={'freqs': []}) as vibrations:
                 for job in jobs:
                     os.makedirs(job.local_path, exist_ok=True)
                     job.write_input_file()
                     run_job(os.path.join(job.local_path, 'input.yml'))
-            deuterated, plain = (call.args[0] for call in vibrations.call_args_list)
-            np.testing.assert_allclose(deuterated.get_masses(), masses)
-            self.assertAlmostEqual(plain.get_masses()[1], 1.008, places=3)
+            for call, masses in zip(vibrations.call_args_list, (labelled, plain)):
+                np.testing.assert_allclose(call.args[0].get_masses(), masses)
 
     def test_torchani_frequencies_use_the_isotope_masses(self):
-        """TorchANI's vibrational analysis gets the atoms' masses, so a deuterated species is analysed as such"""
+        """TorchANI's vibrational analysis gets the masses set on the atoms"""
         from arc.job.adapters.scripts.ase_script import run_vibrational_analysis
 
         def tensor(data, device=None, dtype=None):

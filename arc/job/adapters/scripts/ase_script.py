@@ -263,7 +263,8 @@ def uma_hessian(atoms: Atoms, settings: dict, cache: dict | None = None) -> np.n
     hessian_atoms = atoms.copy()
     hessian_atoms.calc = FAIRChemCalculator(predictor, task_name=settings.get('task', 'omol'))
     n_coords = 3 * len(atoms)
-    return np.asarray(hessian_atoms.calc.get_property('hessian', hessian_atoms), dtype=float).reshape(n_coords, n_coords)
+    hessian = hessian_atoms.calc.get_property('hessian', hessian_atoms)
+    return np.asarray(hessian, dtype=float).reshape(n_coords, n_coords)
 
 
 def sella_hessian_function(settings: dict, cache: dict | None = None):
@@ -844,10 +845,7 @@ def internal_basis(masses: np.ndarray, positions: np.ndarray, is_linear: bool = 
     Returns:
         np.ndarray: A (3*n_atoms, 3*n_atoms - k) array, with k = 3 for an atom, 5 for a linear molecule,
                     and 6 otherwise. The k rigid motions removed are the first k left singular vectors of
-                    the rigid-motion vectors, with k taken from ``is_linear``. A molecule bent from linear by
-                    more than ``is_linear()``'s 0.1 degrees, which ARC's ``is_xyz_linear()`` then also calls
-                    nonlinear, so that Arkane gives it three rotations, keeps 3N - 6 vibrations: its rotation
-                    about the near-linear axis is removed, not kept as a second bend.
+                    the rigid-motion vectors, with k taken from ``is_linear``.
     """
     n_atoms = len(masses)
     n_rigid = 3 if n_atoms == 1 else 5 if is_linear or n_atoms == 2 else 6

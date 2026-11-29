@@ -323,16 +323,18 @@ class ASEAdapter(JobAdapter):
 
     def isotope_masses(self) -> Optional[List[float]]:
         """
-        The atomic masses (amu) of the job's isotopes, if an atom is not its element's most common isotope.
+        The atomic masses (amu) of the job's atoms: the mass of each atom's isotope, and of its element's most common
+        isotope for an atom without one.
 
         Returns:
-            Optional[List[float]]: The masses, or ``None`` if every atom is its element's most common isotope.
+            Optional[List[float]]: The masses, or ``None`` if the job has no geometry.
         """
-        isotopes = (self.xyz or dict()).get('isotopes')
-        if not isotopes or all(isotope is None or isotope == get_most_common_isotope_for_element(symbol)
-                               for symbol, isotope in zip(self.xyz['symbols'], isotopes)):
+        if not self.xyz:
             return None
-        return [float(mass) for mass in get_element_mass_from_xyz(self.xyz)]
+        symbols = self.xyz['symbols']
+        isotopes = tuple(isotope if isotope is not None else get_most_common_isotope_for_element(symbol)
+                         for symbol, isotope in zip(symbols, self.xyz.get('isotopes') or (None,) * len(symbols)))
+        return [float(mass) for mass in get_element_mass_from_xyz(dict(self.xyz, isotopes=isotopes))]
 
     def write_input_file(self) -> None:
         """
