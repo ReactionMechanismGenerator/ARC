@@ -14,6 +14,8 @@ import tempfile
 import time
 import unittest
 import warnings
+from dataclasses import dataclass, field
+from importlib.metadata import PackageNotFoundError
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 import numpy as np
@@ -23,21 +25,24 @@ from ase.calculators.emt import EMT
 from ase.io.trajectory import Trajectory
 from ase.vibrations import Vibrations
 
-from arc.common import read_yaml_file, save_yaml_file
+from arc.common import is_xyz_linear, read_yaml_file, save_yaml_file
 from arc.job.adapters.ase_adapter import ASEAdapter, active_worker_tickets, servers, submit_filenames
 from arc.job.trsh import determine_ess_status
 from arc.parser.parser import parse_1d_scan_coords, parse_1d_scan_energies
 from arc.species.species import ARCSpecies
 from arc.job.adapters.scripts.ase_script import (apply_constraints,
                                                  claim_ticket,
+                                                 fairchem_hessian_support,
                                                  finish_ticket,
                                                  get_calculator,
                                                  get_ticket_status,
                                                  is_linear,
                                                  live_tickets,
                                                  live_workers,
+                                                 mace_model,
                                                  main,
                                                  merge_scan_branches,
+                                                 merges_mole,
                                                  numpy_vibrational_analysis,
                                                  relaxed_torsion_scan,
                                                  rotor_top,
@@ -50,6 +55,7 @@ from arc.job.adapters.scripts.ase_script import (apply_constraints,
                                                  spool_dirs,
                                                  submit_ticket,
                                                  to_kJmol,
+                                                 uma_hessian,
                                                  uma_inference_settings,
                                                  withdraw_ticket,
                                                  write_json_atomic)
@@ -471,7 +477,7 @@ class TestASEAdapter(unittest.TestCase):
             self.assertAlmostEqual(results['freqs'][i], val, delta=1e-3)
 
     def test_numpy_vibrational_analysis_projects_out_a_spurious_rotation(self):
-        """Test that, given the geometry, a spurious rotation is projected out instead of reported as a vibration"""
+        """Test that, given the geometry, a spurious rotation is projected out and the vibrations are kept"""
         water = Atoms('OH2', positions=[(0.0, 0.0, 0.0), (0.757, 0.586, 0.0), (-0.757, 0.586, 0.0)])
         masses, positions = water.get_masses(), water.get_positions()
         hessian = spring_hessian(positions, [(0, 1, 50.0), (0, 2, 50.0), (1, 2, 5.0)])
@@ -527,10 +533,9 @@ class TestASEAdapter(unittest.TestCase):
 
     def test_a_nearly_linear_molecule_has_the_vibrations_arc_counts_for_it(self):
         """
-        A CO2 bent by less or more than 0.1 degrees keeps 3N - 5 or 3N - 6 vibrations, as ARC's linearity test, which
-        decides its rotations in Arkane, counts them
+        A CO2 bent by less or more than 0.1 degrees keeps 3N - 5 or 3N - 6 vibrations, the count of ARC's linearity
+        test of the same geometry
         """
-        from arc.common import is_xyz_linear
         r = 1.16
         for angle, n_modes in ((180.0, 4), (179.95, 4), (179.85, 3), (179.5, 3)):
             with self.subTest(angle=angle):
@@ -1321,7 +1326,8 @@ class TestASEWorker(unittest.TestCase):
 
 class TestASECalculators(unittest.TestCase):
     """
-    Contains unit tests for the MLIP calculators of the ASE script, run on stand-ins for their packages.
+    Contains unit tests for the calculators of the ASE script, the MLIPs run on stand-ins for their packages, and for
+    the masses and the Hessians it gives them.
     """
 
     @staticmethod
@@ -1340,7 +1346,6 @@ class TestASECalculators(unittest.TestCase):
 
     def test_mace_model(self):
         """MACE models are named by family and size, and a checkpoint needs its family"""
-        from arc.job.adapters.scripts.ase_script import mace_model
         self.assertEqual(mace_model({}), ('omol', None))
         self.assertEqual(mace_model({'model': 'omol-extra_large'}), ('omol', 'extra_large'))
         self.assertEqual(mace_model({'model': 'off-medium'}), ('off', 'medium'))
@@ -1354,7 +1359,6 @@ class TestASECalculators(unittest.TestCase):
 
     def test_mace_calculators(self):
         """MACE-OFF refuses charged and open-shell species, and a cached calculator is reset and kept per device"""
-        from arc.job.adapters.scripts.ase_script import get_calculator
         mace_off, mace_omol = MagicMock(name='mace_off'), MagicMock(name='mace_omol')
         mace_omol.side_effect = lambda **kwargs: MagicMock(name='MACE-OMol')
         with patch.dict(sys.modules, self.modules(**{'mace.calculators': {'mace_off': mace_off,
@@ -1379,7 +1383,6 @@ class TestASECalculators(unittest.TestCase):
 
     def test_orb_calculators(self):
         """Only the Orb OMol models (omol, orbmol) take charge and spin; an import error names orb-models 0.6.0"""
-        from arc.job.adapters.scripts.ase_script import get_calculator
         model, adapter = MagicMock(name='orbff'), MagicMock(name='adapter')
         pretrained = {name: MagicMock(return_value=(model, adapter))
                       for name in ('orb_v3_conservative_omol', 'orb_v3_conservative_inf_mpa', 'orbmol_v2',
@@ -1406,7 +1409,6 @@ class TestASECalculators(unittest.TestCase):
         AIMNet2 runs on the job's device, and only an NSE model takes a multiplicity, as the loaded model reports it,
         or as its name does for an aimnet that does not report it
         """
-        from arc.job.adapters.scripts.ase_script import get_calculator
 
         def aimnet2_calculator(model, device):
             """A stand-in AIMNet2Calculator, an NSE model if its name says so, or without is_nse for 'old_*'."""
@@ -1443,7 +1445,6 @@ class TestASECalculators(unittest.TestCase):
 
     def test_a_uma_task_other_than_omol_is_neutral_closed_shell_only(self):
         """A UMA task other than omol refuses a charged or open-shell species, and the omol task takes it"""
-        from arc.job.adapters.scripts.ase_script import get_calculator
         modules, _ = self.fake_fairchem(np.zeros((3, 3)))
         with patch.dict(sys.modules, modules), \
                 patch('arc.job.adapters.scripts.ase_script.package_version', return_value='2.25.0'):
@@ -1458,10 +1459,34 @@ class TestASECalculators(unittest.TestCase):
                         with self.assertRaisesRegex(ValueError, f'UMA task {task}'):
                             get_calculator(settings, charge, multiplicity)
 
+    def test_merges_mole(self):
+        """Settings merge the mixture of experts if their merge_mole is set, by a preset or a dict, and None does not"""
+        presets = {'guess_inference_settings': lambda name: SimpleNamespace(merge_mole=name == 'turbo')}
+        with patch.dict(sys.modules, self.modules(**{'fairchem.core.units.mlip_unit.api.inference': presets})):
+            for settings, merged in (('turbo', True), ('traineval', False), ({'merge_mole': True}, True),
+                                     ({'merge_mole': False, 'tf32': True}, False), ({'tf32': True}, False),
+                                     (SimpleNamespace(merge_mole=True), True), (None, False)):
+                with self.subTest(settings=settings):
+                    self.assertIs(merges_mole(settings), merged)
+
+    def test_a_uma_freq_job_loads_only_the_hessian_calculator(self):
+        """A UMA freq job with the autograd Hessian asks for the Hessian calculator, and other jobs do not"""
+        for job_type, settings, hessian in (('freq', {'calculator': 'uma'}, True),
+                                            ('freq', {'calculator': 'uma', 'hessian': 'finite_difference'}, False),
+                                            ('opt', {'calculator': 'uma'}, False),
+                                            ('freq', {'calculator': 'emt'}, False)):
+            with self.subTest(job_type=job_type, settings=settings), tempfile.TemporaryDirectory() as tmp, \
+                    patch('arc.job.adapters.scripts.ase_script.get_calculator', return_value=EMT()) as calculator, \
+                    patch('arc.job.adapters.scripts.ase_script.run_vibrational_analysis', return_value=dict()):
+                input_path = os.path.join(tmp, 'input.yml')
+                input_dict = {'job_type': job_type, 'xyz': ETHANE_XYZ, 'charge': 0, 'multiplicity': 1,
+                              'settings': dict(settings, steps=1)}
+                save_yaml_file(input_path, input_dict)
+                run_job(input_path, input_dict=input_dict)
+                self.assertIs(calculator.call_args.kwargs['hessian'], hessian)
+
     def test_fairchem_hessian_support(self):
         """Autograd Hessians need fairchem-core 2.17, and 2.18 to 2.21 give them only with vmap"""
-        from importlib.metadata import PackageNotFoundError
-        from arc.job.adapters.scripts.ase_script import fairchem_hessian_support
         for release, settings, supported in (('2.14.0', {}, False), ('2.16.0', {}, False), ('2.17.0', {}, True),
                                              ('2.18.0', {}, False), ('2.18.0', {'hessian_vmap': True}, True),
                                              ('2.19.1', {}, False), ('2.21.0', {}, False),
@@ -1475,7 +1500,6 @@ class TestASECalculators(unittest.TestCase):
 
     def fake_fairchem(self, hessian: np.ndarray) -> tuple:
         """Stand-in fairchem modules whose calculator returns ``hessian``, and their get_predict_unit mock."""
-        from dataclasses import dataclass, field
 
         @dataclass
         class InferenceSettings:
@@ -1503,7 +1527,6 @@ class TestASECalculators(unittest.TestCase):
 
     def test_uma_hessian(self):
         """The UMA Hessian predictor is loaded with the Hessian task, cached, and its Hessian reshaped to (3N, 3N)"""
-        from arc.job.adapters.scripts.ase_script import get_calculator, uma_hessian
         water = Atoms('OH2', positions=[(0.0, 0.0, 0.0), (0.757, 0.586, 0.0), (-0.757, 0.586, 0.0)])
         modules, get_predict_unit = self.fake_fairchem(np.arange(81.0))
         settings, cache = {'calculator': 'uma', 'model': 'uma-s-1p2'}, dict()
@@ -1527,7 +1550,6 @@ class TestASECalculators(unittest.TestCase):
 
     def test_a_uma_ts_search_gives_sella_the_hessian(self):
         """A TS optimization passes the UMA Hessian function to Sella, and a minimization does not"""
-        from arc.job.adapters.scripts import ase_script
         calls = list()
 
         class FakeSella:
@@ -1548,7 +1570,7 @@ class TestASECalculators(unittest.TestCase):
                 input_path = os.path.join(tmp, 'input.yml')
                 save_yaml_file(input_path, {'job_type': 'opt', 'xyz': ETHANE_XYZ, 'charge': 0, 'multiplicity': 1,
                                             'is_ts': is_ts, 'settings': {'calculator': 'emt', 'optimizer': 'sella'}})
-                ase_script.run_job(input_path)
+                run_job(input_path)
         self.assertIs(calls[0]['hessian_function'], hessian_function)
         self.assertEqual(calls[0]['order'], 1)
         self.assertNotIn('hessian_function', calls[1])
@@ -1559,7 +1581,6 @@ class TestASECalculators(unittest.TestCase):
         A job passes the isotope mass of each atom, its element's most common isotope where none is given, and the
         script sets them on the atoms: CH3Cl and CH2DCl differ only in the mass of the labelled H
         """
-        from arc.job.adapters.scripts.ase_script import run_job
         ch3cl_xyz = {'symbols': ('C', 'Cl', 'H', 'H', 'H'), 'isotopes': (None, None, None, None, None),
                      'coords': ((0.0, 0.0, 0.0), (0.0, 0.0, 1.78), (1.03, 0.0, -0.36), (-0.51, 0.89, -0.36),
                                 (-0.51, -0.89, -0.36))}
@@ -1583,7 +1604,6 @@ class TestASECalculators(unittest.TestCase):
 
     def test_torchani_frequencies_use_the_isotope_masses(self):
         """TorchANI's vibrational analysis gets the masses set on the atoms"""
-        from arc.job.adapters.scripts.ase_script import run_vibrational_analysis
 
         def tensor(data, device=None, dtype=None):
             """A stand-in torch.tensor that keeps the data as a numpy array."""

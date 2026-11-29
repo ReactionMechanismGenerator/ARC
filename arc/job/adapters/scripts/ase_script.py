@@ -309,6 +309,11 @@ MACE_OFF_SIZES = ('small', 'medium', 'large')
 def require_neutral_singlet(model: str, charge: int, multiplicity: int) -> None:
     """
     Raise ``ValueError`` if a species is charged or open-shell, for a model that reads neither.
+
+    Args:
+        model (str): The model, as named in the error.
+        charge (int): The total charge.
+        multiplicity (int): The spin multiplicity.
     """
     if charge != 0 or multiplicity != 1:
         raise ValueError(f'{model} takes neither charge nor multiplicity, so it cannot compute a species '
@@ -320,6 +325,12 @@ def mace_model(calc_config: dict) -> tuple:
     The MACE model family ('omol' or 'off') and the model passed to it. ``model`` is ``omol`` (the default),
     ``omol-<size>``, ``off-<size>`` or a MACE-OFF size (small, medium, large), or a checkpoint file, whose family
     is given by ``family``.
+
+    Args:
+        calc_config (dict): The run settings.
+
+    Returns:
+        tuple: The family, and the model (``None`` for MACE-OMol's default).
 
     Raises:
         ValueError: If the model is not recognized, or a checkpoint is given without its family.
@@ -344,6 +355,15 @@ def mace_model(calc_config: dict) -> tuple:
 def build_mace_calculator(family: str, model: str | None, device: str, dtype: str):
     """
     Build a MACE-OMol or MACE-OFF calculator (mace-torch 0.3.14 or newer for MACE-OMol).
+
+    Args:
+        family (str): 'omol' or 'off'.
+        model (str | None): The model passed to the family's calculator.
+        device (str): The device.
+        dtype (str): The default dtype.
+
+    Returns:
+        The calculator.
     """
     if family == 'omol':
         try:
@@ -358,6 +378,14 @@ def build_mace_calculator(family: str, model: str | None, device: str, dtype: st
 def build_orb_calculator(model: str, device: str, precision: str):
     """
     Build an Orb calculator for a pretrained model of orb-models 0.6.0 or newer.
+
+    Args:
+        model (str): The pretrained model's name.
+        device (str): The device.
+        precision (str): The precision.
+
+    Returns:
+        The calculator.
     """
     try:
         from orb_models.forcefield import pretrained
@@ -370,8 +398,16 @@ def build_orb_calculator(model: str, device: str, precision: str):
 
 def cached_calculator(cache: dict | None, key: tuple, build):
     """
-    A calculator from ``cache`` under ``key``, reset so that it keeps no results, or a new one from ``build()``,
-    which is cached if a cache is given.
+    A calculator from ``cache`` under ``key``, reset, or a new one from ``build()``, which is cached if a cache is
+    given.
+
+    Args:
+        cache (dict | None): Loaded calculators, kept across jobs by a persistent worker.
+        key (tuple): The calculator's key in ``cache``.
+        build (Callable): Builds the calculator.
+
+    Returns:
+        The calculator.
     """
     if cache is None:
         return build()
@@ -394,7 +430,7 @@ def get_calculator(calc_config: dict,
 
     UMA's ``omol`` task, MACE-OMol (``mace`` with an ``omol`` model), the Orb OMol models (whose names contain
     ``omol`` or ``orbmol``) and the AIMNet2 NSE models are given the charge and multiplicity. The other AIMNet2 models
-    take the charge only, and the other UMA tasks, MACE-OFF and the other Orb models take neither: on them, as on
+    take the charge only, and the other UMA tasks, MACE-OFF and the other Orb models take neither: on them, and on
     MOPAC, a charged or open-shell species raises ``ValueError``. An AIMNet2 model is an NSE model if the loaded
     model's ``is_nse`` says so, or, for a loaded model without ``is_nse``, if its file or registry name contains
     ``nse``. Minimum versions: mace-torch 0.3.14, orb-models 0.6.0, aimnet 0.1.
@@ -408,6 +444,9 @@ def get_calculator(calc_config: dict,
         hessian (bool): Whether the calculator only serves an autograd Hessian. UMA then loads its Hessian
                         predictor (see uma_hessian()) instead of the ordinary one, if fairchem supports it.
         symbols (list | tuple, optional): The chemical symbols of the atoms the calculator serves.
+
+    Returns:
+        The ASE calculator.
     """
     name = calc_config.get('calculator', '').lower()
     kwargs = calc_config.get('calculator_kwargs', {})
