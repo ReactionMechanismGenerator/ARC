@@ -615,7 +615,13 @@ def run_vibrational_analysis(atoms: Atoms, settings: dict):
 
 def read_trajectory(path: str) -> list:
     """
-    The images of an ASE trajectory, or an empty list if the file does not exist.
+    The images of an ASE trajectory.
+
+    Args:
+        path (str): The trajectory file.
+
+    Returns:
+        list: The images, or an empty list if the file does not exist.
     """
     from ase.io import read
     return read(path, index=':') if os.path.isfile(path) else list()

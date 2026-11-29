@@ -17,6 +17,7 @@ import numpy as np
 
 from ase import Atoms
 from ase.calculators.emt import EMT
+from ase.io.trajectory import Trajectory
 
 from arc.common import read_yaml_file, save_yaml_file
 from arc.job.adapters.ase_adapter import ASEAdapter, servers, submit_filenames
@@ -479,7 +480,6 @@ class TestASEAdapter(unittest.TestCase):
 
     def test_an_irc_job_ends_at_the_end_of_its_path(self):
         """An IRC job's final geometry is the last point of its path, and the IRC runs to irc_fmax within irc_steps"""
-        from ase.io.trajectory import Trajectory
         calls = dict()
 
         class FakeIRC:
@@ -539,7 +539,6 @@ class TestASEAdapter(unittest.TestCase):
     @staticmethod
     def _write_irc_points(irc, n_points: int):
         """Write ``n_points`` geometries, each shifted further along x, to the fake IRC's trajectory"""
-        from ase.io.trajectory import Trajectory
         with Trajectory(irc.trajectory, 'w') as traj:
             for n in range(n_points):
                 image = Atoms(irc.atoms.get_chemical_symbols(), positions=irc.atoms.get_positions())
@@ -626,7 +625,7 @@ class TestASEAdapter(unittest.TestCase):
         self.assertNotIn('irc_complete', output)
 
     def test_an_irc_job_with_an_unreadable_trajectory_errors(self):
-        """An IRC trajectory that cannot be read is an error, not an empty path"""
+        """An IRC job whose trajectory cannot be read reports an error and no path"""
         def run(irc):
             with open(irc.trajectory, 'wb') as f:
                 f.write(b'not a trajectory')
