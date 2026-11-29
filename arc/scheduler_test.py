@@ -5031,6 +5031,11 @@ class TestCheckScanJobInvalidation(unittest.TestCase):
         self.assertIs(rotor['success'], False)
         self.assertIn('flat', rotor['invalidation_reason'])
 
+class TestSpeciesOptimizationScheduling(unittest.TestCase):
+    """
+    Tests of when the Scheduler generates conformers for a species and optimizes it from its conformers.
+    """
+
     def test_run_conformer_jobs_skips_irc_species(self):
         """An IRC endpoint species gets no conformers, and a species in the same state but not from an IRC does"""
         from arc.scheduler import Scheduler
