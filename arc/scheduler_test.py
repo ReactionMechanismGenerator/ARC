@@ -12,12 +12,14 @@ from unittest.mock import MagicMock, patch
 import os
 import shutil
 import time
+from functools import partial
 from types import SimpleNamespace
 
 
 import arc.parser.parser as parser
 from arc.checks.ts import check_ts
-from arc.common import ARC_PATH, ARC_TESTING_PATH, almost_equal_coords_lists, initialize_job_types, read_yaml_file
+from arc.common import (ARC_PATH, ARC_TESTING_PATH, almost_equal_coords_lists, initialize_job_types, read_yaml_file,
+                        save_yaml_file)
 from arc.exceptions import DependencyError, ReactionError
 from arc.job.adapters.common import (adopted_reference_is_unrestricted, default_incore_adapters,
                                       derived_instability_breaks_spin_symmetry, is_restricted,
@@ -26,8 +28,9 @@ from arc.job.adapters.common import (adopted_reference_is_unrestricted, default_
 from arc.job.factory import job_factory
 from arc.job.pipe.pipe_coordinator import PipeCoordinator
 from arc.job.pipe.pipe_run import build_rotor_scan_1d_tasks
-from arc.job.pipe.pipe_state import TaskState, initialize_task, update_task_state
+from arc.job.pipe.pipe_state import PipeRunState, TaskState, initialize_task, update_task_state
 from arc.level import Level, get_freq_level_for_composite_method
+from arc.output import _ts_checks_to_dict
 from arc.plotter import save_conformers_file
 from arc.scheduler import (COLLAPSED_REFERENCE_MESSAGE, INVALID_ANALYTIC_FREQ_MESSAGE, MAX_S_SQUARED_DEVIATION,
                            MIXED_SCF_REFERENCE_MESSAGE, SPIN_CONTAMINATION_MESSAGE, STABILITY_ANALYSIS_ADAPTERS,
@@ -4964,7 +4967,6 @@ class TestCheckScanJobInvalidation(unittest.TestCase):
 
     def _check_scan_with_quality_check_result(self, sched, job, quality_check_result):
         """Run check_scan_job on 12 smooth scan points, with scan_quality_check returning the given result"""
-        from arc.scheduler import Scheduler
 
         energies = [0.0, 0.5, 2.0, 4.0, 5.5, 6.0, 5.5, 4.0, 2.0, 0.5, 0.0, 0.5]
         with patch('arc.scheduler.parser.parse_1d_scan_energies_from_specific_angle',
@@ -5000,7 +5002,6 @@ class TestCheckScanJobInvalidation(unittest.TestCase):
 
     def test_check_scan_job_invalidates_a_flat_scan(self):
         """A scan with the same energy at every point is invalidated, and its rotor symmetry is not determined"""
-        from arc.scheduler import Scheduler
 
         rotor = self._rotor()
         spc = MagicMock()
@@ -5038,7 +5039,6 @@ class TestSpeciesOptimizationScheduling(unittest.TestCase):
 
     def test_run_conformer_jobs_skips_irc_species(self):
         """An IRC endpoint species gets no conformers, and a species in the same state but not from an IRC does"""
-        from arc.scheduler import Scheduler
 
         for irc_label, expect_conformers in (('TS0', False), (None, True)):
             with self.subTest(irc_label=irc_label):
@@ -5057,7 +5057,6 @@ class TestSpeciesOptimizationScheduling(unittest.TestCase):
 
     def test_optimize_most_stable_conformer_once(self):
         """A species is optimized from its conformers once, not while they run nor again after a restart"""
-        from arc.scheduler import Scheduler
 
         for running, opt_done, sp_pending, expect_opt in (
                 ([], False, False, True),
@@ -5085,8 +5084,6 @@ class TestSpeciesOptimizationScheduling(unittest.TestCase):
 
     def test_has_pending_conformer_sp(self):
         """A conformer single point is pending while queued for a pipe batch or in a pipe run that has not ended"""
-        from arc.job.pipe.pipe_state import PipeRunState
-        from arc.scheduler import Scheduler
 
         def pipe(status, task_family, owner_key):
             return SimpleNamespace(status=status, tasks=[SimpleNamespace(task_family=task_family, owner_key=owner_key)])
@@ -5098,6 +5095,7 @@ class TestSpeciesOptimizationScheduling(unittest.TestCase):
                 (dict(), {'p': pipe(PipeRunState.SUBMITTED, 'conf_sp', 'spc')}, True),
                 (dict(), {'p': pipe(PipeRunState.ACTIVE, 'conf_sp', 'spc')}, True),
                 (dict(), {'p': pipe(PipeRunState.COMPLETED, 'conf_sp', 'spc')}, False),
+                (dict(), {'p': pipe(PipeRunState.COMPLETED_PARTIAL, 'conf_sp', 'spc')}, False),
                 (dict(), {'p': pipe(PipeRunState.FAILED, 'conf_sp', 'spc')}, False),
                 (dict(), {'p': pipe(PipeRunState.ACTIVE, 'conf_opt', 'spc')}, False),
                 (dict(), {'p': pipe(PipeRunState.ACTIVE, 'conf_sp', 'other')}, False),
@@ -5110,7 +5108,6 @@ class TestSpeciesOptimizationScheduling(unittest.TestCase):
 
     def test_pipe_conf_sp_ingestion_optimizes_through_the_scheduler(self):
         """Ingesting a conformer single-point pipe run picks the conformer through the Scheduler's guarded path"""
-        from arc.job.pipe.pipe_coordinator import PipeCoordinator
 
         sched = MagicMock()
         PipeCoordinator(sched)._post_ingest_conf_sp('spc')
@@ -5134,8 +5131,6 @@ class TestSpeciesOptimizationScheduling(unittest.TestCase):
         Returns:
             MagicMock: The scheduler.
         """
-        from functools import partial
-        from arc.scheduler import Scheduler
 
         sched = MagicMock()
         for method in ('runs_conformer_sp', 'optimize_most_stable_conformer', 'has_pending_conformer_sp',
@@ -5189,7 +5184,6 @@ class TestSpeciesOptimizationScheduling(unittest.TestCase):
 
     def test_the_last_conformer_opt_waits_for_the_conformer_single_points(self):
         """The main loop optimizes a species from its conformers after their single points, or at once if none run"""
-        from arc.scheduler import Scheduler
 
         for job_types, sp_level, expected_sp_jobs in (({'conf_sp': True}, 'wb97xd/def2tzvp', 1),
                                                       ({'conf_sp': True}, 'opt', 0),
@@ -5207,10 +5201,9 @@ class TestSpeciesOptimizationScheduling(unittest.TestCase):
     def test_a_restored_optimization_is_not_spawned_again_from_the_conformers(self):
         """
         At the start of a run, a species whose optimization converged or runs is not re-optimized from its
-        conformers, and one with neither is. A species with a running job is marked unconverged, so that the main
-        loop drops it at once and only the start of the run is tested.
+        conformers, and one with neither is. The main loop drops a species with a running job at once, being marked
+        unconverged, and only the start of the run is tested.
         """
-        from arc.scheduler import Scheduler
 
         for opt_done, running, expect_opt in ((True, None, False), (False, ['opt_a5'], False), (False, None, True)):
             with self.subTest(opt_done=opt_done, running=running):
@@ -5247,7 +5240,6 @@ class TestSchedulerIRCSpecies(unittest.TestCase):
 
     def test_irc_species_awaiting_opt(self):
         """Only an IRC endpoint species with no optimization running or converged awaits one"""
-        from arc.scheduler import Scheduler
 
         irc_spc = self.restored_irc_species()
         self.assertIsNone(irc_spc.initial_xyz)
@@ -5270,7 +5262,6 @@ class TestSchedulerIRCSpecies(unittest.TestCase):
 
     def test_schedule_jobs_optimizes_a_restored_irc_species(self):
         """A restarted run spawns the optimization of an IRC endpoint species that had none"""
-        from arc.scheduler import Scheduler
 
         sched = self.sched_with(self.restored_irc_species())
         sched.running_jobs, sched.active_pipes = dict(), dict()
@@ -5282,7 +5273,6 @@ class TestSchedulerIRCSpecies(unittest.TestCase):
 
     def test_run_irc_species_opt(self):
         """An IRC endpoint species is optimized from its IRC geometry at the opt level"""
-        from arc.scheduler import Scheduler
 
         irc_spc = self.restored_irc_species()
         sched = self.sched_with(irc_spc)
@@ -5295,8 +5285,6 @@ class TestSchedulerIRCSpecies(unittest.TestCase):
 
     def test_flag_incomplete_ase_irc(self):
         """An ASE IRC job that reports an incomplete path adds a warning to the TS's checks and status, once"""
-        from arc.common import save_yaml_file
-        from arc.scheduler import Scheduler
 
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, 'output.yml')
@@ -5320,10 +5308,6 @@ class TestSchedulerIRCSpecies(unittest.TestCase):
     @patch('arc.scheduler.plotter.save_irc_traj_animation')
     def test_an_incomplete_ase_irc_is_reported_in_output_yml(self, mock_animation):
         """An ended ASE IRC job whose path is incomplete puts its warning in the TS's ts_checks in output.yml"""
-        from functools import partial
-        from arc.common import save_yaml_file
-        from arc.output import _ts_checks_to_dict
-        from arc.scheduler import Scheduler
 
         xyz = str_to_xyz('H 0.0 0.0 0.0\nH 0.0 0.0 0.74')
         with tempfile.TemporaryDirectory() as tmp:
