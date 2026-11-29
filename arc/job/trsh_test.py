@@ -1085,7 +1085,7 @@ class TestTrsh(unittest.TestCase):
         self.assertEqual(scan_res, 4.0)
 
     def test_trsh_scan_job_cannot_freeze_in_a_software_without_constraints(self):
-        """Freezing a scan of a software without constraint input (an ASE YAML scan) is a TrshError, not a crash"""
+        """Freezing a scan of a software without constraint input (an ASE YAML scan) raises TrshError"""
         case = {
             "label": "CH2OOH",
             "scan_res": 8.0,
