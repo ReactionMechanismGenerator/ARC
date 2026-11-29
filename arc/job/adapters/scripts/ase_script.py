@@ -286,7 +286,7 @@ def sella_hessian_function(settings: dict, cache: dict | None = None):
 
     Returns:
         Callable | None: A function of the atoms returning the (3N, 3N) Hessian in eV/A^2, or ``None`` if the
-                         calculator has no autograd Hessian (Sella then estimates the Hessian as before).
+                         calculator has no autograd Hessian.
     """
     if settings.get('calculator', '').lower() not in ('uma', 'fairchem') \
             or settings.get('hessian', 'autograd') != 'autograd':
@@ -297,6 +297,7 @@ def sella_hessian_function(settings: dict, cache: dict | None = None):
         return None
 
     def hessian_function(atoms: Atoms) -> np.ndarray:
+        """The UMA Hessian of ``atoms``, in eV/A^2."""
         return uma_hessian(atoms, settings, cache)
 
     return hessian_function
