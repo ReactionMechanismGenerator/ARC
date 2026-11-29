@@ -4999,7 +4999,7 @@ class TestCheckScanJobInvalidation(unittest.TestCase):
         self.assertNotIn('lower conformer', rotor['invalidation_reason'])
 
     def test_check_scan_job_invalidates_a_flat_scan(self):
-        """A scan along which nothing turned (one energy at every point) is not a rotor, and has no symmetry to find"""
+        """A scan with the same energy at every point is invalidated, and its rotor symmetry is not determined"""
         from arc.scheduler import Scheduler
 
         rotor = self._rotor()
@@ -5028,7 +5028,7 @@ class TestCheckScanJobInvalidation(unittest.TestCase):
             Scheduler.check_scan_job(sched, label='TS0', job=job)
 
         symmetry.assert_not_called()
-        self.assertFalse(rotor['success'])
+        self.assertIs(rotor['success'], False)
         self.assertIn('flat', rotor['invalidation_reason'])
 
     def test_run_conformer_jobs_skips_irc_species(self):
