@@ -383,12 +383,12 @@ def get_calculator(calc_config: dict,
     """
     Initialize the ASE calculator based on settings.
 
-    UMA's ``omol`` task, MACE-OMol (``mace`` with an ``omol`` model), the Orb ``omol`` models and the AIMNet2 NSE
-    models are given the charge and multiplicity; the other AIMNet2 models take the charge only, and the other UMA
-    tasks, MACE-OFF and the other Orb models take neither, so a charged or open-shell species raises ``ValueError``
-    on them, as one does on MOPAC. Whether an AIMNet2 model is an NSE model is read from the loaded model
-    (``AIMNet2Calculator.is_nse``, aimnet 0.2), or, before aimnet 0.2, from the model's file or registry name.
-    Minimum versions: mace-torch 0.3.14, orb-models 0.6.0, aimnet 0.1.
+    UMA's ``omol`` task, MACE-OMol (``mace`` with an ``omol`` model), the Orb OMol models (whose names contain
+    ``omol`` or ``orbmol``) and the AIMNet2 NSE models are given the charge and multiplicity. The other AIMNet2 models
+    take the charge only, and the other UMA tasks, MACE-OFF and the other Orb models take neither: on them, as on
+    MOPAC, a charged or open-shell species raises ``ValueError``. An AIMNet2 model is an NSE model if the loaded
+    model's ``is_nse`` says so, or, for a loaded model without ``is_nse``, if its file or registry name contains
+    ``nse``. Minimum versions: mace-torch 0.3.14, orb-models 0.6.0, aimnet 0.1.
 
     Args:
         calc_config (dict): The run settings.
@@ -449,7 +449,7 @@ def get_calculator(calc_config: dict,
 
     elif name == 'orb':
         model = calc_config.get('model', 'orb-v3-conservative-omol')
-        if 'omol' not in model:
+        if not any(family in model.lower() for family in ('omol', 'orbmol')):
             require_neutral_singlet(f'Orb model {model}', charge, multiplicity)
         device, precision = calc_config.get('device', 'cpu'), calc_config.get('precision', 'float64')
         return cached_calculator(cache, ('orb', model, device, precision),

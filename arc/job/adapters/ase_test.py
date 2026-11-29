@@ -1378,11 +1378,12 @@ class TestASECalculators(unittest.TestCase):
                 get_calculator({'calculator': 'mace'})
 
     def test_orb_calculators(self):
-        """Only the Orb omol models take charge and spin, and orb-models before 0.6.0 is named in the error"""
+        """Only the Orb OMol models (omol, orbmol) take charge and spin; an import error names orb-models 0.6.0"""
         from arc.job.adapters.scripts.ase_script import get_calculator
         model, adapter = MagicMock(name='orbff'), MagicMock(name='adapter')
-        pretrained = {'orb_v3_conservative_omol': MagicMock(return_value=(model, adapter)),
-                      'orb_v3_conservative_inf_mpa': MagicMock(return_value=(model, adapter))}
+        pretrained = {name: MagicMock(return_value=(model, adapter))
+                      for name in ('orb_v3_conservative_omol', 'orb_v3_conservative_inf_mpa', 'orbmol_v2',
+                                   'orbmol_v1_conservative', 'orbmol_v1_direct')}
         orb_calculator = MagicMock(name='ORBCalculator')
         with patch.dict(sys.modules, self.modules(**{'orb_models.forcefield.pretrained': pretrained,
                                                      'orb_models.forcefield.inference.calculator':
@@ -1393,6 +1394,9 @@ class TestASECalculators(unittest.TestCase):
             pretrained['orb_v3_conservative_omol'].assert_called_once_with(device='cpu', precision='float64')
             with self.assertRaises(ValueError):
                 get_calculator({'calculator': 'orb', 'model': 'orb-v3-conservative-inf-mpa'}, charge=1)
+            for name in ('orbmol-v2', 'orbmol-v1-conservative', 'orbmol-v1-direct'):
+                get_calculator({'calculator': 'orb', 'model': name}, charge=1, multiplicity=2)
+                pretrained[name.replace('-', '_')].assert_called_once_with(device='cpu', precision='float64')
         with patch.dict(sys.modules, self.modules(**{'orb_models.forcefield.pretrained': pretrained})):
             with self.assertRaisesRegex(ImportError, '0.6.0'):
                 get_calculator({'calculator': 'orb'})
@@ -1438,7 +1442,7 @@ class TestASECalculators(unittest.TestCase):
             self.assertEqual([c.kwargs['device'] for c in base.call_args_list], ['cpu', 'cuda'])
 
     def test_a_uma_task_other_than_omol_is_neutral_closed_shell_only(self):
-        """UMA reads the charge and spin only on its omol task, so a charged or open-shell species is refused on others"""
+        """A UMA task other than omol refuses a charged or open-shell species, and the omol task takes it"""
         from arc.job.adapters.scripts.ase_script import get_calculator
         modules, _ = self.fake_fairchem(np.zeros((3, 3)))
         with patch.dict(sys.modules, modules), \
