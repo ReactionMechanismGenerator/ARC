@@ -282,7 +282,7 @@ class TestASEAdapter(unittest.TestCase):
                                         cluster_soft='htcondor')
 
     def test_set_files_puts_the_script_in_a_local_queue_job_directory(self):
-        """A queue job on this machine is not uploaded, so its directory needs the ASE script its submit script runs"""
+        """A queue job on the local server gets the ASE script that its submit script runs in its job directory"""
         with tempfile.TemporaryDirectory() as tmp:
             job = ASEAdapter(execution_type='queue',
                              job_type='sp',
