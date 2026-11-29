@@ -4927,6 +4927,14 @@ class TestScanSoftwareStamp(unittest.TestCase):
         self.assertEqual(rotor['scan_path'], '/fake/scan.out')
         self.assertFalse(rotor['success'])
 
+class TestCheckScanJobInvalidation(unittest.TestCase):
+    """
+    Tests that Scheduler.check_scan_job() invalidates a rotor whose scan stopped partway or has the same energy at
+    every point.
+    """
+
+    _rotor = TestScanSoftwareStamp._rotor
+
     def _scan_stopped_on_internal_coordinate_error(self):
         """A Scheduler mock, its species' rotor, and a scan job that stopped on an internal coordinate error"""
         rotor = self._rotor()
@@ -4974,7 +4982,7 @@ class TestScanSoftwareStamp(unittest.TestCase):
 
         quality_check.assert_called_once()
         sched.troubleshoot_scan_job.assert_not_called()
-        self.assertFalse(rotor['success'])
+        self.assertIs(rotor['success'], False)
         self.assertIn('Internal coordinate error', rotor['invalidation_reason'])
 
     def test_check_scan_job_changes_conformer_from_a_scan_stopped_partway(self):
@@ -4986,7 +4994,7 @@ class TestScanSoftwareStamp(unittest.TestCase):
         self._check_scan_with_quality_check_result(sched, job, (True, 'lower conformer; ', '', actions))
 
         sched.troubleshoot_scan_job.assert_called_once_with(job=job, methods={'change conformer': lower_xyz})
-        self.assertFalse(rotor['success'])
+        self.assertIsNone(rotor['success'])
         self.assertIn('Internal coordinate error', rotor['invalidation_reason'])
         self.assertNotIn('lower conformer', rotor['invalidation_reason'])
 
