@@ -5051,7 +5051,8 @@ class TestCheckScanJobInvalidation(unittest.TestCase):
 
 class TestSpeciesOptimizationScheduling(unittest.TestCase):
     """
-    Tests of when the Scheduler generates conformers for a species and optimizes it from its conformers.
+    Tests of when the Scheduler generates conformers for a species and optimizes it from its conformers, and of
+    which of its optimization jobs it troubleshoots.
     """
 
     def test_run_conformer_jobs_skips_irc_species(self):
@@ -5144,6 +5145,7 @@ class TestSpeciesOptimizationScheduling(unittest.TestCase):
         Scheduler.troubleshoot_opt_jobs(sched, label='spc')
         sched.parse_opt_geo.assert_called_once_with(label='spc', job=coarse)
         sched.troubleshoot_ess.assert_not_called()
+        sched.run_job.assert_not_called()
 
 
     @staticmethod
