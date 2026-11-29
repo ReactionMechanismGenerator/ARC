@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING
 import arc.parser.parser as parser
 from arc import plotter
 from arc.checks.common import (get_conformer_job_name, get_i_from_job_name, is_conformer_job, record_ts_check_warning,
-                               sum_time_delta)
+                               sum_time_delta, symmetry_classes)
 from arc.checks.ts import check_imaginary_frequencies, check_ts, check_irc_species_and_rxn
 from arc.common import (extremum_list,
                         get_angle_in_180_range,
@@ -5909,31 +5909,6 @@ class Scheduler(object):
                 else:
                     continue_lopping = False
             self.get_server_job_ids()
-
-
-def symmetry_classes(mol: 'Molecule') -> list[int]:
-    """
-    A symmetry class for each atom of a molecule: atoms of different classes are not exchanged by any automorphism
-    of its graph of atoms and bonds, regardless of bond orders, charges, radicals and lone pairs. So atoms equivalent
-    only by resonance (the two ends of allyl, the ortho carbons of a Kekule toluene) share a class. The classes come
-    from refining each atom's element and isotope by its neighbors' classes until they no longer split.
-
-    Args:
-        mol (Molecule): The molecule, which may consist of several disconnected molecules.
-
-    Returns:
-        list[int]: The class of each atom.
-    """
-    index = {atom: i for i, atom in enumerate(mol.atoms)}
-    labels = [(atom.element.symbol, atom.element.isotope) for atom in mol.atoms]
-    classes = [sorted(set(labels)).index(label) for label in labels]
-    while True:
-        signatures = [(classes[i], tuple(sorted(classes[index[neighbor]] for neighbor in atom.edges)))
-                      for i, atom in enumerate(mol.atoms)]
-        refined = [sorted(set(signatures)).index(signature) for signature in signatures]
-        if len(set(refined)) == len(set(classes)):
-            return refined
-        classes = refined
 
 
 def relabel_reactive_atoms(mol: 'Molecule',

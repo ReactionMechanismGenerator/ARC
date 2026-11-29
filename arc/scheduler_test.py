@@ -5623,22 +5623,6 @@ H 1.89 -0.93 0.0""")
                                        coords=coords)
         self.assertEqual(bonds, [[2, 7]])
 
-    def test_symmetry_classes_join_atoms_equivalent_by_resonance(self):
-        """Atoms exchanged only by resonance share a symmetry class, and inequivalent atoms do not"""
-        from arc.molecule.molecule import Molecule
-        from arc.scheduler import symmetry_classes
-        for smiles, equivalent, distinct in (('[CH2]C=C', [(0, 2)], [(0, 1)]),
-                                             ('CC1=CC=CC=C1', [(2, 6), (3, 5)], [(2, 3), (1, 4)]),
-                                             ('[O]N=O', [(0, 2)], [(0, 1)]),
-                                             ('CC(=O)[O-]', [(2, 3)], [(1, 2)])):
-            with self.subTest(smiles=smiles):
-                mol = Molecule(smiles=smiles)
-                classes = symmetry_classes(mol)
-                for i, j in equivalent:
-                    self.assertEqual(classes[i], classes[j])
-                for i, j in distinct:
-                    self.assertNotEqual(classes[i], classes[j])
-
     def test_get_ts_reactive_bonds_follows_resonance(self):
         """H adding to allyl forms its bond to the end carbon it approaches, also the one the atom map does not name"""
         allyl = ARCSpecies(label='allyl', smiles='[CH2]C=C', xyz="""C -1.23 -0.21 0.0

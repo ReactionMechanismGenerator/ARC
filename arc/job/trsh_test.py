@@ -1071,9 +1071,11 @@ class TestTrsh(unittest.TestCase):
         self.assertEqual(actions, {'change conformer': xyz})
 
     def test_scan_quality_check_of_a_ts_scan(self):
-        """A TS scan that slides off its saddle (a reactive bond changed beyond 'ts_bond', or a transferred atom moved
-        beyond 'ts_transfer') is invalidated before any troubleshooting, and the preserved distances of a TS are
-        checked at 'ts_bond' and 'ts_transfer', those of other species at 'bond'"""
+        """
+        A TS scan that changes a reactive bond by more than 'ts_bond' Angstrom is invalidated before any
+        troubleshooting, and the preserved distances of a TS are checked to 'ts_bond' Angstrom, those of other species
+        to 'bond' times their length
+        """
         case = {'label': 'TS0', 'pivots': [1, 2], 'energies': [0.0, 1.0, 2.0, 1.0, 0.0], 'scan_res': 90.0}
         ts = MagicMock(is_ts=True)
         ts_xyz = {'symbols': ('C', 'H', 'O'), 'isotopes': (12, 1, 16),
@@ -1085,19 +1087,18 @@ class TestTrsh(unittest.TestCase):
         self.assertTrue(invalidate)
         self.assertTrue(invalidation_reason.startswith('The rotor breaks the TS around atoms [1, 2]'))
         self.assertEqual(actions, dict())
-        for species, tolerance, transfer_tolerance in ((ts, 0.2, 0.1), (MagicMock(is_ts=False), 0.1, None),
-                                                       (None, 0.1, None)):
+        for species, max_change in ((ts, 0.05), (MagicMock(is_ts=False), None), (None, None)):
             with self.subTest(species=species), \
                     patch('arc.job.trsh.check_preserved_distances', return_value='broken') as check:
                 trsh.scan_quality_check(**case, species=species, preserve_params=[[1, 2]], trajectory=[ts_xyz],
                                         original_xyz=ts_xyz)
-                self.assertEqual(check.call_args.kwargs['tolerance'], tolerance)
-                self.assertEqual(check.call_args.kwargs['transfer_tolerance'], transfer_tolerance)
-        across = dict(ts_xyz, coords=((0.0, 0.0, 0.0), (1.4, 0.0, 0.0), (2.5, 0.0, 0.0)))
+                self.assertEqual(check.call_args.kwargs['tolerance'], 0.1)
+                self.assertEqual(check.call_args.kwargs['max_change'], max_change)
+        stretched = dict(ts_xyz, coords=((0.0, 0.0, 0.0), (1.26, 0.0, 0.0), (2.5, 0.0, 0.0)))
         invalidate, invalidation_reason, _, _ = trsh.scan_quality_check(
-            **case, species=ts, preserve_params=[[1, 2], [2, 3]], trajectory=[ts_xyz, across], original_xyz=ts_xyz)
+            **case, species=ts, preserve_params=[[1, 2], [2, 3]], trajectory=[ts_xyz, stretched], original_xyz=ts_xyz)
         self.assertTrue(invalidate)
-        self.assertIn('along its transfer', invalidation_reason)
+        self.assertTrue(invalidation_reason.startswith('The rotor breaks the TS around atoms [1, 2]: at scan point 1'))
 
     def test_check_preserved_distances(self):
         """Only a change of a preserved distance beyond the tolerance breaks the TS: a 15% shorter H-O breaks it at the
@@ -1114,10 +1115,10 @@ class TestTrsh(unittest.TestCase):
                                   '1.10 Angstrom, 0.85 times the 1.30 Angstrom of the original geometry.')
         self.assertIsNone(trsh.check_preserved_distances([[2, 3]], [ts_xyz, shifted], ts_xyz, tolerance=0.2))
 
-    def test_check_preserved_distances_of_a_transfer(self):
+    def test_check_preserved_distances_of_a_ts(self):
         """
-        A scan point to which the transferred H slid from C toward O, each distance within 20%, is off the saddle, while
-        a point that stretches or shortens both distances alike, or moves the H by less than 'ts_transfer', is not
+        With max_change, a scan point that moves a TS's transferred H, stretches both of its distances by 10%, or
+        shortens a single forming bond by 10% breaks the TS, and one that changes each distance by 0.04 A does not
         """
         ts_xyz = {'symbols': ('C', 'H', 'O'), 'isotopes': (12, 1, 16),
                   'coords': ((0.0, 0.0, 0.0), (1.2, 0.0, 0.0), (2.5, 0.0, 0.0))}
@@ -1126,16 +1127,14 @@ class TestTrsh(unittest.TestCase):
             """The TS with its H at ``h`` and its O at ``o`` on the C-O axis."""
             return dict(ts_xyz, coords=((0.0, 0.0, 0.0), (h, 0.0, 0.0), (o, 0.0, 0.0)))
 
-        slid, stretched, nearby = point(1.4), point(1.32, 2.75), point(1.24)
-        bonds = [[1, 2], [2, 3]]
-        self.assertIsNone(trsh.check_preserved_distances(bonds, [ts_xyz, slid], ts_xyz, tolerance=0.2))
-        message = trsh.check_preserved_distances(bonds, [ts_xyz, nearby, slid], ts_xyz, tolerance=0.2,
-                                                 transfer_tolerance=0.1)
-        self.assertEqual(message, 'The rotor moves atom 2 of the TS along its transfer between atoms [1, 2] and [2, 3]: '
-                                  'at scan point 2, their distances differ by 0.30 Angstrom instead of -0.10 Angstrom.')
-        for geometry in (stretched, nearby):
-            self.assertIsNone(trsh.check_preserved_distances(bonds, [ts_xyz, geometry], ts_xyz, tolerance=0.2,
-                                                             transfer_tolerance=0.1))
+        transfer, forming = [[1, 2], [2, 3]], [[2, 3]]
+        for bonds, geometry, broken in ((transfer, point(1.4), True), (transfer, point(1.32, 2.75), True),
+                                        (forming, point(1.2, 2.37), True), (transfer, point(1.24), False),
+                                        (transfer, point(1.2, 2.54), False)):
+            with self.subTest(bonds=bonds, geometry=geometry['coords']):
+                message = trsh.check_preserved_distances(bonds, [ts_xyz, geometry], ts_xyz, max_change=0.05)
+                self.assertEqual(message is not None, broken)
+                self.assertIsNone(trsh.check_preserved_distances(bonds, [ts_xyz, geometry], ts_xyz, tolerance=0.2))
 
     def test_trsh_scan_job(self):
         """Test troubleshooting problematic 1D rotor scan"""

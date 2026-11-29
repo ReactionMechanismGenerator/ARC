@@ -11,6 +11,7 @@ import unittest
 import numpy as np
 
 import arc.checks.common as common
+from arc.molecule.molecule import Molecule
 from arc.species import ARCSpecies
 
 
@@ -105,6 +106,20 @@ class TestChecks(unittest.TestCase):
         comment = common.get_ts_validation_comment(ts)
         self.assertIn('e_elect', comment)
         self.assertIn('E0', comment)
+
+    def test_symmetry_classes_join_atoms_equivalent_by_resonance(self):
+        """Atoms exchanged only by resonance share a symmetry class, and inequivalent atoms do not"""
+        for smiles, equivalent, distinct in (('[CH2]C=C', [(0, 2)], [(0, 1)]),
+                                             ('CC1=CC=CC=C1', [(2, 6), (3, 5)], [(2, 3), (1, 4)]),
+                                             ('[O]N=O', [(0, 2)], [(0, 1)]),
+                                             ('CC(=O)[O-]', [(2, 3)], [(1, 2)])):
+            with self.subTest(smiles=smiles):
+                mol = Molecule(smiles=smiles)
+                classes = common.symmetry_classes(mol)
+                for i, j in equivalent:
+                    self.assertEqual(classes[i], classes[j])
+                for i, j in distinct:
+                    self.assertNotEqual(classes[i], classes[j])
 
 
 if __name__ == '__main__':

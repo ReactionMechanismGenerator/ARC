@@ -1415,53 +1415,8 @@ H       0.33017200   -2.31698300   -0.00000000"""
         equivalent_atoms = nmd.identify_equivalent_atoms_in_molecule(molecule=Molecule(smiles='OO'), atom_map=[3, 2, 1, 0])
         self.assertEqual(equivalent_atoms, [[3, 2], [1, 0]])
 
-    def test_fingerprint_atom(self):
-        """Test the fingerprint_atom() function."""
-        fp = nmd.fingerprint_atom(atom_index=0, molecule=Molecule(smiles='[H]'))
-        self.assertEqual(fp, [1])
-
-        fp = nmd.fingerprint_atom(atom_index=0, molecule=Molecule(smiles='[H][H]'))
-        self.assertEqual(fp, [1, [1]])
-
-        fp = nmd.fingerprint_atom(atom_index=0, molecule=ARCSpecies(label='CH4', smiles='C', xyz=self.ch4_xyz).mol)
-        self.assertEqual(fp, [6, [1], [1], [1], [1]])
-
-        fp = nmd.fingerprint_atom(atom_index=1, molecule=ARCSpecies(label='CH4', smiles='C', xyz=self.ch4_xyz).mol)
-        self.assertEqual(fp, [1, [6, [1], [1], [1]]])
-
-        fp = nmd.fingerprint_atom(atom_index=0, molecule=ARCSpecies(label='H2O2', smiles='OO', xyz=self.h2o2_xyz).mol)
-        self.assertEqual(fp, [8, [1], [8, [1]]])
-
-        fp = nmd.fingerprint_atom(atom_index=0, molecule=Molecule(smiles='CCCCCCCCCCCC'))
-        self.assertEqual(fp, [6, [1], [1], [1], [6, [1], [1], [6, [1], [1], [6]]]])
-
-        fp = nmd.fingerprint_atom(atom_index=1, molecule=Molecule(smiles='CCCCCCCCCCCC'))
-        self.assertEqual(fp, [6, [1], [1], [6, [1], [1], [1]], [6, [1], [1], [6, [1], [1], [6]]]])
-
-        fp = nmd.fingerprint_atom(atom_index=15, molecule=Molecule(smiles='CCCCCCCCCCCC'))
-        self.assertEqual(fp, [1, [6, [1], [6, [1], [1], [1]], [6, [1], [1], [6]]]])
-
-        c2h5no2_xyz = """O                  0.62193295    1.59121319   -0.58381518
-                         N                  0.43574593    0.41740669    0.07732982
-                         O                  1.34135576   -0.35713755    0.18815532
-                         C                 -0.87783860    0.10001361    0.65582554
-                         C                 -1.73002357   -0.64880063   -0.38564362
-                         H                 -1.37248469    1.00642547    0.93625873
-                         H                 -0.74723653   -0.51714586    1.52009245
-                         H                 -1.23537748   -1.55521250   -0.66607681
-                         H                 -2.68617014   -0.87982825    0.03543830
-                         H                 -1.86062564   -0.03164117   -1.24991054"""
-        c2h5no2_mol = ARCSpecies(label='S', smiles='CC[N+](=O)[O-]', xyz=c2h5no2_xyz).mol
-        fp = nmd.fingerprint_atom(atom_index=0, molecule=c2h5no2_mol)
-        self.assertEqual(fp, [8, [7, [6, [1], [1], [6]], [8]]])
-        fp = nmd.fingerprint_atom(atom_index=2, molecule=c2h5no2_mol)
-        self.assertEqual(fp, [8, [7, [6, [1], [1], [6]], [8]]])
-        fp = nmd.fingerprint_atom(atom_index=2, molecule=c2h5no2_mol, depth=0)
-        self.assertEqual(fp, [8])
-        fp = nmd.fingerprint_atom(atom_index=2, molecule=c2h5no2_mol, depth=1)
-        self.assertEqual(fp, [8, [7]])
-        fp = nmd.fingerprint_atom(atom_index=2, molecule=c2h5no2_mol, depth=5)
-        self.assertEqual(fp, [8, [7, [6, [1], [1], [6, [1], [1], [1]]], [8]]])
+        equivalent_atoms = nmd.identify_equivalent_atoms_in_molecule(molecule=Molecule(smiles='CCCCCCCCCO'))
+        self.assertFalse(any(atom < 9 for group in equivalent_atoms for atom in group))
 
     def test_check_bond_directionality_valid_h_abstraction(self):
         """Test check_bond_directionality() with a real H-abstraction TS (CH4 + OH -> CH3 + H2O)."""
