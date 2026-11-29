@@ -1115,6 +1115,29 @@ class TestASEWorker(unittest.TestCase):
                     self.assertEqual(len(loads), expected_loads)
                     self.assertEqual(len(cache), 1)
 
+    def test_a_ticket_past_its_deadline_that_a_live_worker_runs_keeps_its_job_directory(self):
+        """
+        A job whose ticket passed its deadline while a live worker runs it is errored, the ticket stays running, and a
+        ticket respawned in the same job directory is not claimed until it finishes
+        """
+        self.beat('w1')
+        self.beat('w2')
+        old = self.make_job()
+        old.max_job_time = 0.0
+        old.execute_queue()
+        claim_ticket(self.spool, 'w1')
+        with self.assertLogs('arc', level='ERROR'):
+            self.assertEqual(old._check_job_server_status(), 'errored')
+        self.assertEqual(get_ticket_status(self.spool, old.job_id)[0], 'running')
+        new = self.make_job()
+        new.execute_queue()
+        self.assertIsNone(claim_ticket(self.spool, 'w2'))
+        self.beat('w1', age=600)
+        with self.assertLogs('arc', level='ERROR'):
+            self.assertEqual(old._check_job_server_status(), 'errored')
+        self.assertEqual(get_ticket_status(self.spool, old.job_id)[0], 'errored')
+        self.assertEqual(claim_ticket(self.spool, 'w2')[0], new.job_id)
+
     def test_submitting_to_a_worker_removes_an_earlier_output(self):
         """An output.yml left in the job directory by an earlier run is removed when the job is submitted"""
         self.beat('w1')

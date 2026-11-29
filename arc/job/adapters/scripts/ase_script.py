@@ -94,9 +94,8 @@ def load_torchani_model(model_name: str, device, cache: dict | None = None, doub
 
 def merges_mole(preset) -> bool:
     """
-    Whether a fairchem inference preset merges UMA's mixture of linear experts into one model on its first
-    prediction. In fairchem releases before 2.22, the merged model then refuses (by an ``assert``) any system whose
-    composition, charge or spin differs from that first one.
+    Whether a fairchem inference preset merges UMA's mixture of linear experts into one model, fixed to the
+    composition, charge and spin of the first system it predicts.
 
     Args:
         preset (str | InferenceSettings): The preset (``inference_settings``), or ``None`` for fairchem's default.
@@ -1065,8 +1064,8 @@ def busy_job_dirs(spool_dir: str) -> set:
 
 def claim_ticket(spool_dir: str, worker_id: str) -> tuple | None:
     """
-    Claim the oldest queued ticket for a worker. A ticket whose job directory is that of a running ticket of a live
-    worker is not claimed until that ticket finishes, since both jobs would write the same files.
+    Claim the oldest queued ticket for a worker, skipping a ticket whose job directory is that of a running ticket
+    of a live worker.
 
     Returns:
         tuple: The ticket ID and its content, or ``None`` if no ticket can be claimed.

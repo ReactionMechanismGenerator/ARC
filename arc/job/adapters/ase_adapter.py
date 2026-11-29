@@ -426,8 +426,9 @@ class ASEAdapter(JobAdapter):
 
         A job submitted to a persistent worker is checked through its ticket. A job whose ticket cannot finish
         on the spool, because no live worker is left to claim it, its worker is no longer live, or the ticket
-        is missing, is run directly here and its ticket marked done. A ticket past its deadline is withdrawn if
-        still queued, and the job is ``errored``.
+        is missing, is run directly here and its ticket marked done. A job whose ticket is past its deadline is
+        ``errored``: the ticket is withdrawn if still queued, kept running if a live worker runs it, and marked
+        errored otherwise.
         """
         if not self.is_worker_ticket():
             return super()._check_job_server_status()
@@ -448,8 +449,8 @@ class ASEAdapter(JobAdapter):
             return self.run_instead_of_worker()
         workers = live_workers(spool)
         if content.get('deadline') is not None and time.time() > content['deadline']:
-            withdraw_ticket(spool, ticket)
-            finish_ticket(spool, ticket, {**content, 'status': 'errored', 'error': 'The deadline passed.'})
+            if withdraw_ticket(spool, ticket) or not ticket_is_live(state, dict(content, deadline=None), workers):
+                finish_ticket(spool, ticket, {**content, 'status': 'errored', 'error': 'The deadline passed.'})
             logger.error(f'ASE job {self.job_name} did not finish in the worker within {self.max_job_time} hours.')
             return 'errored'
         if ticket_is_live(state, content, workers):
@@ -467,8 +468,7 @@ class ASEAdapter(JobAdapter):
     def replace_foreign_output(self, content: dict) -> None:
         """
         Replace the job's output.yml with one that reports the ticket's error, unless this job's ticket wrote it or
-        the job was run directly. Jobs respawned under one name share a directory, so the output there can be that
-        of a superseded ticket, left to finish in its worker, when this job's ticket failed before writing its own.
+        the job was run directly.
 
         Args:
             content (dict): The content of the job's finished ticket.
