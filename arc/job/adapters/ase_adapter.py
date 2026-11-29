@@ -166,7 +166,8 @@ class ASEAdapter(JobAdapter):
         resolving to the latest model), ``task``, and ``device``.
 
         Run keys a level can set in its ``keyword`` block include ``fmax`` (the force criterion in eV/Angstrom),
-        ``steps`` and ``optimizer``. IRC jobs read ``irc_fmax`` (eV/Angstrom, 0.01 by default) in place of ``fmax``.
+        ``steps`` and ``optimizer``. IRC jobs read ``irc_fmax`` (eV/Angstrom, 0.01 by default) and ``irc_steps``
+        (1000 by default) in place of ``fmax`` and ``steps``.
 
         Returns:
             dict: The resolved ASE run settings.

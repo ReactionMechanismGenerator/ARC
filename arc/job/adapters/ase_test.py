@@ -24,6 +24,7 @@ from arc.parser.parser import parse_1d_scan_coords, parse_1d_scan_energies
 from arc.species.species import ARCSpecies
 from arc.job.adapters.scripts.ase_script import (apply_constraints,
                                                  is_linear,
+                                                 main,
                                                  merge_scan_branches,
                                                  numpy_vibrational_analysis,
                                                  relaxed_torsion_scan,
@@ -477,9 +478,8 @@ class TestASEAdapter(unittest.TestCase):
             rotor_top(ts_like, 0, 1, pivot_mult=1.0)
 
     def test_an_irc_job_ends_at_the_end_of_its_path(self):
-        """An IRC job's final geometry is the last point of its path, from which ARC builds the IRC species"""
+        """An IRC job's final geometry is the last point of its path, and the IRC runs to irc_fmax within irc_steps"""
         from ase.io.trajectory import Trajectory
-        from arc.job.adapters.scripts import ase_script
         calls = dict()
 
         class FakeIRC:
@@ -488,7 +488,7 @@ class TestASEAdapter(unittest.TestCase):
                 calls['kwargs'] = kwargs
 
             def run(self, fmax, steps, direction):
-                calls['fmax'] = fmax
+                calls['fmax'], calls['steps'] = fmax, steps
                 with Trajectory(self.trajectory, 'w') as traj:
                     for shift in (0.0, 0.1, 0.2):
                         image = Atoms(self.atoms.get_chemical_symbols(), positions=self.atoms.get_positions())
@@ -500,11 +500,12 @@ class TestASEAdapter(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             input_path = os.path.join(tmp, 'input.yml')
             save_yaml_file(input_path, {'job_type': 'irc', 'xyz': ETHANE_XYZ, 'charge': 0, 'multiplicity': 1,
-                                        'settings': {'calculator': 'emt'}})
+                                        'settings': {'calculator': 'emt', 'steps': 5}})
             with patch.dict(sys.modules, {'sella': fake_sella}), \
                     patch.object(sys, 'argv', ['ase_script.py', '--yml_path', input_path]):
-                ase_script.main()
+                main()
             output = read_yaml_file(os.path.join(tmp, 'output.yml'))
+        self.assertEqual(calls['steps'], 1000)
         self.assertEqual(len(output['irc_traj']), 3)
         self.assertAlmostEqual(output['opt_xyz']['coords'][0][0], ETHANE_XYZ['coords'][0][0] + 0.2)
         self.assertEqual(output['opt_xyz'], output['irc_traj'][-1])
@@ -515,15 +516,14 @@ class TestASEAdapter(unittest.TestCase):
 
     @staticmethod
     def _run_fake_irc_job(run) -> dict:
-        """Run ase_script.main() on an IRC job whose Sella IRC.run is ``run(irc)``, and return its output.yml"""
-        from arc.job.adapters.scripts import ase_script
+        """Run ase_script.main() on an IRC job whose Sella IRC.run returns ``run(irc)``, and return its output.yml"""
 
         class FakeIRC:
             def __init__(self, atoms, logfile=None, trajectory=None, **kwargs):
                 self.atoms, self.trajectory = atoms, trajectory
 
             def run(self, fmax, steps, direction):
-                run(self)
+                return run(self)
 
         fake_sella = type(sys)('sella')
         fake_sella.IRC = FakeIRC
@@ -533,7 +533,7 @@ class TestASEAdapter(unittest.TestCase):
                                         'settings': {'calculator': 'emt'}})
             with patch.dict(sys.modules, {'sella': fake_sella}), \
                     patch.object(sys, 'argv', ['ase_script.py', '--yml_path', input_path]):
-                ase_script.main()
+                main()
             return read_yaml_file(os.path.join(tmp, 'output.yml'))
 
     @staticmethod
@@ -571,6 +571,59 @@ class TestASEAdapter(unittest.TestCase):
         self.assertIn('stopped after 3 points: RuntimeError: inner loop diverged', output['warnings'][0])
         self.assertEqual(len(output['irc_traj']), 3)
         self.assertNotIn('error', output)
+
+    def test_an_irc_job_that_takes_no_step_reports_it(self):
+        """An IRC whose path holds only the TS reports its path as incomplete, and its final geometry is the TS"""
+        output = self._run_fake_irc_job(lambda irc: self._write_irc_points(irc, 1))
+        self.assertIs(output['irc_complete'], False)
+        self.assertEqual(output['warnings'], ['the IRC took no step from the TS'])
+        self.assertEqual(output['opt_xyz']['coords'], ETHANE_XYZ['coords'])
+        self.assertNotIn('irc_traj', output)
+
+    def test_an_irc_job_that_ends_at_its_step_limit_reports_it(self):
+        """An IRC that ran out of steps without converging keeps its path and reports it as incomplete"""
+        def run(irc):
+            self._write_irc_points(irc, 3)
+            return False
+
+        output = self._run_fake_irc_job(run)
+        self.assertIs(output['irc_complete'], False)
+        self.assertEqual(output['warnings'], ['the IRC did not converge within 1000 steps'])
+        self.assertEqual(len(output['irc_traj']), 3)
+
+    def test_an_irc_job_judges_its_convergence_by_the_irc(self):
+        """
+        An IRC job answers the IRC's gradient_converged() with its converged(): an IRC from a TS whose forces are
+        below irc_fmax, and whose converged() is False before its first step, walks its path
+        """
+        test = self
+
+        class LoopIRC:
+            def __init__(self, atoms, logfile=None, trajectory=None, **kwargs):
+                self.atoms, self.trajectory, self.first = atoms, trajectory, True
+
+            def converged(self):
+                return not self.first
+
+            def gradient_converged(self, gradient=None):
+                return True
+
+            def run(self, fmax, steps, direction):
+                test._write_irc_points(self, 1 if self.gradient_converged() else 4)
+                return True
+
+        fake_sella = type(sys)('sella')
+        fake_sella.IRC = LoopIRC
+        with tempfile.TemporaryDirectory() as tmp:
+            input_path = os.path.join(tmp, 'input.yml')
+            save_yaml_file(input_path, {'job_type': 'irc', 'xyz': ETHANE_XYZ, 'charge': 0, 'multiplicity': 1,
+                                        'settings': {'calculator': 'emt'}})
+            with patch.dict(sys.modules, {'sella': fake_sella}), \
+                    patch.object(sys, 'argv', ['ase_script.py', '--yml_path', input_path]):
+                main()
+            output = read_yaml_file(os.path.join(tmp, 'output.yml'))
+        self.assertEqual(len(output['irc_traj']), 4)
+        self.assertNotIn('irc_complete', output)
 
     def test_an_irc_job_with_an_unreadable_trajectory_errors(self):
         """An IRC trajectory that cannot be read is an error, not an empty path"""

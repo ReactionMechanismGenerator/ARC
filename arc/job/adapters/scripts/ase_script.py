@@ -712,16 +712,17 @@ def main():
     if job_type == 'irc':
         from sella import IRC
         fmax = float(settings.get('irc_fmax', 0.01))
-        steps = int(settings.get('steps', 1000))
+        steps = int(settings.get('irc_steps', 1000))
         direction = input_dict.get('irc_direction', 'forward')
         traj_path = os.path.join(os.path.dirname(input_path), 'irc.traj')
-        irc_issues, run_error = list(), None
+        irc_issues, run_error, converged = list(), None, None
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter('always')
             try:
                 irc = IRC(atoms, logfile=os.path.join(os.path.dirname(input_path), 'irc.log'),
                           trajectory=traj_path, keep_going=True)
-                irc.run(fmax=fmax, steps=steps, direction=direction)
+                irc.gradient_converged = lambda *args, **kwargs: irc.converged()
+                converged = irc.run(fmax=fmax, steps=steps, direction=direction)
             except Exception as exc:
                 run_error = f'{type(exc).__name__}: {exc}'
         n_inner_failures = sum('trustworthy IRC' in str(warning.message) for warning in caught)
@@ -738,6 +739,10 @@ def main():
                 irc_issues.append(f'the IRC stopped after {len(images)} points: {run_error}')
             elif 'error' not in output:
                 output['error'] = f'IRC failed: {run_error}'
+        elif len(images) < 2:
+            irc_issues.append('the IRC took no step from the TS')
+        elif converged is False:
+            irc_issues.append(f'the IRC did not converge within {steps} steps')
         if irc_issues:
             output['irc_complete'] = False
             output.setdefault('warnings', list()).extend(irc_issues)
