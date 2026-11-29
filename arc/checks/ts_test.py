@@ -1136,7 +1136,7 @@ class TestTSChecks(unittest.TestCase):
         The bond-list tier is the only tier allowed to reject a TS, so it must perceive bonds
         without assuming a single connected molecule. Otherwise a bare H in an endpoint is bonded
         to whatever atom happens to be closest, no matter how far away, and correct IRC endpoints
-        are rejected. The isomorphism tier is disabled here so that the bond-list tier decides.
+        are rejected. The isomorphism tier is patched here to find no match, and the bond-list tier decides.
         """
         for r_smiles, r_multiplicity, p_smiles, symbols, coords_r, coords_p in [
                 ('[O]', 3, '[OH]', ('O', 'H', 'H'),
@@ -1167,10 +1167,10 @@ class TestTSChecks(unittest.TestCase):
                           p_species=[ARCSpecies(label='OH', smiles='[OH]'), ARCSpecies(label='H', smiles='[H]')])
         rxn.ts_species = ARCSpecies(label='TS', is_ts=True, multiplicity=3)
         symbols = ('H', 'H', 'O')
-        xyz_1 = xyz_from_data(coords=((-0.5369, 0.2148, -2.0134), (0.1384, -0.0562, -2.1069), (0.0769, -0.0304, 0.2523)),
-                              symbols=symbols)
-        xyz_2 = xyz_from_data(coords=((-0.8666, 0.3389, 0.2958), (1.1006, -0.4284, -4.5282), (0.0405, -0.0160, 0.2543)),
-                              symbols=symbols)
+        xyz_1 = xyz_from_data(coords=((-0.5369, 0.2148, -2.0134), (0.1384, -0.0562, -2.1069),
+                                      (0.0769, -0.0304, 0.2523)), symbols=symbols)
+        xyz_2 = xyz_from_data(coords=((-0.8666, 0.3389, 0.2958), (1.1006, -0.4284, -4.5282),
+                                      (0.0405, -0.0160, 0.2543)), symbols=symbols)
         ts.check_irc_species_and_rxn(xyz_1=xyz_1, xyz_2=xyz_2, rxn=rxn)
         self.assertIs(rxn.ts_species.ts_checks['IRC'], True)
 

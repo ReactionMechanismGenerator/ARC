@@ -721,6 +721,16 @@ def _match_fragments_to_species(fragments: list[Molecule],
         return False
 
     def same_species(fragment: Molecule, expected: Molecule) -> bool:
+        """
+        Whether a fragment is an expected species: the same element for two single atoms, isomorphic otherwise.
+
+        Args:
+            fragment (Molecule): The fragment.
+            expected (Molecule): The expected species.
+
+        Returns:
+            bool: Whether the fragment is the expected species.
+        """
         if len(fragment.atoms) == 1 and len(expected.atoms) == 1:
             return fragment.atoms[0].element.symbol == expected.atoms[0].element.symbol
         return check_isomorphism(fragment, expected)
