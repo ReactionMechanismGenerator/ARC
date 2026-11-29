@@ -25,11 +25,13 @@ from ase.vibrations import Vibrations
 
 from arc.common import read_yaml_file, save_yaml_file
 from arc.job.adapters.ase_adapter import ASEAdapter, active_worker_tickets, servers, submit_filenames
+from arc.job.trsh import determine_ess_status
 from arc.parser.parser import parse_1d_scan_coords, parse_1d_scan_energies
 from arc.species.species import ARCSpecies
 from arc.job.adapters.scripts.ase_script import (apply_constraints,
                                                  claim_ticket,
                                                  finish_ticket,
+                                                 get_calculator,
                                                  get_ticket_status,
                                                  is_linear,
                                                  live_tickets,
@@ -754,7 +756,8 @@ WATER_POSITIONS = ((0.0, 0.0, 0.0), (0.0, 0.76, 0.59), (0.0, -0.76, 0.59))
 
 class TestASEWorker(unittest.TestCase):
     """
-    Contains unit tests for the persistent ASE worker: its spool, and running jobs through it.
+    Contains unit tests for the jobs ase_script.py runs (run_job() and its job types), and for the persistent ASE
+    worker: its spool, and running jobs through it.
     """
 
     def setUp(self):
@@ -1020,7 +1023,7 @@ class TestASEWorker(unittest.TestCase):
         self.assertEqual(get_ticket_status(self.spool, job.job_id)[0], 'running')
 
     def test_a_job_run_directly_is_not_run_again(self):
-        """A job run directly after its ticket vanished is marked done, so a second status check does not rerun it"""
+        """A job run directly after its ticket vanished is marked done, and a second status check does not rerun it"""
         self.beat('w1')
         job = self.make_job()
         job.execute_queue()
@@ -1047,7 +1050,6 @@ class TestASEWorker(unittest.TestCase):
         A job respawned under the same name, while its deleted predecessor still runs in a worker, waits for that
         ticket to finish, and its status is not taken from the predecessor's output.yml if it fails without its own
         """
-        from arc.job.trsh import determine_ess_status
         self.beat('w1')
         self.beat('w2')
         old = self.make_job()
@@ -1089,7 +1091,6 @@ class TestASEWorker(unittest.TestCase):
         A worker reuses a UMA predictor across systems, but one whose preset merges the mixture of experts only for
         the composition, charge and spin it was merged for, and it keeps only the latest merged one
         """
-        from arc.job.adapters.scripts.ase_script import get_calculator
         loads = list()
         fake_fairchem, fake_core, fake_inference = type(sys)('fairchem'), type(sys)('fairchem.core'), \
             type(sys)('fairchem.core.units.mlip_unit.api.inference')
@@ -1137,6 +1138,16 @@ class TestASEWorker(unittest.TestCase):
             self.assertEqual(old._check_job_server_status(), 'errored')
         self.assertEqual(get_ticket_status(self.spool, old.job_id)[0], 'errored')
         self.assertEqual(claim_ticket(self.spool, 'w2')[0], new.job_id)
+
+    def test_a_worker_spool_needs_a_local_server(self):
+        """A job uses a live worker's spool only if the local server, which worker jobs run on, is defined"""
+        self.beat('w1')
+        job = self.make_job()
+        self.assertEqual(job.worker_spool, self.spool)
+        with patch.dict('arc.job.adapters.ase_adapter.settings', {'ASE_WORKERS': {'emt': self.spool}}):
+            self.assertEqual(job.determine_worker_spool(), self.spool)
+            with patch.dict('arc.job.adapters.ase_adapter.servers', {'zeus': {'cluster_soft': 'PBS'}}, clear=True):
+                self.assertIsNone(job.determine_worker_spool())
 
     def test_submitting_to_a_worker_removes_an_earlier_output(self):
         """An output.yml left in the job directory by an earlier run is removed when the job is submitted"""

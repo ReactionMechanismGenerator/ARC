@@ -12,6 +12,8 @@ from typing import TYPE_CHECKING, List, Optional, Tuple, Union
 from arc.common import get_logger, read_yaml_file, save_yaml_file, torsions_to_scans
 from arc.job.adapter import JobAdapter
 from arc.job.adapters.common import _initialize_adapter
+from arc.job.adapters.scripts.ase_script import (finish_ticket, get_ticket_status, live_tickets, live_workers,
+                                                 submit_ticket, ticket_is_live, withdraw_ticket)
 from arc.job.factory import register_job_adapter
 from arc.level import Level
 from arc.imports import ase_submit, settings
@@ -56,7 +58,6 @@ def active_worker_tickets() -> List[str]:
     Returns:
         List[str]: The ticket IDs.
     """
-    from arc.job.adapters.scripts.ase_script import live_tickets
     tickets = list()
     for spool in sorted(set(filter(None, (settings.get('ASE_WORKERS') or dict()).values()))):
         tickets.extend(live_tickets(spool))
@@ -251,7 +252,6 @@ class ASEAdapter(JobAdapter):
                 logger.warning(f"ASE_WORKERS sets a worker spool for {calc}, but no 'local' server is defined, "
                                f"which worker jobs run on; running {calc} jobs without a worker.")
             return None
-        from arc.job.adapters.scripts.ase_script import live_workers
         if live_workers(spool):
             return spool
         if spool not in _spools_reported_dead:
@@ -403,7 +403,6 @@ class ASEAdapter(JobAdapter):
         stays running while its ticket is among ``active_worker_tickets()``, and ``_check_job_server_status()``
         reports how it ended. Several workers on one spool run its tickets in parallel.
         """
-        from arc.job.adapters.scripts.ase_script import submit_ticket
         self.warn_if_unreliable_uma_sp()
         if os.path.isfile(self.local_path_to_output_file):
             os.remove(self.local_path_to_output_file)
@@ -415,25 +414,28 @@ class ASEAdapter(JobAdapter):
 
     def is_worker_ticket(self) -> bool:
         """
-        Whether the job ID is a ticket of this job on the worker spool, named ``<job_name>_<hex>``
-        (see ``submit_ticket()``), rather than a queue job ID.
+        Whether the job ID is a ticket of this job on the worker spool, named ``<job_name>_<hex>`` (see
+        ``submit_ticket()``).
+
+        Returns:
+            bool: Whether the job ID is a worker ticket.
         """
         return bool(self.worker_spool) and isinstance(self.job_id, str) and self.job_id.startswith(f'{self.job_name}_')
 
     def _check_job_server_status(self) -> str:
         """
-        Possible statuses: ``initializing``, ``running``, ``errored on node xx``, ``done``, ``errored``.
+        The job's server status: ``initializing``, ``running``, ``errored on node xx``, ``done`` or ``errored``.
 
-        A job submitted to a persistent worker is checked through its ticket. A job whose ticket cannot finish
-        on the spool, because no live worker is left to claim it, its worker is no longer live, or the ticket
-        is missing, is run directly here and its ticket marked done. A job whose ticket is past its deadline is
-        ``errored``: the ticket is withdrawn if still queued, kept running if a live worker runs it, and marked
-        errored otherwise.
+        A job submitted to a persistent worker is checked through its ticket. A job whose ticket no live worker is left
+        to claim, whose worker is no longer live, or whose ticket is missing is run directly here, and its ticket is
+        marked done. A job whose ticket is past its deadline is ``errored``: the ticket is withdrawn if still queued, kept
+        running if a live worker runs it, and marked errored otherwise.
+
+        Returns:
+            str: The job's server status.
         """
         if not self.is_worker_ticket():
             return super()._check_job_server_status()
-        from arc.job.adapters.scripts.ase_script import (finish_ticket, get_ticket_status, live_workers,
-                                                         ticket_is_live, withdraw_ticket)
         spool, ticket = self.worker_spool, self.job_id
         state, content = get_ticket_status(spool, ticket)
         if state in ('done', 'errored'):
@@ -486,13 +488,11 @@ class ASEAdapter(JobAdapter):
 
     def run_instead_of_worker(self) -> str:
         """
-        Run a job directly that was submitted to a worker but cannot finish there, and mark its ticket as done,
-        so that a later status check does not run it again.
+        Run a job directly that was submitted to a worker but cannot finish there, and mark its ticket as done.
 
         Returns:
             str: The job's server status, ``done``.
         """
-        from arc.job.adapters.scripts.ase_script import finish_ticket
         self.initial_time = datetime.datetime.now()
         self.run_directly()
         self.final_time = datetime.datetime.now()
@@ -509,7 +509,6 @@ class ASEAdapter(JobAdapter):
         if not self.is_worker_ticket():
             super().delete()
             return
-        from arc.job.adapters.scripts.ase_script import get_ticket_status, withdraw_ticket
         if withdraw_ticket(self.worker_spool, self.job_id):
             logger.debug(f'Withdrew the worker ticket of {self.job_name}.')
             return

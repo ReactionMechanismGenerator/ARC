@@ -74,6 +74,15 @@ def load_torchani_model(model_name: str, device, cache: dict | None = None, doub
     """
     Load a TorchANI model, reusing it from ``cache`` if given (the persistent worker's model cache).
     Single- and double-precision models are cached under separate keys.
+
+    Args:
+        model_name (str): 'ANI1ccx', 'ANI1x', or any other name for ANI2x.
+        device: The torch device.
+        cache (dict, optional): Loaded models, kept across jobs by a persistent worker.
+        double (bool, optional): Whether to load the model in double precision.
+
+    Returns:
+        The TorchANI model.
     """
     key = ('torchani', model_name.lower(), str(device), double)
     if cache is not None and key in cache:
@@ -160,8 +169,8 @@ def get_calculator(calc_config: dict,
         calc_config (dict): The run settings.
         charge (int): The total charge.
         multiplicity (int): The spin multiplicity.
-        cache (dict, optional): Loaded models, kept across jobs by a persistent worker. A new calculator
-                                is still built for every job, so no results are carried over between jobs.
+        cache (dict, optional): Loaded models, kept across jobs by a persistent worker. A new calculator is built
+                                for every job.
         symbols (list | tuple, optional): The chemical symbols of the atoms the calculator serves.
     """
     name = calc_config.get('calculator', '').lower()
@@ -724,6 +733,12 @@ def read_trajectory(path: str) -> list:
 def resolve_input_path(yml_path: str) -> str:
     """
     Resolve the path of a job's input.yml, given it or its directory.
+
+    Args:
+        yml_path (str): The input.yml, or the directory that holds it.
+
+    Returns:
+        str: The absolute path of the input.yml.
     """
     input_path = os.path.abspath(yml_path)
     if os.path.isdir(input_path):
@@ -891,11 +906,16 @@ def spool_dirs(spool_dir: str) -> dict:
     Return the subdirectories of a persistent worker's spool by name, creating any that are missing.
 
     A ticket is a JSON file naming a job's input.yml. It is submitted to ``queue/``, moved to ``running/``
-    by the worker that claims it (an atomic rename, so several workers can share a spool), and finished
-    as ``done/<ticket>.json`` with ``'status'`` ``'done'`` or ``'errored'``. A worker keeps the mtime of
-    ``workers/<worker>.json`` fresh every ``HEARTBEAT_INTERVAL`` seconds while it lives, and is presumed
-    dead after ``HEARTBEAT_STALE`` seconds without a heartbeat. Files are written in ``tmp/`` and renamed
-    into place.
+    by an atomic rename by the worker that claims it, and finished as ``done/<ticket>.json`` with ``'status'``
+    ``'done'`` or ``'errored'``. A worker keeps the mtime of ``workers/<worker>.json`` fresh every
+    ``HEARTBEAT_INTERVAL`` seconds while it lives, and is presumed dead after ``HEARTBEAT_STALE`` seconds without
+    a heartbeat. Files are written in ``tmp/`` and renamed into place.
+
+    Args:
+        spool_dir (str): The spool directory.
+
+    Returns:
+        dict: The path of each subdirectory (``queue``, ``running``, ``done``, ``workers``, ``tmp``) by name.
     """
     dirs = {name: os.path.join(spool_dir, name) for name in SPOOL_SUBDIRS}
     for path in dirs.values():
@@ -905,7 +925,12 @@ def spool_dirs(spool_dir: str) -> dict:
 
 def write_json_atomic(path: str, content: dict, tmp_dir: str) -> None:
     """
-    Write a JSON file so that readers never see it partially written.
+    Write a JSON file in ``tmp_dir`` and rename it into place.
+
+    Args:
+        path (str): The file.
+        content (dict): The content.
+        tmp_dir (str): The directory the file is written in first, on the same file system as ``path``.
     """
     tmp_path = os.path.join(tmp_dir, f'{uuid.uuid4().hex}.json')
     with open(tmp_path, 'w') as f:
@@ -915,7 +940,13 @@ def write_json_atomic(path: str, content: dict, tmp_dir: str) -> None:
 
 def read_json(path: str) -> dict | None:
     """
-    Read a JSON file, returning ``None`` if it does not exist (any more).
+    Read a JSON file.
+
+    Args:
+        path (str): The file.
+
+    Returns:
+        dict | None: The content, or ``None`` if the file does not exist (any more).
     """
     try:
         with open(path, 'r') as f:
@@ -926,7 +957,14 @@ def read_json(path: str) -> dict | None:
 
 def live_workers(spool_dir: str, stale_after: float = HEARTBEAT_STALE) -> list:
     """
-    Return the IDs of the workers on a spool whose heartbeat is recent.
+    The IDs of the workers on a spool whose heartbeat is recent.
+
+    Args:
+        spool_dir (str): The spool directory.
+        stale_after (float, optional): The age, in seconds, of a heartbeat after which its worker is presumed dead.
+
+    Returns:
+        list: The worker IDs.
     """
     workers_dir = os.path.join(spool_dir, 'workers')
     if not os.path.isdir(workers_dir):
@@ -968,6 +1006,10 @@ def withdraw_ticket(spool_dir: str, ticket: str) -> bool:
     """
     Withdraw a ticket that no worker has claimed yet.
 
+    Args:
+        spool_dir (str): The spool directory.
+        ticket (str): The ticket ID.
+
     Returns:
         bool: Whether the ticket was withdrawn (``False`` if a worker had already claimed it).
     """
@@ -982,6 +1024,10 @@ def get_ticket_status(spool_dir: str, ticket: str) -> tuple:
     """
     Get the state of a ticket: 'queued', 'running', 'done', 'errored', or 'missing'.
     The directories are read in the order a ticket moves through them: queue, running, done.
+
+    Args:
+        spool_dir (str): The spool directory.
+        ticket (str): The ticket ID.
 
     Returns:
         tuple: The state, and the ticket's content (``None`` if missing).
@@ -998,6 +1044,11 @@ def get_ticket_status(spool_dir: str, ticket: str) -> tuple:
 def finish_ticket(spool_dir: str, ticket: str, content: dict) -> None:
     """
     Mark a ticket as finished. The ``done`` marker is written before the ``running`` one is removed.
+
+    Args:
+        spool_dir (str): The spool directory.
+        ticket (str): The ticket ID.
+        content (dict): The ticket's final content, with its ``status``.
     """
     dirs = spool_dirs(spool_dir)
     write_json_atomic(os.path.join(dirs['done'], f'{ticket}.json'), content, dirs['tmp'])
@@ -1033,6 +1084,12 @@ def live_tickets(spool_dir: str) -> list:
     """
     The IDs of a spool's queued and running tickets that are live (see ``ticket_is_live()``).
     A ticket that leaves its directory while the spool is read is included.
+
+    Args:
+        spool_dir (str): The spool directory.
+
+    Returns:
+        list: The ticket IDs.
     """
     workers, now, tickets = live_workers(spool_dir), time.time(), list()
     for directory, state in (('queue', 'queued'), ('running', 'running')):
@@ -1096,7 +1153,13 @@ def claim_ticket(spool_dir: str, worker_id: str) -> tuple | None:
 
 def start_heartbeat(path: str, info: dict, interval: float = HEARTBEAT_INTERVAL) -> threading.Event:
     """
-    Keep a worker's heartbeat file fresh from a background thread, also while a job runs.
+    Keep a worker's heartbeat file fresh from a background thread, also while a job runs. The thread rewrites a
+    missing file, and reports any other error writing it and keeps going.
+
+    Args:
+        path (str): The worker's heartbeat file.
+        info (dict): The content of the file.
+        interval (float, optional): Seconds between heartbeats.
 
     Returns:
         threading.Event: Set it to stop the heartbeat.
@@ -1105,11 +1168,15 @@ def start_heartbeat(path: str, info: dict, interval: float = HEARTBEAT_INTERVAL)
     tmp_dir = os.path.join(os.path.dirname(os.path.dirname(path)), 'tmp')
 
     def beat():
+        """Refresh the heartbeat file every ``interval`` seconds until ``stop`` is set."""
         while True:
             try:
-                os.utime(path)
-            except FileNotFoundError:
-                write_json_atomic(path, info, tmp_dir)
+                try:
+                    os.utime(path)
+                except FileNotFoundError:
+                    write_json_atomic(path, info, tmp_dir)
+            except OSError as exc:
+                print(f'Could not refresh the heartbeat {path}: {exc}', file=sys.stderr, flush=True)
             if stop.wait(interval):
                 break
 
@@ -1122,6 +1189,13 @@ def run_ticket(spool_dir: str, ticket: str, content: dict, worker_id: str, cache
     """
     Run a claimed ticket's job in its own directory and mark the ticket as finished.
     Any failure, including a ``sys.exit()`` in the job, is recorded in the ticket instead of ending the worker.
+
+    Args:
+        spool_dir (str): The spool directory.
+        ticket (str): The ticket ID.
+        content (dict): The ticket's content.
+        worker_id (str): The ID of the worker that runs it.
+        cache (dict): Loaded models, kept across jobs by the worker.
 
     Returns:
         dict: The ticket's final content.
@@ -1166,6 +1240,7 @@ def serve(spool_dir: str, max_jobs: int | None = None, idle_timeout: float | Non
     previous_handlers = dict()
 
     def request_stop(signum, frame):
+        """Ask the worker to stop after its current job, and restore the previous signal handlers."""
         stopping.set()
         for sig, handler in previous_handlers.items():
             signal.signal(sig, handler)
