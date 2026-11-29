@@ -202,6 +202,7 @@ class Species(BaseModel):
     rxn_zone_atom_indices: list | None = None
     scf_references: dict | None = None
     smiles: str | None = None
+    stability: Flag | None = None
     stability_analysis_ran: Flag = False
     stability_pending_opt_job: str | None = None
     stability_reoptimized: Flag = False

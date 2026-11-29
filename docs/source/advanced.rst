@@ -53,8 +53,10 @@ ARC recognizes these current job type keys:
   external instability), and any reference can have a lower solution of its own kind (an internal
   instability). It is recommended for TSs, open-shell singlets and singlet biradicals, systems with
   low-lying excited states, and molecules not studied before at this level of theory. Set
-  ``stability: true`` in ``job_types`` to turn it on. While it is off for any species, ARC logs
-  one note per run saying so.
+  ``stability: true`` in ``job_types`` to turn it on for the run, or ``stability: true`` (or
+  ``false``) on a species to override the run for that species only; a species without the
+  keyword, including a TS ARC builds from a reaction, follows ``job_types``. While it is off for
+  any species, ARC logs one note per run saying so.
 
   IT RUNS FROM THE OPTIMIZATION, before the frequency job, the single point, the IRC and the rotor
   scans of that species, all of which inherit the SCF reference and the geometry the optimization

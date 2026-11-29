@@ -1702,6 +1702,69 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         with self.assertNoLogs('arc', level='WARNING'):
             self.assertFalse(self.sched1.run_stability_job(label=label, opt_job=job))
 
+    def test_a_species_stability_keyword_overrides_the_run(self):
+        """Test that a species' own stability value wins over job_types, and None follows the run"""
+        label = self._prepare_stability_ts(is_ts=False, enabled=False)
+        species = self.sched1.species_dict[label]
+        self.addCleanup(setattr, species, 'stability', None)
+        self.assertIsNone(species.stability)
+        self.assertFalse(self.sched1._stability_on(label))
+        species.stability = True
+        self.assertTrue(self.sched1._stability_on(label))
+
+        self.sched1.job_types['stability'] = True
+        species.stability = None
+        self.assertTrue(self.sched1._stability_on(label))
+        species.stability = False
+        self.assertFalse(self.sched1._stability_on(label))
+
+    def test_a_species_switched_on_is_tested_in_a_run_with_stability_off(self):
+        """Test that the stability gate admits a species set on, and refuses one set off in a run with it on"""
+        with tempfile.NamedTemporaryFile(suffix='.chk', delete=False) as f:
+            checkfile = f.name
+        self.addCleanup(lambda: os.path.isfile(checkfile) and os.remove(checkfile))
+        label = self._prepare_stability_ts(checkfile=checkfile, is_ts=True, enabled=False)
+        species = self.sched1.species_dict[label]
+        self.addCleanup(setattr, species, 'stability', None)
+        species.stability = True
+        job = self._stability_opt_job(checkfile=checkfile)
+        with patch.object(self.sched1, 'run_job') as run_job:
+            self.assertTrue(self.sched1.run_stability_job(label=label, opt_job=job))
+        self.assertEqual(run_job.call_args.kwargs['job_type'], 'stability')
+
+        species.stability_analysis_ran = False
+        species.stability = False
+        self.sched1.job_types['stability'] = True
+        with patch.object(self.sched1, 'run_job') as run_job:
+            self.assertFalse(self.sched1.run_stability_job(label=label, opt_job=job))
+        self.assertFalse(run_job.called)
+
+    def test_the_stability_off_note_names_only_the_species_left_out(self):
+        """Test that the single note lists the species that set stability off in a run with it on"""
+        self._prepare_stability_ts(is_ts=False, enabled=True)
+        species = self.sched1.species_dict['C2H6']
+        self.addCleanup(setattr, species, 'stability', None)
+        species.stability = False
+        with self.assertLogs('arc', level='WARNING') as logs:
+            self.sched1.note_stability_off()
+        notes = self._stability_notes(logs)
+        self.assertEqual(len(notes), 1)
+        self.assertIn('for species C2H6,', notes[0])
+        self.assertNotIn('methylamine', notes[0])
+        self.assertNotIn('especially', notes[0])
+
+    def test_the_stability_off_note_singles_out_a_singlet_biradical(self):
+        """Test that the single note names a singlet biradical left without the analysis"""
+        self._prepare_stability_ts(is_ts=False, enabled=False)
+        species = self.sched1.species_dict['C2H6']
+        self.addCleanup(setattr, species, 'number_of_radicals', species.number_of_radicals)
+        species.number_of_radicals = 2
+        with self.assertLogs('arc', level='WARNING') as logs:
+            self.sched1.note_stability_off()
+        notes = self._stability_notes(logs)
+        self.assertEqual(len(notes), 1)
+        self.assertIn('It is especially recommended for the singlet biradical C2H6.', notes[0])
+
     def test_a_restart_releases_work_held_by_an_analysis_that_is_no_longer_running(self):
         """Test that a resumed run does not leave a species holding its freq and sp forever"""
         with tempfile.NamedTemporaryFile(suffix='.chk', delete=False) as f:

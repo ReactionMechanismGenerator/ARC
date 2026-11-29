@@ -147,6 +147,8 @@ Thermo and output behavior:
 * ``bond_corrections`` - custom bond correction data.
 * ``bdes`` - bond dissociation energy atom-pair list.
 * ``checkfile`` - ESS checkfile path.
+* ``stability`` - run a wavefunction stability analysis for this species (``true``/``false``).
+  Omit it to follow ``stability`` in ``job_types``; see `Wavefunction Stability Analysis`_.
 * ``run_time`` - restart/runtime metadata.
 
 Conformers, rotors, and geometry controls:
@@ -269,8 +271,27 @@ Wavefunction Stability Analysis
 
 ``stability`` is off by default and is opt-in through ``job_types``. It is recommended for
 TSs, open-shell singlets and singlet biradicals, systems with low-lying excited states, and
-molecules not studied before at this level of theory; while it is off, ARC logs one note per
-run saying so. ARC has implemented
+molecules not studied before at this level of theory; while it is off for any species, ARC
+logs one note per run saying so.
+
+A species can override the run-level setting with its own ``stability`` keyword. Omitted, the
+species follows ``job_types``; ``true`` or ``false`` turns the analysis on or off for that
+species only. A TS that ARC builds from a reaction has no keyword and follows ``job_types``; a
+TS defined in the ``species`` list can set it. For example, to test only one singlet biradical:
+
+.. code-block:: yaml
+
+   job_types:
+     stability: false
+
+   species:
+     - label: CH2_singlet
+       smiles: '[CH2]'
+       multiplicity: 1
+       number_of_radicals: 2
+       stability: true
+
+ARC has implemented
 the analysis for Gaussian and for ORCA so far; other ESSs are not wired up yet, and a run
 whose optimization jobs go to another ESS is told so once per ESS in the log rather than
 silently producing nothing. The two ESSs test the same space and agree on the verdict; in

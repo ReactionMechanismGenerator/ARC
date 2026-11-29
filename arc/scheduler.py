@@ -2016,7 +2016,7 @@ class Scheduler(object):
             Whether a stability analysis job was spawned.
         """
         species = self.species_dict[label]
-        if not self.job_types.get('stability', False) or species.stability_analysis_ran:
+        if not self._stability_on(label) or species.stability_analysis_ran:
             return False
         job_adapter = getattr(opt_job, 'job_adapter', None)
         level = getattr(opt_job, 'level', None)
@@ -2146,6 +2146,19 @@ class Scheduler(object):
                      fine=getattr(opt_job, 'fine', self.job_types['fine']),
                      )
 
+    def _stability_on(self, label: str) -> bool:
+        """
+        Whether a species gets a wavefunction stability analysis.
+
+        Args:
+            label (str): The species label.
+
+        Returns:
+            bool: The species' own ``stability`` value if it set one, otherwise the run's ``job_types['stability']``.
+        """
+        own = self.species_dict[label].stability
+        return own if own is not None else bool(self.job_types.get('stability', False))
+
     def note_stability_off(self):
         """
         Log one note per run when at least one species will not get a wavefunction stability analysis.
@@ -2153,14 +2166,18 @@ class Scheduler(object):
         Species read from a YAML file run no calculations and are not counted.
         """
         labels = [spc.label for spc in self.species_list if spc.yml_path is None]
-        off = [label for label in labels if not self.job_types.get('stability', False)]
+        off = [label for label in labels if not self._stability_on(label)]
         if not off:
             return
         target = 'this run' if len(off) == len(labels) else 'species ' + ', '.join(off)
+        biradicals = [label for label in off if self.species_dict[label].multiplicity == 1
+                      and (self.species_dict[label].number_of_radicals or 0) > 1]
+        especially = f' It is especially recommended for the singlet biradical{"s" if len(biradicals) > 1 else ""} ' \
+                     f'{", ".join(biradicals)}.' if biradicals else ''
         logger.warning(f'Not performing a wavefunction stability analysis for {target}, since it was not requested '
                        f'by the user. It is recommended for TSs, open-shell singlets and singlet biradicals, systems '
-                       f'with low-lying excited states, and molecules not studied before at this level of theory. '
-                       f'To run it, set "stability: true" in job_types.')
+                       f'with low-lying excited states, and molecules not studied before at this level of theory.'
+                       f'{especially} To run it, set "stability: true" in job_types, or "stability: true" on a species.')
 
     def release_held_stability_work(self, label: str | None = None):
         """
