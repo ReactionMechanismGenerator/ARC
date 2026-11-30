@@ -4787,10 +4787,27 @@ class TestGetServerJobIds(unittest.TestCase):
         """The local queue is read with a local command, and must not touch the pool."""
         sched = self._sched(['local'])
         with patch('arc.scheduler.borrow_ssh_client') as borrow, \
-                patch('arc.scheduler.check_running_jobs_ids', return_value=['7']):
+                patch('arc.scheduler.check_running_jobs_ids', return_value=['7']), \
+                patch('arc.scheduler.active_worker_tickets', return_value=list()):
             Scheduler.get_server_job_ids(sched)
         borrow.assert_not_called()
         self.assertEqual(sched.server_job_ids, ['7'])
+
+    def test_live_ase_worker_tickets_count_as_running_local_jobs(self):
+        """A job running in a persistent ASE worker stays among the running jobs while its ticket is live"""
+        for servers, specific_server, expected in ((['local'], None, ['7', 'sp_a1_ab12']),
+                                                   (['local'], 'local', ['7', 'sp_a1_ab12']),
+                                                   (['zeus', 'local'], 'zeus', ['101'])):
+            with self.subTest(servers=servers, specific_server=specific_server):
+                sched = self._sched(servers)
+                client = MagicMock()
+                client.check_running_jobs_ids.return_value = ['101']
+                with patch('arc.scheduler.borrow_ssh_client') as borrow, \
+                        patch('arc.scheduler.check_running_jobs_ids', return_value=['7']), \
+                        patch('arc.scheduler.active_worker_tickets', return_value=['sp_a1_ab12']):
+                    borrow.return_value.__enter__.return_value = client
+                    Scheduler.get_server_job_ids(sched, specific_server=specific_server)
+                self.assertEqual(sched.server_job_ids, expected)
 
     def test_a_specific_server_limits_the_poll_to_it(self):
         sched = self._sched(['zeus', 'atlas'])
@@ -5034,7 +5051,8 @@ class TestCheckScanJobInvalidation(unittest.TestCase):
 
 class TestSpeciesOptimizationScheduling(unittest.TestCase):
     """
-    Tests of when the Scheduler generates conformers for a species and optimizes it from its conformers.
+    Tests of when the Scheduler generates conformers for a species and optimizes it from its conformers, and of
+    which of its optimization jobs it troubleshoots.
     """
 
     def test_run_conformer_jobs_skips_irc_species(self):
@@ -5114,6 +5132,20 @@ class TestSpeciesOptimizationScheduling(unittest.TestCase):
         sched.optimize_most_stable_conformer.assert_called_once_with('spc', sp_flag=True)
         sched.determine_most_stable_conformer.assert_not_called()
         sched.run_opt_job.assert_not_called()
+
+    def test_troubleshoot_opt_jobs_takes_the_jobs_in_spawn_order(self):
+        """The latest opt job is the last one spawned, also when the job numbers restarted in between"""
+        from arc.scheduler import Scheduler
+
+        coarse, fine = MagicMock(fine=False), MagicMock(fine=True, ess_trsh_methods=['all_attempted'])
+        coarse.job_status = ['done', {'status': 'done'}]
+        fine.job_status = ['done', {'status': 'errored'}]
+        sched = MagicMock(trsh_ess_jobs=True)
+        sched.job_dict = {'spc': {'opt': {'opt_a9999': coarse, 'opt_a1': fine}}}
+        Scheduler.troubleshoot_opt_jobs(sched, label='spc')
+        sched.parse_opt_geo.assert_called_once_with(label='spc', job=coarse)
+        sched.troubleshoot_ess.assert_not_called()
+        sched.run_job.assert_not_called()
 
 
     @staticmethod

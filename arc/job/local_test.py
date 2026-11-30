@@ -97,6 +97,19 @@ class TestLocal(unittest.TestCase):
         running_job_ids = local.parse_running_jobs_ids(stdout, cluster_soft='htcondor')
         self.assertEqual(running_job_ids, ['11224', '11225', '11226', '11227', '11228', '11229', '11230', '11231'])
 
+    def test_delete_job_that_the_queue_refuses_to_delete(self):
+        """A job whose deletion fails is reported, as still running or as gone, and deleting it raises nothing"""
+        for running, level, message in ((['123'], 'ERROR', 'leaving it to finish on its own'),
+                                        (list(), 'INFO', 'is no longer running')):
+            with self.subTest(running=running), \
+                    patch.dict(local.servers, {'local': {'cluster_soft': 'PBS'}}), \
+                    patch('arc.job.local.execute_command', return_value=(list(), ['qdel: Request invalid'])), \
+                    patch('arc.job.local.check_running_jobs_ids', return_value=running), \
+                    self.assertLogs('arc', level='INFO') as logs:
+                self.assertIsNone(local.delete_job('123'))
+            self.assertTrue(any(record.levelname == level and message in record.getMessage()
+                                for record in logs.records), logs.output)
+
     def test_submit_job_pbs_compute_node_error(self):
         """Test submit_job() error handling for PBS compute node submissions."""
         stderr = ['qsub: Unauthorized Request: Please do NOT submit jobs on compute nodes!',
