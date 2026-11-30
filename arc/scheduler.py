@@ -919,6 +919,7 @@ class Scheduler(object):
                                 elif label not in self._pending_pipe_conf_sp:
                                     self.determine_most_stable_conformer(label, sp_flag=True if self.job_types['conf_sp'] else False)  # also checks isomorphism
                                 if self.species_dict[label].initial_xyz is not None \
+                                        and not self.has_running_conformer_jobs(label) \
                                         and (self.species_dict[label].is_ts or label not in self._pending_pipe_conf_sp):
                                     # if initial_xyz is None, then we're probably troubleshooting conformers, don't opt
                                     if not self.composite_method:
@@ -1587,6 +1588,49 @@ class Scheduler(object):
                     xyzs = species.conformers_before_opt if species.conformers_before_opt is not None \
                         else species.conformers
                 else:
+                    history = get_conformer_isomorphism_trsh_history(conformers_note)
+                    tagged_levels = list(dict.fromkeys(method.split(' ', 1)[1]
+                                                       for job in conf_opt_jobs.values()
+                                                       for method in job.ess_trsh_methods or list()
+                                                       if method.startswith(('conformer ', 'conf_opt: '))))
+                    pending_levels = [level for level in tagged_levels if f'conformer {level}' not in history]
+                    level = pending_levels[-1] if pending_levels else history[-1].split(' ', 1)[1] if history else None
+                    if level is not None:
+                        xyzs = species.conformers_before_opt if species.conformers_before_opt is not None \
+                            else species.conformers
+                        energies = species.conformer_energies
+                        conf_sp_on = self.job_types['conf_sp'] and self.conformer_sp_level != self.conformer_opt_level
+                        idle = [i for i in range(min(len(xyzs), len(species.conformers)))
+                                if i not in conf_opt_jobs and i not in conf_sp_jobs]
+                        owed_sp = [i for i in idle if i < len(energies) and energies[i] is not None] \
+                            if conf_sp_on and not pending_levels else list()
+                        respawn = [i for i in idle if pending_levels or i >= len(energies) or energies[i] is None]
+                        for i in set(respawn + owed_sp + (list(conf_sp_jobs) if conf_sp_on else list())):
+                            if i < len(energies):
+                                energies[i] = None
+                        if not self.trsh_ess_jobs or CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED in conformers_note:
+                            continue
+                        adapter = conf_opt_jobs[min(conf_opt_jobs)].job_adapter if conf_opt_jobs else \
+                            self.deduce_job_adapter(level=self.conformer_opt_level, job_type='conf_opt')
+                        methods = list(history)
+                        for tag in (f'conformer {level}', f'conf_opt: {level}'):
+                            if tag not in methods:
+                                methods.append(tag)
+                        for i in respawn:
+                            self.run_job(label=label,
+                                         xyz=xyzs[i],
+                                         job_type='conf_opt',
+                                         level_of_theory=level,
+                                         job_adapter=adapter,
+                                         ess_trsh_methods=list(methods),
+                                         conformer=i,
+                                         )
+                        for i in owed_sp:
+                            self.run_sp_job(label=label, level=self.conformer_sp_level, conformer=i)
+                        if pending_levels:
+                            self.output[label]['conformers'] += CONFORMER_ISOMORPHISM_TRSH_NOTE.format(level=level)
+                            self.save_restart_dict()
+                        continue
                     xyzs = species.conformers
                 energies = species.conformer_energies
                 conf_sp_on = self.job_types['conf_sp'] and self.conformer_sp_level != self.conformer_opt_level
