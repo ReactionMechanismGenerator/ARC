@@ -732,13 +732,15 @@ H       4.27889520   -0.81548721   -0.22940984"""
         sched.running_jobs = dict()
         return sched
 
-    def _run_schedule_jobs_with_spawning_mocked(self, sched):
+    def _run_schedule_jobs_with_spawning_mocked(self, sched, reaches_main_loop=True):
         """
         Run ``schedule_jobs`` up to its first main-loop poll, with job spawning and restart saving mocked: each
         submitted conformer job is listed as running, as the real ``run_job`` does.
 
         Args:
             sched (Scheduler): The scheduler.
+            reaches_main_loop (bool, optional): Whether the run must reach the main loop. If ``False``, it must
+                                                return with no job to poll.
 
         Returns:
             MagicMock: The ``run_job`` mock.
@@ -755,10 +757,11 @@ H       4.27889520   -0.81548721   -0.22940984"""
         with patch.object(Scheduler, 'spawn_ts_jobs'), patch.object(Scheduler, 'run_job', side_effect=run_job) as rj, \
                 patch.object(Scheduler, 'save_restart_dict'), \
                 patch.object(Scheduler, 'get_server_job_ids', side_effect=_ReachedMainLoop):
-            try:
+            if reaches_main_loop:
+                with self.assertRaises(_ReachedMainLoop):
+                    sched.schedule_jobs()
+            else:
                 sched.schedule_jobs()
-            except _ReachedMainLoop:
-                pass
         return rj
 
     def test_restart_troubleshoots_non_isomorphic_conformers_with_no_conf_opt_jobs(self):
@@ -803,7 +806,7 @@ H       4.27889520   -0.81548721   -0.22940984"""
         second_note = sched.output[label]['conformers']
 
         sched = self._restarted_scheduler_with_non_isomorphic_conformers(conformers_note=second_note)
-        run_job = self._run_schedule_jobs_with_spawning_mocked(sched)
+        run_job = self._run_schedule_jobs_with_spawning_mocked(sched, reaches_main_loop=False)
         run_job.assert_not_called()
         self.assertIn('Error: No conformer was found to be isomorphic with the 2D graph representation!',
                       sched.output[label]['conformers'])
@@ -1269,7 +1272,7 @@ H       1.27889520   -0.81548721   -0.12940984"""
             energies=[10.0, -250000.0, 12.0, -250001.0, 14.0],
             running=[('conf_opt', 0), ('conf_sp', 1), ('conf_opt', 2)])
 
-    def _fresh_conf_sp_round(self, conformer_sp_level=None, try_pipe_conf_sp=None):
+    def _fresh_conf_sp_round(self, conformer_sp_level=None, try_pipe_conf_sp=None, initial_xyz=None, events=None):
         """
         Run a fresh (not restarted) first conformer round with conf_sp jobs on through ``schedule_jobs`` until no
         job is left. Conformer 0's conf_opt and conf_sp ended earlier; its conf_sp and conformer 1's conf_opt are
@@ -1279,6 +1282,10 @@ H       1.27889520   -0.81548721   -0.12940984"""
         Args:
             conformer_sp_level (Level, optional): The conformer sp level. Defaults to the sp level.
             try_pipe_conf_sp (MagicMock, optional): Replaces the pipe planner's ``try_pipe_conf_sp``.
+            initial_xyz (dict, optional): The species' ``initial_xyz`` when the round starts, as a later round leaves
+                                          it after ``troubleshoot_negative_freq`` replaced the conformers.
+            events (list, optional): Receives ``('decide', energies)`` at each decision, which sets ``initial_xyz``
+                                     to the lowest-energy conformer, and ``('opt', initial_xyz)`` at each opt job.
 
         Returns:
             tuple: The scheduler, the conformer energies at each decision, and the ``run_job`` calls' kwargs.
@@ -1288,6 +1295,8 @@ H       1.27889520   -0.81548721   -0.12940984"""
         spc.conformers = [str_to_xyz(self._METHYLAMINE_XYZ), str_to_xyz(self._METHYLAMINE_OPTIMIZED_XYZ)]
         spc.conformers_before_opt = [str_to_xyz(self._METHYLAMINE_XYZ)] * 2
         spc.conformer_energies = [None, None]
+        spc.initial_xyz = initial_xyz
+        events = events if events is not None else list()
         kwargs = self._conformer_test_kwargs([spc])
         kwargs['job_types'] = dict(self.job_types1, conf_sp=True)
         kwargs['conformer_sp_level'] = conformer_sp_level or Level(repr=default_levels_of_theory['sp'])
@@ -1324,6 +1333,11 @@ H       1.27889520   -0.81548721   -0.12940984"""
 
         def determine(label, sp_flag=False):
             energies_at_decision.append(list(spc.conformer_energies))
+            events.append(('decide', list(spc.conformer_energies)))
+            spc.initial_xyz = spc.conformers[spc.conformer_energies.index(min(spc.conformer_energies))]
+
+        def run_opt_job(label, fine=False):
+            events.append(('opt', spc.initial_xyz))
 
         def server_job_ids():
             sched.server_job_ids = list()
@@ -1332,7 +1346,7 @@ H       1.27889520   -0.81548721   -0.12940984"""
                    patch.object(Scheduler, 'run_job', side_effect=run_job),
                    patch.object(Scheduler, 'end_job', side_effect=end_job),
                    patch.object(Scheduler, 'parse_conformer', side_effect=parse_conformer),
-                   patch.object(Scheduler, 'run_opt_job'),
+                   patch.object(Scheduler, 'run_opt_job', side_effect=run_opt_job),
                    patch.object(Scheduler, 'spawn_ts_jobs'),
                    patch.object(Scheduler, 'get_server_job_ids', side_effect=server_job_ids),
                    patch('arc.scheduler.time.sleep')]
@@ -1357,15 +1371,55 @@ H       1.27889520   -0.81548721   -0.12940984"""
         self.assertNotIn(label, sched._pending_pipe_conf_sp)
         self.assertNotIn(label, sched.running_jobs)
 
+    def test_a_later_round_with_a_stale_initial_xyz_opts_only_the_chosen_conformer(self):
+        """
+        A conformer round after ``troubleshoot_negative_freq`` starts with the previous conformer in ``initial_xyz``.
+        When its last conf_opt ends with a conf_sp owed, no opt job is spawned from that stale geometry: the one opt
+        follows the decision on conf_sp energies, and it optimizes the chosen conformer.
+        """
+        stale_xyz = str_to_xyz(self._METHYLAMINE_NON_ISOMORPHIC_XYZ)
+        events = list()
+        sched, energies_at_decision, run_job_calls = self._fresh_conf_sp_round(initial_xyz=stale_xyz, events=events)
+        chosen_xyz = sched.species_dict['methylamine'].conformers[1]
+        self.assertEqual([(c['job_type'], c['conformer']) for c in run_job_calls], [('conf_sp', 1)])
+        self.assertEqual(events, [('decide', [-300000.0, -300001.0]), ('opt', chosen_xyz)])
+        self.assertNotEqual(chosen_xyz, stale_xyz)
+
+    def test_a_later_round_with_a_stale_initial_xyz_leaves_the_opt_to_a_piped_conf_sp(self):
+        """
+        When the owed conf_sp of a round that starts with a stale ``initial_xyz`` is routed to a pipe, the main loop
+        spawns no opt job. The pipe's conf_sp ingestion then decides and spawns the one opt, of the chosen conformer.
+        """
+        label = 'methylamine'
+        stale_xyz = str_to_xyz(self._METHYLAMINE_NON_ISOMORPHIC_XYZ)
+        events = list()
+        sched, energies_at_decision, run_job_calls = self._fresh_conf_sp_round(
+            try_pipe_conf_sp=MagicMock(return_value={1}), initial_xyz=stale_xyz, events=events)
+        self.assertEqual(run_job_calls, [])
+        self.assertEqual(events, [])
+        spc = sched.species_dict[label]
+        spc.conformer_energies = [-300000.0, -300001.0]
+
+        def determine(label, sp_flag=False):
+            events.append(('decide', sp_flag))
+            spc.initial_xyz = spc.conformers[1]
+
+        with patch.object(Scheduler, 'determine_most_stable_conformer', side_effect=determine), \
+                patch.object(Scheduler, 'run_opt_job',
+                             side_effect=lambda label, fine=False: events.append(('opt', spc.initial_xyz))):
+            sched.pipe_coordinator._post_ingest_conf_sp(label)
+        self.assertEqual(events, [('decide', True), ('opt', spc.conformers[1])])
+
     def test_fresh_round_falls_back_to_a_conf_sp_job_when_the_pipe_planner_raises(self):
         """
         A conf_sp pipe planner that raises does not abort the run: a warning names the species and the error, the
-        owed conf_sp is submitted as its own job, and the single decision sees conf_sp energies only.
+        owed conf_sp is submitted as its own job, and the single decision sees conf_sp energies only. The warning
+        names the first non-empty line of the error, as ``exception_summary_line`` does.
         """
         label = 'methylamine'
         with self.assertLogs('arc', level='WARNING') as logs:
             sched, energies_at_decision, run_job_calls = self._fresh_conf_sp_round(
-                try_pipe_conf_sp=MagicMock(side_effect=RuntimeError('pipe down\nsecond line')))
+                try_pipe_conf_sp=MagicMock(side_effect=RuntimeError('\npipe down\nsecond line')))
         warnings = [record.getMessage() for record in logs.records
                     if record.levelno == logging.WARNING and 'pipe mode' in record.getMessage()]
         self.assertEqual(len(warnings), 1)
@@ -2493,6 +2547,155 @@ H       1.27889520   -0.81548721   -0.12940984"""
                 self.assertEqual([(i, self._conformer_trsh_level(job.level)) for i, job in sorted(jobs.items())],
                                  [(1, 'wb97xd/def2tzvp')])
 
+    def test_conformer_trsh_restart_leaves_no_opt_energy_on_a_running_conf_sp_that_fails(self):
+        """
+        A restart that finds conformer 0's conf_sp running after a noted troubleshooting round clears that
+        conformer's stored energy, which is its conf_opt energy. When the conf_sp then fails, ``parse_conformer``
+        sets no energy, so the decision does not rank a conf_opt energy against conf_sp energies.
+        """
+        label = 'methylamine'
+        restarted = self._conformer_trsh_conf_sp_restart(trsh_ess_jobs=False)
+        with patch.object(Scheduler, 'run_job'):
+            restarted.run_conformer_jobs(labels=[label])
+        job = restarted.job_dict[label]['conf_sp'][0]
+        job.job_status[1]['status'] = 'errored'
+        job.times_rerun = 1
+        with patch('arc.scheduler.logger'):
+            self.assertFalse(restarted.parse_conformer(job=job, label=label, i=0))
+        self.assertIsNone(restarted.species_dict[label].conformer_energies[0])
+
+    def test_conformer_trsh_restart_with_trsh_off_clears_the_energy_of_an_owed_conf_sp(self):
+        """
+        With ESS troubleshooting off, a restart that finds only a conf_sp job running after a noted troubleshooting
+        round submits nothing and clears conformer 2's stored energy. Conformer 0's energy under its running
+        conf_sp is cleared too.
+        """
+        label = 'methylamine'
+        restarted = self._conformer_trsh_conf_sp_restart(trsh_ess_jobs=False)
+        with patch.object(Scheduler, 'run_job') as run_job:
+            restarted.run_conformer_jobs(labels=[label])
+        run_job.assert_not_called()
+        self.assertEqual(restarted.species_dict[label].conformer_energies, [None, None, None])
+
+    def test_conformer_trsh_restart_submits_a_conf_sp_owed_after_a_kill(self):
+        """
+        Two troubleshooting-round conf_opt jobs end in one poll and the run is killed after the first one's conf_sp
+        is submitted. The restart file then holds conformer 2's conf_opt energy, which is not at the conformer sp
+        level. The restart submits conformer 2's conf_sp at the conformer sp level and clears that energy, so the
+        decision ranks conf_sp energies only.
+        """
+        label = 'methylamine'
+        overrides = dict(conformer_sp_level=Level(repr=default_levels_of_theory['sp']),
+                         job_types=dict(self.job_types1, conf_sp=True))
+        sched = self._conformer_trsh_live_scheduler(**overrides)
+        self._conformer_trsh_end_conformer_jobs(sched, [0.0, 10.0, 20.0])
+        with patch.object(Scheduler, 'check_max_simultaneous_jobs_limit'), patch.object(JobAdapter, 'execute'):
+            sched.determine_most_stable_conformer(label)
+        self.assertEqual(get_conformer_isomorphism_trsh_history(sched.output[label]['conformers']),
+                         ['conformer wb97xd/def2TZVP'])
+        self._conformer_trsh_end_conformer_jobs(sched, [None, -250100.0, -250200.0])
+        with patch.object(Scheduler, 'check_max_simultaneous_jobs_limit'), patch.object(JobAdapter, 'execute'):
+            sched.run_sp_job(label=label, conformer=1)
+        sched.save_restart_dict()
+        restarted = self._conformer_trsh_restart(sched, **overrides)
+        restarted.trsh_ess_jobs = True
+        self.assertEqual(restarted.running_jobs[label], ['conf_sp_1'])
+        self.assertEqual(restarted.species_dict[label].conformer_energies, [None, -250100.0, -250200.0])
+        with patch.object(Scheduler, 'check_max_simultaneous_jobs_limit'), patch.object(JobAdapter, 'execute'):
+            restarted.run_conformer_jobs(labels=[label])
+        conf_sp_jobs = restarted.job_dict[label]['conf_sp']
+        self.assertEqual(sorted(conf_sp_jobs), [1, 2])
+        self.assertEqual(conf_sp_jobs[2].level, restarted.conformer_sp_level)
+        self.assertIsNone(restarted.species_dict[label].conformer_energies[2])
+        self.assertEqual([(i, self._conformer_trsh_level(job.level))
+                          for i, job in sorted(restarted.job_dict[label].get('conf_opt', dict()).items())],
+                         [(0, 'wb97xd/def2tzvp')])
+
+    def _idle_conf_sp_restart(self, troubleshooting=False):
+        """Restore an unfinished conformer SP round with no running job and a final conf_opt energy."""
+        label = 'methylamine'
+        overrides = dict(conformer_sp_level=Level(repr=default_levels_of_theory['sp']),
+                         job_types=dict(self.job_types1, conf_sp=True))
+        sched = self._conformer_trsh_live_scheduler(**overrides)
+        if troubleshooting:
+            self._conformer_trsh_end_conformer_jobs(sched, [0.0, 10.0, 20.0])
+            with patch.object(Scheduler, 'check_max_simultaneous_jobs_limit'), patch.object(JobAdapter, 'execute'):
+                sched.determine_most_stable_conformer(label)
+        self._conformer_trsh_end_conformer_jobs(sched, [-250000.0, -250100.0, -320.0])
+        sched._pending_pipe_conf_sp[label] = {2}
+        sched.save_restart_dict()
+        restarted = self._conformer_trsh_restart(sched, **overrides)
+        self.assertFalse(restarted.running_jobs.get(label))
+        self.assertFalse(restarted._pending_pipe_conf_sp)
+        self.assertEqual(restarted.species_dict[label].conformer_energies, [-250000.0, -250100.0, -320.0])
+        return restarted
+
+    def test_idle_conf_sp_restart_decides_only_after_single_points(self):
+        """Idle first and troubleshooting rounds resubmit SPs before selecting a conformer on restart."""
+        label = 'methylamine'
+        for troubleshooting in (False, True):
+            with self.subTest(troubleshooting=troubleshooting):
+                sched = self._idle_conf_sp_restart(troubleshooting)
+                submitted, decisions = list(), list()
+                real_run_job = sched.run_job
+
+                def run_job(**kwargs):
+                    submitted.append((kwargs['job_type'], kwargs['conformer'], kwargs['level_of_theory']))
+                    real_run_job(**kwargs)
+
+                def end_job(job, label, job_name):
+                    sched.running_jobs[label].remove(job_name)
+                    return True
+
+                def parse_conformer(job, label, i):
+                    self.assertEqual(job.job_type, 'conf_sp')
+                    sched.species_dict[label].conformer_energies[i] = -250000.0 - 100 * i
+                    return False
+
+                class _Decided(Exception):
+                    pass
+
+                def determine(label, sp_flag=False):
+                    decisions.append((list(sched.species_dict[label].conformer_energies), sp_flag))
+                    raise _Decided
+
+                def poll():
+                    sched.server_job_ids = list()
+
+                with patch.object(Scheduler, 'check_max_simultaneous_jobs_limit'), \
+                        patch.object(JobAdapter, 'execute'), \
+                        patch.object(sched, 'run_job', side_effect=run_job), \
+                        patch.object(Scheduler, 'end_job', side_effect=end_job), \
+                        patch.object(Scheduler, 'parse_conformer', side_effect=parse_conformer), \
+                        patch.object(Scheduler, 'determine_most_stable_conformer', side_effect=determine), \
+                        patch.object(Scheduler, 'spawn_ts_jobs'), \
+                        patch.object(Scheduler, 'get_server_job_ids', side_effect=poll):
+                    with self.assertRaises(_Decided):
+                        sched.schedule_jobs()
+                self.assertEqual(submitted, [('conf_sp', i, sched.conformer_sp_level) for i in range(3)])
+                self.assertEqual(decisions, [([-250000.0, -250100.0, -250200.0], True)])
+
+    def test_idle_conf_sp_restart_with_troubleshooting_disabled_clears_energies(self):
+        """An idle troubleshooting round with recovery disabled clears ambiguous energies and submits nothing."""
+        label = 'methylamine'
+        sched = self._idle_conf_sp_restart(troubleshooting=True)
+        sched.trsh_ess_jobs = False
+        with patch.object(Scheduler, 'run_job') as run_job:
+            handled = sched.resume_idle_conformer_isomorphism_trsh(label)
+        self.assertTrue(handled)
+        self.assertEqual(sched.species_dict[label].conformer_energies, [None, None, None])
+        run_job.assert_not_called()
+
+    def test_idle_conf_sp_restart_does_not_reopen_a_completed_selection(self):
+        """An idle species whose conformer SP selection completed is not resubmitted."""
+        label = 'methylamine'
+        sched = self._idle_conf_sp_restart(troubleshooting=True)
+        sched.output[label]['job_types']['conf_sp'] = True
+        with patch.object(Scheduler, 'run_job') as run_job:
+            handled = sched.resume_idle_conformer_isomorphism_trsh(label)
+        self.assertFalse(handled)
+        run_job.assert_not_called()
+
     def _conformer_trsh_negative_freq_replacement(self, sched):
         """
         Replace the species' conformers with the real ``troubleshoot_negative_freq``, which submits the new set at
@@ -2560,6 +2763,72 @@ H       1.27889520   -0.81548721   -0.12940984"""
         self.assertEqual([(c['conformer'], self._conformer_trsh_level(c['level_of_theory'])) for c in submitted],
                          [(1, 'wb97xd/def2tzvp'), (2, 'wb97xd/def2tzvp')])
 
+    def test_joined_restart_mid_respawn_uses_one_recovery_path(self):
+        """A tagged partial respawn uses the shared recovery helper and submits the missing conformer once."""
+        label = 'methylamine'
+        level = 'wb97xd/def2TZVP'
+        restored_job = MagicMock(job_adapter='gaussian', ess_trsh_methods=[f'conf_opt: {level}'])
+        sched = self._scheduler_with_running_conformers(
+            energies=[-250000.0, 5.0], running=['conf_opt_0'], job_dict={'conf_opt': {0: restored_job}})
+
+        def submit(**kwargs):
+            i = kwargs['conformer']
+            sched.job_dict[label]['conf_opt'][i] = MagicMock(
+                job_adapter=kwargs['job_adapter'], ess_trsh_methods=list(kwargs['ess_trsh_methods']))
+            sched.running_jobs[label].append(f'conf_opt_{i}')
+
+        with patch.object(sched, 'resume_idle_conformer_isomorphism_trsh',
+                          wraps=sched.resume_idle_conformer_isomorphism_trsh) as recover, \
+                patch.object(Scheduler, 'run_job', side_effect=submit) as run_job, \
+                patch.object(Scheduler, 'save_restart_dict') as save:
+            sched.run_conformer_jobs(labels=[label])
+            sched.run_conformer_jobs(labels=[label])
+        self.assertEqual(recover.call_count, 2)
+        run_job.assert_called_once()
+        call = run_job.call_args.kwargs
+        self.assertEqual((call['job_type'], call['conformer'], call['level_of_theory']), ('conf_opt', 1, level))
+        self.assertEqual(call['xyz'], sched.species_dict[label].conformers_before_opt[1])
+        self.assertIsNone(sched.species_dict[label].conformer_energies[1])
+        self.assertIs(sched.job_dict[label]['conf_opt'][0], restored_job)
+        self.assertEqual(sched.running_jobs[label], ['conf_opt_0', 'conf_opt_1'])
+        self.assertEqual(get_conformer_isomorphism_trsh_history(sched.output[label]['conformers']),
+                         [f'conformer {level}'])
+        save.assert_called_once()
+
+    def test_restart_later_round_resubmits_missing_conformer_at_its_level(self):
+        """A missing later-round conformer is resubmitted from its original geometry at the noted level."""
+        label = 'methylamine'
+        for level in ('wb97xd/def2TZVP', 'apfd/def2TZVP'):
+            with self.subTest(level=level):
+                job = MagicMock(job_adapter='gaussian', ess_trsh_methods=[f'conf_opt: {level}'])
+                sched = self._scheduler_with_running_conformers(
+                    energies=[None, None], running=['conf_opt_1'], job_dict={'conf_opt': {1: job}})
+                sched.output[label]['conformers'] += f'Troubleshooting conformer isomorphism at {level}; '
+                with patch.object(Scheduler, 'run_job') as run_job:
+                    sched.run_conformer_jobs(labels=[label])
+                self.assertEqual(run_job.call_count, 1)
+                call = run_job.call_args.kwargs
+                self.assertEqual((call['conformer'], call['level_of_theory']), (0, level))
+                self.assertEqual(call['xyz'], sched.species_dict[label].conformers_before_opt[0])
+                self.assertIn(f'conf_opt: {level}', call['ess_trsh_methods'])
+
+    def test_restart_later_round_submits_owed_conf_sp_and_clears_opt_energies(self):
+        """A later-round restart submits the idle conformer's SP and clears energies under both SP jobs."""
+        label = 'methylamine'
+        sched = self._scheduler_with_running_conformers(
+            energies=[-250000.0, -250100.0], running=['conf_sp_1'],
+            job_dict={'conf_opt': dict(), 'conf_sp': {1: MagicMock()}})
+        sched.output[label]['conformers'] += 'Troubleshooting conformer isomorphism at wb97xd/def2TZVP; '
+        sched.job_types['conf_sp'] = True
+        sched.conformer_sp_level = Level(repr=default_levels_of_theory['sp'])
+        with patch.object(Scheduler, 'run_job') as run_job:
+            sched.run_conformer_jobs(labels=[label])
+        self.assertEqual(run_job.call_count, 1)
+        call = run_job.call_args.kwargs
+        self.assertEqual((call['job_type'], call['conformer'], call['level_of_theory']),
+                         ('conf_sp', 0, sched.conformer_sp_level))
+        self.assertEqual(sched.species_dict[label].conformer_energies, [None, None])
+
     def _scheduler_after_negative_freq_trsh(self):
         """
         Build a Scheduler whose species went through one conformer isomorphism troubleshooting round, then had
@@ -2585,6 +2854,51 @@ H       1.27889520   -0.81548721   -0.12940984"""
         sched.species_dict[label].conformers = [str_to_xyz(self._METHYLAMINE_NON_ISOMORPHIC_XYZ)] * 2
         sched.species_dict[label].conformer_energies = [0.0, 5.0]
         return sched, perturbed
+
+    def test_negative_freq_nonisomorphic_round_does_not_optimize_stale_xyz(self):
+        """Non-isomorphic perturbed conformers start another round without optimizing the stale geometry."""
+        label = 'methylamine'
+
+        class _NextPoll(Exception):
+            pass
+
+        for composite in (None, 'cbs-qb3'):
+            with self.subTest(composite=composite):
+                sched, _ = self._scheduler_after_negative_freq_trsh()
+                sched.species_dict[label].initial_xyz = str_to_xyz(self._METHYLAMINE_XYZ)
+                sched.composite_method = composite
+                sched.running_jobs[label] = ['conf_opt_0', 'conf_opt_1']
+                polls = list()
+
+                def poll():
+                    polls.append(True)
+                    if len(polls) == 3:
+                        raise _NextPoll
+                    sched.server_job_ids = list()
+
+                def end_job(job, label, job_name):
+                    sched.running_jobs[label].remove(job_name)
+                    return True
+
+                def run_job(**kwargs):
+                    sched.running_jobs[label].append(f"conf_opt_{kwargs['conformer']}")
+
+                with patch.object(Scheduler, 'run_conformer_jobs'), \
+                        patch.object(Scheduler, 'spawn_ts_jobs'), \
+                        patch.object(Scheduler, 'get_server_job_ids', side_effect=poll), \
+                        patch.object(Scheduler, 'get_completed_incore_jobs'), \
+                        patch.object(Scheduler, 'end_job', side_effect=end_job), \
+                        patch.object(Scheduler, 'parse_conformer', return_value=False), \
+                        patch.object(Scheduler, 'run_job', side_effect=run_job) as submitted, \
+                        patch.object(Scheduler, 'run_opt_job') as opt, \
+                        patch.object(Scheduler, 'run_composite_job') as composite_job:
+                    with self.assertRaises(_NextPoll):
+                        sched.schedule_jobs()
+                self.assertEqual(submitted.call_count, 2)
+                self.assertEqual({c.kwargs['level_of_theory'] for c in submitted.call_args_list},
+                                 {'wb97xd/def2TZVP'})
+                opt.assert_not_called()
+                composite_job.assert_not_called()
 
     def test_negative_freq_trsh_restarts_the_conformer_isomorphism_ladder(self):
         """
