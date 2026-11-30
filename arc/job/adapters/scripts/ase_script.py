@@ -609,7 +609,7 @@ def rotor_top(atoms: Atoms, pivot_1: int, pivot_2: int, mult: float = 1.2,
     its equilibrium length - the forming or breaking bond of a TS being the case that matters - can
     fall outside the default cutoff and look non-bonded. Only the pivot pair is given the looser
     ``pivot_mult`` allowance; the rest of the graph stays at ``mult``. ``extra_bonds`` (e.g., a TS's forming
-    and breaking bonds) are added to the graph, so a torsion inside a cyclic TS is part of a ring.
+    and breaking bonds) are added to the graph, and a torsion inside a cyclic TS is then part of a ring.
 
     Args:
         atoms (Atoms): The molecule.
@@ -693,15 +693,29 @@ def well_defined_torsion(atoms: Atoms, torsion: list, max_angle: float = 165.0, 
 
 
 def is_out_of_gpu_memory(exc: BaseException) -> bool:
-    """Whether an error means the GPU ran out of memory (cuBLAS reports it as a failed allocation of its own)."""
+    """
+    Whether an error means the GPU ran out of memory, as a PyTorch out-of-memory error or a failed cuBLAS allocation.
+
+    Args:
+        exc (BaseException): The error.
+
+    Returns:
+        bool: Whether the GPU ran out of memory.
+    """
     message = str(exc).lower()
     return 'out of memory' in message or 'alloc_failed' in message
 
 
 def is_transient_gpu_error(exc: BaseException) -> bool:
     """
-    Whether an error is a cuBLAS failure (``CUBLAS_STATUS_...``) other than a failed allocation, which is an
-    out-of-memory error instead (see ``is_out_of_gpu_memory()``).
+    Whether an error is a cuBLAS failure (``CUBLAS_STATUS_...``) other than a failed allocation (see
+    ``is_out_of_gpu_memory()``).
+
+    Args:
+        exc (BaseException): The error.
+
+    Returns:
+        bool: Whether the error is a transient cuBLAS failure.
     """
     return 'cublas_status' in str(exc).lower() and not is_out_of_gpu_memory(exc)
 
@@ -714,7 +728,15 @@ def release_gpu_memory() -> None:
 
 
 def bare_copy(atoms: Atoms) -> Atoms:
-    """A copy of a structure with its atoms, positions and info (charge and spin) only: no calculator or constraints."""
+    """
+    A copy of a structure with its atoms, positions and info (charge and spin) only: no calculator or constraints.
+
+    Args:
+        atoms (Atoms): The structure.
+
+    Returns:
+        Atoms: The copy.
+    """
     return Atoms(numbers=atoms.get_atomic_numbers(), positions=atoms.get_positions(), info=dict(atoms.info))
 
 
@@ -723,8 +745,9 @@ def batch_evaluation_function(calc: Calculator) -> Callable:
     A function that evaluates a list of structures with ``calc`` and returns their (energy in eV, forces in eV/A).
 
     For UMA (a fairchem calculator), the structures go to the model in one batched forward pass, converted exactly as
-    the calculator converts a single structure; each structure's charge and spin come from its own ``info``. Any other
-    calculator evaluates them one after another.
+    the calculator converts a single structure; each structure's charge and spin come from its own ``info``. A UMA
+    model whose inference settings merge the mixture of experts takes them one after another on fairchem-core before
+    2.22, as does any other calculator.
 
     Args:
         calc (Calculator): The calculator.
@@ -733,10 +756,13 @@ def batch_evaluation_function(calc: Calculator) -> Callable:
         Callable: A function of a list of structures, returning a list of (energy, forces) tuples in the same order.
     """
     predictor, a2g = getattr(calc, 'predictor', None), getattr(calc, 'a2g', None)
-    if predictor is not None and a2g is not None:
+    merged = bool(getattr(getattr(predictor, 'inference_settings', None), 'merge_mole', False))
+    if predictor is not None and a2g is not None \
+            and not (merged and (package_release('fairchem-core') or (0, 0)) < (2, 22)):
         from fairchem.core.datasets.atomic_data import atomicdata_list_to_batch
 
         def evaluate_batch(structures: list) -> list:
+            """Evaluate the structures in one batched forward pass of the UMA predictor."""
             for structure in structures:
                 predictor.validate_atoms_data(structure, calc.task_name)
             prediction = predictor.predict(atomicdata_list_to_batch([a2g(structure) for structure in structures]))
@@ -748,6 +774,7 @@ def batch_evaluation_function(calc: Calculator) -> Callable:
         return evaluate_batch
 
     def evaluate_one_by_one(structures: list) -> list:
+        """Evaluate the structures one after another on the calculator."""
         results = list()
         for structure in structures:
             structure = bare_copy(structure)
@@ -764,13 +791,11 @@ class BatchedEvaluator:
 
     A torsional scan walks each torsion in both directions, and a worker can run several scans at once. Each walk runs
     in its own thread, with an ``EvaluatorCalculator`` that hands its structure to this evaluator and waits. Once every
-    registered walk is waiting, the last one to arrive evaluates all of them: for UMA in one batched forward pass,
-    which keeps a GPU busy where a single small molecule leaves it mostly idle. Hessian requests (from a TS walk's
-    Sella searches) are evaluated one at a time in the same round. The models are thus only ever called from one
-    thread at a time.
+    registered walk is waiting, the last one to arrive evaluates all of them: for UMA in one batched forward pass (see
+    ``batch_evaluation_function()``). Hessian requests (from a TS walk's Sella searches) are evaluated one at a time in
+    the same round. The models are only ever called from one thread at a time.
 
-    A walk registers with ``join()`` before it starts, and it must call ``leave()`` when it ends, also after an
-    error; the other walks would otherwise wait for it forever.
+    A walk registers with ``join()`` before it starts, and calls ``leave()`` when it ends, also after an error.
 
     A batch that runs out of GPU memory is evaluated in halves, and ``max_batch`` stays at the size that fit. A batch or
     Hessian that fails with a transient cuBLAS error (``is_transient_gpu_error()``) is evaluated again, up to
@@ -786,6 +811,7 @@ class BatchedEvaluator:
 
     def __init__(self, evaluate: Callable, hessian: Callable | None = None, max_batch: int = 256,
                  max_retries: int = 3):
+        """Initialize the evaluator, with no walks registered (see the class's Args)."""
         self.evaluate = evaluate
         self.hessian = hessian
         self.max_batch = max_batch
@@ -797,12 +823,19 @@ class BatchedEvaluator:
         self._next_key = 0
 
     def join(self, n: int = 1) -> None:
-        """Register ``n`` walks."""
+        """
+        Register ``n`` walks.
+
+        Args:
+            n (int): The number of walks.
+        """
         with self._condition:
             self._clients += n
 
     def leave(self) -> None:
-        """Unregister a walk that has ended. The walks still waiting may now be complete, so evaluate them."""
+        """
+        Unregister a walk that has ended, and evaluate the waiting walks' requests if every registered walk now waits.
+        """
         with self._condition:
             self._clients -= 1
             self._evaluate_if_all_wait()
@@ -814,6 +847,12 @@ class BatchedEvaluator:
         Args:
             kind (str): 'forces' for (energy, forces), or 'hessian'.
             structure (Atoms): The structure (see ``bare_copy()``), which must not change until this returns.
+
+        Returns:
+            The (energy in eV, forces in eV/A) for 'forces', or the (3N, 3N) Hessian in eV/A^2 for 'hessian'.
+
+        Raises:
+            Exception: The error raised while the structure's round was evaluated.
         """
         with self._condition:
             key = self._next_key
@@ -841,7 +880,12 @@ class BatchedEvaluator:
             self._condition.notify_all()
 
     def _evaluate(self, pending: dict) -> None:
-        """Evaluate pending requests into ``self._results``. Called with the lock held."""
+        """
+        Evaluate pending requests into ``self._results``, with the lock held.
+
+        Args:
+            pending (list): The (key, kind, structure) of each pending request.
+        """
         forces = [key for key, (kind, _) in pending.items() if kind == 'forces']
         start, retries = 0, 0
         while start < len(forces):
@@ -869,7 +913,15 @@ class BatchedEvaluator:
         self.n_structures += len(forces)
 
     def _hessian_with_retries(self, structure: Atoms):
-        """The Hessian of a structure, or the error that remained after ``max_retries`` retries of a transient one."""
+        """
+        The Hessian of a structure, retried after a transient cuBLAS error up to ``max_retries`` times.
+
+        Args:
+            structure (Atoms): The structure.
+
+        Returns:
+            np.ndarray | Exception: The Hessian, or the error that remained.
+        """
         for attempt in range(self.max_retries + 1):
             try:
                 return self.hessian(structure)
@@ -885,10 +937,24 @@ class EvaluatorCalculator(Calculator):
     implemented_properties = ['energy', 'free_energy', 'forces']
 
     def __init__(self, evaluator: BatchedEvaluator):
+        """
+        Initialize the calculator.
+
+        Args:
+            evaluator (BatchedEvaluator): The evaluator that computes the walk's energies and forces.
+        """
         super().__init__()
         self.evaluator = evaluator
 
     def calculate(self, atoms=None, properties=('energy',), system_changes=all_changes):
+        """
+        Compute the energy and forces of the walk's structure through the evaluator.
+
+        Args:
+            atoms (Atoms, optional): The structure.
+            properties (tuple, optional): The properties to compute.
+            system_changes (list, optional): What changed since the last calculation.
+        """
         super().calculate(atoms, properties, system_changes)
         energy, forces = self.evaluator.request('forces', bare_copy(self.atoms))
         self.results = {'energy': energy, 'free_energy': energy, 'forces': forces}
@@ -905,7 +971,7 @@ def _scan_walk(atoms: Atoms, torsion: list, step_deg: float, nsteps: int, top: l
     why a full scan runs this in both directions and keeps the lower branch at each point.
 
     A TS walk (``saddle``) searches each point for a first-order saddle point with the dihedral fixed (Sella,
-    order 1), as Gaussian's TS scans do (opt=(ts, modredundant)).
+    order 1).
 
     Args:
         atoms (Atoms): The molecule with a calculator attached (not modified; a copy is walked).
@@ -962,9 +1028,8 @@ def merge_scan_branches(e_f: list, e_b: list, nsteps: int, coords_f: list = None
     starting point at index ``nsteps``, which folds back onto grid point 0. At each grid point the
     lower of the two energies wins, which is what recovers the lowest torsional path when one walk
     has been carried into a different conformer by a coupled coordinate. Given which points converged
-    (``converged_f``, ``converged_b``, as for a TS walk, whose unconverged point can lie below its constrained
-    saddle), a converged point wins over an unconverged one, and the lower energy only decides between two
-    points that both converged or both did not.
+    (``converged_f``, ``converged_b``, as for a TS walk), a converged point wins over an unconverged one, and the
+    lower energy only decides between two points that both converged or both did not.
 
     Args:
         e_f (list): The forward walk energies, of length ``nsteps`` + 1.
@@ -1018,7 +1083,7 @@ def relaxed_torsion_scan(atoms: Atoms, torsion: list, step_deg: float, nsteps: i
     the lowest torsional path, which is the one the downstream statistical mechanics wants.
 
     The two walks run in two threads whose force calls a ``BatchedEvaluator`` evaluates together. A worker that
-    runs several scans at once passes one evaluator to all of them, so that every walk shares each call.
+    runs several scans at once passes one evaluator to all of them.
 
     Points that do not fully converge are kept (never dropped), so the periodic grid the downstream
     Fourier fit reads is always complete; ``fmax_worst`` reports the largest residual force.
@@ -1067,9 +1132,11 @@ def relaxed_torsion_scan(atoms: Atoms, torsion: list, step_deg: float, nsteps: i
     walk_hessian = None
     if saddle and evaluator.hessian is not None:
         def walk_hessian(structure: Atoms) -> np.ndarray:
+            """The Hessian of a walk's structure, requested through the evaluator."""
             return evaluator.request('hessian', bare_copy(structure))
 
     def walk(direction: int) -> tuple:
+        """Run the walk in ``direction``, and unregister it from the evaluator when it ends."""
         try:
             return _scan_walk(atoms, torsion, step_deg, nsteps, top, fmax, steps, direction, optimizer,
                               calc=EvaluatorCalculator(evaluator), saddle=saddle, hessian_function=walk_hessian)
@@ -2307,13 +2374,16 @@ def run_ticket(spool_dir: str, ticket: str, content: dict, worker_id: str, cache
 
 def scan_group_key(input_path: str) -> str | None:
     """
-    The key under which a worker runs a scan job together with other scans, or ``None`` for a job it runs alone.
+    The key under which a worker runs a scan job together with other scans.
 
     Only UMA scans of the same model and settings are grouped, and, under inference settings that merge the mixture
     of experts (see ``merges_mole()``), only scans of the same element counts, charge and multiplicity.
 
     Args:
         input_path (str): The path to the job's input.yml.
+
+    Returns:
+        str | None: The key, or ``None`` for a job the worker runs alone.
     """
     try:
         input_dict = read_yaml_file(input_path)
@@ -2338,6 +2408,9 @@ def scan_group_evaluator(input_paths: list, cache: dict) -> BatchedEvaluator:
     Args:
         input_paths (list): The jobs' input.yml paths.
         cache (dict): Loaded models, kept across jobs by a persistent worker.
+
+    Returns:
+        BatchedEvaluator: The evaluator.
     """
     input_dicts = [read_yaml_file(path) for path in input_paths]
     settings = input_dicts[0].get('settings') or dict()
@@ -2376,8 +2449,8 @@ def serve(spool_dir: str, max_jobs: int | None = None, idle_timeout: float | Non
     SIGTERM or SIGINT stops the worker after its current job; a second signal acts as usual.
 
     UMA scans are the exception: having claimed one, the worker also claims the other queued scans with the same
-    settings, waiting ``scan_group_wait`` seconds for more (ARC submits a species' rotor scans together), and runs
-    them at the same time, all their walks sharing each batched force call (see ``run_scan_group()``).
+    settings (see ``scan_group_key()``), waiting ``scan_group_wait`` seconds for more, and runs them at the same
+    time, all their walks sharing each batched force call (see ``run_scan_group()``).
 
     Args:
         spool_dir (str): The spool directory.

@@ -6,7 +6,6 @@ This module contains unit tests for the arc.scheduler module
 """
 
 import logging
-import numpy as np
 import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
@@ -16,6 +15,7 @@ import time
 from functools import partial
 from types import SimpleNamespace
 
+import numpy as np
 
 import arc.parser.parser as parser
 from arc.checks.ts import check_ts
@@ -5114,6 +5114,20 @@ class TestCheckScanJobInvalidation(unittest.TestCase):
             Scheduler.check_scan_job(sched, label='spc', job=job)
         return quality_check
 
+    def test_a_ts_scan_preserves_the_ts_reactive_bonds_by_default(self):
+        """A TS's scan is checked to preserve its reactive bonds, unless the species sets the distances to preserve"""
+        for preserve_param_in_scan, expected in ((None, [[1, 2]]), ([[3, 4]], [[3, 4]])):
+            with self.subTest(preserve_param_in_scan=preserve_param_in_scan):
+                sched, rotor, job = self._scan_stopped_on_internal_coordinate_error()
+                spc = sched.species_dict['spc']
+                spc.is_ts, spc.preserve_param_in_scan = True, preserve_param_in_scan
+                job.job_status = [None, {'status': 'done', 'error': None}]
+                sched.get_ts_reactive_bonds.return_value = [[1, 2]]
+                with patch('arc.scheduler.parser.parse_1d_scan_coords', return_value=list()), \
+                        patch('arc.scheduler.determine_rotor_symmetry'):
+                    quality_check = self._check_scan_with_quality_check_result(sched, job, (False, '', '', dict()))
+                self.assertEqual(quality_check.call_args.kwargs['preserve_params'], expected)
+
     def test_check_scan_job_keeps_an_internal_coordinate_error_invalid(self):
         """A scan that stopped on an internal coordinate error stays invalid, however smooth the points it reached"""
         sched, rotor, job = self._scan_stopped_on_internal_coordinate_error()
@@ -5255,7 +5269,6 @@ class TestSpeciesOptimizationScheduling(unittest.TestCase):
 
     def test_troubleshoot_opt_jobs_takes_the_jobs_in_spawn_order(self):
         """The latest opt job is the last one spawned, also when the job numbers restarted in between"""
-        from arc.scheduler import Scheduler
 
         coarse, fine = MagicMock(fine=False), MagicMock(fine=True, ess_trsh_methods=['all_attempted'])
         coarse.job_status = ['done', {'status': 'done'}]
@@ -5532,7 +5545,7 @@ class TestTSRotorScanChecks(unittest.TestCase):
     """
 
     def test_get_ts_reactive_bonds(self):
-        """Test that a TS's rotor scans must preserve the bonds its reaction forms and breaks, 1-indexed"""
+        """Test that get_ts_reactive_bonds() gives the bonds a TS's reaction forms and breaks, 1-indexed"""
         r_species = [ARCSpecies(label='HOCHO', smiles='OC=O')]
         p_species = [ARCSpecies(label='H2O', smiles='O'), ARCSpecies(label='CO', smiles='[C-]#[O+]')]
         rxn = ARCReaction(r_species=r_species, p_species=p_species)
@@ -5568,7 +5581,6 @@ class TestTSRotorScanChecks(unittest.TestCase):
     @staticmethod
     def reactive_bonds_of(reactants: list, formed: list, broken: list, coords: list) -> list:
         """The reactive bonds Scheduler.get_ts_reactive_bonds() finds for a TS at ``coords``, given the atom map's."""
-        from arc.scheduler import Scheduler
         rxn = MagicMock()
         rxn.get_formed_and_broken_bonds.return_value = (formed, broken)
         rxn.get_reactants_and_products.return_value = (reactants, list())
@@ -5577,6 +5589,45 @@ class TestTSRotorScanChecks(unittest.TestCase):
                                                 'coords': tuple(tuple(float(x) for x in c) for c in coords)})
         sched = MagicMock(rxn_dict={0: rxn}, species_dict={'TS0': ts})
         return Scheduler.get_ts_reactive_bonds(sched, 'TS0')
+
+    def test_run_scan_jobs_records_a_ts_scan_partial_bonds(self):
+        """Spawning a TS's rotor scans records its reactive bonds as the scans' partial bonds, and a species' does not"""
+        for is_ts, expected in ((True, [[1, 2]]), (False, None)):
+            with self.subTest(is_ts=is_ts):
+                spc = SimpleNamespace(is_ts=is_ts, rotors_dict=dict(), scan_partial_bonds=None)
+                sched = MagicMock(job_types={'rotors': True}, species_dict={'spc': spc})
+                sched.get_ts_reactive_bonds.return_value = [[1, 2]]
+                Scheduler.run_scan_jobs(sched, 'spc')
+                self.assertEqual(spc.scan_partial_bonds, expected)
+
+    def test_get_ts_reactive_bonds_takes_the_atom_map_past_the_relabeling_limit(self):
+        """With more symmetry relabelings than the limit, the reactive bonds are those of the atom map, with a warning"""
+        from arc.scheduler import relabel_reactive_atoms
+        neopentane, oh = ARCSpecies(label='neopentane', smiles='CC(C)(C)C'), ARCSpecies(label='OH', smiles='[OH]')
+        mol = neopentane.mol
+        mapped_c = next(i for i, atom in enumerate(mol.atoms)
+                        if atom.is_carbon() and sum(n.is_hydrogen() for n in atom.edges) == 3)
+        mapped_h = next(mol.atoms.index(n) for n in mol.atoms[mapped_c].edges if n.is_hydrogen())
+        coords = np.array(neopentane.get_xyz()['coords'])
+        direction = (coords[mapped_h] - coords[mapped_c]) / np.linalg.norm(coords[mapped_h] - coords[mapped_c])
+        o = coords[mapped_c] + 2.55 * direction
+        coords = np.vstack([coords, o, o + 0.97 * np.cross(direction, [0.0, 0.0, 1.0])])
+        o_index = len(mol.atoms)
+        merged = mol.copy(deep=True).merge(oh.mol.copy(deep=True))
+        symbols = tuple(atom.element.symbol for atom in merged.atoms)
+        distances = np.linalg.norm(coords[:, None] - coords[None], axis=2)
+        self.assertIsNone(relabel_reactive_atoms(merged, [(mapped_h, o_index)], [(mapped_c, mapped_h)], distances,
+                                                 symbols, max_relabelings=1))
+        rxn = MagicMock()
+        rxn.get_formed_and_broken_bonds.return_value = ([(mapped_h, o_index)], [(mapped_c, mapped_h)])
+        rxn.get_reactants_and_products.return_value = ([neopentane, oh], list())
+        ts = MagicMock(rxn_index=0, final_xyz={'symbols': symbols, 'isotopes': (None,) * len(symbols),
+                                                'coords': tuple(tuple(float(x) for x in c) for c in coords)})
+        sched = MagicMock(rxn_dict={0: rxn}, species_dict={'TS0': ts})
+        with self.assertLogs('arc', level='WARNING') as logs:
+            bonds = Scheduler.get_ts_reactive_bonds(sched, 'TS0', max_relabelings=1)
+        self.assertIn('symmetry relabelings', logs.output[0])
+        self.assertEqual(sorted(bonds), sorted([sorted([mapped_c + 1, mapped_h + 1]), sorted([mapped_h + 1, o_index + 1])]))
 
     def test_get_ts_reactive_bonds_with_many_automorphisms(self):
         """The H a neopentane + OH TS transfers is found among neopentane's 31,104 automorphisms"""

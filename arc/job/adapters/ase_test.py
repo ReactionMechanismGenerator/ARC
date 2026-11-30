@@ -24,6 +24,7 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 
 from ase import Atoms
+from ase.build import molecule
 from ase.calculators.calculator import Calculator, all_changes
 from ase.calculators.emt import EMT
 from ase.io.trajectory import Trajectory
@@ -36,12 +37,12 @@ from arc.job.trsh import determine_ess_status
 from arc.parser.parser import parse_1d_scan_coords, parse_1d_scan_energies
 from arc.species.species import ARCSpecies
 from arc.job.adapters.scripts.ase_script import (_scan_walk,
+                                                 BatchedEvaluator,
                                                  apply_constraints,
                                                  batch_evaluation_function,
                                                  claim_ticket,
                                                  fairchem_hessian_support,
                                                  finish_ticket,
-                                                 from arc.job.adapters.scripts.ase_script import (BatchedEvaluator,
                                                  get_calculator,
                                                  get_ticket_status,
                                                  ImageCalculator,
@@ -977,8 +978,7 @@ class TestASEAdapter(unittest.TestCase):
         self.assertFalse(result['saddle'])
 
     def test_a_scan_rotates_the_given_group(self):
-        """A scan turns ARC's rotating group, which in a TS reaches across a partial bond that distances miss"""
-        from ase.build import molecule
+        """A scan of a TS turns ARC's rotating group, which includes the atoms across a partial bond"""
         atoms = molecule('C3H8')
         distances = atoms.get_all_distances()
         carbons = [atom.index for atom in atoms if atom.symbol == 'C']
@@ -1196,6 +1196,61 @@ class TestASEAdapter(unittest.TestCase):
                 self.assertEqual(result['energies'][1], energy)
                 self.assertEqual(result['scan_coords'][1], coords)
 
+    def test_uma_structures_are_evaluated_in_one_batch_unless_a_merged_model_cannot_take_one(self):
+        """
+        UMA evaluates a list of structures in one batch, and one by one with a merged mixture of experts on
+        fairchem-core before 2.22
+        """
+        class Tensor:
+            """A stand-in torch tensor holding a numpy array."""
+
+            def __init__(self, array):
+                self.array = np.asarray(array, dtype=float)
+
+            def detach(self):
+                return self
+
+            def cpu(self):
+                return self
+
+            def numpy(self):
+                return self.array
+
+        batches = list()
+
+        def predict(batch):
+            batches.append(len(batch))
+            return {'energy': Tensor([7.0] * len(batch)), 'forces': Tensor(np.zeros((sum(map(len, batch)), 3)))}
+
+        class FakeUMA(EMT):
+            """EMT carrying a stand-in UMA predictor."""
+            task_name = 'omol'
+
+        atomic_data = TestASECalculators.modules(**{'fairchem.core.datasets.atomic_data':
+                                                        {'atomicdata_list_to_batch': list}})
+        structures = [Atoms('H2', positions=[(0.0, 0.0, 0.0), (0.0, 0.0, 0.74)]),
+                      Atoms('H2', positions=[(0.0, 0.0, 0.0), (0.0, 0.0, 0.80)])]
+        for merged, release, batched in ((True, '2.21.0', False), (True, '2.25.0', True), (False, '2.21.0', True)):
+            with self.subTest(merged=merged, release=release), patch.dict(sys.modules, atomic_data), \
+                    patch('arc.job.adapters.scripts.ase_script.package_version', return_value=release):
+                batches.clear()
+                calc = FakeUMA()
+                calc.a2g = lambda structure: structure
+                calc.predictor = SimpleNamespace(predict=predict, validate_atoms_data=lambda structure, task: None,
+                                                 inference_settings=SimpleNamespace(merge_mole=merged))
+                results = batch_evaluation_function(calc)(structures)
+                self.assertEqual(batches, [2] if batched else list())
+                self.assertEqual(len(results), 2)
+                self.assertEqual(results[0][0] == 7.0, batched)
+
+    def test_a_scan_group_whose_evaluator_fails_runs_its_scans_one_by_one(self):
+        """A scan group whose shared evaluator cannot be built runs each ticket alone"""
+        group = [('t1', {'input_path': '/a/input.yml'}), ('t2', {'input_path': '/b/input.yml'})]
+        with patch('arc.job.adapters.scripts.ase_script.scan_group_evaluator', side_effect=RuntimeError('no model')), \
+                patch('arc.job.adapters.scripts.ase_script.run_ticket', side_effect=lambda *args: args[1]) as run:
+            self.assertEqual(run_scan_group('/spool', group, 'w1', dict()), ['t1', 't2'])
+        self.assertEqual([len(call.args) for call in run.call_args_list], [5, 5])
+
     def test_a_failed_round_reaches_every_walk(self):
         """An error raised while a round is evaluated, even by the GPU memory release, ends every walk of the round"""
         for evaluate, release in ((MagicMock(side_effect=ValueError('bad batch')), None),
@@ -1224,7 +1279,6 @@ class TestASEAdapter(unittest.TestCase):
 
     def test_a_scan_whose_second_walk_cannot_start_ends(self):
         """A scan whose second walk cannot be submitted lets the first walk finish alone, and raises"""
-        from concurrent.futures import ThreadPoolExecutor
         atoms = Atoms(symbols=ETHANE_XYZ['symbols'], positions=ETHANE_XYZ['coords'])
         atoms.calc = SpringNetwork(atoms)
         evaluator = BatchedEvaluator(batch_evaluation_function(atoms.calc))
