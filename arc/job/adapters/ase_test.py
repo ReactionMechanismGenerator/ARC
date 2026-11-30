@@ -773,7 +773,7 @@ class TestASEAdapter(unittest.TestCase):
             rotor_top(ts_like, 0, 1, pivot_mult=1.0)
 
     def test_rotor_top_does_not_bond_geminal_heavy_atoms(self):
-        """In dimethyl ether the carbons are 2.33 A apart, which ASE's default neighbor-list skin would bond"""
+        """The rotor top of dimethyl ether does not bond its two carbons, 2.33 A apart"""
         dme = Atoms('COCHHHHHH', positions=[(1.1650, -0.0001, -0.2066), (0.0, 0.0, 0.5714), (-1.1650, 0.0001, -0.2066),
                                             (2.0267, 0.0006, 0.4591), (1.2136, -0.8955, -0.8458),
                                             (1.2129, 0.8944, -0.8471), (-2.0267, -0.0006, 0.4591),
