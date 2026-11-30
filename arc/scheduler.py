@@ -879,8 +879,8 @@ class Scheduler(object):
             try:
                 piped = self.pipe_planner.try_pipe_conf_sp(label, sorted(conformer_indices))
             except Exception as e:
-                error = str(e).splitlines()[0] if str(e) else type(e).__name__
-                logger.warning(f'Could not route the conf_sp jobs of {label} to pipe mode ({error}); '
+                logger.warning(f'Could not route the conf_sp jobs of {label} to pipe mode '
+                               f'({exception_summary_line(e)}); '
                                f'submitting them as individual jobs.')
                 piped = set()
             for i in sorted(conformer_indices - piped):
@@ -899,7 +899,8 @@ class Scheduler(object):
         """
         self.release_held_stability_work()
         for species in self.species_dict.values():
-            if not species.is_ts and self.resume_idle_conformer_isomorphism_trsh(species.label):
+            if not species.is_ts and not self.has_running_conformer_jobs(species.label) \
+                    and self.resume_idle_conformer_isomorphism_trsh(species.label):
                 continue
             if species.initial_xyz is None and species.final_xyz is None and species.conformers \
                     and any([e is not None for e in species.conformer_energies]) \
@@ -969,7 +970,9 @@ class Scheduler(object):
                                     self.determine_most_likely_ts_conformer(label)
                                 elif label not in self._pending_pipe_conf_sp:
                                     self.determine_most_stable_conformer(label, sp_flag=True if self.job_types['conf_sp'] else False)  # also checks isomorphism
-                                if self.species_dict[label].initial_xyz is not None:
+                                if self.species_dict[label].initial_xyz is not None \
+                                        and not self.has_running_conformer_jobs(label) \
+                                        and (self.species_dict[label].is_ts or label not in self._pending_pipe_conf_sp):
                                     # if initial_xyz is None, then we're probably troubleshooting conformers, don't opt
                                     if not self.composite_method:
                                         self.run_opt_job(label, fine=self.fine_only)
@@ -1779,7 +1782,8 @@ class Scheduler(object):
 
     def resume_idle_conformer_isomorphism_trsh(self, label: str) -> bool:
         """
-        Resume an unfinished conformer round with no running conformer jobs. At a noted troubleshooting level,
+        Resume unfinished conformers, delegating rounds with running jobs to ``resume_conformer_isomorphism_trsh``.
+        For a round with no running jobs, at a noted troubleshooting level,
         conformers without energies are resubmitted for optimization at that level. With conf_sp jobs on, stored
         energies in an unfinished first or troubleshooting round are cleared and their single points repeated.
         If troubleshooting is disabled or exhausted, a troubleshooting round clears its energies and submits
@@ -1789,8 +1793,10 @@ class Scheduler(object):
             label (str): The species label (not a TS).
 
         Returns:
-            bool: Whether the idle conformer round was handled.
+            bool: Whether the unfinished conformer round was handled.
         """
+        if self.has_running_conformer_jobs(label):
+            return self.resume_conformer_isomorphism_trsh(label)
         species = self.species_dict[label]
         history = get_conformer_isomorphism_trsh_history(self.output[label].get('conformers'))
         conf_sp_on = self.job_types['conf_sp'] and self.conformer_sp_level != self.conformer_opt_level
@@ -1799,7 +1805,7 @@ class Scheduler(object):
         if not species.conformers or (not history and not (conf_sp_on and has_energy)) \
                 or species.initial_xyz is not None or species.final_xyz is not None \
                 or (has_energy and not conf_sp_on) \
-                or self.has_running_conformer_jobs(label) or self.output[label]['job_types']['opt'] \
+                or self.output[label]['job_types']['opt'] \
                 or (conf_sp_on and self.output[label]['job_types']['conf_sp']) \
                 or 'opt' in self.job_dict[label] or 'composite' in self.job_dict[label] \
                 or self.output[label]['convergence']:
@@ -1851,7 +1857,7 @@ class Scheduler(object):
                     species.conformer_energies = [None] * len(species.conformers)
                     xyzs = species.conformers_before_opt if species.conformers_before_opt is not None \
                         else species.conformers
-                elif self.resume_conformer_isomorphism_trsh(label):
+                elif self.resume_idle_conformer_isomorphism_trsh(label):
                     continue
                 else:
                     xyzs = species.conformers
