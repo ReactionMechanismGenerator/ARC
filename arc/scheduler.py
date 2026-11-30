@@ -4021,8 +4021,8 @@ class Scheduler(object):
                         if '.' in execution_time else execution_time
                     aux = f' {tsg.errors}.' if tsg.errors else '.'
                     methods_str = tsg.method
-                    if tsg.method_sources and len(tsg.method_sources) > 1:
-                        methods_str += f' (also: {", ".join(m for m in tsg.method_sources if m != tsg.method)})'
+                    if other_sources := tsg.other_method_sources():
+                        methods_str += f' (also: {", ".join(other_sources)})'
                     logger.info(f'TS guess {tsg.index:2} for {label}. '
                                 f'Method: {methods_str}, '
                                 f'relative energy: {tsg.energy:8.2f} kJ/mol, '
