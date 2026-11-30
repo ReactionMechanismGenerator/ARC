@@ -899,6 +899,8 @@ class Scheduler(object):
         """
         self.release_held_stability_work()
         for species in self.species_dict.values():
+            if not species.is_ts and self.resume_idle_conformer_isomorphism_trsh(species.label):
+                continue
             if species.initial_xyz is None and species.final_xyz is None and species.conformers \
                     and any([e is not None for e in species.conformer_energies]) \
                     and not self.has_running_conformer_jobs(species.label):
@@ -1712,9 +1714,8 @@ class Scheduler(object):
         every conformer without a running job is resubmitted at that level and the note for the level is written.
         If the running conf_opt jobs are at the last noted level, or a conf_sp job is running after a noted level,
         conformers with no energy and no running job are resubmitted at that level. With conf_sp jobs on, a
-        conformer with an energy and no running job gets its conf_sp again with that energy cleared, since the
-        restart file does not tell a conf_sp energy from a conf_opt energy whose conf_sp was never submitted. The
-        energy of a conformer whose conf_sp is running is cleared, so a failed conf_sp leaves no conf_opt energy.
+        conformer with an energy and no running job gets its conf_sp again with that energy cleared. The energy
+        of a conformer whose conf_sp is running is cleared too.
         If troubleshooting is disabled or exhausted, nothing is submitted, and a respawn caught midway clears the
         energies of the conformers without a running job; with conf_sp jobs on, so does a restart at a noted level.
 
@@ -1778,35 +1779,51 @@ class Scheduler(object):
 
     def resume_idle_conformer_isomorphism_trsh(self, label: str) -> bool:
         """
-        Continue a conformer isomorphism troubleshooting round on restart when no conformer job of the species is
-        running and none of its conformers has an energy: every conformer is resubmitted at the last noted
-        troubleshooting level instead of generating new conformers. If troubleshooting is disabled or exhausted,
-        nothing is submitted.
+        Resume an unfinished conformer round with no running conformer jobs. At a noted troubleshooting level,
+        conformers without energies are resubmitted for optimization at that level. With conf_sp jobs on, stored
+        energies in an unfinished first or troubleshooting round are cleared and their single points repeated.
+        If troubleshooting is disabled or exhausted, a troubleshooting round clears its energies and submits
+        nothing. Species with completed conformer SP selection or optimization are left unchanged.
 
         Args:
             label (str): The species label (not a TS).
 
         Returns:
-            bool: Whether the conformers of the species were handled at a troubleshooting level.
+            bool: Whether the idle conformer round was handled.
         """
         species = self.species_dict[label]
         history = get_conformer_isomorphism_trsh_history(self.output[label].get('conformers'))
-        if not history or not species.conformers \
+        conf_sp_on = self.job_types['conf_sp'] and self.conformer_sp_level != self.conformer_opt_level
+        energies = species.conformer_energies
+        has_energy = any(e is not None for e in energies)
+        if not species.conformers or (not history and not (conf_sp_on and has_energy)) \
                 or species.initial_xyz is not None or species.final_xyz is not None \
-                or any(e is not None for e in species.conformer_energies) \
+                or (has_energy and not conf_sp_on) \
                 or self.has_running_conformer_jobs(label) or self.output[label]['job_types']['opt'] \
+                or (conf_sp_on and self.output[label]['job_types']['conf_sp']) \
                 or 'opt' in self.job_dict[label] or 'composite' in self.job_dict[label] \
                 or self.output[label]['convergence']:
             return False
-        if self.refuse_conformer_isomorphism_trsh_recovery(label):
-            return True
         xyzs = species.conformers_before_opt if species.conformers_before_opt is not None else species.conformers
-        level_of_theory = history[-1].split(' ', 1)[1]
-        logger.info(f'Resubmitting the conformers of species {label}, none of which has an energy, at the last '
-                    f'conformer isomorphism troubleshooting level {level_of_theory}')
-        self.respawn_conformers(label=label,
-                                level_of_theory=level_of_theory,
-                                conformers=list(range(min(len(species.conformers), len(xyzs)))))
+        indices = range(min(len(species.conformers), len(xyzs)))
+        owed_sp = [i for i in indices if i < len(energies) and energies[i] is not None] if conf_sp_on else list()
+        conformers = [i for i in indices if i not in owed_sp]
+        species.conformer_energies = [None] * len(species.conformers)
+        if history and self.refuse_conformer_isomorphism_trsh_recovery(label):
+            return True
+        if history:
+            level_of_theory = history[-1].split(' ', 1)[1]
+            self.respawn_conformers(label=label, level_of_theory=level_of_theory, conformers=conformers)
+        else:
+            for i in conformers:
+                self.run_job(label=label,
+                             xyz=xyzs[i],
+                             job_type='conf_opt',
+                             level_of_theory=self.conformer_opt_level,
+                             conformer=i,
+                             )
+        for i in owed_sp:
+            self.run_sp_job(label=label, level=self.conformer_sp_level, conformer=i)
         return True
 
     def run_conformer_jobs(self, labels: list[str] | None = None):

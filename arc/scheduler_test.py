@@ -2396,9 +2396,8 @@ H       1.27889520   -0.81548721   -0.12940984"""
     def test_conformer_trsh_restart_with_trsh_off_clears_the_energy_of_an_owed_conf_sp(self):
         """
         With ESS troubleshooting off, a restart that finds only a conf_sp job running after a noted troubleshooting
-        round submits nothing, and clears the energy of conformer 2, which has an energy and no running job: that
-        energy may be a conf_opt energy whose conf_sp was never submitted, and must not be ranked against conf_sp
-        energies. Conformer 0's energy, the conf_opt energy under its running conf_sp, is cleared too.
+        round submits nothing and clears conformer 2's stored energy. Conformer 0's energy under its running
+        conf_sp is cleared too.
         """
         label = 'methylamine'
         restarted = self._conformer_trsh_conf_sp_restart(trsh_ess_jobs=False)
@@ -2440,6 +2439,91 @@ H       1.27889520   -0.81548721   -0.12940984"""
         self.assertEqual([(i, self._conformer_trsh_level(job.level))
                           for i, job in sorted(restarted.job_dict[label].get('conf_opt', dict()).items())],
                          [(0, 'wb97xd/def2tzvp')])
+
+    def _idle_conf_sp_restart(self, troubleshooting=False):
+        """Restore an unfinished conformer SP round with no running job and a final conf_opt energy."""
+        label = 'methylamine'
+        overrides = dict(conformer_sp_level=Level(repr=default_levels_of_theory['sp']),
+                         job_types=dict(self.job_types1, conf_sp=True))
+        sched = self._conformer_trsh_live_scheduler(**overrides)
+        if troubleshooting:
+            self._conformer_trsh_end_conformer_jobs(sched, [0.0, 10.0, 20.0])
+            with patch.object(Scheduler, 'check_max_simultaneous_jobs_limit'), patch.object(JobAdapter, 'execute'):
+                sched.determine_most_stable_conformer(label)
+        self._conformer_trsh_end_conformer_jobs(sched, [-250000.0, -250100.0, -320.0])
+        sched._pending_pipe_conf_sp[label] = {2}
+        sched.save_restart_dict()
+        restarted = self._conformer_trsh_restart(sched, **overrides)
+        self.assertFalse(restarted.running_jobs.get(label))
+        self.assertFalse(restarted._pending_pipe_conf_sp)
+        self.assertEqual(restarted.species_dict[label].conformer_energies, [-250000.0, -250100.0, -320.0])
+        return restarted
+
+    def test_idle_conf_sp_restart_decides_only_after_single_points(self):
+        """Idle first and troubleshooting rounds resubmit SPs before selecting a conformer on restart."""
+        label = 'methylamine'
+        for troubleshooting in (False, True):
+            with self.subTest(troubleshooting=troubleshooting):
+                sched = self._idle_conf_sp_restart(troubleshooting)
+                submitted, decisions = list(), list()
+                real_run_job = sched.run_job
+
+                def run_job(**kwargs):
+                    submitted.append((kwargs['job_type'], kwargs['conformer'], kwargs['level_of_theory']))
+                    real_run_job(**kwargs)
+
+                def end_job(job, label, job_name):
+                    sched.running_jobs[label].remove(job_name)
+                    return True
+
+                def parse_conformer(job, label, i):
+                    self.assertEqual(job.job_type, 'conf_sp')
+                    sched.species_dict[label].conformer_energies[i] = -250000.0 - 100 * i
+                    return False
+
+                class _Decided(Exception):
+                    pass
+
+                def determine(label, sp_flag=False):
+                    decisions.append((list(sched.species_dict[label].conformer_energies), sp_flag))
+                    raise _Decided
+
+                def poll():
+                    sched.server_job_ids = list()
+
+                with patch.object(Scheduler, 'check_max_simultaneous_jobs_limit'), \
+                        patch.object(JobAdapter, 'execute'), \
+                        patch.object(sched, 'run_job', side_effect=run_job), \
+                        patch.object(Scheduler, 'end_job', side_effect=end_job), \
+                        patch.object(Scheduler, 'parse_conformer', side_effect=parse_conformer), \
+                        patch.object(Scheduler, 'determine_most_stable_conformer', side_effect=determine), \
+                        patch.object(Scheduler, 'spawn_ts_jobs'), \
+                        patch.object(Scheduler, 'get_server_job_ids', side_effect=poll):
+                    with self.assertRaises(_Decided):
+                        sched.schedule_jobs()
+                self.assertEqual(submitted, [('conf_sp', i, sched.conformer_sp_level) for i in range(3)])
+                self.assertEqual(decisions, [([-250000.0, -250100.0, -250200.0], True)])
+
+    def test_idle_conf_sp_restart_with_troubleshooting_disabled_clears_energies(self):
+        """An idle troubleshooting round with recovery disabled clears ambiguous energies and submits nothing."""
+        label = 'methylamine'
+        sched = self._idle_conf_sp_restart(troubleshooting=True)
+        sched.trsh_ess_jobs = False
+        with patch.object(Scheduler, 'run_job') as run_job:
+            handled = sched.resume_idle_conformer_isomorphism_trsh(label)
+        self.assertTrue(handled)
+        self.assertEqual(sched.species_dict[label].conformer_energies, [None, None, None])
+        run_job.assert_not_called()
+
+    def test_idle_conf_sp_restart_does_not_reopen_a_completed_selection(self):
+        """An idle species whose conformer SP selection completed is not resubmitted."""
+        label = 'methylamine'
+        sched = self._idle_conf_sp_restart(troubleshooting=True)
+        sched.output[label]['job_types']['conf_sp'] = True
+        with patch.object(Scheduler, 'run_job') as run_job:
+            handled = sched.resume_idle_conformer_isomorphism_trsh(label)
+        self.assertFalse(handled)
+        run_job.assert_not_called()
 
     def _conformer_trsh_negative_freq_replacement(self, sched):
         """
