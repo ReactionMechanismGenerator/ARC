@@ -601,7 +601,11 @@ H      -3.45360689    0.15275707   -0.76116277""")
             tsg.success, tsg.method, tsg.method_sources = False, 'RitS', ['rits']
         HeuristicsAdapter(**kwargs).execute_incore()
         self.assertEqual(len([tsg for tsg in rxn.ts_species.ts_guesses if tsg.success]), n_guesses)
-        self.assertTrue(all(tsg.method_sources == ['rits'] for tsg in rxn.ts_species.ts_guesses if not tsg.success))
+        failed_guesses = [tsg for tsg in rxn.ts_species.ts_guesses if not tsg.success]
+        self.assertEqual(len(failed_guesses), n_guesses)
+        for tsg in failed_guesses:
+            with self.subTest(index=tsg.index):
+                self.assertEqual(tsg.method_sources, ['rits'])
 
     def test_h_abstraction_with_empty_product_dicts(self):
         """

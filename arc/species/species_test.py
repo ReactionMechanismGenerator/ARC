@@ -4226,7 +4226,7 @@ class TestTSGuessPermutedFold(unittest.TestCase):
         self.assertFalse(ts_a.almost_equal_tsgs(ts_b))
 
     def test_cluster_tsgs_never_folds_a_converged_guess_into_an_unconverged_renumbered_copy(self):
-        """A renumbered copy folds only when both guesses carry an optimized geometry, in either order."""
+        """A converged guess and an unconverged renumbered copy remain separate in either insertion order."""
         swapped = sort_xyz_using_indices(str_to_xyz(TS0_CONF_0), [0, 1, 2, 3, 5, 4, 6])
         for unconverged_first in (True, False):
             unconverged = TSGuess(index=0, method='goflow', success=True, xyz=TS0_CONF_0)
@@ -4240,7 +4240,7 @@ class TestTSGuessPermutedFold(unittest.TestCase):
 
     def test_cluster_tsgs_keeps_the_map_order_guess_when_an_earlier_guess_swaps_the_migrating_h(self):
         """An earlier iC3H7 <=> nC3H7 guess with the migrating H (6) and a spectator H (3) swapped does not absorb
-        the later guess in the reaction's atom order (swapping them in the normal modes too fails the NMD check)."""
+        the later guess in the reaction's atom order."""
         xyz = check_xyz_dict(os.path.join(ARC_TESTING_PATH, 'composite', 'C3H7', 'TS3.log'))
         order = [0, 1, 2, 6, 4, 5, 3, 7, 8, 9]
         swapped = sort_xyz_using_indices(xyz, order)

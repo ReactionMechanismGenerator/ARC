@@ -5371,7 +5371,11 @@ H       0.94413319   -0.68860760   -0.83098698"""
             tsg.success, tsg.method, tsg.method_sources = False, 'RitS', ['rits']
         LinearAdapter(**kwargs).execute_incore()
         self.assertEqual(len([tsg for tsg in rxn_1.ts_species.ts_guesses if tsg.success]), n_guesses)
-        self.assertTrue(all(tsg.method_sources == ['rits'] for tsg in rxn_1.ts_species.ts_guesses if not tsg.success))
+        failed_guesses = [tsg for tsg in rxn_1.ts_species.ts_guesses if not tsg.success]
+        self.assertEqual(len(failed_guesses), n_guesses)
+        for tsg in failed_guesses:
+            with self.subTest(index=tsg.index):
+                self.assertEqual(tsg.method_sources, ['rits'])
 
     def test_linear_adapter_2(self):
         """Test the LinearAdapter class for intra_NO2_ONO_conversion"""
