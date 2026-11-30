@@ -1932,8 +1932,18 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         warnings = ' '.join(r.getMessage() for r in records if r.levelno == logging.WARNING)
         self.assertIn('C2H6', warnings)
         self.assertIn('number_of_radicals = 2', warnings)
-        self.assertIn('stable under the perturbations considered', warnings)
-        self.assertIn('not supported by the calculation', warnings)
+        self.assertIn('restricted wavefunction is stable', warnings)
+        self.assertIn('ARC keeps the declared value', warnings)
+
+    def test_a_declared_biradical_singlet_with_a_stable_unrestricted_wavefunction_is_not_warned(self):
+        """Test that a stable broken-symmetry solution, which supports the declaration, raises no warning"""
+        species = self.sched1.species_dict['C2H6']
+        self.addCleanup(setattr, species, 'number_of_radicals', species.number_of_radicals)
+        species.number_of_radicals = 2
+        records = self._run_check_stability('stable_unrestricted_doublet_ts.out')
+        self.assertEqual(species.derived_stability_verdict['verdict'], 'stable')
+        warnings = ' '.join(r.getMessage() for r in records if r.levelno == logging.WARNING)
+        self.assertNotIn('biradical', warnings)
 
     def test_adopting_a_measured_verdict_is_logged_as_such(self):
         """Test that ARC says so when it adopts a verdict the user declared nothing against"""

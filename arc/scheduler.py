@@ -2562,14 +2562,11 @@ class Scheduler(object):
         """
         species = self.species_dict[label]
         number_of_radicals, multiplicity = species.number_of_radicals, species.multiplicity
-        reference = 'restricted' if restricted else 'unrestricted' if restricted is False else 'unreadable'
         if number_of_radicals is not None:
-            if multiplicity == 1 and number_of_radicals > 1 and verdict == 'stable':
-                logger.warning(f'{label} was declared with number_of_radicals = {number_of_radicals} at '
-                               f'multiplicity {multiplicity}, i.e. as a broken-symmetry biradical singlet, but its '
-                               f'wavefunction stability analysis reports its {reference} wavefunction stable under '
-                               f'the perturbations considered. The declared broken-symmetry character is not '
-                               f'supported by the calculation. The declared value is the one ARC uses.')
+            if multiplicity == 1 and number_of_radicals > 1 and verdict == 'stable' and restricted:
+                logger.warning(f'{label} was declared a singlet biradical (number_of_radicals = {number_of_radicals}), '
+                               f'but its restricted wavefunction is stable, so the calculation finds no biradical '
+                               f'character. ARC keeps the declared value.')
             elif number_of_radicals <= 1 and derived_reference_is_unrestricted(species):
                 logger.warning(f'{label} was declared with number_of_radicals = {number_of_radicals}, which asks '
                                f'for a restricted reference, but its wavefunction stability analysis reports an '
