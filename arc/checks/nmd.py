@@ -18,12 +18,11 @@ by more than a factor of four.
 """
 
 import numpy as np
-from collections import Counter
 from itertools import product
 from typing import TYPE_CHECKING
 
 from arc.parser import parser
-from arc.checks.common import get_index_of_abs_largest_neg_freq, record_ts_check_warning
+from arc.checks.common import get_index_of_abs_largest_neg_freq, record_ts_check_warning, symmetry_classes
 from arc.common import get_element_mass, get_logger
 from arc.species.converter import get_most_common_isotope_for_element, xyz_from_data, xyz_to_np_array
 from arc.species.vectors import calculate_distance, VectorsError
@@ -733,7 +732,8 @@ def identify_equivalent_atoms_in_molecule(molecule: 'Molecule',
                                           atom_map: list[int] | None = None,
                                           ) -> list[list[int]]:
     """
-    Identify equivalent atoms in a molecule.
+    Identify equivalent atoms in a molecule: the atoms of each symmetry class (see ``symmetry_classes()``) with more
+    than one atom, the classes in the order of their first atom and each class's atoms in their order.
 
     Args:
         molecule (Molecule): The molecule to check.
@@ -743,70 +743,7 @@ def identify_equivalent_atoms_in_molecule(molecule: 'Molecule',
     Returns:
         list[list[int]]: A list of equivalent atoms.
     """
-    element_counts = Counter([atom.element.number for atom in molecule.atoms])
-    repeated_elements = [element for element, count in element_counts.items() if count > 1]
-    eq_atoms = list()
-    for element_number in repeated_elements:
-        fingerprint_dict = dict()
-        for i, atom in enumerate(molecule.atoms):
-            if atom.element.number != element_number:
-                continue
-            index = i + inc if atom_map is None else atom_map.index(i + inc)
-            fingerprint_dict[index] = fingerprint_atom(atom_index=i, molecule=molecule)
-        for index, fp in fingerprint_dict.items():
-            for i in range(len(eq_atoms)):
-                if index in eq_atoms[i]:
-                    break
-            else:
-                eq_atoms.append([index])
-            for other_index, other_fp in fingerprint_dict.items():
-                if index == other_index:
-                    continue
-                if fp == other_fp:
-                    for i in range(len(eq_atoms)):
-                        if index in eq_atoms[i] and other_index not in eq_atoms[i]:
-                            eq_atoms[i].append(other_index)
-    eq_atoms = [eq for eq in eq_atoms if len(eq) > 1]
-    return eq_atoms
-
-
-def fingerprint_atom(atom_index: int,
-                     molecule: 'Molecule',
-                     excluded_atom_indices: list[int] | None = None,
-                     depth: int = 3,
-                     ) -> list:
-    """
-    Fingerprint an atom in a molecule.
-
-    Args:
-        atom_index (int): The index of the atom to map.
-        molecule (Molecule): The molecule to which the atom belongs.
-        excluded_atom_indices (list[int] | None): Atom indices to exclude from the mapping.
-        depth (int): The depth of the atom map.
-
-    Returns:
-        list[int]: The atom map.
-    """
-    atom_0 = molecule.atoms[atom_index]
-    fingerprint = [atom_0.element.number]
-    if depth == 0:
-        return fingerprint
-    excluded_atom_indices = excluded_atom_indices or list()
-    excluded_atom_indices = excluded_atom_indices + [atom_index]
-    neighbors = list()
-    for atom_1 in sorted(atom_0.edges.keys(), key=lambda x: x.element.number):
-        atom_1_index = molecule.atoms.index(atom_1)
-        if atom_1_index in excluded_atom_indices:
-            continue
-        if depth == 1 or len(atom_1.edges) == 1:
-            neighbors.append(atom_1.element.number)
-        else:
-            sub_fingerprint = fingerprint_atom(atom_index=atom_1_index,
-                                               molecule=molecule,
-                                               excluded_atom_indices=excluded_atom_indices,
-                                               depth=depth - 1)
-            neighbors.append(sub_fingerprint)
-    sorted_neighbors = sorted([([n] if isinstance(n, int) else n) for n in neighbors],
-                              key=lambda x: x[0] if isinstance(x, list) else x)
-    fingerprint.extend(sorted_neighbors)
-    return fingerprint
+    groups = dict()
+    for i, symmetry_class in enumerate(symmetry_classes(molecule)):
+        groups.setdefault(symmetry_class, list()).append(i + inc if atom_map is None else atom_map.index(i + inc))
+    return [group for group in groups.values() if len(group) > 1]

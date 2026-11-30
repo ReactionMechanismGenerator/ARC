@@ -365,8 +365,10 @@ max_ess_trsh = 25       # maximum number of times to troubleshoot the same ESS j
 
 # Thresholds for identifying significant changes in bond distance, bond angle,
 # or torsion angle during a rotor scan. For a TS, only 'bond' and 'torsion' are considered.
+# 'ts_bond' is the largest change, in Angstrom, of a TS's preserved distance (a bond it forms or breaks).
 preserve_params_in_scan = {
     'bond': 0.1,  # Default: 10% of the original bond length
+    'ts_bond': 0.05,
     'angle': 10,  # Default: 10 degrees
     'dihedral': 30,  # Default: 30 degrees
 }

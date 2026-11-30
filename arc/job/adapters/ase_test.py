@@ -6,11 +6,14 @@ This module contains unit tests for the arc.job.adapters.ase module.
 These tests verify IO and logic without executing the external ASE script in CI.
 """
 
+import importlib.util
+from concurrent.futures import ThreadPoolExecutor
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import warnings
@@ -21,9 +24,11 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 
 from ase import Atoms
+from ase.build import molecule
 from ase.calculators.calculator import Calculator, all_changes
 from ase.calculators.emt import EMT
 from ase.io.trajectory import Trajectory
+from ase.optimize import BFGS, FIRE, LBFGS
 from ase.vibrations import Vibrations
 
 from arc.common import is_xyz_linear, read_yaml_file, save_yaml_file
@@ -31,7 +36,10 @@ from arc.job.adapters.ase_adapter import ASEAdapter, active_worker_tickets, serv
 from arc.job.trsh import determine_ess_status
 from arc.parser.parser import parse_1d_scan_coords, parse_1d_scan_energies
 from arc.species.species import ARCSpecies
-from arc.job.adapters.scripts.ase_script import (apply_constraints,
+from arc.job.adapters.scripts.ase_script import (_scan_walk,
+                                                 BatchedEvaluator,
+                                                 apply_constraints,
+                                                 batch_evaluation_function,
                                                  claim_ticket,
                                                  fairchem_hessian_support,
                                                  finish_ticket,
@@ -39,6 +47,7 @@ from arc.job.adapters.scripts.ase_script import (apply_constraints,
                                                  get_ticket_status,
                                                  ImageCalculator,
                                                  is_linear,
+                                                 is_transient_gpu_error,
                                                  live_tickets,
                                                  live_workers,
                                                  mace_model,
@@ -52,9 +61,11 @@ from arc.job.adapters.scripts.ase_script import (apply_constraints,
                                                  run_band,
                                                  run_job,
                                                  run_neb,
+                                                 run_scan_group,
                                                  run_torsion_scan,
                                                  run_vibrational_analysis,
                                                  scan_convergence_warning,
+                                                 scan_group_key,
                                                  sella_hessian_function,
                                                  serve,
                                                  spool_dirs,
@@ -62,6 +73,7 @@ from arc.job.adapters.scripts.ase_script import (apply_constraints,
                                                  to_kJmol,
                                                  uma_hessian,
                                                  uma_inference_settings,
+                                                 well_defined_torsion,
                                                  withdraw_ticket,
                                                  write_json_atomic)
 
@@ -80,6 +92,100 @@ def spring_hessian(positions: np.ndarray, springs: list) -> np.ndarray:
         for a, b, sign in ((i, i, 1), (j, j, 1), (i, j, -1), (j, i, -1)):
             hessian[3 * a:3 * a + 3, 3 * b:3 * b + 3] += sign * block
     return hessian
+
+
+class BondBarrier(Calculator):
+    """
+    A base calculator plus a Gaussian barrier, height ``a`` (eV) and width ``s`` (A), centered at ``r0`` along one atom
+    pair's distance: a toy TS whose reactive bond stretch is the unstable mode.
+    """
+    implemented_properties = ['energy', 'free_energy', 'forces']
+
+    def __init__(self, base: Calculator, pair: tuple, r0: float, a: float = 20.0, s: float = 0.3):
+        super().__init__()
+        self.base, self.pair, self.r0, self.a, self.s = base, pair, r0, a, s
+
+    def calculate(self, atoms=None, properties=('energy',), system_changes=all_changes):
+        super().calculate(atoms, properties, system_changes)
+        bare = Atoms(numbers=self.atoms.numbers, positions=self.atoms.positions)
+        bare.calc = self.base
+        energy, forces = bare.get_potential_energy(), bare.get_forces().copy()
+        i, j = self.pair
+        bond = bare.positions[i] - bare.positions[j]
+        r = np.linalg.norm(bond)
+        barrier = self.a * np.exp(-(r - self.r0) ** 2 / (2 * self.s ** 2))
+        energy += barrier
+        forces[i] += barrier * (r - self.r0) / self.s ** 2 * bond / r
+        forces[j] -= barrier * (r - self.r0) / self.s ** 2 * bond / r
+        self.results = {'energy': energy, 'free_energy': energy, 'forces': forces}
+
+
+class SpringNetwork(Calculator):
+    """Harmonic springs between all atom pairs closer than ``cutoff`` (A): rigid, but free to rotate about bonds."""
+    implemented_properties = ['energy', 'free_energy', 'forces']
+
+    def __init__(self, atoms: Atoms, cutoff: float = 2.4, k: float = 10.0):
+        super().__init__()
+        distances = atoms.get_all_distances()
+        self.springs = [(i, j, distances[i, j]) for i in range(len(atoms)) for j in range(i + 1, len(atoms))
+                        if distances[i, j] < cutoff]
+        self.k = k
+
+    def calculate(self, atoms=None, properties=('energy',), system_changes=all_changes):
+        super().calculate(atoms, properties, system_changes)
+        positions, energy, forces = self.atoms.positions, 0.0, np.zeros((len(self.atoms), 3))
+        for i, j, r0 in self.springs:
+            bond = positions[i] - positions[j]
+            r = np.linalg.norm(bond)
+            energy += 0.5 * self.k * (r - r0) ** 2
+            forces[i] -= self.k * (r - r0) * bond / r
+            forces[j] += self.k * (r - r0) * bond / r
+        self.results = {'energy': energy, 'free_energy': energy, 'forces': forces}
+
+
+class EigenvectorFollowingSearch:
+    """
+    A first-order saddle-point search with Sella's interface for tests: eigenvector following on the given Hessian,
+    a Newton step up along its lowest mode, and a damped one (curvature magnitude plus 10 eV/A^2) down along every
+    other mode whose curvature exceeds 0.1 eV/A^2 in magnitude, each step at most 0.1 A, with the atoms' constraints
+    applied to the forces and positions.
+    """
+
+    def __init__(self, atoms: Atoms, order: int = 1, logfile=None, hessian_function=None):
+        self.atoms, self.order, self.hessian_function = atoms, order, hessian_function
+
+    def run(self, fmax: float, steps: int) -> bool:
+        """Step until the largest atomic force is within ``fmax`` or ``steps`` steps were taken."""
+        for _ in range(steps):
+            forces = self.atoms.get_forces().ravel()
+            if np.sqrt((forces.reshape(-1, 3) ** 2).sum(axis=1)).max() <= fmax:
+                return True
+            curvatures, modes = np.linalg.eigh(self.hessian_function(self.atoms))
+            up = np.arange(len(curvatures)) == 0
+            stiff = np.abs(curvatures) > 0.1
+            scale = np.where(up, 1.0 / curvatures, 1.0 / (np.abs(curvatures) + 10.0))
+            step = modes[:, stiff] @ ((modes[:, stiff].T @ forces) * scale[stiff])
+            step *= min(1.0, 0.1 / max(np.linalg.norm(step), 1e-12))
+            self.atoms.set_positions(self.atoms.get_positions() + step.reshape(-1, 3))
+        return False
+
+
+def finite_difference_hessian(calc: Calculator, delta: float = 1e-3):
+    """A Hessian function (eV/A^2) for Sella that differentiates the forces of ``calc`` by central differences."""
+    def hessian(structure: Atoms) -> np.ndarray:
+        work = Atoms(numbers=structure.numbers, positions=structure.positions)
+        work.calc = calc
+        positions, n_coords = work.positions.copy(), 3 * len(work)
+        result = np.zeros((n_coords, n_coords))
+        for coordinate in range(n_coords):
+            for sign in (1, -1):
+                displaced = positions.copy()
+                displaced.flat[coordinate] += sign * delta
+                work.positions = displaced
+                result[coordinate] -= sign * work.get_forces().ravel() / (2 * delta)
+        return 0.5 * (result + result.T)
+    return hessian
+
 
 ETHANE_XYZ = {'symbols': ('C', 'C', 'H', 'H', 'H', 'H', 'H', 'H'),
               'isotopes': (12, 12, 1, 1, 1, 1, 1, 1),
@@ -667,6 +773,47 @@ class TestASEAdapter(unittest.TestCase):
         with self.assertRaises(ValueError):
             rotor_top(ts_like, 0, 1, pivot_mult=1.0)
 
+    def test_rotor_top_does_not_bond_geminal_heavy_atoms(self):
+        """The rotor top of dimethyl ether does not bond its two carbons, 2.33 A apart"""
+        dme = Atoms('COCHHHHHH', positions=[(1.1650, -0.0001, -0.2066), (0.0, 0.0, 0.5714), (-1.1650, 0.0001, -0.2066),
+                                            (2.0267, 0.0006, 0.4591), (1.2136, -0.8955, -0.8458),
+                                            (1.2129, 0.8944, -0.8471), (-2.0267, -0.0006, 0.4591),
+                                            (-1.2136, 0.8955, -0.8458), (-1.2129, -0.8944, -0.8471)])
+        self.assertAlmostEqual(dme.get_distance(0, 2), 2.33, places=2)
+        self.assertEqual(rotor_top(dme, 1, 0), [0, 3, 4, 5])
+
+    def test_well_defined_torsion_bonds_no_atom_beyond_the_natural_cutoff(self):
+        """An atom just beyond an end atom's natural cutoff is not taken as the next atom outward"""
+        hoccoh = Atoms('OCCOHHH', positions=[(0.0, 0.0, 0.0), (1.3, 0.0, 0.0), (2.5, 0.0, 0.0), (3.8, 0.0, 0.0),
+                                             (-0.3, 0.92, 0.0), (2.5, 1.35, 0.0), (4.1, 0.0, 0.92)])
+        self.assertEqual(well_defined_torsion(hoccoh, [4, 0, 1, 2]), [4, 0, 1, 6])
+
+    def test_well_defined_torsion(self):
+        """A dihedral end atom collinear with the pivot bond is replaced by the next atom off the axis"""
+        hoccoh = Atoms('OCCOHH', positions=[(0.0, 0.0, 0.0), (1.3, 0.0, 0.0), (2.5, 0.0, 0.0), (3.8, 0.0, 0.0),
+                                            (-0.3, 0.92, 0.0), (4.1, 0.0, 0.92)])
+        self.assertEqual(well_defined_torsion(hoccoh, [4, 0, 1, 2]), [4, 0, 1, 5])
+        self.assertEqual(well_defined_torsion(hoccoh, [5, 3, 2, 1]), [5, 3, 2, 4])
+        ethane = Atoms('CCHHHHHH', positions=[(0.0, 0.0, 0.765), (0.0, 0.0, -0.765), (1.018, 0.0, 1.164),
+                                              (-0.509, 0.882, 1.164), (-0.509, -0.882, 1.164),
+                                              (-1.018, 0.0, -1.164), (0.509, -0.882, -1.164),
+                                              (0.509, 0.882, -1.164)])
+        self.assertEqual(well_defined_torsion(ethane, [2, 0, 1, 5]), [2, 0, 1, 5])
+        acyl = Atoms('COCOH', positions=[(0.0, 0.0, 0.0), (-0.7, 1.0, 0.0), (1.5, 0.0, 0.0), (2.65, 0.0, 0.0),
+                                         (-0.6, -0.9, 0.0)])
+        with self.assertRaises(ValueError):
+            well_defined_torsion(acyl, [1, 0, 2, 3])
+
+    def test_relaxed_torsion_scan_scans_a_well_defined_dihedral(self):
+        """A torsion through a near-linear chain is scanned about a well-defined dihedral of the same pivot bond"""
+        hoccoh = Atoms('OCCOHH', positions=[(0.0, 0.0, 0.0), (1.3, 0.0, 0.0), (2.5, 0.0, 0.0), (3.8, 0.0, 0.0),
+                                            (-0.3, 0.92, 0.0), (4.1, 0.0, 0.92)])
+        hoccoh.calc = EMT()
+        with patch('arc.job.adapters.scripts.ase_script._scan_walk', side_effect=StopIteration) as scan_walk:
+            with self.assertRaises(StopIteration):
+                relaxed_torsion_scan(hoccoh, [4, 0, 1, 2], step_deg=8.0, nsteps=45)
+        self.assertEqual(scan_walk.call_args.args[1], [4, 0, 1, 5])
+
     @staticmethod
     def _run_fake_irc_job(run) -> dict:
         """Run ase_script.main() on an IRC job whose Sella IRC.run returns ``run(irc)``, and return its output.yml"""
@@ -810,6 +957,353 @@ class TestASEAdapter(unittest.TestCase):
         with self.assertRaises(ValueError):
             relaxed_torsion_scan(atoms, [2, 0, 1, 5], step_deg=0.0, nsteps=45)
 
+    def test_a_scan_batches_its_two_walks(self):
+        """The two walks of a scan reach the calculator together, with the result of walking them one by one"""
+        atoms = Atoms(symbols=ETHANE_XYZ['symbols'], positions=ETHANE_XYZ['coords'])
+        atoms.calc = EMT()
+        batch_sizes, evaluate = list(), batch_evaluation_function(EMT())
+
+        def recording_evaluate(structures: list) -> list:
+            batch_sizes.append(len(structures))
+            return evaluate(structures)
+
+        result = relaxed_torsion_scan(atoms, [2, 0, 1, 5], step_deg=8.0, nsteps=45, fmax=0.05, steps=100,
+                                      evaluator=BatchedEvaluator(recording_evaluate))
+        top = rotor_top(atoms, 0, 1)
+        e_f = _scan_walk(atoms, [2, 0, 1, 5], 8.0, 45, top, 0.05, 100, +1, LBFGS)[0]
+        e_b = _scan_walk(atoms, [2, 0, 1, 5], 8.0, 45, top, 0.05, 100, -1, LBFGS)[0]
+        np.testing.assert_allclose(result['energies'][:-1], merge_scan_branches(e_f, e_b, 45)[0], rtol=0, atol=1e-10)
+        self.assertEqual(max(batch_sizes), 2)
+        self.assertGreater(batch_sizes.count(2), len(batch_sizes) / 2)
+        self.assertFalse(result['saddle'])
+
+    def test_a_scan_rotates_the_given_group(self):
+        """A scan of a TS turns ARC's rotating group, which includes the atoms across a partial bond"""
+        atoms = molecule('C3H8')
+        distances = atoms.get_all_distances()
+        carbons = [atom.index for atom in atoms if atom.symbol == 'C']
+        center = next(c for c in carbons if sum(distances[c, o] < 1.7 for o in carbons if o != c) == 2)
+        end_a, end_c = [c for c in carbons if c != center]
+
+        def hydrogens(carbon: int) -> list:
+            return [h for h in range(len(atoms)) if atoms[h].symbol == 'H' and distances[carbon, h] < 1.2]
+
+        group_c = [end_c] + hydrogens(end_c)
+        atoms.positions[group_c] += 0.8 * (atoms.positions[end_c] - atoms.positions[center]) / distances[center, end_c]
+        torsion, top = [hydrogens(end_a)[0], end_a, center, end_c], sorted([center] + hydrogens(center) + group_c)
+        self.assertNotIn(end_c, rotor_top(atoms, end_a, center))
+        turned = dict()
+        for given in (None, top):
+            atoms.calc = SpringNetwork(atoms)
+            result = run_torsion_scan(atoms, {'torsions': [torsion], 'scan_res': 30.0, **({'top': given} if given else {})},
+                                      settings={'fmax': 0.01, 'steps': 200})
+            dihedrals = [Atoms(atoms.get_chemical_symbols(), positions=xyz['coords']).get_dihedral(*torsion)
+                         for xyz in result['scan_coords']]
+            turned[given is not None] = np.round((np.array(dihedrals) - dihedrals[0]) % 360) % 360
+        np.testing.assert_array_equal(turned[False], np.zeros(13))
+        np.testing.assert_array_equal(turned[True], [30.0 * n % 360 for n in range(13)])
+        atoms.calc = SpringNetwork(atoms)
+        result = run_torsion_scan(atoms, {'torsions': [torsion], 'scan_res': 30.0, 'partial_bonds': [[center, end_c]],
+                                          'top': [end_a]}, settings={'fmax': 0.01, 'steps': 200})
+        self.assertEqual(result['top'], top)
+        atoms.calc = SpringNetwork(atoms)
+        result = run_torsion_scan(atoms, {'torsions': [torsion], 'scan_res': 30.0, 'top': [end_a] + hydrogens(end_a)},
+                                  settings={'fmax': 0.01, 'steps': 200})
+        self.assertEqual(result['top'], top)
+
+    def test_a_batch_that_runs_out_of_gpu_memory_is_halved(self):
+        """Walks waiting together are evaluated in smaller batches if their batch runs out of GPU memory"""
+        sizes = list()
+
+        def small_gpu(structures: list) -> list:
+            sizes.append(len(structures))
+            if len(structures) > 3:
+                raise RuntimeError('CUDA out of memory. Tried to allocate 286.00 MiB.')
+            return [(float(len(structure)), np.zeros((len(structure), 3))) for structure in structures]
+
+        evaluator = BatchedEvaluator(small_gpu)
+        evaluator.join(6)
+
+        def walk(n_atoms: int) -> float:
+            try:
+                structure = Atoms('H' * n_atoms, positions=[(float(i), 0.0, 0.0) for i in range(n_atoms)])
+                return evaluator.request('forces', structure)[0]
+            finally:
+                evaluator.leave()
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            energies = list(pool.map(walk, range(1, 7)))
+        self.assertEqual(sorted(energies), [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+        self.assertEqual(energies, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+        self.assertEqual(sizes, [6, 3, 3])
+        self.assertEqual(evaluator.max_batch, 3)
+
+    def test_a_batch_that_hits_a_transient_cublas_error_is_retried(self):
+        """A batch that fails with a transient cuBLAS error is evaluated again, whole, and its walks get their results"""
+        sizes = list()
+
+        def flaky_gpu(structures: list) -> list:
+            sizes.append(len(structures))
+            if len(sizes) == 1:
+                raise RuntimeError('CUDA error: CUBLAS_STATUS_EXECUTION_FAILED when calling `cublasSgetrfBatched('
+                                   'handle, n, dA_array, ldda, ipiv_array, info_array, batchsize)`')
+            return [(float(len(structure)), np.zeros((len(structure), 3))) for structure in structures]
+
+        evaluator = BatchedEvaluator(flaky_gpu)
+        evaluator.join(4)
+
+        def walk(n_atoms: int) -> float:
+            try:
+                structure = Atoms('H' * n_atoms, positions=[(float(i), 0.0, 0.0) for i in range(n_atoms)])
+                return evaluator.request('forces', structure)[0]
+            finally:
+                evaluator.leave()
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            energies = list(pool.map(walk, range(1, 5)))
+        self.assertEqual(energies, [1.0, 2.0, 3.0, 4.0])
+        self.assertEqual(sizes, [4, 4])
+        self.assertEqual(evaluator.n_retries, 1)
+        self.assertEqual(evaluator.max_batch, 256)
+
+    def test_a_persistent_cublas_error_reaches_the_walks(self):
+        """A cuBLAS error that repeats on every retry is passed to the waiting walks, as other errors are"""
+        calls = list()
+
+        def broken_gpu(structures: list) -> list:
+            calls.append(len(structures))
+            raise RuntimeError('CUDA error: CUBLAS_STATUS_EXECUTION_FAILED when calling `cublasSgemm( handle )`')
+
+        evaluator = BatchedEvaluator(broken_gpu, max_retries=2)
+        evaluator.join(2)
+
+        def walk(n_atoms: int) -> str:
+            try:
+                evaluator.request('forces', Atoms('H' * n_atoms, positions=[(float(i), 0.0, 0.0)
+                                                                             for i in range(n_atoms)]))
+            except RuntimeError as exc:
+                return str(exc)
+            finally:
+                evaluator.leave()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            errors = list(pool.map(walk, range(1, 3)))
+        self.assertTrue(all('CUBLAS_STATUS_EXECUTION_FAILED' in e for e in errors))
+        self.assertEqual(calls, [2, 2, 2])
+        self.assertEqual(evaluator.n_retries, 2)
+
+    def test_a_hessian_that_hits_a_transient_cublas_error_is_retried(self):
+        """A Hessian request is retried after a transient cuBLAS error; other errors are passed on at once"""
+        attempts = list()
+
+        def flaky_hessian(structure: Atoms) -> np.ndarray:
+            attempts.append(1)
+            if len(attempts) == 1:
+                raise RuntimeError('CUDA error: CUBLAS_STATUS_EXECUTION_FAILED when calling `cublasSgemm( handle )`')
+            return np.eye(3 * len(structure))
+
+        evaluator = BatchedEvaluator(lambda structures: [], hessian=flaky_hessian)
+        evaluator.join(1)
+        try:
+            hessian = evaluator.request('hessian', Atoms('H2', positions=[(0, 0, 0), (0, 0, 0.74)]))
+        finally:
+            evaluator.leave()
+        np.testing.assert_array_equal(hessian, np.eye(6))
+        self.assertEqual(len(attempts), 2)
+        self.assertTrue(is_transient_gpu_error(RuntimeError('CUBLAS_STATUS_INTERNAL_ERROR')))
+        self.assertFalse(is_transient_gpu_error(RuntimeError('CUBLAS_STATUS_ALLOC_FAILED')))
+        self.assertFalse(is_transient_gpu_error(ValueError('Unknown element Xx')))
+
+    @staticmethod
+    def toy_ts() -> tuple:
+        """Ethane on a spring network, with a barrier along one C-H bond, a little off that saddle, and its Hessian."""
+        atoms = Atoms(symbols=ETHANE_XYZ['symbols'], positions=ETHANE_XYZ['coords'])
+        r0 = atoms.get_distance(0, 2)
+        springs = SpringNetwork(atoms)
+        atoms.calc = BondBarrier(springs, pair=(0, 2), r0=r0)
+        atoms.positions[2] += 0.01 * (atoms.positions[2] - atoms.positions[0]) / r0
+        return atoms, r0, finite_difference_hessian(BondBarrier(springs, pair=(0, 2), r0=r0))
+
+    def assert_scan_reaches_its_dihedrals(self, result: dict, torsion: list, start: float, step_deg: float):
+        """Each scan point's dihedral is the target of its grid point."""
+        for n, xyz in enumerate(result['scan_coords'][:-1]):
+            image = Atoms(symbols=ETHANE_XYZ['symbols'], positions=xyz)
+            self.assertAlmostEqual(((image.get_dihedral(*torsion) - start - n * step_deg + 180.0) % 360.0) - 180.0,
+                                   0.0, delta=0.5)
+
+    def test_a_ts_scan_stays_on_the_saddle(self):
+        """
+        A TS's walks search each point for a saddle point with the dihedral held, and keep the reactive bond at the
+        saddle's length; minimizing each point instead slides off the saddle. The search is Sella's order-1 search if
+        Sella is installed, and EigenvectorFollowingSearch otherwise.
+        """
+        atoms, r0, hessian_function = self.toy_ts()
+        torsion, start = [3, 0, 1, 5], atoms.get_dihedral(3, 0, 1, 5)
+        drift = dict()
+        sella = None if importlib.util.find_spec('sella') else SimpleNamespace(Sella=EigenvectorFollowingSearch)
+        for saddle in (False, True):
+            with patch.dict(sys.modules, {'sella': sella} if sella is not None else dict()):
+                result = relaxed_torsion_scan(atoms, torsion, step_deg=20.0, nsteps=18, fmax=0.002, steps=300,
+                                              optimizer=FIRE, saddle=saddle, hessian_function=hessian_function)
+            self.assertEqual(result['top'], [1, 5, 6, 7])
+            self.assert_scan_reaches_its_dihedrals(result, torsion, start, 20.0)
+            drift[saddle] = max(abs(np.linalg.norm(np.subtract(xyz[0], xyz[2])) - r0) for xyz in result['scan_coords'])
+        self.assertLess(drift[True], 0.02)
+        self.assertGreater(drift[False], 0.5)
+
+    def test_a_ts_walk_runs_sella_with_the_batched_hessian(self):
+        """A TS walk runs an order-1 Sella search at every point, whose Hessian requests go through the evaluator
+        together with the other walk's force calls"""
+        calls = list()
+
+        class FakeSella:
+            def __init__(self, atoms, order, logfile=None, hessian_function=None):
+                self.atoms, self.order, self.hessian_function = atoms, order, hessian_function
+
+            def run(self, fmax, steps):
+                calls.append((self.order, self.hessian_function(self.atoms).shape))
+                self.atoms.get_forces()
+
+        atoms, r0, hessian_function = self.toy_ts()
+        torsion, start = [3, 0, 1, 5], atoms.get_dihedral(3, 0, 1, 5)
+        evaluator = BatchedEvaluator(batch_evaluation_function(atoms.calc), hessian=hessian_function)
+        with patch.dict(sys.modules, {'sella': type(sys)('sella')}):
+            sys.modules['sella'].Sella = FakeSella
+            result = relaxed_torsion_scan(atoms, torsion, step_deg=60.0, nsteps=6, saddle=True, evaluator=evaluator)
+        self.assertEqual(len(calls), 2 * 7)
+        self.assertTrue(all(call == (1, (24, 24)) for call in calls))
+        self.assertTrue(result['saddle'])
+        self.assert_scan_reaches_its_dihedrals(result, torsion, start, 60.0)
+        self.assertEqual(evaluator._clients, 0)
+
+    def test_a_ts_scan_keeps_the_converged_point_of_either_walk(self):
+        """
+        At a grid point where one walk of a TS scan did not converge, at a lower energy, the other walk's converged
+        point is kept, while a scan of a minimum keeps the lower energy
+        """
+        atoms, _, _ = self.toy_ts()
+        walks = {+1: ([0.0, 0.5, 2.0, 1.5, 0.0], [0.0, 1.0, 0.0, 0.0, 0.0]),
+                 -1: ([0.0, 1.6, 2.1, 1.0, 0.0], [0.0] * 5)}
+
+        def walk(atoms, torsion, step_deg, nsteps, top, fmax, steps, direction, optimizer, **kwargs):
+            """A walk with the energies and residual forces of ``walks``."""
+            energies, residuals = walks[direction]
+            return energies, residuals, [(direction, n) for n in range(nsteps + 1)]
+
+        for saddle, energy, coords in ((True, 1.0, (-1, 3)), (False, 0.5, (1, 1))):
+            with self.subTest(saddle=saddle), patch('arc.job.adapters.scripts.ase_script._scan_walk', walk):
+                result = relaxed_torsion_scan(atoms, [3, 0, 1, 5], step_deg=90.0, nsteps=4, saddle=saddle)
+                self.assertEqual(result['energies'][1], energy)
+                self.assertEqual(result['scan_coords'][1], coords)
+
+    def test_uma_structures_are_evaluated_in_one_batch_unless_a_merged_model_cannot_take_one(self):
+        """
+        UMA evaluates a list of structures in one batch, and one by one with a merged mixture of experts on
+        fairchem-core before 2.22
+        """
+        class Tensor:
+            """A stand-in torch tensor holding a numpy array."""
+
+            def __init__(self, array):
+                self.array = np.asarray(array, dtype=float)
+
+            def detach(self):
+                return self
+
+            def cpu(self):
+                return self
+
+            def numpy(self):
+                return self.array
+
+        batches = list()
+
+        def predict(batch):
+            batches.append(len(batch))
+            return {'energy': Tensor([7.0] * len(batch)), 'forces': Tensor(np.zeros((sum(map(len, batch)), 3)))}
+
+        class FakeUMA(EMT):
+            """EMT carrying a stand-in UMA predictor."""
+            task_name = 'omol'
+
+        atomic_data = TestASECalculators.modules(**{'fairchem.core.datasets.atomic_data':
+                                                        {'atomicdata_list_to_batch': list}})
+        structures = [Atoms('H2', positions=[(0.0, 0.0, 0.0), (0.0, 0.0, 0.74)]),
+                      Atoms('H2', positions=[(0.0, 0.0, 0.0), (0.0, 0.0, 0.80)])]
+        for merged, release, batched in ((True, '2.21.0', False), (True, '2.25.0', True), (False, '2.21.0', True)):
+            with self.subTest(merged=merged, release=release), patch.dict(sys.modules, atomic_data), \
+                    patch('arc.job.adapters.scripts.ase_script.package_version', return_value=release):
+                batches.clear()
+                calc = FakeUMA()
+                calc.a2g = lambda structure: structure
+                calc.predictor = SimpleNamespace(predict=predict, validate_atoms_data=lambda structure, task: None,
+                                                 inference_settings=SimpleNamespace(merge_mole=merged))
+                results = batch_evaluation_function(calc)(structures)
+                self.assertEqual(batches, [2] if batched else list())
+                self.assertEqual(len(results), 2)
+                self.assertEqual(results[0][0] == 7.0, batched)
+
+    def test_a_scan_group_whose_evaluator_fails_runs_its_scans_one_by_one(self):
+        """A scan group whose shared evaluator cannot be built runs each ticket alone"""
+        group = [('t1', {'input_path': '/a/input.yml'}), ('t2', {'input_path': '/b/input.yml'})]
+        with patch('arc.job.adapters.scripts.ase_script.scan_group_evaluator', side_effect=RuntimeError('no model')), \
+                patch('arc.job.adapters.scripts.ase_script.run_ticket', side_effect=lambda *args: args[1]) as run:
+            self.assertEqual(run_scan_group('/spool', group, 'w1', dict()), ['t1', 't2'])
+        self.assertEqual([len(call.args) for call in run.call_args_list], [5, 5])
+
+    def test_a_failed_round_reaches_every_walk(self):
+        """An error raised while a round is evaluated, even by the GPU memory release, ends every walk of the round"""
+        for evaluate, release in ((MagicMock(side_effect=ValueError('bad batch')), None),
+                                  (MagicMock(side_effect=RuntimeError('CUBLAS_STATUS_EXECUTION_FAILED')),
+                                   RuntimeError('empty_cache failed'))):
+            with self.subTest(evaluate=evaluate.side_effect), \
+                    patch('arc.job.adapters.scripts.ase_script.release_gpu_memory', side_effect=release):
+                evaluator, errors = BatchedEvaluator(evaluate), list()
+                evaluator.join(2)
+
+                def walk():
+                    try:
+                        evaluator.request('forces', Atoms('H'))
+                    except Exception as exc:
+                        errors.append(exc)
+                    finally:
+                        evaluator.leave()
+
+                threads = [threading.Thread(target=walk, daemon=True) for _ in range(2)]
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join(timeout=10)
+                self.assertFalse(any(thread.is_alive() for thread in threads))
+                self.assertEqual(len(errors), 2)
+
+    def test_a_scan_whose_second_walk_cannot_start_ends(self):
+        """A scan whose second walk cannot be submitted lets the first walk finish alone, and raises"""
+        atoms = Atoms(symbols=ETHANE_XYZ['symbols'], positions=ETHANE_XYZ['coords'])
+        atoms.calc = SpringNetwork(atoms)
+        evaluator = BatchedEvaluator(batch_evaluation_function(atoms.calc))
+        submit, outcome = ThreadPoolExecutor.submit, dict()
+
+        def submit_once(pool, *args, **kwargs):
+            if getattr(pool, 'submitted', False):
+                raise RuntimeError("can't start new thread")
+            pool.submitted = True
+            return submit(pool, *args, **kwargs)
+
+        def scan():
+            try:
+                relaxed_torsion_scan(atoms, [2, 0, 1, 5], step_deg=60.0, nsteps=6, evaluator=evaluator)
+            except RuntimeError as exc:
+                outcome['error'] = exc
+
+        with patch.object(ThreadPoolExecutor, 'submit', submit_once):
+            thread = threading.Thread(target=scan, daemon=True)
+            thread.start()
+            thread.join(timeout=60)
+        self.assertFalse(thread.is_alive())
+        self.assertIn("can't start new thread", str(outcome.get('error')))
+        self.assertEqual(evaluator._clients, 0)
+
     def test_run_torsion_scan_output_is_parseable(self):
         """Test that run_torsion_scan output is readable by ARC's YAML scan parser, in kJ/mol"""
         atoms = Atoms(symbols=ETHANE_XYZ['symbols'], positions=ETHANE_XYZ['coords'])
@@ -867,6 +1361,14 @@ class TestASEAdapter(unittest.TestCase):
         self.assertEqual(coords[1], ('f', 1))  # forward won here (1.0 < 3.0)
         self.assertEqual(coords[2], ('b', 2))  # backward won here (2.0 < 9.0)
         self.assertEqual(coords[3], ('b', 1))  # backward index 1 folds onto grid point 3
+        merged, _, _, coords = merge_scan_branches(e_f, e_b, nsteps, coords_f, coords_b,
+                                                   converged_f=[True, False, True, True, True],
+                                                   converged_b=[True] * 5)
+        self.assertEqual(merged[1], 3.0)
+        self.assertEqual(coords[1], ('b', 3))
+        merged, _, _, _ = merge_scan_branches(e_f, e_b, nsteps, converged_f=[True, False, True, True, True],
+                                              converged_b=[True, True, True, False, True])
+        self.assertEqual(merged[1], 1.0)
 
     def test_scan_coords_are_parseable(self):
         """Test that the relaxed scan geometries round-trip through ARC's YAML coords parser"""
@@ -920,6 +1422,11 @@ class TestASEAdapter(unittest.TestCase):
         data = read_yaml_file(os.path.join(scan_dir, 'input.yml'))
         self.assertEqual(data['torsions'], expected)
         self.assertIsNotNone(data['torsions'][0])
+        self.assertEqual(data['top'], [atom - 1 for atom in spc.rotors_dict[0]['top']])
+        self.assertNotIn('partial_bonds', data)
+        spc.scan_partial_bonds = [[1, 3]]
+        job.write_input_file()
+        self.assertEqual(read_yaml_file(os.path.join(scan_dir, 'input.yml'))['partial_bonds'], [[0, 2]])
 
 
 WATER_POSITIONS = ((0.0, 0.0, 0.0), (0.0, 0.76, 0.59), (0.0, -0.76, 0.59))
@@ -947,6 +1454,95 @@ class TestASEWorker(unittest.TestCase):
         save_yaml_file(input_path, {'job_type': job_type, 'xyz': ETHANE_XYZ, 'charge': 0, 'multiplicity': 1,
                                     'settings': settings or {'calculator': 'emt'}, **fields})
         return input_path
+
+    def write_scan(self, name: str) -> str:
+        """Write a quick EMT scan job of ethane's C-C torsion and return its input.yml path."""
+        return self.write_job(name, 'scan', settings={'calculator': 'emt', 'fmax': 0.05, 'steps': 100},
+                              torsions=[[2, 0, 1, 5]], scan_res=8.0)
+
+    def test_scan_group_key(self):
+        """Only UMA scans with the same settings share a key"""
+        uma = {'calculator': 'uma', 'model': 'uma-s-1p2', 'device': 'cuda', 'inference_settings': 'traineval'}
+        key = scan_group_key(self.write_job('a', 'scan', settings=uma))
+        self.assertIsNotNone(key)
+        self.assertEqual(scan_group_key(self.write_job('b', 'scan', settings=dict(uma))), key)
+        self.assertNotEqual(scan_group_key(self.write_job('c', 'scan', settings=dict(uma, model='uma-m-1p1'))), key)
+        self.assertIsNone(scan_group_key(self.write_job('d', 'sp', settings=uma)))
+        self.assertIsNone(scan_group_key(self.write_scan('e')))
+        self.assertIsNone(scan_group_key(os.path.join(self.tmp.name, 'missing', 'input.yml')))
+
+    def test_scans_under_a_merged_preset_are_grouped_by_system(self):
+        """Under a preset that merges the experts, only UMA scans of the same composition, charge and spin share a key"""
+        inference = type(sys)('fairchem.core.units.mlip_unit.api.inference')
+        inference.guess_inference_settings = lambda name: SimpleNamespace(merge_mole=name == 'turbo')
+        methoxy = {'symbols': ('C', 'O', 'H', 'H', 'H'), 'isotopes': (12, 16, 1, 1, 1),
+                   'coords': ((0.0, 0.0, 0.0), (1.4, 0.0, 0.0), (-0.36, 1.03, 0.0), (-0.36, -0.51, 0.89),
+                              (-0.36, -0.51, -0.89))}
+        with patch.dict(sys.modules, {'fairchem': type(sys)('fairchem'), 'fairchem.core': type(sys)('fairchem.core'),
+                                      'fairchem.core.units.mlip_unit.api.inference': inference}):
+            for preset, same_system, other_spin, other_species in (('turbo', True, False, False),
+                                                                   ('default', True, True, True)):
+                with self.subTest(preset=preset):
+                    uma = {'calculator': 'uma', 'model': 'uma-s-1p2', 'inference_settings': preset}
+                    key = scan_group_key(self.write_job(f'{preset}_a', 'scan', settings=uma))
+                    self.assertEqual(scan_group_key(self.write_job(f'{preset}_b', 'scan', settings=uma)) == key,
+                                     same_system)
+                    self.assertEqual(scan_group_key(self.write_job(f'{preset}_c', 'scan', settings=uma,
+                                                                   charge=1, multiplicity=2)) == key, other_spin)
+                    self.assertEqual(scan_group_key(self.write_job(f'{preset}_d', 'scan', settings=uma, xyz=methoxy,
+                                                                   multiplicity=2)) == key, other_species)
+
+    def test_a_ticket_claim_skips_what_it_does_not_accept(self):
+        """A claim with a filter takes the oldest acceptable ticket and leaves the others queued"""
+        first = submit_ticket(self.spool, '/a/input.yml')
+        second = submit_ticket(self.spool, '/b/input.yml')
+        ticket, _ = claim_ticket(self.spool, 'w1', accept=lambda content: content['input_path'] == '/b/input.yml')
+        self.assertEqual(ticket, second)
+        self.assertEqual(get_ticket_status(self.spool, first)[0], 'queued')
+        self.assertIsNone(claim_ticket(self.spool, 'w1', accept=lambda content: False))
+
+    def test_scans_run_together_share_each_force_call(self):
+        """The walks of scans run as a group all reach the calculator together, and each scan finishes its ticket"""
+        group = list()
+        for name in ('scan_1', 'scan_2'):
+            submit_ticket(self.spool, self.write_scan(name), label=name)
+            group.append(claim_ticket(self.spool, 'w1'))
+        batch_sizes, make_function = list(), batch_evaluation_function
+
+        def recording_function(calc):
+            evaluate = make_function(calc)
+
+            def recording_evaluate(structures: list) -> list:
+                batch_sizes.append(len(structures))
+                return evaluate(structures)
+
+            return recording_evaluate
+
+        with patch('arc.job.adapters.scripts.ase_script.batch_evaluation_function', recording_function):
+            results = run_scan_group(self.spool, group, 'w1', dict())
+        self.assertEqual([result['status'] for result in results], ['done', 'done'])
+        self.assertEqual(max(batch_sizes), 4)
+        for (ticket, content), result in zip(group, results):
+            self.assertEqual(get_ticket_status(self.spool, ticket)[0], 'done')
+            output = read_yaml_file(os.path.join(os.path.dirname(content['input_path']), 'output.yml'))
+            self.assertEqual(len(output['energies']), 46)
+
+    def test_serve_groups_scans_and_runs_other_jobs_alone(self):
+        """A worker that claims a groupable scan also claims the other queued scans with its key"""
+        for name in ('scan_1', 'scan_2'):
+            submit_ticket(self.spool, self.write_scan(name), label=name)
+        submit_ticket(self.spool, self.write_job('sp_1'), label='sp_1')
+        groups, run_group = list(), run_scan_group
+
+        def recording_run_group(spool_dir, group, worker_id, cache):
+            groups.append(len(group))
+            return run_group(spool_dir, group, worker_id, cache)
+
+        with patch('arc.job.adapters.scripts.ase_script.scan_group_key', lambda path: 'emt' if 'scan' in path else None), \
+                patch('arc.job.adapters.scripts.ase_script.run_scan_group', recording_run_group):
+            self.assertEqual(serve(self.spool, max_jobs=3, scan_group_wait=0.1), 3)
+        self.assertEqual(groups, [2])
+        self.assertEqual(len(os.listdir(os.path.join(self.spool, 'done'))), 3)
 
     def beat(self, worker_id: str, age: float = 0.0) -> None:
         """Write a worker heartbeat that is ``age`` seconds old."""
@@ -1827,6 +2423,55 @@ class TestASECalculators(unittest.TestCase):
             calc = get_calculator(settings, cache=dict(), hessian=True)
             get_predict_unit.assert_called_once_with('uma-s-1p2', device='cpu')
             self.assertEqual(calc.task_name, 'omol')
+
+    def test_a_vmap_hessian_out_of_gpu_memory_is_computed_without_vmap_where_fairchem_can(self):
+        """
+        A vmap Hessian that runs out of GPU memory is computed again without vmap, and so is every later one of as many
+        atoms, on a fairchem that computes Hessians without vmap; on fairchem 2.18-2.21 the error is raised and no
+        later Hessian skips vmap
+        """
+        from arc.job.adapters.scripts.ase_script import uma_hessian
+        water = Atoms('OH2', positions=[(0.0, 0.0, 0.0), (0.757, 0.586, 0.0), (-0.757, 0.586, 0.0)])
+        modules, get_predict_unit = self.fake_fairchem(np.arange(81.0))
+        get_predict_unit.side_effect = lambda model, **kwargs: SimpleNamespace(
+            vmap=kwargs['inference_settings'].hessian_vmap)
+        hessian_calls = list()
+
+        class FAIRChemCalculator:
+            def __init__(self, predictor, task_name):
+                self.predictor = predictor
+
+            def get_property(self, name, atoms):
+                hessian_calls.append(self.predictor.vmap)
+                if self.predictor.vmap:
+                    raise RuntimeError('CUDA out of memory. Tried to allocate 13.00 GiB')
+                return np.arange(81.0)
+
+        modules['fairchem.core'].FAIRChemCalculator = FAIRChemCalculator
+        settings = {'calculator': 'uma', 'model': 'uma-s-1p2', 'hessian_vmap': True}
+        with patch.dict(sys.modules, modules):
+            with patch('arc.job.adapters.scripts.ase_script.package_version', return_value='2.25.0'):
+                cache = dict()
+                np.testing.assert_array_equal(uma_hessian(water, settings, cache), np.arange(81.0).reshape(9, 9))
+                uma_hessian(water, settings, cache)
+                self.assertEqual(hessian_calls, [True, False, False])
+            hessian_calls.clear()
+            with patch('arc.job.adapters.scripts.ase_script.package_version', return_value='2.20.0'):
+                cache = dict()
+                for _ in range(2):
+                    with self.assertRaisesRegex(RuntimeError, 'out of memory'):
+                        uma_hessian(water, settings, cache)
+                self.assertEqual(hessian_calls, [True, True])
+
+    def test_the_sella_hessian_function_raises_where_uma_gives_no_hessian(self):
+        """The Hessian function given to Sella raises where uma_hessian() gives no Hessian, and returns it otherwise"""
+        with patch('arc.job.adapters.scripts.ase_script.load_uma_predictor'):
+            hessian_function = sella_hessian_function({'calculator': 'uma'}, cache=dict())
+        with patch('arc.job.adapters.scripts.ase_script.uma_hessian', return_value=None):
+            with self.assertRaisesRegex(RuntimeError, 'UMA gave no Hessian for H2'):
+                hessian_function(Atoms('H2', positions=[(0.0, 0.0, 0.0), (0.0, 0.0, 0.74)]))
+        with patch('arc.job.adapters.scripts.ase_script.uma_hessian', return_value=np.eye(6)):
+            np.testing.assert_array_equal(hessian_function(Atoms('H2')), np.eye(6))
 
     def test_a_uma_ts_search_gives_sella_the_hessian(self):
         """A TS optimization passes the UMA Hessian function to Sella, and a minimization does not"""
