@@ -669,7 +669,7 @@ def well_defined_torsion(atoms: Atoms, torsion: list, max_angle: float = 165.0, 
         mult (float, optional): The natural-cutoff multiplier defining the bond graph, as in rotor_top().
 
     Raises:
-        ValueError: If one side of the pivot bond is linear to its end, so that no torsion exists about it.
+        ValueError: If one side of the pivot bond is linear to its end.
 
     Returns:
         list: The 0-indexed four atoms of a well-defined dihedral about the same pivot bond.
@@ -678,7 +678,20 @@ def well_defined_torsion(atoms: Atoms, torsion: list, max_angle: float = 165.0, 
     nl = build_neighbor_list(atoms, natural_cutoffs(atoms, mult=mult), self_interaction=False, bothways=True, skin=0.0)
 
     def outward(end: int, pivot: int, other_pivot: int) -> int:
-        """The nearest atom beyond ``end`` (away from the pivot bond) off the pivot axis."""
+        """
+        The nearest atom beyond ``end`` (away from the pivot bond) off the pivot axis.
+
+        Args:
+            end (int): The end atom.
+            pivot (int): The pivot bonded to ``end``.
+            other_pivot (int): The other pivot.
+
+        Returns:
+            int: The atom.
+
+        Raises:
+            ValueError: If every atom beyond ``end`` lies on the pivot axis.
+        """
         seen, frontier = {end, pivot, other_pivot}, [end]
         while frontier:
             for atom in frontier:
