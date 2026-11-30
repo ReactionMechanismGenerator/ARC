@@ -5,6 +5,9 @@
 This module contains unit tests of the arc.job.adapters.common module
 """
 
+import glob
+import os
+import re
 import shutil
 import tempfile
 import unittest
@@ -12,6 +15,10 @@ import unittest
 from types import SimpleNamespace
 
 import arc.job.adapters.common as common
+import arc.job.factory as factory
+import arc.settings.settings as repo_settings
+from arc.common import ARC_PATH
+from arc.exceptions import InputError
 from arc.job.adapters.gaussian import GaussianAdapter
 from arc.job.adapters.molpro import MolproAdapter
 from arc.level import Level
@@ -184,6 +191,114 @@ H      0.00000000   -0.76336400   -0.47261500"""
         job.species[0].derived_stability_verdict = {'verdict': 'external_instability', 'restricted': True}
         self.assertEqual(job.level.method_type, 'composite')
         self.assertTrue(common.is_species_restricted(job))
+
+    def test_a_bi_rad_singlet_composite_job_stays_restricted(self):
+        """Test that a bi-rad singlet composite is written without a reference prefix"""
+        self.assertEqual(common.U_PREFIXED_COMPOSITE_METHODS, [])
+        for method in ['cbs-qb3', 'g4']:
+            job = self._singlet_job(method=method, number_of_radicals=2)
+            self.assertEqual(job.level.method_type, 'composite')
+            self.assertTrue(common.is_species_restricted(job),
+                            msg=f'a bi-rad singlet at {method} was made unrestricted')
+
+    def test_a_bi_rad_singlet_stays_restricted_for_a_prefix_free_method_type(self):
+        """Test that a bi-rad singlet stays restricted at the force field and semiempirical method types"""
+        for method in ['uff', 'dreiding', 'amber', 'pm6', 'am1']:
+            job = self._singlet_job(method=method, number_of_radicals=2)
+            self.assertIn(job.level.method_type, common.PREFIX_FREE_METHOD_TYPES,
+                          msg=f'{method} was not typed as a prefix-free method type')
+            self.assertTrue(common.is_species_restricted(job),
+                            msg=f'a bi-rad singlet at {method} was made unrestricted')
+
+    def test_a_bi_rad_singlet_force_field_job_writes_no_u_prefix_in_the_route_section(self):
+        """Test that a bi-rad singlet UFF job writes 'uff', not 'uuff', in its Gaussian input"""
+        species = ARCSpecies(label='spc1', xyz=self.WATER_XYZ, multiplicity=1, number_of_radicals=2)
+        project_directory = tempfile.mkdtemp(prefix='arc_test_common_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        job = GaussianAdapter(execution_type='incore',
+                              job_type='opt',
+                              level=Level(method='uff'),
+                              project='test',
+                              project_directory=project_directory,
+                              species=[species],
+                              testing=True,
+                              )
+        job.write_input_file()
+        input_files = glob.glob(os.path.join(project_directory, '**', 'input.gjf'), recursive=True)
+        self.assertEqual(len(input_files), 1)
+        with open(input_files[0], 'r') as f:
+            content = f.read()
+        self.assertNotIn('uuff', content)
+        self.assertIn('uff', content)
+
+    def test_a_composite_job_above_singlet_multiplicity_is_unchanged(self):
+        """Test that a composite job at multiplicity 3 or 5 stays restricted for any number_of_radicals"""
+        for method in ['cbs-qb3', 'g4']:
+            for multiplicity in [3, 5]:
+                for number_of_radicals in [None, 2, 3]:
+                    job = self._singlet_job(method=method, multiplicity=multiplicity,
+                                            number_of_radicals=number_of_radicals)
+                    self.assertEqual(job.level.method_type, 'composite')
+                    self.assertTrue(common.is_species_restricted(job),
+                                    msg=f'{method} at multiplicity {multiplicity} with '
+                                        f'number_of_radicals {number_of_radicals} was made unrestricted')
+
+    def test_a_composite_triplet_carrying_radicals_writes_no_u_prefix_in_the_route_section(self):
+        """Test that a composite triplet with number_of_radicals 2 writes the method without a u prefix"""
+        species = ARCSpecies(label='spc1', xyz=self.WATER_XYZ, multiplicity=3, number_of_radicals=2)
+        project_directory = tempfile.mkdtemp(prefix='arc_test_common_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        job = GaussianAdapter(execution_type='incore', job_type='opt', level=Level(method='cbs-qb3'),
+                              project='test', project_directory=project_directory,
+                              species=[species], testing=True)
+        job.write_input_file()
+        input_files = glob.glob(os.path.join(project_directory, '**', 'input.gjf'), recursive=True)
+        self.assertEqual(len(input_files), 1)
+        with open(input_files[0], 'r') as f:
+            content = f.read()
+        self.assertNotIn('ucbs-qb3', content.lower())
+        self.assertIn('cbs-qb3', content.lower())
+
+    def test_a_bi_rad_singlet_composite_job_writes_no_u_prefix_in_the_route_section(self):
+        """Test that a bi-rad singlet G4 job writes 'g4', not 'ug4', in its Gaussian input"""
+        species = ARCSpecies(label='O2_a1Dg', xyz=['O 0 0 0', 'O 0 0 1.2'], multiplicity=1, number_of_radicals=2)
+        project_directory = tempfile.mkdtemp(prefix='arc_test_common_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        job = GaussianAdapter(execution_type='incore',
+                              job_type='composite',
+                              level=Level(method='g4'),
+                              project='test',
+                              project_directory=project_directory,
+                              species=[species],
+                              testing=True,
+                              )
+        job.write_input_file()
+        input_files = glob.glob(os.path.join(project_directory, '**', 'input.gjf'), recursive=True)
+        self.assertEqual(len(input_files), 1)
+        with open(input_files[0], 'r') as f:
+            content = f.read()
+        self.assertIn(' g4', content)
+        self.assertNotIn('ug4', content)
+
+    def test_every_composite_is_written_bare_for_a_bi_rad_singlet(self):
+        """Test that no composite, including those whose keyword names the reference, gets a u prefix"""
+        species = ARCSpecies(label='O2_a1Dg', xyz=['O 0 0 0', 'O 0 0 1.2'], multiplicity=1, number_of_radicals=2)
+        written = {'cbs-qb3-paraskevas': 'cbs-qb3'}
+        for method in ['cbs-4m', 'cbs-qb3', 'cbs-qb3-paraskevas', 'rocbs-qb3', 'cbs-apno', 'w1u', 'w1ro', 'w1bd',
+                       'g1', 'g2', 'g3', 'g4', 'g2mp2', 'g3mp2', 'g3b3', 'g3mp2b3', 'g4mp2']:
+            project_directory = tempfile.mkdtemp(prefix='arc_test_common_')
+            self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+            job = GaussianAdapter(execution_type='incore', job_type='composite', level=Level(method=method),
+                                  project='test', project_directory=project_directory,
+                                  species=[species], testing=True)
+            job.write_input_file()
+            input_files = glob.glob(os.path.join(project_directory, '**', 'input.gjf'), recursive=True)
+            self.assertEqual(len(input_files), 1)
+            with open(input_files[0], 'r') as f:
+                content = f.read().lower()
+            keyword = written.get(method, method)
+            self.assertIn(f' {keyword}', content, msg=f'{method} was not written bare')
+            self.assertNotIn(f'u{keyword}', content, msg=f'{method} was written with a u prefix')
 
     def test_a_correlated_single_point_is_not_flipped_by_an_adopted_verdict(self):
         """Test that an adopted verdict decides no reference for a correlated wavefunction level"""
@@ -371,6 +486,18 @@ H      0.00000000   -0.76336400   -0.47261500"""
             self.assertIn(job.level.method_type, ['force_field', 'composite', 'semiempirical'])
             self.assertIsNone(common.job_scf_reference_is_restricted(job),
                               msg=f'{method} reported a reference')
+
+    def test_job_scf_reference_is_restricted_reports_a_bi_rad_singlet_composite_as_unrestricted(self):
+        """Test that a composite job written with the u prefix reports its unrestricted reference, a bare one none"""
+        for method in ['cbs-qb3', 'g4']:
+            job = self._singlet_job(method=method, number_of_radicals=2)
+            self.assertTrue(common.is_restricted(job))
+            self.assertIsNone(common.job_scf_reference_is_restricted(job))
+            with unittest.mock.patch.object(common, 'U_PREFIXED_COMPOSITE_METHODS', [method]):
+                job = self._singlet_job(method=method, number_of_radicals=2)
+                self.assertFalse(common.is_restricted(job))
+            self.assertIs(common.job_scf_reference_is_restricted(job), False,
+                          msg=f'a bi-rad singlet u{method} job did not report its unrestricted reference')
 
     def test_job_scf_reference_is_restricted_declines_a_multi_species_memo(self):
         """Test that a per-species memo is not read as a single decision"""
@@ -719,6 +846,102 @@ class TestResolveJobServer(unittest.TestCase):
         self.assertEqual(common.resolve_job_server({'gaussian': ['zeus']}, 'gaussian',
                                                    args={'keyword': {}}),
                          'zeus')
+
+
+class TestAdapterTables(unittest.TestCase):
+    """
+    Contains unit tests tying the adapter tables in common.py to the job adapter registry.
+    """
+
+    def test_every_family_ts_adapter_is_a_registered_ts_adapter(self):
+        """Every adapter a family lists is a registered TS adapter."""
+        registered = {enum.value: cls for enum, cls in factory._registered_job_adapters.items()}
+        self.assertTrue(common.ts_adapters_by_rmg_family)
+        for family, adapters in common.ts_adapters_by_rmg_family.items():
+            for adapter in adapters:
+                self.assertIn(adapter, registered, f'{family} lists the unregistered adapter {adapter!r}')
+                self.assertTrue(registered[adapter].__module__.startswith('arc.job.adapters.ts.'),
+                                f'{family} lists {adapter!r}, which is not a TS adapter')
+
+    def test_every_default_incore_adapter_is_registered(self):
+        """Every default incore adapter is a registered adapter."""
+        registered = {enum.value for enum in factory._registered_job_adapters}
+        self.assertTrue(common.default_incore_adapters)
+        for adapter in common.default_incore_adapters:
+            self.assertIn(adapter, registered, f'default_incore_adapters lists the unregistered adapter {adapter!r}')
+
+    def test_default_ts_adapters_equal_the_registered_adapters_the_map_uses(self):
+        """The repo default ts_adapters is the registered TS adapters the family map can dispatch, less the opt-in ones."""
+        registered = [enum.value for enum in factory._registered_job_adapters]
+        used = common.ts_adapters_used_by_the_map(registered)
+        self.assertEqual(repo_settings.ts_adapters, [adapter for adapter in used if adapter not in common.opt_in_ts_adapters])
+        for adapter in common.opt_in_ts_adapters:
+            self.assertIn(adapter, used)
+
+    def test_ts_adapters_used_by_the_map(self):
+        """Test the ordered, registry-filtered union of the adapters the family map dispatches."""
+        self.assertEqual(common.ts_adapters_used_by_the_map(list()), list())
+        registered = [enum.value for enum in factory._registered_job_adapters]
+        union = common.ts_adapters_used_by_the_map(registered)
+        self.assertEqual(union[:2], ['heuristics', 'linear'])
+        self.assertEqual(len(union), len(set(union)))
+        for adapter in ['autotst', 'gcn', 'kinbot', 'xtb_gsm', 'orca_neb', 'goflow', 'rits']:
+            self.assertIn(adapter, union)
+        self.assertNotIn('crest', union)
+        for adapter in common.ts_adapters_for_unknown_unimolecular:
+            self.assertIn(adapter, union)
+        family_map = {'fam_a': ['zz_new', 'linear', 'aa_new'], 'fam_b': ['heuristics', 'unregistered']}
+        self.assertEqual(common.ts_adapters_used_by_the_map(['heuristics', 'linear', 'zz_new', 'aa_new', 'goflow', 'rits'],
+                                                            family_map=family_map),
+                         ['heuristics', 'linear', 'goflow', 'aa_new', 'rits', 'zz_new'])
+        self.assertEqual(common.ts_adapters_used_by_the_map(None, family_map=family_map),
+                         ['heuristics', 'linear', 'goflow', 'aa_new', 'rits', 'unregistered', 'zz_new'])
+
+    def test_ts_adapter_install_targets_exist_in_the_makefile(self):
+        """Every make target named for a TS engine exists in ARC's Makefile."""
+        with open(os.path.join(ARC_PATH, 'Makefile'), 'r') as f:
+            targets = set(re.findall(r'^([\w-]+):', f.read(), flags=re.MULTILINE))
+        self.assertTrue(common.ts_adapter_install_targets)
+        for adapter, adapter_targets in common.ts_adapter_install_targets.items():
+            self.assertIn(adapter, common.ts_adapters_used_by_the_map(registered=None))
+            for target in adapter_targets:
+                self.assertIn(target, targets, f'{adapter!r} names the missing make target {target!r}')
+        self.assertNotIn('orca_neb', common.ts_adapter_install_targets)
+
+
+class TestResolveTsAdapters(unittest.TestCase):
+    """
+    Contains unit tests for resolve_ts_adapters().
+    """
+
+    default = ['heuristics', 'linear', 'autotst']
+
+    def test_repo_default(self):
+        """No input and no ~/.arc override selects the repo default."""
+        self.assertEqual(common.resolve_ts_adapters(None, self.default, frozenset(), self.default),
+                         (['heuristics', 'linear', 'autotst'], 'repo default', []))
+
+    def test_local_settings_override_that_drops_linear(self):
+        """A ~/.arc/settings.py list is named as the source, lowercased, and its omissions reported."""
+        local = ['heuristics', 'AutoTST']
+        self.assertEqual(common.resolve_ts_adapters(None, local, frozenset({'ts_adapters', 'servers'}), self.default),
+                         (['heuristics', 'autotst'], '~/.arc/settings.py', ['linear']))
+
+    def test_input_file_wins(self):
+        """An input file list wins over ~/.arc/settings.py."""
+        self.assertEqual(common.resolve_ts_adapters(['Linear'], ['heuristics'], frozenset({'ts_adapters'}), self.default),
+                         (['linear'], 'input file', ['heuristics', 'autotst']))
+        self.assertEqual(common.resolve_ts_adapters([], self.default, frozenset(), self.default),
+                         ([], 'input file', ['heuristics', 'linear', 'autotst']))
+
+    def test_wrong_type_raises(self):
+        """A ts_adapters value that is not a list of strings is refused, naming its source."""
+        for value, keys, source in [('linear', frozenset(), 'input file'),
+                                    ([1, 'linear'], frozenset(), 'input file')]:
+            with self.assertRaisesRegex(InputError, source):
+                common.resolve_ts_adapters(value, self.default, keys, self.default)
+        with self.assertRaisesRegex(InputError, r'~/\.arc/settings\.py'):
+            common.resolve_ts_adapters(None, None, frozenset({'ts_adapters'}), self.default)
 
 
 if __name__ == '__main__':

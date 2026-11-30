@@ -9,12 +9,15 @@ import shutil
 import sys
 import re
 
+from collections.abc import Iterable
 from pprint import pformat
 from typing import TYPE_CHECKING
 
 from arc.common import get_logger
-from arc.imports import settings
+from arc.exceptions import InputError
+from arc.imports import repo_default_ts_adapters, settings
 from arc.level import Level
+from arc.species.converter import order_xyz_by_atom_map
 
 if TYPE_CHECKING:
     from arc.job.adapter import JobAdapter
@@ -28,6 +31,10 @@ default_job_settings, global_ess_settings, rotor_scan_resolution = \
     settings['default_job_settings'], settings['global_ess_settings'], settings['rotor_scan_resolution']
 
 REFERENCE_AGNOSTIC_METHOD_TYPES = ['force_field', 'composite', 'semiempirical']
+
+PREFIX_FREE_METHOD_TYPES = ['force_field', 'semiempirical']
+
+U_PREFIXED_COMPOSITE_METHODS = []
 
 BROKEN_SYMMETRY_METHOD_TYPES = ['dft']
 BROKEN_SYMMETRY_METHODS = ['hf', 'hf3c', 'rhf', 'uhf', 'rohf']
@@ -68,7 +75,7 @@ ts_adapters_by_rmg_family = {'1+2_Cycloaddition': ['kinbot', 'goflow', 'rits', '
                              'Diels_alder_addition': ['kinbot', 'goflow', 'rits', 'linear'],
                              'Diels_alder_addition_Aromatic': ['goflow', 'rits', 'linear'],
                              'HO2_Elimination_from_PeroxyRadical': ['kinbot', 'goflow', 'rits', 'linear'],
-                             'H_Abstraction': ['heuristics', 'autotst', 'crest'],
+                             'H_Abstraction': ['heuristics', 'autotst'],
                              'Intra_2+2_cycloaddition_Cd': ['gcn', 'xtb_gsm', 'orca_neb', 'goflow', 'rits', 'linear'],
                              'Intra_5_membered_conjugated_C=C_C=C_addition': ['gcn', 'xtb_gsm', 'orca_neb', 'goflow', 'rits', 'linear'],
                              'Intra_Diels_alder_monocyclic': ['gcn', 'kinbot', 'xtb_gsm', 'orca_neb', 'goflow', 'rits', 'linear'],
@@ -113,11 +120,82 @@ all_families_ts_adapters = []
 # family. These adapters must tolerate rxn.family being None or unknown.
 ts_adapters_for_unknown_unimolecular = ['goflow', 'rits', 'linear']
 
+opt_in_ts_adapters = ('rits',)
+
+ts_adapter_install_targets = {'autotst': ('install-autotst',),
+                              'gcn': ('install-gcn', 'install-gcn-cpu'),
+                              'goflow': ('install-goflow',),
+                              'kinbot': ('install-kinbot',),
+                              'rits': ('install-rits',),
+                              'xtb_gsm': ('install-xtb',),
+                              }
+
+TS_ADAPTERS_SOURCES = ('repo default', '~/.arc/settings.py', 'input file')
+
 adapters_that_do_not_require_a_level_arg = ['xtb', 'torchani', 'ase']
 
 # Default is "queue", "pipe" will be called whenever needed. So just list 'incore'.
-default_incore_adapters = ['autotst', 'crest', 'gcn', 'goflow', 'heuristics', 'kinbot', 'linear', 'openbabel',
+default_incore_adapters = ['autotst', 'gcn', 'goflow', 'heuristics', 'kinbot', 'linear', 'openbabel',
                            'psi4', 'rits', 'torchani', 'xtb', 'xtb_gsm']
+
+
+def ts_adapters_used_by_the_map(registered: Iterable[str] | None,
+                                family_map: dict[str, list[str]] | None = None,
+                                ) -> list[str]:
+    """
+    Get the TS adapters that the family map, or the unknown-family rule, can dispatch.
+    ARC's default ``ts_adapters`` is the registered ones less ``opt_in_ts_adapters``.
+
+    Args:
+        registered (Iterable[str], optional): The names of the registered job adapters to keep.
+                                              ``None`` keeps every adapter the map names.
+        family_map (dict, optional): The family to adapters map. Defaults to ``ts_adapters_by_rmg_family``.
+
+    Returns:
+        list[str]: The adapters in the order of the repo default ``ts_adapters``, then alphabetically
+                   for any adapter the default does not list.
+    """
+    family_map = family_map if family_map is not None else ts_adapters_by_rmg_family
+    used = {adapter for adapters in family_map.values() for adapter in adapters}
+    used.update(ts_adapters_for_unknown_unimolecular, all_families_ts_adapters)
+    if registered is not None:
+        used &= set(registered)
+    order = [adapter.lower() for adapter in repo_default_ts_adapters]
+    return [adapter for adapter in order if adapter in used] + sorted(used.difference(order))
+
+
+def resolve_ts_adapters(input_ts_adapters: list[str] | None,
+                        settings_ts_adapters: list[str] | None,
+                        local_settings_keys: Iterable[str],
+                        repo_default: list[str],
+                        ) -> tuple[list[str], str, list[str]]:
+    """
+    Resolve the TS adapters a run uses and where the list came from.
+
+    Args:
+        input_ts_adapters (list, optional): The input file's ``ts_adapters``, ``None`` if it sets none.
+        settings_ts_adapters (list, optional): The merged settings' ``ts_adapters``. Unless ``~/.arc/settings.py``
+                                               set it, it is the repo default (or an in-process edit of it).
+        local_settings_keys (Iterable[str]): The setting names ``~/.arc/settings.py`` set.
+        repo_default (list): The repository default ``ts_adapters``.
+
+    Raises:
+        InputError: If the selected list is not a list of strings.
+
+    Returns:
+        tuple[list[str], str, list[str]]: The lowercased adapters, their source (one of ``TS_ADAPTERS_SOURCES``),
+                                          and the repository default adapters the list leaves out.
+    """
+    if input_ts_adapters is not None:
+        adapters, source = input_ts_adapters, 'input file'
+    else:
+        adapters = settings_ts_adapters
+        source = '~/.arc/settings.py' if 'ts_adapters' in local_settings_keys else 'repo default'
+    if not isinstance(adapters, (list, tuple)) or not all(isinstance(adapter, str) for adapter in adapters):
+        raise InputError(f'ts_adapters from the {source} must be a list of adapter names, got {adapters!r}.')
+    adapters = [adapter.lower() for adapter in adapters]
+    removed = [adapter for adapter in (default.lower() for default in repo_default) if adapter not in adapters]
+    return adapters, source, removed
 
 
 def _initialize_adapter(obj: JobAdapter,
@@ -369,9 +447,11 @@ def job_scf_reference_is_restricted(obj: JobAdapter) -> bool | None:
     writes while the input is being composed, so it is the reference that job actually ran with
     rather than the one the species would be given today. ``None`` is returned for a job carrying
     no memo, a pipe task among them, for a multi-species job, whose memo is a decision per species
-    rather than a single one, and for the force field, composite and semiempirical method types,
-    for which ARC writes no reference prefix and whose flag is therefore not a reference choice
-    ARC made.
+    rather than a single one, and for the force field and semiempirical method types, for which
+    ARC writes no reference prefix and whose flag is therefore not a reference choice ARC made. A
+    composite job reports ``False`` when ARC wrote the ``u`` prefix (a bi-rad singlet at a method in
+    ``U_PREFIXED_COMPOSITE_METHODS``) and ``None`` otherwise, since a composite written bare
+    declares no reference.
 
     Args:
         obj: The job adapter object.
@@ -383,6 +463,8 @@ def job_scf_reference_is_restricted(obj: JobAdapter) -> bool | None:
     if not isinstance(restricted, bool):
         return None
     level = getattr(obj, 'level', None)
+    if level is not None and level.method_type == 'composite' and restricted is False:
+        return False
     if level is None or level.method_type in REFERENCE_AGNOSTIC_METHOD_TYPES:
         return None
     return restricted
@@ -652,6 +734,13 @@ def is_species_restricted(obj: JobAdapter,
     open-shell species runs unrestricted at a correlated level as it always has; what the level
     decides is only whether a MEASURED verdict is what breaks the symmetry.
 
+    A declared ``number_of_radicals`` greater than one makes a species of multiplicity 1 unrestricted
+    at every method type except those in ``PREFIX_FREE_METHOD_TYPES`` (force fields and semiempirical
+    methods, ``amber`` included), which ARC writes without an r/u prefix, and the composite methods.
+    A composite is written with the ``u`` prefix only if it is in ``U_PREFIXED_COMPOSITE_METHODS``;
+    other composites are written without a reference prefix. Above multiplicity 1, a method type in
+    ``REFERENCE_AGNOSTIC_METHOD_TYPES`` returns restricted and is written without a prefix.
+
     Args:
         obj: The job adapter object.
         species (ARCSpecies, optional): The species to check.
@@ -660,21 +749,23 @@ def is_species_restricted(obj: JobAdapter,
         bool: Whether to run as restricted (``True``) or not (``False``).
     """
 
-    if obj.level.method_type in REFERENCE_AGNOSTIC_METHOD_TYPES:
-        return True
-
     multiplicity = obj.multiplicity if species is None else species.multiplicity
     species_obj = obj.species[0] if species is None else species
     number_of_radicals = species_obj.number_of_radicals
     species_label = species_obj.label
-    if multiplicity > 1 or (number_of_radicals is not None and number_of_radicals > 1):
-        # run an unrestricted electronic structure calculation if the spin multiplicity is greater than one,
-        # or if it is one but the number of radicals is greater than one (e.g., bi-rad singlet)
-        # don't run unrestricted for composite methods such as CBS-QB3, it'll be done automatically if the
-        # multiplicity is greater than one, but do specify uCBS-QB3 for example for bi-rad singlets.
-        if number_of_radicals is not None and number_of_radicals > 1:
-            logger.info(f'Using an unrestricted method for species {species_label} which has '
-                        f'{number_of_radicals} radicals and multiplicity {multiplicity}.')
+
+    if number_of_radicals is not None and number_of_radicals > 1 \
+            and obj.level.method_type not in PREFIX_FREE_METHOD_TYPES \
+            and (obj.level.method_type != 'composite' or obj.level.method in U_PREFIXED_COMPOSITE_METHODS) \
+            and (multiplicity == 1 or obj.level.method_type not in REFERENCE_AGNOSTIC_METHOD_TYPES):
+        logger.info(f'Using an unrestricted method for species {species_label} which has '
+                    f'{number_of_radicals} radicals and multiplicity {multiplicity}.')
+        return False
+
+    if obj.level.method_type in REFERENCE_AGNOSTIC_METHOD_TYPES:
+        return True
+
+    if multiplicity > 1:
         return False
     if adopted_reference_is_unrestricted(species_obj):
         if not level_admits_a_broken_symmetry_reference(obj.level):
@@ -910,6 +1001,42 @@ def set_job_args(args: dict | None,
     return args
 
 
+def engine_path(value: object) -> str | None:
+    """
+    Convert an engine path setting to a path string.
+
+    Args:
+        value (object): The setting's value, a ``str`` or an ``os.PathLike`` is a path.
+
+    Returns:
+        str | None: The path, or ``None`` if the value is not a path.
+    """
+    if isinstance(value, (str, os.PathLike)):
+        path = os.fspath(value)
+        return path if isinstance(path, str) else None
+    return None
+
+
+def missing_engine_file_reason(path: object, setting: str, expected: str) -> str | None:
+    """
+    Report why an engine file setting does not point at an existing file.
+
+    A missing, ``None`` or wrong-type setting is reported as missing.
+
+    Args:
+        path (object): The value of the setting, expected to be a path string.
+        setting (str): The setting's name, e.g., ``'KINBOT_PYTHON'``.
+        expected (str): What the setting should point at, e.g., ``'the python of the kinbot_env conda env'``.
+
+    Returns:
+        str | None: ``None`` if ``path`` is an existing file, otherwise a reason naming the setting.
+    """
+    path_str = engine_path(path)
+    if path_str is not None and os.path.isfile(path_str):
+        return None
+    return f'{setting} ({path!r}) is not an existing file; expected {expected}'
+
+
 def which(command: str | list,
           return_bool: bool = True,
           raise_error: bool = False,
@@ -1006,3 +1133,30 @@ def combine_parameters(input_dict: dict, terms: list) -> tuple[dict, list]:
     parameters.sort()
 
     return input_dict_copy, parameters
+
+
+def order_product_guess_by_atom_map(xyz: dict,
+                                    atom_map: list | None,
+                                    label: str,
+                                    ) -> dict | None:
+    """
+    Reorder a TS guess from the atom order of the reaction's single product to the reactant atom order.
+
+    Args:
+        xyz (dict): The TS guess, in the atom order of the reaction's single product.
+        atom_map (list): The reaction's atom map, ``atom_map[reactant_index] = product_index``.
+        label (str): The reaction label, for the warnings.
+
+    Returns:
+        dict | None: The TS guess in reactant atom order, or ``None`` if it cannot be reordered.
+    """
+    if atom_map is None:
+        logger.warning(f'Cannot reorder a TS guess of reaction {label} to the reactant atom order, '
+                       f'since the reaction has no atom map. Discarding this guess.')
+        return None
+    try:
+        return order_xyz_by_atom_map(xyz=xyz, atom_map=atom_map)
+    except ValueError as e:
+        logger.warning(f'Cannot reorder a TS guess of reaction {label} to the reactant atom order: {e} '
+                       f'Discarding this guess.')
+        return None
