@@ -1099,6 +1099,9 @@ class TestTrsh(unittest.TestCase):
             **case, species=ts, preserve_params=[[1, 2], [2, 3]], trajectory=[ts_xyz, stretched], original_xyz=ts_xyz)
         self.assertTrue(invalidate)
         self.assertTrue(invalidation_reason.startswith('The rotor breaks the TS around atoms [1, 2]: at scan point 1'))
+        _, _, message, _ = trsh.scan_quality_check(**case, species=ts, preserve_params=[[1, 2]], trajectory=[ts_xyz],
+                                                   original_xyz=ts_xyz)
+        self.assertIsInstance(message, str)
 
     def test_check_preserved_distances(self):
         """Only a change of a preserved distance beyond the tolerance breaks the TS: a 15% shorter H-O breaks it at the

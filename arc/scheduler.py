@@ -5923,12 +5923,11 @@ def relabel_reactive_atoms(mol: 'Molecule',
 
     Each reactive atom (an atom of ``formed`` or ``broken``) may be relabeled as any atom of its symmetry class
     (``symmetry_classes()``), as long as the reactive atoms keep their bonds to each other, and the relabeling extends
-    to an automorphism of ``mol``'s graph regardless of bond orders and electrons (checked as a non-strict graph
-    isomorphism with the relabeling as its initial map; ``Molecule.is_isomorphic()`` would refuse an initial map
-    between atoms of different electrons), so that atoms equivalent by resonance may exchange. Of these, the
-    one returned has the shortest forming bonds and the longest breaking bonds in the TS: the smallest sum of the
-    forming bonds' TS distances less the breaking bonds', each relative to its single-bond length. The atom map's
-    own labels win a tie.
+    to an automorphism of ``mol``'s graph regardless of bond orders and electrons (checked by ``Graph.is_isomorphic()``
+    with ``strict=False`` and the relabeling as its initial map), and atoms equivalent by resonance may exchange. Of
+    these, the one returned has the shortest forming bonds and the longest breaking bonds in the TS: the smallest sum
+    of the forming bonds' TS distances less the breaking bonds', each relative to its single-bond length. The atom
+    map's own labels win a tie.
 
     Args:
         mol (Molecule): The reactants, as one molecule in the TS's atom order.
@@ -5953,6 +5952,14 @@ def relabel_reactive_atoms(mol: 'Molecule',
     copy = mol.copy(deep=True)
 
     def assign(position: int, chosen: list[int]):
+        """
+        Assign candidates to the reactive atoms from ``position`` on, after ``chosen`` for those before it, and keep
+        the valid relabeling of the lowest cost.
+
+        Args:
+            position (int): The index in ``reactive`` of the next atom to assign.
+            chosen (list[int]): The labels chosen for the atoms before it.
+        """
         nonlocal best, best_cost, n_considered
         if position == len(reactive):
             n_considered += 1

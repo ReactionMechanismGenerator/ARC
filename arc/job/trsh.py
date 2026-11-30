@@ -1606,11 +1606,11 @@ def scan_quality_check(label: str,
 
     if preserve_params and trajectory and original_xyz is not None:
         max_change = preserve_params_in_scan.get('ts_bond', 0.05) if species is not None and species.is_ts else None
-        message = check_preserved_distances(preserve_params, trajectory, original_xyz,
-                                            tolerance=preserve_params_in_scan['bond'], max_change=max_change)
-        if message is not None:
-            logger.warning(f'{message} Invalidating rotor {pivots} of {label}.')
-            return True, message, message, dict()
+        broken = check_preserved_distances(preserve_params, trajectory, original_xyz,
+                                           tolerance=preserve_params_in_scan['bond'], max_change=max_change)
+        if broken is not None:
+            logger.warning(f'{broken} Invalidating rotor {pivots} of {label}.')
+            return True, broken, broken, dict()
 
     scan_conformers = None
 
