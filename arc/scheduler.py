@@ -33,6 +33,7 @@ from arc.common import (ARC_PATH,
                         get_number_with_ordinal_indicator,
                         get_single_bond_length,
                         is_angle_linear,
+                        is_same_pivot,
                         read_yaml_file,
                         safe_copy_file,
                         save_yaml_file,
@@ -2628,9 +2629,10 @@ class Scheduler(object):
                         else:
                             self.spawn_directed_scan_jobs(label, rotor_index=i)
                 elif not self.rotor_scan_owed_to_a_pipe_run(self.species_dict[label], i) \
-                        and not any(torsion_bonds(torsions) == torsion_bonds(scan_job.torsions)
+                        and not any(is_same_pivot(torsions, scan_torsion)
                                     and scan_job.job_name in self.unfinished_job_names(label)
-                                    for scan_job in self.job_dict[label].get('scan', dict()).values()):
+                                    for scan_job in self.job_dict[label].get('scan', dict()).values()
+                                    for scan_torsion in nested_torsions(scan_job.torsions) or []):
                     # This is a "normal" ESS scan (not directed). Collect for potential pipe batching.
                     ess_rotor_indices.append(i)
 
@@ -7648,20 +7650,6 @@ class Scheduler(object):
                     continue_lopping = False
             self.get_server_job_ids()
         return SUBMIT
-
-
-def torsion_bonds(torsions: list[int] | list[list[int]] | None) -> set[frozenset[int]]:
-    """
-    Get the bonds that torsions rotate about: the two central atoms of each torsion. Two torsions about the same
-    bond scan the same rotor.
-
-    Args:
-        torsions (list[int] | list[list[int]], optional): One flat torsion, or a list of torsions.
-
-    Returns:
-        set[frozenset[int]]: The bonds, each as its pair of atom indices.
-    """
-    return {frozenset(torsion[1:3]) for torsion in nested_torsions(torsions) or list()}
 
 
 def tracked_queue_jobs(job_dict: dict,
