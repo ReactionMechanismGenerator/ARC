@@ -14,8 +14,10 @@ import tempfile
 import time
 import unittest
 import warnings
+from dataclasses import dataclass, field
+from importlib.metadata import PackageNotFoundError
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 import numpy as np
 
 from ase import Atoms
@@ -23,21 +25,24 @@ from ase.calculators.emt import EMT
 from ase.io.trajectory import Trajectory
 from ase.vibrations import Vibrations
 
-from arc.common import read_yaml_file, save_yaml_file
+from arc.common import is_xyz_linear, read_yaml_file, save_yaml_file
 from arc.job.adapters.ase_adapter import ASEAdapter, active_worker_tickets, servers, submit_filenames
 from arc.job.trsh import determine_ess_status
 from arc.parser.parser import parse_1d_scan_coords, parse_1d_scan_energies
 from arc.species.species import ARCSpecies
 from arc.job.adapters.scripts.ase_script import (apply_constraints,
                                                  claim_ticket,
+                                                 fairchem_hessian_support,
                                                  finish_ticket,
                                                  get_calculator,
                                                  get_ticket_status,
                                                  is_linear,
                                                  live_tickets,
                                                  live_workers,
+                                                 mace_model,
                                                  main,
                                                  merge_scan_branches,
+                                                 merges_mole,
                                                  numpy_vibrational_analysis,
                                                  relaxed_torsion_scan,
                                                  rotor_top,
@@ -45,12 +50,31 @@ from arc.job.adapters.scripts.ase_script import (apply_constraints,
                                                  run_torsion_scan,
                                                  run_vibrational_analysis,
                                                  scan_convergence_warning,
+                                                 sella_hessian_function,
                                                  serve,
                                                  spool_dirs,
                                                  submit_ticket,
                                                  to_kJmol,
+                                                 uma_hessian,
+                                                 uma_inference_settings,
                                                  withdraw_ticket,
                                                  write_json_atomic)
+
+FREQ_FACTOR = 1.0 / (2.0 * np.pi * 299792458.0 * 100.0) * np.sqrt(1.602176565e-19 * 1.0e20 / 1.660538921e-27)
+
+
+def spring_hessian(positions: np.ndarray, springs: list) -> np.ndarray:
+    """
+    The Hessian (eV/A^2) of harmonic springs at their rest lengths, which is exactly free of translations
+    and rotations. ``springs`` holds (atom i, atom j, force constant in eV/A^2).
+    """
+    hessian = np.zeros((3 * len(positions), 3 * len(positions)))
+    for i, j, k in springs:
+        bond = positions[j] - positions[i]
+        block = k * np.outer(bond, bond) / np.dot(bond, bond)
+        for a, b, sign in ((i, i, 1), (j, j, 1), (i, j, -1), (j, i, -1)):
+            hessian[3 * a:3 * a + 3, 3 * b:3 * b + 3] += sign * block
+    return hessian
 
 ETHANE_XYZ = {'symbols': ('C', 'C', 'H', 'H', 'H', 'H', 'H', 'H'),
               'isotopes': (12, 12, 1, 1, 1, 1, 1, 1),
@@ -451,6 +475,148 @@ class TestASEAdapter(unittest.TestCase):
         self.assertEqual(len(results['freqs']), 4)
         for i, val in enumerate(freqs[5:]):
             self.assertAlmostEqual(results['freqs'][i], val, delta=1e-3)
+
+    def test_numpy_vibrational_analysis_projects_out_a_spurious_rotation(self):
+        """Test that, given the geometry, a spurious rotation is projected out and the vibrations are kept"""
+        water = Atoms('OH2', positions=[(0.0, 0.0, 0.0), (0.757, 0.586, 0.0), (-0.757, 0.586, 0.0)])
+        masses, positions = water.get_masses(), water.get_positions()
+        hessian = spring_hessian(positions, [(0, 1, 50.0), (0, 2, 50.0), (1, 2, 5.0)])
+        clean = numpy_vibrational_analysis(masses, hessian)['freqs']
+        self.assertEqual(len(clean), 3)
+
+        sqrt_mass = np.sqrt(masses)[:, np.newaxis]
+        rotation = (np.cross([0.0, 0.0, 1.0], positions - water.get_center_of_mass()) * sqrt_mass).ravel()
+        rotation /= np.linalg.norm(rotation)
+        weighted = rotation * np.repeat(np.sqrt(masses), 3)
+        contaminated = hessian - (60.0 / FREQ_FACTOR) ** 2 * np.outer(weighted, weighted)
+
+        unprojected = numpy_vibrational_analysis(masses, contaminated)['freqs']
+        self.assertEqual(len(unprojected), 4)
+        self.assertAlmostEqual(unprojected[0], -60.0, places=6)
+
+        projected = numpy_vibrational_analysis(masses, contaminated, positions=positions)
+        np.testing.assert_allclose(projected['freqs'], clean, atol=1e-6)
+        self.assertEqual(np.array(projected['modes']).shape, (3, 3, 3))
+
+    def test_numpy_vibrational_analysis_projects_a_linear_molecule(self):
+        """For a linear molecule, the two rotations are projected out and both bends are kept"""
+        r = 1.16
+        co2 = Atoms('OCO', positions=[(0, 0, -r), (0, 0, 0), (0, 0, r)])
+        masses, positions = co2.get_masses(), co2.get_positions()
+        hessian = spring_hessian(positions, [(0, 1, 100.0), (1, 2, 100.0)])
+        for axis in (0, 1):
+            bend = np.zeros(9)
+            bend[[axis, 3 + axis, 6 + axis]] = 1.0 / r, -2.0 / r, 1.0 / r
+            hessian += 5.0 * np.outer(bend, bend)
+        inv_sqrt_mass = np.repeat(1.0 / np.sqrt(masses), 3)
+        eigenvalues = np.linalg.eigvalsh(hessian * np.outer(inv_sqrt_mass, inv_sqrt_mass))
+        expected = FREQ_FACTOR * np.sqrt(np.sort(eigenvalues)[5:])
+
+        freqs = numpy_vibrational_analysis(masses, hessian, is_linear=True, positions=positions)['freqs']
+        np.testing.assert_allclose(freqs, expected, rtol=1e-8)
+        self.assertGreater(min(freqs), 100.0)
+        self.assertAlmostEqual(freqs[0], freqs[1], places=6)
+
+    def test_numpy_vibrational_analysis_returns_3n_minus_5_or_6_modes_given_positions(self):
+        """Test the number of modes for an atom, a diatomic, a linear and a nonlinear molecule"""
+        cases = [(Atoms('He', positions=[(0, 0, 0)]), [], 0),
+                 (Atoms('OH', positions=[(0, 0, 0), (0, 0, 0.97)]), [(0, 1, 50.0)], 1),
+                 (Atoms('OCO', positions=[(0, 0, -1.16), (0, 0, 0), (0, 0, 1.16)]), [(0, 1, 100.0), (1, 2, 100.0)], 4),
+                 (Atoms(ETHANE_XYZ['symbols'], positions=ETHANE_XYZ['coords']),
+                  [(i, j, 30.0) for i in range(8) for j in range(i + 1, 8)], 18)]
+        for atoms, springs, n_modes in cases:
+            positions = atoms.get_positions()
+            results = numpy_vibrational_analysis(atoms.get_masses(), spring_hessian(positions, springs),
+                                                 is_linear=is_linear(atoms), positions=positions)
+            self.assertEqual(len(results['freqs']), n_modes, atoms.get_chemical_formula())
+            self.assertEqual(len(results['modes']), n_modes)
+
+    def test_a_nearly_linear_molecule_has_the_vibrations_arc_counts_for_it(self):
+        """
+        A CO2 bent by less or more than 0.1 degrees keeps 3N - 5 or 3N - 6 vibrations, the count of ARC's linearity
+        test of the same geometry
+        """
+        r = 1.16
+        for angle, n_modes in ((180.0, 4), (179.95, 4), (179.85, 3), (179.5, 3)):
+            with self.subTest(angle=angle):
+                half = np.radians(180.0 - angle) / 2
+                positions = np.array([(-r * np.cos(half), r * np.sin(half), 0.0), (0.0, 0.0, 0.0),
+                                      (r * np.cos(half), r * np.sin(half), 0.0)])
+                co2 = Atoms('OCO', positions=positions)
+                hessian = spring_hessian(positions, [(0, 1, 100.0), (1, 2, 100.0), (0, 2, 5.0)])
+                freqs = numpy_vibrational_analysis(co2.get_masses(), hessian, is_linear=is_linear(co2),
+                                                   positions=positions)['freqs']
+                self.assertEqual(len(freqs), n_modes)
+                self.assertEqual(len(freqs), 9 - (5 if is_xyz_linear({'symbols': ('O', 'C', 'O'),
+                                                                      'coords': positions.tolist()}) else 6))
+
+    def test_uma_inference_settings(self):
+        """Test that a Hessian predictor runs at full precision whatever the job's preset, and is cached apart"""
+        self.assertEqual(uma_inference_settings({}), (None, None))
+        self.assertEqual(uma_inference_settings({'inference_settings': 'traineval'}), ('traineval', 'traineval'))
+        custom = {'tf32': False, 'activation_checkpointing': False}
+        settings, key = uma_inference_settings({'inference_settings': custom})
+        self.assertEqual(settings, custom)
+        self.assertEqual(key, uma_inference_settings({'inference_settings': dict(reversed(custom.items()))})[1])
+        hash(key)
+
+        settings, key = uma_inference_settings({'inference_settings': 'default'}, hessian=True)
+        self.assertEqual(settings, {'tf32': False, 'activation_checkpointing': False, 'merge_mole': False,
+                                    'compile': False, 'base_precision_dtype': 'float32', 'hessian_vmap': False,
+                                    'predict_untrained_hessian': ['omol']})
+        self.assertNotEqual(key, uma_inference_settings({'inference_settings': 'default'})[1])
+        hash(key)
+
+        settings, _ = uma_inference_settings({'inference_settings': {'base_precision_dtype': 'float64', 'tf32': True},
+                                              'hessian_vmap': True, 'task': 'omat'}, hessian=True)
+        self.assertEqual(settings['base_precision_dtype'], 'float64')
+        self.assertFalse(settings['tf32'])
+        self.assertTrue(settings['hessian_vmap'])
+        self.assertEqual(settings['predict_untrained_hessian'], ['omat'])
+
+    def test_sella_hessian_function(self):
+        """A UMA TS search gets the exact autograd Hessian; other calculators, and a fairchem without one, do not"""
+        self.assertIsNone(sella_hessian_function({'calculator': 'emt'}))
+        self.assertIsNone(sella_hessian_function({'calculator': 'uma', 'hessian': 'finite_difference'}))
+        with patch('arc.job.adapters.scripts.ase_script.load_uma_predictor', side_effect=NotImplementedError):
+            self.assertIsNone(sella_hessian_function({'calculator': 'uma'}))
+        with patch('arc.job.adapters.scripts.ase_script.load_uma_predictor'), \
+                patch('arc.job.adapters.scripts.ase_script.uma_hessian', return_value=np.eye(3)) as uma_hessian:
+            hessian_function = sella_hessian_function({'calculator': 'uma'}, cache=dict())
+            np.testing.assert_array_equal(hessian_function(Atoms('H')), np.eye(3))
+            uma_hessian.assert_called_once()
+
+    def test_run_vibrational_analysis_chooses_the_hessian(self):
+        """
+        UMA uses its autograd Hessian unless the settings ask for finite differences or fairchem cannot compute it, and
+        other calculators use finite differences
+        """
+        water = Atoms('OH2', positions=[(0.0, 0.0, 0.0), (0.757, 0.586, 0.0), (-0.757, 0.586, 0.0)])
+        water.calc = EMT()
+        springs = spring_hessian(water.get_positions(), [(0, 1, 50.0), (0, 2, 50.0), (1, 2, 5.0)])
+        with tempfile.TemporaryDirectory() as work_dir:
+            with patch('arc.job.adapters.scripts.ase_script.uma_hessian', return_value=springs) as uma_hessian:
+                results = run_vibrational_analysis(water, {'calculator': 'uma'}, work_dir=work_dir)
+                self.assertEqual(results['hessian_method'], 'analytic')
+                np.testing.assert_allclose(results['hessian'], springs)
+                self.assertEqual(uma_hessian.call_count, 1)
+
+                results = run_vibrational_analysis(water, {'calculator': 'uma', 'hessian': 'finite_difference'},
+                                                   work_dir=work_dir)
+                self.assertEqual(results['hessian_method'], 'finite_difference_gradient')
+                self.assertEqual(uma_hessian.call_count, 1)
+
+                results = run_vibrational_analysis(water, {'calculator': 'emt'}, work_dir=work_dir)
+                self.assertEqual(results['hessian_method'], 'finite_difference_gradient')
+                self.assertEqual(len(results['freqs']), 3)
+                self.assertEqual(uma_hessian.call_count, 1)
+
+            with patch('arc.job.adapters.scripts.ase_script.uma_hessian', return_value=None):
+                results = run_vibrational_analysis(water, {'calculator': 'uma'}, work_dir=work_dir)
+                self.assertEqual(results['hessian_method'], 'finite_difference_gradient')
+
+            with self.assertRaises(ValueError):
+                run_vibrational_analysis(water, {'calculator': 'uma', 'hessian': 'numerical'}, work_dir=work_dir)
 
     def test_write_input_file_scan(self):
         """Test that a scan job writes torsions and scan resolution into the input file"""
@@ -1156,6 +1322,304 @@ class TestASEWorker(unittest.TestCase):
         save_yaml_file(job.local_path_to_output_file, {'sp': 1.0})
         job.execute_queue()
         self.assertFalse(os.path.isfile(job.local_path_to_output_file))
+
+
+class TestASECalculators(unittest.TestCase):
+    """
+    Contains unit tests for the calculators of the ASE script, the MLIPs run on stand-ins for their packages, and for
+    the masses and the Hessians it gives them.
+    """
+
+    @staticmethod
+    def modules(**modules) -> dict:
+        """Stand-in modules by dotted name, with their parent packages, for patching sys.modules."""
+        result = dict()
+        for name, attributes in modules.items():
+            parts = name.split('.')
+            for i in range(1, len(parts)):
+                result.setdefault('.'.join(parts[:i]), type(sys)('.'.join(parts[:i])))
+            module = type(sys)(name)
+            for key, value in attributes.items():
+                setattr(module, key, value)
+            result[name] = module
+        return result
+
+    def test_mace_model(self):
+        """MACE models are named by family and size, and a checkpoint needs its family"""
+        self.assertEqual(mace_model({}), ('omol', None))
+        self.assertEqual(mace_model({'model': 'omol-extra_large'}), ('omol', 'extra_large'))
+        self.assertEqual(mace_model({'model': 'off-medium'}), ('off', 'medium'))
+        self.assertEqual(mace_model({'model': 'small'}), ('off', 'small'))
+        with tempfile.NamedTemporaryFile(suffix='.model') as checkpoint:
+            self.assertEqual(mace_model({'model': checkpoint.name, 'family': 'omol'}), ('omol', checkpoint.name))
+            with self.assertRaises(ValueError):
+                mace_model({'model': checkpoint.name})
+        with self.assertRaises(ValueError):
+            mace_model({'model': 'off-huge'})
+
+    def test_mace_calculators(self):
+        """MACE-OFF refuses charged and open-shell species, and a cached calculator is reset and kept per device"""
+        mace_off, mace_omol = MagicMock(name='mace_off'), MagicMock(name='mace_omol')
+        mace_omol.side_effect = lambda **kwargs: MagicMock(name='MACE-OMol')
+        with patch.dict(sys.modules, self.modules(**{'mace.calculators': {'mace_off': mace_off,
+                                                                          'mace_omol': mace_omol}})):
+            with self.assertRaises(ValueError):
+                get_calculator({'calculator': 'mace', 'model': 'off-small'}, charge=0, multiplicity=2)
+            mace_off.assert_not_called()
+            get_calculator({'calculator': 'mace', 'model': 'off-small'})
+            mace_off.assert_called_once_with(model='small', device='cpu', default_dtype='float64')
+
+            cache = dict()
+            first = get_calculator({'calculator': 'mace'}, charge=1, multiplicity=2, cache=cache)
+            again = get_calculator({'calculator': 'mace'}, charge=0, multiplicity=1, cache=cache)
+            self.assertIs(first, again)
+            self.assertEqual(again.reset.call_count, 2)
+            on_gpu = get_calculator({'calculator': 'mace', 'device': 'cuda'}, cache=cache)
+            self.assertIsNot(on_gpu, first)
+            self.assertEqual(mace_omol.call_args.kwargs, {'model': None, 'device': 'cuda', 'default_dtype': 'float64'})
+        with patch.dict(sys.modules, self.modules(**{'mace.calculators': {'mace_off': mace_off}})):
+            with self.assertRaisesRegex(ImportError, '0.3.14'):
+                get_calculator({'calculator': 'mace'})
+
+    def test_orb_calculators(self):
+        """Only the Orb OMol models (omol, orbmol) take charge and spin; an import error names orb-models 0.6.0"""
+        model, adapter = MagicMock(name='orbff'), MagicMock(name='adapter')
+        pretrained = {name: MagicMock(return_value=(model, adapter))
+                      for name in ('orb_v3_conservative_omol', 'orb_v3_conservative_inf_mpa', 'orbmol_v2',
+                                   'orbmol_v1_conservative', 'orbmol_v1_direct')}
+        orb_calculator = MagicMock(name='ORBCalculator')
+        with patch.dict(sys.modules, self.modules(**{'orb_models.forcefield.pretrained': pretrained,
+                                                     'orb_models.forcefield.inference.calculator':
+                                                         {'ORBCalculator': orb_calculator}})):
+            sys.modules['orb_models.forcefield'].pretrained = sys.modules['orb_models.forcefield.pretrained']
+            get_calculator({'calculator': 'orb'}, charge=-1, multiplicity=2)
+            orb_calculator.assert_called_once_with(model, atoms_adapter=adapter, device='cpu')
+            pretrained['orb_v3_conservative_omol'].assert_called_once_with(device='cpu', precision='float64')
+            with self.assertRaises(ValueError):
+                get_calculator({'calculator': 'orb', 'model': 'orb-v3-conservative-inf-mpa'}, charge=1)
+            for name in ('orbmol-v2', 'orbmol-v1-conservative', 'orbmol-v1-direct'):
+                get_calculator({'calculator': 'orb', 'model': name}, charge=1, multiplicity=2)
+                pretrained[name.replace('-', '_')].assert_called_once_with(device='cpu', precision='float64')
+        with patch.dict(sys.modules, self.modules(**{'orb_models.forcefield.pretrained': pretrained})):
+            with self.assertRaisesRegex(ImportError, '0.6.0'):
+                get_calculator({'calculator': 'orb'})
+
+    def test_aimnet2_calculators(self):
+        """
+        AIMNet2 runs on the job's device, and only an NSE model takes a multiplicity, as the loaded model reports it,
+        or as its name does for an aimnet that does not report it
+        """
+
+        def aimnet2_calculator(model, device):
+            """A stand-in AIMNet2Calculator, an NSE model if its name says so, or without is_nse for 'old_*'."""
+            base = SimpleNamespace(model=model, device=device)
+            if not os.path.basename(model).startswith('old_'):
+                base.is_nse = model in ('aimnet2nse', '/models/my_open_shell_model.pt')
+            return base
+
+        base, ase_calculator = MagicMock(side_effect=aimnet2_calculator), MagicMock(name='AIMNet2ASE')
+        with patch.dict(sys.modules, self.modules(**{'aimnet.calculators': {'AIMNet2Calculator': base},
+                                                     'aimnet.calculators.aimnet2ase': {'AIMNet2ASE': ase_calculator}})):
+            for model, multiplicity, accepted in (('aimnet2', 2, False),
+                                                  ('aimnet2', 1, True),
+                                                  ('/models/ensemble/aimnet2_wb97m_d3_0.pt', 2, False),
+                                                  ('/models/license/aimnet2_0.pt', 2, False),
+                                                  ('/models/my_open_shell_model.pt', 2, True),
+                                                  ('/models/old_aimnet2nse_0.pt', 2, True),
+                                                  ('/models/nse/old_aimnet2_0.pt', 2, False)):
+                with self.subTest(model=model, multiplicity=multiplicity):
+                    ase_calculator.reset_mock()
+                    if accepted:
+                        get_calculator({'calculator': 'aimnet2', 'model': model}, charge=1, multiplicity=multiplicity)
+                        self.assertEqual(ase_calculator.call_args.kwargs, {'charge': 1, 'mult': multiplicity})
+                    else:
+                        with self.assertRaises(ValueError):
+                            get_calculator({'calculator': 'aimnet2', 'model': model}, multiplicity=multiplicity)
+                        ase_calculator.assert_not_called()
+            base.reset_mock()
+            cache = dict()
+            get_calculator({'calculator': 'aimnet2'}, charge=0, multiplicity=2, cache=cache)
+            get_calculator({'calculator': 'aimnet2', 'device': 'cuda'}, cache=cache)
+            get_calculator({'calculator': 'aimnet2'}, cache=cache)
+            self.assertEqual([c.kwargs['device'] for c in base.call_args_list], ['cpu', 'cuda'])
+
+    def test_a_uma_task_other_than_omol_is_neutral_closed_shell_only(self):
+        """A UMA task other than omol refuses a charged or open-shell species, and the omol task takes it"""
+        modules, _ = self.fake_fairchem(np.zeros((3, 3)))
+        with patch.dict(sys.modules, modules), \
+                patch('arc.job.adapters.scripts.ase_script.package_version', return_value='2.25.0'):
+            for task, charge, multiplicity, accepted in (('omol', 1, 2, True), ('omat', 0, 1, True),
+                                                         ('omat', 1, 1, False), ('oc20', 0, 2, False),
+                                                         ('omc', -1, 1, False), ('odac', 0, 3, False)):
+                with self.subTest(task=task, charge=charge, multiplicity=multiplicity):
+                    settings = {'calculator': 'uma', 'task': task}
+                    if accepted:
+                        self.assertEqual(get_calculator(settings, charge, multiplicity).task_name, task)
+                    else:
+                        with self.assertRaisesRegex(ValueError, f'UMA task {task}'):
+                            get_calculator(settings, charge, multiplicity)
+
+    def test_merges_mole(self):
+        """Settings merge the mixture of experts if their merge_mole is set, by a preset or a dict, and None does not"""
+        presets = {'guess_inference_settings': lambda name: SimpleNamespace(merge_mole=name == 'turbo')}
+        with patch.dict(sys.modules, self.modules(**{'fairchem.core.units.mlip_unit.api.inference': presets})):
+            for settings, merged in (('turbo', True), ('traineval', False), ({'merge_mole': True}, True),
+                                     ({'merge_mole': False, 'tf32': True}, False), ({'tf32': True}, False),
+                                     (SimpleNamespace(merge_mole=True), True), (None, False)):
+                with self.subTest(settings=settings):
+                    self.assertIs(merges_mole(settings), merged)
+
+    def test_a_uma_freq_job_loads_only_the_hessian_calculator(self):
+        """A UMA freq job with the autograd Hessian asks for the Hessian calculator, and other jobs do not"""
+        for job_type, settings, hessian in (('freq', {'calculator': 'uma'}, True),
+                                            ('freq', {'calculator': 'uma', 'hessian': 'finite_difference'}, False),
+                                            ('opt', {'calculator': 'uma'}, False),
+                                            ('freq', {'calculator': 'emt'}, False)):
+            with self.subTest(job_type=job_type, settings=settings), tempfile.TemporaryDirectory() as tmp, \
+                    patch('arc.job.adapters.scripts.ase_script.get_calculator', return_value=EMT()) as calculator, \
+                    patch('arc.job.adapters.scripts.ase_script.run_vibrational_analysis', return_value=dict()):
+                input_path = os.path.join(tmp, 'input.yml')
+                input_dict = {'job_type': job_type, 'xyz': ETHANE_XYZ, 'charge': 0, 'multiplicity': 1,
+                              'settings': dict(settings, steps=1)}
+                save_yaml_file(input_path, input_dict)
+                run_job(input_path, input_dict=input_dict)
+                self.assertIs(calculator.call_args.kwargs['hessian'], hessian)
+
+    def test_fairchem_hessian_support(self):
+        """Autograd Hessians need fairchem-core 2.17, and 2.18 to 2.21 give them only with vmap"""
+        for release, settings, supported in (('2.14.0', {}, False), ('2.16.0', {}, False), ('2.17.0', {}, True),
+                                             ('2.18.0', {}, False), ('2.18.0', {'hessian_vmap': True}, True),
+                                             ('2.19.1', {}, False), ('2.21.0', {}, False),
+                                             ('2.21.0', {'hessian_vmap': True}, True),
+                                             ('2.22.0', {}, True), ('2.25.0', {}, True)):
+            with self.subTest(release=release, settings=settings), \
+                    patch('arc.job.adapters.scripts.ase_script.package_version', return_value=release):
+                self.assertEqual(fairchem_hessian_support(settings) is None, supported)
+        with patch('arc.job.adapters.scripts.ase_script.package_version', side_effect=PackageNotFoundError):
+            self.assertIsNotNone(fairchem_hessian_support({}))
+
+    def fake_fairchem(self, hessian: np.ndarray) -> tuple:
+        """Stand-in fairchem modules whose calculator returns ``hessian``, and their get_predict_unit mock."""
+
+        @dataclass
+        class InferenceSettings:
+            tf32: bool = True
+            activation_checkpointing: bool = True
+            merge_mole: bool = True
+            compile: bool = True
+            base_precision_dtype: str = 'float32'
+            hessian_vmap: bool = True
+            predict_untrained_hessian: set = field(default_factory=set)
+
+        class FAIRChemCalculator:
+            def __init__(self, predictor, task_name):
+                self.predictor, self.task_name = predictor, task_name
+
+            def get_property(self, name, atoms):
+                return hessian.ravel()
+
+        get_predict_unit = MagicMock(side_effect=lambda model, **kwargs: MagicMock(name=model))
+        modules = self.modules(**{'fairchem.core': {'pretrained_mlip': MagicMock(get_predict_unit=get_predict_unit),
+                                                    'FAIRChemCalculator': FAIRChemCalculator},
+                                  'fairchem.core.units.mlip_unit.api.inference':
+                                      {'InferenceSettings': InferenceSettings}})
+        return modules, get_predict_unit
+
+    def test_uma_hessian(self):
+        """The UMA Hessian predictor is loaded with the Hessian task, cached, and its Hessian reshaped to (3N, 3N)"""
+        water = Atoms('OH2', positions=[(0.0, 0.0, 0.0), (0.757, 0.586, 0.0), (-0.757, 0.586, 0.0)])
+        modules, get_predict_unit = self.fake_fairchem(np.arange(81.0))
+        settings, cache = {'calculator': 'uma', 'model': 'uma-s-1p2'}, dict()
+        with patch.dict(sys.modules, modules), \
+                patch('arc.job.adapters.scripts.ase_script.package_version', return_value='2.25.0'):
+            hessian = uma_hessian(water, settings, cache)
+            np.testing.assert_array_equal(hessian, np.arange(81.0).reshape(9, 9))
+            uma_hessian(water, settings, cache)
+            get_predict_unit.assert_called_once()
+            inference_settings = get_predict_unit.call_args.kwargs['inference_settings']
+            self.assertEqual(inference_settings.predict_untrained_hessian, {'omol'})
+            self.assertFalse(inference_settings.hessian_vmap)
+            self.assertFalse(inference_settings.tf32)
+        with patch.dict(sys.modules, modules), \
+                patch('arc.job.adapters.scripts.ase_script.package_version', return_value='2.14.0'):
+            self.assertIsNone(uma_hessian(water, settings, dict()))
+            get_predict_unit.reset_mock()
+            calc = get_calculator(settings, cache=dict(), hessian=True)
+            get_predict_unit.assert_called_once_with('uma-s-1p2', device='cpu')
+            self.assertEqual(calc.task_name, 'omol')
+
+    def test_a_uma_ts_search_gives_sella_the_hessian(self):
+        """A TS optimization passes the UMA Hessian function to Sella, and a minimization does not"""
+        calls = list()
+
+        class FakeSella:
+            def __init__(self, atoms, **kwargs):
+                calls.append(kwargs)
+
+            def run(self, fmax, steps):
+                pass
+
+        def hessian_function(atoms):
+            return np.eye(3 * len(atoms))
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.dict(sys.modules, {'sella': self.modules(sella={'Sella': FakeSella})['sella']}), \
+                patch('arc.job.adapters.scripts.ase_script.sella_hessian_function',
+                      return_value=hessian_function) as sella_hessian:
+            for is_ts in (True, False):
+                input_path = os.path.join(tmp, 'input.yml')
+                save_yaml_file(input_path, {'job_type': 'opt', 'xyz': ETHANE_XYZ, 'charge': 0, 'multiplicity': 1,
+                                            'is_ts': is_ts, 'settings': {'calculator': 'emt', 'optimizer': 'sella'}})
+                run_job(input_path)
+        self.assertIs(calls[0]['hessian_function'], hessian_function)
+        self.assertEqual(calls[0]['order'], 1)
+        self.assertNotIn('hessian_function', calls[1])
+        sella_hessian.assert_called_once()
+
+    def test_isotope_masses(self):
+        """
+        A job passes the isotope mass of each atom, its element's most common isotope where none is given, and the
+        script sets them on the atoms: CH3Cl and CH2DCl differ only in the mass of the labelled H
+        """
+        ch3cl_xyz = {'symbols': ('C', 'Cl', 'H', 'H', 'H'), 'isotopes': (None, None, None, None, None),
+                     'coords': ((0.0, 0.0, 0.0), (0.0, 0.0, 1.78), (1.03, 0.0, -0.36), (-0.51, 0.89, -0.36),
+                                (-0.51, -0.89, -0.36))}
+        ch2dcl_xyz = dict(ch3cl_xyz, isotopes=(12, 35, 2, 1, 1))
+        with tempfile.TemporaryDirectory() as tmp:
+            jobs = [ASEAdapter(execution_type='incore', job_type='freq', project='test_isotopes',
+                               project_directory=os.path.join(tmp, label), species=[ARCSpecies(label=label, xyz=xyz)],
+                               args={'keyword': {'calculator': 'emt'}}, testing=True)
+                    for label, xyz in (('CH2DCl', ch2dcl_xyz), ('CH3Cl', ch3cl_xyz))]
+            labelled, plain = (job.isotope_masses() for job in jobs)
+            np.testing.assert_allclose(plain, [12.0, 34.96885, 1.00783, 1.00783, 1.00783], atol=1e-5)
+            np.testing.assert_allclose(labelled, [12.0, 34.96885, 2.01410, 1.00783, 1.00783], atol=1e-5)
+            with patch('arc.job.adapters.scripts.ase_script.run_vibrational_analysis',
+                       return_value={'freqs': []}) as vibrations:
+                for job in jobs:
+                    os.makedirs(job.local_path, exist_ok=True)
+                    job.write_input_file()
+                    run_job(os.path.join(job.local_path, 'input.yml'))
+            for call, masses in zip(vibrations.call_args_list, (labelled, plain)):
+                np.testing.assert_allclose(call.args[0].get_masses(), masses)
+
+    def test_torchani_frequencies_use_the_isotope_masses(self):
+        """TorchANI's vibrational analysis gets the masses set on the atoms"""
+
+        def tensor(data, device=None, dtype=None):
+            """A stand-in torch.tensor that keeps the data as a numpy array."""
+            return SimpleNamespace(unsqueeze=lambda dim: np.expand_dims(np.asarray(data, dtype=float), dim))
+
+        torch = MagicMock(name='torch', tensor=MagicMock(side_effect=tensor))
+        utils = MagicMock(name='torchani.utils')
+        utils.vibrational_analysis.return_value = tuple(MagicMock() for _ in range(4))
+        cd4 = Atoms('CH4', positions=[(0.0, 0.0, 0.0), (0.629, 0.629, 0.629), (-0.629, -0.629, 0.629),
+                                      (-0.629, 0.629, -0.629), (0.629, -0.629, -0.629)])
+        cd4.set_masses([12.0, 2.014, 2.014, 2.014, 2.014])
+        with patch.dict(sys.modules, {'torch': torch, 'torchani': MagicMock(utils=utils), 'torchani.utils': utils}), \
+                patch('arc.job.adapters.scripts.ase_script.load_torchani_model'):
+            results = run_vibrational_analysis(cd4, {'calculator': 'torchani'})
+        self.assertEqual(results['hessian_method'], 'analytic')
+        np.testing.assert_allclose(utils.vibrational_analysis.call_args.args[0], [[12.0, 2.014, 2.014, 2.014, 2.014]])
 
 
 if __name__ == '__main__':
