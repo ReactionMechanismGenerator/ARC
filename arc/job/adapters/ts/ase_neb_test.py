@@ -25,11 +25,13 @@ from arc.job.adapters.ts.ase_neb import (ASENEBAdapter,
                                          near_attack,
                                          neb_endpoints,
                                          resolve_level,
+                                         rmsd,
                                          side_fragments,
                                          )
 from arc.level import Level
 from arc.reaction import ARCReaction
 from arc.species import ARCSpecies
+from arc.species.converter import xyz_to_dmat
 
 
 ETHYL = """C      -0.79286713    0.00021434   -0.00488532
@@ -48,7 +50,16 @@ H      -1.23926316   -0.92465700    0.00000000"""
 
 
 def distances(coords: np.ndarray) -> np.ndarray:
-    return np.linalg.norm(coords[:, None, :] - coords[None, :, :], axis=2)
+    """
+    The distance matrix of coordinates (see ``xyz_to_dmat()``).
+
+    Args:
+        coords (np.ndarray): N x 3 coordinates.
+
+    Returns:
+        np.ndarray: The N x N distance matrix.
+    """
+    return xyz_to_dmat({'symbols': ('H',) * len(coords), 'coords': tuple(map(tuple, np.asarray(coords, dtype=float)))})
 
 
 class TestASENEB(unittest.TestCase):
@@ -122,7 +133,6 @@ class TestASENEB(unittest.TestCase):
         self.assertEqual(r_xyz['symbols'], p_xyz['symbols'])
         r, p = np.array(r_xyz['coords']), np.array(p_xyz['coords'])
         unaligned = np.array(self.isomerization.get_products_xyz(return_format=dict)['coords'])
-        rmsd = lambda a, b: np.sqrt(((a - b) ** 2).sum(axis=1).mean())
         self.assertLessEqual(rmsd(p, r), rmsd(unaligned, r) + 1e-8)
         np.testing.assert_allclose(distances(p), distances(unaligned), atol=1e-8)
 
@@ -171,8 +181,8 @@ class TestASENEB(unittest.TestCase):
 
     def test_a_fold_that_bends_a_bond_angle_is_not_used(self):
         """
-        The fold of a cyclohexylperoxy 1,5-H shift from a ring C-H changes ring bond angles by more than 2 degrees, so
-        the reactant endpoint stays unfolded, although its bond lengths and contacts are sound
+        The fold of a cyclohexylperoxy 1,5-H shift from a ring C-H, which changes ring bond angles by more than 2
+        degrees and keeps its bond lengths and contacts, leaves the reactant endpoint unfolded
         """
         spc = ARCSpecies(label='cC6H11O2', smiles='[O]OC1CCCCC1')
         mol, xyz = spc.mol, spc.get_xyz()

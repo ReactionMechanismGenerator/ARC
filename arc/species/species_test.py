@@ -22,6 +22,7 @@ from arc.species.converter import check_xyz_dict
 from arc.exceptions import InputError, SpeciesError
 from arc.level import Level
 from arc.molecule.molecule import Molecule
+from arc.output import _ts_guess_log_field_for_method
 from arc.parser.parser import parse_e_elect
 from arc.plotter import save_conformers_file
 from arc.species.converter import (check_isomorphism,
@@ -29,6 +30,7 @@ from arc.species.converter import (check_isomorphism,
                                    xyz_to_str,
                                    xyz_to_x_y_z,
                                    )
+from arc.scheduler import _ts_guess_path_provenance
 from arc.species.perceive_test import perceive_molecule_from_xyz
 from arc.species.species import (ARCSpecies,
                                  TSGuess,
@@ -3104,8 +3106,6 @@ H       1.11582953    0.94384729   -0.10134685"""
         self.assertTrue(spc.ts_guesses[0].success)
         self.assertEqual(spc.ts_guesses[0].initial_xyz['symbols'], xyz['symbols'])
         self.assertEqual(spc.ts_guesses[0].log_path, yml_path)
-        from arc.output import _ts_guess_log_field_for_method
-        from arc.scheduler import _ts_guess_path_provenance
         self.assertEqual(_ts_guess_path_provenance(spc.ts_guesses[0]), ('neb', yml_path))
         self.assertEqual(_ts_guess_log_field_for_method('ase_neb'), 'neb_log')
 

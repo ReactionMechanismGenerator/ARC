@@ -31,13 +31,13 @@ from arc.job.adapters.ase_adapter import ASEAdapter, active_worker_tickets, serv
 from arc.job.trsh import determine_ess_status
 from arc.parser.parser import parse_1d_scan_coords, parse_1d_scan_energies
 from arc.species.species import ARCSpecies
-from arc.job.adapters.scripts.ase_script import (ImageCalculator,
-                                                 apply_constraints,
+from arc.job.adapters.scripts.ase_script import (apply_constraints,
                                                  claim_ticket,
                                                  fairchem_hessian_support,
                                                  finish_ticket,
                                                  get_calculator,
                                                  get_ticket_status,
+                                                 ImageCalculator,
                                                  is_linear,
                                                  live_tickets,
                                                  live_workers,
@@ -46,11 +46,12 @@ from arc.job.adapters.scripts.ase_script import (ImageCalculator,
                                                  merge_scan_branches,
                                                  merges_mole,
                                                  numpy_vibrational_analysis,
-                                                 relaxed_torsion_scan,
                                                  relax_endpoint,
+                                                 relaxed_torsion_scan,
                                                  rotor_top,
                                                  run_band,
                                                  run_job,
+                                                 run_neb,
                                                  run_torsion_scan,
                                                  run_vibrational_analysis,
                                                  scan_convergence_warning,
@@ -1328,7 +1329,7 @@ class TestASEWorker(unittest.TestCase):
         self.assertFalse(os.path.isfile(job.local_path_to_output_file))
 
     def test_run_neb(self):
-        """A 'neb' job returns the highest interior image of the band as an ARC TS guess (EMT; NEB, DyNEB, AutoNEB)."""
+        """A 'neb' job returns the highest interior image of the band as an ARC TS guess (EMT; NEB, DyNEB)."""
         xyz = {'symbols': ('H', 'C', 'N'), 'isotopes': (1, 12, 14),
                'coords': ((-1.07, 0.0, 0.0), (0.0, 0.0, 0.0), (1.16, 0.0, 0.0))}
         product_xyz = {'symbols': ('H', 'C', 'N'), 'isotopes': (1, 12, 14),
@@ -1448,7 +1449,6 @@ class TestASEWorker(unittest.TestCase):
 
     def test_a_band_that_raises_leaves_the_other_bands(self):
         """A NEB job whose second band raises keeps the first band's TS guess and reports the second band's error"""
-        from arc.job.adapters.scripts.ase_script import run_neb
         good = {'ts_guesses': [{'method': 'ase_neb', 'success': True}], 'neb_energies': [0.0, 10.0, 0.0],
                 'neb_path': [], 'neb_highest_image': 1, 'neb_converged': True, 'neb_force_calls': 3, 'opt_xyz': None}
         bands = [{'xyz': None, 'product_xyz': None}, {'xyz': None, 'product_xyz': None}]
@@ -1458,6 +1458,23 @@ class TestASEWorker(unittest.TestCase):
             output = run_neb(Atoms('H'), {'bands': bands}, dict(), job_dir)
         self.assertEqual([g['method_index'] for g in output['ts_guesses']], [0])
         self.assertIn('Band 1: NEB failed: AssertionError: Compositions differ from merged model', output['warnings'])
+
+    def test_the_best_band_is_the_lowest_successful_one(self):
+        """A NEB job reports the band with the lowest highest image among those with a successful guess"""
+        def band(success: bool, highest: float, name: str) -> dict:
+            """A band result whose highest interior image has energy ``highest`` and geometry ``name``."""
+            return {'ts_guesses': [{'method': 'ase_neb', 'success': success}], 'neb_energies': [0.0, highest, 0.0],
+                    'neb_path': [name], 'neb_highest_image': 1, 'neb_converged': True, 'neb_force_calls': 2,
+                    'opt_xyz': name}
+
+        for results, best in (([band(True, 30.0, 'a'), band(True, 20.0, 'b'), band(False, -5.0, 'c')], 1),
+                              ([band(False, -5.0, 'a'), band(False, -9.0, 'b')], 1)):
+            with self.subTest(best=best), tempfile.TemporaryDirectory() as job_dir, \
+                    patch('arc.job.adapters.scripts.ase_script.run_band', side_effect=results):
+                output = run_neb(Atoms('H'), {'bands': [{'xyz': None} for _ in results]}, dict(), job_dir)
+            self.assertEqual(output['neb_best_band'], best)
+            self.assertEqual(output['opt_xyz'], results[best]['opt_xyz'])
+            self.assertEqual(output['neb_force_calls'], 2 * len(results))
 
     def test_a_fragment_whose_relaxation_raises_is_kept_unrelaxed(self):
         """
@@ -1503,7 +1520,6 @@ class TestASEWorker(unittest.TestCase):
 
     def test_a_merged_uma_band_relaxes_each_fragment_on_its_own_calculator(self):
         """A band on a UMA level whose preset merges the experts relaxes each fragment on a calculator of its own"""
-        from arc.job.adapters.scripts.ase_script import run_band
         xyz = {'symbols': ('H', 'H', 'H', 'H'), 'isotopes': (1, 1, 1, 1),
                'coords': ((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (4.3, 0.0, 0.0), (5.3, 0.0, 0.0))}
         atoms = Atoms('H4', positions=xyz['coords'])

@@ -4162,6 +4162,18 @@ class TestSpawnTsJobsAdmission(unittest.TestCase):
         self.projects_root = tempfile.mkdtemp(prefix='arc_tsg_admission_')
         self.addCleanup(shutil.rmtree, self.projects_root, ignore_errors=True)
 
+    def test_spawn_ts_jobs_runs_ase_neb_at_the_ts_guess_level_for_a_one_molecule_side(self):
+        """ase_neb runs at the TS-guess level for a reaction with a one-molecule side, and is skipped for any other"""
+        for unimolecular, expected in ((True, [('ase_neb', 'TS-guess level')]), (False, list())):
+            with self.subTest(unimolecular=unimolecular):
+                rxn = MagicMock(done_opt_r_n_p=True, multiplicity=2, family='H_Abstraction', label='R <=> P')
+                rxn.ts_species = SimpleNamespace(tsg_spawned=False, ts_guesses=list(), ts_adapter_failures=list())
+                rxn.is_unimolecular.return_value = unimolecular
+                sched = MagicMock(rxn_list=[rxn], ts_adapters=['ase_neb'], ts_guess_level='TS-guess level')
+                Scheduler.spawn_ts_jobs(sched)
+                self.assertEqual([(call.kwargs['job_adapter'], call.kwargs['level_of_theory'])
+                                  for call in sched.run_job.call_args_list], expected)
+
     def test_spawn_ts_jobs_unknown_family_admission_predicate(self):
         """Test the admission predicate for TS adapters of reactions with an unknown family."""
         self.assertIn('linear', ts_adapters_for_unknown_unimolecular)

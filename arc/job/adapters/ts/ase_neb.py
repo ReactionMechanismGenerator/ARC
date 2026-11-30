@@ -3,8 +3,8 @@ An adapter for TS guesses from a nudged elastic band (NEB) run with ASE on an AS
 
 ASE's NEB, DyNEB or AutoNEB (``ase.mep``) relaxes a band between the reactant and product wells on the calculator of
 the reaction's TS-guess level (or of ``ase_neb_settings['level']``), and the highest image becomes a TS guess that ARC
-then optimizes and verifies like any other. The band runs in ``ase_script.py`` (job type 'neb'), through the ASE
-adapter's submission, so it uses the level's environment, queue and persistent worker.
+then optimizes and verifies like any other. The band runs in ``ase_script.py`` (job type 'neb'), submitted as an
+ASE job, in the level's environment and queue, or on its persistent worker.
 
 ``ase_neb_settings`` in settings.py: ``level`` runs the band when the TS-guess level is not an ASE level (``None``
 skips the adapter then), and ``keyword`` holds the band settings of ``run_band()`` in ase_script.py: ``neb_method``
@@ -16,9 +16,11 @@ ASE NEB: https://ase-lib.org/ase/neb.html
 """
 
 import os
+import warnings
 from typing import TYPE_CHECKING
 
 import numpy as np
+from scipy.spatial.transform import Rotation
 
 from arc.common import calc_rmsd, get_element_mass, get_logger, get_single_bond_length, save_yaml_file
 from arc.exceptions import DependencyError
@@ -41,32 +43,68 @@ FRAGMENT_SEPARATION = 3.0
 
 
 def side_species(reaction: 'ARCReaction', well: int) -> list[ARCSpecies]:
-    """The species of a well (0: reactants, 1: products), each listed once per molecule."""
+    """
+    The species of a well, each listed once per molecule.
+
+    Args:
+        reaction (ARCReaction): The reaction.
+        well (int): 0 for the reactants, 1 for the products.
+
+    Returns:
+        list[ARCSpecies]: The species.
+    """
     return reaction.get_reactants_and_products(return_copies=False)[well]
 
 
 def kabsch_transform(mobile: np.ndarray, target: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
-    The rotation that best overlays ``mobile`` onto ``target`` (both N x 3, the same atoms in the same order) after
-    centering, and the two centers: ``(x - mobile_center) @ rotation.T + target_center`` maps ``mobile`` onto
-    ``target``. A single point fixes no rotation (identity).
+    The rotation that best overlays ``mobile`` onto ``target`` after centering (``Rotation.align_vectors``), and the
+    two centers: ``(x - mobile_center) @ rotation.T + target_center`` maps ``mobile`` onto ``target``. A single point
+    fixes no rotation (identity).
+
+    Args:
+        mobile (np.ndarray): N x 3 coordinates.
+        target (np.ndarray): N x 3 coordinates of the same atoms, in the same order.
+
+    Returns:
+        tuple[np.ndarray, np.ndarray, np.ndarray]: The 3 x 3 rotation matrix, the center of ``mobile`` and the center of
+                                                   ``target``.
     """
     mobile_center, target_center = mobile.mean(axis=0), target.mean(axis=0)
     if len(mobile) == 1:
         return np.eye(3), mobile_center, target_center
-    h = (mobile - mobile_center).T @ (target - target_center)
-    u, _, vt = np.linalg.svd(h)
-    d = np.sign(np.linalg.det(vt.T @ u.T))
-    return vt.T @ np.diag([1.0, 1.0, d]) @ u.T, mobile_center, target_center
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', UserWarning)
+        rotation, _ = Rotation.align_vectors(target - target_center, mobile - mobile_center)
+    return rotation.as_matrix(), mobile_center, target_center
 
 
 def kabsch_align(mobile: np.ndarray, target: np.ndarray) -> np.ndarray:
-    """``mobile`` rigidly rotated and translated onto ``target`` (both N x 3, the same atoms in the same order)."""
+    """
+    ``mobile`` rigidly rotated and translated onto ``target``.
+
+    Args:
+        mobile (np.ndarray): N x 3 coordinates.
+        target (np.ndarray): N x 3 coordinates of the same atoms, in the same order.
+
+    Returns:
+        np.ndarray: The moved coordinates.
+    """
     return align_on(mobile, target, list(range(len(mobile))))
 
 
 def align_on(mobile: np.ndarray, target: np.ndarray, atoms: list[int]) -> np.ndarray:
-    """All of ``mobile`` moved rigidly so that its ``atoms`` best overlay the same atoms of ``target``."""
+    """
+    All of ``mobile`` moved rigidly, so that its ``atoms`` best overlay the same atoms of ``target``.
+
+    Args:
+        mobile (np.ndarray): N x 3 coordinates.
+        target (np.ndarray): N x 3 coordinates of the same atoms, in the same order.
+        atoms (list[int]): The atoms to overlay.
+
+    Returns:
+        np.ndarray: The moved coordinates.
+    """
     rotation, mobile_center, target_center = kabsch_transform(mobile[atoms], target[atoms])
     return (mobile - mobile_center) @ rotation.T + target_center
 
@@ -74,9 +112,15 @@ def align_on(mobile: np.ndarray, target: np.ndarray, atoms: list[int]) -> np.nda
 def side_fragments(reaction: 'ARCReaction', well: int) -> list[list[int]]:
     """
     The atom indices of each molecule of a well, in the reactants' atom order (the order of both NEB endpoints).
+    The reactants' fragments are contiguous ranges, in the order the reactants are listed. Product atom
+    ``atom_map[i]`` is reactant atom ``i``.
 
-    The reactants are listed molecule by molecule, so their fragments are contiguous. The products are put into the
-    reactants' order by the atom map, so product atom ``atom_map[i]`` is reactant atom ``i``.
+    Args:
+        reaction (ARCReaction): The reaction.
+        well (int): 0 for the reactants, 1 for the products.
+
+    Returns:
+        list[list[int]]: The atom indices of each molecule.
     """
     bounds, start = list(), 0
     for spc in side_species(reaction, well):
@@ -91,6 +135,14 @@ def fit_atoms(fragment: list[int], symbols: tuple, reactive: set[int]) -> list[i
     """
     The atoms of ``fragment`` to align it by: at least three (or all of a smaller fragment) of those whose bonds do not
     change (spectators), else of its heavy atoms, else all of it.
+
+    Args:
+        fragment (list[int]): The fragment's atom indices.
+        symbols (tuple): The element symbols of all atoms.
+        reactive (set[int]): The atoms whose bonds change.
+
+    Returns:
+        list[int]: The atoms to align the fragment by.
     """
     for atoms in ([i for i in fragment if i not in reactive], [i for i in fragment if symbols[i] != 'H']):
         if len(atoms) >= min(3, len(fragment)):
@@ -105,7 +157,18 @@ def place_fragments(joined: np.ndarray, separated: np.ndarray, fragments: list[l
     aligned onto its atoms in ``joined`` (by the atoms :func:`fit_atoms` picks), and the fragments are then moved
     apart along the lines from their common center of mass to their own, in steps of 0.05 A split between them by
     their masses (a fragment of mass m_k of M in all moves 1 - m_k / M of each step), until no two atoms of different
-    fragments are closer than ``min_distance`` (``FRAGMENT_SEPARATION``, 3.0 A, by default).
+    fragments are closer than ``min_distance``.
+
+    Args:
+        joined (np.ndarray): The unimolecular endpoint's N x 3 coordinates.
+        separated (np.ndarray): N x 3 coordinates with each fragment at its own geometry.
+        fragments (list[list[int]]): The atom indices of each fragment.
+        symbols (tuple): The element symbols.
+        reactive (set[int], optional): The atoms whose bonds change.
+        min_distance (float, optional): The closest distance, in A, between atoms of different fragments.
+
+    Returns:
+        np.ndarray: The bimolecular endpoint's N x 3 coordinates.
     """
     coords = np.array(separated, dtype=float)
     for fragment in fragments:
@@ -123,6 +186,7 @@ def place_fragments(joined: np.ndarray, separated: np.ndarray, fragments: list[l
     steps = [0.05 * (1.0 - m / fragment_masses.sum()) * d for m, d in zip(fragment_masses, directions)]
 
     def closest():
+        """The shortest distance between atoms of different fragments."""
         return min(np.min(np.linalg.norm(coords[a][:, None, :] - coords[b][None, :, :], axis=2))
                    for i, a in enumerate(fragments) for b in fragments[i + 1:])
 
@@ -179,8 +243,16 @@ def fold_is_sound(xyz: dict,
 def near_attack(xyz: dict, species: ARCSpecies, forming: list[tuple[int, int]]) -> dict:
     """
     ``xyz`` of a one-molecule well folded into its near-attack conformation for the bonds it forms (the ring-like
-    shape of a cyclic TS; the helper of ARC's linear adapter), or unchanged if there is nothing to fold, the fold fails,
-    or the folded geometry is not sound (see :func:`fold_is_sound`).
+    shape of a cyclic TS, by the linear adapter's ``get_near_attack_xyz()``), or unchanged if there is nothing to
+    fold, the fold fails, or the folded geometry is not sound (see :func:`fold_is_sound`).
+
+    Args:
+        xyz (dict): The well's geometry.
+        species (ARCSpecies): The well's species.
+        forming (list[tuple[int, int]]): The bonds the reaction forms.
+
+    Returns:
+        dict: The folded or the unchanged geometry.
     """
     if not forming or species.mol is None:
         return xyz
@@ -197,7 +269,16 @@ def h_transfers(reaction: 'ARCReaction', formed: list[tuple[int, int]], broken: 
                 symbols: tuple) -> list[tuple[int, int]] | None:
     """
     The (hydrogen, acceptor) pairs of a reaction whose only bond changes are hydrogens moving from one atom to another
-    (e.g., intra_H_migration), or None for any other reaction.
+    (e.g., intra_H_migration).
+
+    Args:
+        reaction (ARCReaction): The reaction.
+        formed (list[tuple[int, int]]): The bonds the reaction forms.
+        broken (list[tuple[int, int]]): The bonds the reaction breaks.
+        symbols (tuple): The element symbols, in the reactants' atom order.
+
+    Returns:
+        list[tuple[int, int]] | None: The pairs, or ``None`` for any other reaction.
     """
     pairs = list()
     for bond in formed:
@@ -215,9 +296,16 @@ def moved_h_product(r_xyz: dict, transfers: list[tuple[int, int]], neighbors: di
     A product endpoint for a hydrogen transfer built from the (folded) reactant: every atom stays where it is in the
     reactant, except that each migrating H moves onto its acceptor, at ARC's single-bond length for the X-H pair
     (``get_single_bond_length()``). The H points from the acceptor toward where it came from, tilted away from the
-    acceptor's other neighbors (``neighbors``, the reactant's bonds) in steps of 0.1 (in units of the unit vector away
-    from them, up to 5) until every neighbor-acceptor-H angle is at least 100 degrees. None if a moved H lands within
-    1.0 A of another atom.
+    acceptor's other neighbors in steps of 0.1 (in units of the unit vector away from them, up to 5) until every
+    neighbor-acceptor-H angle is at least 100 degrees.
+
+    Args:
+        r_xyz (dict): The reactant endpoint.
+        transfers (list[tuple[int, int]]): The (hydrogen, acceptor) pairs (see :func:`h_transfers`).
+        neighbors (dict): The reactant's bonded neighbors of each atom.
+
+    Returns:
+        dict | None: The product endpoint, or ``None`` if a moved H lands within 1.0 A of another atom.
     """
     coords = np.array(r_xyz['coords'], dtype=float)
     for h, acceptor in transfers:
@@ -247,8 +335,14 @@ def neb_endpoints(reaction: 'ARCReaction') -> tuple[dict, dict]:
     One side must be a single molecule; it is folded into its near-attack conformation for the bonds it forms
     (:func:`near_attack`). A one-molecule product is folded the same way in its own atom order, for the bonds it forms
     in the reverse reaction (the broken ones), then put into the reactants' order and aligned onto the reactant by the
-    atoms whose bonds do not change. A bimolecular side is built from
-    the one-molecule side with :func:`place_fragments`.
+    atoms whose bonds do not change. A bimolecular side is built from the one-molecule side with
+    :func:`place_fragments`.
+
+    Args:
+        reaction (ARCReaction): The reaction.
+
+    Returns:
+        tuple[dict, dict]: The reactant and the product endpoints.
 
     Raises:
         DependencyError: If neither side is a single molecule, or the reaction has no atom map.
@@ -314,7 +408,16 @@ def endpoint_structure(reaction: 'ARCReaction', well: int, bonds: list[tuple[int
 
 
 def rmsd(coords_1, coords_2) -> float:
-    """The root-mean-square distance between two N x 3 coordinate arrays (no alignment)."""
+    """
+    The root-mean-square distance between two coordinate arrays, without alignment (see ``calc_rmsd()``).
+
+    Args:
+        coords_1: N x 3 coordinates.
+        coords_2: N x 3 coordinates of the same atoms, in the same order.
+
+    Returns:
+        float: The RMSD in A.
+    """
     return float(calc_rmsd(np.asarray(coords_1, dtype=float), np.asarray(coords_2, dtype=float)))
 
 
@@ -322,16 +425,21 @@ def candidate_endpoints(reaction: 'ARCReaction', n_bands: int = 3, distinct: flo
     """
     Endpoints for up to ``n_bands`` bands, from different atom maps of ``reaction``.
 
-    Every map ARC can enumerate (:func:`arc.mapping.cluster.enumerate_atom_maps`,
-    plus the reaction's own) is turned into endpoints with :func:`neb_endpoints`; for a hydrogen transfer, a second
-    product endpoint is built from the reactant with :func:`moved_h_product`. The candidates are ranked by the
-    distance between their two endpoints. Candidates whose endpoints are within ``distinct`` A RMSD of a better one are
-    dropped, as is any moved-H candidate after the first. Each band's guess is a separate TS guess.
+    Every map ARC can enumerate (:func:`arc.mapping.cluster.enumerate_atom_maps`, plus the reaction's own) is turned
+    into endpoints with :func:`neb_endpoints`; for a hydrogen transfer, a second product endpoint is built from the
+    reactant with :func:`moved_h_product`. The candidates are ranked by the distance between their two endpoints.
+    Candidates whose endpoints are within ``distinct`` A RMSD of a better one are dropped, as is any moved-H candidate
+    after the first.
+
+    Args:
+        reaction (ARCReaction): The reaction.
+        n_bands (int, optional): The most bands.
+        distinct (float, optional): The RMSD, in A, within which two candidates' endpoints are the same.
 
     Returns:
         list[dict]: Entries with 'xyz' (reactant), 'product_xyz', 'atom_map', 'reactant_structure' and
                     'product_structure' (see :func:`endpoint_structure`), 'moved_h' (whether the product endpoint was
-                    built by :func:`moved_h_product`; at most one such band is kept) and 'path_rmsd', best first.
+                    built by :func:`moved_h_product`) and 'path_rmsd', best first.
     """
     original = reaction.atom_map
     maps = list()
@@ -389,8 +497,14 @@ def resolve_level(level: Level | None) -> Level:
     The level the band runs at: ``level`` (the TS-guess level the scheduler passes, or its dict on a restart) if an
     ASE calculator runs it, else ``ase_neb_settings['level']``.
 
+    Args:
+        level (Level | dict | None): The TS-guess level.
+
+    Returns:
+        Level: The ASE level.
+
     Raises:
-        DependencyError: If neither is an ASE level, so this run has nothing to relax a band on.
+        DependencyError: If neither is an ASE level.
     """
     if level is not None and not isinstance(level, Level):
         level = Level(repr=level)
@@ -423,6 +537,24 @@ class ASENEBAdapter(ASEAdapter):
                  species: list[ARCSpecies] | None = None,
                  **kwargs,
                  ):
+        """
+        Initialize the adapter, giving the reaction a placeholder TS species if it has none.
+
+        Args:
+            project (str): The project's name.
+            project_directory (str): The path to the local project directory.
+            job_type (list[str] | str): The job type, 'tsg'.
+            args (dict, optional): Methods (including troubleshooting) to be used in input files.
+            level (Level, optional): The level of theory to use.
+            reactions (list[ARCReaction]): One reaction.
+            species (list[ARCSpecies], optional): Not used; the job runs for the reaction's TS species.
+            kwargs: The other arguments of :class:`ASEAdapter`.
+
+        Raises:
+            ValueError: If no reaction is given.
+            DependencyError: If neither side of the reaction is one molecule, or the level is not an ASE level (see
+                     :func:`resolve_level`).
+        """
         if not reactions:
             raise ValueError('Cannot run an ASE NEB without an ARCReaction object.')
         level = resolve_level(level)

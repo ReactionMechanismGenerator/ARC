@@ -28,13 +28,22 @@ import numpy as np
 from importlib.metadata import PackageNotFoundError, version as package_version
 
 from ase import Atoms
+from ase.build import minimize_rotation_and_translation
 from ase.calculators.calculator import Calculator, all_changes
 from ase.constraints import FixInternals
 from ase.data import covalent_radii
 from ase.neighborlist import build_neighbor_list, natural_cutoffs
-from ase.optimize import BFGS, LBFGS, GPMin
+from ase.io import write as write_images
+from ase.optimize import BFGS, FIRE, LBFGS, GPMin
 from ase.optimize.sciopt import SciPyFminBFGS, SciPyFminCG
 from ase.vibrations import Vibrations
+try:
+    from ase.mep import NEB, DyNEB
+    from ase.mep.autoneb import AutoNEB
+except ImportError:
+    from ase.autoneb import AutoNEB
+    from ase.dyneb import DyNEB
+    from ase.neb import NEB
 
 # Constants matched to ASE internal units (3.23.0+) for exact numerical matching
 c = 299792458.0
@@ -1114,20 +1123,44 @@ class ImageCalculator(Calculator):
     implemented_properties = ['energy', 'forces']
 
     def __init__(self, shared, counter: dict, **kwargs):
+        """
+        Initialize the calculator.
+
+        Args:
+            shared (Calculator): The calculator that evaluates every image.
+            counter (dict): Counts the force calls of all images under ``force_calls``.
+            kwargs: The arguments of ASE's ``Calculator``.
+        """
         super().__init__(**kwargs)
         self.shared, self.counter = shared, counter
 
     def calculate(self, atoms=None, properties=('energy',), system_changes=all_changes):
+        """
+        Compute the energy and forces of the image on the shared calculator.
+
+        Args:
+            atoms (Atoms, optional): The image.
+            properties (tuple, optional): The properties to compute.
+            system_changes (list, optional): What changed since the last calculation.
+        """
         super().calculate(atoms, properties, system_changes)
         image = self.atoms.copy()
-        image.info.update(self.atoms.info)
         image.calc = self.shared
         self.results = {'energy': image.get_potential_energy(), 'forces': image.get_forces()}
         self.counter['force_calls'] = self.counter.get('force_calls', 0) + 1
 
 
 def xyz_of(atoms: Atoms, xyz: dict) -> dict:
-    """The ARC xyz dict of ``atoms``, with the symbols and isotopes of ``xyz``."""
+    """
+    The ARC xyz dict of ``atoms``, with the symbols and isotopes of ``xyz``.
+
+    Args:
+        atoms (Atoms): The structure.
+        xyz (dict): An ARC xyz dict of the same atoms.
+
+    Returns:
+        dict: The xyz dict.
+    """
     return {'coords': tuple(map(tuple, atoms.get_positions().tolist())),
             'symbols': tuple(xyz['symbols']),
             'isotopes': tuple(xyz.get('isotopes') or [None] * len(xyz['symbols']))}
@@ -1160,7 +1193,6 @@ def relax_endpoint(image: Atoms, attach, log_path: str, bonds: list | None = Non
     Returns:
         tuple[Atoms, str | None]: The endpoint, and a warning if it, or a fragment of it, was kept unrelaxed.
     """
-    from ase.build import minimize_rotation_and_translation
     if bonds:
         relaxed = image.copy()
         attach([relaxed])
@@ -1202,8 +1234,15 @@ def climbing_image_force(images: list, k: float, method: str) -> float:
     """
     The largest atomic force (eV/A) on the climbing image of a band, its highest interior image, under ASE's
     climbing-image NEB projection (independent of the springs).
+
+    Args:
+        images (list): The band's images, with their calculators.
+        k (float): The spring constant, in eV/A^2.
+        method (str): ASE's NEB tangent method.
+
+    Returns:
+        float: The force, in eV/A.
     """
-    from ase.mep import NEB
     band = NEB(images, k=k, climb=True, method=method, remove_rotation_and_translation=False)
     forces = band.get_forces().reshape(len(images) - 2, len(images[0]), 3)
     highest = int(np.argmax([image.get_potential_energy() for image in images[1:-1]]))
@@ -1234,15 +1273,21 @@ def run_band(atoms: Atoms, xyz: dict, product_xyz: dict, settings: dict, job_dir
     default 500), ``neb_k`` (spring constant; default 0.1 eV/A^2), ``neb_tangent`` (ASE's ``method``; default
     'improvedtangent', and 'eb' for AutoNEB), ``neb_relax_endpoints`` (default True).
 
+    Args:
+        atoms (Atoms): The structure, with the band's calculator attached.
+        xyz (dict): The reactant endpoint.
+        product_xyz (dict): The product endpoint, with the same atoms in the same order.
+        settings (dict): The run settings.
+        job_dir (str): The band's directory.
+        reactant_structure (dict, optional): The reactant endpoint's ``bonds`` or ``fragments``.
+        product_structure (dict, optional): The product endpoint's ``bonds`` or ``fragments``.
+        cache (dict, optional): Loaded models, kept across jobs by a persistent worker.
+
     Returns:
         dict: ``ts_guesses`` (the highest image as an ARC TSGuess dict), ``neb_energies`` (kJ/mol relative to the
               reactant), ``neb_path`` (the final images), ``neb_highest_image``, ``neb_converged``,
               ``neb_force_calls``, ``opt_xyz`` (the highest image), and ``warnings`` or ``error``.
     """
-    from ase.build import minimize_rotation_and_translation
-    from ase.mep import NEB, DyNEB
-    from ase.optimize import FIRE
-
     if not product_xyz or tuple(product_xyz['symbols']) != tuple(xyz['symbols']):
         return {'error': 'A NEB job needs a product_xyz with the same atoms in the same order as its xyz.'}
     method = str(settings.get('neb_method', 'neb')).lower()
@@ -1252,6 +1297,7 @@ def run_band(atoms: Atoms, xyz: dict, product_xyz: dict, settings: dict, job_dir
     shared, counter = atoms.calc, dict()
 
     def attach(images):
+        """Attach the band's calculator, and the charge and spin of ``atoms``, to each image."""
         for image in images:
             image.info.update(atoms.info)
             image.calc = ImageCalculator(shared, counter)
@@ -1260,6 +1306,7 @@ def run_band(atoms: Atoms, xyz: dict, product_xyz: dict, settings: dict, job_dir
     if str(settings.get('calculator', '')).lower() in ('uma', 'fairchem') \
             and merges_mole(uma_inference_settings(settings)[0]):
         def fragment_calculator(piece: Atoms, charge: int, multiplicity: int) -> Calculator:
+            """A calculator of its own for an endpoint fragment, with its charge and multiplicity."""
             return ImageCalculator(get_calculator(settings, charge, multiplicity, cache=cache,
                                                   symbols=piece.get_chemical_symbols()), counter)
 
@@ -1282,12 +1329,10 @@ def run_band(atoms: Atoms, xyz: dict, product_xyz: dict, settings: dict, job_dir
     tangent = settings.get('neb_tangent', 'eb' if method == 'autoneb' else 'improvedtangent')
     if method == 'autoneb':
         try:
-            from ase.io import write
-            from ase.mep.autoneb import AutoNEB
             prefix = os.path.join(job_dir, 'neb')
             for index, image in enumerate((reactant, product)):
                 image.get_forces()
-                write(f'{prefix}{index:03d}.traj', image)
+                write_images(f'{prefix}{index:03d}.traj', image)
             autoneb = AutoNEB(attach, prefix=prefix, n_simul=1, n_max=n_images + 2, fmax=fmax, maxsteps=steps, k=k,
                               climb=True, method=tangent, parallel=False, remove_rotation_and_translation=False,
                               interpolate_method='idpp', iter_folder=os.path.join(job_dir, 'AutoNEB_iter'))
@@ -1350,7 +1395,8 @@ def run_neb(atoms: Atoms, input_dict: dict, settings: dict, job_dir: str, cache:
 
     Each band's highest interior image is a TS guess (``method_index`` = the band's index). Each band keeps its files in
     ``band_<i>``. A band that raises is reported with its error, and the other bands are kept. The top-level ``neb_*``
-    keys and ``opt_xyz`` are those of the band with the lowest highest image.
+    keys and ``opt_xyz`` are those of the best band: of the bands whose guess is successful, if any, the one with the
+    lowest highest image.
 
     Args:
         atoms (Atoms): The structure, with the band's calculator attached.
@@ -1360,8 +1406,9 @@ def run_neb(atoms: Atoms, input_dict: dict, settings: dict, job_dir: str, cache:
         cache (dict, optional): Loaded models, kept across jobs by a persistent worker.
 
     Returns:
-        dict: ``ts_guesses``, ``neb_bands`` (a summary per band), ``neb_energies``, ``neb_path``, ``neb_highest_image``,
-              ``neb_converged``, ``neb_force_calls`` (all bands), ``opt_xyz``, and ``warnings`` or ``error``.
+        dict: ``ts_guesses``, ``neb_bands`` (a summary per band), ``neb_best_band``, ``neb_energies``, ``neb_path``,
+              ``neb_highest_image``, ``neb_converged``, ``neb_force_calls`` (of the bands that ran without an error),
+              ``opt_xyz``, and ``warnings`` or ``error``.
     """
     bands = input_dict.get('bands') or [{'xyz': input_dict['xyz'], 'product_xyz': input_dict.get('product_xyz')}]
     results, warnings = list(), list()
@@ -1383,7 +1430,8 @@ def run_neb(atoms: Atoms, input_dict: dict, settings: dict, job_dir: str, cache:
         return {'error': '; '.join(warnings) or 'No NEB band ran.'}
     for index, result in done:
         result['ts_guesses'][0]['method_index'] = index
-    best_index, best = min(done, key=lambda item: item[1]['neb_energies'][item[1]['neb_highest_image']])
+    best_index, best = min(done, key=lambda item: (not item[1]['ts_guesses'][0]['success'],
+                                                   item[1]['neb_energies'][item[1]['neb_highest_image']]))
     out = {'ts_guesses': [r['ts_guesses'][0] for _, r in done],
            'neb_bands': [{'band': i, 'energies': r.get('neb_energies'), 'highest_image': r.get('neb_highest_image'),
                           'converged': r.get('neb_converged'), 'force_calls': r.get('neb_force_calls'),
