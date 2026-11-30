@@ -59,8 +59,7 @@ def _thermo_lib_has_isomorph(spc: 'ARCSpecies', species_list: list) -> bool:
 
 def not_verified_causes(label: str, output_dict: dict) -> list[str]:
     """
-    The reasons why a species or TS result is not verified. This is the single not-verified predicate that gates
-    the RMG libraries ARC writes; a new cause joins here.
+    Get the reasons a species or TS result is excluded from the RMG libraries as not verified.
 
     Args:
         label (str): The species or TS label.

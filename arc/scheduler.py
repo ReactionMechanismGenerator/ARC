@@ -5,6 +5,7 @@ Includes spawning, terminating, checking, and troubleshooting various jobs
 
 from __future__ import annotations
 
+import ast
 import datetime
 import glob
 import itertools
@@ -244,8 +245,9 @@ def is_same_conformer(d_dihedral: float | None,
 
 def job_level_signature(job: JobAdapter) -> str:
     """
-    A signature of the effective level a job ran at: its level of theory and its ESS troubleshooting arguments
-    (e.g., Molpro's 'vdz' replaces the basis set). Energies of jobs with different signatures are not comparable.
+    Get the level of theory and energy-affecting or unrecognized troubleshooting arguments of a job.
+    Known convergence remedies and server overrides do not change the signature. A basis override such as
+    Molpro's 'vdz' does. Energies of jobs with different signatures are not comparable.
 
     Args:
         job (JobAdapter): The job.
@@ -254,7 +256,42 @@ def job_level_signature(job: JobAdapter) -> str:
         str: The signature.
     """
     trsh = (job.args or dict()).get('trsh') or dict()
-    return f'{job.level} | {sorted(trsh.items()) if isinstance(trsh, dict) else trsh}'
+    return normalize_job_level_signature(f'{job.level} | {sorted(trsh.items()) if isinstance(trsh, dict) else trsh}')
+
+
+def normalize_job_level_signature(signature: str | None) -> str | None:
+    """
+    Remove known convergence remedies from a current or restart-file job level signature.
+    Missing signatures and signatures with unrecognized formats are returned unchanged.
+
+    Args:
+        signature (str, optional): The stored level and troubleshooting signature.
+
+    Returns:
+        str | None: The normalized signature.
+    """
+    if signature is None or ' | ' not in signature:
+        return signature
+    level, _, arguments = signature.rpartition(' | ')
+    try:
+        trsh = dict(ast.literal_eval(arguments))
+    except (ValueError, SyntaxError, TypeError):
+        return signature
+    opt_option = r'(?:maxcycles?=\d+|rfo|gdiis|gediis|cartesian|noeigen)'
+    scf_option = r'(?:x?qc|ndamp=\d+|nodiis|fermi|noincfock|novaracc|maxcycles?=\d+)'
+    remedy = (rf'opt=\({opt_option}(?:,{opt_option})*\)'
+              rf'|scf=\({scf_option}(?:,{scf_option})*\)'
+              r'|nosymm|int=\(acc2e=14\)|guess=indo')
+    trsh = {key: value for key, value in trsh.items() if key != 'server'}
+    keywords = trsh.get('trsh') or []
+    keywords = [keywords] if isinstance(keywords, str) else keywords
+    keywords = [keyword for keyword in keywords
+                if not re.fullmatch(rf'(?:{remedy})(?:\s+(?:{remedy}))*', keyword, re.IGNORECASE)]
+    if keywords:
+        trsh['trsh'] = keywords
+    else:
+        trsh.pop('trsh', None)
+    return f'{level} | {sorted(trsh.items())}'
 
 
 def parse_job_e_elect(job: JobAdapter) -> float | None:
@@ -4471,8 +4508,7 @@ class Scheduler(object):
                     self.species_dict[spc.label].e_elect = parser.parse_e_elect(log_file_path=self.multi_species_path_dict[spc.label])
                     self.save_e_elect(spc.label)
         else:
-            e_elect_value = parser.parse_e_elect(log_file_path=job.local_path_to_xyz or job.local_path_to_output_file) \
-                if label in self.species_dict.keys() else dict()
+            e_elect_value = parse_job_e_elect(job) if label in self.species_dict.keys() else dict()
             self.species_dict[label].e_elect = e_elect_value
             self.save_e_elect(label)
 
@@ -4609,8 +4645,8 @@ class Scheduler(object):
     def record_geo_job_e_elect(self, label: str, job: JobAdapter) -> None:
         """
         Store the electronic energy and the level signature of the opt (or composite) job whose geometry became
-        the species ``final_xyz`` as ``geo_e_elect`` and ``geo_level`` in the output dict, which the restart file
-        keeps (it keeps no completed job). Both are ``None`` if the job's energy cannot be parsed, or if the job is
+        the species ``final_xyz`` as ``geo_e_elect`` and ``geo_level`` in the output dict.
+        Both are ``None`` if the job's energy cannot be parsed, or if the job is
         not of the type the baseline energy comes from (an opt troubleshooting a composite run).
 
         Args:
@@ -4626,8 +4662,7 @@ class Scheduler(object):
         """
         Get the electronic energy of the opt (or composite) job whose geometry is the species ``final_xyz``, and its
         level. The values stored by ``record_geo_job_e_elect`` are used, an explicit ``None`` included. Without them
-        (output written before they existed), only the latest successful job is read; an older job's energy is never
-        used, since it belongs to an older geometry.
+        (output written before they existed), only the latest successful job is read.
 
         Args:
             label (str): The species label.
@@ -4671,7 +4706,7 @@ class Scheduler(object):
     def stage_change_conformer_reopt(self, label: str, job: JobAdapter) -> None:
         """
         Store the energy and level of a re-opt on its pending records, to be judged once its freq job passes.
-        The records are saved in the restart file, which keeps no completed job.
+        The staged energy and level persist across restarts.
 
         Args:
             label (str): The species label.
@@ -4723,7 +4758,8 @@ class Scheduler(object):
                 - calculate_dihedral_angle(coords=record['pre_xyz'], torsion=record['torsion'], index=1)))
             if not np.isfinite(d_dihedral):
                 d_dihedral = None
-        if record.get('pre_level') is not None and record['pre_level'] != new_level:
+        if record.get('pre_level') is not None \
+                and normalize_job_level_signature(record['pre_level']) != normalize_job_level_signature(new_level):
             new_e_elect = None
         d_energy = abs(new_e_elect - pre_e_elect) if new_e_elect is not None and pre_e_elect is not None else None
         if d_energy is not None and not np.isfinite(d_energy):

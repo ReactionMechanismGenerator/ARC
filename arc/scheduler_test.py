@@ -10444,6 +10444,45 @@ class TestChangeConformerReopt(unittest.TestCase):
         self.assertIs(sched.output[label]['conformer_verified'], False)
         self.assertIn('dihedral change 120.0 deg', sched.output[label]['conformer_verified_cause'])
 
+    def test_check_change_conformer_reopt_compares_energy_after_convergence_remedies(self):
+        """Convergence remedies and server choices do not verify an equal-energy methyl copy."""
+        xyz = parser.parse_geometry(log_file_path=self.nc3h7_log)
+        old_spc = ARCSpecies(label='methyl_copy', smiles='[CH2]CC', xyz=xyz)
+        old_spc.determine_rotors()
+        torsion = old_spc.rotors_dict[1]['scan']
+        self.assertEqual(len(old_spc.rotors_dict[1]['top']), 4)
+        old_spc.final_xyz = xyz
+        old_spc.set_dihedral(scan=torsion, index=1, deg_increment=120.0, count=False)
+        remedies = [{'server': 'server2'}] + [
+            {'trsh': [keyword]} for keyword in (
+                'opt=(maxcycle=200)', 'opt=(RFO)', 'opt=(GDIIS)', 'opt=(cartesian)', 'nosymm',
+                'scf=(qc,NDamp=30,NoDIIS,Fermi,Noincfock,NoVarAcc,MaxCycle=1000)',
+                'opt=(cartesian,maxcycle=200,RFO)', 'int=(Acc2E=14)', 'guess=INDO')]
+        remedies.append({'trsh': 'opt=(maxcycle=200) nosymm', 'server': 'server2'})
+        for legacy_signature in (False, True):
+            for remedy in remedies:
+                with self.subTest(remedy=remedy, legacy_signature=legacy_signature):
+                    label = 'cc_remedy'
+                    sched = self.make_sched(label)
+                    level = sched.opt_level
+                    accepted = SimpleNamespace(job_type='opt', level=level, args={'trsh': remedy},
+                                               local_path_to_xyz=None, local_path_to_output_file=self.nc3h7_log)
+                    sched.record_geo_job_e_elect(label=label, job=accepted)
+                    energy, signature = sched.get_latest_geo_job_e_elect(label)
+                    if legacy_signature:
+                        signature = f'{level} | {sorted(remedy.items())}'
+                    sched.species_dict[label].final_xyz = xyz
+                    record = {'change conformer': xyz, 'pre_xyz': old_spc.initial_xyz, 'pre_e_elect': energy,
+                              'pre_level': signature, 'torsion': torsion, 'energy_gap': 3.2, 'verified': None}
+                    sched.species_dict[label].rotors_dict[0]['trsh_methods'] = [record]
+                    sched.check_change_conformer_reopt(label=label, job=SimpleNamespace(
+                        job_type='opt', level=level, args=dict(), local_path_to_xyz=None,
+                        local_path_to_output_file=self.nc3h7_log))
+                    self.assertIs(record['verified'], False)
+                    self.assertIs(sched.output[label]['conformer_verified'], False)
+                    self.assertIn('energy change 0.00 kJ/mol, dihedral change 120.0 deg',
+                                  sched.output[label]['conformer_verified_cause'])
+
     def test_check_change_conformer_reopt_ignores_legacy_records(self):
         """A 'change conformer' record written before the check existed (no 'verified' key) is not re-judged."""
         sched = self.make_sched('cc_legacy')
@@ -10790,8 +10829,26 @@ class TestChangeConformerReopt(unittest.TestCase):
             self.assertFalse(method['verified'])
             self.assertFalse(sched.output[label]['conformer_verified'])
 
+    def test_terachem_opt_and_conformer_baseline_use_the_output_energy(self):
+        """TeraChem's trajectory supplies no energy; both species and baseline use its output energy."""
+        label = 'cc_terachem'
+        sched = self.make_sched(label)
+        job = SimpleNamespace(job_type='opt', level=sched.opt_level, args=dict(),
+                              local_path_to_xyz=os.path.join(ARC_TESTING_PATH, 'xyz', 'optim_traj_terachem.xyz'),
+                              local_path_to_output_file=os.path.join(
+                                  ARC_TESTING_PATH, 'xyz', 'ethane_minimize_terachem_output.out'))
+        self.assertIsNone(parser.parse_e_elect(log_file_path=job.local_path_to_xyz))
+        expected_energy = parser.parse_e_elect(log_file_path=job.local_path_to_output_file)
+        self.assertIsNotNone(expected_energy)
+        sched.parse_opt_e_elect(label=label, job=job)
+        sched.record_geo_job_e_elect(label=label, job=job)
+        self.assertEqual(sched.species_dict[label].e_elect, expected_energy)
+        self.assertEqual(sched.get_latest_geo_job_e_elect(label)[0], expected_energy)
+        saved = read_yaml_file(os.path.join(sched.project_directory, 'output', 'e_elect_summary.yml'))
+        self.assertEqual(saved[label], expected_energy)
+
     def test_job_level_signature(self):
-        """Two jobs at the same level differ in signature only when an ESS troubleshooting argument differs."""
+        """Basis and unknown overrides change the signature; known convergence remedies do not."""
         level = Level(repr=default_levels_of_theory['opt'])
         plain = SimpleNamespace(level=level, args={'keyword': {}, 'block': {}, 'trsh': {}})
         self.assertEqual(job_level_signature(plain), job_level_signature(SimpleNamespace(level=level, args=dict())))
@@ -10799,6 +10856,12 @@ class TestChangeConformerReopt(unittest.TestCase):
                             job_level_signature(SimpleNamespace(level=level, args={'trsh': {'trsh': ['vdz']}})))
         self.assertNotEqual(job_level_signature(plain),
                             job_level_signature(SimpleNamespace(level=Level(repr='b3lyp/6-31g(d)'), args=dict())))
+        for keyword in ('vdz', 'scf=(unknown)', 'opt=(modredundant)', 'int=grid=300590', 'guess=mix'):
+            with self.subTest(keyword=keyword):
+                args = {'trsh': {'trsh': ['opt=(maxcycle=200)', keyword]}}
+                self.assertNotEqual(job_level_signature(plain),
+                                    job_level_signature(SimpleNamespace(level=level, args=args)))
+                self.assertEqual(args, {'trsh': {'trsh': ['opt=(maxcycle=200)', keyword]}})
 
     def test_check_change_conformer_reopt_ignores_the_energy_of_a_different_level(self):
         """A baseline from a troubleshot level (e.g. Molpro 'vdz') is not compared by energy; the dihedral decides."""
