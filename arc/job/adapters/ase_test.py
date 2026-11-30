@@ -781,6 +781,12 @@ class TestASEAdapter(unittest.TestCase):
         self.assertAlmostEqual(dme.get_distance(0, 2), 2.33, places=2)
         self.assertEqual(rotor_top(dme, 1, 0), [0, 3, 4, 5])
 
+    def test_well_defined_torsion_bonds_no_atom_beyond_the_natural_cutoff(self):
+        """An atom just beyond an end atom's natural cutoff is not taken as the next atom outward"""
+        hoccoh = Atoms('OCCOHHH', positions=[(0.0, 0.0, 0.0), (1.3, 0.0, 0.0), (2.5, 0.0, 0.0), (3.8, 0.0, 0.0),
+                                             (-0.3, 0.92, 0.0), (2.5, 1.35, 0.0), (4.1, 0.0, 0.92)])
+        self.assertEqual(well_defined_torsion(hoccoh, [4, 0, 1, 2]), [4, 0, 1, 6])
+
     def test_well_defined_torsion(self):
         """A dihedral end atom collinear with the pivot bond is replaced by the next atom off the axis"""
         hoccoh = Atoms('OCCOHH', positions=[(0.0, 0.0, 0.0), (1.3, 0.0, 0.0), (2.5, 0.0, 0.0), (3.8, 0.0, 0.0),
