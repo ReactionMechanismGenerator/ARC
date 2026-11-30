@@ -13,6 +13,7 @@ import unittest
 import unittest.mock
 import pytest
 
+from arc.common import ARC_TESTING_PATH
 from arc.exceptions import SettingsError
 from arc.job.adapters.ts.orca_neb import OrcaNEBAdapter
 from arc.level import Level
@@ -242,6 +243,26 @@ class TestOrcaNEB(unittest.TestCase):
         # Verify coordinates match the last one in the log
         # C -1.406738 -0.055989 0.104836
         self.assertAlmostEqual(tsg.initial_xyz['coords'][0][0], -1.406738, places=5)
+
+    def test_process_killed_neb_runs(self):
+        """Incore processing rejects endpoint minima and retains post-NEB TS guesses."""
+        for name, usable in [('neb_killed_preopt_reactant.log', False),
+                             ('neb_killed_preopt_product.log', False),
+                             ('neb_killed_neb_iterations.log', False),
+                             ('neb_killed_ts_opt.log', True),
+                             ('neb_killed_after_ts_opt.log', True)]:
+            with self.subTest(name=name):
+                shutil.copy(os.path.join(ARC_TESTING_PATH, 'neb', 'killed', name),
+                            self.job.local_path_to_output_file)
+                self.job.reactions[0].ts_species.ts_guesses = []
+                self.job.initial_time = datetime.datetime(2026, 2, 16, 10)
+                self.job.final_time = datetime.datetime(2026, 2, 16, 11)
+                self.job.process_run()
+                tsg, = self.job.reactions[0].ts_species.ts_guesses
+                self.assertIs(tsg.success, usable)
+                self.assertEqual(tsg.initial_xyz is not None, usable)
+                self.assertIn('orca_neb did not finish:', tsg.errors)
+                self.assertEqual(tsg.execution_time, datetime.timedelta(hours=1))
 
     @classmethod
     def tearDownClass(cls):

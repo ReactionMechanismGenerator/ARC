@@ -10,6 +10,8 @@ import os
 import shutil
 import tempfile
 import unittest
+
+from arc.parser.parser import parse_geometry
 from unittest import mock
 
 from arc.common import (ARC_PATH,
@@ -2996,7 +2998,7 @@ H       1.11582953    0.94384729   -0.10134685"""
         self.assertFalse(any(tsg.success and tsg.get_xyz() is None for tsg in spc.ts_guesses))
 
     def test_process_completed_tsg_queue_jobs_killed_orca_neb(self):
-        """An orca_neb log cut in any phase gives one failed, coordinate-less guess with its cause."""
+        """Pre-NEB kills fail; post-NEB kills retain a usable guess and the interruption cause."""
         cases = {'neb_killed_preopt_reactant.log': 'before the NEB iterations',
                  'neb_killed_preopt_product.log': 'before the NEB iterations',
                  'neb_killed_neb_iterations.log': 'during the NEB iterations',
@@ -3011,15 +3013,45 @@ H       1.11582953    0.94384729   -0.10134685"""
                 self.assertEqual(len(spc.ts_guesses), 1)
                 tsg = spc.ts_guesses[0]
                 self.assertEqual(tsg.method, 'orca_neb')
-                self.assertIs(tsg.success, False)
-                self.assertIsNone(tsg.initial_xyz)
-                self.assertIsNone(tsg.get_xyz())
+                usable = file_name in ('neb_killed_ts_opt.log', 'neb_killed_after_ts_opt.log')
+                self.assertIs(tsg.success, usable)
+                if usable:
+                    self.assertIsNotNone(tsg.initial_xyz)
+                    self.assertEqual(tsg.initial_xyz, parse_geometry(path))
+                else:
+                    self.assertIsNone(tsg.initial_xyz)
+                    self.assertIsNone(tsg.get_xyz())
                 self.assertEqual(tsg.log_path, path)
                 self.assertIn(phase, tsg.errors)
-                self.assertIsNone(spc.get_xyz(generate=False))
+                if not usable:
+                    self.assertIsNone(spc.get_xyz(generate=False))
                 restored = TSGuess(ts_dict=tsg.as_dict())
-                self.assertIs(restored.success, False)
+                self.assertIs(restored.success, usable)
                 self.assertEqual(restored.errors, tsg.errors)
+
+    def test_killed_neb_guess_stays_apart_from_successful_guess(self):
+        """A killed pre-NEB guess cannot replace a successful guess in either insertion order."""
+        path = os.path.join(ARC_TESTING_PATH, 'neb', 'killed', 'neb_killed_neb_iterations.log')
+        for failed_first in (False, True):
+            with self.subTest(failed_first=failed_first):
+                spc = ARCSpecies(label='TS_mixed_neb', is_ts=True)
+                good = TSGuess(method='heuristics', success=True, xyz=parse_geometry(path))
+                if not failed_first:
+                    spc.append_ts_guess(good)
+                spc.process_completed_tsg_queue_jobs(path)
+                failed = next(tsg for tsg in spc.ts_guesses if not tsg.success)
+                if failed_first:
+                    spc.append_ts_guess(good)
+                spc.cluster_tsgs()
+                self.assertEqual(len(spc.ts_guesses), 2)
+                self.assertIn(good, spc.ts_guesses)
+                self.assertIn(failed, spc.ts_guesses)
+                self.assertEqual(good.initial_xyz, parse_geometry(path))
+                self.assertIsNone(failed.initial_xyz)
+                # Equal coordinates isolate the success-mismatch guard.
+                failed.initial_xyz = good.initial_xyz
+                self.assertFalse(good.almost_equal_tsgs(failed))
+                self.assertFalse(failed.almost_equal_tsgs(good))
 
     def test_process_completed_tsg_queue_jobs_finished_orca_neb(self):
         """A finished orca_neb log still gives one successful guess at the converged TS geometry."""

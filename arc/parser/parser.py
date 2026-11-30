@@ -763,7 +763,7 @@ def parse_gsm_stringfile_energies(path: str) -> list[float] | None:
     return energies or None
 
 
-def parse_neb_ts_failure(log_file_path: str) -> str | None:
+def parse_neb_ts_failure(log_file_path: str, require_finished: bool = True) -> str | None:
     """
     Determine whether an ORCA NEB-TS run finished, from the markers ORCA prints in its log.
 
@@ -772,17 +772,21 @@ def parse_neb_ts_failure(log_file_path: str) -> str | None:
     Otherwise the returned cause names the furthest phase the log reached:
     before the NEB calculation started, the endpoint pre-optimization (before the NEB iterations),
     the NEB iterations, the TS optimization, or the steps after the TS optimization.
+    With ``require_finished=False``, NEB convergence alone is sufficient for a usable TS guess;
+    subsequent TS optimization and normal termination are not required.
     An ORCA error-termination line, if present, is appended to the cause.
     If the file holds several ORCA runs, only the last one is judged.
 
     Args:
         log_file_path (str): The path to the ORCA NEB-TS output file.
+        require_finished (bool): Whether TS convergence and normal termination are also required.
 
     Raises:
         InputError: If the file could not be found.
 
     Returns: str | None
-        ``None`` if the run finished, otherwise a cause starting with ``'orca_neb did not finish:'``.
+        ``None`` if the required convergence markers are present, otherwise a cause starting with
+        ``'orca_neb did not finish:'``.
     """
     neb_setup = neb_started = neb_converged = ts_converged = terminated_normally = False
     error_line = None
@@ -802,7 +806,7 @@ def parse_neb_ts_failure(log_file_path: str) -> str | None:
             terminated_normally = True
         elif 'ORCA finished by error termination' in line:
             error_line = line.strip()
-    if neb_converged and ts_converged and terminated_normally:
+    if neb_converged and (not require_finished or (ts_converged and terminated_normally)):
         return None
     if not neb_setup and not neb_started:
         cause = 'it stopped before the NEB iterations, before the NEB calculation started'

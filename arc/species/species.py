@@ -1883,9 +1883,9 @@ class ARCSpecies(object):
         Process the output of a TS guess job that ran in the queue, and add the resulting TS guesses.
 
         A ``.yml``/``.yaml`` file holds a list of TSGuess dictionaries; each guess with a usable
-        geometry is added. A ``.log`` file is an ORCA NEB-TS (orca_neb) output. If the run did not
-        finish (see ``parse_neb_ts_failure``), a failed, coordinate-less ``orca_neb`` guess is added,
-        with the cause in its ``errors`` attribute. Otherwise the last geometry in the log is added
+        geometry is added. A ``.log`` file is an ORCA NEB-TS (orca_neb) output. If the NEB did not
+        converge, a failed, coordinate-less ``orca_neb`` guess is added with the cause in ``errors``.
+        After NEB convergence the last geometry is retained, including an interrupted TS optimization,
         as a successful guess, or the guess is marked failed and not added if that geometry is
         missing or has colliding atoms. The guesses are then clustered.
 
@@ -1896,7 +1896,7 @@ class ARCSpecies(object):
             return None
         if path.endswith('.log'):
             failure = parse_neb_ts_failure(path)
-            if failure is not None:
+            if parse_neb_ts_failure(path, require_finished=False) is not None:
                 tsg = TSGuess(method='orca_neb', success=False, log_path=path)
                 tsg.errors = failure
                 self.append_ts_guess(tsg)
@@ -1909,6 +1909,7 @@ class ARCSpecies(object):
                           xyz=xyz,
                           log_path=path,
                           )
+            tsg.errors = failure or ''
             if tsg.initial_xyz is not None and not colliding_atoms(tsg.initial_xyz):
                 self.append_ts_guess(tsg)
             else:

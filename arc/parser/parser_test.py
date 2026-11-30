@@ -1224,6 +1224,18 @@ H      -1.69381305    0.40788834    0.90078104"""
         self.assertIsNone(parser.parse_neb_ts_failure(os.path.join(ARC_TESTING_PATH, 'neb', 'killed', 'neb_finished.log')))
         self.assertIsNone(parser.parse_neb_ts_failure(os.path.join(ARC_TESTING_PATH, 'neb', 'neb_res.out')))
 
+    def test_neb_guess_requires_neb_convergence(self):
+        """Only the final run's NEB convergence admits an unfinished TS guess."""
+        for name, usable in [('neb_killed_preopt_reactant.log', False),
+                             ('neb_killed_preopt_product.log', False),
+                             ('neb_killed_neb_iterations.log', False),
+                             ('neb_killed_ts_opt.log', True),
+                             ('neb_killed_after_ts_opt.log', True),
+                             ('neb_finished.log', True)]:
+            with self.subTest(name=name):
+                path = os.path.join(ARC_TESTING_PATH, 'neb', 'killed', name)
+                self.assertEqual(parser.parse_neb_ts_failure(path, require_finished=False) is None, usable)
+
     def test_parse_neb_ts_failure_needs_every_marker(self):
         """Test that normal termination alone, or convergence without it, is not a finished NEB-TS run"""
         with open(os.path.join(ARC_TESTING_PATH, 'neb', 'killed', 'neb_finished.log'), 'r') as f:
@@ -1239,7 +1251,10 @@ H      -1.69381305    0.40788834    0.90078104"""
                 path = os.path.join(tmp_dir, f'{name}.log')
                 with open(path, 'w') as f:
                     f.write(finished.replace(marker, 'X'))
-                self.assertIn(phase, parser.parse_neb_ts_failure(path))
+                cause = parser.parse_neb_ts_failure(path)
+                self.assertIn(phase, cause)
+                if name in ('no_neb', 'no_ts'):
+                    self.assertTrue(cause.startswith('orca_neb did not finish: ORCA terminated normally, but '))
         path = os.path.join(tmp_dir, 'error.log')
         with open(path, 'w') as f:
             f.write(finished.replace('****ORCA TERMINATED NORMALLY****',
@@ -1254,6 +1269,7 @@ H      -1.69381305    0.40788834    0.90078104"""
         with open(path, 'w') as f:
             f.write(finished + killed)
         self.assertIn('during the NEB iterations', parser.parse_neb_ts_failure(path))
+        self.assertIn('during the NEB iterations', parser.parse_neb_ts_failure(path, require_finished=False))
         path = os.path.join(tmp_dir, 'killed_then_finished.log')
         with open(path, 'w') as f:
             f.write(killed + finished)
