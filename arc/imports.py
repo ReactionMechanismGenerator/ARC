@@ -30,6 +30,29 @@ _OVERRIDDEN_DEPENDENTS = (
 SETTINGS_MERGED_ONTO_DEFAULTS = ('default_job_types', 'default_levels_of_theory', 'preserve_params_in_scan')
 
 
+def _merge_settings_dict(defaults: dict, overrides: dict) -> dict:
+    """Merge local settings onto defaults without changing either input.
+
+    Only ``freq_for_composite``, a mapping from method names to levels, merges
+    one level deeper. Each level is a single value, so a local level dictionary
+    replaces the whole default level rather than inheriting omitted fields.
+
+    Args:
+        defaults (dict): ARC's default values.
+        overrides (dict): Local values, which replace defaults except in the name-keyed mapping.
+
+    Returns:
+        dict: The combined settings, with missing keys supplied by the defaults.
+    """
+    merged = defaults.copy()
+    for key, value in overrides.items():
+        if key == 'freq_for_composite' and isinstance(value, dict) and isinstance(defaults.get(key), dict):
+            merged[key] = {**defaults[key], **value}
+        else:
+            merged[key] = value
+    return merged
+
+
 def resolve_overridden_dependents(settings: dict, local_settings_dict: dict) -> None:
     """
     Re-derive dependent settings whose parent was overridden without the dependent itself.
@@ -120,7 +143,7 @@ if os.path.isfile(local_arc_settings_path):
         settings.update(local_settings_dict)
         for key in SETTINGS_MERGED_ONTO_DEFAULTS:
             if isinstance(local_settings_dict.get(key), dict):
-                settings[key] = {**getattr(arc_settings, key), **local_settings_dict[key]}
+                settings[key] = _merge_settings_dict(getattr(arc_settings, key), local_settings_dict[key])
         resolve_overridden_dependents(settings, local_settings_dict)
         # Set global_ess_settings to None if using a local settings file (ARC's defaults are dummies)
         settings['global_ess_settings'] = local_settings_dict['global_ess_settings'] \

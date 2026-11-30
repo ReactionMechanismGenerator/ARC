@@ -257,7 +257,7 @@ class TestLocalSettingsMergedOntoDefaults(unittest.TestCase):
                 self.assertEqual(getattr(arc_settings, name), before)
 
     def test_a_set_key_keeps_the_users_value(self):
-        """A key the local dict sets keeps the user's value whole, with no merge inside it."""
+        """A local value replaces a non-dict default, while omitted settings keep their defaults."""
         user_values = {'default_job_types': ('conf_opt', False),
                        'default_levels_of_theory': ('opt', {'method': 'user-method', 'basis': 'user-basis'}),
                        'preserve_params_in_scan': ('bond', 0.5)}
@@ -267,6 +267,42 @@ class TestLocalSettingsMergedOntoDefaults(unittest.TestCase):
                 settings = self._load({name: {key: value}})
                 self.assertEqual(settings[name][key], value)
                 self.assertEqual(set(settings[name]), set(getattr(arc_settings, name)) | {key})
+
+    def test_partial_composite_frequency_levels_keep_missing_defaults(self):
+        """A local CBS-QB3 frequency override retains the default G4 frequency level."""
+        before = copy.deepcopy(arc_settings.default_levels_of_theory)
+        settings = self._load({'default_levels_of_theory': {
+            'freq_for_composite': {'cbs-qb3': 'b3lyp/cbsb7'},
+        }})
+        frequencies = settings['default_levels_of_theory']['freq_for_composite']
+        self.assertEqual(frequencies['cbs-qb3'], 'b3lyp/cbsb7')
+        self.assertEqual(frequencies['g4'], 'B3LYP/6-31G(2df,p)')
+        self.assertEqual(frequencies, {**before['freq_for_composite'], 'cbs-qb3': 'b3lyp/cbsb7'})
+        self.assertEqual(arc_settings.default_levels_of_theory, before)
+
+    def test_a_dict_level_replaces_the_whole_default_level(self):
+        """A level dict is one value, including inside the composite-frequency mapping."""
+        default_level = {'method': 'default-method', 'basis': 'default-basis',
+                         'auxiliary_basis': 'default-auxiliary-basis'}
+        user_level = {'method': 'user-method', 'basis': 'user-basis'}
+        for key in ('opt', 'freq_for_composite'):
+            with self.subTest(key=key):
+                defaults = copy.deepcopy(arc_settings.default_levels_of_theory)
+                if key == 'freq_for_composite':
+                    defaults[key]['cbs-qb3'] = default_level.copy()
+                    local = {key: {'cbs-qb3': user_level}}
+                else:
+                    defaults[key] = default_level.copy()
+                    local = {key: user_level}
+                before = copy.deepcopy(defaults)
+                with patch.object(arc_settings, 'default_levels_of_theory', defaults):
+                    settings = self._load({'default_levels_of_theory': local})
+                actual = settings['default_levels_of_theory'][key]
+                if key == 'freq_for_composite':
+                    self.assertEqual(actual, {**before[key], 'cbs-qb3': user_level})
+                    actual = actual['cbs-qb3']
+                self.assertEqual(actual, user_level)
+                self.assertEqual(defaults, before)
 
     def test_job_types_without_stability_loads(self):
         """An older default_job_types without 'stability' loads, and 'stability' is ARC's default."""
