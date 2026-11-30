@@ -1272,6 +1272,21 @@ class TestHarmonicFallbackTorsions(unittest.TestCase):
                         ring = [e for e in get_harmonic_fallback_torsions(entry) if e['cause'] == ROTOR_FALLBACK_RING]
                         self.assertEqual(len(ring), expected, msg=entry.mol.to_smiles())
 
+    def test_heterocycle_ring_torsions_ignore_lone_pair_resonance(self):
+        """Lone-pair donation does not remove a saturated heterocycle's ring torsions."""
+        for label, smiles, expected in [('pyrrolidinone', 'O=C1CCCN1', 5),
+                                        ('caprolactam', 'O=C1CCCCCN1', 7),
+                                        ('valerolactam', 'O=C1CCCCN1', 6),
+                                        ('thiobutyrolactone', 'O=C1CCCS1', 5),
+                                        ('butyrolactone', 'O=C1CCCO1', 5),
+                                        ('thio_radical', '[CH]1CCCS1', 5),
+                                        ('oxy_radical', '[CH]1CCCO1', 5),
+                                        ('amino_radical', '[CH]1CCCN1', 5)]:
+            with self.subTest(label=label):
+                spc = ARCSpecies(label=label, smiles=smiles)
+                fallback = get_harmonic_fallback_torsions(spc)
+                self.assertEqual(count_harmonic_fallback_torsions(fallback), (0, expected))
+
     def test_ring_torsions_without_resonance_structures_use_the_stored_structure(self):
         """Test that the ring torsions are counted on the structure ``species.mol`` holds when resonance generation
         fails or gives no structure."""

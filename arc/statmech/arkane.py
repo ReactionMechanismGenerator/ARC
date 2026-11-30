@@ -742,8 +742,10 @@ def _get_aromatic_bonds(mol: Molecule) -> set[frozenset[int]]:
 
 def _get_rigid_bonds(mol: Molecule) -> set[frozenset[int]]:
     """
-    Get the bonds of ``mol`` that are not single, or are aromatic (see ``_get_aromatic_bonds()``), in at least one
-    of its resonance structures, so that the set does not depend on the resonance structure ``mol`` holds.
+    Get non-single or aromatic bonds across resonance forms that preserve atomic charges and lone pairs.
+
+    This includes delocalized pi radicals without treating lone-pair donation or hypervalent forms as
+    additional rigid bonds in saturated heterocycles.
 
     Args:
         mol (Molecule): The molecule.
@@ -753,6 +755,9 @@ def _get_rigid_bonds(mol: Molecule) -> set[frozenset[int]]:
     """
     rigid_bonds = set()
     for structure in generate_resonance_structures_safely(mol, keep_isomorphic=True) or [mol]:
+        if any((atom.charge, atom.lone_pairs) != (original.charge, original.lone_pairs)
+               for atom, original in zip(structure.atoms, mol.atoms)):
+            continue
         rigid_bonds |= _get_aromatic_bonds(structure)
         rigid_bonds |= {frozenset((structure.atoms.index(bond.atom1), structure.atoms.index(bond.atom2)))
                         for bond in structure.get_all_edges() if not bond.is_single()}
@@ -762,7 +767,7 @@ def _get_rigid_bonds(mol: Molecule) -> set[frozenset[int]]:
 def _ring_torsions(mol: Molecule) -> list[dict]:
     """
     List the torsions of ``mol`` that ``find_internal_rotors()`` skips because their bond is in a ring.
-    A bond that is double or aromatic in any resonance structure of ``mol`` is not a torsion.
+    Non-single and aromatic bonds in the charge- and lone-pair-preserving resonance forms are excluded.
 
     Args:
         mol (Molecule): The molecule.
