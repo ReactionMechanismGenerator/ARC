@@ -176,5 +176,180 @@ class TestGateModule(GateTestCase):
         run.assert_not_called()
 
 
+class TestGateInConnect(GateTestCase):
+    """The gate as SSHClient.connect runs it, with paramiko and time.sleep patched."""
+
+    SERVER = {'address': 'host.example.edu', 'un': 'user', 'cluster_soft': 'PBS'}
+
+    def setUp(self):
+        super().setUp()
+        self.paramiko_client = MagicMock()
+        self.sleep = MagicMock()
+        for patcher in (patch.object(ssh.paramiko, 'SSHClient', return_value=self.paramiko_client),
+                        patch.object(ssh.time, 'sleep', self.sleep)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def configure(self, **settings):
+        """
+        Set the server's settings for the rest of the test.
+
+        Args:
+            settings: Entries added to the base server settings.
+        """
+        patcher = patch.object(ssh, 'servers', {'srv': dict(self.SERVER, **settings)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def gated(self, codes='0', output=None, report_codes='0'):
+        """
+        Configure a fake gate and fake success and failure reports.
+
+        Args:
+            codes (str): The gate's exit codes, one per call.
+            output (str, optional): A line the gate prints.
+            report_codes (str): The reports' exit codes.
+        """
+        self.configure(connect_gate=self.command('gate', codes, output),
+                       connect_gate_success=self.command('success', report_codes),
+                       connect_gate_failure=self.command('failure', report_codes))
+
+    def connects(self):
+        """
+        Count the paramiko connects made.
+
+        Returns: int
+            The number of ``paramiko.SSHClient.connect`` calls.
+        """
+        return self.paramiko_client.connect.call_count
+
+    def test_no_gate_runs_no_subprocess(self):
+        self.configure()
+        with patch.object(ssh_gate.subprocess, 'run') as run:
+            ssh.SSHClient('srv', connection_attempts=3).connect()
+        run.assert_not_called()
+        self.assertEqual(self.connects(), 1)
+
+    def test_no_gate_keeps_the_inner_immediate_retry(self):
+        self.configure()
+        self.paramiko_client.connect.side_effect = [paramiko.SSHException('banner'), None]
+        with patch.object(ssh_gate.subprocess, 'run') as run:
+            ssh.SSHClient('srv', connection_attempts=1).connect()
+        run.assert_not_called()
+        self.assertEqual(self.connects(), 2)
+
+    def test_gate_exit_0_is_called_once_per_connect(self):
+        self.gated('0')
+        ssh.SSHClient('srv', connection_attempts=3).connect()
+        self.assertEqual(self.calls('gate'), 1)
+        self.assertEqual(self.connects(), 1)
+        self.assertEqual(self.calls('success'), 1)
+        self.assertEqual(self.calls('failure'), 0)
+        self.sleep.assert_not_called()
+
+    def test_gate_exit_75_then_0_waits_the_retry_interval(self):
+        self.gated('75,0')
+        ssh.SSHClient('srv', connection_attempts=3).connect()
+        self.assertEqual(self.calls('gate'), 2)
+        self.assertEqual(self.connects(), 1)
+        self.sleep.assert_called_once_with(60)
+        self.assertEqual(self.calls('failure'), 0)
+
+    def test_gate_exit_75_waits_a_longer_printed_refill_time(self):
+        self.gated('75,0', output='retry_after=300')
+        ssh.SSHClient('srv', connection_attempts=3).connect()
+        self.sleep.assert_called_once_with(300)
+        self.assertEqual(self.connects(), 1)
+
+    def test_gate_exit_75_waits_the_interval_over_a_shorter_refill_time(self):
+        self.gated('75,0', output='retry_after=5')
+        ssh.SSHClient('srv', connection_attempts=3).connect()
+        self.sleep.assert_called_once_with(60)
+
+    def test_gate_exit_75_counts_as_a_failed_attempt(self):
+        self.gated('75')
+        with self.assertRaises(ServerError):
+            ssh.SSHClient('srv', connection_attempts=3).connect()
+        self.assertEqual(self.calls('gate'), 3)
+        self.assertEqual(self.connects(), 0)
+        self.assertEqual(self.sleep.call_count, 2)
+
+    def test_every_retry_takes_a_token_and_reports_its_failure(self):
+        self.gated('0')
+        self.paramiko_client.connect.side_effect = paramiko.SSHException('banner')
+        with self.assertRaises(ServerError):
+            ssh.SSHClient('srv', connection_attempts=3).connect()
+        self.assertEqual(self.calls('gate'), 3)
+        self.assertEqual(self.connects(), 3)
+        self.assertEqual(self.calls('failure'), 3)
+        self.assertEqual(self.calls('success'), 0)
+
+    def test_gated_transport_failure_makes_one_connect_per_attempt(self):
+        self.gated('0')
+        self.paramiko_client.connect.side_effect = [paramiko.SSHException('banner'), None]
+        ssh.SSHClient('srv', connection_attempts=3).connect()
+        self.assertEqual(self.connects(), 2)
+        self.assertEqual(self.calls('gate'), 2)
+        self.assertEqual(self.calls('failure'), 1)
+        self.assertEqual(self.calls('success'), 1)
+        self.sleep.assert_called_once_with(60)
+
+    def test_gate_exit_2_refuses_without_connecting(self):
+        self.gated('2')
+        with self.assertRaises(ssh_gate.ConnectGateError):
+            ssh.SSHClient('srv', connection_attempts=3).connect()
+        self.assertEqual(self.calls('gate'), 1)
+        self.assertEqual(self.connects(), 0)
+        self.sleep.assert_not_called()
+
+    def test_missing_gate_refuses_without_connecting(self):
+        self.configure(connect_gate=[os.path.join(self.tmp, 'no-such-gate')])
+        with self.assertRaises(ssh_gate.ConnectGateError):
+            ssh.SSHClient('srv', connection_attempts=3).connect()
+        self.assertEqual(self.connects(), 0)
+        self.sleep.assert_not_called()
+
+    def test_malformed_gate_refuses_without_connecting(self):
+        self.configure(connect_gate='gate acquire')
+        with patch.object(ssh_gate.subprocess, 'run') as run:
+            with self.assertRaises(ssh_gate.ConnectGateError):
+                ssh.SSHClient('srv', connection_attempts=3).connect()
+        run.assert_not_called()
+        self.assertEqual(self.connects(), 0)
+
+    def test_failing_reports_do_not_stop_a_connect(self):
+        self.gated('0', report_codes='1')
+        with self.assertLogs(ssh_gate.logger, level='WARNING'):
+            ssh.SSHClient('srv', connection_attempts=1).connect()
+        self.assertEqual(self.connects(), 1)
+        self.assertEqual(self.calls('success'), 1)
+
+    def test_permanent_error_is_not_retried_or_reported(self):
+        self.gated('0')
+        self.paramiko_client.connect.side_effect = paramiko.AuthenticationException('denied')
+        with self.assertRaises(ServerError):
+            ssh.SSHClient('srv', connection_attempts=3).connect()
+        self.assertEqual(self.calls('gate'), 1)
+        self.assertEqual(self.connects(), 1)
+        self.assertEqual(self.calls('failure'), 0)
+        self.sleep.assert_not_called()
+
+    def test_pooled_reuse_takes_no_token(self):
+        self.gated('0')
+
+        def factory(server):
+            client = ssh.SSHClient(server, connection_attempts=1)
+            client.connect()
+            return client
+
+        pool = SSHConnectionPool(factory=factory)
+        for _ in range(3):
+            with pool.borrow('srv'):
+                pass
+        self.assertEqual(pool.opens, 1)
+        self.assertEqual(self.calls('gate'), 1)
+        self.assertEqual(self.connects(), 1)
+
+
 if __name__ == '__main__':
     unittest.main(testRunner=unittest.TextTestRunner(verbosity=2))
