@@ -972,11 +972,14 @@ class ARCSpecies(object):
         The 2D graph is taken from the dictionary as-is whenever it was serialized by ``as_dict()``
         (see ``dict_repr_is_authoritative()``), and is otherwise perceived from the coordinates.
 
-        A missing multiplicity is read off the structure the dictionary gives (``mol``, ``adjlist``,
-        ``inchi`` or ``smiles``) before any graph is perceived from the coordinates, and off the
-        perceived graph when the dictionary gives no structure. A missing charge is read off a given
-        ``adjlist``, ``inchi`` or ``smiles`` when the dictionary has no ``mol`` key, and is 0 for any
-        other dictionary.
+        For a non-TS species, a missing multiplicity is read from a given ``mol``, ``adjlist`` or
+        ``smiles`` before perceiving the coordinates. An InChI does not specify spin, so its graph
+        does not constrain perception; multiplicity comes from the perceived graph, or from the
+        InChI graph if there are no coordinates. With no given structure it comes from perception.
+        For a TS with coordinates, a missing multiplicity is determined from the coordinates even
+        when a 2D structure is given; without coordinates it comes from the given structure.
+        For both TS and non-TS species, a missing charge is read from a given ``adjlist``, ``inchi``
+        or ``smiles`` when the dictionary has no ``mol`` key, and is 0 otherwise.
         """
         species_dict = lift_legacy_extension_keys(species_dict)
         try:
@@ -1084,6 +1087,7 @@ class ARCSpecies(object):
         check_smiles(smiles=smiles, label=self.label)
         inchi = species_dict['inchi'] if 'inchi' in species_dict else None
         adjlist = species_dict['adjlist'] if 'adjlist' in species_dict else None
+        mol_from_inchi = self.mol is None and adjlist is None and inchi is not None
         if self.mol is None:
             if adjlist is not None:
                 self.mol = Molecule().from_adjacency_list(adjlist=adjlist, raise_atomtype_exception=False,
@@ -1092,7 +1096,7 @@ class ARCSpecies(object):
                 self.mol = rmg_mol_from_inchi(inchi)
             elif smiles is not None:
                 self.mol = Molecule(smiles=smiles)
-        structure_multiplicity = self.mol.multiplicity if self.mol is not None else None
+        structure_multiplicity = self.mol.multiplicity if self.mol is not None and not mol_from_inchi else None
         structure_charge = self.mol.get_net_charge() if self.mol is not None else None
         if not self.is_ts and self.multiplicity is None and structure_multiplicity is not None:
             self.multiplicity = structure_multiplicity

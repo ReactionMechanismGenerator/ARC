@@ -737,9 +737,8 @@ def is_species_restricted(obj: JobAdapter,
     A declared ``number_of_radicals`` greater than one makes a species of multiplicity 1 unrestricted
     at every method type except those in ``PREFIX_FREE_METHOD_TYPES`` (force fields and semiempirical
     methods, ``amber`` included), which ARC writes without an r/u prefix, and the composite methods.
-    A composite is written with the ``u`` prefix only if it is in ``U_PREFIXED_COMPOSITE_METHODS``,
-    which is empty until Gaussian is shown to accept such a route (ARC #1137), so every composite is
-    written bare, as before. Above multiplicity 1, a method type in
+    A composite is written with the ``u`` prefix only if it is in ``U_PREFIXED_COMPOSITE_METHODS``;
+    other composites are written without a reference prefix. Above multiplicity 1, a method type in
     ``REFERENCE_AGNOSTIC_METHOD_TYPES`` returns restricted and is written without a prefix.
 
     Args:

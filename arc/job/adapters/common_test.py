@@ -13,7 +13,6 @@ import tempfile
 import unittest
 
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import arc.job.adapters.common as common
 import arc.job.factory as factory
@@ -194,7 +193,7 @@ H      0.00000000   -0.76336400   -0.47261500"""
         self.assertTrue(common.is_species_restricted(job))
 
     def test_a_bi_rad_singlet_composite_job_stays_restricted(self):
-        """Test that a bi-rad singlet (multiplicity 1, number_of_radicals 2) keeps main's bare composite reference"""
+        """Test that a bi-rad singlet composite is written without a reference prefix"""
         self.assertEqual(common.U_PREFIXED_COMPOSITE_METHODS, [])
         for method in ['cbs-qb3', 'g4']:
             job = self._singlet_job(method=method, number_of_radicals=2)
@@ -494,7 +493,7 @@ H      0.00000000   -0.76336400   -0.47261500"""
             job = self._singlet_job(method=method, number_of_radicals=2)
             self.assertTrue(common.is_restricted(job))
             self.assertIsNone(common.job_scf_reference_is_restricted(job))
-            with patch.object(common, 'U_PREFIXED_COMPOSITE_METHODS', [method]):
+            with unittest.mock.patch.object(common, 'U_PREFIXED_COMPOSITE_METHODS', [method]):
                 job = self._singlet_job(method=method, number_of_radicals=2)
                 self.assertFalse(common.is_restricted(job))
             self.assertIs(common.job_scf_reference_is_restricted(job), False,

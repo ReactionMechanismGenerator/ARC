@@ -1323,6 +1323,26 @@ H      -1.67091600   -1.35164600   -0.93286400"""
         species_dict['ts_checks'] = {'IRC': None}
         self.assertEqual(ARCSpecies(species_dict=species_dict).ts_checks['warnings'], '')
 
+    def test_from_dict_inchi_only_radical_multiplicity(self):
+        """An InChI-only methyl radical takes its doublet spin from the graph."""
+        species = ARCSpecies(species_dict={'label': 'methyl', 'inchi': 'InChI=1S/CH3/h1H3'})
+        self.assertEqual(species.multiplicity, 2)
+        self.assertEqual(species.mol.multiplicity, 2)
+        self.assertEqual(species.mol.copy(deep=True).to_smiles(), '[CH3]')
+
+    def test_from_dict_inchi_with_xyz_preserves_diatomic_ground_state(self):
+        """An InChI without spin information must not force O2 or S2 into a singlet."""
+        for element, distance in [('O', 1.2), ('S', 1.9)]:
+            with self.subTest(element=element):
+                species = ARCSpecies(species_dict={
+                    'label': f'{element}2',
+                    'inchi': f'InChI=1S/{element}2/c1-2',
+                    'xyz': f'{element} 0 0 0\n{element} 0 0 {distance}',
+                })
+                self.assertEqual(species.multiplicity, 3)
+                self.assertEqual(species.mol.multiplicity, 3)
+                self.assertEqual(species.mol.copy(deep=True).to_smiles(), f'[{element}][{element}]')
+
     def test_from_dict_reads_multiplicity_from_the_given_structure(self):
         """Test that from_dict() and the keyword constructor give the same multiplicity and charge.
 
