@@ -161,14 +161,13 @@ UNREACHABLE_REFERENCE_MESSAGE = 'the restricted reference is not the ground stat
 
 MAX_S_SQUARED_DEVIATION = 0.1
 CONFORMER_ENERGY_TOLERANCE = 0.1
-CONFORMER_ENERGY_RISE_TOLERANCE = 0.5
 """
-Energy tolerances in kJ/mol for judging a re-optimization after a conformer change.
+Energy tolerance in kJ/mol for judging a re-optimization after a conformer change.
 
 An electronic energy change between the geometry before the conformer change and the re-optimized one that is
 smaller than ``CONFORMER_ENERGY_TOLERANCE`` counts as the same energy (see ``is_same_conformer``).
 
-A rise of that energy by ``CONFORMER_ENERGY_RISE_TOLERANCE`` or more marks the re-optimized geometry as higher than
+A rise of that energy by ``CONFORMER_ENERGY_TOLERANCE`` or more marks the re-optimized geometry as higher than
 the one it replaced, whatever the dihedral (see ``Scheduler.check_change_conformer_reopt``).
 """
 
@@ -4700,9 +4699,8 @@ class Scheduler(object):
         Check that a re-optimization started from a lower conformer found by a rotor scan reached a new geometry.
         The same energy as before the change (or, without a comparable energy, the same scanned dihedral) means the
         lower conformer was not reached, and the species is flagged as not verified (see ``is_same_conformer``).
-        An electronic energy higher than before the change by ``CONFORMER_ENERGY_RISE_TOLERANCE`` or more marks the
-        record as not verified and flags the species, whatever the dihedral. A smaller rise at an unchanged dihedral
-        also means the lower conformer was not reached.
+        An electronic energy higher than before the change by ``CONFORMER_ENERGY_TOLERANCE`` or more marks the
+        record as not verified and flags the species, whatever the dihedral.
         The latest change (by ``change_index``) is judged, and its verdict closes every older pending change.
         A dihedral that cannot be computed (collinear atoms), or a non-finite energy, counts as not compared. Without
         a dihedral, the change stays pending unless a known energy decides (see ``is_same_conformer``).
@@ -4750,9 +4748,8 @@ class Scheduler(object):
             logger.warning(f'Could not compare the re-optimized geometry of {label} with the one before the '
                            f'conformer change; its conformer stays unverified.')
             return
-        same_conformer = is_same_conformer(d_dihedral=d_dihedral, d_energy=d_energy, energy_gap=energy_gap) \
-            or (e_rise is not None and e_rise > 0 and d_dihedral is not None and d_dihedral < 2.0)
-        energy_rose = e_rise is not None and e_rise >= CONFORMER_ENERGY_RISE_TOLERANCE
+        same_conformer = is_same_conformer(d_dihedral=d_dihedral, d_energy=d_energy, energy_gap=energy_gap)
+        energy_rose = e_rise is not None and e_rise >= CONFORMER_ENERGY_TOLERANCE
         for method in pending:
             method['verified'] = not same_conformer and not energy_rose
         if energy_rose:

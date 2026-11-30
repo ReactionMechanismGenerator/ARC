@@ -10455,7 +10455,7 @@ class TestChangeConformerReopt(unittest.TestCase):
 
     def judge_reopt(self, label: str, energy_rise: float, energy_gap: float, dihedral_change: float) -> Scheduler:
         """
-        Judge a re-opt of nC3H7 against a record whose geometry before the change differs in the scanned dihedral.
+        Judge a re-opt of nC3H7 with the specified scanned-dihedral change, including zero.
 
         Args:
             label (str): The species label.
@@ -10484,40 +10484,57 @@ class TestChangeConformerReopt(unittest.TestCase):
         sched.record_pending_conformer_changes()
         return sched
 
-    def test_check_change_conformer_reopt_energy_rise_at_an_unchanged_dihedral_is_not_verified(self):
-        """
-        A re-opt that ends higher than before the conformer change, below ``CONFORMER_ENERGY_RISE_TOLERANCE``, with an
-        unchanged dihedral, returned to the old conformer: a 0.3 kJ/mol rise with a 3.2 kJ/mol gap is not verified
-        and flags the species. A 0.15 kJ/mol rise with a 60 deg dihedral change on a nearly free rotor (0.06 kJ/mol
-        gap) reached a new geometry, is verified and leaves the species unflagged.
-        """
-        sched = self.judge_reopt(label='cc_rise_small', energy_rise=0.3, energy_gap=3.2, dihedral_change=0.0)
-        self.assertIs(sched.species_dict['cc_rise_small'].rotors_dict[0]['trsh_methods'][-1]['verified'], False)
-        self.assertIs(sched.output['cc_rise_small']['conformer_verified'], False)
-        self.assertIn('returned to the previous geometry', sched.output['cc_rise_small']['conformer_verified_cause'])
-        self.assertIn('energy change 0.30 kJ/mol, dihedral change 0.0 deg',
-                      sched.output['cc_rise_small']['conformer_verified_cause'])
-        self.assertTrue(not_verified_causes('cc_rise_small', sched.output))
-        sched = self.judge_reopt(label='cc_rise_free_rotor', energy_rise=0.15, energy_gap=0.06, dihedral_change=60.0)
-        self.assertIs(sched.species_dict['cc_rise_free_rotor'].rotors_dict[0]['trsh_methods'][-1]['verified'], True)
-        self.assertIsNone(sched.output['cc_rise_free_rotor']['conformer_verified'])
-        self.assertEqual(sched.output['cc_rise_free_rotor']['warnings'], '')
-        self.assertEqual(not_verified_causes('cc_rise_free_rotor', sched.output), list())
+    def test_check_change_conformer_reopt_energy_rise_is_not_verified(self):
+        """A resolved energy rise is not verified at an unchanged dihedral or on a nearly free rotor."""
+        for label, rise, gap, angle in [('cc_rise_small', 0.3, 3.2, 0.0),
+                                        ('cc_rise_free_rotor', 0.15, 0.06, 60.0)]:
+            with self.subTest(label=label):
+                sched = self.judge_reopt(label=label, energy_rise=rise, energy_gap=gap, dihedral_change=angle)
+                self.assertIs(sched.species_dict[label].rotors_dict[0]['trsh_methods'][-1]['verified'], False)
+                self.assertIs(sched.output[label]['conformer_verified'], False)
+                self.assertIn(f'ended {rise:.2f} kJ/mol above the energy before the conformer change',
+                              sched.output[label]['conformer_verified_cause'])
+                self.assertTrue(not_verified_causes(label, sched.output))
 
-    def test_check_change_conformer_reopt_energy_rise_tolerance_is_0_5_kj_mol(self):
-        """
-        At a changed dihedral and a 3.2 kJ/mol gap, a 0.3 kJ/mol rise is verified, and a 0.7 kJ/mol rise is not
-        verified and flags the species as higher than the geometry it replaced.
-        """
-        for label, energy_rise, verified in [('cc_rise_03', 0.3, True), ('cc_rise_07', 0.7, False)]:
+    def test_check_change_conformer_reopt_energy_rise_uses_the_energy_comparison_tolerance(self):
+        """At a changed dihedral, both a near-equal energy and a resolved rise leave a 3.2 kJ/mol gap unresolved."""
+        for energy_rise in (0.09, 0.11, 0.3, 0.7):
             with self.subTest(energy_rise=energy_rise):
+                label = 'cc_rise_tolerance'
                 sched = self.judge_reopt(label=label, energy_rise=energy_rise, energy_gap=3.2, dihedral_change=60.0)
-                self.assertIs(sched.species_dict[label].rotors_dict[0]['trsh_methods'][-1]['verified'], verified)
-                if verified:
-                    self.assertEqual(not_verified_causes(label, sched.output), list())
-                else:
+                self.assertIs(sched.species_dict[label].rotors_dict[0]['trsh_methods'][-1]['verified'], False)
+                self.assertTrue(not_verified_causes(label, sched.output))
+                if energy_rise >= 0.1:
                     self.assertIn(f'ended {energy_rise:.2f} kJ/mol above the energy before the conformer change',
                                   sched.output[label]['conformer_verified_cause'])
+                else:
+                    self.assertIn('energy change 0.09 kJ/mol', sched.output[label]['conformer_verified_cause'])
+
+    def test_check_change_conformer_reopt_rise_above_a_lower_scan_minimum_is_not_verified(self):
+        """A 1.5 kJ/mol opt/composite rise cannot verify a scan minimum reported 0.8 kJ/mol lower."""
+        for composite in (False, True):
+            with self.subTest(composite=composite):
+                label = 'cc_scan_surface'
+                sched = self.make_sched(label, composite=composite)
+                job_type = 'composite' if composite else 'opt'
+                log = os.path.join(ARC_TESTING_PATH, 'composite', 'SO2OO_CBS-QB3.log') if composite else self.nc3h7_log
+                level = sched.composite_method if composite else sched.opt_level
+                xyz = sched.species_dict[label].final_xyz
+                energy = parser.parse_e_elect(log_file_path=log)
+                self.assertIsNotNone(energy)
+                record = {'change conformer': xyz, 'pre_xyz': xyz, 'pre_e_elect': energy - 1.5,
+                          'pre_level': job_level_signature(SimpleNamespace(level=level, args=dict())),
+                          'torsion': self.scan, 'energy_gap': 0.8, 'verified': None}
+                sched.species_dict[label].rotors_dict[0]['trsh_methods'] = [record]
+                sched.check_change_conformer_reopt(label=label, job=SimpleNamespace(
+                    job_type=job_type, level=level, args=dict(), local_path_to_xyz=None,
+                    local_path_to_output_file=log))
+                sched.record_pending_conformer_changes()
+                self.assertIs(record['verified'], False)
+                self.assertIs(sched.output[label]['conformer_verified'], False)
+                self.assertIn(f'ended 1.50 kJ/mol above the energy before the conformer change, both at the {job_type} level',
+                              sched.output[label]['conformer_verified_cause'])
+                self.assertTrue(not_verified_causes(label, sched.output))
 
     def check_reopt_without_dihedral(self, label: str, energy_shift: float) -> tuple[Scheduler, dict]:
         """
@@ -10579,6 +10596,31 @@ class TestChangeConformerReopt(unittest.TestCase):
         self.assertIs(record['verified'], False)
         self.assertIs(sched.output[label]['conformer_verified'], False)
         self.assertIn('dihedral change 120.0 deg', sched.output[label]['conformer_verified_cause'])
+
+    def test_check_change_conformer_reopt_methyl_copy_with_energy_rise_is_not_verified(self):
+        """A 0.3 kJ/mol rise rejects the old methyl conformer at every equivalent orientation."""
+        xyz = parser.parse_geometry(log_file_path=self.nc3h7_log)
+        for rotation in (0.0, 120.0, 240.0):
+            with self.subTest(rotation=rotation):
+                label = 'cc_methyl_rise'
+                sched = self.make_sched(label)
+                old_spc = ARCSpecies(label='methyl_copy', smiles='[CH2]CC', xyz=xyz)
+                old_spc.determine_rotors()
+                torsion = old_spc.rotors_dict[1]['scan']
+                self.assertEqual(len(old_spc.rotors_dict[1]['top']), 4)
+                old_spc.final_xyz = xyz
+                old_spc.set_dihedral(scan=torsion, index=1, deg_increment=rotation, count=False)
+                sched.species_dict[label].final_xyz = xyz
+                record = {'change conformer': xyz, 'pre_xyz': old_spc.initial_xyz,
+                          'pre_e_elect': parser.parse_e_elect(log_file_path=self.nc3h7_log) - 0.3,
+                          'torsion': torsion, 'energy_gap': 3.2, 'verified': None}
+                sched.species_dict[label].rotors_dict[0]['trsh_methods'] = [record]
+                sched.check_change_conformer_reopt(label=label, job=SimpleNamespace(
+                    job_type='opt', local_path_to_xyz=None, local_path_to_output_file=self.nc3h7_log))
+                sched.record_pending_conformer_changes()
+                self.assertIs(record['verified'], False)
+                self.assertIs(sched.output[label]['conformer_verified'], False)
+                self.assertTrue(not_verified_causes(label, sched.output))
 
     def test_check_change_conformer_reopt_ignores_legacy_records(self):
         """A 'change conformer' record written before the check existed (no 'verified' key) is not re-judged."""
