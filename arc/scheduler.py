@@ -214,9 +214,10 @@ def hidden_failure_forms(command: str) -> list[str]:
     is found when the last command of the ``;`` list does not run a queue command (``QUEUE_COMMANDS``, by base name,
     after any variable assignments and ``QUEUE_COMMAND_WRAPPERS``), as in ``qstat -u $USER; true``. A list that ends
     with the queue command, as in ``module load slurm; squeue -u $USER`` or ``module load slurm; timeout 60 squeue``,
-    exits with its status and is not found. A word that is only operator
-    characters in quotes, e.g., ``';'``, reads as an operator. A ``#`` is read as part of a word, also where the
-    shell would start a comment. A command that cannot be split, e.g., one with an unbalanced quote, has no forms.
+    exits with its status and is not found. SSH remote commands are inspected as shell commands too.
+    A word that is only operator characters in quotes, e.g., ``';'``, reads as an operator. A ``#`` is read as part
+    of a word, also where the shell would start a comment. A command that cannot be split, e.g., one with an
+    unbalanced quote, has no forms.
 
     Args:
         command (str): The queue status command.
@@ -239,36 +240,52 @@ def hidden_failure_forms(command: str) -> list[str]:
         forms.append('an OR-list (||)')
     while tokens and tokens[-1] == ';':
         tokens.pop()
+    commands = [list(group) for operator, group in itertools.groupby(tokens, key=lambda token: token in operators)
+                if not operator]
+    for words in commands:
+        unwrap_queue_command(words, forms)
     if ';' in tokens:
         last = tokens[len(tokens) - tokens[::-1].index(';'):]
-        words = list(itertools.takewhile(lambda token: token not in operators, last))
-        words = list(itertools.dropwhile(lambda word: re.match(r'[A-Za-z_]\w*=', word), words))
-        words = unwrap_queue_command(words)
+        words = unwrap_queue_command(list(itertools.takewhile(lambda token: token not in operators, last)))
         if not words or os.path.basename(words[0]) not in QUEUE_COMMANDS:
             forms.append('a ";"')
-    return forms
+    return [form for form in ('a pipe', 'an OR-list (||)', 'a ";"') if form in forms]
 
 
-def unwrap_queue_command(words: list[str]) -> list[str]:
+def unwrap_queue_command(words: list[str], forms: list[str] | None = None) -> list[str]:
     """
-    Drop the ``QUEUE_COMMAND_WRAPPERS`` a command starts with, with their options and arguments: the duration of
-    ``timeout``, the variable assignments of ``env``, and the host of ``ssh``. A remote ``ssh`` command given as one
-    quoted word is split into its words.
+    Return the terminal command after removing queue wrappers and inspecting SSH remote shell lists.
 
     Args:
         words (list[str]): The words of a simple command.
+        forms (list[str], optional): Append forms that can hide a failure in an SSH remote command to this list.
 
     Returns:
-        list[str]: The words of the command the wrappers run.
+        list[str]: The words of the terminal command the wrappers run.
     """
+    words = list(itertools.dropwhile(lambda word: re.match(r'[A-Za-z_]\w*=', word), words))
     while words and os.path.basename(words[0]) in QUEUE_COMMAND_WRAPPERS:
         wrapper, words = os.path.basename(words[0]), words[1:]
         while words and (words[0].startswith('-') or wrapper == 'env' and re.match(r'[A-Za-z_]\w*=', words[0])):
             words = words[2:] if words[0] in QUEUE_COMMAND_WRAPPERS[wrapper] else words[1:]
         if wrapper in ('timeout', 'ssh'):
             words = words[1:]
-        if wrapper == 'ssh' and len(words) == 1:
-            words = words[0].split()
+        if wrapper == 'ssh':
+            remote_command = ' '.join(words)
+            if forms is not None:
+                forms.extend(hidden_failure_forms(remote_command))
+            lexer = shlex.shlex(remote_command, posix=True, punctuation_chars=SHELL_OPERATOR_CHARS)
+            lexer.whitespace_split = True
+            lexer.commenters = ''
+            try:
+                words = list(lexer)
+            except ValueError:
+                return []
+            while words and words[-1] == ';':
+                words.pop()
+            if ';' in words:
+                words = words[len(words) - words[::-1].index(';'):]
+            words = list(itertools.dropwhile(lambda word: re.match(r'[A-Za-z_]\w*=', word), words))
     return words
 
 
@@ -5483,8 +5500,7 @@ class Scheduler(object):
 
         A check of all servers skips a server where ARC tracks no queue job. A check of a specific server (the job
         limit check before a submission) queries it anyway. A check of all servers also lists as running each job
-        whose own status query failed less than ``QUEUE_QUERY_COOLDOWN`` seconds ago
-        (see ``record_job_query_failure()``).
+        whose own status query failed less than ``QUEUE_QUERY_COOLDOWN`` seconds ago (see ``record_job_query_failure()``).
 
         A missing queue command (exit status 127) on a server whose queue has not answered once in this run stops ARC at
         once. Once a server has answered, a later 127 is an outage like any other failure. On the local machine a 127
@@ -6389,9 +6405,8 @@ class Scheduler(object):
         Delete a submitted job that was left on a queue which stayed unreadable past the outage limit.
 
         A failure to delete the job does not stop the caller. A delete command that did not fail is reported as sent,
-        not as confirmed. Either way one warning names
-        the job, its ID and its server, says whether the delete command failed or was only sent, and that the job
-        may still be running there.
+        not as confirmed. Either way one warning names the job, its ID and its server, says whether the delete
+        command failed or was only sent, and that the job may still be running there.
 
         Args:
             label (str): The species label.
@@ -6412,9 +6427,9 @@ class Scheduler(object):
 
         Jobs put off while a queue could not be read are dropped too, and are not submitted later.
         Jobs left on a queue that stayed unreadable past the outage limit (``stranded_jobs``) are dropped as well,
-        and restart.yml no longer lists them. A stranded job that was
-        submitted is deleted on its server like a running job; if that fails, e.g., because the server still cannot
-        be reached, a warning names the job and its ID, which may still run there, and the job is dropped anyway.
+        and restart.yml no longer lists them. A stranded job that was submitted is deleted on its server like a
+        running job; if that fails, e.g., because the server still cannot be reached, a warning names the job and its
+        ID, which may still run there, and the job is dropped anyway.
         A stranded job that was never submitted has nothing to delete on a server.
 
         Args:

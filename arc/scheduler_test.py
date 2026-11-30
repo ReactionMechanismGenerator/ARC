@@ -7914,9 +7914,9 @@ H       1.27889520   -0.81548721   -0.22940984"""
     def test_a_semicolon_list_that_ends_with_the_queue_command_is_not_warned_about(self):
         """
         A ``;`` list whose last command is the queue command, also run through ``timeout``, ``env`` or ``ssh``, is not
-        warned about, whatever runs before it. A ``|`` or
-        ``;`` inside quotes is part of an argument, not a pipe or a list. A list that ends with another command, a pipe,
-        and an OR-list are still warned about, also after a ``#`` inside a word.
+        warned about, whatever runs before it. A ``|`` or ``;`` inside quotes is part of an argument, not a pipe or a
+        list. A list that ends with another command, a pipe, and an OR-list are still warned about, also after a
+        ``#`` inside a word.
         """
         for command, warns in ((settings['check_status_command']['OGE'], False),
                                ('export SGE_ROOT=/opt/sge; /opt/sge/bin/lx24-amd64/qstat -u $USER', False),
@@ -7952,6 +7952,27 @@ H       1.27889520   -0.81548721   -0.22940984"""
                 logging.getLogger('arc').warning('sentinel')
             warned = [line for line in logs.output if 'check_status_command' in line]
             self.assertEqual(len(warned), int(warns), warned)
+
+    def test_ssh_remote_queue_lists_preserve_or_hide_status(self):
+        """Queue warnings inspect the shell command executed remotely by SSH."""
+        cases = [("ssh login1 'squeue -u $USER; true'", True),
+                 ("ssh login1 'squeue -u $USER || true'", True),
+                 ("ssh login1 'module load slurm; squeue -u $USER'", False),
+                 ("ssh login1 'module load slurm; squeue -u $USER && true'", False),
+                 ("ssh login1 'module load slurm; timeout 60 squeue -u $USER;'", False),
+                 ("ssh login1 'squeue -u $USER | tail -n +2'", True),
+                 ('ssh login1 "squeue -o \'%i;%t\'"', False),
+                 ('ssh login1 "squeue -o \'%i|%t\'"', False)]
+        for prefix in ('', 'module load slurm; '):
+            for remote, warns in cases:
+                command = prefix + remote
+                with self.subTest(command=command):
+                    with patch.dict(settings['check_status_command'], {'OGE': command}), \
+                            self.assertLogs('arc', level='WARNING') as logs:
+                        self._scheduler()
+                        logging.getLogger('arc').warning('sentinel')
+                    warned = [line for line in logs.output if 'check_status_command' in line]
+                    self.assertEqual(len(warned), int(warns), warned)
 
     def test_before_the_bound_the_jobs_are_held(self):
         sched = self._scheduler()
