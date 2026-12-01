@@ -8,8 +8,8 @@ from rdkit import Chem
 
 from arc.common import get_element_mass, get_logger
 from arc.exceptions import ReactionError, InputError, RecipeError
-from arc.family.family import (ReactionFamily, check_family_name, get_reaction_family, get_reaction_family_products,
-                               get_undecided_family_ties)
+from arc.family.family import (ReactionFamily, check_family_name, get_all_families, get_reaction_family,
+                               get_reaction_family_products, get_undecided_family_ties)
 from arc.molecule.resonance import generate_resonance_structures_safely
 from arc.species.conformers import embed_rdkit
 from arc.species.converter import (check_xyz_dict,
@@ -250,8 +250,31 @@ class ARCReaction(object):
         if self._product_dicts is None:
             dropped_families = dict()
             self._product_dicts = self.restrict_product_dicts_to_family(
-                self.get_product_dicts(dropped_families=dropped_families), dropped_families=dropped_families)
+                self.get_product_dicts(rmg_family_set=self.family_set_with_pinned_family(),
+                                       dropped_families=dropped_families),
+                dropped_families=dropped_families)
         return self._product_dicts
+
+    def family_set_with_pinned_family(self) -> list[str] | None:
+        """
+        The family set to search for this reaction's product dictionaries.
+
+        A family named for the reaction, in the input or by code, must be searched even when the configured family
+        set (``settings['rmg_family_set']``, 'default' unless changed) does not include it, as is the case for every
+        family that exists only as an RMG database directory. Otherwise the reaction gets no product dictionaries,
+        and so no atom map and no TS guesses, although its family was named explicitly. A family the ranking rule
+        chose (``family_source`` 'rule', or 'restart_legacy' when restored) follows the configured set as before.
+
+        Returns:
+            list[str] | None: ``None`` to search the configured set, which is the case when no family is named or
+                              the configured set includes it, otherwise the configured set with the family added.
+        """
+        if self._family is None or self._family_source in ('rule', 'restart_legacy'):
+            return None
+        family_set = get_all_families()
+        if self._family in family_set or self.get_reaction_family_object(family=self._family) is None:
+            return None
+        return family_set + [self._family]
 
     @product_dicts.setter
     def product_dicts(self, value):
