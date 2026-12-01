@@ -8,8 +8,8 @@ from rdkit import Chem
 
 from arc.common import get_element_mass, get_logger
 from arc.exceptions import ReactionError, InputError, RecipeError
-from arc.family.family import (ReactionFamily, check_family_name, get_all_families, get_reaction_family,
-                               get_reaction_family_products, get_undecided_family_ties)
+from arc.family.family import (ReactionFamily, check_family_name, get_reaction_family, get_reaction_family_products,
+                               get_undecided_family_ties)
 from arc.molecule.resonance import generate_resonance_structures_safely
 from arc.species.conformers import embed_rdkit
 from arc.species.converter import (check_xyz_dict,
@@ -25,6 +25,21 @@ from arc.species.species import ARCSpecies, check_atom_balance, check_extensions
 
 
 logger = get_logger()
+
+
+def family_is_defined(family: str) -> bool:
+    """
+    Whether a family name is defined, in the configured family set (see ``check_family_name()``) or as any other RMG
+    or ARC family. A reaction may name a family outside the configured set, which is then searched for it.
+
+    Args:
+        family (str): The family name.
+
+    Returns:
+        bool: Whether the family is defined.
+    """
+    from arc.family.family import get_all_families
+    return check_family_name(family) or family in get_all_families(rmg_family_set='all')
 
 
 class ARCReaction(object):
@@ -149,7 +164,7 @@ class ARCReaction(object):
         self.unavailable_families: dict[str, str] = {}
         self._identity_reaction_warned = False
         if family is not None:
-            if check_family_name(family):
+            if family_is_defined(family):
                 self.family = family
                 self._family_source = 'input'
             else:
@@ -271,6 +286,7 @@ class ARCReaction(object):
         """
         if self._family is None or self._family_source in ('rule', 'restart_legacy'):
             return None
+        from arc.family.family import get_all_families
         family_set = get_all_families()
         if self._family in family_set or self.get_reaction_family_object(family=self._family) is None:
             return None

@@ -647,6 +647,19 @@ class TestARCReaction(unittest.TestCase):
             recommended.family = 'H_Abstraction'
             self.assertIsNone(recommended.family_set_with_pinned_family())
 
+    def test_the_constructor_accepts_a_family_outside_the_family_set(self):
+        """A family named in the constructor (as an input file does) is accepted and searched even when the configured
+        family set excludes it; an undefined name is still rejected."""
+        with mock.patch.dict(settings, {'rmg_family_set': 'default'}):
+            rxn = ARCReaction(r_species=[ARCSpecies(label='OH', smiles='[OH]'), ARCSpecies(label='HO2', smiles='[O]O')],
+                              p_species=[ARCSpecies(label='H2O2', smiles='OO'), ARCSpecies(label='O', smiles='[O]')],
+                              family='Substitution_O')
+            self.assertEqual(rxn.family_source, 'input')
+            self.assertEqual([pd['family'] for pd in rxn.product_dicts], ['Substitution_O'])
+            with self.assertRaises(ValueError):
+                ARCReaction(r_species=[ARCSpecies(label='OH', smiles='[OH]')],
+                            p_species=[ARCSpecies(label='OH', smiles='[OH]')], family='Not_A_Family')
+
     def test_product_dicts_all_belong_to_the_reaction_family(self):
         """Test that the product dicts of a reaction that matches several families are restricted to one family"""
         rxn = ARCReaction(r_species=[ARCSpecies(label='R', smiles='[CH]1C=Cc2ccccc21')],
