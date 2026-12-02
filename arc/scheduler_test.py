@@ -32,12 +32,12 @@ from arc.job.pipe.pipe_state import TaskState, initialize_task, update_task_stat
 from arc.level import Level, get_freq_level_for_composite_method
 from arc.plotter import save_conformers_file
 from arc.scheduler import (COLLAPSED_REFERENCE_MESSAGE, CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED,
-                           INVALID_ANALYTIC_FREQ_MESSAGE, MAX_S_SQUARED_DEVIATION,
+                           CONFORMER_SET_REPLACED_NOTE, INVALID_ANALYTIC_FREQ_MESSAGE, MAX_S_SQUARED_DEVIATION,
                            MIXED_SCF_REFERENCE_MESSAGE, SPIN_CONTAMINATION_MESSAGE, STABILITY_ANALYSIS_ADAPTERS,
                            SYMMETRY_BREAKING_ADAPTERS, UNREACHABLE_REFERENCE_MESSAGE,
                            Scheduler, SchedulerError, exception_summary_line, get_conformer_isomorphism_trsh_history,
-                           species_has_freq, species_has_geo, species_has_sp, species_has_sp_and_freq,
-                           tsg_method_matches_adapter)
+                           is_conformer_isomorphism_trsh_exhausted, species_has_freq, species_has_geo, species_has_sp,
+                           species_has_sp_and_freq, tsg_method_matches_adapter)
 from arc.imports import settings
 from arc.reaction import ARCReaction
 from arc.species.converter import str_to_xyz
@@ -1734,8 +1734,8 @@ H       1.27889520   -0.81548721   -0.12940984"""
                          ['conformer wb97xd/def2TZVP'])
         save.assert_called_once()
 
-    def test_negative_freq_replacement_logs_and_clears_only_ladder_notes_before_submission(self):
-        """Replacement archives old ladder notes and exhaustion in the log before any new job can save a restart."""
+    def test_negative_freq_replacement_logs_and_marks_the_set_replaced_before_submission(self):
+        """Replacement logs the old ladder notes and marks the set replaced before any new job can save a restart."""
         label = 'methylamine'
         sched = self._fresh_scheduler_with_non_isomorphic_conformers()
         diagnostic = 'most stable conformer (0) did not pass isomorphism check; '
@@ -1756,8 +1756,118 @@ H       1.27889520   -0.81548721   -0.12940984"""
                 patch('arc.scheduler.logger.info') as info:
             sched.troubleshoot_negative_freq(label=label, job=MagicMock())
         self.assertEqual(submitted.call_count, 2)
-        self.assertEqual(notes_at_submission, [diagnostic, diagnostic])
-        self.assertEqual(sched.output[label]['conformers'], diagnostic)
+        replaced = diagnostic + ladder + CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED + CONFORMER_SET_REPLACED_NOTE
+        self.assertEqual(notes_at_submission, [replaced, replaced])
+        self.assertEqual(sched.output[label]['conformers'], replaced)
+
+    def test_negative_freq_replacement_keeps_the_history_and_ends_with_the_marker_in_the_restart_file(self):
+        """The restart file keeps the replaced set's notes as an audit trail and ends them with the marker."""
+        label = 'methylamine'
+        sched = self._fresh_scheduler_with_non_isomorphic_conformers()
+        old_note = 'most stable conformer (0) did not pass isomorphism check; ' \
+                   'Troubleshooting conformer isomorphism at wb97xd/def2TZVP; ' \
+                   'Troubleshooting conformer isomorphism at apfd/def2TZVP; ' + CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED
+        sched.output[label]['conformers'] = old_note
+        perturbed = [str_to_xyz(self._METHYLAMINE_XYZ)] * 2
+        with patch('arc.scheduler.trsh_negative_freq', return_value=([], perturbed, [], [])), \
+                patch.object(Scheduler, 'delete_all_species_jobs'), \
+                patch.object(Scheduler, 'run_job'):
+            sched.troubleshoot_negative_freq(label=label, job=MagicMock())
+        sched.save_restart, sched.restart_dict = True, dict()
+        sched.save_restart_dict()
+        note = read_yaml_file(sched.restart_path)['output'][label]['conformers']
+        self.assertEqual(note, old_note + CONFORMER_SET_REPLACED_NOTE)
+        self.assertEqual(get_conformer_isomorphism_trsh_history(note), list())
+
+    def test_replaced_conformer_set_restarts_the_ladder_from_its_note(self):
+        """With no conf_opt job tracked, a replaced set's ladder starts at the first level after the marker."""
+        label = 'methylamine'
+        wb97xd_note = 'Troubleshooting conformer isomorphism at wb97xd/def2TZVP; '
+        apfd_note = 'Troubleshooting conformer isomorphism at apfd/def2TZVP; '
+        self.assertEqual(get_conformer_isomorphism_trsh_history(
+            wb97xd_note + apfd_note + CONFORMER_SET_REPLACED_NOTE), list())
+        self.assertEqual(get_conformer_isomorphism_trsh_history(
+            wb97xd_note + apfd_note + CONFORMER_SET_REPLACED_NOTE + apfd_note), ['conformer apfd/def2TZVP'])
+        sched = self._restarted_scheduler_with_non_isomorphic_conformers(
+            conformers_note=wb97xd_note + CONFORMER_SET_REPLACED_NOTE)
+        with patch.object(Scheduler, 'run_job') as run_job:
+            sched.troubleshoot_conformer_isomorphism(label=label)
+        self.assertEqual(run_job.call_count, 2)
+        self.assertEqual({c.kwargs['level_of_theory'] for c in run_job.call_args_list}, {'wb97xd/def2TZVP'})
+
+    def _drive_conformer_exhausted_site(self, site, conformers_note, energies):
+        """
+        Drive one of the three conformer isomorphism exhausted checks on a set that replaced an earlier one.
+
+        Args:
+            site (str): ``'A_first_round'`` and ``'B_recovery_refusal'`` restart in ``run_conformer_jobs`` with
+                conformer 0 running (untagged for A, tagged with the first troubleshooting level for B) and
+                conformer 1 idle; ``'C_troubleshoot_conformer_isomorphism'`` calls that method directly.
+            conformers_note (str): The species' conformers note.
+            energies (list): The conformer energies.
+
+        Returns:
+            tuple: The scheduler, the ``run_job`` mock, and the perturbed geometries.
+        """
+        label = 'methylamine'
+        sched, perturbed = self._scheduler_after_negative_freq_trsh()
+        sched.output[label]['conformers'] = conformers_note
+        sched.species_dict[label].conformer_energies = list(energies)
+        if site == 'C_troubleshoot_conformer_isomorphism':
+            with patch.object(Scheduler, 'run_job') as run_job:
+                self.assertIsNone(sched.troubleshoot_conformer_isomorphism(label=label))
+            return sched, run_job, perturbed
+        sched.job_dict[label]['conf_opt'].pop(1)
+        if site == 'B_recovery_refusal':
+            sched.job_dict[label]['conf_opt'][0].ess_trsh_methods = ['conformer wb97xd/def2TZVP',
+                                                                     'conf_opt: wb97xd/def2TZVP']
+        sched.running_jobs[label] = ['conf_opt_0']
+        with patch.object(Scheduler, 'run_job') as run_job, patch.object(Scheduler, 'run_sp_job'), \
+                patch.object(Scheduler, 'save_restart_dict'):
+            sched.run_conformer_jobs(labels=[label])
+        return sched, run_job, perturbed
+
+    def test_old_set_exhausted_marker_does_not_block_the_new_set(self):
+        """An exhausted marker before the replacement marker blocks none of the three exhausted checks."""
+        label = 'methylamine'
+        old_note = 'Troubleshooting conformer isomorphism at wb97xd/def2TZVP; ' \
+                   'Troubleshooting conformer isomorphism at apfd/def2TZVP; ' \
+                   + CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED + CONFORMER_SET_REPLACED_NOTE
+        for site in ('A_first_round', 'B_recovery_refusal', 'C_troubleshoot_conformer_isomorphism'):
+            with self.subTest(site=site):
+                sched, run_job, perturbed = self._drive_conformer_exhausted_site(site, old_note, [0.0, 5.0])
+                calls = [(c.kwargs['job_type'], c.kwargs['conformer'], c.kwargs['level_of_theory'])
+                         for c in run_job.call_args_list]
+                if site == 'A_first_round':
+                    self.assertEqual(calls, [('conf_opt', 1, sched.conformer_opt_level)])
+                    self.assertEqual(run_job.call_args.kwargs['xyz'], perturbed[1])
+                    self.assertEqual(sched.species_dict[label].conformer_energies, [None, None])
+                elif site == 'B_recovery_refusal':
+                    self.assertEqual(calls, [('conf_opt', 1, 'wb97xd/def2TZVP')])
+                    self.assertEqual(get_conformer_isomorphism_trsh_history(sched.output[label]['conformers']),
+                                     ['conformer wb97xd/def2TZVP'])
+                else:
+                    self.assertEqual(calls, [('conf_opt', 0, 'wb97xd/def2TZVP'), ('conf_opt', 1, 'wb97xd/def2TZVP')])
+
+    def test_exhausted_set_after_a_replacement_is_still_stopped(self):
+        """An exhausted marker after the replacement marker still stops the set at each exhausted check."""
+        old_note = 'Troubleshooting conformer isomorphism at wb97xd/def2TZVP; ' \
+                   'Troubleshooting conformer isomorphism at apfd/def2TZVP; ' + CONFORMER_SET_REPLACED_NOTE
+        notes = {'A_first_round': old_note + CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED,
+                 'B_recovery_refusal': old_note + 'Troubleshooting conformer isomorphism at wb97xd/def2TZVP; '
+                                       + CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED,
+                 'C_troubleshoot_conformer_isomorphism': old_note + CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED}
+        for site, note in notes.items():
+            with self.subTest(site=site):
+                energies = [0.0, None] if site == 'B_recovery_refusal' else [0.0, 5.0]
+                _, run_job, _ = self._drive_conformer_exhausted_site(site, note, energies)
+                run_job.assert_not_called()
+        self.assertFalse(is_conformer_isomorphism_trsh_exhausted(
+            CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED + CONFORMER_SET_REPLACED_NOTE))
+        self.assertTrue(is_conformer_isomorphism_trsh_exhausted(
+            CONFORMER_SET_REPLACED_NOTE + CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED))
+        self.assertTrue(is_conformer_isomorphism_trsh_exhausted(CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED))
+        self.assertFalse(is_conformer_isomorphism_trsh_exhausted(None))
 
     def test_negative_freq_nonisomorphic_round_does_not_optimize_stale_xyz(self):
         """Non-isomorphic perturbed conformers start another round without optimizing the stale geometry."""
@@ -1887,7 +1997,7 @@ H       1.27889520   -0.81548721   -0.12940984"""
     def test_negative_freq_trsh_restarts_the_conformer_isomorphism_ladder(self):
         """
         A perturbed conformer set from troubleshoot_negative_freq that optimizes non-isomorphic is troubleshot
-        from the first level after the previous set's troubleshooting notes have been cleared.
+        from the first level, although the notes before the replacement marker name that level as tried.
         """
         label = 'methylamine'
         sched, _ = self._scheduler_after_negative_freq_trsh()
