@@ -10703,7 +10703,10 @@ class TestChangeConformerReopt(unittest.TestCase):
                                   sched.output[label]['conformer_verified_cause'])
 
     def test_check_change_conformer_reopt_preserves_level_changes_for_each_ess(self):
-        """Method, basis, grid, and unknown overrides still suppress the energy comparison for every ESS."""
+        """
+        Method, basis, grid, and unknown overrides still suppress the energy comparison for every ESS.
+        A remedy sharing a string with an override must not hide the override.
+        """
         overrides = {
             'gaussian': ({'trsh': ['opt=(maxcycle=200)']}, 'int=grid=300590'),
             'qchem': ({'trsh': '\n   GEOM_OPT_MAX_CYCLES 250'}, 'XC_GRID 3'),
@@ -10723,7 +10726,6 @@ class TestChangeConformerReopt(unittest.TestCase):
                         trsh = dict(remedy)
                         if change in ('grid', 'unknown', 'vdz'):
                             keyword = grid if change == 'grid' else change
-                            # Include a remedy in the same string: matching only part of it would hide the change.
                             existing = trsh.get('trsh', '')
                             existing = ' '.join(existing) if isinstance(existing, list) else existing
                             trsh['trsh'] = existing + '\n' + keyword
