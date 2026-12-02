@@ -1625,16 +1625,22 @@ option is ‘gaussian’.</p></li>
 
 <dl class="py function">
 <dt class="sig sig-object py" id="arc.species.converter.xyz_to_turbomol_format">
-<span class="sig-prename descclassname"><span class="pre">arc.species.converter.</span></span><span class="sig-name descname"><span class="pre">xyz_to_turbomol_format</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">xyz_dict</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">charge</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">unpaired</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/species/converter.html#xyz_to_turbomol_format"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.species.converter.xyz_to_turbomol_format" title="Link to this definition"></a></dt>
+<span class="sig-prename descclassname"><span class="pre">arc.species.converter.</span></span><span class="sig-name descname"><span class="pre">xyz_to_turbomol_format</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">xyz_dict</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">charge</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">unpaired</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">units</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">'angstrom'</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/species/converter.html#xyz_to_turbomol_format"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.species.converter.xyz_to_turbomol_format" title="Link to this definition"></a></dt>
 <dd><blockquote>
 <div><p>Get the respective Turbomole coordinates format.</p>
 </div></blockquote>
 <p>$eht charge=0 unpaired=0</p>
 <blockquote>
-<div><dl class="simple">
+<div><dl>
 <dt>Args:</dt><dd><p>xyz_dict (dict): The ARC xyz format.
 charge (int, optional): The net charge.
-unpaired (int, optional): The number of unpaired electrons.</p>
+unpaired (int, optional): The number of unpaired electrons.
+units (str, optional): The units of the written coordinates, <code class="docutils literal notranslate"><span class="pre">'angstrom'</span></code> (under a <code class="docutils literal notranslate"><span class="pre">$coord</span> <span class="pre">angs</span></code></p>
+<blockquote>
+<div><p>header) or <code class="docutils literal notranslate"><span class="pre">'bohr'</span></code> (under a plain <code class="docutils literal notranslate"><span class="pre">$coord</span></code> header).</p>
+</div></blockquote>
+</dd>
+<dt>Raises:</dt><dd><p>ConverterError: If <code class="docutils literal notranslate"><span class="pre">units</span></code> is neither <code class="docutils literal notranslate"><span class="pre">'angstrom'</span></code> nor <code class="docutils literal notranslate"><span class="pre">'bohr'</span></code>.</p>
 </dd>
 <dt>Returns:</dt><dd><p>str: The respective Turbomole coordinates.</p>
 </dd>

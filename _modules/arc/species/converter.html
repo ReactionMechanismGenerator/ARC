@@ -407,6 +407,7 @@
 <span class="k">def</span><span class="w"> </span><span class="nf">xyz_to_turbomol_format</span><span class="p">(</span><span class="n">xyz_dict</span><span class="p">:</span> <span class="nb">dict</span><span class="p">,</span>
                            <span class="n">charge</span><span class="p">:</span> <span class="nb">int</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
                            <span class="n">unpaired</span><span class="p">:</span> <span class="nb">int</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+                           <span class="n">units</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s1">'angstrom'</span><span class="p">,</span>
                            <span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span><span class="p">:</span>
 <span class="w">    </span><span class="sd">"""</span>
 <span class="sd">    Get the respective Turbomole coordinates format.</span>
@@ -417,16 +418,24 @@
 <span class="sd">        xyz_dict (dict): The ARC xyz format.</span>
 <span class="sd">        charge (int, optional): The net charge.</span>
 <span class="sd">        unpaired (int, optional): The number of unpaired electrons.</span>
+<span class="sd">        units (str, optional): The units of the written coordinates, ``'angstrom'`` (under a ``$coord angs``</span>
+<span class="sd">                               header) or ``'bohr'`` (under a plain ``$coord`` header).</span>
+
+<span class="sd">    Raises:</span>
+<span class="sd">        ConverterError: If ``units`` is neither ``'angstrom'`` nor ``'bohr'``.</span>
 
 <span class="sd">    Returns:</span>
 <span class="sd">        str: The respective Turbomole coordinates.</span>
 <span class="sd">    """</span>
     <span class="k">if</span> <span class="n">xyz_dict</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
         <span class="k">return</span> <span class="kc">None</span>
+    <span class="k">if</span> <span class="n">units</span> <span class="ow">not</span> <span class="ow">in</span> <span class="p">(</span><span class="s1">'angstrom'</span><span class="p">,</span> <span class="s1">'bohr'</span><span class="p">):</span>
+        <span class="k">raise</span> <span class="n">ConverterError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"units must be either 'angstrom' or 'bohr', got </span><span class="si">{</span><span class="n">units</span><span class="si">!r}</span><span class="s2">"</span><span class="p">)</span>
     <span class="n">xyz_dict</span> <span class="o">=</span> <span class="n">check_xyz_dict</span><span class="p">(</span><span class="n">xyz_dict</span><span class="p">)</span>
-    <span class="n">coords_list</span> <span class="o">=</span> <span class="p">[</span><span class="s1">'$coord angs'</span><span class="p">]</span>
+    <span class="n">factor</span> <span class="o">=</span> <span class="n">constants</span><span class="o">.</span><span class="n">angstrom_to_bohr</span> <span class="k">if</span> <span class="n">units</span> <span class="o">==</span> <span class="s1">'bohr'</span> <span class="k">else</span> <span class="mf">1.0</span>
+    <span class="n">coords_list</span> <span class="o">=</span> <span class="p">[</span><span class="s1">'$coord'</span> <span class="k">if</span> <span class="n">units</span> <span class="o">==</span> <span class="s1">'bohr'</span> <span class="k">else</span> <span class="s1">'$coord angs'</span><span class="p">]</span>
     <span class="k">for</span> <span class="n">symbol</span><span class="p">,</span> <span class="n">coord</span> <span class="ow">in</span> <span class="nb">zip</span><span class="p">(</span><span class="n">xyz_dict</span><span class="p">[</span><span class="s1">'symbols'</span><span class="p">],</span> <span class="n">xyz_dict</span><span class="p">[</span><span class="s1">'coords'</span><span class="p">]):</span>
-        <span class="n">row</span> <span class="o">=</span> <span class="s1">'</span><span class="si">{0:11.8f}{1:14.8f}{2:14.8f}</span><span class="s1">'</span><span class="o">.</span><span class="n">format</span><span class="p">(</span><span class="o">*</span><span class="n">coord</span><span class="p">)</span>
+        <span class="n">row</span> <span class="o">=</span> <span class="s1">'</span><span class="si">{0:11.8f}{1:14.8f}{2:14.8f}</span><span class="s1">'</span><span class="o">.</span><span class="n">format</span><span class="p">(</span><span class="o">*</span><span class="p">(</span><span class="n">value</span> <span class="o">*</span> <span class="n">factor</span> <span class="k">for</span> <span class="n">value</span> <span class="ow">in</span> <span class="n">coord</span><span class="p">))</span>
         <span class="n">row</span> <span class="o">+=</span> <span class="sa">f</span><span class="s1">'      </span><span class="si">{</span><span class="n">symbol</span><span class="o">.</span><span class="n">lower</span><span class="p">()</span><span class="si">}</span><span class="s1">'</span>
         <span class="n">coords_list</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">row</span><span class="p">)</span>
     <span class="k">if</span> <span class="n">charge</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">unpaired</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>

@@ -1363,6 +1363,10 @@ as keys and levels of theory as values. The string ‘inf’ is accepted instead
 <span class="sig-name descname"><span class="pre">determine_most_likely_ts_conformer</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">label</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#Scheduler.determine_most_likely_ts_conformer"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.Scheduler.determine_most_likely_ts_conformer" title="Link to this definition"></a></dt>
 <dd><p>Determine the most likely TS conformer.
 Save the resulting xyz as the <code class="docutils literal notranslate"><span class="pre">.initial_xyz</span></code> attribute of the TS Species.</p>
+<p>A successful guess credits its method and every method listed in its <code class="docutils literal notranslate"><span class="pre">method_sources</span></code>
+to the species’ <code class="docutils literal notranslate"><span class="pre">successful_methods</span></code>, deduplicated case-insensitively. A guess’s method
+is appended to <code class="docutils literal notranslate"><span class="pre">unsuccessful_methods</span></code> only if it was not credited, compared
+case-insensitively as well.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><p><strong>label</strong> (<em>str</em>) – The TS species label.</p>
@@ -2117,6 +2121,8 @@ It will append if the file already exists.</p>
 <dt class="sig sig-object py" id="arc.scheduler.Scheduler.save_restart_dict">
 <span class="sig-name descname"><span class="pre">save_restart_dict</span></span><span class="sig-paren">(</span><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#Scheduler.save_restart_dict"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.Scheduler.save_restart_dict" title="Link to this definition"></a></dt>
 <dd><p>Update the restart_dict and save the restart.yml file.</p>
+<p>A TS whose label is in <code class="docutils literal notranslate"><span class="pre">tsg_spawn_in_progress</span></code> is saved with <code class="docutils literal notranslate"><span class="pre">tsg_spawned</span></code> unset, so a restart
+launches the TS-search adapters that had not been launched, see <a class="reference internal" href="#arc.scheduler.Scheduler.spawn_ts_jobs" title="arc.scheduler.Scheduler.spawn_ts_jobs"><code class="xref py py-meth docutils literal notranslate"><span class="pre">spawn_ts_jobs()</span></code></a>.</p>
 </dd></dl>
 
 <dl class="py method">
@@ -2286,6 +2292,13 @@ lower solution.</p>
 <dd><p>Check if any new reaction has all of its reactants and products optimized,
 and if so spawn the respective TSG jobs.
 Don’t spawn TS jobs if the multiplicity of the reaction could not be determined.</p>
+<p>A TS-search adapter that runs as a queue job is submitted here and tracked as a running <code class="docutils literal notranslate"><span class="pre">tsg</span></code> job; its
+guesses are ingested when it completes, and the TS conformer jobs wait for it.</p>
+<p>While the TS-search adapters of a TS are being launched, its label is in <code class="docutils literal notranslate"><span class="pre">tsg_spawn_in_progress</span></code>,
+so <a class="reference internal" href="#arc.scheduler.Scheduler.save_restart_dict" title="arc.scheduler.Scheduler.save_restart_dict"><code class="xref py py-meth docutils literal notranslate"><span class="pre">save_restart_dict()</span></code></a> saves it with <code class="docutils literal notranslate"><span class="pre">tsg_spawned</span></code> unset; the restart file is saved once
+all of them were launched. An adapter whose TS-search job is already in <code class="docutils literal notranslate"><span class="pre">job_dict</span></code> (restored
+from the restart file of an earlier session) is not launched again, and new TS-search jobs are
+numbered after the restored ones.</p>
 </dd></dl>
 
 <dl class="py method">
