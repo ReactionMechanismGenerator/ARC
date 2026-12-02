@@ -665,6 +665,15 @@ class TestHarmonicFallbackInStatmech(unittest.TestCase):
         self.assertEqual(result['n_harmonic_fallback_torsions'], 0)
         self.assertEqual(result['n_ring_torsions'], 6)
 
+    def test_lactam_ring_count_is_independent_of_stored_form(self):
+        """The output ring-torsion count is five for either lactam resonance form."""
+        for smiles in ['O=C1CCCN1', '[O-]C1=[NH+]CCC1']:
+            with self.subTest(smiles=smiles):
+                spc = ARCSpecies(label='lactam', smiles=smiles)
+                result = _statmech_to_dict(spc, '/tmp/project')
+                self.assertEqual(result['n_ring_torsions'], 5)
+                self.assertEqual(result['n_harmonic_fallback_torsions'], 0)
+
 
 class TestGetTorsions(unittest.TestCase):
     """Tests for _get_torsions."""
