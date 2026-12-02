@@ -5350,6 +5350,17 @@ H       0.94413319   -0.68860760   -0.83098698"""
                       project_directory=project_directory).execute_incore()
         self.assertGreater(len([tsg for tsg in rxn_1.ts_species.ts_guesses if tsg.success]), 0)
 
+    def test_linear_skips_successful_earlier_guess_without_coordinates(self):
+        """An earlier successful guess with no coordinates does not stop Linear from adding its guesses."""
+        rxn_1 = _make_rxn_1()
+        project_directory = tempfile.mkdtemp(prefix='arc_linear_test_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        rxn_1.ts_species = ARCSpecies(label='TS', is_ts=True, multiplicity=rxn_1.multiplicity, charge=rxn_1.charge)
+        rxn_1.ts_species.ts_guesses.append(TSGuess(method='RitS', index=0, success=True))
+        LinearAdapter(job_type='tsg', reactions=[rxn_1], testing=True, project='test',
+                      project_directory=project_directory).execute_incore()
+        self.assertGreater(len([tsg for tsg in rxn_1.ts_species.ts_guesses if tsg.initial_xyz is not None]), 0)
+
     def test_linear_failed_guess_does_not_absorb_new_guess(self):
         """A failed earlier guess that kept its coordinates does not absorb a successful Linear guess."""
         rxn_1 = _make_rxn_1()
@@ -5363,7 +5374,11 @@ H       0.94413319   -0.68860760   -0.83098698"""
             tsg.success, tsg.method, tsg.method_sources = False, 'RitS', ['rits']
         LinearAdapter(**kwargs).execute_incore()
         self.assertEqual(len([tsg for tsg in rxn_1.ts_species.ts_guesses if tsg.success]), n_guesses)
-        self.assertTrue(all(tsg.method_sources == ['rits'] for tsg in rxn_1.ts_species.ts_guesses if not tsg.success))
+        failed_guesses = [tsg for tsg in rxn_1.ts_species.ts_guesses if not tsg.success]
+        self.assertEqual(len(failed_guesses), n_guesses)
+        for tsg in failed_guesses:
+            with self.subTest(index=tsg.index):
+                self.assertEqual(tsg.method_sources, ['rits'])
 
     def test_linear_adapter_2(self):
         """Test the LinearAdapter class for intra_NO2_ONO_conversion"""
