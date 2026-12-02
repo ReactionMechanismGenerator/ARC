@@ -5,6 +5,7 @@ Includes spawning, terminating, checking, and troubleshooting various jobs
 
 from __future__ import annotations
 
+import ast
 import datetime
 import glob
 import itertools
@@ -164,17 +165,35 @@ UNREACHABLE_REFERENCE_MESSAGE = 'the restricted reference is not the ground stat
 
 MAX_S_SQUARED_DEVIATION = 0.1
 CONFORMER_ENERGY_TOLERANCE = 0.1
-CONFORMER_ENERGY_RISE_TOLERANCE = 1.0
 """
-Energy tolerances in kJ/mol for judging a re-optimization after a conformer change.
+Energy tolerance in kJ/mol for judging a re-optimization after a conformer change.
 
-``CONFORMER_ENERGY_TOLERANCE`` is the largest electronic energy change between the geometry before the conformer
-change and the re-optimized one that counts as the same energy (see ``is_same_conformer``).
+An electronic energy change between the geometry before the conformer change and the re-optimized one that is
+smaller than ``CONFORMER_ENERGY_TOLERANCE`` counts as the same energy (see ``is_same_conformer``).
 
-``CONFORMER_ENERGY_RISE_TOLERANCE`` is the smallest rise of that energy that marks the re-optimized geometry as
-higher than the one it replaced. It is set above the geometry-dependent numerical noise of such an energy
-difference, about 0.4 kJ/mol for the COSX integration of ORCA's default RIJCOSX.
+A rise of that energy by ``CONFORMER_ENERGY_TOLERANCE`` or more marks the re-optimized geometry as higher than
+the one it replaced, whatever the dihedral (see ``Scheduler.check_change_conformer_reopt``).
 """
+
+# A new convergence remedy in trsh.py must be added here.
+GAUSSIAN_OPT_REMEDY_OPTION = r'(?:maxcycles?=\d+|rfo|gdiis|gediis|cartesian|noeigen)'
+GAUSSIAN_SCF_REMEDY_OPTION = r'(?:x?qc|ndamp=\d+|nodiis|fermi|noincfock|novaracc|maxcycles?=\d+)'
+CONVERGENCE_REMEDY_PATTERNS = {
+    'gaussian': {
+        'server': r'.*',
+        'trsh': (rf'opt=\({GAUSSIAN_OPT_REMEDY_OPTION}(?:,{GAUSSIAN_OPT_REMEDY_OPTION})*\)'
+                 rf'|scf=\({GAUSSIAN_SCF_REMEDY_OPTION}(?:,{GAUSSIAN_SCF_REMEDY_OPTION})*\)'
+                 r'|irc=\((?:maxcycle=\d+|lqa)(?:,(?:maxcycle=\d+|lqa))*\)'
+                 r'|nosymm|int=\(acc2e=14\)|guess=indo'),
+    },
+    'qchem': {
+        'server': r'.*',
+        'trsh': r'geom_opt_max_cycles\s+\d+|scf_algorithm\s+diis_gdm|max_scf_cycles\s+\d+|sym_ignore\s+true',
+    },
+    'molpro': {'server': r'.*', 'shift': r'shift,-1\.0,-0\.5;'},
+    'orca': {'server': r'.*'},
+    'terachem': {'server': r'.*'},
+}
 
 IRC_MIN_ENERGY_DROP = 5.0
 IRC_MIN_ENDPOINT_DISPLACEMENT = 0.3
@@ -260,8 +279,9 @@ def is_same_conformer(d_dihedral: float | None,
 
 def job_level_signature(job: JobAdapter) -> str:
     """
-    A signature of the effective level a job ran at: its level of theory and its ESS troubleshooting arguments
-    (e.g., Molpro's 'vdz' replaces the basis set). Energies of jobs with different signatures are not comparable.
+    Get the level of theory and energy-affecting or unrecognized troubleshooting arguments of a job.
+    Known convergence remedies and server overrides do not change the signature. A basis override such as
+    Molpro's 'vdz' does. Energies of jobs with different signatures are not comparable.
 
     Args:
         job (JobAdapter): The job.
@@ -270,7 +290,49 @@ def job_level_signature(job: JobAdapter) -> str:
         str: The signature.
     """
     trsh = (job.args or dict()).get('trsh') or dict()
-    return f'{job.level} | {sorted(trsh.items()) if isinstance(trsh, dict) else trsh}'
+    return normalize_job_level_signature(
+        f'{job.level} | {sorted(trsh.items()) if isinstance(trsh, dict) else trsh}',
+        software=getattr(job.level, 'software', None))
+
+
+def normalize_job_level_signature(signature: str | None, software: str | None = None) -> str | None:
+    """
+    Remove known convergence remedies from a current or restart-file job level signature.
+    Missing signatures and signatures with unrecognized formats are returned unchanged.
+    Unrecognized troubleshooting arguments are retained in the signature.
+
+    Args:
+        signature (str, optional): The stored level and troubleshooting signature.
+        software (str, optional): The job level's software; read from the outer stored level when omitted.
+
+    Returns:
+        str | None: The normalized signature.
+    """
+    if signature is None or ' | ' not in signature:
+        return signature
+    level, _, arguments = signature.rpartition(' | ')
+    try:
+        trsh = dict(ast.literal_eval(arguments))
+    except (ValueError, SyntaxError, TypeError):
+        return signature
+    if software is None:
+        outer_level = re.sub(r", solvation_scheme_level: '.*'(?=, software: |$)", '', level)
+        software_match = re.search(r', software: ([^,]+)', outer_level)
+        software = software_match.group(1) if software_match else ''
+    patterns = CONVERGENCE_REMEDY_PATTERNS.get(software.lower(), {})
+    trsh = {key: value for key, value in trsh.items()
+            if key == 'trsh' or key not in patterns or not isinstance(value, str)
+            or not re.fullmatch(patterns[key], value.strip(), re.IGNORECASE)}
+    keywords = trsh.get('trsh') or []
+    keywords = [keywords] if isinstance(keywords, str) else keywords
+    remedy = patterns.get('trsh', r'(?!)')
+    keywords = [keyword for keyword in keywords
+                if not re.fullmatch(rf'(?:{remedy})(?:\s+(?:{remedy}))*', keyword.strip(), re.IGNORECASE)]
+    if keywords:
+        trsh['trsh'] = keywords
+    else:
+        trsh.pop('trsh', None)
+    return f'{level} | {sorted(trsh.items())}'
 
 
 def parse_job_e_elect(job: JobAdapter) -> float | None:
@@ -4535,8 +4597,7 @@ class Scheduler(object):
                     self.species_dict[spc.label].e_elect = parser.parse_e_elect(log_file_path=self.multi_species_path_dict[spc.label])
                     self.save_e_elect(spc.label)
         else:
-            e_elect_value = parser.parse_e_elect(log_file_path=job.local_path_to_xyz or job.local_path_to_output_file) \
-                if label in self.species_dict.keys() else dict()
+            e_elect_value = parse_job_e_elect(job) if label in self.species_dict.keys() else dict()
             self.species_dict[label].e_elect = e_elect_value
             self.save_e_elect(label)
 
@@ -4673,8 +4734,8 @@ class Scheduler(object):
     def record_geo_job_e_elect(self, label: str, job: JobAdapter) -> None:
         """
         Store the electronic energy and the level signature of the opt (or composite) job whose geometry became
-        the species ``final_xyz`` as ``geo_e_elect`` and ``geo_level`` in the output dict, which the restart file
-        keeps (it keeps no completed job). Both are ``None`` if the job's energy cannot be parsed, or if the job is
+        the species ``final_xyz`` as ``geo_e_elect`` and ``geo_level`` in the output dict.
+        Both are ``None`` if the job's energy cannot be parsed, or if the job is
         not of the type the baseline energy comes from (an opt troubleshooting a composite run).
 
         Args:
@@ -4688,8 +4749,9 @@ class Scheduler(object):
 
     def get_latest_geo_job_e_elect(self, label: str) -> tuple[float | None, str | None]:
         """
-        Get the electronic energy of the latest successful opt (or composite) job of a species, and its level.
-        After a restart, which restores no completed job, the values stored by ``record_geo_job_e_elect`` are used.
+        Get the electronic energy of the opt (or composite) job whose geometry is the species ``final_xyz``, and its
+        level. The values stored by ``record_geo_job_e_elect`` are used, an explicit ``None`` included. Without them
+        (output written before they existed), only the latest successful job is read.
 
         Args:
             label (str): The species label.
@@ -4698,15 +4760,14 @@ class Scheduler(object):
             tuple[float | None, str | None]: The electronic energy in kJ/mol and the job's level signature
                 (see ``job_level_signature``), both ``None`` if no such job output is available.
         """
-        job_type = 'composite' if self.composite_method else 'opt'
-        energies = [(parse_job_e_elect(job), job_level_signature(job))
-                    for job in self.job_dict.get(label, dict()).get(job_type, dict()).values()
-                    if job.job_status[1]['status'] == 'done']
-        energies = [energy for energy in energies if energy[0] is not None]
-        if energies:
-            return energies[-1]
         entry = self.output.get(label) or dict()
-        return entry.get('geo_e_elect'), entry.get('geo_level')
+        if 'geo_e_elect' in entry:
+            return entry['geo_e_elect'], entry.get('geo_level')
+        job_type = 'composite' if self.composite_method else 'opt'
+        done_jobs = [job for job in self.job_dict.get(label, dict()).get(job_type, dict()).values()
+                     if job.job_status[1]['status'] == 'done']
+        e_elect = parse_job_e_elect(done_jobs[-1]) if done_jobs else None
+        return (e_elect, job_level_signature(done_jobs[-1])) if e_elect is not None else (None, None)
 
     def pending_conformer_changes(self, label: str) -> list[dict]:
         """
@@ -4734,7 +4795,7 @@ class Scheduler(object):
     def stage_change_conformer_reopt(self, label: str, job: JobAdapter) -> None:
         """
         Store the energy and level of a re-opt on its pending records, to be judged once its freq job passes.
-        The records are saved in the restart file, which keeps no completed job.
+        The staged energy and level persist across restarts.
 
         Args:
             label (str): The species label.
@@ -4751,11 +4812,13 @@ class Scheduler(object):
         Check that a re-optimization started from a lower conformer found by a rotor scan reached a new geometry.
         The same energy as before the change (or, without a comparable energy, the same scanned dihedral) means the
         lower conformer was not reached, and the species is flagged as not verified (see ``is_same_conformer``).
-        An electronic energy higher than before the change by ``CONFORMER_ENERGY_RISE_TOLERANCE`` or more marks the
+        An electronic energy higher than before the change by ``CONFORMER_ENERGY_TOLERANCE`` or more marks the
         record as not verified and flags the species, whatever the dihedral.
         The latest change (by ``change_index``) is judged, and its verdict closes every older pending change.
-        A dihedral that cannot be computed (collinear atoms) counts as not compared. Only a job of the type the
-        baseline energy came from (composite or opt) is compared; an opt troubleshooting a composite run is not.
+        A dihedral that cannot be computed (collinear atoms), or a non-finite energy, counts as not compared. Without
+        a dihedral, the change stays pending unless a known energy decides (see ``is_same_conformer``).
+        Only a job of the type the baseline energy came from (composite or opt) is compared; an opt troubleshooting
+        a composite run is not.
         The energies are not compared when the jobs ran at different effective levels (``job_level_signature``).
         Records written before this check existed (no ``'verified'`` key) are not re-judged.
         Without a job, the energy and level staged by ``stage_change_conformer_reopt`` are used.
@@ -4786,17 +4849,21 @@ class Scheduler(object):
                 - calculate_dihedral_angle(coords=record['pre_xyz'], torsion=record['torsion'], index=1)))
             if not np.isfinite(d_dihedral):
                 d_dihedral = None
-        if record.get('pre_level') is not None and record['pre_level'] != new_level:
+        if record.get('pre_level') is not None \
+                and normalize_job_level_signature(record['pre_level']) != normalize_job_level_signature(new_level):
             new_e_elect = None
         e_rise = new_e_elect - pre_e_elect if new_e_elect is not None and pre_e_elect is not None else None
+        if e_rise is not None and not np.isfinite(e_rise):
+            e_rise = None
         d_energy = abs(e_rise) if e_rise is not None else None
-        if d_dihedral is None and (d_energy is None or d_energy < CONFORMER_ENERGY_TOLERANCE):
+        energy_gap = record.get('energy_gap')
+        energy_decides = d_energy is not None and (energy_gap is None or energy_gap >= CONFORMER_ENERGY_TOLERANCE)
+        if d_dihedral is None and not energy_decides and (d_energy is None or d_energy < CONFORMER_ENERGY_TOLERANCE):
             logger.warning(f'Could not compare the re-optimized geometry of {label} with the one before the '
                            f'conformer change; its conformer stays unverified.')
             return
-        same_conformer = is_same_conformer(d_dihedral=d_dihedral, d_energy=d_energy,
-                                           energy_gap=record.get('energy_gap'))
-        energy_rose = e_rise is not None and e_rise >= CONFORMER_ENERGY_RISE_TOLERANCE
+        same_conformer = is_same_conformer(d_dihedral=d_dihedral, d_energy=d_energy, energy_gap=energy_gap)
+        energy_rose = e_rise is not None and e_rise >= CONFORMER_ENERGY_TOLERANCE
         for method in pending:
             method['verified'] = not same_conformer and not energy_rose
         if energy_rose:
@@ -4809,12 +4876,12 @@ class Scheduler(object):
                       f'{job_type} level; the geometry used is higher than the one it replaced.')
         elif same_conformer:
             energy_txt = f'energy change {d_energy:.2f} kJ/mol' if d_energy is not None else 'energy not compared'
+            dihedral_txt = f'dihedral change {d_dihedral:.1f} deg' if d_dihedral is not None else 'dihedral not compared'
             self.flag_conformer_not_verified(
                 label=label,
                 cause=f'Re-optimization of {label} from the lower conformer found by the scan of torsion '
                       f'{record["torsion"]} returned to the previous geometry or a symmetry-equivalent copy of it '
-                      f'({energy_txt}, dihedral change '
-                      f'{d_dihedral:.1f} deg); the conformer {format_energy_gap(record.get("energy_gap"))} '
+                      f'({energy_txt}, {dihedral_txt}); the conformer {format_energy_gap(energy_gap)} '
                       f'was not reached.')
 
     def flag_unresolved_lower_conformer(self,
