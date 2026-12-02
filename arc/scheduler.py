@@ -269,6 +269,23 @@ def get_respawned_conformer_trsh_methods(ess_trsh_methods: list[str], level: str
     return methods
 
 
+def is_conformer_isomorphism_trsh_exhausted(conformers_note: str | None) -> bool:
+    """
+    Check whether the conformer isomorphism troubleshooting of the species' current conformer set is exhausted,
+    reading only the part of its ``output[label]['conformers']`` entry after the last replacement of the set.
+    Scoped as ``get_conformer_isomorphism_trsh_history`` is; a change to one applies to the other.
+
+    Args:
+        conformers_note (str, optional): The species' ``output[label]['conformers']`` entry.
+
+    Returns:
+        bool: Whether the current conformer set is marked exhausted.
+    """
+    if not isinstance(conformers_note, str):
+        return False
+    return CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED in conformers_note.rsplit(CONFORMER_SET_REPLACED_NOTE, 1)[-1]
+
+
 class Scheduler(object):
     """
     ARC's Scheduler class. Creates jobs, submits, checks status, troubleshoots.
@@ -1851,7 +1868,7 @@ class Scheduler(object):
                 conf_sp_jobs = self.job_dict[label].get('conf_sp', dict())
                 conformers_note = self.output[label]['conformers']
                 first_round = not get_conformer_isomorphism_trsh_history(conformers_note) \
-                    and CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED not in conformers_note \
+                    and not is_conformer_isomorphism_trsh_exhausted(conformers_note) \
                     and not get_conformer_trsh_levels(conf_opt_jobs.values())
                 if first_round:
                     species.conformer_energies = [None] * len(species.conformers)
@@ -5134,7 +5151,8 @@ class Scheduler(object):
                                    ):
         """
         Troubleshooting cases where non-TS species have negative frequencies.
-        Run newly generated conformers.
+        Run newly generated conformers, logging the previous set's isomorphism troubleshooting history and marking
+        its end before submitting any replacement job.
 
         Args:
             label (str): The species label.
@@ -5162,6 +5180,11 @@ class Scheduler(object):
                         f'negative frequency with perturbed conformers...')
             logger.info(f'conformers:')
             self.delete_all_species_jobs(label)
+            conformers_note = self.output[label]['conformers']
+            history = get_conformer_isomorphism_trsh_history(conformers_note)
+            if history or is_conformer_isomorphism_trsh_exhausted(conformers_note):
+                logger.info(f'Conformer isomorphism history for {label} before negative-frequency perturbation: '
+                            f'{conformers_note}')
             self.species_dict[label].conformers = confs
             self.species_dict[label].conformers_before_opt = tuple(confs)
             self.species_dict[label].conformer_energies = [None] * len(confs)
@@ -5562,9 +5585,12 @@ class Scheduler(object):
         if not num_of_conformers:
             raise SchedulerError('The troubleshoot_conformer_isomorphism() method got zero conformers.')
 
-        if CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED in self.output[label]['conformers']:
+        if is_conformer_isomorphism_trsh_exhausted(self.output[label]['conformers']):
             logger.error(f'ARC already attempted all built-in conformer isomorphism troubleshoot methods for species '
                          f'{label}. NOT optimizing this species.')
+            if self.species_dict[label].initial_xyz is not None:
+                logger.info(f'Dropping stale initial geometry for {label}: conformer isomorphism troubleshooting exhausted.')
+                self.species_dict[label].initial_xyz = None
             return None
 
         conf_opt_jobs = self.job_dict[label].get('conf_opt', dict())
@@ -5578,6 +5604,9 @@ class Scheduler(object):
                          f'representation {self.species_dict[label].mol.copy(deep=True).to_smiles()}. '
                          f'NOT optimizing this species.')
             self.output[label]['conformers'] += CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED
+            if self.species_dict[label].initial_xyz is not None:
+                logger.info(f'Dropping stale initial geometry for {label}: conformer isomorphism troubleshooting exhausted.')
+                self.species_dict[label].initial_xyz = None
         else:
             logger.info(f'Troubleshooting conformer job in {job_adapter} using {level_of_theory} for species {label}')
             species = self.species_dict[label]
