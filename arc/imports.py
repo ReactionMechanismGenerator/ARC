@@ -34,12 +34,16 @@ def _merge_settings_dict(defaults: dict, overrides: dict) -> dict:
     """Merge local settings onto defaults without changing either input.
 
     Only ``freq_for_composite``, a mapping from method names to levels, merges
-    one level deeper. Each level is a single value, so a local level dictionary
-    replaces the whole default level rather than inheriting omitted fields.
+    one level deeper, with method names normalized to lowercase for lookup.
+    Each level is a single value, so a local level dictionary replaces the
+    whole default level rather than inheriting omitted fields.
 
     Args:
         defaults (dict): ARC's default values.
         overrides (dict): Local values, which replace defaults except in the name-keyed mapping.
+
+    Raises:
+        ValueError: If local composite method keys differ only by case but specify different levels.
 
     Returns:
         dict: The combined settings, with missing keys supplied by the defaults.
@@ -47,7 +51,16 @@ def _merge_settings_dict(defaults: dict, overrides: dict) -> dict:
     merged = defaults.copy()
     for key, value in overrides.items():
         if key == 'freq_for_composite' and isinstance(value, dict) and isinstance(defaults.get(key), dict):
-            merged[key] = {**defaults[key], **value}
+            frequencies = {method.lower(): level for method, level in defaults[key].items()}
+            local_methods = {}
+            for method, level in value.items():
+                normalized = method.lower()
+                if normalized in local_methods and frequencies[normalized] != level:
+                    raise ValueError(f'Conflicting freq_for_composite keys {local_methods[normalized]!r} '
+                                     f'and {method!r} differ only by case but specify different levels.')
+                local_methods[normalized] = method
+                frequencies[normalized] = level
+            merged[key] = frequencies
         else:
             merged[key] = value
     return merged

@@ -14,6 +14,7 @@ from unittest.mock import patch
 import arc.settings.settings as arc_settings
 from arc import imports as arc_imports
 from arc.imports import _report_unusable_overlay, resolve_overridden_dependents
+from arc.level import Level, get_freq_level_for_composite_method
 from arc.settings import external_paths
 
 # The finders consult these before ``repo_path``, and CI exports two of them
@@ -280,6 +281,45 @@ class TestLocalSettingsMergedOntoDefaults(unittest.TestCase):
         self.assertEqual(frequencies, {**before['freq_for_composite'], 'cbs-qb3': 'b3lyp/cbsb7'})
         self.assertEqual(arc_settings.default_levels_of_theory, before)
 
+    def test_composite_frequency_override_ignores_method_case(self):
+        """A differently cased local method overrides the frequency level the resolver actually uses."""
+        before = copy.deepcopy(arc_settings.default_levels_of_theory)
+        settings = self._load({'default_levels_of_theory': {
+            'freq_for_composite': {'CBS-QB3': 'b3lyp/6-311+g(d,p)',
+                                  'Cbs-Qb3-Paraskevas': 'b3lyp/6-311+g(d,p)'},
+        }})
+        levels = settings['default_levels_of_theory']
+        with patch('arc.level.default_levels_of_theory', levels):
+            for composite in ('CBS-QB3', Level(repr='CBS-QB3'), 'Cbs-Qb3-Paraskevas'):
+                with self.subTest(composite=str(composite)):
+                    self.assertEqual(get_freq_level_for_composite_method(composite), 'b3lyp/6-311+g(d,p)')
+            self.assertEqual(get_freq_level_for_composite_method('G4'), 'B3LYP/6-31G(2df,p)')
+        self.assertNotIn('CBS-QB3', levels['freq_for_composite'])
+        self.assertNotIn('Cbs-Qb3-Paraskevas', levels['freq_for_composite'])
+        self.assertEqual(arc_settings.default_levels_of_theory, before)
+
+    def test_conflicting_composite_frequency_case_aliases_raise(self):
+        """Conflicting local aliases raise an error that names both method keys."""
+        before = copy.deepcopy(arc_settings.default_levels_of_theory)
+        with self.assertRaises(ValueError) as raised:
+            self._load({'default_levels_of_theory': {
+                'freq_for_composite': {'CBS-QB3': 'b3lyp/6-311+g(d,p)', 'cbs-qb3': 'b3lyp/cbsb7'},
+            }})
+        self.assertIn('freq_for_composite', str(raised.exception))
+        self.assertIn('CBS-QB3', str(raised.exception))
+        self.assertIn('cbs-qb3', str(raised.exception))
+        self.assertEqual(arc_settings.default_levels_of_theory, before)
+
+    def test_equal_composite_frequency_case_aliases_are_accepted(self):
+        """Matching local spellings of one method collapse to one usable entry."""
+        settings = self._load({'default_levels_of_theory': {
+            'freq_for_composite': {'CBS-QB3': 'b3lyp/6-311+g(d,p)', 'cbs-qb3': 'b3lyp/6-311+g(d,p)'},
+        }})
+        levels = settings['default_levels_of_theory']
+        with patch('arc.level.default_levels_of_theory', levels):
+            self.assertEqual(get_freq_level_for_composite_method('CBS-QB3'), 'b3lyp/6-311+g(d,p)')
+        self.assertNotIn('CBS-QB3', levels['freq_for_composite'])
+
     def test_a_dict_level_replaces_the_whole_default_level(self):
         """A level dict is one value, including inside the composite-frequency mapping."""
         default_level = {'method': 'default-method', 'basis': 'default-basis',
@@ -290,7 +330,7 @@ class TestLocalSettingsMergedOntoDefaults(unittest.TestCase):
                 defaults = copy.deepcopy(arc_settings.default_levels_of_theory)
                 if key == 'freq_for_composite':
                     defaults[key]['cbs-qb3'] = default_level.copy()
-                    local = {key: {'cbs-qb3': user_level}}
+                    local = {key: {'CBS-QB3': user_level}}
                 else:
                     defaults[key] = default_level.copy()
                     local = {key: user_level}
