@@ -23,7 +23,7 @@ from arc.job.local import execute_command
 from arc.statmech.adapter import StatmechAdapter
 from arc.statmech.factory import register_statmech_adapter
 
-from arc.species.species import ThermoData
+from arc.species.species import ThermoData, adopt_arkane_statmech_value
 
 if TYPE_CHECKING:
     from arc.level import Level
@@ -124,7 +124,16 @@ species_input_template = """#!/usr/bin/env python
 # -*- coding: utf-8 -*-
 
 linear = ${linear}
+%if spin_multiplicity is not None:
 spinMultiplicity = ${spin_multiplicity}
+spin_multiplicity = ${spin_multiplicity}
+%endif
+%if external_symmetry is not None:
+externalSymmetry = ${external_symmetry}
+%endif
+%if optical_isomers is not None:
+opticalIsomers = ${optical_isomers}
+%endif
 
 energy = Log('${sp_path}')
 geometry = Log('${freq_path}')
@@ -506,6 +515,10 @@ class ArkaneAdapter(StatmechAdapter, ABC):
         """
         Generate input file for a single species.
 
+        The species' multiplicity is written under both ``spinMultiplicity`` and ``spin_multiplicity``,
+        and is omitted when it is ``None``. ``externalSymmetry`` and ``opticalIsomers`` are written only
+        for values the user gave.
+
         Args:
             species (ARCSpecies): The species object to generate the file for.
             species_dir (str): The directory to save the species file in.
@@ -525,6 +538,8 @@ class ArkaneAdapter(StatmechAdapter, ABC):
             use_hindered_rotors=use_rotors,
             rotors=rotors,
             bonds=dict(species.bond_corrections or dict()),
+            external_symmetry=None if 'external_symmetry' in species.statmech_derived else species.external_symmetry,
+            optical_isomers=None if 'optical_isomers' in species.statmech_derived else species.optical_isomers,
         )
         with open(file_path, 'w', encoding='utf-8') as f:
             f.write(content)
@@ -1941,11 +1956,11 @@ def _parse_conformer_statmech(species, content: str) -> None:
     if re.search(r'\bmodes\s*=\s*\[', block):
         species.arkane_rotor_modes = ARKANE_ROTOR_MODE_REGEX.findall(block)
     oi_match = re.search(r'optical_isomers\s*=\s*(\d+)', block)
-    if oi_match and species.optical_isomers is None:
-        species.optical_isomers = int(oi_match.group(1))
+    if oi_match:
+        adopt_arkane_statmech_value(species, 'optical_isomers', int(oi_match.group(1)), source="Arkane's output")
     sym_match = re.search(r'(?:NonlinearRotor|LinearRotor)\s*\(.*?symmetry\s*=\s*(\d+)', block, re.DOTALL)
-    if sym_match and species.external_symmetry is None:
-        species.external_symmetry = int(sym_match.group(1))
+    if sym_match:
+        adopt_arkane_statmech_value(species, 'external_symmetry', int(sym_match.group(1)), source="Arkane's output")
 
 
 def parse_e0(label: str, content: str) -> float | None:

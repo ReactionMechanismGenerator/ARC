@@ -15,7 +15,7 @@ import shutil
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+import unittest.mock
 
 from arc.checks.common import TS_IRC_FAILED_MARKER
 from arc.common import ARC_PATH, ARC_TESTING_PATH, read_yaml_file, save_yaml_file
@@ -56,6 +56,7 @@ from arc.statmech.arkane import (
     parse_thermo_data_block,
     run_arkane,
     _classify_arkane_stderr,
+    _extract_conformer_block,
     _parse_conformer_statmech,
     _summarize_arkane_stderr,
 )
@@ -209,7 +210,7 @@ class TestArkaneAdapter(unittest.TestCase):
                                bac_type=None,
                                species=[spc_none, spc_ok])
 
-        with patch('arc.statmech.arkane.execute_command', return_value=('', '')):
+        with unittest.mock.patch('arc.statmech.arkane.execute_command', return_value=('', '')):
             arkane.parse_arkane_thermo_output(statmech_dir)
 
         self.assertIsNotNone(spc_none.thermo)
@@ -328,7 +329,7 @@ class TestArkaneAdapter(unittest.TestCase):
             with open(rmg_qc, 'w') as f:
                 f.write('# rmg qc\n')
 
-            with patch('arc.statmech.arkane.RMG_DB_PATH', rmg_root):
+            with unittest.mock.patch('arc.statmech.arkane.RMG_DB_PATH', rmg_root):
                 paths = get_qm_corrections_files()
                 self.assertTrue(paths)
                 self.assertEqual(paths[0], rmg_qc)
@@ -345,7 +346,7 @@ class TestArkaneAdapter(unittest.TestCase):
             f.write(section)
             path = f.name
         try:
-            with patch('arc.statmech.arkane.get_qm_corrections_files', return_value=[path]):
+            with unittest.mock.patch('arc.statmech.arkane.get_qm_corrections_files', return_value=[path]):
                 model_chemistry = get_arkane_model_chemistry(
                     sp_level=Level(method='CBS-QB3'),
                     freq_scale_factor=1.0,
@@ -1607,6 +1608,227 @@ kinetics(
         self.assertAlmostEqual(float(m.group(1)), 2.5)
 
 
+class TestArkaneSpeciesFileSymmetry(unittest.TestCase):
+    """Tests for passing a user-given external symmetry number and optical isomer count to Arkane."""
+
+    def setUp(self):
+        """Create a fresh scratch directory for each test."""
+        self.tmpdir = tempfile.mkdtemp(prefix='test_Arkane_symmetry_')
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+
+    @staticmethod
+    def conformer_output(label: str, symmetry: int, optical_isomers: int) -> str:
+        """
+        Build a minimal Arkane ``output.py`` conformer block.
+
+        Args:
+            label (str): The species label.
+            symmetry (int): The external symmetry number Arkane reports.
+            optical_isomers (int): The number of optical isomers Arkane reports.
+
+        Returns:
+            str: The conformer block.
+        """
+        return f"""
+conformer(
+    label = '{label}',
+    E0 = (-100.0, 'kJ/mol'),
+    modes = [
+        NonlinearRotor(
+            inertia = ([1.0, 2.0, 3.0], 'amu*angstrom^2'),
+            symmetry = {symmetry},
+        ),
+    ],
+    spin_multiplicity = 1,
+    optical_isomers = {optical_isomers},
+)
+"""
+
+    def render(self, species: ARCSpecies, is_ts: bool = False) -> str:
+        """
+        Generate the Arkane species (or TS) file for a species and return its content.
+
+        Args:
+            species (ARCSpecies): The species to render.
+            is_ts (bool, optional): Whether to render it through ``generate_ts_files``.
+
+        Returns:
+            str: The content of the generated file.
+        """
+        output_dict = {species.label: {'paths': {'freq': '/path/freq.out', 'sp': '/path/sp.out', 'composite': ''}}}
+        if is_ts:
+            rxn = ARCReaction(r_species=[ARCSpecies(label='R', smiles='C[NH]')],
+                              p_species=[ARCSpecies(label='P', smiles='[CH2]N')])
+            rxn.ts_species = species
+            adapter = ArkaneAdapter(output_directory=self.tmpdir, calcs_directory=self.tmpdir,
+                                    output_dict=output_dict, species=list(), reactions=[rxn])
+            adapter.generate_ts_files(statmech_dir=self.tmpdir, skip_rotors=True)
+            file_path = os.path.join(self.tmpdir, 'TSs', f'{species.label}.py')
+        else:
+            adapter = ArkaneAdapter(output_directory=self.tmpdir, calcs_directory=self.tmpdir,
+                                    output_dict=output_dict, species=[species])
+            adapter.generate_species_files(statmech_dir=self.tmpdir, skip_rotors=True)
+            file_path = os.path.join(self.tmpdir, 'species', f'{species.label}.py')
+        with open(file_path, 'r', encoding='utf-8') as f:
+            return f.read()
+
+    def test_user_values_are_passed_to_arkane(self):
+        """A user-given external symmetry and optical isomer count are written to the species file."""
+        spc = ARCSpecies(label='CHFClBr', smiles='FC(Cl)Br', external_symmetry=1, optical_isomers=2)
+        content = self.render(spc)
+        self.assertIn('externalSymmetry = 1\n', content)
+        self.assertIn('opticalIsomers = 2\n', content)
+
+    def test_only_external_symmetry_given(self):
+        """Only the given value is written; Arkane determines the other."""
+        spc = ARCSpecies(label='NH3', smiles='N', external_symmetry=3)
+        content = self.render(spc)
+        self.assertIn('externalSymmetry = 3\n', content)
+        self.assertNotIn('opticalIsomers', content)
+
+    def test_only_optical_isomers_given(self):
+        """Only the given value is written; Arkane determines the other."""
+        spc = ARCSpecies(label='NH3', smiles='N', optical_isomers=1)
+        content = self.render(spc)
+        self.assertIn('opticalIsomers = 1\n', content)
+        self.assertNotIn('externalSymmetry', content)
+
+    def test_no_user_values(self):
+        """Without user values the species file leaves both to Arkane."""
+        spc = ARCSpecies(label='NH3', smiles='N')
+        expected = ("#!/usr/bin/env python\n# -*- coding: utf-8 -*-\n\nlinear = False\nspinMultiplicity = 1\n"
+                    "spin_multiplicity = 1\n\nenergy = Log('/path/sp.out')\ngeometry = Log('/path/freq.out')\n"
+                    "frequencies = Log('/path/freq.out')\n\n\n")
+        self.assertEqual(self.render(spc), expected)
+
+    def test_ts_species_file(self):
+        """A TS file in the TSs directory carries the TS multiplicity under both keys and its user-given values."""
+        ts = ARCSpecies(label='TS0', is_ts=True, multiplicity=2, optical_isomers=2)
+        content = self.render(ts, is_ts=True)
+        self.assertIn('spinMultiplicity = 2\n', content)
+        self.assertIn('spin_multiplicity = 2\n', content)
+        self.assertIn('opticalIsomers = 2\n', content)
+        self.assertNotIn('externalSymmetry', content)
+
+    def test_multiplicity_is_written_under_both_keys(self):
+        """The species multiplicity is written as both spinMultiplicity and spin_multiplicity."""
+        spc = ARCSpecies(label='CH3', smiles='[CH3]')
+        content = self.render(spc)
+        self.assertIn('spinMultiplicity = 2\n', content)
+        self.assertIn('spin_multiplicity = 2\n', content)
+
+    def test_unknown_multiplicity_is_not_written(self):
+        """A TS whose multiplicity is unknown gets neither multiplicity key, so Arkane reads it from the log."""
+        ts = ARCSpecies(label='TS0', is_ts=True)
+        self.assertIsNone(ts.multiplicity)
+        content = self.render(ts, is_ts=True)
+        self.assertNotIn('spinMultiplicity', content)
+        self.assertNotIn('spin_multiplicity', content)
+
+    def test_values_adopted_from_arkane_are_not_passed_back(self):
+        """Values parsed from an Arkane run are reported but never written to a later species file."""
+        spc = ARCSpecies(label='NH3', smiles='N')
+        _parse_conformer_statmech(spc, self.conformer_output('NH3', symmetry=3, optical_isomers=1))
+        self.assertEqual(spc.external_symmetry, 3)
+        self.assertEqual(spc.optical_isomers, 1)
+        content = self.render(spc)
+        self.assertNotIn('externalSymmetry', content)
+        self.assertNotIn('opticalIsomers', content)
+
+    def test_adopted_values_follow_the_latest_arkane_run(self):
+        """A value adopted from Arkane is replaced by the next run, while a user value never is."""
+        spc = ARCSpecies(label='NH3', smiles='N', optical_isomers=1)
+        _parse_conformer_statmech(spc, self.conformer_output('NH3', symmetry=3, optical_isomers=2))
+        self.assertEqual(spc.external_symmetry, 3)
+        self.assertEqual(spc.optical_isomers, 1)
+        _parse_conformer_statmech(spc, self.conformer_output('NH3', symmetry=1, optical_isomers=2))
+        self.assertEqual(spc.external_symmetry, 1)
+        self.assertEqual(spc.optical_isomers, 1)
+
+    def test_restart_round_trip_keeps_only_user_values(self):
+        """After an as_dict/from_dict round trip a user value is still passed to Arkane and an adopted one is not."""
+        spc = ARCSpecies(label='NH3', smiles='N', external_symmetry=3)
+        _parse_conformer_statmech(spc, self.conformer_output('NH3', symmetry=3, optical_isomers=1))
+        restarted = ARCSpecies(species_dict=spc.as_dict())
+        self.assertEqual(restarted.external_symmetry, 3)
+        self.assertIsNone(restarted.optical_isomers)
+        content = self.render(restarted)
+        self.assertIn('externalSymmetry = 3\n', content)
+        self.assertNotIn('opticalIsomers', content)
+
+    def test_disagreeing_arkane_value_is_warned_and_the_user_value_kept(self):
+        """An Arkane output value that differs from the user's is logged, and the user's value stays."""
+        spc = ARCSpecies(label='NH3', smiles='N', external_symmetry=3, optical_isomers=1)
+        with self.assertLogs('arc', level='WARNING') as cm:
+            _parse_conformer_statmech(spc, self.conformer_output('NH3', symmetry=1, optical_isomers=1))
+        self.assertEqual(len(cm.output), 1)
+        self.assertIn('NH3', cm.output[0])
+        self.assertIn('external_symmetry of 3', cm.output[0])
+        self.assertIn('reports 1', cm.output[0])
+        self.assertEqual(spc.external_symmetry, 3)
+        self.assertEqual(spc.optical_isomers, 1)
+        self.assertEqual(spc.statmech_derived, set())
+
+    def test_agreeing_arkane_value_is_not_warned(self):
+        """An Arkane output value equal to the user's logs no warning."""
+        spc = ARCSpecies(label='NH3', smiles='N', external_symmetry=3, optical_isomers=1)
+        with self.assertNoLogs('arc', level='WARNING'):
+            _parse_conformer_statmech(spc, self.conformer_output('NH3', symmetry=3, optical_isomers=1))
+        self.assertEqual(spc.statmech_derived, set())
+
+    def test_kinetics_output_adopts_derived_values_and_keeps_user_values(self):
+        """Parsing a kinetics output adopts Arkane's values for reactants, products and the TS, but not the user's."""
+        rxn = ARCReaction(r_species=[ARCSpecies(label='nitroethane', smiles='CC[N+](=O)[O-]', optical_isomers=1)],
+                          p_species=[ARCSpecies(label='ethyl_nitrite', smiles='CCON=O')])
+        rxn.ts_species = ARCSpecies(label='TS0', is_ts=True, external_symmetry=1)
+        content = (self.conformer_output('nitroethane', symmetry=1, optical_isomers=2)
+                   + self.conformer_output('ethyl_nitrite', symmetry=1, optical_isomers=2)
+                   + self.conformer_output('TS0', symmetry=1, optical_isomers=2))
+        with open(os.path.join(self.tmpdir, 'output.py'), 'w', encoding='utf-8') as f:
+            f.write(content)
+        adapter = ArkaneAdapter(output_directory=os.path.join(self.tmpdir, 'output'),
+                                calcs_directory=os.path.join(self.tmpdir, 'calcs'),
+                                output_dict=dict(),
+                                bac_type=None,
+                                species=rxn.r_species + rxn.p_species,
+                                reactions=[rxn],
+                                )
+        with self.assertLogs('arc', level='WARNING') as cm:
+            adapter.parse_arkane_kinetics_output(self.tmpdir)
+        self.assertEqual(len([line for line in cm.output if 'optical_isomers of 1' in line]), 1)
+        nitroethane, ethyl_nitrite, ts = rxn.r_species[0], rxn.p_species[0], rxn.ts_species
+        self.assertEqual((nitroethane.external_symmetry, nitroethane.optical_isomers), (1, 1))
+        self.assertEqual(nitroethane.statmech_derived, {'external_symmetry'})
+        self.assertEqual((ethyl_nitrite.external_symmetry, ethyl_nitrite.optical_isomers), (1, 2))
+        self.assertEqual(ethyl_nitrite.statmech_derived, {'external_symmetry', 'optical_isomers'})
+        self.assertEqual((ts.external_symmetry, ts.optical_isomers), (1, 2))
+        self.assertEqual(ts.statmech_derived, {'optical_isomers'})
+
+    def test_arkane_uses_the_user_external_symmetry(self):
+        """Arkane computes thermo with the user's external symmetry number instead of its own (1 for iC3H7)."""
+        spc = ARCSpecies(label='iC3H7', smiles='C[CH]C', external_symmetry=2)
+        opt_path = os.path.join(ARC_TESTING_PATH, 'opt', 'iC3H7.out')
+        freq_path = os.path.join(ARC_TESTING_PATH, 'freq', 'iC3H7.out')
+        calcs_directory = os.path.join(self.tmpdir, 'calcs')
+        adapter = ArkaneAdapter(output_directory=os.path.join(self.tmpdir, 'output'),
+                                calcs_directory=calcs_directory,
+                                output_dict={'iC3H7': {'paths': {'freq': freq_path, 'sp': opt_path,
+                                                                 'opt': opt_path, 'composite': ''}}},
+                                bac_type=None,
+                                species=[spc],
+                                sp_level=Level('gfn2'),
+                                )
+        adapter.compute_thermo()
+        output_path = os.path.join(calcs_directory, 'statmech', 'thermo', 'output.py')
+        with open(output_path, 'r', encoding='utf-8') as f:
+            block = _extract_conformer_block('iC3H7', f.read())
+        self.assertIsNotNone(block)
+        self.assertIn('symmetry = 2,', block)
+        self.assertEqual(spc.external_symmetry, 2)
+        self.assertEqual(spc.optical_isomers, 1)
+        self.assertEqual(spc.statmech_derived, {'optical_isomers'})
+
+
 class TestCheckArkaneCorrections(unittest.TestCase):
     """Tests for check_arkane_aec and check_arkane_bacs logging and matching."""
 
@@ -1645,7 +1867,7 @@ class TestCheckArkaneCorrections(unittest.TestCase):
         aec_key = "LevelOfTheory(method='b3lyp',basis='631g(d)',software='gaussian')"
         path = self._make_data_file(aec_entries=[aec_key], pbac_entries=[aec_key])
         level = Level(method='B3LYP', basis='6-31G(d)', software='gaussian')
-        with patch('arc.statmech.arkane.get_qm_corrections_files', return_value=[path]):
+        with unittest.mock.patch('arc.statmech.arkane.get_qm_corrections_files', return_value=[path]):
             with self.assertLogs('arc', level='INFO') as cm:
                 result = check_arkane_bacs(sp_level=level, bac_type='p')
         self.assertTrue(result)
@@ -1656,7 +1878,7 @@ class TestCheckArkaneCorrections(unittest.TestCase):
         aec_key = "LevelOfTheory(method='dlpnoccsd(t)',basis='def2tzvp',software='orca')"
         path = self._make_data_file(aec_entries=[aec_key], pbac_entries=[])
         level = Level(method='DLPNO-CCSD(T)', basis='def2-TZVP', software='orca')
-        with patch('arc.statmech.arkane.get_qm_corrections_files', return_value=[path]):
+        with unittest.mock.patch('arc.statmech.arkane.get_qm_corrections_files', return_value=[path]):
             with self.assertLogs('arc', level='WARNING') as cm:
                 result = check_arkane_bacs(sp_level=level, bac_type='p')
         self.assertFalse(result)
@@ -1666,7 +1888,7 @@ class TestCheckArkaneCorrections(unittest.TestCase):
         """When neither AEC nor BAC match, should warn about both missing."""
         path = self._make_data_file()
         level = Level(method='fake-method', basis='fake-basis')
-        with patch('arc.statmech.arkane.get_qm_corrections_files', return_value=[path]):
+        with unittest.mock.patch('arc.statmech.arkane.get_qm_corrections_files', return_value=[path]):
             with self.assertLogs('arc', level='WARNING') as cm:
                 result = check_arkane_bacs(sp_level=level, bac_type='p')
         self.assertFalse(result)
@@ -1677,7 +1899,7 @@ class TestCheckArkaneCorrections(unittest.TestCase):
         key = "LevelOfTheory(method='b3lyp',basis='631g(d)',software='gaussian')"
         path = self._make_data_file(aec_entries=[key], mbac_entries=[key])
         level = Level(method='B3LYP', basis='6-31G(d)', software='gaussian')
-        with patch('arc.statmech.arkane.get_qm_corrections_files', return_value=[path]):
+        with unittest.mock.patch('arc.statmech.arkane.get_qm_corrections_files', return_value=[path]):
             with self.assertLogs('arc', level='INFO') as cm:
                 result = check_arkane_bacs(sp_level=level, bac_type='m')
         self.assertTrue(result)
@@ -1688,7 +1910,7 @@ class TestCheckArkaneCorrections(unittest.TestCase):
         aec_key = "LevelOfTheory(method='b3lyp',basis='631g(d)',software='gaussian')"
         path = self._make_data_file(aec_entries=[aec_key])
         level = Level(method='B3LYP', basis='6-31G(d)', software='gaussian')
-        with patch('arc.statmech.arkane.get_qm_corrections_files', return_value=[path]):
+        with unittest.mock.patch('arc.statmech.arkane.get_qm_corrections_files', return_value=[path]):
             with self.assertLogs('arc', level='INFO') as cm:
                 result = check_arkane_aec(sp_level=level)
         self.assertTrue(result)
@@ -1698,7 +1920,7 @@ class TestCheckArkaneCorrections(unittest.TestCase):
         """check_arkane_aec should warn when AEC doesn't match."""
         path = self._make_data_file()
         level = Level(method='fake-method', basis='fake-basis')
-        with patch('arc.statmech.arkane.get_qm_corrections_files', return_value=[path]):
+        with unittest.mock.patch('arc.statmech.arkane.get_qm_corrections_files', return_value=[path]):
             with self.assertLogs('arc', level='WARNING') as cm:
                 result = check_arkane_aec(sp_level=level)
         self.assertFalse(result)
@@ -1710,7 +1932,7 @@ class TestCheckArkaneCorrections(unittest.TestCase):
         bac_key = "LevelOfTheory(method='dlpnoccsd(t)2023',basis='def2tzvp')"
         path = self._make_data_file(aec_entries=[aec_key], pbac_entries=[bac_key])
         level = Level(method='DLPNO-CCSD(T)', basis='def2-TZVP', software='orca')
-        with patch('arc.statmech.arkane.get_qm_corrections_files', return_value=[path]):
+        with unittest.mock.patch('arc.statmech.arkane.get_qm_corrections_files', return_value=[path]):
             with self.assertLogs('arc', level='INFO') as cm:
                 result = check_arkane_bacs(sp_level=level, bac_type='p')
         self.assertTrue(result)
@@ -1741,8 +1963,8 @@ class TestRunArkaneOutputPySignal(unittest.TestCase):
             f.write('# fake arkane output\n')
 
     def _run_with_stderr(self, stderr_lines):
-        with patch('arc.statmech.arkane.execute_command',
-                   return_value=(['ok'], stderr_lines)):
+        with unittest.mock.patch('arc.statmech.arkane.execute_command',
+                                 return_value=(['ok'], stderr_lines)):
             return self._run_arkane(self.tmp)
 
     # ---- output.py present: success regardless of stderr ----

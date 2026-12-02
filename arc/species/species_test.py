@@ -10,7 +10,7 @@ import os
 import shutil
 import tempfile
 import unittest
-from unittest.mock import patch
+import unittest.mock
 
 from arc.common import (ARC_PATH,
                         ARC_TESTING_PATH,
@@ -1682,6 +1682,56 @@ H      -1.67091600   -1.35164600   -0.93286400"""
         for index, atom in enumerate(spc_copy.mol.atoms):
             self.assertEqual(str(index), atom.label)
 
+    def test_as_dict_saves_only_user_statmech_values(self):
+        """A user-given external symmetry or optical isomer count is saved, one adopted from Arkane is not."""
+        spc = ARCSpecies(label='NH3', smiles='N', external_symmetry=3)
+        spc.optical_isomers = 1
+        spc.statmech_derived.add('optical_isomers')
+        species_dict = spc.as_dict()
+        self.assertEqual(species_dict['external_symmetry'], 3)
+        self.assertNotIn('optical_isomers', species_dict)
+        self.assertNotIn('statmech_derived', species_dict)
+        restarted = ARCSpecies(species_dict=species_dict)
+        self.assertEqual(restarted.external_symmetry, 3)
+        self.assertIsNone(restarted.optical_isomers)
+        self.assertEqual(restarted.statmech_derived, set())
+        spc_copy = spc.copy()
+        self.assertEqual(spc_copy.external_symmetry, 3)
+        self.assertIsNone(spc_copy.optical_isomers)
+
+    def test_yml_statmech_values_are_derived(self):
+        """Values read from an Arkane YAML file are recorded as derived and are not saved by as_dict()."""
+        n4h6 = ARCSpecies(yml_path=os.path.join(ARC_TESTING_PATH, 'yml_testing', 'N4H6.yml'))
+        self.assertEqual(n4h6.external_symmetry, 2)
+        self.assertEqual(n4h6.optical_isomers, 2)
+        self.assertEqual(n4h6.statmech_derived, {'external_symmetry', 'optical_isomers'})
+        species_dict = n4h6.as_dict()
+        self.assertNotIn('external_symmetry', species_dict)
+        self.assertNotIn('optical_isomers', species_dict)
+
+    def test_yml_keeps_a_user_statmech_value(self):
+        """A value the user gives together with a yml_path is kept, and a differing YAML value is warned about."""
+        with self.assertLogs('arc', level='WARNING') as cm:
+            n4h6 = ARCSpecies(yml_path=os.path.join(ARC_TESTING_PATH, 'yml_testing', 'N4H6.yml'), external_symmetry=1)
+        self.assertEqual(len([line for line in cm.output if 'external_symmetry of 1' in line]), 1)
+        self.assertEqual(n4h6.external_symmetry, 1)
+        self.assertEqual(n4h6.optical_isomers, 2)
+        self.assertEqual(n4h6.statmech_derived, {'optical_isomers'})
+
+    def test_yml_external_symmetry_is_read_from_the_external_rotor_only(self):
+        """A hindered rotor's symmetry in an Arkane YAML file is never taken as the external symmetry."""
+        yml_dir = tempfile.mkdtemp(prefix='test_yml_symmetry_')
+        self.addCleanup(shutil.rmtree, yml_dir, ignore_errors=True)
+        content = read_yaml_file(os.path.join(ARC_TESTING_PATH, 'yml_testing', 'HNNO+NH3O=H2NO+NH2NO', 'HNNO.yml'))
+        content['conformer']['modes'] = [mode for mode in content['conformer']['modes']
+                                         if mode['class'] != 'NonlinearRotor']
+        self.assertIn('HinderedRotor', [mode['class'] for mode in content['conformer']['modes']])
+        yml_path = os.path.join(yml_dir, 'HNNO.yml')
+        save_yaml_file(path=yml_path, content=content)
+        hnno = ARCSpecies(yml_path=yml_path)
+        self.assertIsNone(hnno.external_symmetry)
+        self.assertEqual(hnno.statmech_derived, {'optical_isomers'})
+
     def test_copy(self):
         """Test the copy() method."""
         spc_copy = self.spc6.copy()
@@ -1735,10 +1785,10 @@ H      -1.67091600   -1.35164600   -0.93286400"""
         spc = ARCSpecies(label='isoxazole', smiles='c1ccno1')
         spc.final_xyz = str_to_xyz(isoxazole_xyz)
         self.assertEqual(spc.mol.copy(deep=True).to_smiles(), 'c1ccno1')
-        with patch('arc.species.species.perceive_molecule_from_xyz',
-                   side_effect=lambda *args, **kwargs: Molecule().from_adjacency_list(
-                       zwitterion_adjlist, raise_atomtype_exception=False,
-                       raise_charge_exception=False)) as perceive:
+        with unittest.mock.patch('arc.species.species.perceive_molecule_from_xyz',
+                                 side_effect=lambda *args, **kwargs: Molecule().from_adjacency_list(
+                                     zwitterion_adjlist, raise_atomtype_exception=False,
+                                     raise_charge_exception=False)) as perceive:
             spc_copy = spc.copy()
         perceive.assert_not_called()
         self.assertEqual(spc_copy.mol.copy(deep=True).to_smiles(), 'c1ccno1')
@@ -1776,10 +1826,10 @@ H      -1.67091600   -1.35164600   -0.93286400"""
         spc = ARCSpecies(label='butadiene', smiles='C=CC=C')
         spc.final_xyz = str_to_xyz(butadiene_xyz)
         self.assertEqual(len(spc.mol.get_all_edges()), 9)
-        with patch('arc.species.species.perceive_molecule_from_xyz',
-                   side_effect=lambda *args, **kwargs: Molecule().from_adjacency_list(
-                       cyclobutene_adjlist, raise_atomtype_exception=False,
-                       raise_charge_exception=False)) as perceive:
+        with unittest.mock.patch('arc.species.species.perceive_molecule_from_xyz',
+                                 side_effect=lambda *args, **kwargs: Molecule().from_adjacency_list(
+                                     cyclobutene_adjlist, raise_atomtype_exception=False,
+                                     raise_charge_exception=False)) as perceive:
             spc_copy = spc.copy()
         perceive.assert_not_called()
         self.assertEqual(len(spc_copy.mol.get_all_edges()), 9)

@@ -135,8 +135,14 @@ class ARCSpecies(object):
                                    :ref:`ARCReaction <reaction>` object.
         rxn_label (str, optional): The reaction string (relevant for TSs).
         rxn_index (int, optional): The reaction index which is the respective key to the Scheduler rxn_dict.
-        external_symmetry (int, optional): The external symmetry of the species (not including rotor symmetries).
-        optical_isomers (int, optional): Whether (=2) or not (=1) the species has chiral center/s.
+        external_symmetry (int, optional): The external symmetry number of the species (not including rotor
+                                           symmetries). When given it is passed to Arkane, otherwise Arkane derives it
+                                           from the point group of the optimized conformer.
+        optical_isomers (int, optional): The number of optical isomers (1 or 2) Arkane multiplies the partition
+                                         function by. When given it is passed to Arkane, otherwise Arkane derives it
+                                         from the point group of the optimized conformer (2 for a chiral point group).
+                                         A mirror-image conformer reached by a scanned hindered rotor is already
+                                         counted by that rotor's full-period potential.
         run_time (timedelta | int | float, optional): Overall species execution time,
                                                      an ``int``/``float`` is interpreted as seconds.
         checkfile (str, optional): The local path to the latest checkfile by Gaussian for the species.
@@ -350,8 +356,18 @@ class ARCSpecies(object):
         yml_path (str): Path to an Arkane YAML file representing a species (for loading the object).
         keep_mol (bool): Label to prevent the generation of a new Molecule object.
         checkfile (str): The local path to the latest checkfile by Gaussian for the species.
-        external_symmetry (int): The external symmetry of the species (not including rotor symmetries).
-        optical_isomers (int): Whether (=2) or not (=1) the species has chiral center/s.
+        external_symmetry (int): The external symmetry number of the species (not including rotor symmetries). When
+                                 given it is passed to Arkane, otherwise Arkane derives it from the point group of the
+                                 optimized conformer.
+        optical_isomers (int): The number of optical isomers (1 or 2) Arkane multiplies the partition function by.
+                               When given it is passed to Arkane, otherwise Arkane derives it from the point group of
+                               the optimized conformer (2 for a chiral point group). A mirror-image conformer reached
+                               by a scanned hindered rotor is already counted by that rotor's full-period potential.
+        statmech_derived (set[str]): The names of the attributes among ``external_symmetry`` and
+                                     ``optical_isomers`` whose current values were adopted from Arkane (its
+                                     output, or the Arkane YAML file at ``yml_path``) rather than given by the
+                                     user. Such a value is replaced by every later Arkane run, is not passed to
+                                     Arkane, and is not saved by ``as_dict()``.
         transport_data (TransportData): A placeholder for updating transport properties after Lennard-Jones
                                         calculation (using OneDMin).
         force_field (str): The force field to be used for conformer screening. The default is MMFF94s.
@@ -477,6 +493,7 @@ class ARCSpecies(object):
         self.ts_atom_map = None
         self.ts_atom_map_unavailable_reason = None
         self.derived_stability_verdict = None
+        self.statmech_derived = set()
         self.scf_references = dict()
         self.stability_analysis_ran = False
         self.stability_pending_opt_job = None
@@ -818,7 +835,8 @@ class ARCSpecies(object):
                                              different object instances.
 
         Returns:
-            dict: The dictionary representation of the object instance.
+            dict: The dictionary representation of the object instance. An ``external_symmetry`` or
+                  ``optical_isomers`` value adopted from Arkane (listed in ``statmech_derived``) is omitted.
         """
         species_dict = dict()
         if self.force_field != 'MMFF94s':
@@ -844,13 +862,13 @@ class ARCSpecies(object):
         if not self.include_in_thermo_lib:
             species_dict['include_in_thermo_lib'] = self.include_in_thermo_lib
         species_dict['number_of_rotors'] = self.number_of_rotors
-        if self.external_symmetry is not None:
+        if self.external_symmetry is not None and 'external_symmetry' not in self.statmech_derived:
             species_dict['external_symmetry'] = self.external_symmetry
         if self.adjlist:
             species_dict['adjlist'] = '\n'.join(line.strip() for line in self.adjlist.splitlines() if line.strip())
         if self.irc_label is not None:
             species_dict['irc_label'] = self.irc_label
-        if self.optical_isomers is not None:
+        if self.optical_isomers is not None and 'optical_isomers' not in self.statmech_derived:
             species_dict['optical_isomers'] = self.optical_isomers
         if self.neg_freqs_trshed:
             species_dict['neg_freqs_trshed'] = self.neg_freqs_trshed.tolist() \
@@ -1246,15 +1264,13 @@ class ARCSpecies(object):
             self.charge = self.mol.get_net_charge()
         if self.multiplicity is None:
             self.multiplicity = yml_content['conformer']['spin_multiplicity']
-        if self.external_symmetry is None and 'conformer' in yml_content and 'modes' in yml_content['conformer']:
-            for mode in yml_content['conformer']['modes']:
-                if mode['class'] == 'NonlinearRotor' or mode['class'] == 'LinearRotor':
-                    self.external_symmetry = mode.get('symmetry', None)
-        if self.optical_isomers is None:
-            self.optical_isomers = yml_content['conformer']['optical_isomers']
-        if self.external_symmetry is None and 'modes' in yml_content['conformer']:
-            for mode in yml_content['conformer']['modes']:
-                self.external_symmetry = mode.get('symmetry', None)
+        source = f'the Arkane YAML file {self.yml_path}'
+        for mode in yml_content['conformer'].get('modes', list()):
+            if mode['class'] in ['NonlinearRotor', 'LinearRotor'] and mode.get('symmetry') is not None:
+                adopt_arkane_statmech_value(self, 'external_symmetry', mode['symmetry'], source=source)
+        if yml_content['conformer'].get('optical_isomers') is not None:
+            adopt_arkane_statmech_value(self, 'optical_isomers', yml_content['conformer']['optical_isomers'],
+                                        source=source)
         if self.initial_xyz is not None:
             self.mol_from_xyz(strict=False)
         if self.e0 is None:
@@ -3344,6 +3360,36 @@ class TransportData(object):
         """
         return (TransportData, (self.shapeIndex, self.epsilon, self.sigma, self.dipoleMoment,
                                 self.polarizability, self.rotrelaxcollnum, self.comment))
+
+
+def adopt_arkane_statmech_value(species: ARCSpecies,
+                                attribute: str,
+                                value: int,
+                                source: str,
+                                ) -> None:
+    """
+    Set a statmech attribute of a species to a value Arkane determined, unless the user gave it.
+
+    A value the user gave is left unchanged, and a warning is logged if ``source`` reports a
+    different one. Otherwise the attribute takes the value and is recorded in
+    ``species.statmech_derived``, so it is not passed to a later Arkane run and is replaced by the
+    next value adopted from Arkane.
+
+    Args:
+        species (ARCSpecies): The species to update.
+        attribute (str): Either ``'external_symmetry'`` or ``'optical_isomers'``.
+        value (int): The value Arkane determined.
+        source (str): Where the value was read, used in the warning (e.g., ``"Arkane's output"``).
+    """
+    user_value = getattr(species, attribute)
+    if user_value is not None and attribute not in species.statmech_derived:
+        if user_value != value:
+            logger.warning(f'Species {species.label} has a user-given {attribute} of {user_value}, but {source} '
+                           f'reports {value}, so Arkane computed its statmech with {value}. '
+                           f'The reported {attribute} remains the user-given {user_value}.')
+        return
+    setattr(species, attribute, value)
+    species.statmech_derived.add(attribute)
 
 
 def check_extensions(extensions: dict | None) -> dict | None:
