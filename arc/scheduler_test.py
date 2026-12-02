@@ -1778,6 +1778,86 @@ H       1.27889520   -0.81548721   -0.12940984"""
                 opt.assert_not_called()
                 composite_job.assert_not_called()
 
+    def test_negative_freq_exhausted_ladder_drops_stale_xyz(self):
+        """Exhausted perturbed sets end like ordinary exhausted sets, without optimizing their old geometry."""
+        label = 'methylamine'
+        levels = ['wb97xd/def2TZVP', 'apfd/def2TZVP']
+        for perturbed in (False, True):
+            for exhausted_note in (False, True):
+                for composite in (None, 'cbs-qb3'):
+                    with self.subTest(perturbed=perturbed, exhausted_note=exhausted_note, composite=composite):
+                        if perturbed:
+                            sched, _ = self._scheduler_after_negative_freq_trsh()
+                            sched.species_dict[label].initial_xyz = str_to_xyz(self._METHYLAMINE_XYZ)
+                        else:
+                            sched = self._fresh_scheduler_with_non_isomorphic_conformers()
+                        sched.composite_method = composite
+                        sched.output[label]['conformers'] = ''.join(
+                            f'Troubleshooting conformer isomorphism at {level}; ' for level in levels)
+                        if exhausted_note:
+                            sched.output[label]['conformers'] += CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED
+                        sched.job_dict[label]['conf_opt'] = {
+                            i: MagicMock(job_adapter='gaussian', job_id=i,
+                                         ess_trsh_methods=[f'conformer {level}' for level in levels])
+                            for i in range(2)}
+                        sched.running_jobs[label] = ['conf_opt_0', 'conf_opt_1']
+
+                        def end_job(job, label, job_name):
+                            sched.running_jobs[label].remove(job_name)
+                            return True
+
+                        def parse_conformer(job, label, i):
+                            sched.species_dict[label].conformer_energies[i] = float(i)
+                            return False
+
+                        with patch.object(Scheduler, 'spawn_ts_jobs'), \
+                                patch.object(Scheduler, 'get_server_job_ids',
+                                             side_effect=lambda: setattr(sched, 'server_job_ids', [])), \
+                                patch.object(Scheduler, 'get_completed_incore_jobs'), \
+                                patch.object(Scheduler, 'end_job', side_effect=end_job) as ended, \
+                                patch.object(Scheduler, 'parse_conformer', side_effect=parse_conformer), \
+                                patch.object(Scheduler, 'run_job') as submitted, \
+                                patch.object(Scheduler, 'run_opt_job') as opt, \
+                                patch.object(Scheduler, 'run_composite_job') as composite_job, \
+                                patch('arc.scheduler.logger.info') as info:
+                            sched.schedule_jobs()
+                        self.assertEqual(ended.call_count, 2)
+                        opt.assert_not_called()
+                        composite_job.assert_not_called()
+                        submitted.assert_not_called()
+                        self.assertIsNone(sched.species_dict[label].initial_xyz)
+                        self.assertFalse(sched.species_dict[label].conf_is_isomorphic)
+                        self.assertEqual(sched.output[label]['conformers'].count(
+                            CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED), 1)
+                        self.assertNotIn(label, sched.running_jobs)
+                        self.assertIsNone(sched.output[label]['convergence'])
+                        self.assertFalse(sched.output[label]['job_types']['opt'])
+                        if perturbed:
+                            self.assertTrue(any('Dropping stale initial geometry' in str(call.args[0])
+                                                for call in info.call_args_list))
+
+    def test_user_xyz_without_pending_conformers_is_preserved(self):
+        """Scheduling preserves user geometry when conformer optimization is disabled or already done."""
+        label = 'methylamine'
+        xyz = str_to_xyz(self._METHYLAMINE_XYZ)
+        for conformers_done in (False, True):
+            with self.subTest(conformers_done=conformers_done):
+                species = ARCSpecies(label=label, smiles='CN', xyz=xyz)
+                kwargs = self._conformer_test_kwargs([species])
+                kwargs['job_types'] = dict(kwargs['job_types'], conf_opt=conformers_done)
+                sched = Scheduler(testing=True, **kwargs)
+                sched.output[label]['job_types']['conf_opt'] = conformers_done
+                sched.output[label]['job_types']['opt'] = conformers_done
+                if conformers_done:
+                    species.initial_xyz = xyz
+                sched.running_jobs = dict()
+                self.assertEqual(species.initial_xyz, xyz)
+                with patch.object(Scheduler, 'spawn_ts_jobs'), \
+                        patch.object(Scheduler, 'run_job') as submitted:
+                    sched.schedule_jobs()
+                self.assertEqual(species.initial_xyz, xyz)
+                submitted.assert_not_called()
+
     def test_negative_freq_trsh_restarts_the_conformer_isomorphism_ladder(self):
         """
         A perturbed conformer set from troubleshoot_negative_freq that optimizes non-isomorphic is troubleshot

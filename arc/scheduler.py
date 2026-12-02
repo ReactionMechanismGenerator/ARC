@@ -5338,6 +5338,9 @@ class Scheduler(object):
         if CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED in self.output[label]['conformers']:
             logger.error(f'ARC already attempted all built-in conformer isomorphism troubleshoot methods for species '
                          f'{label}. NOT optimizing this species.')
+            if self.species_dict[label].initial_xyz is not None:
+                logger.info(f'Dropping stale initial geometry for {label}: conformer isomorphism troubleshooting exhausted.')
+                self.species_dict[label].initial_xyz = None
             return None
 
         conf_opt_jobs = self.job_dict[label].get('conf_opt', dict())
@@ -5362,6 +5365,9 @@ class Scheduler(object):
                          f'representation {self.species_dict[label].mol.copy(deep=True).to_smiles()}. '
                          f'NOT optimizing this species.')
             self.output[label]['conformers'] += CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED
+            if self.species_dict[label].initial_xyz is not None:
+                logger.info(f'Dropping stale initial geometry for {label}: conformer isomorphism troubleshooting exhausted.')
+                self.species_dict[label].initial_xyz = None
         else:
             logger.info(f'Troubleshooting conformer job in {job_adapter} using {level_of_theory} for species {label}')
             species = self.species_dict[label]
