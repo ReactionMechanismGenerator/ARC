@@ -4898,7 +4898,8 @@ class Scheduler(object):
                                    ):
         """
         Troubleshooting cases where non-TS species have negative frequencies.
-        Run newly generated conformers.
+        Run newly generated conformers, logging and clearing the previous set's isomorphism troubleshooting
+        history before submitting any replacement job.
 
         Args:
             label (str): The species label.
@@ -4926,6 +4927,15 @@ class Scheduler(object):
                         f'negative frequency with perturbed conformers...')
             logger.info(f'conformers:')
             self.delete_all_species_jobs(label)
+            conformers_note = self.output[label]['conformers']
+            history = get_conformer_isomorphism_trsh_history(conformers_note)
+            if history or CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED in conformers_note:
+                logger.info(f'Conformer isomorphism history for {label} before negative-frequency perturbation: '
+                            f'{conformers_note}')
+                for method in history:
+                    conformers_note = conformers_note.replace(
+                        CONFORMER_ISOMORPHISM_TRSH_NOTE.format(level=method.split(' ', 1)[1]), '')
+                self.output[label]['conformers'] = conformers_note.replace(CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED, '')
             self.species_dict[label].conformers = confs
             self.species_dict[label].conformers_before_opt = tuple(confs)
             self.species_dict[label].conformer_energies = [None] * len(confs)

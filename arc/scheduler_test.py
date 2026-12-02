@@ -1659,6 +1659,80 @@ H       1.27889520   -0.81548721   -0.12940984"""
         sched.species_dict[label].conformer_energies = [0.0, 5.0]
         return sched, perturbed
 
+    def test_negative_freq_restart_resubmits_missing_conformer_at_base_level(self):
+        """A perturbed set resumes an untagged missing conformer at the base level despite old ladder notes."""
+        label = 'methylamine'
+        sched, perturbed = self._scheduler_after_negative_freq_trsh()
+        sched.species_dict[label].conformer_energies = [None, None]
+        sched.job_dict[label]['conf_opt'].pop(0)
+        sched.running_jobs[label] = ['conf_opt_1']
+        with patch.object(Scheduler, 'run_job') as run_job:
+            sched.run_conformer_jobs(labels=[label])
+        run_job.assert_called_once()
+        call = run_job.call_args.kwargs
+        self.assertEqual((call['job_type'], call['conformer'], call['level_of_theory']),
+                         ('conf_opt', 0, sched.conformer_opt_level))
+        self.assertEqual(call['xyz'], perturbed[0])
+        self.assertFalse(call.get('ess_trsh_methods'))
+        self.assertEqual(sched.species_dict[label].conformer_energies, [None, None])
+
+    def test_negative_freq_restart_mid_repeated_level_respawns_old_energy(self):
+        """An interrupted repeated ladder level resubmits the idle perturbed conformer and clears its old energy."""
+        label = 'methylamine'
+        sched, perturbed = self._scheduler_after_negative_freq_trsh()
+        sched.species_dict[label].conformer_energies = [-250000.0, -250010.0]
+
+        class _Interrupted(Exception):
+            pass
+
+        def submit_first(**kwargs):
+            if kwargs['conformer'] == 1:
+                raise _Interrupted
+            sched.job_dict[label]['conf_opt'][0] = MagicMock(
+                job_adapter=kwargs['job_adapter'], ess_trsh_methods=list(kwargs['ess_trsh_methods']))
+            sched.running_jobs[label] = ['conf_opt_0']
+
+        with patch.object(Scheduler, 'run_job', side_effect=submit_first):
+            with self.assertRaises(_Interrupted):
+                sched.troubleshoot_conformer_isomorphism(label=label)
+        sched.job_dict[label]['conf_opt'].pop(1)
+        with patch.object(Scheduler, 'run_job') as run_job, patch.object(Scheduler, 'save_restart_dict') as save:
+            sched.run_conformer_jobs(labels=[label])
+        run_job.assert_called_once()
+        call = run_job.call_args.kwargs
+        self.assertEqual((call['conformer'], call['level_of_theory']), (1, 'wb97xd/def2TZVP'))
+        self.assertEqual(call['xyz'], perturbed[1])
+        self.assertIn('conf_opt: wb97xd/def2TZVP', call['ess_trsh_methods'])
+        self.assertIsNone(sched.species_dict[label].conformer_energies[1])
+        self.assertEqual(get_conformer_isomorphism_trsh_history(sched.output[label]['conformers']),
+                         ['conformer wb97xd/def2TZVP'])
+        save.assert_called_once()
+
+    def test_negative_freq_replacement_logs_and_clears_only_ladder_notes_before_submission(self):
+        """Replacement archives old ladder notes and exhaustion in the log before any new job can save a restart."""
+        label = 'methylamine'
+        sched = self._fresh_scheduler_with_non_isomorphic_conformers()
+        diagnostic = 'most stable conformer (0) did not pass isomorphism check; '
+        ladder = ('Troubleshooting conformer isomorphism at wb97xd/def2TZVP; '
+                  'Troubleshooting conformer isomorphism at apfd/def2TZVP; ')
+        sched.output[label]['conformers'] = diagnostic + ladder + CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED
+        perturbed = [str_to_xyz(self._METHYLAMINE_XYZ)] * 2
+        notes_at_submission = list()
+
+        def run_job(**kwargs):
+            notes_at_submission.append(sched.output[label]['conformers'])
+            self.assertTrue(any(ladder + CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED in str(call.args[0])
+                                for call in info.call_args_list))
+
+        with patch('arc.scheduler.trsh_negative_freq', return_value=([], perturbed, [], [])), \
+                patch.object(Scheduler, 'delete_all_species_jobs'), \
+                patch.object(Scheduler, 'run_job', side_effect=run_job) as submitted, \
+                patch('arc.scheduler.logger.info') as info:
+            sched.troubleshoot_negative_freq(label=label, job=MagicMock())
+        self.assertEqual(submitted.call_count, 2)
+        self.assertEqual(notes_at_submission, [diagnostic, diagnostic])
+        self.assertEqual(sched.output[label]['conformers'], diagnostic)
+
     def test_negative_freq_nonisomorphic_round_does_not_optimize_stale_xyz(self):
         """Non-isomorphic perturbed conformers start another round without optimizing the stale geometry."""
         label = 'methylamine'
@@ -1707,7 +1781,7 @@ H       1.27889520   -0.81548721   -0.12940984"""
     def test_negative_freq_trsh_restarts_the_conformer_isomorphism_ladder(self):
         """
         A perturbed conformer set from troubleshoot_negative_freq that optimizes non-isomorphic is troubleshot
-        from the first level, although the notes name that level as tried on the previous set.
+        from the first level after the previous set's troubleshooting notes have been cleared.
         """
         label = 'methylamine'
         sched, _ = self._scheduler_after_negative_freq_trsh()
