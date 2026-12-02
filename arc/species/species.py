@@ -2733,7 +2733,7 @@ class TSGuess(object):
         """
         List the sources of this guess that its ``method`` name does not already name.
 
-        An adapter that finds an existing guess renames it to ``'<method> and <Adapter>'``, so each part of
+        A guess may carry other sources in its ``method`` name as ``'<method> and <Adapter>'``, so each part of
         ``method`` split on ``' and '`` counts as named. The comparison is case-insensitive.
 
         Returns:
