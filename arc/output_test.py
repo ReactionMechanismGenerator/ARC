@@ -11,9 +11,10 @@ from unittest.mock import MagicMock, patch
 
 import yaml
 
+from arc.checks.common import IRC_CAUSE_NOT_COMPLETED, TS_IRC_NOT_CONFIRMED_MARKER
 from arc.common import ARC_PATH, read_yaml_file
 from arc.constants import E_h_kJmol
-from arc.exceptions import InputError
+from arc.exceptions import InputError, RecipeError
 from arc.level import Level
 from arc.common import ARC_TESTING_PATH
 from arc.output import (
@@ -54,6 +55,8 @@ from arc.output import (
     _thermo_to_dict,
     write_output_yml,
 )
+from arc.family.family import get_reaction_family
+from arc.reaction.reaction import ARCReaction
 from arc.species.species import ARCSpecies, TSGuess, ThermoData
 
 
@@ -519,10 +522,19 @@ class TestStatmechToDict(unittest.TestCase):
         spc.e0 = 100.5
         spc.multiplicity = 1
         spc.optical_isomers = 1
+        spc.optical_isomers_cause = None
         spc.external_symmetry = 2
         spc.freqs = freqs
         spc.rotors_dict = None
         return spc
+
+    def test_optical_isomers_cause(self):
+        """Test that the optical-isomer cause ARC wrote into the Arkane file reaches output.yml verbatim"""
+        spc = self._make_spc(freqs=[100.0])
+        self.assertIsNone(_statmech_to_dict(spc, '/tmp/project')['optical_isomers_cause'])
+        spc.optical_isomers_cause = 'mirror well reached by the C2-C3 rotor (D = 8.7 deg)'
+        self.assertEqual(_statmech_to_dict(spc, '/tmp/project')['optical_isomers_cause'],
+                         'mirror well reached by the C2-C3 rotor (D = 8.7 deg)')
 
     def test_nonlinear_species(self):
         spc = self._make_spc(freqs=[100.0, 200.0, 300.0])
@@ -565,6 +577,17 @@ class TestStatmechToDict(unittest.TestCase):
         result = _statmech_to_dict(spc, '/tmp/project')
         self.assertEqual(result['rejected_torsions'], [])
 
+    def test_ring_check_dropped_bonds(self):
+        """Test that the TS graph bonds the reactive ring check dropped are listed once, from every rotor"""
+        spc = self._make_spc()
+        self.assertEqual(_statmech_to_dict(spc, '/tmp/project')['ring_check_dropped_bonds'], [])
+        bond = {'atoms': [7, 12], 'distance_angstrom': 2.925, 'ratio': 2.684}
+        spc.rotors_dict = {0: {'success': None, 'pivots': [6, 7], 'ring_check_dropped_bonds': [bond]},
+                           1: {'success': False, 'pivots': [3, 4], 'ring_check_dropped_bonds': [bond],
+                               'invalidation_reason': 'reactive ring'},
+                           2: {'success': False, 'pivots': [1, 2], 'invalidation_reason': 'scan failed'}}
+        self.assertEqual(_statmech_to_dict(spc, '/tmp/project')['ring_check_dropped_bonds'], [bond])
+
     def test_mixed_rotors_split_between_torsions_and_rejected_torsions(self):
         spc = self._make_spc()
         spc.rotors_dict = {
@@ -579,6 +602,77 @@ class TestStatmechToDict(unittest.TestCase):
         self.assertEqual(result['rejected_torsions'][0]['rotor_index'], 1)
         self.assertEqual(result['rejected_torsions'][0]['invalidation_reason'],
                          'rotor set too many (5) times')
+
+
+class TestHarmonicFallbackInStatmech(unittest.TestCase):
+    """Tests for the harmonic-fallback torsions in the statmech section of output.yml."""
+
+    def _species(self, is_ts: bool = False) -> ARCSpecies:
+        """
+        Make an ethanol species, or a TS with ethanol's geometry, with its rotors determined.
+
+        Args:
+            is_ts (bool): Whether to make a TS.
+
+        Returns:
+            ARCSpecies: The species.
+        """
+        xyz = ARCSpecies(label='EtOH_xyz', smiles='CCO').get_xyz()
+        spc = ARCSpecies(label='TS0', is_ts=True, xyz=xyz) if is_ts else ARCSpecies(label='EtOH', smiles='CCO')
+        spc.determine_rotors()
+        spc.freqs = [-1500.0, 300.0] if is_ts else [300.0]
+        return spc
+
+    def test_all_rotors_treated(self):
+        spc = self._species()
+        for rotor in spc.rotors_dict.values():
+            rotor['success'] = True
+        result = _statmech_to_dict(spc, '/tmp/project')
+        self.assertEqual(result['harmonic_fallback_torsions'], [])
+        self.assertEqual(result['n_harmonic_fallback_torsions'], 0)
+        self.assertEqual(result['n_ring_torsions'], 0)
+
+    def test_failed_and_stopped_rotors(self):
+        spc = self._species()
+        spc.rotors_dict[0]['success'] = False
+        spc.rotors_dict[0]['invalidation_reason'] = 'Bond (1, 2) broke during the scan.'
+        spc.rotors_dict[1]['trsh_methods'] = [{'change conformer': spc.get_xyz()}]
+        result = _statmech_to_dict(spc, '/tmp/project')
+        self.assertEqual(result['harmonic_fallback_torsions'], [
+            {'pivot_atoms': [1, 2], 'atom_indices': [4, 1, 2, 3], 'cause': 'scan failed',
+             'reason': 'Bond (1, 2) broke during the scan.'},
+            {'pivot_atoms': [2, 3], 'atom_indices': [1, 2, 3, 9], 'cause': 'scan stopped (lower conformer found)',
+             'reason': ''},
+        ])
+        self.assertEqual(result['n_harmonic_fallback_torsions'], 2)
+        self.assertEqual(result['n_ring_torsions'], 0)
+
+    def test_ts_with_all_rotors_failed(self):
+        ts = self._species(is_ts=True)
+        for rotor in ts.rotors_dict.values():
+            rotor['success'] = False
+            rotor['invalidation_reason'] = 'Pivots participate in the TS reaction zone (code: pivTS). '
+        result = _statmech_to_dict(ts, '/tmp/project')
+        self.assertEqual([(e['pivot_atoms'], e['cause']) for e in result['harmonic_fallback_torsions']],
+                         [([1, 2], 'TS reaction zone'), ([2, 3], 'TS reaction zone')])
+        self.assertEqual(result['n_harmonic_fallback_torsions'], 2)
+
+    def test_ring_torsions_counted_apart(self):
+        spc = ARCSpecies(label='cC6H12', smiles='C1CCCCC1')
+        spc.freqs = [300.0]
+        result = _statmech_to_dict(spc, '/tmp/project')
+        self.assertEqual(len(result['harmonic_fallback_torsions']), 6)
+        self.assertEqual(result['n_harmonic_fallback_torsions'], 0)
+        self.assertEqual(result['n_ring_torsions'], 6)
+
+    def test_lactam_ring_count_is_independent_of_stored_form(self):
+        """The output ring-torsion count is five for either lactam resonance form."""
+        for smiles in ['O=C1CCCN1', '[O-]C1=[NH+]CCC1']:
+            with self.subTest(smiles=smiles):
+                spc = ARCSpecies(label='lactam', smiles=smiles)
+                result = _statmech_to_dict(spc, '/tmp/project')
+                self.assertEqual(result['n_ring_torsions'], 5)
+                self.assertEqual(result['n_harmonic_fallback_torsions'], 0)
 
 
 class TestGetTorsions(unittest.TestCase):
@@ -1626,6 +1720,7 @@ class TestTsWithSmiles(unittest.TestCase):
         spc.e0 = -95.0
         spc._is_linear = False
         spc.optical_isomers = 1
+        spc.optical_isomers_cause = None
         spc.external_symmetry = 1
         spc.freqs = [-1500.0, 100.0]
         spc.rotors_dict = None
@@ -1656,6 +1751,7 @@ class TestTsWithSmiles(unittest.TestCase):
         spc.e0 = -95.0
         spc._is_linear = False
         spc.optical_isomers = 1
+        spc.optical_isomers_cause = None
         spc.external_symmetry = 1
         spc.freqs = [-1500.0, 100.0]
         spc.rotors_dict = None
@@ -1685,6 +1781,7 @@ class TestTsWithSmiles(unittest.TestCase):
         spc.e_elect = None
         spc._is_linear = False
         spc.optical_isomers = 1
+        spc.optical_isomers_cause = None
         spc.external_symmetry = 1
         spc.freqs = [-1000.0, 100.0]
         spc.rotors_dict = None
@@ -1726,6 +1823,7 @@ class TestTsWithSmiles(unittest.TestCase):
         spc.e_elect = None
         spc._is_linear = False
         spc.optical_isomers = 1
+        spc.optical_isomers_cause = None
         spc.external_symmetry = 1
         spc.freqs = [-1000.0, 100.0]
         spc.rotors_dict = None
@@ -1822,6 +1920,203 @@ class TestRxnToDict(unittest.TestCase):
         self.assertEqual(result['kinetics']['Ea_units'], 'kJ/mol')
         self.assertEqual(result['kinetics']['n'], 0.5)
 
+    def test_the_family_record_of_a_rule_choice(self):
+        """The record of a reaction matching two families lists both, the one used, and that a rule chose it"""
+        rxn = ARCReaction(r_species=[ARCSpecies(label='R', smiles='C=CCC(C)C=C')],
+                          p_species=[ARCSpecies(label='P', smiles='CC=CCCC=C')])
+        result = _rxn_to_dict(rxn)
+        self.assertEqual(result['family'], '6_membered_central_C-C_shift')
+        self.assertEqual(result['family_source'], 'rule')
+        self.assertEqual(result['n_family_candidates'], 2)
+        self.assertEqual(result['family_candidates'], [{'family': '6_membered_central_C-C_shift', 'dropped_by': None},
+                                                       {'family': '1,3_sigmatropic_rearrangement', 'dropped_by': None}])
+        self.assertIsNone(result['family_tie'])
+
+    def test_the_rate_of_an_overlap_tie_carries_the_tie(self):
+        """A reaction whose family came from an undecided overlap tie says, next to its rate, which
+        channel was searched and which was not"""
+        rxn = ARCReaction(r_species=[ARCSpecies(label='R', smiles='[CH2]CCC')],
+                          p_species=[ARCSpecies(label='P', smiles='[CH2]CCC')])
+        result = _rxn_to_dict(rxn)
+        self.assertEqual(result['family_tie']['searched'], result['family'])
+        self.assertEqual(set(result['family_tie']['families']), {'intra_H_migration', '1,2_shiftC'})
+        self.assertEqual(list(result).index('family_tie'), list(result).index('kinetics') + 1)
+
+    def identity_warnings(self, rxn: ARCReaction) -> tuple[dict, list[str]]:
+        """
+        Convert a reaction for output.yml, and capture the identity reaction WARNINGs it logs.
+
+        Args:
+            rxn (ARCReaction): The reaction.
+
+        Returns:
+            tuple[dict, list[str]]: The output.yml dict of the reaction, and the identity reaction WARNINGs.
+        """
+        _ = rxn.family
+        with patch('arc.output.logger') as logger:
+            result = _rxn_to_dict(rxn)
+        warnings = [call.args[0] for call in logger.warning.call_args_list if 'identity reaction' in call.args[0]]
+        return result, warnings
+
+    def test_an_overlap_tie_identity_reaction_is_flagged_next_to_the_rate(self):
+        """The degenerate H shift of n-butyl is an identity reaction: its rate says so, and one WARNING names
+        the family searched"""
+        rxn = ARCReaction(r_species=[ARCSpecies(label='R', smiles='[CH2]CCC')],
+                          p_species=[ARCSpecies(label='P', smiles='[CH2]CCC')])
+        result, warnings = self.identity_warnings(rxn)
+        self.assertIs(result['identity_reaction'], True)
+        self.assertEqual(list(result).index('identity_reaction'), list(result).index('family_tie') + 1)
+        self.assertEqual(len(warnings), 1, warnings)
+        self.assertIn(rxn.label, warnings[0])
+        self.assertIn('do not discriminate the channel', warnings[0])
+        self.assertIn(f'The {result["family"]} family was searched', warnings[0])
+
+    def test_a_single_family_identity_reaction_is_flagged(self):
+        """Only 1,2_shiftC matches the identity reaction of n-nonyl, so there is no tie: ARC searches 1,2_shiftC,
+        and identity_reaction is the only signal that the IRC check cannot tell the channel"""
+        rxn = ARCReaction(r_species=[ARCSpecies(label='R', smiles='[CH2]CCCCCCCC')],
+                          p_species=[ARCSpecies(label='P', smiles='[CH2]CCCCCCCC')])
+        result, warnings = self.identity_warnings(rxn)
+        self.assertEqual(result['family'], '1,2_shiftC')
+        self.assertEqual(result['n_family_candidates'], 1)
+        self.assertIsNone(result['family_tie'])
+        self.assertIs(result['identity_reaction'], True)
+        self.assertEqual(len(warnings), 1, warnings)
+        self.assertIn('The 1,2_shiftC family was searched', warnings[0])
+
+    def test_an_identity_reaction_with_no_family_names_none(self):
+        """The WARNING of an identity reaction with no family says so, and does not guess one"""
+        rxn = ARCReaction(r_species=[ARCSpecies(label='R', smiles='C')],
+                          p_species=[ARCSpecies(label='P', smiles='C')])
+        result, warnings = self.identity_warnings(rxn)
+        self.assertIsNone(result['family'])
+        self.assertIs(result['identity_reaction'], True)
+        self.assertEqual(len(warnings), 1, warnings)
+        self.assertIn('No family was found for it', warnings[0])
+        self.assertNotIn('family was searched', warnings[0])
+
+    def test_an_identity_reaction_with_an_unavailable_preset_family_says_it_was_not_searched(self):
+        """The WARNING of an identity reaction preset to an unavailable family names the cause, and does not
+        say the family was searched"""
+        rxn = ARCReaction(r_species=[ARCSpecies(label='R', smiles='[CH2]CCC')],
+                          p_species=[ARCSpecies(label='P', smiles='[CH2]CCC')],
+                          family='intra_H_migration')
+        rxn.unavailable_families['intra_H_migration'] = 'Malformed recipe action, line 17'
+        result, warnings = self.identity_warnings(rxn)
+        self.assertEqual(result['family'], 'intra_H_migration')
+        self.assertEqual(len(warnings), 1, warnings)
+        self.assertIn('The intra_H_migration family is unavailable, not searched: Malformed recipe action, line 17',
+                      warnings[0])
+        self.assertNotIn('family was searched', warnings[0])
+
+    def test_a_restored_family_found_unavailable_before_the_search_exports_no_stale_tie(self):
+        """A restored tied family found unavailable on the pre-search path is exported with no saved candidates,
+        count, or tie next to the WARNING that it was not searched"""
+        rxn = ARCReaction(r_species=[ARCSpecies(label='R', smiles='[CH2]CCC')],
+                          p_species=[ARCSpecies(label='P', smiles='[CH2]CCC')])
+        _ = rxn.family
+        self.assertIsNotNone(rxn.family_tie)
+        reaction_dict = rxn.as_dict()
+        reaction_dict['family'] = 'intra_H_migration'
+        restored = ARCReaction(reaction_dict=reaction_dict)
+        self.assertIsNotNone(restored.family_tie)
+
+        def lookup(label, consider_arc_families=True):
+            if label == 'intra_H_migration':
+                raise RecipeError('Malformed recipe action, line 17')
+            return get_reaction_family(label=label, consider_arc_families=consider_arc_families)
+
+        with patch('arc.reaction.reaction.get_reaction_family', side_effect=lookup), \
+                patch('arc.family.family.get_reaction_family', side_effect=lookup):
+            restored.warn_if_identity_reaction(family=restored.family)
+            result, warnings = self.identity_warnings(restored)
+        self.assertEqual(result['family'], 'intra_H_migration')
+        self.assertIsNone(result['family_candidates'])
+        self.assertIsNone(result['n_family_candidates'])
+        self.assertIsNone(result['family_tie'])
+        self.assertEqual(len(warnings), 1, warnings)
+        self.assertIn('The intra_H_migration family is unavailable, not searched: Malformed recipe action, line 17',
+                      warnings[0])
+
+    def test_a_non_identity_reaction_is_not_flagged(self):
+        """An H shift between two different species is not an identity reaction, and logs no such WARNING"""
+        rxn = ARCReaction(r_species=[ARCSpecies(label='R', smiles='[CH2]CCCC')],
+                          p_species=[ARCSpecies(label='P', smiles='C[CH]CCC')])
+        result, warnings = self.identity_warnings(rxn)
+        self.assertIs(result['identity_reaction'], False)
+        self.assertEqual(warnings, list())
+
+    def test_the_family_record_of_a_user_choice(self):
+        """A family set by the user is the one recorded, with its source"""
+        rxn = ARCReaction(r_species=[ARCSpecies(label='R', smiles='C=CCC(C)C=C')],
+                          p_species=[ARCSpecies(label='P', smiles='CC=CCCC=C')],
+                          family='1,3_sigmatropic_rearrangement')
+        result = _rxn_to_dict(rxn)
+        self.assertEqual(result['family'], '1,3_sigmatropic_rearrangement')
+        self.assertEqual(result['family_source'], 'input')
+        self.assertEqual(result['n_family_candidates'], 2)
+
+    def test_the_family_record_of_a_family_that_does_not_match(self):
+        """A pinned family that matches nothing does not stop the record from being written"""
+        rxn = ARCReaction(r_species=[ARCSpecies(label='R', smiles='C=CCC(C)C=C')],
+                          p_species=[ARCSpecies(label='P', smiles='CC=CCCC=C')],
+                          family='H_Abstraction')
+        result = _rxn_to_dict(rxn)
+        self.assertEqual(result['family'], 'H_Abstraction')
+        self.assertEqual(result['family_source'], 'input')
+        self.assertIsNone(result['family_candidates'])
+        self.assertIsNone(result['n_family_candidates'])
+        with patch.object(ARCReaction, 'get_product_dicts', wraps=rxn.get_product_dicts) as mocked:
+            _rxn_to_dict(rxn)
+        self.assertEqual(mocked.call_count, 0)
+
+    def _rxn_with_unconfirmed_ts(self, kinetics, yml_path=None):
+        """
+        Build a reaction whose TS has every ts_checks entry None and no irc_label.
+
+        Args:
+            kinetics (dict | None): The kinetics of the reaction.
+            yml_path (str, optional): The Arkane YAML file the TS was loaded from, if it was.
+
+        Returns:
+            MagicMock: The reaction.
+        """
+        rxn = MagicMock()
+        rxn.label = 'CH4 + OH <=> CH3 + H2O'
+        rxn.reactants = ['CH4', 'OH']
+        rxn.products = ['CH3', 'H2O']
+        rxn.ts_label = 'TS0'
+        rxn.long_kinetic_description = None
+        rxn.kinetics = kinetics
+        ts = ARCSpecies(label='TS0', is_ts=True)
+        ts.ts_checks = {key: None for key in ts.ts_checks}
+        ts.irc_label = None
+        ts.yml_path = yml_path
+        rxn.ts_species = ts
+        return rxn
+
+    def test_a_reaction_with_no_rate_carries_no_ts_validation_caution(self):
+        """Test that a reaction with no rate gets no IRC caution, though IRC was requested and its TS is unconfirmed"""
+        result = _rxn_to_dict(self._rxn_with_unconfirmed_ts(kinetics=None), irc_requested=True, output_dict=dict())
+        self.assertIsNone(result['kinetics'])
+        self.assertNotIn('ts_validation_caution', result)
+
+    def test_a_kept_rate_with_an_unconfirmed_ts_carries_a_ts_validation_caution(self):
+        """Test that a kept rate whose TS ARC computed with IRC requested, but not confirmed, carries the IRC caution"""
+        kinetics = {'A': (1.2e10, 's^-1'), 'n': 0.5, 'Ea': (45.6, 'kJ/mol')}
+        result = _rxn_to_dict(self._rxn_with_unconfirmed_ts(kinetics=kinetics), irc_requested=True, output_dict=dict())
+        self.assertIsNotNone(result['kinetics'])
+        self.assertTrue(result['ts_validation_caution'].startswith(
+            f'{TS_IRC_NOT_CONFIRMED_MARKER} ({IRC_CAUSE_NOT_COMPLETED})'))
+
+    def test_a_kept_rate_with_a_ts_loaded_from_an_arkane_yaml_file_has_no_ts_validation_caution(self):
+        """Test that a kept rate whose TS was loaded from an Arkane YAML file, with no IRC species, has no caution"""
+        kinetics = {'A': (1.2e10, 's^-1'), 'n': 0.5, 'Ea': (45.6, 'kJ/mol')}
+        result = _rxn_to_dict(self._rxn_with_unconfirmed_ts(kinetics=kinetics, yml_path='TS0.yml'),
+                              irc_requested=True, output_dict=dict())
+        self.assertIsNotNone(result['kinetics'])
+        self.assertNotIn('ts_validation_caution', result)
+
 
 class TestSpcToDict(unittest.TestCase):
     """Tests for _spc_to_dict."""
@@ -1854,6 +2149,7 @@ class TestSpcToDict(unittest.TestCase):
         spc.e0 = -105136.6      # kJ/mol (e_elect + ZPE in kJ/mol)
         spc._is_linear = False
         spc.optical_isomers = 1
+        spc.optical_isomers_cause = None
         spc.external_symmetry = 12
         spc.freqs = [1300.0, 1500.0, 3000.0, 3100.0]
         spc.rotors_dict = None
@@ -2339,6 +2635,7 @@ class TestWriteOutputYml(unittest.TestCase):
         spc.e0 = -105136.6
         spc._is_linear = False
         spc.optical_isomers = 1
+        spc.optical_isomers_cause = None
         spc.external_symmetry = 12
         spc.freqs = [1300.0, 1500.0, 3000.0]
         spc.rotors_dict = None
