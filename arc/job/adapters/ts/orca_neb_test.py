@@ -5,6 +5,7 @@
 This module contains unit tests for the arc.job.adapters.ts.orca_neb module.
 """
 
+import math
 import os
 import shutil
 import tempfile
@@ -13,11 +14,12 @@ import unittest
 import unittest.mock
 import pytest
 
-from arc.common import ARC_TESTING_PATH
+from arc.common import ARC_TESTING_PATH, almost_equal_coords
 from arc.exceptions import SettingsError
 from arc.job.adapters.ts.orca_neb import OrcaNEBAdapter
 from arc.level import Level
 from arc.reaction import ARCReaction
+from arc.species.converter import str_to_xyz
 from arc.species.species import ARCSpecies
 
 
@@ -243,6 +245,56 @@ class TestOrcaNEB(unittest.TestCase):
         # Verify coordinates match the last one in the log
         # C -1.406738 -0.055989 0.104836
         self.assertAlmostEqual(tsg.initial_xyz['coords'][0][0], -1.406738, places=5)
+
+    def test_neb_incore_interruption_before_first_ts_cycle(self):
+        """Incore processing retains the climbing image rather than the product minimum."""
+        path = os.path.join(ARC_TESTING_PATH, 'neb', 'killed', 'neb_killed_before_ts_cycle.log')
+        shutil.copy(path, self.job.local_path_to_output_file)
+        self.job.reactions[0].ts_species.ts_guesses = []
+        self.job.initial_time = datetime.datetime(2026, 2, 16, 10)
+        self.job.final_time = datetime.datetime(2026, 2, 16, 11)
+        self.job.process_run()
+        tsg, = self.job.reactions[0].ts_species.ts_guesses
+        expected = str_to_xyz("""C -1.418476 -0.060465 0.002272
+                                 C -0.021913 0.550356 -0.045914
+                                 C 1.243473 -0.318881 -0.019816
+                                 H -0.842487 0.646685 0.981788
+                                 H -1.502985 -1.119285 0.256347
+                                 H -2.222036 0.406717 -0.573499
+                                 H 0.041176 1.524310 -0.543710
+                                 H 1.439351 -0.747827 0.977821
+                                 H 2.122621 0.278796 -0.304938
+                                 H 1.161276 -1.160406 -0.730350""")
+        self.assertTrue(tsg.success)
+        self.assertTrue(almost_equal_coords(tsg.initial_xyz, expected))
+        coords = tsg.initial_xyz['coords']
+        self.assertAlmostEqual(math.dist(coords[0], coords[3]), 1.338, places=2)
+        self.assertAlmostEqual(math.dist(coords[1], coords[3]), 1.319, places=2)
+        self.assertGreater(abs(math.dist(coords[0], coords[3]) - 2.16), 0.5)
+        self.assertIn('during the TS optimization', tsg.errors)
+        self.assertEqual(tsg.execution_time, datetime.timedelta(hours=1))
+
+    def test_neb_incore_without_post_convergence_geometry(self):
+        """Incore processing records a failure when only endpoint or stale geometry exists."""
+        path = os.path.join(ARC_TESTING_PATH, 'neb', 'killed', 'neb_killed_before_ts_cycle.log')
+        with open(path) as f:
+            log = f.read()
+        before_saddle = log.split('  SADDLE POINT (ANGSTROEM)')[0]
+        partial_saddle = before_saddle + '  SADDLE POINT (ANGSTROEM)\n-----\nC -1.418476 -0.060465 0.002272\n'
+        no_coordinates = '* O   R   C   A *\nTHE NEB OPTIMIZATION HAS CONVERGED\n'
+        for content in (before_saddle, partial_saddle, partial_saddle + '\n', log + before_saddle, no_coordinates):
+            with self.subTest(tail=content[-80:]):
+                with open(self.job.local_path_to_output_file, 'w') as f:
+                    f.write(content)
+                self.job.reactions[0].ts_species.ts_guesses = []
+                self.job.initial_time = datetime.datetime(2026, 2, 16, 10)
+                self.job.final_time = datetime.datetime(2026, 2, 16, 11)
+                self.job.process_run()
+                tsg, = self.job.reactions[0].ts_species.ts_guesses
+                self.assertFalse(tsg.success)
+                self.assertIsNone(tsg.initial_xyz)
+                self.assertIn('geometry', tsg.errors)
+                self.assertIn('during the TS optimization', tsg.errors)
 
     def test_process_killed_neb_runs(self):
         """Incore processing rejects endpoint minima and retains post-NEB TS guesses."""

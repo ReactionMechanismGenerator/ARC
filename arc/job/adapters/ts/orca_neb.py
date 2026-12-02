@@ -19,7 +19,7 @@ from arc.job.adapters.orca import OrcaAdapter, _format_orca_method, _format_orca
 from arc.job.factory import register_job_adapter
 from arc.job.local import execute_command
 from arc.level import Level
-from arc.parser.parser import parse_geometry, parse_neb_ts_failure
+from arc.parser.parser import parse_neb_ts_failure, parse_neb_ts_geometry
 from arc.species import TSGuess
 from arc.species.converter import xyz_to_xyz_file_format
 from arc.species.species import colliding_atoms
@@ -352,7 +352,9 @@ class OrcaNEBAdapter(OrcaAdapter):
 
     def process_run(self):
         """
-        Process a completed orca-NEB run.
+        Process an orca-NEB run, retaining only usable post-convergence geometries.
+
+        Missing or colliding geometries produce a failed guess with an error message.
         """
         tsg = TSGuess(method='orca_neb',
                       success=False,
@@ -361,10 +363,12 @@ class OrcaNEBAdapter(OrcaAdapter):
         if os.path.isfile(self.local_path_to_output_file):
             tsg.errors = parse_neb_ts_failure(self.local_path_to_output_file) or ''
             if parse_neb_ts_failure(self.local_path_to_output_file, require_finished=False) is None:
-                xyz = parse_geometry(self.local_path_to_output_file)
+                xyz = parse_neb_ts_geometry(self.local_path_to_output_file)
                 if xyz is not None and not colliding_atoms(xyz):
                     tsg.initial_xyz = xyz
                     tsg.success = True
+                else:
+                    tsg.errors += ('; ' if tsg.errors else '') + 'no usable post-convergence geometry'
             tsg.execution_time = self.final_time - self.initial_time
             tsg.log_path = self.local_path_to_output_file
         self.reactions[0].ts_species.append_ts_guess(tsg)

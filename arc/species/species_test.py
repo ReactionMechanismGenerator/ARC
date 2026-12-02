@@ -6,12 +6,12 @@ This module contains unit tests of the arc.species.species module
 """
 
 import datetime
+import math
 import os
 import shutil
 import tempfile
 import unittest
 
-from arc.parser.parser import parse_geometry
 from unittest import mock
 
 from arc.common import (ARC_PATH,
@@ -25,7 +25,7 @@ from arc.species.converter import check_xyz_dict
 from arc.exceptions import InputError, SpeciesError
 from arc.level import Level
 from arc.molecule.molecule import Molecule
-from arc.parser.parser import parse_e_elect
+from arc.parser.parser import parse_e_elect, parse_geometry
 from arc.plotter import save_conformers_file
 from arc.species.converter import (check_isomorphism,
                                    str_to_xyz,
@@ -3017,7 +3017,11 @@ H       1.11582953    0.94384729   -0.10134685"""
                 self.assertIs(tsg.success, usable)
                 if usable:
                     self.assertIsNotNone(tsg.initial_xyz)
-                    self.assertEqual(tsg.initial_xyz, parse_geometry(path))
+                    expected_first_atom = ((0.834661, 1.084279, 0.041290)
+                                           if file_name == 'neb_killed_ts_opt.log'
+                                           else (0.827642, 1.091217, 0.088192))
+                    self.assertEqual(tsg.initial_xyz['coords'][0], expected_first_atom)
+                    self.assertEqual(len(tsg.initial_xyz['symbols']), 14)
                 else:
                     self.assertIsNone(tsg.initial_xyz)
                     self.assertIsNone(tsg.get_xyz())
@@ -3028,6 +3032,57 @@ H       1.11582953    0.94384729   -0.10134685"""
                 restored = TSGuess(ts_dict=tsg.as_dict())
                 self.assertIs(restored.success, usable)
                 self.assertEqual(restored.errors, tsg.errors)
+
+    def test_neb_queue_interruption_before_first_ts_cycle(self):
+        """The neb_res.out line-2140 cut retains the climbing image instead of the product."""
+        path = os.path.join(ARC_TESTING_PATH, 'neb', 'killed', 'neb_killed_before_ts_cycle.log')
+        spc = ARCSpecies(label='TS_neb_before_cycle', is_ts=True)
+        spc.process_completed_tsg_queue_jobs(path)
+        tsg, = spc.ts_guesses
+        expected = str_to_xyz("""C -1.418476 -0.060465 0.002272
+                                 C -0.021913 0.550356 -0.045914
+                                 C 1.243473 -0.318881 -0.019816
+                                 H -0.842487 0.646685 0.981788
+                                 H -1.502985 -1.119285 0.256347
+                                 H -2.222036 0.406717 -0.573499
+                                 H 0.041176 1.524310 -0.543710
+                                 H 1.439351 -0.747827 0.977821
+                                 H 2.122621 0.278796 -0.304938
+                                 H 1.161276 -1.160406 -0.730350""")
+        self.assertTrue(tsg.success)
+        self.assertTrue(almost_equal_coords(tsg.initial_xyz, expected))
+        coords = tsg.initial_xyz['coords']
+        self.assertAlmostEqual(math.dist(coords[0], coords[3]), 1.338, places=2)
+        self.assertAlmostEqual(math.dist(coords[1], coords[3]), 1.319, places=2)
+        self.assertGreater(abs(math.dist(coords[0], coords[3]) - 2.16), 0.5)
+        self.assertNotEqual(tsg.initial_xyz, parse_geometry(path))
+        self.assertIn('during the TS optimization', tsg.errors)
+        restored = TSGuess(ts_dict=tsg.as_dict())
+        self.assertTrue(restored.success)
+        self.assertTrue(almost_equal_coords(restored.initial_xyz, expected))
+        self.assertEqual(restored.errors, tsg.errors)
+
+    def test_neb_queue_without_post_convergence_geometry(self):
+        """Missing, truncated and previous-run geometries yield a recorded failed guess."""
+        path = os.path.join(ARC_TESTING_PATH, 'neb', 'killed', 'neb_killed_before_ts_cycle.log')
+        with open(path) as f:
+            log = f.read()
+        before_saddle = log.split('  SADDLE POINT (ANGSTROEM)')[0]
+        partial_saddle = before_saddle + '  SADDLE POINT (ANGSTROEM)\n-----\nC -1.418476 -0.060465 0.002272\n'
+        no_coordinates = '* O   R   C   A *\nTHE NEB OPTIMIZATION HAS CONVERGED\n'
+        for content in (before_saddle, partial_saddle, partial_saddle + '\n', log + before_saddle, no_coordinates):
+            with self.subTest(tail=content[-80:]), tempfile.TemporaryDirectory() as directory:
+                truncated = os.path.join(directory, 'input.log')
+                with open(truncated, 'w') as f:
+                    f.write(content)
+                spc = ARCSpecies(label='TS_neb_missing_geometry', is_ts=True)
+                spc.process_completed_tsg_queue_jobs(truncated)
+                tsg, = spc.ts_guesses
+                self.assertFalse(tsg.success)
+                self.assertIsNone(tsg.initial_xyz)
+                self.assertIsNone(spc.get_xyz(generate=False))
+                self.assertIn('geometry', tsg.errors)
+                self.assertIn('during the TS optimization', tsg.errors)
 
     def test_killed_neb_guess_stays_apart_from_successful_guess(self):
         """A killed pre-NEB guess cannot replace a successful guess in either insertion order."""
@@ -3048,7 +3103,6 @@ H       1.11582953    0.94384729   -0.10134685"""
                 self.assertIn(failed, spc.ts_guesses)
                 self.assertEqual(good.initial_xyz, parse_geometry(path))
                 self.assertIsNone(failed.initial_xyz)
-                # Equal coordinates isolate the success-mismatch guard.
                 failed.initial_xyz = good.initial_xyz
                 self.assertFalse(good.almost_equal_tsgs(failed))
                 self.assertFalse(failed.almost_equal_tsgs(good))
