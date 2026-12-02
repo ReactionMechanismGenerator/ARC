@@ -162,6 +162,26 @@ UNREACHABLE_REFERENCE_MESSAGE = 'the restricted reference is not the ground stat
 
 MAX_S_SQUARED_DEVIATION = 0.1
 
+# A new convergence remedy in trsh.py must be added here.
+GAUSSIAN_OPT_REMEDY_OPTION = r'(?:maxcycles?=\d+|rfo|gdiis|gediis|cartesian|noeigen)'
+GAUSSIAN_SCF_REMEDY_OPTION = r'(?:x?qc|ndamp=\d+|nodiis|fermi|noincfock|novaracc|maxcycles?=\d+)'
+CONVERGENCE_REMEDY_PATTERNS = {
+    'gaussian': {
+        'server': r'.*',
+        'trsh': (rf'opt=\({GAUSSIAN_OPT_REMEDY_OPTION}(?:,{GAUSSIAN_OPT_REMEDY_OPTION})*\)'
+                 rf'|scf=\({GAUSSIAN_SCF_REMEDY_OPTION}(?:,{GAUSSIAN_SCF_REMEDY_OPTION})*\)'
+                 r'|irc=\((?:maxcycle=\d+|lqa)(?:,(?:maxcycle=\d+|lqa))*\)'
+                 r'|nosymm|int=\(acc2e=14\)|guess=indo'),
+    },
+    'qchem': {
+        'server': r'.*',
+        'trsh': r'geom_opt_max_cycles\s+\d+|scf_algorithm\s+diis_gdm|max_scf_cycles\s+\d+|sym_ignore\s+true',
+    },
+    'molpro': {'server': r'.*', 'shift': r'shift,-1\.0,-0\.5;'},
+    'orca': {'server': r'.*'},
+    'terachem': {'server': r'.*'},
+}
+
 IRC_MIN_ENERGY_DROP = 5.0
 IRC_MIN_ENDPOINT_DISPLACEMENT = 0.3
 IRC_BONDED_PAIR_TOLERANCE = 2.0
@@ -277,16 +297,16 @@ def normalize_job_level_signature(signature: str | None) -> str | None:
         trsh = dict(ast.literal_eval(arguments))
     except (ValueError, SyntaxError, TypeError):
         return signature
-    opt_option = r'(?:maxcycles?=\d+|rfo|gdiis|gediis|cartesian|noeigen)'
-    scf_option = r'(?:x?qc|ndamp=\d+|nodiis|fermi|noincfock|novaracc|maxcycles?=\d+)'
-    remedy = (rf'opt=\({opt_option}(?:,{opt_option})*\)'
-              rf'|scf=\({scf_option}(?:,{scf_option})*\)'
-              r'|nosymm|int=\(acc2e=14\)|guess=indo')
-    trsh = {key: value for key, value in trsh.items() if key != 'server'}
+    software_match = re.search(r', software: ([^,]+)', level)
+    patterns = CONVERGENCE_REMEDY_PATTERNS.get(software_match.group(1).lower(), {}) if software_match else {}
+    trsh = {key: value for key, value in trsh.items()
+            if key == 'trsh' or key not in patterns or not isinstance(value, str)
+            or not re.fullmatch(patterns[key], value.strip(), re.IGNORECASE)}
     keywords = trsh.get('trsh') or []
     keywords = [keywords] if isinstance(keywords, str) else keywords
+    remedy = patterns.get('trsh', r'(?!)')
     keywords = [keyword for keyword in keywords
-                if not re.fullmatch(rf'(?:{remedy})(?:\s+(?:{remedy}))*', keyword, re.IGNORECASE)]
+                if not re.fullmatch(rf'(?:{remedy})(?:\s+(?:{remedy}))*', keyword.strip(), re.IGNORECASE)]
     if keywords:
         trsh['trsh'] = keywords
     else:
@@ -4723,6 +4743,8 @@ class Scheduler(object):
         Check that a re-optimization started from a lower conformer found by a rotor scan reached a new geometry.
         The same energy as before the change (or, without a comparable energy, the same scanned dihedral) means the
         lower conformer was not reached, and the species is flagged as not verified (see ``is_same_conformer``).
+        An electronic energy higher than before the change by 0.1 kJ/mol or more marks the
+        record as not verified and flags the species, whatever the dihedral.
         The latest change (by ``change_index``) is judged, and its verdict closes every older pending change.
         A dihedral that cannot be computed (collinear atoms), or a non-finite energy, counts as not compared. Without
         a dihedral, the change stays pending unless a known energy decides (see ``is_same_conformer``).
@@ -4761,9 +4783,10 @@ class Scheduler(object):
         if record.get('pre_level') is not None \
                 and normalize_job_level_signature(record['pre_level']) != normalize_job_level_signature(new_level):
             new_e_elect = None
-        d_energy = abs(new_e_elect - pre_e_elect) if new_e_elect is not None and pre_e_elect is not None else None
-        if d_energy is not None and not np.isfinite(d_energy):
-            d_energy = None
+        e_rise = new_e_elect - pre_e_elect if new_e_elect is not None and pre_e_elect is not None else None
+        if e_rise is not None and not np.isfinite(e_rise):
+            e_rise = None
+        d_energy = abs(e_rise) if e_rise is not None else None
         energy_gap = record.get('energy_gap')
         energy_decides = d_energy is not None and (energy_gap is None or energy_gap >= 0.1)
         if d_dihedral is None and not energy_decides and (d_energy is None or d_energy < 0.1):
@@ -4771,9 +4794,18 @@ class Scheduler(object):
                            f'conformer change; its conformer stays unverified.')
             return
         same_conformer = is_same_conformer(d_dihedral=d_dihedral, d_energy=d_energy, energy_gap=energy_gap)
+        energy_rose = e_rise is not None and e_rise >= 0.1
         for method in pending:
-            method['verified'] = not same_conformer
-        if same_conformer:
+            method['verified'] = not same_conformer and not energy_rose
+        if energy_rose:
+            job_type = 'composite' if self.composite_method else 'opt'
+            self.flag_conformer_not_verified(
+                label=label,
+                cause=f'Re-optimization of {label} from the conformer the scan of torsion {record["torsion"]} '
+                      f'found {format_energy_gap(record.get("energy_gap"))} at the scan level ended '
+                      f'{e_rise:.2f} kJ/mol above the energy before the conformer change, both at the '
+                      f'{job_type} level; the geometry used is higher than the one it replaced.')
+        elif same_conformer:
             energy_txt = f'energy change {d_energy:.2f} kJ/mol' if d_energy is not None else 'energy not compared'
             dihedral_txt = f'dihedral change {d_dihedral:.1f} deg' if d_dihedral is not None else 'dihedral not compared'
             self.flag_conformer_not_verified(
