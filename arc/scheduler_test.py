@@ -64,8 +64,8 @@ from arc.scheduler import (COLLAPSED_REFERENCE_MESSAGE, CONFORMER_ISOMORPHISM_TR
                            UNREADABLE_CONFORMER_TRSH_LEVEL_MESSAGE, Scheduler, SchedulerError,
                            exception_summary_line, get_conformer_isomorphism_trsh_history, get_conformer_trsh_levels,
                            get_respawned_conformer_trsh_methods, irc_ended_usably, is_same_conformer,
-                           job_level_signature, outage_record, parse_job_e_elect, species_has_freq,
-                           species_has_geo, species_has_sp, species_has_sp_and_freq, tsg_method_matches_adapter)
+                           job_level_signature, normalize_job_level_signature, outage_record, parse_job_e_elect,
+                           species_has_freq, species_has_geo, species_has_sp, species_has_sp_and_freq, tsg_method_matches_adapter)
 from arc.imports import settings
 from arc.reaction import ARCReaction
 from arc.species.conformers_test import (C2H5_XYZ, C2H6_XYZ, CH3_XYZ, CH4_XYZ, NC3H7OO_XYZ, QOOH_XYZ, TS0_XYZ,
@@ -10524,6 +10524,60 @@ class TestChangeConformerReopt(unittest.TestCase):
                     self.assertIs(sched.output[label]['conformer_verified'], False)
                     self.assertIn('energy change 0.00 kJ/mol, dihedral change 120.0 deg',
                                   sched.output[label]['conformer_verified_cause'])
+
+    def test_job_level_signature_without_level_keeps_arguments(self):
+        """A job without a level retains its unrecognized arguments without requiring software."""
+        remedy = {'trsh': ['opt=(maxcycle=200)'], 'server': 's2'}
+        self.assertEqual(job_level_signature(SimpleNamespace(level=None, args={'trsh': remedy})),
+                         f'None | {sorted(remedy.items())}')
+
+    def test_job_level_signature_uses_own_software_with_solvation(self):
+        """Nested Q-Chem software does not prevent Gaussian remedies from normalizing away."""
+        remedy = {'trsh': ['opt=(maxcycle=200)'], 'server': 's2'}
+        for nested in (False, True):
+            with self.subTest(nested=nested):
+                level = Level(method='b3lyp', basis='6-31g(d)', software='gaussian',
+                              solvation_method='smd', solvent='water',
+                              solvation_scheme_level=Level(method='b3lyp', basis='6-31g(d)', software='qchem')
+                              if nested else None)
+                plain = job_level_signature(SimpleNamespace(level=level, args=dict()))
+                self.assertEqual(plain, f'{level} | []')
+                current = job_level_signature(SimpleNamespace(level=level, args={'trsh': remedy}))
+                self.assertEqual(current, plain)
+                legacy = f'{level} | {sorted(remedy.items())}'
+                self.assertEqual(normalize_job_level_signature(legacy), plain)
+
+    def test_check_change_conformer_reopt_solvation_remedy_preserves_energy_comparison(self):
+        """A Gaussian energy rise remains comparable after a remedy with a nested Q-Chem level."""
+        level = Level(method='b3lyp', basis='6-31g(d)', software='gaussian',
+                      solvation_method='smd', solvent='water',
+                      solvation_scheme_level=Level(method='b3lyp', basis='6-31g(d)', software='qchem'))
+        remedy = {'trsh': ['opt=(maxcycle=200)'], 'server': 's2'}
+        for legacy_signature in (False, True):
+            with self.subTest(legacy_signature=legacy_signature):
+                label = 'cc_solvation_rise'
+                sched = self.make_sched(label)
+                xyz = parser.parse_geometry(log_file_path=self.nc3h7_log)
+                old_spc = ARCSpecies(label='methyl_copy', smiles='[CH2]CC', xyz=xyz)
+                old_spc.determine_rotors()
+                torsion = old_spc.rotors_dict[1]['scan']
+                self.assertEqual(len(old_spc.rotors_dict[1]['top']), 4)
+                old_spc.final_xyz = xyz
+                old_spc.set_dihedral(scan=torsion, index=1, deg_increment=120.0, count=False)
+                sched.species_dict[label].final_xyz = xyz
+                signature = (f'{level} | {sorted(remedy.items())}' if legacy_signature else
+                             job_level_signature(SimpleNamespace(level=level, args={'trsh': remedy})))
+                energy = parser.parse_e_elect(log_file_path=self.nc3h7_log)
+                self.assertIsNotNone(energy)
+                record = {'change conformer': xyz, 'pre_xyz': old_spc.initial_xyz, 'pre_e_elect': energy - 1.5,
+                          'pre_level': signature, 'torsion': torsion, 'energy_gap': 0.8, 'verified': None}
+                sched.species_dict[label].rotors_dict[0]['trsh_methods'] = [record]
+                sched.check_change_conformer_reopt(label=label, job=SimpleNamespace(
+                    job_type='opt', level=level, args=dict(), local_path_to_xyz=None,
+                    local_path_to_output_file=self.nc3h7_log))
+                self.assertIs(record['verified'], False)
+                self.assertIs(sched.output[label]['conformer_verified'], False)
+                self.assertIn('ended 1.50 kJ/mol above', sched.output[label]['conformer_verified_cause'])
 
     def test_check_change_conformer_reopt_ignores_legacy_records(self):
         """A 'change conformer' record written before the check existed (no 'verified' key) is not re-judged."""

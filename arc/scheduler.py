@@ -276,16 +276,20 @@ def job_level_signature(job: JobAdapter) -> str:
         str: The signature.
     """
     trsh = (job.args or dict()).get('trsh') or dict()
-    return normalize_job_level_signature(f'{job.level} | {sorted(trsh.items()) if isinstance(trsh, dict) else trsh}')
+    return normalize_job_level_signature(
+        f'{job.level} | {sorted(trsh.items()) if isinstance(trsh, dict) else trsh}',
+        software=getattr(job.level, 'software', None))
 
 
-def normalize_job_level_signature(signature: str | None) -> str | None:
+def normalize_job_level_signature(signature: str | None, software: str | None = None) -> str | None:
     """
     Remove known convergence remedies from a current or restart-file job level signature.
     Missing signatures and signatures with unrecognized formats are returned unchanged.
+    Unrecognized troubleshooting arguments are retained in the signature.
 
     Args:
         signature (str, optional): The stored level and troubleshooting signature.
+        software (str, optional): The job level's software; read from the outer stored level when omitted.
 
     Returns:
         str | None: The normalized signature.
@@ -297,8 +301,11 @@ def normalize_job_level_signature(signature: str | None) -> str | None:
         trsh = dict(ast.literal_eval(arguments))
     except (ValueError, SyntaxError, TypeError):
         return signature
-    software_match = re.search(r', software: ([^,]+)', level)
-    patterns = CONVERGENCE_REMEDY_PATTERNS.get(software_match.group(1).lower(), {}) if software_match else {}
+    if software is None:
+        outer_level = re.sub(r", solvation_scheme_level: '.*'(?=, software: |$)", '', level)
+        software_match = re.search(r', software: ([^,]+)', outer_level)
+        software = software_match.group(1) if software_match else ''
+    patterns = CONVERGENCE_REMEDY_PATTERNS.get(software.lower(), {})
     trsh = {key: value for key, value in trsh.items()
             if key == 'trsh' or key not in patterns or not isinstance(value, str)
             or not re.fullmatch(patterns[key], value.strip(), re.IGNORECASE)}
