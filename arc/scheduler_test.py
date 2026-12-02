@@ -7957,6 +7957,8 @@ H       1.27889520   -0.81548721   -0.22940984"""
         """Queue warnings inspect the shell command executed remotely by SSH."""
         cases = [("ssh login1 'squeue -u $USER; true'", True),
                  ("ssh login1 'squeue -u $USER || true'", True),
+                 ("ssh login1 'squeue -u $USER && echo ok'", False),
+                 ("ssh login1 'module load slurm && squeue -u $USER'", False),
                  ("ssh login1 'module load slurm; squeue -u $USER'", False),
                  ("ssh login1 'module load slurm; squeue -u $USER && true'", False),
                  ("ssh login1 'module load slurm; timeout 60 squeue -u $USER;'", False),

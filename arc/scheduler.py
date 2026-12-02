@@ -285,7 +285,11 @@ def unwrap_queue_command(words: list[str], forms: list[str] | None = None) -> li
                 words.pop()
             if ';' in words:
                 words = words[len(words) - words[::-1].index(';'):]
-            words = list(itertools.dropwhile(lambda word: re.match(r'[A-Za-z_]\w*=', word), words))
+            commands = [unwrap_queue_command(list(group)) for operator, group in
+                        itertools.groupby(words, key=lambda word: not word.strip(SHELL_OPERATOR_CHARS))
+                        if not operator]
+            words = next((command for command in commands if command and os.path.basename(command[0]) in QUEUE_COMMANDS),
+                         commands[0] if commands else [])
     return words
 
 
@@ -1065,9 +1069,11 @@ class Scheduler(object):
           ``export SGE_ROOT=/opt/sge; qstat -u $USER`` or ``module load slurm; squeue -u $USER``, is not warned about.
 
         The check splits the command into words and operators as the shell does (see ``hidden_failure_forms()``), so
-        a ``|`` or ``;`` inside a quoted argument is not warned about. It does not catch a failure hidden elsewhere:
-        in a wrapper script, a shell function or alias, a command substitution, a newline, or an ``exit 0``. An
-        ``&&``-list is not warned about, since it exits non-zero once the queue command fails.
+        a ``|`` or ``;`` inside an ordinary quoted argument is not warned about. A quoted SSH remote command is
+        parsed as a shell command, so its pipes, OR-lists and failure-hiding ``;`` lists are warned about too.
+        The check does not catch a failure hidden elsewhere: in a wrapper script, a shell function or alias,
+        a command substitution, a newline, or an ``exit 0``. An ``&&``-list is not warned about, since it exits
+        non-zero once the queue command fails.
         """
         servers = list(self.servers)
         for server_list in self.ess_settings.values():
