@@ -45,6 +45,7 @@ from arc.job.adapters.common import (adopted_reference_is_unrestricted, default_
                                       derived_instability_breaks_spin_symmetry, is_restricted,
                                       REFERENCE_AGNOSTIC_METHOD_TYPES, REFERENCE_CHANGE_AVAILABLE_KEY,
                                       ts_adapters_by_rmg_family, ts_adapters_for_unknown_unimolecular)
+from arc.job.adapters.ts.crest import engine_unavailable_reason as crest_engine_unavailable_reason
 from arc.job.factory import job_factory
 from arc.job.pipe.pipe_coordinator import PipeCoordinator
 from arc.job.pipe.pipe_run import build_rotor_scan_1d_tasks
@@ -72,13 +73,36 @@ from arc.reaction import ARCReaction
 from arc.species.conformers_test import (C2H5_XYZ, C2H6_XYZ, CH3_XYZ, CH4_XYZ, NC3H7OO_XYZ, QOOH_XYZ, TS0_XYZ,
                                          TS1_XYZ)
 from arc.species.conformers import find_internal_rotors
-from arc.species.converter import str_to_xyz
+from arc.species.converter import str_to_xyz, xyz_to_str
 from arc.species.species import REACTIVE_RING_INVALIDATION_REASON, ARCSpecies, TSGuess
 from arc.species.vectors import calculate_dihedral_angle
 from arc.statmech.arkane import ROTOR_FALLBACK_SCAN_FAILED
 
 
 default_levels_of_theory = settings['default_levels_of_theory']
+
+CREST_TEST_SEED_XYZ = str_to_xyz("""C  0.00000000  0.00000000  0.00000000
+                                   H  0.00000000  0.00000000  1.30000000
+                                   H  1.03000000  0.00000000 -0.36000000
+                                   H -0.51000000 -0.89000000 -0.36000000
+                                   H -0.51000000  0.89000000 -0.36000000
+                                   O  0.00000000  0.00000000  2.58000000
+                                   H  0.90000000  0.00000000  2.90000000""")
+
+CREST_TEST_RESULT_XYZ = str_to_xyz("""C  0.01000000  0.00000000  0.00000000
+                                      H  0.00000000  0.01000000  1.31000000
+                                      H  1.04000000  0.00000000 -0.36000000
+                                      H -0.51000000 -0.90000000 -0.36000000
+                                      H -0.51000000  0.90000000 -0.35000000
+                                      O  0.00000000  0.01000000  2.59000000
+                                      H  0.91000000  0.00000000  2.90000000""")
+
+CREST_TEST_SEED = {'xyz': CREST_TEST_SEED_XYZ,
+                   'family': 'H_Abstraction',
+                   'method': 'Heuristics',
+                   'source_adapter': 'heuristics',
+                   'metadata': {'reactive_atoms': {'A': 0, 'H': 1, 'B': 5}},
+                   }
 
 
 class TestHasPendingPipeWork(unittest.TestCase):
@@ -6510,6 +6534,105 @@ H      -0.38158795    1.01273118   -0.02607927""")),
                 self.assertEqual(sorted(sched.running_jobs[label]),
                                  sorted(['freq_a7'] + [job.job_name for job in new_jobs.values()]))
 
+    def _make_ts_scheduler(self, label: str, project: str, folder: str, ts_guesses: list) -> Scheduler:
+        """
+        Create a Scheduler holding a single TS species with the given TS guesses.
+
+        Args:
+            label (str): The TS species label.
+            project (str): The project name.
+            folder (str): The prefix of the unique project folder created under ARC's Projects directory.
+            ts_guesses (list): The TSGuess object instances to assign to the TS species.
+
+        Returns:
+            Scheduler: The scheduler instance.
+        """
+        ts_spc = ARCSpecies(label=label, is_ts=True, multiplicity=1, charge=0, compute_thermo=False)
+        ts_spc.ts_guesses = ts_guesses
+        project_directory = self.make_project_directory(folder)
+        return Scheduler(project=project, ess_settings=self.ess_settings,
+                         species_list=[ts_spc],
+                         opt_level=Level(repr=default_levels_of_theory['opt']),
+                         freq_level=Level(repr=default_levels_of_theory['freq']),
+                         sp_level=Level(repr=default_levels_of_theory['sp']),
+                         ts_guess_level=Level(repr=default_levels_of_theory['ts_guesses']),
+                         project_directory=project_directory,
+                         testing=True,
+                         job_types=self.job_types1,
+                         )
+
+    def test_determine_most_likely_ts_conformer_credits_all_method_sources(self):
+        """Test that every method source of a successful TS guess is reported as a successful method."""
+        xyz_1 = str_to_xyz("""N       0.91779059    0.51946178    0.00000000
+        H       1.81402049    1.03819414    0.00000000
+        H       0.00000000    0.00000000    0.00000000
+        H       0.91779059    1.22790192    0.72426890""")
+        xyz_2 = str_to_xyz("""N       0.92779059    0.52946178    0.00000000
+        H       1.84402049    1.05819414    0.00000000
+        H       0.00000000    0.00000000    0.00000000
+        H       0.93779059    1.25790192    0.75426890""")
+        xyz_3 = str_to_xyz("""N       0.95779059    0.55946178    0.00000000
+        H       1.88402049    1.09819414    0.00000000
+        H       0.00000000    0.00000000    0.00000000
+        H       0.96779059    1.28790192    0.78426890""")
+        merged = TSGuess(index=0, method='heuristics', success=True, energy=100.0, xyz=xyz_1,
+                         execution_time='0:00:01')
+        merged.method_sources = ['heuristics', 'crest']
+        merged.opt_xyz = xyz_1
+        merged.imaginary_freqs = [-500.0]
+        sourceless = TSGuess(index=1, method='xtb_gsm', success=True, energy=120.0, xyz=xyz_2,
+                             execution_time='0:00:01')
+        sourceless.method_sources = None
+        sourceless.opt_xyz = xyz_2
+        sourceless.imaginary_freqs = [-400.0]
+        failed = TSGuess(index=2, method='AutoTST', success=False, xyz=xyz_3, execution_time='0:00:01')
+
+        label = 'TS_method_sources'
+        sched = self._make_ts_scheduler(label=label, project='test_ts_method_sources',
+                                        folder='arc_project_for_testing_delete_after_usage_method_sources',
+                                        ts_guesses=[merged, sourceless, failed])
+        sched.determine_most_likely_ts_conformer(label=label)
+
+        successful_methods = sched.species_dict[label].successful_methods
+        unsuccessful_methods = sched.species_dict[label].unsuccessful_methods
+        self.assertEqual(successful_methods, ['heuristics', 'crest', 'xtb_gsm'])
+        self.assertEqual(unsuccessful_methods, ['autotst'])
+        self.assertNotIn('crest', unsuccessful_methods)
+        self.assertNotIn('heuristics', unsuccessful_methods)
+        self.assertNotIn('xtb_gsm', unsuccessful_methods)
+
+    def test_determine_most_likely_ts_conformer_dedups_methods_case_insensitively(self):
+        """Test that a method credited under different letter cases is reported once and never as unsuccessful."""
+        xyz_1 = str_to_xyz("""N       0.91779059    0.51946178    0.00000000
+        H       1.81402049    1.03819414    0.00000000
+        H       0.00000000    0.00000000    0.00000000
+        H       0.91779059    1.22790192    0.72426890""")
+        xyz_2 = str_to_xyz("""N       0.92779059    0.52946178    0.00000000
+        H       1.84402049    1.05819414    0.00000000
+        H       0.00000000    0.00000000    0.00000000
+        H       0.93779059    1.25790192    0.75426890""")
+        upper = TSGuess(index=0, method='crest', success=True, energy=100.0, xyz=xyz_1,
+                        execution_time='0:00:01')
+        upper.method = 'CREST'
+        upper.opt_xyz = xyz_1
+        upper.imaginary_freqs = [-500.0]
+        lower = TSGuess(index=1, method='crest', success=True, energy=120.0, xyz=xyz_2,
+                        execution_time='0:00:01')
+        lower.opt_xyz = xyz_2
+        lower.imaginary_freqs = [-400.0]
+
+        label = 'TS_case_dedup'
+        sched = self._make_ts_scheduler(label=label, project='test_ts_case_dedup',
+                                        folder='arc_project_for_testing_delete_after_usage_case_dedup',
+                                        ts_guesses=[upper, lower])
+        sched.determine_most_likely_ts_conformer(label=label)
+
+        successful_methods = sched.species_dict[label].successful_methods
+        unsuccessful_methods = sched.species_dict[label].unsuccessful_methods
+        self.assertEqual(len(successful_methods), 1)
+        self.assertEqual(successful_methods[0].lower(), 'crest')
+        self.assertEqual(unsuccessful_methods, list())
+
     @patch('arc.scheduler.Scheduler.run_opt_job')
     def test_switch_ts_cleanup(self, mock_run_opt):
         """Test that switch_ts resets job_types, convergence, cleans up IRC species, and clears pending pipes."""
@@ -8322,6 +8445,33 @@ class StubJob(object):
             raise self.raises
 
 
+class SimulatedKill(BaseException):
+    """Stands for ARC being killed while it waits on a synchronous TS-search adapter."""
+
+
+class RestartableStubJob(StubJob):
+    """
+    A StubJob that saves as a TS-search job, so it can be restored from a restart file, and that
+    simulates ARC being killed while it executes when its adapter is named in ``killed_adapters``.
+    """
+
+    def __init__(self, job_type: str, job_adapter: str | None, tsg: int | None = None,
+                 killed_adapters: tuple = (), **kwargs):
+        super().__init__(job_type=job_type, job_adapter=job_adapter)
+        self.tsg = tsg
+        self.killed = job_adapter in killed_adapters
+
+    def as_dict(self) -> dict:
+        """Return a dictionary representation of the job, used when saving the restart file."""
+        return {'job_type': self.job_type, 'job_adapter': self.job_adapter, 'job_name': f'tsg{self.tsg}',
+                'tsg': self.tsg}
+
+    def execute(self) -> None:
+        """Execute the job, raising SimulatedKill if ARC is to be killed while it runs."""
+        if self.killed:
+            raise SimulatedKill(f'ARC was killed while the {self.job_adapter} adapter ran.')
+
+
 class TestSpawnTsJobsAdmission(unittest.TestCase):
     """
     Contains unit tests for the TS adapter admission logic of Scheduler.spawn_ts_jobs().
@@ -8332,16 +8482,13 @@ class TestSpawnTsJobsAdmission(unittest.TestCase):
         A method that is run before all unit tests in this class.
         """
         cls.ess_settings = {'gaussian': ['server1']}
-        cls.projects = [f'arc_project_for_testing_delete_after_usage_tsg_{i}' for i in range(1, 27)] \
-            + [f'arc_project_for_testing_delete_after_usage_tsg_save_{i}' for i in range(1, 3)]
 
-    @classmethod
-    def tearDownClass(cls):
+    def setUp(self):
         """
-        A method that is run after all unit tests in this class, deleting the project directories.
+        A method that is run before each unit test, giving it its own temporary root for project directories.
         """
-        for project in cls.projects:
-            shutil.rmtree(os.path.join(ARC_PATH, 'Projects', project), ignore_errors=True)
+        self.projects_root = tempfile.mkdtemp(prefix='arc_tsg_admission_')
+        self.addCleanup(shutil.rmtree, self.projects_root, ignore_errors=True)
 
     def test_spawn_ts_jobs_unknown_family_admission_predicate(self):
         """Test the admission predicate for TS adapters of reactions with an unknown family."""
@@ -8425,7 +8572,7 @@ class TestSpawnTsJobsAdmission(unittest.TestCase):
                           ess_settings=self.ess_settings,
                           species_list=r_species + p_species,
                           rxn_list=[rxn],
-                          project_directory=os.path.join(ARC_PATH, 'Projects', project),
+                          project_directory=os.path.join(self.projects_root, project),
                           ts_adapters=ts_adapters,
                           job_types=initialize_job_types(),
                           conformer_opt_level=Level(repr=default_levels_of_theory['conformer']),
@@ -8475,7 +8622,7 @@ class TestSpawnTsJobsAdmission(unittest.TestCase):
         """Test that an identity reaction pinned to a family is warned about before its first TS search job,
         when no adapter reads its product dicts"""
         sched, rxn, spawned = self.setup_hocho_scheduler(ts_adapters=['kinbot'],
-                                                         project='arc_project_for_testing_delete_after_usage_tsg_26',
+                                                         project='arc_project_for_testing_delete_after_usage_tsg_13',
                                                          r_species=[ARCSpecies(label='R', smiles='[CH2]CCC')],
                                                          p_species=[ARCSpecies(label='P', smiles='[CH2]CCC')],
                                                          family='intra_H_migration')
@@ -8536,6 +8683,74 @@ class TestSpawnTsJobsAdmission(unittest.TestCase):
         self.assertEqual(sched.running_jobs[rxn.ts_label], ['tsg0'])
         self.assertEqual(list(sched.job_dict[rxn.ts_label]['tsg'].keys()), [0])
         self.assertEqual(sched.job_dict[rxn.ts_label]['tsg'][0].job_adapter, 'linear')
+
+    def test_a_restart_runs_the_ts_adapters_a_killed_session_never_delivered(self):
+        """Killing ARC while it waits on an incore TS adapter must not cost that adapter or the ones after it.
+
+        The first session launches 'linear', then is killed while 'kinbot' executes. The restart file it
+        left behind is read into a second session, which must launch 'kinbot' and 'rits' but not 'linear',
+        whose job it restored, and must number the new jobs after the restored one.
+        """
+        project_directory = tempfile.mkdtemp(prefix='arc_tsg_restart_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        ts_adapters = ['linear', 'kinbot', 'rits']
+        spawned = list()
+
+        def make_session(restart_dict, ts_species, killed_adapters):
+            """Build a scheduler over HOCHO <=> H2O + CO whose job factory hands back RestartableStubJob."""
+            r_species = [ARCSpecies(label='HOCHO', smiles='OC=O')]
+            p_species = [ARCSpecies(label='H2O', smiles='O'), ARCSpecies(label='CO', smiles='[C-]#[O+]')]
+            for spc in r_species + p_species:
+                spc.final_xyz = spc.get_xyz()
+            rxn = ARCReaction(r_species=r_species, p_species=p_species)
+            rxn.ts_label = 'TS_restart'
+
+            def stub_job_factory(job_type, job_adapter=None, tsg=None, **kwargs):
+                """Record the job being created and hand back a RestartableStubJob."""
+                spawned.append((job_adapter, tsg))
+                return RestartableStubJob(job_type=job_type, job_adapter=job_adapter, tsg=tsg,
+                                          killed_adapters=killed_adapters)
+
+            patcher = patch('arc.scheduler.job_factory', new=stub_job_factory)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+            sched = Scheduler(project='tsg_restart',
+                              ess_settings=self.ess_settings,
+                              species_list=r_species + p_species + ([ts_species] if ts_species else []),
+                              rxn_list=[rxn],
+                              restart_dict=restart_dict,
+                              project_directory=project_directory,
+                              ts_adapters=ts_adapters,
+                              job_types=initialize_job_types(),
+                              conformer_opt_level=Level(repr=default_levels_of_theory['conformer']),
+                              opt_level=Level(repr=default_levels_of_theory['opt']),
+                              testing=True,
+                              )
+            return sched, rxn
+
+        sched_1, rxn_1 = make_session(restart_dict=dict(), ts_species=None, killed_adapters=('kinbot',))
+        with self.assertRaises(SimulatedKill):
+            sched_1.spawn_ts_jobs()
+        self.assertEqual(spawned, [('linear', 0), ('kinbot', 1)])
+
+        restart_dict = read_yaml_file(os.path.join(project_directory, 'restart.yml'))
+        ts_dict = [spc for spc in restart_dict['species'] if spc['label'] == 'TS_restart'][0]
+        self.assertFalse(ts_dict.get('tsg_spawned', False))
+        self.assertEqual([job['job_adapter'] for job in restart_dict['running_jobs']['TS_restart']], ['linear'])
+
+        spawned.clear()
+        sched_2, rxn_2 = make_session(restart_dict=restart_dict, ts_species=ARCSpecies(species_dict=ts_dict),
+                                      killed_adapters=())
+        self.assertEqual(spawned, [('linear', 0)])
+        sched_2.spawn_ts_jobs()
+        self.assertEqual(spawned, [('linear', 0), ('kinbot', 1), ('rits', 2)])
+        self.assertTrue(rxn_2.ts_species.tsg_spawned)
+        self.assertEqual(sorted(sched_2.running_jobs['TS_restart']), ['tsg0', 'tsg1', 'tsg2'])
+        self.assertEqual({index: job.job_adapter for index, job in sched_2.job_dict['TS_restart']['tsg'].items()},
+                         {0: 'linear', 1: 'kinbot', 2: 'rits'})
+        restart_dict = read_yaml_file(os.path.join(project_directory, 'restart.yml'))
+        ts_dict = [spc for spc in restart_dict['species'] if spc['label'] == 'TS_restart'][0]
+        self.assertTrue(ts_dict['tsg_spawned'])
 
     def test_spawn_ts_jobs_warns_when_every_eligible_adapter_is_unavailable(self):
         """Test that a reaction whose every eligible adapter is uninstalled is reported, and leaves no state."""
@@ -8713,7 +8928,6 @@ class TestSpawnTsJobsAdmission(unittest.TestCase):
                 sched, spawned = self.setup_absent_engine_scheduler(
                     rxns=[rxn], ts_adapters=[adapter, engine_free],
                     project=f'arc_project_for_testing_delete_after_usage_tsg_6_{i}')
-                self.projects.append(f'arc_project_for_testing_delete_after_usage_tsg_6_{i}')
                 with self.assertLogs('arc', level='WARNING') as captured:
                     sched.spawn_ts_jobs()
                 self.assertEqual(len(captured.records), 1, msg=[r.getMessage() for r in captured.records])
@@ -8879,7 +9093,7 @@ class TestSpawnTsJobsAdmission(unittest.TestCase):
         configured = ['gcn', 'xtb_gsm', 'orca_neb', 'goflow', 'rits', 'linear']
         with patch('arc.scheduler.ts_adapter_unavailable_reason', return_value=None):
             sched, rxn, spawned = self.setup_hocho_scheduler(
-                ts_adapters=configured, project='arc_project_for_testing_delete_after_usage_tsg_25',
+                ts_adapters=configured, project='arc_project_for_testing_delete_after_usage_tsg_12',
                 r_species=[ARCSpecies(label='R', smiles='C=CCC(C)C=C')],
                 p_species=[ARCSpecies(label='P', smiles='CC=CCCC=C')])
             self.assertEqual(rxn.family, '6_membered_central_C-C_shift')
@@ -8926,7 +9140,7 @@ class TestSpawnTsJobsAdmission(unittest.TestCase):
                           ess_settings=self.ess_settings,
                           species_list=species,
                           rxn_list=[rxn_1, rxn_2],
-                          project_directory=os.path.join(ARC_PATH, 'Projects', project),
+                          project_directory=os.path.join(self.projects_root, project),
                           ts_adapters=ts_adapters or ['kinbot', 'linear'],
                           job_types=initialize_job_types(),
                           conformer_opt_level=Level(repr=default_levels_of_theory['conformer']),
@@ -9857,8 +10071,10 @@ H       1.27889520   -0.81548721   -0.22940984"""
 
     def test_a_semicolon_list_that_ends_with_the_queue_command_is_not_warned_about(self):
         """
-        A ``;`` list whose last command is the queue command is not warned about, whatever runs before it. A ``|`` or ``;`` inside quotes is part of an argument, not a pipe or a
-        list. A list that ends with another command, a pipe, and an OR-list are still warned about.
+        A ``;`` list whose last command is the queue command, also run through ``timeout``, ``env`` or ``ssh``, is not
+        warned about, whatever runs before it. A ``|`` or ``;`` inside quotes is part of an argument, not a pipe or a
+        list. A list that ends with another command, a pipe, and an OR-list are still warned about, also after a
+        ``#`` inside a word.
         """
         for command, warns in ((settings['check_status_command']['OGE'], False),
                                ('export SGE_ROOT=/opt/sge; /opt/sge/bin/lx24-amd64/qstat -u $USER', False),
@@ -9875,7 +10091,18 @@ H       1.27889520   -0.81548721   -0.22940984"""
                                ('module load slurm; squeue -u $USER; true', True),
                                ('squeue -u $USER || true', True),
                                ('squeue -u $USER || echo', True),
-                               ("squeue -u $USER -o '%i|%t' | tail -n +2", True)):
+                               ("squeue -u $USER -o '%i|%t' | tail -n +2", True),
+                               ("squeue -h -u $USER -o %i#%t | awk -F# '{print $1}'", True),
+                               ('squeue -u $USER -o %i#%t || true', True),
+                               ('squeue -u $USER -o %i#%t; true', True),
+                               ('module load slurm; timeout 60 squeue -u $USER', False),
+                               ('module load slurm; timeout -s KILL 60 squeue -u $USER', False),
+                               ('module load slurm; env SLURM_CONF=/x squeue -u $USER', False),
+                               ('module load slurm; ssh login1 squeue -u $USER', False),
+                               ('module load slurm; ssh -p 2222 login1 squeue -u $USER', False),
+                               ("module load slurm; ssh login1 'squeue -u $USER'", False),
+                               ('module load slurm; timeout 60 true', True),
+                               ('module load slurm; ssh login1 true', True)):
             with self.subTest(command=command), \
                     patch.dict(settings['check_status_command'], {'OGE': command}), \
                     self.assertLogs('arc', level='WARNING') as logs:
@@ -9883,6 +10110,29 @@ H       1.27889520   -0.81548721   -0.22940984"""
                 logging.getLogger('arc').warning('sentinel')
             warned = [line for line in logs.output if 'check_status_command' in line]
             self.assertEqual(len(warned), int(warns), warned)
+
+    def test_ssh_remote_queue_lists_preserve_or_hide_status(self):
+        """Queue warnings inspect the shell command executed remotely by SSH."""
+        cases = [("ssh login1 'squeue -u $USER; true'", True),
+                 ("ssh login1 'squeue -u $USER || true'", True),
+                 ("ssh login1 'squeue -u $USER && echo ok'", False),
+                 ("ssh login1 'module load slurm && squeue -u $USER'", False),
+                 ("ssh login1 'module load slurm; squeue -u $USER'", False),
+                 ("ssh login1 'module load slurm; squeue -u $USER && true'", False),
+                 ("ssh login1 'module load slurm; timeout 60 squeue -u $USER;'", False),
+                 ("ssh login1 'squeue -u $USER | tail -n +2'", True),
+                 ('ssh login1 "squeue -o \'%i;%t\'"', False),
+                 ('ssh login1 "squeue -o \'%i|%t\'"', False)]
+        for prefix in ('', 'module load slurm; '):
+            for remote, warns in cases:
+                command = prefix + remote
+                with self.subTest(command=command):
+                    with patch.dict(settings['check_status_command'], {'OGE': command}), \
+                            self.assertLogs('arc', level='WARNING') as logs:
+                        self._scheduler()
+                        logging.getLogger('arc').warning('sentinel')
+                    warned = [line for line in logs.output if 'check_status_command' in line]
+                    self.assertEqual(len(warned), int(warns), warned)
 
     def test_before_the_bound_the_jobs_are_held(self):
         sched = self._scheduler()
@@ -12667,6 +12917,280 @@ class TestChangeConformerReopt(unittest.TestCase):
         self.assertIsNone(sched.output['TS_cc']['conformer_verified'])
         self.assertEqual(sched.output['TS_cc']['conformer_verified_cause'], '')
         self.assertIn('old guess cause.', sched.output['TS_cc']['warnings'])
+
+
+class TestSpawnTsJobsCrestQueueJob(unittest.TestCase):
+    """
+    Contains unit tests for CREST as a Scheduler-tracked queue TS-search job.
+
+    The real job factory builds the CREST adapter, with the seed builder, the engine check and the
+    queue submission replaced, so that the Scheduler's bookkeeping is the real one.
+    """
+
+    def setUp(self):
+        """Give each test its own project root, a local PBS server and a CH4 + OH reaction ready for a TS search."""
+        self.projects_root = tempfile.mkdtemp(prefix='arc_tsg_crest_')
+        self.addCleanup(shutil.rmtree, self.projects_root, ignore_errors=True)
+        local_server = {'cluster_soft': 'PBS', 'un': 'tester', 'cpus': 8, 'memory': 64, 'queues': {'testq': '24:00:00'}}
+        servers = {'local': local_server}
+        submit_filenames = {'PBS': 'submit.sh', 'HTCondor': 'submit.sub'}
+        for target, value in (('arc.job.adapters.ts.crest.SERVERS', servers),
+                              ('arc.job.adapters.ts.crest.CREST_PATH', '/usr/bin/crest'),
+                              ('arc.job.adapters.ts.crest.CREST_ENV_PATH', ''),
+                              ('arc.job.adapters.ts.crest.settings', {'submit_filenames': submit_filenames}),
+                              ('arc.job.adapters.ts.crest.submit_scripts', {'local': dict()}),
+                              ('arc.job.adapter.servers', servers),
+                              ('arc.job.adapter.submit_filenames', submit_filenames),
+                              ('arc.job.adapters.ts.crest.engine_unavailable_reason', lambda: None),
+                              ('arc.job.adapters.ts.crest.get_ts_seeds', lambda **kwargs: [CREST_TEST_SEED]),
+                              ('arc.job.adapters.ts.crest.get_backup_ts_seeds', lambda *args, **kwargs: []),
+                              ):
+            patcher = patch(target, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        patcher = patch.dict('arc.job.adapters.ts.availability.ENGINE_REASON_FUNCTIONS', {'crest': lambda: None})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.submit_job_patcher = patch('arc.job.adapter.submit_job', return_value=('running', '4242'))
+        self.submit_job = self.submit_job_patcher.start()
+        self.addCleanup(self.submit_job_patcher.stop)
+        real_job_factory = job_factory
+        patcher = patch('arc.scheduler.job_factory', new=lambda **kwargs: real_job_factory(testing=True, **kwargs))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def make_session(self, restart_dict=None, ts_species=None, autotst_guess=False):
+        """
+        Build a Scheduler over CH4 + OH <=> CH3 + H2O whose only TS adapter is CREST.
+
+        Args:
+            restart_dict (dict, optional): The restart dictionary of an earlier session.
+            ts_species (ARCSpecies, optional): The TS species of the earlier session.
+            autotst_guess (bool, optional): Whether the TS species already holds a successful guess of another
+                                            adapter, which would let its conformer jobs start.
+
+        Returns:
+            tuple: The Scheduler and its ARCReaction.
+        """
+        r_species = [ARCSpecies(label='CH4', smiles='C'), ARCSpecies(label='OH', smiles='[OH]')]
+        p_species = [ARCSpecies(label='CH3', smiles='[CH3]'), ARCSpecies(label='H2O', smiles='O')]
+        for spc in r_species + p_species:
+            spc.final_xyz = spc.get_xyz()
+        rxn = ARCReaction(r_species=r_species, p_species=p_species)
+        rxn.ts_label = 'TS_crest'
+        rxn.ts_species = ts_species
+        sched = Scheduler(project='crest_queue',
+                          ess_settings={'gaussian': ['server1']},
+                          species_list=r_species + p_species + ([ts_species] if ts_species else []),
+                          rxn_list=[rxn],
+                          restart_dict=restart_dict if restart_dict is not None else dict(),
+                          project_directory=os.path.join(self.projects_root, 'crest_queue'),
+                          ts_adapters=['crest'],
+                          job_types=initialize_job_types(),
+                          conformer_opt_level=Level(repr=default_levels_of_theory['conformer']),
+                          opt_level=Level(repr=default_levels_of_theory['opt']),
+                          testing=True,
+                          )
+        if autotst_guess:
+            rxn.ts_species.append_ts_guess(TSGuess(method='autotst', success=True, family='H_Abstraction',
+                                                   xyz=CREST_TEST_SEED['xyz']))
+        return sched, rxn
+
+    def spawn(self, sched):
+        """Run spawn_ts_jobs() asserting that nothing waits for the queue or polls it."""
+        with patch('time.sleep', side_effect=AssertionError('The Scheduler slept while spawning.')), \
+                patch('arc.job.adapter.check_job_status', side_effect=AssertionError('The queue was polled.')), \
+                patch('arc.job.local.check_job_status', side_effect=AssertionError('The queue was polled.')):
+            sched.spawn_ts_jobs()
+
+    def test_spawn_ts_jobs_registers_crest_as_a_running_queue_tsg_job(self):
+        """CREST is one tracked queue job per reaction, saved in the restart file, and nothing waits for it."""
+        sched, rxn = self.make_session()
+        self.spawn(sched)
+
+        self.submit_job.assert_called_once()
+        self.assertEqual(sched.running_jobs[rxn.ts_label], ['tsg0'])
+        job = sched.job_dict[rxn.ts_label]['tsg'][0]
+        self.assertEqual(job.job_adapter, 'crest')
+        self.assertEqual(job.execution_type, 'queue')
+        self.assertEqual(job.job_id, '4242')
+        self.assertTrue(rxn.ts_species.tsg_spawned)
+        self.assertEqual(rxn.ts_species.ts_guesses, list())
+
+        restart_dict = read_yaml_file(os.path.join(sched.project_directory, 'restart.yml'))
+        saved_jobs = restart_dict['running_jobs'][rxn.ts_label]
+        self.assertEqual([(saved['job_adapter'], saved['execution_type'], saved['job_id'], saved['tsg'])
+                          for saved in saved_jobs], [('crest', 'queue', '4242', 0)])
+        saved_ts = [spc for spc in restart_dict['species'] if spc['label'] == rxn.ts_label][0]
+        self.assertTrue(saved_ts['tsg_spawned'])
+
+    def test_a_completed_crest_job_is_ingested_then_ts_conformers_spawn(self):
+        """When the queue reports the job done, its guesses are saved to the restart file and conformers start."""
+        sched, rxn = self.make_session(autotst_guess=True)
+        self.spawn(sched)
+        job = sched.job_dict[rxn.ts_label]['tsg'][0]
+        crest_best_path = os.path.join(job.local_path, 'crest_0', 'crest_best.xyz')
+        with open(crest_best_path, 'w') as f:
+            f.write(f"7\nCREST geometry\n{xyz_to_str(CREST_TEST_RESULT_XYZ)}\n")
+
+        with patch.object(Scheduler, 'run_ts_conformer_jobs') as mock_run_ts_conformer_jobs, \
+                patch.object(Scheduler, 'spawn_ts_jobs'), \
+                patch.object(Scheduler, 'generate_final_ts_guess_report'), \
+                patch.object(Scheduler, 'check_all_done',
+                             side_effect=lambda label: sched.running_jobs.pop(label, None)), \
+                patch('arc.scheduler.check_running_jobs_ids', return_value=list()), \
+                patch.object(type(job), '_check_job_server_status', return_value='done'):
+            sched.schedule_jobs()
+
+        mock_run_ts_conformer_jobs.assert_called_once_with(label=rxn.ts_label)
+        self.assertEqual([tsg.method for tsg in rxn.ts_species.ts_guesses], ['autotst'])
+        merged = rxn.ts_species.ts_guesses[0]
+        self.assertIn('crest', merged.method_sources)
+        self.assertEqual(merged.method_source_paths['crest'], crest_best_path)
+        restart_dict = read_yaml_file(os.path.join(sched.project_directory, 'restart.yml'))
+        saved_ts = [spc for spc in restart_dict['species'] if spc['label'] == rxn.ts_label][0]
+        self.assertEqual(saved_ts['ts_guesses'][0]['method_sources'], ['autotst', 'crest'])
+
+    def test_ts_conformers_wait_for_a_running_crest_job(self):
+        """A TS whose CREST job is still queued does not start conformer jobs for the guesses it already has."""
+        sched, rxn = self.make_session(autotst_guess=True)
+        self.spawn(sched)
+        with patch.object(Scheduler, 'run_ts_conformer_jobs') as mock_run_ts_conformer_jobs:
+            sched.run_conformer_jobs(labels=[rxn.ts_label])
+        mock_run_ts_conformer_jobs.assert_not_called()
+        self.assertFalse(rxn.ts_species.ts_conf_spawned)
+
+    def restart_with_a_running_crest_job(self):
+        """
+        Submit a CREST job in one session and restart from the restart file it saved.
+
+        Returns:
+            tuple: The job of the first session, the restarted Scheduler, its reaction, and the modification times
+                   of the files of the job directory as they were before the restart.
+        """
+        sched_1, rxn_1 = self.make_session(autotst_guess=True)
+        self.spawn(sched_1)
+        job_1 = sched_1.job_dict[rxn_1.ts_label]['tsg'][0]
+        crest_best_path = os.path.join(job_1.local_path, 'crest_0', 'crest_best.xyz')
+        with open(crest_best_path, 'w') as f:
+            f.write('sentinel\n')
+        before = {os.path.join(root, name): os.stat(os.path.join(root, name)).st_mtime_ns
+                  for root, _, names in os.walk(job_1.local_path) for name in names}
+
+        restart_dict = read_yaml_file(os.path.join(sched_1.project_directory, 'restart.yml'))
+        ts_dict = [spc for spc in restart_dict['species'] if spc['label'] == rxn_1.ts_label][0]
+        self.submit_job.reset_mock()
+        sched_2, rxn_2 = self.make_session(restart_dict=restart_dict, ts_species=ARCSpecies(species_dict=ts_dict))
+        return job_1, sched_2, rxn_2, before
+
+    def test_restart_restores_a_running_crest_job_and_defers_ts_conformers(self):
+        """A restart tracks the saved CREST job instead of relaunching it, and waits for it before conformers."""
+        job_1, sched_2, rxn_2, before = self.restart_with_a_running_crest_job()
+
+        job_2 = sched_2.job_dict[rxn_2.ts_label]['tsg'][0]
+        self.assertEqual(type(job_2).__name__, 'CrestAdapter')
+        self.assertEqual(job_2.job_id, '4242')
+        self.assertEqual(job_2.local_path, job_1.local_path)
+        self.assertEqual(sched_2.running_jobs[rxn_2.ts_label], ['tsg0'])
+        self.spawn(sched_2)
+        with patch.object(Scheduler, 'run_ts_conformer_jobs') as mock_run_ts_conformer_jobs:
+            sched_2.run_conformer_jobs(labels=[rxn_2.ts_label])
+        mock_run_ts_conformer_jobs.assert_not_called()
+        self.submit_job.assert_not_called()
+        self.assertEqual(list(sched_2.job_dict[rxn_2.ts_label]['tsg'].keys()), [0])
+        after = {os.path.join(root, name): os.stat(os.path.join(root, name)).st_mtime_ns
+                 for root, _, names in os.walk(job_1.local_path) for name in names}
+        self.assertEqual(after, before)
+
+    def test_a_restored_crest_job_is_polled_on_the_first_pass_and_left_alone_while_queued(self):
+        """The server of a restored job is polled, so a job still in the queue is neither ended nor resubmitted."""
+        job_1, sched, rxn, before = self.restart_with_a_running_crest_job()
+        self.assertEqual(sched.servers, ['local'])
+
+        class StopPolling(Exception):
+            """Raised in place of the Scheduler's wait between two passes."""
+
+        with patch.object(Scheduler, 'end_job', side_effect=AssertionError('The running CREST job was ended.')), \
+                patch.object(Scheduler, 'run_ts_conformer_jobs') as mock_run_ts_conformer_jobs, \
+                patch('arc.scheduler.check_running_jobs_ids', return_value=['4242']), \
+                patch('time.sleep', side_effect=StopPolling):
+            with self.assertRaises(StopPolling):
+                sched.schedule_jobs()
+            self.assertEqual(sched.server_job_ids, ['4242'])
+        mock_run_ts_conformer_jobs.assert_not_called()
+        self.submit_job.assert_not_called()
+        self.assertEqual(sched.running_jobs[rxn.ts_label], ['tsg0'])
+        self.assertEqual(list(sched.job_dict[rxn.ts_label]['tsg'].keys()), [0])
+        after = {os.path.join(root, name): os.stat(os.path.join(root, name)).st_mtime_ns
+                 for root, _, names in os.walk(job_1.local_path) for name in names}
+        self.assertEqual(after, before)
+
+    def test_a_restored_crest_job_that_left_the_queue_is_ingested_without_resubmission(self):
+        """A restored job the queue no longer lists is ingested, and its guesses are merged."""
+        job_1, sched, rxn, _ = self.restart_with_a_running_crest_job()
+        crest_best_path = os.path.join(job_1.local_path, 'crest_0', 'crest_best.xyz')
+        with open(crest_best_path, 'w') as f:
+            f.write(f"7\nCREST geometry\n{xyz_to_str(CREST_TEST_RESULT_XYZ)}\n")
+
+        with patch.object(Scheduler, 'run_ts_conformer_jobs') as mock_run_ts_conformer_jobs, \
+                patch.object(Scheduler, 'generate_final_ts_guess_report'), \
+                patch.object(Scheduler, 'check_all_done',
+                             side_effect=lambda label: sched.running_jobs.pop(label, None)), \
+                patch('arc.scheduler.check_running_jobs_ids', return_value=list()), \
+                patch.object(type(sched.job_dict[rxn.ts_label]['tsg'][0]), '_check_job_server_status',
+                             return_value='done'):
+            sched.schedule_jobs()
+
+        self.submit_job.assert_not_called()
+        mock_run_ts_conformer_jobs.assert_called_once_with(label=rxn.ts_label)
+        self.assertIn('crest', rxn.ts_species.ts_guesses[0].method_sources)
+
+    def test_an_unavailable_crest_is_rolled_back(self):
+        """A CREST that cannot run costs that adapter for the reaction and leaves no tracked job."""
+        sched, rxn = self.make_session()
+        with patch('arc.job.adapters.ts.crest.engine_unavailable_reason', lambda: 'no crest was found'), \
+                self.assertLogs('arc', level='ERROR') as captured:
+            self.spawn(sched)
+        self.submit_job.assert_not_called()
+        self.assertEqual(rxn.ts_species.unsuccessful_methods, list())
+        self.assertEqual(list(rxn.ts_species.skipped_methods), ['crest'])
+        self.assertEqual(sched.running_jobs.get(rxn.ts_label, list()), list())
+        self.assertEqual(sched.job_dict[rxn.ts_label].get('tsg', dict()), dict())
+        self.assertTrue(any('no crest was found' in record.getMessage() for record in captured.records))
+
+    def test_a_crest_without_a_local_server_is_reported_as_a_dependency_error(self):
+        """With no local server the adapter fails on its engine check, not on an upload to a server named None."""
+        sched, rxn = self.make_session()
+        patcher = patch('arc.scheduler.job_factory', new=job_factory)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        for target, value in (('arc.job.adapters.ts.crest.SERVERS', dict()),
+                              ('arc.job.adapters.ts.crest.engine_unavailable_reason', crest_engine_unavailable_reason),
+                              ):
+            patcher = patch(target, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        with patch('arc.job.adapter.borrow_ssh_client', side_effect=AssertionError('An SSH client was borrowed.')), \
+                self.assertLogs('arc', level='ERROR') as captured:
+            self.spawn(sched)
+        self.submit_job.assert_not_called()
+        self.assertEqual(rxn.ts_species.unsuccessful_methods, list())
+        self.assertEqual(list(rxn.ts_species.skipped_methods), ['crest'])
+        self.assertEqual(rxn.ts_species.ts_adapter_failures, list())
+        self.assertTrue(any('is not available' in message and "no 'local' server" in message
+                            for message in captured.output), msg=captured.output)
+        self.assertEqual(sched.job_dict[rxn.ts_label].get('tsg', dict()), dict())
+
+    def test_a_submission_that_returns_no_job_id_is_rolled_back(self):
+        """A qsub that reports an error and no job id leaves no tracked job, so the job is never submitted twice."""
+        self.submit_job.return_value = ('errored', '')
+        sched, rxn = self.make_session()
+        with self.assertLogs('arc', level='ERROR'):
+            self.spawn(sched)
+        self.submit_job.assert_called_once()
+        self.assertEqual(rxn.ts_species.unsuccessful_methods, ['crest'])
+        self.assertEqual(sched.running_jobs.get(rxn.ts_label, list()), list())
+        self.assertEqual(sched.job_dict[rxn.ts_label].get('tsg', dict()), dict())
 
 
 if __name__ == '__main__':

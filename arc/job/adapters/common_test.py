@@ -786,7 +786,7 @@ class TestAdapterTables(unittest.TestCase):
         self.assertEqual(len(union), len(set(union)))
         for adapter in ['autotst', 'gcn', 'kinbot', 'xtb_gsm', 'orca_neb', 'goflow', 'rits']:
             self.assertIn(adapter, union)
-        self.assertNotIn('crest', union)
+        self.assertIn('crest', union)
         for adapter in common.ts_adapters_for_unknown_unimolecular:
             self.assertIn(adapter, union)
         family_map = {'fam_a': ['zz_new', 'linear', 'aa_new'], 'fam_b': ['heuristics', 'unregistered']}
