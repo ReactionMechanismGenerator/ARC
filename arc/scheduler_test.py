@@ -1430,6 +1430,32 @@ H       1.27889520   -0.81548721   -0.12940984"""
             sched.troubleshoot_conformer_isomorphism(label=label)
         self.assertEqual(run_job.call_count, 2)
 
+    def test_restart_of_an_exhausted_species_spawns_no_opt(self):
+        """A restart of an exhausted species with no geometry submits nothing and logs the exhaustion once."""
+        label = 'methylamine'
+        for composite in (None, 'cbs-qb3'):
+            with self.subTest(composite=composite):
+                sched = self._restarted_scheduler_with_non_isomorphic_conformers(
+                    conformers_note=CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED)
+                sched.composite_method = composite
+                self.assertIsNone(sched.species_dict[label].initial_xyz)
+                with patch.object(Scheduler, 'determine_most_stable_conformer',
+                                  wraps=sched.determine_most_stable_conformer) as determine, \
+                        patch.object(Scheduler, 'spawn_ts_jobs'), \
+                        patch.object(Scheduler, 'run_job') as submitted, \
+                        patch.object(Scheduler, 'run_opt_job') as opt, \
+                        patch.object(Scheduler, 'run_composite_job') as composite_job, \
+                        self.assertLogs('arc', level='ERROR') as logs:
+                    sched.schedule_jobs()
+                determine.assert_called_once_with(label)
+                submitted.assert_not_called()
+                opt.assert_not_called()
+                composite_job.assert_not_called()
+                self.assertIsNone(sched.species_dict[label].initial_xyz)
+                self.assertEqual(sum('already attempted all built-in conformer isomorphism troubleshoot methods'
+                                     in line for line in logs.output), 1)
+                self.assertEqual(sched.output[label]['conformers'].count(CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED), 1)
+
     def test_restored_conformer_finishing_triggers_one_decision(self):
         """
         The guards leave a species restored during a troubleshooting respawn to the main loop: nothing is
