@@ -71,7 +71,7 @@ ts_adapters_by_rmg_family = {'1+2_Cycloaddition': ['kinbot', 'goflow', 'rits', '
                              'Diels_alder_addition': ['kinbot', 'goflow', 'rits', 'linear'],
                              'Diels_alder_addition_Aromatic': ['goflow', 'rits', 'linear'],
                              'HO2_Elimination_from_PeroxyRadical': ['kinbot', 'goflow', 'rits', 'linear'],
-                             'H_Abstraction': ['heuristics', 'autotst'],
+                             'H_Abstraction': ['heuristics', 'autotst', 'crest'],
                              'Intra_2+2_cycloaddition_Cd': ['gcn', 'xtb_gsm', 'orca_neb', 'goflow', 'rits', 'linear'],
                              'Intra_5_membered_conjugated_C=C_C=C_addition': ['gcn', 'xtb_gsm', 'orca_neb', 'goflow', 'rits', 'linear'],
                              'Intra_Diels_alder_monocyclic': ['gcn', 'kinbot', 'xtb_gsm', 'orca_neb', 'goflow', 'rits', 'linear'],
@@ -116,9 +116,10 @@ all_families_ts_adapters = []
 # family. These adapters must tolerate rxn.family being None or unknown.
 ts_adapters_for_unknown_unimolecular = ['goflow', 'rits', 'linear']
 
-opt_in_ts_adapters = ('rits',)
+opt_in_ts_adapters = ('rits', 'crest')
 
 ts_adapter_install_targets = {'autotst': ('install-autotst',),
+                              'crest': ('install-crest',),
                               'gcn': ('install-gcn', 'install-gcn-cpu'),
                               'goflow': ('install-goflow',),
                               'kinbot': ('install-kinbot',),

@@ -10302,6 +10302,9 @@ class TestSpawnTsJobsCrestQueueJob(unittest.TestCase):
             patcher = patch(target, value)
             patcher.start()
             self.addCleanup(patcher.stop)
+        patcher = patch.dict('arc.job.adapters.ts.availability.ENGINE_REASON_FUNCTIONS', {'crest': lambda: None})
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.submit_job_patcher = patch('arc.job.adapter.submit_job', return_value=('running', '4242'))
         self.submit_job = self.submit_job_patcher.start()
         self.addCleanup(self.submit_job_patcher.stop)
@@ -10503,7 +10506,8 @@ class TestSpawnTsJobsCrestQueueJob(unittest.TestCase):
                 self.assertLogs('arc', level='ERROR') as captured:
             self.spawn(sched)
         self.submit_job.assert_not_called()
-        self.assertEqual(rxn.ts_species.unsuccessful_methods, ['crest'])
+        self.assertEqual(rxn.ts_species.unsuccessful_methods, list())
+        self.assertEqual(list(rxn.ts_species.skipped_methods), ['crest'])
         self.assertEqual(sched.running_jobs.get(rxn.ts_label, list()), list())
         self.assertEqual(sched.job_dict[rxn.ts_label].get('tsg', dict()), dict())
         self.assertTrue(any('no crest was found' in record.getMessage() for record in captured.records))
@@ -10524,7 +10528,8 @@ class TestSpawnTsJobsCrestQueueJob(unittest.TestCase):
                 self.assertLogs('arc', level='ERROR') as captured:
             self.spawn(sched)
         self.submit_job.assert_not_called()
-        self.assertEqual(rxn.ts_species.unsuccessful_methods, ['crest'])
+        self.assertEqual(rxn.ts_species.unsuccessful_methods, list())
+        self.assertEqual(list(rxn.ts_species.skipped_methods), ['crest'])
         self.assertEqual(rxn.ts_species.ts_adapter_failures, list())
         self.assertTrue(any('is not available' in message and "no 'local' server" in message
                             for message in captured.output), msg=captured.output)
