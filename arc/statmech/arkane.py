@@ -742,10 +742,12 @@ def _get_aromatic_bonds(mol: Molecule) -> set[frozenset[int]]:
 
 def _get_rigid_bonds(mol: Molecule) -> set[frozenset[int]]:
     """
-    Get non-single or aromatic bonds across resonance forms that preserve atomic charges and lone pairs.
+    Get non-single or aromatic bonds across the least charge-separated, non-expanded-octet resonance forms.
 
-    This includes delocalized pi radicals without treating lone-pair donation or hypervalent forms as
-    additional rigid bonds in saturated heterocycles.
+    Select forms independently of the stored form, including it in the generated set. Discard forms with
+    expanded octets if any non-expanded-octet forms exist, then minimize the sum of absolute atomic charges.
+    This includes delocalized pi radicals without adding rigid bonds from charge-separated lone-pair donation
+    or hypervalent resonance forms of saturated heterocycles. If generation fails, use the stored form alone.
 
     Args:
         mol (Molecule): The molecule.
@@ -753,10 +755,16 @@ def _get_rigid_bonds(mol: Molecule) -> set[frozenset[int]]:
     Returns:
         set[frozenset[int]]: The 0-indexed atom pairs of the bonds.
     """
+    structures = [mol] + (generate_resonance_structures_safely(mol, keep_isomorphic=True,
+                                                              filter_structures=False) or [])
+    octet_structures = [structure for structure in structures
+                        if all(2 * (int(atom.get_total_bond_order()) + atom.lone_pairs)
+                               + atom.radical_electrons <= 8 for atom in structure.atoms)]
+    structures = octet_structures or structures
+    minimum_charge = min(sum(abs(atom.charge) for atom in structure.atoms) for structure in structures)
     rigid_bonds = set()
-    for structure in generate_resonance_structures_safely(mol, keep_isomorphic=True) or [mol]:
-        if any((atom.charge, atom.lone_pairs) != (original.charge, original.lone_pairs)
-               for atom, original in zip(structure.atoms, mol.atoms)):
+    for structure in structures:
+        if sum(abs(atom.charge) for atom in structure.atoms) != minimum_charge:
             continue
         rigid_bonds |= _get_aromatic_bonds(structure)
         rigid_bonds |= {frozenset((structure.atoms.index(bond.atom1), structure.atoms.index(bond.atom2)))
@@ -767,7 +775,9 @@ def _get_rigid_bonds(mol: Molecule) -> set[frozenset[int]]:
 def _ring_torsions(mol: Molecule) -> list[dict]:
     """
     List the torsions of ``mol`` that ``find_internal_rotors()`` skips because their bond is in a ring.
-    Non-single and aromatic bonds in the charge- and lone-pair-preserving resonance forms are excluded.
+    The set is independent of the stored resonance form: exclude bonds that are non-single or aromatic in
+    any of the least charge-separated, non-expanded-octet forms selected by ``_get_rigid_bonds()``.
+    If resonance generation fails, the stored structure alone determines the set.
 
     Args:
         mol (Molecule): The molecule.
@@ -780,7 +790,7 @@ def _ring_torsions(mol: Molecule) -> list[dict]:
     torsions = list()
     for bond in mol.get_all_edges():
         atom1, atom2 = sorted([bond.atom1, bond.atom2], key=mol.atoms.index)
-        if atom1.is_non_hydrogen() and atom2.is_non_hydrogen() and bond.is_rotatable() \
+        if atom1.is_non_hydrogen() and atom2.is_non_hydrogen() \
                 and mol.is_bond_in_cycle(bond) and len(atom1.edges) > 1 and len(atom2.edges) > 1 \
                 and frozenset((mol.atoms.index(atom1), mol.atoms.index(atom2))) not in rigid_bonds:
             end1, end2 = _pick_scan_end_atoms(mol, atom1, atom2)

@@ -1287,6 +1287,52 @@ class TestHarmonicFallbackTorsions(unittest.TestCase):
                 fallback = get_harmonic_fallback_torsions(spc)
                 self.assertEqual(count_harmonic_fallback_torsions(fallback), (0, expected))
 
+    def test_lactam_ring_torsions_are_independent_of_stored_form(self):
+        """Neutral and charge-separated lactam forms retain the same five ring torsions."""
+        for smiles in ['O=C1CCCN1', '[O-]C1=[NH+]CCC1']:
+            spc = ARCSpecies(label='lactam', smiles=smiles)
+            for structure in [spc.mol] + spc.mol_list:
+                with self.subTest(smiles=smiles, stored=structure.to_smiles()):
+                    spc.mol = structure
+                    fallback = get_harmonic_fallback_torsions(spc)
+                    self.assertEqual(count_harmonic_fallback_torsions(fallback), (0, 5))
+                    self.assertEqual([entry['pivots'] for entry in fallback],
+                                     [[2, 3], [2, 6], [3, 4], [4, 5], [5, 6]])
+
+    def test_lactam_file_comments_are_independent_of_stored_form(self):
+        """Arkane lists five harmonic ring modes for either lactam input form."""
+        for label, smiles in [('lactam_neutral', 'O=C1CCCN1'), ('lactam_zwitterion', '[O-]C1=[NH+]CCC1')]:
+            with self.subTest(smiles=smiles):
+                spc = ARCSpecies(label=label, smiles=smiles)
+                adapter = self._adapter([spc], label)
+                species_dir = os.path.join(self.tmpdir, label, 'species')
+                os.makedirs(species_dir, exist_ok=True)
+                adapter.generate_species_file(spc, species_dir, skip_rotors=False)
+                with open(os.path.join(species_dir, f'{label}.py')) as f:
+                    lines = [line for line in f if line.startswith('# Harmonic fallback:')]
+                self.assertEqual(len(lines), 5)
+                self.assertTrue(all(line.rstrip().endswith(': ring') for line in lines))
+
+    def test_thio_radical_ring_torsions_are_independent_of_stored_form(self):
+        """An expanded-octet sulfur form retains the five torsions of the carbon radical form."""
+        for smiles in ['[CH]1CCCS1', 'C1CCC=[S]1']:
+            spc = ARCSpecies(label='thio_radical', smiles=smiles)
+            for structure in [spc.mol] + spc.mol_list:
+                with self.subTest(smiles=smiles, stored=structure.to_smiles()):
+                    spc.mol = structure
+                    fallback = get_harmonic_fallback_torsions(spc)
+                    self.assertEqual(count_harmonic_fallback_torsions(fallback), (0, 5))
+                    self.assertEqual([entry['pivots'] for entry in fallback],
+                                     [[1, 2], [1, 5], [2, 3], [3, 4], [4, 5]])
+
+    def test_lactam_status_warnings_are_independent_of_stored_form(self):
+        """Saved status warnings list five ring torsions for either lactam input form."""
+        for label, smiles in [('lactam_neutral', 'O=C1CCCN1'), ('lactam_zwitterion', '[O-]C1=[NH+]CCC1')]:
+            with self.subTest(smiles=smiles):
+                spc = ARCSpecies(label=label, smiles=smiles)
+                status = self._write_status([spc], label)
+                self.assertEqual(status[label]['warnings'].count(': ring'), 5)
+
     def test_ring_torsions_without_resonance_structures_use_the_stored_structure(self):
         """Test that the ring torsions are counted on the structure ``species.mol`` holds when resonance generation
         fails or gives no structure."""
