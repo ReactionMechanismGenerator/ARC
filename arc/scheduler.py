@@ -1695,7 +1695,7 @@ class Scheduler(object):
         Returns:
             bool: Whether the recovery is refused.
         """
-        if self.trsh_ess_jobs and CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED not in self.output[label]['conformers']:
+        if self.trsh_ess_jobs and not is_conformer_isomorphism_trsh_exhausted(self.output[label]['conformers']):
             return False
         logger.warning(f'Species {label}: {REFUSED_CONFORMER_TRSH_RECOVERY_MESSAGE}')
         if REFUSED_CONFORMER_TRSH_RECOVERY_MESSAGE not in self.output[label]['warnings']:
