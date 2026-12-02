@@ -176,6 +176,12 @@ HELD_BACK_JOB_ERROR = 'Job {job_name} was not submitted to {server}, whose queue
 SUBMIT, DEFER, REFUSE = 'submit', 'defer', 'refuse'
 QUEUE_COMMANDS = ('squeue', 'qstat', 'condor_q')
 SHELL_OPERATOR_CHARS = ';|&'
+QUEUE_COMMAND_WRAPPERS = {'env': ('-u', '-C', '-S', '--unset', '--chdir', '--split-string'),
+                          'timeout': ('-s', '-k', '--signal', '--kill-after'),
+                          'ssh': tuple(f'-{flag}' for flag in 'BbcDEeFIiJLlmOoPpQRSWw')}
+"""
+Commands that run another command and exit with its status, each with its options that take a separate value.
+"""
 
 STABILITY_ANALYSIS_ADAPTERS = {'gaussian', 'orca'}
 SYMMETRY_BREAKING_ADAPTERS = {'gaussian', 'orca'}
@@ -207,9 +213,11 @@ def hidden_failure_forms(command: str) -> list[str]:
     The command is split into words and operators as the shell splits it, so a ``|`` or ``;`` inside a quoted
     argument is part of that argument. A pipe (``|`` or ``|&``) and an OR-list (``||``) are found anywhere. A ``;``
     is found when the last command of the ``;`` list does not run a queue command (``QUEUE_COMMANDS``, by base name,
-    after any variable assignments), as in ``qstat -u $USER; true``. A list that ends with the queue command, as in
-    ``module load slurm; squeue -u $USER``, exits with its status and is not found. A word that is only operator
-    characters in quotes, e.g., ``';'``, reads as an operator. A command that cannot be split, e.g., one with an
+    after any variable assignments and ``QUEUE_COMMAND_WRAPPERS``), as in ``qstat -u $USER; true``. A list that ends
+    with the queue command, as in ``module load slurm; squeue -u $USER`` or ``module load slurm; timeout 60 squeue``,
+    exits with its status and is not found. SSH remote commands are inspected as shell commands too.
+    A word that is only operator characters in quotes, e.g., ``';'``, reads as an operator. A ``#`` is read as part
+    of a word, also where the shell would start a comment. A command that cannot be split, e.g., one with an
     unbalanced quote, has no forms.
 
     Args:
@@ -220,6 +228,7 @@ def hidden_failure_forms(command: str) -> list[str]:
     """
     lexer = shlex.shlex(command, posix=True, punctuation_chars=SHELL_OPERATOR_CHARS)
     lexer.whitespace_split = True
+    lexer.commenters = ''
     try:
         tokens = list(lexer)
     except ValueError:
@@ -232,13 +241,57 @@ def hidden_failure_forms(command: str) -> list[str]:
         forms.append('an OR-list (||)')
     while tokens and tokens[-1] == ';':
         tokens.pop()
+    commands = [list(group) for operator, group in itertools.groupby(tokens, key=lambda token: token in operators)
+                if not operator]
+    for words in commands:
+        unwrap_queue_command(words, forms)
     if ';' in tokens:
         last = tokens[len(tokens) - tokens[::-1].index(';'):]
-        words = list(itertools.takewhile(lambda token: token not in operators, last))
-        words = list(itertools.dropwhile(lambda word: re.match(r'[A-Za-z_]\w*=', word), words))
+        words = unwrap_queue_command(list(itertools.takewhile(lambda token: token not in operators, last)))
         if not words or os.path.basename(words[0]) not in QUEUE_COMMANDS:
             forms.append('a ";"')
-    return forms
+    return [form for form in ('a pipe', 'an OR-list (||)', 'a ";"') if form in forms]
+
+
+def unwrap_queue_command(words: list[str], forms: list[str] | None = None) -> list[str]:
+    """
+    Return the terminal command after removing queue wrappers and inspecting SSH remote shell lists.
+
+    Args:
+        words (list[str]): The words of a simple command.
+        forms (list[str], optional): Append forms that can hide a failure in an SSH remote command to this list.
+
+    Returns:
+        list[str]: The words of the terminal command the wrappers run.
+    """
+    words = list(itertools.dropwhile(lambda word: re.match(r'[A-Za-z_]\w*=', word), words))
+    while words and os.path.basename(words[0]) in QUEUE_COMMAND_WRAPPERS:
+        wrapper, words = os.path.basename(words[0]), words[1:]
+        while words and (words[0].startswith('-') or wrapper == 'env' and re.match(r'[A-Za-z_]\w*=', words[0])):
+            words = words[2:] if words[0] in QUEUE_COMMAND_WRAPPERS[wrapper] else words[1:]
+        if wrapper in ('timeout', 'ssh'):
+            words = words[1:]
+        if wrapper == 'ssh':
+            remote_command = ' '.join(words)
+            if forms is not None:
+                forms.extend(hidden_failure_forms(remote_command))
+            lexer = shlex.shlex(remote_command, posix=True, punctuation_chars=SHELL_OPERATOR_CHARS)
+            lexer.whitespace_split = True
+            lexer.commenters = ''
+            try:
+                words = list(lexer)
+            except ValueError:
+                return []
+            while words and words[-1] == ';':
+                words.pop()
+            if ';' in words:
+                words = words[len(words) - words[::-1].index(';'):]
+            commands = [unwrap_queue_command(list(group)) for operator, group in
+                        itertools.groupby(words, key=lambda word: not word.strip(SHELL_OPERATOR_CHARS))
+                        if not operator]
+            words = next((command for command in commands if command and os.path.basename(command[0]) in QUEUE_COMMANDS),
+                         commands[0] if commands else [])
+    return words
 
 
 def exception_summary_line(exception: BaseException, max_length: int = 300) -> str:
@@ -660,6 +713,7 @@ class Scheduler(object):
         self.rxn_list = rxn_list if rxn_list is not None else list()
         self.max_job_time = max_job_time or default_job_settings.get('job_time_limit_hrs', 120)
         self.job_dict = dict()
+        self.tsg_spawn_in_progress = set()
         self.server_job_ids = list()
         self.queue_query_failures = dict()
         self.job_query_failures = dict()
@@ -696,6 +750,7 @@ class Scheduler(object):
         self.report_e_elect = report_e_elect
         self.skip_nmd = skip_nmd
 
+        self.servers = list()
         self.species_dict, self.rxn_dict = dict(), dict()
         for species in self.species_list:
             self.species_dict[species.label] = species
@@ -717,7 +772,6 @@ class Scheduler(object):
         self.running_jobs_snapshot_path = os.path.join(self.project_directory, 'running_jobs.yml')
         self.report_time = time.time()  # init time for reporting status every 1 hr
         self._last_status_payload: dict | None = None
-        self.servers = list()
         for jobs in self.job_dict.values():
             for typed_jobs in jobs.values():
                 for job in typed_jobs.values() if isinstance(typed_jobs, dict) else list():
@@ -1052,9 +1106,11 @@ class Scheduler(object):
           ``export SGE_ROOT=/opt/sge; qstat -u $USER`` or ``module load slurm; squeue -u $USER``, is not warned about.
 
         The check splits the command into words and operators as the shell does (see ``hidden_failure_forms()``), so
-        a ``|`` or ``;`` inside a quoted argument is not warned about. It does not catch a failure hidden elsewhere:
-        in a wrapper script, a shell function or alias, a command substitution, a newline, or an ``exit 0``. An
-        ``&&``-list is not warned about, since it exits non-zero once the queue command fails.
+        a ``|`` or ``;`` inside an ordinary quoted argument is not warned about. A quoted SSH remote command is
+        parsed as a shell command, so its pipes, OR-lists and failure-hiding ``;`` lists are warned about too.
+        The check does not catch a failure hidden elsewhere: in a wrapper script, a shell function or alias,
+        a command substitution, a newline, or an ``exit 0``. An ``&&``-list is not warned about, since it exits
+        non-zero once the queue command fails.
         """
         servers = list(self.servers)
         for server_list in self.ess_settings.values():
@@ -1266,6 +1322,7 @@ class Scheduler(object):
                             if job.local_path_to_output_file.endswith('.yml') or job.local_path_to_output_file.endswith('.log'):
                                 for rxn in job.reactions:
                                     rxn.ts_species.process_completed_tsg_queue_jobs(path=job.local_path_to_output_file)
+                                self.save_restart_dict()
                             # Just terminated a tsg job.
                             # Are there additional tsg jobs currently running for this species?
                             for spec_jobs in self.unfinished_job_names(label):
@@ -2181,6 +2238,7 @@ class Scheduler(object):
             elif self.species_dict[label].is_ts \
                     and self.species_dict[label].tsg_spawned \
                     and not self.species_dict[label].ts_conf_spawned \
+                    and not any(job_name.startswith('tsg') for job_name in self.running_jobs.get(label, list())) \
                     and all([tsg.success is not None for tsg in self.species_dict[label].ts_guesses]) \
                     and any([tsg.success for tsg in self.species_dict[label].ts_guesses]):
                 # This is a TS Species for which all TSGs were spawned, but conformers haven't been spawned,
@@ -3423,6 +3481,15 @@ class Scheduler(object):
         Check if any new reaction has all of its reactants and products optimized,
         and if so spawn the respective TSG jobs.
         Don't spawn TS jobs if the multiplicity of the reaction could not be determined.
+
+        A TS-search adapter that runs as a queue job is submitted here and tracked as a running ``tsg`` job; its
+        guesses are ingested when it completes, and the TS conformer jobs wait for it.
+
+        While the TS-search adapters of a TS are being launched, its label is in ``tsg_spawn_in_progress``,
+        so :meth:`save_restart_dict` saves it with ``tsg_spawned`` unset; the restart file is saved once
+        all of them were launched. An adapter whose TS-search job is already in ``job_dict`` (restored
+        from the restart file of an earlier session) is not launched again, and new TS-search jobs are
+        numbered after the restored ones.
         """
         for rxn in self.rxn_list:
             rxn.check_done_opt_r_n_p()
@@ -3433,7 +3500,11 @@ class Scheduler(object):
                     rxn.ts_species.tsg_spawned = True
                     if rxn.family is not None:
                         rxn.warn_if_identity_reaction(family=rxn.family)
-                    tsg_index, eligible_methods = 0, list()
+                    self.tsg_spawn_in_progress.add(rxn.ts_label)
+                    restored_tsg_jobs = self.job_dict.get(rxn.ts_label, dict()).get('tsg', dict())
+                    restored_methods = [str(job.job_adapter).lower() for job in restored_tsg_jobs.values()]
+                    tsg_index = max(restored_tsg_jobs) + 1 if restored_tsg_jobs else 0
+                    eligible_methods = list()
                     family_known = rxn.family is not None and rxn.family in ts_adapters_by_rmg_family
                     for method in self.ts_adapters:
                         admit_unknown_family = (not family_known
@@ -3448,6 +3519,10 @@ class Scheduler(object):
                                             f'via ts_adapters_for_unknown_unimolecular '
                                             f'(RMG family is {rxn.family!r}).')
                             eligible_methods.append(method)
+                            if method in restored_methods:
+                                logger.info(f'Not re-running the {method!r} TS search adapter for reaction '
+                                            f'{rxn.label}: its job was restored from a previous session.')
+                                continue
                             try:
                                 self.run_job(job_type='tsg',
                                              job_adapter=method,
@@ -3508,6 +3583,8 @@ class Scheduler(object):
                         # An adapter saved guesses and then raised, so its job was rolled back. No tracked
                         # job is left whose completion would start the TS conformer jobs, so start them here.
                         self.run_conformer_jobs(labels=[rxn.ts_label])
+                    self.tsg_spawn_in_progress.discard(rxn.ts_label)
+                    self.save_restart_dict()
                 if all('user guess' in tsg.method for tsg in rxn.ts_species.ts_guesses):
                     rxn.ts_species.tsg_spawned = True
                     self.run_conformer_jobs(labels=[rxn.ts_label])
@@ -4101,6 +4178,11 @@ class Scheduler(object):
         Determine the most likely TS conformer.
         Save the resulting xyz as the ``.initial_xyz`` attribute of the TS Species.
 
+        A successful guess credits its method and every method listed in its ``method_sources``
+        to the species' ``successful_methods``, deduplicated case-insensitively. A guess's method
+        is appended to ``unsuccessful_methods`` only if it was not credited, compared
+        case-insensitively as well.
+
         Args:
             label (str): The TS species label.
         """
@@ -4111,9 +4193,14 @@ class Scheduler(object):
             # Only run this block once, not every time a TS is selecting a different guess.
             for tsg in self.species_dict[label].ts_guesses:
                 if tsg.success:
-                    self.species_dict[label].successful_methods.append(tsg.method)
+                    recorded = [method.lower() for method in self.species_dict[label].successful_methods]
+                    for method in [tsg.method] + list(tsg.method_sources or []):
+                        if method.lower() not in recorded:
+                            self.species_dict[label].successful_methods.append(method)
+                            recorded.append(method.lower())
+            successful_lower = [method.lower() for method in self.species_dict[label].successful_methods]
             for tsg in self.species_dict[label].ts_guesses:
-                if tsg.method not in self.species_dict[label].successful_methods:
+                if tsg.method.lower() not in successful_lower:
                     self.species_dict[label].unsuccessful_methods.append(tsg.method)
             message = f'\nAll TS guesses for {label} terminated.'
             if self.species_dict[label].successful_methods and not self.species_dict[label].unsuccessful_methods:
@@ -4179,8 +4266,8 @@ class Scheduler(object):
                         if '.' in execution_time else execution_time
                     aux = f' {tsg.errors}.' if tsg.errors else '.'
                     methods_str = tsg.method
-                    if tsg.method_sources and len(tsg.method_sources) > 1:
-                        methods_str += f' (also: {", ".join(m for m in tsg.method_sources if m != tsg.method)})'
+                    if other_sources := tsg.other_method_sources():
+                        methods_str += f' (also: {", ".join(other_sources)})'
                     logger.info(f'TS guess {tsg.index:2} for {label}. '
                                 f'Method: {methods_str}, '
                                 f'relative energy: {tsg.energy:8.2f} kJ/mol, '
@@ -5498,20 +5585,18 @@ class Scheduler(object):
         Check job status on a specific server or on all active servers, get a list of relevant running job IDs.
 
         A server whose queue cannot be read reports the queue jobs ARC tracks there as still running, and it is not
-        queried again for ``QUEUE_QUERY_COOLDOWN`` seconds after the failed query round ends. The outage is timed from the start of its first failed round, and warned about at
-        most every ``QUEUE_OUTAGE_WARNING_INTERVAL`` seconds. A server past the outage limit is not queried at all
-        (see ``strand_unreadable_queue_jobs()``).
+        queried again for ``QUEUE_QUERY_COOLDOWN`` seconds after the failed query round ends. The outage is timed from
+        the start of its first failed round, and warned about at most every ``QUEUE_OUTAGE_WARNING_INTERVAL`` seconds. A
+        server past the outage limit is not queried at all (see ``strand_unreadable_queue_jobs()``).
 
         A check of all servers skips a server where ARC tracks no queue job. A check of a specific server (the job
         limit check before a submission) queries it anyway. A check of all servers also lists as running each job
-        whose own status query failed less than ``QUEUE_QUERY_COOLDOWN`` seconds ago
-        (see ``record_job_query_failure()``).
+        whose own status query failed less than ``QUEUE_QUERY_COOLDOWN`` seconds ago (see ``record_job_query_failure()``).
 
-        A missing queue command (exit status 127) on a server whose queue has not answered once in this run stops ARC
-        at once. Once a server has answered, a later 127 is an
-        outage like any other failure. On the local machine a 127 reads as an empty queue only while ARC tracks no
-        queue job there and the local server sets no ``max_simultaneous_jobs``; such a reading does not count as an
-        answer, while a real answer in that mode does.
+        A missing queue command (exit status 127) on a server whose queue has not answered once in this run stops ARC at
+        once. Once a server has answered, a later 127 is an outage like any other failure. On the local machine a 127
+        reads as an empty queue only while ARC tracks no queue job there and the local server sets no
+        ``max_simultaneous_jobs``; such a reading does not count as an answer, while a real answer in that mode does.
 
         Args:
             specific_server (str, optional): The server to check. If ``None``, check all active servers.
@@ -5737,9 +5822,9 @@ class Scheduler(object):
         Time a failed per-job status query on the job's server.
 
         A per-job query has its own outage clock in ``job_query_failures``, separate from the bulk query of the same
-        server, started at its first failure, with the IDs of the jobs whose query failed and the time of each one's last failed
-        query. A bulk answer does not stop it; it stops once each of those jobs has answered a per-job query (see
-        ``clear_job_query_failure()``). The record keeps the output and exit status of the job's last failed query,
+        server, started at its first failure, with the IDs of the jobs whose query failed and the time of each one's
+        last failed query. A bulk answer does not stop it; it stops once each of those jobs has answered a per-job query
+        (see ``clear_job_query_failure()``). The record keeps the output and exit status of the job's last failed query,
         which the outage ERROR and status.yml report. Past the outage limit ``strand_unreadable_queue_jobs()`` leaves
         the server's jobs for a restart, as it does for an unreadable queue. Each failed job is not queried again for
         ``QUEUE_QUERY_COOLDOWN`` seconds after its own last failure (see ``job_ids_in_query_cooldown()``), and the
@@ -6411,9 +6496,8 @@ class Scheduler(object):
         Delete a submitted job that was left on a queue which stayed unreadable past the outage limit.
 
         A failure to delete the job does not stop the caller. A delete command that did not fail is reported as sent,
-        not as confirmed. Either way one warning names
-        the job, its ID and its server, says whether the delete command failed or was only sent, and that the job
-        may still be running there.
+        not as confirmed. Either way one warning names the job, its ID and its server, says whether the delete
+        command failed or was only sent, and that the job may still be running there.
 
         Args:
             label (str): The species label.
@@ -6434,9 +6518,9 @@ class Scheduler(object):
 
         Jobs put off while a queue could not be read are dropped too, and are not submitted later.
         Jobs left on a queue that stayed unreadable past the outage limit (``stranded_jobs``) are dropped as well,
-        and restart.yml no longer lists them. A stranded job that was
-        submitted is deleted on its server like a running job; if that fails, e.g., because the server still cannot
-        be reached, a warning names the job and its ID, which may still run there, and the job is dropped anyway.
+        and restart.yml no longer lists them. A stranded job that was submitted is deleted on its server like a
+        running job; if that fails, e.g., because the server still cannot be reached, a warning names the job and its
+        ID, which may still run there, and the job is dropped anyway.
         A stranded job that was never submitted has nothing to delete on a server.
 
         Args:
@@ -6615,12 +6699,21 @@ class Scheduler(object):
     def save_restart_dict(self):
         """
         Update the restart_dict and save the restart.yml file.
+
+        A TS whose label is in ``tsg_spawn_in_progress`` is saved with ``tsg_spawned`` unset, so a restart
+        launches the TS-search adapters that had not been launched, see :meth:`spawn_ts_jobs`.
         """
         if self.save_restart and self.restart_dict is not None:
             logger.debug('Creating a restart file...')
             self.restart_dict['output'] = self.output
             self.restart_dict['output_multi_spc'] = self.output_multi_spc
-            self.restart_dict['species'] = [spc.as_dict() for spc in self.species_dict.values()]
+            species_dicts = list()
+            for spc in self.species_dict.values():
+                species_dict = spc.as_dict()
+                if spc.label in self.tsg_spawn_in_progress:
+                    species_dict.pop('tsg_spawned', None)
+                species_dicts.append(species_dict)
+            self.restart_dict['species'] = species_dicts
             self.restart_dict['running_jobs'] = dict()
             running_jobs = {label: list(job_names) for label, job_names in self.running_jobs.items()}
             for held in (self.stranded_jobs, self.deferred_jobs):
@@ -6900,10 +6993,10 @@ class Scheduler(object):
         """
         Check if the number of running jobs on the server is not above the set server limit.
 
-        While the server's queue answers and is full, ARC waits for a slot. While the queue cannot be read, ARC does
-        not wait: the job is put off and the main loop goes on. Once the queue has been unreadable past the outage limit, the job is held
-        back for a restart. A job put off or held back leaves ``server_job_ids`` as the check found it, with no
-        query of the other servers.
+        While the server's queue answers and is full, ARC waits for a slot. While the queue cannot be read, ARC does not
+        wait: the job is put off and the main loop goes on. Once the queue has been unreadable past the outage limit,
+        the job is held back for a restart. A job put off or held back leaves ``server_job_ids`` as the check found it,
+        with no query of the other servers.
 
         Args:
             server (str): The server name.
