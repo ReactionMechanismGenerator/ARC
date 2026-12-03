@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 # encoding: utf-8
 
-import sys
 import os
+import re
+import sys
 
 try:
     from setuptools import setup, find_packages
@@ -60,9 +61,24 @@ if 'main' in sys.argv:
     sys.argv.remove('main')
 
 
+def read_arc_version() -> str:
+    """
+    Read ARC's version from arc/common.py without importing arc.
+
+    Returns:
+        str: The value of ``VERSION`` in arc/common.py.
+    """
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'arc', 'common.py')
+    with open(path, 'r') as f:
+        match = re.search(r"^VERSION = '([^']+)'", f.read(), re.M)
+    if match is None:
+        raise RuntimeError(f'Could not find VERSION in {path}')
+    return match.group(1)
+
+
 setup(
     name='ARC-Molecule',
-    version='1.0.0',
+    version=read_arc_version(),
     description='ARC Molecule Cython components',
     author='ARC Developers',
     packages=find_packages(include=['arc.molecule', 'arc.molecule.*']),

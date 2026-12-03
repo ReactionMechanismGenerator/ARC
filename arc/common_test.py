@@ -5,9 +5,11 @@
 This module contains unit tests for ARC's common module
 """
 
+import ast
 import copy
 import datetime
 import os
+import re
 import shutil
 import tempfile
 import time
@@ -1613,6 +1615,71 @@ class TestCheckRemotePathsOfPathNamingAdapters(unittest.TestCase):
             path = settings['servers'][name].get('path')
             self.assertIsNotNone(path, f'{name} has no "path" entry')
             self.assertTrue(os.path.isabs(path), f'{name} has a relative path: {path!r}')
+
+
+class TestVersionCarriers(unittest.TestCase):
+    """
+    Every place that states ARC's version must agree with ``arc.common.VERSION``.
+    """
+
+    @staticmethod
+    def read_repo_file(relative_path: str) -> str:
+        """
+        Read a file relative to the ARC repository root.
+
+        Args:
+            relative_path (str): The path relative to ``ARC_PATH``.
+
+        Returns:
+            str: The file content.
+        """
+        with open(os.path.join(common.ARC_PATH, relative_path), 'r') as f:
+            return f.read()
+
+    def setup_py_version(self) -> str | None:
+        """
+        Run ``read_arc_version()`` taken from setup.py, without running setup.py itself.
+
+        Returns:
+            str | None: The version setup.py resolves, or ``None`` if setup.py has no such function.
+        """
+        tree = ast.parse(self.read_repo_file('setup.py'))
+        functions = [node for node in tree.body
+                     if isinstance(node, ast.FunctionDef) and node.name == 'read_arc_version']
+        if not functions:
+            return None
+        namespace = {'os': os, 're': re, '__file__': os.path.join(common.ARC_PATH, 'setup.py')}
+        exec(compile(ast.Module(body=functions, type_ignores=[]), 'setup.py', 'exec'), namespace)
+        return namespace['read_arc_version']()
+
+    def test_version_carriers_match_common_version(self):
+        """Test that the README, the docs and setup.py state arc.common.VERSION."""
+        version = common.VERSION
+        mismatches = dict()
+
+        readme = self.read_repo_file('README.md')
+        badge = re.search(r'badge/version-([^-]+)-blue', readme)
+        if badge is None or badge.group(1) != version:
+            mismatches['README.md badge'] = badge.group(1) if badge else None
+        for name, text in (('README.md citations', readme),
+                           ('docs/source/cite.rst', self.read_repo_file('docs/source/cite.rst'))):
+            cited = re.findall(r'version (\d+\.\d+\.\d+)', text)
+            if cited != [version, version]:
+                mismatches[name] = cited
+
+        release = re.search(r'^ARC (\S+)\n\^+$', self.read_repo_file('docs/source/release.rst'), re.M)
+        if release is None or release.group(1) != version:
+            mismatches['docs/source/release.rst top entry'] = release.group(1) if release else None
+
+        setup_py = self.read_repo_file('setup.py')
+        literal = re.search(r"""version\s*=\s*(['"][^'"]*['"])""", setup_py)
+        if literal is not None:
+            mismatches['setup.py literal'] = literal.group(1)
+        resolved = self.setup_py_version()
+        if resolved != version:
+            mismatches['setup.py read_arc_version()'] = resolved
+
+        self.assertEqual(mismatches, dict())
 
 
 if __name__ == '__main__':

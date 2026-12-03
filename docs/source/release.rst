@@ -3,6 +3,12 @@
 Release notes
 =============
 
+ARC 2.0.0
+^^^^^^^^^
+
+.. note:: Draft placeholder: the v2.0.0 release notes replace this line before merge.
+
+
 ARC 1.1.0
 ^^^^^^^^^
 
