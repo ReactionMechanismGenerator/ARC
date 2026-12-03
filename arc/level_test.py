@@ -12,8 +12,10 @@ import unittest.mock
 from arc.common import ARC_PATH, read_yaml_file
 import yaml
 
-from arc.level import (Level, adaptive_levels_as_list, assign_frequency_scale_factor, level_as_plain_dict,
+from arc.level import (Level, adaptive_levels_as_list, assign_frequency_scale_factor,
+                       get_freq_level_for_composite_method, get_freq_scale_factor_key, level_as_plain_dict,
                        set_recorded_irc_level, set_recorded_level)
+from arc.settings.settings import default_levels_of_theory as repo_default_levels_of_theory
 
 
 class TestLevel(unittest.TestCase):
@@ -98,6 +100,20 @@ class TestLevel(unittest.TestCase):
         with self.assertRaises(ValueError):
             Level(method='wb97xd', basis='def2tzvp', args=['ok', 5])
 
+    def test_lower_preserves_case_sensitive_block_args(self):
+        """Test that Level.lower() keeps the case of the ASE execution block args (paths, commands, queues)"""
+        level = Level(method='UMA',
+                      args={'block': {'python': '/home/User/.conda/envs/UMA_env/bin/python',
+                                      'env_setup': 'module load CUDA/12.1; conda activate UMA_env',
+                                      'queue': 'GPU_Long',
+                                      'general': 'Extra Block'}})
+        self.assertEqual(level.method, 'uma')
+        self.assertEqual(level.args['block']['python'], '/home/User/.conda/envs/UMA_env/bin/python')
+        self.assertEqual(level.args['block']['env_setup'], 'module load CUDA/12.1; conda activate UMA_env')
+        self.assertEqual(level.args['block']['queue'], 'GPU_Long')
+        # a non-execution block arg is still lowercased as before
+        self.assertEqual(level.args['block']['general'], 'extra block')
+
     def test_equal(self):
         """Test identifying equal levels."""
         level_1 = Level(method='b3lyp', basis='def2tzvp', auxiliary_basis='aug-def2-svp',
@@ -161,6 +177,23 @@ class TestLevel(unittest.TestCase):
         empty_args = Level(method='wb97xd', basis='def2tzvp')
         self.assertNotIn('args', empty_args.as_dict())
 
+    def test_keyword_args_order_does_not_affect_equality(self):
+        """Test that levels whose keyword args differ only in key order are equal, and whose block args do are not"""
+        level_1 = Level(method='wb97xd', basis='def2tzvp', software='gaussian',
+                        args={'keyword': {'opt': 'opt=(verytight)', 'freq': 'freq(noraman)'}})
+        level_2 = Level(method='wb97xd', basis='def2tzvp', software='gaussian',
+                        args={'keyword': {'freq': 'freq(noraman)', 'opt': 'opt=(verytight)'}})
+        self.assertEqual(level_1, level_2)
+        self.assertEqual(str(level_1), str(level_2))
+        level_3 = Level(method='wb97xd', basis='def2tzvp', software='gaussian',
+                        args={'keyword': {'opt': 'opt=(tight)', 'freq': 'freq(noraman)'}})
+        self.assertNotEqual(level_1, level_3)
+        block_1 = Level(method='wb97xd', basis='def2tzvp', software='molpro',
+                        args={'block': {'1': 'first block', '2': 'second block'}})
+        block_2 = Level(method='wb97xd', basis='def2tzvp', software='molpro',
+                        args={'block': {'2': 'second block', '1': 'first block'}})
+        self.assertNotEqual(block_1, block_2)
+
     def test_copy_preserves_args(self):
         """Test that copy() preserves args populated in only one of the 'keyword'/'block' slots."""
         level = Level(method='wb97xd', basis='def2tzvp', args={'keyword': {'opt': 'opt=(verytight)'}})
@@ -209,6 +242,78 @@ class TestLevel(unittest.TestCase):
                 self.assertIsInstance(method, str)
         self.assertIn('gaussian', list(ess_methods.keys()))
 
+    def test_deduce_method_type(self):
+        """Test deducing the method type of a level of theory"""
+        def method_type(method: str) -> str:
+            """Deduce a method type without also deducing a software for the method."""
+            level = object.__new__(Level)
+            level.method, level.method_type = method.lower(), None
+            level.deduce_method_type()
+            return level.method_type
+
+        # Trivial cases, one per type.
+        self.assertEqual(method_type('b3lyp'), 'dft')
+        self.assertEqual(method_type('ccsd(t)'), 'wavefunction')
+        self.assertEqual(method_type('am1'), 'semiempirical')
+        self.assertEqual(method_type('uff'), 'force_field')
+        self.assertEqual(method_type('cbs-qb3'), 'composite')
+
+        # Common cases.
+        for method in ['wb97xd', 'm06-2x', 'b2plyp', 'wb97m-v', 'pbe0']:
+            self.assertEqual(method_type(method), 'dft', msg=f'{method} should be dft')
+        for method in ['hf', 'mp2', 'dlpno-ccsd(t)', 'caspt2', 'nevpt2']:
+            self.assertEqual(method_type(method), 'wavefunction', msg=f'{method} should be a wavefunction method')
+        for method in ['pm3', 'pm6', 'pm7', 'xtb', 'zindo', 'mndo']:
+            self.assertEqual(method_type(method), 'semiempirical', msg=f'{method} should be semiempirical')
+        for method in ['mmff94', 'gaff', 'amber', 'ghemical', 'torchani']:
+            self.assertEqual(method_type(method), 'force_field', msg=f'{method} should be a force field')
+
+        # A marker must not match inside an unrelated name: 'am' sits inside every Coulomb-attenuated
+        # functional, and 'ic' inside 'ghemical'. Typing a functional as semiempirical makes ARC run a
+        # radical restricted and drop the TS keywords from a Gaussian optimization.
+        for method in ['cam-b3lyp', 'camb3lyp', 'camh-b3lyp', 'cam-qtp00', 'lc-camb3lyp', 'am05']:
+            self.assertEqual(method_type(method), 'dft', msg=f'{method} should be dft')
+
+        # A marker that legitimately sits inside a longer name must still match.
+        for method in ['bccd(t)', 'qcisd(t)', 'fci', 'lccsd', 'lt-df-lcc2', 'uccsd(t)-f12', 'rohf']:
+            self.assertEqual(method_type(method), 'wavefunction', msg=f'{method} should be a wavefunction method')
+
+        # Every method ARC registers types as something, and the composite list wins over the markers
+        # ('g3mp2' contains 'mp2', 'rocbs-qb3' contains 'cbs'). Freeze the type each one actually gets
+        # rather than asserting it got one of the five: deduce_method_type() falls through to 'dft', so a
+        # membership check over the five possible values cannot fail, and would pass a method silently
+        # reclassified by a later marker edit - the regression this commit exists to prevent. Only the
+        # marker-driven types are listed, so a new DFT functional in the registry needs no edit here,
+        # while a method drifting into or out of a marker-driven type fails naming itself.
+        ess_methods = read_yaml_file(path=os.path.join(ARC_PATH, 'data', 'ess_methods.yml'))
+        registered = sorted({method for methods in ess_methods.values() for method in methods})
+        expected = {
+            'semiempirical': ['am1', 'pm3', 'pm3mm', 'pm6', 'xtb', 'xtb2'],
+            'force_field': ['MMFF94', 'MMFF94s', 'amber', 'dreiding', 'gaff', 'gfn1', 'gfn2', 'ghemical', 'torchani',
+                            'uff'],
+            'composite': ['cbs-4m', 'cbs-apno', 'cbs-qb3', 'cbs-qb3-paraskevas', 'g1', 'g2', 'g2mp2', 'g3', 'g3b3',
+                          'g3mp2', 'g3mp2b3', 'g4', 'g4mp2', 'rocbs-qb3', 'w1bd', 'w1ro', 'w1u'],
+            'wavefunction': ['B-CCD', 'BCCD', 'BCCD(T)', 'CASSCF', 'CC2', 'CC3', 'CC4', 'CCD', 'CCS', 'CCSD',
+                             'CCSD(T)', 'CCSD(T)-F12', 'CCSD+T(CCSD)', 'CCSD-F12', 'CCSDT', 'CCSDT(Q)', 'CCSDT(Q)_A',
+                             'CCSDT(Q)_B', 'CCSDT-1', 'CCSDT-1b', 'CCSDT-2', 'CCSDT-3', 'CCSDT-4', 'CCSDTQ',
+                             'CCSDTQP', 'CCSDTQPH', 'CID', 'CISD', 'DF-MP2-F12', 'FCI', 'LCCD', 'LCCSD', 'LT-DF-LCC2',
+                             'MP2', 'MP2-F12', 'MP3', 'MRCI', 'MRCI-F12', 'QCISD', 'QCISD(T)', 'UCC(4)', 'bd',
+                             'bd(t)', 'ccsd', 'ccsd(t)', 'cis', 'dlpno-ccsd', 'dlpno-ccsd(t)', 'dlpno-mp2',
+                             'dlpno-mp2-f12', 'dlpno-mp2-f12/d', 'hf', 'mp2', 'mp3', 'rhf'],
+        }
+        deduced = dict()
+        for method in registered:
+            deduced.setdefault(method_type(method), list()).append(method)
+        for method_class, methods in expected.items():
+            self.assertEqual(deduced.get(method_class, list()), methods,
+                             msg=f'the {method_class} methods ARC registers are not the expected ones')
+        self.assertEqual(deduced.get('dft', list()),
+                         [method for method in registered
+                          if all(method not in methods for methods in expected.values())],
+                         msg='every registered method that no marker claims must type as dft')
+        self.assertEqual(method_type('g3mp2'), 'composite')
+        self.assertEqual(method_type('rocbs-qb3'), 'composite')
+
     def test_copy(self):
         """Test copying the object"""
         level_1 = Level(repr='wB97xd/def2-tzvp')
@@ -250,18 +355,89 @@ class TestLevel(unittest.TestCase):
         self.assertEqual(str(Level(basis='def2svp', compatible_ess=['gaussian', 'terachem'],method='wb97xd',
                                    method_type='dft', software='gaussian')), 'wb97xd/def2svp, software: gaussian')
 
+    def test_str_with_args(self):
+        """Test the __str__() method for levels carrying args."""
+        keyword_level = Level(method='wb97xd', basis='def2tzvp', args={'keyword': {'general': 'IOp(99/33=1)'}})
+        self.assertEqual(str(keyword_level),
+                         "wb97xd/def2tzvp, software: gaussian, keyword args: {'general': 'iop(99/33=1)'}")
+        block_level = Level(method='wb97xd', basis='def2tzvp', args={'block': {'general': '%scf MaxIter 500 end'}})
+        self.assertEqual(str(block_level),
+                         "wb97xd/def2tzvp, software: gaussian, block args: {'general': '%scf maxiter 500 end'}")
+        both_level = Level(method='wb97xd', basis='def2tzvp',
+                           args={'keyword': {'general': 'IOp(99/33=1)'}, 'block': {'general': '%scf MaxIter 500 end'}})
+        self.assertEqual(str(both_level),
+                         "wb97xd/def2tzvp, software: gaussian, keyword args: {'general': 'iop(99/33=1)'}, "
+                         "block args: {'general': '%scf maxiter 500 end'}")
+        self.assertNotEqual(keyword_level, block_level)
+        self.assertNotEqual(keyword_level, Level(method='wb97xd', basis='def2tzvp'))
+
+    def test_str_keeps_year_and_software_version(self):
+        """Test that __str__() retains the year and the software_version."""
+        self.assertEqual(str(Level(method='wb97xd', basis='def2tzvp', year=2023)),
+                         'wb97xd/def2tzvp, year: 2023, software: gaussian')
+        self.assertEqual(str(Level(method='wb97xd', basis='def2tzvp', software_version=16)),
+                         'wb97xd/def2tzvp, software: gaussian, software_version: 16')
+        self.assertNotEqual(Level(method='wb97xd', basis='def2tzvp', year=2023),
+                            Level(method='wb97xd', basis='def2tzvp'))
+        self.assertNotEqual(Level(method='wb97xd', basis='def2tzvp', software_version=16),
+                            Level(method='wb97xd', basis='def2tzvp'))
+
+    def test_get_freq_scale_factor_key(self):
+        """Test the get_freq_scale_factor_key() function."""
+        key = 'wb97xd/def2tzvp, software: gaussian'
+        self.assertEqual(get_freq_scale_factor_key(key), key)
+        self.assertEqual(get_freq_scale_factor_key(Level(method='wb97xd', basis='def2tzvp')), key)
+        self.assertEqual(get_freq_scale_factor_key(Level(method='wb97xd', basis='def2tzvp',
+                                                         args={'keyword': {'general': 'IOp(99/33=1)'}})), key)
+        self.assertEqual(get_freq_scale_factor_key(Level(method='wb97xd', basis='def2tzvp',
+                                                         args={'block': {'general': '%scf MaxIter 500 end'}})), key)
+        self.assertEqual(get_freq_scale_factor_key({'method': 'wb97xd', 'basis': 'def2tzvp',
+                                                    'args': {'keyword': {'general': 'IOp(99/33=1)'}}}), key)
+        self.assertEqual(get_freq_scale_factor_key(Level(method='wb97xd', basis='def2tzvp', solvation_method='smd',
+                                                         solvent='water',
+                                                         args={'keyword': {'general': 'IOp(99/33=1)'}})),
+                         'wb97xd/def2tzvp, solvation_method: smd, solvent: water, software: gaussian')
+
+    def test_get_freq_scale_factor_key_keeps_the_level_identity(self):
+        """Test that get_freq_scale_factor_key() retains every attribute other than args."""
+        self.assertEqual(get_freq_scale_factor_key(Level(method='b3lyp', basis='def2tzvp', dispersion='gd3bj')),
+                         'b3lyp/def2tzvp, dispersion: gd3bj, software: gaussian')
+        self.assertEqual(get_freq_scale_factor_key(Level(method='dlpno-ccsd(t)', basis='def2-tzvp',
+                                                         auxiliary_basis='def2-tzvp/c')),
+                         'dlpno-ccsd(t)/def2-tzvp, auxiliary_basis: def2-tzvp/c, software: orca')
+        self.assertEqual(get_freq_scale_factor_key(Level(method='wb97xd', basis='def2tzvp', year=2023,
+                                                         software_version=16,
+                                                         args={'keyword': {'general': 'IOp(99/33=1)'}})),
+                         'wb97xd/def2tzvp, year: 2023, software: gaussian, software_version: 16')
+
     def test_assign_frequency_scale_factor(self):
         """Test the assign_frequency_scale_factor() method."""
         self.assertEqual(assign_frequency_scale_factor(Level(method='CCSD(T)', basis='cc-pvtz')), 0.975)
         self.assertEqual(assign_frequency_scale_factor(Level(method='CCSD(T)-F12', basis='cc-pvtz-F12')), 0.998)
         self.assertEqual(assign_frequency_scale_factor(Level(method='wb97xd', basis='Def2TZVP')), 0.988)
         self.assertEqual(assign_frequency_scale_factor(Level(method='CBS-QB3')), 1.004)
+        self.assertEqual(assign_frequency_scale_factor(Level(method='G4')), 0.9992)
         self.assertEqual(assign_frequency_scale_factor(Level(method='PM6')), 1.093)
+
+    def test_the_g4_frequency_scale_factor_is_curtiss_not_the_truhlar_fit(self):
+        """Test that G4's scale factor is pinned to the value derived from Curtiss' own ZPE scale
+        factor, and not to the superseded 0.994 that a Truhlar-method fit over the 15-species
+        standard set gave. The number is the whole point of the correction, so pin its provenance
+        (the source entry) alongside it"""
+        entry = read_yaml_file(path=os.path.join(ARC_PATH, 'data', 'freq_scale_factors.yml'))
+        g4 = entry['freq_scale_factors']['g4, software: gaussian']
+        self.assertEqual(g4['factor'], 0.9992)
+        self.assertNotEqual(g4['factor'], 0.994)
+        self.assertEqual(g4['source'], 6)
+        self.assertIn('Curtiss', entry['sources'][6])
+        self.assertAlmostEqual(g4['factor'], 0.9854 * 1.014, places=4)
 
     def test_assign_frequency_scale_factor_from_str(self):
         """Test the assign_frequency_scale_factor() method with a string level argument."""
         self.assertEqual(assign_frequency_scale_factor('hf/sto3g, software: gaussian'), 0.817)
         self.assertEqual(assign_frequency_scale_factor('cbs-qb3'), 1.004)
+        self.assertEqual(assign_frequency_scale_factor('g4'), 0.9992)
+        self.assertEqual(assign_frequency_scale_factor('g4, software: gaussian'), 0.9992)
         self.assertIsNone(assign_frequency_scale_factor('g4mp2, software: gaussian'))
         self.assertIsNone(assign_frequency_scale_factor('no/such, software: nonesuch, solvent: water'))
         # Only assign_frequency_scale_factor() tolerates these strings, Level() itself still raises.
@@ -270,6 +446,74 @@ class TestLevel(unittest.TestCase):
                       'no/such, software: nonesuch, solvent: water']:
             with self.assertRaises(ValueError):
                 Level(repr=repr_)
+
+    # Patched rather than read live: a local ~/.arc/settings.py overlays default_levels_of_theory
+    # (see arc/imports.py), so an unpatched test would assert against whatever the developer's
+    # machine happens to carry -- passing in CI and failing locally, or worse, the reverse.
+    MAPPING = {'cbs-qb3': 'B3LYP/CBSB7',
+               'cbs-qb3-paraskevas': 'B3LYP/CBSB7',
+               'g4': 'B3LYP/6-31G(2df,p)',
+               }
+
+    def test_get_freq_level_for_composite_method(self):
+        """Test that each composite method resolves to the frequency level it prescribes."""
+        with unittest.mock.patch.dict('arc.level.default_levels_of_theory', {'freq_for_composite': self.MAPPING}):
+            # G4 prescribes B3LYP/6-31G(2df,p); its scale factor (0.9854 * 1.014) is defined against it.
+            self.assertEqual(get_freq_level_for_composite_method('g4'), 'B3LYP/6-31G(2df,p)')
+            # CBS-QB3 prescribes B3LYP/CBSB7, unchanged by this mapping.
+            self.assertEqual(get_freq_level_for_composite_method('cbs-qb3'), 'B3LYP/CBSB7')
+            self.assertEqual(get_freq_level_for_composite_method('cbs-qb3-paraskevas'), 'B3LYP/CBSB7')
+            # Case-insensitive, and a Level is accepted as well as a string.
+            self.assertEqual(get_freq_level_for_composite_method('G4'), 'B3LYP/6-31G(2df,p)')
+            self.assertEqual(get_freq_level_for_composite_method(Level(repr='CBS-QB3')), 'B3LYP/CBSB7')
+
+    def test_the_shipped_freq_for_composite_mapping_prescribes_g4s_level(self):
+        """Test the mapping the repository ships, not a test-local copy of it.
+
+        The tests above patch in ``MAPPING`` so a local ``~/.arc/settings.py`` cannot skew them,
+        which also means none of them would notice if the ``g4`` entry were dropped from
+        ``arc/settings/settings.py`` or pointed at the wrong level. This reads the repository's own
+        default directly, so the shipped data is what is under test.
+        """
+        shipped = repo_default_levels_of_theory['freq_for_composite']
+        self.assertIsInstance(shipped, dict)
+        self.assertEqual(shipped['g4'], 'B3LYP/6-31G(2df,p)')
+        self.assertEqual(shipped['cbs-qb3'], 'B3LYP/CBSB7')
+        with unittest.mock.patch.dict('arc.level.default_levels_of_theory', {'freq_for_composite': shipped}):
+            self.assertEqual(get_freq_level_for_composite_method('g4'), 'B3LYP/6-31G(2df,p)')
+        # The factor is keyed on the composite itself; the prescribed level carries none of its own.
+        self.assertEqual(assign_frequency_scale_factor('g4'), 0.9992)
+        self.assertIsNone(assign_frequency_scale_factor('b3lyp/6-31g(2df,p)'))
+
+    def test_get_freq_level_for_composite_method_raises(self):
+        """Test that a composite with no prescribed frequency level raises instead of defaulting.
+
+        Falling back would pair the composite's own ZPE-derived scale factor with another
+        protocol's frequencies -- wrong, and silent, since such a job converges normally.
+        """
+        with unittest.mock.patch.dict('arc.level.default_levels_of_theory', {'freq_for_composite': self.MAPPING}):
+            for method in ['g3', 'cbs-4m', 'w1bd']:
+                with self.assertRaises(ValueError):
+                    get_freq_level_for_composite_method(method)
+
+    def test_get_freq_level_for_composite_method_legacy_str(self):
+        """Test that a pre-mapping local settings override is honored, with a warning, not a crash."""
+        with unittest.mock.patch.dict('arc.level.default_levels_of_theory', {'freq_for_composite': 'B3LYP/CBSB7'}):
+            with self.assertLogs('arc', level='WARNING') as cm:
+                self.assertEqual(get_freq_level_for_composite_method('g4'), 'B3LYP/CBSB7')
+            self.assertIn('predates per-composite frequency levels', ' '.join(cm.output))
+
+    def test_assign_frequency_scale_factor_with_args(self):
+        """Test that assign_frequency_scale_factor() resolves for levels carrying args."""
+        self.assertEqual(assign_frequency_scale_factor(
+            Level(method='wb97xd', basis='Def2TZVP', args={'keyword': {'general': 'IOp(99/33=1)'}})), 0.988)
+        self.assertEqual(assign_frequency_scale_factor(
+            Level(method='wb97xd', basis='Def2TZVP', args={'block': {'general': '%scf MaxIter 500 end'}})), 0.988)
+        self.assertEqual(assign_frequency_scale_factor(
+            Level(method='wb97xd', basis='Def2TZVP', args={'keyword': {'general': 'IOp(99/33=1)'},
+                                                           'block': {'general': '%scf MaxIter 500 end'}})), 0.988)
+        self.assertEqual(assign_frequency_scale_factor(
+            Level(method='CBS-QB3', args={'keyword': {'general': 'IOp(99/33=1)'}})), 1.004)
 
 
 class TestLevelRecordingHelpers(unittest.TestCase):

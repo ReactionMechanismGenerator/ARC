@@ -15,7 +15,7 @@ import shutil
 import unittest
 from unittest.mock import patch
 
-from arc.common import ARC_TESTING_PATH, get_test_project_name
+from arc.common import ARC_TESTING_PATH
 from arc.exceptions import ServerError
 from arc.imports import settings
 from arc.job.adapter import JobAdapter, JobEnum, JobTypeEnum, JobExecutionTypeEnum
@@ -30,10 +30,6 @@ from arc.level import Level
 from arc.species import ARCSpecies
 
 servers, submit_filenames = settings['servers'], settings['submit_filenames']
-
-JOB_ADAPTER_DIRS = tuple(os.path.join(ARC_TESTING_PATH, get_test_project_name(f'test_JobAdapter{suffix}'))
-                         for suffix in ('', '_scan', '_ServerTimeLimit'))
-JOB_ADAPTER_DIR, JOB_ADAPTER_SCAN_DIR, JOB_ADAPTER_STL_DIR = JOB_ADAPTER_DIRS
 
 
 class TestEnumerationClasses(unittest.TestCase):
@@ -100,13 +96,13 @@ class TestJobAdapter(unittest.TestCase):
         A method that is run before all unit tests in this class.
         """
         cls.maxDiff = None
-        for dir_path in JOB_ADAPTER_DIRS:
-            cls.addClassCleanup(shutil.rmtree, dir_path, ignore_errors=True)
+        cls.scratch_dir = tempfile.mkdtemp(prefix='arc_test_job_adapter_')
+        cls.addClassCleanup(shutil.rmtree, cls.scratch_dir, ignore_errors=True)
         cls.job_1 = GaussianAdapter(execution_type='queue',
                                     job_type='conf_opt',
                                     level=Level(method='cbs-qb3'),
                                     project='test',
-                                    project_directory=JOB_ADAPTER_DIR,
+                                    project_directory=os.path.join(cls.scratch_dir, 'test_JobAdapter'),
                                     species=[ARCSpecies(label='spc1',
                                                         xyz=['O 0 0 1',
                                                              'O 0 0 2',
@@ -135,7 +131,7 @@ class TestJobAdapter(unittest.TestCase):
                                     job_type='opt',
                                     level=Level(method='cbs-qb3'),
                                     project='test',
-                                    project_directory=JOB_ADAPTER_DIR,
+                                    project_directory=os.path.join(cls.scratch_dir, 'test_JobAdapter'),
                                     species=[ARCSpecies(label='spc1', xyz=['O 0 0 1'])],
                                     testing=True,
                                     )
@@ -162,7 +158,7 @@ class TestJobAdapter(unittest.TestCase):
                                     torsions=[[1, 2, 3, 4]],
                                     level=Level(method='wb97xd', basis='def2-tzvp'),
                                     project='test_scans',
-                                    project_directory=JOB_ADAPTER_SCAN_DIR,
+                                    project_directory=os.path.join(cls.scratch_dir, 'test_JobAdapter_scan'),
                                     species=[cls.spc_3a, cls.spc_3b, cls.spc_3c, cls.spc_3d, cls.spc_3e, cls.spc_3f],
                                     testing=True,
                                     )
@@ -170,12 +166,12 @@ class TestJobAdapter(unittest.TestCase):
                                     job_type='opt',
                                     level=Level(method='cbs-qb3'),
                                     project='test',
-                                    project_directory=JOB_ADAPTER_DIR,
+                                    project_directory=os.path.join(cls.scratch_dir, 'test_JobAdapter'),
                                     species=[ARCSpecies(label='spc1', xyz=['O 0 0 1'])],
                                     testing=True,
                                     )
         # Copy the PBS time limit fixture into the directory structure the adapter expects.
-        stl_dir = JOB_ADAPTER_STL_DIR
+        stl_dir = os.path.join(cls.scratch_dir, 'test_JobAdapter_ServerTimeLimit')
         err_dest = os.path.join(stl_dir, 'calcs', 'Species', 'spc1', 'opt_101')
         os.makedirs(err_dest, exist_ok=True)
         shutil.copy(os.path.join(ARC_TESTING_PATH, 'server', 'pbs', 'timelimit', 'err.txt'),
@@ -267,24 +263,6 @@ class TestJobAdapter(unittest.TestCase):
         self.assertEqual(self.job_4.submit_script_memory, expected_memory)
         self.job_4.server = 'local'
 
-    def test_set_cpu_and_mem_marks_max_total_job_memory(self):
-        """Test tagging jobs whose requested memory is clipped to the node cap."""
-        job = GaussianAdapter(execution_type='queue',
-                              job_type='opt',
-                              level=Level(method='cbs-qb3'),
-                              project='test',
-                              project_directory=JOB_ADAPTER_DIR,
-                              species=[ARCSpecies(label='spc1', xyz=['O 0 0 1'])],
-                              server='server2',
-                              job_memory_gb=300,
-                              testing=True,
-                              )
-
-        job.set_cpu_and_mem()
-
-        self.assertAlmostEqual(job.job_memory_gb, 256 * 0.95)
-        self.assertIn('max_total_job_memory', job.job_status[1]['keywords'])
-
     def test_set_file_paths(self):
         """Test setting up the job's paths"""
         self.assertEqual(self.job_1.local_path, os.path.join(self.job_1.project_directory, 'calcs', 'Species',
@@ -323,7 +301,7 @@ class TestJobAdapter(unittest.TestCase):
                                         job_type='opt',
                                         level=Level(method='cbs-qb3'),
                                         project='test',
-                                        project_directory=JOB_ADAPTER_DIR,
+                                        project_directory=os.path.join(self.scratch_dir, 'test_JobAdapter'),
                                         species=[ARCSpecies(label='spc1', xyz=['O 0 0 1'])],
                                         testing=True,
                                         args={'keyword': {'general': 'val_tst_1 val_tst_2     val_tst_3'},
@@ -363,6 +341,40 @@ class TestJobAdapter(unittest.TestCase):
         self.assertEqual(self.job_5.job_status[1]['status'], 'errored')
         self.assertEqual(self.job_5.job_status[1]['keywords'], ['ServerTimeLimit'])
 
+    @patch(
+        "arc.job.trsh.servers",
+        {
+            "local": {
+                "cluster_soft": "PBS",
+                "un": "test_user",
+                "queues": {"short_queue": "24:00:0","middle_queue": "48:00:00", "long_queue": "3600:00:00"},
+            }
+        },
+    ) 
+    def test_troubleshoot_queue(self):
+        """Test troubleshooting a queue job"""
+        self.job_6.troubleshoot_queue()
+        self.assertEqual(self.job_6.queue, 'middle_queue')
+        # Assert that 'middle_queue' and 'short_queue' were attempted
+        # We do not do assert equal because a user may have different queues from the settings.py originally during cls
+        self.assertIn('short_queue', self.job_6.attempted_queues)
+        self.assertIn('middle_queue', self.job_6.attempted_queues)
+
+    def test_check_job_ess_status_without_output_uses_job_log_memory_error(self):
+        """Test detecting server-reported memory errors even when the output file is absent."""
+        if os.path.isfile(self.job_4.local_path_to_output_file):
+            os.remove(self.job_4.local_path_to_output_file)
+        self.job_4.initial_time = datetime.datetime.now() - datetime.timedelta(minutes=2)
+        self.job_4.final_time = datetime.datetime.now() - datetime.timedelta(minutes=1)
+        self.job_4.additional_job_info = '\tMEMORY EXCEEDED\n'
+
+        with patch.object(self.job_4, '_get_additional_job_info'):
+            self.job_4._check_job_ess_status()
+
+        self.assertEqual(self.job_4.job_status[1]['status'], 'errored')
+        self.assertEqual(self.job_4.job_status[1]['keywords'], ['Memory'])
+        self.assertEqual(self.job_4.job_status[1]['error'], 'Insufficient job memory.')
+
     @patch('arc.job.adapter.determine_ess_status')
     def test_preserve_max_total_job_memory_keyword(self, mock_determine_ess_status):
         """Test preserving the max_total_job_memory marker across ESS status parsing."""
@@ -383,40 +395,6 @@ class TestJobAdapter(unittest.TestCase):
 
         self.assertEqual(self.job_4.job_status[1]['status'], 'errored')
         self.assertEqual(self.job_4.job_status[1]['keywords'], ['MDCI', 'Memory', 'max_total_job_memory'])
-
-    def test_check_job_ess_status_without_output_uses_job_log_memory_error(self):
-        """Test detecting server-reported memory errors even when the output file is absent."""
-        if os.path.isfile(self.job_4.local_path_to_output_file):
-            os.remove(self.job_4.local_path_to_output_file)
-        self.job_4.initial_time = datetime.datetime.now() - datetime.timedelta(minutes=2)
-        self.job_4.final_time = datetime.datetime.now() - datetime.timedelta(minutes=1)
-        self.job_4.additional_job_info = '\tMEMORY EXCEEDED\n'
-
-        with patch.object(self.job_4, '_get_additional_job_info'):
-            self.job_4._check_job_ess_status()
-
-        self.assertEqual(self.job_4.job_status[1]['status'], 'errored')
-        self.assertEqual(self.job_4.job_status[1]['keywords'], ['Memory'])
-        self.assertEqual(self.job_4.job_status[1]['error'], 'Insufficient job memory.')
-
-    @patch(
-        "arc.job.trsh.servers",
-        {
-            "local": {
-                "cluster_soft": "PBS",
-                "un": "test_user",
-                "queues": {"short_queue": "24:00:0","middle_queue": "48:00:00", "long_queue": "3600:00:00"},
-            }
-        },
-    ) 
-    def test_troubleshoot_queue(self):
-        """Test troubleshooting a queue job"""
-        self.job_6.troubleshoot_queue()
-        self.assertEqual(self.job_6.queue, 'middle_queue')
-        # Assert that 'middle_queue' and 'short_queue' were attempted
-        # We do not do assert equal because a user may have different queues from the settings.py originally during cls
-        self.assertIn('short_queue', self.job_6.attempted_queues)
-        self.assertIn('middle_queue', self.job_6.attempted_queues)
 
     def test_repr(self):
         """Test the string representation of a job"""
@@ -451,7 +429,7 @@ class TestJobAdapter(unittest.TestCase):
                               job_memory_gb=42,
                               level=Level(method='cbs-qb3'),
                               project='test',
-                              project_directory=os.path.join(ARC_TESTING_PATH, 'test_JobAdapter'),
+                              project_directory=os.path.join(self.scratch_dir, 'test_JobAdapter'),
                               species=[ARCSpecies(label='spc1', xyz=['O 0 0 1'])],
                               testing=True,
                               )
@@ -466,6 +444,23 @@ class TestJobAdapter(unittest.TestCase):
         self.assertNotIn('on None', message)
         self.assertAlmostEqual(job.job_memory_gb, 30.4)
 
+    def test_set_cpu_and_mem_marks_max_total_job_memory(self):
+        """Test tagging jobs whose requested memory is clipped to the node cap."""
+        job = GaussianAdapter(execution_type='queue',
+                              job_type='opt',
+                              level=Level(method='cbs-qb3'),
+                              project='test',
+                              project_directory=os.path.join(self.scratch_dir, 'test_JobAdapter'),
+                              species=[ARCSpecies(label='spc1', xyz=['O 0 0 1'])],
+                              server='server2',
+                              job_memory_gb=300,
+                              testing=True,
+                              )
+
+        job.set_cpu_and_mem()
+
+        self.assertAlmostEqual(job.job_memory_gb, 256 * 0.95)
+        self.assertIn('max_total_job_memory', job.job_status[1]['keywords'])
 
 
 class TestRotateCSV(unittest.TestCase):

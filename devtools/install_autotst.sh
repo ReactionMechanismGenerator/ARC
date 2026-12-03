@@ -12,8 +12,13 @@ while true; do
 cat <<EOF
 Usage: $0 [--conda]
 
-  -c, --conda   write PYTHONPATH hooks into tst_env (and arc_env if it exists)
-                instead of modifying ~/.bashrc
+AutoTST is always registered in tst_env through an autotst.pth file in its
+site-packages, so it is importable regardless of the caller's PYTHONPATH
+(ARC runs the AutoTST subprocess with PYTHONPATH removed). ~/.bashrc is not
+modified.
+
+  -c, --conda   additionally write PYTHONPATH activation hooks into tst_env
+                (and arc_env if it exists)
 EOF
           exit 0 ;;
       --) shift; break ;;
@@ -31,8 +36,6 @@ done
 # where "$(pwd)" is the path to the AutoTST repository.
 write_hook () {
     local env="$1" repo_path="$2"            # repo_path="$(pwd)" in AutoTST
-    local repo_path_escaped
-    repo_path_escaped=$(printf '%q' "$repo_path")
     $COMMAND_PKG env list | awk '{print $1}' | grep -qx "$env" || return 0
 
     # env prefix
@@ -52,41 +55,39 @@ write_hook () {
     # --- activation --------------------------------------------------------
     cat >"$act" <<EOF
 # AutoTST hook – $(date +%F)
-export AUTOTST_ROOT=$repo_path_escaped
-export AUTOTST_OLD_PATH="\$PATH"
-export AUTOTST_OLD_PYTHONPATH="\${PYTHONPATH:-}"
-
-_strip_path () { local needle=":\$1:"; local haystack=":\$2:"; echo "\${haystack//\$needle/:}" | sed 's/^://;s/:$//'; }
-EOF
-
-    if [[ "$env" == "tst_env" ]]; then
-        cat >>"$act" <<'EOF'
-# Remove RMG-Py from PATH/PYTHONPATH to avoid clashes while AutoTST is active.
-if [[ -n "${RMG_PY_PATH:-}" ]]; then
-    export PATH="$(_strip_path "$RMG_PY_PATH" "$PATH")"
-    export PYTHONPATH="$(_strip_path "$RMG_PY_PATH" "${PYTHONPATH:-}")"
-fi
-EOF
-    fi
-
-    cat >>"$act" <<'EOF'
+export AUTOTST_ROOT="$repo_path"
 case ":\$PYTHONPATH:" in *":\$AUTOTST_ROOT:"*) ;; \
   *) export PYTHONPATH="\$AUTOTST_ROOT:\${PYTHONPATH:-}" ;; esac
 EOF
 
     # --- de-activation -----------------------------------------------------
     cat >"$deact" <<'EOF'
-export PATH="${AUTOTST_OLD_PATH:-$PATH}"
-if [[ -n "${AUTOTST_OLD_PYTHONPATH+x}" ]]; then
-    export PYTHONPATH="$AUTOTST_OLD_PYTHONPATH"
-else
-    unset PYTHONPATH
-fi
-unset AUTOTST_ROOT AUTOTST_OLD_PATH AUTOTST_OLD_PYTHONPATH
+_strip () { local n=":$1:"; local s=":$2:"; echo "${s//$n/:}" | sed 's/^://;s/:$//'; }
+export PYTHONPATH=$(_strip "$AUTOTST_ROOT" ":${PYTHONPATH:-}:")
+unset AUTOTST_ROOT
 EOF
     echo "🔗  AutoTST hook refreshed in $env"
 }
 
+
+
+# Registers AutoTST in an environment through a .pth file in its site-packages, which
+# (unlike PYTHONPATH) cannot be shadowed or stripped by the caller's environment.
+# Usage: write_pth <env_name> <repo_path>
+write_pth () {
+    local env="$1" repo_path="$2" site_dir
+    $COMMAND_PKG env list | awk '{print $1}' | sed 's/^\*//' | grep -Fxq "$env" || return 0
+    site_dir="$($COMMAND_PKG run -n "$env" python -c 'import site; print(site.getsitepackages()[0])')"
+    write_pth_file "$site_dir" "$repo_path"
+    echo "🔗  AutoTST registered in $env via $site_dir/autotst.pth"
+}
+
+# Writes <site_dir>/autotst.pth containing <repo_path>.
+write_pth_file () {
+    local site_dir="$1" repo_path="$2"
+    [[ -d "$site_dir" ]] || { echo "❌ site-packages not found: $site_dir"; return 1; }
+    printf '%s\n' "$repo_path" > "$site_dir/autotst.pth"
+}
 
 
 # ── locate folders relative to this script ────────────────────────────────
@@ -136,63 +137,7 @@ else
     cd AutoTST
 fi
 
-if [[ $MODE == "path" ]]; then
-
-    HOOK_SENTINEL="# AutoTST path-mode hook"
-    if ! grep -Fqx "$HOOK_SENTINEL" ~/.bashrc; then
-        cat <<'EOF' >> ~/.bashrc
-# AutoTST path-mode hook
-_strip_path () {
-    local needle=":$1:"
-    local haystack=":$2:"
-    echo "${haystack//$needle/:}" | sed 's/^://;s/:$//'
-}
-
-autotst_on () {
-    export AUTOTST_ROOT="__AUTOTST_PATH__"
-    export AUTOTST_OLD_PATH="$PATH"
-    export AUTOTST_OLD_PYTHONPATH="${PYTHONPATH:-}"
-    if [[ -n "${RMG_PY_PATH:-}" ]]; then
-        PATH="$(_strip_path "$RMG_PY_PATH" "$PATH")"
-        PYTHONPATH="$(_strip_path "$RMG_PY_PATH" "${PYTHONPATH:-}")"
-    fi
-
-    case ":$PYTHONPATH:" in *":$AUTOTST_ROOT:"*) ;; \
-      *) PYTHONPATH="$AUTOTST_ROOT:${PYTHONPATH:-}" ;; esac
-    export PATH PYTHONPATH
-}
-
-autotst_off () {
-    export PATH="${AUTOTST_OLD_PATH:-$PATH}"
-    if [[ -n "${AUTOTST_OLD_PYTHONPATH+x}" ]]; then
-        export PYTHONPATH="$AUTOTST_OLD_PYTHONPATH"
-    else
-        unset PYTHONPATH
-    fi
-    unset AUTOTST_ROOT AUTOTST_OLD_PATH AUTOTST_OLD_PYTHONPATH
-}
-
-# Enable AutoTST by default in new shells and keep RMG-Py out of the way.
-autotst_on
-EOF
-        # replace placeholder with actual path (portable across GNU/BSD sed)
-        AUTOTST_ESCAPED_PATH="$(printf '%q' "$(pwd)" | sed 's#/#\\\\/#g')"
-        if sed --version >/dev/null 2>&1; then
-            sed -i "s#__AUTOTST_PATH__#${AUTOTST_ESCAPED_PATH}#" ~/.bashrc
-        else
-            sed -i '' "s#__AUTOTST_PATH__#${AUTOTST_ESCAPED_PATH}#" ~/.bashrc
-        fi
-        echo "✔️ Added AutoTST path-mode hook to ~/.bashrc"
-    else
-        echo "ℹ️ AutoTST path-mode hook already exists in ~/.bashrc"
-    fi
-elif [[ $MODE == "conda" ]]; then
-    write_hook tst_env   "$(pwd)"
-    # add to arc_env if that env exists
-    if $COMMAND_PKG env list | awk '{print $1}' | grep -qx arc_env; then
-        write_hook arc_env "$(pwd)"
-    fi
-fi
+AUTOTST_DIR="$(pwd)"
 
 if $COMMAND_PKG env list | awk '{print $1}' | sed 's/^\*//' | grep -Fxq 'tst_env'; then
     echo ">>> Updating existing environment tst_env..."
@@ -216,6 +161,20 @@ if $COMMAND_PKG list -n tst_env pyyaml | grep -Eq '^\*?\s*pyyaml\s'; then
 else
     echo "➜  Installing PyYAML into tst_env…"
     $COMMAND_PKG install -n tst_env -c conda-forge pyyaml -y
+fi
+
+# Register AutoTST only now that tst_env exists.
+write_pth tst_env "$AUTOTST_DIR"
+if [[ $MODE == "conda" ]]; then
+    write_hook tst_env "$AUTOTST_DIR"
+    # add to arc_env if that env exists
+    if $COMMAND_PKG env list | awk '{print $1}' | grep -qx arc_env; then
+        write_hook arc_env "$AUTOTST_DIR"
+    fi
+fi
+
+if grep -Fqx "export PYTHONPATH=\"\$PYTHONPATH:$AUTOTST_DIR\"" ~/.bashrc 2>/dev/null; then
+    echo "ℹ️ ~/.bashrc still has an AutoTST PYTHONPATH line from an earlier install. It is no longer needed and can be removed."
 fi
 
 echo "✅ Done installing AutoTST."

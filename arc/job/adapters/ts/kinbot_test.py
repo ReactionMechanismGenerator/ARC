@@ -39,7 +39,7 @@ class TestKinBotAdapter(unittest.TestCase):
         A method that is run before all unit tests in this class.
         """
         cls.maxDiff = None
-        cls.project_dir = tempfile.mkdtemp()
+        cls.project_dir = tempfile.mkdtemp(prefix='arc_test_kinbot_')
         cls.addClassCleanup(shutil.rmtree, cls.project_dir, ignore_errors=True)
 
     def setUp(self):

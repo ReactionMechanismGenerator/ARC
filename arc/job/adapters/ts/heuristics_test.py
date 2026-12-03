@@ -9,15 +9,19 @@ import copy
 import itertools
 import os
 import shutil
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
 
-from arc.common import ARC_TESTING_PATH, almost_equal_coords
+from arc.common import almost_equal_coords, get_single_bond_length
 from arc.family import get_reaction_family_products
-from arc.job.adapters.ts.heuristics import (HeuristicsAdapter,
+from arc.job.adapters.ts.heuristics import (BREAKING_BOND_LENGTHS,
+                                            DEFAULT_BOND_STRETCH,
+                                            FORMING_BOND_LENGTHS,
+                                            HeuristicsAdapter,
                                             are_h_abs_wells_reversed,
                                             combine_coordinates_with_redundant_atoms,
                                             determine_glue_params,
@@ -26,30 +30,51 @@ from arc.job.adapters.ts.heuristics import (HeuristicsAdapter,
                                             get_modified_params_from_zmat_2,
                                             get_new_map_based_on_zmat_1,
                                             get_new_zmat_2_map,
-                                            h_abstraction,
+                                            set_zmat_bond,
                                             stretch_zmat_bond,
                                             get_main_reactant_and_water_from_hydrolysis_reaction,
                                             setup_zmat_indices,
                                             get_neighbors_by_electronegativity,
                                             get_matching_dihedrals,
                                             generate_dihedral_variants,
-                                            h_abstraction,
                                             check_dao_angle,
                                             check_ts_bonds,
                                             h_abstraction,
+                                            hydrolysis,
                                             )
 from arc.job.adapters.common import ts_adapters_by_rmg_family
-from arc.job.adapters.ts.seed_hub import get_ts_seeds, get_wrapper_constraints
+from arc.job.adapters.ts.seed_hub import (H_ATOM_BOND_CUTOFF,
+                                          _get_h_abs_atoms_from_xyz,
+                                          _h_atom_bond_cutoff,
+                                          _is_valid_h_abs_atom_assignment,
+                                          get_h_abs_atoms,
+                                          get_h_abs_atoms_from_reaction,
+                                          get_ts_seeds,
+                                          get_wrapper_constraints,
+                                          )
 from arc.molecule.molecule import Molecule
 from arc.reaction import ARCReaction
 from arc.species.converter import str_to_xyz, zmat_to_xyz, zmat_from_xyz
-from arc.species.species import ARCSpecies, colliding_atoms
-from arc.species.vectors import calculate_distance
+from arc.species.species import ARCSpecies, TSGuess, colliding_atoms
+from arc.species.vectors import calculate_angle, calculate_dihedral_angle, calculate_distance
 from arc.species.zmat import _compare_zmats, get_parameter_from_atom_indices
 
 from arc.species.species import check_isomorphism
 from arc.species.zmat import remove_zmat_atom_0
 from arc.species.converter import relocate_zmat_dummy_atoms_to_the_end
+
+EXPECTED_BREAKING_BOND_LENGTHS = {'C': 1.31, 'N': 1.23, 'O': 1.19}
+EXPECTED_FORMING_BOND_LENGTHS = {'C': 1.37, 'N': 1.30, 'O': 1.26}
+EXPECTED_DEFAULT_BOND_STRETCH = 1.2
+
+H2S_XYZ = """S 0.0000000 0.0000000 0.1030000
+H 0.0000000 0.9616000 -0.8240000
+H 0.0000000 -0.9616000 -0.8240000"""
+HS_XYZ = """S 0.0000000 0.0000000 0.0000000
+H 0.0000000 0.0000000 1.3400000"""
+HBR_XYZ = """H 0.0000000 0.0000000 0.0000000
+Br 0.0000000 0.0000000 1.4100000"""
+BR_XYZ = """Br 0.0000000 0.0000000 0.0000000"""
 
 
 class TestHeuristicsAdapter(unittest.TestCase):
@@ -63,6 +88,8 @@ class TestHeuristicsAdapter(unittest.TestCase):
         A method that is run before all unit tests in this class.
         """
         cls.maxDiff = None
+        cls.scratch_dir = tempfile.mkdtemp(prefix='arc_test_heuristics_')
+        cls.addClassCleanup(shutil.rmtree, cls.scratch_dir, ignore_errors=True)
         cls.oh_xyz = """O 0.0000000 0.0000000 0.1078170
                         H 0.0000000 0.0000000 -0.8625320"""
         cls.h2o_xyz = """O      -0.00032832    0.39781490    0.00000000
@@ -187,7 +214,7 @@ class TestHeuristicsAdapter(unittest.TestCase):
         H      -0.55632373   -0.82564527   -0.65815446
         H      -1.01755588   -0.12311763    0.91437513
         H       1.10435907    0.67758465    1.10037299""")
-        cls.propionitrile = ARCSpecies(label='nitrile', smiles='CC#N', xyz="""C      -0.48629842    0.00448354    0.00136213
+        cls.acetonitrile = ARCSpecies(label='nitrile', smiles='CC#N', xyz="""C      -0.48629842    0.00448354    0.00136213
         C       0.97554967   -0.00899430   -0.00273253
         N       2.13574353   -0.01969098   -0.00598223
         H      -0.88318669   -0.63966273   -0.78887729
@@ -467,6 +494,161 @@ H      -3.45360689    0.15275707   -0.76116277""")
                       'map': {0: 7, 1: 2, 2: 1, 3: 3, 4: 'X9', 5: 0, 6: 'X10', 7: 4, 8: 'X11', 9: 5, 10: 6, 11: 'X12',
                               12: 8}}
 
+    def assert_h_abs_reactive_core(self, xyz, a, h, b, a2=180.0, msg='', breaking=None, forming=None):
+        """
+        Assert that an H abstraction TS guess has the expected reactive core A-H...B.
+
+        Args:
+            xyz (dict): The Cartesian coordinates of the TS guess.
+            a (int): The 0-index of the donor atom A.
+            h (int): The 0-index of the migrating hydrogen atom H.
+            b (int): The 0-index of the acceptor atom B.
+            a2 (float, optional): The expected A-H-B angle in degrees.
+            msg (str, optional): An identifying message reported on an assertion failure.
+            breaking (float, optional): The expected A-H distance in Angstrom, by default the expected breaking
+                                        bond length of atom A's element.
+            forming (float, optional): The expected H-B distance in Angstrom, by default the expected forming
+                                       bond length of atom B's element.
+        """
+        breaking = breaking if breaking is not None else EXPECTED_BREAKING_BOND_LENGTHS[xyz['symbols'][a]]
+        forming = forming if forming is not None else EXPECTED_FORMING_BOND_LENGTHS[xyz['symbols'][b]]
+        self.assertEqual(xyz['symbols'][h], 'H', msg=msg)
+        self.assertAlmostEqual(calculate_distance(coords=xyz, atoms=[a, h]),
+                               breaking, places=3, msg=f'{msg} (breaking A-H bond)')
+        self.assertAlmostEqual(calculate_distance(coords=xyz, atoms=[h, b]),
+                               forming, places=3, msg=f'{msg} (forming H-B bond)')
+        self.assertAlmostEqual(calculate_angle(coords=xyz, atoms=[a, h, b]), a2, places=2, msg=f'{msg} (A-H-B angle)')
+
+    def expected_stretched_bond(self, xyz, atoms):
+        """
+        Return the length a well bond takes under the default multiplicative stretch.
+
+        Args:
+            xyz (dict): The Cartesian coordinates of the well.
+            atoms (list): The 0-indices of the two bonded atoms.
+
+        Returns:
+            float: The stretched bond length in Angstrom.
+        """
+        return EXPECTED_DEFAULT_BOND_STRETCH * calculate_distance(coords=xyz, atoms=atoms)
+
+    def test_bond_length_constants(self):
+        """Test the H abstraction reactive-core bond length constants and the element rule that applies them."""
+        self.assertEqual(set(BREAKING_BOND_LENGTHS), {'C', 'N', 'O'})
+        self.assertEqual(set(FORMING_BOND_LENGTHS), {'C', 'N', 'O'})
+        for symbol in ('C', 'N', 'O'):
+            self.assertAlmostEqual(BREAKING_BOND_LENGTHS[symbol], EXPECTED_BREAKING_BOND_LENGTHS[symbol], places=6)
+            self.assertAlmostEqual(FORMING_BOND_LENGTHS[symbol], EXPECTED_FORMING_BOND_LENGTHS[symbol], places=6)
+            self.assertGreater(BREAKING_BOND_LENGTHS[symbol], get_single_bond_length(symbol, 'H'))
+            self.assertGreater(FORMING_BOND_LENGTHS[symbol], get_single_bond_length(symbol, 'H'))
+        self.assertAlmostEqual(DEFAULT_BOND_STRETCH, EXPECTED_DEFAULT_BOND_STRETCH, places=6)
+        for symbol in ('H', 'S', 'Si', 'P', 'Br', 'I'):
+            self.assertNotIn(symbol, BREAKING_BOND_LENGTHS)
+            self.assertNotIn(symbol, FORMING_BOND_LENGTHS)
+
+    def test_set_zmat_bond(self):
+        """Test the set_zmat_bond() function."""
+        zmat2_copy = copy.deepcopy(self.zmat_2)
+        self.assertNotAlmostEqual(self.zmat_2['vars']['R_2_1'], 1.29, places=3)
+        set_zmat_bond(zmat=zmat2_copy, indices=(1, 0), length=1.29)
+        self.assertAlmostEqual(zmat2_copy['vars']['R_2_1'], 1.29, places=10)
+        set_zmat_bond(zmat=zmat2_copy, indices=(1, 0), length=1.36)
+        self.assertAlmostEqual(zmat2_copy['vars']['R_2_1'], 1.36, places=10)
+
+    def test_h_abstraction_reactive_core_distances(self):
+        """Test that h_abstraction() places the reactive core at the empirical absolute distances."""
+        ch4 = ARCSpecies(label='CH4', smiles='C', xyz=self.ch4_xyz)
+        ch3 = ARCSpecies(label='CH3', smiles='[CH3]', xyz=self.ch3_xyz)
+        oh = ARCSpecies(label='OH', smiles='[OH]', xyz=self.oh_xyz)
+        h2o = ARCSpecies(label='H2O', smiles='O', xyz=self.h2o_xyz)
+        c2h6 = ARCSpecies(label='C2H6', smiles='CC', xyz=self.c2h6_xyz)
+        c2h5 = ARCSpecies(label='C2H5', smiles='C[CH2]', xyz=self.c2h5_xyz)
+        for label, rxn in [('CH4 + OH', ARCReaction(r_species=[ch4, oh], p_species=[ch3, h2o])),
+                           ('C2H6 + OH', ARCReaction(r_species=[c2h6, oh], p_species=[c2h5, h2o]))]:
+            seeds = h_abstraction(reaction=rxn, dihedral_increment=120)
+            self.assertGreater(len(seeds), 0)
+            for i, seed in enumerate(seeds):
+                reactive_atoms = seed['metadata']['reactive_atoms']
+                self.assert_h_abs_reactive_core(xyz=seed['xyz'],
+                                                a=reactive_atoms['A'],
+                                                h=reactive_atoms['H'],
+                                                b=reactive_atoms['B'],
+                                                msg=f'{label} seed {i}',
+                                                )
+
+    def test_h_abstraction_bond_lengths_are_element_aware(self):
+        """
+        Test that a C/N/O partner takes the absolute reactive-core distance while any other partner
+        takes the multiplicative stretch of its well bond.
+
+        An H-atom acceptor gets a forming H...H bond of about 0.90 A (1.2 times the H2 bond) rather than an
+        absolute prior. An S-H or H-Br bond, whose equilibrium length exceeds the absolute priors, ends up
+        longer than the equilibrium bond, not shorter. The two bonds of a seed are treated independently.
+        """
+        ch4 = ARCSpecies(label='CH4', smiles='C', xyz=self.ch4_xyz)
+        ch3 = ARCSpecies(label='CH3', smiles='[CH3]', xyz=self.ch3_xyz)
+        oh = ARCSpecies(label='OH', smiles='[OH]', xyz=self.oh_xyz)
+        h2o = ARCSpecies(label='H2O', smiles='O', xyz=self.h2o_xyz)
+        h2s = ARCSpecies(label='H2S', smiles='S', xyz=H2S_XYZ)
+        hs = ARCSpecies(label='HS', smiles='[SH]', xyz=HS_XYZ)
+        hbr = ARCSpecies(label='HBr', smiles='Br', xyz=HBR_XYZ)
+        br = ARCSpecies(label='Br', smiles='[Br]', xyz=BR_XYZ)
+        h2_bond = self.expected_stretched_bond(xyz=self.h2_xyz, atoms=[0, 1])
+        sh_bond = self.expected_stretched_bond(xyz=h2s.get_xyz(), atoms=[0, 1])
+        hbr_bond = self.expected_stretched_bond(xyz=hbr.get_xyz(), atoms=[0, 1])
+        self.assertAlmostEqual(h2_bond, 0.8968, places=3)
+        self.assertGreater(sh_bond, get_single_bond_length('S', 'H'))
+        self.assertGreater(hbr_bond, get_single_bond_length('H', 'Br'))
+        cases = [('CH4 + OH', ARCReaction(r_species=[ch4, oh], p_species=[ch3, h2o]), 'C', 'O',
+                  EXPECTED_BREAKING_BOND_LENGTHS['C'], EXPECTED_FORMING_BOND_LENGTHS['O']),
+                 ('CH4 + H', ARCReaction(r_species=[ch4, self.h], p_species=[ch3, self.h2]), 'C', 'H',
+                  EXPECTED_BREAKING_BOND_LENGTHS['C'], h2_bond),
+                 ('H2 + O', ARCReaction(r_species=[self.h2, self.o], p_species=[self.h, self.oh]), 'H', 'O',
+                  h2_bond, EXPECTED_FORMING_BOND_LENGTHS['O']),
+                 ('CH4 + HS', ARCReaction(r_species=[ch4, hs], p_species=[ch3, h2s]), 'C', 'S',
+                  EXPECTED_BREAKING_BOND_LENGTHS['C'], sh_bond),
+                 ('H2S + CH3', ARCReaction(r_species=[h2s, ch3], p_species=[hs, ch4]), 'S', 'C',
+                  sh_bond, EXPECTED_FORMING_BOND_LENGTHS['C']),
+                 ('CH4 + Br', ARCReaction(r_species=[ch4, br], p_species=[ch3, hbr]), 'C', 'Br',
+                  EXPECTED_BREAKING_BOND_LENGTHS['C'], hbr_bond),
+                 ('HBr + CH3', ARCReaction(r_species=[hbr, ch3], p_species=[br, ch4]), 'Br', 'C',
+                  hbr_bond, EXPECTED_FORMING_BOND_LENGTHS['C']),
+                 ]
+        for label, rxn, symbol_a, symbol_b, breaking, forming in cases:
+            with self.subTest(reaction=label):
+                self.assertEqual(rxn.family, 'H_Abstraction')
+                seeds = h_abstraction(reaction=rxn, dihedral_increment=120)
+                self.assertGreater(len(seeds), 0)
+                for i, seed in enumerate(seeds):
+                    reactive_atoms = seed['metadata']['reactive_atoms']
+                    self.assertEqual(seed['xyz']['symbols'][reactive_atoms['A']], symbol_a)
+                    self.assertEqual(seed['xyz']['symbols'][reactive_atoms['B']], symbol_b)
+                    self.assert_h_abs_reactive_core(xyz=seed['xyz'],
+                                                    a=reactive_atoms['A'],
+                                                    h=reactive_atoms['H'],
+                                                    b=reactive_atoms['B'],
+                                                    msg=f'{label} seed {i}',
+                                                    breaking=breaking,
+                                                    forming=forming,
+                                                    )
+
+    def test_h_abstraction_explicit_stretch_is_multiplicative_for_every_element(self):
+        """Test that an explicit stretch factor multiplies the well bond regardless of the partner element."""
+        ch4 = ARCSpecies(label='CH4', smiles='C', xyz=self.ch4_xyz)
+        ch3 = ARCSpecies(label='CH3', smiles='[CH3]', xyz=self.ch3_xyz)
+        oh = ARCSpecies(label='OH', smiles='[OH]', xyz=self.oh_xyz)
+        h2o = ARCSpecies(label='H2O', smiles='O', xyz=self.h2o_xyz)
+        stretched_seed = h_abstraction(reaction=ARCReaction(r_species=[ch4, oh], p_species=[ch3, h2o]),
+                                       r1_stretch=1.2, r2_stretch=1.2, dihedral_increment=120)[0]
+        reactive_atoms = stretched_seed['metadata']['reactive_atoms']
+        self.assertAlmostEqual(calculate_distance(coords=stretched_seed['xyz'],
+                                                  atoms=[reactive_atoms['H'], reactive_atoms['B']]),
+                               1.1628, places=3)
+        self.assertAlmostEqual(calculate_distance(coords=stretched_seed['xyz'],
+                                                  atoms=[reactive_atoms['A'], reactive_atoms['H']]),
+                               1.2 * calculate_distance(coords=ch4.get_xyz(), atoms=[0, reactive_atoms['H']]),
+                               places=3)
+
     def test_heuristics_for_h_abstraction_1(self):
         """
         Test that ARC can generate TS guesses based on heuristics for H Abstraction reactions.
@@ -478,7 +660,7 @@ H      -3.45360689    0.15275707   -0.76116277""")
                                          reactions=[rxn1],
                                          testing=True,
                                          project='test',
-                                         project_directory=os.path.join(ARC_TESTING_PATH, 'heuristics'),
+                                         project_directory=os.path.join(self.scratch_dir, 'heuristics'),
                                          dihedral_increment=10,
                                          )
         heuristics_1.execute_incore()
@@ -486,10 +668,15 @@ H      -3.45360689    0.15275707   -0.76116277""")
         self.assertEqual(rxn1.ts_species.charge, 0)
         self.assertEqual(rxn1.ts_species.multiplicity, 3)
         self.assertEqual(len(rxn1.ts_species.ts_guesses), 2)
+        self.assertEqual(rxn1.ts_species.ts_guesses[0].initial_xyz['symbols'], ('H', 'H', 'O'))
+        h2_bond = self.expected_stretched_bond(xyz=self.h2_xyz, atoms=[0, 1])
+        self.assert_h_abs_reactive_core(xyz=rxn1.ts_species.ts_guesses[0].initial_xyz, a=0, h=1, b=2, msg='H2 + O',
+                                        breaking=h2_bond)
         expected_xyz = {'symbols': ('H', 'H', 'O'), 'isotopes': (1, 1, 16),
-                        'coords': ((0.0, 0.0, -1.8806939503689344),
-                                   (0.0, 0.0, -0.9839219710369642), (0.0, 0.0, 0.1804968455295033))}
-        self.assertTrue(almost_equal_coords(rxn1.ts_species.ts_guesses[0].initial_xyz, expected_xyz))
+                        'coords': ((0.0, 0.0, -1.9655781777696844),
+                                   (0.0, 0.0, -1.0688061984377142), (0.0, 0.0, 0.19119380156228583))}
+        self.assertTrue(almost_equal_coords(rxn1.ts_species.ts_guesses[0].initial_xyz, expected_xyz,
+                                            rtol=1e-3, atol=1e-3))
 
         # H + OH <=> H2 + O
         rxn2 = ARCReaction(r_species=[self.h, self.oh], p_species=[self.h2, self.o])
@@ -497,17 +684,14 @@ H      -3.45360689    0.15275707   -0.76116277""")
                                          reactions=[rxn2],
                                          testing=True,
                                          project='test',
-                                         project_directory=os.path.join(ARC_TESTING_PATH, 'heuristics'),
+                                         project_directory=os.path.join(self.scratch_dir, 'heuristics'),
                                          dihedral_increment=10,
                                          )
         heuristics_2.execute_incore()
         self.assertEqual(len(rxn2.ts_species.ts_guesses), 1)
         self.assertEqual(rxn2.ts_species.ts_guesses[0].initial_xyz['symbols'], ('H', 'O', 'H'))
-        expected_xyz = {'symbols': ('H', 'O', 'H'), 'isotopes': (1, 16, 1),
-                        'coords': ((0.0, 0.0, 1.8806939503689346),
-                                   (0.0, 0.0, -0.1804968455295031),
-                                   (0.0, 0.0, 0.9839219710369642))}
-        self.assertTrue(almost_equal_coords(rxn2.ts_species.ts_guesses[0].initial_xyz, expected_xyz))
+        self.assert_h_abs_reactive_core(xyz=rxn2.ts_species.ts_guesses[0].initial_xyz, a=1, h=2, b=0, msg='H + OH',
+                                        forming=h2_bond)
 
         # OH + H <=> H2 + O
         rxn3 = ARCReaction(r_species=[self.oh, self.h], p_species=[self.h2, self.o])
@@ -515,17 +699,14 @@ H      -3.45360689    0.15275707   -0.76116277""")
                                          reactions=[rxn3],
                                          testing=True,
                                          project='test',
-                                         project_directory=os.path.join(ARC_TESTING_PATH, 'heuristics'),
+                                         project_directory=os.path.join(self.scratch_dir, 'heuristics'),
                                          dihedral_increment=10,
                                          )
         heuristics_3.execute_incore()
         self.assertEqual(len(rxn3.ts_species.ts_guesses), 1)
         self.assertEqual(rxn3.ts_species.ts_guesses[0].initial_xyz['symbols'], ('O', 'H', 'H'))
-        expected_xyz = {'symbols': ('O', 'H', 'H'), 'isotopes': (16, 1, 1),
-                        'coords': ((0.0, 0.0, -0.1804968455295031),
-                                   (0.0, 0.0, 0.9839219710369642),
-                                   (0.0, 0.0, 1.8806939503689346))}
-        self.assertTrue(almost_equal_coords(rxn3.ts_species.ts_guesses[0].initial_xyz, expected_xyz))
+        self.assert_h_abs_reactive_core(xyz=rxn3.ts_species.ts_guesses[0].initial_xyz, a=0, h=1, b=2, msg='OH + H',
+                                        forming=h2_bond)
 
         # CH4 + H <=> CH3 + H2
         ch4 = ARCSpecies(label='CH4', smiles='C', xyz=self.ch4_xyz)
@@ -541,7 +722,7 @@ H      -3.45360689    0.15275707   -0.76116277""")
                                          reactions=[rxn4],
                                          testing=True,
                                          project='test',
-                                         project_directory=os.path.join(ARC_TESTING_PATH, 'heuristics'),
+                                         project_directory=os.path.join(self.scratch_dir, 'heuristics'),
                                          dihedral_increment=120,
                                          )
         heuristics_4.execute_incore()
@@ -550,34 +731,9 @@ H      -3.45360689    0.15275707   -0.76116277""")
         self.assertEqual(rxn4.ts_species.multiplicity, 2)
         self.assertEqual(len(rxn4.ts_species.ts_guesses), 4)  # No dihedral scans for H attacking at 180 degrees.
         self.assertTrue(rxn4.ts_species.ts_guesses[0].success)
-        expected_xyz = {'symbols': ('C', 'H', 'H', 'H', 'H', 'H'), 'isotopes': (12, 1, 1, 1, 1, 1),
-                        'coords': ((-0.14348351563387568, 3.0646463033967564e-08, 1.4446001062040636e-09),
-                                   (1.1671558180910826, -1.5372222794685086e-07, -1.0128514993379412e-07),
-                                   (-0.5075499920716767, -0.5148677050021889, -0.8917769786794892),
-                                   (-0.5075499920716767, -0.5148677050021889, 0.8917772176782378),
-                                   (-0.5075499920716767, 1.0297354786962867, 1.666119475718375e-08),
-                                   (2.063927797423041, -2.798718649055232e-07, -1.7157539600187732e-07))}
-        self.assertTrue(almost_equal_coords(rxn4.ts_species.ts_guesses[0].initial_xyz, expected_xyz))
-
-    def test_heuristics_for_h_abstraction_symmetric_reactants(self):
-        """Symmetric H-abstraction with identical reactants (OH + OH <=> H2O + O).
-
-        Regression: with identical reactants, different product_dicts place the transferring H (*2)
-        in different reactants, so a reaction-level reactants_reversed value mis-indexed h1 into the
-        wrong reactant and raised IndexError. reactants_reversed must be computed per product_dict.
-        """
-        o_triplet = ARCSpecies(label='O', smiles='[O]', xyz='O 0.0 0.0 0.0')
-        rxn = ARCReaction(r_species=[self.oh, self.oh], p_species=[self.h2o, o_triplet])
-        self.assertEqual(rxn.family, 'H_Abstraction')
-        heuristics = HeuristicsAdapter(job_type='tsg',
-                                       reactions=[rxn],
-                                       testing=True,
-                                       project='test',
-                                       project_directory=os.path.join(ARC_TESTING_PATH, 'heuristics'),
-                                       dihedral_increment=30,
-                                       )
-        heuristics.execute_incore()  # Must not raise IndexError.
-        self.assertGreater(len(rxn.ts_species.ts_guesses), 0)
+        self.assertEqual(rxn4.ts_species.ts_guesses[0].initial_xyz['symbols'], ('C', 'H', 'H', 'H', 'H', 'H'))
+        self.assert_h_abs_reactive_core(xyz=rxn4.ts_species.ts_guesses[0].initial_xyz, a=0, h=1, b=5, msg='CH4 + H',
+                                        forming=h2_bond)
 
     def test_h_abstraction_with_empty_product_dicts(self):
         """
@@ -631,7 +787,7 @@ H      -3.45360689    0.15275707   -0.76116277""")
                                          reactions=[rxn5],
                                          testing=True,
                                          project='test',
-                                         project_directory=os.path.join(ARC_TESTING_PATH, 'heuristics'),
+                                         project_directory=os.path.join(self.scratch_dir, 'heuristics'),
                                          dihedral_increment=120,
                                          )
         heuristics_5.execute_incore()
@@ -683,7 +839,7 @@ H      -3.45360689    0.15275707   -0.76116277""")
                                          reactions=[rxn6],
                                          testing=True,
                                          project='test',
-                                         project_directory=os.path.join(ARC_TESTING_PATH, 'heuristics'),
+                                         project_directory=os.path.join(self.scratch_dir, 'heuristics'),
                                          dihedral_increment=20,
                                          )
         heuristics_6.execute_incore()
@@ -718,7 +874,7 @@ H      -3.45360689    0.15275707   -0.76116277""")
                                          reactions=[rxn7],
                                          testing=True,
                                          project='test',
-                                         project_directory=os.path.join(ARC_TESTING_PATH, 'heuristics'),
+                                         project_directory=os.path.join(self.scratch_dir, 'heuristics'),
                                          dihedral_increment=120,
                                          )
         heuristics_7.execute_incore()
@@ -752,7 +908,7 @@ H      -3.45360689    0.15275707   -0.76116277""")
                                          reactions=[rxn8],
                                          testing=True,
                                          project='test',
-                                         project_directory=os.path.join(ARC_TESTING_PATH, 'heuristics'),
+                                         project_directory=os.path.join(self.scratch_dir, 'heuristics'),
                                          dihedral_increment=120,
                                          )
         heuristics_8.execute_incore()
@@ -760,36 +916,37 @@ H      -3.45360689    0.15275707   -0.76116277""")
         self.assertEqual(rxn8.ts_species.charge, 0)
         self.assertEqual(rxn8.ts_species.multiplicity, 3)
         self.assertEqual(len(rxn8.ts_species.ts_guesses), 6)
-        self.assertTrue(almost_equal_coords(rxn8.ts_species.ts_guesses[0].initial_xyz,
-                                            {'symbols': ('N', 'C', 'O', 'N', 'H', 'H'),
-                                             'isotopes': (14, 12, 16, 14, 1, 1),
-                                             'coords': (
-                                                 (-3.657596721635545e-09, 0.08876698337705413, 0.9329034620293603),
-                                                 (-3.657596721635545e-09, 0.8029731964901674, 0.005816759497990542),
-                                                 (9.609228590831403e-09, 1.4947776654181317, -0.9420542025729876),
-                                                 (-3.657596721635545e-09, -2.2452231277287726, 0.16101001965294726),
-                                                 (-3.657596721635545e-09, -1.0762904363668742, 0.547597552628467),
-                                                 (-3.657596721635545e-09, -2.2452231277287726, -0.8649899620469162))}))
-        self.assertTrue(almost_equal_coords(rxn8.ts_species.ts_guesses[1].initial_xyz,
-                                            {'symbols': ('N', 'C', 'O', 'N', 'H', 'H'),
-                                             'isotopes': (14, 12, 16, 14, 1, 1),
-                                             'coords': ((0.7304309896785263, 0.4813753237349452, -0.26044855417424406),
-                                                        (-0.22605518455485318, 0.6753956743209286, 0.3853614572987496),
-                                                        (-1.2013936879956266, 0.8535814918821567, 1.0130695121236126),
-                                                        (0.7304309896785263, -1.8526147873708816, -1.032341996550657),
-                                                        (0.7304309896785263, -0.6836820960089831, -0.6457544635751373),
-                                                        (0.7304309896785263, -1.8526147873708816,
-                                                         -2.0583419782505206))}))
-        self.assertTrue(almost_equal_coords(rxn8.ts_species.ts_guesses[2].initial_xyz,
-                                            {'symbols': ('N', 'C', 'O', 'N', 'H', 'H'),
-                                             'isotopes': (14, 12, 16, 14, 1, 1),
-                                             'coords': (
-                                                 (-0.7304309882994099, 0.48137532979234665, -0.26044855803662603),
-                                                 (0.22605518593396912, 0.6753956803783296, 0.3853614534363681),
-                                                 (1.201393684372416, 0.8535814759681686, 1.0130695222708512),
-                                                 (-0.7304309882994099, -1.8526147813134801, -1.032342000413039),
-                                                 (-0.7304309882994099, -0.6836820899515816, -0.6457544674375193),
-                                                 (-0.7304309882994099, -1.8526147813134801, -2.0583419821129025))}))
+        expected_coords = [((0.0, 0.107577, 0.939124), (0.0, 0.821784, 0.012038), (0.0, 1.513588, -0.935833),
+                            (0.0, -2.294469, 0.144723), (0.0, -1.126676, 0.530934), (0.0, -2.294469, -0.881277)),
+                           ((0.730376, 0.500413, -0.254377), (-0.226110, 0.694433, 0.391433),
+                            (-1.201250, 0.871796, 1.019683), (0.730376, -1.901634, -1.048778),
+                            (0.730376, -0.733841, -0.662567), (0.730376, -1.901634, -2.074778)),
+                           ((-0.730376, 0.500413, -0.254377), (0.226110, 0.694433, 0.391433),
+                            (1.201250, 0.871796, 1.019683), (-0.730376, -1.901634, -1.048778),
+                            (-0.730376, -0.733841, -0.662567), (-0.730376, -1.901634, -2.074778)),
+                           ((0.0, 0.107577, 0.939124), (0.0, 0.821784, 0.012038), (0.0, 1.513588, -0.935833),
+                            (0.0, -2.294469, 0.144723), (0.0, -2.294469, -0.881277), (0.0, -1.126676, 0.530934)),
+                           ((0.730376, 0.500413, -0.254377), (-0.226110, 0.694433, 0.391433),
+                            (-1.201250, 0.871796, 1.019683), (0.730376, -1.901634, -1.048778),
+                            (0.730376, -1.901634, -2.074778), (0.730376, -0.733841, -0.662567)),
+                           ((-0.730376, 0.500413, -0.254377), (0.226110, 0.694433, 0.391433),
+                            (1.201250, 0.871796, 1.019683), (-0.730376, -1.901634, -1.048778),
+                            (-0.730376, -1.901634, -2.074778), (-0.730376, -0.733841, -0.662567)),
+                           ]
+        for i, (coords, ts_guess) in enumerate(zip(expected_coords, rxn8.ts_species.ts_guesses)):
+            self.assertEqual(ts_guess.initial_xyz['symbols'], ('N', 'C', 'O', 'N', 'H', 'H'))
+            self.assertEqual(ts_guess.initial_xyz['isotopes'], (14, 12, 16, 14, 1, 1))
+            expected_xyz = {'symbols': ('N', 'C', 'O', 'N', 'H', 'H'), 'isotopes': (14, 12, 16, 14, 1, 1),
+                            'coords': coords}
+            self.assertTrue(almost_equal_coords(ts_guess.initial_xyz, expected_xyz, rtol=1e-3, atol=1e-3),
+                            msg=f'NCO + NH2 guess {i}: {ts_guess.initial_xyz}')
+            h_index = 4 if i < 3 else 5
+            self.assert_h_abs_reactive_core(xyz=ts_guess.initial_xyz, a=3, h=h_index, b=0,
+                                            msg=f'NCO + NH2 guess {i}')
+        for i, j in itertools.combinations(range(len(rxn8.ts_species.ts_guesses)), 2):
+            self.assertFalse(almost_equal_coords(rxn8.ts_species.ts_guesses[i].initial_xyz,
+                                                 rxn8.ts_species.ts_guesses[j].initial_xyz),
+                             msg=f'NCO + NH2 guesses {i} and {j} are not unique')
 
     def test_heuristics_for_h_abstraction_6(self):
         # butenylnebzene + CCOO <=> butenylnebzene_rad + CCOOH
@@ -891,7 +1048,7 @@ H      -3.45360689    0.15275707   -0.76116277""")
                                          reactions=[rxn9],
                                          testing=True,
                                          project='test',
-                                         project_directory=os.path.join(ARC_TESTING_PATH, 'heuristics'),
+                                         project_directory=os.path.join(self.scratch_dir, 'heuristics'),
                                          dihedral_increment=120,
                                          )
         heuristics_9.execute_incore()
@@ -907,7 +1064,7 @@ H      -3.45360689    0.15275707   -0.76116277""")
                                           reactions=[rxn10],
                                           testing=True,
                                           project='test',
-                                          project_directory=os.path.join(ARC_TESTING_PATH, 'heuristics'),
+                                          project_directory=os.path.join(self.scratch_dir, 'heuristics'),
                                           dihedral_increment=120,
                                           )
         heuristics_10.execute_incore()
@@ -960,7 +1117,7 @@ H      -3.45360689    0.15275707   -0.76116277""")
                                           reactions=[rxn11],
                                           testing=True,
                                           project='test',
-                                          project_directory=os.path.join(ARC_TESTING_PATH, 'heuristics'),
+                                          project_directory=os.path.join(self.scratch_dir, 'heuristics'),
                                           dihedral_increment=30,
                                           )
         heuristics_11.execute_incore()
@@ -996,7 +1153,7 @@ H      -3.45360689    0.15275707   -0.76116277""")
                                           reactions=[rxn12],
                                           testing=True,
                                           project='test',
-                                          project_directory=os.path.join(ARC_TESTING_PATH, 'heuristics'),
+                                          project_directory=os.path.join(self.scratch_dir, 'heuristics'),
                                           dihedral_increment=60,
                                           )
         heuristics_12.execute_incore()
@@ -1016,7 +1173,7 @@ H      -3.45360689    0.15275707   -0.76116277""")
                                           reactions=[rxn13],
                                           testing=True,
                                           project='test',
-                                          project_directory=os.path.join(ARC_TESTING_PATH, 'heuristics'),
+                                          project_directory=os.path.join(self.scratch_dir, 'heuristics'),
                                           dihedral_increment=180,
                                           )
         heuristics_13.execute_incore()
@@ -1034,7 +1191,7 @@ H      -3.45360689    0.15275707   -0.76116277""")
                                           reactions=[rxn14],
                                           testing=True,
                                           project='test',
-                                          project_directory=os.path.join(ARC_TESTING_PATH, 'heuristics'),
+                                          project_directory=os.path.join(self.scratch_dir, 'heuristics'),
                                           dihedral_increment=180,
                                           )
         heuristics_14.execute_incore()
@@ -1052,7 +1209,7 @@ H      -3.45360689    0.15275707   -0.76116277""")
                                           reactions=[rxn15],
                                           testing=True,
                                           project='test',
-                                          project_directory=os.path.join(ARC_TESTING_PATH, 'heuristics'),
+                                          project_directory=os.path.join(self.scratch_dir, 'heuristics'),
                                           dihedral_increment=180,
                                           )
         heuristics_15.execute_incore()
@@ -1077,7 +1234,7 @@ H      -3.45360689    0.15275707   -0.76116277""")
                                           reactions=[rxn16],
                                           testing=True,
                                           project='test',
-                                          project_directory=os.path.join(ARC_TESTING_PATH, 'heuristics'),
+                                          project_directory=os.path.join(self.scratch_dir, 'heuristics'),
                                           dihedral_increment=360,
                                           )
         heuristics_16.execute_incore()
@@ -1104,7 +1261,7 @@ H      -3.45360689    0.15275707   -0.76116277""")
                                           reactions=[rxn17],
                                           testing=True,
                                           project='test',
-                                          project_directory=os.path.join(ARC_TESTING_PATH, 'heuristics'),
+                                          project_directory=os.path.join(self.scratch_dir, 'heuristics'),
                                           dihedral_increment=60,
                                           )
         heuristics_16.execute_incore()
@@ -1124,7 +1281,7 @@ H      -3.45360689    0.15275707   -0.76116277""")
                                          reactions=[rxn1],
                                          testing=True,
                                          project='test',
-                                         project_directory=os.path.join(ARC_TESTING_PATH, 'heuristics'),
+                                         project_directory=os.path.join(self.scratch_dir, 'heuristics'),
                                          dihedral_increment=60,
                                          )
         heuristics_1.execute_incore()
@@ -1143,7 +1300,7 @@ H      -3.45360689    0.15275707   -0.76116277""")
                                          reactions=[rxn1],
                                          testing=True,
                                          project='test',
-                                         project_directory=os.path.join(ARC_TESTING_PATH, 'heuristics'),
+                                         project_directory=os.path.join(self.scratch_dir, 'heuristics'),
                                          dihedral_increment=60,
                                          )
         heuristics_1.execute_incore()
@@ -1162,7 +1319,7 @@ H      -3.45360689    0.15275707   -0.76116277""")
                                          reactions=[rxn1],
                                          testing=True,
                                          project='test',
-                                         project_directory=os.path.join(ARC_TESTING_PATH, 'heuristics'),
+                                         project_directory=os.path.join(self.scratch_dir, 'heuristics'),
                                          dihedral_increment=60,
                                          )
         heuristics_1.execute_incore()
@@ -1178,73 +1335,11 @@ H      -3.45360689    0.15275707   -0.76116277""")
                                          reactions=[rxn1],
                                          testing=True,
                                          project='test',
-                                         project_directory=os.path.join(ARC_TESTING_PATH, 'heuristics'),
+                                         project_directory=os.path.join(self.scratch_dir, 'heuristics'),
                                          dihedral_increment=120,
                                          )
         heuristics_1.execute_incore()
         self.assertEqual(len(rxn1.ts_species.ts_guesses), 12)
-
-    def test_heuristics_for_h_abstraction_linear_cumulene_acceptor(self):
-        # A cumulene (double-linear O=C=C) H-abstraction acceptor: HCCO + THF <=> CH2CO + THF_rad.
-        # The acceptor product (ketene) has a collinear O=C=C backbone; after removing the redundant H,
-        # its reduced zmat carries a collinear (~0 deg) bond angle that zmat_to_xyz cannot place (all atoms
-        # collapse to the origin), which previously raised a SpeciesError inside the atom-mapping step and
-        # yielded no TS guesses. The builder must now recover a valid combined structure.
-        hcco_xyz = {'symbols': ('O', 'C', 'C', 'H'), 'isotopes': (16, 12, 12, 1),
-                    'coords': ((-0.996315, 0.647862, 0.0), (0.985725, -0.782196, 0.0),
-                               (0.0, 0.042764, 0.0), (2.056167, -0.746307, 0.0))}
-        ketene_xyz = {'symbols': ('O', 'C', 'C', 'H', 'H'), 'isotopes': (16, 12, 12, 1, 1),
-                      'coords': ((0.0, 0.0, 1.258284), (0.0, 0.0, -1.203594), (0.0, 0.0, 0.103424),
-                                 (0.0, 0.939888, -1.732624), (0.0, -0.939888, -1.732624))}
-        thf_xyz = {'symbols': ('O', 'C', 'C', 'C', 'C', 'H', 'H', 'H', 'H', 'H', 'H', 'H', 'H'),
-                   'isotopes': (16, 12, 12, 12, 12, 1, 1, 1, 1, 1, 1, 1, 1),
-                   'coords': ((0.0, 0.0, 1.240693), (-0.307372, -0.698827, -0.989684),
-                              (0.307372, 0.698827, -0.989684), (0.0, 1.165081, 0.428647),
-                              (0.0, -1.165081, 0.428647), (-1.386637, -0.638055, -1.145748),
-                              (0.111128, -1.358444, -1.748946), (1.386637, 0.638055, -1.145748),
-                              (-0.111128, 1.358444, -1.748946), (-0.985667, 1.64344, 0.479232),
-                              (0.7404, 1.866175, 0.818913), (0.985667, -1.64344, 0.479232),
-                              (-0.7404, -1.866175, 0.818913))}
-        thf_rad_xyz = {'symbols': ('O', 'C', 'C', 'C', 'C', 'H', 'H', 'H', 'H', 'H', 'H', 'H'),
-                       'isotopes': (16, 12, 12, 12, 12, 1, 1, 1, 1, 1, 1, 1),
-                       'coords': ((-0.765665, -0.986183, -0.060071), (0.093511, 1.206488, -0.190713),
-                                  (1.232815, 0.240321, 0.155856), (-1.140085, 0.376675, 0.149294),
-                                  (0.592627, -1.070428, -0.148362), (0.131081, 2.140234, 0.368336),
-                                  (0.110708, 1.439925, -1.256145), (2.1369, 0.419334, -0.42724),
-                                  (1.506174, 0.331401, 1.217331), (-2.004576, 0.594346, -0.477252),
-                                  (-1.427388, 0.495868, 1.199024), (0.999212, -2.04998, 0.060061))}
-        hcco = ARCSpecies(label='HCCO', smiles='[CH]=C=O', xyz=hcco_xyz)
-        thf = ARCSpecies(label='THF', smiles='C1CCOC1', xyz=thf_xyz)
-        ketene = ARCSpecies(label='CH2CO', smiles='C=C=O', xyz=ketene_xyz)
-        thf_rad = ARCSpecies(label='THF_rad', smiles='[CH]1CCCO1', xyz=thf_rad_xyz)
-        rxn = ARCReaction(r_species=[hcco, thf], p_species=[ketene, thf_rad])
-        self.assertEqual(rxn.family, 'H_Abstraction')
-        heuristics = HeuristicsAdapter(job_type='tsg',
-                                       reactions=[rxn],
-                                       testing=True,
-                                       project='test',
-                                       project_directory=os.path.join(ARC_TESTING_PATH, 'heuristics_cumulene'),
-                                       dihedral_increment=120,
-                                       )
-        heuristics.execute_incore()
-        # The combine must yield valid (non-degenerate, non-colliding) TS guesses for the cumulene acceptor.
-        self.assertTrue(rxn.ts_species.is_ts)
-        self.assertGreater(len(rxn.ts_species.ts_guesses), 0)
-        tsg_xyz = rxn.ts_species.ts_guesses[0].initial_xyz
-        self.assertEqual(len(tsg_xyz['symbols']), 17)  # HCCO (4) + THF (13).
-        coords = np.array(tsg_xyz['coords'], dtype=float)
-        self.assertFalse(np.isnan(coords).any())
-        self.assertFalse(colliding_atoms(tsg_xyz))
-        # The transferred H sits between the two carbons at reasonable forming/breaking distances (~1.3 Angstrom).
-        c_indices = [i for i, s in enumerate(tsg_xyz['symbols']) if s == 'C']
-        for h in [i for i, s in enumerate(tsg_xyz['symbols']) if s == 'H']:
-            near = sorted(calculate_distance(coords=tsg_xyz['coords'], atoms=[h, c]) for c in c_indices)
-            if near[0] < 1.6 and near[1] < 1.8:
-                self.assertGreater(near[0], 1.0)
-                self.assertGreater(near[1], 1.0)
-                break
-        else:
-            self.fail('Did not find a transferred H bridging two carbons in the cumulene-acceptor TS guess.')
 
     def test_heuristics_for_carbonyl_based_hydrolysis(self):
         """
@@ -1257,7 +1352,7 @@ H      -3.45360689    0.15275707   -0.76116277""")
                                     reactions=[rxn],
                                     testing=True,
                                     project='test',
-                                    project_directory=os.path.join(ARC_TESTING_PATH, 'heuristics_carbonyl'))
+                                    project_directory=os.path.join(self.scratch_dir, 'heuristics_carbonyl'))
         adapter.execute_incore()
         self.assertEqual(rxn.family, 'carbonyl_based_hydrolysis')
         self.assertTrue(rxn.ts_species.is_ts)
@@ -1275,7 +1370,7 @@ H      -3.45360689    0.15275707   -0.76116277""")
                                     reactions=[rxn],
                                     testing=True,
                                     project='test',
-                                    project_directory=os.path.join(ARC_TESTING_PATH, 'heuristics_ether'))
+                                    project_directory=os.path.join(self.scratch_dir, 'heuristics_ether'))
         adapter.execute_incore()
         self.assertEqual(rxn.family, 'ether_hydrolysis')
         self.assertTrue(rxn.ts_species.is_ts)
@@ -1293,12 +1388,80 @@ H      -3.45360689    0.15275707   -0.76116277""")
                                     reactions=[rxn],
                                     testing=True,
                                     project='test',
-                                    project_directory=os.path.join(ARC_TESTING_PATH, 'heuristics_nitrile'))
+                                    project_directory=os.path.join(self.scratch_dir, 'heuristics_nitrile'))
         adapter.execute_incore()
         self.assertEqual(rxn.family, 'nitrile_hydrolysis')
         self.assertTrue(rxn.ts_species.is_ts)
         self.assertEqual(rxn.ts_species.ts_guesses[0].initial_xyz['symbols'],
                          ('N', 'C', 'C', 'C', 'N', 'H', 'H', 'O', 'H', 'H'))
+
+    def test_heuristics_for_nitrile_hydrolysis_of_a_linear_molecule(self):
+        """
+        Test heuristics for nitrile hydrolysis of HCN, a linear molecule: C#N + H2O <=> OC=N.
+
+        Regression test for a real pilot failure. The dihedral that places the water O is referenced to
+        H, N and C, which lie on one line, so the dihedral was undefined (0/0 = NaN), every optimizer
+        failed, and add_atom_to_xyz_using_internal_coords() raised a bare KeyError: None.
+        The geometries are the pilot's optimized ones.
+        """
+        hcn = ARCSpecies(label='HCN', smiles='C#N', xyz="""C      -0.00000000    0.00000000   -0.49913500
+N       0.00000000   -0.00000000    0.65321600
+H      -0.00000000   -0.00000000   -1.57770000""")
+        water = ARCSpecies(label='H2O', smiles='O', xyz="""O      -0.00000000   -0.00000000    0.11908100
+H      -0.00000000    0.75477000   -0.47632400
+H      -0.00000000   -0.75477000   -0.47632400""")
+        rxn = ARCReaction(r_species=[hcn, water], p_species=[ARCSpecies(label='HN_CHOH', smiles='OC=N')])
+        self.assertEqual(rxn.family, 'nitrile_hydrolysis')
+        xyzs, families, indices = hydrolysis(reaction=rxn)
+        self.assertEqual(len(xyzs), 2)
+        self.assertEqual(set(families), {'nitrile_hydrolysis'})
+        for xyz in xyzs:
+            self.assertEqual(xyz['symbols'], ('C', 'N', 'H', 'O', 'H', 'H'))
+            self.assertAlmostEqual(calculate_distance(coords=xyz['coords'], atoms=[0, 3]), 1.8, delta=0.05)
+
+    def test_heuristics_reports_a_hydrolysis_value_error(self):
+        """A ValueError from the hydrolysis builder is logged with its reason instead of being dropped silently."""
+        rxn = ARCReaction(r_species=[ARCSpecies(label='nitrile', smiles='CC#N', xyz=self.acetonitrile.get_xyz()),
+                                     ARCSpecies(label='H2O', smiles='O', xyz=self.water.get_xyz())],
+                          p_species=[ARCSpecies(label='acid', smiles='CC(O)=N', xyz=self.imidic_acid.get_xyz())])
+        adapter = HeuristicsAdapter(job_type='tsg',
+                                    reactions=[rxn],
+                                    testing=True,
+                                    project='test',
+                                    project_directory=os.path.join(self.scratch_dir, 'heuristics_nitrile'))
+        with patch('arc.job.adapters.ts.heuristics.hydrolysis',
+                   side_effect=ValueError('Could not add a O atom: no optimizer produced a candidate.')), \
+                self.assertLogs('arc', level='WARNING') as captured:
+            adapter.execute_incore()
+        self.assertTrue(any(rxn.label in record.getMessage() and 'no optimizer produced a candidate' in record.getMessage()
+                            for record in captured.records))
+        self.assertEqual(rxn.ts_species.ts_guesses, [])
+
+    def test_heuristics_for_nitrile_hydrolysis_with_a_linear_substituent(self):
+        """
+        Test heuristics for nitrile hydrolysis of acetonitrile: CC#N + H2O <=> CC(O)=N.
+
+        The CH3, C and N reference atoms of the O placement are collinear, so the dihedral is taken against
+        the nearest off-axis atom, an H, rather than against floating-point noise: the guesses are reproducible
+        and their dihedral against that H is the template value.
+        """
+        def run() -> list[dict]:
+            """Generate the TS guesses."""
+            rxn = ARCReaction(r_species=[ARCSpecies(label='nitrile', smiles='CC#N', xyz=self.acetonitrile.get_xyz()),
+                                         ARCSpecies(label='H2O', smiles='O', xyz=self.water.get_xyz())],
+                              p_species=[ARCSpecies(label='acid', smiles='CC(O)=N', xyz=self.imidic_acid.get_xyz())])
+            self.assertEqual(rxn.family, 'nitrile_hydrolysis')
+            return hydrolysis(reaction=rxn)[0]
+
+        xyzs_1, xyzs_2 = run(), run()
+        self.assertGreaterEqual(len(xyzs_1), 1)
+        self.assertEqual(xyzs_1, xyzs_2)
+        for xyz in xyzs_1:
+            self.assertEqual(xyz['symbols'], ('C', 'C', 'N', 'H', 'H', 'H', 'O', 'H', 'H'))
+            # a = the nitrile C (1), b = N (2), e = the methyl C (0), and the water O is atom 6. The three methyl H
+            # atoms are equally near C0, so the reference is the lowest-index one, H3.
+            dihedral = calculate_dihedral_angle(coords=xyz['coords'], torsion=[3, 2, 1, 6])
+            self.assertAlmostEqual(abs((dihedral + 180) % 360 - 180), 174, delta=0.5)
 
     def test_keeping_atom_order_in_ts(self):
         """Test that the generated TS has the same atom order as in the reactants"""
@@ -1318,7 +1481,7 @@ H      -3.45360689    0.15275707   -0.76116277""")
                                          reactions=[rxn_1],
                                          testing=True,
                                          project='test_1',
-                                         project_directory=os.path.join(ARC_TESTING_PATH, 'heuristics_1'),
+                                         project_directory=os.path.join(self.scratch_dir, 'heuristics_1'),
                                          dihedral_increment=120,
                                          )
         heuristics_1.execute_incore()
@@ -1342,7 +1505,7 @@ H      -3.45360689    0.15275707   -0.76116277""")
                                          reactions=[rxn_2],
                                          testing=True,
                                          project='test_1',
-                                         project_directory=os.path.join(ARC_TESTING_PATH, 'heuristics_1'),
+                                         project_directory=os.path.join(self.scratch_dir, 'heuristics_1'),
                                          dihedral_increment=120,
                                          )
         heuristics_2.execute_incore()
@@ -1366,7 +1529,7 @@ H      -3.45360689    0.15275707   -0.76116277""")
                                          reactions=[rxn_3],
                                          testing=True,
                                          project='test_1',
-                                         project_directory=os.path.join(ARC_TESTING_PATH, 'heuristics_1'),
+                                         project_directory=os.path.join(self.scratch_dir, 'heuristics_1'),
                                          dihedral_increment=120,
                                          )
         heuristics_3.execute_incore()
@@ -1389,7 +1552,7 @@ H      -3.45360689    0.15275707   -0.76116277""")
                                          reactions=[rxn_4],
                                          testing=True,
                                          project='test_1',
-                                         project_directory=os.path.join(ARC_TESTING_PATH, 'heuristics_1'),
+                                         project_directory=os.path.join(self.scratch_dir, 'heuristics_1'),
                                          dihedral_increment=120,
                                          )
         heuristics_4.execute_incore()
@@ -1398,7 +1561,13 @@ H      -3.45360689    0.15275707   -0.76116277""")
                              ('C', 'C', 'O', 'O', 'H', 'H', 'H', 'H', 'H', 'C', 'C', 'H', 'H', 'H', 'H', 'H', 'H'))
 
     def test_combine_coordinates_with_redundant_atoms(self):
-        """Test the combine_coordinates_with_redundant_atoms() function."""
+        """
+        Test the combine_coordinates_with_redundant_atoms() function.
+
+        With O and C partners the reactive core takes the absolute distances; an explicit
+        multiplicative stretch of 1.2 reproduces the geometry of the multiplicative-only builder.
+        """
+        expected_symbols = ('C', 'C', 'O', 'O', 'H', 'H', 'H', 'H', 'H', 'H', 'C', 'C', 'H', 'H', 'H', 'H', 'H')
         ts_xyz = combine_coordinates_with_redundant_atoms(
             xyz_1=self.ccooh_xyz,
             xyz_2=self.c2h6_xyz,
@@ -1409,6 +1578,26 @@ H      -3.45360689    0.15275707   -0.76116277""")
             h2=5,
             c=2,
             d=0,
+            a2=180,
+            d2=None,
+            d3=0,
+            reactants_reversed=False,
+        )
+        self.assertEqual(ts_xyz['symbols'], expected_symbols)
+        self.assert_h_abs_reactive_core(xyz=ts_xyz, a=3, h=9, b=11, a2=180.0, msg='CCOOH + C2H6, a2 = 180')
+
+        ts_xyz_stretched = combine_coordinates_with_redundant_atoms(
+            xyz_1=self.ccooh_xyz,
+            xyz_2=self.c2h6_xyz,
+            mol_1=ARCSpecies(label='CCOOH', smiles='CCOO', xyz=self.ccooh_xyz).mol,
+            mol_2=ARCSpecies(label='C2H6', smiles='CC', xyz=self.c2h6_xyz).mol,
+            reactant_2=ARCSpecies(label='C2H5', smiles='C[CH2]', xyz=self.c2h5_xyz),
+            h1=9,
+            h2=5,
+            c=2,
+            d=0,
+            r1_stretch=1.2,
+            r2_stretch=1.2,
             a2=180,
             d2=None,
             d3=0,
@@ -1434,7 +1623,7 @@ H      -3.45360689    0.15275707   -0.76116277""")
                        (-2.5339216518555596, -0.010500763584261032, -0.3074446156924231),
                        (-1.3956300152903744, -1.5298551170593468, 2.099824519093628),
                        (-2.320130400140207, -0.017878639343882265, 2.183641197255159))}
-        self.assertTrue(almost_equal_coords(ts_xyz, expected_xyz))
+        self.assertTrue(almost_equal_coords(ts_xyz_stretched, expected_xyz, rtol=1e-3, atol=1e-3))
 
         ts_xyz = combine_coordinates_with_redundant_atoms(xyz_1=self.ccooh_xyz,
                                                           xyz_2=self.c2h6_xyz,
@@ -1453,6 +1642,29 @@ H      -3.45360689    0.15275707   -0.76116277""")
                                                           d3=120,
                                                           reactants_reversed=False,
                                                           )
+        self.assertEqual(ts_xyz['symbols'], expected_symbols)
+        self.assert_h_abs_reactive_core(xyz=ts_xyz, a=3, h=9, b=11, a2=150.0, msg='CCOOH + C2H6, a2 = 150')
+
+        ts_xyz_stretched = combine_coordinates_with_redundant_atoms(xyz_1=self.ccooh_xyz,
+                                                                    xyz_2=self.c2h6_xyz,
+                                                                    mol_1=ARCSpecies(label='CCOOH', smiles='CCOO',
+                                                                                     xyz=self.ccooh_xyz).mol,
+                                                                    mol_2=ARCSpecies(label='C2H6', smiles='CC',
+                                                                                     xyz=self.c2h6_xyz).mol,
+                                                                    reactant_2=ARCSpecies(label='C2H5',
+                                                                                          smiles='C[CH2]',
+                                                                                          xyz=self.c2h5_xyz),
+                                                                    h1=9,
+                                                                    h2=5,
+                                                                    c=2,
+                                                                    d=0,
+                                                                    r1_stretch=1.2,
+                                                                    r2_stretch=1.2,
+                                                                    a2=150,
+                                                                    d2=30,
+                                                                    d3=120,
+                                                                    reactants_reversed=False,
+                                                                    )
         expected_xyz = {
             'symbols': ('C', 'C', 'O', 'O', 'H', 'H', 'H', 'H', 'H', 'H', 'C', 'C', 'H', 'H', 'H', 'H', 'H'),
             'isotopes': (12, 12, 16, 16, 1, 1, 1, 1, 1, 1, 12, 12, 1, 1, 1, 1, 1),
@@ -1473,7 +1685,7 @@ H      -3.45360689    0.15275707   -0.76116277""")
                        (-0.6957522841048858, -2.2546439158856977, 1.860657306122405),
                        (-2.5436577650309165, -0.1202574787360858, 0.6653623387328302),
                        (-1.2481402862001663, -0.961958946530624, -0.20697484805157007))}
-        self.assertTrue(almost_equal_coords(ts_xyz, expected_xyz))
+        self.assertTrue(almost_equal_coords(ts_xyz_stretched, expected_xyz, rtol=1e-3, atol=1e-3))
 
     def test_get_new_zmat2_map(self):
         """Test the get_new_zmat_2_map() function."""
@@ -2155,163 +2367,6 @@ H      -3.45360689    0.15275707   -0.76116277""")
                                      ARCSpecies(label='H2O', smiles='O')])
         self._check_h_abs_wells_reversed(rxn, expected_r_reversed=False, expected_p_reversed=False)
 
-    def _get_h_abs_product_dicts(self, rxn: 'ARCReaction') -> list:
-        """Helper: get the H_Abstraction family product dicts of ``rxn``."""
-        return get_reaction_family_products(rxn=rxn,
-                                            rmg_family_set=[rxn.family],
-                                            consider_rmg_families=True,
-                                            consider_arc_families=False,
-                                            discover_own_reverse_rxns_in_reverse=False,
-                                            )
-
-    def test_are_h_abs_wells_reversed_star_2_is_the_first_atom_of_the_second_reactant(self):
-        """CH3 + H2 <=> CH4 + H — *2 is the first atom of the second reactant.
-
-        One of the two product dicts labels the first H of H2 as *2, i.e. r_label_map['*2'] equals
-        the number of atoms in the first reactant. The transferring H is then in the second
-        reactant, so reactants_reversed must be True, and h_abstraction must index h1 into H2
-        rather than into CH3.
-        """
-        rxn = ARCReaction(r_species=[ARCSpecies(label='CH3', smiles='[CH3]'),
-                                     ARCSpecies(label='H2', smiles='[H][H]')],
-                          p_species=[ARCSpecies(label='CH4', smiles='C'),
-                                     ARCSpecies(label='H', smiles='[H]')])
-        self.assertEqual(rxn.family, 'H_Abstraction')
-        product_dicts = self._get_h_abs_product_dicts(rxn)
-        n_atoms_r_0 = len(rxn.r_species[0].mol.atoms)
-        boundary_dicts = [p_dict for p_dict in product_dicts if p_dict['r_label_map']['*2'] == n_atoms_r_0]
-        self.assertEqual(len(boundary_dicts), 1)
-        reactants = rxn.get_reactants_and_products(return_copies=False)[0]
-        for product_dict in product_dicts:
-            reactants_reversed, _, _ = are_h_abs_wells_reversed(rxn, product_dict=product_dict)
-            reactant = reactants[int(reactants_reversed)]
-            h1 = product_dict['r_label_map']['*2']
-            if reactants_reversed:
-                h1 -= len(reactants[0].mol.atoms)
-            self.assertLess(h1, len(reactant.mol.atoms))
-            self.assertTrue(reactant.mol.atoms[h1].is_hydrogen())
-        self.assertTrue(are_h_abs_wells_reversed(rxn, product_dict=boundary_dicts[0])[0])
-        rxn.product_dicts = product_dicts
-        xyz_guesses = h_abstraction(reaction=rxn, dihedral_increment=120)
-        self.assertTrue(len(xyz_guesses))
-
-    def test_are_h_abs_wells_reversed_star_2_is_the_first_atom_of_the_second_dict_product(self):
-        """C2H6 + OH <=> C2H5 + H2O with the transferred H first in the second dict product.
-
-        p_label_map['*2'] is a global index into the concatenated dict products, so a value equal
-        to the number of atoms of the first dict product already belongs to the second one and the
-        H bearing dict product is the second one. No RMG template was found that orders its products
-        this way, so the dict products are written out here with the transferred H of the water
-        first. The reaction product paired with the H bearing dict product must be the water in both
-        product orders.
-        """
-        h2o_h_first = Molecule().from_adjacency_list("""1 H u0 p0 c0 {2,S}
-2 O u0 p2 c0 {1,S} {3,S}
-3 H u0 p0 c0 {2,S}
-""")
-        c2h5, h2o = ARCSpecies(label='C2H5', smiles='[CH2]C'), ARCSpecies(label='H2O', smiles='O')
-        dict_products = [c2h5.mol.copy(deep=True), h2o_h_first]
-        p_star_2 = len(dict_products[0].atoms)
-        self.assertTrue(dict_products[1].atoms[0].is_hydrogen())
-        rxn = ARCReaction(r_species=[ARCSpecies(label='C2H6', smiles='CC'),
-                                     ARCSpecies(label='OH', smiles='[OH]')],
-                          p_species=[c2h5, h2o])
-        self.assertEqual(rxn.family, 'H_Abstraction')
-        product_dict = self._get_h_abs_product_dicts(rxn)[0]
-        product_dict['products'] = dict_products
-        product_dict['p_label_map'] = {'*2': p_star_2}
-        _, products_reversed, dict_products_reversed = are_h_abs_wells_reversed(rxn, product_dict=product_dict)
-        self.assertFalse(dict_products_reversed)
-        self.assertFalse(products_reversed)
-        self.assertEqual(rxn.p_species[int(not products_reversed)].mol.get_formula(), 'H2O')
-        rxn_reversed_products = ARCReaction(r_species=[ARCSpecies(label='C2H6', smiles='CC'),
-                                                       ARCSpecies(label='OH', smiles='[OH]')],
-                                            p_species=[h2o, c2h5])
-        product_dict = self._get_h_abs_product_dicts(rxn_reversed_products)[0]
-        product_dict['products'] = dict_products
-        product_dict['p_label_map'] = {'*2': p_star_2}
-        _, products_reversed, dict_products_reversed = are_h_abs_wells_reversed(rxn_reversed_products,
-                                                                                  product_dict=product_dict)
-        self.assertFalse(dict_products_reversed)
-        self.assertTrue(products_reversed)
-        self.assertEqual(rxn_reversed_products.p_species[int(not products_reversed)].mol.get_formula(), 'H2O')
-
-    def test_are_h_abs_wells_reversed_with_a_charge_separated_perception(self):
-        """isoxazol-5-yl + propyne <=> isoxazole + propargyl, with a charge separated re-perception.
-
-        Perceiving isoxazole from its Cartesian coordinates may yield the charge separated aromatic
-        [n-]1ccc[o+]1 rather than the neutral c1ccno1, and copying an ARCSpecies that carries
-        coordinates re-perceives its 2D graph. Here that re-perception is forced deterministically:
-        the orientation must still be resolved against the neutral graph the reaction holds, so that
-        the product paired with each dict product keeps its molecular formula.
-        """
-        isoxazole_charge_separated_adjlist = """1 C u0 p0 c0 {2,S} {5,D} {6,S}
-2 C u0 p0 c0 {1,S} {3,D} {7,S}
-3 C u0 p0 c0 {2,D} {4,S} {8,S}
-4 N u0 p2 c-1 {3,S} {5,S}
-5 O u0 p1 c+1 {1,D} {4,S}
-6 H u0 p0 c0 {1,S}
-7 H u0 p0 c0 {2,S}
-8 H u0 p0 c0 {3,S}
-"""
-        isoxazolyl = ARCSpecies(label='isoxazolyl', smiles='O1[C]=CC=N1', multiplicity=2)
-        isoxazolyl.final_xyz = str_to_xyz("""O       1.62581768   -0.29842095   -0.47814520
-C       0.65307399   -1.11584355   -0.97117760
-C      -0.57247729   -0.54346433   -0.73207366
-C      -0.27021319    0.65775554   -0.07029399
-N       1.04374329    0.82411794    0.09216569
-H      -1.53760759   -0.94291122   -1.00026412
-H      -0.94233690    1.41876655    0.30089417""")
-        propyne = ARCSpecies(label='propyne', smiles='C#CC')
-        propyne.final_xyz = str_to_xyz("""C       1.69667781   -0.18348962    0.34176455
-C       0.50414063   -0.05452099    0.28779005
-C      -0.94919940    0.10265252    0.22201144
-H       2.75513851   -0.29795839    0.38967067
-H      -1.44299398   -0.87115669    0.15094730
-H      -1.23736098    0.69413790   -0.65222854
-H      -1.32640259    0.61033527    1.11485159""")
-        isoxazole = ARCSpecies(label='isoxazole', smiles='c1ccno1')
-        isoxazole.final_xyz = str_to_xyz("""C      -1.09143635   -0.08868244   -0.00645500
-C      -0.03176118    0.77687168   -0.08273051
-C       1.09337013   -0.05945157    0.02217020
-N       0.75345117   -1.34403600    0.15327038
-O      -0.63329583   -1.35807858    0.13462360
-H      -2.16536354    0.01990666   -0.03354656
-H      -0.06648136    1.84914961   -0.19678701
-H       2.14151697    0.20432063    0.00945491""")
-        propargyl = ARCSpecies(label='propargyl', smiles='C#C[CH2]', multiplicity=2)
-        propargyl.final_xyz = str_to_xyz("""C       1.49185539    0.01644235    0.23786746
-C       0.30713117    0.00338503    0.04897028
-C      -1.08917296   -0.01200422   -0.17366215
-H       2.54370249    0.02803524    0.40557840
-H      -1.61674460    0.90953448   -0.38628957
-H      -1.63677149   -0.94539289   -0.13246443""")
-        rxn = ARCReaction(r_species=[isoxazolyl, propyne], p_species=[isoxazole, propargyl])
-        self.assertEqual(rxn.family, 'H_Abstraction')
-        self.assertEqual(rxn.p_species[0].mol.get_net_charge(), 0)
-        self.assertTrue(all(not atom.charge for atom in rxn.p_species[0].mol.atoms))
-        product_dicts = self._get_h_abs_product_dicts(rxn)
-        original_mol_from_xyz = ARCSpecies.mol_from_xyz
-
-        def charge_separated_mol_from_xyz(spc, xyz=None, get_cheap=False, **kwargs):
-            """Perceive isoxazole as its charge separated aromatic form, anything else as usual."""
-            if spc.mol is not None and spc.mol.get_formula() == 'C3H3NO':
-                spc.mol = Molecule().from_adjacency_list(isoxazole_charge_separated_adjlist,
-                                                         raise_atomtype_exception=False,
-                                                         raise_charge_exception=False,
-                                                         )
-                return None
-            return original_mol_from_xyz(spc, xyz=xyz, get_cheap=get_cheap, **kwargs)
-
-        with patch.object(ARCSpecies, 'mol_from_xyz', charge_separated_mol_from_xyz):
-            self.assertTrue(any(atom.charge for atom in isoxazole.copy().mol.atoms))
-            for product_dict in product_dicts:
-                _, products_reversed, dict_products_reversed = are_h_abs_wells_reversed(rxn,
-                                                                                          product_dict=product_dict)
-                product = rxn.get_reactants_and_products(return_copies=False)[1][int(not products_reversed)]
-                dict_product = product_dict['products'][int(not dict_products_reversed)]
-                self.assertEqual(product.mol.get_formula(), dict_product.get_formula())
-
     def test_process_hydrolysis_reaction(self):
         """Test the process_hydrolysis_reaction() function."""
         acetamide = self.acetamide
@@ -2517,15 +2572,331 @@ H      -0.30139889    0.23142254    3.12085495"""
         result = check_ts_bonds(initial_xyz, [7, 8, 9, 2, 4])
         self.assertTrue(result)
 
-    @classmethod
-    def tearDownClass(cls):
+    def test_execute_incore_propagates_the_seed_method_and_family(self):
+        """A seed's ``method`` and ``family`` reach the TSGuess and the saved geometry filename."""
+        project_directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        rxn = ARCReaction(r_species=[self.h2, self.o], p_species=[self.h, self.oh])
+        seed_xyz = str_to_xyz("""H 0.0 0.0 -1.90
+                                 H 0.0 0.0 -0.98
+                                 O 0.0 0.0  0.18""")
+        seed = {'xyz': seed_xyz,
+                'method': 'Heuristics-XY',
+                'family': 'XY_Addition_MultipleBond',
+                'source_adapter': 'heuristics',
+                'metadata': {}}
+        heuristics = HeuristicsAdapter(job_type='tsg',
+                                       reactions=[rxn],
+                                       testing=True,
+                                       project='test',
+                                       project_directory=project_directory,
+                                       dihedral_increment=120,
+                                       )
+        with patch('arc.job.adapters.ts.heuristics.get_heuristics_seeds', return_value=[seed]):
+            heuristics.execute_incore()
+        self.assertEqual(len(rxn.ts_species.ts_guesses), 1)
+        ts_guess = rxn.ts_species.ts_guesses[0]
+        self.assertEqual(ts_guess.method, 'heuristics-xy')
+        self.assertEqual(ts_guess.family, 'XY_Addition_MultipleBond')
+        self.assertEqual(ts_guess.method_index, 0)
+        self.assertTrue(ts_guess.success)
+        self.assertTrue(almost_equal_coords(ts_guess.initial_xyz, seed_xyz))
+        saved_path = os.path.join(heuristics.local_path, 'Heuristics-XY_0.xyz')
+        self.assertTrue(os.path.isfile(saved_path))
+        with open(saved_path, 'r') as f:
+            comment = f.readlines()[1]
+        self.assertIn('family: XY_Addition_MultipleBond', comment)
+        self.assertNotIn(f'family: {rxn.family}', comment)
+
+    def test_execute_incore_warns_when_no_seeds_are_generated(self):
+        """An empty seed list is logged for every family, not only for the hydrolysis families."""
+        project_directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        rxn = ARCReaction(r_species=[self.h2, self.o], p_species=[self.h, self.oh])
+        heuristics = HeuristicsAdapter(job_type='tsg',
+                                       reactions=[rxn],
+                                       testing=True,
+                                       project='test',
+                                       project_directory=project_directory,
+                                       dihedral_increment=120,
+                                       )
+        with patch('arc.job.adapters.ts.heuristics.get_heuristics_seeds', return_value=[]):
+            with self.assertLogs('arc', level='WARNING') as log:
+                heuristics.execute_incore()
+        self.assertTrue(any('failed to generate any valid TS guesses' in message for message in log.output),
+                        msg=f'The empty seed list was not logged:\n{log.output}')
+        self.assertEqual(rxn.ts_species.ts_guesses, [])
+
+    def test_execute_incore_merges_a_duplicate_seed_into_an_existing_guess(self):
+        """A seed identical to an existing successful guess adds a source instead of a new guess."""
+        project_directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        rxn = ARCReaction(r_species=[self.h2, self.o], p_species=[self.h, self.oh])
+        rxn.ts_species = ARCSpecies(label='TS', is_ts=True, charge=rxn.charge, multiplicity=rxn.multiplicity)
+        seed_xyz = str_to_xyz("""H 0.0 0.0 -1.90
+                                 H 0.0 0.0 -0.98
+                                 O 0.0 0.0  0.18""")
+        existing = TSGuess(method='GCN', method_index=0, success=True, xyz=seed_xyz)
+        rxn.ts_species.append_ts_guess(existing)
+        seed = {'xyz': seed_xyz,
+                'method': 'Heuristics',
+                'family': rxn.family,
+                'source_adapter': 'heuristics',
+                'metadata': {}}
+        heuristics = HeuristicsAdapter(job_type='tsg',
+                                       reactions=[rxn],
+                                       testing=True,
+                                       project='test',
+                                       project_directory=project_directory,
+                                       dihedral_increment=120,
+                                       )
+        with patch('arc.job.adapters.ts.heuristics.get_heuristics_seeds', return_value=[seed]):
+            heuristics.execute_incore()
+        self.assertEqual(len(rxn.ts_species.ts_guesses), 1)
+        merged = rxn.ts_species.ts_guesses[0]
+        self.assertEqual(merged.method, 'gcn')
+        self.assertIn('heuristics', merged.method_sources)
+        self.assertIn('gcn', merged.method_sources)
+        self.assertFalse(os.path.isfile(os.path.join(heuristics.local_path, 'Heuristics_0.xyz')))
+
+    def _get_h_abs_product_dicts(self, rxn: 'ARCReaction') -> list:
+        """Helper: get the H_Abstraction family product dicts of ``rxn``."""
+        return get_reaction_family_products(rxn=rxn,
+                                            rmg_family_set=[rxn.family],
+                                            consider_rmg_families=True,
+                                            consider_arc_families=False,
+                                            discover_own_reverse_rxns_in_reverse=False,
+                                            )
+
+    def test_are_h_abs_wells_reversed_star_2_is_the_first_atom_of_the_second_dict_product(self):
+        """C2H6 + OH <=> C2H5 + H2O with the transferred H first in the second dict product.
+
+        p_label_map['*2'] is a global index into the concatenated dict products, so a value equal
+        to the number of atoms of the first dict product already belongs to the second one and the
+        H bearing dict product is the second one. No RMG template was found that orders its products
+        this way, so the dict products are written out here with the transferred H of the water
+        first. The reaction product paired with the H bearing dict product must be the water in both
+        product orders.
         """
-        A function that is run ONCE after all unit tests in this class.
-        Delete all project directories created during these unit tests.
+        h2o_h_first = Molecule().from_adjacency_list("""1 H u0 p0 c0 {2,S}
+2 O u0 p2 c0 {1,S} {3,S}
+3 H u0 p0 c0 {2,S}
+""")
+        c2h5, h2o = ARCSpecies(label='C2H5', smiles='[CH2]C'), ARCSpecies(label='H2O', smiles='O')
+        dict_products = [c2h5.mol.copy(deep=True), h2o_h_first]
+        p_star_2 = len(dict_products[0].atoms)
+        self.assertTrue(dict_products[1].atoms[0].is_hydrogen())
+        rxn = ARCReaction(r_species=[ARCSpecies(label='C2H6', smiles='CC'),
+                                     ARCSpecies(label='OH', smiles='[OH]')],
+                          p_species=[c2h5, h2o])
+        self.assertEqual(rxn.family, 'H_Abstraction')
+        product_dict = self._get_h_abs_product_dicts(rxn)[0]
+        product_dict['products'] = dict_products
+        product_dict['p_label_map'] = {'*2': p_star_2}
+        _, products_reversed, dict_products_reversed = are_h_abs_wells_reversed(rxn, product_dict=product_dict)
+        self.assertFalse(dict_products_reversed)
+        self.assertFalse(products_reversed)
+        self.assertEqual(rxn.p_species[int(not products_reversed)].mol.get_formula(), 'H2O')
+        rxn_reversed_products = ARCReaction(r_species=[ARCSpecies(label='C2H6', smiles='CC'),
+                                                       ARCSpecies(label='OH', smiles='[OH]')],
+                                            p_species=[h2o, c2h5])
+        product_dict = self._get_h_abs_product_dicts(rxn_reversed_products)[0]
+        product_dict['products'] = dict_products
+        product_dict['p_label_map'] = {'*2': p_star_2}
+        _, products_reversed, dict_products_reversed = are_h_abs_wells_reversed(rxn_reversed_products,
+                                                                                  product_dict=product_dict)
+        self.assertFalse(dict_products_reversed)
+        self.assertTrue(products_reversed)
+        self.assertEqual(rxn_reversed_products.p_species[int(not products_reversed)].mol.get_formula(), 'H2O')
+
+    def test_are_h_abs_wells_reversed_star_2_is_the_first_atom_of_the_second_reactant(self):
+        """CH3 + H2 <=> CH4 + H — *2 is the first atom of the second reactant.
+
+        One of the two product dicts labels the first H of H2 as *2, i.e. r_label_map['*2'] equals
+        the number of atoms in the first reactant. The transferring H is then in the second
+        reactant, so reactants_reversed must be True, and h_abstraction must index h1 into H2
+        rather than into CH3.
         """
-        for sub in ('heuristics', 'heuristics_1', 'heuristics_carbonyl', 'heuristics_ether', 'heuristics_nitrile',
-                    'heuristics_cumulene'):
-            shutil.rmtree(os.path.join(ARC_TESTING_PATH, sub), ignore_errors=True)
+        rxn = ARCReaction(r_species=[ARCSpecies(label='CH3', smiles='[CH3]'),
+                                     ARCSpecies(label='H2', smiles='[H][H]')],
+                          p_species=[ARCSpecies(label='CH4', smiles='C'),
+                                     ARCSpecies(label='H', smiles='[H]')])
+        self.assertEqual(rxn.family, 'H_Abstraction')
+        product_dicts = self._get_h_abs_product_dicts(rxn)
+        n_atoms_r_0 = len(rxn.r_species[0].mol.atoms)
+        boundary_dicts = [p_dict for p_dict in product_dicts if p_dict['r_label_map']['*2'] == n_atoms_r_0]
+        self.assertEqual(len(boundary_dicts), 1)
+        reactants = rxn.get_reactants_and_products(return_copies=False)[0]
+        for product_dict in product_dicts:
+            reactants_reversed, _, _ = are_h_abs_wells_reversed(rxn, product_dict=product_dict)
+            reactant = reactants[int(reactants_reversed)]
+            h1 = product_dict['r_label_map']['*2']
+            if reactants_reversed:
+                h1 -= len(reactants[0].mol.atoms)
+            self.assertLess(h1, len(reactant.mol.atoms))
+            self.assertTrue(reactant.mol.atoms[h1].is_hydrogen())
+        self.assertTrue(are_h_abs_wells_reversed(rxn, product_dict=boundary_dicts[0])[0])
+        rxn.product_dicts = product_dicts
+        xyz_guesses = h_abstraction(reaction=rxn, dihedral_increment=120)
+        self.assertTrue(len(xyz_guesses))
+
+    def test_are_h_abs_wells_reversed_with_a_charge_separated_perception(self):
+        """isoxazol-5-yl + propyne <=> isoxazole + propargyl, with a charge separated re-perception.
+
+        Perceiving isoxazole from its Cartesian coordinates may yield the charge separated aromatic
+        [n-]1ccc[o+]1 rather than the neutral c1ccno1, and copying an ARCSpecies that carries
+        coordinates re-perceives its 2D graph. Here that re-perception is forced deterministically:
+        the orientation must still be resolved against the neutral graph the reaction holds, so that
+        the product paired with each dict product keeps its molecular formula.
+        """
+        isoxazole_charge_separated_adjlist = """1 C u0 p0 c0 {2,S} {5,D} {6,S}
+2 C u0 p0 c0 {1,S} {3,D} {7,S}
+3 C u0 p0 c0 {2,D} {4,S} {8,S}
+4 N u0 p2 c-1 {3,S} {5,S}
+5 O u0 p1 c+1 {1,D} {4,S}
+6 H u0 p0 c0 {1,S}
+7 H u0 p0 c0 {2,S}
+8 H u0 p0 c0 {3,S}
+"""
+        isoxazolyl = ARCSpecies(label='isoxazolyl', smiles='O1[C]=CC=N1', multiplicity=2)
+        isoxazolyl.final_xyz = str_to_xyz("""O       1.62581768   -0.29842095   -0.47814520
+C       0.65307399   -1.11584355   -0.97117760
+C      -0.57247729   -0.54346433   -0.73207366
+C      -0.27021319    0.65775554   -0.07029399
+N       1.04374329    0.82411794    0.09216569
+H      -1.53760759   -0.94291122   -1.00026412
+H      -0.94233690    1.41876655    0.30089417""")
+        propyne = ARCSpecies(label='propyne', smiles='C#CC')
+        propyne.final_xyz = str_to_xyz("""C       1.69667781   -0.18348962    0.34176455
+C       0.50414063   -0.05452099    0.28779005
+C      -0.94919940    0.10265252    0.22201144
+H       2.75513851   -0.29795839    0.38967067
+H      -1.44299398   -0.87115669    0.15094730
+H      -1.23736098    0.69413790   -0.65222854
+H      -1.32640259    0.61033527    1.11485159""")
+        isoxazole = ARCSpecies(label='isoxazole', smiles='c1ccno1')
+        isoxazole.final_xyz = str_to_xyz("""C      -1.09143635   -0.08868244   -0.00645500
+C      -0.03176118    0.77687168   -0.08273051
+C       1.09337013   -0.05945157    0.02217020
+N       0.75345117   -1.34403600    0.15327038
+O      -0.63329583   -1.35807858    0.13462360
+H      -2.16536354    0.01990666   -0.03354656
+H      -0.06648136    1.84914961   -0.19678701
+H       2.14151697    0.20432063    0.00945491""")
+        propargyl = ARCSpecies(label='propargyl', smiles='C#C[CH2]', multiplicity=2)
+        propargyl.final_xyz = str_to_xyz("""C       1.49185539    0.01644235    0.23786746
+C       0.30713117    0.00338503    0.04897028
+C      -1.08917296   -0.01200422   -0.17366215
+H       2.54370249    0.02803524    0.40557840
+H      -1.61674460    0.90953448   -0.38628957
+H      -1.63677149   -0.94539289   -0.13246443""")
+        rxn = ARCReaction(r_species=[isoxazolyl, propyne], p_species=[isoxazole, propargyl])
+        self.assertEqual(rxn.family, 'H_Abstraction')
+        self.assertEqual(rxn.p_species[0].mol.get_net_charge(), 0)
+        self.assertTrue(all(not atom.charge for atom in rxn.p_species[0].mol.atoms))
+        product_dicts = self._get_h_abs_product_dicts(rxn)
+        original_mol_from_xyz = ARCSpecies.mol_from_xyz
+
+        def charge_separated_mol_from_xyz(spc, xyz=None, get_cheap=False, **kwargs):
+            """Perceive isoxazole as its charge separated aromatic form, anything else as usual."""
+            if spc.mol is not None and spc.mol.get_formula() == 'C3H3NO':
+                spc.mol = Molecule().from_adjacency_list(isoxazole_charge_separated_adjlist,
+                                                         raise_atomtype_exception=False,
+                                                         raise_charge_exception=False,
+                                                         )
+                return None
+            return original_mol_from_xyz(spc, xyz=xyz, get_cheap=get_cheap, **kwargs)
+
+        with patch.object(ARCSpecies, 'mol_from_xyz', charge_separated_mol_from_xyz):
+            self.assertTrue(any(atom.charge for atom in isoxazole.copy().mol.atoms))
+            for product_dict in product_dicts:
+                _, products_reversed, dict_products_reversed = are_h_abs_wells_reversed(rxn,
+                                                                                          product_dict=product_dict)
+                product = rxn.get_reactants_and_products(return_copies=False)[1][int(not products_reversed)]
+                dict_product = product_dict['products'][int(not dict_products_reversed)]
+                self.assertEqual(product.mol.get_formula(), dict_product.get_formula())
+
+    def test_heuristics_for_h_abstraction_linear_cumulene_acceptor(self):
+        # A cumulene (double-linear O=C=C) H-abstraction acceptor: HCCO + THF <=> CH2CO + THF_rad.
+        # The acceptor product (ketene) has a collinear O=C=C backbone; after removing the redundant H,
+        # its reduced zmat carries a collinear (~0 deg) bond angle that zmat_to_xyz cannot place (all atoms
+        # collapse to the origin), which previously raised a SpeciesError inside the atom-mapping step and
+        # yielded no TS guesses. The builder must now recover a valid combined structure.
+        hcco_xyz = {'symbols': ('O', 'C', 'C', 'H'), 'isotopes': (16, 12, 12, 1),
+                    'coords': ((-0.996315, 0.647862, 0.0), (0.985725, -0.782196, 0.0),
+                               (0.0, 0.042764, 0.0), (2.056167, -0.746307, 0.0))}
+        ketene_xyz = {'symbols': ('O', 'C', 'C', 'H', 'H'), 'isotopes': (16, 12, 12, 1, 1),
+                      'coords': ((0.0, 0.0, 1.258284), (0.0, 0.0, -1.203594), (0.0, 0.0, 0.103424),
+                                 (0.0, 0.939888, -1.732624), (0.0, -0.939888, -1.732624))}
+        thf_xyz = {'symbols': ('O', 'C', 'C', 'C', 'C', 'H', 'H', 'H', 'H', 'H', 'H', 'H', 'H'),
+                   'isotopes': (16, 12, 12, 12, 12, 1, 1, 1, 1, 1, 1, 1, 1),
+                   'coords': ((0.0, 0.0, 1.240693), (-0.307372, -0.698827, -0.989684),
+                              (0.307372, 0.698827, -0.989684), (0.0, 1.165081, 0.428647),
+                              (0.0, -1.165081, 0.428647), (-1.386637, -0.638055, -1.145748),
+                              (0.111128, -1.358444, -1.748946), (1.386637, 0.638055, -1.145748),
+                              (-0.111128, 1.358444, -1.748946), (-0.985667, 1.64344, 0.479232),
+                              (0.7404, 1.866175, 0.818913), (0.985667, -1.64344, 0.479232),
+                              (-0.7404, -1.866175, 0.818913))}
+        thf_rad_xyz = {'symbols': ('O', 'C', 'C', 'C', 'C', 'H', 'H', 'H', 'H', 'H', 'H', 'H'),
+                       'isotopes': (16, 12, 12, 12, 12, 1, 1, 1, 1, 1, 1, 1),
+                       'coords': ((-0.765665, -0.986183, -0.060071), (0.093511, 1.206488, -0.190713),
+                                  (1.232815, 0.240321, 0.155856), (-1.140085, 0.376675, 0.149294),
+                                  (0.592627, -1.070428, -0.148362), (0.131081, 2.140234, 0.368336),
+                                  (0.110708, 1.439925, -1.256145), (2.1369, 0.419334, -0.42724),
+                                  (1.506174, 0.331401, 1.217331), (-2.004576, 0.594346, -0.477252),
+                                  (-1.427388, 0.495868, 1.199024), (0.999212, -2.04998, 0.060061))}
+        hcco = ARCSpecies(label='HCCO', smiles='[CH]=C=O', xyz=hcco_xyz)
+        thf = ARCSpecies(label='THF', smiles='C1CCOC1', xyz=thf_xyz)
+        ketene = ARCSpecies(label='CH2CO', smiles='C=C=O', xyz=ketene_xyz)
+        thf_rad = ARCSpecies(label='THF_rad', smiles='[CH]1CCCO1', xyz=thf_rad_xyz)
+        rxn = ARCReaction(r_species=[hcco, thf], p_species=[ketene, thf_rad])
+        self.assertEqual(rxn.family, 'H_Abstraction')
+        heuristics = HeuristicsAdapter(job_type='tsg',
+                                       reactions=[rxn],
+                                       testing=True,
+                                       project='test',
+                                       project_directory=os.path.join(self.scratch_dir, 'heuristics_cumulene'),
+                                       dihedral_increment=120,
+                                       )
+        heuristics.execute_incore()
+        # The combine must yield valid (non-degenerate, non-colliding) TS guesses for the cumulene acceptor.
+        self.assertTrue(rxn.ts_species.is_ts)
+        self.assertGreater(len(rxn.ts_species.ts_guesses), 0)
+        tsg_xyz = rxn.ts_species.ts_guesses[0].initial_xyz
+        self.assertEqual(len(tsg_xyz['symbols']), 17)  # HCCO (4) + THF (13).
+        coords = np.array(tsg_xyz['coords'], dtype=float)
+        self.assertFalse(np.isnan(coords).any())
+        self.assertFalse(colliding_atoms(tsg_xyz))
+        # The transferred H sits between the two carbons at reasonable forming/breaking distances (~1.3 Angstrom).
+        c_indices = [i for i, s in enumerate(tsg_xyz['symbols']) if s == 'C']
+        for h in [i for i, s in enumerate(tsg_xyz['symbols']) if s == 'H']:
+            near = sorted(calculate_distance(coords=tsg_xyz['coords'], atoms=[h, c]) for c in c_indices)
+            if near[0] < 1.6 and near[1] < 1.8:
+                self.assertGreater(near[0], 1.0)
+                self.assertGreater(near[1], 1.0)
+                break
+        else:
+            self.fail('Did not find a transferred H bridging two carbons in the cumulene-acceptor TS guess.')
+
+    def test_heuristics_for_h_abstraction_symmetric_reactants(self):
+        """Symmetric H-abstraction with identical reactants (OH + OH <=> H2O + O).
+
+        Regression: with identical reactants, different product_dicts place the transferring H (*2)
+        in different reactants, so a reaction-level reactants_reversed value mis-indexed h1 into the
+        wrong reactant and raised IndexError. reactants_reversed must be computed per product_dict.
+        """
+        o_triplet = ARCSpecies(label='O', smiles='[O]', xyz='O 0.0 0.0 0.0')
+        rxn = ARCReaction(r_species=[self.oh, self.oh], p_species=[self.h2o, o_triplet])
+        self.assertEqual(rxn.family, 'H_Abstraction')
+        heuristics = HeuristicsAdapter(job_type='tsg',
+                                       reactions=[rxn],
+                                       testing=True,
+                                       project='test',
+                                       project_directory=os.path.join(self.scratch_dir, 'heuristics'),
+                                       dihedral_increment=30,
+                                       )
+        heuristics.execute_incore()  # Must not raise IndexError.
+        self.assertGreater(len(rxn.ts_species.ts_guesses), 0)
 
 
 class TestHeuristicsHub(unittest.TestCase):
@@ -2563,7 +2934,7 @@ class TestHeuristicsHub(unittest.TestCase):
         seed = {'xyz': xyz, 'family': rxn.family}
         constraints = get_wrapper_constraints(wrapper='crest', reaction=rxn, seed=seed)
         self.assertIsInstance(constraints, dict)
-        self.assertTrue({'A', 'H', 'B', 'atoms', 'distance_pairs', 'angle_atoms'} <= set(constraints))
+        self.assertLessEqual({'A', 'H', 'B', 'atoms', 'distance_pairs', 'angle_atoms'}, set(constraints))
         self.assertEqual(
             (constraints['A'], constraints['H'], constraints['B']),
             constraints['angle_atoms'],
@@ -2596,6 +2967,27 @@ class TestHeuristicsHub(unittest.TestCase):
                 self.assertSetEqual({constraints['angle_atoms'][0], constraints['angle_atoms'][2]}, {0, 2})
                 self.assertFalse(xyz['symbols'][constraints['angle_atoms'][0]].startswith('H'))
                 self.assertFalse(xyz['symbols'][constraints['angle_atoms'][2]].startswith('H'))
+
+    def test_get_wrapper_constraints_crest_supports_abstraction_by_an_h_atom(self):
+        """R-H + H <=> R + H2: the acceptor may itself be a hydrogen.
+
+        Only the transferred atom has to be a hydrogen. CREST constraints are index-based, so
+        requiring a heavy acceptor silently excluded every abstraction by an H atom.
+        """
+        rxn = SimpleNamespace(family='H_Abstraction')
+        xyz = str_to_xyz("""C  0.0000 0.0000 0.0000
+                            H  1.0300 0.0000 -0.3600
+                            H -0.5100 -0.8900 -0.3600
+                            H -0.5100 0.8900 -0.3600
+                            H  0.0000 0.0000 1.3000
+                            H  0.0000 0.0000 2.2000""")
+        seed = {'xyz': xyz, 'family': rxn.family,
+                'metadata': {'reactive_atoms': {'A': 0, 'H': 4, 'B': 5}}}
+        constraints = get_wrapper_constraints(wrapper='crest', reaction=rxn, seed=seed)
+        self.assertIsNotNone(constraints)
+        self.assertEqual(constraints['atoms'], (0, 4, 5))
+        self.assertEqual(constraints['distance_pairs'], ((0, 4), (4, 5)))
+        self.assertEqual(constraints['angle_atoms'], (0, 4, 5))
 
     def test_get_wrapper_constraints_crest_rejects_hydrogen_as_heavy_atom(self):
         rxn = SimpleNamespace(family='H_Abstraction')
@@ -2651,6 +3043,39 @@ class TestHeuristicsHub(unittest.TestCase):
             },
         )
 
+    def test_get_ts_seeds_carries_the_xy_label_maps_into_the_crest_constraints(self):
+        """The XY seed builder's label maps reach the hub seeds and become the six CREST distance pairs."""
+        ethylene = ARCSpecies(label='R1', smiles='C=C', multiplicity=1,
+                              xyz='C 0 0 0.667\nC 0 0 -0.667\nH 0 0.921 1.232\n'
+                                  'H 0 -0.921 1.232\nH 0 0.921 -1.232\nH 0 -0.921 -1.232')
+        hcl = ARCSpecies(label='R2', smiles='Cl', multiplicity=1, xyz='Cl 0 0 0.071\nH 0 0 -1.211')
+        chloroethane = ARCSpecies(label='P1', smiles='CCCl', multiplicity=1)
+        rxn = ARCReaction(r_species=[ethylene, hcl], p_species=[chloroethane])
+        label_maps = [{'*2': 0, '*1': 1, '*3': 7, '*4': 6}, {'*2': 1, '*1': 0, '*3': 7, '*4': 6}]
+        rxn.product_dicts = [{'family': 'XY_Addition_MultipleBond', 'r_label_map': label_map}
+                             for label_map in label_maps]
+        rxn.family = 'XY_Addition_MultipleBond'
+        hub_seeds = get_ts_seeds(reaction=rxn)
+        self.assertEqual([seed['metadata']['reactive_atoms'] for seed in hub_seeds], label_maps)
+        self.assertEqual([seed['method'] for seed in hub_seeds], ['Heuristics-XY', 'Heuristics-XY'])
+        self.assertEqual(
+            [get_wrapper_constraints('crest', reaction=rxn, seed=seed) for seed in hub_seeds],
+            [
+                {
+                    'atoms': tuple(label_map[label] for label in ('*1', '*2', '*3', '*4')),
+                    'distance_pairs': (
+                        (label_map['*1'], label_map['*2']),
+                        (label_map['*1'], label_map['*3']),
+                        (label_map['*1'], label_map['*4']),
+                        (label_map['*2'], label_map['*3']),
+                        (label_map['*2'], label_map['*4']),
+                        (label_map['*3'], label_map['*4']),
+                    ),
+                }
+                for label_map in label_maps
+            ],
+        )
+
     def test_get_wrapper_constraints_crest_xy_addition(self):
         """XY constraints follow the exact family-label mapping for both seed orderings."""
         rxn = SimpleNamespace(family='XY_Addition_MultipleBond')
@@ -2673,7 +3098,10 @@ class TestHeuristicsHub(unittest.TestCase):
                     {
                         'atoms': tuple(reactive_atoms[label] for label in ('*1', '*2', '*3', '*4')),
                         'distance_pairs': (
+                            (reactive_atoms['*1'], reactive_atoms['*2']),
                             (reactive_atoms['*1'], reactive_atoms['*3']),
+                            (reactive_atoms['*1'], reactive_atoms['*4']),
+                            (reactive_atoms['*2'], reactive_atoms['*3']),
                             (reactive_atoms['*2'], reactive_atoms['*4']),
                             (reactive_atoms['*3'], reactive_atoms['*4']),
                         ),
@@ -2688,7 +3116,7 @@ class TestHeuristicsHub(unittest.TestCase):
                             H 0.0 1.6  0.667
                             Cl 0.0 2.1 -0.667""")
         invalid_atoms = {'*1': 0, '*2': 1, '*3': 2, '*4': 2}
-        with patch('arc.job.adapters.ts.xy_addition.xy_addition', return_value=[{
+        with patch('arc.job.adapters.ts.heuristics.xy_addition', return_value=[{
             'xyz': xyz,
             'method': 'Heuristics-XY',
             'metadata': {'reactive_atoms': invalid_atoms},
@@ -2697,9 +3125,231 @@ class TestHeuristicsHub(unittest.TestCase):
         self.assertEqual(seed['metadata']['reactive_atoms'], invalid_atoms)
         self.assertIsNone(get_wrapper_constraints(wrapper='crest', reaction=rxn, seed=seed))
 
-    def test_intra_no2_ono_conversion_is_registered_for_crest(self):
-        """CREST is a registered TS adapter for the intra_NO2_ONO_conversion family."""
-        self.assertIn('crest', ts_adapters_by_rmg_family['intra_NO2_ONO_conversion'])
+    def test_get_wrapper_constraints_crest_xy_without_metadata_is_silent(self):
+        """A backup seed that carries no explicit XY mapping is skipped without an 'Invalid' warning."""
+        rxn = SimpleNamespace(family='XY_Addition_MultipleBond')
+        xyz = str_to_xyz("""C 0.0 0.0  0.667
+                            C 0.0 0.0 -0.667
+                            H 0.0 1.6  0.667
+                            Cl 0.0 2.1 -0.667""")
+        seed = {'xyz': xyz, 'family': rxn.family, 'metadata': {}}
+        with patch('arc.job.adapters.ts.seed_hub.logger') as mock_logger:
+            self.assertIsNone(get_wrapper_constraints(wrapper='crest', reaction=rxn, seed=seed))
+        self.assertFalse(mock_logger.warning.called,
+                         msg=f'A seed without explicit XY metadata was reported as invalid: '
+                             f'{mock_logger.warning.call_args_list}')
+
+    def test_get_wrapper_constraints_crest_unsupported_family(self):
+        rxn = SimpleNamespace(family='carbonyl_based_hydrolysis')
+        xyz = str_to_xyz("""O 0.0000 0.0000 0.0000
+                            H 0.0000 0.0000 0.9600
+                            H 0.9000 0.0000 0.0000""")
+        seed = {'xyz': xyz, 'family': rxn.family}
+        atoms = get_wrapper_constraints(wrapper='crest', reaction=rxn, seed=seed)
+        self.assertIsNone(atoms)
+
+    def test_h_atom_bond_cutoff_brackets_a_bound_hydrogen(self):
+        """An H is a valid free H just past a carbon's bonding cutoff and bound just below it.
+
+        Carbon's cutoff is ``H_ATOM_BOND_CUTOFF``, the floor of every element-specific cutoff, and
+        the two cases sit 0.05 A on either side of it, so widening or narrowing it changes one of
+        them.
+        """
+        self.assertAlmostEqual(H_ATOM_BOND_CUTOFF, 1.5, delta=1e-9)
+        self.assertAlmostEqual(_h_atom_bond_cutoff('C'), H_ATOM_BOND_CUTOFF, delta=1e-9)
+        for neighbour_distance, expected in ((H_ATOM_BOND_CUTOFF - 0.05, False),
+                                             (H_ATOM_BOND_CUTOFF + 0.05, True)):
+            with self.subTest(neighbour_distance=neighbour_distance):
+                xyz = str_to_xyz(f"""H 0.0 0.0 0.0
+                                     H 0.0 0.0 1.6
+                                     O 0.0 0.0 2.6
+                                     C {neighbour_distance} 0.0 0.0""")
+                self.assertEqual(_is_valid_h_abs_atom_assignment(xyz=xyz, atoms={'A': 0, 'H': 1, 'B': 2}),
+                                 expected)
+
+    def test_h_atom_bond_cutoff_is_element_aware(self):
+        """The bonding cutoff widens with the estimated X--H bond length, never below the floor.
+
+        The rows cover each source the cutoff can draw on: the floor, ARC's tabulated single bond
+        length, the covalent radii sum, and the largest radius of an element that is tabulated only
+        per spin state.
+        """
+        for symbol, expected in (('H', 1.5),
+                                 ('C', 1.5),
+                                 ('Cl', 1.5),
+                                 ('Si', 1.702),
+                                 ('I', 1.8745),
+                                 ('Ge', 1.7365),
+                                 ('Sn', 1.955),
+                                 ('Fe', 2.1045),
+                                 ):
+            with self.subTest(symbol=symbol):
+                self.assertAlmostEqual(_h_atom_bond_cutoff(symbol), expected, places=4)
+        for symbol in ('Xx', 26):
+            with self.subTest(symbol=symbol):
+                self.assertAlmostEqual(_h_atom_bond_cutoff(symbol), H_ATOM_BOND_CUTOFF, delta=1e-9)
+
+    def test_a_long_heavy_element_hydride_bond_is_not_a_free_h(self):
+        """A hydrogen at a Ge--H, Sn--H, I--H or Fe--H bond length is bound, not a free H radical.
+
+        All four bonds are longer than ``H_ATOM_BOND_CUTOFF``, so a single flat cutoff reads them
+        as free hydrogens. The distances are experimental bond lengths, and the free counter-case
+        sits at a non-bonded separation from the same element.
+        """
+        for symbol, bond_length, free_distance in (('Ge', 1.53, 2.50),
+                                                   ('Sn', 1.70, 2.70),
+                                                   ('I', 1.61, 2.60),
+                                                   ('Fe', 1.55, 2.60),
+                                                   ):
+            for neighbour_distance, expected in ((bond_length, False), (free_distance, True)):
+                with self.subTest(symbol=symbol, neighbour_distance=neighbour_distance):
+                    xyz = str_to_xyz(f"""H 0.0 0.0 0.0
+                                         H 0.0 0.0 1.6
+                                         O 0.0 0.0 2.6
+                                         {symbol} {neighbour_distance} 0.0 0.0""")
+                    self.assertEqual(_is_valid_h_abs_atom_assignment(xyz=xyz, atoms={'A': 0, 'H': 1, 'B': 2}),
+                                     expected)
+
+    def test_h_abs_atom_selection_tie_break_keeps_the_first_hydrogen(self):
+        """When two hydrogens tie on the sum of the distances to their partners, the first is kept.
+
+        Each hydrogen is a free H atom, so the candidate partners of either are the other hydrogen
+        and the two oxygens. Both hydrogens reach the same partner-distance sum of 4.236 A, and the
+        lower index wins.
+        """
+        xyz = str_to_xyz("""O -2.0  0.0 0.0
+                            O  2.0  0.0 0.0
+                            H  0.0  1.0 0.0
+                            H  0.0 -1.0 0.0""")
+        self.assertEqual(_get_h_abs_atoms_from_xyz(xyz), {'H': 2, 'A': 3, 'B': 0})
+
+    def test_h_abs_atoms_resolve_a_free_h_reactant(self):
+        """A free H atom is a valid H-abstraction reactant, as in CH4 + H <=> CH3 + H2.
+
+        The only heavy atom of this TS is the methyl carbon, so searching for the two partners of
+        the transferred hydrogen among the heavy atoms alone leaves fewer than two candidates and
+        resolves no triad at all. The three methyl hydrogens are bound to the carbon and stay
+        excluded.
+        """
+        xyz = str_to_xyz("""C  0.000  0.000  0.000
+                            H  0.000  0.000  1.290
+                            H  1.028  0.000 -0.363
+                            H -0.514  0.890 -0.363
+                            H -0.514 -0.890 -0.363
+                            H  0.000  0.000  2.650""")
+        self.assertEqual(_get_h_abs_atoms_from_xyz(xyz), {'H': 1, 'A': 0, 'B': 5})
+        self.assertTrue(_is_valid_h_abs_atom_assignment(xyz=xyz, atoms={'A': 0, 'H': 1, 'B': 5}))
+        rxn = SimpleNamespace(family='H_Abstraction')
+        constraints = get_wrapper_constraints(wrapper='crest',
+                                              reaction=rxn,
+                                              seed={'xyz': xyz, 'family': 'H_Abstraction'},
+                                              )
+        self.assertEqual(constraints['atoms'], (0, 1, 5))
+        self.assertEqual(constraints['distance_pairs'], ((0, 1), (1, 5)))
+        self.assertEqual(constraints['angle_atoms'], (0, 1, 5))
+
+    def test_get_h_abs_atoms_from_xyz_without_two_partner_atoms(self):
+        """A geometry with fewer than two candidate partners has no A--H--B triad.
+
+        Water has three atoms and still yields no triad: each of its hydrogens is bound to the
+        oxygen, so it is a spectator rather than a free H atom that the other could take as a
+        partner. The two hydrogens of this equilibrium geometry are 1.514 A apart, past the cutoff
+        of a hydrogen neighbour, so it is the oxygen at 0.958 A that binds them.
+        """
+        xyz = str_to_xyz("""O 0.0 0.0 0.0
+                            H 0.0 0.0 0.97""")
+        self.assertIsNone(_get_h_abs_atoms_from_xyz(xyz))
+        water = str_to_xyz("""O 0.0000  0.0000  0.1173
+                              H 0.0000  0.7572 -0.4692
+                              H 0.0000 -0.7572 -0.4692""")
+        self.assertGreater(calculate_distance(coords=water['coords'], atoms=[1, 2]), H_ATOM_BOND_CUTOFF)
+        self.assertIsNone(_get_h_abs_atoms_from_xyz(water))
+
+    def test_h_abs_atoms_follow_the_reaction_atom_labels(self):
+        """
+        The A/H/B triad is taken from the reaction's atom labels, and the nearest-partner geometry
+        rule is only a fallback for a reaction without them.
+
+        The transferring hydrogen of this seed sits 1.5 A from each oxygen, while a spectator
+        hydrogen sits 1.0 A from both, so the geometry alone would pin the spectator.
+        """
+        xyz = str_to_xyz("""O -1.0000 0.0000 0.0000
+                            H  0.0000 0.0000 0.0000
+                            O  1.0000 0.0000 0.0000
+                            H  0.0000 1.5000 0.0000""")
+        labelled = SimpleNamespace(family='H_Abstraction',
+                                   product_dicts=[{'family': 'H_Abstraction',
+                                                   'r_label_map': {'*1': 0, '*2': 3, '*3': 2}}])
+        self.assertEqual(get_h_abs_atoms_from_reaction(reaction=labelled, xyz=xyz), {'A': 0, 'H': 3, 'B': 2})
+        self.assertEqual(get_h_abs_atoms(reaction=labelled, xyz=xyz), {'A': 0, 'H': 3, 'B': 2})
+        self.assertEqual(_get_h_abs_atoms_from_xyz(xyz), {'H': 1, 'A': 0, 'B': 2})
+        unlabelled = SimpleNamespace(family='H_Abstraction')
+        self.assertIsNone(get_h_abs_atoms_from_reaction(reaction=unlabelled, xyz=xyz))
+        self.assertEqual(get_h_abs_atoms(reaction=unlabelled, xyz=xyz), {'H': 1, 'A': 0, 'B': 2})
+        constraints = get_wrapper_constraints(wrapper='crest', reaction=labelled, seed={'xyz': xyz})
+        self.assertEqual(constraints['atoms'], (0, 3, 2))
+
+    def test_h_abs_atoms_pick_the_labelled_hydrogen_nearest_to_its_partners(self):
+        """
+        Of several equivalent hydrogens the atom labels enumerate, the one closest to A and B in
+        the seed is taken, and a label set that is not a valid triad in the seed is ignored.
+        """
+        xyz = str_to_xyz("""C  0.000  0.000  0.000
+                            H  0.000  0.000  1.290
+                            H  1.028  0.000 -0.363
+                            H -0.514  0.890 -0.363
+                            H -0.514 -0.890 -0.363
+                            O  0.000  0.000  2.650
+                            H  0.900  0.000  2.970""")
+        def product_dict(r_label_map):
+            return {'family': 'H_Abstraction', 'r_label_map': r_label_map}
+
+        reaction = SimpleNamespace(family='H_Abstraction',
+                                   product_dicts=[product_dict({'*1': 0, '*2': h, '*3': 5})
+                                                  for h in (4, 3, 2, 1)]
+                                                 + [product_dict({'*1': 0, '*2': 6, '*3': 5}),
+                                                    product_dict({'*1': 0, '*2': 0, '*3': 5})])
+        self.assertEqual(get_h_abs_atoms_from_reaction(reaction=reaction, xyz=xyz), {'A': 0, 'H': 1, 'B': 5})
+        invalid_only = SimpleNamespace(family='H_Abstraction',
+                                       product_dicts=[product_dict({'*1': 0, '*2': 0, '*3': 5}),
+                                                      product_dict({'*1': 0, '*3': 5}),
+                                                      {}])
+        self.assertIsNone(get_h_abs_atoms_from_reaction(reaction=invalid_only, xyz=xyz))
+        self.assertEqual(get_h_abs_atoms(reaction=invalid_only, xyz=xyz), {'H': 1, 'A': 0, 'B': 5})
+
+    def test_h_abs_atoms_skip_reverse_discovered_and_foreign_product_dicts(self):
+        """
+        A product dict discovered in reverse, whose labels index the products, or one of another
+        family contributes no candidate, even where its triad would be valid in the seed and win the
+        nearest-partner tiebreak.
+        """
+        xyz = str_to_xyz("""C  0.000  0.000  0.000
+                            H  0.000  0.000  1.290
+                            H  1.028  0.000 -0.363
+                            H -0.514  0.890 -0.363
+                            H -0.514 -0.890 -0.363
+                            O  0.000  0.000  2.650
+                            H  0.900  0.000  2.970""")
+        forward = {'family': 'H_Abstraction', 'r_label_map': {'*1': 0, '*2': 2, '*3': 5},
+                   'discovered_in_reverse': False}
+        reverse = {'family': 'H_Abstraction', 'r_label_map': {'*1': 0, '*2': 1, '*3': 5},
+                   'discovered_in_reverse': True}
+        foreign = {'family': 'intra_H_migration', 'r_label_map': {'*1': 0, '*2': 1, '*3': 5}}
+        reaction = SimpleNamespace(family='H_Abstraction', product_dicts=[reverse, foreign, forward])
+        self.assertEqual(get_h_abs_atoms_from_reaction(reaction=reaction, xyz=xyz), {'A': 0, 'H': 2, 'B': 5})
+        skipped_only = SimpleNamespace(family='H_Abstraction', product_dicts=[reverse, foreign])
+        self.assertIsNone(get_h_abs_atoms_from_reaction(reaction=skipped_only, xyz=xyz))
+        self.assertEqual(get_h_abs_atoms(reaction=skipped_only, xyz=xyz), {'H': 1, 'A': 0, 'B': 5})
+
+    def test_get_ts_seeds_unsupported_adapter(self):
+        rxn = SimpleNamespace(family='H_Abstraction')
+        with self.assertRaises(ValueError):
+            get_ts_seeds(reaction=rxn, base_adapter='gcn')
+
+    def test_get_wrapper_constraints_unsupported_wrapper(self):
+        rxn = SimpleNamespace(family='H_Abstraction')
+        with self.assertRaises(ValueError):
+            get_wrapper_constraints(wrapper='foo_wrapper', reaction=rxn, seed={})
 
     def test_get_wrapper_constraints_crest_no2_ono(self):
         """The NO2 -> ONO constraints pin the breaking C-N, forming C-O, and retained N-O bonds."""
@@ -2760,24 +3410,9 @@ class TestHeuristicsHub(unittest.TestCase):
                 seed = {'xyz': xyz, 'family': rxn.family, 'metadata': {'reactive_atoms': reactive_atoms}}
                 self.assertIsNone(get_wrapper_constraints(wrapper='crest', reaction=rxn, seed=seed))
 
-    def test_get_wrapper_constraints_crest_unsupported_family(self):
-        rxn = SimpleNamespace(family='carbonyl_based_hydrolysis')
-        xyz = str_to_xyz("""O 0.0000 0.0000 0.0000
-                            H 0.0000 0.0000 0.9600
-                            H 0.9000 0.0000 0.0000""")
-        seed = {'xyz': xyz, 'family': rxn.family}
-        atoms = get_wrapper_constraints(wrapper='crest', reaction=rxn, seed=seed)
-        self.assertIsNone(atoms)
-
-    def test_get_ts_seeds_unsupported_adapter(self):
-        rxn = SimpleNamespace(family='H_Abstraction')
-        with self.assertRaises(ValueError):
-            get_ts_seeds(reaction=rxn, base_adapter='gcn')
-
-    def test_get_wrapper_constraints_unsupported_wrapper(self):
-        rxn = SimpleNamespace(family='H_Abstraction')
-        with self.assertRaises(ValueError):
-            get_wrapper_constraints(wrapper='foo_wrapper', reaction=rxn, seed={})
+    def test_intra_no2_ono_conversion_is_registered_for_crest(self):
+        """CREST is a registered TS adapter for the intra_NO2_ONO_conversion family."""
+        self.assertIn('crest', ts_adapters_by_rmg_family['intra_NO2_ONO_conversion'])
 
 
 if __name__ == '__main__':

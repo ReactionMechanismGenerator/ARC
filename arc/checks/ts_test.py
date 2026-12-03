@@ -15,8 +15,7 @@ import networkx as nx
 import numpy as np
 
 import arc.checks.ts as ts
-from arc.common import (ARC_PATH, ARC_TESTING_PATH, NUMBER_BY_SYMBOL, almost_equal_lists, get_bonds_from_dmat,
-                        get_test_project_directory)
+from arc.common import ARC_PATH, ARC_TESTING_PATH, NUMBER_BY_SYMBOL, almost_equal_lists, get_bonds_from_dmat
 from arc.exceptions import ReactionError
 from arc.job.factory import job_factory
 from arc.level import Level
@@ -39,6 +38,8 @@ class TestTSChecks(unittest.TestCase):
         A method that is run before all unit tests in this class.
         """
         cls.maxDiff = None
+        cls.scratch_dir = tempfile.mkdtemp(prefix='arc_test_ts_checks_')
+        cls.addClassCleanup(shutil.rmtree, cls.scratch_dir, ignore_errors=True)
 
         cls.trimethylene_xyz = str_to_xyz("""C       1.23153929    0.12450349   -0.27127051
                                              C      -0.00658688   -0.16797652    0.49613610
@@ -139,7 +140,7 @@ class TestTSChecks(unittest.TestCase):
                                job_type='composite',
                                level=Level(method='CBS-QB3'),
                                project='test_project',
-                               project_directory=get_test_project_directory('arc_project_for_testing_delete_after_usage4'),
+                               project_directory=os.path.join(cls.scratch_dir, 'job1_project'),
                                )
 
         cls.rxn_3 = ARCReaction(r_species=[ARCSpecies(label='NH3', smiles='N'), ARCSpecies(label='H', smiles='[H]')],
@@ -247,7 +248,7 @@ class TestTSChecks(unittest.TestCase):
                                    (-1.1265684046717404, -0.2344009055503307, -1.0127644068816903))}
 
         cls.species_dict_8 = {spc.label: spc for spc in cls.rxn_8.r_species + cls.rxn_8.p_species + [cls.rxn_8.ts_species]}
-        cls.project_directory_5 = get_test_project_directory('arc_project_for_testing_delete_after_usage5')
+        cls.project_directory_8 = os.path.join(cls.scratch_dir, 'rxn_8_project')
         cls.output_dict_8 = {'iC3H7': {'paths': {'freq': os.path.join(ARC_TESTING_PATH, 'freq', 'iC3H7.out'),
                                                  'sp': os.path.join(ARC_TESTING_PATH, 'opt', 'iC3H7.out'),
                                                  'opt': os.path.join(ARC_TESTING_PATH, 'opt', 'iC3H7.out'),
@@ -382,9 +383,9 @@ class TestTSChecks(unittest.TestCase):
         """Test the compute_rxn_e0() function."""
         for spc_label in self.rxn_8.reactants + self.rxn_8.products + [self.rxn_8.ts_label]:
             folder = 'rxns' if self.species_dict_8[spc_label].is_ts else 'Species'
-            base_path = os.path.join(self.project_directory_5, 'output', folder, spc_label, 'geometry')
+            base_path = os.path.join(self.project_directory_8, 'output', folder, spc_label, 'geometry')
             os.makedirs(base_path, exist_ok=True)
-            freq_path = os.path.join(self.project_directory_5, 'output', folder, spc_label, 'geometry', 'freq.out')
+            freq_path = os.path.join(self.project_directory_8, 'output', folder, spc_label, 'geometry', 'freq.out')
             shutil.copy(src=self.output_dict_8[spc_label]['paths']['freq'], dst=freq_path)
 
         self.assertIsNone(self.rxn_8.r_species[0].e0)
@@ -393,7 +394,7 @@ class TestTSChecks(unittest.TestCase):
 
         rxn_copy = ts.compute_rxn_e0(reaction=self.rxn_8,
                                      species_dict=self.species_dict_8,
-                                     project_directory=self.project_directory_5,
+                                     project_directory=self.project_directory_8,
                                      kinetics_adapter='arkane',
                                      output=self.output_dict_8,
                                      sp_level=Level(repr='cbs-qb3'),
@@ -407,13 +408,13 @@ class TestTSChecks(unittest.TestCase):
         """Test the check_rxn_e0() function."""
         for spc_label in self.rxn_8.reactants + self.rxn_8.products + [self.rxn_8.ts_label]:
             folder = 'rxns' if self.species_dict_8[spc_label].is_ts else 'Species'
-            base_path = os.path.join(self.project_directory_5, 'output', folder, spc_label, 'geometry')
+            base_path = os.path.join(self.project_directory_8, 'output', folder, spc_label, 'geometry')
             os.makedirs(base_path, exist_ok=True)
-            freq_path = os.path.join(self.project_directory_5, 'output', folder, spc_label, 'geometry', 'freq.out')
+            freq_path = os.path.join(self.project_directory_8, 'output', folder, spc_label, 'geometry', 'freq.out')
             shutil.copy(src=self.output_dict_8[spc_label]['paths']['freq'], dst=freq_path)
         rxn_copy = ts.compute_rxn_e0(reaction=self.rxn_8,
                                      species_dict=self.species_dict_8,
-                                     project_directory=self.project_directory_5,
+                                     project_directory=self.project_directory_8,
                                      kinetics_adapter='arkane',
                                      output=self.output_dict_8,
                                      sp_level=Level(repr='CBS-QB3'),
@@ -617,6 +618,21 @@ class TestTSChecks(unittest.TestCase):
                         verbose=False,
                         )
         self.assertIsNone(rxn.ts_species.ts_checks['E0'])
+
+    def test_check_ts_energy_names_the_species_whose_e0_is_missing(self):
+        """Test that an E0 check left undetermined by a partial statmech result names the species lacking an E0."""
+        rxn = self._rxn_8_with_preset_e0(ts_e0=200.0)
+        rxn_copy = rxn.copy()
+        rxn_copy.r_species[0].e0 = None
+        rxn_copy.p_species[0].e0 = 90.0
+        rxn_copy.ts_species.e0 = 200.0
+        with patch.object(ts, 'compute_rxn_e0', return_value=rxn_copy), \
+                self.assertLogs(ts.logger, level='WARNING') as logs:
+            ts.check_ts(reaction=rxn, checks=['energy'], verbose=False)
+        self.assertIsNone(rxn.ts_species.ts_checks['E0'])
+        undetermined = [line for line in logs.output if 'E0 check of TS TS8 is left undetermined' in line]
+        self.assertEqual(len(undetermined), 1)
+        self.assertIn('E0 is missing for: nC3H7.', undetermined[0])
 
     def test_check_normal_mode_displacement(self):
         """Test the check_normal_mode_displacement() function."""
@@ -1781,11 +1797,8 @@ class TestTSChecks(unittest.TestCase):
     def tearDownClass(cls):
         """
         A function that is run ONCE after all unit tests in this class.
-        Delete all project directories created during these unit tests
+        Delete files created during these unit tests
         """
-        for project_directory in [get_test_project_directory('arc_project_for_testing_delete_after_usage4'),
-                                  cls.project_directory_5]:
-            shutil.rmtree(project_directory, ignore_errors=True)
         file_paths = [os.path.join(ARC_PATH, 'arc', 'checks', 'nul'), os.path.join(ARC_PATH, 'arc', 'checks', 'run.out')]
         for file_path in file_paths:
             if os.path.isfile(file_path):

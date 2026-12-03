@@ -9,12 +9,6 @@ import glob
 import os
 import string
 import sys
-import shutil
-from arc.settings.crest import (
-    find_crest_executable,
-    find_highest_version_in_directory,
-    parse_version,
-)
 
 from arc.settings.external_paths import (
     find_goflow_ckpt,
@@ -123,9 +117,8 @@ global_ess_settings = {
 supported_ess = ['cfour', 'gaussian', 'mockter', 'molpro', 'orca', 'qchem', 'terachem', 'onedmin', 'xtb', 'torchani', 'openbabel', 'ase', 'pyscf']
 
 # TS methods to try when appropriate for a reaction (other than user guesses which are always allowed):
-# Note: 'goflow' and 'rits' are intentionally NOT in the default — their envs
-# (goflow_env / rits_env + pretrained checkpoints) are heavyweight, so users
-# opt in explicitly via ``ts_adapters: ['goflow', ...]`` in their input.yml.
+# An adapter runs only if it is both registered for the reaction's family in
+# ts_adapters_by_rmg_family (arc/job/adapters/common.py) and listed here.
 ts_adapters = ['heuristics', 'linear', 'AutoTST', 'GCN', 'xtb_gsm', 'orca_neb', 'qst2', 'crest']
 
 # List here job types to execute by default
@@ -215,6 +208,7 @@ input_filenames = {'ase': 'input.yml',
 
 output_filenames = {'ase': 'output.yml',
                     'cfour': 'output.out',
+                    'crest': 'output.yml',
                     'gaussian': 'input.log',
                     'gcn': 'output.yml',
                     'goflow': 'output.yml',
@@ -244,7 +238,17 @@ default_levels_of_theory = {'conformer': 'wb97xd/def2svp',  # it's recommended t
                             'irc': 'wb97xd/def2tzvp',  # should be the same level as opt
                             'orbitals': 'wb97x-d3/def2tzvp',  # save orbitals for visualization
                             'scan_for_composite': 'B3LYP/CBSB7',  # This is the frequency level of CBS-QB3
-                            'freq_for_composite': 'B3LYP/CBSB7',  # This is the frequency level of CBS-QB3
+                            # Keyed by composite method. Each composite protocol prescribes its own
+                            # frequency level, and data/freq_scale_factors.yml stores that protocol's
+                            # own ZPE scale factor x 1.014 (see the 'note' fields there). Pairing a
+                            # composite with another protocol's frequency level therefore applies a
+                            # factor fitted against a different basis -- silently, in a job that
+                            # converges and terminates normally. A composite absent from this mapping
+                            # raises rather than defaulting; set `freq_level` explicitly to override.
+                            'freq_for_composite': {'cbs-qb3': 'B3LYP/CBSB7',
+                                                   'cbs-qb3-paraskevas': 'B3LYP/CBSB7',
+                                                   'g4': 'B3LYP/6-31G(2df,p)',  # G4's prescribed level
+                                                   },
                             'irc_for_composite': 'B3LYP/CBSB7',  # This is the frequency level of CBS-QB3
                             'orbitals_for_composite': 'B3LYP/CBSB7',  # This is the frequency level of CBS-QB3
                             }
@@ -615,56 +619,13 @@ for path in rmg_db_candidates:
         RMG_DB_PATH = path
         break
 
-CREST_PATH, CREST_ENV_PATH = find_crest_executable()
+# CREST (an opt-in TS-search wrapper, see docs/source/TS_search.rst).
+# CREST_PATH is the crest executable, CREST_ENV_PATH a shell line that activates the environment
+# providing it (either one is sufficient). Leave both as None to have ARC locate CREST when it is
+# first used: it then looks for versioned standalone builds under CREST_STANDALONE_DIR (or the
+# ARC_CREST_STANDALONE_DIR environment variable), then in the common conda/mamba 'crest_env'
+# locations under the home directory, and finally on PATH.
+CREST_PATH = None
+CREST_ENV_PATH = None
+CREST_STANDALONE_DIR = None
 
-__all__ = [
-    "servers",
-    "global_ess_settings",
-    "supported_ess",
-    "ts_adapters",
-    "default_job_types",
-    "levels_ess",
-    "check_status_command",
-    "submit_command",
-    "delete_command",
-    "list_available_nodes_command",
-    "submit_filenames",
-    "t_max_format",
-    "input_filenames",
-    "output_filenames",
-    "default_levels_of_theory",
-    "orca_default_options_dict",
-    "tani_default_options_dict",
-    "ob_default_settings",
-    "xtb_gsm_settings",
-    "valid_chars",
-    "rotor_scan_resolution",
-    "maximum_barrier",
-    "minimum_barrier",
-    "inconsistency_az",
-    "inconsistency_ab",
-    "max_rotor_trsh",
-    "preserve_params_in_scan",
-    "workers_coeff",
-    "default_job_settings",
-    "ARC_FAMILIES_PATH",
-    "home",
-    "TANI_PYTHON",
-    "OB_PYTHON",
-    "TS_GCN_PYTHON",
-    "AUTOTST_PYTHON",
-    "ARC_PYTHON",
-    "RMG_ENV_NAME",
-    "RMG_PYTHON",
-    "XTB",
-    "exported_rmg_path",
-    "exported_rmg_db_path",
-    "gw",
-    "find_executable",
-    "add_rmg_db_candidates",
-    "parse_version",
-    "find_highest_version_in_directory",
-    "find_crest_executable",
-    "CREST_PATH",
-    "CREST_ENV_PATH",
-]

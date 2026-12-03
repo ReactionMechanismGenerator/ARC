@@ -5,9 +5,10 @@ import unittest
 
 from arc.molecule.filtration import (get_octet_deviation_list, get_octet_deviation, filter_structures,
                                       charge_filtration, get_atom_indices, get_charge_span_list,
-                                      aromaticity_filtration)
+                                      aromaticity_filtration, stabilize_charges_by_proximity)
 from arc.molecule.molecule import Molecule
 from arc.molecule.resonance import generate_resonance_structures, analyze_molecule
+from arc.molecule.resonance_test import resonance_fingerprint
 
 
 class FiltrationTest(unittest.TestCase):
@@ -320,16 +321,35 @@ class FiltrationTest(unittest.TestCase):
                                            ('C=N[O]', 3, 0),
                                            ('NC=O', 2, 0),
                                            ):
-            sorted_list = generate_resonance_structures(Molecule().from_smiles(smiles),
-                                                        keep_isomorphic=True, save_order=False)
-            saved_list = generate_resonance_structures(Molecule().from_smiles(smiles),
-                                                       keep_isomorphic=True, save_order=True)
+            molecule = Molecule().from_smiles(smiles)
+            molecule.assign_atom_ids()
+            sorted_list = generate_resonance_structures(molecule.copy(deep=True), keep_isomorphic=True,
+                                                        save_order=False)
+            saved_list = generate_resonance_structures(molecule.copy(deep=True), keep_isomorphic=True,
+                                                       save_order=True)
             self.assertEqual(len(sorted_list), expected, msg=smiles)
             self.assertEqual(len(saved_list), expected, msg=smiles)
             for mol_list in (sorted_list, saved_list):
                 self.assertEqual(sum(1 for mol in mol_list
                                      if any(bond.is_benzene() for bond in mol.get_all_edges())),
                                  aromatic, msg=smiles)
+            self.assertEqual(sorted(resonance_fingerprint(mol) for mol in sorted_list),
+                             sorted(resonance_fingerprint(mol) for mol in saved_list), msg=smiles)
+
+    def test_stabilize_charges_by_proximity_compares_similar_charge_distances(self):
+        """Test that, among structures tied on the opposite charge distance, the largest similar charge distance wins"""
+        def chain(charges):
+            mol = Molecule().from_smiles('CCCCC')
+            carbons = [atom for atom in mol.atoms if atom.is_carbon()]
+            for atom, charge in zip(carbons, charges):
+                atom.charge = charge
+            return mol
+
+        far_like_charges = chain([1, -1, 0, 0, 1])
+        near_like_charges = chain([0, -1, 1, 0, 1])
+        filtered_list = stabilize_charges_by_proximity([far_like_charges, near_like_charges])
+        self.assertEqual(len(filtered_list), 1)
+        self.assertIs(filtered_list[0], far_like_charges)
 
     def test_charge_filtration_of_disconnected_ions(self):
         """Test that a species whose charges sit in disconnected components is filtered

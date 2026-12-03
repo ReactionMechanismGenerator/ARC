@@ -28,7 +28,6 @@ from arc.job.pipe.pipe_state import (
     TASK_FAMILY_TO_JOB_TYPE, PipeRunState, TaskState, TaskSpec,
     TaskStateRecord, get_task_attempt_dir, read_task_state, update_task_state,
 )
-from arc.level import Level
 
 if TYPE_CHECKING:
     from arc.scheduler import Scheduler
@@ -88,6 +87,7 @@ class PipeCoordinator:
         self._pipe_poll_failures: dict[str, int] = {}
         self._last_pipe_summary: dict[str, str] = {}
         self._submit_failures: dict[str, tuple[int, float]] = {}
+        self._handed_tasks: dict[str, set[str]] = {}
 
     def should_use_pipe(self, tasks: list[TaskSpec]) -> bool:
         """
@@ -256,7 +256,7 @@ class PipeCoordinator:
             tasks=tasks,
             cluster_software=cluster_software,
             max_workers=pipe_settings.get('max_workers', 100),
-            max_attempts=pipe_settings.get('max_attempts', 3),
+            max_attempts=max(1, pipe_settings.get('max_attempts', 3)),
             pipe_root=pipe_root,
         )
         pipe.stage()
@@ -313,13 +313,17 @@ class PipeCoordinator:
     def _hand_to_scheduler(self, pipe_key: str) -> None:
         """
         Hand the PENDING tasks of a run whose job array could not be submitted to the Scheduler
-        as individual jobs.
+        as individual jobs and mark each handed task CANCELLED. A task the Scheduler did not take
+        stays PENDING and the run is kept for another pass, up to ``2 * max_attempts`` passes,
+        after which the run is forgotten and marked FAILED. A task handed over is never handed
+        again, even if marking it CANCELLED failed.
         """
         pipe = self.active_pipes[pipe_key]
         attempts = self._submit_failures[pipe_key][0]
+        handed = self._handed_tasks.setdefault(pipe_key, set())
         pending = []
         for spec in pipe.tasks:
-            if is_stale_ts_task(spec, self.sched.species_dict):
+            if spec.task_id in handed or is_stale_ts_task(spec, self.sched.species_dict):
                 continue
             try:
                 state = read_task_state(pipe.pipe_root, spec.task_id)
@@ -328,15 +332,23 @@ class PipeCoordinator:
                 continue
             if state.status == TaskState.PENDING.value:
                 pending.append((spec, state))
-        logger.error(f'Pipe run {pipe.run_id}: submission failed {attempts} time(s). '
+        logger.error(f'Pipe run {pipe.run_id}: the job array was not submitted. '
                      f'Handing {len(pending)} task(s) to the Scheduler as individual jobs.')
-        try:
-            for spec, state in pending:
-                self._eject_to_scheduler(pipe, spec, state)
-        except Exception as e:
-            logger.error(f'Pipe run {pipe.run_id}: hand-off to the Scheduler failed: {e}')
-        finally:
-            self._forget_pipe(pipe_key)
+        left = len(pending)
+        for spec, state in pending:
+            try:
+                if self._eject_to_scheduler(pipe, spec, state):
+                    handed.add(spec.task_id)
+                    left -= 1
+                    update_task_state(pipe.pipe_root, spec.task_id, TaskState.CANCELLED, ended_at=time.time())
+            except Exception as e:
+                logger.error(f'Pipe run {pipe.run_id}, task {spec.task_id}: hand-off to the Scheduler failed: {e}')
+        attempts += 1
+        max_attempts = max(1, pipe_settings.get('max_attempts', 3))
+        if left and attempts < 3 * max_attempts:
+            self._submit_failures[pipe_key] = (attempts, self._submit_failures[pipe_key][1])
+            return
+        self._forget_pipe(pipe_key)
         try:
             pipe.status = PipeRunState.FAILED
             pipe._save_run_metadata()
@@ -494,6 +506,7 @@ class PipeCoordinator:
         """
         del self.active_pipes[pipe_key]
         self._submit_failures.pop(pipe_key, None)
+        self._handed_tasks.pop(pipe_key, None)
         self._pipe_poll_failures.pop(pipe_key, None)
         self._last_pipe_summary.pop(pipe_key, None)
 
@@ -737,18 +750,22 @@ class PipeCoordinator:
         return parser_summary if isinstance(parser_summary, dict) else {}
 
     def _eject_to_scheduler(self, pipe: 'PipeRun', spec: TaskSpec,
-                            state: 'TaskStateRecord') -> None:
+                            state: 'TaskStateRecord') -> bool:
         """
         Eject a failed pipe task to the Scheduler as an individual job.
 
         Translates the TaskSpec back into a ``Scheduler.run_job()`` call so that
         the Scheduler's existing ``troubleshoot_ess()`` pipeline handles it.
+
+        Returns:
+            bool: Whether the Scheduler owns the task, i.e. ``run_job()`` returned or the job
+                  was registered in ``running_jobs`` before it raised.
         """
         label = spec.owner_key
         if label not in self.sched.species_dict:
             logger.warning(f'Pipe run {pipe.run_id}, task {spec.task_id}: '
                            f'species "{label}" not in species_dict, cannot eject.')
-            return
+            return False
         # Map task_family to the Scheduler's job_type. Note: ts_opt pipe tasks
         # are TS conformer optimizations (at the guess level), not proper-level
         # optimizations. The Scheduler uses 'conf_opt' for these, not 'opt'.
@@ -765,7 +782,7 @@ class PipeCoordinator:
         if job_type is None:
             logger.warning(f'Pipe run {pipe.run_id}, task {spec.task_id}: '
                            f'unknown task_family "{spec.task_family}", cannot eject.')
-            return
+            return False
         payload = spec.input_payload or {}
         meta = spec.ingestion_metadata or {}
         parser_summary = self._read_task_parser_summary(pipe.pipe_root, spec.task_id, state.attempt_index)
@@ -784,6 +801,7 @@ class PipeCoordinator:
         elif spec.task_family == 'rotor_scan_1d':
             kwargs['rotor_index'] = meta.get('rotor_index')
             kwargs['torsions'] = payload.get('torsions')
+        owned = len(self.sched.running_jobs.get(label, []))
         try:
             if parser_summary:
                 job = job_factory(
@@ -827,3 +845,5 @@ class PipeCoordinator:
         except Exception:
             logger.error(f'Pipe run {pipe.run_id}, task {spec.task_id}: '
                          f'failed to eject to Scheduler.', exc_info=True)
+            return len(self.sched.running_jobs.get(label, [])) > owned
+        return True

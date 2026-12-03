@@ -500,8 +500,70 @@ class TestUnsubmittedPipeRun(unittest.TestCase):
             self.assertEqual(call.kwargs['level_of_theory'], {'method': 'mock', 'basis': 'mock'})
         self.assertEqual(PipeRun.from_dir(pipe.pipe_root).status, PipeRunState.FAILED)
         self.assertIn('run_never', logs.output[0])
-        self.assertIn('3 time(s)', logs.output[0])
         self.assertIn('individual jobs', logs.output[0])
+
+    def _drive_to_hand_off(self, pipe):
+        """Fail the submissions until the next poll hands the run to the Scheduler."""
+        for _ in range(2):
+            self._age(pipe.pipe_root, SUBMIT_FALLBACK_DELAY / 3 + 1)
+            self.coord.poll_pipes()
+        self._age(pipe.pipe_root, SUBMIT_FALLBACK_DELAY)
+        self.coord.poll_pipes()
+
+    def test_a_task_the_scheduler_did_not_take_is_retried_alone(self):
+        specs = [_make_spec('t_a'), _make_spec('t_b', conformer_index=1)]
+        self.coord.sched.running_jobs = dict()
+        self.coord.sched.run_job.side_effect = [OSError('submit failed'), None, None]
+        with patch.object(PipeRun, 'submit_to_scheduler', side_effect=RuntimeError('qsub unreachable')):
+            pipe = self.coord.submit_pipe_run('run_retry', specs)
+            self._drive_to_hand_off(pipe)
+            self.assertIn(pipe.pipe_root, self.coord.active_pipes)
+            self.assertEqual(read_task_state(pipe.pipe_root, 't_a').status, TaskState.PENDING.value)
+            self.assertEqual(read_task_state(pipe.pipe_root, 't_b').status, TaskState.CANCELLED.value)
+            self._age(pipe.pipe_root, SUBMIT_FALLBACK_DELAY * 2)
+            self.coord.poll_pipes()
+        self.assertEqual(self.coord.sched.run_job.call_count, 3)
+        self.assertNotIn(pipe.pipe_root, self.coord.active_pipes)
+        self.assertEqual(read_task_state(pipe.pipe_root, 't_a').status, TaskState.CANCELLED.value)
+
+    def test_a_job_registered_before_run_job_raised_is_not_retried(self):
+        def register_then_raise(**kwargs):
+            self.coord.sched.running_jobs.setdefault(kwargs['label'], []).append('conf_opt_0')
+            raise OSError('execute failed')
+        self.coord.sched.running_jobs = dict()
+        self.coord.sched.run_job.side_effect = register_then_raise
+        with patch.object(PipeRun, 'submit_to_scheduler', side_effect=RuntimeError('qsub unreachable')):
+            pipe = self.coord.submit_pipe_run('run_owned', [_make_spec('t_a')])
+            self._drive_to_hand_off(pipe)
+        self.assertEqual(self.coord.sched.run_job.call_count, 1)
+        self.assertNotIn(pipe.pipe_root, self.coord.active_pipes)
+
+    def test_a_failed_cancel_write_does_not_hand_the_task_over_twice(self):
+        self.coord.sched.running_jobs = dict()
+        self.coord.sched.run_job.side_effect = [None, OSError('submit failed'), None]
+        specs = [_make_spec('t_a'), _make_spec('t_b', conformer_index=1)]
+        with patch.object(PipeRun, 'submit_to_scheduler', side_effect=RuntimeError('qsub unreachable')):
+            pipe = self.coord.submit_pipe_run('run_cancel', specs)
+            with patch('arc.job.pipe.pipe_coordinator.update_task_state', side_effect=OSError('disk')):
+                self._drive_to_hand_off(pipe)
+                self.assertIn(pipe.pipe_root, self.coord.active_pipes)
+                self._age(pipe.pipe_root, SUBMIT_FALLBACK_DELAY * 2)
+                self.coord.poll_pipes()
+        self.assertEqual(self.coord.sched.run_job.call_count, 3)
+        self.assertNotIn(pipe.pipe_root, self.coord.active_pipes)
+
+    def test_hand_off_passes_are_bounded(self):
+        self.coord.sched.running_jobs = dict()
+        self.coord.sched.run_job.side_effect = OSError('submit failed')
+        with patch.object(PipeRun, 'submit_to_scheduler', side_effect=RuntimeError('qsub unreachable')):
+            pipe = self.coord.submit_pipe_run('run_bounded', [_make_spec('t_a')])
+            self._drive_to_hand_off(pipe)
+            for _ in range(5):
+                self._age(pipe.pipe_root, SUBMIT_FALLBACK_DELAY * 20)
+                self.coord.poll_pipes()
+        self.assertNotIn(pipe.pipe_root, self.coord.active_pipes)
+        self.assertEqual(self.coord.sched.run_job.call_count, 6)
+        self.assertEqual(PipeRun.from_dir(pipe.pipe_root).status, PipeRunState.FAILED)
 
     def test_attempts_are_spread_over_the_minimum_time(self):
         with patch.object(PipeRun, 'submit_to_scheduler', side_effect=RuntimeError('down')) as submit:
@@ -543,6 +605,7 @@ class TestUnsubmittedPipeRun(unittest.TestCase):
             self.coord.poll_pipes()
         submit.assert_called_once()
         self.assertNotIn(pipe.pipe_root, self.coord.active_pipes)
+        self.assertEqual(self.coord.sched.run_job.call_count, 1)
 
     def test_a_failed_resubmission_does_not_hand_the_run_to_the_scheduler(self):
         with patch.object(PipeRun, 'submit_to_scheduler', return_value=('submitted', '9[]')):

@@ -100,6 +100,13 @@ def check_ts(reaction: ARCReaction,
                     reaction.ts_species.e0_aec_yml_sha256 = rxn_copy.ts_species.e0_aec_yml_sha256
                 check_rxn_e0(reaction=rxn_copy, verbose=verbose)
                 reaction.ts_species.ts_checks['E0'] = rxn_copy.ts_species.ts_checks['E0']
+                if reaction.ts_species.ts_checks['E0'] is None:
+                    missing = list(dict.fromkeys(spc.label for spc in
+                                                 rxn_copy.r_species + rxn_copy.p_species + [rxn_copy.ts_species]
+                                                 if spc.e0 is None))
+                    logger.warning(f'Could not compute E0 values for all species of reaction {reaction.label}, '
+                                   f'E0 is missing for: {", ".join(missing)}. '
+                                   f'The E0 check of TS {reaction.ts_species.label} is left undetermined.')
             else:
                 reaction.ts_species.ts_checks['E0'] = None
                 logger.warning(f'Could not compute E0 values under the same settings for all species of reaction '
@@ -341,7 +348,8 @@ def check_normal_mode_displacement(reaction: ARCReaction,
         reaction (ARCReaction): The reaction for which the TS is checked.
         job (JobAdapter): The frequency job object instance.
         amplitude (float | list | None): The amplitude of the normal mode displacement motion to check.
-                                        If a list, all possible results are returned.
+                                        If a list, each amplitude is tried in order, and the check passes
+                                        if the displacement at any one of them passes.
                                         ``None`` selects ``DEFAULT_AMPLITUDE``; any other value is passed
                                         through as given, including ``0`` and an empty list, which both
                                         leave no amplitude to probe.

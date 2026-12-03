@@ -15,12 +15,8 @@ else
     exit 1
 fi
 
-if [ "$COMMAND_PKG" = "micromamba" ]; then
-    eval "$(micromamba shell hook --shell=bash)"
-else
-    BASE=$(conda info --base)
-    . "$BASE/etc/profile.d/conda.sh"
-fi
+source "$(dirname "${BASH_SOURCE[0]}")/shell_init.sh"
+arc_shell_init
 
 ENV_FILE="devtools/crest_environment.yml"
 
@@ -39,13 +35,7 @@ fi
 
 echo ">>> Checking CREST installation..."
 
-if [ "$COMMAND_PKG" = "micromamba" ]; then
-    CREST_RUNNER="micromamba run -n crest_env"
-    CREST_LISTER="micromamba list -n crest_env"
-else
-    CREST_RUNNER="conda run -n crest_env"
-    CREST_LISTER="conda list -n crest_env"
-fi
+CREST_RUNNER="$COMMAND_PKG run -n crest_env"
 
 if $CREST_RUNNER crest --version &> /dev/null; then
     version_output=$($CREST_RUNNER crest --version 2>&1)

@@ -13,6 +13,12 @@ from arc.imports import settings
 logger = get_logger()
 
 levels_ess, supported_ess = settings['levels_ess'], settings['supported_ess']
+default_levels_of_theory = settings['default_levels_of_theory']
+
+# ``block`` args whose values are case-sensitive (filesystem paths, shell commands, queue names) and
+# must not be lowercased along with the rest of a level's args. Consumed by the ASE job adapter when
+# running queue jobs (see ASEAdapter.determine_submit_config).
+CASE_SENSITIVE_BLOCK_ARGS = ('python', 'env_setup', 'queue', 'gpu_resource')
 
 
 class Level(object):
@@ -128,6 +134,19 @@ class Level(object):
         Returns:
             str: The level of theory string representation.
         """
+        return self.string_representation()
+
+    def string_representation(self, include_args: bool = True) -> str:
+        """
+        Return a humane-readable string representation of the object.
+
+        Args:
+            include_args (bool, optional): Whether to include the software-specific ``args``.
+                                           Keyword args are listed in sorted key order, block args in the given order.
+
+        Returns:
+            str: The level of theory string representation.
+        """
         str_ = self.method
         if self.basis is not None:
             str_ += f'/{self.basis}'
@@ -149,12 +168,12 @@ class Level(object):
             str_ += f', software: {self.software}'
             if self.software_version is not None:
                 str_ += f', software_version: {self.software_version}'
-        if self.args is not None and self.args and all([val for val in self.args.values()]):
-            if any([key == 'keyword' for key in self.args.keys()]):
-                str_ += ', keyword args:'
-                for key, arg in self.args.items():
-                    if key == 'keyword':
-                        str_ += f' {arg}'
+        if include_args and self.args is not None and any([val for val in self.args.values()]):
+            for key, arg in self.args.items():
+                if arg:
+                    if key == 'keyword' and isinstance(arg, dict):
+                        arg = dict(sorted(arg.items()))
+                    str_ += f', {key} args: {arg}'
         return str_
 
     def copy(self):
@@ -312,7 +331,8 @@ class Level(object):
                     if not isinstance(new_val2, str):
                         raise ValueError(f'All entries in the args argument must be str, int, or float types.\n'
                                          f'Got {new_val2} which is a {type(new_val2)} in {self.args}.')
-                    args[key1.lower()][key2.lower()] = new_val2.lower()
+                    keep_case = key1.lower() == 'block' and key2.lower() in CASE_SENSITIVE_BLOCK_ARGS
+                    args[key1.lower()][key2.lower()] = new_val2 if keep_case else new_val2.lower()
             elif isinstance(val1, str):
                 args[key1.lower()]['general'] = val1.lower()
             elif isinstance(val1, (list, tuple)):
@@ -346,9 +366,13 @@ class Level(object):
         Determine the model chemistry type:
         DFT, wavefunction, force field, semi-empirical, or composite
         """
+        # Markers are matched as substrings, so a short one fires inside an unrelated name.
+        # The wave function markers are the shortest and are matched last for that reason;
+        # the semi-empirical ones are spelled out in full ('am1' rather than 'am', which also
+        # matches 'cam-b3lyp' and 'amber').
         wave_function_methods = ['hf', 'cc', 'ci', 'mp2', 'mp3', 'cp', 'cep', 'nevpt', 'dmrg', 'ri', 'cas', 'ic', 'mr',
                                  'bd', 'mbpt']
-        semiempirical_methods = ['am', 'pm', 'zindo', 'mndo', 'xtb', 'nddo']
+        semiempirical_methods = ['am1', 'pm3', 'pm6', 'pm7', 'zindo', 'mndo', 'xtb', 'nddo']
         force_field_methods = ['amber', 'mmff', 'dreiding', 'uff', 'qmdff', 'gfn', 'gaff', 'ghemical', 'charmm', 'ani']
         # all composite methods supported by Gaussian
         composite_methods = ['cbs-4m', 'cbs-qb3', 'cbs-qb3-paraskevas', 'rocbs-qb3', 'cbs-apno', 'w1u', 'w1ro', 'w1bd',
@@ -360,12 +384,12 @@ class Level(object):
         elif self.method in ['m06hf', 'm06-hf']:
             self.method_type = 'dft'
         # General cases
-        elif any(wf_method in self.method for wf_method in wave_function_methods):
-            self.method_type = 'wavefunction'
-        elif any(sm_method in self.method for sm_method in semiempirical_methods):
-            self.method_type = 'semiempirical'
         elif any(ff_method in self.method for ff_method in force_field_methods):
             self.method_type = 'force_field'
+        elif any(sm_method in self.method for sm_method in semiempirical_methods):
+            self.method_type = 'semiempirical'
+        elif any(wf_method in self.method for wf_method in wave_function_methods):
+            self.method_type = 'wavefunction'
         else:
             # assume DFT
             self.method_type = 'dft'
@@ -489,6 +513,68 @@ def plain_level_dict(level: Level | None) -> dict | None:
     return level_dict
 
 
+def get_freq_level_for_composite_method(composite_method: str | Level) -> str:
+    """
+    Get the frequency level of theory prescribed by a composite method.
+
+    Each composite protocol defines its own frequency level, and the scale factor stored for it in
+    ``data/freq_scale_factors.yml`` is that protocol's own ZPE scale factor times 1.014. Computing
+    the frequencies at some other level therefore applies a factor fitted against a different
+    basis, in a job that converges and terminates normally, so this mapping raises on an unknown
+    composite rather than falling back to an arbitrary default.
+
+    Args:
+        composite_method (str | Level): The composite method.
+
+    Raises:
+        ValueError: If the prescribed frequency level for ``composite_method`` is not known.
+
+    Returns:
+        str: The frequency level of theory to use with this composite method.
+    """
+    method = composite_method.method if isinstance(composite_method, Level) else str(composite_method).lower()
+    freq_levels = default_levels_of_theory['freq_for_composite']
+    if isinstance(freq_levels, str):
+        # A local ~/.arc/settings.py that overrides default_levels_of_theory predates this mapping
+        # and still carries a single level for every composite. Honor it rather than breaking the
+        # user's run, but say plainly what it costs: this is the mispairing the mapping exists to
+        # prevent, and it cannot be detected from the output of the job it corrupts.
+        logger.warning(f'Your local ~/.arc/settings.py sets default_levels_of_theory["freq_for_composite"] '
+                       f'to the single level {freq_levels!r}, which predates per-composite frequency '
+                       f'levels. Using it for {method!r}.\nIf {method!r} does not prescribe that level, its '
+                       f'frequency scale factor is being applied to frequencies from a different basis. '
+                       f'Update ~/.arc/settings.py to a {{composite: level}} mapping, or set `freq_level` '
+                       f'explicitly in the input file.')
+        return freq_levels
+    if method not in freq_levels:
+        raise ValueError(f'Cannot determine the frequency level prescribed by the composite method '
+                         f'{method!r}: it is not in default_levels_of_theory["freq_for_composite"] '
+                         f'(known: {sorted(freq_levels.keys())}).\n'
+                         f'ARC will not guess one, since the frequency scale factor stored for a composite '
+                         f'method is that protocol\'s own ZPE scale factor and pairing it with another '
+                         f'protocol\'s frequency level fails silently.\n'
+                         f'Specify `freq_level` explicitly in the input file to proceed.')
+    return freq_levels[method]
+
+
+def get_freq_scale_factor_key(level: str | dict | Level) -> str:
+    """
+    Get the key under which a level of theory is stored in ``data/freq_scale_factors.yml``.
+    The key is the level of theory string representation without the software-specific ``args``.
+
+    Args:
+        level (str | dict | Level): The level of theory.
+
+    Returns:
+        str: The frequency scale factor database key.
+    """
+    if isinstance(level, dict):
+        level = Level(repr=level)
+    if isinstance(level, Level):
+        return level.string_representation(include_args=False)
+    return str(level)
+
+
 def assign_frequency_scale_factor(level: str | Level) -> float | None:
     """
     Assign a frequency scaling factor to a level of theory.
@@ -509,8 +595,7 @@ def assign_frequency_scale_factor(level: str | Level) -> float | None:
         except ValueError:
             # A string ARC cannot parse as a level has no scale factor on file.
             return None
-    level_str = str(level)
-    entry = freq_scale_factors.get(level_str)
+    entry = freq_scale_factors.get(get_freq_scale_factor_key(level))
     if entry is not None:
         return entry['factor'] if isinstance(entry, dict) else entry
     return None

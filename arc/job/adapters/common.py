@@ -92,8 +92,8 @@ ts_adapters_by_rmg_family = {'1+2_Cycloaddition': ['kinbot', 'xtb_gsm', 'orca_ne
                              'Singlet_Carbene_Intra_Disproportionation': ['gcn', 'xtb_gsm', 'orca_neb', 'goflow', 'rits', 'linear'],
                              'XY_Addition_MultipleBond': ['heuristics', 'crest', 'xtb_gsm', 'orca_neb', 'goflow', 'rits', 'linear'],
                              'XY_elimination_hydroxyl': ['xtb_gsm', 'orca_neb', 'goflow', 'rits', 'linear'],
-                             'carbonyl_based_hydrolysis': ['heuristics'],
-                             'ether_hydrolysis': ['heuristics'],
+                             'carbonyl_based_hydrolysis': ['heuristics', 'crest'],
+                             'ether_hydrolysis': ['heuristics', 'crest'],
                              'halocarbene_recombination': ['goflow', 'rits', 'linear'],
                              'halocarbene_recombination_double': ['goflow', 'rits', 'linear'],
                              'intra_H_migration': ['autotst', 'gcn', 'kinbot', 'xtb_gsm', 'orca_neb', 'qst2', 'goflow', 'rits', 'linear'],
@@ -105,8 +105,7 @@ ts_adapters_by_rmg_family = {'1+2_Cycloaddition': ['kinbot', 'xtb_gsm', 'orca_ne
                              'intra_substitutionS_cyclization': ['goflow', 'rits', 'linear'],
                              'intra_substitutionS_isomerization': ['gcn', 'xtb_gsm', 'orca_neb', 'goflow', 'rits', 'linear'],
                              'lone_electron_pair_bond': ['goflow', 'rits', 'linear'],
-
-                             'nitrile_hydrolysis': ['heuristics']
+                             'nitrile_hydrolysis': ['heuristics', 'crest']
                              }
 
 all_families_ts_adapters = []
@@ -118,7 +117,7 @@ ts_adapters_for_unknown_unimolecular = ['goflow', 'rits', 'linear']
 adapters_that_do_not_require_a_level_arg = ['xtb', 'torchani', 'ase']
 
 # Default is "queue", "pipe" will be called whenever needed. So just list 'incore'.
-default_incore_adapters = ['autotst', 'crest', 'gcn', 'goflow', 'heuristics', 'kinbot', 'linear', 'openbabel',
+default_incore_adapters = ['autotst', 'gcn', 'goflow', 'heuristics', 'kinbot', 'linear', 'openbabel',
                            'psi4', 'rits', 'torchani', 'xtb', 'xtb_gsm']
 
 
