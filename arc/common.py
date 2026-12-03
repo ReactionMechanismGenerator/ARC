@@ -47,7 +47,7 @@ except ImportError:
 ARC_PATH = os.path.abspath(os.path.dirname(os.path.dirname(__file__)))
 ARC_TESTING_PATH = os.path.join(ARC_PATH, 'arc', 'testing')
 
-VERSION = '1.1.0'
+VERSION = '2.0.0'
 
 # The input/restart file schema version. Bumped only when the input/restart contract changes,
 # NOT with ARC releases.

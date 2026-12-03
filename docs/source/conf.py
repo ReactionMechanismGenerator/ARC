@@ -28,7 +28,7 @@ copyright = u'2018-{0}, Alon Grinberg Dana'.format(year)
 author = u'Alon Grinberg Dana'
 
 # The short X.Y version
-version = '.'.join(VERSION.split('.')[:2])  # '1.0'
+version = '.'.join(VERSION.split('.')[:2])  # e.g. '2.0'
 # The full version, including alpha/beta/rc tags
 release = VERSION
 
