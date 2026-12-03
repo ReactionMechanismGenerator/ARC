@@ -1,0 +1,814 @@
+#!/usr/bin/env python3
+# encoding: utf-8
+
+"""
+This module contains unit tests for arc/scripts/upgrade_output_yml.py
+"""
+
+import copy
+import os
+import shutil
+import stat
+import tempfile
+import unittest
+import unittest.mock
+from typing import Callable
+
+from arc.common import ARC_TESTING_PATH, read_yaml_file, save_yaml_file
+from arc.output import EnergyCorrections, _resonance_multiple_bonds_once, _spc_to_dict
+from arc.output_schema_test import build_output_document
+from arc.reaction.reaction import ARCReaction
+from arc.scripts.upgrade_output_yml import (COMPOSITE_STEP_ROUTES,
+                                            ESS_INPUT_OPTIONS,
+                                            OPT_BLOCKS,
+                                            WRITER_SHAPES,
+                                            OutputUpgradeError,
+                                            _add_rotor_keys,
+                                            _detect_writer_shape,
+                                            main,
+                                            upgrade_output_yml,
+                                            )
+from arc.species.species import ARCSpecies
+
+
+RESTART_DIRECTORY = os.path.join(ARC_TESTING_PATH, 'restart', '2_restart_rate')
+COARSE_OPT_LOG = os.path.join(RESTART_DIRECTORY, 'calcs', 'Species', 'NH2_opt.out')
+ORCA_LOG = os.path.join(ARC_TESTING_PATH, 'orca_example_opt.log')
+FIXTURE_HEADER = {'arc_git_commit': None, 'arc_version': '1.1.0', 'datetime_completed': '2026-01-01 00:00'}
+GEOMETRY_ISOTOPE_KEYS = ('xyz_isotopes', 'opt_input_xyz_isotopes', 'coarse_opt_input_xyz_isotopes')
+ATOM_MAP_KEYS = ('atom_map', 'atom_map_reactant_labels', 'atom_map_product_labels', 'atom_map_source',
+                 'atom_map_method')
+N2H4_ROTOR = {'pivots': [1, 2], 'top': [1, 3, 4], 'scan': [3, 1, 2, 5], 'dimensions': 1, 'symmetry': 1,
+              'scan_path': '', 'invalidation_reason': '', 'times_dihedral_set': 0, 'trsh_counter': 0,
+              'trsh_methods': list(), 'directed_scan_type': 'ess', 'directed_scan': dict()}
+N2H4_ZWITTERION = """1 N u0 p2 c-1 {2,S} {4,S}
+2 N u0 p0 c+1 {1,S} {3,S} {5,S} {6,S}
+3 H u0 p0 c0 {2,S}
+4 H u0 p0 c0 {1,S}
+5 H u0 p0 c0 {2,S}
+6 H u0 p0 c0 {2,S}
+"""
+KINETICS = {'A': (1.2e5, 'cm^3/(mol*s)'), 'n': 2.1, 'Ea': (12.3, 'kJ/mol'), 'Tmin': (300.0, 'K'),
+            'Tmax': (3000.0, 'K'), 'dA': 1.48, 'dn': 0.05, 'dEa': 0.29, 'dEa_units': 'kJ/mol', 'n_data_points': 50,
+            'tunneling': 'Eckart', 'atom_corrections_applied': True, 'comment': 'Fitted to 50 data points',
+            'ts_validation': None}
+WB97XD3_ORCA = {'method': 'wb97xd3', 'basis': 'def2tzvp', 'software': 'orca'}
+WB97XD3 = {'method': 'wb97xd3', 'basis': 'def2tzvp'}
+
+
+def fixture_path(shape: int) -> str:
+    """The output.yml the 1.3 writer of ``shape`` wrote for the 2_restart_rate project, with a coarse opt of NH2."""
+    return os.path.join(ARC_TESTING_PATH, 'output_yml', f'schema_1.3_{WRITER_SHAPES[shape]}_restart_rate.yml')
+
+
+def load_document(shape: int) -> dict:
+    """
+    The document of ``fixture_path`` without ``cost_metrics``, which the integrated writers of the first four
+    shapes added and the writers of the same shapes on this branch never wrote.
+    """
+    document = read_yaml_file(fixture_path(shape))
+    document.pop('cost_metrics', None)
+    return document
+
+
+def restart_with_coarse_opt(project_directory: str) -> dict:
+    """The 2_restart_rate restart dictionary, with NH2's coarse opt log copied into ``project_directory``."""
+    restart = read_yaml_file(os.path.join(RESTART_DIRECTORY, 'restart.yml'))
+    coarse_log = os.path.join(project_directory, 'calcs', 'Species', 'NH2', 'opt_coarse', 'output.out')
+    os.makedirs(os.path.dirname(coarse_log))
+    shutil.copy(COARSE_OPT_LOG, coarse_log)
+    restart['output']['NH2']['paths']['geo_coarse'] = coarse_log
+    return restart
+
+
+def writer_document(change_restart: Callable[[dict], None] | None = None,
+                    kinetics: dict | None = None,
+                    irc_requested: bool = True,
+                    ) -> dict:
+    """
+    The document the current writer produces for the fixtures' restart dictionary, with their header values.
+
+    Args:
+        change_restart (Callable, optional): Changes the restart dictionary in place before the writer reads it.
+        kinetics (dict, optional): The kinetics of every reaction.
+        irc_requested (bool, optional): Whether the run requested IRC jobs.
+    """
+    project_directory = tempfile.mkdtemp()
+    try:
+        restart = restart_with_coarse_opt(project_directory)
+        if change_restart is not None:
+            change_restart(restart)
+        species = [ARCSpecies(species_dict=entry) for entry in restart['species']]
+        species_dict = {spc.label: spc for spc in species}
+        reactions = [ARCReaction(reaction_dict=entry, species_list=species) for entry in restart['reactions']]
+        for rxn in reactions:
+            rxn.kinetics = copy.deepcopy(kinetics)
+            if rxn.ts_label in species_dict:
+                rxn.ts_species = species_dict[rxn.ts_label]
+        document = build_output_document(project_directory=project_directory, species_dict=species_dict,
+                                         output_dict=restart['output'], reactions=reactions,
+                                         corrections=EnergyCorrections(aec={}, bac={}, aec_key=None, bac_key=None),
+                                         rotors_requested=restart['job_types']['rotors'],
+                                         irc_requested=irc_requested)
+    finally:
+        shutil.rmtree(project_directory, ignore_errors=True)
+    document.update(FIXTURE_HEADER)
+    document['parser_evidence']['document_id'] = '0' * 32
+    return document
+
+
+def with_stated_values(document: dict) -> dict:
+    """``document`` with a value in every key whose meaning differs between the 1.3 writers."""
+    for record in document['species'] + document['transition_states']:
+        for key in GEOMETRY_ISOTOPE_KEYS:
+            record[key] = [14, 1, 1] if record['label'] == 'NH2' else None
+        record['freq_hessian_method'] = 'analytic'
+        record['statmech']['rigid_rotor_kind'] = 'symmetric_top'
+    nh2 = document['species'][0]
+    nh2['coarse_opt_input_xyz_isotopes'] = [14, 1, 1]
+    nh2['conformers_isotopes'] = [[14, 1, 1]]
+    ts = document['transition_states'][0]
+    ts['reaction_coordinate_mode_index'] = 1
+    side = {'endpoint_label': None, 'participants': list()}
+    ts['irc_participant_mapping'] = {'reactants': dict(side), 'products': dict(side), 'sides_distinguishable': True,
+                                     'atom_order_matches_ts': True}
+    if 'neb_succeeded' not in ts:
+        ts['irc_participant_mapping']['reactants']['endpoint'] = 1
+        ts['irc_participant_mapping']['products']['endpoint'] = 2
+    else:
+        ts['neb_succeeded'] = False
+    if 'nmd_forced' in ts:
+        ts['nmd_forced'] = True
+    reaction = document['reactions'][0]
+    reaction.update({'atom_map': [0, 1, 2], 'atom_map_reactant_labels': ['NH2'], 'atom_map_product_labels': ['NH2'],
+                     'atom_map_source': 'inferred', 'atom_map_method': 'ARC mapping driver'})
+    if 'ts_atom_map' in reaction:
+        reaction.update({'ts_atom_map': None, 'ts_atom_map_unavailable_reason': 'irc_fallback_path'})
+    document['arc_aec_yml_sha256'] = 'b' * 64
+    return document
+
+
+class TestUpgradeOutputYml(unittest.TestCase):
+    """
+    Contains unit tests for upgrading a schema 1.3 output.yml to schema 1.4.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        """A method that is run before all unit tests in this class."""
+        cls.maxDiff = None
+        cls.restart = read_yaml_file(os.path.join(RESTART_DIRECTORY, 'restart.yml'))
+        cls.written = writer_document()
+
+    def make_project(self, document, restart=None) -> str:
+        """A project directory holding ``document`` as its output.yml and ``restart`` as its restart.yml."""
+        project_directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        os.makedirs(os.path.join(project_directory, 'output'))
+        save_yaml_file(path=os.path.join(project_directory, 'output', 'output.yml'), content=document)
+        save_yaml_file(path=os.path.join(project_directory, 'restart.yml'),
+                       content=self.restart if restart is None else restart)
+        return project_directory
+
+    def upgrade(self, project_directory: str, **kwargs) -> dict:
+        """Upgrade the project's document to a file in it and return the document read back from that file."""
+        output_path = os.path.join(project_directory, 'upgraded.yml')
+        upgrade_output_yml(project_directory, output_path, **kwargs)
+        return read_yaml_file(output_path)
+
+    def assert_refused(self, project_directory: str, expected_in_message: str) -> None:
+        """Assert that upgrading the project's document is refused, naming ``expected_in_message``, and writes nothing."""
+        output_path = os.path.join(project_directory, 'upgraded.yml')
+        with self.assertRaises(OutputUpgradeError) as cm:
+            upgrade_output_yml(project_directory, output_path)
+        self.assertIn(expected_in_message, str(cm.exception))
+        self.assertFalse(os.path.exists(output_path))
+
+    def restart_with(self, species_label: str, **changes) -> dict:
+        """A copy of the restart dictionary with ``changes`` applied to a species; ``None`` deletes a key."""
+        restart = copy.deepcopy(self.restart)
+        entry = next(entry for entry in restart['species'] if entry['label'] == species_label)
+        for key, value in changes.items():
+            if value is None:
+                entry.pop(key, None)
+            else:
+                entry[key] = value
+        return restart
+
+    def restart_after(self, change_restart: Callable[[dict], None]) -> dict:
+        """A copy of the restart dictionary, changed in place by ``change_restart``."""
+        restart = copy.deepcopy(self.restart)
+        change_restart(restart)
+        return restart
+
+    def expected_upgrade(self, shape: int) -> dict:
+        """The writer document as an upgrade of the ``shape`` fixture states it."""
+        expected = copy.deepcopy(self.written)
+        expected['upgraded_from'] = '1.3'
+        for record in expected['reactions']:
+            if shape < ESS_INPUT_OPTIONS:
+                record.update({'family_candidates': None, 'n_family_candidates': None, 'ts_adapter_failures': None,
+                               'identity_reaction': None})
+            if shape < COMPOSITE_STEP_ROUTES:
+                record['ts_atom_map_unavailable_reason'] = 'no_atom_map'
+        if shape < COMPOSITE_STEP_ROUTES:
+            for record in expected['species'] + expected['transition_states']:
+                record['statmech']['rigid_rotor_kind'] = None
+        return expected
+
+    def test_each_writer_shape_is_recognised(self):
+        """Every fixture is recognised as the writer that wrote it."""
+        for shape, name in enumerate(WRITER_SHAPES):
+            with self.subTest(shape=name):
+                self.assertEqual(_detect_writer_shape(load_document(shape)), shape)
+
+    def test_each_writer_shape_upgrades_to_the_writer_document(self):
+        """Upgrading the document of every 1.3 writer gives the 1.4 writer's document, null where it cannot be known."""
+        for shape, name in enumerate(WRITER_SHAPES):
+            with self.subTest(shape=name):
+                upgraded = self.upgrade(self.make_project(load_document(shape)))
+                self.assertEqual(upgraded, self.expected_upgrade(shape))
+        self.assertEqual(self.written['reactions'][0]['family_candidates'], list())
+        self.assertEqual(self.written['reactions'][0]['ts_atom_map_unavailable_reason'], 'no_ts')
+        self.assertEqual([record['statmech']['rigid_rotor_kind'] for record in self.written['species']],
+                         ['asymmetric_top', 'asymmetric_top', 'asymmetric_top', 'asymmetric_top'])
+        first = load_document(0)
+        self.assertEqual(first['species'][0]['coarse_opt_input_xyz_isotopes'], [14, 1, 1])
+        self.assertEqual(first['species'][0]['xyz_isotopes'], [14, 1, 1])
+        self.assertEqual(first['species'][0]['conformers_isotopes'], [[14, 1, 1]])
+        self.assertIsNone(self.written['species'][0]['coarse_opt_input_xyz_isotopes'])
+        self.assertIsNotNone(self.written['species'][0]['coarse_opt_input_xyz'])
+        self.assertEqual(load_document(1)['reactions'][0]['reactant_species_labels'], list())
+
+    def test_every_existing_value_is_kept_except_the_stated_ones(self):
+        """
+        Every value a 1.3 document holds is in the upgraded document, except the keys 1.3 removed, which are deleted,
+        and the values whose 1.4 meaning the document's writer did not state, which are null.
+        """
+        def assert_kept(original, upgraded_value, path):
+            if isinstance(original, dict):
+                for key, value in original.items():
+                    self.assertIn(key, upgraded_value, path)
+                    assert_kept(value, upgraded_value[key], f'{path}/{key}')
+            elif isinstance(original, list):
+                self.assertEqual(len(upgraded_value), len(original), path)
+                for index, value in enumerate(original):
+                    assert_kept(value, upgraded_value[index], f'{path}[{index}]')
+            else:
+                self.assertEqual(upgraded_value, original, path)
+
+        for shape, name in enumerate(WRITER_SHAPES):
+            with self.subTest(shape=name):
+                document = with_stated_values(load_document(shape))
+                upgraded = self.upgrade(self.make_project(copy.deepcopy(document)))
+                expected = copy.deepcopy(document)
+                expected['schema_version'] = '1.4'
+                expected['rmg_database'].pop('quantum_corrections_path', None)
+                expected['rmg_database'].pop('matches_arc_rmg_db_path', None)
+                mapping = expected['transition_states'][0]['irc_participant_mapping']
+                for side in ('reactants', 'products'):
+                    mapping[side].pop('endpoint', None)
+                reaction = expected['reactions'][0]
+                if shape < COMPOSITE_STEP_ROUTES:
+                    for record in expected['species'] + expected['transition_states']:
+                        for key in GEOMETRY_ISOTOPE_KEYS:
+                            record[key] = None
+                        if 'conformers_isotopes' in record:
+                            record['conformers_isotopes'] = [None] * len(record['conformers_isotopes'])
+                        record['statmech']['rigid_rotor_kind'] = None
+                    expected['transition_states'][0]['reaction_coordinate_mode_index'] = None
+                    mapping['atom_order_matches_ts'] = None
+                    reaction.update({key: None for key in ATOM_MAP_KEYS})
+                    reaction.update({'ts_atom_map': None, 'ts_atom_map_unavailable_reason': 'no_atom_map'})
+                    for key in ('reactant_species_labels', 'product_species_labels'):
+                        if reaction.get(key) == list():
+                            reaction[key] = None
+                    expected['arc_aec_yml_sha256'] = None
+                elif shape < ESS_INPUT_OPTIONS:
+                    reaction['ts_atom_map_unavailable_reason'] = 'not_recorded'
+                if shape < OPT_BLOCKS:
+                    for record in expected['species'] + expected['transition_states']:
+                        record['freq_hessian_method'] = None
+                assert_kept(expected, upgraded, '')
+                if shape >= ESS_INPUT_OPTIONS:
+                    self.assertEqual(upgraded['reactions'][0]['ts_atom_map_unavailable_reason'],
+                                     'irc_fallback_path')
+                if shape >= COMPOSITE_STEP_ROUTES:
+                    self.assertEqual(upgraded['species'][0]['coarse_opt_input_xyz_isotopes'], [14, 1, 1])
+                    self.assertIs(upgraded['transition_states'][0]['irc_participant_mapping']['atom_order_matches_ts'],
+                                  True)
+
+    def test_a_false_atom_order_verdict_is_kept(self):
+        """A writer before composite_step_routes stated false on evidence 1.4 states false on too."""
+        document = with_stated_values(load_document(0))
+        document['transition_states'][0]['irc_participant_mapping']['atom_order_matches_ts'] = False
+        upgraded = self.upgrade(self.make_project(document))
+        self.assertIs(upgraded['transition_states'][0]['irc_participant_mapping']['atom_order_matches_ts'], False)
+
+    def test_orca_levels_are_respelled_before_ess_input_options(self):
+        """An ORCA level a writer before ess_input_options spelled as ARC does is spelled as ORCA's input does."""
+        for shape, name in enumerate(WRITER_SHAPES):
+            with self.subTest(shape=name):
+                document = load_document(shape)
+                document['opt_level'] = dict(WB97XD3_ORCA)
+                document['neb_level'] = {'method': 'wb97xd3', 'basis': 'def2tzvp'}
+                document['sp_level'] = {'method': 'wb97xd3', 'basis': 'def2tzvp', 'software': 'gaussian'}
+                nh2 = document['species'][0]
+                nh2['levels']['opt'] = dict(WB97XD3)
+                nh2['ess_software'] = {**(nh2['ess_software'] or dict()), 'opt': 'orca'}
+                nh2['conformer_levels'] = [dict(WB97XD3)]
+                nh2['conformer_ess_software'] = ['orca']
+                nh2['conformer_ess_version'] = ['5.0.4']
+                nh2['conformer_energy_level'] = dict(WB97XD3)
+                nh2['conformer_energy_kind'] = 'electronic_kj_mol'
+                ts = document['transition_states'][0]
+                for key, value in (('irc_logs', 'calcs/TSs/TS0/irc_f/output.log'), ('irc_log_routes', None),
+                                   ('irc_log_directions', 'forward'), ('irc_log_levels', dict(WB97XD3)),
+                                   ('irc_log_blocks', None), ('irc_log_input_options', None)):
+                    if key in ts:
+                        ts[key] = [value]
+                project_directory = self.make_project(document)
+                os.makedirs(os.path.join(project_directory, 'calcs', 'TSs', 'TS0', 'irc_f'))
+                shutil.copy(ORCA_LOG, os.path.join(project_directory, 'calcs', 'TSs', 'TS0', 'irc_f', 'output.log'))
+                upgraded = self.upgrade(project_directory)
+                respelled = 'wb97x-d3' if shape < ESS_INPUT_OPTIONS else 'wb97xd3'
+                self.assertEqual(upgraded['opt_level']['method'], respelled)
+                self.assertEqual(upgraded['neb_level']['method'], respelled)
+                self.assertEqual(upgraded['sp_level']['method'], 'wb97xd3')
+                self.assertEqual(upgraded['species'][0]['levels']['opt']['method'], respelled)
+                self.assertEqual(upgraded['species'][0]['conformer_levels'][0]['method'], respelled)
+                self.assertEqual(upgraded['transition_states'][0]['irc_log_levels'][0]['method'], respelled)
+                if shape < ESS_INPUT_OPTIONS:
+                    self.assertIsNone(upgraded['species'][0]['conformer_energy_level'])
+                else:
+                    self.assertEqual(upgraded['species'][0]['conformer_energy_level'], WB97XD3)
+
+    def test_a_document_holding_cost_metrics_is_refused(self):
+        """cost_metrics, which the 1.4 schema of this ARC does not define, is not dropped: the document is refused."""
+        for shape in range(ESS_INPUT_OPTIONS):
+            with self.subTest(shape=WRITER_SHAPES[shape]):
+                document = read_yaml_file(fixture_path(shape))
+                self.assertIn('cost_metrics', document)
+                self.assert_refused(self.make_project(document),
+                                    'output.yml holds cost_metrics, which the schema 1.4 of this ARC does not define')
+
+    def test_a_document_mixing_writer_shapes_is_refused(self):
+        """A document whose records come from different 1.3 writers is refused, naming two records that disagree."""
+        document = load_document(OPT_BLOCKS)
+        del document['species'][1]['opt_blocks']
+        self.assert_refused(self.make_project(document),
+                            'output.yml mixes records of different 1.3 writers: species NH2 holds opt_blocks, but '
+                            'species N2H3 lacks opt_blocks')
+        document = load_document(COMPOSITE_STEP_ROUTES)
+        document['rmg_database']['matches_arc_rmg_db_path'] = True
+        self.assert_refused(self.make_project(document), 'but rmg_database holds matches_arc_rmg_db_path')
+        document = load_document(1)
+        del document['transition_states'][0]['nmd_forced']
+        self.assert_refused(self.make_project(document), 'but transition state TS0 lacks nmd_forced')
+        document = load_document(ESS_INPUT_OPTIONS)
+        del document['species'][2]['statmech']['unresolved_torsions']
+        self.assert_refused(self.make_project(document), 'but species NH statmech lacks unresolved_torsions')
+        document = with_stated_values(load_document(COMPOSITE_STEP_ROUTES))
+        document['transition_states'][0]['irc_participant_mapping']['products']['endpoint'] = 2
+        self.assert_refused(self.make_project(document),
+                            'but transition state TS0 irc_participant_mapping.products holds endpoint')
+
+    def test_writers_the_records_do_not_tell_apart_are_taken_as_the_earliest(self):
+        """A document whose records allow several writers is upgraded as the earliest of them would have to be."""
+        document = load_document(ESS_INPUT_OPTIONS)
+        document.update({'species': list(), 'transition_states': list(), 'reactions': list(),
+                         'opt_level': dict(WB97XD3_ORCA)})
+        self.assertEqual(_detect_writer_shape(document), COMPOSITE_STEP_ROUTES)
+        upgraded = self.upgrade(self.make_project(document))
+        self.assertEqual(upgraded['opt_level']['method'], 'wb97x-d3')
+
+    def test_a_failed_write_leaves_the_target_as_it_was(self):
+        """The output path is replaced whole: a write that fails part way leaves it unchanged, and no temporary file."""
+        project_directory = self.make_project(load_document(ESS_INPUT_OPTIONS))
+        output_path = os.path.join(project_directory, 'upgraded.yml')
+        with open(output_path, 'w') as f:
+            f.write('kept\n')
+
+        def write_part_then_fail(path, content):
+            with open(path, 'w') as f:
+                f.write('schema_version: ')
+            raise OSError('No space left on device')
+
+        with unittest.mock.patch('arc.scripts.upgrade_output_yml.save_yaml_file', side_effect=write_part_then_fail):
+            with self.assertRaises(OSError):
+                upgrade_output_yml(project_directory, output_path, overwrite=True)
+        with open(output_path) as f:
+            self.assertEqual(f.read(), 'kept\n')
+        self.assertEqual([name for name in os.listdir(project_directory) if name.endswith('.tmp')], list())
+        with unittest.mock.patch('arc.scripts.upgrade_output_yml.save_yaml_file', side_effect=save_yaml_file) as spy:
+            upgrade_output_yml(project_directory, output_path, overwrite=True)
+        self.assertNotIn(os.path.realpath(output_path), [os.path.realpath(call.kwargs['path'])
+                                                         for call in spy.call_args_list])
+        self.assertEqual(read_yaml_file(output_path)['upgraded_from'], '1.3')
+
+    def test_an_unrecorded_value_source_is_null(self):
+        """A document's symmetry values get null sources, which the upgraded document validates with."""
+        document = load_document(0)
+        document['species'][0]['statmech'].update({'external_symmetry': 2, 'optical_isomers': 1})
+        upgraded = self.upgrade(self.make_project(document))
+        statmech = upgraded['species'][0]['statmech']
+        self.assertEqual((statmech['external_symmetry'], statmech['optical_isomers']), (2, 1))
+        self.assertIsNone(statmech['external_symmetry_source'])
+        self.assertIsNone(statmech['optical_isomers_source'])
+
+    def test_ts_adapter_failures_are_stated_only_where_restart_records_them(self):
+        """The failures restart.yml records on the reaction's TS are added, and null where it records none."""
+        failure = {'adapter': 'heuristics', 'exception_type': 'ValueError', 'message': 'no guess'}
+        restart = self.restart_with('TS0', ts_adapter_failures=[failure])
+        restart['reactions'][0]['ts_label'] = 'TS0'
+        upgraded = self.upgrade(self.make_project(load_document(0), restart))
+        self.assertEqual(upgraded['reactions'][0]['ts_adapter_failures'], [failure])
+        restart = self.restart_with('TS0')
+        restart['reactions'][0]['ts_label'] = 'TS0'
+        upgraded = self.upgrade(self.make_project(load_document(0), restart))
+        self.assertIsNone(upgraded['reactions'][0]['ts_adapter_failures'])
+
+    @staticmethod
+    def with_ts_checks(ts_checks: dict) -> Callable[[dict], None]:
+        """A change of the restart dictionary that gives the reaction its TS, with the given ``ts_checks``, and IRC."""
+        def change_restart(restart: dict) -> None:
+            restart['reactions'][0]['ts_label'] = 'TS0'
+            restart['job_types']['irc'] = True
+            next(entry for entry in restart['species'] if entry['label'] == 'TS0')['ts_checks'] = ts_checks
+        return change_restart
+
+    def document_of_the_1_3_writer(self, written: dict) -> dict:
+        """The 1.4 writer's document without the 1.4 keys and the ts_validation_caution no 1.3 writer stated."""
+        document = copy.deepcopy(written)
+        document['schema_version'] = '1.3'
+        document.pop('upgraded_from', None)
+        for record in document['species'] + document['transition_states']:
+            record.pop('is_cyclic', None)
+            record.pop('internal_rotors', None)
+            for key in ('torsions', 'rejected_torsions', 'unresolved_torsions'):
+                for torsion in (record.get('statmech') or dict()).get(key) or list():
+                    torsion.pop('delocalised', None)
+        for record in document['reactions']:
+            record.pop('ts_validation_caution', None)
+        return document
+
+    def test_an_unconfirmed_ts_gets_the_ts_validation_caution_the_writer_states(self):
+        """Test that a kept rate whose TS has no IRC verdict gets the caution, as in the writer's document"""
+        unconfirmed = {'E0': True, 'e_elect': True, 'IRC': None, 'freq': True, 'NMD': True, 'warnings': ''}
+        written = writer_document(self.with_ts_checks(unconfirmed), kinetics=KINETICS)
+        caution = written['reactions'][0]['ts_validation_caution']
+        self.assertTrue(caution.startswith('IRC NOT CONFIRMED (IRC not completed)'))
+        project_directory = self.make_project(self.document_of_the_1_3_writer(written),
+                                              restart=self.restart_after(self.with_ts_checks(unconfirmed)))
+        upgraded = self.upgrade(project_directory)
+        self.assertEqual(upgraded['reactions'][0]['ts_validation_caution'], caution)
+        expected = copy.deepcopy(written)
+        expected['upgraded_from'] = '1.3'
+        self.assertEqual(upgraded, expected)
+
+    def test_a_confirmed_ts_gets_no_ts_validation_caution(self):
+        """Test that a kept rate whose TS passed its IRC gets none, as the writer states none"""
+        confirmed = {'E0': True, 'e_elect': True, 'IRC': True, 'freq': True, 'NMD': True, 'warnings': ''}
+        written = writer_document(self.with_ts_checks(confirmed), kinetics=KINETICS)
+        self.assertNotIn('ts_validation_caution', written['reactions'][0])
+        project_directory = self.make_project(self.document_of_the_1_3_writer(written),
+                                              restart=self.restart_after(self.with_ts_checks(confirmed)))
+        upgraded = self.upgrade(project_directory)
+        self.assertNotIn('ts_validation_caution', upgraded['reactions'][0])
+        expected = copy.deepcopy(written)
+        expected['upgraded_from'] = '1.3'
+        self.assertEqual(upgraded, expected)
+
+    def test_a_reaction_without_a_rate_or_without_a_requested_irc_gets_no_ts_validation_caution(self):
+        """Test that no caution is stated for a reaction without kinetics, or when the run requested no IRC"""
+        unconfirmed = {'E0': True, 'e_elect': True, 'IRC': None, 'freq': True, 'NMD': True, 'warnings': ''}
+        no_rate = writer_document(self.with_ts_checks(unconfirmed), kinetics=None)
+        self.assertNotIn('ts_validation_caution', no_rate['reactions'][0])
+        upgraded = self.upgrade(self.make_project(self.document_of_the_1_3_writer(no_rate),
+                                                  restart=self.restart_after(self.with_ts_checks(unconfirmed))))
+        self.assertNotIn('ts_validation_caution', upgraded['reactions'][0])
+
+        def without_irc(restart: dict) -> None:
+            self.with_ts_checks(unconfirmed)(restart)
+            restart['job_types']['irc'] = False
+
+        no_irc = writer_document(without_irc, kinetics=KINETICS, irc_requested=False)
+        self.assertNotIn('ts_validation_caution', no_irc['reactions'][0])
+        upgraded = self.upgrade(self.make_project(self.document_of_the_1_3_writer(no_irc),
+                                                  restart=self.restart_after(without_irc)))
+        self.assertNotIn('ts_validation_caution', upgraded['reactions'][0])
+
+    def test_only_a_1_3_document_is_upgraded(self):
+        """1.0, 1.1, 1.2 and 1.4 documents are refused."""
+        for version in ('1.0', '1.1', '1.2', '1.4'):
+            with self.subTest(version=version):
+                document = load_document(ESS_INPUT_OPTIONS)
+                document['schema_version'] = version
+                self.assert_refused(self.make_project(document), f"this one is '{version}'")
+
+    def test_malformed_files_are_refused(self):
+        """Files an upgrade cannot read as a 1.3 run are refused with the reason, and the command exits with it."""
+        document = load_document(ESS_INPUT_OPTIONS)
+        cases = {'no reactions': ({k: v for k, v in document.items() if k != 'reactions'}, self.restart,
+                                  'output.yml reactions is missing, not a list'),
+                 'species null': ({**document, 'species': None}, self.restart, 'output.yml species is None'),
+                 'a record without a label': (
+                     {**document, 'transition_states': [{k: v for k, v in document['transition_states'][0].items()
+                                                         if k != 'label'}]},
+                     self.restart, 'output.yml transition_states[0] is not a record with a label'),
+                 'a document that is not a mapping': (['1.3'], self.restart,
+                                                      'output.yml does not hold a mapping but list'),
+                 'a restart that is not a mapping': (document, ['species'],
+                                                     'restart.yml does not hold a mapping but list'),
+                 'a restart species without a label': (document, self.restart_with('NH', label=None),
+                                                       'restart.yml species[2] has no label'),
+                 'a restart reaction without a label': (
+                     document, {**self.restart, 'reactions': [{'reactants': ['NH2']}]},
+                     'restart.yml reactions[0] has no label'),
+                 }
+        for case, (output, restart, message) in cases.items():
+            with self.subTest(case=case):
+                project_directory = self.make_project(output, restart)
+                self.assert_refused(project_directory, message)
+                with self.assertRaises(SystemExit) as cm:
+                    main([project_directory, os.path.join(project_directory, 'upgraded.yml')])
+                self.assertTrue(str(cm.exception.code).startswith('Not upgraded: '))
+                self.assertIn(message, str(cm.exception.code))
+
+    def test_irc_logs_that_are_not_a_list_are_refused(self):
+        """A TS record whose irc_logs is not a list is refused, naming the record, and the command exits with it."""
+        document = load_document(ESS_INPUT_OPTIONS)
+        document['transition_states'][0]['irc_logs'] = 'irc_forward.log'
+        project_directory = self.make_project(document)
+        message = "output.yml transition_states[0] irc_logs is 'irc_forward.log', not a list"
+        self.assert_refused(project_directory, message)
+        with self.assertRaises(SystemExit) as cm:
+            main([project_directory, os.path.join(project_directory, 'upgraded.yml')])
+        self.assertIn(f'Not upgraded: The files cannot be read as a 1.3 run:\n  {message}', str(cm.exception.code))
+
+    def test_a_restart_species_arc_cannot_restore_is_refused(self):
+        """A restart.yml species ARC cannot restore is refused, naming it and ARC's reason, and the command exits."""
+        restart = copy.deepcopy(self.restart)
+        index = next(i for i, entry in enumerate(restart['species']) if entry['label'] == 'NH2')
+        restart['species'][index] = {'label': 'NH2'}
+        project_directory = self.make_project(load_document(ESS_INPUT_OPTIONS), restart)
+        message = 'restart.yml species NH2 cannot be restored: SpeciesError: '
+        self.assert_refused(project_directory, message)
+        with self.assertRaises(SystemExit) as cm:
+            main([project_directory, os.path.join(project_directory, 'upgraded.yml')])
+        self.assertTrue(str(cm.exception.code).startswith(f'Not upgraded: {message}'))
+
+    def test_a_count_restart_disagrees_with_refuses_the_document(self):
+        """A restart.yml with a rotor the document does not list is refused, naming the species."""
+        for success, key in ((True, 'torsions'), (False, 'rejected_torsions')):
+            restart = self.restart_with('N2H4', rotors_dict={0: {**N2H4_ROTOR, 'success': success}})
+            for shape in (0, ESS_INPUT_OPTIONS):
+                with self.subTest(key=key, shape=WRITER_SHAPES[shape]):
+                    document = load_document(shape)
+                    document['species'][3]['statmech'].pop('rejected_torsions', None)
+                    self.assert_refused(self.make_project(document, restart),
+                                        f'N2H4: output.yml lists 0 statmech.{key}, restart.yml holds 1 such rotors')
+
+    def test_rotors_of_a_record_without_statmech_refuse_the_document(self):
+        """A record without statmech is refused when restart.yml holds rotors for it."""
+        restart = self.restart_with('N2H4', rotors_dict={0: {**N2H4_ROTOR, 'success': True}})
+        document = load_document(ESS_INPUT_OPTIONS)
+        document['species'][3]['statmech'] = None
+        self.assert_refused(self.make_project(document, restart),
+                            'N2H4: output.yml has no statmech, restart.yml holds 1 rotors')
+
+    def test_an_unresolved_rotor_is_checked_only_against_a_document_that_lists_them(self):
+        """A rotor without a result is refused against a document that lists them and added to one that does not."""
+        restart = self.restart_with('N2H4', rotors_dict={0: {**N2H4_ROTOR, 'success': None}})
+        self.assert_refused(self.make_project(load_document(ESS_INPUT_OPTIONS), restart),
+                            'N2H4: output.yml lists 0 statmech.unresolved_torsions, restart.yml holds 1')
+        upgraded = self.upgrade(self.make_project(load_document(OPT_BLOCKS), restart))
+        n2h4 = next(record for record in upgraded['species'] if record['label'] == 'N2H4')
+        self.assertEqual(n2h4['statmech']['unresolved_torsions'],
+                         [{'rotor_index': 0, 'atom_indices': [3, 1, 2, 5], 'pivot_atoms': [1, 2], 'delocalised': False,
+                           'dimension': 1}])
+        self.assertEqual(n2h4['internal_rotors'], {'searched': True, 'identified': 1, 'delocalised': 0,
+                                                   'succeeded': 0, 'failed': 0, 'not_run': 1})
+
+    def test_the_rotor_search_of_every_record_is_the_writer_s(self):
+        """
+        Every species states the rotor search of its graph, whether or not restart.yml holds rotors for it, and the
+        TS, whose graph is perceived from its geometry, states no search, in every writer shape, as the writer does.
+        """
+        no_rotor = {'searched': True, 'identified': 0, 'delocalised': 0, 'succeeded': 0, 'failed': 0, 'not_run': 0}
+        unrecorded = {'searched': True, 'identified': 1, 'delocalised': 0, 'succeeded': None, 'failed': None,
+                      'not_run': None}
+        not_searched = {'searched': False, 'identified': None, 'delocalised': None, 'succeeded': None,
+                        'failed': None, 'not_run': None}
+        expected = {'NH2': no_rotor, 'N2H3': unrecorded, 'NH': no_rotor, 'N2H4': unrecorded, 'TS0': not_searched}
+        written = {record['label']: record['internal_rotors']
+                   for record in self.written['species'] + self.written['transition_states']}
+        self.assertEqual(written, expected)
+        for shape, name in enumerate(WRITER_SHAPES):
+            with self.subTest(shape=name):
+                upgraded = self.upgrade(self.make_project(load_document(shape)))
+                self.assertEqual({record['label']: record['internal_rotors']
+                                  for record in upgraded['species'] + upgraded['transition_states']}, expected)
+
+    def test_every_rotor_a_document_lists_gets_a_delocalised_mark(self):
+        """A rotor the 1.3 document lists is marked as the writer marks it."""
+        restart = self.restart_with('N2H4', rotors_dict={0: {**N2H4_ROTOR, 'success': False,
+                                                             'invalidation_reason': 'rotor set too many times'}})
+        document = load_document(ESS_INPUT_OPTIONS)
+        document['species'][3]['statmech']['rejected_torsions'] = [
+            {'rotor_index': 0, 'invalidation_reason': 'rotor set too many times', 'atom_indices': [3, 1, 2, 5],
+             'pivot_atoms': [1, 2], 'dimension': 1}]
+        upgraded = self.upgrade(self.make_project(document, restart))
+        n2h4 = next(record for record in upgraded['species'] if record['label'] == 'N2H4')
+        self.assertEqual([entry['delocalised'] for entry in n2h4['statmech']['rejected_torsions']], [False])
+        self.assertEqual(n2h4['internal_rotors'], {'searched': True, 'identified': 1, 'delocalised': 0,
+                                                   'succeeded': 0, 'failed': 1, 'not_run': 0})
+
+    def test_the_rotor_keys_of_a_restored_species_are_the_writer_s(self):
+        """
+        Pent-2-enyl with a delocalised rotor rejected, one unresolved and two treated, allyl marked to skip rotor scans,
+        and the rotor-free hydroxide ion: the rotor keys added to their records stripped of them, for the species
+        restored from its dict, are the ones the writer wrote.
+        """
+        project_directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        pentenyl = ARCSpecies(label='pentenyl', smiles='[CH2]C=CCC')
+        pentenyl.determine_rotors()
+        for rotor, success in zip(pentenyl.rotors_dict.values(), (False, True, True, None)):
+            rotor['success'] = success
+        allyl = ARCSpecies(label='allyl', smiles='[CH2]C=C')
+        allyl.rotors_dict = None
+        hydroxide = ARCSpecies(label='hydroxide', smiles='[OH-]')
+        hydroxide.determine_rotors()
+        expected = {'pentenyl': ({'searched': True, 'identified': 4, 'delocalised': 2, 'succeeded': 2, 'failed': 1,
+                                  'not_run': 1}, [False, False, True, True]),
+                    'allyl': ({'searched': True, 'identified': 1, 'delocalised': 1, 'succeeded': None, 'failed': None,
+                               'not_run': None}, []),
+                    'hydroxide': ({'searched': True, 'identified': 0, 'delocalised': None, 'succeeded': 0, 'failed': 0,
+                                   'not_run': 0}, [])}
+        for spc in (pentenyl, allyl, hydroxide):
+            with self.subTest(label=spc.label):
+                spc.final_xyz = spc.get_xyz()
+                spc.e_elect, spc.e0, spc.freqs = -105236.6, -105136.6, [1300.0, 1500.0]
+                spc.optical_isomers, spc.external_symmetry, spc._is_linear = 1, 1, False
+                output_dict = {spc.label: {'convergence': True, 'paths': {}, 'job_types': {'opt': True}}}
+                written = _spc_to_dict(spc, output_dict, project_directory, rotors_requested=True)
+                entries = [entry for key in ('torsions', 'rejected_torsions', 'unresolved_torsions')
+                           for entry in written['statmech'][key]]
+                self.assertEqual((written['internal_rotors'], [entry['delocalised'] for entry in entries]),
+                                 expected[spc.label])
+                record = copy.deepcopy(written)
+                del record['internal_rotors']
+                for key in ('torsions', 'rejected_torsions', 'unresolved_torsions'):
+                    for entry in record['statmech'][key]:
+                        del entry['delocalised']
+                restored = ARCSpecies(species_dict=spc.as_dict())
+                _add_rotor_keys(record, restored, _resonance_multiple_bonds_once(restored))
+                self.assertEqual(record, written)
+
+    def test_a_multiplicity_charge_or_e0_restart_disagrees_with_refuses_the_document(self):
+        """The multiplicity, charge and E0 of a record must be those restart.yml holds, E0 within a tolerance."""
+        document = load_document(ESS_INPUT_OPTIONS)
+        self.assert_refused(self.make_project(document, self.restart_with('N2H4', multiplicity=3)),
+                            'N2H4: output.yml states multiplicity 1, restart.yml 3')
+        changed = copy.deepcopy(document)
+        changed['species'][3]['charge'] = 2
+        self.assert_refused(self.make_project(changed), 'N2H4: output.yml states charge 2, restart.yml 0')
+        self.assert_refused(self.make_project(document, self.restart_with('N2H4', e0=100.0)),
+                            'N2H4: output.yml states statmech.e0_kj_mol None, restart.yml e0 100.0')
+        changed = copy.deepcopy(document)
+        changed['species'][3]['statmech']['e0_kj_mol'] = 100.1
+        self.assert_refused(self.make_project(changed, self.restart_with('N2H4', e0=100.0)),
+                            'N2H4: output.yml states statmech.e0_kj_mol 100.1, restart.yml e0 100.0')
+        changed['species'][3]['statmech']['e0_kj_mol'] = 100.0 + 1e-9
+        upgraded = self.upgrade(self.make_project(changed, self.restart_with('N2H4', e0=100.0)))
+        self.assertAlmostEqual(upgraded['species'][3]['statmech']['e0_kj_mol'], 100.0, places=6)
+
+    def test_a_species_missing_from_restart_refuses_the_document(self):
+        """Every species of the document must be in restart.yml."""
+        restart = copy.deepcopy(self.restart)
+        restart['species'] = [entry for entry in restart['species'] if entry['label'] != 'NH']
+        self.assert_refused(self.make_project(load_document(0), restart), 'NH is not in restart.yml')
+
+    def test_a_family_restart_disagrees_with_refuses_the_document(self):
+        """A reaction family restart.yml holds must be the one the document states."""
+        restart = copy.deepcopy(self.restart)
+        restart['reactions'][0]['family'] = 'H_Abstraction'
+        self.assert_refused(self.make_project(load_document(0), restart),
+                            "output.yml states family None, restart.yml 'H_Abstraction'")
+
+    def test_a_species_without_a_graph_in_restart_has_a_null_ring_flag(self):
+        """is_cyclic is null when restart.yml holds no graph, though one is perceived on loading it."""
+        restart = self.restart_with('NH2', mol=None)
+        self.assertIsNotNone(ARCSpecies(species_dict=restart['species'][0]).mol)
+        upgraded = self.upgrade(self.make_project(load_document(0), restart))
+        self.assertEqual({record['label']: record['is_cyclic'] for record in upgraded['species']},
+                         {'NH2': None, 'N2H3': False, 'NH': False, 'N2H4': False})
+
+    def test_a_species_with_only_a_smiles_in_restart_has_a_null_ring_flag(self):
+        """A graph made from a SMILES is not one restart.yml holds."""
+        restart = self.restart_with('N2H4', mol=None, smiles='NN')
+        upgraded = self.upgrade(self.make_project(load_document(0), restart))
+        self.assertIsNone(next(record for record in upgraded['species'] if record['label'] == 'N2H4')['is_cyclic'])
+
+    def test_a_graph_restart_holds_as_a_dict_is_used(self):
+        """A mol restart.yml holds in its dict form is the species' graph, unless it is not authoritative."""
+        entry = next(entry for entry in self.restart['species'] if entry['label'] == 'N2H4')
+        as_dict = ARCSpecies(species_dict=entry).as_dict()
+        self.assertIsInstance(as_dict['mol'], dict)
+        restart = copy.deepcopy(self.restart)
+        restart['species'] = [as_dict if spc['label'] == 'N2H4' else spc for spc in restart['species']]
+        upgraded = self.upgrade(self.make_project(load_document(0), restart))
+        self.assertIs(upgraded['species'][3]['is_cyclic'], False)
+        with unittest.mock.patch('arc.scripts.upgrade_output_yml.dict_repr_is_authoritative', return_value=False):
+            upgraded = self.upgrade(self.make_project(load_document(0), restart))
+        self.assertIsNone(upgraded['species'][3]['is_cyclic'])
+
+    def test_the_held_graph_decides_the_identity_reaction(self):
+        """
+        identity_reaction is judged on the adjacency lists restart.yml holds, even when loading a species perceives
+        another graph from its coordinates, and is null when a participant has none.
+        """
+        restart = copy.deepcopy(self.restart)
+        n2h4 = next(entry for entry in restart['species'] if entry['label'] == 'N2H4')
+        zwitterion = {**copy.deepcopy(n2h4), 'label': 'N2H4b', 'mol': N2H4_ZWITTERION}
+        self.assertTrue(ARCSpecies(species_dict=zwitterion).is_isomorphic(ARCSpecies(species_dict=n2h4)))
+        restart['species'].append(zwitterion)
+        del restart['reactions'][0]['ts_xyz_guess']
+        restart['reactions'][0].update({'label': 'N2H4 <=> N2H4b', 'reactants': ['N2H4'], 'products': ['N2H4b'],
+                                        'r_species': [n2h4], 'p_species': [zwitterion]})
+        document = load_document(OPT_BLOCKS)
+        document['species'].append({**copy.deepcopy(document['species'][3]), 'label': 'N2H4b'})
+        document['reactions'][0]['label'] = 'N2H4 <=> N2H4b'
+        upgraded = self.upgrade(self.make_project(document, restart))
+        self.assertIs(upgraded['reactions'][0]['identity_reaction'], False)
+        restart['reactions'][0].update({'label': 'N2H4 <=> N2H4', 'products': ['N2H4'], 'p_species': [n2h4]})
+        document['reactions'][0]['label'] = 'N2H4 <=> N2H4'
+        upgraded = self.upgrade(self.make_project(document, restart))
+        self.assertIs(upgraded['reactions'][0]['identity_reaction'], True)
+        restart = self.restart_with('N2H4', mol=None)
+        del restart['reactions'][0]['ts_xyz_guess']
+        restart['reactions'][0].update({'label': 'N2H4 <=> N2H4', 'reactants': ['N2H4'], 'products': ['N2H4'],
+                                        'r_species': [restart['species'][3]], 'p_species': [restart['species'][3]]})
+        document = load_document(OPT_BLOCKS)
+        document['reactions'][0]['label'] = 'N2H4 <=> N2H4'
+        upgraded = self.upgrade(self.make_project(document, restart))
+        self.assertIsNone(upgraded['reactions'][0]['identity_reaction'])
+
+    def test_a_document_that_fails_validation_is_not_written(self):
+        """An upgraded document the 1.4 schema rejects is not written."""
+        document = load_document(0)
+        document['species'][0]['an_unknown_key'] = 1
+        self.assert_refused(self.make_project(document), 'an_unknown_key')
+
+    def test_an_existing_target_is_kept_unless_overwrite_is_given(self):
+        """An existing file at the output path is refused, and replaced only with overwrite."""
+        project_directory = self.make_project(load_document(ESS_INPUT_OPTIONS))
+        output_path = os.path.join(project_directory, 'upgraded.yml')
+        with open(output_path, 'w') as f:
+            f.write('kept\n')
+        with self.assertRaises(OutputUpgradeError) as cm:
+            upgrade_output_yml(project_directory, output_path)
+        self.assertIn('exists', str(cm.exception))
+        with open(output_path) as f:
+            self.assertEqual(f.read(), 'kept\n')
+        upgrade_output_yml(project_directory, output_path, overwrite=True)
+        self.assertEqual(read_yaml_file(output_path)['schema_version'], '1.4')
+
+    def test_the_written_file_has_the_permissions_of_arc_outputs(self):
+        """The upgraded file gets the permissions save_yaml_file gives a new file, not those of a temporary file."""
+        project_directory = self.make_project(load_document(ESS_INPUT_OPTIONS))
+        output_path = os.path.join(project_directory, 'upgraded.yml')
+        upgrade_output_yml(project_directory, output_path)
+        reference = os.path.join(project_directory, 'reference.yml')
+        save_yaml_file(path=reference, content={'a': 1})
+        self.assertEqual(stat.S_IMODE(os.stat(output_path).st_mode), stat.S_IMODE(os.stat(reference).st_mode))
+        self.assertEqual([name for name in os.listdir(project_directory) if name.endswith('.tmp')], list())
+
+    def test_the_project_files_are_never_replaced(self):
+        """The project's output.yml and restart.yml are refused as the output path, with overwrite too."""
+        project_directory = self.make_project(load_document(ESS_INPUT_OPTIONS))
+        for name in (os.path.join('output', 'output.yml'), 'restart.yml'):
+            path = os.path.join(project_directory, name)
+            with open(path) as f:
+                content = f.read()
+            with self.subTest(name=name):
+                with self.assertRaises(OutputUpgradeError) as cm:
+                    upgrade_output_yml(project_directory, path, overwrite=True)
+                self.assertIn('cannot replace the project file', str(cm.exception))
+                with open(path) as f:
+                    self.assertEqual(f.read(), content)
+
+    def test_the_command_line(self):
+        """The command writes the upgraded document, and exits with the reason when it is refused."""
+        project_directory = self.make_project(load_document(ESS_INPUT_OPTIONS))
+        output_path = os.path.join(project_directory, 'upgraded.yml')
+        main([project_directory, output_path])
+        self.assertEqual(read_yaml_file(output_path)['upgraded_from'], '1.3')
+        with self.assertRaises(SystemExit) as cm:
+            main([project_directory, output_path])
+        self.assertIn('Not upgraded', str(cm.exception.code))
+
+
+if __name__ == '__main__':
+    unittest.main(testRunner=unittest.TextTestRunner(verbosity=2))
