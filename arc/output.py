@@ -247,6 +247,7 @@ def write_output_yml(
 
     # ---- header ----------------------------------------------------------------
     doc['schema_version'] = OUTPUT_SCHEMA_VERSION
+    doc['upgraded_from'] = None
     arc_git, _ = get_git_commit(ARC_PATH)
     doc['project'] = project
     doc['arc_version'] = VERSION
@@ -3288,11 +3289,7 @@ def _spc_to_dict(spc, output_dict: dict, project_directory: str,
             _level_as_written_for(_recorded_level_to_dict(level), _identify_log_ess(path or None, project_directory))
             for path, level in zip(irc_paths, (irc_levels + [None] * len(irc_paths))[:len(irc_paths)])
         ]
-        irc_input_options = list(paths.get('irc_input_options') or [])
-        d['irc_log_input_options'] = [
-            options if isinstance(options, str) and options else None
-            for options in (irc_input_options + [None] * len(irc_paths))[:len(irc_paths)]
-        ]
+        d['irc_log_input_options'] = _get_irc_log_input_options(paths, len(irc_paths))
         if not irc_requested:
             d['irc_converged'] = None
         else:
@@ -3385,6 +3382,18 @@ def _get_ts_frequencies_in_ess_order(spc,
     if os.path.normpath(os.path.join(base, recorded_log)) != os.path.normpath(os.path.join(base, exported_log)):
         return ess_order, None
     return ess_order, mode_index + 1
+
+
+def _get_irc_log_input_options(paths: dict, n_logs: int) -> list[str | None]:
+    """The recorded input options of each of the ``n_logs`` IRC logs of a TS, ``None`` for a log without any.
+
+    Args:
+        paths (dict): The ``paths`` entry of the TS in the output dict.
+        n_logs (int): The number of IRC logs.
+    """
+    irc_input_options = list(paths.get('irc_input_options') or [])
+    return [options if isinstance(options, str) and options else None
+            for options in (irc_input_options + [None] * n_logs)[:n_logs]]
 
 
 def _get_nmd_forced(spc) -> bool | None:
@@ -4742,6 +4751,16 @@ def _has_participant_off_mol_atom_order(species: list, xyzs: list) -> bool:
     return any(not _geometry_follows_mol_atom_order(spc, xyz) for spc, xyz in zip(species, xyzs))
 
 
+def _get_species_labels(species: list) -> list[str] | None:
+    """The labels of reactant or product species objects, one per occurrence, ``None`` when there are none."""
+    return [spc.label for spc in species] or None
+
+
+def _get_ts_adapter_failures(rxn) -> list[dict]:
+    """The TS search adapter failures recorded on the TS of a reaction, empty without a TS."""
+    return [dict(failure) for failure in getattr(getattr(rxn, 'ts_species', None), 'ts_adapter_failures', None) or []]
+
+
 def _rxn_to_dict(rxn) -> dict:
     """Convert an ARCReaction to a plain dict for output.yml."""
     reactants, products = rxn.get_reactants_and_products(return_copies=False)
@@ -4784,8 +4803,8 @@ def _rxn_to_dict(rxn) -> dict:
         'label': rxn.label,
         'reactant_labels': list(rxn.reactants),
         'product_labels': list(rxn.products),
-        'reactant_species_labels': [spc.label for spc in reactants] or None,
-        'product_species_labels': [spc.label for spc in products] or None,
+        'reactant_species_labels': _get_species_labels(reactants),
+        'product_species_labels': _get_species_labels(products),
         'family': rxn.family,
         'family_source': rxn.family_source,
         'family_candidates': rxn.family_candidates,
@@ -4796,8 +4815,7 @@ def _rxn_to_dict(rxn) -> dict:
         # Next to the rate on purpose: the rate is for the 'searched' channel only.
         'family_tie': rxn.family_tie,
         'identity_reaction': rxn.is_identity_reaction(),
-        'ts_adapter_failures': [dict(failure) for failure in
-                                getattr(getattr(rxn, 'ts_species', None), 'ts_adapter_failures', None) or []],
+        'ts_adapter_failures': _get_ts_adapter_failures(rxn),
         'reversible': _get_reversible(rxn),
     }
     if rxn_dict['identity_reaction']:
