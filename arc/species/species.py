@@ -323,7 +323,8 @@ class ARCSpecies(object):
         chosen_ts_method (str): The TS method that was actually used for optimization.
         ts_checks (dict[str, bool]): Checks that a TS species went through. A TS whose NMD check failed only on
                                      the 5% reactive-bond gate also carries its near-miss record under
-                                     ``'NMD_near_miss'``.
+                                     ``'NMD_near_miss'``. A TS whose failed NMD check was accepted because
+                                     ``skip_nmd`` is set carries ``'NMD_accepted_on_skip_nmd'``: ``True``.
         rxn_zone_atom_indices (list[int]): 0-indexed atom indices of the active reaction zone.
         ts_conf_spawned (bool): Whether conformers were already spawned for the Species (representing a TS) based on its
                                 TSGuess objects.

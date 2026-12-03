@@ -211,7 +211,11 @@ def process_arc_project(thermo_adapter: str,
         lib_long_desc (str, optional): A multiline description of levels of theory for the resulting RMG libraries.
         compare_to_rmg (bool, optional): If ``True``, ARC's calculations will be compared against estimations
                                          from RMG's database.
-        skip_nmd (bool, optional): Whether to skip the normal mode displacement check analysis. Defaults to ``False``.
+        skip_nmd (bool, optional): Whether to accept a TS that fails the normal mode displacement check.
+                                   The failed verdict stays ``False`` in ``ts_checks['NMD']``; the acceptance is
+                                   recorded under ``ts_checks['NMD_accepted_on_skip_nmd']`` and in the ``ts_checks``
+                                   warnings published in output.yml.
+                                   Defaults to ``False``.
         allow_not_verified_in_libraries (bool, optional): Whether to write not verified species and reactions to the
                                                           RMG libraries, with the cause in their comment.
                                                           Defaults to ``False``.

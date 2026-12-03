@@ -16,6 +16,8 @@ CONFORMER_JOB_TYPES = ('conf_opt', 'conf_sp')
 TS_IRC_FAILED_MARKER = 'INVALID TS (failed IRC validation)'
 NMD_NEAR_MISS_KEY = 'NMD_near_miss'
 NMD_ACCEPTED_ON_IRC_WARNING = 'NMD below the 5% gate, accepted on IRC: '
+NMD_ACCEPTED_ON_SKIP_NMD_KEY = 'NMD_accepted_on_skip_nmd'
+NMD_ACCEPTED_ON_SKIP_NMD_WARNING = 'NMD failed, accepted because skip_nmd is set; '
 TS_IRC_NOT_CONFIRMED_MARKER = 'IRC NOT CONFIRMED'
 IRC_CAUSE_JOB_FAILED = 'IRC job failed'
 IRC_CAUSE_ENDPOINT_OPT_NOT_CONVERGED = 'endpoint opt not converged'
@@ -244,6 +246,21 @@ def get_nmd_near_miss_summary(record: dict) -> str:
     bonds = ', '.join(f"{bond['symbols']} ({bond['atoms'][0]}, {bond['atoms'][1]}) {bond['percent']}%"
                       for bond in record['sub_gate_bonds'])
     return f"{bonds} at amplitude {record.get('amplitude')}"
+
+
+def remove_nmd_accepted_on_skip_nmd_warning(warnings: str) -> str:
+    """
+    Remove the warning that a TS was accepted despite a failed NMD check because ``skip_nmd`` is set.
+
+    Every other warning in ``warnings`` is kept as is.
+
+    Args:
+        warnings (str): Warnings separated by ``'; '``, as stored in ``ts_checks['warnings']``.
+
+    Returns:
+        str: ``warnings`` without any ``NMD_ACCEPTED_ON_SKIP_NMD_WARNING`` entry.
+    """
+    return warnings.replace(NMD_ACCEPTED_ON_SKIP_NMD_WARNING, '')
 
 
 def remove_nmd_accepted_on_irc_warning(warnings: str) -> str:

@@ -633,7 +633,11 @@ class Scheduler(object):
         trsh_rotors (bool, optional): Whether to attempt troubleshooting failed rotor scan jobs. Default is ``True``.
         ts_adapters (list, optional): Entries represent different TS adapters.
         report_e_elect (bool, optional): Whether to report electronic energy. Default is ``False``.
-        skip_nmd (bool, optional): Whether to skip normal mode displacement check. Default is ``False``.
+        skip_nmd (bool, optional): Whether to accept a TS that fails the normal mode displacement check.
+                                   The failed verdict stays ``False`` in ``ts_checks['NMD']``; the acceptance is
+                                   recorded under ``ts_checks['NMD_accepted_on_skip_nmd']`` and in the ``ts_checks``
+                                   warnings published in output.yml.
+                                   Default is ``False``.
         output (dict, optional): Output dictionary with status per job type and final QM file paths for all species.
 
     Attributes:
@@ -698,7 +702,10 @@ class Scheduler(object):
         trsh_rotors (bool): Whether to attempt troubleshooting failed rotor scan jobs. Default is ``True``.
         ts_adapters (list): Entries represent different TS adapters.
         report_e_elect (bool): Whether to report electronic energy.
-        skip_nmd (bool): Whether to skip normal mode displacement check.
+        skip_nmd (bool): Whether to accept a TS that fails the normal mode displacement check.
+                         The failed verdict stays ``False`` in ``ts_checks['NMD']``; the acceptance is
+                         recorded under ``ts_checks['NMD_accepted_on_skip_nmd']`` and in the ``ts_checks``
+                         warnings published in output.yml.
     """
 
     def __init__(self,
@@ -4945,7 +4952,10 @@ class Scheduler(object):
                          )
             self.output[label]['warnings'] = remove_nmd_accepted_on_irc_warning(self.output[label]['warnings'])
             if self.species_dict[label].ts_checks['NMD'] is False:
-                if self.is_nmd_deferred(label):
+                if self.skip_nmd:
+                    logger.info(f'TS {label} did not pass the normal mode displacement check. '
+                                f'Accepting it because skip_nmd is set.')
+                elif self.is_nmd_deferred(label):
                     if self.is_irc_pending(label):
                         self.species_dict[label].ts_checks['IRC'] = None
                     summary = get_nmd_near_miss_summary(get_nmd_near_miss(self.species_dict[label].ts_checks))
@@ -5618,7 +5628,7 @@ class Scheduler(object):
         (see ``checks.common.get_nmd_near_miss()``), the TS holds no current IRC acceptance
         (see ``has_current_nmd_acceptance()``), and IRC jobs are enabled for this run. A missing or malformed
         record, or IRC jobs being disabled, means the TS is not deferred, and it is treated as any TS that
-        failed the NMD check.
+        failed the NMD check. No TS is deferred when ``skip_nmd`` is set: a failed NMD check is accepted at once.
 
         Args:
             label (str): The species label.
@@ -5627,7 +5637,7 @@ class Scheduler(object):
             bool: Whether the TS is deferred.
         """
         species = self.species_dict.get(label)
-        if species is None or not species.is_ts or not self.job_types.get('irc'):
+        if species is None or not species.is_ts or not self.job_types.get('irc') or self.skip_nmd:
             return False
         record = get_nmd_near_miss(getattr(species, 'ts_checks', None))
         return record is not None and not self.has_current_nmd_acceptance(label)
@@ -5814,8 +5824,11 @@ class Scheduler(object):
 
         Called before the main loop starts and once per main loop iteration. A TS whose convergence is ``False``
         is skipped. A TS with a near-miss record whose run has IRC jobs disabled is switched at once. Every other
-        deferred TS goes through ``resolve_nmd_deferral()``.
+        deferred TS goes through ``resolve_nmd_deferral()``. Nothing is done when ``skip_nmd`` is set, since no TS
+        is deferred then.
         """
+        if self.skip_nmd:
+            return
         for label in list(self.species_dict.keys()):
             species = self.species_dict.get(label)
             if species is None or not species.is_ts or label not in self.output \

@@ -22,6 +22,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
+import arc.checks.ts as ts_module
 import arc.job.adapters.ts.autotst_ts as autotst_ts
 import arc.job.adapters.ts.gcn_ts as gcn_ts
 import arc.job.adapters.ts.goflow_ts as goflow_ts
@@ -32,7 +33,8 @@ import arc.parser.parser as parser
 import arc.settings.settings as repo_settings
 from arc.checks.common import (IRC_CAUSE_COMPARISON_INCONCLUSIVE, IRC_CAUSE_ENDPOINT_OPT_NOT_CONVERGED,
                                IRC_CAUSE_JOB_FAILED, IRC_JOB_FAILED_WARNING, NMD_ACCEPTED_ON_IRC_WARNING,
-                               NMD_NEAR_MISS_KEY, TS_IRC_NOT_CONFIRMED_MARKER, get_ts_validation_comment)
+                               NMD_ACCEPTED_ON_SKIP_NMD_KEY, NMD_ACCEPTED_ON_SKIP_NMD_WARNING, NMD_NEAR_MISS_KEY,
+                               TS_IRC_NOT_CONFIRMED_MARKER, get_ts_validation_comment)
 from arc.checks.nmd_test import make_c2h5cl_rxn
 from arc.checks.ts import check_ts
 from arc.common import (ARC_PATH, ARC_TESTING_PATH, almost_equal_coords_lists, initialize_job_types, read_yaml_file,
@@ -69,6 +71,7 @@ from arc.scheduler import (COLLAPSED_REFERENCE_MESSAGE, CONFORMER_ISOMORPHISM_TR
                            species_has_geo, species_has_sp, species_has_sp_and_freq, tsg_method_matches_adapter)
 from arc.imports import settings
 from arc.reaction import ARCReaction
+from arc.schema import validate_input_dict
 from arc.species.conformers_test import (C2H5_XYZ, C2H6_XYZ, CH3_XYZ, CH4_XYZ, NC3H7OO_XYZ, QOOH_XYZ, TS0_XYZ,
                                          TS1_XYZ)
 from arc.species.conformers import find_internal_rotors
@@ -6822,6 +6825,53 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         ts_spc.irc_label = ' '.join(irc_labels)
         sched.output[ts_label]['paths']['irc'] = ['irc_f.out', 'irc_r.out']
         return irc_labels
+
+    def test_skip_nmd_keeps_a_failed_nmd_check_false_and_converges(self):
+        """Test that a TS failing NMD under skip_nmd keeps NMD False, carries a named record, and converges."""
+        cases = [('near_miss_irc', True, False), ('near_miss_no_irc', False, False), ('plain_failure', True, True)]
+        for name, irc, plain_failure in cases:
+            with self.subTest(case=name):
+                sched, ts_label, job, _ = self.make_near_miss_freq_scheduler(
+                    project_directory_name=f'arc_project_for_testing_delete_after_usage_skip_nmd_{name}', irc=irc)
+                sched.skip_nmd = True
+                ts_spc = sched.species_dict[ts_label]
+                for job_type in sched.output[ts_label]['job_types']:
+                    sched.output[ts_label]['job_types'][job_type] = True
+                with patch.object(sched, 'switch_ts') as mock_switch_ts, \
+                        patch('arc.scheduler.Scheduler.run_opt_job'), \
+                        patch('arc.checks.ts.evaluate_ts_normal_mode_displacement',
+                              side_effect=(lambda reaction, job, amplitude: (False, None)) if plain_failure
+                              else ts_module.evaluate_ts_normal_mode_displacement):
+                    sched.check_freq_job(label=ts_label, job=job)
+                    sched.settle_nmd_deferrals()
+                    sched.check_all_done(ts_label)
+                mock_switch_ts.assert_not_called()
+                self.assertIs(ts_spc.ts_checks['NMD'], False)
+                self.assertIs(ts_spc.ts_checks[NMD_ACCEPTED_ON_SKIP_NMD_KEY], True)
+                self.assertFalse(sched.is_nmd_deferred(ts_label))
+                published = _ts_checks_to_dict(ts_spc)
+                self.assertIs(published['NMD'], False)
+                self.assertIn(NMD_ACCEPTED_ON_SKIP_NMD_WARNING, published['warnings'])
+                self.assertIs(sched.output[ts_label]['convergence'], True)
+
+    def test_the_skip_nmd_record_survives_a_restart_round_trip(self):
+        """Test that the skip_nmd record and NMD False survive restart.yml and the input schema."""
+        sched, ts_label, job, _ = self.make_near_miss_freq_scheduler(
+            project_directory_name='arc_project_for_testing_delete_after_usage_skip_nmd_restart', irc=True)
+        sched.skip_nmd = True
+        with patch.object(sched, 'switch_ts'):
+            sched.check_freq_job(label=ts_label, job=job)
+        sched.running_jobs[ts_label] = list()
+        sched.restart_dict = dict()
+        sched.save_restart = True
+        sched.save_restart_dict()
+        restart_dict = read_yaml_file(sched.restart_path)
+        spc_dict = [spc for spc in restart_dict['species'] if spc['label'] == ts_label][0]
+        validated = validate_input_dict({'project': 'skip_nmd_restart', 'species': [spc_dict]})
+        restored = ARCSpecies(species_dict=validated['species'][0])
+        self.assertIs(restored.ts_checks['NMD'], False)
+        self.assertIs(restored.ts_checks[NMD_ACCEPTED_ON_SKIP_NMD_KEY], True)
+        self.assertIn(NMD_ACCEPTED_ON_SKIP_NMD_WARNING, restored.ts_checks['warnings'])
 
     def make_near_miss_freq_scheduler(self,
                                       project_directory_name: str,
