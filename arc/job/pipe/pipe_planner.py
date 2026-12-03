@@ -30,7 +30,7 @@ from collections.abc import Callable
 
 from arc.common import get_logger
 from arc.imports import settings
-from arc.job.adapters.common import default_incore_adapters
+from arc.job.adapters.common import check_solvation_support, default_incore_adapters
 from arc.level import Level
 
 from arc.job.pipe.pipe_run import (
@@ -99,7 +99,9 @@ class PipePlanner:
         Family wrappers translate this bool into the appropriate handled-subset
         return value (all-or-nothing for families routed through this helper).
         """
-        job_adapter = self.sched.deduce_job_adapter(level=Level(repr=level), job_type=job_type)
+        level = Level(repr=level)
+        job_adapter = self.sched.deduce_job_adapter(level=level, job_type=job_type)
+        check_solvation_support(level=level, job_adapter=job_adapter)
         if job_adapter in default_incore_adapters:
             return False
         tasks = build_tasks_fn(job_adapter)

@@ -209,6 +209,10 @@ class OrcaNEBAdapter(OrcaAdapter):
         self.command = 'orca'
         self.local_path_to_output_file = os.path.join(self.local_path, output_filenames[self.job_adapter])
         self.execution_type = execution_type or 'queue'
+        if self.level.solvation_method is not None or self.level.solvent is not None:
+            logger.warning(f'The ORCA NEB TS search for {self.reactions[0].label} runs in the gas phase: its input '
+                           f'writes no solvation, so solvation method "{self.level.solvation_method}" and solvent '
+                           f'"{self.level.solvent}" are ignored. Its result is used only as a guess geometry.')
 
     def write_input_file(self) -> None:
         """

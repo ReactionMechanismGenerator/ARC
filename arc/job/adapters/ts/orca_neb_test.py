@@ -213,6 +213,20 @@ class TestOrcaNEB(unittest.TestCase):
         self.assertTrue(os.path.isabs(self.job.remote_path))
         self.assertEqual(self.job._get_abs_path(), self.job.local_path)
 
+    def test_task_1g_a_solvated_level_warns_and_runs_in_the_gas_phase(self):
+        """The NEB input writes no solvation; its geometry is only a TS guess, so a solvated level warns, never stops."""
+        solvated = Level(method='b3lyp', basis='sto-3g', solvation_method='smd', solvent='water')
+        with self.assertLogs('arc', level='WARNING') as cm:
+            job = OrcaNEBAdapter(project='test_orca_neb', job_type='tsg', project_directory=self.project_directory,
+                                 reactions=[self.reaction], level=solvated, server='local')
+        gas_phase_warnings = [line for line in cm.output if 'gas phase' in line]
+        self.assertEqual(len(gas_phase_warnings), 1)
+        self.assertIn('guess geometry', gas_phase_warnings[0])
+        self.assertEqual(job.job_adapter, 'orca_neb')
+        with self.assertNoLogs('arc', level='WARNING'):
+            OrcaNEBAdapter(project='test_orca_neb', job_type='tsg', project_directory=self.project_directory,
+                           reactions=[self.reaction], level=self.level, server='local')
+
     def test_task_2_post_processing(self):
         """
         Task 2: Post processing parts.

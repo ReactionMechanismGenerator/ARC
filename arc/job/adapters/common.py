@@ -13,6 +13,7 @@ from pprint import pformat
 from typing import TYPE_CHECKING
 
 from arc.common import get_logger
+from arc.exceptions import InputError
 from arc.imports import settings
 from arc.level import Level
 
@@ -119,6 +120,17 @@ adapters_that_do_not_require_a_level_arg = ['xtb', 'torchani', 'ase']
 default_incore_adapters = ['autotst', 'gcn', 'goflow', 'heuristics', 'kinbot', 'linear', 'openbabel',
                            'psi4', 'rits', 'torchani', 'xtb', 'xtb_gsm']
 
+# The solvation methods each adapter writes into its ESS input. An adapter that is not listed writes none,
+# and check_solvation_support() refuses a solvated level on it. ANY_SOLVATION_METHOD marks an adapter that
+# writes whatever method name it is given (Gaussian passes it to SCRF=, xTB writes ALPB for any method).
+ANY_SOLVATION_METHOD = '*'
+solvation_methods_by_adapter = {'gaussian': frozenset({ANY_SOLVATION_METHOD}),
+                                'orca': frozenset({'smd', 'pcm', 'cpcm'}),
+                                'xtb': frozenset({ANY_SOLVATION_METHOD}),
+                                }
+# How the error names an adapter that writes one fixed model whatever method it is given.
+solvation_writer_names = {'xtb': 'xtb (as ALPB)'}
+
 
 def _initialize_adapter(obj: JobAdapter,
                         is_ts: bool,
@@ -210,6 +222,7 @@ def _initialize_adapter(obj: JobAdapter,
     obj.job_types = job_type if isinstance(job_type, list) else [job_type]  # always a list
     # When restarting ARC and re-setting the jobs, ``level`` is a string, convert it to a Level object instance
     obj.level = Level(repr=level) if not isinstance(level, Level) and level is not None else level
+    check_solvation_support(level=obj.level, job_adapter=obj.job_adapter)
     obj.max_job_time = max_job_time or default_job_settings.get('job_time_limit_hrs', 120)
     obj.run_multi_species = run_multi_species
     obj.number_of_processes = 0
@@ -688,6 +701,34 @@ def is_species_restricted(obj: JobAdapter,
                     f'number_of_radicals was declared.')
         return False
     return True
+
+
+def check_solvation_support(level: Level | None, job_adapter: str) -> None:
+    """
+    Stop a job whose level asks for solvation when its adapter cannot write that solvation method,
+    since the job would otherwise run in the gas phase under a solvated label.
+    Called when an adapter is built, and by the pipe planner before it writes any task for a batch.
+
+    Args:
+        level (Level): The level of theory the job will run at.
+        job_adapter (str): The label of the job adapter that will write the input.
+
+    Raises:
+        InputError: If the level has a solvation method or a solvent the adapter does not write.
+    """
+    if level is None or (level.solvation_method is None and level.solvent is None):
+        return
+    method = level.solvation_method.lower() if isinstance(level.solvation_method, str) else level.solvation_method
+    supported = solvation_methods_by_adapter.get(job_adapter, frozenset())
+    if ANY_SOLVATION_METHOD in supported or method in supported:
+        return
+    writers = sorted(solvation_writer_names.get(adapter, adapter)
+                     for adapter, methods in solvation_methods_by_adapter.items()
+                     if ANY_SOLVATION_METHOD in methods or method in methods)
+    raise InputError(f'The {job_adapter} job adapter cannot write solvation method "{method}" '
+                     f'(solvent "{level.solvent}") into its input, so this job would run in the gas phase. '
+                     f'Adapters that write "{method}": {", ".join(writers)}. Choose one of them for this level '
+                     f'(e.g., set its "software"), or remove "solvation_method" and "solvent" from the level.')
 
 
 def check_argument_consistency(obj: JobAdapter):
