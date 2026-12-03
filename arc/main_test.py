@@ -5,6 +5,7 @@
 This module contains unit tests for the arc.main module
 """
 
+import hashlib
 import logging
 import os
 import shutil
@@ -14,13 +15,14 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from arc.common import ARC_INPUT_SCHEMA_VERSION, VERSION, get_logger
+from arc.common import ARC_INPUT_SCHEMA_VERSION, VERSION, get_logger, read_yaml_file, save_yaml_file
 from arc.exceptions import InputError
 from arc.imports import settings
 from arc.job.adapters.gaussian import GaussianAdapter
 from arc.job.ssh import SSHClient
 from arc.level import Level
 from arc.main import ARC, process_adaptive_levels, ts_adapter_failure_lines
+from arc.schema import validate_input_dict
 from arc.settings.settings import default_levels_of_theory as repo_default_levels_of_theory
 from arc.species.species import ARCSpecies
 
@@ -725,6 +727,105 @@ class TestARC(unittest.TestCase):
         self.assertTrue(status_dict['spc1'])
         self.assertTrue(any('different SCF references' in record for record in captured.output))
         self.assertTrue(any('external_instability' in record for record in captured.output))
+
+class TestSolvationSchemeLevel(unittest.TestCase):
+    """
+    ARC never applies the solvation-scheme correction, so a run that asks for it must stop at start.
+    """
+
+    def setUp(self):
+        """
+        A method that is run before each unit test in this class.
+        """
+        self.project_directory = tempfile.mkdtemp(prefix='arc_test_solvation_scheme_')
+        self.addCleanup(shutil.rmtree, self.project_directory, ignore_errors=True)
+        self.scheme_level = {'method': 'wb97xd', 'basis': 'def2tzvp', 'solvation_method': 'smd', 'solvent': 'water',
+                             'solvation_scheme_level': 'b3lyp/6-31g'}
+        self.job_types = {'conf_opt': False, 'opt': True, 'freq': True, 'sp': True, 'rotors': False,
+                          'conf_sp': False, 'orbitals': False, 'lennard_jones': False, 'bde': False}
+
+    def make_arc(self, **kwargs) -> ARC:
+        """
+        Build an ARC object of one species, with the frequency scaling factor check recorded.
+
+        Args:
+            kwargs: Additional ARC arguments.
+
+        Returns:
+            ARC: The ARC object.
+        """
+        kwargs.setdefault('project', 'solvation_scheme')
+        kwargs.setdefault('project_directory', self.project_directory)
+        kwargs.setdefault('job_types', self.job_types)
+        kwargs.setdefault('species', [ARCSpecies(label='H2O', smiles='O')])
+        with patch.object(ARC, 'check_freq_scaling_factor') as freq_check:
+            self.freq_check = freq_check
+            return ARC(**kwargs)
+
+    def assert_stops_on(self, level_name: str, **kwargs):
+        """
+        Assert that ARC stops at start on a solvation_scheme_level of the named level, before anything is spawned
+        or written.
+
+        Args:
+            level_name (str): The name of the level the error must name.
+            kwargs: Additional ARC arguments.
+        """
+        with self.assertRaises(InputError) as cm:
+            self.make_arc(**kwargs)
+        self.assertEqual(str(cm.exception),
+                         f'{level_name} sets solvation_scheme_level, but ARC does not apply the solvation-scheme '
+                         f'correction. Remove solvation_scheme_level from {level_name}; ARC never applied this '
+                         f'correction, so earlier results of this project do not change.')
+        self.freq_check.assert_not_called()
+        self.assertFalse(os.path.isfile(os.path.join(self.project_directory, 'restart.yml')))
+        self.assertFalse(os.path.isdir(os.path.join(self.project_directory, 'log_and_restart_archive')))
+
+    def test_sp_level_with_a_scheme_stops_at_start(self):
+        """The sp level is the one the scheduler reads the scheme from."""
+        self.assert_stops_on('sp_level', sp_level=self.scheme_level)
+
+    def test_other_job_level_with_a_scheme_stops_at_start(self):
+        """On any other job level the key is ignored altogether, so it stops too."""
+        self.assert_stops_on('opt_level', opt_level=self.scheme_level)
+
+    def test_adaptive_level_with_a_scheme_stops_at_start(self):
+        """An adaptive sp level carrying the key stops the run as well."""
+        self.assert_stops_on("adaptive_levels[(1, 'inf')][('sp',)]",
+                             adaptive_levels=[{'atom_range': [1, 'inf'], 'levels': {'sp': self.scheme_level}}])
+
+    def test_restart_with_a_scheme_stops_and_leaves_restart_file_unchanged(self):
+        """An old project whose restart.yml holds the key stops at restart, and its restart.yml is not touched."""
+        restart_path = os.path.join(self.project_directory, 'restart.yml')
+        save_yaml_file(path=restart_path,
+                       content={'project': 'solvation_scheme',
+                                'project_directory': self.project_directory,
+                                'job_types': self.job_types,
+                                'opt_level': {'method': 'wb97xd', 'basis': 'def2tzvp'},
+                                'sp_level': self.scheme_level,
+                                'species': [ARCSpecies(label='H2O', smiles='O').as_dict()],
+                                })
+        with open(restart_path, 'rb') as f:
+            digest_before = hashlib.sha256(f.read()).hexdigest()
+        restart_dict = validate_input_dict(read_yaml_file(path=restart_path))
+        with self.assertRaises(InputError) as cm:
+            with patch.object(ARC, 'check_freq_scaling_factor') as freq_check:
+                ARC(**restart_dict)
+        self.assertIn('Remove solvation_scheme_level from sp_level', str(cm.exception))
+        freq_check.assert_not_called()
+        with open(restart_path, 'rb') as f:
+            self.assertEqual(hashlib.sha256(f.read()).hexdigest(), digest_before)
+        self.assertFalse(os.path.isdir(os.path.join(self.project_directory, 'log_and_restart_archive')))
+
+    def test_levels_without_a_scheme_are_untouched(self):
+        """A solvated level without a scheme, and the Arkane level of theory, do not stop the run."""
+        solvated = {key: val for key, val in self.scheme_level.items() if key != 'solvation_scheme_level'}
+        arc = self.make_arc(sp_level=solvated, opt_level='wb97xd/def2tzvp', arkane_level_of_theory=self.scheme_level)
+        self.assertEqual(arc.sp_level.solvation_method, 'smd')
+        self.assertEqual(arc.arkane_level_of_theory.solvation_scheme_level.simple(), 'b3lyp/6-31g')
+        self.assertIsNone(arc.sp_level.solvation_scheme_level)
+        self.freq_check.assert_called_once()
+
 
 class TestExecuteReleasesPooledConnections(unittest.TestCase):
     """The SSH connections a run holds open must be released by the run, not by interpreter exit."""
