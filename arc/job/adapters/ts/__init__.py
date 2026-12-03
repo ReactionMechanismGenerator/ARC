@@ -1,3 +1,4 @@
+import arc.job.adapters.ts.ase_neb
 import arc.job.adapters.ts.autotst_ts
 import arc.job.adapters.ts.crest
 import arc.job.adapters.ts.gcn_ts
