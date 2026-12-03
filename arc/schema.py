@@ -219,6 +219,7 @@ class Species(BaseModel):
     successful_methods: list | None = None
     t1: Number | None = None
     thermo_at_own_level: Flag = False
+    ts_adapter_failures: list[dict[str, str]] | None = None
     ts_atom_map: dict | None = None
     ts_atom_map_unavailable_reason: str | None = None
     ts_checks: dict | None = None
