@@ -1,0 +1,444 @@
+adaptive_levels: null
+arc_aec_yml_sha256: null
+arc_git_commit: null
+arc_version: 1.1.0
+arkane_git_commit: null
+arkane_level_of_theory:
+  basis: cc-pvtz-f12
+  method: ccsd(t)-f12
+  method_type: wavefunction
+  software: molpro
+arkane_version: 4.0.0
+atom_energy_corrections:
+  C: -37.787690380768844
+  Cl: -459.70521576925796
+  F: -99.6658140570029
+  H: -0.5003554055415579
+  N: -54.52874573314225
+  O: -75.00314974528959
+  S: -397.67549377693314
+bac_type: p
+bond_additivity_corrections:
+  C#C: -1.79
+  C#N: -1.41
+  C-C: -0.27
+  C-H: -0.09
+  C-N: -0.18
+  C-O: 0.14
+  C-S: 0.13
+  C=C: -1.03
+  C=N: -0.41
+  C=O: -0.19
+  C=S: -0.12
+  N#N: -0.76
+  N-H: -0.01
+  N-N: -0.21
+  N-O: 0.87
+  N=N: -0.44
+  N=O: -0.23
+  N_O: -0.09
+  O-H: -0.06
+  O-O: 0.16
+  O-S: 0.15
+  O=S: -2.61
+  O=S=O: 0.27
+  S-H: 0.52
+  S-S: 0.3
+composite_method: null
+conformer_opt_level: null
+conformer_sp_level: null
+datetime_completed: 2026-12-13 12:32
+datetime_started: 2026-12-13 12:27
+freq_level:
+  basis: cc-pvtz-f12
+  method: ccsd(t)-f12
+  method_type: wavefunction
+  software: molpro
+freq_scale_factor: 0.998
+freq_scale_factor_key: 'ccsd(t)-f12/cc-pvtz-f12, software: molpro'
+freq_scale_factor_source: http://comp.chem.umn.edu/freqscale/190107_Database_of_Freq_Scale_Factors_v4.pdf
+gsm_level: null
+irc_level: null
+opt_level:
+  basis: cc-pvtz-f12
+  method: ccsd(t)-f12
+  method_type: wavefunction
+  software: molpro
+parser_evidence:
+  document_id: 0000000000000000000000000000000a
+  path: parser_evidence.json
+  schema_name: arc-parser-evidence
+  schema_version: '1.0'
+project: mp_ch3
+reactions: []
+rmg_database:
+  git_commit: null
+  path_kind: git
+  quantum_corrections_sha256: ffb2d196f4f73bc293968b65b3bc737f4b703e50fd5d2293307e23f4d9e9a468
+  version: null
+scan_level: null
+schema_version: '1.4'
+sp_level:
+  basis: cc-pvtz-f12
+  method: ccsd(t)-f12
+  method_type: wavefunction
+  software: molpro
+species:
+- charge: 0
+  coarse_opt_final_energy_hartree: null
+  coarse_opt_final_settings: null
+  coarse_opt_input_xyz: null
+  coarse_opt_input_xyz_isotopes: null
+  coarse_opt_log: null
+  coarse_opt_n_steps: null
+  coarse_opt_output_xyz: null
+  coarse_opt_output_xyz_isotopes: null
+  composite_blocks: null
+  composite_input: null
+  composite_log: null
+  composite_route: null
+  composite_step_routes: null
+  conformer_energies:
+  - 0.0052168825980711975
+  conformer_energy_input_options:
+  - null
+  conformer_energy_kind: force_field_kcal_mol
+  conformer_energy_level: null
+  conformer_ess_software:
+  - null
+  conformer_ess_version:
+  - null
+  conformer_force_field: MMFF94s (rdkit)
+  conformer_input_options:
+  - null
+  conformer_levels:
+  - null
+  conformers:
+  - |-
+    C       0.00000000    0.00000001   -0.00000000
+    H       1.06690511   -0.17519582    0.05416493
+    H      -0.68531716   -0.83753536   -0.02808565
+    H      -0.38158795    1.01273118   -0.02607927
+  conformers_isotopes:
+  - null
+  converged: true
+  energy_corrections:
+  - components:
+    - component_kind: atom
+      contribution_value: 38.05816886326611
+      key: C
+      multiplicity: 1
+      parameter_unit: hartree
+      parameter_value: -37.787690380768844
+    - component_kind: atom
+      contribution_value: 1.7430703730487451
+      key: H
+      multiplicity: 3
+      parameter_unit: hartree
+      parameter_value: -0.5003554055415579
+    correction_type: atom_energy
+    level_of_theory: &id001
+      basis: cc-pvtz-f12
+      method: ccsd(t)-f12
+      method_type: wavefunction
+      software: molpro
+    matched_arkane_key: LevelOfTheory(method='ccsd(t)f12',basis='ccpvtzf12',software='molpro')
+    model: arkane_atom_energy
+    reference_atom_energies:
+      applied_as: subtracted
+      unit: hartree
+      values:
+        C: -37.787690380768844
+        Cl: -459.70521576925796
+        F: -99.6658140570029
+        H: -0.5003554055415579
+        N: -54.52874573314225
+        O: -75.00314974528959
+        S: -397.67549377693314
+    skipped_components: null
+    total:
+      unit: hartree
+      value: 39.80123923631485
+  - components:
+    - component_kind: bond
+      contribution_value: -0.27
+      key: C-H
+      multiplicity: 3
+      parameter_unit: kcal_mol
+      parameter_value: -0.09
+    correction_type: bond_additivity
+    level_of_theory: *id001
+    matched_arkane_key: LevelOfTheory(method='ccsd(t)f12',basis='ccpvtzf12',software='molpro')
+    model: petersson
+    parameter_table:
+      unit: kcal_mol
+      values:
+        C#C: -1.79
+        C#N: -1.41
+        C-C: -0.27
+        C-H: -0.09
+        C-N: -0.18
+        C-O: 0.14
+        C-S: 0.13
+        C=C: -1.03
+        C=N: -0.41
+        C=O: -0.19
+        C=S: -0.12
+        N#N: -0.76
+        N-H: -0.01
+        N-N: -0.21
+        N-O: 0.87
+        N=N: -0.44
+        N=O: -0.23
+        N_O: -0.09
+        O-H: -0.06
+        O-O: 0.16
+        O-S: 0.15
+        O=S: -2.61
+        O=S=O: 0.27
+        S-H: 0.52
+        S-S: 0.3
+    skipped_components: []
+    total:
+      unit: kcal_mol
+      value: -0.27
+  ess_input_options:
+    composite: null
+    freq: |-
+      gprint,orbitals;
+      basis=cc-pvtz-f12
+      int;
+      {hf;
+      maxit,999;
+      wf,spin=1,charge=0;
+      }
+      uccsd(t)-f12;
+      {frequencies;
+      thermo;
+      print,HESSIAN,thermo;}
+    opt: |-
+      gprint,orbitals;
+      basis=cc-pvtz-f12
+      int;
+      {hf;
+      maxit,999;
+      wf,spin=1,charge=0;
+      }
+      uccsd(t)-f12;
+      optg, savexyz='geometry.xyz'
+    sp: |-
+      gprint,orbitals;
+      basis=cc-pvtz-f12
+      int;
+      {hf;
+      maxit,999;
+      wf,spin=1,charge=0;
+      }
+      uccsd(t)-f12;
+  ess_software:
+    freq: molpro
+    opt: molpro
+    sp: molpro
+  ess_versions:
+    freq: Molpro 2026.1
+    opt: Molpro 2026.1
+    sp: Molpro 2026.1
+  formula: CH3
+  freq_blocks: null
+  freq_constraints: []
+  freq_final_settings: null
+  freq_hessian_method: null
+  freq_input: calcs/Species/CH3/freq_a5031/input.in
+  freq_log: calcs/Species/CH3/freq_a5031/input.out
+  freq_n_imag: 0
+  freq_polarizability_angstrom3: null
+  freq_route: null
+  imag_freq_cm1: null
+  imaginary_frequencies_cm1: null
+  inchi: InChI=1S/CH3/h1H3
+  inchi_key: WCYWZMWISLQXQU-UHFFFAOYSA-N
+  internal_rotors:
+    delocalised: 0
+    failed: 0
+    identified: 0
+    not_run: 0
+    searched: true
+    succeeded: 0
+  irc_endpoint_direction: null
+  irc_endpoint_of: null
+  is_cyclic: false
+  is_ts: false
+  label: CH3
+  levels:
+    composite: null
+    freq:
+      basis: cc-pvtz-f12
+      method: ccsd(t)-f12
+      method_type: wavefunction
+    irc: null
+    opt:
+      basis: cc-pvtz-f12
+      method: ccsd(t)-f12
+      method_type: wavefunction
+    sp:
+      basis: cc-pvtz-f12
+      method: ccsd(t)-f12
+      method_type: wavefunction
+  multiplicity: 2
+  opt_blocks: null
+  opt_constraints: []
+  opt_converged: true
+  opt_dipole_moment_debye: null
+  opt_dipole_moment_density: null
+  opt_final_energy_hartree: -39.775633825455
+  opt_final_settings: null
+  opt_input: calcs/Species/CH3/opt_a5029/input.in
+  opt_input_xyz: |-
+    C       0.00000000    0.00000001   -0.00000000
+    H       1.06690511   -0.17519582    0.05416493
+    H      -0.68531716   -0.83753536   -0.02808565
+    H      -0.38158795    1.01273118   -0.02607927
+  opt_input_xyz_isotopes: null
+  opt_log: calcs/Species/CH3/opt_a5029/input.out
+  opt_n_steps: null
+  opt_route: null
+  original_label: null
+  rotor_scans: []
+  scf_reference:
+    declared_number_of_radicals: null
+    freq_reference: unrestricted
+    log: null
+    measured_on_ts_guess: null
+    reference_mismatch: false
+    source: null
+    sp_reference: unrestricted
+    verdict: null
+    verdict_restricted: null
+  smiles: '[CH3]'
+  sp_blocks: null
+  sp_constraints: []
+  sp_energy_hartree: -39.778607257708
+  sp_energy_method_taken: ccsd(t)-f12a
+  sp_final_settings: null
+  sp_input: calcs/Species/CH3/sp_a5030/input.in
+  sp_log: calcs/Species/CH3/sp_a5030/input.out
+  sp_route: null
+  sp_spin_diagnostic: null
+  sp_t1_diagnostic: 0.00636265
+  statmech:
+    arkane_rotors_applied: 0
+    arkane_treatment: rrho
+    e0_atom_corrections_applied: true
+    e0_bond_corrections_applied: true
+    e0_kj_mol: 134.82
+    external_symmetry: 6
+    external_symmetry_source: derived
+    harmonic_frequencies_cm1:
+    - 548.76
+    - 1429.09
+    - 1429.33
+    - 3077.37
+    - 3257.76
+    - 3257.79
+    is_linear: false
+    optical_isomers: 1
+    optical_isomers_source: derived
+    point_group: D3h
+    rejected_torsions: []
+    rigid_rotor_kind: symmetric_top
+    rotor_scans_enabled: false
+    spin_multiplicity: 2
+    torsions: []
+    unresolved_torsions: []
+  thermo:
+    atom_corrections_applied: true
+    atom_corrections_level:
+      basis: cc-pvtz-f12
+      method: ccsd(t)-f12
+      method_type: wavefunction
+      software: molpro
+    bond_corrections_applied: true
+    h298_kj_mol: 145.27352338225975
+    nasa_high:
+      coeffs:
+      - 3.10855
+      - 0.00525783
+      - -1.42145e-06
+      - 7.61881e-11
+      - 1.54881e-14
+      - 16332.9
+      - 4.18667
+      tmax_k: 3000.0
+      tmin_k: 717.766
+    nasa_low:
+      coeffs:
+      - 3.99271
+      - 0.000330824
+      - 8.87451e-06
+      - -9.48622e-09
+      - 3.34591e-12
+      - 16206.0
+      - 0.214253
+      tmax_k: 717.766
+      tmin_k: 10.0
+    s298_j_mol_k: 194.38392428655598
+    standard_state_pressure_pa: 101325.0
+    thermo_points:
+    - cp_j_mol_k: 38.75905056841264
+      g_kj_mol: 86.95812429796091
+      h_kj_mol: 145.34517849667478
+      s_j_mol_k: 194.6235139957129
+      temperature_k: 300.0
+    - cp_j_mol_k: 41.76773692187635
+      g_kj_mol: 66.89747211332971
+      h_kj_mol: 149.36960102429572
+      s_j_mol_k: 206.18032227741503
+      temperature_k: 400.0
+    - cp_j_mol_k: 44.898908534879006
+      g_kj_mol: 45.78451588232591
+      h_kj_mol: 153.702734537768
+      s_j_mol_k: 215.83643731088418
+      temperature_k: 500.0
+    - cp_j_mol_k: 47.97977827406835
+      g_kj_mol: 23.769701861582842
+      h_kj_mol: 158.34763181687774
+      s_j_mol_k: 224.29654992549152
+      temperature_k: 600.0
+    - cp_j_mol_k: 53.631988075675395
+      g_kj_mol: -22.592238574625256
+      h_kj_mol: 168.52161096785156
+      s_j_mol_k: 238.892311928096
+      temperature_k: 800.0
+    - cp_j_mol_k: 58.5056652249264
+      g_kj_mol: -71.64956962181726
+      h_kj_mol: 179.7480174449491
+      s_j_mol_k: 251.39758706676636
+      temperature_k: 1000.0
+    - cp_j_mol_k: 67.61807414073576
+      g_kj_mol: -204.0210333335046
+      h_kj_mol: 211.45033123639507
+      s_j_mol_k: 276.98090971326644
+      temperature_k: 1500.0
+    - cp_j_mol_k: 73.13180424351681
+      g_kj_mol: -347.75835467878113
+      h_kj_mol: 246.76523865539863
+      s_j_mol_k: 297.26179666708987
+      temperature_k: 2000.0
+    - cp_j_mol_k: 75.71883458761806
+      g_kj_mol: -469.44609628050557
+      h_kj_mol: 276.5768803086889
+      s_j_mol_k: 310.8429069121644
+      temperature_k: 2400.0
+    tmax_k: null
+    tmin_k: null
+  wavefunction_stability: null
+  xyz: |-
+    C       0.00000000    0.00000001   -0.00000000
+    H       1.06690511   -0.17519582    0.05416493
+    H      -0.68531716   -0.83753536   -0.02808565
+    H      -0.38158795    1.01273118   -0.02607927
+  xyz_isotopes: null
+  zpe_hartree: 0.0296159999999972
+transition_states: []
+ts_guess_level: null
+upgraded_from: null
