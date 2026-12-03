@@ -41,7 +41,7 @@ SIGMA_THRESHOLD = 3.0
 STD_FLOOR = 1e-4
 DIRECTIONALITY_MIN_DELTA = 0.005
 NMD_UNDETERMINED_BONDS_WARNING = 'Could not determine the bonds that change in the reaction, NMD not checked; '
-DEFAULT_AMPLITUDE = [0.9, 1.1]
+DEFAULT_AMPLITUDE = [0.9]
 ATOM_COUNT_MISMATCH_WARNING = 'The TS atom count does not match the reactants; skipped the TS normal mode ' \
                               'displacement check; '
 NO_REACTIVE_BONDS_WARNING = 'No reactive bonds could be derived; skipped the TS normal mode displacement check; '

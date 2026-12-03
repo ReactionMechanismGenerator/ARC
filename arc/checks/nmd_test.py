@@ -1238,18 +1238,21 @@ class TestNMD(unittest.TestCase):
         self.assertIs(valid, True)
         self.assertEqual(check.call_args_list[0].kwargs['amplitude'], 0.9)
 
-    def test_the_default_amplitudes_accept_the_irc_verified_c2h5cl_hcl_elimination_saddle(self):
-        """Test that the default amplitudes accept the IRC-verified four-center saddle of C2H5Cl <=> C2H4 + HCl.
+    def test_the_default_amplitude_rejects_the_irc_verified_c2h5cl_hcl_elimination_saddle_that_1_1_accepts(self):
+        """Test that the default amplitude 0.9 rejects the IRC-verified four-center saddle of C2H5Cl <=> C2H4 + HCl.
 
         The saddle (-1703 cm^-1) has a C-Cl bond that is already long at the TS, so it changes by 4.55% at
-        amplitude 0.9, below the 5% reactive-bond gate. An IRC with optimized ends connects it to C2H5Cl and
-        to C2H4 + HCl.
+        amplitude 0.9, below the 5% reactive-bond gate, and by 5.59% at amplitude 1.1, which accepts it. An IRC
+        with optimized ends connects it to C2H5Cl and to C2H4 + HCl.
         """
         rxn = self.get_c2h5cl_hcl_elimination_reaction()
         log_path = os.path.join(ARC_TESTING_PATH, 'freq', 'TS_C2H5Cl_HCl_elimination.log')
         self.generic_job.local_path_to_output_file = log_path
         rxn.ts_species = ARCSpecies(label='TS', is_ts=True, xyz=log_path)
-        self.assertTrue(nmd.analyze_ts_normal_mode_displacement(reaction=rxn, job=self.generic_job))
+        self.assertEqual(nmd.DEFAULT_AMPLITUDE, [0.9])
+        self.assertIs(nmd.analyze_ts_normal_mode_displacement(reaction=rxn, job=self.generic_job), False)
+        self.assertIs(nmd.analyze_ts_normal_mode_displacement(reaction=rxn, job=self.generic_job, amplitude=1.1),
+                      True)
 
     def test_the_default_amplitudes_reject_the_second_c2h5cl_saddle_whose_reactive_c_cl_bond_is_already_broken(self):
         """Test that the default amplitudes reject a higher, weak saddle of C2H5Cl <=> C2H4 + HCl.
