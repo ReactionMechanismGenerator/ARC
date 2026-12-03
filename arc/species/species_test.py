@@ -929,6 +929,7 @@ H      -1.67091600   -1.35164600   -0.93286400"""
         """Test Species.as_dict()"""
         spc_dict = self.spc3.as_dict()
         expected_dict = {'number_of_rotors': 0,
+                         'rotor_search_ran': False,
                          'multiplicity': 1,
                          'mol': {'atom_order': spc_dict['mol']['atom_order'],
                                  'atoms': spc_dict['mol']['atoms'],
@@ -4106,7 +4107,7 @@ H      -1.47626400   -0.10694600   -1.88883800"""
         spc = ARCSpecies(label='IRC_TS0_1', smiles='CO')
         xyz = spc.get_xyz()
         spc.mol = None
-        with patch('arc.species.species.perceive_molecule_from_xyz', return_value=None):
+        with unittest.mock.patch('arc.species.species.perceive_molecule_from_xyz', return_value=None):
             with self.assertLogs('arc', level='WARNING') as cm:
                 spc.mol_from_xyz(xyz=xyz, get_cheap=False)
         self.assertTrue(all(record.levelname == 'WARNING' for record in cm.records))
@@ -4315,6 +4316,91 @@ H      -1.47626400   -0.10694600   -1.88883800"""
             with self.assertRaises(InputError):
                 lift_legacy_extension_keys({'label': 'H', 'qm_label': 'a', 'extensions': bad})
 
+
+class TestRotorSearchRan(unittest.TestCase):
+    """Test the record of whether the rotor search of a species ran."""
+
+    def test_a_new_species_is_not_searched(self):
+        """A species built from its structure starts unsearched"""
+        spc = ARCSpecies(label='ethanol', smiles='CCO')
+        self.assertIs(spc.rotor_search_ran, False)
+        self.assertEqual(spc.rotors_dict, dict())
+
+    def test_a_search_that_finds_no_rotor_is_recorded(self):
+        """Searching a graph without rotors records the search"""
+        spc = ARCSpecies(label='H2O', smiles='O')
+        spc.determine_rotors()
+        self.assertEqual(spc.rotors_dict, dict())
+        self.assertEqual(spc.number_of_rotors, 0)
+        self.assertIs(spc.rotor_search_ran, True)
+
+    def test_a_search_that_finds_rotors_is_recorded(self):
+        """Searching a graph with rotors records the search"""
+        spc = ARCSpecies(label='ethanol', smiles='CCO')
+        spc.determine_rotors()
+        self.assertEqual(len(spc.rotors_dict), 2)
+        self.assertIs(spc.rotor_search_ran, True)
+
+    def test_a_species_marked_to_skip_rotors_is_not_searched(self):
+        """determine_rotors() leaves a species whose rotors_dict is None unsearched"""
+        spc = ARCSpecies(label='ethanol', smiles='CCO')
+        spc.rotors_dict = None
+        spc.determine_rotors()
+        self.assertIsNone(spc.rotors_dict)
+        self.assertIs(spc.rotor_search_ran, False)
+
+    def test_a_species_without_a_graph_is_not_searched(self):
+        """determine_rotors() without a 2D graph does not record a search"""
+        spc = ARCSpecies(label='ethanol', smiles='CCO')
+        spc.mol, spc.mol_list = None, None
+        with self.assertLogs('arc', level='ERROR'):
+            spc.determine_rotors()
+        self.assertEqual(spc.rotors_dict, dict())
+        self.assertIs(spc.rotor_search_ran, False)
+
+    def test_the_record_round_trips_through_the_restart_dict(self):
+        """as_dict() and from_dict() keep both states"""
+        for value in (True, False):
+            with self.subTest(rotor_search_ran=value):
+                spc = ARCSpecies(label='H2O', smiles='O')
+                spc.rotor_search_ran = value
+                spc_dict = spc.as_dict()
+                self.assertIn('rotor_search_ran', spc_dict)
+                self.assertIs(ARCSpecies(species_dict=spc_dict).rotor_search_ran, value)
+
+    def test_a_restart_dict_without_the_record_with_rotors_loads_as_searched(self):
+        """A dict that predates the record but holds rotors loads as searched"""
+        spc = ARCSpecies(label='ethanol', smiles='CCO')
+        spc.determine_rotors()
+        old = spc.as_dict()
+        del old['rotor_search_ran']
+        restored = ARCSpecies(species_dict=old)
+        self.assertEqual(len(restored.rotors_dict), 2)
+        self.assertIs(restored.rotor_search_ran, True)
+
+    def test_a_restart_dict_without_the_record_or_rotors_loads_as_not_searched(self):
+        """A dict that predates the record and holds no rotor loads as not searched"""
+        for label, smiles in (('H2O', 'O'), ('ethanol', 'CCO')):
+            with self.subTest(label=label):
+                spc = ARCSpecies(label=label, smiles=smiles)
+                old = spc.as_dict()
+                del old['rotor_search_ran']
+                self.assertNotIn('rotors_dict', old)
+                self.assertIs(ARCSpecies(species_dict=old).rotor_search_ran, False)
+        skipped = ARCSpecies(label='ethanol', smiles='CCO')
+        skipped.rotors_dict = None
+        old = skipped.as_dict()
+        del old['rotor_search_ran']
+        self.assertIs(ARCSpecies(species_dict=old).rotor_search_ran, False)
+
+    def test_an_input_dict_without_the_record_loads_as_not_searched(self):
+        """A species dict as written in an input file starts unsearched"""
+        spc = ARCSpecies(species_dict={'label': 'ethanol', 'smiles': 'CCO'})
+        self.assertEqual(spc.rotors_dict, dict())
+        self.assertIs(spc.rotor_search_ran, False)
+        self.assertIs(spc.as_dict()['rotor_search_ran'], False)
+
+
 class TestConformerProvenance(unittest.TestCase):
     """Test the per-conformer level and energy-source records that stay in lockstep with ``conformers``."""
 
@@ -4333,7 +4419,7 @@ class TestConformerProvenance(unittest.TestCase):
         confs = [{'xyz': ARCSpecies(label='ethanol', smiles='CCO').get_xyz(), 'FF energy': 1.0,
                   'force_field': 'UFF (openbabel)', 'force_field_unit': 'kJ/mol'}]
         spc = ARCSpecies(label='ethanol', smiles='CCO')
-        with patch('arc.species.species.conformers.generate_conformers', return_value=confs):
+        with unittest.mock.patch('arc.species.species.conformers.generate_conformers', return_value=confs):
             spc.generate_conformers(n_confs=1)
         self.assertEqual(spc.conformer_energy_sources, [{'kind': None, 'level': None,
                                                          'force_field': 'UFF (openbabel)'}])
@@ -4426,6 +4512,42 @@ class TestConformerProvenance(unittest.TestCase):
         self.assertEqual(spc.conformer_logs[1], '/runs/conf_opt_1/output.out')
         spc.reset_conformer_provenance()
         self.assertEqual(spc.conformer_logs, [None] * len(spc.conformers))
+
+    def test_the_conformer_input_options_are_recorded_and_stay_in_lockstep(self):
+        """Test that each conformer's geometry and energy options are recorded, survive a restart and keep lockstep"""
+        opt = '#P opt=(calcfc) wb97xd/def2svp IOp(2/9=2000)'
+        sp = '!uKS wb97x-d3 def2-tzvp tightscf\n!sp\n%scf\nMaxIter 999\nend'
+        spc = ARCSpecies(label='ethanol', smiles='CCO')
+        spc.generate_conformers(n_confs=3)
+        self.assertEqual(spc.conformer_input_options, [None] * len(spc.conformers))
+        level = Level(method='wb97xd', basis='def2svp')
+        spc.record_conformer_geometry_level(1, level, log_path='/runs/conf_opt_1/output.out', input_options=opt)
+        spc.record_conformer_energy_source(1, 'electronic_kj_mol', Level(method='wb97x-d3', basis='def2-tzvp'),
+                                           input_options=sp)
+        self.assertEqual(spc.conformer_input_options[1], opt)
+        self.assertEqual(spc.conformer_energy_sources[1]['input_options'], sp)
+        spc.record_conformer_geometry_level(2, level, input_options='')
+        spc.record_conformer_energy_source(2, 'electronic_kj_mol', level)
+        self.assertIsNone(spc.conformer_input_options[2])
+        self.assertNotIn('input_options', spc.conformer_energy_sources[2])
+        spc.record_conformer_geometry_level(len(spc.conformers), level, input_options=opt)
+        self.assertEqual(len(spc.conformer_input_options), len(spc.conformers))
+        restored = ARCSpecies(species_dict=spc.as_dict())
+        self.assertEqual(restored.conformer_input_options, spc.conformer_input_options)
+        self.assertEqual(restored.conformer_energy_sources[1]['input_options'], sp)
+        old = spc.as_dict()
+        del old['conformer_input_options']
+        self.assertEqual(ARCSpecies(species_dict=old).conformer_input_options, [None] * len(spc.conformers))
+        n_before = len(spc.conformers)
+        spc.generate_conformers(n_confs=2)
+        self.assertGreater(len(spc.conformers), n_before)
+        self.assertEqual(len(spc.conformer_input_options), len(spc.conformers))
+        self.assertEqual(spc.conformer_input_options[1], opt)
+        spc.conformers = spc.conformers[:2]
+        spc.sync_conformer_provenance()
+        self.assertEqual(spc.conformer_input_options, [None, opt])
+        spc.reset_conformer_provenance()
+        self.assertEqual(spc.conformer_input_options, [None] * len(spc.conformers))
 
     def test_the_e0_switches_and_arkane_rotor_modes_round_trip_and_default_to_null(self):
         """Test that the record of the Arkane run that wrote e0 survives a restart, and an old dict has none"""

@@ -37,6 +37,7 @@ from arc.exceptions import InputError
 from arc.imports import settings
 from arc.job.adapters.common import open_shell_character_source
 from arc.job.adapters.orca import ORCA_METHOD_ALIASES, _format_orca_method
+from arc.job.input_options import gaussian_route_sections, orca_input_sections
 from arc.job.env_run import rmg_env_command
 from arc.job.local import execute_command
 from arc.level import (Level, RECORDED_LEVEL_STRIPPED_KEYS, adaptive_levels_as_list, get_freq_scale_factor_key,
@@ -85,6 +86,7 @@ from arc.parser_evidence import (
 logger = get_logger()
 
 LEVEL_JOB_KEYS = ('opt', 'freq', 'sp', 'composite', 'irc')
+INPUT_OPTIONS_JOB_KEYS = ('opt', 'freq', 'sp', 'composite')
 LEVEL_DICT_STRIPPED_KEYS = ('repr', 'compatible_ess')
 
 HESSIAN_METHOD_ANALYTIC = 'analytic'
@@ -187,6 +189,7 @@ def write_output_yml(
     compute_thermo: bool = True,
     arkane_level_of_theory=None,
     irc_requested: bool = True,
+    rotors_requested: bool | None = None,
     t0: float | None = None,
     completed_job_records: list | None = None,
     adaptive_levels: dict | None = None,
@@ -225,6 +228,9 @@ def write_output_yml(
         arkane_level_of_theory (Level, optional): The composite LOT Arkane uses for energy corrections.
             Recorded only when it differs from sp_level.
         irc_requested (bool): Whether IRC jobs were requested for this run.
+        rotors_requested (bool, optional): Whether rotor scans were requested for this run (``job_types['rotors']``).
+            ``None`` when not known or given as ``None``, which makes every ``statmech.rotor_scans_enabled``
+            ``None``.
         t0 (float, optional): The epoch timestamp when the ARC run started.
         completed_job_records (list, optional): Lightweight per-job cost records accumulated by the Scheduler
             (see Scheduler._record_completed_job), used for the run-level cost metrics.
@@ -309,8 +315,8 @@ def write_output_yml(
         if getattr(spc, 'e0', None) is not None:
             aec_yml_sha256s.append(getattr(spc, 'e0_aec_yml_sha256', None))
         d = _spc_to_dict(spc, output_dict, project_directory, point_groups,
-                         irc_requested=irc_requested, software_by_job=software_by_job,
-                         freq_level=freq_level or opt_level)
+                         irc_requested=irc_requested, rotors_requested=rotors_requested,
+                         software_by_job=software_by_job, freq_level=freq_level or opt_level)
         d['energy_corrections'] = _build_energy_corrections_for_species(
             spc.label, species_corrections, arkane_level_of_theory,
             bac_type if _bac_is_applied_to(spc, compute_thermo) else None,
@@ -956,6 +962,41 @@ def _conformer_provenance_to_fields(spc, n_conformers: int, conformer_software: 
     return levels, kind, _level_as_written_for(energy_level, program), None
 
 
+def _conformer_input_options_to_fields(spc, n_conformers: int) -> tuple[list | None, list | None]:
+    """
+    Build ``conformer_input_options`` and ``conformer_energy_input_options`` of a record, each with one entry per
+    exported conformer, or ``None`` when the record exports no conformers.
+
+    An entry of ``conformer_input_options`` is the options the conformer optimization job that produced the geometry
+    wrote into its input deck (``conformer_input_options`` of the species). An entry of
+    ``conformer_energy_input_options`` is the options of the job whose electronic energy the entry of
+    ``conformer_energies`` holds, the conformer optimization or a conformer single point (the ``'input_options'`` of
+    its energy source). An entry is ``None`` where the options were not recorded, for a geometry or energy that no
+    deck produced (a force-field conformer, a user-supplied one), and, in the energy list, for a conformer without an
+    energy.
+
+    Args:
+        spc: The species (an ``ARCSpecies`` or anything with the same conformer attributes).
+        n_conformers (int): The number of exported conformers.
+
+    Returns:
+        tuple: ``(conformer_input_options, conformer_energy_input_options)``.
+    """
+    if not n_conformers:
+        return None, None
+
+    def _padded(attr: str) -> list:
+        values = getattr(spc, attr, None)
+        values = list(values) if isinstance(values, (list, tuple)) else list()
+        return (values + [None] * n_conformers)[:n_conformers]
+
+    geometry_options = [_str_or_none(options) for options in _padded('conformer_input_options')]
+    energy_options = [_str_or_none(source.get('input_options')) if isinstance(source, dict) and energy is not None
+                      else None
+                      for energy, source in zip(_padded('conformer_energies'), _padded('conformer_energy_sources'))]
+    return geometry_options, energy_options
+
+
 def _get_conformer_ess(spc, n_conformers: int, project_directory: str) -> tuple[list[str | None], list[str | None]]:
     """
     Build ``conformer_ess_software`` and ``conformer_ess_version``: the program, and the version banner, stated by the
@@ -1040,6 +1081,27 @@ def _species_levels_to_dict(entry: dict, is_ts: bool) -> dict:
     return {key: _recorded_level_to_dict(recorded.get(key)) if isinstance(recorded.get(key), dict) and (key != 'irc' or is_ts)
             else None
             for key in LEVEL_JOB_KEYS}
+
+
+def _species_input_options_to_dict(entry: dict) -> dict:
+    """
+    Build the per-record ``ess_input_options`` object from the options the scheduler recorded for the jobs whose
+    logs are exported (``output_dict[label]['input_options']``), each captured when the job wrote its input deck.
+
+    Every key of ``INPUT_OPTIONS_JOB_KEYS`` is always present. A value is ``None`` where no such job ran, where the
+    job's adapter records no options, and where they were not recorded (an older run or restart). The options of IRC
+    jobs are exported per log, in ``irc_log_input_options``.
+
+    Args:
+        entry (dict): The scheduler's output dictionary of one species (may be empty).
+
+    Returns:
+        dict: ``{'opt', 'freq', 'sp', 'composite'}`` mapped to the options string or ``None``.
+    """
+    recorded = entry.get('input_options') if isinstance(entry, dict) else None
+    recorded = recorded if isinstance(recorded, dict) else dict()
+    return {key: recorded.get(key) if isinstance(recorded.get(key), str) and recorded.get(key) else None
+            for key in INPUT_OPTIONS_JOB_KEYS}
 
 
 def _freq_job_level(entry: dict, run_level):
@@ -1673,55 +1735,17 @@ def _derive_input_path(
 def _gaussian_route_texts(path: str, first_only: bool = False) -> list[str]:
     """Return the Gaussian route sections of an input deck or log, each as a single line, in file order.
 
-    A route starts at a line whose first non-blank character is ``#`` and ends at the following
-    blank line (an input deck) or rule of dashes (a log's echoed route). The first route of the
-    file is the first such line. Every later route must directly follow a rule of dashes, which is
-    how a log opens each ``Link1`` step, so a ``#`` line wrapped out of an archive block is not
-    read as a route. With ``first_only`` the file is read only as far as its first route.
-
-    A log wraps the route mid-token at a fixed column and indents every echoed line by one
-    space; its lines are joined after dropping that single leading space and without
-    inserting one, so ``integral=(grid=ultr`` + ``afine, ...`` rejoins as written. A deck
-    block has no wrapping, so its lines are stripped and joined by a single space.
+    The file is read line by line by ``gaussian_route_sections``, which states how a route is found and joined.
+    With ``first_only`` the file is read only as far as its first route.
 
     Returns an empty list when the file cannot be read or holds no route.
     """
-    routes: list[str] = []
-    collected: list[str] = []
-    in_route = False
-    previous_was_rule = False
-
-    def finish(ended_on_dash_rule: bool) -> None:
-        if ended_on_dash_rule:
-            routes.append(''.join(part[1:] if part.startswith(' ') else part for part in collected))
-        else:
-            routes.append(' '.join(part.strip() for part in collected))
-
     try:
         with open(path, 'r', errors='ignore') as f:
-            for line in f:
-                stripped = line.strip()
-                is_rule = bool(stripped) and set(stripped) == {'-'}
-                if not in_route:
-                    if stripped.startswith('#') and (not routes or previous_was_rule):
-                        in_route = True
-                        collected = [line.rstrip('\n')]
-                    previous_was_rule = is_rule
-                    continue
-                if not stripped or is_rule:
-                    finish(is_rule)
-                    in_route = False
-                    previous_was_rule = is_rule
-                    if first_only:
-                        return routes
-                    continue
-                collected.append(line.rstrip('\n'))
-            if in_route:
-                finish(False)
+            return gaussian_route_sections(f, first_only=first_only)
     except OSError as exc:
         logger.debug("Could not read a Gaussian route from '%s': %s", path, exc)
         return []
-    return routes
 
 
 def _gaussian_route_text(path: str) -> str | None:
@@ -1904,33 +1928,16 @@ def _orca_route_text(path: str) -> str | None:
 def _orca_blocks_text(path: str) -> str | None:
     """Return the ``%`` blocks of the input echoed by an Orca log, verbatim, joined by newlines.
 
-    Only the log's echoed input lines are read (never a deck). A block starts at a line beginning with ``%`` and
-    holds every following line up to the next line that begins with ``%``, ``!``, ``*`` or ``$``, so nested
-    sub-blocks and their ``end`` lines are kept. Lines are stripped of surrounding whitespace, comments
-    are kept. The coordinate input (a ``* xyz``, ``* int`` or ``* gzmt`` block and a ``%coords`` block) is
-    excluded. Returns ``None`` when the file cannot be read, echoes no input, or echoes no ``%`` block.
+    Only the log's echoed input lines are read (never a deck). The blocks are those ``orca_input_sections``
+    finds: a block starts at a line beginning with ``%`` and holds every following line up to the next line that
+    begins with ``%``, ``!``, ``*`` or ``$``, so nested sub-blocks and their ``end`` lines are kept. Lines are
+    stripped of surrounding whitespace, comments are kept. The coordinate input (a ``* xyz``, ``* int`` or
+    ``* gzmt`` block and a ``%coords`` block) is excluded. Returns ``None`` when the file cannot be read, echoes no
+    input, or echoes no ``%`` block.
     """
     lines = _orca_input_lines(path, echoed_only=True)
-    blocks: list[tuple[str, list[str]]] = list()
-    current: list[str] | None = None
-    in_coordinates = False
-    for line in lines or list():
-        if in_coordinates:
-            in_coordinates = not line.startswith('*')
-        elif line.startswith('%'):
-            blocks.append((line[1:].split(None, 1)[0].lower() if line[1:].strip() else '', [line]))
-            current = blocks[-1][1]
-        elif line.startswith(('!', '*', '$')):
-            current = None
-            in_coordinates = line.startswith('*') and line[1:].lower().split()[:1] in (['xyz'], ['int'], ['gzmt'])
-        elif current is not None:
-            current.append(line)
-    texts = list()
-    for name, block in blocks:
-        while block and not block[-1]:
-            block.pop()
-        if name != 'coords':
-            texts.append('\n'.join(block))
+    texts = ['\n'.join(section) for name, section in orca_input_sections(lines or list())
+             if name not in ('!', '$', 'coords')]
     return '\n'.join(texts) or None
 
 
@@ -2916,7 +2923,7 @@ def _compute_point_groups(species_dict: dict, project_directory: str) -> dict[st
 def _spc_to_dict(spc, output_dict: dict, project_directory: str,
                   point_groups: dict | None = None, irc_requested: bool = True,
                   software_by_job: dict[str, str | None] | None = None,
-                  freq_level=None) -> dict:
+                  freq_level=None, rotors_requested: bool | None = None) -> dict:
     """Build the per-species/TS section for output.yml.
 
     ``software_by_job`` is an optional ``{'opt': name, 'freq': name,
@@ -2928,6 +2935,9 @@ def _spc_to_dict(spc, output_dict: dict, project_directory: str,
     ``freq_level`` is the frequency job's level of theory, needed to state
     ``freq_hessian_method`` for an ESS that does not print which Hessian it
     built; without it that field comes out as ``None``.
+
+    ``rotors_requested`` is the run's ``job_types['rotors']``, forwarded to
+    :func:`_statmech_to_dict`.
     """
     software_by_job = software_by_job or {}
     label = spc.label
@@ -2988,6 +2998,8 @@ def _spc_to_dict(spc, output_dict: dict, project_directory: str,
             _get_conformer_ess(spc, len(raw_conformers), project_directory)
     d['conformer_levels'], d['conformer_energy_kind'], d['conformer_energy_level'], d['conformer_force_field'] = \
         _conformer_provenance_to_fields(spc, len(raw_conformers), d.get('conformer_ess_software'))
+    d['conformer_input_options'], d['conformer_energy_input_options'] = \
+        _conformer_input_options_to_fields(spc, len(raw_conformers))
 
     # ``opt_input_xyz`` and the coarse-opt xyz fields are populated below,
     # AFTER coarse-opt parsing (we need ``coarse_final_xyz`` to set the
@@ -3187,6 +3199,7 @@ def _spc_to_dict(spc, output_dict: dict, project_directory: str,
     # ── ESS software version (from SP log, or fall back to geo/freq log) ──
     d['ess_versions'] = _get_ess_versions(paths, project_directory) if converged else None
     d['ess_software'] = _get_ess_software(paths, project_directory) if converged else None
+    d['ess_input_options'] = _species_input_options_to_dict(entry)
     d['levels'] = _species_levels_to_dict(entry, spc.is_ts)
     for job_key, job_level in d['levels'].items():
         d['levels'][job_key] = _level_as_written_for(job_level, (d['ess_software'] or dict()).get(job_key))
@@ -3201,6 +3214,8 @@ def _spc_to_dict(spc, output_dict: dict, project_directory: str,
         direction = entry.get('irc_direction') if isinstance(entry, dict) else None
         d['irc_endpoint_of'] = endpoint_of
         d['irc_endpoint_direction'] = direction if endpoint_of and direction in ('forward', 'reverse') else None
+        d['is_cyclic'] = _get_is_cyclic(spc)
+        d['internal_rotors'] = _get_internal_rotors(spc)
 
     if spc.is_ts:
         d['chosen_ts_method'] = getattr(spc, 'chosen_ts_method', None)
@@ -3273,6 +3288,11 @@ def _spc_to_dict(spc, output_dict: dict, project_directory: str,
             _level_as_written_for(_recorded_level_to_dict(level), _identify_log_ess(path or None, project_directory))
             for path, level in zip(irc_paths, (irc_levels + [None] * len(irc_paths))[:len(irc_paths)])
         ]
+        irc_input_options = list(paths.get('irc_input_options') or [])
+        d['irc_log_input_options'] = [
+            options if isinstance(options, str) and options else None
+            for options in (irc_input_options + [None] * len(irc_paths))[:len(irc_paths)]
+        ]
         if not irc_requested:
             d['irc_converged'] = None
         else:
@@ -3298,6 +3318,7 @@ def _spc_to_dict(spc, output_dict: dict, project_directory: str,
         d['statmech'] = _statmech_to_dict(
             spc, project_directory, point_group=pg,
             scan_keys={entry['key'] for entry in rotor_scans},
+            rotors_requested=rotors_requested,
         )
     else:
         d['statmech'] = None
@@ -3617,10 +3638,12 @@ def _statmech_to_dict(spc,
                       project_directory: str,
                       point_group: str | None = None,
                       scan_keys: set[str] | None = None,
+                      rotors_requested: bool | None = None,
                       ) -> dict:
     """Build the statmech sub-section for a non-monoatomic converged species/TS.
 
-    ``scan_keys`` is forwarded unchanged to :func:`_get_torsions`.
+    ``scan_keys`` is forwarded unchanged to :func:`_get_torsions`, and
+    ``rotors_requested`` to :func:`_get_rotor_scans_enabled`.
     """
     # Use the cached private attribute to avoid triggering a geometry re-read
     is_linear = spc._is_linear
@@ -3641,14 +3664,82 @@ def _statmech_to_dict(spc,
         'arkane_treatment': get_arkane_treatment(rotor_modes),
         'spin_multiplicity': spc.multiplicity,
         'optical_isomers': spc.optical_isomers,
+        'optical_isomers_source': _get_statmech_value_source(spc, 'optical_isomers'),
         'is_linear': is_linear,
         'external_symmetry': spc.external_symmetry,
+        'external_symmetry_source': _get_statmech_value_source(spc, 'external_symmetry'),
         'point_group': point_group,
         'rigid_rotor_kind': rotor_kind,
         'harmonic_frequencies_cm1': [float(f) for f in freqs] if freqs is not None else None,
+        'rotor_scans_enabled': _get_rotor_scans_enabled(spc, rotors_requested),
         'torsions': _get_torsions(spc, project_directory, scan_keys=scan_keys),
         'rejected_torsions': _get_rejected_torsions(spc, project_directory),
+        'unresolved_torsions': _get_unresolved_torsions(spc, project_directory),
     }
+
+
+def _get_statmech_value_source(spc, attribute: str) -> str | None:
+    """Where the species' ``external_symmetry`` or ``optical_isomers`` value came from.
+
+    Args:
+        spc: The species or TS.
+        attribute (str): Either ``'external_symmetry'`` or ``'optical_isomers'``.
+
+    Returns:
+        str | None: ``'derived'`` when the attribute is in ``spc.statmech_derived`` (the value was adopted from
+            Arkane's output or from the Arkane YAML file at ``yml_path``), ``'user'`` for any other value, and
+            ``None`` when the value is ``None``.
+    """
+    if getattr(spc, attribute) is None:
+        return None
+    return 'derived' if attribute in spc.statmech_derived else 'user'
+
+
+def _get_rotor_scans_enabled(spc, rotors_requested: bool | None) -> bool | None:
+    """Whether rotor scans were enabled for the species: the run requested them and the species was not excluded.
+
+    ``False`` when the run did not request rotor scans, when the species was
+    loaded from an Arkane YAML file (``yml_path``), when its ``rotors_dict`` is
+    ``None`` (the marker for a species that spawns no rotor scans), and for an
+    IRC endpoint species (a non-TS species with an ``irc_label``). ``True``
+    otherwise, including for a species whose rotor search found no rotor.
+
+    Args:
+        spc: The species or TS.
+        rotors_requested (bool, optional): The run's ``job_types['rotors']``, ``None`` when not known.
+
+    Returns:
+        bool | None: ``None`` when ``rotors_requested`` is ``None``.
+    """
+    if rotors_requested is None:
+        return None
+    if not rotors_requested or spc.yml_path is not None or spc.rotors_dict is None:
+        return False
+    return spc.is_ts or spc.irc_label is None
+
+
+def _get_is_cyclic(spc) -> bool | None:
+    """Whether ARC's 2D graph of the species (``spc.mol``) has a ring. ``None`` when ARC holds no graph."""
+    return bool(spc.mol.is_cyclic()) if spc.mol is not None else None
+
+
+def _get_internal_rotors(spc) -> dict:
+    """Build the ``internal_rotors`` record of a species from its rotor search.
+
+    ``searched`` is ``spc.rotor_search_ran``: ``True`` when ARC's rotor search ran over the species' 2D graph, and
+    ``False`` otherwise, in which case every count is ``None``. ``identified`` is the number of ``rotors_dict``
+    entries, a multi-dimensional rotor counting as one. ``succeeded``, ``failed`` and ``not_run`` are the numbers
+    of rotors :func:`_get_torsions`, :func:`_get_rejected_torsions` and :func:`_get_unresolved_torsions` are built
+    from.
+    """
+    if getattr(spc, 'rotor_search_ran', False) is not True:
+        return {'searched': False, 'identified': None, 'succeeded': None, 'failed': None, 'not_run': None}
+    return {'searched': True,
+            'identified': len(getattr(spc, 'rotors_dict', None) or {}),
+            'succeeded': len(_rotors_with_success(spc, True)),
+            'failed': len(_rotors_with_success(spc, False)),
+            'not_run': len(_rotors_with_success(spc, None)),
+            }
 
 
 def _get_torsions(spc, project_directory: str, scan_keys: set[str] | None = None) -> list[dict]:
@@ -3673,15 +3764,13 @@ def _get_torsions(spc, project_directory: str, scan_keys: set[str] | None = None
     if scan_keys is None:
         scan_keys = {entry['key'] for entry in _build_rotor_scans(spc, project_directory)}
     torsions = []
-    treated_rotors = [rotor for rotor in spc.rotors_dict.values() if rotor.get('success') is True]
+    treated_rotors = _rotors_with_success(spc, True)
     rotor_modes = getattr(spc, 'arkane_rotor_modes', None)
     arkane_treatments = (
         [ARKANE_TORSION_TREATMENT_BY_MODE.get(mode) for mode in rotor_modes]
         if rotor_modes is not None and len(rotor_modes) == len(treated_rotors) else [None] * len(treated_rotors)
     )
-    for rotor_index, rotor in spc.rotors_dict.items():
-        if rotor.get('success') is not True:
-            continue
+    for rotor_index, rotor in treated_rotors:
         scan = rotor.get('scan')       # 4-atom dihedral defining atoms, 1-indexed
         pivots = rotor.get('pivots')   # 2-atom rotation axis, 1-indexed
         symmetry = rotor.get('symmetry', 1)
@@ -3710,7 +3799,7 @@ def _get_rejected_torsions(spc, project_directory: str) -> list[dict]:
     False`` — simply vanished from the result contract. That's a real
     information loss: a species where ARC found 3 rotors and rejected 2
     looked identical, downstream, to one that genuinely has a single rotor.
-    This is the complementary half of ``rotors_dict``: every entry
+    This emits every entry
     ``_get_torsions`` skips *because ARC decided against it*, paired with
     *why* (``invalidation_reason``), so a consumer can tell "no rotors"
     from "rotors found and rejected, for these reasons."
@@ -3721,10 +3810,11 @@ def _get_rejected_torsions(spc, project_directory: str) -> list[dict]:
     is *not* a rejection; ``False`` means ARC genuinely rejected the rotor
     (invalidated after convergence, or determined not to be a torsion at
     all); ``True`` means it succeeded. Only ``success is False`` belongs
-    here. A species can converge with rotors still ``None`` (rotor
-    convergence is not gated on species convergence), so treating
-    "not True" as "rejected" would misreport ordinary pending rotors as
-    reason-less rejections.
+    here; ``None`` rotors go to :func:`_get_unresolved_torsions`. A
+    species can converge with rotors still ``None`` (rotor convergence is
+    not gated on species convergence), so treating "not True" as
+    "rejected" would misreport ordinary pending rotors as reason-less
+    rejections.
 
     ``invalidation_reason`` is carried verbatim, including the empty string
     it defaults to when ARC never recorded a specific reason — that's the
@@ -3752,19 +3842,15 @@ def _get_rejected_torsions(spc, project_directory: str) -> list[dict]:
 
     IMPORTANT: the *absence* of ``source_log`` is NOT a reliable signal
     that this rotor was "never a torsion." ``_resolve_scan_path`` requires
-    the file to actually exist on disk at write time, and there are
-    several reachable paths to ``success is False`` with no surviving log
-    even though a scan genuinely ran:
+    the file to actually exist on disk at write time, and a rotor whose
+    ``success`` is ``False`` can have no surviving log whether or not it
+    was scanned:
 
     - A restart-restored rejected rotor's relative ``scan_path`` is only
       repaired for rotors where ``success`` is truthy (see
       ``arc/main.py``), so a rejected rotor's stale relative path
       routinely fails ``_resolve_scan_path``'s ``os.path.isfile`` check
       even though the rotor was genuinely scanned.
-    - A failed directed scan has its ``scan_path`` deliberately blanked to
-      ``''`` alongside a real, non-empty ``invalidation_reason``
-      (``arc/scheduler.py``'s ``check_directed_scan``) — the scan ran and
-      failed, but the record looks identical to "never scanned."
     - A TS reaction-zone pivot exclusion (``arc/checks/ts.py``) sets
       ``success = False`` for a policy reason, typically before any scan
       was attempted at all.
@@ -3779,24 +3865,77 @@ def _get_rejected_torsions(spc, project_directory: str) -> list[dict]:
         spc: The species whose ``rotors_dict`` is being rendered.
         project_directory (str): The run's project directory.
     """
-    if not getattr(spc, 'rotors_dict', None):
-        return []
-    rejected = []
-    for rotor_index, rotor in spc.rotors_dict.items():
-        if rotor.get('success') is not False:
-            continue
-        entry = {
-            'rotor_index': rotor_index,
-            'invalidation_reason': rotor.get('invalidation_reason', ''),
-            'atom_indices': rotor.get('scan'),   # 4-atom dihedral defining atoms, 1-indexed
-            'pivot_atoms': rotor.get('pivots'),  # 2-atom rotation axis, 1-indexed
-            'dimension': int(rotor.get('dimensions', 1) or 1),
-        }
-        source_log = _make_rel_path(_resolve_scan_path(rotor, project_directory), project_directory)
-        if source_log is not None:
-            entry['source_log'] = source_log
-        rejected.append(entry)
-    return rejected
+    return [_untreated_torsion_entry(rotor_index, rotor, project_directory,
+                                     invalidation_reason=rotor.get('invalidation_reason', ''))
+            for rotor_index, rotor in _rotors_with_success(spc, False)]
+
+
+def _get_unresolved_torsions(spc, project_directory: str) -> list[dict]:
+    """Build the unresolved-torsions list from spc.rotors_dict.
+
+    Emits every rotor whose ``success`` is ``None`` or absent: not yet
+    scanned, still being troubleshot, reset after a lower conformer was
+    found, failed at the ESS level, a multi-dimensional ESS scan that
+    finished (one that ended with an ``Internal coordinate error`` has
+    ``success`` ``False``), or a brute-force or continuous directed-scan
+    rotor, whose scan result sets no ``success``. Arkane treats such a rotor
+    as a harmonic mode. Together with :func:`_get_torsions` (``success is
+    True``) and :func:`_get_rejected_torsions` (``success is False``) every
+    ``rotors_dict`` entry whose ``success`` is ``True``, ``False``, ``None``
+    or absent is emitted exactly once. A rotor with any other ``success``
+    value is emitted by none of the three, although Arkane includes every
+    rotor whose ``success`` is truthy.
+
+    An entry has the shape of a rejected torsion, and carries
+    ``invalidation_reason`` only when the rotor records a non-empty one (a scan
+    flagged by the quality check and sent to troubleshooting keeps its reason
+    while ``success`` is ``None``).
+
+    Args:
+        spc: The species whose ``rotors_dict`` is being rendered.
+        project_directory (str): The run's project directory.
+    """
+    return [_untreated_torsion_entry(rotor_index, rotor, project_directory,
+                                     invalidation_reason=rotor.get('invalidation_reason') or None)
+            for rotor_index, rotor in _rotors_with_success(spc, None)]
+
+
+def _rotors_with_success(spc, success: bool | None) -> list[tuple[int, dict]]:
+    """Return the ``(rotor_index, rotor)`` pairs of ``spc.rotors_dict`` whose ``success`` is ``success``.
+
+    A rotor without a ``success`` key counts as ``None``. Empty when ``rotors_dict`` is ``None`` or empty.
+    """
+    return [(rotor_index, rotor) for rotor_index, rotor in (getattr(spc, 'rotors_dict', None) or {}).items()
+            if rotor.get('success') is success]
+
+
+def _untreated_torsion_entry(rotor_index: int,
+                             rotor: dict,
+                             project_directory: str,
+                             invalidation_reason: str | None = None,
+                             ) -> dict:
+    """Build a ``rejected_torsions`` or ``unresolved_torsions`` entry for one ``rotors_dict`` rotor.
+
+    ``atom_indices`` is the rotor's 1-indexed ``scan`` dihedral and ``pivot_atoms`` its 1-indexed ``pivots``.
+    ``source_log`` is the rotor's scan log relative to ``project_directory`` when one exists on disk inside it,
+    and is omitted otherwise.
+
+    Args:
+        rotor_index (int): The rotor's key in ``rotors_dict``.
+        rotor (dict): The ``rotors_dict`` entry.
+        project_directory (str): The run's project directory.
+        invalidation_reason (str, optional): Emitted as ``invalidation_reason`` unless ``None``.
+    """
+    entry: dict[str, Any] = {'rotor_index': rotor_index}
+    if invalidation_reason is not None:
+        entry['invalidation_reason'] = invalidation_reason
+    entry['atom_indices'] = rotor.get('scan')
+    entry['pivot_atoms'] = rotor.get('pivots')
+    entry['dimension'] = int(rotor.get('dimensions', 1) or 1)
+    source_log = _make_rel_path(_resolve_scan_path(rotor, project_directory), project_directory)
+    if source_log is not None:
+        entry['source_log'] = source_log
+    return entry
 
 
 def _resolve_scan_path(rotor: dict, project_directory: str) -> str | None:

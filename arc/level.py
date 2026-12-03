@@ -700,8 +700,22 @@ def set_recorded_irc_log_level(paths: dict, level: 'Level | dict | None') -> Non
         paths (dict): The per-species paths dictionary (``Scheduler.output[label]['paths']``), modified in place.
         level (Level | dict, optional): The level of the IRC job whose log was just recorded.
     """
-    irc_levels = paths.setdefault('irc_levels', list())
+    append_irc_log_entry(paths, 'irc_levels', level_as_plain_dict(level, strip=('solvation_scheme_level',)))
+
+
+def append_irc_log_entry(paths: dict, key: str, value) -> None:
+    """
+    Append the entry of the IRC log just appended to ``paths['irc']`` to the list ``paths[key]``, keeping that list
+    in lockstep with ``paths['irc']``: entries beyond the logs recorded before it are removed, and logs recorded
+    without an entry are padded with ``None``, so the new entry sits at the index of its log.
+
+    Args:
+        paths (dict): The per-species paths dictionary (``Scheduler.output[label]['paths']``), modified in place.
+        key (str): The key of the list, e.g., ``'irc_levels'`` or ``'irc_directions'``.
+        value: The entry of the log.
+    """
+    entries = paths.setdefault(key, list())
     n_before = max(len(paths.get('irc') or list()) - 1, 0)
-    del irc_levels[n_before:]
-    irc_levels.extend([None] * (n_before - len(irc_levels)))
-    irc_levels.append(level_as_plain_dict(level, strip=('solvation_scheme_level',)))
+    del entries[n_before:]
+    entries.extend([None] * (n_before - len(entries)))
+    entries.append(value)

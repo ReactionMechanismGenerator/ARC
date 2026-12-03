@@ -58,6 +58,9 @@ from arc.output import (
     _state_gsm_provenance,
     _get_rejected_torsions,
     _get_rotor_barrier,
+    _get_rotor_scans_enabled,
+    _get_statmech_value_source,
+    _get_unresolved_torsions,
     _get_torsions,
     _get_imaginary_freqs,
     _flat_parameter_values,
@@ -95,7 +98,7 @@ from arc.family.family import get_reaction_family
 from arc.parser.parser import get_normal_mode_displacement, parse_frequencies
 from arc.reaction.reaction import ARCReaction
 from arc.species.converter import get_element_mass_from_xyz, xyz_from_data
-from arc.species.species import ARCSpecies, TSGuess, ThermoData
+from arc.species.species import ARCSpecies, TSGuess, ThermoData, adopt_arkane_statmech_value
 
 
 def setUpModule():
@@ -838,6 +841,200 @@ class TestGetRejectedTorsions(unittest.TestCase):
         result = _get_rejected_torsions(spc, '/tmp/project')
         self.assertEqual(len(result), 2)
         self.assertEqual({entry['rotor_index'] for entry in result}, {0, 1})
+
+
+class TestGetUnresolvedTorsions(unittest.TestCase):
+    """Tests for _get_unresolved_torsions and the partition of rotors_dict between the three torsion lists."""
+
+    def setUp(self):
+        self.project_directory = tempfile.mkdtemp(prefix='arc_unresolved_torsions_')
+        self.addCleanup(shutil.rmtree, self.project_directory, ignore_errors=True)
+        self.previous_scan = os.path.join(self.project_directory, 'calcs', 'Species', 'spc', 'scan_a1', 'output.out')
+        os.makedirs(os.path.dirname(self.previous_scan))
+        with open(self.previous_scan, 'w') as handle:
+            handle.write('scan')
+
+    def make_spc(self):
+        """A species with one successful, one rejected, and three unresolved rotors."""
+        spc = MagicMock()
+        spc.is_ts = False
+        spc._is_linear = False
+        spc.freqs = None
+        spc.arkane_rotor_modes = None
+        spc.rotors_dict = {
+            0: {'success': True, 'scan': [1, 2, 3, 4], 'pivots': [2, 3], 'symmetry': 3, 'scan_path': '',
+                'dimensions': 1, 'invalidation_reason': ''},
+            1: {'success': False, 'scan': [2, 3, 4, 5], 'pivots': [3, 4], 'scan_path': '', 'dimensions': 1,
+                'invalidation_reason': 'rotor set too many (5) times'},
+            2: {'success': None, 'scan': [3, 4, 5, 6], 'pivots': [4, 5], 'scan_path': '', 'dimensions': 1,
+                'invalidation_reason': ''},
+            3: {'success': None, 'scan': [4, 5, 6, 7], 'pivots': [5, 6], 'scan_path': self.previous_scan,
+                'dimensions': 1, 'invalidation_reason': 'Rotor scan is not smooth. '},
+            4: {'scan': [[1, 2, 3, 4], [2, 3, 4, 5]], 'pivots': [[2, 3], [3, 4]], 'dimensions': 2},
+        }
+        return spc
+
+    def test_no_rotors(self):
+        for rotors_dict in (None, {}):
+            with self.subTest(rotors_dict=rotors_dict):
+                spc = MagicMock()
+                spc.rotors_dict = rotors_dict
+                self.assertEqual(_get_unresolved_torsions(spc, self.project_directory), [])
+
+    def test_only_rotors_whose_success_is_none_are_unresolved(self):
+        result = _get_unresolved_torsions(self.make_spc(), self.project_directory)
+        self.assertEqual([entry['rotor_index'] for entry in result], [2, 3, 4])
+
+    def test_a_never_scanned_rotor_has_no_reason_and_no_log(self):
+        entry = _get_unresolved_torsions(self.make_spc(), self.project_directory)[0]
+        self.assertEqual(entry, {'rotor_index': 2, 'atom_indices': [3, 4, 5, 6], 'pivot_atoms': [4, 5],
+                                 'dimension': 1})
+
+    def test_a_rotor_being_troubleshot_keeps_its_reason_and_previous_log(self):
+        entry = _get_unresolved_torsions(self.make_spc(), self.project_directory)[1]
+        self.assertEqual(entry['invalidation_reason'], 'Rotor scan is not smooth. ')
+        self.assertEqual(entry['source_log'], os.path.join('calcs', 'Species', 'spc', 'scan_a1', 'output.out'))
+
+    def test_a_multi_dimensional_rotor_without_a_success_key_is_unresolved(self):
+        entry = _get_unresolved_torsions(self.make_spc(), self.project_directory)[2]
+        self.assertEqual(entry['dimension'], 2)
+        self.assertEqual(entry['atom_indices'], [[1, 2, 3, 4], [2, 3, 4, 5]])
+        self.assertNotIn('invalidation_reason', entry)
+        self.assertNotIn('source_log', entry)
+
+    def test_the_three_lists_partition_the_rotors(self):
+        spc = self.make_spc()
+        result = _statmech_to_dict(spc, self.project_directory)
+        treated = [index for index, rotor in spc.rotors_dict.items()
+                   if rotor['scan'] in [torsion['atom_indices'] for torsion in result['torsions']]]
+        rejected = [entry['rotor_index'] for entry in result['rejected_torsions']]
+        unresolved = [entry['rotor_index'] for entry in result['unresolved_torsions']]
+        self.assertEqual((treated, rejected, unresolved), ([0], [1], [2, 3, 4]))
+        listed = treated + rejected + unresolved
+        self.assertEqual(len(listed), len(set(listed)))
+        self.assertEqual(sorted(listed), sorted(spc.rotors_dict))
+
+    def test_a_success_value_arc_does_not_write_is_in_none_of_the_lists(self):
+        """A non-boolean ``success``, as a hand-edited restart file can hold, is in none of the three lists."""
+        spc = self.make_spc()
+        spc.rotors_dict = {
+            0: {'success': 1, 'scan': [1, 2, 3, 4], 'pivots': [2, 3], 'symmetry': 3, 'scan_path': '',
+                'dimensions': 1, 'invalidation_reason': ''},
+            1: {'success': 'True', 'scan': [2, 3, 4, 5], 'pivots': [3, 4], 'symmetry': 1, 'scan_path': '',
+                'dimensions': 1, 'invalidation_reason': ''},
+        }
+        result = _statmech_to_dict(spc, self.project_directory)
+        self.assertEqual((result['torsions'], result['rejected_torsions'], result['unresolved_torsions']),
+                         ([], [], []))
+
+
+class TestGetRotorScansEnabled(unittest.TestCase):
+    """Tests for _get_rotor_scans_enabled and its export in the statmech block."""
+
+    @staticmethod
+    def make_spc(is_ts=False, irc_label=None, yml_path=None, rotors_dict=None):
+        """A species stand-in with the attributes the eligibility reads."""
+        return SimpleNamespace(is_ts=is_ts, irc_label=irc_label, yml_path=yml_path,
+                               rotors_dict={} if rotors_dict is None else rotors_dict)
+
+    def test_an_eligible_species_of_a_run_that_requested_rotor_scans(self):
+        self.assertIs(_get_rotor_scans_enabled(self.make_spc(), True), True)
+        self.assertIs(_get_rotor_scans_enabled(self.make_spc(rotors_dict={0: {'success': None}}), True), True)
+
+    def test_a_run_that_did_not_request_rotor_scans(self):
+        self.assertIs(_get_rotor_scans_enabled(self.make_spc(), False), False)
+        self.assertIs(_get_rotor_scans_enabled(self.make_spc(is_ts=True), False), False)
+
+    def test_an_unknown_run_request_is_null(self):
+        self.assertIsNone(_get_rotor_scans_enabled(self.make_spc(), None))
+        self.assertIsNone(_get_rotor_scans_enabled(self.make_spc(irc_label='TS0'), None))
+
+    def test_a_species_marked_to_spawn_no_rotor_scans(self):
+        spc = self.make_spc()
+        spc.rotors_dict = None
+        self.assertIs(_get_rotor_scans_enabled(spc, True), False)
+
+    def test_a_species_loaded_from_an_arkane_yaml(self):
+        self.assertIs(_get_rotor_scans_enabled(self.make_spc(yml_path='/path/to/spc.yml'), True), False)
+
+    def test_an_irc_endpoint_species(self):
+        self.assertIs(_get_rotor_scans_enabled(self.make_spc(irc_label='TS0'), True), False)
+
+    def test_a_ts_whose_irc_species_were_spawned(self):
+        self.assertIs(_get_rotor_scans_enabled(self.make_spc(is_ts=True, irc_label='IRC_TS0_1 IRC_TS0_2'), True),
+                      True)
+
+    def test_the_statmech_block_states_it(self):
+        spc = MagicMock()
+        spc.is_ts = False
+        spc._is_linear = False
+        spc.freqs = None
+        spc.arkane_rotor_modes = None
+        spc.rotors_dict = {}
+        spc.irc_label = None
+        spc.yml_path = None
+        for rotors_requested in (True, False, None):
+            with self.subTest(rotors_requested=rotors_requested):
+                result = _statmech_to_dict(spc, '/tmp/project', rotors_requested=rotors_requested)
+                self.assertIs(result['rotor_scans_enabled'], rotors_requested)
+                self.assertEqual(result['unresolved_torsions'], [])
+
+
+class TestGetStatmechValueSource(unittest.TestCase):
+    """Tests for _get_statmech_value_source and the two source keys of the statmech block."""
+
+    def test_user_derived_and_null(self):
+        spc = SimpleNamespace(external_symmetry=3, optical_isomers=2, statmech_derived={'optical_isomers'})
+        self.assertEqual(_get_statmech_value_source(spc, 'external_symmetry'), 'user')
+        self.assertEqual(_get_statmech_value_source(spc, 'optical_isomers'), 'derived')
+        spc = SimpleNamespace(external_symmetry=None, optical_isomers=None, statmech_derived=set())
+        self.assertIsNone(_get_statmech_value_source(spc, 'external_symmetry'))
+        self.assertIsNone(_get_statmech_value_source(spc, 'optical_isomers'))
+
+    def test_a_species_adopting_both_values_from_arkane_output(self):
+        spc = ARCSpecies(label='NH3', smiles='N')
+        adopt_arkane_statmech_value(spc, 'external_symmetry', 3, source="Arkane's output")
+        adopt_arkane_statmech_value(spc, 'optical_isomers', 1, source="Arkane's output")
+        self.assertEqual((_get_statmech_value_source(spc, 'external_symmetry'),
+                          _get_statmech_value_source(spc, 'optical_isomers')), ('derived', 'derived'))
+
+    def test_a_user_value_stays_user_when_arkane_reports_another(self):
+        spc = ARCSpecies(label='NH3', smiles='N', external_symmetry=1)
+        with self.assertLogs('arc', level='WARNING'):
+            adopt_arkane_statmech_value(spc, 'external_symmetry', 3, source="Arkane's output")
+        self.assertEqual(spc.external_symmetry, 1)
+        self.assertEqual(_get_statmech_value_source(spc, 'external_symmetry'), 'user')
+
+    def test_one_of_each_on_the_same_species_in_the_statmech_block(self):
+        spc = ARCSpecies(label='NH3', smiles='N', external_symmetry=3)
+        spc.final_xyz = spc.get_xyz()
+        spc.freqs = [1000.0]
+        adopt_arkane_statmech_value(spc, 'optical_isomers', 1, source="Arkane's output")
+        result = _statmech_to_dict(spc, '/tmp/project')
+        self.assertEqual((result['external_symmetry'], result['external_symmetry_source']), (3, 'user'))
+        self.assertEqual((result['optical_isomers'], result['optical_isomers_source']), (1, 'derived'))
+        spc = ARCSpecies(label='NH3', smiles='N')
+        spc.final_xyz = spc.get_xyz()
+        result = _statmech_to_dict(spc, '/tmp/project')
+        self.assertEqual((result['external_symmetry'], result['external_symmetry_source']), (None, None))
+
+    def test_a_ts(self):
+        ts = ARCSpecies(label='TS0', is_ts=True, xyz='O 0.0 0.0 0.0\nH 0.0 0.0 0.96\nH 0.9 0.0 -0.3',
+                        multiplicity=1, charge=0, optical_isomers=1)
+        ts.freqs = [-1000.0, 1500.0, 3600.0]
+        adopt_arkane_statmech_value(ts, 'external_symmetry', 2, source="Arkane's output")
+        result = _statmech_to_dict(ts, '/tmp/project')
+        self.assertEqual((result['optical_isomers_source'], result['external_symmetry_source']), ('user', 'derived'))
+
+    def test_a_species_loaded_from_an_arkane_yaml(self):
+        yml_path = os.path.join(ARC_TESTING_PATH, 'yml_testing', 'N4H6.yml')
+        spc = ARCSpecies(yml_path=yml_path)
+        self.assertEqual((_get_statmech_value_source(spc, 'external_symmetry'),
+                          _get_statmech_value_source(spc, 'optical_isomers')), ('derived', 'derived'))
+        with self.assertLogs('arc', level='WARNING'):
+            spc = ARCSpecies(yml_path=yml_path, external_symmetry=1)
+        self.assertEqual((spc.external_symmetry, _get_statmech_value_source(spc, 'external_symmetry')), (1, 'user'))
+        self.assertEqual(_get_statmech_value_source(spc, 'optical_isomers'), 'derived')
 
 
 class TestGetRotorBarrier(unittest.TestCase):
@@ -2933,6 +3130,150 @@ class TestSpeciesLevelsAndIrcEndpoints(unittest.TestCase):
         self.assertEqual(_recorded_level_to_dict(self.SP), {'method': 'dlpno-ccsd(t)', 'basis': 'cc-pvtz'})
 
 
+class TestRingAndRotorKeys(unittest.TestCase):
+    """Tests for the species-level ``is_cyclic`` and ``internal_rotors`` keys, one species per case."""
+
+    NOT_SEARCHED = {'searched': False, 'identified': None, 'succeeded': None, 'failed': None, 'not_run': None}
+
+    def setUp(self):
+        self.project_directory = tempfile.mkdtemp(prefix='arc_ring_rotor_keys_')
+        self.addCleanup(shutil.rmtree, self.project_directory, ignore_errors=True)
+
+    def record(self, spc: ARCSpecies, converged: bool = True) -> dict:
+        """The species record the writer builds for ``spc``, converged with statmech data unless asked otherwise."""
+        if converged:
+            spc.final_xyz = spc.get_xyz()
+            spc.e_elect = -105236.6
+            spc.e0 = -105136.6
+            spc.freqs = [1300.0, 1500.0]
+            spc.optical_isomers = 1
+            spc.external_symmetry = 1
+            spc._is_linear = False
+        output_dict = {spc.label: {'convergence': converged, 'paths': {}, 'job_types': {'opt': converged}}}
+        return _spc_to_dict(spc, output_dict, self.project_directory, rotors_requested=True)
+
+    def searched_species(self, label: str, smiles: str, successes: tuple = ()) -> ARCSpecies:
+        """A species whose rotor search ran, its rotors given the ``successes`` in order."""
+        spc = ARCSpecies(label=label, smiles=smiles)
+        spc.determine_rotors()
+        for rotor, success in zip(spc.rotors_dict.values(), successes):
+            rotor['success'] = success
+        return spc
+
+    def assert_counts_match_statmech(self, record: dict) -> None:
+        """The counts equal the lengths of the statmech rotor lists of the same record."""
+        rotors, statmech = record['internal_rotors'], record['statmech']
+        self.assertEqual(rotors['succeeded'], len(statmech['torsions']))
+        self.assertEqual(rotors['failed'], len(statmech['rejected_torsions']))
+        self.assertEqual(rotors['not_run'], len(statmech['unresolved_torsions']))
+        self.assertEqual(rotors['identified'], rotors['succeeded'] + rotors['failed'] + rotors['not_run'])
+
+    def test_no_ring_and_no_rotor(self):
+        """Methane: searched, no rotor found"""
+        record = self.record(self.searched_species('CH4', 'C'))
+        self.assertIs(record['is_cyclic'], False)
+        self.assertEqual(record['internal_rotors'],
+                         {'searched': True, 'identified': 0, 'succeeded': 0, 'failed': 0, 'not_run': 0})
+        self.assert_counts_match_statmech(record)
+
+    def test_rotors_with_one_succeeded(self):
+        """Ethanol with one rotor scanned and one without a result"""
+        record = self.record(self.searched_species('ethanol', 'CCO', successes=(True, None)))
+        self.assertIs(record['is_cyclic'], False)
+        self.assertEqual(record['internal_rotors'],
+                         {'searched': True, 'identified': 2, 'succeeded': 1, 'failed': 0, 'not_run': 1})
+        self.assert_counts_match_statmech(record)
+
+    def test_rotors_all_failed(self):
+        """Ethanol with both rotors rejected"""
+        record = self.record(self.searched_species('ethanol', 'CCO', successes=(False, False)))
+        self.assertEqual(record['internal_rotors'],
+                         {'searched': True, 'identified': 2, 'succeeded': 0, 'failed': 2, 'not_run': 0})
+        self.assert_counts_match_statmech(record)
+
+    def test_rotors_found_and_none_run(self):
+        """Ethanol whose rotors were found and never scanned"""
+        record = self.record(self.searched_species('ethanol', 'CCO'))
+        self.assertEqual(record['internal_rotors'],
+                         {'searched': True, 'identified': 2, 'succeeded': 0, 'failed': 0, 'not_run': 2})
+        self.assert_counts_match_statmech(record)
+
+    def test_a_multi_dimensional_rotor_counts_as_one(self):
+        """An ND rotor is one rotors_dict entry, and one torsion"""
+        spc = ARCSpecies(label='ethanol', smiles='CCO', directed_rotors={'brute_force_sp': [['all']]})
+        spc.determine_rotors()
+        self.assertEqual(len(spc.rotors_dict), 1)
+        self.assertEqual(spc.rotors_dict[0]['dimensions'], 2)
+        spc.rotors_dict[0]['success'] = True
+        record = self.record(spc)
+        self.assertEqual(record['internal_rotors'],
+                         {'searched': True, 'identified': 1, 'succeeded': 1, 'failed': 0, 'not_run': 0})
+        self.assertEqual([torsion['dimension'] for torsion in record['statmech']['torsions']], [2])
+
+    def test_a_ring_and_no_rotor(self):
+        """Benzene: a ring, searched, no rotor found"""
+        record = self.record(self.searched_species('benzene', 'c1ccccc1'))
+        self.assertIs(record['is_cyclic'], True)
+        self.assertEqual(record['internal_rotors'],
+                         {'searched': True, 'identified': 0, 'succeeded': 0, 'failed': 0, 'not_run': 0})
+        self.assert_counts_match_statmech(record)
+
+    def test_a_ring_and_rotors(self):
+        """Toluene: a ring and its methyl rotor"""
+        record = self.record(self.searched_species('toluene', 'Cc1ccccc1', successes=(True,)))
+        self.assertIs(record['is_cyclic'], True)
+        self.assertEqual(record['internal_rotors'],
+                         {'searched': True, 'identified': 1, 'succeeded': 1, 'failed': 0, 'not_run': 0})
+        self.assert_counts_match_statmech(record)
+
+    def test_a_monoatomic_species(self):
+        """Argon: searched, no rotor, no statmech block"""
+        record = self.record(self.searched_species('Ar', '[Ar]'))
+        self.assertIs(record['is_cyclic'], False)
+        self.assertEqual(record['internal_rotors'],
+                         {'searched': True, 'identified': 0, 'succeeded': 0, 'failed': 0, 'not_run': 0})
+        self.assertIsNone(record['statmech'])
+
+    def test_a_species_whose_rotor_search_did_not_run(self):
+        """Ethanol never searched: searched is false and every count is null, not 0"""
+        record = self.record(ARCSpecies(label='ethanol', smiles='CCO'))
+        self.assertIs(record['is_cyclic'], False)
+        self.assertEqual(record['internal_rotors'], self.NOT_SEARCHED)
+
+    def test_a_species_without_a_graph(self):
+        """No 2D graph: is_cyclic is null and the search could not run"""
+        spc = ARCSpecies(label='ethanol', smiles='CCO')
+        spc.mol, spc.mol_list = None, None
+        with self.assertLogs('arc', level='ERROR'):
+            spc.determine_rotors()
+        record = self.record(spc, converged=False)
+        self.assertIsNone(record['is_cyclic'])
+        self.assertEqual(record['internal_rotors'], self.NOT_SEARCHED)
+
+    def test_a_species_from_a_restart_dict_without_the_record(self):
+        """A species from a restart dict that predates the record and holds no rotor is not searched"""
+        old = ARCSpecies(label='ethanol', smiles='CCO').as_dict()
+        del old['rotor_search_ran']
+        record = self.record(ARCSpecies(species_dict=old))
+        self.assertIs(record['is_cyclic'], False)
+        self.assertEqual(record['internal_rotors'], self.NOT_SEARCHED)
+
+    def test_an_unconverged_species_states_its_search(self):
+        """The keys do not depend on convergence"""
+        record = self.record(self.searched_species('ethanol', 'CCO', successes=(False,)), converged=False)
+        self.assertIsNone(record['statmech'])
+        self.assertEqual(record['internal_rotors'],
+                         {'searched': True, 'identified': 2, 'succeeded': 0, 'failed': 1, 'not_run': 1})
+
+    def test_a_transition_state_record_has_neither_key(self):
+        """The keys are on species records only"""
+        ts = ARCSpecies(label='TS0', is_ts=True, xyz=ARCSpecies(label='x', smiles='CCO').get_xyz())
+        record = _spc_to_dict(ts, {'TS0': {'convergence': False, 'paths': {}, 'job_types': {}}},
+                              self.project_directory)
+        self.assertNotIn('is_cyclic', record)
+        self.assertNotIn('internal_rotors', record)
+
+
 class TestIrcAndCompositeEssPrograms(unittest.TestCase):
     """Tests for the ``irc`` and ``composite`` keys of ``ess_versions`` and ``ess_software``, and ``composite_*``."""
 
@@ -3055,6 +3396,65 @@ class TestIrcLogLevels(unittest.TestCase):
         late = {'irc': ['f.log', 'r.log']}
         set_recorded_irc_log_level(late, Level(method='b3lyp', basis='6-31g'))
         self.assertEqual([bool(level) for level in late['irc_levels']], [False, True])
+
+
+class TestEssInputOptions(unittest.TestCase):
+    """Tests for the per-record ``ess_input_options`` and the TS-only ``irc_log_input_options``."""
+
+    ROUTE = '#P opt=(calcfc) wb97xd/def2tzvp integral=(grid=ultrafine, Acc2E=12, dkh2) scf=(tight)'
+    ORCA = '!uHF dlpno-ccsd(t) cc-pvtz cc-pvtz/c tightpno tightscf\n!sp\n%scf\nMaxIter 999\nend'
+    IRC_FORWARD = '#P irc=(CalcAll,forward,maxpoints=50,stepsize=7) wb97xd/def2svp'
+    IRC_REVERSE = '#P irc=(CalcAll,reverse,maxpoints=50,stepsize=7) wb97xd/def2svp'
+
+    make_spc = TestSpeciesLevelsAndIrcEndpoints.make_spc
+    entry = TestSpeciesLevelsAndIrcEndpoints.entry
+
+    def test_the_recorded_options_are_exported_beside_ess_software(self):
+        """Every job key is present, a recorded value is exported verbatim, and the key follows ess_software"""
+        result = _spc_to_dict(self.make_spc(), self.entry(input_options={'opt': self.ROUTE, 'sp': self.ORCA}), '/abs')
+        self.assertEqual(result['ess_input_options'],
+                         {'opt': self.ROUTE, 'freq': None, 'sp': self.ORCA, 'composite': None})
+        keys = list(result)
+        self.assertEqual(keys.index('ess_input_options'), keys.index('ess_software') + 1)
+
+    def test_the_options_are_null_where_nothing_was_recorded(self):
+        """An entry without options (an older run or restart), an empty one, or no entry exports all null"""
+        for output_dict in (self.entry(), self.entry(input_options=dict()), self.entry(input_options=None), dict(),
+                            self.entry(input_options={'opt': '', 'freq': ['#P freq']})):
+            with self.subTest(output_dict=output_dict):
+                result = _spc_to_dict(self.make_spc(), output_dict, '/abs')
+                self.assertEqual(result['ess_input_options'],
+                                 {key: None for key in ('opt', 'freq', 'sp', 'composite')})
+
+    def test_irc_options_are_not_a_key_of_ess_input_options(self):
+        """IRC options are stated per log only, so ess_input_options has no irc key on any record"""
+        options = {'opt': self.ROUTE, 'irc': self.IRC_FORWARD}
+        for spc in (self.make_spc('TS0', is_ts=True), self.make_spc()):
+            result = _spc_to_dict(spc, self.entry(spc.label, input_options=options), '/abs')
+            self.assertEqual(list(result['ess_input_options']), ['opt', 'freq', 'sp', 'composite'])
+
+    def test_each_irc_log_keeps_its_own_options_in_lockstep(self):
+        """irc_log_input_options follows irc_logs, padding a log recorded without options with null"""
+        spc = self.make_spc('TS0', is_ts=True)
+        for paths, expected in ((dict(irc=['/abs/f.log', '/abs/r.log'],
+                                      irc_input_options=[self.IRC_FORWARD, self.IRC_REVERSE]),
+                                 [self.IRC_FORWARD, self.IRC_REVERSE]),
+                                (dict(irc=['/abs/f.log', '/abs/r.log'], irc_input_options=[self.IRC_FORWARD]),
+                                 [self.IRC_FORWARD, None]),
+                                (dict(irc=['/abs/f.log']), [None]),
+                                (dict(irc=['/abs/f.log'], irc_input_options=[{'opt': 'x'}]), [None]),
+                                (dict(), [])):
+            with self.subTest(paths=paths):
+                result = _spc_to_dict(spc, {'TS0': {'convergence': True, 'job_types': {}, 'paths': paths}}, '/abs')
+                self.assertEqual(result['irc_log_input_options'], expected)
+        self.assertNotIn('irc_log_input_options', _spc_to_dict(self.make_spc(), {}, '/abs'))
+
+    def test_the_options_are_exported_for_an_unconverged_species(self):
+        """The options are recorded, not read from a log, so they are exported whatever the convergence"""
+        output_dict = {'CH4': {'convergence': False, 'paths': {}, 'job_types': {},
+                               'input_options': {'opt': self.ROUTE}}}
+        result = _spc_to_dict(self.make_spc(), output_dict, '/abs')
+        self.assertEqual(result['ess_input_options']['opt'], self.ROUTE)
 
 
 class TestGsmLevel(unittest.TestCase):
@@ -3222,6 +3622,25 @@ class TestConformerProvenanceExport(unittest.TestCase):
 
     def electronic(self, level):
         return {'kind': 'electronic_kj_mol', 'level': level}
+
+    def test_conformer_input_options_are_exported_in_lockstep(self):
+        """Test the geometry and energy options per conformer, padded, and null for energies that no deck produced"""
+        opt, sp = '#P opt=(calcfc) wb97xd/def2svp', '!uHF dlpno-ccsd(t) cc-pvtz\n!sp'
+        sources = [dict(self.electronic(self.CONF_SP), input_options=sp), self.FF, self.electronic(self.CONF_OPT)]
+        spc = self.make_spc([-1.0, 2.0, None, -3.0], levels=[self.CONF_OPT] * 4, sources=sources)
+        spc.conformer_input_options = [opt, None, opt]
+        result = _spc_to_dict(spc, {'CH4': {'convergence': True, 'paths': {}, 'job_types': {}}}, '/abs')
+        self.assertEqual(result['conformer_input_options'], [opt, None, opt, None])
+        self.assertEqual(result['conformer_energy_input_options'], [sp, None, None, None])
+        no_records = self.make_spc([-1.0, -2.0])
+        del no_records.conformer_input_options
+        result = _spc_to_dict(no_records, {'CH4': {'convergence': True, 'paths': {}, 'job_types': {}}}, '/abs')
+        self.assertEqual(result['conformer_input_options'], [None, None])
+        self.assertEqual(result['conformer_energy_input_options'], [None, None])
+        without = _spc_to_dict(self.make_spc([]), {'CH4': {'convergence': True, 'paths': {}, 'job_types': {}}},
+                               '/abs')
+        self.assertIsNone(without['conformer_input_options'])
+        self.assertIsNone(without['conformer_energy_input_options'])
 
     def test_optimized_conformers_carry_their_level_and_the_electronic_kind(self):
         """Test that all-optimized conformers export each level, kJ/mol as the kind and the shared energy level"""
@@ -3611,7 +4030,7 @@ class TestWriteOutputYml(unittest.TestCase):
         out_path = os.path.join(self.tmp_dir, 'output', 'output.yml')
         self.assertTrue(os.path.isfile(out_path))
         doc = read_yaml_file(out_path)
-        self.assertEqual(doc['schema_version'], '1.3')
+        self.assertEqual(doc['schema_version'], '1.4')
         self.assertEqual(doc['parser_evidence']['path'], 'parser_evidence.json')
         evidence_path = os.path.join(self.tmp_dir, 'output', 'parser_evidence.json')
         self.assertTrue(os.path.isfile(evidence_path))
@@ -4243,7 +4662,7 @@ class TestWriteOutputYml(unittest.TestCase):
         )
         from arc.common import read_yaml_file
         doc = read_yaml_file(os.path.join(self.tmp_dir, 'output', 'output.yml'))
-        self.assertEqual(doc['schema_version'], '1.3')
+        self.assertEqual(doc['schema_version'], '1.4')
         self.assertNotIn('parser_evidence', doc)
 
     @patch('arc.output._compute_point_groups', return_value={})
@@ -5258,17 +5677,9 @@ class TestScanCalculations(unittest.TestCase):
         self.assertEqual(entry['pivot_atoms'], [2, 3])
         self.assertNotIn('source_log', entry)
 
-    def test_get_rejected_torsions_survives_a_directed_scan_failure(self):
-        """A directed-scan-failure-shaped rotor is emitted with its reason, despite no ``source_log``.
-
-        This is D1/(b) from round 4 review: ``Scheduler.check_directed_scan``
-        (``arc/scheduler.py``) deliberately blanks ``scan_path`` to ``''``
-        after a real directed scan fails, while still recording a non-empty
-        ``invalidation_reason`` and an ND (list-of-lists) ``scan``/``pivots``
-        shape. The record looks identical, by ``source_log`` alone, to a
-        rotor that was never scanned -- but the rejection itself, and its
-        reason, must still come through.
-        """
+    def test_get_rejected_torsions_keeps_an_nd_rotor_without_a_log(self):
+        """A rejected ND rotor with an empty ``scan_path`` is emitted with its reason and its list-of-lists
+        indices, and without ``source_log``."""
         spc = MagicMock()
         spc.rotors_dict = {
             0: {

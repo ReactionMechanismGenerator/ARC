@@ -628,6 +628,69 @@ H       0.04768200    1.19305700   -0.88359100
 """
         self.assertEqual(content_multi, job_multi_expected_input_file)
 
+    def test_input_options_of_a_multi_species_deck(self):
+        """Each species of a --Link1-- deck records the route of its own step"""
+        self.job_multi.write_input_file()
+        self.assertEqual(self.job_multi.input_options,
+                         {'spc1': '#P opt=(calcfc) SCRF=(smd, Solvent=water) uwb97xd/def2tzvp   IOp(2/9=2000)',
+                          'spc2': '#P opt=(calcfc) SCRF=(smd, Solvent=water) uwb97xd/def2tzvp   IOp(2/9=2000)',
+                          'ethanol': '#P opt=(calcfc) SCRF=(smd, Solvent=water) wb97xd/def2tzvp   IOp(2/9=2000)'})
+
+    def test_input_options_keep_the_basis_and_ecp_sections_after_the_geometry(self):
+        """A gen or genecp level's basis and ECP sections are recorded after the route, the geometry is not"""
+        gen = 'O 0\ncc-pvtz\n****\nH 0\ncc-pvdz\n****'
+        genecp = 'I 0\nLANL2DZ\n****\nH 0\n6-31G(d)\n****\n\nI 0\nLANL2DZ'
+        cases = (('opt', Level(method='b3lyp', basis='gen', args={'block': {'1': gen}}),
+                  ARCSpecies(label='H2O', smiles='O'),
+                  '#P opt=(calcfc)  guess=mix b3lyp/gen   IOp(2/9=2000)\n\no 0\ncc-pvtz\n****\nh 0\ncc-pvdz\n****'),
+                 ('sp', Level(method='b3lyp', basis='genecp', args={'block': {'1': genecp}}),
+                  ARCSpecies(label='HI', smiles='I', xyz='H 0 0 0\nI 0 0 1.6'),
+                  '#P integral=(grid=ultrafine, Acc2E=12) guess=mix b3lyp/genecp   IOp(2/9=2000)    scf=(direct,tight)'
+                  '\n\ni 0\nlanl2dz\n****\nh 0\n6-31g(d)\n****\n\ni 0\nlanl2dz'))
+        for job_type, level, species, expected in cases:
+            with self.subTest(basis=level.basis):
+                job = GaussianAdapter(execution_type='queue',
+                                      job_type=job_type,
+                                      level=level,
+                                      project='test',
+                                      project_directory=tempfile.mkdtemp(prefix='input_options_gen_',
+                                                                         dir=self.project_directory),
+                                      species=[species],
+                                      testing=True,
+                                      )
+                with open(os.path.join(job.local_path, input_filenames[job.job_adapter]), 'r') as f:
+                    deck = f.read()
+                options = job.input_options[species.label]
+                self.assertEqual(options, expected)
+                self.assertIn('\n\n'.join(expected.split('\n\n')[1:]), deck)
+                self.assertNotIn('%mem', options)
+                self.assertNotIn(species.label, options)
+                self.assertNotIn('0 1', options)
+
+    def test_input_options_are_the_route_as_written(self):
+        """The recorded options are the route of the deck, with ARC's defaults, the level's args and the remedies"""
+        level = Level(method='wb97xd', basis='def2-TZVP', args={'keyword': {'general': 'Int=DKH2'}})
+        for job_type, args in (('freq', None), ('sp', None), ('opt', {'keyword': {'scf': 'scf=(qc)'}})):
+            with self.subTest(job_type=job_type):
+                job = GaussianAdapter(execution_type='queue',
+                                      job_type=job_type,
+                                      level=level,
+                                      args=args,
+                                      project='test',
+                                      project_directory=tempfile.mkdtemp(prefix='input_options_',
+                                                                         dir=self.project_directory),
+                                      species=[ARCSpecies(label='H2O', smiles='O')],
+                                      testing=True,
+                                      )
+                with open(os.path.join(job.local_path, input_filenames[job.job_adapter]), 'r') as f:
+                    route = [line.strip() for line in f.read().splitlines() if line.startswith('#P')][0]
+                options = job.input_options['H2O']
+                self.assertEqual(options, route)
+                self.assertEqual(options.lower().count('int'), 1)
+                self.assertIn('dkh2', options)
+                if args is not None:
+                    self.assertIn('scf=(qc)', options)
+
 
     def test_write_input_file(self):
         """Test writing Gaussian input files"""

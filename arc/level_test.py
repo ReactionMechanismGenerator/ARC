@@ -9,12 +9,20 @@ import os
 import unittest
 import unittest.mock
 
-from arc.common import ARC_PATH, read_yaml_file
 import yaml
 
-from arc.level import (Level, adaptive_levels_as_list, assign_frequency_scale_factor,
-                       get_freq_level_for_composite_method, get_freq_scale_factor_key, level_as_plain_dict,
-                       set_recorded_irc_level, set_recorded_level)
+from arc.common import ARC_PATH, read_yaml_file
+from arc.level import (Level,
+                       adaptive_levels_as_list,
+                       append_irc_log_entry,
+                       assign_frequency_scale_factor,
+                       get_freq_level_for_composite_method,
+                       get_freq_scale_factor_key,
+                       level_as_plain_dict,
+                       set_recorded_irc_level,
+                       set_recorded_irc_log_level,
+                       set_recorded_level,
+                       )
 from arc.settings.settings import default_levels_of_theory as repo_default_levels_of_theory
 
 
@@ -589,6 +597,34 @@ class TestLevelRecordingHelpers(unittest.TestCase):
         stripped = adaptive_levels_as_list(levels, strip=('compatible_ess',))
         self.assertNotIn('compatible_ess', stripped[0]['levels']['opt freq'])
         self.assertIsNone(adaptive_levels_as_list(None))
+
+
+    def test_an_irc_log_entry_stays_in_lockstep_with_the_irc_logs(self):
+        """Each entry lands at the index of its log: stale entries are dropped and missing ones padded"""
+        paths = {'irc': ['f.log']}
+        append_irc_log_entry(paths, 'irc_directions', 'forward')
+        self.assertEqual(paths['irc_directions'], ['forward'])
+        paths['irc'].append('r.log')
+        append_irc_log_entry(paths, 'irc_directions', 'reverse')
+        self.assertEqual(paths['irc_directions'], ['forward', 'reverse'])
+        stale = {'irc': ['f.log', 'r.log'], 'irc_directions': ['forward', 'reverse', 'forward']}
+        append_irc_log_entry(stale, 'irc_directions', 'reverse')
+        self.assertEqual(stale['irc_directions'], ['forward', 'reverse'])
+        late = {'irc': ['f.log', 'r.log']}
+        append_irc_log_entry(late, 'irc_input_options', '#P irc=(calcfc,reverse)')
+        self.assertEqual(late['irc_input_options'], [None, '#P irc=(calcfc,reverse)'])
+        empty = dict()
+        append_irc_log_entry(empty, 'irc_levels', None)
+        self.assertEqual(empty['irc_levels'], [None])
+
+    def test_the_irc_log_level_is_recorded_in_lockstep(self):
+        """set_recorded_irc_log_level appends the plain level of the log just recorded, without the scheme"""
+        paths = {'irc': ['f.log', 'r.log']}
+        set_recorded_irc_log_level(paths, Level(method='b3lyp', basis='6-31g',
+                                                solvation_scheme_level=Level(method='hf', basis='sto-3g')))
+        self.assertIsNone(paths['irc_levels'][0])
+        self.assertEqual(paths['irc_levels'][1]['method'], 'b3lyp')
+        self.assertNotIn('solvation_scheme_level', paths['irc_levels'][1])
 
 
 if __name__ == '__main__':

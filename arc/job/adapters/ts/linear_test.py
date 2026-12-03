@@ -6042,6 +6042,26 @@ H       0.97222065   -1.40727159   -1.00427440"""
         self.assertEqual(rxn._family, 'intra_NO2_ONO_conversion')
         self.assertIsNone(rxn._product_dicts)
 
+    def test_execute_incore_restores_family_selection_after_wider_scan(self):
+        """execute_incore() restores the family selection that the all-family-set retry records."""
+        rxn = _make_korcek_step2_rxn()
+        self.assertEqual(rxn.product_dicts, [])
+        before = (rxn._family, rxn._family_source, rxn._family_tie, rxn._family_candidates, rxn._n_family_candidates)
+        project_directory = tempfile.mkdtemp(prefix='arc_linear_test_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        adapter = LinearAdapter(job_type='tsg',
+                                reactions=[rxn],
+                                testing=True,
+                                project='test',
+                                project_directory=project_directory,
+                                )
+        with patch('arc.job.adapters.ts.linear.interpolate', wraps=interpolate) as wrapped:
+            adapter.execute()
+        self.assertTrue(wrapped.called)
+        self.assertEqual((rxn._family, rxn._family_source, rxn._family_tie, rxn._family_candidates,
+                          rxn._n_family_candidates), before)
+        self.assertEqual(rxn._product_dicts, [])
+
     def test_execute_incore_keeps_the_origin_of_an_inferred_atom_map(self):
         """Test that the adapter restores an inferred atom map, with its origin, after a strategy replaced it."""
         rxn = self._new_ccono_rxn()
@@ -6086,26 +6106,6 @@ H       0.97222065   -1.40727159   -1.00427440"""
         self.assertGreater(len(seen), 0)
         self.assertEqual(rxn._get_atom_map_state(),
                          ([0, 1, 3, 2, 4, 5, 7, 6, 9, 8], 'inferred', 'arc.mapping.driver.map_reaction'))
-
-    def test_execute_incore_restores_family_selection_after_wider_scan(self):
-        """execute_incore() restores the family selection that the all-family-set retry records."""
-        rxn = _make_korcek_step2_rxn()
-        self.assertEqual(rxn.product_dicts, [])
-        before = (rxn._family, rxn._family_source, rxn._family_tie, rxn._family_candidates, rxn._n_family_candidates)
-        project_directory = tempfile.mkdtemp(prefix='arc_linear_test_')
-        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
-        adapter = LinearAdapter(job_type='tsg',
-                                reactions=[rxn],
-                                testing=True,
-                                project='test',
-                                project_directory=project_directory,
-                                )
-        with patch('arc.job.adapters.ts.linear.interpolate', wraps=interpolate) as wrapped:
-            adapter.execute()
-        self.assertTrue(wrapped.called)
-        self.assertEqual((rxn._family, rxn._family_source, rxn._family_tie, rxn._family_candidates,
-                          rxn._n_family_candidates), before)
-        self.assertEqual(rxn._product_dicts, [])
 
     def test_interpolate_addition_symmetric_dissociation(self):
         """Test that a symmetric dissociation (C2H6 <=> CH3 + CH3) is classified as a dissociation."""

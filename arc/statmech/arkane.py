@@ -537,9 +537,9 @@ class ArkaneAdapter(StatmechAdapter, ABC):
             freq_path=self.output_dict[species.label]['paths']['freq'] or self.output_dict[species.label]['paths']['sp'],
             use_hindered_rotors=use_rotors,
             rotors=rotors,
-            bonds=dict(species.bond_corrections or dict()),
             external_symmetry=None if 'external_symmetry' in species.statmech_derived else species.external_symmetry,
             optical_isomers=None if 'optical_isomers' in species.statmech_derived else species.optical_isomers,
+            bonds=dict(species.bond_corrections or dict()),
         )
         with open(file_path, 'w', encoding='utf-8') as f:
             f.write(content)

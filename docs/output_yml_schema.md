@@ -22,7 +22,7 @@ document is a bug in this file.
 
 ```
 output.yml
-├── schema_version: "1.3"
+├── schema_version: "1.4"
 ├── project
 ├── arc_version
 ├── arc_git_commit?
@@ -63,6 +63,7 @@ output.yml
 │       ├── conformers, conformer_energies, conformers_isotopes   (all omitted when none were screened)
 │       ├── conformer_ess_software, conformer_ess_version   (omitted with conformers)
 │       ├── conformer_levels?, conformer_energy_kind?, conformer_energy_level?, conformer_force_field?
+│       ├── conformer_input_options?, conformer_energy_input_options?
 │       ├── sp_energy_hartree?, zpe_hartree?, opt_converged?
 │       ├── coarse_opt_log?, coarse_opt_n_steps?, coarse_opt_final_energy_hartree?
 │       ├── opt_n_steps?, opt_final_energy_hartree?
@@ -105,6 +106,7 @@ output.yml
 │       │   └── correction_type, model, level_of_theory?, matched_arkane_key?,
 │       │       total, components, skipped_components, reference_atom_energies?, parameter_table?
 │       ├── ess_versions?, ess_software?
+│       ├── ess_input_options: {opt?, freq?, sp?, composite?}
 │       ├── levels: {opt?, freq?, sp?, composite?, irc?}
 │       ├── thermo?
 │       │   ├── h298_kj_mol, s298_j_mol_k, tmin_k, tmax_k
@@ -114,31 +116,37 @@ output.yml
 │       │   ├── nasa_low?: {tmin_k, tmax_k, coeffs}
 │       │   └── nasa_high?: {tmin_k, tmax_k, coeffs}
 │       ├── irc_endpoint_of?, irc_endpoint_direction?   (species records only)
+│       ├── is_cyclic?   (species records only)
+│       ├── internal_rotors: {searched, identified?, succeeded?, failed?, not_run?}   (species records only)
 │       └── statmech?
 │           ├── e0_kj_mol?, e0_atom_corrections_applied?, e0_bond_corrections_applied?
 │           ├── arkane_rotors_applied?, arkane_treatment?
-│           ├── spin_multiplicity, optical_isomers
-│           ├── is_linear, external_symmetry, point_group?
+│           ├── spin_multiplicity, optical_isomers, optical_isomers_source?
+│           ├── is_linear, external_symmetry, external_symmetry_source?, point_group?
 │           ├── rigid_rotor_kind, harmonic_frequencies_cm1?
+│           ├── rotor_scans_enabled?
 │           ├── torsions: []
 │           │   └── symmetry_number, treatment?, atom_indices, pivot_atoms,
 │           │       barrier_kj_mol?, source_scan_key?
-│           └── rejected_torsions?: []
-│               └── rotor_index, invalidation_reason, atom_indices, pivot_atoms,
+│           ├── rejected_torsions?: []
+│           │   └── rotor_index, invalidation_reason, atom_indices, pivot_atoms,
+│           │       dimension, source_log?
+│           └── unresolved_torsions: []
+│               └── rotor_index, invalidation_reason?, atom_indices, pivot_atoms,
 │                   dimension, source_log?
 │
 ├── transition_states: []
 │   └── (all species fields, plus:)
 │       ├── chosen_ts_method?, successful_ts_methods?
 │       ├── ts_guesses: []
-│       ├── neb_log?, gsm_log?, irc_logs: [], irc_log_routes: [], irc_log_blocks: [], irc_log_directions: [], irc_log_levels: [], irc_converged?
+│       ├── neb_log?, gsm_log?, irc_logs: [], irc_log_routes: [], irc_log_blocks: [], irc_log_directions: [], irc_log_levels: [], irc_log_input_options: [], irc_converged?
 │       ├── freq_frequencies_cm1_ess_order?, reaction_coordinate_mode_index?, nmd_forced?, neb_succeeded?
 │       ├── ts_checks: {E0?, e_elect?, IRC?, freq?, NMD?, warnings}
 │       ├── irc_participant_mapping?
 │       └── rxn_label
 │
 └── reactions: []
-    └── label, reactant_labels, product_labels, reactant_species_labels?, product_species_labels?, family?, multiplicity, ts_label, reversible?, atom_map?, atom_map_reactant_labels?, atom_map_product_labels?, atom_map_source?, atom_map_method?, ts_atom_map?, ts_atom_map_unavailable_reason?
+    └── label, reactant_labels, product_labels, reactant_species_labels?, product_species_labels?, family?, family_source?, family_candidates?, n_family_candidates?, family_tie?, identity_reaction, multiplicity, ts_label, reversible?, atom_map?, atom_map_reactant_labels?, atom_map_product_labels?, atom_map_source?, atom_map_method?, ts_atom_map?, ts_atom_map_unavailable_reason?
         ├── long_kinetic_description   (omitted when empty)
         ├── ts_adapter_failures: []    (adapter, exception_type, message)
         └── kinetics?
@@ -164,7 +172,7 @@ TS entries share all species fields but add IRC/NEB/method fields and always hav
 
 | Field | Type | Description |
 |---|---|---|
-| `schema_version` | `str` | Output contract version. `1.3` adds, in every record, `levels`, `conformer_levels`, `conformer_energy_kind`, `conformer_energy_level`, `conformer_force_field`, `conformer_ess_software`, `conformer_ess_version`, `composite_log`, `composite_input`, `opt_route`, `freq_route`, `sp_route`, `composite_route`, `composite_step_routes`, `opt_blocks`, `freq_blocks`, `sp_blocks`, `composite_blocks`, `opt_dipole_moment_debye`, `opt_dipole_moment_density`, `freq_polarizability_angstrom3`, `sp_t1_diagnostic`, the isotope lists (`xyz_isotopes`, `conformers_isotopes`, `coarse_opt_input_xyz_isotopes`, `coarse_opt_output_xyz_isotopes`, `opt_input_xyz_isotopes`, a scan sample's `geometry_isotopes`) and a rotor scan's own `ess_software` and `ess_version`; in species records `irc_endpoint_of` and `irc_endpoint_direction`; in TS records `irc_log_levels`, `irc_log_routes`, `irc_log_blocks`, `freq_frequencies_cm1_ess_order`, `reaction_coordinate_mode_index`, `nmd_forced`, `neb_succeeded` and `irc_participant_mapping`; in the header `adaptive_levels`, `scan_level`, `irc_level`, `conformer_opt_level`, `conformer_sp_level`, `ts_guess_level`, `gsm_level`, `rmg_database` and `arc_aec_yml_sha256`, and the `composite`, `irc` and `gsm` keys of `ess_versions` and `ess_software`; in `statmech`, `e0_atom_corrections_applied`, `e0_bond_corrections_applied`, `arkane_rotors_applied` and `arkane_treatment`; in `thermo`, `atom_corrections_applied`, `bond_corrections_applied` and `atom_corrections_level`; in `energy_corrections` records, the bonds a Petersson BAC applied as `components` and the unparametrized ones as `skipped_components`; and in reactions `reversible`, `reactant_species_labels`, `product_species_labels`, `atom_map`, `atom_map_reactant_labels`, `atom_map_product_labels`, `atom_map_source`, `atom_map_method`, `ts_atom_map`, `ts_atom_map_unavailable_reason`, and in `kinetics` `comment`, `ts_validation` and `atom_corrections_applied`. `1.3` changes `statmech.rigid_rotor_kind` (which now also takes `symmetric_top` and `spherical_top`, read from the point group), `statmech.torsions[].treatment` (nullable, read from Arkane's output), `energy_corrections` (a record is kept only where the run behind the exported energy is recorded as having applied it), the `conformer_energies` description (absolute energies, not relative ones), and `neb_level` (exported in runs that use the default TS adapters and have a TS or a reaction). Every new value is `null` when it was not observed, and none is reconstructed from a level of theory. `1.1` adds the optional `parser_evidence` descriptor, adds the always-present `cost_metrics` block, renames the thermo block's `cp_data` to `thermo_points` (widened from Cp-only to Cp/H/S/G per temperature; there is no `cp_data` alias), renames the AEC `parameter_table` to `reference_atom_energies`, adds `imaginary_frequencies_cm1`, the per-correction `matched_arkane_key` and `freq_scale_factor_key`, adds `ess_software` so each `ess_versions` banner can be paired with the program that actually produced it, adds `arkane_version`, read together with `arkane_git_commit` from one install so the run carries an Arkane software identity even where there is no git repository to report a commit from, adds `freq_hessian_method`, whose three tokens are TCKDB's `HessianMethod` vocabulary and record the provenance of the frequency method ARC requested, adds the optional `statmech.rejected_torsions`, adds the TS-only `ts_checks`, adds `kinetics.T0_k` and the constraints' `target_value_units`, adds the thermo block's `standard_state_pressure_pa`, which names the standard state its entropy, free energy and NASA fit belong to, adds the `rotor_scans` block, whose samples carry `angle_degrees` — the **absolute** dihedral measured on each sample's own geometry, never a displacement — and whose `requested_step_size` is signed, so a reversed scan records its direction instead of losing the whole requested grid, and adds the reactions' `ts_adapter_failures`. Emitted from a single constant shared with the evidence sidecar's `output_schema_version`, so the two cannot drift |
+| `schema_version` | `str` | Output contract version. `1.4` adds `is_cyclic` and `internal_rotors` to species records. `1.3` adds, in every record, `levels`, `ess_input_options`, `conformer_input_options`, `conformer_energy_input_options`, `conformer_levels`, `conformer_energy_kind`, `conformer_energy_level`, `conformer_force_field`, `conformer_ess_software`, `conformer_ess_version`, `composite_log`, `composite_input`, `opt_route`, `freq_route`, `sp_route`, `composite_route`, `composite_step_routes`, `opt_blocks`, `freq_blocks`, `sp_blocks`, `composite_blocks`, `opt_dipole_moment_debye`, `opt_dipole_moment_density`, `freq_polarizability_angstrom3`, `sp_t1_diagnostic`, the isotope lists (`xyz_isotopes`, `conformers_isotopes`, `coarse_opt_input_xyz_isotopes`, `coarse_opt_output_xyz_isotopes`, `opt_input_xyz_isotopes`, a scan sample's `geometry_isotopes`) and a rotor scan's own `ess_software` and `ess_version`; in species records `irc_endpoint_of` and `irc_endpoint_direction`; in TS records `irc_log_levels`, `irc_log_input_options`, `irc_log_routes`, `irc_log_blocks`, `freq_frequencies_cm1_ess_order`, `reaction_coordinate_mode_index`, `nmd_forced`, `neb_succeeded` and `irc_participant_mapping`; in the header `adaptive_levels`, `scan_level`, `irc_level`, `conformer_opt_level`, `conformer_sp_level`, `ts_guess_level`, `gsm_level`, `rmg_database` and `arc_aec_yml_sha256`, and the `composite`, `irc` and `gsm` keys of `ess_versions` and `ess_software`; in `statmech`, `e0_atom_corrections_applied`, `e0_bond_corrections_applied`, `arkane_rotors_applied`, `arkane_treatment`, `optical_isomers_source`, `external_symmetry_source`, `rotor_scans_enabled` and `unresolved_torsions`; in `thermo`, `atom_corrections_applied`, `bond_corrections_applied` and `atom_corrections_level`; in `energy_corrections` records, the bonds a Petersson BAC applied as `components` and the unparametrized ones as `skipped_components`; and in reactions `reversible`, `reactant_species_labels`, `product_species_labels`, `atom_map`, `atom_map_reactant_labels`, `atom_map_product_labels`, `atom_map_source`, `atom_map_method`, `ts_atom_map`, `ts_atom_map_unavailable_reason`, and in `kinetics` `comment`, `ts_validation` and `atom_corrections_applied`. `1.3` changes `statmech.rigid_rotor_kind` (which now also takes `symmetric_top` and `spherical_top`, read from the point group), `statmech.torsions[].treatment` (nullable, read from Arkane's output), `energy_corrections` (a record is kept only where the run behind the exported energy is recorded as having applied it), the `conformer_energies` description (absolute energies, not relative ones), `neb_level` (exported in runs that use the default TS adapters and have a TS or a reaction), and makes the reactions' `family_source`, `family_candidates`, `n_family_candidates`, `family_tie`, `identity_reaction` and `ts_adapter_failures` required. Every new value is `null` when it was not observed, and none is reconstructed from a level of theory. `1.1` adds the optional `parser_evidence` descriptor, renames the thermo block's `cp_data` to `thermo_points` (widened from Cp-only to Cp/H/S/G per temperature; there is no `cp_data` alias), renames the AEC `parameter_table` to `reference_atom_energies`, adds `imaginary_frequencies_cm1`, the per-correction `matched_arkane_key` and `freq_scale_factor_key`, adds `ess_software` so each `ess_versions` banner can be paired with the program that actually produced it, adds `arkane_version`, read together with `arkane_git_commit` from one install so the run carries an Arkane software identity even where there is no git repository to report a commit from, adds `freq_hessian_method`, whose three tokens are TCKDB's `HessianMethod` vocabulary and record the provenance of the frequency method ARC requested, adds the optional `statmech.rejected_torsions`, adds the TS-only `ts_checks`, adds `kinetics.T0_k` and the constraints' `target_value_units`, adds the thermo block's `standard_state_pressure_pa`, which names the standard state its entropy, free energy and NASA fit belong to, adds the `rotor_scans` block, whose samples carry `angle_degrees` — the **absolute** dihedral measured on each sample's own geometry, never a displacement — and whose `requested_step_size` is signed, so a reversed scan records its direction instead of losing the whole requested grid, and adds the reactions' `ts_adapter_failures`. Emitted from a single constant shared with the evidence sidecar's `output_schema_version`, so the two cannot drift |
 | `project` | `str` | ARC project name |
 | `arc_version` | `str` | ARC version string |
 | `arc_git_commit` | `str?` | ARC repo HEAD commit hash |
@@ -439,8 +447,8 @@ one-based-index, calculation-DAG, or payload nesting conversion.
 
 `conformers`, `conformer_energies`, `conformers_isotopes`, `conformer_ess_software` and `conformer_ess_version` are **omitted** (absent, not `null`) when ARC
 screened no conformers for the species, so a consumer must use `.get()` rather than
-indexing. `conformer_levels`, `conformer_energy_kind`, `conformer_energy_level` and `conformer_force_field` are always
-present and are `null` in that case.
+indexing. `conformer_levels`, `conformer_energy_kind`, `conformer_energy_level`, `conformer_force_field`,
+`conformer_input_options` and `conformer_energy_input_options` are always present and are `null` in that case.
 
 | Field | Type | Description |
 |---|---|---|
@@ -453,6 +461,8 @@ present and are `null` in that case.
 | `conformer_energy_kind` | `str?` | `"force_field_kcal_mol"` when every energy held in `conformer_energies` is a force-field energy known to be in kcal/mol for the force field and backend that computed it; `"electronic_kj_mol"` when every one is an electronic energy in kJ/mol parsed from an ESS log. `null` when there is no energy, when the list mixes the two kinds (some conformers optimized, others still holding force-field energies), when the origin of an energy was not recorded (older restarts, energies read from a user-supplied conformers file), when an energy is a placeholder that no force field computed (the cheat-sheet, monoatomic and diatomic species), and when the force field's energy unit is not known to be kcal/mol (OpenBabel's UFF and Ghemical energies are kJ/mol) |
 | `conformer_force_field` | `str?` | The force field and backend that produced `conformer_energies`, e.g. `"MMFF94s (rdkit)"`. RDKit falls back from MMFF to UFF when MMFF cannot be set up, and then it reads `"UFF (rdkit)"`. Set when every energy held came from one force field and backend, including one whose unit is not known to be kcal/mol (`conformer_energy_kind` is then `null`). `null` when there is no energy, for electronic energies, for placeholder energies, when the energies came from different force fields or backends, and when it was not recorded (older restarts) |
 | `conformer_energy_level` | `dict?` | The level the electronic energies were computed at: the conformer single-point level when single points overwrote the optimization energies, else the conformer optimization level. `null` unless `conformer_energy_kind` is `"electronic_kj_mol"` and all energies held were computed at one level (so `null` for force-field energies, and when only some conformers got a single point) |
+| `conformer_input_options` | `list[str?]?` | In lockstep with `conformers` (always the same length): the options the conformer optimization job that produced each geometry wrote into its ESS input deck, captured when the job wrote it, in the program's own syntax and with the same exclusions as `ess_input_options` (see [Job Input Options](#job-input-options)). An entry is `null` for a geometry no deck produced (a force-field geometry, including the one kept by a conformer whose optimization failed, or a user-supplied one), where the options were not recorded (a restart written before this key existed, a piped conformer whose worker did not report them), and where the job's adapter records none. A troubleshooting re-run of a conformer states its own options; a conformer single point does not change the entry. The whole key is `null` when the record has no conformers, which includes every transition state |
+| `conformer_energy_input_options` | `list[str?]?` | In lockstep with `conformers`: the options of the job whose electronic energy each `conformer_energies` entry holds, the conformer optimization or, when single points overwrote the energies, that conformer's single point. An entry is `null` for a force-field energy, a conformer without an energy, and where the options were not recorded or the adapter records none. The whole key is `null` when the record has no conformers |
 
 ### Energies
 
@@ -509,6 +519,7 @@ All paths are relative to the project directory.
 | `composite_input` | `str?` | Composite-method input deck, a sibling of `composite_log` named for the program the log identifies; `null` when the deck is not on disk |
 | `ess_versions` | `dict?` | ESS version banners, keyed by job type (`{'opt'|'freq'|'sp'|'composite'|'neb'|'irc'|'gsm': banner_str, ...}`). Each value is the **full banner** as the program printed it (e.g. `'Gaussian 16, Revision C.01'`, `'ORCA 6.0.0'`), not a bare version number — nothing trims it. A job type is absent when its log is missing or its banner could not be parsed; `irc` covers every recorded IRC log and is present only when they all state the same banner; `gsm` is the xtb banner of a TS's archived GSM node outputs, present only when they all state the same one; the whole field is `null` for a non-converged species or when nothing could be parsed |
 | `ess_software` | `dict?` | The ESS that produced each log, keyed by the same job types and read from the same log files (`{'opt': 'gaussian', 'sp': 'orca', ...}`). Values are ARC's lowercase ESS names. Pair `ess_versions[job]` with `ess_software[job]` — a run may use different programs for different job types, so the level of theory's declared software is not a safe stand-in. The key set is a **superset** of `ess_versions`': a log whose ESS is identified but whose banner cannot be parsed appears here only, `irc` is present only when every recorded IRC log was identified as the same program, and `gsm` (`xtb`) only when every archived GSM node output was. `null` under the same conditions as `ess_versions` |
+| `ess_input_options` | `dict` | The options each job wrote into its ESS input deck, keyed like `levels` without `irc` (`{opt, freq, sp, composite}`, all four always present), in the program's own syntax (see [Job Input Options](#job-input-options)); a TS states its IRC jobs' options per log in `irc_log_input_options`. Unlike `ess_software`, it is recorded, not read from the log, and is not gated on convergence |
 
 Each input deck sits in the same directory as its log, under the ESS-specific
 filename from `settings['input_filenames']`. Software with no entry in that map
@@ -536,6 +547,54 @@ Gaussian reports the first route section of the file, so a `--Link1--` file yiel
 
 `opt_blocks`, `freq_blocks`, `sp_blocks`, `composite_blocks` and `irc_log_blocks` hold the `%` blocks (`%rel`, `%mdci`, `%method`, `%scf`, `%basis`, `%geom`, ...) of the input an Orca log echoes, verbatim, beside the `*_route` fields, which hold only the `!` keyword lines. They are read from the **log's echoed input** only (the `| n>` lines; never the input deck beside it, never `job.args` or a level of theory) and are not interpreted: no qualifier is derived from them. ORCA defaults (RI-J or RIJCOSX, frozen core, the DFT grid, NormalPNO, ...) appear in neither a `*_route` nor a `*_blocks` field, so the absence of a keyword is not the absence of the approximation; defaults are resolved with the job's ESS version. A block starts at a line beginning with `%` and holds every following line up to the next line beginning with `%`, `!`, `*` or `$`, so nested sub-blocks and their `end` lines are kept. Lines are stripped of surrounding whitespace and `#` comments are kept as written; blocks are joined by newlines in the order echoed. With `$new_job` the blocks of all steps are concatenated. The coordinate input (`* xyz`, `* int`, `* gzmt`, matched case-insensitively, and `%coords`) is excluded. The value is `null` for a species that did not converge, for any program other than Orca (Gaussian included, whose `Link0` and `Link1` lines are not blocks), when the log is missing, and when the log echoes no `%` block. Orca has no composite steps, so there is no step-level counterpart of `composite_step_routes`. The existing `*_route` fields are unchanged.
 
+### Job Input Options
+
+`ess_input_options` states, per job, the options as they were written to the job's input deck. ARC captures
+them **when the job writes its input file**, from the text it rendered, so they include the options ARC adds
+by default (an integration grid, a PNO threshold, SCF settings), the options of the level's `args`, and a
+troubleshooting job's remedies, and need no knowledge of which adapter added which option. They are never rebuilt
+from a level of theory or from `job.args`. They are recorded per job, not per level: a troubleshooting re-run at
+the same level that wrote different options states its own. Where `*_route` and `*_blocks` (above) are read from
+the log after the job ran, these are the input ARC wrote for the program, so a consumer can read them for programs
+whose logs do not echo their input.
+
+The keys are `opt`, `freq`, `sp` and `composite`: the jobs that wrote `opt_log`, `freq_log` and `sp_log`, and the
+composite job. When `sp_energy_hartree` is read from the optimization log, `sp` repeats `opt`, and when it is read
+from the composite log, `sp` repeats `composite`. A `freq_log` that is the composite log states the composite job's
+options (the deck that produced it), although `levels.freq` is then `null`. A TS's IRC jobs are stated per log, in
+`irc_log_input_options`: the forward and reverse jobs differ at least in their direction keyword, so there is no
+single value for the pair.
+
+Each value is a string. **Memory and parallelism settings are left out for every program**: Gaussian's Link 0
+lines (`%mem`, `%nprocshared`, and with them `%chk`), ORCA's `%maxcore` and `%pal` blocks and `PALn` keywords,
+Q-Chem's `MEM_TOTAL`, `MEM_STATIC`, `CC_MEMORY`, `THREADS` and `NTHREADS`, Molpro's `memory` card, CFour's
+`MEMORY_SIZE` and `MEM_UNIT`, TeraChem's `gpumem` and `gpus`, and xTB's `--parallel` and `-P` (with a thread count
+that follows). Every line is stripped of surrounding whitespace and blank lines are dropped, except the single empty
+line that separates Gaussian input sections; nothing else is changed. The shape depends on the program:
+
+| Program | Value |
+|---|---|
+| Gaussian | The route section (from the `#` line to the blank line that ends it) on one line, its lines joined by single spaces and its spacing otherwise kept as written, then every input section after the molecule specification, each preceded by an empty line: ModRedundant and scan lines, a `gen` or `genecp` basis set and its ECP, `scrf=read` parameters, and any other block. The title section and the molecule specification (charge, multiplicity and coordinates) are not included; with `geom=allcheck` the deck has neither. A multi-species `--Link1--` deck states each species' own step. Example, an opt at `b3lyp/gen` whose level carries a basis block, one entry per line: `#P opt=(calcfc)  guess=mix b3lyp/gen   IOp(2/9=2000)` / (empty) / `o 0` / `cc-pvtz` / `****` / `h 0` / `cc-pvdz` / `****` |
+| ORCA | The `!` keyword lines, `$` lines (`$new_job`) and `%` blocks, one input line per line, in input order. A `%` block runs to the next line beginning with `%`, `!`, `*` or `$`. The coordinate input (`* xyz`, `* int`, `* gzmt`, `* xyzfile`, `%coords`) is not included. Example, a DLPNO-CCSD(T) sp with level args `TightPNO`, one entry per line: `!rHF dlpno-ccsd(t) cc-pvtz cc-pvtz/c tightpno tightscf` / `!sp` / `%scf` / `MaxIter 999` / `end` |
+| Q-Chem | Every line except the `$molecule` section, so `$rem ... $end` and any further section (`$scan`, `$opt`, `$smx`, a second job after `@@@`). Example, one entry per line: `$rem` / `JOBTYPE       opt` / `METHOD        wb97x-d` / `UNRESTRICTED  False` / `BASIS         def2-tzvp` / `$end` |
+| Molpro | Every command except the `***` title line, the `geometry={...}` block and the `---` end line. Example, one entry per line: `gprint,orbitals;` / `basis=cc-pvtz-f12` / `int;` / `{hf;` / `maxit,999;` / `wf,spin=0,charge=0;` / `}` / `ccsd(t)-f12;` |
+| CFour | The `*CFOUR(...)` keyword list and every line after it in the `ZMAT`. Example, one entry per line: `*CFOUR(CALC=ccsd(t),BASIS=cc-pvtz,CHARGE=0,MULTIPLICITY=1` / `)` |
+| TeraChem | Every directive except comments, the lone `end` line, and the file directives `chkfile`, `jobname`, `coordinates` and `scrdir`; sections written after `end` are included. Example, one entry per line: `run minimize` / `new_minimizer yes` / `charge 0` / `spinmult 1` / `basis def2-tzvp` / `method rwb97x-d3` / `dispersion d3` / `dftgrid 1` |
+| xTB | The command-line arguments that follow the geometry file, up to the output redirection, then the lines of the detailed input file (`$constrain`, `$scan`, `$opt` blocks) when one was written. Example: `--opt tight --gfn2 --uhf 0 --chrg 0` |
+
+A value is `null` where no such job ran; where the job wrote no input deck or its adapter records no options: Psi4
+(whose adapter writes no input), PySCF, ASE, TorchANI, OpenBabel and the mock adapter (which write a YAML file for
+ARC's own script rather than a program input), an xTB TS optimization (run in-core through Sella), and a job array;
+and where the options were not recorded: a run written before this field existed, or a job restored from a
+`restart.yml` written before its options were recorded. Pipe-mode tasks state the options their worker captured
+when it wrote the deck, which it stores in the attempt's `result.json`. Conformer jobs are stated per conformer, in
+`conformer_input_options` and `conformer_energy_input_options` (see [Screened Conformers](#screened-conformers)).
+
+| Field | Type | Description |
+|---|---|---|
+| `ess_input_options` | `dict` | `{opt, freq, sp, composite}`, each the options string described above or `null`. Present on every species and TS record with all four keys |
+| `irc_log_input_options` | `list[str?]` | Transition states only: the options of the IRC job behind each log, in lockstep with `irc_logs`; `null` for a log whose options were not recorded |
+
 ### Parsed Molecular Properties
 
 `sp_t1_diagnostic` is whatever ARC's parser reads from the exported sp log, the T1 diagnostic that log prints for its correlated method; the dipole moment and polarizability are read from the exported Gaussian logs and are `null` for any other program. All are `null` for a species that did not converge and when the log prints no value. No rotational constants are exported: ARC has no parser for them (Arkane computes them from the geometry and ARC reads only its symmetry numbers from its output).
@@ -554,6 +613,31 @@ Gaussian reports the first route section of the file, so a `--Link1--` file yiel
 | `levels` | `dict` | The level of theory (requested, not observed) of the job whose log the record exports: `{opt, freq, sp, composite, irc}`. Present on every species and TS record with all five keys; each value is a level dict or `null`. `opt`, `freq` and `sp` are the levels of the jobs that wrote `opt_log`, `freq_log` and `sp_log` (where the single-point energy is read from the optimization log, `sp` repeats `opt`; for a composite method `sp` repeats `composite`, since the energy is read from the composite log), `composite` is the composite job's level, and `irc` is the level of a TS's IRC jobs. Each is captured from the job when the scheduler recorded its log path, so it is the level that job actually ran at under `adaptive_levels`, a reaction-wide override or troubleshooting, and never a recomputation from the run settings. `null` means the level was not recorded: no such job ran, or the run or restart predates level recording. `irc` is `null` on every record that is not a TS, and on a TS whose forward and reverse IRC jobs ran at different levels. A level dict here carries no `software`, which is only a deduction; `ess_software` states the program of the opt, freq and sp logs, and the programs of composite, IRC and conformer jobs are not stated. When the single point is not requested, `sp_energy_hartree` is read from the optimization log and pairs with `levels.opt`; `sp_log` and `levels.sp` are then `null`. For a composite job the log also holds the frequencies of the composite method's own geometry level, which the composite level does not name, so `freq` is `null` and a `freq_log` that is the composite log pairs with `levels.composite`. A monoatomic species has no opt job, so its `opt` is `null` although its single-point log is also its `opt_log`. The scheme level of a `solvation_scheme_level` is not recorded. |
 | `irc_endpoint_of` | `str?` | **Species records only** (absent on transition states). The label of the TS whose IRC produced this species, for an IRC endpoint species (labeled `IRC_<ts label>_<n>`, optimized from an end of the IRC path); `null` for every ordinary species. An endpoint is the geometry the IRC reached, not a well ARC was asked about, so a consumer that treats species records as wells should skip a record where this is not `null`. The TS record lists no endpoints; its own `irc_logs` are the IRC logs. |
 | `irc_endpoint_direction` | `str?` | **Species records only.** `"forward"` or `"reverse"`: the direction of the IRC job whose log produced this endpoint. `null` for an ordinary species and for an endpoint whose direction was not recorded. The `<n>` in the label is the order in which the IRC jobs finished, not the direction. `forward` and `reverse` name the sign of the IRC job's transition vector in the ESS and carry no reactant or product meaning. |
+| `is_cyclic` | `bool?` | **Species records only.** Whether ARC's 2D graph of the species (`ARCSpecies.mol`) has at least one ring. `true`: it has a ring. `false`: it has none. `null`: ARC holds no graph for the species. Never read from the SMILES or the geometry. |
+| `internal_rotors` | `dict` | **Species records only.** The outcome of ARC's rotor search, present on every species record, monoatomic and unconverged ones included: `{searched, identified, succeeded, failed, not_run}`. See [Internal Rotors](#internal-rotors). |
+
+### Internal Rotors
+
+`internal_rotors` states whether ARC searched the species' 2D graph for
+internal rotors and what became of the rotors it found. Read it with
+`statmech.torsions`, `statmech.rejected_torsions` and
+`statmech.unresolved_torsions`, which list the rotors themselves.
+
+| Field | Type | Description |
+|---|---|---|
+| `searched` | `bool` | Whether ARC's rotor search ran over the species' 2D graph. `true`: it ran, and the counts below are its result. `false`: no such search is recorded for the species, and the counts are `null`. A species restored from a restart file that predates this record is `true` when the file holds rotors for it and `false` otherwise. |
+| `identified` | `int?` | The number of rotors the search found; `0` when it found none. A multi-dimensional rotor counts as one. `null` when `searched` is `false`. |
+| `succeeded` | `int?` | The number of those rotors whose scan succeeded, the rotors `statmech.torsions` lists. `null` when `searched` is `false`. |
+| `failed` | `int?` | The number of those rotors ARC rejected, the rotors `statmech.rejected_torsions` lists. `null` when `searched` is `false`. |
+| `not_run` | `int?` | The number of those rotors without a result: not scanned, still being troubleshot, or scanned without a recorded success, the rotors `statmech.unresolved_torsions` lists. `null` when `searched` is `false`. |
+
+When `searched` is `true` and every rotor's `success` is `true`, `false` or
+`null`, the only values ARC sets, `identified` equals
+`succeeded + failed + not_run`. When `searched` is `false`, all four counts are
+`null`, so `identified: 0` always means ARC searched and found no rotor. The counts are
+given whether or not the species converged; when `searched` is `true` and
+`statmech` is present, `succeeded`, `failed` and `not_run` equal the lengths of
+its `torsions`, `rejected_torsions` and `unresolved_torsions`.
 
 ### Held-Fixed Constraints
 
@@ -1019,14 +1103,18 @@ One entry per parsed scan point, in the order the ESS reported them.
 | `arkane_rotors_applied` | `int?` | The number of rotor modes (`HinderedRotor`, `FreeRotor`, `HinderedRotor2D`, `HinderedRotorClassicalND`, and `Mode`, which is how Arkane writes a multi-dimensional rotor) in the `conformer(modes=[...])` block of the `output.py` of the last Arkane run that wrote this species' conformer block, parsed before the statmech directory is reused. It counts modes, not torsional degrees of freedom. The kinetics run overwrites the modes of the wells it declares, not their E0. Arkane drops every rotor, and treats the species as a rigid rotor and harmonic oscillator, when the frequency log has no force-constant matrix, so it is `0` where ARC found rotors, and it can be lower than `len(torsions)`. `null` when that output was not parsed |
 | `arkane_treatment` | `str?` | The treatment Arkane applied, as TCKDB's `StatmechTreatmentKind`, derived from the rotor modes of that block: `"rrho"` with no rotor mode, `"rrho_1d"` when every rotor mode is a `HinderedRotor` or `FreeRotor`, `"rrho_nd"` when every one is a `HinderedRotor2D` or `HinderedRotorClassicalND`, `"rrho_1d_nd"` when both kinds are present. `null` when the output was not parsed, and when any rotor mode is of unknown kind (a `Mode` entry, which is what a multi-dimensional rotor is written as). `null` `arkane_rotors_applied` implies `null` here, `"rrho"` implies `0` rotors, and any rotor treatment implies at least `1` |
 | `spin_multiplicity` | `int?` | Spin multiplicity |
-| `optical_isomers` | `int?` | Number of optical isomers |
+| `optical_isomers` | `int?` | Number of optical isomers, given by the user or adopted from Arkane (see `optical_isomers_source`) |
+| `optical_isomers_source` | `str?` | Where `optical_isomers` came from. `"user"`: the value was given in the input or read from a restart file; a restart file written by an ARC version that records `statmech_derived` holds only user-given values. ARC writes it to every Arkane species file it generates for the species, and generates none for a species loaded from an Arkane YAML file (`yml_path`). It does **not** guarantee that Arkane computed with this value: the only case in which Arkane uses another value is a `yml_path` species, whose value Arkane takes from its YAML file. ARC then logs a warning and keeps the user's value; the value Arkane used is not recorded, so `output.yml` cannot state it. `"derived"`: the user gave no value and it was adopted from Arkane (`ARCSpecies.statmech_derived`), from the `output.py` of the last Arkane run that reported it or from the Arkane YAML file of a `yml_path` species. `null` exactly when `optical_isomers` is `null` |
 | `is_linear` | `bool?` | Whether the molecule is linear |
-| `external_symmetry` | `int?` | External symmetry number |
+| `external_symmetry` | `int?` | External symmetry number (not including rotor symmetries), given by the user or adopted from Arkane (see `external_symmetry_source`) |
+| `external_symmetry_source` | `str?` | Where `external_symmetry` came from. `"user"`: the value was given in the input or read from a restart file; a restart file written by an ARC version that records `statmech_derived` holds only user-given values. ARC writes it to every Arkane species file it generates for the species, and generates none for a species loaded from an Arkane YAML file (`yml_path`). It does **not** guarantee that Arkane computed with this value: Arkane uses another value for a `yml_path` species, whose value it takes from its YAML file, and for a log whose reader builds no external rotor (a TeraChem log), for which Arkane adds one with the symmetry number it determines from the geometry. ARC then logs a warning and keeps the user's value; the value Arkane used is not recorded, so `output.yml` cannot state it. `"derived"`: the user gave no value and it was adopted from Arkane (`ARCSpecies.statmech_derived`), from the `output.py` of the last Arkane run that reported it or from the Arkane YAML file of a `yml_path` species. `null` exactly when `external_symmetry` is `null` |
 | `point_group` | `str?` | Point group (e.g. `C2v`) |
 | `rigid_rotor_kind` | `str?` | The rigid-rotor kind, read from the exported `point_group` alone; no moment of inertia is computed and no tolerance is used. `"atom"` for a single atom (never reached: `statmech` is `null` for monoatomic species). `"linear"` for C∞v and D∞h. `"spherical_top"` for the cubic groups T, Td, Th, O, Oh, I and Ih, whose rotations transform as a triply degenerate representation so the inertia tensor is isotropic. `"symmetric_top"` for any other group with a proper C_n axis of n >= 3 (C_n, C_nv, C_nh, D_n, D_nh, D_nd with n >= 3), which equates the two moments perpendicular to it, and for D2d and S_n with even n >= 4 (S4, S6, S8, ...), because an improper rotation S_n(θ) is the inversion times the proper rotation C(θ+π), and the inversion acts trivially on the inertia tensor, so S_n acts on it as the rotation by 2π/n + π, which has order 3 or more for every even n >= 4 (S4 acts as C4³, order 4; S6 as C3⁻¹, order 3), although D2d and S_n have no proper axis above C2 (allene is a prolate symmetric top). `"asymmetric_top"` for C1, Cs, Ci, C2, C2v, C2h, D2 and D2h, where nothing forces two moments to agree. Benzene (D6h) and NH3 (C3v) are symmetric tops, CH4 (Td) and SF6 (Oh) spherical tops, H2O (C2v) an asymmetric top, CO2 (D∞h) linear. The kind is symmetry-enforced: an accidental equality of moments is not stated. `null` when `point_group` is `null` or not one of the groups above, and when the species carries non-default isotopes, because the point group is that of the geometry without isotopic labels and does not apply to a labelled one. The builder has an `"atom"` branch, but `statmech` is `null` for monoatomic species, so it never reaches `output.yml`. A geometric label only: Arkane treats every non-linear species as a `NonlinearRotor` |
 | `harmonic_frequencies_cm1` | `list[float]?` | Harmonic frequencies (cm-1) as parsed from the ESS, **unscaled** — `freq_scale_factor` has *not* been applied, although it has been applied to `statmech.e0_kj_mol`, so recomputing ZPE from this list will not reproduce `e0_kj_mol` unless you scale first. For TSs **every** negative (imaginary) frequency is dropped, not only the reaction mode — a TS that legitimately carries additional small imaginary modes (which `check_imaginary_frequencies` permits) loses those too, so the list can be shorter than the species' true mode count. Non-TS species are not filtered at all |
+| `rotor_scans_enabled` | `bool?` | Whether rotor scans were enabled for this species or TS: the run requested them (`job_types['rotors']`) and the species was not excluded. `false` when the run did not request rotor scans, when the species was loaded from an Arkane YAML file (`yml_path`; ARC runs no job for it), when its `rotors_dict` is `None` (the marker for a species that spawns no rotor scans, set on the fragments a BDE calculation creates and kept through a restart), and for an IRC endpoint species (a non-TS species with an `irc_label`). `true` otherwise, including when the rotor search found no rotatable bond (all three lists below empty). `true` does not mean that any scan ran: a rotor that was never scanned is in `unresolved_torsions`, and a species without a 2D graph has no rotor search at all. A `false` species can still list `unresolved_torsions`, for instance an IRC endpoint restored from a restart file, whose rotors are determined but never scanned. `null` when the writer was not told the run's `job_types['rotors']`, and when `job_types['rotors']` was given as `null`. Read from the run's job types when `output.yml` is written, so a run restarted with a different `job_types['rotors']` states the final one. Monoatomic species have no `statmech` block |
 | `torsions` | `list` | Internal rotation data (see below) |
 | `rejected_torsions` | `list` | Rotors ARC evaluated and rejected (see below). **Optional in the schema** — not in `statmech`'s `required` list — unlike every other field in this table. This version of the writer always emits it (`[]` when there is nothing to report, never omitted), but a consumer reading documents from other producers, or from before this key existed, must tolerate its absence rather than assuming `[]` |
+| `unresolved_torsions` | `list` | Rotors whose `success` is `None`, which Arkane treats as harmonic modes (see below). For the `success` values ARC writes (`True`, `False`, and `None` or absent), `torsions`, `rejected_torsions` and `unresolved_torsions` together hold every `rotors_dict` entry exactly once. A rotor whose `success` is any other value, such as `1` or `'True'` from a hand-edited `restart.yml`, is in none of the three lists, although Arkane, which includes every rotor whose `success` is truthy, may treat it as a hindered rotor |
 
 **`torsions`** entries (only successful rotors):
 
@@ -1044,9 +1132,11 @@ One entry per parsed scan point, in the order the ESS reported them.
 
 A rotor's `success` field is three-state: `None` means pending — not yet
 started, mid-troubleshooting, or scanning against a previous/lower
-conformer — and is *not* a rejection, so pending rotors are simply **absent**
-from `rejected_torsions`, the same way they are absent from `torsions`
-today; there is no separate "was this rotor attempted" signal. `False` means
+conformer — and is *not* a rejection, so pending rotors are **absent**
+from `rejected_torsions`, the same way they are absent from `torsions`;
+they are listed in `unresolved_torsions` (see below), and
+`rotor_scans_enabled` states whether the species was in scope for rotor
+scans at all. `False` means
 ARC genuinely rejected the rotor, either after convergence invalidated it or
 because it determined the coordinate isn't a torsion at all. Only
 `success is False` rotors appear here.
@@ -1062,20 +1152,16 @@ that presence of `source_log` meant "we scanned this rotor and rejected the
 result" and absence meant "this coordinate was never treated as a torsion."
 That claim is false: `source_log` is populated only when
 [`_resolve_scan_path`](../arc/output.py) finds the file *actually present on
-disk* at write time, and there are several reachable ways for a genuinely
-scanned, genuinely rejected rotor to have no surviving log:
+disk* at write time, and a rejected rotor can have no surviving log whether
+or not it was scanned:
 
 - A restart-restored rejected rotor's stale relative `scan_path` is only
   repaired for rotors where `success` is truthy (see `arc/main.py`), so a
   rejected rotor's path routinely fails the on-disk check even though the
   rotor was scanned.
-- A failed directed scan has its `scan_path` deliberately blanked to `''`
-  while still recording a real, non-empty `invalidation_reason` (see
-  `Scheduler.check_directed_scan` in `arc/scheduler.py`) — the scan ran and
-  failed, but the record looks identical to "never scanned."
 - A TS reaction-zone pivot exclusion (see `arc/checks/ts.py`) sets
   `success = False` for a policy reason, typically before any scan is
-  attempted at all — a different kind of rejection than either of the above.
+  attempted at all — a different kind of rejection than the one above.
 
 ARC's `rotors_dict` does not currently distinguish these rejection stages
 from a genuine "not a torsion" determination. `invalidation_reason` is the
@@ -1091,6 +1177,32 @@ substitute.
 | `pivot_atoms` | `list[int]?` | 2-atom rotation axis (1-indexed). For an ND rotor this is a **list of pairs**, one per dimension. `null` when `rotors_dict` has no `pivots` entry for this rotor |
 | `dimension` | `int` | Rotor dimensionality, exactly as the successful torsion shape's `dimension`. `1` for an ordinary 1D rotor; higher for an ND directed rotor |
 | `source_log` | `str?` | The rejected rotor's scan log path, relative to the project directory, recorded directly from `rotors_dict`'s `scan_path` rather than via a `rotor_scans` key, since this rotor has no `rotor_scans` record. A log that lies outside the project directory is not part of the export and yields no path at all (same treatment `rotor_scans[].source_log` gets), so this field is absent for it too. **Omitted** (never `null`) when `rotors_dict` records no on-disk scan for this rotor at write time. See the note above: absence does not mean the rotor was never a torsion |
+
+**`unresolved_torsions`** entries (`rotors_dict` entries whose `success` is `None`):
+
+ARC's Arkane input includes a rotor only when its `success` is truthy, so
+each of these rotors is a harmonic mode in the exported thermo, the same as a
+rejected one. `success` stays `None` for a rotor that was never scanned (scans
+not yet started when the run ended, or a rotor added to `restart.yml` by
+hand), a rotor whose scan the quality check flagged and sent to
+troubleshooting, a rotor reset because a lower conformer was found, a scan job
+that failed at the ESS level and was not recovered, a rejected rotor whose
+scan log was found missing and is being scanned again, a multi-dimensional
+ESS scan that finished, whose result `Scheduler.check_scan_job` does not
+evaluate (one that ended with an `Internal coordinate error` is set to
+`False` and is in `rejected_torsions`), and a brute-force or continuous
+directed-scan rotor (`directed_scan_type` other than `ess`): no evaluation of
+a directed scan sets `success`, since `Scheduler.check_directed_scan`, the
+only code that would, is never called.
+
+| Field | Type | Description |
+|---|---|---|
+| `rotor_index` | `int` | The rotor's key in `rotors_dict` |
+| `invalidation_reason` | `str` | The reason ARC recorded for the rotor, verbatim. **Present only when non-empty**: a rotor sent to troubleshooting keeps the reason the quality check gave, and a rejected rotor reset to `None` because its log is missing keeps its rejection reason. Accumulated with `+=`, so it may hold more than one reason |
+| `atom_indices` | `list[int]?` | As in `rejected_torsions` |
+| `pivot_atoms` | `list[int]?` | As in `rejected_torsions` |
+| `dimension` | `int` | As in `rejected_torsions` |
+| `source_log` | `str?` | The scan log path recorded for the rotor, relative to the project directory, when it is found on disk inside it at write time; for a rotor being troubleshot it is the log of the previous scan. **Omitted** (never `null`) otherwise |
 
 ---
 
@@ -1113,6 +1225,7 @@ substitute.
 | `irc_log_routes` | `list[str?]` | The keyword line each IRC job ran with, in lockstep with `irc_logs` (see Effective ESS Keywords) |
 | `irc_log_blocks` | `list[str?]` | The `%` input blocks each Orca IRC job ran with, in lockstep with `irc_logs` (see Effective ESS Keywords) |
 | `irc_log_directions` | `list[str?]` | Which branch of the reaction path each log traversed, in lockstep with `irc_logs`. A closed vocabulary — `"forward"`, `"reverse"`, or `null` when ARC recorded no direction for that log — because this is the one field where a wrong value silently swaps reactant and product |
+| `irc_log_input_options` | `list[str?]` | The options the IRC job that produced each log wrote into its input deck, in lockstep with `irc_logs` (see [Job Input Options](#job-input-options)). `null` for a log whose options were not recorded. This is the only place IRC options are stated: the two logs of a pair differ at least in their direction keyword |
 | `irc_log_levels` | `list[dict?]` | The level of the IRC job that produced each log, in lockstep with `irc_logs` (`job.level`, as recorded when the IRC path was stored; a level dict without `software`, since `ess_software.irc` is the observed program). `null` for a log whose job level was not recorded (an older run or restart). `levels.irc` is `null` when the two logs ran at different levels; this field keeps each log's own level |
 | `freq_frequencies_cm1_ess_order` | `list[float]?` | Every frequency (cm-1) of the frequency job as printed by the ESS (ascending for Gaussian, ORCA and Q-Chem), the imaginary modes (negative) in place. `imaginary_frequencies_cm1` is re-sorted most-negative first and `statmech.harmonic_frequencies_cm1` drops the imaginary modes, so this is the only list that keeps each mode's position. `null` when the frequencies were not recorded and for a TS that did not converge. Transition states only |
 | `reaction_coordinate_mode_index` | `int?` | The 1-based index, into `freq_frequencies_cm1_ess_order`, of the mode the normal mode displacement check validated as the reaction coordinate. `null` unless `ts_checks.NMD` is `true` and the check genuinely passed (a failed check that `skip_nmd` forced to pass leaves it `null`), and unless the check's record holds the position of the mode it analysed within the frequencies it parsed from an output file, the number of modes it indexed equals the length of this list, the output file it parsed is the exported `freq_log`, and the frequency at that position is imaginary. The parsed list is not always the listed one (Gaussian's displacement parser concatenates every frequency block, and a composite log yields a prefix), which is why both are checked; a record without the number of modes or the file (an older restart) gives `null`. Transition states only |
@@ -1154,6 +1267,11 @@ all `null` has not been shown to be wrong, only left unvalidated.
 | `reactant_species_labels` | `list[str]?` | The reactant species with **one entry per occurrence**, in the order of `ARCReaction.get_reactants_and_products` (`["HO2", "HO2"]`). `null` when the reaction holds no reactant species objects (a reaction restored or built from labels alone, e.g. a restart file written before reactions carried their species), because the occurrences are counted from those objects and are not reconstructed from the label; `reactant_labels` still states the labels. When `atom_map` is not `null` it equals `atom_map_reactant_labels` |
 | `product_species_labels` | `list[str]?` | The same for the products, `null` under the same condition. When `atom_map` is not `null` it equals `atom_map_product_labels` |
 | `family` | `str?` | Reaction family |
+| `family_source` | `str?` | How `family` was chosen: `"rule"` (ARC ranked the matched families), `"input"` (set by the user) or `"restart_legacy"` (kept from a restart file written before this key existed). `null` when no family was found or its source was not recorded |
+| `family_candidates` | `list[dict]?` | Every family that matched after the direction gate, each as `{family, dropped_by}`, where `dropped_by` names the gate that dropped it or is `null` for a family that was kept. `null` when the matched families could not be determined |
+| `n_family_candidates` | `int?` | The number of matched families left after the direction and radical gates. `null` when the matched families could not be determined |
+| `family_tie` | `dict?` | Set when the chosen family came from an overlap tie the most specific family rule does not decide: `{families, searched, not_searched}`. The rate is then for the `searched` channel only. `null` when there was no such tie |
+| `identity_reaction` | `bool` | Whether the reactants and the products are the same species. The IRC end points then do not discriminate the channel, so the rate is for the channel of the reported `family`, and ARC logs a warning |
 | `multiplicity` | `int?` | Reaction spin multiplicity |
 | `ts_label` | `str?` | Label of the associated transition state |
 | `kinetics` | `dict?` | Fitted kinetics (see below); `null` if not computed |

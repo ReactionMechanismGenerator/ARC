@@ -498,12 +498,12 @@ class TestArkaneAdapter(unittest.TestCase):
         with tempfile.TemporaryDirectory() as statmech_dir:
             with open(os.path.join(statmech_dir, 'stderr.log'), 'w') as f:
                 f.write('One or both of the barrier heights encountered in Eckart method are invalid')
-            with patch('arc.statmech.arkane.create_statmech_dir', return_value=statmech_dir), \
-                    patch.object(self.arkane_1, 'generate_arkane_input'), \
-                    patch.object(self.arkane_1, 'generate_species_files'), \
-                    patch.object(self.arkane_1, 'generate_ts_files'), \
-                    patch('arc.statmech.arkane.run_arkane', return_value=True) as mock_run, \
-                    patch.object(self.arkane_1, 'parse_arkane_kinetics_output') as mock_parse:
+            with unittest.mock.patch('arc.statmech.arkane.create_statmech_dir', return_value=statmech_dir), \
+                    unittest.mock.patch.object(self.arkane_1, 'generate_arkane_input'), \
+                    unittest.mock.patch.object(self.arkane_1, 'generate_species_files'), \
+                    unittest.mock.patch.object(self.arkane_1, 'generate_ts_files'), \
+                    unittest.mock.patch('arc.statmech.arkane.run_arkane', return_value=True) as mock_run, \
+                    unittest.mock.patch.object(self.arkane_1, 'parse_arkane_kinetics_output') as mock_parse:
                 self.arkane_1.compute_high_p_rate_coefficient(require_ts_convergence=False)
 
         mock_run.assert_called_once_with(statmech_dir)
@@ -591,7 +591,7 @@ class TestDispersionAndSolvationMatching(unittest.TestCase):
         self.assertIsNone(self._best(d3bj, [plain_key]))
         path = self._write_qm_sections(plain_key)
         self.addCleanup(os.remove, path)
-        with patch('arc.statmech.arkane.get_qm_corrections_files', return_value=[path]):
+        with unittest.mock.patch('arc.statmech.arkane.get_qm_corrections_files', return_value=[path]):
             for start, end in ((AEC_SECTION_START, AEC_SECTION_END), (PBAC_SECTION_START, PBAC_SECTION_END)):
                 with self.subTest(section=start):
                     self.assertEqual(find_best_across_files(plain, [path], start, end), plain_key)
@@ -804,9 +804,9 @@ class TestArkaneCorrectionFlags(unittest.TestCase):
                            content={spc.label: {'H298': -74.6, 'S298': 186.3, 'data': 'NASA()'} for spc in species})
             return True
 
-        with patch('arc.statmech.arkane.run_arkane', side_effect=fake_run_arkane), \
-                patch.object(ArkaneAdapter, 'generate_species_files'), \
-                patch('arc.statmech.arkane.execute_command', return_value=('', '')):
+        with unittest.mock.patch('arc.statmech.arkane.run_arkane', side_effect=fake_run_arkane), \
+                unittest.mock.patch.object(ArkaneAdapter, 'generate_species_files'), \
+                unittest.mock.patch('arc.statmech.arkane.execute_command', return_value=('', '')):
             arkane.compute_thermo(e0_only=e0_only)
         self.assertEqual(len(inputs), 1)
         return species[0], inputs[0]
@@ -885,7 +885,7 @@ class TestArkaneCorrectionFlags(unittest.TestCase):
         path = TestDispersionAndSolvationMatching._write_qm_sections(
             "LevelOfTheory(method='b3lyp2023',basis='def2tzvp',software='gaussian')")
         self.addCleanup(os.remove, path)
-        with patch('arc.statmech.arkane.get_qm_corrections_files', return_value=[path]):
+        with unittest.mock.patch('arc.statmech.arkane.get_qm_corrections_files', return_value=[path]):
             spc, input_py = self._compute_thermo_with_mocked_arkane(
                 sp_level=Level(method='b3lyp', basis='def2tzvp', software='gaussian', dispersion='gd3bj'),
                 bac_type='p')
@@ -961,7 +961,7 @@ class TestArkaneCorrectionFlags(unittest.TestCase):
                                calcs_directory=os.path.join(tmpdir, 'calcs'),
                                output_dict=dict(),
                                species=[spc, other])
-        with patch('arc.statmech.arkane.execute_command', return_value=('', '')):
+        with unittest.mock.patch('arc.statmech.arkane.execute_command', return_value=('', '')):
             arkane.parse_arkane_thermo_output(statmech_dir)
         self.assertEqual(spc.thermo.H298, -74.6)
         self.assertIsNone(spc.thermo.atom_corrections_applied)
@@ -969,7 +969,7 @@ class TestArkaneCorrectionFlags(unittest.TestCase):
         self.assertFalse(hasattr(other.thermo, 'atom_corrections_applied'))
 
         arkane.use_aec, arkane.use_bac = False, False
-        with patch('arc.statmech.arkane.execute_command', return_value=('', '')):
+        with unittest.mock.patch('arc.statmech.arkane.execute_command', return_value=('', '')):
             arkane.parse_arkane_thermo_output(statmech_dir)
         self.assertIs(spc.thermo.atom_corrections_applied, False)
         self.assertFalse(hasattr(other.thermo, 'atom_corrections_applied'))
@@ -997,7 +997,7 @@ class TestArkaneStandardStatePressure(unittest.TestCase):
                                calcs_directory=os.path.join(tmpdir, 'calcs'),
                                output_dict=dict(),
                                species=species)
-        with patch('arc.statmech.arkane.execute_command', return_value=('', '')):
+        with unittest.mock.patch('arc.statmech.arkane.execute_command', return_value=('', '')):
             arkane.parse_arkane_thermo_output(statmech_dir)
 
     @unittest.skipUnless(importlib.util.find_spec('rmgpy') is not None, 'rmgpy is not importable')
@@ -1245,12 +1245,12 @@ class TestArkaneE0CorrectionsAndTreatment(unittest.TestCase):
                 f.write(output_content)
             return True
 
-        with patch('arc.statmech.arkane.run_arkane', side_effect=fake_run_arkane), \
-                patch.object(ArkaneAdapter, 'generate_species_files'), \
-                patch.object(ArkaneAdapter, 'generate_ts_files'), \
-                patch.object(ArkaneAdapter, 'filter_out_unconverged_reactions'), \
-                patch('arc.statmech.arkane.plotter.log_kinetics'), \
-                patch('arc.statmech.arkane.clean_output_directory'):
+        with unittest.mock.patch('arc.statmech.arkane.run_arkane', side_effect=fake_run_arkane), \
+                unittest.mock.patch.object(ArkaneAdapter, 'generate_species_files'), \
+                unittest.mock.patch.object(ArkaneAdapter, 'generate_ts_files'), \
+                unittest.mock.patch.object(ArkaneAdapter, 'filter_out_unconverged_reactions'), \
+                unittest.mock.patch('arc.statmech.arkane.plotter.log_kinetics'), \
+                unittest.mock.patch('arc.statmech.arkane.clean_output_directory'):
             arkane.compute_high_p_rate_coefficient()
         return rxn
 
@@ -1698,7 +1698,7 @@ conformer(
         spc = ARCSpecies(label='NH3', smiles='N')
         expected = ("#!/usr/bin/env python\n# -*- coding: utf-8 -*-\n\nlinear = False\nspinMultiplicity = 1\n"
                     "spin_multiplicity = 1\n\nenergy = Log('/path/sp.out')\ngeometry = Log('/path/freq.out')\n"
-                    "frequencies = Log('/path/freq.out')\n\n\n")
+                    "frequencies = Log('/path/freq.out')\n\nbonds = {'H-N': 3}\n\n\n")
         self.assertEqual(self.render(spc), expected)
 
     def test_ts_species_file(self):

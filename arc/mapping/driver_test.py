@@ -997,6 +997,21 @@ class TestMappingDriver(unittest.TestCase):
 
         self.assertIsNone(spc.rotors_dict)
 
+    def test_flatten_bond_orders_clears_the_rotor_search_record(self):
+        """Test that flatten_bond_orders() clears the record of the search whose rotors it discards."""
+        searched = ARCSpecies(label='2-butene', smiles='CC=CC')
+        searched.determine_rotors()
+        self.assertIs(searched.rotor_search_ran, True)
+        skipped = ARCSpecies(label='1,3-butadiene', smiles='C=CC=C')
+        skipped.rotors_dict = None
+
+        flatten_bond_orders(searched, skipped)
+
+        self.assertIs(searched.rotor_search_ran, False)
+        self.assertIs(skipped.rotor_search_ran, False)
+        searched.determine_rotors()
+        self.assertIs(searched.rotor_search_ran, True)
+
     def test_map_isomerization_reaction(self):
         """Test the map_isomerization_reaction() function."""
         reactant_xyz = """C  -1.3087    0.0068    0.0318

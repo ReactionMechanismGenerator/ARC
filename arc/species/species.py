@@ -62,6 +62,11 @@ logger = get_logger()
 
 valid_chars, minimum_barrier = settings['valid_chars'], settings['minimum_barrier']
 
+# Frozen: keys T3 wrote flat into species dicts before it nested them under ``extensions['t3']``.
+# Never add to this list; new downstream metadata belongs in ``extensions`` only.
+LEGACY_FLAT_EXTENSION_KEYS = {'t3': ('key', 'qm_label', 'rmg_label', 'thermo_method', 'thermo_source',
+                                     'thermo_comment', 't3_status', 'created_at_iteration', 'reasons')}
+
 CONFORMER_ENERGY_KIND_FORCE_FIELD = 'force_field_kcal_mol'
 CONFORMER_ENERGY_KIND_ELECTRONIC = 'electronic_kj_mol'
 
@@ -267,6 +272,9 @@ class ARCSpecies(object):
         is_ts (bool):  Whether the species represents a transition state. `True` if it does.
         number_of_rotors (int): The number of potential rotors to scan.
         rotors_dict (dict): A dictionary of rotors. structure given below.
+        rotor_search_ran (bool): Whether :meth:`determine_rotors` searched a 2D graph of this species for rotors,
+                                 so that ``rotors_dict`` holds that search's result. Restored from a species dict
+                                 without it as whether the dict holds rotors.
         conformers (list): A list of selected conformers XYZs (dict format).
         conformer_energies (list): One absolute energy per conformer, in lockstep with ``conformers``. The unit is
                                    kcal/mol for a force-field energy and kJ/mol for a parsed electronic energy;
@@ -278,11 +286,17 @@ class ARCSpecies(object):
                                produced each geometry, or ``None`` for a geometry that was not parsed from a
                                log (a force-field geometry, or a user-supplied one) and for a log that was not
                                recorded (an older restart).
+        conformer_input_options (list): In lockstep with ``conformers``, the options the conformer optimization
+                                        job that produced each geometry wrote into its input deck, or ``None``
+                                        for a geometry that was not optimized and for options that were not
+                                        recorded (an older restart, or an adapter that records none).
         conformer_energy_sources (list): In lockstep with ``conformers``, ``{'kind': <kind or None>, 'level': <level
                                          dict or None>}`` describing where each entry of ``conformer_energies``
                                          came from (``kind`` is ``'force_field_kcal_mol'`` or
                                          ``'electronic_kj_mol'``), with a ``'force_field'`` key naming the force
                                          field and backend (e.g. ``'MMFF94s (rdkit)'``) of a force-field energy,
+                                         and an ``'input_options'`` key holding the options the job that
+                                         computed an electronic energy wrote into its input deck, when recorded,
                                          or ``None`` for an energy of unknown origin.
         cheap_conformer (str): A string format xyz of a cheap conformer (not necessarily the best/lowest one).
         most_stable_conformer (int): The index of the best/lowest conformer in self.conformers.
@@ -457,6 +471,7 @@ class ARCSpecies(object):
         self.conformer_energies = list()
         self.conformer_levels = list()
         self.conformer_logs = list()
+        self.conformer_input_options = list()
         self.conformer_energy_sources = list()
         self.initial_xyz = None
         self.thermo = ThermoData()
@@ -551,6 +566,7 @@ class ARCSpecies(object):
             self.final_xyz = None
             self.number_of_rotors = 0
             self.rotors_dict = dict()
+            self.rotor_search_ran = False
             self.tsg_spawned = False
             regen_mol = True
             if bond_corrections is None:
@@ -862,6 +878,7 @@ class ARCSpecies(object):
         if not self.include_in_thermo_lib:
             species_dict['include_in_thermo_lib'] = self.include_in_thermo_lib
         species_dict['number_of_rotors'] = self.number_of_rotors
+        species_dict['rotor_search_ran'] = self.rotor_search_ran
         if self.external_symmetry is not None and 'external_symmetry' not in self.statmech_derived:
             species_dict['external_symmetry'] = self.external_symmetry
         if self.adjlist:
@@ -994,6 +1011,7 @@ class ARCSpecies(object):
             self.sync_conformer_provenance()
             species_dict['conformer_levels'] = list(self.conformer_levels)
             species_dict['conformer_logs'] = list(self.conformer_logs)
+            species_dict['conformer_input_options'] = list(self.conformer_input_options)
             species_dict['conformer_energy_sources'] = list(self.conformer_energy_sources)
         if self.conformers_before_opt is not None:
             species_dict['conformers_before_opt'] = [xyz_to_str(conf) for conf in self.conformers_before_opt]
@@ -1185,6 +1203,7 @@ class ARCSpecies(object):
                 else [None] * len(self.conformers)
             self.conformer_levels = list(species_dict.get('conformer_levels') or list())
             self.conformer_logs = list(species_dict.get('conformer_logs') or list())
+            self.conformer_input_options = list(species_dict.get('conformer_input_options') or list())
             self.conformer_energy_sources = list(species_dict.get('conformer_energy_sources') or list())
             self.sync_conformer_provenance()
         self.conformers_before_opt = [str_to_xyz(conf) for conf in species_dict['conformers_before_opt']] \
@@ -1223,6 +1242,10 @@ class ARCSpecies(object):
                                     self.rotors_dict[index][key][dihedrals][directed_scan_key] = directed_scan_val
                     else:
                         self.rotors_dict[index][key] = val
+        if 'rotor_search_ran' in species_dict:
+            self.rotor_search_ran = bool(species_dict['rotor_search_ran'])
+        else:
+            self.rotor_search_ran = bool(self.rotors_dict)
 
     def from_yml_file(self, label: str = None) -> bool:
         """
@@ -1418,6 +1441,7 @@ class ARCSpecies(object):
             self.conformer_energies.extend([conf['FF energy'] for conf in lowest_confs])
             self.conformer_levels.extend([None] * len(lowest_confs))
             self.conformer_logs.extend([None] * len(lowest_confs))
+            self.conformer_input_options.extend([None] * len(lowest_confs))
             self.conformer_energy_sources.extend([self.get_force_field_energy_source(conf) for conf in lowest_confs])
         else:
             xyz = self.get_xyz(generate=False)
@@ -1446,24 +1470,25 @@ class ARCSpecies(object):
 
     def sync_conformer_provenance(self):
         """
-        Make ``conformer_levels``, ``conformer_logs`` and ``conformer_energy_sources`` the same length as
-        ``conformers``.
+        Make ``conformer_levels``, ``conformer_logs``, ``conformer_input_options`` and ``conformer_energy_sources``
+        the same length as ``conformers``.
         Missing entries (an older restart, or conformers added without a record) become ``None``,
         which stands for "not recorded"; entries beyond the last conformer are dropped.
         """
         n_conformers = len(self.conformers)
-        for attr in ('conformer_levels', 'conformer_logs', 'conformer_energy_sources'):
+        for attr in ('conformer_levels', 'conformer_logs', 'conformer_input_options', 'conformer_energy_sources'):
             values = getattr(self, attr, None)
             values = list(values) if isinstance(values, (list, tuple)) else list()
             setattr(self, attr, (values + [None] * n_conformers)[:n_conformers])
 
     def reset_conformer_provenance(self):
         """
-        Forget the provenance of every conformer: no optimization level, no log, no energy source.
+        Forget the provenance of every conformer: no optimization level, no log, no input options, no energy source.
         Call it when ``conformers`` is replaced wholesale.
         """
         self.conformer_levels = list()
         self.conformer_logs = list()
+        self.conformer_input_options = list()
         self.conformer_energy_sources = list()
         self.sync_conformer_provenance()
 
@@ -1471,26 +1496,31 @@ class ARCSpecies(object):
                                         index: int,
                                         level: Level | dict | None,
                                         log_path: str | None = None,
+                                        input_options: str | None = None,
                                         ):
         """
         Record the level of the conformer optimization job that produced the geometry of a conformer,
-        and the log that geometry was parsed from.
+        the log that geometry was parsed from, and the options the job wrote into its input deck.
 
         Args:
             index (int): The conformer index.
             level (Level | dict, optional): The level of the job, or ``None`` if the geometry was not optimized.
             log_path (str, optional): The path of the optimization log, ``None`` if it is not known.
+            input_options (str, optional): The options of the job's input deck, ``None`` if they are not known.
         """
         self.sync_conformer_provenance()
         if 0 <= index < len(self.conformers):
             self.conformer_levels[index] = level_as_plain_dict(level)
             self.conformer_logs[index] = log_path if isinstance(log_path, str) and log_path else None
+            self.conformer_input_options[index] = input_options \
+                if isinstance(input_options, str) and input_options else None
 
     def record_conformer_energy_source(self,
                                        index: int,
                                        kind: str | None,
                                        level: Level | dict | None = None,
                                        force_field: str | None = None,
+                                       input_options: str | None = None,
                                        ):
         """
         Record where the energy of a conformer came from.
@@ -1500,12 +1530,16 @@ class ARCSpecies(object):
             kind (str, optional): ``'force_field_kcal_mol'`` or ``'electronic_kj_mol'``; ``None`` if unknown.
             level (Level | dict, optional): The level of the job that computed an electronic energy.
             force_field (str, optional): The force field and backend that computed a force-field energy.
+            input_options (str, optional): The options the job that computed an electronic energy wrote into its
+                                           input deck, stored under ``'input_options'`` when given.
         """
         self.sync_conformer_provenance()
         if 0 <= index < len(self.conformers):
             source = {'kind': kind, 'level': level_as_plain_dict(level)}
             if force_field is not None:
                 source['force_field'] = force_field
+            if isinstance(input_options, str) and input_options:
+                source['input_options'] = input_options
             self.conformer_energy_sources[index] = source if kind is not None or force_field is not None else None
 
     def get_cheap_conformer(self):
@@ -1585,7 +1619,8 @@ class ARCSpecies(object):
         Determine possible unique rotors in the species to be treated as hindered rotors,
         taking into account all localized structures.
         The resulting rotors are saved in a ``{'pivots': [1, 3], 'top': [3, 7], 'scan': [2, 1, 3, 7]}`` format
-        in ``self.rotors_dict``. Also updates ``self.number_of_rotors``.
+        in ``self.rotors_dict``. Also updates ``self.number_of_rotors``, and sets ``self.rotor_search_ran``
+        when a 2D graph was searched, whether or not it has rotors.
         """
         if self.rotors_dict != {}:
             # This species was marked to skip rotor scans (when ``rotors_dict`` is ``None``), or a rotors dictionary already exist.
@@ -1595,6 +1630,7 @@ class ARCSpecies(object):
             if not self.is_ts:
                 logger.error(f'Could not determine rotors for {self.label} without a 2D graph structure')
         else:
+            self.rotor_search_ran = True
             for mol in mol_list:
                 if mol is None:
                     continue
@@ -2363,6 +2399,7 @@ class ARCSpecies(object):
                 self.conformer_energies.extend(energies)
                 self.conformer_levels.extend([None] * len(xyzs))
                 self.conformer_logs.extend([None] * len(xyzs))
+                self.conformer_input_options.extend([None] * len(xyzs))
                 self.conformer_energy_sources.extend([None] * len(xyzs))
             else:
                 for xyz, energy in zip(xyzs, energies):

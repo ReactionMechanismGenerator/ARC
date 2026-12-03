@@ -24,6 +24,7 @@ from arc.job.adapters.common import (_initialize_adapter,
                                      combine_parameters
                                      )
 from arc.job.factory import register_job_adapter
+from arc.job.input_options import capture_input_options, get_input_options
 from arc.job.local import execute_command
 from arc.level import Level
 from arc.species.converter import xyz_to_str
@@ -624,21 +625,26 @@ class GaussianAdapter(JobAdapter):
         restricted_list = ["" if flag else 'u' for flag in ([restricted_list_bool]
                            if isinstance(restricted_list_bool, bool) else restricted_list_bool)]
 
+        if not self.run_multi_species:
+            input_dict['restricted'] = restricted_list[0]
+            input_file = Template(input_template).render(**input_dict)
+            capture_input_options(self, input_file)
+        else:
+            input_options = dict()
+            for index, spc in enumerate(self.species):
+                input_dict['charge'] = input_dict_origin['charge'][index]
+                input_dict['label'] = input_dict_origin['label'][index]
+                input_dict['multiplicity'] = input_dict_origin['multiplicity'][index]
+                input_dict['xyz'] = input_dict_origin['xyz'][index]
+                input_dict['restricted'] = restricted_list[index]
+                species_input = Template(input_template).render(**input_dict)
+                input_options[spc.label] = get_input_options(self.job_adapter, species_input)
+                input_file += species_input
+                if index < len(self.species) - 1:
+                    input_file += '\n--link1--\n'
+            self.input_options = input_options
         with open(os.path.join(self.local_path, input_filenames[self.job_adapter]), 'w') as f:
-            if not self.run_multi_species:
-                input_dict['restricted'] = restricted_list[0]
-                f.write(Template(input_template).render(**input_dict))
-            else:
-                for index, spc in enumerate(self.species):
-                    input_dict['charge'] = input_dict_origin['charge'][index]
-                    input_dict['label'] = input_dict_origin['label'][index]
-                    input_dict['multiplicity'] = input_dict_origin['multiplicity'][index]
-                    input_dict['xyz'] = input_dict_origin['xyz'][index]
-                    input_dict['restricted'] = restricted_list[index]
-                    input_file += Template(input_template).render(**input_dict)
-                    if index < len(self.species) - 1:
-                        input_file += '\n--link1--\n'
-                f.write(input_file)
+            f.write(input_file)
 
     def set_files(self) -> None:
         """

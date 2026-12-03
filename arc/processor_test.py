@@ -165,7 +165,6 @@ class TestProcessor(unittest.TestCase):
                 processor.compare_thermo(species_for_thermo_lib=[ARCSpecies(label='CH4', smiles='C')],
                                          output_directory=os.path.join(self.scratch_dir, 'process_thermo'))
         self.assertTrue(any('Error while running RMG thermo script' in msg for msg in cm.output))
-
     def test_thermo_lib_has_isomorph_after_plain_isomorphism_check(self):
         """Test that _thermo_lib_has_isomorph() works after a plain is_isomorphic() call on the same mols"""
         first, second = ARCSpecies(label='first', smiles='CC=O'), ARCSpecies(label='second', smiles='C=CO')

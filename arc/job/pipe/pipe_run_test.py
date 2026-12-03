@@ -984,7 +984,7 @@ class TestIngestConformerProvenance(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.pipe_root, ignore_errors=True)
         self.log = os.path.join(ARC_TESTING_PATH, 'TS_confs', 'TS0_conf_1.out')
 
-    def ingest(self, ingest_function, family, level, conformer_index, log=None):
+    def ingest(self, ingest_function, family, level, conformer_index, log=None, input_options=None):
         """Run a conformer ingest function against a real attempt directory holding a real ESS log."""
         task_id = f't_{family}_{conformer_index}'
         spec = _make_spec(task_id, label='methylamine', task_family=family, engine='gaussian', level=level)
@@ -993,9 +993,23 @@ class TestIngestConformerProvenance(unittest.TestCase):
         attempt_dir = get_task_attempt_dir(self.pipe_root, task_id, state.attempt_index)
         os.makedirs(attempt_dir, exist_ok=True)
         with open(os.path.join(attempt_dir, 'result.json'), 'w') as f:
-            json.dump({'canonical_output_path': log or self.log}, f)
+            json.dump({'canonical_output_path': log or self.log, 'input_options': input_options}, f)
         ingest_function('run_0', self.pipe_root, spec, state, {'methylamine': self.species}, 'methylamine',
                         conformer_index)
+
+    def test_conformer_tasks_record_the_options_their_worker_reported(self):
+        """Test that a piped conf_opt states its options for the geometry and energy, a conf_sp for the energy only"""
+        opt, sp = '#P opt=(calcfc) wb97xd/def2svp', '!uHF dlpno-ccsd(t) cc-pvtz\n!sp'
+        self.ingest(pipe_run_module._ingest_conf_opt, 'conf_opt', self.CONF_OPT, 1,
+                    input_options={'methylamine': opt})
+        self.assertEqual(self.species.conformer_input_options, [None, opt])
+        self.assertEqual(self.species.conformer_energy_sources[1]['input_options'], opt)
+        self.ingest(pipe_run_module._ingest_conf_sp, 'conf_sp', self.CONF_SP, 1, input_options={'methylamine': sp})
+        self.assertEqual(self.species.conformer_input_options, [None, opt])
+        self.assertEqual(self.species.conformer_energy_sources[1]['input_options'], sp)
+        self.ingest(pipe_run_module._ingest_conf_opt, 'conf_opt', self.CONF_OPT, 0)
+        self.assertEqual(self.species.conformer_input_options, [None, opt])
+        self.assertNotIn('input_options', self.species.conformer_energy_sources[0])
 
     def test_a_conf_opt_task_records_its_level_as_geometry_and_energy_level(self):
         """Test that a piped conformer optimization is recorded exactly as a scheduler-run one is"""
@@ -1122,6 +1136,65 @@ class TestIngestRecordsLevels(unittest.TestCase):
         self.ingest(pipe_run_module._ingest_irc, 'irc', self.FREQ, output)
         self.assertNotIn('irc', output['H2O']['levels'])
 
+
+class TestIngestRecordsInputOptions(unittest.TestCase):
+    """Test that piped freq and IRC tasks record the input options their worker captured, beside their level."""
+
+    LEVEL = {'method': 'b3lyp', 'basis': '6-31g', 'software': 'gaussian'}
+
+    def setUp(self):
+        self.pipe_root = tempfile.mkdtemp(prefix='pipe_ingest_options_')
+        self.addCleanup(shutil.rmtree, self.pipe_root, ignore_errors=True)
+        self.n_tasks = 0
+
+    def ingest(self, ingest_function, family, output, result=None, ingestion_metadata=None):
+        """Run a freq or IRC ingest function on a task whose attempt holds ``result`` as its result.json."""
+        self.n_tasks += 1
+        task_id = f't_{family}_{self.n_tasks}'
+        spec = _make_spec(task_id, label='H2O', task_family=family, engine='gaussian', level=self.LEVEL)
+        spec.ingestion_metadata = ingestion_metadata
+        state = TaskStateRecord(status=TaskState.COMPLETED.value, attempt_index=0)
+        attempt_dir = get_task_attempt_dir(self.pipe_root, task_id, state.attempt_index)
+        os.makedirs(attempt_dir, exist_ok=True)
+        if result is not None:
+            with open(os.path.join(attempt_dir, 'result.json'), 'w') as f:
+                f.write(result if isinstance(result, str) else json.dumps(result))
+        with unittest.mock.patch.object(pipe_run_module, 'find_output_file', return_value='/x/output.out'), \
+                unittest.mock.patch.object(pipe_run_module, 'check_ess_convergence', return_value=True):
+            ingest_function('run_0', self.pipe_root, spec, state, {'H2O': object()}, 'H2O', output)
+
+    def test_a_freq_task_records_the_options_its_worker_captured(self):
+        """Test that the freq options are read from the attempt's result.json for the task's species"""
+        output = dict()
+        self.ingest(pipe_run_module._ingest_species_freq, 'species_freq', output,
+                    result={'input_options': {'H2O': '#P freq b3lyp/6-31g', 'CH4': '#P other'}})
+        self.assertEqual(output['H2O']['input_options'], {'freq': '#P freq b3lyp/6-31g'})
+        self.assertEqual(output['H2O']['levels']['freq']['method'], 'b3lyp')
+
+    def test_a_task_without_recorded_options_states_none(self):
+        """Test that a missing, unreadable or older result.json, or one without the species, records no options"""
+        for result in (None, '{not json', {'canonical_output_path': '/x/output.out'}, {'input_options': None},
+                       {'input_options': {'CH4': '#P freq'}}, {'input_options': {'H2O': ''}}):
+            with self.subTest(result=result):
+                output = {'H2O': {'paths': {}, 'input_options': {'freq': '#P stale'}}}
+                self.ingest(pipe_run_module._ingest_species_freq, 'species_freq', output, result=result)
+                self.assertEqual(output['H2O']['input_options'], dict())
+
+    def test_irc_tasks_record_their_options_per_log_in_lockstep(self):
+        """Test that each IRC log keeps its own options beside it, padding a log recorded without any"""
+        forward = '#P irc=(CalcAll,forward,maxpoints=50,stepsize=7) b3lyp/6-31g'
+        reverse = '#P irc=(CalcAll,reverse,maxpoints=50,stepsize=7) b3lyp/6-31g'
+        output = {'H2O': {'paths': {'irc': ['/x/scheduler_irc.out'], 'irc_directions': ['forward']}}}
+        self.ingest(pipe_run_module._ingest_irc, 'irc', output, result={'input_options': {'H2O': reverse}},
+                    ingestion_metadata={'irc_direction': 'reverse'})
+        self.assertEqual(output['H2O']['paths']['irc_input_options'], [None, reverse])
+        self.assertEqual(output['H2O']['paths']['irc_directions'], ['forward', 'reverse'])
+        output = dict()
+        for options, direction in ((forward, 'forward'), (reverse, 'reverse')):
+            self.ingest(pipe_run_module._ingest_irc, 'irc', output, result={'input_options': {'H2O': options}},
+                        ingestion_metadata={'irc_direction': direction})
+        self.assertEqual(output['H2O']['paths']['irc_input_options'], [forward, reverse])
+        self.assertNotIn('input_options', output['H2O'])
 
 class TestBuildRotorScan1dTasks(unittest.TestCase):
     """Unit tests for build_rotor_scan_1d_tasks: one task per rotor and scan_res propagation."""

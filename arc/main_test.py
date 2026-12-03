@@ -149,7 +149,8 @@ class TestARC(unittest.TestCase):
                                               'multiplicity': 1,
                                               'props': {}},
                                       'multiplicity': 1,
-                                      'number_of_rotors': 0}],
+                                      'number_of_rotors': 0,
+                                      'rotor_search_ran': False}],
                          'ts_adapters': ['heuristics', 'linear', 'AutoTST', 'GCN', 'xtb_gsm', 'orca_neb']}
         # import pprint  # left intentionally for debugging
         # print(pprint.pprint(restart_dict))
@@ -811,6 +812,7 @@ class TestARC(unittest.TestCase):
         self.assertTrue(any('different SCF references' in record for record in captured.output))
         self.assertTrue(any('external_instability' in record for record in captured.output))
 
+
 class TestWarnIfArkaneLevelDiffers(unittest.TestCase):
     """
     Contains unit tests for warn_if_arkane_level_differs().
@@ -1157,6 +1159,13 @@ class TestRequestedLevelsInOutput(unittest.TestCase):
         for key in ('scan_level', 'irc_level', 'conformer_opt_level', 'conformer_sp_level', 'ts_guess_level'):
             with self.subTest(key=key):
                 self.assertIsInstance(kwargs[key], Level)
+
+    def test_the_rotor_scan_request_reaches_the_writer(self):
+        """Test that the run's job_types['rotors'] is passed to write_output_yml as rotors_requested"""
+        for rotors in (True, False):
+            with self.subTest(rotors=rotors):
+                kwargs = self.run_arc_and_get_output_kwargs(self.make_arc(job_types={'rotors': rotors}), list())
+                self.assertIs(kwargs['rotors_requested'], rotors)
 
     def test_scan_level_needs_rotor_scans_to_be_requested(self):
         """Test that a scan level the user set is not stated when rotor scans were not requested"""

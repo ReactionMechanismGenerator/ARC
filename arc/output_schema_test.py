@@ -30,7 +30,7 @@ from arc.constants import E_h_kJmol
 from arc.level import Level
 from arc.output import ArkaneProvenance, EnergyCorrections, write_output_yml
 from arc.reaction.reaction import ARCReaction
-from arc.species.species import ARCSpecies, ThermoData, TSGuess
+from arc.species.species import ARCSpecies, ThermoData, TSGuess, adopt_arkane_statmech_value
 from arc.parser_evidence import OUTPUT_SCHEMA_VERSION
 
 
@@ -40,6 +40,7 @@ ORCA_SCAN_LOG = os.path.join(ARC_TESTING_PATH, 'rotor_scans', 'orca', 'cc.txt')
 RESTART_YML = os.path.join(ARC_TESTING_PATH, 'restart', '2_restart_rate', 'restart.yml')
 OPT_LOG = os.path.join(ARC_TESTING_PATH, 'opt', 'iC3H7.out')
 FREQ_LOG = os.path.join(ARC_TESTING_PATH, 'freq', 'iC3H7.out')
+DOCUMENTS_WITHOUT_RING_AND_ROTOR_KEYS = os.path.join(ARC_TESTING_PATH, 'output_yml')
 ARKANE_PROVENANCE = ArkaneProvenance('3.3.0', '6b1368de6c19204c7ce4fda6fbecb05da4a0fe0e')
 RMG_DATABASE_IDENTITY = {'path_kind': 'package', 'git_commit': None, 'version': '4.0.0',
                          'quantum_corrections_sha256': 'a' * 64}
@@ -55,6 +56,11 @@ C 0.0 0.0 0.0
 D 1 2 3 4 F
 B 1 2 1.09 F
 """
+GAUSSIAN_ROUTE_OPTIONS = '#P opt=(modredundant) wb97xd/def2tzvp'
+ORCA_INPUT_OPTIONS = '!uKS wb97x-d3 def2-tzvp tightscf\n!Freq\n%scf\nMaxIter 999\nend'
+CONFORMER_SP_OPTIONS = '!uHF dlpno-ccsd(t) cc-pvtz cc-pvtz/c tightpno\n!sp'
+TS_IRC_FORWARD_OPTIONS = '#P irc=(CalcAll,forward,maxpoints=50,stepsize=7) wb97xd/def2svp'
+TS_IRC_REVERSE_OPTIONS = '#P irc=(CalcAll,reverse,maxpoints=50,stepsize=7) wb97xd/def2svp'
 
 
 def load_output_schema() -> dict:
@@ -148,7 +154,9 @@ def make_rich_species() -> ARCSpecies:
     spc.conformer_energies = [-105236.6, -105233.4]
     spc.conformer_levels = [{'method': 'wb97xd', 'basis': 'def2-svp', 'software': 'gaussian'}] * 2
     spc.conformer_energy_sources = [{'kind': 'electronic_kj_mol',
-                                     'level': {'method': 'dlpno-ccsd(t)', 'basis': 'cc-pvtz', 'software': 'orca'}}] * 2
+                                     'level': {'method': 'dlpno-ccsd(t)', 'basis': 'cc-pvtz', 'software': 'orca'},
+                                     'input_options': CONFORMER_SP_OPTIONS}] * 2
+    spc.conformer_input_options = [GAUSSIAN_ROUTE_OPTIONS, None]
     spc.rotors_dict = {
         0: {'success': True, 'scan': [1, 2, 3, 4], 'pivots': [2, 3], 'symmetry': 3,
             'type': 'HinderedRotor', 'scan_path': SCAN_LOG, 'dimensions': 1,
@@ -180,9 +188,9 @@ def make_rich_species() -> ARCSpecies:
 def make_directed_rotor_species() -> ARCSpecies:
     """A converged species carrying a 2D directed rotor beside a 1D rotor.
 
-    A directed ND scan is marked successful by the scheduler and stores ``scan``
-    and ``pivots`` as one entry per dimension, so ``_get_torsions`` exports a
-    torsion whose index lists are lists of lists.
+    A successful ND rotor stores ``scan`` and ``pivots`` as one entry per
+    dimension, so ``_get_torsions`` exports a torsion whose index lists are
+    lists of lists.
     """
     spc = ARCSpecies(label='nBuOH', smiles='CCCCO')
     spc.initial_xyz = spc.get_xyz()
@@ -518,13 +526,16 @@ class TestRichDocumentValidates(SchemaAssertionMixin, unittest.TestCase):
             output_dict={
                 'sBuOH': {'convergence': True,
                           'paths': {'geo': opt_log, 'freq': FREQ_LOG, 'sp': OPT_LOG},
+                          'input_options': {'opt': GAUSSIAN_ROUTE_OPTIONS, 'freq': ORCA_INPUT_OPTIONS},
                           'job_types': {'opt': True}},
                 'TS0': {'convergence': True,
                         'paths': {'geo': OPT_LOG, 'freq': FREQ_LOG, 'sp': OPT_LOG,
                                   'irc': [OPT_LOG, OPT_LOG],
                                   'irc_directions': ['forward', 'reverse'],
+                                  'irc_input_options': [TS_IRC_FORWARD_OPTIONS, TS_IRC_REVERSE_OPTIONS],
                                   'irc_levels': [{'method': 'wb97xd', 'basis': 'def2svp', 'software': 'gaussian'},
                                                  {'method': 'b3lyp', 'basis': '6-31g', 'software': 'gaussian'}]},
+                        'input_options': {'opt': GAUSSIAN_ROUTE_OPTIONS},
                         'job_types': {'opt': True, 'irc': True}},
             },
             reactions=[make_reaction()],
@@ -973,6 +984,293 @@ class TestOnlyRejectedRotorsValidate(SchemaAssertionMixin, unittest.TestCase):
         self.assertNotIn(2, rejected_indices)
 
 
+class TestRotorReportingValidates(SchemaAssertionMixin, unittest.TestCase):
+    """``rotor_scans_enabled`` and ``unresolved_torsions`` as the real writer emits them.
+
+    The species holds one rotor in each state, the TS one unresolved rotor, and two further species are not
+    eligible for rotor scans: an IRC endpoint and a species whose ``rotors_dict`` is ``None``.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.schema = load_output_schema()
+        cls.validator = Draft202012Validator(cls.schema)
+        cls.tmp_dir = tempfile.mkdtemp()
+        cls.addClassCleanup(shutil.rmtree, cls.tmp_dir, ignore_errors=True)
+
+    @staticmethod
+    def make_species_dict() -> dict:
+        """The species and TS of the run, keyed by label."""
+        spc = ARCSpecies(label='threeStates', smiles='CCCO')
+        ts = make_transition_state()
+        irc_endpoint = ARCSpecies(label='IRC_TS0_1', smiles='CCO', irc_label='TS0')
+        no_scans = ARCSpecies(label='fragment', smiles='CCO')
+        for species in (spc, irc_endpoint, no_scans):
+            species.initial_xyz = species.get_xyz()
+            species.final_xyz = species.get_xyz()
+            species.e_elect = -105236.6
+            species.e0 = -105136.6
+            species.freqs = [1300.0, 1500.0]
+            species.optical_isomers = 1
+            species.external_symmetry = 1
+            species._is_linear = False
+        spc.rotors_dict = {
+            0: {'success': True, 'scan': [1, 2, 3, 4], 'pivots': [2, 3], 'symmetry': 3, 'scan_path': '',
+                'dimensions': 1, 'invalidation_reason': ''},
+            1: {'success': False, 'scan': [2, 3, 4, 5], 'pivots': [3, 4], 'scan_path': '', 'dimensions': 1,
+                'invalidation_reason': 'rotor set too many (5) times'},
+            2: {'success': None, 'scan': [3, 4, 5, 6], 'pivots': [4, 5], 'scan_path': '', 'dimensions': 1,
+                'invalidation_reason': 'Rotor scan is not smooth. '},
+        }
+        ts.rotors_dict = {0: {'success': None, 'scan': [1, 2, 3, 4], 'pivots': [2, 3], 'scan_path': '',
+                              'dimensions': 1, 'invalidation_reason': ''}}
+        spc.rotor_search_ran = True
+        no_scans.rotors_dict = None
+        return {species.label: species for species in (spc, ts, irc_endpoint, no_scans)}
+
+    def build(self, **writer_kwargs) -> dict:
+        """The document of the run, written with the given writer arguments."""
+        species_dict = self.make_species_dict()
+        output_dict = {label: {'convergence': True, 'paths': {}, 'job_types': {'opt': True}}
+                       for label in species_dict}
+        return build_output_document(project_directory=self.tmp_dir, species_dict=species_dict,
+                                     output_dict=output_dict, **writer_kwargs)
+
+    @staticmethod
+    def statmech_by_label(document: dict) -> dict:
+        """The statmech block of every species and TS record, keyed by label."""
+        return {record['label']: record['statmech']
+                for record in document['species'] + document['transition_states']}
+
+    def test_document_validates(self):
+        for rotors_requested in (True, False, None):
+            with self.subTest(rotors_requested=rotors_requested):
+                self.assert_valid(self.build(rotors_requested=rotors_requested))
+
+    def test_one_rotor_in_each_list(self):
+        statmech = self.statmech_by_label(self.build(rotors_requested=True))['threeStates']
+        self.assertEqual([torsion['atom_indices'] for torsion in statmech['torsions']], [[1, 2, 3, 4]])
+        self.assertEqual([entry['rotor_index'] for entry in statmech['rejected_torsions']], [1])
+        self.assertEqual(statmech['unresolved_torsions'], [
+            {'rotor_index': 2, 'invalidation_reason': 'Rotor scan is not smooth. ', 'atom_indices': [3, 4, 5, 6],
+             'pivot_atoms': [4, 5], 'dimension': 1}])
+
+    def test_the_ts_states_its_unresolved_rotor(self):
+        statmech = self.statmech_by_label(self.build(rotors_requested=True))['TS0']
+        self.assertIs(statmech['rotor_scans_enabled'], True)
+        self.assertEqual(statmech['torsions'], [])
+        self.assertEqual(statmech['unresolved_torsions'], [
+            {'rotor_index': 0, 'atom_indices': [1, 2, 3, 4], 'pivot_atoms': [2, 3], 'dimension': 1}])
+
+    def test_rotor_scans_enabled_follows_the_run_and_the_species(self):
+        expected = {True: {'threeStates': True, 'TS0': True, 'IRC_TS0_1': False, 'fragment': False},
+                    False: {'threeStates': False, 'TS0': False, 'IRC_TS0_1': False, 'fragment': False},
+                    None: {'threeStates': None, 'TS0': None, 'IRC_TS0_1': None, 'fragment': None}}
+        for rotors_requested, by_label in expected.items():
+            with self.subTest(rotors_requested=rotors_requested):
+                statmech = self.statmech_by_label(self.build(rotors_requested=rotors_requested))
+                self.assertEqual({label: block['rotor_scans_enabled'] for label, block in statmech.items()},
+                                 by_label)
+
+    def test_the_new_keys_are_required_and_closed(self):
+        valid = self.build(rotors_requested=True)
+        for key in ('rotor_scans_enabled', 'unresolved_torsions'):
+            with self.subTest(key=key):
+                document = copy.deepcopy(valid)
+                del self.statmech_by_label(document)['threeStates'][key]
+                self.assert_invalid(document, key)
+        document = copy.deepcopy(valid)
+        self.statmech_by_label(document)['threeStates']['rotor_scans_enabled'] = 'yes'
+        self.assert_invalid(document, 'rotor_scans_enabled')
+        for key, value in (('invalidation_reason', ''), ('success', None), ('symmetry_number', 1)):
+            with self.subTest(key=key, value=value):
+                document = copy.deepcopy(valid)
+                self.statmech_by_label(document)['threeStates']['unresolved_torsions'][0][key] = value
+                self.assert_invalid(document, 'unresolved_torsions')
+        document = copy.deepcopy(valid)
+        entry = self.statmech_by_label(document)['threeStates']['unresolved_torsions'][0]
+        del entry['invalidation_reason']
+        entry['source_log'] = 'calcs/scan.out'
+        self.assert_valid(document)
+
+    def test_internal_rotors_counts_the_rotors_the_statmech_lists_hold(self):
+        """The counts of a searched species are the lengths of its statmech rotor lists."""
+        document = self.build(rotors_requested=True)
+        records = {record['label']: record for record in document['species']}
+        rotors = records['threeStates']['internal_rotors']
+        statmech = records['threeStates']['statmech']
+        self.assertEqual(rotors, {'searched': True, 'identified': 3, 'succeeded': 1, 'failed': 1, 'not_run': 1})
+        self.assertEqual(rotors['succeeded'], len(statmech['torsions']))
+        self.assertEqual(rotors['failed'], len(statmech['rejected_torsions']))
+        self.assertEqual(rotors['not_run'], len(statmech['unresolved_torsions']))
+        self.assertEqual(rotors['identified'], rotors['succeeded'] + rotors['failed'] + rotors['not_run'])
+        for label in ('IRC_TS0_1', 'fragment'):
+            with self.subTest(label=label):
+                self.assertEqual(records[label]['internal_rotors'],
+                                 {'searched': False, 'identified': None, 'succeeded': None, 'failed': None,
+                                  'not_run': None})
+        for key in ('is_cyclic', 'internal_rotors'):
+            self.assertNotIn(key, document['transition_states'][0])
+
+
+class TestSchema14AddsOnlyTheRingAndRotorKeys(unittest.TestCase):
+    """A fixed run's 1.4 document is the document the writer wrote for it before ``is_cyclic`` and
+    ``internal_rotors`` existed, plus those two keys on species records and the new ``schema_version``.
+
+    The earlier documents were written from the same fixtures. The run-time header values (``arc_git_commit``,
+    ``arc_version``, ``datetime_completed`` and the evidence ``document_id``) are nulled in both.
+    """
+
+    @staticmethod
+    def without_run_time_values(document: dict) -> dict:
+        """The document with its run-time header values nulled."""
+        for key in ('arc_git_commit', 'arc_version', 'datetime_completed'):
+            document[key] = None
+        document['parser_evidence']['document_id'] = None
+        return document
+
+    def assert_equal_documents(self, actual, expected, path: str = '') -> None:
+        """Compare two documents exactly, except floats, which match within a relative 1e-9."""
+        if isinstance(expected, dict):
+            self.assertIsInstance(actual, dict, path)
+            self.assertEqual(list(actual), list(expected), path)
+            for key, value in expected.items():
+                self.assert_equal_documents(actual[key], value, f'{path}/{key}')
+        elif isinstance(expected, list):
+            self.assertIsInstance(actual, list, path)
+            self.assertEqual(len(actual), len(expected), path)
+            for index, value in enumerate(expected):
+                self.assert_equal_documents(actual[index], value, f'{path}[{index}]')
+        elif isinstance(expected, float) and not isinstance(actual, bool):
+            self.assertAlmostEqual(actual, expected, delta=1e-9 * max(1.0, abs(expected)), msg=path)
+        else:
+            self.assertEqual(actual, expected, path)
+
+    def assert_adds_only_the_new_keys(self, document: dict, name: str) -> list[dict]:
+        """Strip the new keys from ``document``, compare it to the earlier document ``name``, return the stripped keys."""
+        expected = read_yaml_file(os.path.join(DOCUMENTS_WITHOUT_RING_AND_ROTOR_KEYS,
+                                               f'without_ring_and_rotor_keys_{name}.yml'))
+        self.assertEqual(document['schema_version'], '1.4')
+        expected['schema_version'] = document['schema_version']
+        added = list()
+        for record in document['species']:
+            added.append({key: record.pop(key) for key in ('is_cyclic', 'internal_rotors')})
+        for record in document['transition_states']:
+            self.assertNotIn('is_cyclic', record)
+            self.assertNotIn('internal_rotors', record)
+        self.assert_equal_documents(self.without_run_time_values(document), expected)
+        return added
+
+    def test_the_restart_fixture_differs_only_by_the_new_keys(self):
+        """Species restored from a restart file that predates the record and holds no rotor state no search."""
+        tmp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp_dir, ignore_errors=True)
+        restart = read_yaml_file(RESTART_YML)
+        species_dict = {entry['label']: ARCSpecies(species_dict=entry) for entry in restart['species']}
+        document = build_output_document(project_directory=tmp_dir, species_dict=species_dict,
+                                         output_dict=restart['output'],
+                                         corrections=EnergyCorrections(aec={}, bac={}, aec_key=None, bac_key=None))
+        added = self.assert_adds_only_the_new_keys(document, 'restart_rate')
+        not_searched = {'searched': False, 'identified': None, 'succeeded': None, 'failed': None, 'not_run': None}
+        self.assertEqual(added, [{'is_cyclic': False, 'internal_rotors': not_searched}] * 4)
+
+    def test_the_rotor_reporting_fixture_differs_only_by_the_new_keys(self):
+        """A searched species with a rotor in each state, and two species that were not searched."""
+        tmp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp_dir, ignore_errors=True)
+        species_dict = TestRotorReportingValidates.make_species_dict()
+        document = build_output_document(
+            project_directory=tmp_dir, species_dict=species_dict,
+            output_dict={label: {'convergence': True, 'paths': {}, 'job_types': {'opt': True}}
+                         for label in species_dict},
+            rotors_requested=True)
+        added = self.assert_adds_only_the_new_keys(document, 'rotor_reporting')
+        not_searched = {'searched': False, 'identified': None, 'succeeded': None, 'failed': None, 'not_run': None}
+        self.assertEqual(added, [
+            {'is_cyclic': False,
+             'internal_rotors': {'searched': True, 'identified': 3, 'succeeded': 1, 'failed': 1, 'not_run': 1}},
+            {'is_cyclic': False, 'internal_rotors': not_searched},
+            {'is_cyclic': False, 'internal_rotors': not_searched},
+        ])
+
+
+class TestStatmechValueSourcesValidate(SchemaAssertionMixin, unittest.TestCase):
+    """``external_symmetry_source`` and ``optical_isomers_source`` as the real writer emits them."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.schema = load_output_schema()
+        cls.validator = Draft202012Validator(cls.schema)
+        cls.tmp_dir = tempfile.mkdtemp()
+        cls.addClassCleanup(shutil.rmtree, cls.tmp_dir, ignore_errors=True)
+        mixed = make_rich_species()
+        mixed.external_symmetry = 3
+        mixed.optical_isomers = None
+        adopt_arkane_statmech_value(mixed, 'optical_isomers', 2, source="Arkane's output")
+        unknown = ARCSpecies(label='unknown', smiles='CCO')
+        unknown.initial_xyz = unknown.get_xyz()
+        unknown.final_xyz = unknown.get_xyz()
+        unknown.freqs = [1300.0, 1500.0]
+        unknown._is_linear = False
+        ts = make_transition_state()
+        ts.external_symmetry = None
+        adopt_arkane_statmech_value(ts, 'external_symmetry', 2, source="Arkane's output")
+        from_yml = ARCSpecies(yml_path=os.path.join(ARC_TESTING_PATH, 'yml_testing', 'N4H6.yml'),
+                              external_symmetry=1)
+        species_dict = {spc.label: spc for spc in (mixed, unknown, ts, from_yml)}
+        cls.document = build_output_document(
+            project_directory=cls.tmp_dir,
+            species_dict=species_dict,
+            output_dict={label: {'convergence': True, 'paths': {}, 'job_types': {'opt': True}}
+                         for label in species_dict},
+            species_corrections=make_species_corrections(),
+            arkane_level_of_theory=Level(method='cbs-qb3', software='gaussian'),
+            bac_type='p',
+        )
+        cls.statmech = {record['label']: record['statmech']
+                        for record in cls.document['species'] + cls.document['transition_states']}
+        cls.yml_label = from_yml.label
+
+    def sources(self, label: str) -> tuple:
+        """The two values and their sources of the record with this label."""
+        statmech = self.statmech[label]
+        return (statmech['external_symmetry'], statmech['external_symmetry_source'],
+                statmech['optical_isomers'], statmech['optical_isomers_source'])
+
+    def test_document_validates(self):
+        self.assert_valid(self.document)
+
+    def test_a_user_value_and_a_derived_value_on_the_same_species(self):
+        self.assertEqual(self.sources('sBuOH'), (3, 'user', 2, 'derived'))
+
+    def test_null_values_have_a_null_source(self):
+        self.assertEqual(self.sources('unknown'), (None, None, None, None))
+
+    def test_a_ts(self):
+        self.assertEqual(self.sources('TS0'), (2, 'derived', 1, 'user'))
+
+    def test_a_species_loaded_from_an_arkane_yaml(self):
+        self.assertEqual(self.sources(self.yml_label), (1, 'user', 2, 'derived'))
+
+    def test_the_keys_are_required_closed_and_coupled_to_their_values(self):
+        for key in ('external_symmetry_source', 'optical_isomers_source'):
+            with self.subTest(key=key):
+                document = copy.deepcopy(self.document)
+                records = {record['label']: record for record in document['species']}
+                del records['sBuOH']['statmech'][key]
+                self.assert_invalid(document, key)
+        for label, key, value in (('sBuOH', 'external_symmetry_source', 'arkane'),
+                                  ('sBuOH', 'external_symmetry_source', None),
+                                  ('sBuOH', 'optical_isomers_source', None),
+                                  ('unknown', 'external_symmetry_source', 'user'),
+                                  ('unknown', 'optical_isomers_source', 'derived')):
+            with self.subTest(label=label, key=key, value=value):
+                document = copy.deepcopy(self.document)
+                records = {record['label']: record for record in document['species']}
+                records[label]['statmech'][key] = value
+                self.assert_invalid(document, key)
+
+
 class TestMeliusRunValidates(SchemaAssertionMixin, unittest.TestCase):
     """A ``bac_type='m'`` run, whose BAC table is nested rather than flat."""
 
@@ -1321,13 +1619,16 @@ class TestSchemaRejectsInvalidDocuments(SchemaAssertionMixin, unittest.TestCase)
             output_dict={
                 'sBuOH': {'convergence': True,
                           'paths': {'geo': OPT_LOG, 'freq': FREQ_LOG, 'sp': OPT_LOG},
+                          'input_options': {'opt': GAUSSIAN_ROUTE_OPTIONS, 'freq': ORCA_INPUT_OPTIONS},
                           'job_types': {'opt': True}},
                 'TS0': {'convergence': True,
                         'paths': {'geo': OPT_LOG, 'freq': FREQ_LOG, 'sp': OPT_LOG,
                                   'irc': [OPT_LOG, OPT_LOG],
                                   'irc_directions': ['forward', 'reverse'],
+                                  'irc_input_options': [TS_IRC_FORWARD_OPTIONS, TS_IRC_REVERSE_OPTIONS],
                                   'irc_levels': [{'method': 'wb97xd', 'basis': 'def2svp', 'software': 'gaussian'},
                                                  {'method': 'b3lyp', 'basis': '6-31g', 'software': 'gaussian'}]},
+                        'input_options': {'opt': GAUSSIAN_ROUTE_OPTIONS},
                         'job_types': {'opt': True, 'irc': True}},
             },
             reactions=[make_reaction()],
@@ -1547,6 +1848,46 @@ class TestSchemaRejectsInvalidDocuments(SchemaAssertionMixin, unittest.TestCase)
         document = copy.deepcopy(self.valid_document)
         document['transition_states'][0]['irc_log_levels'] = [None, None]
         self.assert_valid(document)
+
+    def test_ess_input_options_are_required_closed_and_nullable(self):
+        """Every record states the input options of its four job keys, each a non-empty string or null, and no irc"""
+        self.assertEqual(self.species['ess_input_options'],
+                         {'opt': GAUSSIAN_ROUTE_OPTIONS, 'freq': ORCA_INPUT_OPTIONS, 'sp': None, 'composite': None})
+        self.assertEqual(self.ts['ess_input_options'],
+                         {'opt': GAUSSIAN_ROUTE_OPTIONS, 'freq': None, 'sp': None, 'composite': None})
+        for record in ('species', 'transition_states'):
+            document = copy.deepcopy(self.valid_document)
+            del document[record][0]['ess_input_options']
+            self.assert_invalid(document, 'ess_input_options')
+            document = copy.deepcopy(self.valid_document)
+            del document[record][0]['ess_input_options']['sp']
+            self.assert_invalid(document, "'sp' is a required property")
+            for extra in ('scan', 'irc'):
+                document = copy.deepcopy(self.valid_document)
+                document[record][0]['ess_input_options'][extra] = TS_IRC_FORWARD_OPTIONS
+                self.assert_invalid(document, extra)
+            document = copy.deepcopy(self.valid_document)
+            document[record][0]['ess_input_options']['opt'] = ''
+            self.assert_invalid(document, 'ess_input_options')
+            document = copy.deepcopy(self.valid_document)
+            document[record][0]['ess_input_options'] = {key: None for key in ('opt', 'freq', 'sp', 'composite')}
+            self.assert_valid(document)
+
+    def test_irc_log_input_options_are_required_nullable_and_ts_only(self):
+        """The per-log IRC input options are required on a TS, may be null per log, and are absent on a species"""
+        self.assertEqual(self.ts['irc_log_input_options'], [TS_IRC_FORWARD_OPTIONS, TS_IRC_REVERSE_OPTIONS])
+        document = copy.deepcopy(self.valid_document)
+        del document['transition_states'][0]['irc_log_input_options']
+        self.assert_invalid(document, 'irc_log_input_options')
+        document = copy.deepcopy(self.valid_document)
+        document['species'][0]['irc_log_input_options'] = []
+        self.assert_invalid(document, 'irc_log_input_options')
+        document = copy.deepcopy(self.valid_document)
+        document['transition_states'][0]['irc_log_input_options'] = [None, None]
+        self.assert_valid(document)
+        document = copy.deepcopy(self.valid_document)
+        document['transition_states'][0]['irc_log_input_options'] = [TS_IRC_FORWARD_OPTIONS, '']
+        self.assert_invalid(document, 'irc_log_input_options')
 
     def test_the_new_program_keys_are_required_and_closed(self):
         """composite_log, composite_input, scan programs and gsm_level are required but nullable"""
@@ -1963,6 +2304,8 @@ class TestSchemaRejectsInvalidDocuments(SchemaAssertionMixin, unittest.TestCase)
                          len(self.species['conformer_energies']))
         self.assertEqual(len(self.species['conformers']),
                          len(self.species['conformer_levels']))
+        self.assertEqual(self.species['conformer_input_options'], [GAUSSIAN_ROUTE_OPTIONS, None])
+        self.assertEqual(self.species['conformer_energy_input_options'], [CONFORMER_SP_OPTIONS] * 2)
 
     def test_the_new_header_levels_and_conformer_keys_are_required(self):
         """A producer that forgets any of them cannot pass as a null."""
@@ -1973,7 +2316,7 @@ class TestSchemaRejectsInvalidDocuments(SchemaAssertionMixin, unittest.TestCase)
                 self.assert_invalid(document, key)
         for record_key in ('species', 'transition_states'):
             for key in ('conformer_levels', 'conformer_energy_kind', 'conformer_energy_level',
-                        'conformer_force_field'):
+                        'conformer_force_field', 'conformer_input_options', 'conformer_energy_input_options'):
                 with self.subTest(record=record_key, key=key):
                     document = copy.deepcopy(self.document)
                     del document[record_key][0][key]
@@ -2016,6 +2359,10 @@ class TestSchemaRejectsInvalidDocuments(SchemaAssertionMixin, unittest.TestCase)
         self.species['conformer_force_field'] = 'MMFF94s (rdkit)'
         self.assert_invalid(self.document, 'conformer_force_field')
         self.species['conformer_force_field'] = None
+        self.assert_invalid(self.document, 'conformer_input_options')
+        self.species['conformer_input_options'] = None
+        self.assert_invalid(self.document, 'conformer_energy_input_options')
+        self.species['conformer_energy_input_options'] = None
         self.assert_valid(self.document)
 
     def test_the_latent_export_keys_are_required_and_may_be_null(self):
@@ -2117,6 +2464,18 @@ class TestSchemaRejectsInvalidDocuments(SchemaAssertionMixin, unittest.TestCase)
         self.assert_invalid(self.document, 'geometry_xyz')
         sample['geometry_xyz'] = geometry
         self.assert_valid(self.document)
+
+    def test_conformer_input_options_are_lists_of_nullable_non_empty_strings(self):
+        """With conformers the two option lists are lists; an entry is a non-empty string or null"""
+        for key in ('conformer_input_options', 'conformer_energy_input_options'):
+            with self.subTest(key=key):
+                document = copy.deepcopy(self.document)
+                document['species'][0][key] = None
+                self.assert_invalid(document, key)
+                document['species'][0][key] = ['']
+                self.assert_invalid(document, key)
+                document['species'][0][key] = [None, None]
+                self.assert_valid(document)
 
     def test_a_null_conformer_levels_with_conformers_is_rejected(self):
         """When conformers are exported, conformer_levels is a list."""
@@ -2238,6 +2597,74 @@ class TestSchemaRejectsInvalidDocuments(SchemaAssertionMixin, unittest.TestCase)
         self.ts['irc_endpoint_of'] = 'TS0'
         self.assert_invalid(self.document, 'irc_endpoint_of')
 
+    def test_the_writer_emits_ring_and_rotor_keys_that_validate(self):
+        """The baseline species is acyclic and was never searched for rotors."""
+        self.assertIs(self.species['is_cyclic'], False)
+        self.assertEqual(self.species['internal_rotors'],
+                         {'searched': False, 'identified': None, 'succeeded': None, 'failed': None, 'not_run': None})
+
+    def test_each_state_of_the_ring_and_rotor_keys_validates(self):
+        """A searched record with counts, including zero, and an unsearched record with nulls are valid."""
+        for is_cyclic in (True, False, None):
+            with self.subTest(is_cyclic=is_cyclic):
+                self.species['is_cyclic'] = is_cyclic
+                self.assert_valid(self.document)
+        for rotors in ({'searched': True, 'identified': 0, 'succeeded': 0, 'failed': 0, 'not_run': 0},
+                       {'searched': True, 'identified': 3, 'succeeded': 1, 'failed': 1, 'not_run': 1},
+                       {'searched': False, 'identified': None, 'succeeded': None, 'failed': None, 'not_run': None}):
+            with self.subTest(rotors=rotors):
+                self.species['internal_rotors'] = rotors
+                self.assert_valid(self.document)
+
+    def test_a_count_without_a_search_is_rejected(self):
+        """identified: 0 never comes with searched: false."""
+        self.species['internal_rotors'] = {'searched': False, 'identified': 0, 'succeeded': None, 'failed': None,
+                                           'not_run': None}
+        self.assert_invalid(self.document, 'internal_rotors')
+
+    def test_a_null_searched_is_rejected(self):
+        """searched is true or false."""
+        self.species['internal_rotors'] = {'searched': None, 'identified': None, 'succeeded': None, 'failed': None,
+                                           'not_run': None}
+        self.assert_invalid(self.document, 'internal_rotors')
+
+    def test_a_search_without_counts_is_rejected(self):
+        """A searched record states every count."""
+        self.species['internal_rotors'] = {'searched': True, 'identified': 2, 'succeeded': None, 'failed': 0,
+                                           'not_run': 2}
+        self.assert_invalid(self.document, 'internal_rotors')
+
+    def test_malformed_ring_and_rotor_keys_are_rejected(self):
+        """A negative count, an unknown key, a missing key, and a non-boolean ring flag are rejected."""
+        searched = {'searched': True, 'identified': 1, 'succeeded': 1, 'failed': 0, 'not_run': 0}
+        for rotors in ({**searched, 'failed': -1}, {**searched, 'scans': 2},
+                       {key: value for key, value in searched.items() if key != 'not_run'},
+                       {**searched, 'searched': 'yes'}):
+            with self.subTest(rotors=rotors):
+                document = copy.deepcopy(self.document)
+                document['species'][0]['internal_rotors'] = rotors
+                self.assert_invalid(document, 'internal_rotors')
+        self.species['is_cyclic'] = 'ring'
+        self.assert_invalid(self.document, 'is_cyclic')
+
+    def test_a_species_without_the_ring_and_rotor_keys_is_rejected(self):
+        """Both keys are required on a species record."""
+        for key in ('is_cyclic', 'internal_rotors'):
+            with self.subTest(key=key):
+                document = copy.deepcopy(self.document)
+                del document['species'][0][key]
+                self.assert_invalid(document, key)
+
+    def test_the_ring_and_rotor_keys_are_not_allowed_on_a_transition_state(self):
+        """The TS record does not carry the species-only keys."""
+        for key, value in (('is_cyclic', False), ('internal_rotors', {'searched': False, 'identified': None,
+                                                                       'succeeded': None, 'failed': None,
+                                                                       'not_run': None})):
+            with self.subTest(key=key):
+                document = copy.deepcopy(self.document)
+                document['transition_states'][0][key] = value
+                self.assert_invalid(document, key)
+
     def test_adaptive_levels_in_the_restart_list_form_validate(self):
         """The header list form: heavy-atom ranges ending in 'inf', with job types joined by a space."""
         self.document['adaptive_levels'] = [
@@ -2280,15 +2707,32 @@ class TestSchemaRejectsInvalidDocuments(SchemaAssertionMixin, unittest.TestCase)
         self.document['reactions'][0]['family_tie'] = {'families': ['a', 'b'], 'searched': 'a'}
         self.assert_invalid(self.document, 'not_searched')
 
-    def test_the_identity_reaction_flag_is_valid_and_optional(self):
-        """identity_reaction is a boolean, and a document without it still validates"""
+    def test_the_identity_reaction_flag_is_a_required_boolean(self):
+        """identity_reaction is a boolean, and a document without it is rejected"""
         reaction = self.document['reactions'][0]
         reaction['identity_reaction'] = True
         self.assert_valid(self.document)
-        del reaction['identity_reaction']
-        self.assert_valid(self.document)
         reaction['identity_reaction'] = 'yes'
         self.assert_invalid(self.document, 'identity_reaction')
+        reaction['identity_reaction'] = None
+        self.assert_invalid(self.document, 'identity_reaction')
+        del reaction['identity_reaction']
+        self.assert_invalid(self.document, 'identity_reaction')
+
+    def test_the_family_record_and_the_adapter_failures_are_required(self):
+        """The family record keys are required and may be null; ts_adapter_failures is a required list"""
+        for key in ('family_source', 'family_candidates', 'n_family_candidates', 'family_tie'):
+            with self.subTest(key=key):
+                document = copy.deepcopy(self.document)
+                document['reactions'][0][key] = None
+                self.assert_valid(document)
+                del document['reactions'][0][key]
+                self.assert_invalid(document, key)
+        document = copy.deepcopy(self.document)
+        document['reactions'][0]['ts_adapter_failures'] = None
+        self.assert_invalid(document, 'ts_adapter_failures')
+        del document['reactions'][0]['ts_adapter_failures']
+        self.assert_invalid(document, 'ts_adapter_failures')
 
 
 class TestTsAdapterFailuresValidate(SchemaAssertionMixin, unittest.TestCase):

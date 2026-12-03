@@ -712,6 +712,7 @@ class ARC(object):
                 compute_thermo=self.compute_thermo,
                 arkane_level_of_theory=self.arkane_level_of_theory,
                 irc_requested=self.job_types.get('irc', True),
+                rotors_requested=self.job_types.get('rotors'),
                 t0=self.t0,
                 completed_job_records=self.scheduler.completed_job_records,
                 adaptive_levels=self.adaptive_levels,

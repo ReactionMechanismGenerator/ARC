@@ -94,10 +94,8 @@ def check_ts(reaction: ARCReaction,
             if rxn_copy is not None:
                 reaction.copy_e0_values(rxn_copy)
                 if rxn_copy.ts_species.e0 is not None:
-                    reaction.ts_species.e0 = rxn_copy.ts_species.e0
-                    reaction.ts_species.e0_atom_corrections_applied = rxn_copy.ts_species.e0_atom_corrections_applied
-                    reaction.ts_species.e0_bond_corrections_applied = rxn_copy.ts_species.e0_bond_corrections_applied
-                    reaction.ts_species.e0_aec_yml_sha256 = rxn_copy.ts_species.e0_aec_yml_sha256
+                    reaction.ts_species.e0 = None
+                    reaction.ts_species.copy_e0_from(rxn_copy.ts_species)
                 check_rxn_e0(reaction=rxn_copy, verbose=verbose)
                 reaction.ts_species.ts_checks['E0'] = rxn_copy.ts_species.ts_checks['E0']
                 if reaction.ts_species.ts_checks['E0'] is None:
@@ -264,10 +262,7 @@ def compute_rxn_e0(reaction: ARCReaction,
                                         )
     statmech_adapter.compute_thermo(e0_only=True, skip_rotors=True)
     for species in species_list:
-        species.e0 = unique_species[species.label].e0
-        species.e0_atom_corrections_applied = unique_species[species.label].e0_atom_corrections_applied
-        species.e0_bond_corrections_applied = unique_species[species.label].e0_bond_corrections_applied
-        species.e0_aec_yml_sha256 = unique_species[species.label].e0_aec_yml_sha256
+        species.copy_e0_from(unique_species[species.label])
     return rxn_copy
 
 

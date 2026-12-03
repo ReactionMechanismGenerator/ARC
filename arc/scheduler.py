@@ -53,6 +53,7 @@ from arc.job.adapters.common import (adopted_reference_is_unrestricted,
                                       ts_adapters_for_unknown_unimolecular)
 from arc.job.adapters.ts.linear_utils.postprocess import has_detached_hydrogen
 from arc.job.factory import job_factory
+from arc.job.input_options import job_input_options, set_recorded_input_options
 from arc.job.local import check_running_jobs_ids
 from arc.job.pipe.pipe_coordinator import PipeCoordinator
 from arc.job.pipe.pipe_planner import PipePlanner
@@ -66,7 +67,8 @@ from arc.job.trsh import (scan_quality_check,
                           trsh_negative_freq,
                           trsh_scan_job,
                           )
-from arc.level import Level, set_recorded_irc_level, set_recorded_irc_log_level, set_recorded_level
+from arc.level import (Level, append_irc_log_entry, set_recorded_irc_level, set_recorded_irc_log_level,
+                       set_recorded_level)
 from arc.species.species import (ARCSpecies,
                                  CONFORMER_ENERGY_KIND_ELECTRONIC,
                                  are_coords_compliant_with_graph,
@@ -3419,8 +3421,8 @@ class Scheduler(object):
         """
         Parse E0 (kJ/mol) from the conformer opt output file.
         For species, save it in the Species.conformer_energies attribute, and record the level of the job
-        (Species.conformer_levels and Species.conformer_logs for the geometry of a conformer opt job, and
-        Species.conformer_energy_sources for the energy).
+        (Species.conformer_levels, Species.conformer_logs and Species.conformer_input_options for the geometry of a
+        conformer opt job, and Species.conformer_energy_sources, with the job's input options, for the energy).
         Fot TSs, save it in the TSGuess.energy attribute, and also parse the geometry.
 
         Args:
@@ -3449,14 +3451,17 @@ class Scheduler(object):
                     logger.debug(f'Energy for TSGuess {i} of {label} is None')
             else:
                 species = self.species_dict[label]
+                input_options = job_input_options(job, label)
                 if xyz is not None:
                     species.conformers[i] = xyz
                 if xyz is not None or job.job_type == 'conf_sp':
                     species.conformer_energies[i] = energy
                     species.record_conformer_energy_source(
-                        i, CONFORMER_ENERGY_KIND_ELECTRONIC if energy is not None else None, job.level)
+                        i, CONFORMER_ENERGY_KIND_ELECTRONIC if energy is not None else None, job.level,
+                        input_options=input_options if energy is not None else None)
                 if xyz is not None and job.job_type != 'conf_sp':
-                    species.record_conformer_geometry_level(i, job.level, log_path=job.local_path_to_output_file)
+                    species.record_conformer_geometry_level(i, job.level, log_path=job.local_path_to_output_file,
+                                                            input_options=input_options)
                 if energy is not None:
                     logger.debug(f'Energy for conformer {i} of {label} is {energy:.2f}')
                 else:
@@ -3819,7 +3824,8 @@ class Scheduler(object):
             if self.job_types['fine']:
                 self.output[label]['job_types']['fine'] = True  # all composite jobs are fine if fine was asked for
             self.output[label]['paths']['composite'] = os.path.join(job.local_path_to_output_file)
-            self.record_job_level(label=label, job_key='composite', level=job.level)
+            self.record_job_level(label=label, job_key='composite', level=job.level,
+                                  input_options=job_input_options(job, label))
             if job.level is not None:
                 self.species_dict[label].opt_level = job.level.simple()
             rxn_str = ''
@@ -3992,7 +3998,8 @@ class Scheduler(object):
         logger.info(f'\nOptimized geometry for {spc_label}{rxn_str} at {job.level.simple()}:\n'
                     f'{xyz_to_str(self.species_dict[spc_label].final_xyz)}\n')
         self.output[spc_label]['paths']['geo'] = job.local_path_to_output_file  # will be overwritten with freq
-        self.record_job_level(label=spc_label, job_key='opt', level=job.level)
+        self.record_job_level(label=spc_label, job_key='opt', level=job.level,
+                              input_options=job_input_options(job, spc_label))
 
     def get_chosen_tsg(self, label: str) -> TSGuess | None:
         """
@@ -4163,7 +4170,8 @@ class Scheduler(object):
             else:
                 self.output[label]['job_types']['freq'] = True
                 self.output[label]['paths']['freq'] = job.local_path_to_output_file
-                self.record_job_level(label=label, job_key='freq', level=freq_level_of_job(job))
+                self.record_job_level(label=label, job_key='freq', level=freq_level_of_job(job),
+                                      input_options=job_input_options(job, label))
                 if not self.testing:
                     # Update restart dictionary and save the yaml restart file:
                     self.save_restart_dict()
@@ -4220,7 +4228,8 @@ class Scheduler(object):
                 self.output[label]['info'] += f'Imaginary frequency: {neg_freqs[0] if len(neg_freqs) == 1 else neg_freqs}; '
                 self.output[label]['job_types']['freq'] = True
                 self.output[label]['paths']['freq'] = job.local_path_to_output_file
-                self.record_job_level(label=label, job_key='freq', level=freq_level_of_job(job))
+                self.record_job_level(label=label, job_key='freq', level=freq_level_of_job(job),
+                                      input_options=job_input_options(job, label))
                 if len(self.species_dict[label].ts_guesses):
                     plotter.save_conformers_file(
                         project_directory=self.project_directory,
@@ -4413,6 +4422,7 @@ class Scheduler(object):
             # rotors_dict=None is a sentinel meaning "skip rotor scans"; preserve it.
             self.species_dict[label].rotors_dict = {}
             self.species_dict[label].number_of_rotors = 0
+            self.species_dict[label].rotor_search_ran = False
         if not self.species_dict[label].keep_mol:
             self.species_dict[label].mol = None
             self.species_dict[label].mol_list = None
@@ -4438,7 +4448,8 @@ class Scheduler(object):
         if ('mrci' in self.sp_level.method or 'rs2' in self.sp_level.method) and job.level is not None \
                 and 'mrci' not in job.level.method and 'rs2' not in job.level.method:
             self.output[label]['paths']['sp'] = job.local_path_to_output_file
-            self.record_job_level(label=label, job_key='sp', level=job.level)
+            self.record_job_level(label=label, job_key='sp', level=job.level,
+                                  input_options=job_input_options(job, label))
             self.run_sp_job(label)
         elif job.job_status[1]['status'] == 'done':
             self.post_sp_actions(label,
@@ -4462,6 +4473,7 @@ class Scheduler(object):
                         sp_path: str,
                         level: Level | None = None,
                         job: JobAdapter | None = None,
+                        input_options: str | None = None,
                         ):
         """
         Perform post-sp actions.
@@ -4473,7 +4485,9 @@ class Scheduler(object):
         recorded.
 
         The level recorded under 'sp' is that of ``job``; without a job it is the recorded opt level when
-        ``sp_path`` is the geometry log, and otherwise ``level``.
+        ``sp_path`` is the geometry log, and otherwise ``level``. The input options recorded under 'sp' are those
+        ``job`` wrote; without a job they are the recorded opt options when ``sp_path`` is the geometry log, the
+        recorded composite options when it is the composite log, and otherwise ``input_options``.
 
         With a solvation scheme, the extra sp jobs record only ``sp_sol`` and ``sp_no_sol`` paths, and the 'sp'
         path, level and electronic energy of the original sp job are restored.
@@ -4483,19 +4497,26 @@ class Scheduler(object):
             sp_path (str): The path to 'output.out' for the single point job.
             level (Level, optional): The level of theory used for the sp job.
             job (JobAdapter, optional): The job whose log the electronic energy is read from.
+            input_options (str, optional): The options the sp job wrote into its input deck, for a job-less sp
+                                           whose log is neither the geometry log nor the composite log.
         """
         if job is not None:
             self.record_scf_reference(label=label, job=job, reference_key='sp')
         if job is not None:
             sp_recorded_level = job.level
+            sp_input_options = job_input_options(job, label)
         elif sp_path == self.output[label]['paths'].get('geo'):
             sp_recorded_level = self.output[label].get('levels', dict()).get('opt')
+            sp_input_options = self.output[label].get('input_options', dict()).get('opt')
         else:
             sp_recorded_level = level
+            sp_input_options = self.output[label].get('input_options', dict()).get('composite') \
+                if sp_path and sp_path == self.output[label]['paths'].get('composite') else input_options
         original_sp_path = self.output[label]['paths']['sp'] if 'sp' in self.output[label]['paths'] else None
         original_sp_level = self.output[label].get('levels', dict()).get('sp')
+        original_sp_input_options = self.output[label].get('input_options', dict()).get('sp')
         self.output[label]['paths']['sp'] = sp_path
-        self.record_job_level(label=label, job_key='sp', level=sp_recorded_level)
+        self.record_job_level(label=label, job_key='sp', level=sp_recorded_level, input_options=sp_input_options)
         is_solvation_scheme_job = self.sp_level is not None and self.sp_level.solvation_scheme_level is not None \
             and self.output[label]['job_types']['sp']
         if not is_solvation_scheme_job:
@@ -4534,7 +4555,8 @@ class Scheduler(object):
                 else:
                     self.output[label]['paths']['sp_no_sol'] = sp_path
                 self.output[label]['paths']['sp'] = original_sp_path
-                self.record_job_level(label=label, job_key='sp', level=original_sp_level)
+                self.record_job_level(label=label, job_key='sp', level=original_sp_level,
+                                      input_options=original_sp_input_options)
                 if original_sp_path is not None:
                     if 'ccsd' in self.sp_level.method:
                         self.species_dict[label].t1 = parser.parse_t1(original_sp_path)
@@ -4562,8 +4584,8 @@ class Scheduler(object):
         """
         self.output[label]['paths']['irc'].append(job.local_path_to_output_file)
         irc_direction = getattr(job, 'irc_direction', None)
-        self.output[label]['paths'].setdefault('irc_directions', list()).append(irc_direction)
-        self.record_irc_level(label=label, level=job.level)
+        append_irc_log_entry(self.output[label]['paths'], 'irc_directions', irc_direction)
+        self.record_irc_level(label=label, level=job.level, input_options=job_input_options(job, label))
         index = 1
         if len(self.output[label]['paths']['irc']) == 2:
             index = 2
@@ -5616,7 +5638,7 @@ class Scheduler(object):
                     job.delete()
         self.running_jobs[label] = list()
         self.output[label]['paths'] = {
-            key: list() if key in ('irc', 'irc_directions', 'irc_levels') else ''
+            key: list() if key in ('irc', 'irc_directions', 'irc_levels', 'irc_input_options') else ''
             for key in self.output[label]['paths'].keys()
         }
         for job_type in self.output[label]['job_types']:
@@ -5629,6 +5651,7 @@ class Scheduler(object):
                 self.output[label]['job_types'][job_type] = False
         self.output[label]['convergence'] = None
         self.output[label]['levels'] = dict()
+        self.output[label]['input_options'] = dict()
         self._pending_pipe_sp.discard(label)
         self._pending_pipe_freq.discard(label)
         self._pending_pipe_irc.discard((label, 'forward'))
@@ -5664,6 +5687,8 @@ class Scheduler(object):
         from the species' state as it is now. The reference the queued job actually ran with is
         therefore restored onto the rebuilt adapter from the restart file, so that a job which was
         submitted before a stability verdict was adopted still reports the reference it declared.
+        The options the job wrote into its input deck (``input_options``) are restored the same way,
+        and are ``None`` for a job whose restart entry predates them.
         """
         jobs = self.restart_dict['running_jobs']
         if not jobs or not any([job for job in jobs.values()]):
@@ -5714,9 +5739,11 @@ class Scheduler(object):
                     if 'reaction_indices' in job_description:
                         del job_description['reaction_indices']
                     restricted_used = job_description.pop('restricted_used', None)
+                    input_options = job_description.pop('input_options', None)
                     job = job_factory(**job_description)
                     if isinstance(restricted_used, (bool, list)):
                         job.restricted_used = restricted_used
+                    job.input_options = input_options if isinstance(input_options, dict) else None
                     if spc_label not in self.job_dict.keys():
                         self.job_dict[spc_label] = dict()
                     if ('conformer' not in job_description or job_description['conformer'] is None) \
@@ -5939,40 +5966,51 @@ class Scheduler(object):
                          label: str,
                          job_key: str,
                          level: Level | dict | None,
+                         input_options: str | None = None,
                          ):
         """
-        Record the level of theory of the job whose log path was just stored in ``self.output[label]['paths']``.
+        Record the level of theory of the job whose log path was just stored in ``self.output[label]['paths']``,
+        and the options that job wrote into its input deck.
 
-        The record lives in ``self.output[label]['levels'][job_key]`` as an independent plain dictionary
-        (``Level.as_dict()`` without a ``solvation_scheme_level``), so it is saved to and restored from restart.yml.
-        A ``None`` level, or one that is empty, removes the record.
-        The entry is created if the output dictionary is of an older restart that has no ``levels``.
+        The level lives in ``self.output[label]['levels'][job_key]`` as an independent plain dictionary
+        (``Level.as_dict()`` without a ``solvation_scheme_level``), and the options in
+        ``self.output[label]['input_options'][job_key]``, so both are saved to and restored from restart.yml.
+        A ``None`` level, or one that is empty, removes the level record, and ``None`` options remove the options
+        record. The entries are created if the output dictionary is of an older restart that has neither.
 
         Args:
             label (str): The species label.
             job_key (str): 'opt', 'freq', 'sp', 'composite', or 'irc'.
             level (Level | dict, optional): The level of the job, either a Level object or a stored level dictionary.
+            input_options (str, optional): The options the job wrote into its input deck (``job.input_options``).
+                                           Not recorded for 'irc', whose options are kept per log.
         """
         if label not in self.output:
             return
         set_recorded_level(self.output[label].setdefault('levels', dict()), job_key, level)
+        if job_key != 'irc':
+            set_recorded_input_options(self.output[label], job_key, input_options)
 
-    def record_irc_level(self, label: str, level: Level | None):
+    def record_irc_level(self, label: str, level: Level | None, input_options: str | None = None):
         """
-        Record the level of the IRC jobs of a TS.
+        Record the level of the IRC jobs of a TS, and the options each wrote into its input deck.
 
-        Forward and reverse IRC logs are exported together under one key. The first log records its level;
-        a second log at a different level makes the level of the pair undeterminable, so it is removed.
+        Forward and reverse IRC logs are exported together under one level key. The first log records its level;
+        a second log at a different level makes the level of the pair undeterminable, so it is removed. The level
+        and the input options of each log are also kept in lockstep with the logs, in ``paths['irc_levels']`` and
+        ``paths['irc_input_options']``.
 
         Args:
             label (str): The TS label.
             level (Level, optional): The level of the IRC job whose log was just recorded.
+            input_options (str, optional): The options that IRC job wrote into its input deck.
         """
         if label not in self.output:
             return
         set_recorded_irc_level(self.output[label].setdefault('levels', dict()), level,
                                len(self.output[label]['paths']['irc']))
         set_recorded_irc_log_level(self.output[label]['paths'], level)
+        append_irc_log_entry(self.output[label]['paths'], 'irc_input_options', input_options)
 
     def initialize_output_dict(self, label: str | None = None):
         """
@@ -6004,12 +6042,16 @@ class Scheduler(object):
                             self.output[species.label]['paths']['irc_directions'] = list()
                         if 'irc_levels' not in self.output[species.label]['paths']:
                             self.output[species.label]['paths']['irc_levels'] = list()
+                        if 'irc_input_options' not in self.output[species.label]['paths']:
+                            self.output[species.label]['paths']['irc_input_options'] = list()
                         if 'neb' not in self.output[species.label]['paths']:
                             self.output[species.label]['paths']['neb'] = ''
                         if 'gsm' not in self.output[species.label]['paths']:
                             self.output[species.label]['paths']['gsm'] = ''
                     if 'levels' not in self.output[species.label]:
                         self.output[species.label]['levels'] = dict()
+                    if 'input_options' not in self.output[species.label]:
+                        self.output[species.label]['input_options'] = dict()
                     if 'job_types' not in self.output[species.label]:
                         self.output[species.label]['job_types'] = dict()
                     for job_type in list(set(self.job_types.keys())) + ['opt', 'freq', 'sp', 'composite', 'onedmin']:

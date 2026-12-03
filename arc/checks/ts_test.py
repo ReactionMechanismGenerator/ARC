@@ -498,44 +498,6 @@ class TestTSChecks(unittest.TestCase):
         self.assertAlmostEqual(rxn_copy.p_species[0].e0, 90.0)
         self.assertAlmostEqual(rxn.r_species[0].e0, 500.0)
 
-    def test_compute_rxn_e0_carries_the_correction_stamps_and_the_aec_digest(self):
-        """Test that the stamps and the AEC.yml digest of the statmech run reach the copy, and a stale one does not."""
-        rxn = self._rxn_8_with_preset_e0()
-        for spc in rxn.r_species + rxn.p_species + [rxn.ts_species]:
-            spc.e0_atom_corrections_applied = False
-            spc.e0_bond_corrections_applied = True
-            spc.e0_aec_yml_sha256 = 'f' * 64
-        project_directory = self._make_project_with_freq_files(['nC3H7', 'iC3H7', 'TS8'],
-                                                               self.species_dict_8, self.output_dict_8)
-
-        def factory(**kwargs):
-            adapter = Mock()
-
-            def compute_thermo(e0_only=False, skip_rotors=False):
-                for spc in kwargs['species']:
-                    if spc.label != 'iC3H7':
-                        spc.e0 = 100.0
-                        spc.e0_atom_corrections_applied = True
-                        spc.e0_bond_corrections_applied = False
-                        spc.e0_aec_yml_sha256 = 'a' * 64
-            adapter.compute_thermo.side_effect = compute_thermo
-            return adapter
-
-        with patch.object(ts, 'statmech_factory', side_effect=factory):
-            rxn_copy = ts.compute_rxn_e0(reaction=rxn, species_dict=self.species_dict_8,
-                                         project_directory=project_directory, kinetics_adapter='arkane',
-                                         output=self.output_dict_8, sp_level=Level(repr='cbs-qb3'),
-                                         freq_scale_factor=1.0)
-        for spc in (rxn_copy.r_species[0], rxn_copy.ts_species):
-            self.assertIs(spc.e0_atom_corrections_applied, True)
-            self.assertIs(spc.e0_bond_corrections_applied, False)
-            self.assertEqual(spc.e0_aec_yml_sha256, 'a' * 64)
-        well_without_e0 = rxn_copy.p_species[0]
-        self.assertIsNone(well_without_e0.e0)
-        self.assertIsNone(well_without_e0.e0_atom_corrections_applied)
-        self.assertIsNone(well_without_e0.e0_aec_yml_sha256)
-        self.assertEqual(rxn.ts_species.e0_aec_yml_sha256, 'f' * 64)
-
     def test_compute_rxn_e0_passes_each_label_once(self):
         """Test that compute_rxn_e0() gives the statmech run one object per label for an identity reaction."""
         ch3, ch4, ts_spc = (ARCSpecies(label='CH3', smiles='[CH3]'), ARCSpecies(label='CH4', smiles='C'),
@@ -618,6 +580,84 @@ class TestTSChecks(unittest.TestCase):
                         verbose=False,
                         )
         self.assertIsNone(rxn.ts_species.ts_checks['E0'])
+
+    def _switch_stamping_statmech_factory(self, e0_by_label):
+        """Return a ``statmech_factory`` replacement that sets E0 values and stamps every species with fixed switches."""
+        base_factory = self._fake_statmech_factory(e0_by_label, list())
+
+        def factory(**kwargs):
+            adapter = base_factory(**kwargs)
+            set_e0 = adapter.compute_thermo.side_effect
+
+            def compute_thermo(e0_only=False, skip_rotors=False):
+                set_e0(e0_only=e0_only, skip_rotors=skip_rotors)
+                for spc in kwargs['species']:
+                    spc.e0_atom_corrections_applied, spc.e0_bond_corrections_applied = True, False
+                    spc.e0_aec_yml_sha256 = 'c' * 64
+            adapter.compute_thermo.side_effect = compute_thermo
+            return adapter
+        return factory
+
+    def test_e0_check_values_carry_the_correction_switches_of_their_statmech_run(self):
+        """Test that the E0 values compute_rxn_e0() computes carry that run's switches, onto repeats and the TS."""
+        factory = self._switch_stamping_statmech_factory({'nC3H7': 100.0, 'iC3H7': 90.0, 'TS8': 200.0})
+        rxn = self._rxn_8_with_preset_e0(ts_e0=999.0)
+        for spc in rxn.r_species + rxn.p_species + [rxn.ts_species]:
+            spc.e0_atom_corrections_applied, spc.e0_bond_corrections_applied = True, True
+            spc.e0_aec_yml_sha256 = 'a' * 64
+        project_directory = self._make_project_with_freq_files(['nC3H7', 'iC3H7', 'TS8'],
+                                                               self.species_dict_8, self.output_dict_8)
+        with patch.object(ts, 'statmech_factory', side_effect=factory):
+            ts.check_ts(reaction=rxn,
+                        checks=['energy'],
+                        species_dict=self.species_dict_8,
+                        project_directory=project_directory,
+                        kinetics_adapter='arkane',
+                        output=self.output_dict_8,
+                        sp_level=Level(repr='cbs-qb3'),
+                        freq_scale_factor=1.0,
+                        verbose=False,
+                        )
+        self.assertAlmostEqual(rxn.ts_species.e0, 200.0)
+        self.assertEqual((rxn.ts_species.e0_atom_corrections_applied, rxn.ts_species.e0_bond_corrections_applied,
+                          rxn.ts_species.e0_aec_yml_sha256), (True, False, 'c' * 64))
+        self.assertEqual((rxn.r_species[0].e0_bond_corrections_applied, rxn.r_species[0].e0_aec_yml_sha256),
+                         (True, 'a' * 64))
+
+        ch3, ch4, ts_spc = (ARCSpecies(label='CH3', smiles='[CH3]'), ARCSpecies(label='CH4', smiles='C'),
+                            ARCSpecies(label='TS_id', is_ts=True))
+        rxn = ARCReaction(r_species=[ch3, ch4],
+                          p_species=[ARCSpecies(label='CH4', smiles='C'), ARCSpecies(label='CH3', smiles='[CH3]')])
+        rxn.ts_species = ts_spc
+        rxn.ts_label = 'TS_id'
+        for spc in rxn.r_species + rxn.p_species:
+            spc.e0, spc.e0_atom_corrections_applied, spc.e0_bond_corrections_applied = 5.0, True, True
+        species_dict = {'CH3': ch3, 'CH4': ch4, 'TS_id': ts_spc}
+        output_dict = {label: {'paths': {'freq': self.output_dict_8['nC3H7']['paths']['freq']}}
+                       for label in species_dict}
+        project_directory = self._make_project_with_freq_files(list(species_dict), species_dict, output_dict)
+        factory = self._switch_stamping_statmech_factory({'CH3': 10.0, 'CH4': 20.0, 'TS_id': 30.0})
+        with patch.object(ts, 'statmech_factory', side_effect=factory):
+            rxn_copy = ts.compute_rxn_e0(reaction=rxn, species_dict=species_dict,
+                                         project_directory=project_directory, kinetics_adapter='arkane',
+                                         output=output_dict, sp_level=Level(repr='cbs-qb3'), freq_scale_factor=1.0)
+        self.assertEqual([(spc.e0, spc.e0_atom_corrections_applied, spc.e0_bond_corrections_applied,
+                           spc.e0_aec_yml_sha256) for spc in rxn_copy.r_species + rxn_copy.p_species],
+                         [(10.0, True, False, 'c' * 64), (20.0, True, False, 'c' * 64),
+                          (20.0, True, False, 'c' * 64), (10.0, True, False, 'c' * 64)])
+
+    def test_compute_rxn_e0_clears_the_switches_of_an_e0_its_run_did_not_produce(self):
+        """Test that a participant the statmech run gives no E0 keeps neither a preset E0 nor its switches."""
+        rxn = self._rxn_8_with_preset_e0()
+        for spc in rxn.r_species + rxn.p_species:
+            spc.e0_atom_corrections_applied, spc.e0_bond_corrections_applied = True, True
+            spc.e0_aec_yml_sha256 = 'a' * 64
+        project_directory = self._make_project_with_freq_files(['nC3H7', 'iC3H7', 'TS8'],
+                                                               self.species_dict_8, self.output_dict_8)
+        rxn_copy = self._compute_rxn_8_e0(rxn, {'iC3H7': 90.0, 'TS8': 200.0}, list(), project_directory)
+        self.assertEqual((rxn_copy.r_species[0].e0, rxn_copy.r_species[0].e0_atom_corrections_applied,
+                          rxn_copy.r_species[0].e0_bond_corrections_applied, rxn_copy.r_species[0].e0_aec_yml_sha256),
+                         (None, None, None, None))
 
     def test_check_ts_energy_names_the_species_whose_e0_is_missing(self):
         """Test that an E0 check left undetermined by a partial statmech result names the species lacking an E0."""
