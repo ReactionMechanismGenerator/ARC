@@ -128,6 +128,7 @@
 <li class="toctree-l4"><a class="reference internal" href="#arc.species.species.ARCSpecies.checkfile"><code class="docutils literal notranslate"><span class="pre">ARCSpecies.checkfile</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.species.species.ARCSpecies.external_symmetry"><code class="docutils literal notranslate"><span class="pre">ARCSpecies.external_symmetry</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.species.species.ARCSpecies.optical_isomers"><code class="docutils literal notranslate"><span class="pre">ARCSpecies.optical_isomers</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="#arc.species.species.ARCSpecies.statmech_derived"><code class="docutils literal notranslate"><span class="pre">ARCSpecies.statmech_derived</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.species.species.ARCSpecies.transport_data"><code class="docutils literal notranslate"><span class="pre">ARCSpecies.transport_data</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.species.species.ARCSpecies.force_field"><code class="docutils literal notranslate"><span class="pre">ARCSpecies.force_field</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.species.species.ARCSpecies.conf_is_isomorphic"><code class="docutils literal notranslate"><span class="pre">ARCSpecies.conf_is_isomorphic</span></code></a></li>
@@ -227,6 +228,7 @@
 </ul>
 </li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.species.species.TransportData"><code class="docutils literal notranslate"><span class="pre">TransportData</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="#arc.species.species.adopt_arkane_statmech_value"><code class="docutils literal notranslate"><span class="pre">adopt_arkane_statmech_value()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.species.species.are_coords_compliant_with_graph"><code class="docutils literal notranslate"><span class="pre">are_coords_compliant_with_graph()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.species.species.check_atom_balance"><code class="docutils literal notranslate"><span class="pre">check_atom_balance()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.species.species.check_extensions"><code class="docutils literal notranslate"><span class="pre">check_extensions()</span></code></a></li>
@@ -371,8 +373,14 @@ ARC does not read it, and writes it back to the restart file verbatim.</p></li>
 <a class="reference internal" href="reaction.html#reaction"><span class="std std-ref">ARCReaction</span></a> object.</p></li>
 <li><p><strong>rxn_label</strong> (<em>str</em><em>, </em><em>optional</em>) – The reaction string (relevant for TSs).</p></li>
 <li><p><strong>rxn_index</strong> (<em>int</em><em>, </em><em>optional</em>) – The reaction index which is the respective key to the Scheduler rxn_dict.</p></li>
-<li><p><strong>external_symmetry</strong> (<em>int</em><em>, </em><em>optional</em>) – The external symmetry of the species (not including rotor symmetries).</p></li>
-<li><p><strong>optical_isomers</strong> (<em>int</em><em>, </em><em>optional</em>) – Whether (=2) or not (=1) the species has chiral center/s.</p></li>
+<li><p><strong>external_symmetry</strong> (<em>int</em><em>, </em><em>optional</em>) – The external symmetry number of the species (not including rotor
+symmetries). When given it is passed to Arkane, otherwise Arkane derives it
+from the point group of the optimized conformer.</p></li>
+<li><p><strong>optical_isomers</strong> (<em>int</em><em>, </em><em>optional</em>) – The number of optical isomers (1 or 2) Arkane multiplies the partition
+function by. When given it is passed to Arkane, otherwise Arkane derives it
+from the point group of the optimized conformer (2 for a chiral point group).
+A mirror-image conformer reached by a scanned hindered rotor is already
+counted by that rotor’s full-period potential.</p></li>
 <li><p><strong>run_time</strong> (<em>timedelta</em><em> | </em><em>int</em><em> | </em><em>float</em><em>, </em><em>optional</em>) – Overall species execution time,
 an <code class="docutils literal notranslate"><span class="pre">int</span></code>/<code class="docutils literal notranslate"><span class="pre">float</span></code> is interpreted as seconds.</p></li>
 <li><p><strong>checkfile</strong> (<em>str</em><em>, </em><em>optional</em>) – The local path to the latest checkfile by Gaussian for the species.</p></li>
@@ -1156,7 +1164,9 @@ TSGuess objects.</p>
 <dl class="py attribute">
 <dt class="sig sig-object py" id="arc.species.species.ARCSpecies.external_symmetry">
 <span class="sig-name descname"><span class="pre">external_symmetry</span></span><a class="headerlink" href="#arc.species.species.ARCSpecies.external_symmetry" title="Link to this definition"></a></dt>
-<dd><p>The external symmetry of the species (not including rotor symmetries).</p>
+<dd><p>The external symmetry number of the species (not including rotor symmetries). When
+given it is passed to Arkane, otherwise Arkane derives it from the point group of the
+optimized conformer.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Type<span class="colon">:</span></dt>
 <dd class="field-odd"><p>int</p>
@@ -1167,10 +1177,28 @@ TSGuess objects.</p>
 <dl class="py attribute">
 <dt class="sig sig-object py" id="arc.species.species.ARCSpecies.optical_isomers">
 <span class="sig-name descname"><span class="pre">optical_isomers</span></span><a class="headerlink" href="#arc.species.species.ARCSpecies.optical_isomers" title="Link to this definition"></a></dt>
-<dd><p>Whether (=2) or not (=1) the species has chiral center/s.</p>
+<dd><p>The number of optical isomers (1 or 2) Arkane multiplies the partition function by.
+When given it is passed to Arkane, otherwise Arkane derives it from the point group of
+the optimized conformer (2 for a chiral point group). A mirror-image conformer reached
+by a scanned hindered rotor is already counted by that rotor’s full-period potential.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Type<span class="colon">:</span></dt>
 <dd class="field-odd"><p>int</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py attribute">
+<dt class="sig sig-object py" id="arc.species.species.ARCSpecies.statmech_derived">
+<span class="sig-name descname"><span class="pre">statmech_derived</span></span><a class="headerlink" href="#arc.species.species.ARCSpecies.statmech_derived" title="Link to this definition"></a></dt>
+<dd><p>The names of the attributes among <code class="docutils literal notranslate"><span class="pre">external_symmetry</span></code> and
+<code class="docutils literal notranslate"><span class="pre">optical_isomers</span></code> whose current values were adopted from Arkane (its
+output, or the Arkane YAML file at <code class="docutils literal notranslate"><span class="pre">yml_path</span></code>) rather than given by the
+user. Such a value is replaced by every later Arkane run, is not passed to
+Arkane, and is not saved by <code class="docutils literal notranslate"><span class="pre">as_dict()</span></code>.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>set[str]</p>
 </dd>
 </dl>
 </dd></dl>
@@ -1397,7 +1425,11 @@ Useful when copying the object to avoid duplicate atom IDs between
 different object instances.</p>
 </dd>
 <dt class="field-even">Returns<span class="colon">:</span></dt>
-<dd class="field-even"><p>The dictionary representation of the object instance.</p>
+<dd class="field-even"><p><dl class="simple">
+<dt>The dictionary representation of the object instance. An <code class="docutils literal notranslate"><span class="pre">external_symmetry</span></code> or</dt><dd><p><code class="docutils literal notranslate"><span class="pre">optical_isomers</span></code> value adopted from Arkane (listed in <code class="docutils literal notranslate"><span class="pre">statmech_derived</span></code>) is omitted.</p>
+</dd>
+</dl>
+</p>
 </dd>
 <dt class="field-odd">Return type<span class="colon">:</span></dt>
 <dd class="field-odd"><p>dict</p>
@@ -2375,6 +2407,26 @@ Tdata, Cpdata, Tmin, Tmax, Cp0, CpInf.</p>
 <dt class="sig sig-object py" id="arc.species.species.TransportData">
 <span class="property"><span class="k"><span class="pre">class</span></span><span class="w"> </span></span><span class="sig-prename descclassname"><span class="pre">arc.species.species.</span></span><span class="sig-name descname"><span class="pre">TransportData</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">shapeIndex</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">epsilon</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">sigma</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">dipoleMoment</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">polarizability</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">rotrelaxcollnum</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">comment</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">''</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/species/species.html#TransportData"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.species.species.TransportData" title="Link to this definition"></a></dt>
 <dd><p>A set of transport properties used in molecular simulations and kinetic models.</p>
+</dd></dl>
+
+<dl class="py function">
+<dt class="sig sig-object py" id="arc.species.species.adopt_arkane_statmech_value">
+<span class="sig-prename descclassname"><span class="pre">arc.species.species.</span></span><span class="sig-name descname"><span class="pre">adopt_arkane_statmech_value</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">species</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">attribute</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">value</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">source</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/species/species.html#adopt_arkane_statmech_value"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.species.species.adopt_arkane_statmech_value" title="Link to this definition"></a></dt>
+<dd><p>Set a statmech attribute of a species to a value Arkane determined, unless the user gave it.</p>
+<p>A value the user gave is left unchanged, and a warning is logged if <code class="docutils literal notranslate"><span class="pre">source</span></code> reports a
+different one. Otherwise the attribute takes the value and is recorded in
+<code class="docutils literal notranslate"><span class="pre">species.statmech_derived</span></code>, so it is not passed to a later Arkane run and is replaced by the
+next value adopted from Arkane.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>species</strong> (<a class="reference internal" href="#arc.species.species.ARCSpecies" title="arc.species.species.ARCSpecies"><em>ARCSpecies</em></a>) – The species to update.</p></li>
+<li><p><strong>attribute</strong> (<em>str</em>) – Either <code class="docutils literal notranslate"><span class="pre">'external_symmetry'</span></code> or <code class="docutils literal notranslate"><span class="pre">'optical_isomers'</span></code>.</p></li>
+<li><p><strong>value</strong> (<em>int</em>) – The value Arkane determined.</p></li>
+<li><p><strong>source</strong> (<em>str</em>) – Where the value was read, used in the warning (e.g., <code class="docutils literal notranslate"><span class="pre">&quot;Arkane's</span> <span class="pre">output&quot;</span></code>).</p></li>
+</ul>
+</dd>
+</dl>
 </dd></dl>
 
 <dl class="py function">

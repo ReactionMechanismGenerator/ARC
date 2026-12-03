@@ -258,8 +258,11 @@ atom mapping, and coordinates that disagree with it are no longer rejected at lo
 <li><p><code class="docutils literal notranslate"><span class="pre">consider_all_diastereomers</span></code> - consider all diastereomers during conformer generation.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">fragments</span></code> - fragment atom indices.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">active</span></code> - active-space metadata.</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">external_symmetry</span></code> - external symmetry number.</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">optical_isomers</span></code> - number of optical isomers.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">external_symmetry</span></code> - external symmetry number (not including rotor symmetries). Passed to Arkane when
+given; otherwise Arkane derives it from the point group of the optimized conformer.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">optical_isomers</span></code> - number of optical isomers (1 or 2) that Arkane multiplies the partition function by.
+Passed to Arkane when given; otherwise Arkane derives it from the point group of the optimized conformer
+(2 for a chiral point group).</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">multi_species</span></code> - multi-species label.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">keep_mol</span></code> - preserve the molecule object, i.e., keep the given 2D graph instead of the one perceived from
 the coordinates. Not needed for a serialized <code class="docutils literal notranslate"><span class="pre">mol</span></code> graph, which is kept regardless (see the note above).</p></li>
