@@ -27,6 +27,21 @@ from arc.species.species import ARCSpecies, check_atom_balance, check_extensions
 logger = get_logger()
 
 
+def family_is_defined(family: str) -> bool:
+    """
+    Whether a family name is defined, in the configured family set (see ``check_family_name()``) or as any other RMG
+    or ARC family. A reaction may name a family outside the configured set, which is then searched for it.
+
+    Args:
+        family (str): The family name.
+
+    Returns:
+        bool: Whether the family is defined.
+    """
+    from arc.family.family import get_all_families
+    return check_family_name(family) or family in get_all_families(rmg_family_set='all')
+
+
 class ARCReaction(object):
     """
     A class for representing a chemical reaction.
@@ -149,7 +164,7 @@ class ARCReaction(object):
         self.unavailable_families: dict[str, str] = {}
         self._identity_reaction_warned = False
         if family is not None:
-            if check_family_name(family):
+            if family_is_defined(family):
                 self.family = family
                 self._family_source = 'input'
             else:
@@ -250,8 +265,32 @@ class ARCReaction(object):
         if self._product_dicts is None:
             dropped_families = dict()
             self._product_dicts = self.restrict_product_dicts_to_family(
-                self.get_product_dicts(dropped_families=dropped_families), dropped_families=dropped_families)
+                self.get_product_dicts(rmg_family_set=self.family_set_with_pinned_family(),
+                                       dropped_families=dropped_families),
+                dropped_families=dropped_families)
         return self._product_dicts
+
+    def family_set_with_pinned_family(self) -> list[str] | None:
+        """
+        The family set to search for this reaction's product dictionaries.
+
+        A family named for the reaction, in the input or by code, must be searched even when the configured family
+        set (``settings['rmg_family_set']``, 'default' unless changed) does not include it, as is the case for every
+        family that exists only as an RMG database directory. Otherwise the reaction gets no product dictionaries,
+        and so no atom map and no TS guesses, although its family was named explicitly. A family the ranking rule
+        chose (``family_source`` 'rule', or 'restart_legacy' when restored) follows the configured set as before.
+
+        Returns:
+            list[str] | None: ``None`` to search the configured set, which is the case when no family is named or
+                              the configured set includes it, otherwise the configured set with the family added.
+        """
+        if self._family is None or self._family_source in ('rule', 'restart_legacy'):
+            return None
+        from arc.family.family import get_all_families
+        family_set = get_all_families()
+        if self._family in family_set or self.get_reaction_family_object(family=self._family) is None:
+            return None
+        return family_set + [self._family]
 
     @product_dicts.setter
     def product_dicts(self, value):

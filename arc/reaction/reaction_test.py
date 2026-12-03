@@ -626,6 +626,40 @@ class TestARCReaction(unittest.TestCase):
             self.assertTrue(len(wider_product_dicts))
             self.assertEqual({pd['family'] for pd in wider_product_dicts}, {'H2_Loss'})
 
+    def test_a_pinned_family_outside_the_family_set_is_searched(self):
+        """A family set on the reaction is searched even when the configured family set does not include it.
+        OH + HO2 <=> H2O2 + O matches the directory-only Substitution_O, which is outside 'default'. Pinned to it,
+        the reaction gets that family's product dicts rather than none, and an unpinned one is unaffected."""
+        def build_rxn():
+            return ARCReaction(r_species=[ARCSpecies(label='OH', smiles='[OH]'),
+                                          ARCSpecies(label='HO2', smiles='[O]O')],
+                               p_species=[ARCSpecies(label='H2O2', smiles='OO'),
+                                          ARCSpecies(label='O', smiles='[O]')])
+        with mock.patch.dict(settings, {'rmg_family_set': 'default'}):
+            pinned = build_rxn()
+            pinned.family = 'Substitution_O'
+            self.assertEqual(pinned.family_set_with_pinned_family()[-1], 'Substitution_O')
+            self.assertEqual([pd['family'] for pd in pinned.product_dicts], ['Substitution_O'])
+            unpinned = build_rxn()
+            self.assertIsNone(unpinned.family_set_with_pinned_family())
+            self.assertEqual({pd['family'] for pd in unpinned.product_dicts}, {'H_Abstraction'})
+            recommended = build_rxn()
+            recommended.family = 'H_Abstraction'
+            self.assertIsNone(recommended.family_set_with_pinned_family())
+
+    def test_the_constructor_accepts_a_family_outside_the_family_set(self):
+        """A family named in the constructor (as an input file does) is accepted and searched even when the configured
+        family set excludes it; an undefined name is still rejected."""
+        with mock.patch.dict(settings, {'rmg_family_set': 'default'}):
+            rxn = ARCReaction(r_species=[ARCSpecies(label='OH', smiles='[OH]'), ARCSpecies(label='HO2', smiles='[O]O')],
+                              p_species=[ARCSpecies(label='H2O2', smiles='OO'), ARCSpecies(label='O', smiles='[O]')],
+                              family='Substitution_O')
+            self.assertEqual(rxn.family_source, 'input')
+            self.assertEqual([pd['family'] for pd in rxn.product_dicts], ['Substitution_O'])
+            with self.assertRaises(ValueError):
+                ARCReaction(r_species=[ARCSpecies(label='OH', smiles='[OH]')],
+                            p_species=[ARCSpecies(label='OH', smiles='[OH]')], family='Not_A_Family')
+
     def test_product_dicts_all_belong_to_the_reaction_family(self):
         """Test that the product dicts of a reaction that matches several families are restricted to one family"""
         rxn = ARCReaction(r_species=[ARCSpecies(label='R', smiles='[CH]1C=Cc2ccccc21')],
