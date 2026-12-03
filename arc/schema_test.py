@@ -19,7 +19,7 @@ from unittest.mock import patch
 import yaml
 from pydantic import ValidationError
 
-from arc.common import ARC_INPUT_SCHEMA_VERSION, ARC_PATH, VERSION, get_logger, read_yaml_file
+from arc.common import ARC_INPUT_SCHEMA_VERSION, ARC_PATH, VERSION, get_logger, read_yaml_file, save_yaml_file
 from arc.exceptions import InputError
 from arc.imports import settings
 from arc.main import ARC, check_rotor_scan_resolution
@@ -27,7 +27,7 @@ from arc.reaction import ARCReaction
 from arc.schema import (ARCInput, BACTypeEnum, JobTypes, Reaction, Species, get_arc_input_keys,
                         validate_input_dict)
 from arc.settings.settings import default_job_types
-from arc.species.species import ARCSpecies
+from arc.species.species import ARCSpecies, TSGuess
 
 
 def _normalize(value):
@@ -99,6 +99,36 @@ def _normalize_transient_mol_atom_ids(obj):
     if isinstance(obj, list):
         return [_normalize_transient_mol_atom_ids(v) for v in obj]
     return obj
+
+
+TS_ADAPTER_FAILURES = [{'adapter': 'kinbot', 'exception_type': 'ValueError', 'message': 'No reactive bonds.'},
+                       {'adapter': 'gcn', 'exception_type': 'KeyError', 'message': "'family'"}]
+
+
+def make_ts_with_every_ts_key() -> ARCSpecies:
+    """
+    Make a TS species whose TS search state is populated, so ``as_dict()`` writes every TS-only key.
+
+    Returns:
+        ARCSpecies: The TS species.
+    """
+    ts = ARCSpecies(label='TS0', is_ts=True, multiplicity=1, xyz='O 0 0 0\nH 0 0 1\nH 0 1 0')
+    ts.ts_guesses = [TSGuess(method='heuristics', index=0, method_index=0, xyz=ts.get_xyz(), success=True)]
+    ts.ts_conf_spawned = True
+    ts.ts_guesses_exhausted = True
+    ts.ts_number = 0
+    ts.ts_report = 'TS guesses: 1'
+    ts.rxn_label = 'H2O <=> H2 + O'
+    ts.rxn_index = 0
+    ts.successful_methods = ['heuristics']
+    ts.unsuccessful_methods = ['autotst']
+    ts.ts_adapter_failures = copy.deepcopy(TS_ADAPTER_FAILURES)
+    ts.chosen_ts_method = 'heuristics'
+    ts.chosen_ts = 0
+    ts.chosen_ts_list = [0]
+    ts.rxn_zone_atom_indices = [0, 1]
+    ts.ts_checks = {'E0': True, 'e_elect': True, 'IRC': None, 'freq': True, 'NMD': True, 'warnings': ''}
+    return ts
 
 
 class TmpDirTestCase(unittest.TestCase):
@@ -682,6 +712,13 @@ class TestSpecies(unittest.TestCase):
         self.assertEqual(validated.stability_pending_opt_job, 'opt_a1234')
         self.assertIs(validated.stability_reoptimized, True)
 
+    def test_a_restart_ts_carrying_adapter_failures_is_accepted(self):
+        """Test that a TS dict holding the TS adapters that raised, as as_dict() writes it, validates unchanged"""
+        species_dict = make_ts_with_every_ts_key().as_dict()
+        self.assertEqual(species_dict['ts_adapter_failures'], TS_ADAPTER_FAILURES)
+        validated = Species(**species_dict)
+        self.assertEqual(validated.ts_adapter_failures, TS_ADAPTER_FAILURES)
+
     def test_a_species_with_only_a_cheap_conformer_is_rejected(self):
         """Test that a cheap_conformer alone is not accepted as a structure specification.
 
@@ -904,9 +941,9 @@ class TestSchemaDrift(unittest.TestCase):
         """Drift guard: every key ARCSpecies.as_dict() writes must be modeled by Species.
 
         ``ARCSpecies.as_dict()`` emits most keys conditionally, so a default-valued species exercises
-        only part of the restart shape. The stability attributes below are therefore populated before
-        collecting the keys: left at their defaults they are omitted, and the guard would pass while
-        the schema silently failed to model them.
+        only part of the restart shape. The stability attributes and the TS search state are therefore
+        populated before collecting the keys: left at their defaults they are omitted, and the guard
+        would pass while the schema silently failed to model them.
         """
         spc = ARCSpecies(label='vinoxy', smiles='C=C[O]')
         spc.derived_stability_verdict = {'stable': False}
@@ -914,8 +951,10 @@ class TestSchemaDrift(unittest.TestCase):
         spc.stability_analysis_ran = True
         spc.stability_pending_opt_job = 'opt_a1234'
         spc.stability_reoptimized = True
-        ts = ARCSpecies(label='TS0', is_ts=True, xyz='O 0 0 0\nH 0 0 1\nH 0 1 0')
-        emitted_keys = set(spc.as_dict().keys()) | set(ts.as_dict().keys())
+        ts = make_ts_with_every_ts_key()
+        ts_keys = set(ts.as_dict().keys())
+        self.assertIn('ts_adapter_failures', ts_keys)
+        emitted_keys = set(spc.as_dict().keys()) | ts_keys
         self.assertTrue(emitted_keys.issubset(set(Species.model_fields)),
                         (f'ARC writes a species key the schema does not model — add it to arc/schema.py or '
                          f'restarts will break. Unmodeled: {sorted(emitted_keys - set(Species.model_fields))}'))
@@ -996,6 +1035,16 @@ class TestRoundTrip(TmpDirTestCase):
         self.assertEqual(dumped['job_types'], restart_dict['job_types'])
         for original_spc, dumped_spc in zip(restart_dict['species'], dumped['species']):
             self.assertEqual(set(dumped_spc.keys()), set(original_spc.keys()))
+
+    def test_ts_adapter_failures_survive_a_restart(self):
+        """Test that a TS's adapter failures go through as_dict(), the restart file and validation back to the TS"""
+        restart_path = os.path.join(self.make_tmp_dir(), 'restart.yml')
+        save_yaml_file(path=restart_path, content={'project': 'arc_schema_test',
+                                                   'species': [make_ts_with_every_ts_key().as_dict()]})
+        dumped = validate_input_dict(read_yaml_file(restart_path))
+        restored = ARCSpecies(species_dict=dumped['species'][0])
+        self.assertEqual(restored.ts_adapter_failures, TS_ADAPTER_FAILURES)
+        self.assertEqual(restored.as_dict()['ts_adapter_failures'], TS_ADAPTER_FAILURES)
 
     def test_arc_object_as_dict_round_trip(self):
         """Test that an ARC object's as_dict() output validates through ARCInput"""
