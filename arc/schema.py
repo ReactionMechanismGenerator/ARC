@@ -373,6 +373,7 @@ class ARCInput(BaseModel):
     bath_gas: str | None = None
     calc_freq_factor: Flag = True
     compare_to_rmg: Flag = True
+    completed_job_records: list[dict] | None = None
     composite_method: str | dict | None = None
     compute_rates: Flag = True
     compute_thermo: Flag = True

@@ -2516,16 +2516,14 @@ H       1.32129900    0.71837500    0.38017700
             ARCSpecies(label='water_dimer', smiles='OO', xyz=water_dimer_xyz, fragments=[[0, 1, 2], [3, 4, 5]])
 
     def test_species_state_with_a_drifted_xyz_survives_serialization_and_copy(self):
-        """Test that ARC's own saved state keeps its graph, and warns, when its xyz has other connectivity."""
+        """Test that ARC's own saved state keeps its graph when its xyz has other connectivity."""
         dme_xyz = ARCSpecies(label='dme', smiles='COC').get_xyz()
         spc = ARCSpecies(label='etoh', smiles='CCO')
         spc.final_xyz = dme_xyz
         species_dict = spc.as_dict()
         self.assertIn('mol', species_dict)
-        with self.assertLogs('arc', level='WARNING') as logs:
-            loaded = ARCSpecies(species_dict=species_dict)
-            copied = spc.copy()
-        self.assertGreaterEqual(len(logs.output), 2)
+        loaded = ARCSpecies(species_dict=species_dict)
+        copied = spc.copy()
         for other in (loaded, copied):
             self.assertEqual(other.mol.to_smiles(), 'CCO')
             self.assertEqual(self._symbols_of(other), self._symbols_of(spc))
@@ -2542,8 +2540,7 @@ H       1.32129900    0.71837500    0.38017700
         self.assertEqual(len(cyclic), 1)
         cyclic[0].initial_xyz = ring.final_xyz
         smiles = cyclic[0].mol.to_smiles()
-        with self.assertLogs('arc', level='WARNING'):
-            copied = cyclic[0].copy()
+        copied = cyclic[0].copy()
         self.assertEqual(copied.mol.to_smiles(), smiles)
 
     def test_triplet_xyz_that_matches_the_smiles_is_accepted(self):

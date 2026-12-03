@@ -642,10 +642,10 @@ H       0.04768200    1.19305700   -0.88359100
         genecp = 'I 0\nLANL2DZ\n****\nH 0\n6-31G(d)\n****\n\nI 0\nLANL2DZ'
         cases = (('opt', Level(method='b3lyp', basis='gen', args={'block': {'1': gen}}),
                   ARCSpecies(label='H2O', smiles='O'),
-                  '#P opt=(calcfc)  guess=mix b3lyp/gen   IOp(2/9=2000)\n\no 0\ncc-pvtz\n****\nh 0\ncc-pvdz\n****'),
+                  '#P opt=(calcfc)  b3lyp/gen   IOp(2/9=2000)\n\no 0\ncc-pvtz\n****\nh 0\ncc-pvdz\n****'),
                  ('sp', Level(method='b3lyp', basis='genecp', args={'block': {'1': genecp}}),
                   ARCSpecies(label='HI', smiles='I', xyz='H 0 0 0\nI 0 0 1.6'),
-                  '#P integral=(grid=ultrafine, Acc2E=12) guess=mix b3lyp/genecp   IOp(2/9=2000)    scf=(direct,tight)'
+                  '#P integral=(grid=ultrafine, Acc2E=12) b3lyp/genecp   IOp(2/9=2000)    scf=(direct,tight)'
                   '\n\ni 0\nlanl2dz\n****\nh 0\n6-31g(d)\n****\n\ni 0\nlanl2dz'))
         for job_type, level, species, expected in cases:
             with self.subTest(basis=level.basis):
@@ -1847,11 +1847,16 @@ class TestGaussianAdapterGuessMixGating(unittest.TestCase):
                    H 1.2 0.9 0.0
                    H 1.2 -0.9 0.0"""]
     O2_XYZ = ['O 0.0 0.0 0.0\nO 0.0 0.0 1.2']
-    TS_XYZ = ['O 0.0 0.0 0.0\nH 0.0 0.0 0.97\nH 0.94 0.0 -0.24']
+    TS_XYZ = ['O 0.0 0.0 0.0\nH 0.0 0.0 0.97\nH 1.25 0.0 -0.30\nH 1.98 0.0 -0.48']
+
+    def make_directory(self):
+        """Make a scratch directory that is removed after the test."""
+        directory = tempfile.mkdtemp(prefix='test_GaussianAdapterGuessMixGating_')
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        return directory
 
     def render(self, species, checkfile=None, args=None):
-        project_directory = os.path.join(ARC_TESTING_PATH, 'test_GaussianAdapterGuessMixGating')
-        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        project_directory = self.make_directory()
         job = GaussianAdapter(execution_type='incore', job_type='opt',
                               level=Level(method='wb97xd', basis='def2tzvp'), project='test',
                               project_directory=project_directory, species=[species], testing=True,
@@ -1887,9 +1892,7 @@ class TestGaussianAdapterGuessMixGating(unittest.TestCase):
 
     def test_checkfile_guess_read_takes_precedence(self):
         """With a checkfile present, guess=read is rendered for any species, including a TS."""
-        project_directory = os.path.join(ARC_TESTING_PATH, 'test_GaussianAdapterGuessMixGating')
-        os.makedirs(project_directory, exist_ok=True)
-        checkfile = os.path.join(project_directory, 'check.chk')
+        checkfile = os.path.join(self.make_directory(), 'check.chk')
         with open(checkfile, 'w') as f:
             f.write('dummy')
         for spc in [ARCSpecies(label='TS0', is_ts=True, multiplicity=2, xyz=self.TS_XYZ),

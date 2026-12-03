@@ -1147,11 +1147,16 @@ class TestSchema14AddsOnlyTheRingAndRotorKeys(unittest.TestCase):
             self.assertEqual(actual, expected, path)
 
     def assert_adds_only_the_new_keys(self, document: dict, name: str) -> list[dict]:
-        """Strip the new keys from ``document``, compare it to the earlier document ``name``, return the stripped keys."""
+        """
+        Strip the new keys from ``document``, compare it to the earlier document ``name``, return the stripped keys.
+
+        ``cost_metrics``, which the earlier documents do not hold, is removed as well and must count no jobs.
+        """
         expected = read_yaml_file(os.path.join(DOCUMENTS_WITHOUT_RING_AND_ROTOR_KEYS,
                                                f'without_ring_and_rotor_keys_{name}.yml'))
         self.assertEqual(document['schema_version'], '1.4')
         expected['schema_version'] = document['schema_version']
+        self.assertEqual(document.pop('cost_metrics')['total_job_count'], 0)
         added = list()
         for record in document['species']:
             added.append({key: record.pop(key) for key in ('is_cyclic', 'internal_rotors')})

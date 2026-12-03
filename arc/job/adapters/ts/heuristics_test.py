@@ -2744,10 +2744,9 @@ H      -0.30139889    0.23142254    3.12085495"""
         """isoxazol-5-yl + propyne <=> isoxazole + propargyl, with a charge separated re-perception.
 
         Perceiving isoxazole from its Cartesian coordinates may yield the charge separated aromatic
-        [n-]1ccc[o+]1 rather than the neutral c1ccno1, and copying an ARCSpecies that carries
-        coordinates re-perceives its 2D graph. Here that re-perception is forced deterministically:
-        the orientation must still be resolved against the neutral graph the reaction holds, so that
-        the product paired with each dict product keeps its molecular formula.
+        [n-]1ccc[o+]1 rather than the neutral c1ccno1. Here every copy of isoxazole is given that form
+        deterministically: the orientation must still be resolved against the neutral graph the reaction
+        holds, so that the product paired with each dict product keeps its molecular formula.
         """
         isoxazole_charge_separated_adjlist = """1 C u0 p0 c0 {2,S} {5,D} {6,S}
 2 C u0 p0 c0 {1,S} {3,D} {7,S}
@@ -2795,19 +2794,20 @@ H      -1.63677149   -0.94539289   -0.13246443""")
         self.assertEqual(rxn.p_species[0].mol.get_net_charge(), 0)
         self.assertTrue(all(not atom.charge for atom in rxn.p_species[0].mol.atoms))
         product_dicts = self._get_h_abs_product_dicts(rxn)
-        original_mol_from_xyz = ARCSpecies.mol_from_xyz
+        original_copy = ARCSpecies.copy
 
-        def charge_separated_mol_from_xyz(spc, xyz=None, get_cheap=False, **kwargs):
-            """Perceive isoxazole as its charge separated aromatic form, anything else as usual."""
-            if spc.mol is not None and spc.mol.get_formula() == 'C3H3NO':
-                spc.mol = Molecule().from_adjacency_list(isoxazole_charge_separated_adjlist,
-                                                         raise_atomtype_exception=False,
-                                                         raise_charge_exception=False,
-                                                         )
-                return None
-            return original_mol_from_xyz(spc, xyz=xyz, get_cheap=get_cheap, **kwargs)
+        def charge_separated_copy(spc):
+            """Copy a species, giving a copy of isoxazole its charge separated aromatic form."""
+            copied = original_copy(spc)
+            if copied.mol is not None and copied.mol.get_formula() == 'C3H3NO':
+                copied.mol = Molecule().from_adjacency_list(isoxazole_charge_separated_adjlist,
+                                                            raise_atomtype_exception=False,
+                                                            raise_charge_exception=False,
+                                                            )
+                copied.mol_list = None
+            return copied
 
-        with patch.object(ARCSpecies, 'mol_from_xyz', charge_separated_mol_from_xyz):
+        with patch.object(ARCSpecies, 'copy', charge_separated_copy):
             self.assertTrue(any(atom.charge for atom in isoxazole.copy().mol.atoms))
             for product_dict in product_dicts:
                 _, products_reversed, dict_products_reversed = are_h_abs_wells_reversed(rxn,

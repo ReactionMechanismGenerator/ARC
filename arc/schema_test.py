@@ -1037,6 +1037,18 @@ class TestRoundTrip(TmpDirTestCase):
         for original_spc, dumped_spc in zip(restart_dict['species'], dumped['species']):
             self.assertEqual(set(dumped_spc.keys()), set(original_spc.keys()))
 
+    def test_restart_completed_job_records_preserved(self):
+        """Test that the per-job cost records of a restart dictionary pass validation unchanged"""
+        restart_file = os.path.join(ARC_PATH, 'arc', 'testing', 'restart', '1_restart_thermo', 'restart.yml')
+        restart_dict = read_yaml_file(restart_file)
+        records = [{'job_name': 'opt_a1', 'label': 'H2O', 'job_type': 'opt', 'job_adapter': 'gaussian',
+                    'server': 'local', 'cpu_cores': 8, 'run_time_sec': 61.5, 'job_status': 'done'},
+                   {'job_name': 'freq_a2', 'label': 'H2O', 'job_type': 'freq', 'job_adapter': 'gaussian',
+                    'server': 'local', 'cpu_cores': None, 'run_time_sec': None, 'job_status': 'errored'}]
+        restart_dict['completed_job_records'] = records
+        dumped = validate_input_dict(restart_dict)
+        self.assertEqual(dumped['completed_job_records'], records)
+
     def test_arc_object_as_dict_round_trip(self):
         """Test that an ARC object's as_dict() output validates through ARCInput"""
         tmp_dir = self.make_tmp_dir()
