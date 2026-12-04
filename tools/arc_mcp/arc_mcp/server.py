@@ -32,7 +32,10 @@ DESCRIPTIONS = {
         "Check an ARC input file against ARC's input schema without running anything. "
         "Needs: `path`, an ARC input .yml file, or an ARC project directory (then its input.yml is "
         "checked). Returns `valid` and, if invalid, a list of `{field, message}` errors (at most 50; "
-        "`truncated` says if more exist). Reads only that file; starts no compute."
+        "`truncated` says if more exist). It checks the input schema only: ARC can still refuse a valid "
+        "input when a run starts (for example, its level-of-theory checks, such as missing Arkane "
+        "energy corrections when thermo is on); arc_run_status then shows that run's exit code and "
+        "error. Reads only that file; starts no compute."
     ),
     'arc_list_capabilities': (
         "Report what this ARC installation is configured to use: the default level of theory per job "
