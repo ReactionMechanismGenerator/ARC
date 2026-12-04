@@ -5,6 +5,7 @@ import json
 import os
 import re
 import subprocess
+import textwrap
 import sys
 
 from mcp import Client
@@ -156,3 +157,28 @@ def test_server_import_loads_no_arc():
     code = 'import sys, arc_mcp.server, arc_mcp.tools; print(sorted(m for m in sys.modules if m == "arc" or m.startswith("arc.")))'
     out = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, check=True)
     assert out.stdout.strip() == '[]'
+
+
+def test_parallel_first_calls_that_import_arc_do_not_deadlock():
+    """The SDK runs tools in worker threads; the first validate and capabilities calls in parallel both import arc."""
+    code = textwrap.dedent(f'''
+        import threading
+        from arc_mcp import tools
+        barrier = threading.Barrier(2)
+        errors = []
+        def call(function, *args):
+            barrier.wait()
+            try:
+                function(*args)
+            except Exception as error:
+                errors.append(type(error).__name__)
+        threads = [threading.Thread(target=call, args=(tools.validate_input, {str(DATA / 'inputs' / 'good_input.yml')!r})),
+                   threading.Thread(target=call, args=(tools.list_capabilities,))]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        print(errors)
+        ''')
+    out = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, check=True, timeout=300)
+    assert out.stdout.strip().splitlines()[-1] == '[]'

@@ -1,8 +1,9 @@
 """
 The seven tools, as plain functions that return bounded dictionaries.
 
-``arc`` is imported only inside ``validate_input`` and ``list_capabilities``; the other tools
-read ARC's files with PyYAML and never load ``arc``.
+``arc`` is imported only inside ``validate_input`` and ``list_capabilities``, one import at a time
+(the SDK runs tool calls in worker threads, and two first imports of ``arc`` in parallel threads
+deadlock); the other tools read ARC's files with PyYAML and never load ``arc``.
 """
 
 import datetime
@@ -45,6 +46,7 @@ END_GROUP_WAIT = 5.0
 
 _children: list[subprocess.Popen] = []
 _CHILDREN_LOCK = threading.Lock()
+_ARC_IMPORT_LOCK = threading.Lock()
 
 
 class ArcYamlLoader(yaml.FullLoader):
@@ -119,9 +121,10 @@ def validate_input(path: str) -> dict:
     Returns:
         dict: ``valid``, ``file``, ``errors`` (``{field, message}``), ``error_count``, ``truncated``.
     """
-    from pydantic import ValidationError
-    from arc.common import read_yaml_file
-    from arc.schema import validate_input_dict
+    with _ARC_IMPORT_LOCK:
+        from pydantic import ValidationError
+        from arc.common import read_yaml_file
+        from arc.schema import validate_input_dict
 
     input_file = resolve_yml_file(path, 'input.yml')
     reply = {'file': str(input_file), 'valid': False, 'errors': [], 'error_count': 0}
@@ -181,7 +184,8 @@ def list_capabilities(settings: dict | None = None) -> dict:
             for any field that was missing or of an unexpected type.
     """
     if settings is None:
-        from arc.imports import settings as arc_settings
+        with _ARC_IMPORT_LOCK:
+            from arc.imports import settings as arc_settings
         settings = arc_settings
     reply: dict = {}
     notes = []
