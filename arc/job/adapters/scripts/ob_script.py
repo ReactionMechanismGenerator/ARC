@@ -24,11 +24,33 @@ def xyz_to_OBMol(xyz: str) ->  openbabel.OBMol:
     return ob_mol
 
 
-def run_sp(mol : openbabel.OBMol, ff_method : str) -> int:
+KJ_MOL_PER_UNIT = {'kcal/mol': 4.184, 'kJ/mol': 1.0}
+
+
+def energy_in_kj_mol(ff: openbabel.OBForceField) -> float:
+    """
+    Return the force field's current energy in kJ/mol, converted by the unit the force field reports.
+
+    Args:
+        ff (OBForceField): A set-up force field.
+
+    Raises:
+        ValueError: If ``ff.GetUnit()`` is neither ``kcal/mol`` nor ``kJ/mol``.
+
+    Returns:
+        float: The energy in kJ/mol.
+    """
+    unit = ff.GetUnit()
+    if unit not in KJ_MOL_PER_UNIT:
+        raise ValueError(f'OpenBabel force field {ff.GetID()} reports energies in an unknown unit: {unit!r}')
+    return ff.Energy() * KJ_MOL_PER_UNIT[unit]
+
+
+def run_sp(mol : openbabel.OBMol, ff_method : str) -> float:
     ff = openbabel.OBForceField.FindForceField(ff_method)
     if not ff.Setup(mol):
         raise ValueError('Force field has no parameters for this species')
-    return ff.Energy() * 4.184 # kcal/mol to kj/mol
+    return energy_in_kj_mol(ff)
 
 
 def constraint_opt(mol: openbabel.OBMol,
@@ -81,7 +103,7 @@ def constraint_opt(mol: openbabel.OBMol,
     # Optimize the molecule
     ff.SteepestDescent(steps, econv)
     ff.GetCoordinates(mol)
-    energy = ff.Energy()*4.184 # kcal/mol to kj/mol
+    energy = energy_in_kj_mol(ff)
     # Export the coordinates:
     obConversion = openbabel.OBConversion()
     obConversion.SetOutFormat("xyz")

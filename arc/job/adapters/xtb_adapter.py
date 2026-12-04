@@ -38,9 +38,8 @@ input_filenames, output_filenames, servers, submit_filenames, XTB = \
 input_template = """#!/usr/bin/env python3
 # encoding: utf-8
 
-import pandas as pd
 import yaml
-from ase import Atoms
+from ase import Atoms, units
 from sella import Sella
 from xtb.ase.calculator import XTB
 
@@ -65,7 +64,7 @@ opt = Sella(
 converged = opt.run(${fmax}, ${steps})
 
 coords = opt.atoms.positions
-energy = float(pd.read_csv('${logfile}').iloc[-1].values[0].split()[3])
+energy = float(opt.atoms.get_potential_energy()) * units.mol / units.kJ
 
 xtb_charges = atoms.calc.results.get('charges')
 

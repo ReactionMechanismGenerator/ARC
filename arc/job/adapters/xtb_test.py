@@ -18,6 +18,7 @@ from arc.common import ARC_TESTING_PATH, almost_equal_coords, read_yaml_file
 from arc.exceptions import InputError
 from arc.job.adapters.xtb_adapter import xTBAdapter
 from arc.level import Level
+from arc.output import write_output_yml
 from arc.parser.parser import parse_e_elect, parse_frequencies, parse_geometry
 from arc.settings.settings import input_filenames, output_filenames
 from arc.species import ARCSpecies
@@ -32,6 +33,25 @@ H       -0.088157    1.550626   -0.307983
 H        2.089909    0.431147    0.325728
 H        1.509031   -0.512144   -1.040023
 H        1.253745   -1.087218    0.596715"""
+
+
+def sella_env_python_or_skip(test: unittest.TestCase) -> str:
+    """
+    Return the python of the ``sella_env`` that sits next to this environment, with xtb importable.
+
+    Args:
+        test (unittest.TestCase): The calling test, skipped when the environment or xtb is missing.
+
+    Returns:
+        str: The path of the ``sella_env`` python.
+    """
+    sella_python = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(sys.executable))),
+                                'sella_env', 'bin', 'python')
+    if not os.path.isfile(sella_python):
+        test.skipTest('sella_env is not installed next to this environment')
+    if subprocess.run([sella_python, '-c', 'import xtb.ase.calculator'], capture_output=True).returncode:
+        test.skipTest('xtb cannot be imported in sella_env')
+    return sella_python
 
 
 class TestxTBAdapter(unittest.TestCase):
@@ -283,6 +303,32 @@ $end"""
         self.assertIsNone(self.job_10.species[0].final_xyz)
         self.job_10.execute_incore()
         self.assertTrue(almost_equal_coords(self.job_10.species[0].final_xyz, self.ts_xyz))
+        self.assertAlmostEqual(self.job_10.species[0].e_elect, -25828.77, places=1)
+
+    def test_opt_ts_reports_opt_final_energy_in_hartree(self):
+        """output.yml reports a GFN2 TS's opt energy in Hartree when its geometry file is the Sella runner's output."""
+        # Real xtb, not the stub: the stub returns energy 0, the same in every unit, so a unit error could not fail.
+        sella_python = sella_env_python_or_skip(self)
+        project_directory = os.path.join(self.scratch_dir, 'opt_final_energy')
+        job = xTBAdapter(execution_type='incore',
+                         job_type='opt',
+                         project='opt_final_energy',
+                         level=Level(method='gfn2'),
+                         project_directory=project_directory,
+                         species=[ARCSpecies(label='TS', is_ts=True, xyz=C3H7_TS_XYZ)],
+                         )
+        fake_sella = os.path.join(ARC_TESTING_PATH, 'xtb_stub', 'fake_sella')
+        command = f'PYTHONPATH={fake_sella} OMP_NUM_THREADS=1 {sella_python} sella_runner.py'
+        with patch('arc.job.adapters.xtb_adapter.incore_commands', {'sella': [command]}):
+            job.opt_ts()
+        output_dict = {'TS': {'convergence': True,
+                              'paths': {'geo': job.local_path_to_output_file},
+                              'job_types': {'opt': True}}}
+        write_output_yml(project='opt_final_energy', project_directory=project_directory,
+                         species_dict={'TS': job.species[0]}, reactions=[], output_dict=output_dict,
+                         opt_level=Level(method='gfn2'), compute_thermo=False)
+        report = read_yaml_file(os.path.join(project_directory, 'output', 'output.yml'))
+        self.assertAlmostEqual(report['transition_states'][0]['opt_final_energy_hartree'], -9.835984, places=4)
 
     def run_opt_ts_with_stub(self, label: str, xyz: str, charge: int, multiplicity: int,
                              env: str = '') -> dict:
@@ -350,12 +396,7 @@ $end"""
 
     def test_xtb_api_receives_the_atoms_totals(self):
         """With real xtb in sella_env, the Sella runner hands libxtb the declared totals."""
-        sella_python = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(sys.executable))),
-                                    'sella_env', 'bin', 'python')
-        if not os.path.isfile(sella_python):
-            self.skipTest('sella_env is not installed next to this environment')
-        if subprocess.run([sella_python, '-c', 'import xtb.ase.calculator'], capture_output=True).returncode:
-            self.skipTest('xtb cannot be imported in sella_env')
+        sella_python = sella_env_python_or_skip(self)
         stub_dir = os.path.join(ARC_TESTING_PATH, 'xtb_stub')
         python_path = os.pathsep.join([os.path.join(stub_dir, 'fake_sella'), os.path.join(stub_dir, 'spy')])
         command = f'PYTHONPATH={python_path} OMP_NUM_THREADS=1 {sella_python} sella_runner.py'
