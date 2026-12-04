@@ -60,7 +60,11 @@ DESCRIPTIONS = {
         "Needs: `path` (an ARC project directory), `section` (species, transition_states, reactions, or "
         f"metadata), optional `label` to pick one entry, and `offset` and `limit` (at most {MAX_PAGE}) "
         "to page. Returns the entries, the `total`, and `next_offset` when more remain. Large replies "
-        "are cut and marked `truncated`. Fails with a clear message if the run has not finished. "
+        "are cut and marked `truncated`. `stale` says whether these results come from the run before the "
+        "current one (true while a run is live, or after a run that ended without writing the file; "
+        "'unknown' when this server did not launch the last run). "
+        "Fails if output/output.yml does not exist: either the run has "
+        "not finished, or it was written by an older ARC version that never wrote that file. "
         "Starts no compute."
     ),
     'arc_log_tail': (

@@ -477,8 +477,10 @@ def read_results(path: str, section: str, offset: int = 0, limit: int = DEFAULT_
     project = resolve_project(path)
     output_yml = project / 'output' / 'output.yml'
     if not output_yml.is_file():
-        raise ToolError(f'{output_yml} does not exist: the run has not finished. '
-                        f'Use arc_run_status to see its progress.')
+        raise ToolError(f'Fact: {output_yml} does not exist. Inference: the run may not have finished; '
+                        f'older ARC versions also never write output.yml (they keep results under output/Species '
+                        f'and output/status.yml), so a finished old run looks the same. Use arc_run_status to '
+                        f'see whether a run is live, its last exit code, and per-species convergence.')
     staleness = _results_staleness(project, output_yml)
     content = load_yaml(output_yml)
     if not isinstance(content, dict):
