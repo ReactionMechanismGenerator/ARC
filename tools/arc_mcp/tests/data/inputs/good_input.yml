@@ -1,0 +1,5 @@
+project: mcp_good
+level_of_theory: b3lyp/6-31g(d,p)
+species:
+  - label: H2O
+    smiles: O
