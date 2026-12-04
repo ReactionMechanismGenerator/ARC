@@ -67,9 +67,12 @@ converged = opt.run(${fmax}, ${steps})
 coords = opt.atoms.positions
 energy = float(pd.read_csv('${logfile}').iloc[-1].values[0].split()[3])
 
+xtb_charges = atoms.calc.results.get('charges')
+
 yaml_str = yaml.dump(data={'coords': coords.tolist(),
                            'sp': energy,
                            'error': 'Optimization did not converge' if converged is not None and not converged else None,
+                           'charge': None if xtb_charges is None else float(sum(xtb_charges)),
                            })
 with open('output.yml', 'w') as f:
     f.write(yaml_str)
@@ -389,6 +392,10 @@ class xTBAdapter(JobAdapter):
         # Validate before the adapter reads and exposes the result to its caller.
         self._check_incore_output()
         results = read_yaml_file(os.path.join(self.local_path_to_output_file))
+        xtb_charge = results.get('charge')
+        if xtb_charge is not None and abs(xtb_charge - self.charge) > 0.01:
+            raise InputError(f'{self.species[0].label}: xtb computed a total charge of {xtb_charge}, '
+                             f'but the species has charge {self.charge}.')
         self.species[0].e_elect = results['sp']
         results['xyz'] = self.species[0].final_xyz = xyz_from_data(coords=results['coords'], numbers=z_list)
         save_yaml_file(self.local_path_to_output_file, results)

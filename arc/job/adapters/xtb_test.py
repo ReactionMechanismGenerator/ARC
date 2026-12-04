@@ -8,12 +8,14 @@ This module contains unit tests of the arc.job.adapters.xtb module
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from arc.common import ARC_TESTING_PATH, almost_equal_coords
+from arc.common import ARC_TESTING_PATH, almost_equal_coords, read_yaml_file
+from arc.exceptions import InputError
 from arc.job.adapters.xtb_adapter import xTBAdapter
 from arc.level import Level
 from arc.parser.parser import parse_e_elect, parse_frequencies, parse_geometry
@@ -282,7 +284,8 @@ $end"""
         self.job_10.execute_incore()
         self.assertTrue(almost_equal_coords(self.job_10.species[0].final_xyz, self.ts_xyz))
 
-    def run_opt_ts_with_stub(self, label: str, xyz: str, charge: int, multiplicity: int) -> dict:
+    def run_opt_ts_with_stub(self, label: str, xyz: str, charge: int, multiplicity: int,
+                             env: str = '') -> dict:
         """
         Run ``opt_ts`` with the rendered Sella runner, using the xtb and Sella stand-ins.
 
@@ -291,11 +294,14 @@ $end"""
             xyz (str): The TS geometry.
             charge (int): The TS charge.
             multiplicity (int): The TS multiplicity.
+            env (str, optional): Extra ``NAME=value`` assignments for the runner's environment.
+
+        The job is kept as ``self.stub_job``, for tests where ``opt_ts`` raises.
 
         Returns:
-            dict: The totals the stand-in calculator received.
+            dict: The totals the stand-in calculator received, and the runner's ``output.yml`` under ``'output'``.
         """
-        job = xTBAdapter(execution_type='incore',
+        job = self.stub_job = xTBAdapter(execution_type='incore',
                          job_type='opt',
                          project=label,
                          level=Level(method='gfn2'),
@@ -305,11 +311,13 @@ $end"""
                          )
         stub_dir = os.path.join(ARC_TESTING_PATH, 'xtb_stub')
         python_path = os.pathsep.join([os.path.join(stub_dir, 'fake_xtb'), os.path.join(stub_dir, 'fake_sella')])
-        command = f'PYTHONPATH={python_path} {sys.executable} sella_runner.py'
+        command = f'{env} PYTHONPATH={python_path} {sys.executable} sella_runner.py'
         with patch('arc.job.adapters.xtb_adapter.incore_commands', {'sella': [command]}):
             job.opt_ts()
         with open(os.path.join(job.local_path, 'xtb_stub_record.json')) as f:
-            return json.load(f)
+            record = json.load(f)
+        record['output'] = read_yaml_file(job.local_path_to_output_file)
+        return record
 
     def test_sella_runner_passes_charge_of_a_cation(self):
         """The Sella runner gives xtb the total charge of a cationic TS."""
@@ -326,6 +334,47 @@ $end"""
         """The Sella runner gives xtb one unpaired electron for a doublet TS."""
         record = self.run_opt_ts_with_stub('doublet', C3H7_TS_XYZ, charge=0, multiplicity=2)
         self.assertEqual((record['charge'], record['uhf']), (0, 1))
+
+    def test_opt_ts_fails_on_a_charge_mismatch(self):
+        """opt_ts stores the total charge xtb computed, and fails, storing nothing, when it differs."""
+        record = self.run_opt_ts_with_stub('readback_ok', C3H7_TS_XYZ, charge=1, multiplicity=1)
+        self.assertEqual(record['output'].get('charge'), 1.0)
+        self.assertIsNotNone(self.stub_job.species[0].e_elect)
+        with self.assertRaises(InputError) as cm:
+            self.run_opt_ts_with_stub('readback_off', C3H7_TS_XYZ, charge=1, multiplicity=1,
+                                      env='XTB_STUB_CHARGE_SHIFT=1')
+        self.assertIn('total charge of 2.0', str(cm.exception))
+        self.assertIn('charge 1', str(cm.exception))
+        self.assertIsNone(self.stub_job.species[0].e_elect)
+        self.assertIsNone(self.stub_job.species[0].final_xyz)
+
+    def test_xtb_api_receives_the_atoms_totals(self):
+        """With real xtb in sella_env, the Sella runner hands libxtb the declared totals."""
+        sella_python = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(sys.executable))),
+                                    'sella_env', 'bin', 'python')
+        if not os.path.isfile(sella_python):
+            self.skipTest('sella_env is not installed next to this environment')
+        if subprocess.run([sella_python, '-c', 'import xtb.ase.calculator'], capture_output=True).returncode:
+            self.skipTest('xtb cannot be imported in sella_env')
+        stub_dir = os.path.join(ARC_TESTING_PATH, 'xtb_stub')
+        python_path = os.pathsep.join([os.path.join(stub_dir, 'fake_sella'), os.path.join(stub_dir, 'spy')])
+        command = f'PYTHONPATH={python_path} OMP_NUM_THREADS=1 {sella_python} sella_runner.py'
+        for label, xyz, charge, multiplicity, expected in (
+                ('anchor_o', 'O 0.0 0.0 0.0', 0, 3, (0, 2)),
+                ('anchor_h3o', 'O 0.0 0.0 0.1\nH 0.0 0.94 -0.27\nH 0.81 -0.47 -0.27\nH -0.81 -0.47 -0.27', 1, 1, (1, 0))):
+            job = xTBAdapter(execution_type='incore',
+                             job_type='opt',
+                             project=label,
+                             level=Level(method='gfn2'),
+                             project_directory=os.path.join(self.scratch_dir, label),
+                             species=[ARCSpecies(label='TS', is_ts=True, xyz=xyz,
+                                                 charge=charge, multiplicity=multiplicity)],
+                             )
+            with patch('arc.job.adapters.xtb_adapter.incore_commands', {'sella': [command]}):
+                job.opt_ts()
+            with open(os.path.join(job.local_path, 'xtb_spy_record.json')) as f:
+                record = json.load(f)
+            self.assertEqual((record['charge'], record['uhf']), expected)
 
     def test_freq(self):
         """Test running a vibrational frequency calculation using xTB."""

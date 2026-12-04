@@ -1945,7 +1945,7 @@ class TestSellaScript(_ProbeTestCase):
                         iloc=[SimpleNamespace(values=['Sella 0 0 -1.23'])])),
                     'ase': SimpleNamespace(Atoms=Atoms),
                     'sella': SimpleNamespace(Sella=Optimizer),
-                    'xtb.ase.calculator': SimpleNamespace(XTB=lambda **kwargs: None),
+                    'xtb.ase.calculator': SimpleNamespace(XTB=lambda **kwargs: SimpleNamespace(results=dict())),
                 }
                 script = Template(input_template).render(coords=list(WATER['coords']), numbers=[8, 1, 1],
                                                         method='GFN2-xTB', logfile='fixture.log',
