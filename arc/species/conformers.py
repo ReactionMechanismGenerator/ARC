@@ -1370,6 +1370,31 @@ def mix_rdkit_and_openbabel_force_field(label,
     return xyzs, energies
 
 
+KCAL_MOL_PER_OB_UNIT = {'kcal/mol': 1.0, 'kJ/mol': 1 / 4.184}
+
+
+def ob_energy_in_kcal_mol(ff: ob.OBForceField) -> float:
+    """
+    Return an OpenBabel force field's current energy in kcal/mol, converted by the unit the force field reports.
+
+    The same unit table as ``energy_in_kj_mol`` in ``arc/job/adapters/scripts/ob_script.py``, which runs as a
+    separate script and cannot be imported here without an import cycle.
+
+    Args:
+        ff (OBForceField): A set-up force field.
+
+    Raises:
+        ValueError: If ``ff.GetUnit()`` is neither ``kcal/mol`` nor ``kJ/mol``.
+
+    Returns:
+        float: The energy in kcal/mol.
+    """
+    unit = ff.GetUnit()
+    if unit not in KCAL_MOL_PER_OB_UNIT:
+        raise ValueError(f'OpenBabel force field {ff.GetID()} reports energies in an unknown unit: {unit!r}')
+    return ff.Energy() * KCAL_MOL_PER_OB_UNIT[unit]
+
+
 def openbabel_force_field(label, mol, num_confs=None, xyz=None, force_field='GAFF', method='diverse'):
     """
     Optimize conformers using a force field (GAFF, MMFF94s, MMFF94, UFF, Ghemical).
@@ -1386,7 +1411,8 @@ def openbabel_force_field(label, mol, num_confs=None, xyz=None, force_field='GAF
     Returns:
         tuple[list, list]:
             - Entries are optimized xyz's in a list format.
-            - Entries are float numbers representing the energies in kcal/mol.
+            - Entries are float numbers representing the energies in kcal/mol, converted from the unit the
+              force field reports.
     """
     xyzs, energies = list(), list()
     ff = ob.OBForceField.FindForceField(force_field)
@@ -1463,7 +1489,7 @@ def openbabel_force_field(label, mol, num_confs=None, xyz=None, force_field='GAF
         xyz_dict['coords'] = tuple(xyz_dict['coords'][ob_atom_ids[mol.atoms[j]]]
                                    for j in range(len(xyz_dict['coords'])))
         xyzs.append(xyz_dict)
-        energies.append(ff.Energy())
+        energies.append(ob_energy_in_kcal_mol(ff))
     return xyzs, energies
 
 
