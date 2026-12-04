@@ -37,6 +37,8 @@ STDERR_TAIL_LINES = 20
 STDERR_TAIL_BYTES = 16_000
 STALE_NOTE = 'these results are from the run before the current one'
 STALENESS_KEYS = ('output_yml_mtime', 'stale', 'stale_note', 'stale_reason')
+MAX_WAIT_SECONDS = 60
+WAIT_POLL_SECONDS = 1.0
 
 _children: list[subprocess.Popen] = []
 _CHILDREN_LOCK = threading.Lock()
@@ -288,7 +290,46 @@ def _last_run(project: Path, live: bool | None) -> dict | None:
     return report
 
 
-def run_status(path: str, offset: int = 0, limit: int = DEFAULT_PAGE, cfg: ServerConfig | None = None) -> dict:
+def _wait_for_change(project: Path, wait_seconds: int, cfg: ServerConfig) -> dict:
+    """
+    Wait until a live run ends or output/output.yml appears, for at most MAX_WAIT_SECONDS.
+
+    Each check takes the directory flock only for the moment it reads the lock; the flock is
+    never held while sleeping, so a start, restart or status call from another client is not
+    kept waiting.
+    """
+    seconds, clamped = clamp(wait_seconds, 0, MAX_WAIT_SECONDS)
+    info: dict = {'requested_seconds': wait_seconds}
+    if clamped:
+        info['note'] = f'wait_seconds clamped to {seconds} (allowed 0-{MAX_WAIT_SECONDS})'
+    output_yml = project / 'output' / 'output.yml'
+    began = time.monotonic()
+
+    def snapshot() -> tuple[bool, bool]:
+        return bool(live_state(project, cfg.proc_root)['live']), output_yml.is_file()
+
+    first = snapshot()
+    ended_by = 'not_live'
+    if first[0]:
+        ended_by = 'timeout'
+        deadline = began + seconds
+        while (remaining := deadline - time.monotonic()) > 0:
+            time.sleep(min(WAIT_POLL_SECONDS, remaining))
+            try:
+                if snapshot() != first:
+                    ended_by = 'change'
+                    break
+            except DirectoryBusy:
+                continue
+    info['ended_by'] = ended_by
+    info['waited_seconds'] = round(time.monotonic() - began, 1)
+    if ended_by == 'not_live':
+        info['note'] = '; '.join(filter(None, [info.get('note'), 'no run is live, so there was nothing to wait for']))
+    return info
+
+
+def run_status(path: str, offset: int = 0, limit: int = DEFAULT_PAGE, cfg: ServerConfig | None = None,
+               wait_seconds: int = 0) -> dict:
     """
     Report whether a run is live in a project, and its progress from restart.yml.
 
@@ -297,6 +338,8 @@ def run_status(path: str, offset: int = 0, limit: int = DEFAULT_PAGE, cfg: Serve
         offset (int, optional): The first species to list.
         limit (int, optional): How many species to list.
         cfg (ServerConfig, optional): The server configuration.
+        wait_seconds (int, optional): First wait up to this many seconds (at most MAX_WAIT_SECONDS)
+            for a live run to end or output/output.yml to appear; 0 answers at once.
 
     Returns:
         dict: The live state and its source, restart.yml's progress and modification time,
@@ -306,6 +349,12 @@ def run_status(path: str, offset: int = 0, limit: int = DEFAULT_PAGE, cfg: Serve
     _reap_children()
     project = resolve_project(path)
     reply: dict = {'project_dir': str(project)}
+    if wait_seconds:
+        try:
+            reply['wait'] = _wait_for_change(project, wait_seconds, cfg)
+        except DirectoryBusy as error:
+            reply['wait'] = {'requested_seconds': wait_seconds, 'ended_by': 'busy', 'note': str(error)}
+        _reap_children()
     try:
         reply.update(live_state(project, cfg.proc_root, clear_stale=True))
     except DirectoryBusy as error:
