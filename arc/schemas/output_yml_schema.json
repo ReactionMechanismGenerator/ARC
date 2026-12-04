@@ -810,6 +810,34 @@
         }
       ]
     },
+    "energy_correction_failure": {
+      "description": "One correction ARC expected to record but could not compute. It does not claim that Arkane failed to apply the correction.",
+      "type": "object",
+      "required": [
+        "correction_type",
+        "scope",
+        "error"
+      ],
+      "properties": {
+        "correction_type": {
+          "enum": [
+            "atom_energy",
+            "bond_additivity"
+          ]
+        },
+        "scope": {
+          "description": "species: the correction helper raised for this species; batch: the helper itself failed, and its stderr is in arc.log.",
+          "enum": [
+            "species",
+            "batch"
+          ]
+        },
+        "error": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
     "scan_sample": {
       "description": "One completed point of a 1D rotor scan.",
       "type": "object",
@@ -1839,6 +1867,14 @@
           "type": "array",
           "items": {
             "$ref": "#/$defs/energy_correction"
+          }
+        },
+        "energy_correction_failures": {
+          "description": "The corrections ARC expected to record for this species but could not compute, disjoint from energy_corrections. Omitted when empty.",
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/energy_correction_failure"
           }
         }
       },

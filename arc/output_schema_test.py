@@ -1466,5 +1466,71 @@ class TestTsAdapterFailuresValidate(SchemaAssertionMixin, unittest.TestCase):
         self.assert_invalid(document, 'exception_type')
 
 
+
+class TestEnergyCorrectionFailuresValidate(SchemaAssertionMixin, unittest.TestCase):
+    """A correction the helper could not compute is recorded on its own species or TS record."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.schema = load_output_schema()
+        cls.validator = Draft202012Validator(cls.schema)
+        cls.tmp_dir = tempfile.mkdtemp()
+        cls.addClassCleanup(shutil.rmtree, cls.tmp_dir, ignore_errors=True)
+        cls.error = 'AtomEnergyCorrectionError: An energy correction for element "O" is unavailable'
+        corrections = make_species_corrections()
+        healthy = copy.deepcopy(corrections['sBuOH'])
+        failing = {'aec_error': cls.error, 'bac': corrections['sBuOH']['bac']}
+        cls.document = build_output_document(
+            project_directory=cls.tmp_dir,
+            species_dict={'sBuOH': make_rich_species(), 'nBuOH': make_directed_rotor_species(),
+                          'TS0': make_transition_state()},
+            output_dict={label: {'convergence': True, 'paths': {}, 'job_types': {}}
+                         for label in ('sBuOH', 'nBuOH', 'TS0')},
+            species_corrections={'sBuOH': failing, 'nBuOH': healthy,
+                                 'TS0': {'batch_error': 'get_species_corrections.py failed: boom'}},
+            arkane_level_of_theory=Level(method='cbs-qb3', software='gaussian'),
+            bac_type='p',
+        )
+        cls.species = {record['label']: record for record in cls.document['species']}
+
+    def test_document_validates(self):
+        """The document, carrying failure rows, passes the schema."""
+        self.assertIn('energy_correction_failures', self.species['sBuOH'])
+        self.assert_valid(self.document)
+
+    def test_the_failure_is_recorded_on_its_species_only(self):
+        """The failing species lists its row; a species with every correction computed has no key."""
+        self.assertEqual(self.species['sBuOH']['energy_correction_failures'],
+                         [{'correction_type': 'atom_energy', 'scope': 'species', 'error': self.error}])
+        self.assertNotIn('energy_correction_failures', self.species['nBuOH'])
+
+    def test_a_failure_with_an_unknown_key_is_rejected(self):
+        """A row is closed: a stray key fails the schema."""
+        document = copy.deepcopy(self.document)
+        document['species'][0]['energy_correction_failures'][0]['traceback'] = 'Traceback ...'
+        self.assert_invalid(document, 'traceback')
+
+    def test_an_unknown_scope_is_rejected(self):
+        """The scope is one of species or batch."""
+        document = copy.deepcopy(self.document)
+        document['species'][0]['energy_correction_failures'][0]['scope'] = 'reaction'
+        self.assert_invalid(document, 'reaction')
+
+    def test_an_empty_failure_list_is_rejected(self):
+        """The key is omitted when there is no failure, never written empty."""
+        document = copy.deepcopy(self.document)
+        for record in document['species']:
+            if 'energy_correction_failures' in record:
+                record['energy_correction_failures'] = []
+        self.assert_invalid(document, 'energy_correction_failures')
+
+    def test_a_transition_state_carrying_a_failure_validates(self):
+        """A TS gets an AEC row only, here from a batch failure."""
+        self.assertEqual(self.document['transition_states'][0]['energy_correction_failures'],
+                         [{'correction_type': 'atom_energy', 'scope': 'batch',
+                           'error': 'get_species_corrections.py failed: boom'}])
+        self.assert_valid(self.document)
+
+
 if __name__ == '__main__':
     unittest.main(testRunner=unittest.TextTestRunner(verbosity=2))

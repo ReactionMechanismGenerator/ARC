@@ -228,12 +228,19 @@ def write_output_yml(
         d = _spc_to_dict(spc, output_dict, project_directory, point_groups,
                          irc_requested=irc_requested, software_by_job=software_by_job,
                          freq_level=freq_level or opt_level)
-        d['energy_corrections'] = _build_energy_corrections_for_species(
-            spc.label, species_corrections, arkane_level_of_theory,
-            bac_type if _bac_is_applied_to(spc, compute_thermo) else None,
+        spc_bac_type = bac_type if _bac_is_applied_to(spc, compute_thermo) else None
+        applied = _build_energy_corrections_for_species(
+            spc.label, species_corrections, arkane_level_of_theory, spc_bac_type,
             aec_table=corrections.aec, bac_table=corrections.bac,
             aec_key=corrections.aec_key, bac_key=corrections.bac_key,
         )
+        d['energy_corrections'] = applied
+        failures = _build_energy_correction_failures(spc.label, species_corrections, applied, spc_bac_type)
+        if failures:
+            d['energy_correction_failures'] = failures
+            for failure in failures:
+                logger.warning(f"Could not compute the {failure['correction_type']} correction of "
+                               f"{spc.label} for output.yml ({failure['scope']} failure): {failure['error']}")
         if spc.is_ts:
             doc['transition_states'].append(d)
         else:
@@ -1446,11 +1453,12 @@ def _compute_species_corrections(
     and nothing is computed when it is ``None``.
 
     Returns a dict ``{label: {'aec': {...}, 'bac': {...}}}``. Species whose
-    inputs are insufficient (no xyz, no bonds, etc.) are omitted; per-species
-    Arkane errors land as ``aec_error``/``bac_error`` keys and are dropped
-    silently when the result is consumed (the correction is omitted for that
-    species). Returns ``{}`` on any whole-batch failure so that downstream
-    output.yml writing proceeds without corrections rather than aborting.
+    inputs are insufficient (no xyz, no bonds, etc.) are not sent and are
+    omitted; per-species Arkane errors land as ``aec_error``/``bac_error`` keys.
+    A whole-batch failure marks every sent species with a ``batch_error`` key,
+    so that output.yml writing proceeds and records the failure rather than
+    aborting. ``_build_energy_correction_failures`` turns the error keys into
+    ``energy_correction_failures`` rows.
     """
     if aec_key is None:
         return {}
@@ -1474,8 +1482,9 @@ def _run_species_corrections_script(species_inputs: list[dict],
                                     ) -> dict[str, dict]:
     """Run ``arc/scripts/get_species_corrections.py`` for a single Arkane key.
 
-    Returns ``{label: {...}}`` with the raw blocks the script emitted, or ``{}`` when
-    the invocation failed.
+    Returns ``{label: {...}}`` with the raw blocks the script emitted. Every sent
+    label the script returned nothing for carries a ``batch_error`` instead, as
+    does every sent label when the invocation raised.
     """
     script_path = os.path.join(ARC_PATH, 'arc', 'scripts', 'get_species_corrections.py')
 
@@ -1504,10 +1513,15 @@ def _run_species_corrections_script(species_inputs: list[dict],
             if label is None:
                 continue
             out[label] = {k: v for k, v in entry.items() if k != 'label'}
+        for inp in species_inputs:
+            if inp['label'] not in out:
+                out[inp['label']] = {'batch_error': 'get_species_corrections.py returned no result '
+                                                    'for this species; its stderr is in arc.log'}
         return out
     except Exception as e:
         logger.warning(f'Per-species correction computation failed: {e}')
-        return {}
+        return {inp['label']: {'batch_error': f'get_species_corrections.py failed: {e}'}
+                for inp in species_inputs}
     finally:
         for p in (tmp_in, tmp_out):
             try:
@@ -1565,8 +1579,9 @@ def _build_energy_corrections_for_species(
     either is ``None`` when nothing matched in that section. The BAC
     ``parameter_table`` is emitted only when ``bac_key`` equals ``aec_key``, the
     key ARC hands Arkane as its model chemistry. Consumers own any
-    database-specific scheme enums, roles, nesting, or reference rows. Failure rows
-    from the helper script are omitted independently.
+    database-specific scheme enums, roles, nesting, or reference rows. A correction
+    the helper could not compute is left out here and recorded by
+    ``_build_energy_correction_failures``.
     """
     entry = species_corrections.get(label) or {}
     applied: list[dict] = []
@@ -1630,6 +1645,59 @@ def _build_energy_corrections_for_species(
         applied.append(correction)
 
     return applied
+
+
+_FAILURE_ERROR_KEYS = (('atom_energy', 'aec_error'), ('bond_additivity', 'bac_error'))
+
+
+def _build_energy_correction_failures(label: str,
+                                      species_corrections: dict[str, dict],
+                                      applied: list[dict],
+                                      bac_type: str | None,
+                                      ) -> list[dict]:
+    """
+    List the corrections ARC expected to record for ``label`` but could not compute.
+
+    An atom-energy correction is expected for every species sent to the helper (every
+    label in ``species_corrections``); a bond-additivity correction is expected as well
+    when ``bac_type`` is ``'p'`` or ``'m'``. ``bac_type`` must be the same gated value
+    given to ``_build_energy_corrections_for_species``, so the applied and failed types
+    are disjoint and together equal the expected set.
+
+    A record for which no correction is expected by design gets no row: no atom-energy
+    key matched for the run, or the run applies no BAC to it (a TS, or thermo off). A
+    species that was not sent gets no row either: it has no usable geometry, and its
+    record has a null ``xyz``. The symbols of a geometry need no check here, since ARC
+    already resolved them as elements to write and parse the jobs.
+
+    Args:
+        label (str): The species or TS label.
+        species_corrections (dict[str, dict]): The helper's per-label result.
+        applied (list[dict]): The records ``_build_energy_corrections_for_species`` built.
+        bac_type (str | None): The BAC type applied to this species, or ``None``.
+
+    Returns:
+        list[dict]: One ``{correction_type, scope, error}`` row per missing correction.
+    """
+    if label not in species_corrections:
+        return []
+    entry = species_corrections.get(label)
+    if not isinstance(entry, dict):
+        entry = {}
+    expected = ['atom_energy'] + (['bond_additivity'] if bac_type in ('p', 'm') else [])
+    applied_types = {record.get('correction_type') for record in applied}
+    failures = []
+    for correction_type, error_key in _FAILURE_ERROR_KEYS:
+        if correction_type not in expected or correction_type in applied_types:
+            continue
+        if entry.get(error_key) is not None:
+            scope, error = 'species', entry[error_key]
+        elif entry.get('batch_error') is not None:
+            scope, error = 'batch', entry['batch_error']
+        else:
+            scope, error = 'species', 'the helper returned no value for this correction'
+        failures.append({'correction_type': correction_type, 'scope': scope, 'error': str(error)})
+    return failures
 
 
 def _compute_point_groups(species_dict: dict, project_directory: str) -> dict[str, str | None]:

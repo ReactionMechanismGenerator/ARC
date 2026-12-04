@@ -88,6 +88,7 @@ output.yml
 │       ├── energy_corrections: []
 │       │   └── correction_type, model, level_of_theory?, matched_arkane_key?,
 │       │       total, components, reference_atom_energies?, parameter_table?
+│       ├── energy_correction_failures?: [] (correction_type, scope, error)
 │       ├── ess_versions?, ess_software?
 │       ├── thermo?
 │       │   ├── h298_kj_mol, s298_j_mol_k, tmin_k, tmax_k
@@ -144,9 +145,13 @@ TS entries share all species fields but add IRC/NEB/method fields and always hav
 
 ## Top-level
 
+**Versioning.** `schema_version` changes when a field is renamed or removed. An optional
+addition, such as `energy_correction_failures`, does not change it: a consumer that reads
+only the fields it knows keeps working. Validate against the schema file of the ARC release.
+
 | Field | Type | Description |
 |---|---|---|
-| `schema_version` | `str` | Output contract version. `1.1` adds the optional `parser_evidence` descriptor, renames the thermo block's `cp_data` to `thermo_points` (widened from Cp-only to Cp/H/S/G per temperature; there is no `cp_data` alias), renames the AEC `parameter_table` to `reference_atom_energies`, adds `imaginary_frequencies_cm1`, the per-correction `matched_arkane_key` and `freq_scale_factor_key`, adds `ess_software` so each `ess_versions` banner can be paired with the program that actually produced it, adds `arkane_version`, read together with `arkane_git_commit` from one install so the run carries an Arkane software identity even where there is no git repository to report a commit from, adds `freq_hessian_method`, whose three tokens are TCKDB's `HessianMethod` vocabulary and record the provenance of the frequency method ARC requested, adds the optional `statmech.rejected_torsions`, `statmech.ring_check_dropped_bonds`, `statmech.harmonic_fallback_torsions`, `statmech.n_harmonic_fallback_torsions`, `statmech.n_ring_torsions` and `statmech.optical_isomers_cause`, adds the TS-only `ts_checks` and the reaction's optional `ts_validation_caution`, adds `kinetics.T0_k` and the constraints' `target_value_units`, adds the thermo block's `standard_state_pressure_pa`, which names the standard state its entropy, free energy and NASA fit belong to, adds the `rotor_scans` block, whose samples carry `angle_degrees` — the **absolute** dihedral measured on each sample's own geometry, never a displacement — and whose `requested_step_size` is signed, so a reversed scan records its direction instead of losing the whole requested grid, and adds the reactions' `ts_adapter_failures`. Emitted from a single constant shared with the evidence sidecar's `output_schema_version`, so the two cannot drift |
+| `schema_version` | `str` | Output contract version. `1.1` adds the optional `parser_evidence` descriptor, renames the thermo block's `cp_data` to `thermo_points` (widened from Cp-only to Cp/H/S/G per temperature; there is no `cp_data` alias), renames the AEC `parameter_table` to `reference_atom_energies`, adds `imaginary_frequencies_cm1`, the per-correction `matched_arkane_key` and `freq_scale_factor_key`, adds `ess_software` so each `ess_versions` banner can be paired with the program that actually produced it, adds `arkane_version`, read together with `arkane_git_commit` from one install so the run carries an Arkane software identity even where there is no git repository to report a commit from, adds `freq_hessian_method`, whose three tokens are TCKDB's `HessianMethod` vocabulary and record the provenance of the frequency method ARC requested, adds the optional `statmech.rejected_torsions`, `statmech.ring_check_dropped_bonds`, `statmech.harmonic_fallback_torsions`, `statmech.n_harmonic_fallback_torsions`, `statmech.n_ring_torsions` and `statmech.optical_isomers_cause`, adds the TS-only `ts_checks` and the reaction's optional `ts_validation_caution`, adds `kinetics.T0_k` and the constraints' `target_value_units`, adds the thermo block's `standard_state_pressure_pa`, which names the standard state its entropy, free energy and NASA fit belong to, adds the `rotor_scans` block, whose samples carry `angle_degrees` — the **absolute** dihedral measured on each sample's own geometry, never a displacement — and whose `requested_step_size` is signed, so a reversed scan records its direction instead of losing the whole requested grid, adds the reactions' `ts_adapter_failures`, and adds the optional per-species `energy_correction_failures`. An optional addition does not change `schema_version`; a rename or a removal does. Emitted from a single constant shared with the evidence sidecar's `output_schema_version`, so the two cannot drift |
 | `project` | `str` | ARC project name |
 | `arc_version` | `str` | ARC version string |
 | `arc_git_commit` | `str?` | ARC repo HEAD commit hash |
@@ -623,9 +628,8 @@ that signal is absent.
 ### Energy Corrections
 
 `energy_corrections` is always present and is always a list — possibly empty when no
-corrections were applied or the correction helper produced no usable rows. Atom-energy
-and bond-additivity records are built independently, so either may be absent from the
-list on its own.
+correction was expected or none could be computed. Atom-energy and bond-additivity
+records are built independently, so either may be absent from the list on its own.
 
 Every record here is a correction ARC **applied** to this species, never one it merely
 configured. A `bond_additivity` record therefore appears only where the thermo statmech
@@ -655,6 +659,21 @@ Each **`components[]`** entry (from `arc/scripts/get_species_corrections.py`) is
 | `contribution_value` | `float?` | This component's signed contribution to `total`, in `total`'s unit; `null` when not computable. **This is the quantity that sums to `total`** — not `multiplicity * parameter_value`, which for an AEC differs from it in both sign and magnitude |
 | `reference_atom_energies` | `dict?` | **AEC only.** `{unit: "hartree", applied_as: "subtracted", values: {element: float, ...}}` — Arkane's bare atomic electronic energies for this level. Reconstructing the correction as `sum(count * value)` is wrong in both sign and magnitude; use `components[].contribution_value`. **Omitted** when the run has no such table |
 | `parameter_table` | `dict?` | **BAC only.** `{unit: "kcal_mol", values: {bond: float, ...}}` — the per-bond BAC parameters ARC actually used. **Omitted** when the run has no such table, unless `bac_type == 'p'` (so a Melius run never carries one), and unless the key matched in the BAC section is also the atom-energy key the totals were computed under |
+
+`energy_correction_failures` lists the corrections ARC expected to record for this
+species or TS but could not compute. **Omitted** (key absent, never `null` or `[]`) when
+there are none. An atom-energy correction is expected for every species with a geometry
+once an atom-energy key matched; a bond-additivity correction is expected where the run
+applies one (see above), so a TS carries only `atom_energy` rows. The two lists are
+disjoint: a correction type in neither list was not expected for this record. A row says
+ARC could not compute the correction for its own record; it does not claim that Arkane
+failed to apply it. Each row is closed:
+
+| Field | Type | Description |
+|---|---|---|
+| `correction_type` | `str` | `"atom_energy"` or `"bond_additivity"` |
+| `scope` | `str` | `"species"`: the correction helper raised for this species. `"batch"`: the helper itself failed for the whole run; its stderr is in `arc.log` |
+| `error` | `str` | The helper's error line, verbatim |
 
 ### Rotor Scans
 
