@@ -47,6 +47,8 @@ def test_tools_listed_with_exact_inputs_and_descriptions():
         assert tool.description == DESCRIPTIONS[tool.name]
         starts_compute = 'THIS STARTS COMPUTE' in tool.description
         assert starts_compute == (tool.name in ('arc_start_run', 'arc_restart_run'))
+        if tool.name == 'arc_validate_input':
+            assert 'input schema only' in tool.description and 'arc_run_status' in tool.description
         if not starts_compute:
             assert 'Starts no compute' in tool.description or 'starts no compute' in tool.description
 
