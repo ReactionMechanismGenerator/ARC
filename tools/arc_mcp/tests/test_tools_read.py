@@ -4,6 +4,7 @@ import io
 import json
 import os
 import shutil
+import time
 from unittest import mock
 
 import pytest
@@ -11,7 +12,7 @@ import yaml
 
 from arc_mcp import tools
 from arc_mcp.bounds import MAX_LOG_LINES, MAX_REPLY_BYTES, reply_size
-from arc_mcp.liveness import lock_path
+from arc_mcp.liveness import RunLock, finish_run, lock_path, record_path
 from arc_mcp.paths import ToolError
 from conftest import DATA
 
@@ -361,12 +362,29 @@ def test_safe_loader_keeps_no_as_string():
 
 # Reasons set by a tool are kept by the byte cap, and nothing is written after it
 
+def write_failed_record(project, stderr_lines):
+    """Write a failed run's record and its stderr log, as the runner would leave them."""
+    (project / tools.STDERR_LOG).write_text('\n'.join(stderr_lines) + '\n')
+    record_path(project).write_text(json.dumps({'kind': 'start', 'pid': 1, 'started': 'then', 'ended': 'then',
+                                                'exit_code': 1, 'outcome': 'failed', 'stderr_offset': 0}))
+
+
 def test_validate_keeps_its_reason_under_the_byte_cap(tmp_path):
     lines = ['project: many_long_errors'] + [f'? bogus_{i:02d}_' + 'k' * 1500 + '\n: 1' for i in range(80)]
     (tmp_path / 'input.yml').write_text('\n'.join(lines))
     reply = tools.validate_input(str(tmp_path))
     assert reply_size(reply) <= MAX_REPLY_BYTES
     assert 'only the first 50 of 80 errors are listed' in reply['truncated_reason']
+    assert 'dropped by the byte cap' in reply['truncated_reason']
+
+
+def test_status_keeps_its_reason_under_the_byte_cap(tmp_path):
+    write_failed_record(tmp_path, ['"' * 3000 for _ in range(19)] + ['ValueError: boom'])
+    (tmp_path / 'restart.yml').write_text(yaml.safe_dump({
+        'project': 'p', 'output': {f'species_{i}_' + 's' * 3000: {'convergence': None} for i in range(50)}}))
+    reply = tools.run_status(str(tmp_path))
+    assert reply_size(reply) <= MAX_REPLY_BYTES
+    assert 'some stderr lines were longer than the line cap' in reply['truncated_reason']
     assert 'dropped by the byte cap' in reply['truncated_reason']
 
 
@@ -387,3 +405,110 @@ def test_log_tail_over_the_byte_cap_keeps_the_newest_lines(tmp_path):
     assert reply['line_count'] == len(reply['lines'])
     assert reply['earlier_lines_exist'] is True
 
+
+def test_status_over_the_byte_cap_keeps_the_end_of_the_traceback(tmp_path):
+    write_failed_record(tmp_path, ['\\"' * 1000 for _ in range(19)] + ['ValueError: boom'])
+    (tmp_path / 'restart.yml').write_text(yaml.safe_dump({
+        'project': 'p', 'output': {'H2O': {'convergence': None}},
+        'running_jobs': {f'species_{i}_' + 'r' * 100: ['opt_a1'] for i in range(400)}}))
+    reply = tools.run_status(str(tmp_path))
+    assert reply_size(reply) <= MAX_REPLY_BYTES
+    tail = reply['last_run']['stderr_tail']
+    assert isinstance(tail['lines'], list) and tail['lines'][-1] == 'ValueError: boom'
+    assert tail['line_count'] == len(tail['lines'])
+
+
+def test_status_stderr_tail_of_one_huge_line_reads_a_bounded_amount(tmp_path):
+    (tmp_path / 'input.yml').write_text('project: p\n')
+    write_failed_record(tmp_path, [])
+    write_one_line(tmp_path / tools.STDERR_LOG, 20_000_000)
+    counting = CountingOpen()
+    with mock.patch('builtins.open', counting):
+        reply = tools.run_status(str(tmp_path))
+    assert counting.read_bytes <= 200_000
+    assert reply_size(reply) <= MAX_REPLY_BYTES
+    tail = reply['last_run']['stderr_tail']
+    assert tail['first_line_cut'] is True
+    assert tail['lines'][0].startswith('[start not read]')
+    assert 'its start was not read' in reply['truncated_reason']
+
+
+# arc_read_results says whether its results come from the run before the current one
+
+def launch_and_finish(project, exit_code=None):
+    """Take the run lock as a launch does, naming this process; with an exit code, end the run through finish_run."""
+    with RunLock(project, 'start') as lock:
+        lock.set_owner(os.getpid())
+    if exit_code is not None:
+        assert finish_run(project, os.getpid(), exit_code)
+
+
+def age_output(project, seconds):
+    """Set output/output.yml's modification time this many seconds from now (negative: in the past)."""
+    output_yml = project / 'output' / 'output.yml'
+    stamp = time.time() + seconds
+    os.utime(output_yml, (stamp, stamp))
+
+
+def test_results_stale_while_a_run_is_live(finished_project):
+    age_output(finished_project, -100)
+    launch_and_finish(finished_project)
+    reply = tools.read_results(str(finished_project), 'species')
+    assert reply['stale'] is True
+    assert reply['stale_note'].startswith(tools.STALE_NOTE)
+    assert list(reply)[:5] == ['file', 'section', 'output_yml_mtime', 'stale', 'stale_note']
+
+
+def test_results_stale_after_a_launch_that_failed_before_writing(finished_project):
+    age_output(finished_project, -100)
+    launch_and_finish(finished_project, exit_code=1)
+    assert not lock_path(finished_project).exists()
+    reply = tools.read_results(str(finished_project), 'species')
+    assert reply['stale'] is True and 'did not write output.yml' in reply['stale_note']
+
+
+def test_results_stale_unknown_without_a_launch_record(finished_project):
+    reply = tools.read_results(str(finished_project), 'species')
+    assert reply['stale'] == 'unknown'
+    assert 'stale_note' not in reply and 'no record' in reply['stale_reason']
+
+
+def test_results_fresh_after_the_launch_wrote_them(finished_project):
+    launch_and_finish(finished_project, exit_code=0)
+    age_output(finished_project, 10)
+    reply = tools.read_results(str(finished_project), 'species')
+    assert reply['stale'] is False and 'stale_note' not in reply
+    assert reply['output_yml_mtime']
+
+
+def test_results_stale_label_survives_the_byte_cap(finished_project):
+    age_output(finished_project, -100)
+    launch_and_finish(finished_project, exit_code=1)
+    reply = tools.read_results(str(finished_project), 'species', label='L' * 100_000)
+    assert reply_size(reply) <= MAX_REPLY_BYTES and reply['truncated'] is True
+    assert reply['stale'] is True and reply['stale_note'].startswith(tools.STALE_NOTE)
+
+
+def test_status_reports_a_stderr_tail_cut_by_its_byte_cap(tmp_path):
+    (tmp_path / 'input.yml').write_text('project: p\n')
+    write_failed_record(tmp_path, ['e' * 1000 for _ in range(20)])
+    reply = tools.run_status(str(tmp_path))
+    assert reply['last_run']['stderr_tail']['truncated'] is True
+    assert reply['truncated'] is True
+    assert 'last_run.stderr_tail: lines:' in reply['truncated_reason']
+    assert 'dropped by the byte cap' in reply['truncated_reason']
+
+
+def test_results_written_during_the_read_are_not_called_fresh(finished_project):
+    age_output(finished_project, -100)
+    launch_and_finish(finished_project, exit_code=1)
+    real_load = tools.load_yaml
+
+    def load_then_new_run_writes(path):
+        content = real_load(path)
+        age_output(finished_project, 10)
+        return content
+
+    with mock.patch.object(tools, 'load_yaml', load_then_new_run_writes):
+        reply = tools.read_results(str(finished_project), 'species')
+    assert reply['stale'] is True

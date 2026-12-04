@@ -23,20 +23,28 @@ FAKE_ARC = textwrap.dedent('''\
     import json, os, sys, time
     input_file = sys.argv[1]
     project = os.path.dirname(os.path.abspath(input_file))
-    seconds = 0.0
+    seconds, exit_code, quiet = 0.0, 0, False
     with open(input_file) as handle:
         for line in handle:
             if line.startswith('fake_sleep:'):
                 seconds = float(line.split(':', 1)[1])
+            if line.startswith('fake_exit:'):
+                exit_code = int(line.split(':', 1)[1])
+            if line.startswith('fake_quiet:'):
+                quiet = bool(int(line.split(':', 1)[1]))
     with open(os.path.join(project, 'fake_arc_record.json'), 'w') as handle:
         json.dump({'argv': sys.argv, 'cwd': os.getcwd(), 'env_names': sorted(os.environ), 'pid': os.getpid()}, handle)
     print('fake ARC started', flush=True)
-    print('fake ARC warning', file=sys.stderr, flush=True)
+    if not quiet:
+        print('fake ARC warning', file=sys.stderr, flush=True)
     with open(os.path.join(project, 'arc.log'), 'a') as handle:
         handle.write('fake ARC execution initiated\\n')
     time.sleep(seconds)
     with open(os.path.join(project, 'fake_arc_done'), 'w') as handle:
         handle.write('done')
+    if exit_code:
+        print('ValueError: fake ARC refused this input at init', file=sys.stderr, flush=True)
+    sys.exit(exit_code)
     ''')
 
 
@@ -77,7 +85,7 @@ def fake_arc_py(tmp_path) -> Path:
     return path
 
 
-def make_project(root: Path, name: str, sleep: float = 0.0, restart: bool = False) -> Path:
+def make_project(root: Path, name: str, sleep: float = 0.0, restart: bool = False, exit_code: int = 0) -> Path:
     """
     Make a small project directory for the fake ARC.py.
 
@@ -86,13 +94,14 @@ def make_project(root: Path, name: str, sleep: float = 0.0, restart: bool = Fals
         name (str): The directory name.
         sleep (float, optional): How long the fake ARC.py sleeps.
         restart (bool, optional): Also write a restart.yml.
+        exit_code (int, optional): The exit code of the fake ARC.py.
 
     Returns:
         Path: The project directory.
     """
     project = root / name
     project.mkdir(parents=True)
-    text = f'project: {name}\nfake_sleep: {sleep}\n'
+    text = f'project: {name}\nfake_sleep: {sleep}\nfake_exit: {exit_code}\n'
     (project / 'input.yml').write_text(text)
     if restart:
         (project / 'restart.yml').write_text(text + 'output: {}\nrunning_jobs: {}\n')

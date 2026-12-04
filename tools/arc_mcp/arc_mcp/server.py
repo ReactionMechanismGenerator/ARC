@@ -47,8 +47,11 @@ DESCRIPTIONS = {
         "started by this server and still running, 'proc' = an ARC.py process for this directory was "
         "found, 'none' = neither), per-species convergence and running-job counts from restart.yml with "
         "that file's modification time, and whether output/output.yml exists (the run finished). "
-        "Removes a lock left by a run that died. Starts no compute. Call it repeatedly to follow a run "
-        "started with arc_start_run or arc_restart_run."
+        "`last_run` says how the last run started by this server ended: its exit code and end time, "
+        "with the last lines of ARC's stderr when it failed or when its exit code is unknown (the "
+        "wrapper was killed); use it to learn why a run stopped, including a run that ARC refused at "
+        "start. Removes a lock left by a run that died. Starts no compute. Call it repeatedly to "
+        "follow a run started with arc_start_run or arc_restart_run."
     ),
     'arc_read_results': (
         "Read the final results of a finished ARC run from output/output.yml, one section per call. "
@@ -71,7 +74,8 @@ DESCRIPTIONS = {
         "project directory holding input.yml. Refuses if a run is already live for that directory. To "
         "continue an interrupted run use arc_restart_run instead; starting fresh replaces restart.yml "
         "(ARC archives the old one). Returns at once with the process id, the project directory and "
-        "the stdout/stderr log paths; it does not wait. Poll arc_run_status to follow the run."
+        "the stdout/stderr log paths; it does not wait. If an earlier run in the directory has ended, "
+        "the reply names it (`previous_run`, with its exit code). Poll arc_run_status to follow the run."
     ),
     'arc_restart_run': (
         "Continue an interrupted ARC run from its restart.yml. THIS STARTS COMPUTE, as arc_start_run "

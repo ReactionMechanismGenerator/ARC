@@ -8,8 +8,11 @@ import threading
 
 import pytest
 
+from arc_mcp import liveness, tools
 from arc_mcp.liveness import (LOCK_NAME, LiveRun, RunLock, directory_flock, live_state, lock_path,
-                              pid_alive, read_lock, release_if_owner, scan_proc)
+                              finish_run, pid_alive, read_lock, read_run_record, record_path,
+                              scan_proc)
+from arc_mcp.paths import ToolError
 from conftest import make_fake_proc, make_project, start_shell_fake, wait_for
 
 
@@ -108,13 +111,36 @@ def test_old_format_lock_is_replaced(tmp_path):
         assert lock.replaced['malformed'] is True
 
 
-def test_release_if_owner_removes_only_own_lock(tmp_path):
+def test_finish_run_removes_only_own_lock(tmp_path):
     write_lock(tmp_path, {'pid': 999999, 'start_time': None})
-    assert release_if_owner(tmp_path, os.getpid()) is False
+    assert finish_run(tmp_path, os.getpid(), 0) is False
     assert lock_path(tmp_path).exists()
-    write_lock(tmp_path, {'pid': os.getpid(), 'start_time': None})
-    assert release_if_owner(tmp_path, os.getpid()) is True
+    write_lock(tmp_path, {'pid': os.getpid(), 'start_time': None, 'kind': 'start', 'created': 'then'})
+    assert finish_run(tmp_path, os.getpid(), 2) is True
     assert not lock_path(tmp_path).exists()
+    record = read_run_record(tmp_path)
+    assert record['exit_code'] == 2 and record['outcome'] == 'failed' and record['kind'] == 'start'
+
+
+def test_finish_run_writes_record_and_removes_lock_in_one_flock_section(tmp_path):
+    """While another holder has the directory flock, neither the record nor the lock removal happens."""
+    write_lock(tmp_path, {'pid': os.getpid(), 'start_time': None, 'kind': 'start'})
+    thread = threading.Thread(target=finish_run, args=(tmp_path, os.getpid(), 0))
+    with directory_flock(tmp_path):
+        thread.start()
+        thread.join(1.0)
+        assert thread.is_alive()
+        assert not record_path(tmp_path).exists()
+        assert lock_path(tmp_path).exists()
+    thread.join(30)
+    assert read_run_record(tmp_path)['outcome'] == 'ok'
+    assert not lock_path(tmp_path).exists()
+
+
+def test_signal_exit_is_failed_with_note(tmp_path):
+    finish_run(tmp_path, os.getpid(), -9)
+    record = read_run_record(tmp_path)
+    assert record['outcome'] == 'failed' and 'signal 9' in record['note']
 
 
 def test_status_live_state_removes_dead_lock(tmp_path):
@@ -123,6 +149,8 @@ def test_status_live_state_removes_dead_lock(tmp_path):
     assert state['live'] is False and state['stale_lock_removed'] is False and lock_path(tmp_path).exists()
     state = live_state(tmp_path, clear_stale=True)
     assert state['stale_lock_removed'] is True and not lock_path(tmp_path).exists()
+    record = read_run_record(tmp_path)
+    assert record['exit_code'] is None and record['outcome'] == 'unknown' and 'exit code unknown' in record['note']
 
 
 def test_scan_matches_resolved_dir_not_prefix(tmp_path):
@@ -231,3 +259,33 @@ def test_concurrent_lock_one_wins(tmp_path):
     for thread in threads:
         thread.join(30)
     assert sorted(results) == ['refused', 'won']
+
+
+def test_launch_while_status_waits_for_the_flock_is_seen(tmp_path, fake_arc_py, monkeypatch):
+    project = make_project(tmp_path, 'p')
+    proc = make_fake_proc(tmp_path, {})
+    real_flock = liveness.directory_flock
+
+    def launch_then_flock(*args, **kwargs):
+        write_lock(project, {'pid': dead_pid(), 'start_time': None, 'kind': 'start', 'created': 'now',
+                             'token': 'launch'})
+        entry = proc / '4242'
+        entry.mkdir()
+        (entry / 'cmdline').write_bytes(b'\0'.join([b'python', b'/x/ARC.py', str(project / 'input.yml').encode()]))
+        monkeypatch.setattr(liveness, 'directory_flock', real_flock)
+        return real_flock(*args, **kwargs)
+
+    real_write = liveness._write_run_record
+    written = []
+    monkeypatch.setattr(liveness, '_write_run_record', lambda where, record: (written.append(dict(record)),
+                                                                             real_write(where, record)))
+    monkeypatch.setattr(liveness, 'directory_flock', launch_then_flock)
+    state = live_state(project, str(proc), clear_stale=True)
+    assert state['live'] is True and state['live_by'] == 'proc' and state['proc_scan']['pids'] == [4242]
+    record = read_run_record(project)
+    assert record['outcome'] == 'running_without_wrapper' and record['arc_pids'] == [4242]
+    assert written and all(entry.get('ended') is None and entry['outcome'] not in ('unknown', 'ok', 'failed')
+                           for entry in written + [record])
+    cfg = tools.ServerConfig(allow_runs=True, arc_py=fake_arc_py, python=sys.executable, proc_root=str(proc))
+    with pytest.raises(ToolError, match=r'ARC.py process is already running .*\(pid 4242\)'):
+        tools.start_run(str(project), cfg)

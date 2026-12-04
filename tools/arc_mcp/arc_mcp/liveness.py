@@ -24,6 +24,10 @@ from pathlib import Path
 from typing import Iterator
 
 LOCK_NAME = '.arc_mcp.lock'
+RECORD_NAME = '.arc_mcp.last_run.json'
+PREVIOUS_RECORD_NAME = '.arc_mcp.previous_run.json'
+UNKNOWN_EXIT_NOTE = ('ended, exit code unknown: the wrapper that ran ARC was killed (or the machine restarted) '
+                     'before it could record how ARC exited')
 ARC_SCRIPT = 'ARC.py'
 DIR_LOCK_WAIT = 10.0
 UNREADABLE_LOCK_NOTE = ('A lock exists that this user cannot read: it may belong to another user\'s run, so it '
@@ -82,6 +86,82 @@ def lock_path(project: Path) -> Path:
         Path: The lock file path.
     """
     return Path(project) / LOCK_NAME
+
+
+def record_path(project: Path, previous: bool = False) -> Path:
+    """
+    Get the path of a project's run record.
+
+    Args:
+        project (Path): The project directory.
+        previous (bool, optional): The record of the run before the current one.
+
+    Returns:
+        Path: The record file path.
+    """
+    return Path(project) / (PREVIOUS_RECORD_NAME if previous else RECORD_NAME)
+
+
+def read_run_record(project: Path, previous: bool = False) -> dict | None:
+    """
+    Read how the last run started by this server in a project ended.
+
+    Args:
+        project (Path): The project directory.
+        previous (bool, optional): Read the record of the run before the current one.
+
+    Returns:
+        dict | None: The record, with ``outcome`` ('ok', 'failed' or 'unknown'); None if there is none.
+    """
+    try:
+        content = json.loads(record_path(project, previous).read_text())
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        return {'exit_code': None, 'outcome': 'unknown', 'note': 'the run record cannot be read'}
+    if not isinstance(content, dict):
+        return {'exit_code': None, 'outcome': 'unknown', 'note': 'the run record cannot be read'}
+    return content
+
+
+def _outcome(exit_code: int | None) -> str:
+    """Name a run's outcome from its exit code."""
+    if not isinstance(exit_code, int):
+        return 'unknown'
+    return 'ok' if exit_code == 0 else 'failed'
+
+
+def _write_run_record(project: Path, record: dict) -> None:
+    """Write the run record atomically (temporary file + rename). The caller holds the directory flock."""
+    target = record_path(project)
+    temporary = target.with_name(target.name + f'.{os.getpid()}.tmp')
+    temporary.write_text(json.dumps(record))
+    os.replace(temporary, target)
+
+
+def _stale_lock_record(lock: dict, live_pids: list[int]) -> dict:
+    """
+    Build the record of a run whose wrapper died without recording an exit code.
+
+    Args:
+        lock (dict): The dead wrapper's lock content.
+        live_pids (list[int]): Live ARC.py processes found for the directory by the /proc scan.
+
+    Returns:
+        dict: The record. If ARC is still live, the run has not ended: the outcome is
+            ``running_without_wrapper``, never an ended state.
+    """
+    record = {'pid': lock.get('pid'), 'kind': lock.get('kind'), 'started': lock.get('created'),
+              'ended': None, 'exit_code': None, 'stderr_offset': lock.get('stderr_offset')}
+    if live_pids:
+        record['outcome'] = 'running_without_wrapper'
+        record['note'] = (f'the wrapper that ran ARC died, but ARC is still running without it '
+                          f'(pid {", ".join(map(str, live_pids))}); no exit code will be recorded for this run')
+        record['arc_pids'] = list(live_pids)
+    else:
+        record['outcome'] = 'unknown'
+        record['note'] = UNKNOWN_EXIT_NOTE
+    return record
 
 
 @contextmanager
@@ -211,14 +291,15 @@ def lock_is_live(content: dict | None) -> bool:
     return pid_alive(content['pid'], content.get('start_time'))
 
 
-def _lock_content(pid: int, kind: str, token: str) -> str:
-    """Build the lock file text for a process."""
+def _lock_content(pid: int, kind: str, token: str, stderr_offset: int | None = None) -> str:
+    """Build the lock file text for a process; ``stderr_offset`` is the stderr log's size at launch."""
     stat = read_proc_stat(pid)
     return json.dumps({'pid': pid,
                        'start_time': stat[1] if stat else None,
                        'created': datetime.datetime.now().isoformat(timespec='seconds'),
                        'kind': kind,
-                       'token': token})
+                       'token': token,
+                       'stderr_offset': stderr_offset})
 
 
 def scan_proc(project: Path, proc_root: str = '/proc') -> ProcScan:
@@ -291,6 +372,9 @@ def live_state(project: Path, proc_root: str = '/proc', clear_stale: bool = Fals
     """
     Report whether a run is live for a project directory, and from which source.
 
+    The /proc scan is made while the directory flock is held, so a run launched while this call
+    waits for the flock is seen before its lock is judged or cleared.
+
     Args:
         project (Path): The project directory.
         proc_root (str, optional): The proc file system root.
@@ -302,12 +386,14 @@ def live_state(project: Path, proc_root: str = '/proc', clear_stale: bool = Fals
     """
     removed = False
     with directory_flock(project):
+        scan = scan_proc(project, proc_root)
         lock = read_lock(project)
         lock_live = lock_is_live(lock)
         if lock is not None and not lock_live and clear_stale:
+            if not lock.get('malformed'):
+                _write_run_record(project, _stale_lock_record(lock, scan.pids))
             lock_path(project).unlink(missing_ok=True)
             removed = True
-    scan = scan_proc(project, proc_root)
     live_by = 'lock' if lock_live else 'proc' if scan.pids else 'none'
     state = {'live': live_by != 'none',
              'live_by': live_by,
@@ -340,8 +426,9 @@ class RunLock:
     On entry, under the directory flock: refuse if a live lock is held, replace a dead one,
     create the lock with ``O_CREAT|O_EXCL``, then re-check ``/proc`` now that the lock is held.
     The caller spawns the run inside the ``with`` block and calls ``set_owner``. On an exception
-    inside the block the lock is removed. The directory flock is held until the block ends, so a
-    runner that exits at once cannot remove the lock before it names the runner.
+    inside the block the lock is removed, unless the caller set ``keep``. The directory flock is
+    held until the block ends, so a runner that exits at once cannot remove the lock before it
+    names the runner.
     """
 
     def __init__(self, project: Path, kind: str, proc_root: str = '/proc', wait: float = DIR_LOCK_WAIT):
@@ -351,7 +438,10 @@ class RunLock:
         self.wait = wait
         self.token = uuid.uuid4().hex
         self.replaced: dict | None = None
+        self.previous_run: dict | None = None
+        self.stderr_offset: int | None = None
         self.scan: ProcScan | None = None
+        self.keep = False
         self._flock = None
 
     def __enter__(self) -> 'RunLock':
@@ -388,19 +478,34 @@ class RunLock:
         with os.fdopen(fd, 'w') as handle:
             handle.write(_lock_content(os.getpid(), self.kind, self.token))
         self.scan = scan_proc(self.project, self.proc_root)
+        if existing is not None and not existing.get('malformed'):
+            _write_run_record(self.project, _stale_lock_record(existing, self.scan.pids))
         if self.scan.pids:
             path.unlink(missing_ok=True)
             raise LiveRun(f'An ARC.py process is already running in {self.project} '
                           f'(pid {", ".join(map(str, self.scan.pids))}).', 'proc', self.scan.as_dict())
+        self.previous_run = read_run_record(self.project)
+        if self.previous_run is not None:
+            os.replace(record_path(self.project), record_path(self.project, previous=True))
 
     def set_owner(self, pid: int) -> None:
         """
-        Rewrite the lock so that it names the runner process.
+        Rewrite the lock so that it names the runner process. The new lock is written to a private
+        temporary file and renamed over the old one, so a failed write leaves the old lock whole.
 
         Args:
             pid (int): The runner's process id.
         """
-        lock_path(self.project).write_text(_lock_content(pid, self.kind, self.token))
+        path = lock_path(self.project)
+        temporary = path.with_name(f'{path.name}.{self.token}.tmp')
+        fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        try:
+            with os.fdopen(fd, 'w') as handle:
+                handle.write(_lock_content(pid, self.kind, self.token, self.stderr_offset))
+            os.replace(temporary, path)
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
 
     def release(self) -> None:
         """Remove the lock if it is still the one this object wrote."""
@@ -410,26 +515,42 @@ class RunLock:
 
     def __exit__(self, exc_type, exc, tb) -> None:
         try:
-            if exc_type is not None:
+            if exc_type is not None and not self.keep:
                 self.release()
         finally:
             self._flock.__exit__(None, None, None)
 
 
-def release_if_owner(project: Path, pid: int) -> bool:
+def finish_run(project: Path, pid: int, exit_code: int | None) -> bool:
     """
-    Remove a project's lock if it names a given process. Used by the runner when ARC exits.
+    Record how a run ended and remove its lock, in one section under the directory flock.
+
+    The record is written before the lock is removed and both happen while the flock is held,
+    so a reader never sees "no lock" before the exit code exists. Used by the runner.
 
     Args:
         project (Path): The project directory.
-        pid (int): The process id that must own the lock.
+        pid (int): The runner's process id; the lock is removed only if it names this process.
+        exit_code (int | None): ARC's exit code (negative: killed by that signal; 127: ARC could
+            not be started), or None if the wait for ARC itself failed, so its code is unknown.
 
     Returns:
         bool: Whether the lock was removed.
     """
     with directory_flock(project, wait=60.0):
         content = read_lock(project)
-        if content and not content.get('malformed') and content.get('pid') == pid:
+        own = bool(content) and not content.get('malformed') and content.get('pid') == pid
+        record = {'pid': pid,
+                  'kind': content.get('kind') if own else None,
+                  'started': content.get('created') if own else None,
+                  'ended': datetime.datetime.now().isoformat(timespec='seconds'),
+                  'exit_code': exit_code,
+                  'outcome': _outcome(exit_code),
+                  'stderr_offset': content.get('stderr_offset') if own else None}
+        if isinstance(exit_code, int) and exit_code < 0:
+            record['note'] = f'ARC was stopped by signal {-exit_code}'
+        _write_run_record(project, record)
+        if own:
             lock_path(project).unlink(missing_ok=True)
             return True
     return False
