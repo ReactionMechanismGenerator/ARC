@@ -91,8 +91,11 @@ Every path argument is an ARC project directory (one that holds ``input.yml``, `
      - read
      - Reports whether a run is live and how that was decided (``live_by``: ``lock``, ``proc``
        or ``none``), per-species convergence and running-job counts from ``restart.yml`` with its
-       modification time, and whether ``output/output.yml`` exists. Removes a lock left by a run
-       that died.
+       modification time, and whether ``output/output.yml`` exists. Reports how the last run
+       started by the server ended (``last_run``: exit code, end time, and the last lines of
+       ARC's stderr when it failed or when its exit code is unknown). With ``wait_seconds`` (at
+       most 60) it first waits until a live run ends or ``output/output.yml`` appears. Removes a
+       lock left by a run that died.
    * - ``arc_read_results``
      - read
      - Reads one section of ``output/output.yml`` (``species``, ``transition_states``,
@@ -108,9 +111,17 @@ Every path argument is an ARC project directory (one that holds ``input.yml``, `
      - act
      - The same, on the project's ``restart.yml``. **Starts compute.**
 
-The act tools never wait for a run: the client polls ``arc_run_status`` and reads
-``arc_log_tail``. They write ``arc_mcp_stdout.log`` and ``arc_mcp_stderr.log`` (appended) in the
-project directory.
+The act tools never wait for a run: the client calls ``arc_run_status`` with ``wait_seconds``
+again and again until ``live`` is false, and reads ``arc_log_tail``. The wait holds no lock on the
+project directory while it sleeps. The act tools write ``arc_mcp_stdout.log`` and
+``arc_mcp_stderr.log`` (appended) in the project directory, and the wrapper writes
+``.arc_mcp.last_run.json`` (ARC's exit code and end time) when ARC exits, in the same step that
+removes the lock. A start after an ended run moves that record to ``.arc_mcp.previous_run.json``
+and names the previous run in its reply.
+
+``arc_validate_input`` checks the input schema only. ARC can still refuse a valid input when the
+run starts (for example, thermo at a level of theory for which Arkane has no energy
+corrections); ``arc_run_status`` then shows the run's exit code and ARC's error.
 
 
 Guards
