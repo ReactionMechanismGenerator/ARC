@@ -68,6 +68,14 @@ HARMONIC_FALLBACK_MESSAGE_SUFFIX = ' [end of harmonic-fallback torsions]; '
 # correction was applied.
 ARKANE_TUNNELING_METHOD = 'Eckart'
 
+# The kinds of Arkane step ARC runs, as recorded in a ``statmech_failure`` mark: a thermo step, an E0-only step
+# (the TS energy check and ``e0_only`` species), and a kinetics step.
+ARKANE_STEP_KINDS = ('thermo', 'e0', 'kinetics')
+# The key in the Scheduler output dictionary that holds a record's ``statmech_failure`` mark.
+STATMECH_FAILURE_KEY = 'statmech_failure'
+# The maximal length of the ``cause`` of a ``statmech_failure`` mark, which goes into output.yml.
+STATMECH_FAILURE_CAUSE_MAX_LENGTH = 200
+
 
 main_input_template = """#!/usr/bin/env python
 # -*- coding: utf-8 -*-
@@ -266,8 +274,13 @@ class ArkaneAdapter(StatmechAdapter, ABC):
                                            delete_existing_subdir=True)
         self.generate_arkane_input(statmech_dir=statmech_dir, skip_rotors=skip_rotors, e0_only=e0_only)
         self.generate_species_files(statmech_dir, skip_rotors, check_compute_thermo=not e0_only)
-        run_arkane(statmech_dir)
+        kind = 'e0' if e0_only else 'thermo'
+        self.reset_step_records(self.species)
+        if not run_arkane(statmech_dir, kind=kind):
+            self.mark_failed_records(self.species, kind, get_arkane_failure_cause(statmech_dir, kind))
+            return
         self.parse_arkane_thermo_output(statmech_dir)
+        self.mark_records_without_result(self.species, kind, statmech_dir)
 
     def compute_high_p_rate_coefficient(self,
                                         skip_rotors: bool = False,
@@ -294,10 +307,16 @@ class ArkaneAdapter(StatmechAdapter, ABC):
         self.generate_arkane_input(statmech_dir=statmech_dir, skip_rotors=skip_rotors)
         self.generate_species_files(statmech_dir, skip_rotors, check_compute_thermo=False)
         self.generate_ts_files(statmech_dir, skip_rotors)
-        success = run_arkane(statmech_dir)
+        ts_species = [reaction.ts_species for reaction in self.reactions]
+        self.reset_step_records(ts_species)
+        success = run_arkane(statmech_dir, kind='kinetics')
         if not success:
+            self.mark_failed_records(ts_species, 'kinetics', get_arkane_failure_cause(statmech_dir, 'kinetics'))
             return
         self.parse_arkane_kinetics_output(statmech_dir)
+        self.mark_records_without_result(ts_species, 'kinetics', statmech_dir,
+                                         reaction_labels={reaction.ts_species.label: reaction.label
+                                                          for reaction in self.reactions})
         for reaction in self.reactions:
             plotter.log_kinetics(reaction.ts_species.label, path=statmech_dir)
             ts_validation = get_ts_validation_comment(reaction.ts_species)
@@ -306,6 +325,76 @@ class ArkaneAdapter(StatmechAdapter, ABC):
                              f'{ts_validation}')
             clean_output_directory(species_path=os.path.join(self.output_directory, 'rxns', reaction.ts_species.label),
                                    is_ts=True)
+
+    def reset_step_records(self, records: list) -> None:
+        """
+        Clear the E0 and the ``statmech_failure`` mark of the records whose E0 an Arkane step is about to compute,
+        so that after the step a record carries only the E0 this step parsed.
+
+        Args:
+            records (list): The ARCSpecies objects (wells or TSs) whose E0 the step computes.
+        """
+        for record in records:
+            record.e0 = None
+            self.set_statmech_failure(record.label, None)
+
+    def mark_failed_records(self, records: list, kind: str, cause: str) -> None:
+        """
+        Mark records of an Arkane step that produced no result at all, and log one line naming them.
+
+        Args:
+            records (list): The ARCSpecies objects (wells or TSs) of the step.
+            kind (str): The step kind, one of ``ARKANE_STEP_KINDS``.
+            cause (str): Why the step failed.
+        """
+        for record in records:
+            self.set_statmech_failure(record.label, {'step': kind, 'cause': cause})
+        if records:
+            logger.error(f'The Arkane {kind} step produced no result; no E0 is set for: '
+                         f'{", ".join(record.label for record in records)}.')
+
+    def mark_records_without_result(self,
+                                    records: list,
+                                    kind: str,
+                                    statmech_dir: str,
+                                    reaction_labels: dict | None = None,
+                                    ) -> None:
+        """
+        Mark each record of an Arkane step whose result is missing from the step's ``output.py``.
+        An E0 this step parsed for the record is kept.
+
+        Args:
+            records (list): The ARCSpecies objects (wells or TSs) of the step.
+            kind (str): The step kind, one of ``ARKANE_STEP_KINDS``.
+            statmech_dir (str): The step's statmech directory.
+            reaction_labels (dict, optional): For a kinetics step, the reaction label of each TS label.
+        """
+        content = read_arkane_output(statmech_dir)
+        reaction_labels = reaction_labels or dict()
+        for record in records:
+            reaction_label = reaction_labels.get(record.label)
+            if arkane_output_has_result(content, kind=kind, label=record.label, reaction_label=reaction_label):
+                continue
+            if record.e0 is None:
+                cause = f'Arkane output.py has no {kind} result for {record.label}'
+            elif reaction_label is not None:
+                cause = f'Arkane output.py has no kinetics block for reaction {reaction_label}'
+            else:
+                cause = f'Arkane output.py has no {kind} block for {record.label}'
+            self.set_statmech_failure(record.label, {'step': kind, 'cause': cause})
+            logger.error(f'{cause}.')
+
+    def set_statmech_failure(self, label: str, mark: dict | None) -> None:
+        """
+        Set or clear the ``statmech_failure`` mark of a record in the Scheduler output dictionary.
+        A label with no entry there is skipped, so this never creates a partial entry.
+
+        Args:
+            label (str): The record label.
+            mark (dict | None): The mark (``step`` and ``cause``), ``None`` to clear it.
+        """
+        if label in self.output_dict:
+            self.output_dict[label][STATMECH_FAILURE_KEY] = normalize_statmech_failure(mark)
 
     def set_reaction_dh_rxn(self, estimate_dh_rxn: bool):
         """
@@ -1017,13 +1106,20 @@ def get_optical_isomers(species: 'ARCSpecies',
     return result.value
 
 
-def run_arkane(statmech_dir: str) -> bool:
+def run_arkane(statmech_dir: str, kind: str | None = None) -> bool:
     """
     Execute an Arkane calculation within statmech_dir that contains an 'input.py' file.
 
     Args:
         statmech_dir (str): The path to the statmech directory containing the 'input.py' file.
+        kind (str, optional): The step kind, one of ``ARKANE_STEP_KINDS``. When given, the run is accepted only if
+                              ``output.py`` holds a result of that kind (see ``arkane_output_has_result``).
+
+    Returns:
+        bool: Whether Arkane wrote a non-empty ``output.py`` that holds a result of the requested kind.
     """
+    if kind is not None and kind not in ARKANE_STEP_KINDS:
+        raise ValueError(f'The Arkane step kind must be one of {ARKANE_STEP_KINDS}, got {kind!r}.')
     if not os.path.isdir(statmech_dir):
         logger.error(f'Cannot run Arkane in {statmech_dir} because it does not exist.')
         return False
@@ -1043,38 +1139,161 @@ def run_arkane(statmech_dir: str) -> bool:
                                        no_fail=True,
                                        executable='/bin/bash')
 
-    # The authoritative success signal is whether Arkane wrote
-    # ``output.py``. Stderr content alone is unreliable — upstream tools
-    # (OpenBabel, Arkane's ``git rev-parse`` provenance stamp, JAX/XLA's
-    # TPU probe) emit lines that look like errors but don't represent
-    # failure, and using stderr-non-empty as a gate caused us to discard
-    # complete Arkane runs (see the kinetics caller, which bails on a
-    # False return). The classification below is now advisory: if stderr
-    # has lines that don't match a known-cosmetic pattern, we log them
-    # at WARNING so they're visible without making them load-bearing.
+    # The authoritative success signal is whether Arkane wrote an ``output.py`` holding a result.
+    # Stderr content alone is unreliable: upstream tools (OpenBabel, Arkane's ``git rev-parse``
+    # provenance stamp, JAX/XLA's TPU probe) emit lines that look like errors but don't represent
+    # failure. The classification below is advisory: unknown stderr lines are logged so they're
+    # visible without making them load-bearing.
     real_errors = _classify_arkane_stderr(std_err)
     output_file = os.path.join(statmech_dir, 'output.py')
-    output_present = os.path.isfile(output_file)
 
-    if real_errors and output_present:
-        logger.warning(
-            "Arkane emitted errors but still produced output.py (proceeding): %s",
-            _summarize_arkane_stderr(real_errors),
-        )
-    elif real_errors and not output_present:
-        # Genuine failure: stderr has real errors AND no output. Log the salient error (the full
-        # traceback is preserved in the run directory's stderr.log if a deeper look is needed).
-        logger.error("Arkane run failed: %s", _summarize_arkane_stderr(real_errors))
-
-    if not output_present:
+    if not os.path.isfile(output_file):
+        if real_errors:
+            logger.error("Arkane run failed: %s", _summarize_arkane_stderr(real_errors))
         logger.error(
             f'Arkane run finished but {output_file} was not created. '
             'Check stdout/stderr.'
         )
         return False
 
+    content = read_arkane_output(statmech_dir)
+    if not content.strip() or (kind is not None and not arkane_output_has_result(content, kind=kind)):
+        what = 'is empty' if not content.strip() else f'holds no {kind} result'
+        stderr_note = f': {_summarize_arkane_stderr(real_errors)}' if real_errors else ''
+        logger.error(f'Arkane run failed, {output_file} {what}{stderr_note}')
+        return False
+
+    if real_errors:
+        logger.warning(
+            "Arkane emitted errors but still produced output.py (proceeding): %s",
+            _summarize_arkane_stderr(real_errors),
+        )
     logger.debug(f'Arkane run completed:\n{std_out}')
     return True
+
+
+def read_arkane_output(statmech_dir: str) -> str:
+    """
+    Read the ``output.py`` file Arkane wrote in a statmech directory.
+
+    Args:
+        statmech_dir (str): The statmech directory.
+
+    Returns:
+        str: The file content, an empty string if the file does not exist.
+    """
+    output_path = os.path.join(statmech_dir, 'output.py')
+    if not os.path.isfile(output_path):
+        return ''
+    with open(output_path, 'r', encoding='utf-8', errors='replace') as f:
+        return f.read()
+
+
+def arkane_output_has_result(content: str,
+                             kind: str,
+                             label: str | None = None,
+                             reaction_label: str | None = None,
+                             ) -> bool:
+    """
+    Whether Arkane's ``output.py`` content holds a result of an Arkane step kind.
+    This is the one definition of a parsed result, used both for a whole run and for one record:
+
+    - ``'e0'``: a ``conformer`` block with a parseable E0 (no ``thermo`` block is required).
+    - ``'thermo'``: the ``'e0'`` result and a ``thermo`` block with a thermo model (Arkane writes ``NASA``).
+    - ``'kinetics'``: for a whole run, a ``kinetics`` block; for one record (a TS), a parseable E0 and, when
+      ``reaction_label`` is given, the ``kinetics`` block of that reaction.
+
+    Args:
+        content (str): The ``output.py`` content.
+        kind (str): The step kind, one of ``ARKANE_STEP_KINDS``.
+        label (str, optional): A record label. If not given, any label counts.
+        reaction_label (str, optional): For ``'kinetics'`` and one TS, the label of its reaction.
+
+    Returns:
+        bool: Whether the result is present.
+    """
+    if kind not in ARKANE_STEP_KINDS:
+        raise ValueError(f'The Arkane step kind must be one of {ARKANE_STEP_KINDS}, got {kind!r}.')
+    if not content or not content.strip():
+        return False
+    label_pattern = re.escape(label) if label is not None else r'[^\'"]+'
+    has_e0 = parse_e0(label, content) is not None if label is not None \
+        else re.search(r"conformer\(\s*label\s*=\s*['\"][^'\"]+['\"].*?E0\s*=\s*\(\s*[-+]?\d",
+                       content, re.DOTALL) is not None
+    if kind == 'e0':
+        return has_e0
+    if kind == 'thermo':
+        return has_e0 and re.search(
+            rf"thermo\(\s*label\s*=\s*['\"]{label_pattern}['\"]\s*,\s*thermo\s*=\s*\w+\(",
+            content) is not None
+    if label is not None and reaction_label is None:
+        return has_e0
+    kinetics_label = re.escape(reaction_label) if reaction_label is not None else r'[^\'"]+'
+    has_kinetics = re.search(rf"kinetics\(\s*label\s*=\s*['\"]{kinetics_label}['\"]", content) is not None
+    return has_kinetics and (label is None or has_e0)
+
+
+def get_arkane_failure_cause(statmech_dir: str, kind: str) -> str:
+    """
+    Describe why an Arkane step produced no result, from the salient line of its ``stderr.log``.
+
+    Args:
+        statmech_dir (str): The step's statmech directory.
+        kind (str): The step kind, one of ``ARKANE_STEP_KINDS``.
+
+    Returns:
+        str: The cause.
+    """
+    stderr_path = os.path.join(statmech_dir, 'stderr.log')
+    real_errors = list()
+    if os.path.isfile(stderr_path):
+        with open(stderr_path, 'r', encoding='utf-8', errors='replace') as f:
+            real_errors = _classify_arkane_stderr(f.readlines())
+    if not os.path.isfile(os.path.join(statmech_dir, 'output.py')):
+        what = 'Arkane wrote no output.py'
+    elif not read_arkane_output(statmech_dir).strip():
+        what = 'Arkane output.py is empty'
+    else:
+        what = f'Arkane output.py holds no {kind} result'
+    return f'{what}: {_summarize_arkane_stderr(real_errors)}' if real_errors else what
+
+
+def format_statmech_failure_cause(cause) -> str:
+    """
+    Make a ``statmech_failure`` cause fit for output.yml: one line, each absolute path reduced to its file name,
+    cut at ``STATMECH_FAILURE_CAUSE_MAX_LENGTH`` characters.
+
+    Args:
+        cause: The cause text.
+
+    Returns:
+        str: The formatted cause.
+    """
+    text = ' '.join(str(cause).split())
+    text = re.sub(r'(?<![\w.~])~?/[^\s\'",:;()\[\]]+',
+                  lambda m: os.path.basename(m.group(0).rstrip('/')) or m.group(0), text)
+    if len(text) > STATMECH_FAILURE_CAUSE_MAX_LENGTH:
+        text = text[:STATMECH_FAILURE_CAUSE_MAX_LENGTH - 3] + '...'
+    return text
+
+
+def normalize_statmech_failure(mark) -> dict | None:
+    """
+    Return a ``statmech_failure`` mark in the form output.yml carries, or ``None``.
+    A mark that is not a mapping with a known ``step`` is dropped with a warning, never passed on.
+
+    Args:
+        mark: The stored mark, ``None`` when no Arkane step failed for the record.
+
+    Returns:
+        dict | None: ``{'step': <one of ARKANE_STEP_KINDS>, 'cause': <formatted cause>}``, or ``None``.
+    """
+    if mark is None:
+        return None
+    if not isinstance(mark, dict) or mark.get('step') not in ARKANE_STEP_KINDS:
+        logger.warning(f'Ignoring a malformed statmech_failure mark: {mark!r}')
+        return None
+    return {'step': mark['step'], 'cause': format_statmech_failure_cause(mark.get('cause') or '')}
 
 
 # Cosmetic stderr lines from upstream tools that Arkane shells out to.

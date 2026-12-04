@@ -35,6 +35,7 @@ from arc.output import ArkaneProvenance, EnergyCorrections, write_output_yml
 from arc.reaction.reaction import ARCReaction
 from arc.species.species import ARCSpecies, ThermoData, TSGuess
 from arc.parser_evidence import OUTPUT_SCHEMA_VERSION
+from arc.statmech.arkane import ARKANE_STEP_KINDS, STATMECH_FAILURE_CAUSE_MAX_LENGTH
 
 
 OUTPUT_SCHEMA_PATH = os.path.join(ARC_PATH, 'arc', 'schemas', 'output_yml_schema.json')
@@ -403,6 +404,12 @@ class TestOutputSchemaIsWellFormed(unittest.TestCase):
         self.assertEqual(self.schema['properties']['schema_version']['const'],
                          OUTPUT_SCHEMA_VERSION)
 
+    def test_statmech_failure_matches_the_producer_constants(self):
+        """The schema's step vocabulary and cause bound are the ones ARC writes with."""
+        definition = self.schema['$defs']['statmech_failure']['properties']
+        self.assertEqual(definition['step']['enum'], list(ARKANE_STEP_KINDS))
+        self.assertEqual(definition['cause']['maxLength'], STATMECH_FAILURE_CAUSE_MAX_LENGTH)
+
     def test_every_ref_resolves(self):
         """No $ref may point at a missing $defs entry."""
         defined = set(self.schema['$defs'])
@@ -504,7 +511,9 @@ class TestRichDocumentValidates(SchemaAssertionMixin, unittest.TestCase):
                 'sBuOH': {'convergence': True,
                           'paths': {'geo': opt_log, 'freq': FREQ_LOG, 'sp': OPT_LOG},
                           'job_types': {'opt': True},
-                          'conformer_change_pending': 1},
+                          'conformer_change_pending': 1,
+                          'statmech_failure': {'step': 'thermo',
+                                               'cause': 'Arkane output.py is empty: UnboundLocalError: x'}},
                 'TS0': {'convergence': True,
                         'paths': {'geo': OPT_LOG, 'freq': FREQ_LOG, 'sp': OPT_LOG,
                                   'irc': [OPT_LOG, OPT_LOG],
@@ -576,6 +585,13 @@ class TestRichDocumentValidates(SchemaAssertionMixin, unittest.TestCase):
         """The header pair is whatever ``_get_arkane_provenance`` returned, so it is deterministic."""
         self.assertEqual(self.document['arkane_version'], ARKANE_PROVENANCE.version)
         self.assertEqual(self.document['arkane_git_commit'], ARKANE_PROVENANCE.git_commit)
+
+    def test_the_statmech_failure_mark_is_published(self):
+        """A marked record carries its mark; an unmarked one carries an explicit null."""
+        self.assertEqual(self.document['species'][0]['statmech_failure'],
+                         {'step': 'thermo', 'cause': 'Arkane output.py is empty: UnboundLocalError: x'})
+        self.assertIn('statmech_failure', self.document['transition_states'][0])
+        self.assertIsNone(self.document['transition_states'][0]['statmech_failure'])
 
     def test_species_record_carries_no_transition_state_fields(self):
         """``unevaluatedProperties: false`` is what enforces this; prove it holds."""
@@ -1142,6 +1158,21 @@ class TestSchemaRejectsInvalidDocuments(SchemaAssertionMixin, unittest.TestCase)
     def test_baseline_document_is_valid(self):
         """Every negative case below is only meaningful if the baseline passes."""
         self.assert_valid(self.document)
+
+    def test_a_statmech_failure_with_an_unknown_step_is_rejected(self):
+        """The statmech_failure step vocabulary is closed."""
+        self.species['statmech_failure'] = {'step': 'rates', 'cause': 'x'}
+        self.assert_invalid(self.document, 'rates')
+
+    def test_a_statmech_failure_cause_over_the_bound_is_rejected(self):
+        """The statmech_failure cause is bounded."""
+        self.species['statmech_failure'] = {'step': 'thermo', 'cause': 'x' * 201}
+        self.assert_invalid(self.document, 'statmech_failure')
+
+    def test_a_record_without_statmech_failure_is_rejected(self):
+        """statmech_failure is always emitted, null when no step failed."""
+        del self.ts['statmech_failure']
+        self.assert_invalid(self.document, 'statmech_failure')
 
     def test_an_unknown_ts_adapters_source_is_rejected(self):
         """The ts_adapters source vocabulary is closed."""

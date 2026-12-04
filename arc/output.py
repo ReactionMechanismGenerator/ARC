@@ -60,7 +60,7 @@ from arc.statmech.arkane import (
     MBAC_SECTION_START, MBAC_SECTION_END,
     PBAC_SECTION_START, PBAC_SECTION_END,
     count_harmonic_fallback_torsions, find_best_across_files, get_harmonic_fallback_torsions,
-    get_qm_corrections_files,
+    get_qm_corrections_files, normalize_statmech_failure, STATMECH_FAILURE_KEY,
 )
 from arc.parser_evidence import (
     EVIDENCE_FILENAME,
@@ -1784,6 +1784,7 @@ def _spc_to_dict(spc, output_dict: dict, project_directory: str,
         'charge': spc.charge,
         'multiplicity': spc.multiplicity,
         'converged': converged,
+        'statmech_failure': normalize_statmech_failure(entry.get(STATMECH_FAILURE_KEY)),
         'is_ts': spc.is_ts,
     }
 

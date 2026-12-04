@@ -1089,6 +1089,28 @@
       },
       "additionalProperties": false
     },
+    "statmech_failure": {
+      "description": "The last Arkane step that ran for a record and failed: its kind and a one-line cause.",
+      "type": "object",
+      "required": [
+        "step",
+        "cause"
+      ],
+      "properties": {
+        "step": {
+          "enum": [
+            "thermo",
+            "e0",
+            "kinetics"
+          ]
+        },
+        "cause": {
+          "type": "string",
+          "maxLength": 200
+        }
+      },
+      "additionalProperties": false
+    },
     "harmonic_fallback_torsion": {
       "description": "A torsion that stays a harmonic mode because Arkane did not receive it as a hindered rotor.",
       "type": "object",
@@ -1475,6 +1497,7 @@
         "charge",
         "multiplicity",
         "converged",
+        "statmech_failure",
         "is_ts",
         "smiles",
         "inchi",
@@ -1543,6 +1566,17 @@
         },
         "converged": {
           "type": "boolean"
+        },
+        "statmech_failure": {
+          "description": "Null unless the last Arkane step that ran for this record failed or produced no result for it.",
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/statmech_failure"
+            }
+          ]
         },
         "is_ts": {
           "type": "boolean"

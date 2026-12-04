@@ -87,6 +87,7 @@ def check_ts(reaction: ARCReaction,
                                       sp_level=sp_level,
                                       freq_scale_factor=freq_scale_factor)
             if rxn_copy is not None:
+                clear_e0_not_computed(reaction=reaction, rxn_copy=rxn_copy, species_dict=species_dict)
                 reaction.copy_e0_values(rxn_copy)
                 if rxn_copy.ts_species.e0 is not None:
                     reaction.ts_species.e0 = rxn_copy.ts_species.e0
@@ -254,6 +255,33 @@ def compute_rxn_e0(reaction: ARCReaction,
     for species in species_list:
         species.e0 = unique_species[species.label].e0
     return rxn_copy
+
+
+def clear_e0_not_computed(reaction: ARCReaction,
+                          rxn_copy: ARCReaction,
+                          species_dict: dict | None = None,
+                          ) -> None:
+    """
+    Clear the E0 of each well and TS of ``reaction`` for which the E0-only statmech run of ``compute_rxn_e0()``
+    ran but produced no E0, so an older E0 does not stay on the record after a failed run.
+
+    Args:
+        reaction (ARCReaction): The reaction whose records are updated.
+        rxn_copy (ARCReaction): The copy returned by ``compute_rxn_e0()``.
+        species_dict (dict, optional): The Scheduler species dictionary, whose records are cleared as well.
+    """
+    failed_labels = {spc.label for spc in rxn_copy.r_species + rxn_copy.p_species + [rxn_copy.ts_species]
+                     if spc.e0 is None}
+    if not failed_labels:
+        return
+    records = reaction.r_species + reaction.p_species + [reaction.ts_species]
+    if species_dict is not None:
+        records += [species_dict[label] for label in failed_labels if label in species_dict]
+    for record in records:
+        if record.label in failed_labels and record.e0 is not None:
+            logger.warning(f'Clearing the E0 of {record.label}: the E0-only statmech run of reaction '
+                           f'{reaction.label} produced no E0 for it.')
+            record.e0 = None
 
 
 def check_rxn_e0(reaction: ARCReaction,

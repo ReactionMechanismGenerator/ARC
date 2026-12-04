@@ -5,6 +5,7 @@
 This module contains unit tests for the arc.checks.ts module
 """
 
+import copy
 import unittest
 import os
 import shutil
@@ -14,7 +15,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 import arc.checks.ts as ts
-from arc.common import ARC_PATH, ARC_TESTING_PATH, almost_equal_lists
+from arc.common import ARC_PATH, ARC_TESTING_PATH, almost_equal_lists, read_yaml_file, save_yaml_file
 from arc.exceptions import ReactionError
 from arc.job.factory import job_factory
 from arc.level import Level
@@ -24,6 +25,9 @@ from arc.species.converter import xyz_from_data
 from arc.species.species import ARCSpecies, TSGuess
 from arc.checks.common import NMD_ACCEPTED_ON_IRC_WARNING, NMD_NEAR_MISS_KEY
 from arc.checks.nmd_test import make_c2h5cl_rxn
+from arc.output import write_output_yml
+from arc.statmech.arkane import STATMECH_FAILURE_KEY, ArkaneAdapter
+from arc.statmech.arkane_test import ARKANE_FAILURE_STDERR, FakeArkaneRun, arkane_conformer_block
 
 
 class TestTSChecks(unittest.TestCase):
@@ -532,6 +536,80 @@ class TestTSChecks(unittest.TestCase):
         factory.assert_not_called()
         self.assertIsNone(rxn.ts_species.ts_checks['E0'])
         self.assertTrue(any('left undetermined' in str(call.args[0]) for call in warning.call_args_list))
+
+    def _check_rxn_8_energy_with_arkane(self, rxn, outputs, output_dict):
+        """Run the TS energy check of ``rxn`` with ARC's Arkane adapter, Arkane itself replaced by ``outputs``."""
+        project_directory = self._make_project_with_freq_files(['nC3H7', 'iC3H7', 'TS8'],
+                                                               self.species_dict_8, self.output_dict_8)
+        species_dict = {spc.label: spc for spc in rxn.r_species + rxn.p_species + [rxn.ts_species]}
+        fake = FakeArkaneRun(outputs, stderr=ARKANE_FAILURE_STDERR)
+        with patch('arc.statmech.arkane.execute_command', side_effect=fake):
+            ts.check_ts(reaction=rxn, checks=['energy'], species_dict=species_dict,
+                        project_directory=project_directory, kinetics_adapter='arkane', output=output_dict,
+                        sp_level=Level(repr='cbs-qb3'), freq_scale_factor=1.0, verbose=False)
+        self.assertEqual(len(fake.arkane_dirs), 1)
+        return project_directory
+
+    def test_check_ts_energy_clears_older_e0_values_when_the_e0_run_fails(self):
+        """A failed E0-only run of the TS check leaves no older E0 on the real records, and marks them."""
+        rxn = self._rxn_8_with_preset_e0(well_e0=500.0, ts_e0=999.0)
+        output_dict = copy.deepcopy(self.output_dict_8)
+        self._check_rxn_8_energy_with_arkane(rxn, outputs=[''], output_dict=output_dict)
+        self.assertIsNone(rxn.r_species[0].e0)
+        self.assertIsNone(rxn.p_species[0].e0)
+        self.assertIsNone(rxn.ts_species.e0)
+        self.assertIsNone(rxn.ts_species.ts_checks['E0'])
+        for label in ['nC3H7', 'iC3H7', 'TS8']:
+            self.assertEqual(output_dict[label][STATMECH_FAILURE_KEY]['step'], 'e0')
+
+    def test_a_ts_check_mark_survives_restart_yml(self):
+        """
+        The TS check runs during the Scheduler run, so its mark is in the output dictionary the Scheduler saves to
+        restart.yml: a restarted session with no step for these records still publishes the mark and no E0.
+        """
+        rxn = self._rxn_8_with_preset_e0(well_e0=500.0, ts_e0=999.0)
+        output_dict = copy.deepcopy(self.output_dict_8)
+        project_directory = self._check_rxn_8_energy_with_arkane(rxn, outputs=[''], output_dict=output_dict)
+        records = rxn.r_species + rxn.p_species + [rxn.ts_species]
+        restart_path = os.path.join(project_directory, 'restart.yml')
+        save_yaml_file(path=restart_path, content={'output': output_dict,
+                                                   'species': [spc.as_dict() for spc in records]})
+        restart = read_yaml_file(restart_path)
+        restored = {spc_dict['label']: ARCSpecies(species_dict=spc_dict) for spc_dict in restart['species']}
+        with patch('arc.output._compute_point_groups', return_value={}), \
+                patch('arc.output._get_arkane_provenance', return_value=(None, None)), \
+                patch('arc.output.get_git_commit', return_value=('', '')):
+            write_output_yml(project='restart', project_directory=project_directory, species_dict=restored,
+                             reactions=[], output_dict=restart['output'], sp_level=Level(repr='cbs-qb3'),
+                             freq_scale_factor=1.0, bac_type=None, compute_thermo=False, irc_requested=False)
+        doc = read_yaml_file(os.path.join(project_directory, 'output', 'output.yml'))
+        entries = {entry['label']: entry for entry in doc['species'] + doc['transition_states']}
+        self.assertEqual(sorted(entries), ['TS8', 'iC3H7', 'nC3H7'])
+        for label, entry in entries.items():
+            self.assertEqual(entry['statmech_failure']['step'], 'e0', label)
+            self.assertIsNone(entry['statmech']['e0_kj_mol'], label)
+
+    def test_ts_check_e0_then_a_failed_thermo_step_leaves_no_e0(self):
+        """In one session: the TS check sets the wells' E0, then a failed thermo step for the wells clears it."""
+        rxn = self._rxn_8_with_preset_e0(well_e0=None, ts_e0=None)
+        output_dict = copy.deepcopy(self.output_dict_8)
+        e0_output = ''.join(arkane_conformer_block(label, e0)
+                            for label, e0 in [('nC3H7', 100.0), ('iC3H7', 90.0), ('TS8', 200.0)])
+        project_directory = self._check_rxn_8_energy_with_arkane(rxn, outputs=[e0_output], output_dict=output_dict)
+        self.assertAlmostEqual(rxn.r_species[0].e0, 100.0)
+        self.assertAlmostEqual(rxn.p_species[0].e0, 90.0)
+        self.assertIs(rxn.ts_species.ts_checks['E0'], True)
+        wells = rxn.r_species + rxn.p_species
+        adapter = ArkaneAdapter(output_directory=os.path.join(project_directory, 'output'),
+                                calcs_directory=os.path.join(project_directory, 'calcs'),
+                                output_dict=output_dict, bac_type=None, species=wells,
+                                sp_level=Level(repr='cbs-qb3'), freq_scale_factor=1.0)
+        with patch('arc.statmech.arkane.execute_command',
+                   side_effect=FakeArkaneRun([''], stderr=ARKANE_FAILURE_STDERR)):
+            adapter.compute_thermo()
+        for well in wells:
+            self.assertIsNone(well.e0)
+            self.assertEqual(output_dict[well.label][STATMECH_FAILURE_KEY]['step'], 'thermo')
 
     def test_check_ts_energy_does_not_compare_preset_e0_values_when_statmech_yields_nothing(self):
         """Test that an empty statmech result leaves the E0 check undetermined instead of failing it."""

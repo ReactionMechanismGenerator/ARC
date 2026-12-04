@@ -12,7 +12,7 @@ from unittest.mock import MagicMock, patch
 import yaml
 
 from arc.checks.common import IRC_CAUSE_NOT_COMPLETED, TS_IRC_NOT_CONFIRMED_MARKER
-from arc.common import ARC_PATH, read_yaml_file
+from arc.common import ARC_PATH, read_yaml_file, save_yaml_file
 from arc.constants import E_h_kJmol
 from arc.exceptions import InputError, RecipeError
 from arc.level import Level
@@ -58,7 +58,10 @@ from arc.output import (
 )
 from arc.family.family import get_reaction_family
 from arc.reaction.reaction import ARCReaction
+from arc.processor import process_arc_project
 from arc.species.species import ARCSpecies, TSGuess, ThermoData
+from arc.statmech.arkane import STATMECH_FAILURE_KEY, ArkaneAdapter
+from arc.statmech.arkane_test import ARKANE_FAILURE_STDERR, FakeArkaneRun, ic3h7_output_entry, make_ic3h7
 
 
 class TestLevelToDict(unittest.TestCase):
@@ -4819,6 +4822,140 @@ class TestScanConstraintDispatch(unittest.TestCase):
         with patch('arc.output.parse_gaussian_constraints') as gauss:
             self.assertEqual(_parse_scan_constraints(rotor, '/tmp/project'), [])
             gauss.assert_not_called()
+
+
+class TestStatmechFailureInOutputYml(unittest.TestCase):
+    """
+    A failed Arkane thermo step, end to end through ARC's writer: no older E0 beside ``thermo: null``, and the
+    failure readable from output.yml as ``statmech_failure``.
+    """
+
+    def setUp(self):
+        self.tmp_dir = tempfile.mkdtemp(prefix='statmech-failure-output-')
+        self.addCleanup(shutil.rmtree, self.tmp_dir, ignore_errors=True)
+
+    @patch('arc.output._compute_point_groups', return_value={})
+    @patch('arc.output._get_arkane_provenance', return_value=(None, None))
+    @patch('arc.output.get_git_commit', return_value=('', ''))
+    def write(self, species: list, output_dict: dict, *mocks) -> dict:
+        write_output_yml(project='statmech_failure', project_directory=self.tmp_dir,
+                         species_dict={spc.label: spc for spc in species}, reactions=[], output_dict=output_dict,
+                         opt_level=Level('gfn2'), freq_level=Level('gfn2'), sp_level=Level('gfn2'),
+                         freq_scale_factor=1.0, bac_type=None, compute_thermo=True,
+                         arkane_level_of_theory=Level('gfn2'), irc_requested=False)
+        doc = read_yaml_file(os.path.join(self.tmp_dir, 'output', 'output.yml'))
+        return {entry['label']: entry for entry in doc['species']}
+
+    def run_failed_thermo_step(self, species: list, output_dict: dict) -> None:
+        adapter = ArkaneAdapter(output_directory=os.path.join(self.tmp_dir, 'output'),
+                                calcs_directory=os.path.join(self.tmp_dir, 'calcs'), output_dict=output_dict,
+                                bac_type=None, species=species, sp_level=Level('gfn2'), freq_scale_factor=1.0)
+        with patch('arc.statmech.arkane.execute_command',
+                   side_effect=FakeArkaneRun([''], stderr=ARKANE_FAILURE_STDERR)):
+            adapter.compute_thermo()
+
+    def test_failed_and_restored_records_in_output_yml(self):
+        """Case B (fresh), case C (restored E0) and a restored record no step ran for, in one output.yml."""
+        fresh, restored, untouched = make_ic3h7('B'), make_ic3h7('C', e0=67556500.0), make_ic3h7('K', e0=42.0)
+        output_dict = {label: ic3h7_output_entry() for label in ['B', 'C', 'K']}
+        self.run_failed_thermo_step([fresh, restored], output_dict)
+        entries = self.write([fresh, restored, untouched], output_dict)
+        for label in ['B', 'C']:
+            entry = entries[label]
+            self.assertIs(entry['converged'], True)
+            self.assertIsNone(entry['thermo'])
+            self.assertIsNone(entry['statmech']['e0_kj_mol'])
+            self.assertEqual(entry['statmech_failure']['step'], 'thermo')
+            self.assertIn('UnboundLocalError', entry['statmech_failure']['cause'])
+            self.assertNotIn('/opt/envs', entry['statmech_failure']['cause'])
+        self.assertEqual(entries['K']['statmech']['e0_kj_mol'], 42.0)
+        self.assertIsNone(entries['K']['statmech_failure'])
+
+    def test_malformed_mark_is_written_as_null(self):
+        spc = make_ic3h7('M', e0=1.0)
+        output_dict = {'M': ic3h7_output_entry()}
+        output_dict['M'][STATMECH_FAILURE_KEY] = 'failed'
+        with self.assertLogs('arc', level='WARNING'):
+            entries = self.write([spc], output_dict)
+        self.assertIsNone(entries['M']['statmech_failure'])
+
+
+class TestStatmechFailureAcrossARestart(unittest.TestCase):
+    """
+    ``restart.yml`` is saved by the Scheduler only, before processing, so a mark set by a processing step does not
+    reach it; the mark in output.yml describes the Arkane steps of the run that wrote the file. These tests run
+    ARC's processing over two sessions, with the restart file built from the state saved before processing.
+    """
+
+    def setUp(self):
+        self.tmp_dir = tempfile.mkdtemp(prefix='statmech-failure-restart-')
+        self.addCleanup(shutil.rmtree, self.tmp_dir, ignore_errors=True)
+
+    def save_restart(self, species: list, output_dict: dict) -> str:
+        """Save the state a Scheduler writes to restart.yml, and return the path."""
+        path = os.path.join(self.tmp_dir, f'restart_{len(os.listdir(self.tmp_dir))}.yml')
+        save_yaml_file(path=path, content={'output': output_dict, 'species': [spc.as_dict() for spc in species]})
+        return path
+
+    @staticmethod
+    def restore(path: str) -> tuple[list, dict]:
+        content = read_yaml_file(path)
+        return [ARCSpecies(species_dict=spc_dict) for spc_dict in content['species']], content['output']
+
+    def process_and_write(self, species: list, output_dict: dict, compute_thermo: bool) -> dict:
+        """Run ARC's processing with Arkane failing, write output.yml, and return its species entries by label."""
+        species_dict = {spc.label: spc for spc in species}
+        fake = FakeArkaneRun([''], stderr=ARKANE_FAILURE_STDERR)
+        with patch('arc.statmech.arkane.execute_command', side_effect=fake):
+            process_arc_project(thermo_adapter='arkane', kinetics_adapter='arkane', project='restart',
+                                project_directory=self.tmp_dir, species_dict=species_dict, reactions=[],
+                                output_dict=output_dict, bac_type=None, sp_level=Level('gfn2'),
+                                freq_level=Level('gfn2'), freq_scale_factor=1.0, compute_thermo=compute_thermo,
+                                compute_rates=False, compare_to_rmg=False)
+        self.assertEqual(len(fake.arkane_dirs), 1 if compute_thermo else 0)
+        with patch('arc.output._compute_point_groups', return_value={}), \
+                patch('arc.output._get_arkane_provenance', return_value=(None, None)), \
+                patch('arc.output.get_git_commit', return_value=('', '')):
+            write_output_yml(project='restart', project_directory=self.tmp_dir, species_dict=species_dict,
+                             reactions=[], output_dict=output_dict, opt_level=Level('gfn2'),
+                             freq_level=Level('gfn2'), sp_level=Level('gfn2'), freq_scale_factor=1.0, bac_type=None,
+                             compute_thermo=compute_thermo, arkane_level_of_theory=Level('gfn2'),
+                             irc_requested=False)
+        doc = read_yaml_file(os.path.join(self.tmp_dir, 'output', 'output.yml'))
+        return {entry['label']: entry for entry in doc['species']}
+
+    def session_1(self) -> str:
+        """Session 1: A carries a scheduler-time E0 (e.g., from the TS check), B none; the thermo step fails."""
+        spc_a, spc_b = make_ic3h7('A'), make_ic3h7('B')
+        spc_a.e0 = 42.0
+        output_dict = {'A': ic3h7_output_entry(), 'B': ic3h7_output_entry()}
+        restart_path = self.save_restart([spc_a, spc_b], output_dict)
+        entries = self.process_and_write([spc_a, spc_b], output_dict, compute_thermo=True)
+        for label in ['A', 'B']:
+            self.assertIsNone(entries[label]['statmech']['e0_kj_mol'])
+            self.assertEqual(entries[label]['statmech_failure']['step'], 'thermo')
+        self.assertNotIn(STATMECH_FAILURE_KEY, read_yaml_file(restart_path)['output']['A'])
+        return restart_path
+
+    def test_a_session_with_thermo_on_runs_the_step_again_and_marks_it_again(self):
+        """(a) Session 2 with thermo on re-runs the failing step, so output.yml carries the mark again."""
+        species, output_dict = self.restore(self.session_1())
+        self.assertEqual(species[0].e0, 42.0)
+        entries = self.process_and_write(species, output_dict, compute_thermo=True)
+        for label in ['A', 'B']:
+            self.assertIsNone(entries[label]['thermo'])
+            self.assertIsNone(entries[label]['statmech']['e0_kj_mol'])
+            self.assertEqual(entries[label]['statmech_failure']['step'], 'thermo')
+
+    def test_a_session_with_thermo_off_writes_only_the_scheduler_saved_e0(self):
+        """(b) Session 2 with thermo off runs no step: no mark, and an E0 only where the Scheduler saved one."""
+        species, output_dict = self.restore(self.session_1())
+        entries = self.process_and_write(species, output_dict, compute_thermo=False)
+        for label in ['A', 'B']:
+            self.assertIsNone(entries[label]['thermo'])
+            self.assertIsNone(entries[label]['statmech_failure'])
+        self.assertEqual(entries['A']['statmech']['e0_kj_mol'], 42.0)
+        self.assertIsNone(entries['B']['statmech']['e0_kj_mol'])
 
 
 if __name__ == '__main__':
