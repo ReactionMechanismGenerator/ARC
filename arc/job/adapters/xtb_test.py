@@ -39,18 +39,21 @@ def sella_env_python_or_skip(test: unittest.TestCase) -> str:
     """
     Return the python of the ``sella_env`` that sits next to this environment, with xtb importable.
 
+    CI installs ``sella_env`` with xtb, so there a missing environment fails the test; elsewhere it skips it.
+
     Args:
-        test (unittest.TestCase): The calling test, skipped when the environment or xtb is missing.
+        test (unittest.TestCase): The calling test, failed or skipped when the environment or xtb is missing.
 
     Returns:
         str: The path of the ``sella_env`` python.
     """
+    missing = test.fail if os.environ.get('CI', '').strip().lower() not in ('', '0', 'false', 'no') else test.skipTest
     sella_python = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(sys.executable))),
                                 'sella_env', 'bin', 'python')
     if not os.path.isfile(sella_python):
-        test.skipTest('sella_env is not installed next to this environment')
+        missing(f'sella_env is not installed at {sella_python}')
     if subprocess.run([sella_python, '-c', 'import xtb.ase.calculator'], capture_output=True).returncode:
-        test.skipTest('xtb cannot be imported in sella_env')
+        missing('xtb cannot be imported in sella_env')
     return sella_python
 
 
@@ -393,6 +396,26 @@ $end"""
         self.assertIn('charge 1', str(cm.exception))
         self.assertIsNone(self.stub_job.species[0].e_elect)
         self.assertIsNone(self.stub_job.species[0].final_xyz)
+
+    def test_missing_sella_env_fails_in_ci_and_skips_elsewhere(self):
+        """A missing sella_env fails a real-xtb test when CI is set, and skips it otherwise."""
+        def outcome(ci):
+            env = {key: value for key, value in os.environ.items() if key != 'CI'}
+            if ci is not None:
+                env['CI'] = ci
+            with patch.dict(os.environ, env, clear=True), \
+                    patch('arc.job.adapters.xtb_test.sys.executable',
+                          os.path.join(self.scratch_dir, 'no_env', 'bin', 'python')):
+                try:
+                    sella_env_python_or_skip(self)
+                except (unittest.SkipTest, self.failureException) as e:
+                    return type(e)
+            return None
+
+        for ci in ('true', '1'):
+            self.assertIs(outcome(ci), self.failureException, ci)
+        for ci in ('', 'false', None):
+            self.assertIs(outcome(ci), unittest.SkipTest, ci)
 
     def test_xtb_api_receives_the_atoms_totals(self):
         """With real xtb in sella_env, the Sella runner hands libxtb the declared totals."""
