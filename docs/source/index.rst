@@ -66,6 +66,7 @@ Reference
    advanced
    output
    tools
+   mcp
 
 .. toctree::
    :maxdepth: 2
