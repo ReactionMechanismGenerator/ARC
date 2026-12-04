@@ -1,0 +1,4 @@
+project: mcp_bad
+n_confs: many
+not_an_arc_option: 1
+species: H2O
