@@ -1,6 +1,6 @@
 """
 The wrapper the server starts for a run: it runs ARC, waits for it, and removes the project's
-lock when ARC exits, whatever ARC's exit code is.
+lock when ARC exits, whatever ARC's exit code is, after recording that code in the project.
 
 Usage (built by the server, never by a client)::
 
@@ -13,7 +13,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from arc_mcp.liveness import release_if_owner
+from arc_mcp.liveness import finish_run
 
 FORWARDED_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 
@@ -35,7 +35,7 @@ def run(python: str, arc_py: str, input_file: str, project: str) -> int:
         child = subprocess.Popen([python, arc_py, input_file], cwd=project)
     except OSError as error:
         print(f'arc-mcp runner: could not start ARC: {error}', file=sys.stderr, flush=True)
-        release_if_owner(Path(project), os.getpid())
+        finish_run(Path(project), os.getpid(), 127)
         return 127
 
     def forward(signum, _frame):
@@ -43,10 +43,11 @@ def run(python: str, arc_py: str, input_file: str, project: str) -> int:
 
     for signum in FORWARDED_SIGNALS:
         signal.signal(signum, forward)
+    code = None
     try:
         code = child.wait()
     finally:
-        release_if_owner(Path(project), os.getpid())
+        finish_run(Path(project), os.getpid(), code)
     return code
 
 

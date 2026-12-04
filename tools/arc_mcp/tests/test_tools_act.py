@@ -3,12 +3,13 @@
 import json
 import os
 import signal
+import subprocess
 import threading
 import time
 
 import pytest
 
-from arc_mcp import tools
+from arc_mcp import liveness, tools
 from arc_mcp.liveness import lock_path, read_lock, scan_proc
 from arc_mcp.paths import ToolError
 from conftest import make_project, start_shell_fake, wait_for
@@ -186,3 +187,133 @@ def test_child_inherits_the_server_environment(tmp_path, act_cfg, monkeypatch):
     assert wait_for(lambda: (project / 'fake_arc_record.json').exists())
     record = json.loads((project / 'fake_arc_record.json').read_text())
     assert 'ARC_MCP_INHERIT_CHECK' in record['env_names']
+
+
+def test_status_reports_exit_code_and_stderr_of_failed_run(tmp_path, act_cfg):
+    project = make_project(tmp_path, 'p', sleep=0, exit_code=3)
+    tools.start_run(str(project), act_cfg)
+    assert wait_for(lambda: not lock_path(project).exists())
+    status = tools.run_status(str(project), cfg=act_cfg)
+    last = status['last_run']
+    assert last['exit_code'] == 3 and last['outcome'] == 'failed' and last['kind'] == 'start'
+    assert last['ended']
+    assert any('refused this input at init' in line for line in last['stderr_tail']['lines'])
+
+
+def test_status_reports_clean_exit_without_stderr(tmp_path, act_cfg):
+    project = make_project(tmp_path, 'p', sleep=0)
+    tools.start_run(str(project), act_cfg)
+    assert wait_for(lambda: not lock_path(project).exists())
+    last = tools.run_status(str(project), cfg=act_cfg)['last_run']
+    assert last['exit_code'] == 0 and last['outcome'] == 'ok' and 'stderr_tail' not in last
+
+
+def test_killed_runner_reports_unknown_never_ok(tmp_path, act_cfg):
+    project = make_project(tmp_path, 'p', sleep=30)
+    reply = tools.start_run(str(project), act_cfg)
+    assert wait_for(lambda: scan_proc(project).pids)
+    os.killpg(reply['pid'], signal.SIGKILL)
+    assert wait_for(lambda: not scan_proc(project).pids)
+    last = tools.run_status(str(project), cfg=act_cfg)['last_run']
+    assert last['exit_code'] is None and last['outcome'] == 'unknown'
+    assert 'exit code unknown' in last['note']
+    again = tools.run_status(str(project), cfg=act_cfg)['last_run']
+    assert again['outcome'] == 'unknown'
+
+
+def test_start_after_dead_run_names_the_previous_run(tmp_path, act_cfg, spawned):
+    project = make_project(tmp_path, 'p', sleep=0, exit_code=1)
+    tools.start_run(str(project), act_cfg)
+    assert wait_for(lambda: not lock_path(project).exists())
+    (project / 'input.yml').write_text('project: p\nfake_sleep: 30\n')
+    reply = tools.start_run(str(project), act_cfg)
+    spawned.append(reply['pid'])
+    assert reply['previous_run']['exit_code'] == 1 and reply['previous_run']['outcome'] == 'failed'
+    assert 'had already ended (exit code 1)' in reply['previous_run_note']
+    assert 'last_run' not in tools.run_status(str(project), cfg=act_cfg)
+
+
+def test_start_after_killed_run_says_exit_code_unknown(tmp_path, act_cfg, spawned):
+    project = make_project(tmp_path, 'p', sleep=30)
+    first = tools.start_run(str(project), act_cfg)
+    assert wait_for(lambda: scan_proc(project).pids)
+    os.killpg(first['pid'], signal.SIGKILL)
+    assert wait_for(lambda: not scan_proc(project).pids)
+    reply = tools.start_run(str(project), act_cfg)
+    spawned.append(reply['pid'])
+    assert reply['previous_run']['outcome'] == 'unknown'
+    assert 'exit code unknown' in reply['previous_run_note']
+
+
+def test_stderr_tail_comes_only_from_this_run(tmp_path, act_cfg):
+    """Run 1 dies with a traceback; run 2 writes nothing to stderr and is killed: run 1's lines are not shown for run 2."""
+    project = make_project(tmp_path, 'p', sleep=0, exit_code=3)
+    tools.start_run(str(project), act_cfg)
+    assert wait_for(lambda: not lock_path(project).exists())
+    first = tools.run_status(str(project), cfg=act_cfg)['last_run']
+    assert any('refused this input at init' in line for line in first['stderr_tail']['lines'])
+    (project / 'input.yml').write_text('project: p\nfake_sleep: 30\nfake_quiet: 1\n')
+    second = tools.start_run(str(project), act_cfg)
+    assert wait_for(lambda: scan_proc(project).pids)
+    os.killpg(second['pid'], signal.SIGKILL)
+    assert wait_for(lambda: not scan_proc(project).pids)
+    last = tools.run_status(str(project), cfg=act_cfg)['last_run']
+    assert last['outcome'] == 'unknown' and last['pid'] == second['pid']
+    assert last['stderr_tail']['lines'] == []
+    assert last['stderr_tail']['note'] == 'this run wrote nothing to stderr'
+    assert 'refused this input at init' in (project / 'arc_mcp_stderr.log').read_text()
+
+
+def test_wrapper_dead_but_arc_live_is_never_ended(tmp_path, act_cfg, spawned):
+    project = make_project(tmp_path, 'p', sleep=30)
+    reply = tools.start_run(str(project), act_cfg)
+    assert wait_for(lambda: len(scan_proc(project).pids) == 2)
+    os.kill(reply['pid'], signal.SIGKILL)
+    assert wait_for(lambda: scan_proc(project).pids and reply['pid'] not in scan_proc(project).pids)
+    arc_pid = scan_proc(project).pids[0]
+    spawned.append(arc_pid)
+    status = tools.run_status(str(project), cfg=act_cfg)
+    assert status['live'] is True and status['live_by'] == 'proc' and status['stale_lock_removed'] is True
+    last = status['last_run']
+    assert last['outcome'] == 'running_without_wrapper' and last.get('ended') is None
+    assert 'still running without it' in last['note'] and 'no exit code will be recorded' in last['note']
+    assert 'unknown' not in last['outcome'] and 'ended' not in last['note'].split(':')[0]
+    with pytest.raises(ToolError, match='ARC.py process is already running'):
+        tools.start_run(str(project), act_cfg)
+    os.kill(arc_pid, signal.SIGKILL)
+    assert wait_for(lambda: not scan_proc(project).pids)
+    after = tools.run_status(str(project), cfg=act_cfg)['last_run']
+    assert after['outcome'] == 'unknown' and 'ARC has since exited' in after['note']
+
+
+def test_stale_lock_replaced_by_start_while_arc_live_records_running(tmp_path, act_cfg, spawned):
+    project = make_project(tmp_path, 'p', sleep=30)
+    reply = tools.start_run(str(project), act_cfg)
+    assert wait_for(lambda: len(scan_proc(project).pids) == 2)
+    os.kill(reply['pid'], signal.SIGKILL)
+    assert wait_for(lambda: scan_proc(project).pids and reply['pid'] not in scan_proc(project).pids)
+    spawned.extend(scan_proc(project).pids)
+    with pytest.raises(ToolError, match='ARC.py process is already running'):
+        tools.start_run(str(project), act_cfg)
+    record = json.loads((project / '.arc_mcp.last_run.json').read_text())
+    assert record['outcome'] == 'running_without_wrapper' and record['ended'] is None
+
+
+def test_failed_lock_entry_leaves_no_lock(tmp_path, act_cfg, spawned, monkeypatch):
+    project = make_project(tmp_path, 'p', sleep=0)
+    dead = subprocess.Popen(['true'])
+    dead.wait()
+    lock_path(project).write_text(json.dumps({'pid': dead.pid, 'created': '2026-01-01T00:00:00', 'kind': 'start',
+                                              'token': 'old'}))
+
+    def fail(*args, **kwargs):
+        raise OSError('disk full')
+
+    monkeypatch.setattr(liveness, '_write_run_record', fail)
+    with pytest.raises(OSError, match='disk full'):
+        tools.start_run(str(project), act_cfg)
+    assert not lock_path(project).exists()
+    monkeypatch.undo()
+    reply = tools.start_run(str(project), act_cfg)
+    spawned.append(reply['pid'])
+    assert reply['started'] is True

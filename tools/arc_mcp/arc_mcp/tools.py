@@ -20,7 +20,7 @@ import yaml
 
 from arc_mcp.bounds import (DEFAULT_LOG_LINES, DEFAULT_PAGE, MAX_ERRORS, MAX_LINE_CHARS, MAX_LOG_LINES,
                             clamp, cut_line, fit_reply, page)
-from arc_mcp.liveness import DirectoryBusy, LiveRun, RunLock, live_state
+from arc_mcp.liveness import DirectoryBusy, LiveRun, RunLock, live_state, read_run_record
 from arc_mcp.paths import ToolError, resolve_project, resolve_yml_file
 
 RESULT_SECTIONS = ('species', 'transition_states', 'reactions', 'metadata')
@@ -33,6 +33,10 @@ TAIL_READ_BYTES_PER_LINE = 4 * MAX_LINE_CHARS + 1
 START_NOT_READ = '[start not read] '
 START_NOT_READ_REASON = ('the read stopped at its byte budget inside one long line: the oldest line read is '
                          'marked "[start not read]", and its start was not read')
+STDERR_TAIL_LINES = 20
+STDERR_TAIL_BYTES = 16_000
+STALE_NOTE = 'these results are from the run before the current one'
+STALENESS_KEYS = ('output_yml_mtime', 'stale', 'stale_note', 'stale_reason')
 
 _children: list[subprocess.Popen] = []
 _CHILDREN_LOCK = threading.Lock()
@@ -219,6 +223,71 @@ def _read_restart(restart: Path) -> tuple[Any, str | None]:
         return None, cut_line(f'{type(error).__name__}: {error}')[0]
 
 
+def _bounded_tail(path: Path, count: int, start: int = 0) -> dict:
+    """Get the last lines of a text file after byte offset ``start``, under the same caps as arc_log_tail."""
+    tail, more_before, first_cut = _tail_lines(path, count, start)
+    lines, cut_any = [], False
+    for line in tail:
+        text, cut = cut_line(line)
+        lines.append(text)
+        cut_any = cut_any or cut
+    reply = {'file': str(path), 'lines': lines, 'line_count': len(lines),
+             'earlier_lines_exist': more_before, 'lines_cut': cut_any}
+    if first_cut:
+        reply['first_line_cut'] = True
+    return reply
+
+
+def _stderr_tail(project: Path, offset: int | None) -> dict:
+    """Get the stderr lines a run wrote: those after its launch offset in the append-only stderr log."""
+    stderr_log = project / STDERR_LOG
+    if not stderr_log.is_file():
+        return {'file': str(stderr_log), 'lines': [], 'note': 'there is no stderr log'}
+    size = stderr_log.stat().st_size
+    if offset is None:
+        tail = _bounded_tail(stderr_log, STDERR_TAIL_LINES)
+        tail['note'] = 'the stderr offset of this run is unknown, so these lines may come from earlier runs'
+        return tail
+    if size <= offset:
+        note = ('this run wrote nothing to stderr' if size == offset else
+                'the stderr log is shorter than when this run started (it was cut), so this run\'s lines cannot be told apart')
+        return {'file': str(stderr_log), 'lines': [], 'note': note}
+    return _bounded_tail(stderr_log, STDERR_TAIL_LINES, start=offset)
+
+
+def _last_run(project: Path, live: bool | None) -> dict | None:
+    """
+    Report how the last run started by this server ended, with this run's stderr when it did not end well.
+
+    Args:
+        project (Path): The project directory.
+        live (bool | None): Whether a run is live now (None if unknown).
+
+    Returns:
+        dict | None: The report, or None if this server has not run ARC here.
+    """
+    record = read_run_record(project)
+    if record is None:
+        return None
+    report = {key: record.get(key) for key in ('kind', 'pid', 'started', 'ended', 'exit_code', 'outcome', 'note',
+                                               'arc_pids')
+              if record.get(key) is not None or key == 'exit_code'}
+    report.setdefault('outcome', 'unknown')
+    if report['outcome'] == 'running_without_wrapper' and live is False:
+        report['outcome'] = 'unknown'
+        report['note'] = ('ended, exit code unknown: the wrapper died while ARC was still running, '
+                          'and ARC has since exited')
+    if report['outcome'] == 'unknown' and 'note' not in report:
+        report['note'] = 'ended, exit code unknown'
+    if report['outcome'] != 'ok':
+        tail = _stderr_tail(project, record.get('stderr_offset'))
+        if isinstance(tail.get('lines'), list):
+            tail = fit_reply(tail, 'lines', max_bytes=STDERR_TAIL_BYTES, drop_from='start',
+                             count_key='line_count', earlier_key='earlier_lines_exist')
+        report['stderr_tail'] = tail
+    return report
+
+
 def run_status(path: str, offset: int = 0, limit: int = DEFAULT_PAGE, cfg: ServerConfig | None = None) -> dict:
     """
     Report whether a run is live in a project, and its progress from restart.yml.
@@ -241,6 +310,9 @@ def run_status(path: str, offset: int = 0, limit: int = DEFAULT_PAGE, cfg: Serve
         reply.update(live_state(project, cfg.proc_root, clear_stale=True))
     except DirectoryBusy as error:
         reply.update({'live': None, 'live_by': 'unknown', 'live_note': str(error)})
+    last_run = _last_run(project, reply.get('live'))
+    if last_run is not None:
+        reply['last_run'] = last_run
     restart = project / 'restart.yml'
     reply['restart'] = {'path': str(restart), 'exists': restart.is_file()}
     species = []
@@ -269,7 +341,71 @@ def run_status(path: str, offset: int = 0, limit: int = DEFAULT_PAGE, cfg: Serve
     reply['output_yml_exists'] = output_yml.is_file()
     if reply['output_yml_exists']:
         reply['output_yml_mtime'] = _mtime(output_yml)
-    return fit_reply(reply, 'species', page_key='species_page')
+    stderr_tail = last_run.get('stderr_tail', {}) if last_run is not None else {}
+    reasons = []
+    if stderr_tail.get('first_line_cut'):
+        reasons.append(f'stderr: {START_NOT_READ_REASON}')
+    if stderr_tail.get('lines_cut'):
+        reasons.append('some stderr lines were longer than the line cap and were cut')
+    if stderr_tail.get('truncated'):
+        reasons.append(f'last_run.stderr_tail: {stderr_tail.get("truncated_reason")}')
+    if reasons:
+        reply['truncated'] = True
+        reply['truncated_reason'] = '; '.join(reasons)
+    return fit_reply(reply, 'species', cut_last=('last_run',), page_key='species_page')
+
+
+def _launch_second(stamp: Any) -> float | None:
+    """Get the epoch second of a launch stamp written as local ISO text (``created``/``started``)."""
+    if not isinstance(stamp, str):
+        return None
+    try:
+        return datetime.datetime.fromisoformat(stamp).timestamp()
+    except ValueError:
+        return None
+
+
+def _results_staleness(project: Path, output_yml: Path) -> dict:
+    """
+    Tell whether output/output.yml predates the last run this server launched in the project.
+
+    ARC rewrites output.yml only when a run ends, so while a run is live, or after one that ended
+    without writing it, the file holds the run before. Launch stamps are kept to the second, so the
+    file counts as newer only when written at least one second after the launch second. Call it
+    before reading the file: a run that writes the file in between then errs toward ``stale``.
+
+    Args:
+        project (Path): The project directory.
+        output_yml (Path): Its output/output.yml.
+
+    Returns:
+        dict: ``output_yml_mtime``, ``stale`` (True, False, or 'unknown') and, when stale is True,
+            ``stale_note``; when 'unknown', ``stale_reason``.
+    """
+    mtime = output_yml.stat().st_mtime
+    info: dict = {'output_yml_mtime': _mtime(output_yml)}
+    try:
+        state = live_state(project)
+    except DirectoryBusy:
+        return {**info, 'stale': 'unknown', 'stale_reason': 'the project directory was busy, so whether a run '
+                                                            'is live could not be checked'}
+    if state['live']:
+        return {**info, 'stale': True, 'stale_note': f'{STALE_NOTE}: a run is live in this directory, and ARC '
+                                                     f'rewrites output.yml only when a run ends'}
+    if state['lock'] is not None:
+        launched = _launch_second(state['lock'].get('created'))
+    else:
+        record = read_run_record(project)
+        if record is None:
+            return {**info, 'stale': 'unknown', 'stale_reason': 'this server has no record of a run here, so '
+                                                                'which run wrote output.yml is not known'}
+        launched = _launch_second(record.get('started'))
+    if launched is None:
+        return {**info, 'stale': 'unknown', 'stale_reason': 'the last launch here has no readable start time'}
+    if mtime >= launched + 1:
+        return {**info, 'stale': False}
+    return {**info, 'stale': True, 'stale_note': f'{STALE_NOTE}: the last run launched here did not write '
+                                                 f'output.yml, which is older than that launch'}
 
 
 def read_results(path: str, section: str, offset: int = 0, limit: int = DEFAULT_PAGE,
@@ -294,10 +430,11 @@ def read_results(path: str, section: str, offset: int = 0, limit: int = DEFAULT_
     if not output_yml.is_file():
         raise ToolError(f'{output_yml} does not exist: the run has not finished. '
                         f'Use arc_run_status to see its progress.')
+    staleness = _results_staleness(project, output_yml)
     content = load_yaml(output_yml)
     if not isinstance(content, dict):
         raise ToolError(f'{output_yml} does not hold a mapping.')
-    reply: dict = {'file': str(output_yml), 'section': section}
+    reply: dict = {'file': str(output_yml), 'section': section, **staleness}
     if section == 'metadata':
         items = [{key: value} for key, value in content.items() if key not in LIST_SECTIONS]
     else:
@@ -312,12 +449,12 @@ def read_results(path: str, section: str, offset: int = 0, limit: int = DEFAULT_
     chunk, meta = page(items, offset, limit)
     reply['items'] = chunk
     reply.update(meta)
-    return fit_reply(reply, 'items')
+    return fit_reply(reply, 'items', cut_last=STALENESS_KEYS)
 
 
-def _tail_lines(path: Path, count: int) -> tuple[list[str], bool, bool]:
+def _tail_lines(path: Path, count: int, start: int = 0) -> tuple[list[str], bool, bool]:
     """
-    Read the last lines of a file from its end, block by block, without loading it whole.
+    Read the last lines of a file after byte offset ``start``, block by block from its end.
 
     At most ``count * TAIL_READ_BYTES_PER_LINE`` bytes are read: enough for ``count`` lines of
     the length ``cut_line`` keeps, so one huge line is never read whole.
@@ -325,6 +462,7 @@ def _tail_lines(path: Path, count: int) -> tuple[list[str], bool, bool]:
     Args:
         path (Path): The file.
         count (int): How many lines.
+        start (int, optional): The byte offset before which nothing is read.
 
     Returns:
         tuple[list[str], bool, bool]: The lines (oldest first); whether earlier lines exist;
@@ -334,7 +472,8 @@ def _tail_lines(path: Path, count: int) -> tuple[list[str], bool, bool]:
     with open(path, 'rb') as handle:
         handle.seek(0, os.SEEK_END)
         position = handle.tell()
-        floor = max(0, position - budget)
+        start = min(max(start, 0), position)
+        floor = max(start, position - budget)
         blocks, newlines = [], 0
         while position > floor and newlines <= count:
             step = min(LOG_READ_BLOCK, position - floor)
@@ -344,12 +483,12 @@ def _tail_lines(path: Path, count: int) -> tuple[list[str], bool, bool]:
             blocks.append(block)
             newlines += block.count(b'\n')
         partial = False
-        if position > 0:
+        if position > start:
             handle.seek(position - 1)
             partial = handle.read(1) != b'\n'
     data = b''.join(reversed(blocks))
     lines = data.decode('utf-8', errors='replace').splitlines()
-    more_before = position > 0 or len(lines) > count
+    more_before = position > start or len(lines) > count
     first_cut = partial and 0 < len(lines) <= count
     lines = lines[-count:] if count else []
     if first_cut:
@@ -430,6 +569,7 @@ def _launch(input_file: Path, kind: str, cfg: ServerConfig) -> dict:
     stderr_log = project / STDERR_LOG
     try:
         with RunLock(project, kind, proc_root=cfg.proc_root) as lock:
+            lock.stderr_offset = stderr_log.stat().st_size if stderr_log.is_file() else 0
             with open(stdout_log, 'ab') as out, open(stderr_log, 'ab') as err:
                 runner = subprocess.Popen(
                     [sys.executable, '-m', 'arc_mcp.runner', cfg.python, str(cfg.arc_py), str(input_file),
@@ -440,6 +580,7 @@ def _launch(input_file: Path, kind: str, cfg: ServerConfig) -> dict:
                 _children.append(runner)
             scan = lock.scan
             replaced = lock.replaced
+            previous_run = lock.previous_run
     except LiveRun as error:
         raise ToolError(f'{error} Refusing to start a second run in the same directory; '
                         f'use arc_run_status to follow the live one.') from None
@@ -451,6 +592,13 @@ def _launch(input_file: Path, kind: str, cfg: ServerConfig) -> dict:
                            'and arc_log_tail to read arc.log.'}
     if replaced:
         reply['replaced_stale_lock'] = replaced
+    if previous_run is not None:
+        code = previous_run.get('exit_code')
+        reply['previous_run'] = {key: previous_run.get(key) for key in ('kind', 'pid', 'ended', 'exit_code', 'outcome')}
+        reply['previous_run_note'] = (
+            f'A previous run in this directory had already ended '
+            f'({"exit code " + str(code) if code is not None else "exit code unknown"}), '
+            f'so this start was allowed; nothing was live.')
     if scan is not None and (not scan.available or scan.unresolved):
         reply['proc_scan'] = scan.as_dict()
     return fit_reply(reply)
