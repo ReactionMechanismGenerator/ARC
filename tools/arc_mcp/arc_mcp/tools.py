@@ -21,7 +21,8 @@ import yaml
 
 from arc_mcp.bounds import (DEFAULT_LOG_LINES, DEFAULT_PAGE, MAX_ERRORS, MAX_LINE_CHARS, MAX_LOG_LINES,
                             clamp, cut_line, fit_reply, page)
-from arc_mcp.liveness import DirectoryBusy, LiveRun, RunLock, live_state, lock_path, read_run_record
+from arc_mcp.liveness import (DIR_LOCK_WAIT, DirectoryBusy, LiveRun, RunLock, live_state, lock_path,
+                              read_run_record)
 from arc_mcp.paths import ToolError, resolve_project, resolve_yml_file
 
 RESULT_SECTIONS = ('species', 'transition_states', 'reactions', 'metadata')
@@ -38,6 +39,8 @@ STDERR_TAIL_LINES = 20
 STDERR_TAIL_BYTES = 16_000
 STALE_NOTE = 'these results are from the run before the current one'
 STALENESS_KEYS = ('output_yml_mtime', 'stale', 'stale_note', 'stale_reason')
+MAX_WAIT_SECONDS = 60
+WAIT_POLL_SECONDS = 1.0
 END_GROUP_WAIT = 5.0
 
 _children: list[subprocess.Popen] = []
@@ -290,7 +293,55 @@ def _last_run(project: Path, live: bool | None) -> dict | None:
     return report
 
 
-def run_status(path: str, offset: int = 0, limit: int = DEFAULT_PAGE, cfg: ServerConfig | None = None) -> dict:
+def _wait_for_change(project: Path, wait_seconds: int, cfg: ServerConfig, deadline: float) -> dict:
+    """
+    Wait until a live run ends or output/output.yml appears, for at most MAX_WAIT_SECONDS.
+
+    Each check takes the directory flock only for the moment it reads the lock; the flock is
+    never held while sleeping, so a start, restart or status call from another client is not
+    kept waiting. No check waits for the flock past the deadline.
+
+    Args:
+        project (Path): The project directory.
+        wait_seconds (int): The requested wait.
+        cfg (ServerConfig): The server configuration.
+        deadline (float): When the wait ends (``time.monotonic()``): now plus the clamped wait.
+
+    Returns:
+        dict: The wait report.
+    """
+    seconds, clamped = clamp(wait_seconds, 0, MAX_WAIT_SECONDS)
+    info: dict = {'requested_seconds': wait_seconds}
+    if clamped:
+        info['note'] = f'wait_seconds clamped to {seconds} (allowed 0-{MAX_WAIT_SECONDS})'
+    output_yml = project / 'output' / 'output.yml'
+    began = deadline - seconds
+
+    def snapshot() -> tuple[bool, bool]:
+        flock_wait = max(0.0, deadline - time.monotonic())
+        return bool(live_state(project, cfg.proc_root, wait=flock_wait)['live']), output_yml.is_file()
+
+    first = snapshot()
+    ended_by = 'not_live'
+    if first[0]:
+        ended_by = 'timeout'
+        while (remaining := deadline - time.monotonic()) > 0:
+            time.sleep(min(WAIT_POLL_SECONDS, remaining))
+            try:
+                if snapshot() != first:
+                    ended_by = 'change'
+                    break
+            except DirectoryBusy:
+                continue
+    info['ended_by'] = ended_by
+    info['waited_seconds'] = round(time.monotonic() - began, 1)
+    if ended_by == 'not_live':
+        info['note'] = '; '.join(filter(None, [info.get('note'), 'no run is live, so there was nothing to wait for']))
+    return info
+
+
+def run_status(path: str, offset: int = 0, limit: int = DEFAULT_PAGE, cfg: ServerConfig | None = None,
+               wait_seconds: int = 0) -> dict:
     """
     Report whether a run is live in a project, and its progress from restart.yml.
 
@@ -299,6 +350,10 @@ def run_status(path: str, offset: int = 0, limit: int = DEFAULT_PAGE, cfg: Serve
         offset (int, optional): The first species to list.
         limit (int, optional): How many species to list.
         cfg (ServerConfig, optional): The server configuration.
+        wait_seconds (int, optional): First wait up to this many seconds (at most MAX_WAIT_SECONDS)
+            for a live run to end or output/output.yml to appear; 0 answers at once. With a wait,
+            the call takes at most ``wait_seconds`` plus one poll interval (WAIT_POLL_SECONDS), even
+            while another call holds the directory flock.
 
     Returns:
         dict: The live state and its source, restart.yml's progress and modification time,
@@ -308,8 +363,17 @@ def run_status(path: str, offset: int = 0, limit: int = DEFAULT_PAGE, cfg: Serve
     _reap_children()
     project = resolve_project(path)
     reply: dict = {'project_dir': str(project)}
+    flock_wait = DIR_LOCK_WAIT
+    if wait_seconds:
+        deadline = time.monotonic() + clamp(wait_seconds, 0, MAX_WAIT_SECONDS)[0]
+        try:
+            reply['wait'] = _wait_for_change(project, wait_seconds, cfg, deadline)
+        except DirectoryBusy as error:
+            reply['wait'] = {'requested_seconds': wait_seconds, 'ended_by': 'busy', 'note': str(error)}
+        flock_wait = max(deadline - time.monotonic(), WAIT_POLL_SECONDS)
+        _reap_children()
     try:
-        reply.update(live_state(project, cfg.proc_root, clear_stale=True))
+        reply.update(live_state(project, cfg.proc_root, clear_stale=True, wait=flock_wait))
     except DirectoryBusy as error:
         reply.update({'live': None, 'live_by': 'unknown', 'live_note': str(error)})
     last_run = _last_run(project, reply.get('live'))

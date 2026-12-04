@@ -43,15 +43,18 @@ DESCRIPTIONS = {
     'arc_run_status': (
         "Report the state of one ARC project. Needs: `path`, an ARC project directory (one holding "
         "input.yml, restart.yml or arc.log) or a file inside it; optional `offset` and `limit` page the "
-        "species list. Returns whether a run is live and how that was decided (`live_by`: 'lock' = "
+        f"species list; optional `wait_seconds` (0-{tools.MAX_WAIT_SECONDS}, default 0) first waits until a "
+        "live run ends or output/output.yml appears, and returns as soon as either happens. Returns whether a run is live and how that was decided (`live_by`: 'lock' = "
         "started by this server and still running, 'proc' = an ARC.py process for this directory was "
         "found, 'none' = neither), per-species convergence and running-job counts from restart.yml with "
         "that file's modification time, and whether output/output.yml exists (the run finished). "
         "`last_run` says how the last run started by this server ended: its exit code and end time, "
         "with the last lines of ARC's stderr when it failed or when its exit code is unknown (the "
         "wrapper was killed); use it to learn why a run stopped, including a run that ARC refused at "
-        "start. Removes a lock left by a run that died. Starts no compute. Call it repeatedly to "
-        "follow a run started with arc_start_run or arc_restart_run."
+        "start. Removes a lock left by a run that died. Starts no compute. To follow a run started "
+        f"with arc_start_run or arc_restart_run, call it with wait_seconds={tools.MAX_WAIT_SECONDS} again and "
+        "again until `live` is false; do not poll in a tight loop without a wait. ARC runs take from "
+        "minutes to days; check `wait.ended_by` ('change', 'timeout' or 'not_live')."
     ),
     'arc_read_results': (
         "Read the final results of a finished ARC run from output/output.yml, one section per call. "
@@ -137,8 +140,8 @@ def build_server(cfg: tools.ServerConfig) -> MCPServer:
         return _run(tools.list_capabilities)
 
     @server.tool(name='arc_run_status', description=DESCRIPTIONS['arc_run_status'], annotations=STATUS)
-    def arc_run_status(path: str, offset: int = 0, limit: int = DEFAULT_PAGE) -> dict:
-        return _run(tools.run_status, path, offset=offset, limit=limit, cfg=cfg)
+    def arc_run_status(path: str, offset: int = 0, limit: int = DEFAULT_PAGE, wait_seconds: int = 0) -> dict:
+        return _run(tools.run_status, path, offset=offset, limit=limit, cfg=cfg, wait_seconds=wait_seconds)
 
     @server.tool(name='arc_read_results', description=DESCRIPTIONS['arc_read_results'], annotations=READ_ONLY)
     def arc_read_results(path: str, section: str, offset: int = 0, limit: int = DEFAULT_PAGE,

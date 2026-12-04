@@ -368,7 +368,8 @@ def arc_input_argument(args: list[str]) -> str | None:
     return None
 
 
-def live_state(project: Path, proc_root: str = '/proc', clear_stale: bool = False) -> dict:
+def live_state(project: Path, proc_root: str = '/proc', clear_stale: bool = False,
+               wait: float = DIR_LOCK_WAIT) -> dict:
     """
     Report whether a run is live for a project directory, and from which source.
 
@@ -379,13 +380,14 @@ def live_state(project: Path, proc_root: str = '/proc', clear_stale: bool = Fals
         project (Path): The project directory.
         proc_root (str, optional): The proc file system root.
         clear_stale (bool, optional): Remove a lock whose process is dead.
+        wait (float, optional): Seconds to wait for the directory flock (0: try once).
 
     Returns:
         dict: ``live``, ``live_by`` ('lock', 'proc' or 'none'), ``lock``, ``stale_lock_removed``
             and ``proc_scan``.
     """
     removed = False
-    with directory_flock(project):
+    with directory_flock(project, wait):
         scan = scan_proc(project, proc_root)
         lock = read_lock(project)
         lock_live = lock_is_live(lock)

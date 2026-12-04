@@ -19,7 +19,7 @@ from conftest import DATA, make_project, wait_for
 TOOL_PROPERTIES = {
     'arc_validate_input': {'path'},
     'arc_list_capabilities': set(),
-    'arc_run_status': {'path', 'offset', 'limit'},
+    'arc_run_status': {'path', 'offset', 'limit', 'wait_seconds'},
     'arc_read_results': {'path', 'section', 'offset', 'limit', 'label'},
     'arc_log_tail': {'path', 'lines'},
     'arc_start_run': {'path'},
