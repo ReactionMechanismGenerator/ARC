@@ -6,8 +6,11 @@ This module contains unit tests for the arc.job.adapters.ase module.
 These tests verify IO and logic without executing the external ASE script in CI.
 """
 
+import importlib.util
+import json
 import os
 import shutil
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -24,6 +27,7 @@ from arc.job.adapters.ase_adapter import ASEAdapter, servers, submit_filenames
 from arc.parser.adapters.gaussian import GaussianParser
 from arc.parser.parser import parse_1d_scan_coords, parse_1d_scan_energies
 from arc.species.species import ARCSpecies
+from arc.job.adapters.scripts import ase_script
 from arc.job.adapters.scripts.ase_script import (HARTREE_TO_EV,
                                                  apply_constraints,
                                                  is_linear,
@@ -702,6 +706,96 @@ class TestASEAdapter(unittest.TestCase):
         data = read_yaml_file(os.path.join(scan_dir, 'input.yml'))
         self.assertEqual(data['torsions'], expected)
         self.assertIsNotNone(data['torsions'][0])
+
+
+def load_xtb_stub_modules() -> dict:
+    """
+    Load the xtb-python stand-in package from ``arc/testing/xtb_stub/fake_xtb`` without touching ``sys.path``.
+
+    Returns:
+        dict: Module name to module, for ``patch.dict(sys.modules, ...)``.
+    """
+    root = os.path.join(ARC_TESTING_PATH, 'xtb_stub', 'fake_xtb', 'xtb')
+    modules = dict()
+    for name, path in (('xtb', os.path.join(root, '__init__.py')),
+                       ('xtb.ase', os.path.join(root, 'ase', '__init__.py')),
+                       ('xtb.ase.calculator', os.path.join(root, 'ase', 'calculator.py'))):
+        spec = importlib.util.spec_from_file_location(name, path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        modules[name] = module
+    return modules
+
+
+class TestASEScriptXTBChargeAndSpin(unittest.TestCase):
+    """
+    Contains tests that ase_script.main() hands xtb the declared charge and spin.
+    """
+
+    def setUp(self):
+        """
+        A method that is run before each unit test in this class.
+        """
+        self.work_dir = tempfile.mkdtemp(prefix='arc_test_ase_xtb_')
+        self.addCleanup(shutil.rmtree, self.work_dir, ignore_errors=True)
+
+    def run_main(self, symbols: tuple, coords: tuple, charge: int, multiplicity: int, env: dict | None = None) -> dict:
+        """
+        Run ase_script.main() for an xtb single point through the xtb-python stand-in.
+
+        Args:
+            symbols (tuple): The element symbols.
+            coords (tuple): The Cartesian coordinates in Angstrom.
+            charge (int): The species charge.
+            multiplicity (int): The species multiplicity.
+            env (dict, optional): Extra environment variables for the stand-in.
+
+        Returns:
+            dict: The totals the stand-in calculator received.
+        """
+        save_yaml_file(path=os.path.join(self.work_dir, 'input.yml'),
+                       content={'job_type': 'sp',
+                                'xyz': {'symbols': list(symbols), 'coords': [list(c) for c in coords]},
+                                'settings': {'calculator': 'xtb'},
+                                'charge': charge,
+                                'multiplicity': multiplicity})
+        record_path = os.path.join(self.work_dir, 'xtb_stub_record.json')
+        with patch.dict(sys.modules, load_xtb_stub_modules()), \
+                patch.dict(os.environ, {'XTB_STUB_RECORD': record_path, **(env or {})}), \
+                patch.object(sys, 'argv', ['ase_script.py', '--yml_path', self.work_dir]):
+            ase_script.main()
+        with open(record_path) as f:
+            return json.load(f)
+
+    def test_main_gives_xtb_the_charge_of_a_cation(self):
+        """H3O+ reaches xtb with charge +1 and no unpaired electrons."""
+        record = self.run_main(('O', 'H', 'H', 'H'),
+                               ((0.0, 0.0, 0.1), (0.0, 0.94, -0.27), (0.81, -0.47, -0.27), (-0.81, -0.47, -0.27)),
+                               charge=1, multiplicity=1)
+        self.assertEqual((record['charge'], record['uhf']), (1, 0))
+        self.assertEqual(record['ignored_kwargs'], [])
+
+    def test_main_gives_xtb_the_spin_of_a_triplet(self):
+        """A triplet O atom reaches xtb with two unpaired electrons."""
+        record = self.run_main(('O',), ((0.0, 0.0, 0.0),), charge=0, multiplicity=3)
+        self.assertEqual((record['charge'], record['uhf']), (0, 2))
+        self.assertEqual(record['ignored_kwargs'], [])
+
+    def test_main_gives_xtb_the_spin_of_a_doublet(self):
+        """OH reaches xtb with one unpaired electron."""
+        record = self.run_main(('O', 'H'), ((0.0, 0.0, 0.0), (0.0, 0.0, 0.97)), charge=0, multiplicity=2)
+        self.assertEqual((record['charge'], record['uhf']), (0, 1))
+        self.assertEqual(record['ignored_kwargs'], [])
+
+    def test_main_exits_when_xtb_computes_another_charge(self):
+        """ase_script exits with an error, writing no output.yml, when xtb's charges sum to another total."""
+        with self.assertRaises(SystemExit) as cm:
+            self.run_main(('O', 'H', 'H', 'H'),
+                          ((0.0, 0.0, 0.1), (0.0, 0.94, -0.27), (0.81, -0.47, -0.27), (-0.81, -0.47, -0.27)),
+                          charge=1, multiplicity=1, env={'XTB_STUB_CHARGE_SHIFT': '1'})
+        self.assertIn('total charge of 2.0', str(cm.exception.code))
+        self.assertIn('charge 1', str(cm.exception.code))
+        self.assertFalse(os.path.isfile(os.path.join(self.work_dir, 'output.yml')))
 
 
 if __name__ == '__main__':

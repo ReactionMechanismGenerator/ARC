@@ -1924,6 +1924,12 @@ class TestSellaScript(_ProbeTestCase):
             def __init__(self, positions, numbers):
                 self.positions = np.array(positions)
 
+            def set_initial_charges(self, charges):
+                pass
+
+            def set_initial_magnetic_moments(self, magmoms):
+                pass
+
         for converged, failed in ((False, True), (np.bool_(False), True), (True, False), (np.bool_(True), False),
                                   (None, False)):
             with self.subTest(converged=repr(converged)):
@@ -1943,7 +1949,8 @@ class TestSellaScript(_ProbeTestCase):
                 }
                 script = Template(input_template).render(coords=list(WATER['coords']), numbers=[8, 1, 1],
                                                         method='GFN2-xTB', logfile='fixture.log',
-                                                        trajectory='fixture.traj', fmax=.001, steps=1)
+                                                        trajectory='fixture.traj', fmax=.001, steps=1,
+                                                        charge=0, uhf=0)
                 previous = os.getcwd()
                 try:
                     os.chdir(self.root)

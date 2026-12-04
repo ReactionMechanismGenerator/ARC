@@ -62,6 +62,42 @@ def save_yaml_file(path: str, content: dict):
         f.write(yaml.dump(data=content))
 
 
+def set_xtb_charge_and_spin(atoms: Atoms, charge: int, uhf: int) -> None:
+    """
+    Put the total charge and the number of unpaired electrons where xtb-python's ASE calculator reads them.
+
+    xtb-python's ``XTB`` ignores ``charge=`` and ``uhf=`` keywords; it takes the totals only from the sums of the
+    atoms' initial charges and initial magnetic moments. Atom 0 carries each whole total, so the sums are exact.
+    This script has no ``number_of_radicals``, so the caller passes ``multiplicity - 1`` unless the user set ``uhf``.
+
+    Args:
+        atoms (Atoms): The atoms to set.
+        charge (int): The total charge.
+        uhf (int): The number of unpaired electrons.
+    """
+    initial_charges = [0.0] * len(atoms)
+    initial_charges[0] = charge
+    initial_magmoms = [0.0] * len(atoms)
+    initial_magmoms[0] = uhf
+    atoms.set_initial_charges(initial_charges)
+    atoms.set_initial_magnetic_moments(initial_magmoms)
+    print(f'xtb: charge {charge}, unpaired electrons {uhf}', flush=True)
+
+
+def check_xtb_charge(atoms: Atoms, charge: int) -> None:
+    """
+    Compute the energy once and exit with an error when xtb's partial charges do not sum to the charge that was set.
+
+    Args:
+        atoms (Atoms): The atoms, with the xtb calculator attached.
+        charge (int): The total charge given to xtb.
+    """
+    atoms.get_potential_energy()
+    charges = atoms.calc.results.get('charges')
+    if charges is not None and abs(float(sum(charges)) - charge) > 0.01:
+        sys.exit(f'xtb computed a total charge of {float(sum(charges))}, but the species has charge {charge}.')
+
+
 def get_calculator(calc_config: dict, charge: int = 0, multiplicity: int = 1):
     """
     Initialize the ASE calculator based on settings.
@@ -84,10 +120,6 @@ def get_calculator(calc_config: dict, charge: int = 0, multiplicity: int = 1):
     
     elif name == 'xtb':
         from xtb.ase.calculator import XTB
-        if 'charge' not in kwargs:
-            kwargs['charge'] = charge
-        if 'uhf' not in kwargs:
-            kwargs['uhf'] = multiplicity - 1
         return XTB(**kwargs)
     
     elif name == 'mopac':
@@ -651,8 +683,14 @@ def main():
 
     atoms = Atoms(symbols=xyz['symbols'], positions=xyz['coords'])
     atoms.info.update({'charge': charge, 'spin': multiplicity})  # UMA (omol) conditions on these
+    if settings.get('calculator', '').lower() == 'xtb':
+        xtb_kwargs = settings['calculator_kwargs'] = settings.get('calculator_kwargs') or {}
+        xtb_charge = int(xtb_kwargs.pop('charge', charge))
+        set_xtb_charge_and_spin(atoms, xtb_charge, int(xtb_kwargs.pop('uhf', multiplicity - 1)))
     calc = get_calculator(settings, charge, multiplicity)
     atoms.calc = calc
+    if settings.get('calculator', '').lower() == 'xtb':
+        check_xtb_charge(atoms, xtb_charge)
     
     apply_constraints(atoms, input_dict.get('constraints'))
     

@@ -597,6 +597,18 @@ Current supported ESS keys include ``cfour``, ``gaussian``, ``mockter``,
 ``torchani``, and ``openbabel``. Some additional adapters, such as TS-search
 adapters, are configured through their own settings.
 
+xTB jobs that run through ASE (the Sella TS optimization and the ASE adapter with
+``calculator: xtb``) give xtb the species' declared charge and number of
+unpaired electrons, as the xTB command-line route does. Earlier versions of these
+routes passed both values as calculator keywords that xtb-python ignores, so
+every charged species, every neutral species with multiplicity 3 or more, and
+every odd-electron species with multiplicity 4 or more was computed on the wrong
+surface; a doublet was not affected, since for GFN2 ``uhf`` 0 and 1 give the same
+result. This holds for GFN2; a method with a spin-polarisation term is not
+covered by the doublet result, and the fix covers it anyway. A declared
+open-shell singlet (``number_of_radicals=2``, ``multiplicity=1``) runs in xTB
+with two unpaired electrons, as the command-line route already does.
+
 Fine-Grid Optimizations
 -----------------------
 

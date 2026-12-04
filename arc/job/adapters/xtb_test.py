@@ -5,17 +5,31 @@
 This module contains unit tests of the arc.job.adapters.xtb module
 """
 
+import json
 import os
 import shutil
+import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from arc.common import almost_equal_coords
+from arc.common import ARC_TESTING_PATH, almost_equal_coords
 from arc.job.adapters.xtb_adapter import xTBAdapter
 from arc.level import Level
 from arc.parser.parser import parse_e_elect, parse_frequencies, parse_geometry
 from arc.settings.settings import input_filenames, output_filenames
 from arc.species import ARCSpecies
+
+C3H7_TS_XYZ = """C       -1.317288   -0.260819   -0.032638
+C       -0.041481    0.531329    0.023478
+C        1.279070   -0.197051   -0.023973
+H       -2.209628    0.216416   -0.384249
+H       -1.256224   -1.330754   -0.054542
+H       -0.820484    0.291169    1.063154
+H       -0.088157    1.550626   -0.307983
+H        2.089909    0.431147    0.325728
+H        1.509031   -0.512144   -1.040023
+H        1.253745   -1.087218    0.596715"""
 
 
 class TestxTBAdapter(unittest.TestCase):
@@ -267,6 +281,51 @@ $end"""
         self.assertIsNone(self.job_10.species[0].final_xyz)
         self.job_10.execute_incore()
         self.assertTrue(almost_equal_coords(self.job_10.species[0].final_xyz, self.ts_xyz))
+
+    def run_opt_ts_with_stub(self, label: str, xyz: str, charge: int, multiplicity: int) -> dict:
+        """
+        Run ``opt_ts`` with the rendered Sella runner, using the xtb and Sella stand-ins.
+
+        Args:
+            label (str): The job folder label.
+            xyz (str): The TS geometry.
+            charge (int): The TS charge.
+            multiplicity (int): The TS multiplicity.
+
+        Returns:
+            dict: The totals the stand-in calculator received.
+        """
+        job = xTBAdapter(execution_type='incore',
+                         job_type='opt',
+                         project=label,
+                         level=Level(method='gfn2'),
+                         project_directory=os.path.join(self.scratch_dir, label),
+                         species=[ARCSpecies(label='TS', is_ts=True, xyz=xyz,
+                                             charge=charge, multiplicity=multiplicity)],
+                         )
+        stub_dir = os.path.join(ARC_TESTING_PATH, 'xtb_stub')
+        python_path = os.pathsep.join([os.path.join(stub_dir, 'fake_xtb'), os.path.join(stub_dir, 'fake_sella')])
+        command = f'PYTHONPATH={python_path} {sys.executable} sella_runner.py'
+        with patch('arc.job.adapters.xtb_adapter.incore_commands', {'sella': [command]}):
+            job.opt_ts()
+        with open(os.path.join(job.local_path, 'xtb_stub_record.json')) as f:
+            return json.load(f)
+
+    def test_sella_runner_passes_charge_of_a_cation(self):
+        """The Sella runner gives xtb the total charge of a cationic TS."""
+        record = self.run_opt_ts_with_stub('cation', C3H7_TS_XYZ, charge=1, multiplicity=1)
+        self.assertEqual((record['charge'], record['uhf']), (1, 0))
+
+    def test_sella_runner_passes_spin_of_a_triplet(self):
+        """The Sella runner gives xtb two unpaired electrons for a neutral triplet TS."""
+        xyz = '\n'.join(C3H7_TS_XYZ.splitlines()[:-1])
+        record = self.run_opt_ts_with_stub('triplet', xyz, charge=0, multiplicity=3)
+        self.assertEqual((record['charge'], record['uhf']), (0, 2))
+
+    def test_sella_runner_passes_spin_of_a_doublet(self):
+        """The Sella runner gives xtb one unpaired electron for a doublet TS."""
+        record = self.run_opt_ts_with_stub('doublet', C3H7_TS_XYZ, charge=0, multiplicity=2)
+        self.assertEqual((record['charge'], record['uhf']), (0, 1))
 
     def test_freq(self):
         """Test running a vibrational frequency calculation using xTB."""

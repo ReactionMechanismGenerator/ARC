@@ -47,6 +47,14 @@ from xtb.ase.calculator import XTB
 coords = ${coords}
 numbers = ${numbers}
 atoms = Atoms(positions=coords, numbers=numbers)
+# xtb-python reads the total charge and spin only from these per-atom arrays; atom 0 carries each total.
+initial_charges = [0.0] * len(numbers)
+initial_charges[0] = ${charge}
+initial_magmoms = [0.0] * len(numbers)
+initial_magmoms[0] = ${uhf}
+atoms.set_initial_charges(initial_charges)
+atoms.set_initial_magnetic_moments(initial_magmoms)
+print('xtb: charge ${charge}, unpaired electrons ${uhf}', flush=True)
 atoms.calc = XTB(method='${method}')
 
 opt = Sella(
@@ -217,7 +225,7 @@ class xTBAdapter(JobAdapter):
         Write the input file to execute the job on the server.
         """
         directives, block = '', ''
-        uhf = self.species[0].number_of_radicals or self.multiplicity - 1
+        uhf = self.get_uhf()
 
         if self.job_type in ['opt', 'conf_opt', 'scan']:
             directives += ' --opt'
@@ -286,6 +294,19 @@ class xTBAdapter(JobAdapter):
             with open(os.path.join(self.local_path, input_filenames[self.job_adapter]), 'w') as f:
                 f.write(self.long_command)
 
+    def get_uhf(self) -> int:
+        """
+        Get the number of unpaired electrons xtb is given, shared by the command-line route and the Sella runner.
+
+        xtb-python's ASE calculator ignores ``charge=`` and ``uhf=`` keywords and reads the totals only from the
+        atoms' initial charges and magnetic moments, so the Sella runner sets those arrays, with atom 0 carrying
+        each total.
+
+        Returns:
+            int: ``number_of_radicals`` when set, else ``multiplicity - 1``.
+        """
+        return self.species[0].number_of_radicals or self.multiplicity - 1
+
     def is_opt_ts_job(self) -> bool:
         """
         Determine whether this is a transition state geometry optimization job.
@@ -310,6 +331,8 @@ class xTBAdapter(JobAdapter):
             raise ValueError(f'xTB TS optimization is only supported for the GFN2 level. Got {self.level.method}')
 
         input_dict = {'method': 'GFN2-xTB',
+                      'charge': self.charge,
+                      'uhf': self.get_uhf(),
                       'coords': coords,
                       'numbers': z_list,
                       'logfile': logfile,
@@ -324,6 +347,9 @@ class xTBAdapter(JobAdapter):
         stdout, stderr, self._incore_returncode = execute_command(
             [f'cd {self.local_path}'] + incore_commands['sella'],
             executable='/bin/bash', return_exit_status=True)
+        for line in stdout:
+            if line.startswith('xtb: '):
+                logger.info(f'{self.species[0].label}: {line.strip()}')
 
         # If Sella crashed, Python’s traceback is in stderr
         ignore_keywords = [
