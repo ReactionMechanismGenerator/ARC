@@ -231,8 +231,12 @@ def test_results_bad_section_and_unfinished(finished_project, tmp_path):
     with pytest.raises(ToolError, match='section must be one of'):
         tools.read_results(str(finished_project), 'secrets')
     (tmp_path / 'input.yml').write_text('project: x')
-    with pytest.raises(ToolError, match='has not finished'):
+    with pytest.raises(ToolError) as info:
         tools.read_results(str(tmp_path), 'species')
+    message = str(info.value)
+    assert message.startswith(f'Fact: {tmp_path.resolve()}/output/output.yml does not exist.')
+    assert 'Inference: the run may not have finished' in message
+    assert 'older ARC versions also never write output.yml' in message
 
 
 def test_results_byte_cap(finished_project):
