@@ -654,6 +654,14 @@
             "null"
           ]
         },
+        "unparameterized_bonds": {
+          "description": "Bond_additivity only: the bond types with no Petersson parameter, which Arkane skips. Omitted when every bond is parameterized.",
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string"
+          }
+        },
         "total": {
           "type": "object",
           "required": [

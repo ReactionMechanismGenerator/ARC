@@ -1532,5 +1532,20 @@ class TestEnergyCorrectionFailuresValidate(SchemaAssertionMixin, unittest.TestCa
         self.assert_valid(self.document)
 
 
+    def test_a_partial_bac_names_its_unparameterized_bond(self):
+        """A bond with no Petersson parameter is named on the BAC record, not listed as a failure."""
+        corrections = make_species_corrections()
+        corrections['sBuOH']['bac']['components'][1].update(parameter_value=None, contribution_value=None)
+        document = build_output_document(
+            project_directory=tempfile.mkdtemp(dir=self.tmp_dir), species_dict={'sBuOH': make_rich_species()},
+            output_dict={'sBuOH': {'convergence': True, 'paths': {}, 'job_types': {}}},
+            species_corrections=corrections, arkane_level_of_theory=Level(method='cbs-qb3', software='gaussian'),
+            bac_type='p')
+        record = document['species'][0]
+        bac = next(r for r in record['energy_corrections'] if r['correction_type'] == 'bond_additivity')
+        self.assertEqual(bac['unparameterized_bonds'], ['C-C'])
+        self.assertNotIn('energy_correction_failures', record)
+        self.assert_valid(document)
+
 if __name__ == '__main__':
     unittest.main(testRunner=unittest.TextTestRunner(verbosity=2))

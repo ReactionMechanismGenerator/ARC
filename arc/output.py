@@ -1621,8 +1621,9 @@ def _build_energy_corrections_for_species(
         components = bac_block.get('components')
         # Drop components when any bond is missing a parameter — partial
         # decompositions would not sum to the total and would mislead
-        # downstream consumers.
-        if components and any(c.get('parameter_value') is None for c in components):
+        # downstream consumers. Name those bonds instead.
+        unparameterized = [c.get('key') for c in components or [] if c.get('parameter_value') is None]
+        if unparameterized:
             components = None
         correction = {
             'correction_type': 'bond_additivity',
@@ -1635,6 +1636,8 @@ def _build_energy_corrections_for_species(
             },
             'components': components or [],
         }
+        if unparameterized:
+            correction['unparameterized_bonds'] = [str(key) for key in unparameterized]
         if bac_type == 'p' and bac_key == aec_key:
             values = _flat_parameter_values(bac_table)
             if values:
