@@ -1359,6 +1359,65 @@ H       0.04768200    1.19305700   -0.88359100
             self.assertNotIn('stable', self._route_for_job_type(job_type).lower())
 
 
+class TestGaussianAcc2ERoute(unittest.TestCase):
+    """
+    Contains unit tests showing that a troubleshooting int=(Acc2E=14) reaches the Gaussian route.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        """
+        A method that is run before all unit tests in this class.
+        """
+        cls.project_directory = tempfile.mkdtemp(prefix='test_GaussianAcc2ERoute_')
+        cls.addClassCleanup(shutil.rmtree, cls.project_directory, ignore_errors=True)
+
+    def _ts_opt_route(self, fine: bool) -> str:
+        """
+        Write a TS opt input whose troubleshooting keywords hold int=(Acc2E=14) and return its route line.
+
+        Args:
+            fine (bool): Whether the job uses the fine grid.
+
+        Returns:
+            str: The route line of the written input file.
+        """
+        ts = ARCSpecies(label='TS', is_ts=True, multiplicity=2,
+                        xyz="""O       1.29503100   -0.10783400    0.00000100
+H       1.38087500    0.85868300   -0.00000100
+C      -1.20395400    0.00755100    0.00000100
+H       0.00766600   -0.17858500   -0.00002000
+H      -1.38410100    1.08884500    0.00008300
+H      -1.57048400   -0.47571900   -0.91306300
+H      -1.57047900   -0.47585800    0.91299300""")
+        job = GaussianAdapter(execution_type='incore',
+                              job_type='opt',
+                              level=Level(method='wb97xd', basis='def2-TZVP'),
+                              fine=fine,
+                              ess_trsh_methods=['int=(Acc2E=14)'],
+                              args={'keyword': {}, 'block': {}, 'trsh': {'trsh': ['int=(Acc2E=14)']}},
+                              project='test',
+                              project_directory=os.path.join(self.project_directory, f'fine_{fine}'),
+                              species=[ts],
+                              testing=True,
+                              )
+        job.write_input_file()
+        with open(os.path.join(job.local_path, input_filenames[job.job_adapter]), 'r') as f:
+            return next(line for line in f if line.startswith('#'))
+
+    def test_acc2e_reaches_the_route_without_the_fine_grid(self):
+        """A TS opt without the fine grid writes the Acc2E=14 that troubleshooting asked for"""
+        route = self._ts_opt_route(fine=False)
+        self.assertEqual(route.count('Acc2E=14'), 1, msg=route)
+        self.assertNotIn('Acc2E=12', route)
+
+    def test_acc2e_written_once_with_the_fine_grid(self):
+        """A fine TS opt writes Acc2E=14 once, inside the ultrafine integral keyword"""
+        route = self._ts_opt_route(fine=True)
+        self.assertEqual(route.count('Acc2E=14'), 1, msg=route)
+        self.assertEqual(route.count('integral=(grid=ultrafine, Acc2E=14)'), 1, msg=route)
+
+
 class TestGaussianConstraintBlock(unittest.TestCase):
     """
     Contains unit tests for the ModRedundant constraint block the Gaussian adapter writes.
