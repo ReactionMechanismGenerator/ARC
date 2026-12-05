@@ -118,7 +118,7 @@ output.yml
 │       │   └── nasa_high?: {tmin_k, tmax_k, coeffs}
 │       ├── irc_endpoint_of?, irc_endpoint_direction?   (species records only)
 │       ├── is_cyclic?   (species records only)
-│       ├── internal_rotors: {searched, identified?, succeeded?, failed?, not_run?}   (species records only)
+│       ├── internal_rotors: {searched, identified?, delocalised?, succeeded?, failed?, not_run?}   (searched: false on TS records)
 │       └── statmech?
 │           ├── e0_kj_mol?, e0_atom_corrections_applied?, e0_bond_corrections_applied?
 │           ├── arkane_rotors_applied?, arkane_treatment?
@@ -128,13 +128,13 @@ output.yml
 │           ├── rotor_scans_enabled?
 │           ├── torsions: []
 │           │   └── symmetry_number, treatment?, atom_indices, pivot_atoms,
-│           │       barrier_kj_mol?, source_scan_key?
+│           │       delocalised?, barrier_kj_mol?, source_scan_key?
 │           ├── rejected_torsions?: []
 │           │   └── rotor_index, invalidation_reason, atom_indices, pivot_atoms,
-│           │       dimension, source_log?
+│           │       delocalised?, dimension, source_log?
 │           └── unresolved_torsions: []
 │               └── rotor_index, invalidation_reason?, atom_indices, pivot_atoms,
-│                   dimension, source_log?
+│                   delocalised?, dimension, source_log?
 │
 ├── transition_states: []
 │   └── (all species fields, plus:)
@@ -173,7 +173,7 @@ TS entries share all species fields but add IRC/NEB/method fields and always hav
 
 | Field | Type | Description |
 |---|---|---|
-| `schema_version` | `str` | Output contract version. `1.4` adds `is_cyclic` and `internal_rotors` to species records, and `upgraded_from` to the header. `1.3` adds, in every record, `levels`, `ess_input_options`, `conformer_input_options`, `conformer_energy_input_options`, `conformer_levels`, `conformer_energy_kind`, `conformer_energy_level`, `conformer_force_field`, `conformer_ess_software`, `conformer_ess_version`, `composite_log`, `composite_input`, `opt_route`, `freq_route`, `sp_route`, `composite_route`, `composite_step_routes`, `opt_blocks`, `freq_blocks`, `sp_blocks`, `composite_blocks`, `opt_dipole_moment_debye`, `opt_dipole_moment_density`, `freq_polarizability_angstrom3`, `sp_t1_diagnostic`, the isotope lists (`xyz_isotopes`, `conformers_isotopes`, `coarse_opt_input_xyz_isotopes`, `coarse_opt_output_xyz_isotopes`, `opt_input_xyz_isotopes`, a scan sample's `geometry_isotopes`) and a rotor scan's own `ess_software` and `ess_version`; in species records `irc_endpoint_of` and `irc_endpoint_direction`; in TS records `irc_log_levels`, `irc_log_input_options`, `irc_log_routes`, `irc_log_blocks`, `freq_frequencies_cm1_ess_order`, `reaction_coordinate_mode_index`, `nmd_forced`, `neb_succeeded` and `irc_participant_mapping`; in the header `adaptive_levels`, `scan_level`, `irc_level`, `conformer_opt_level`, `conformer_sp_level`, `ts_guess_level`, `gsm_level`, `rmg_database` and `arc_aec_yml_sha256`, and the `composite`, `irc` and `gsm` keys of `ess_versions` and `ess_software`; in `statmech`, `e0_atom_corrections_applied`, `e0_bond_corrections_applied`, `arkane_rotors_applied`, `arkane_treatment`, `optical_isomers_source`, `external_symmetry_source`, `rotor_scans_enabled` and `unresolved_torsions`; in `thermo`, `atom_corrections_applied`, `bond_corrections_applied` and `atom_corrections_level`; in `energy_corrections` records, the bonds a Petersson BAC applied as `components` and the unparametrized ones as `skipped_components`; and in reactions `reversible`, `reactant_species_labels`, `product_species_labels`, `atom_map`, `atom_map_reactant_labels`, `atom_map_product_labels`, `atom_map_source`, `atom_map_method`, `ts_atom_map`, `ts_atom_map_unavailable_reason`, and in `kinetics` `comment`, `ts_validation` and `atom_corrections_applied`. `1.3` changes `statmech.rigid_rotor_kind` (which now also takes `symmetric_top` and `spherical_top`, read from the point group), `statmech.torsions[].treatment` (nullable, read from Arkane's output), `energy_corrections` (a record is kept only where the run behind the exported energy is recorded as having applied it), the `conformer_energies` description (absolute energies, not relative ones), `neb_level` (exported in runs that use the default TS adapters and have a TS or a reaction), and makes the reactions' `family_source`, `family_candidates`, `n_family_candidates`, `family_tie`, `identity_reaction` and `ts_adapter_failures` required. Every new value is `null` when it was not observed, and none is reconstructed from a level of theory. `1.1` adds the optional `parser_evidence` descriptor, renames the thermo block's `cp_data` to `thermo_points` (widened from Cp-only to Cp/H/S/G per temperature; there is no `cp_data` alias), renames the AEC `parameter_table` to `reference_atom_energies`, adds `imaginary_frequencies_cm1`, the per-correction `matched_arkane_key` and `freq_scale_factor_key`, adds `ess_software` so each `ess_versions` banner can be paired with the program that actually produced it, adds `arkane_version`, read together with `arkane_git_commit` from one install so the run carries an Arkane software identity even where there is no git repository to report a commit from, adds `freq_hessian_method`, whose three tokens are TCKDB's `HessianMethod` vocabulary and record the provenance of the frequency method ARC requested, adds the optional `statmech.rejected_torsions`, adds the TS-only `ts_checks`, adds `kinetics.T0_k` and the constraints' `target_value_units`, adds the thermo block's `standard_state_pressure_pa`, which names the standard state its entropy, free energy and NASA fit belong to, adds the `rotor_scans` block, whose samples carry `angle_degrees` — the **absolute** dihedral measured on each sample's own geometry, never a displacement — and whose `requested_step_size` is signed, so a reversed scan records its direction instead of losing the whole requested grid, and adds the reactions' `ts_adapter_failures`. Emitted from a single constant shared with the evidence sidecar's `output_schema_version`, so the two cannot drift |
+| `schema_version` | `str` | Output contract version. `1.4` adds `is_cyclic` to species records, `internal_rotors` to species and TS records, `delocalised` to every entry of `statmech.torsions`, `statmech.rejected_torsions` and `statmech.unresolved_torsions`, and `upgraded_from` to the header. `1.3` adds, in every record, `levels`, `ess_input_options`, `conformer_input_options`, `conformer_energy_input_options`, `conformer_levels`, `conformer_energy_kind`, `conformer_energy_level`, `conformer_force_field`, `conformer_ess_software`, `conformer_ess_version`, `composite_log`, `composite_input`, `opt_route`, `freq_route`, `sp_route`, `composite_route`, `composite_step_routes`, `opt_blocks`, `freq_blocks`, `sp_blocks`, `composite_blocks`, `opt_dipole_moment_debye`, `opt_dipole_moment_density`, `freq_polarizability_angstrom3`, `sp_t1_diagnostic`, the isotope lists (`xyz_isotopes`, `conformers_isotopes`, `coarse_opt_input_xyz_isotopes`, `coarse_opt_output_xyz_isotopes`, `opt_input_xyz_isotopes`, a scan sample's `geometry_isotopes`) and a rotor scan's own `ess_software` and `ess_version`; in species records `irc_endpoint_of` and `irc_endpoint_direction`; in TS records `irc_log_levels`, `irc_log_input_options`, `irc_log_routes`, `irc_log_blocks`, `freq_frequencies_cm1_ess_order`, `reaction_coordinate_mode_index`, `nmd_forced`, `neb_succeeded` and `irc_participant_mapping`; in the header `adaptive_levels`, `scan_level`, `irc_level`, `conformer_opt_level`, `conformer_sp_level`, `ts_guess_level`, `gsm_level`, `rmg_database` and `arc_aec_yml_sha256`, and the `composite`, `irc` and `gsm` keys of `ess_versions` and `ess_software`; in `statmech`, `e0_atom_corrections_applied`, `e0_bond_corrections_applied`, `arkane_rotors_applied`, `arkane_treatment`, `optical_isomers_source`, `external_symmetry_source`, `rotor_scans_enabled` and `unresolved_torsions`; in `thermo`, `atom_corrections_applied`, `bond_corrections_applied` and `atom_corrections_level`; in `energy_corrections` records, the bonds a Petersson BAC applied as `components` and the unparametrized ones as `skipped_components`; and in reactions `reversible`, `reactant_species_labels`, `product_species_labels`, `atom_map`, `atom_map_reactant_labels`, `atom_map_product_labels`, `atom_map_source`, `atom_map_method`, `ts_atom_map`, `ts_atom_map_unavailable_reason`, and in `kinetics` `comment`, `ts_validation` and `atom_corrections_applied`. `1.3` changes `statmech.rigid_rotor_kind` (which now also takes `symmetric_top` and `spherical_top`, read from the point group), `statmech.torsions[].treatment` (nullable, read from Arkane's output), `energy_corrections` (a record is kept only where the run behind the exported energy is recorded as having applied it), the `conformer_energies` description (absolute energies, not relative ones), `neb_level` (exported in runs that use the default TS adapters and have a TS or a reaction), and makes the reactions' `family_source`, `family_candidates`, `n_family_candidates`, `family_tie`, `identity_reaction` and `ts_adapter_failures` required. Every new value is `null` when it was not observed, and none is reconstructed from a level of theory. `1.1` adds the optional `parser_evidence` descriptor, renames the thermo block's `cp_data` to `thermo_points` (widened from Cp-only to Cp/H/S/G per temperature; there is no `cp_data` alias), renames the AEC `parameter_table` to `reference_atom_energies`, adds `imaginary_frequencies_cm1`, the per-correction `matched_arkane_key` and `freq_scale_factor_key`, adds `ess_software` so each `ess_versions` banner can be paired with the program that actually produced it, adds `arkane_version`, read together with `arkane_git_commit` from one install so the run carries an Arkane software identity even where there is no git repository to report a commit from, adds `freq_hessian_method`, whose three tokens are TCKDB's `HessianMethod` vocabulary and record the provenance of the frequency method ARC requested, adds the optional `statmech.rejected_torsions`, adds the TS-only `ts_checks`, adds `kinetics.T0_k` and the constraints' `target_value_units`, adds the thermo block's `standard_state_pressure_pa`, which names the standard state its entropy, free energy and NASA fit belong to, adds the `rotor_scans` block, whose samples carry `angle_degrees` — the **absolute** dihedral measured on each sample's own geometry, never a displacement — and whose `requested_step_size` is signed, so a reversed scan records its direction instead of losing the whole requested grid, and adds the reactions' `ts_adapter_failures`. Emitted from a single constant shared with the evidence sidecar's `output_schema_version`, so the two cannot drift |
 | `upgraded_from` | `str?` | The `schema_version` of the document an upgrade started from (`"1.3"`), when the document was upgraded from a finished run's `output.yml` by `arc/scripts/upgrade_output_yml.py`; `null` in every document a run writes. See [Upgrading a 1.3 document](#upgrading-a-13-document) |
 | `project` | `str` | ARC project name |
 | `arc_version` | `str` | ARC version string |
@@ -364,7 +364,8 @@ It reads `<project_directory>/output/output.yml` and `<project_directory>/restar
 and writes the upgraded document to `<output_path>`, never to either of those
 files. An existing file at `<output_path>` is replaced only with `--overwrite`.
 
-- Species records get `is_cyclic` and `internal_rotors`, and the header gets
+- Species records get `is_cyclic`, species and TS records `internal_rotors`,
+  every rotor entry of their `statmech` lists `delocalised`, and the header
   `schema_version: "1.4"` and `upgraded_from: "1.3"`.
 - `1.3` documents were written by five successive writers, recognised by the
   keys their records hold. Each is named by the key it added: `first`;
@@ -404,7 +405,9 @@ files. An existing file at `<output_path>` is replaced only with `--overwrite`.
 - `is_cyclic` and `identity_reaction` are judged only on the graphs
   `restart.yml` holds, each species' `mol` entry or adjacency list:
   `is_cyclic` is `null` for a species with neither, and `identity_reaction` is
-  `null` unless every participant has one.
+  `null` unless every participant has one. `internal_rotors` and the
+  `delocalised` marks are built, as a run builds them, on the graph of the
+  species `restart.yml` restores; a TS record states no search.
 - Nothing is written when the document is refused: it is not a `1.3` document,
   or either file does not hold the records an upgrade reads; it holds a
   top-level key the `1.4` schema of the running ARC does not define, which an
@@ -690,30 +693,61 @@ when it wrote the deck, which it stores in the attempt's `result.json`. Conforme
 | `irc_endpoint_of` | `str?` | **Species records only** (absent on transition states). The label of the TS whose IRC produced this species, for an IRC endpoint species (labeled `IRC_<ts label>_<n>`, optimized from an end of the IRC path); `null` for every ordinary species. An endpoint is the geometry the IRC reached, not a well ARC was asked about, so a consumer that treats species records as wells should skip a record where this is not `null`. The TS record lists no endpoints; its own `irc_logs` are the IRC logs. |
 | `irc_endpoint_direction` | `str?` | **Species records only.** `"forward"` or `"reverse"`: the direction of the IRC job whose log produced this endpoint. `null` for an ordinary species and for an endpoint whose direction was not recorded. The `<n>` in the label is the order in which the IRC jobs finished, not the direction. `forward` and `reverse` name the sign of the IRC job's transition vector in the ESS and carry no reactant or product meaning. |
 | `is_cyclic` | `bool?` | **Species records only.** Whether ARC's 2D graph of the species (`ARCSpecies.mol`) has at least one ring. `true`: it has a ring. `false`: it has none. `null`: ARC holds no graph for the species. Never read from the SMILES or the geometry. |
-| `internal_rotors` | `dict` | **Species records only.** The outcome of ARC's rotor search, present on every species record, monoatomic and unconverged ones included: `{searched, identified, succeeded, failed, not_run}`. See [Internal Rotors](#internal-rotors). |
+| `internal_rotors` | `dict` | The outcome of ARC's rotor search over its 2D graph of the species, present on every species and TS record, monoatomic and unconverged ones included: `{searched, identified, delocalised, succeeded, failed, not_run}`. `searched` is `false` on every TS record. See [Internal Rotors](#internal-rotors). |
 
 ### Internal Rotors
 
-`internal_rotors` states whether ARC searched the species' 2D graph for
-internal rotors and what became of the rotors it found. Read it with
+`internal_rotors` states what ARC's rotor search finds on the 2D graph ARC
+holds of a species, and what became of those rotors. Read it with
+`statmech.rotor_scans_enabled`, which states whether rotor scans ran, and with
 `statmech.torsions`, `statmech.rejected_torsions` and
-`statmech.unresolved_torsions`, which list the rotors themselves.
+`statmech.unresolved_torsions`, which list the scanned rotors themselves.
 
 | Field | Type | Description |
 |---|---|---|
-| `searched` | `bool` | Whether ARC's rotor search ran over the species' 2D graph. `true`: it ran, and the counts below are its result. `false`: no such search is recorded for the species, and the counts are `null`. A species restored from a restart file that predates this record is `true` when the file holds rotors for it and `false` otherwise. |
-| `identified` | `int?` | The number of rotors the search found; `0` when it found none. A multi-dimensional rotor counts as one. `null` when `searched` is `false`. |
-| `succeeded` | `int?` | The number of those rotors whose scan succeeded, the rotors `statmech.torsions` lists. `null` when `searched` is `false`. |
-| `failed` | `int?` | The number of those rotors ARC rejected, the rotors `statmech.rejected_torsions` lists. `null` when `searched` is `false`. |
-| `not_run` | `int?` | The number of those rotors without a result: not scanned, still being troubleshot, or scanned without a recorded success, the rotors `statmech.unresolved_torsions` lists. `null` when `searched` is `false`. |
+| `searched` | `bool` | `true` for a species of which ARC holds a 2D graph (`ARCSpecies.mol` or `mol_list`), whether or not rotor scans ran for it: a species loaded from an Arkane YAML file, an IRC endpoint, a species marked to skip rotor scans, a monoatomic species and a species in a run without rotor scans are searched. `false` for every transition state, whatever graph ARC perceived from its geometry, and for a species of which ARC holds no graph; the counts are then `null`. |
+| `identified` | `int?` | The number of rotors counted: the species' `rotors_dict` entries when it holds any, a multi-dimensional rotor counting as one, and otherwise the rotors ARC's rotor search (`ARCSpecies.search_rotors`, what `determine_rotors` records) finds on the graph. `0` when the search finds none. `null` when `searched` is `false`. |
+| `delocalised` | `int?` | The number of those rotors whose `delocalised` mark (see [Statistical Mechanics](#statistical-mechanics)) is `true`. `null` when `searched` is `false`, when the mark of one of the rotors is `null`, and for every species with a nonzero net charge, with or without rotors. |
+| `succeeded` | `int?` | The number of `rotors_dict` entries whose scan succeeded, the rotors `statmech.torsions` lists. |
+| `failed` | `int?` | The number of `rotors_dict` entries ARC rejected, the rotors `statmech.rejected_torsions` lists. |
+| `not_run` | `int?` | The number of `rotors_dict` entries without a result: not scanned, still being troubleshot, or scanned without a recorded success, the rotors `statmech.unresolved_torsions` lists. |
 
-When `searched` is `true` and every rotor's `success` is `true`, `false` or
-`null`, the only values ARC sets, `identified` equals
-`succeeded + failed + not_run`. When `searched` is `false`, all four counts are
-`null`, so `identified: 0` always means ARC searched and found no rotor. The counts are
-given whether or not the species converged; when `searched` is `true` and
-`statmech` is present, `succeeded`, `failed` and `not_run` equal the lengths of
-its `torsions`, `rejected_torsions` and `unresolved_torsions`.
+`succeeded`, `failed` and `not_run` are `null` together, when `searched` is
+`false` and when the rotors counted are not in `rotors_dict`: rotor scans were
+skipped for the species or not requested by the run, or its rotors were not
+yet determined, so `statmech` lists none of them. Otherwise all three are
+integers. The counts are given whether or not the species converged; when they
+are integers and `statmech` is present, they equal the lengths of its
+`torsions`, `rejected_torsions` and `unresolved_torsions`. A species restored
+from a restart file is searched on the graph the file holds, as a species of
+the run is.
+
+The writer guarantees `delocalised <= identified` and, when every rotor's
+`success` is `true`, `false` or `null` (the only values ARC sets),
+`identified == succeeded + failed + not_run`. The JSON schema does not enforce
+either relation; `arc/output_test.py` tests both.
+
+**What `delocalised` means.** A rotor is delocalised when its pivot bond, or any
+pivot bond of a multi-dimensional rotor, is a multiple bond in at least one
+resonance structure RMG generates for the species from ARC's 2D graph, with
+structures isomorphic to another one kept. Consequences of this definition:
+
+- The C–N rotor of an amide, both C–N rotors of urea, both C–N rotors of
+  formamidine and the C(=O)–S rotor of a thioester are delocalised.
+- The C–N rotor of a thioamide, the C(=O)–O rotor of an ester, the C–O rotor of
+  an enol or a vinyl ether, and the C–N rotor of aniline and C–O rotor of
+  phenol are not.
+- The aryl–C rotor of the benzoyl radical, a σ radical, and of the α-styryl
+  radical, a linear π radical, is delocalised.
+- Through structures with a hypervalent sulfur, the S–CH2 rotor of CH3SCH2•
+  and of the methylsulfinylmethyl and methylsulfonylmethyl radicals is
+  delocalised.
+- The rotor of the allyl radical is delocalised: its C–C bond is double in a
+  structure isomorphic to the first one.
+- An ion has no answer: RMG generates no resonance structures for a species
+  with a nonzero net charge, so its marks and its `delocalised` count are
+  `null`, with or without rotors. A zwitterion, with a zero net charge, has
+  marks.
 
 ### Held-Fixed Constraints
 
@@ -1201,6 +1235,7 @@ One entry per parsed scan point, in the order the ESS reported them.
 | `dimension` | `int` | Rotor dimensionality. `1` for an ordinary rotor. ND directed rotors are reported here with their real dimensionality — `rotor_scans` remains 1D-only, so an ND torsion always has `source_scan_key: null` |
 | `atom_indices` | `list[int]?` | 4-atom dihedral defining atoms (1-indexed). For an ND rotor (`dimension > 1`) this is a **list of lists**, one quartet per dimension |
 | `pivot_atoms` | `list[int]?` | 2-atom rotation axis (1-indexed). For an ND rotor this is a **list of pairs**, one per dimension |
+| `delocalised` | `bool?` | Whether the rotor's pivot bond, or any pivot bond of an ND rotor, is a multiple bond in at least one resonance structure RMG generates for the species from ARC's 2D graph `ARCSpecies.mol`, with structures isomorphic to another one kept (`ARCSpecies.get_resonance_multiple_bonds`). See [What `delocalised` means](#internal-rotors). `null` for a TS; for a species without a graph; for a species with a nonzero net charge; when the resonance structures cannot be generated, do not keep the atom order, or their generation raises (logged as a warning); and when `pivot_atoms` is `null` |
 | `barrier_kj_mol` | `float?` | Torsional barrier height (kJ/mol). `null` for an ND rotor (`dimension > 1`), whose barrier cannot be derived from a 1D scan parse |
 | `source_scan_key` | `str?` | The `rotor_scans[].key` (e.g. `"scan_rotor_3"`) this torsion was derived from. `null` when `rotor_scans` holds no record for that rotor, so the reference can never dangle |
 
@@ -1251,6 +1286,7 @@ substitute.
 | `invalidation_reason` | `str` | ARC's recorded reason(s) the rotor was rejected, verbatim. An empty string means ARC recorded no specific reason — it is not fabricated into something more descriptive. This is accumulated with `+=` across troubleshooting rounds, so it may hold more than one concatenated reason rather than a single discrete one |
 | `atom_indices` | `list[int]?` | 4-atom dihedral defining atoms (1-indexed). For an ND rotor (`dimension > 1`) this is a **list of lists**, one quartet per dimension. `null` when `rotors_dict` has no `scan` entry for this rotor |
 | `pivot_atoms` | `list[int]?` | 2-atom rotation axis (1-indexed). For an ND rotor this is a **list of pairs**, one per dimension. `null` when `rotors_dict` has no `pivots` entry for this rotor |
+| `delocalised` | `bool?` | As in `torsions` |
 | `dimension` | `int` | Rotor dimensionality, exactly as the successful torsion shape's `dimension`. `1` for an ordinary 1D rotor; higher for an ND directed rotor |
 | `source_log` | `str?` | The rejected rotor's scan log path, relative to the project directory, recorded directly from `rotors_dict`'s `scan_path` rather than via a `rotor_scans` key, since this rotor has no `rotor_scans` record. A log that lies outside the project directory is not part of the export and yields no path at all (same treatment `rotor_scans[].source_log` gets), so this field is absent for it too. **Omitted** (never `null`) when `rotors_dict` records no on-disk scan for this rotor at write time. See the note above: absence does not mean the rotor was never a torsion |
 
@@ -1277,6 +1313,7 @@ only code that would, is never called.
 | `invalidation_reason` | `str` | The reason ARC recorded for the rotor, verbatim. **Present only when non-empty**: a rotor sent to troubleshooting keeps the reason the quality check gave, and a rejected rotor reset to `None` because its log is missing keeps its rejection reason. Accumulated with `+=`, so it may hold more than one reason |
 | `atom_indices` | `list[int]?` | As in `rejected_torsions` |
 | `pivot_atoms` | `list[int]?` | As in `rejected_torsions` |
+| `delocalised` | `bool?` | As in `torsions` |
 | `dimension` | `int` | As in `rejected_torsions` |
 | `source_log` | `str?` | The scan log path recorded for the rotor, relative to the project directory, when it is found on disk inside it at write time; for a rotor being troubleshot it is the log of the previous scan. **Omitted** (never `null`) otherwise |
 

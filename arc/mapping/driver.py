@@ -185,8 +185,8 @@ def flatten_bond_orders(*species: ARCSpecies) -> None:
     """
     Set all bond orders of the given species' molecules to single.
 
-    Also discards the localized structures, the rotors, the record of their search and the directed rotor scans
-    of each species, which were derived from the previous bond orders, so that they are re-determined from the
+    Also discards the localized structures, the rotors and the directed rotor scans of each species,
+    which were derived from the previous bond orders, so that they are re-determined from the
     flattened molecule. Species marked to skip rotor scans (a ``None`` ``rotors_dict``) keep that mark.
 
     Args:
@@ -200,7 +200,6 @@ def flatten_bond_orders(*species: ARCSpecies) -> None:
         if spc.rotors_dict is not None:
             spc.rotors_dict = dict()
             spc.number_of_rotors = 0
-            spc.rotor_search_ran = False
             spc.directed_rotors = dict()
 
 

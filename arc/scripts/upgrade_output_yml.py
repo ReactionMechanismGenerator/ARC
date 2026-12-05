@@ -21,6 +21,7 @@ import os
 import sys
 import tempfile
 import types
+from typing import Callable
 
 from jsonschema import Draft202012Validator
 
@@ -46,7 +47,9 @@ from arc.output import (_adaptive_levels_as_written,
                         _get_ts_adapter_failures,
                         _get_unresolved_torsions,
                         _identify_log_ess,
+                        _is_delocalised_rotor,
                         _level_as_written_for,
+                        _resonance_multiple_bonds_once,
                         _rotors_with_success,
                         _species_input_options_to_dict,
                         )
@@ -186,12 +189,13 @@ def upgrade_document(document: dict,
     for record in document['species'] + document['transition_states']:
         spc = species[record['label']]
         entry = output_dict.get(spc.label) or dict()
-        _add_common_keys(record, spc, entry, rotors_requested, project_directory, shape)
+        multiple_bonds = _resonance_multiple_bonds_once(spc)
+        _add_common_keys(record, spc, entry, rotors_requested, project_directory, shape, multiple_bonds)
         if record.get('is_ts'):
             _add_transition_state_keys(record, spc, entry, project_directory, shape)
         else:
             record['is_cyclic'] = _get_is_cyclic(types.SimpleNamespace(mol=held_graphs[spc.label]))
-            record['internal_rotors'] = _get_internal_rotors(spc)
+        _add_rotor_keys(record, spc, multiple_bonds)
     for record in document['reactions']:
         _add_reaction_keys(record, reactions[record['label']], species_dicts, held_graphs, shape)
     _upgrade_header(document, shape)
@@ -438,11 +442,12 @@ def _add_common_keys(record: dict,
                      rotors_requested: bool | None,
                      project_directory: str,
                      shape: int,
+                     multiple_bonds: Callable[[], set[tuple[int, int]] | None],
                      ) -> None:
     """
     Add the species and TS keys a record lacks, and null or respell the values its writer stated with another
     meaning (see ``upgrade_document``). The value sources are ``null``: a run that predates them did not record
-    them.
+    them. ``multiple_bonds`` is the callable from ``_resonance_multiple_bonds_once`` for ``spc``.
     """
     if shape < COMPOSITE_STEP_ROUTES:
         for key in GEOMETRY_ISOTOPE_KEYS:
@@ -470,7 +475,29 @@ def _add_common_keys(record: dict,
         statmech.setdefault('optical_isomers_source', None)
         statmech.setdefault('external_symmetry_source', None)
         statmech.setdefault('rotor_scans_enabled', _get_rotor_scans_enabled(spc, rotors_requested))
-        statmech.setdefault('unresolved_torsions', _get_unresolved_torsions(spc, project_directory))
+        if 'unresolved_torsions' not in statmech:
+            statmech['unresolved_torsions'] = _get_unresolved_torsions(spc, project_directory,
+                                                                       multiple_bonds=multiple_bonds)
+
+
+def _add_rotor_keys(record: dict,
+                    spc: ARCSpecies,
+                    multiple_bonds: Callable[[], set[tuple[int, int]] | None],
+                    ) -> None:
+    """
+    Add ``internal_rotors`` to a species or TS record, and the ``delocalised`` mark to each rotor its statmech lists
+    hold, as the writer builds them for the species restored from ``restart.yml``. ``multiple_bonds`` is the
+    callable from ``_resonance_multiple_bonds_once`` for ``spc``.
+    """
+    record['internal_rotors'] = _get_internal_rotors(spc, multiple_bonds=multiple_bonds)
+    statmech = record.get('statmech')
+    if not isinstance(statmech, dict):
+        return
+    entries = [entry for key in ('torsions', 'rejected_torsions', 'unresolved_torsions')
+               for entry in statmech.get(key) or list()]
+    bonds = multiple_bonds() if entries else None
+    for entry in entries:
+        entry['delocalised'] = _is_delocalised_rotor(entry.get('pivot_atoms'), bonds)
 
 
 def _respell_record_levels(record: dict, spc: ARCSpecies) -> None:

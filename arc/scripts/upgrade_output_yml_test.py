@@ -14,7 +14,7 @@ import unittest
 import unittest.mock
 
 from arc.common import ARC_TESTING_PATH, read_yaml_file, save_yaml_file
-from arc.output import EnergyCorrections, _compute_cost_metrics
+from arc.output import EnergyCorrections, _compute_cost_metrics, _resonance_multiple_bonds_once, _spc_to_dict
 from arc.output_schema_test import build_output_document
 from arc.reaction.reaction import ARCReaction
 from arc.scripts.upgrade_output_yml import (COMPOSITE_STEP_ROUTES,
@@ -22,6 +22,7 @@ from arc.scripts.upgrade_output_yml import (COMPOSITE_STEP_ROUTES,
                                             OPT_BLOCKS,
                                             WRITER_SHAPES,
                                             OutputUpgradeError,
+                                            _add_rotor_keys,
                                             _detect_writer_shape,
                                             main,
                                             upgrade_output_yml,
@@ -504,9 +505,86 @@ class TestUpgradeOutputYml(unittest.TestCase):
         upgraded = self.upgrade(self.make_project(load_document(OPT_BLOCKS), restart))
         n2h4 = next(record for record in upgraded['species'] if record['label'] == 'N2H4')
         self.assertEqual(n2h4['statmech']['unresolved_torsions'],
-                         [{'rotor_index': 0, 'atom_indices': [3, 1, 2, 5], 'pivot_atoms': [1, 2], 'dimension': 1}])
-        self.assertEqual(n2h4['internal_rotors'], {'searched': True, 'identified': 1, 'succeeded': 0, 'failed': 0,
-                                                   'not_run': 1})
+                         [{'rotor_index': 0, 'atom_indices': [3, 1, 2, 5], 'pivot_atoms': [1, 2], 'delocalised': False,
+                           'dimension': 1}])
+        self.assertEqual(n2h4['internal_rotors'], {'searched': True, 'identified': 1, 'delocalised': 0,
+                                                   'succeeded': 0, 'failed': 0, 'not_run': 1})
+
+    def test_the_rotor_search_of_every_record_is_the_writer_s(self):
+        """
+        Every species states the rotor search of its graph, whether or not restart.yml holds rotors for it, and the
+        TS, whose graph is perceived from its geometry, states no search, in every writer shape, as the writer does.
+        """
+        no_rotor = {'searched': True, 'identified': 0, 'delocalised': 0, 'succeeded': 0, 'failed': 0, 'not_run': 0}
+        unrecorded = {'searched': True, 'identified': 1, 'delocalised': 0, 'succeeded': None, 'failed': None,
+                      'not_run': None}
+        not_searched = {'searched': False, 'identified': None, 'delocalised': None, 'succeeded': None,
+                        'failed': None, 'not_run': None}
+        expected = {'NH2': no_rotor, 'N2H3': unrecorded, 'NH': no_rotor, 'N2H4': unrecorded, 'TS0': not_searched}
+        written = {record['label']: record['internal_rotors']
+                   for record in self.written['species'] + self.written['transition_states']}
+        self.assertEqual(written, expected)
+        for shape, name in enumerate(WRITER_SHAPES):
+            with self.subTest(shape=name):
+                upgraded = self.upgrade(self.make_project(load_document(shape)))
+                self.assertEqual({record['label']: record['internal_rotors']
+                                  for record in upgraded['species'] + upgraded['transition_states']}, expected)
+
+    def test_every_rotor_a_document_lists_gets_a_delocalised_mark(self):
+        """A rotor the 1.3 document lists is marked as the writer marks it."""
+        restart = self.restart_with('N2H4', rotors_dict={0: {**N2H4_ROTOR, 'success': False,
+                                                             'invalidation_reason': 'rotor set too many times'}})
+        document = load_document(ESS_INPUT_OPTIONS)
+        document['species'][3]['statmech']['rejected_torsions'] = [
+            {'rotor_index': 0, 'invalidation_reason': 'rotor set too many times', 'atom_indices': [3, 1, 2, 5],
+             'pivot_atoms': [1, 2], 'dimension': 1}]
+        upgraded = self.upgrade(self.make_project(document, restart))
+        n2h4 = next(record for record in upgraded['species'] if record['label'] == 'N2H4')
+        self.assertEqual([entry['delocalised'] for entry in n2h4['statmech']['rejected_torsions']], [False])
+        self.assertEqual(n2h4['internal_rotors'], {'searched': True, 'identified': 1, 'delocalised': 0,
+                                                   'succeeded': 0, 'failed': 1, 'not_run': 0})
+
+    def test_the_rotor_keys_of_a_restored_species_are_the_writer_s(self):
+        """
+        Pent-2-enyl with a delocalised rotor rejected, one unresolved and two treated, allyl marked to skip rotor scans,
+        and the rotor-free hydroxide ion: the rotor keys added to their records stripped of them, for the species
+        restored from its dict, are the ones the writer wrote.
+        """
+        project_directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        pentenyl = ARCSpecies(label='pentenyl', smiles='[CH2]C=CCC')
+        pentenyl.determine_rotors()
+        for rotor, success in zip(pentenyl.rotors_dict.values(), (False, True, True, None)):
+            rotor['success'] = success
+        allyl = ARCSpecies(label='allyl', smiles='[CH2]C=C')
+        allyl.rotors_dict = None
+        hydroxide = ARCSpecies(label='hydroxide', smiles='[OH-]')
+        hydroxide.determine_rotors()
+        expected = {'pentenyl': ({'searched': True, 'identified': 4, 'delocalised': 2, 'succeeded': 2, 'failed': 1,
+                                  'not_run': 1}, [False, False, True, True]),
+                    'allyl': ({'searched': True, 'identified': 1, 'delocalised': 1, 'succeeded': None, 'failed': None,
+                               'not_run': None}, []),
+                    'hydroxide': ({'searched': True, 'identified': 0, 'delocalised': None, 'succeeded': 0, 'failed': 0,
+                                   'not_run': 0}, [])}
+        for spc in (pentenyl, allyl, hydroxide):
+            with self.subTest(label=spc.label):
+                spc.final_xyz = spc.get_xyz()
+                spc.e_elect, spc.e0, spc.freqs = -105236.6, -105136.6, [1300.0, 1500.0]
+                spc.optical_isomers, spc.external_symmetry, spc._is_linear = 1, 1, False
+                output_dict = {spc.label: {'convergence': True, 'paths': {}, 'job_types': {'opt': True}}}
+                written = _spc_to_dict(spc, output_dict, project_directory, rotors_requested=True)
+                entries = [entry for key in ('torsions', 'rejected_torsions', 'unresolved_torsions')
+                           for entry in written['statmech'][key]]
+                self.assertEqual((written['internal_rotors'], [entry['delocalised'] for entry in entries]),
+                                 expected[spc.label])
+                record = copy.deepcopy(written)
+                del record['internal_rotors']
+                for key in ('torsions', 'rejected_torsions', 'unresolved_torsions'):
+                    for entry in record['statmech'][key]:
+                        del entry['delocalised']
+                restored = ARCSpecies(species_dict=spc.as_dict())
+                _add_rotor_keys(record, restored, _resonance_multiple_bonds_once(restored))
+                self.assertEqual(record, written)
 
     def test_a_multiplicity_charge_or_e0_restart_disagrees_with_refuses_the_document(self):
         """The multiplicity, charge and E0 of a record must be those restart.yml holds, E0 within a tolerance."""

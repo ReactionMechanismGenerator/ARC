@@ -1469,6 +1469,13 @@
         }
       ]
     },
+    "rotor_delocalised": {
+      "description": "Whether the rotor's pivot bond, or any pivot bond of a multi-dimensional rotor, is a multiple bond (bond order above 1) in at least one resonance structure RMG generates for the species from ARC's 2D graph, structures isomorphic to another one kept. Null for a transition state, for a species without a 2D graph, for a species with a nonzero net charge, when the resonance structures cannot be generated or do not keep the atom order, and when pivot_atoms is null. The consequences of this definition are listed in docs/output_yml_schema.md under Internal Rotors.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
     "torsion": {
       "type": "object",
       "required": [
@@ -1477,6 +1484,7 @@
         "dimension",
         "atom_indices",
         "pivot_atoms",
+        "delocalised",
         "barrier_kj_mol",
         "source_scan_key"
       ],
@@ -1508,6 +1516,9 @@
           "description": "The rotor's 1-indexed rotation axis, dimensioned exactly as atom_indices.",
           "$ref": "#/$defs/one_or_multi_dimensional_indices"
         },
+        "delocalised": {
+          "$ref": "#/$defs/rotor_delocalised"
+        },
         "barrier_kj_mol": {
           "type": [
             "number",
@@ -1532,6 +1543,7 @@
         "invalidation_reason",
         "atom_indices",
         "pivot_atoms",
+        "delocalised",
         "dimension"
       ],
       "properties": {
@@ -1550,6 +1562,9 @@
         "pivot_atoms": {
           "description": "The rotor's 1-indexed rotation axis, when recorded, dimensioned exactly as atom_indices. Null when rotors_dict has no 'pivots' entry for this rotor.",
           "$ref": "#/$defs/one_or_multi_dimensional_indices"
+        },
+        "delocalised": {
+          "$ref": "#/$defs/rotor_delocalised"
         },
         "dimension": {
           "type": "integer",
@@ -1570,6 +1585,7 @@
         "rotor_index",
         "atom_indices",
         "pivot_atoms",
+        "delocalised",
         "dimension"
       ],
       "properties": {
@@ -1590,6 +1606,9 @@
           "description": "The rotor's 1-indexed rotation axis, when recorded, dimensioned exactly as atom_indices. Null when rotors_dict has no 'pivots' entry for this rotor.",
           "$ref": "#/$defs/one_or_multi_dimensional_indices"
         },
+        "delocalised": {
+          "$ref": "#/$defs/rotor_delocalised"
+        },
         "dimension": {
           "type": "integer",
           "minimum": 1,
@@ -1603,11 +1622,12 @@
       "additionalProperties": false
     },
     "internal_rotors": {
-      "description": "The outcome of ARC's rotor search of the species. 'searched' records whether ARC's rotor search ran over the species' 2D graph: true when it did, so that the counts are its result, and false when no such search is recorded. When 'searched' is true, 'identified' is the number of rotors the search found (0 when it found none; a multi-dimensional rotor counts as one), and 'succeeded', 'failed' and 'not_run' are the numbers of those rotors whose success is true, false and null, the rotors statmech.torsions, statmech.rejected_torsions and statmech.unresolved_torsions are built from. When 'searched' is false every count is null.",
+      "description": "The rotor search over the 2D graph ARC holds of a species. 'searched' is true for a species of which ARC holds a 2D graph, whether or not rotor scans ran for it (statmech.rotor_scans_enabled states that), and false for a transition state and for a species without a 2D graph, in which case every count is null. The rotors counted are the species' rotors_dict entries when it holds any, a multi-dimensional rotor counting as one, and otherwise the rotors ARC's rotor search finds on the graph. 'identified' is their number (0 when the search finds none). 'delocalised' is the number of them whose statmech entry would be marked delocalised (see rotor_delocalised); it is null when that is not known for one of them, and for every species with a nonzero net charge, with or without rotors. 'succeeded', 'failed' and 'not_run' are the numbers of rotors_dict entries whose success is true, false and null, the rotors statmech.torsions, statmech.rejected_torsions and statmech.unresolved_torsions are built from. All three are null when the rotors counted are not in rotors_dict (rotor scans were skipped for the species or not requested by the run, or its rotors were not yet determined), and the statmech lists then hold none of them. The writer guarantees delocalised <= identified and, when every rotor's success is true, false or null, identified == succeeded + failed + not_run; this schema does not enforce either relation.",
       "type": "object",
       "required": [
         "searched",
         "identified",
+        "delocalised",
         "succeeded",
         "failed",
         "not_run"
@@ -1618,6 +1638,13 @@
           "type": "boolean"
         },
         "identified": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "delocalised": {
           "type": [
             "integer",
             "null"
@@ -1660,21 +1687,43 @@
         "properties": {
           "identified": {
             "type": "integer"
-          },
-          "succeeded": {
-            "type": "integer"
-          },
-          "failed": {
-            "type": "integer"
-          },
-          "not_run": {
-            "type": "integer"
           }
-        }
+        },
+        "anyOf": [
+          {
+            "properties": {
+              "succeeded": {
+                "type": "integer"
+              },
+              "failed": {
+                "type": "integer"
+              },
+              "not_run": {
+                "type": "integer"
+              }
+            }
+          },
+          {
+            "properties": {
+              "succeeded": {
+                "type": "null"
+              },
+              "failed": {
+                "type": "null"
+              },
+              "not_run": {
+                "type": "null"
+              }
+            }
+          }
+        ]
       },
       "else": {
         "properties": {
           "identified": {
+            "type": "null"
+          },
+          "delocalised": {
             "type": "null"
           },
           "succeeded": {
@@ -2348,7 +2397,8 @@
         "thermo",
         "statmech",
         "rotor_scans",
-        "energy_corrections"
+        "energy_corrections",
+        "internal_rotors"
       ],
       "properties": {
         "label": {
@@ -3002,6 +3052,9 @@
               "null"
             ]
           }
+        },
+        "internal_rotors": {
+          "$ref": "#/$defs/internal_rotors"
         }
       },
       "dependentRequired": {
@@ -3102,6 +3155,32 @@
       "allOf": [
         {
           "$ref": "#/$defs/common_species_fields"
+        },
+        {
+          "if": {
+            "properties": {
+              "charge": {
+                "type": "integer",
+                "not": {
+                  "const": 0
+                }
+              }
+            },
+            "required": [
+              "charge"
+            ]
+          },
+          "then": {
+            "properties": {
+              "internal_rotors": {
+                "properties": {
+                  "delocalised": {
+                    "type": "null"
+                  }
+                }
+              }
+            }
+          }
         }
       ],
       "properties": {
@@ -3137,17 +3216,13 @@
             "boolean",
             "null"
           ]
-        },
-        "internal_rotors": {
-          "$ref": "#/$defs/internal_rotors"
         }
       },
       "unevaluatedProperties": false,
       "required": [
         "irc_endpoint_of",
         "irc_endpoint_direction",
-        "is_cyclic",
-        "internal_rotors"
+        "is_cyclic"
       ],
       "if": {
         "properties": {
@@ -3380,6 +3455,14 @@
             "string",
             "null"
           ]
+        },
+        "internal_rotors": {
+          "description": "A transition state states no rotor search: 'searched' is false and every count is null.",
+          "properties": {
+            "searched": {
+              "const": false
+            }
+          }
         }
       },
       "unevaluatedProperties": false

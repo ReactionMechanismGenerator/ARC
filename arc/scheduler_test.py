@@ -6575,8 +6575,8 @@ class TestConformerProvenanceRecording(unittest.TestCase):
         self.assertEqual(old_restored.conformer_energy_sources, [None, None])
 
 
-class TestRotorSearchRecord(unittest.TestCase):
-    """Tests that the Scheduler records whether each species' rotor search ran."""
+class TestRotorSearchOutput(unittest.TestCase):
+    """Tests that the exported rotor search of a scheduled species is the search of its graph, scanned or not."""
 
     def setUp(self):
         self.project_directory = tempfile.mkdtemp(prefix='arc_rotor_search_')
@@ -6584,7 +6584,7 @@ class TestRotorSearchRecord(unittest.TestCase):
 
     def make_scheduler(self, species_list, rotors=True):
         """Build a testing Scheduler over ``species_list``."""
-        return Scheduler(project='rotor_search_record',
+        return Scheduler(project='rotor_search_output',
                          ess_settings={'gaussian': ['server1']},
                          species_list=species_list,
                          opt_level=Level(repr=default_levels_of_theory['opt']),
@@ -6596,74 +6596,51 @@ class TestRotorSearchRecord(unittest.TestCase):
                          testing=True,
                          )
 
-    def test_the_start_up_search_records_a_search_that_found_no_rotor(self):
-        """A species whose start-up search finds no rotor is recorded as searched"""
-        spc = ARCSpecies(label='H2O', smiles='O')
-        self.make_scheduler([spc])
-        self.assertEqual(spc.rotors_dict, dict())
-        self.assertIs(spc.rotor_search_ran, True)
+    @staticmethod
+    def searched(identified: int, delocalised: int | None, succeeded=None, failed=None, not_run=None) -> dict:
+        """The ``internal_rotors`` record of a searched species."""
+        return {'searched': True, 'identified': identified, 'delocalised': delocalised, 'succeeded': succeeded,
+                'failed': failed, 'not_run': not_run}
 
-    def test_a_species_marked_to_skip_rotors_is_not_recorded_as_searched(self):
-        """A species whose rotors_dict is None is not searched"""
-        spc = ARCSpecies(label='ethanol', smiles='CCO')
-        spc.rotors_dict = None
-        self.make_scheduler([spc])
-        self.assertIsNone(spc.rotors_dict)
-        self.assertIs(spc.rotor_search_ran, False)
-
-    def test_no_search_is_recorded_when_the_run_does_not_request_rotors(self):
-        """A run without rotor scans does not search"""
-        spc = ARCSpecies(label='ethanol', smiles='CCO')
-        self.make_scheduler([spc], rotors=False)
-        self.assertEqual(spc.rotors_dict, dict())
-        self.assertIs(spc.rotor_search_ran, False)
-
-    def scheduled_from_dict(self, species_dict: dict, rotors: bool) -> tuple:
-        """The rotor search record and the exported ``searched`` of a species built from a dict and scheduled."""
+    def scheduled(self, species_dict: dict, rotors: bool) -> tuple:
+        """The rotors dictionary and the exported ``internal_rotors`` of a species built from a dict and scheduled."""
         spc = ARCSpecies(species_dict=species_dict)
         self.make_scheduler([spc], rotors=rotors)
-        return spc.rotor_search_ran, _get_internal_rotors(spc)['searched']
+        return spc.rotors_dict, _get_internal_rotors(spc)
 
-    @staticmethod
-    def legacy_dict(smiles: str, searched: bool) -> dict:
-        """A restart species dict without the rotor search record, holding rotors if ``searched``."""
-        spc = ARCSpecies(label='spc', smiles=smiles)
-        if searched:
-            spc.determine_rotors()
-        species_dict = spc.as_dict()
-        del species_dict['rotor_search_ran']
-        return species_dict
+    def test_a_species_whose_start_up_search_finds_no_rotor_is_searched(self):
+        """Water in a run with rotor scans"""
+        self.assertEqual(self.scheduled({'label': 'H2O', 'smiles': 'O'}, rotors=True),
+                         (dict(), self.searched(0, 0, 0, 0, 0)))
 
-    def test_an_input_dict_without_rotor_scans_is_not_searched(self):
-        """A species dict from an input file in a run without rotor scans"""
-        self.assertEqual(self.scheduled_from_dict({'label': 'ethanol', 'smiles': 'CCO'}, rotors=False),
-                         (False, False))
+    def test_a_species_whose_start_up_search_finds_rotors_counts_their_scans(self):
+        """Ethanol in a run with rotor scans"""
+        rotors_dict, record = self.scheduled({'label': 'ethanol', 'smiles': 'CCO'}, rotors=True)
+        self.assertEqual(len(rotors_dict), 2)
+        self.assertEqual(record, self.searched(2, 0, 0, 0, 2))
 
-    def test_an_input_dict_with_rotor_scans_is_searched(self):
-        """A species dict from an input file in a run with rotor scans"""
-        self.assertEqual(self.scheduled_from_dict({'label': 'ethanol', 'smiles': 'CCO'}, rotors=True),
-                         (True, True))
+    def test_a_run_without_rotor_scans_states_the_rotors_of_the_graph(self):
+        """Ethanol in a run without rotor scans: no rotor is recorded, the two of its graph are counted"""
+        self.assertEqual(self.scheduled({'label': 'ethanol', 'smiles': 'CCO'}, rotors=False),
+                         (dict(), self.searched(2, 0)))
 
-    def test_a_legacy_dict_without_rotors_is_not_searched(self):
-        """A restart dict that predates the record and holds no rotor, in a run without rotor scans"""
-        self.assertEqual(self.scheduled_from_dict(self.legacy_dict('O', searched=False), rotors=False),
-                         (False, False))
+    def test_a_species_marked_to_skip_rotor_scans_states_the_rotors_of_the_graph(self):
+        """Ethanol whose rotors_dict is None, in a run with rotor scans: the mark is kept, the rotors are counted"""
+        self.assertEqual(self.scheduled({'label': 'ethanol', 'smiles': 'CCO', 'rotors_dict': None}, rotors=True),
+                         (None, self.searched(2, 0)))
 
-    def test_a_legacy_dict_with_rotors_is_searched(self):
-        """A restart dict that predates the record and holds rotors, in a run without rotor scans"""
-        legacy = self.legacy_dict('CCO', searched=True)
-        self.assertEqual(len(legacy['rotors_dict']), 2)
-        self.assertEqual(self.scheduled_from_dict(legacy, rotors=False), (True, True))
-
-    def test_a_dict_marked_to_skip_rotors_is_not_searched(self):
-        """A species dict whose rotors_dict is None, in a run with rotor scans"""
-        self.assertEqual(self.scheduled_from_dict({'label': 'ethanol', 'smiles': 'CCO', 'rotors_dict': None},
-                                                  rotors=True),
-                         (False, False))
+    def test_restart_dicts_with_an_empty_rotors_dict_state_the_search_of_their_graph(self):
+        """Restart dicts whose rotors_dict is empty, in a run without rotor scans"""
+        water = ARCSpecies(label='H2O', smiles='O').as_dict()
+        ethanol = ARCSpecies(label='ethanol', smiles='CCO')
+        ethanol.determine_rotors()
+        ethanol = ethanol.as_dict()
+        self.assertEqual(self.scheduled(water, rotors=False)[1], self.searched(0, 0, 0, 0, 0))
+        self.assertEqual(self.scheduled(ethanol, rotors=False)[1], self.searched(2, 0, 0, 0, 2))
 
     @patch('arc.scheduler.Scheduler.run_opt_job')
-    def test_switch_ts_clears_the_record_with_the_rotors(self, mock_run_opt):
-        """switch_ts() resets the rotors of the abandoned guess and clears the record of their search"""
+    def test_switch_ts_resets_the_rotors_of_the_abandoned_guess(self, mock_run_opt):
+        """switch_ts() resets the rotors of the abandoned guess; the TS record states no search before or after"""
         ts_xyz = str_to_xyz("""N       0.91779059    0.51946178    0.00000000
 H       1.81402049    1.03819414    0.00000000
 H       0.00000000    0.00000000    0.00000000
@@ -6679,16 +6656,19 @@ H       0.91779059    1.22790192    0.72426890""")
         ts_spc.ts_guesses_exhausted = False
         ts_spc.rotors_dict = {0: {'pivots': [1, 2], 'scan_path': '', 'success': True}}
         ts_spc.number_of_rotors = 1
-        ts_spc.rotor_search_ran = True
         sched = self.make_scheduler([ts_spc])
         sched.output[ts_spc.label]['job_types']['opt'] = True
         sched.job_dict[ts_spc.label] = {'opt': {}, 'freq': {}, 'sp': {}}
         sched.running_jobs[ts_spc.label] = []
+        not_searched = {'searched': False, 'identified': None, 'delocalised': None, 'succeeded': None, 'failed': None,
+                        'not_run': None}
+        self.assertEqual(_get_internal_rotors(ts_spc), not_searched)
 
         sched.switch_ts(ts_spc.label)
 
         self.assertEqual(ts_spc.rotors_dict, dict())
-        self.assertIs(ts_spc.rotor_search_ran, False)
+        self.assertEqual(ts_spc.number_of_rotors, 0)
+        self.assertEqual(_get_internal_rotors(ts_spc), not_searched)
 
 
 class TestPathsTemplateInitialization(unittest.TestCase):

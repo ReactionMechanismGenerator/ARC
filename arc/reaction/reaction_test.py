@@ -212,8 +212,7 @@ class TestARCReaction(unittest.TestCase):
                                                   'multiplicity': 2,
                                                   'props': {}},
                                           'multiplicity': 2,
-                                          'number_of_rotors': 0,
-                                          'rotor_search_ran': False},
+                                          'number_of_rotors': 0},
                                          {'bond_corrections': {'H-O': 2},
                                           'cheap_conformer': 'O      -0.00032832    0.39781490    0.00000000\n'
                                                              'H      -0.76330345   -0.19953755    0.00000000\n'
@@ -225,8 +224,7 @@ class TestARCReaction(unittest.TestCase):
                                                   'multiplicity': 1,
                                                   'props': {}},
                                           'multiplicity': 1,
-                                          'number_of_rotors': 0,
-                                          'rotor_search_ran': False}],
+                                          'number_of_rotors': 0}],
                            'products': ['CH3', 'H2O'],
                            'r_species': [{'bond_corrections': {'C-H': 4},
                                           'cheap_conformer': 'C      -0.00000000   -0.00000000    0.00000000\n'
@@ -241,8 +239,7 @@ class TestARCReaction(unittest.TestCase):
                                                   'multiplicity': 1,
                                                   'props': {}},
                                           'multiplicity': 1,
-                                          'number_of_rotors': 0,
-                                          'rotor_search_ran': False},
+                                          'number_of_rotors': 0},
                                          {'bond_corrections': {'H-O': 1},
                                           'cheap_conformer': 'O       0.00000000    0.00000000    0.61310000\n'
                                                              'H       0.00000000    0.00000000   -0.61310000',
@@ -253,8 +250,7 @@ class TestARCReaction(unittest.TestCase):
                                                   'multiplicity': 2,
                                                   'props': {}},
                                           'multiplicity': 2,
-                                          'number_of_rotors': 0,
-                                          'rotor_search_ran': False}],
+                                          'number_of_rotors': 0}],
                            'reactants': ['CH4', 'OH'],
                            }
         self.assertEqual(rxn_dict_1, expected_dict_1)
@@ -279,8 +275,7 @@ class TestARCReaction(unittest.TestCase):
                                                   'multiplicity': 1,
                                                   'props': {}},
                                           'multiplicity': 1,
-                                          'number_of_rotors': 0,
-                                          'rotor_search_ran': False},
+                                          'number_of_rotors': 0},
                                          {'adjlist': """multiplicity 1
 1 N u0 p0 c+1 {2,D} {3,S} {4,S}
 2 N u0 p2 c-1 {1,D}
@@ -299,7 +294,6 @@ class TestARCReaction(unittest.TestCase):
                                                   'props': {}},
                                           'multiplicity': 1,
                                           'number_of_rotors': 0,
-                                          'rotor_search_ran': False,
                                           'original_label': 'H2NN(S)'}],
                            'products': ['H2NN[S]', 'NH3'],
                            'r_species': [{'bond_corrections': {'H-N': 2},
@@ -313,8 +307,7 @@ class TestARCReaction(unittest.TestCase):
                                                   'multiplicity': 2,
                                                   'props': {}},
                                           'multiplicity': 2,
-                                          'number_of_rotors': 0,
-                                          'rotor_search_ran': False},
+                                          'number_of_rotors': 0},
                                          {'bond_corrections': {'H-N': 3, 'N-N': 1},
                                           'cheap_conformer': 'N      -0.46751749    0.03795671    0.31180026\n'
                                                              'N       0.79325823   -0.46038094   -0.24114357\n'
@@ -329,8 +322,7 @@ class TestARCReaction(unittest.TestCase):
                                                   'props': {}},
                                           'multiplicity': 2,
                                           'mol_list': ['[NH]N', '[NH-][NH2+]'],
-                                          'number_of_rotors': 0,
-                                          'rotor_search_ran': False}],
+                                          'number_of_rotors': 0}],
                            'reactants': ['N2H3', 'NH2'],
                            }
         self.assertEqual(rxn_dict_6, expected_dict_6)

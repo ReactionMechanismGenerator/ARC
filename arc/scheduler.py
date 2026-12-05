@@ -4422,7 +4422,6 @@ class Scheduler(object):
             # rotors_dict=None is a sentinel meaning "skip rotor scans"; preserve it.
             self.species_dict[label].rotors_dict = {}
             self.species_dict[label].number_of_rotors = 0
-            self.species_dict[label].rotor_search_ran = False
         if not self.species_dict[label].keep_mol:
             self.species_dict[label].mol = None
             self.species_dict[label].mol_list = None

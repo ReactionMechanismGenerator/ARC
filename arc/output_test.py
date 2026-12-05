@@ -63,6 +63,7 @@ from arc.output import (
     _get_unresolved_torsions,
     _get_torsions,
     _get_imaginary_freqs,
+    _is_delocalised_rotor,
     _flat_parameter_values,
     LEVEL_DICT_STRIPPED_KEYS,
     _adaptive_levels_as_written,
@@ -95,6 +96,7 @@ from arc.output import (
 import arc.checks.ts as ts_checks
 from arc.checks.common import get_index_of_abs_largest_neg_freq
 from arc.family.family import get_reaction_family
+from arc.molecule.resonance import generate_resonance_structures_safely
 from arc.parser.parser import get_normal_mode_displacement, parse_frequencies
 from arc.reaction.reaction import ARCReaction
 from arc.species.converter import get_element_mass_from_xyz, xyz_from_data
@@ -872,6 +874,7 @@ class TestGetUnresolvedTorsions(unittest.TestCase):
                 'dimensions': 1, 'invalidation_reason': 'Rotor scan is not smooth. '},
             4: {'scan': [[1, 2, 3, 4], [2, 3, 4, 5]], 'pivots': [[2, 3], [3, 4]], 'dimensions': 2},
         }
+        spc.get_resonance_multiple_bonds.return_value = {(3, 4)}
         return spc
 
     def test_no_rotors(self):
@@ -888,7 +891,18 @@ class TestGetUnresolvedTorsions(unittest.TestCase):
     def test_a_never_scanned_rotor_has_no_reason_and_no_log(self):
         entry = _get_unresolved_torsions(self.make_spc(), self.project_directory)[0]
         self.assertEqual(entry, {'rotor_index': 2, 'atom_indices': [3, 4, 5, 6], 'pivot_atoms': [4, 5],
-                                 'dimension': 1})
+                                 'delocalised': False, 'dimension': 1})
+
+    def test_a_multi_dimensional_rotor_is_delocalised_when_one_of_its_pivot_bonds_is(self):
+        entry = _get_unresolved_torsions(self.make_spc(), self.project_directory)[2]
+        self.assertEqual(entry['pivot_atoms'], [[2, 3], [3, 4]])
+        self.assertIs(entry['delocalised'], True)
+
+    def test_unknown_multiple_bonds_leave_every_mark_unknown(self):
+        spc = self.make_spc()
+        spc.get_resonance_multiple_bonds.return_value = None
+        self.assertEqual([entry['delocalised'] for entry in _get_unresolved_torsions(spc, self.project_directory)],
+                         [None, None, None])
 
     def test_a_rotor_being_troubleshot_keeps_its_reason_and_previous_log(self):
         entry = _get_unresolved_torsions(self.make_spc(), self.project_directory)[1]
@@ -3130,10 +3144,34 @@ class TestSpeciesLevelsAndIrcEndpoints(unittest.TestCase):
         self.assertEqual(_recorded_level_to_dict(self.SP), {'method': 'dlpno-ccsd(t)', 'basis': 'cc-pvtz'})
 
 
-class TestRingAndRotorKeys(unittest.TestCase):
-    """Tests for the species-level ``is_cyclic`` and ``internal_rotors`` keys, one species per case."""
+class TestIsDelocalisedRotor(unittest.TestCase):
+    """Tests for ``_is_delocalised_rotor``."""
 
-    NOT_SEARCHED = {'searched': False, 'identified': None, 'succeeded': None, 'failed': None, 'not_run': None}
+    def test_a_one_dimensional_rotor(self):
+        """The pivot pair is looked up in either order"""
+        self.assertIs(_is_delocalised_rotor([2, 1], {(1, 2)}), True)
+        self.assertIs(_is_delocalised_rotor([2, 3], {(1, 2)}), False)
+        self.assertIs(_is_delocalised_rotor((1, 2), {(1, 2)}), True)
+
+    def test_a_multi_dimensional_rotor(self):
+        """Any of its pivot pairs"""
+        self.assertIs(_is_delocalised_rotor([[3, 4], [2, 1]], {(1, 2)}), True)
+        self.assertIs(_is_delocalised_rotor([[3, 4], [4, 5]], {(1, 2)}), False)
+
+    def test_unknown(self):
+        """Unknown multiple bonds, and pivots that are not pairs of atom indices"""
+        self.assertIsNone(_is_delocalised_rotor([1, 2], None))
+        for pivots in (None, [], [1], [1, 2, 3], ['a', 'b'], [[1, 2], [3]], 'ab', [1.0, 2.0]):
+            with self.subTest(pivots=pivots):
+                self.assertIsNone(_is_delocalised_rotor(pivots, {(1, 2)}))
+
+
+class TestRingAndRotorKeys(unittest.TestCase):
+    """Tests for the ``is_cyclic`` and ``internal_rotors`` keys and the ``delocalised`` rotor marks, one species per
+    case."""
+
+    NOT_SEARCHED = {'searched': False, 'identified': None, 'delocalised': None, 'succeeded': None, 'failed': None,
+                    'not_run': None}
 
     def setUp(self):
         self.project_directory = tempfile.mkdtemp(prefix='arc_ring_rotor_keys_')
@@ -3160,42 +3198,59 @@ class TestRingAndRotorKeys(unittest.TestCase):
             rotor['success'] = success
         return spc
 
+    @staticmethod
+    def searched(identified: int, delocalised: int | None, succeeded=None, failed=None, not_run=None) -> dict:
+        """The ``internal_rotors`` record of a searched species."""
+        return {'searched': True, 'identified': identified, 'delocalised': delocalised, 'succeeded': succeeded,
+                'failed': failed, 'not_run': not_run}
+
     def assert_counts_match_statmech(self, record: dict) -> None:
-        """The counts equal the lengths of the statmech rotor lists of the same record."""
+        """
+        The counts equal the lengths of the statmech rotor lists of the same record, and ``delocalised`` the number
+        of their entries marked delocalised, never more than ``identified``.
+        """
         rotors, statmech = record['internal_rotors'], record['statmech']
         self.assertEqual(rotors['succeeded'], len(statmech['torsions']))
         self.assertEqual(rotors['failed'], len(statmech['rejected_torsions']))
         self.assertEqual(rotors['not_run'], len(statmech['unresolved_torsions']))
         self.assertEqual(rotors['identified'], rotors['succeeded'] + rotors['failed'] + rotors['not_run'])
+        marks = [entry['delocalised'] for key in ('torsions', 'rejected_torsions', 'unresolved_torsions')
+                 for entry in statmech[key]]
+        self.assertEqual(rotors['delocalised'], None if None in marks else marks.count(True))
+        if rotors['delocalised'] is not None:
+            self.assertLessEqual(rotors['delocalised'], rotors['identified'])
+
+    @staticmethod
+    def delocalised_marks(record: dict) -> dict:
+        """The ``delocalised`` mark of every rotor of the record's statmech lists, keyed by its pivot atoms."""
+        statmech = record['statmech']
+        return {tuple(entry['pivot_atoms']): entry['delocalised']
+                for key in ('torsions', 'rejected_torsions', 'unresolved_torsions') for entry in statmech[key]}
 
     def test_no_ring_and_no_rotor(self):
         """Methane: searched, no rotor found"""
         record = self.record(self.searched_species('CH4', 'C'))
         self.assertIs(record['is_cyclic'], False)
-        self.assertEqual(record['internal_rotors'],
-                         {'searched': True, 'identified': 0, 'succeeded': 0, 'failed': 0, 'not_run': 0})
+        self.assertEqual(record['internal_rotors'], self.searched(0, 0, 0, 0, 0))
         self.assert_counts_match_statmech(record)
 
     def test_rotors_with_one_succeeded(self):
         """Ethanol with one rotor scanned and one without a result"""
         record = self.record(self.searched_species('ethanol', 'CCO', successes=(True, None)))
         self.assertIs(record['is_cyclic'], False)
-        self.assertEqual(record['internal_rotors'],
-                         {'searched': True, 'identified': 2, 'succeeded': 1, 'failed': 0, 'not_run': 1})
+        self.assertEqual(record['internal_rotors'], self.searched(2, 0, 1, 0, 1))
         self.assert_counts_match_statmech(record)
 
     def test_rotors_all_failed(self):
         """Ethanol with both rotors rejected"""
         record = self.record(self.searched_species('ethanol', 'CCO', successes=(False, False)))
-        self.assertEqual(record['internal_rotors'],
-                         {'searched': True, 'identified': 2, 'succeeded': 0, 'failed': 2, 'not_run': 0})
+        self.assertEqual(record['internal_rotors'], self.searched(2, 0, 0, 2, 0))
         self.assert_counts_match_statmech(record)
 
     def test_rotors_found_and_none_run(self):
         """Ethanol whose rotors were found and never scanned"""
         record = self.record(self.searched_species('ethanol', 'CCO'))
-        self.assertEqual(record['internal_rotors'],
-                         {'searched': True, 'identified': 2, 'succeeded': 0, 'failed': 0, 'not_run': 2})
+        self.assertEqual(record['internal_rotors'], self.searched(2, 0, 0, 0, 2))
         self.assert_counts_match_statmech(record)
 
     def test_a_multi_dimensional_rotor_counts_as_one(self):
@@ -3206,42 +3261,176 @@ class TestRingAndRotorKeys(unittest.TestCase):
         self.assertEqual(spc.rotors_dict[0]['dimensions'], 2)
         spc.rotors_dict[0]['success'] = True
         record = self.record(spc)
-        self.assertEqual(record['internal_rotors'],
-                         {'searched': True, 'identified': 1, 'succeeded': 1, 'failed': 0, 'not_run': 0})
+        self.assertEqual(record['internal_rotors'], self.searched(1, 0, 1, 0, 0))
         self.assertEqual([torsion['dimension'] for torsion in record['statmech']['torsions']], [2])
+        self.assertEqual([torsion['delocalised'] for torsion in record['statmech']['torsions']], [False])
 
     def test_a_ring_and_no_rotor(self):
         """Benzene: a ring, searched, no rotor found"""
         record = self.record(self.searched_species('benzene', 'c1ccccc1'))
         self.assertIs(record['is_cyclic'], True)
-        self.assertEqual(record['internal_rotors'],
-                         {'searched': True, 'identified': 0, 'succeeded': 0, 'failed': 0, 'not_run': 0})
+        self.assertEqual(record['internal_rotors'], self.searched(0, 0, 0, 0, 0))
         self.assert_counts_match_statmech(record)
 
     def test_a_ring_and_rotors(self):
         """Toluene: a ring and its methyl rotor"""
         record = self.record(self.searched_species('toluene', 'Cc1ccccc1', successes=(True,)))
         self.assertIs(record['is_cyclic'], True)
-        self.assertEqual(record['internal_rotors'],
-                         {'searched': True, 'identified': 1, 'succeeded': 1, 'failed': 0, 'not_run': 0})
+        self.assertEqual(record['internal_rotors'], self.searched(1, 0, 1, 0, 0))
         self.assert_counts_match_statmech(record)
+
+    def test_atoms_and_rotor_free_species_are_searched(self):
+        """H, OH, H2O and CH4: searched with no rotor, whether or not determine_rotors() ran, and after a restore"""
+        for label, smiles in (('H', '[H]'), ('OH', '[OH]'), ('H2O', 'O'), ('CH4', 'C')):
+            for searched in (True, False):
+                with self.subTest(label=label, determine_rotors=searched):
+                    spc = ARCSpecies(label=label, smiles=smiles)
+                    if searched:
+                        spc.determine_rotors()
+                    restored = ARCSpecies(species_dict=spc.as_dict())
+                    for species in (spc, restored):
+                        record = self.record(species, converged=label != 'H')
+                        self.assertEqual(record['internal_rotors'], self.searched(0, 0, 0, 0, 0))
+
+    def test_a_species_restored_from_a_restart_dict_states_the_search_of_its_graph(self):
+        """CH4 and ethanol restored from restart dicts with an empty or no rotors_dict state the search of a graph"""
+        methane = ARCSpecies(label='CH4', smiles='C')
+        methane.determine_rotors()
+        without_rotors_dict = {key: value for key, value in methane.as_dict().items() if key != 'rotors_dict'}
+        for old in (methane.as_dict(), without_rotors_dict):
+            with self.subTest(keys=sorted(old)):
+                self.assertEqual(self.record(ARCSpecies(species_dict=old))['internal_rotors'],
+                                 self.searched(0, 0, 0, 0, 0))
+        old = ARCSpecies(label='ethanol', smiles='CCO').as_dict()
+        self.assertEqual(self.record(ARCSpecies(species_dict=old))['internal_rotors'], self.searched(2, 0))
+
+    def test_a_species_whose_rotors_were_never_determined_states_the_search_of_its_graph(self):
+        """Ethanol without determine_rotors(): the rotors are counted, their scan outcomes are null"""
+        record = self.record(ARCSpecies(label='ethanol', smiles='CCO'))
+        self.assertIs(record['is_cyclic'], False)
+        self.assertEqual(record['internal_rotors'], self.searched(2, 0))
+        self.assertEqual(record['statmech']['unresolved_torsions'], [])
+
+    def test_a_species_marked_to_skip_rotor_scans_states_the_search_of_its_graph(self):
+        """A None rotors_dict skips the scans, not the search"""
+        spc = ARCSpecies(label='ethanol', smiles='CCO')
+        spc.rotors_dict = None
+        spc.determine_rotors()
+        self.assertIsNone(spc.rotors_dict)
+        record = self.record(spc)
+        self.assertEqual(record['internal_rotors'], self.searched(2, 0))
+        self.assertIsNone(spc.rotors_dict)
+        rotor_free = ARCSpecies(label='H2O', smiles='O')
+        rotor_free.rotors_dict = None
+        self.assertEqual(self.record(rotor_free)['internal_rotors'], self.searched(0, 0, 0, 0, 0))
+
+    def test_a_species_loaded_from_an_arkane_yaml_states_the_search_of_its_graph(self):
+        """N4H6 from an Arkane YAML file: no scans, three rotors on its graph"""
+        spc = ARCSpecies(yml_path=os.path.join(ARC_TESTING_PATH, 'yml_testing', 'N4H6.yml'))
+        self.assertIsNotNone(spc.mol)
+        record = self.record(spc)
+        self.assertIs(record['statmech']['rotor_scans_enabled'], False)
+        self.assertEqual(record['internal_rotors'], self.searched(3, 0))
+
+    def test_an_irc_endpoint_states_the_search_of_its_graph(self):
+        """An IRC endpoint built as the Scheduler builds it: no scans, the rotors of the graph perceived from it"""
+        xyz = ARCSpecies(label='ethanol', smiles='CCO').get_xyz()
+        spc = ARCSpecies(label='IRC_TS0_1', xyz=xyz, irc_label='TS0', compute_thermo=False, multiplicity=1, charge=0)
+        record = self.record(spc)
+        self.assertIs(record['statmech']['rotor_scans_enabled'], False)
+        self.assertEqual(record['internal_rotors'], self.searched(2, 0))
+
+    def test_rotors_on_a_bond_that_is_double_in_another_resonance_structure_are_delocalised(self):
+        """Allyl and benzyl rotors are delocalised; the ethane and 1,3-butadiene ones are not"""
+        for label, smiles, delocalised in (('allyl', '[CH2]C=C', 1), ('benzyl', '[CH2]c1ccccc1', 1),
+                                           ('ethane', 'CC', 0), ('butadiene', 'C=CC=C', 0)):
+            with self.subTest(label=label):
+                record = self.record(self.searched_species(label, smiles, successes=(True,)))
+                self.assertEqual(record['internal_rotors'], self.searched(1, delocalised, 1, 0, 0))
+                self.assertEqual([torsion['delocalised'] for torsion in record['statmech']['torsions']],
+                                 [bool(delocalised)])
+
+    def test_each_statmech_list_marks_its_delocalised_rotors(self):
+        """Pent-2-enyl: the two rotors of its allylic system are delocalised, the two of its ethyl group are not"""
+        record = self.record(self.searched_species('pentenyl', '[CH2]C=CCC', successes=(True, False, None, None)))
+        self.assertEqual(record['internal_rotors'], self.searched(4, 2, 1, 1, 2))
+        self.assertEqual(self.delocalised_marks(record), {(1, 2): True, (3, 4): False, (4, 5): False, (2, 3): True})
+
+    def test_a_delocalised_rotor_is_marked_in_each_statmech_list(self):
+        """Pent-2-enyl with a delocalised rotor rejected, one unresolved and the ethyl rotors treated"""
+        record = self.record(self.searched_species('pentenyl', '[CH2]C=CCC', successes=(False, True, True, None)))
+        self.assertEqual(record['internal_rotors'], self.searched(4, 2, 2, 1, 1))
+        statmech = record['statmech']
+        self.assertEqual([(entry['pivot_atoms'], entry['delocalised']) for entry in statmech['rejected_torsions']],
+                         [([1, 2], True)])
+        self.assertEqual([(entry['pivot_atoms'], entry['delocalised']) for entry in statmech['unresolved_torsions']],
+                         [([2, 3], True)])
+        self.assertEqual([(entry['pivot_atoms'], entry['delocalised']) for entry in statmech['torsions']],
+                         [([3, 4], False), ([4, 5], False)])
+        self.assert_counts_match_statmech(record)
+
+    def test_an_ion_states_no_delocalisation(self):
+        """The allyl cation, the benzyl anion and the acetaldehyde enolate; the glycine zwitterion is neutral"""
+        for label, smiles in (('allyl_cation', '[CH2+]C=C'), ('benzyl_anion', '[CH2-]c1ccccc1'),
+                              ('acetaldehyde_enolate', '[CH2-]C=O')):
+            with self.subTest(label=label):
+                record = self.record(self.searched_species(label, smiles, successes=(True,)))
+                self.assertEqual(record['internal_rotors'], self.searched(1, None, 1, 0, 0))
+                self.assertEqual(self.delocalised_marks(record), {(1, 2): None})
+        record = self.record(self.searched_species('glycine_zwitterion', '[NH3+]CC(=O)[O-]', successes=(True, False)))
+        self.assertEqual(record['charge'], 0)
+        self.assertEqual(record['internal_rotors'], self.searched(2, 0, 1, 1, 0))
+        self.assertEqual(self.delocalised_marks(record), {(1, 2): False, (2, 3): False})
+
+    def test_the_resonance_structures_are_generated_once_per_species(self):
+        """One generation serves the record and its three statmech lists"""
+        spc = self.searched_species('pentenyl', '[CH2]C=CCC', successes=(False, True, True, None))
+        with patch('arc.species.species.generate_resonance_structures_safely',
+                   wraps=generate_resonance_structures_safely) as generate:
+            record = self.record(spc)
+        self.assertEqual(generate.call_count, 1)
+        self.assertEqual(record['internal_rotors']['delocalised'], 2)
+
+    def test_a_failing_resonance_generation_states_an_unknown_delocalisation(self):
+        """An error while generating the resonance structures is logged, and the record is still written"""
+        spc = self.searched_species('allyl', '[CH2]C=C', successes=(None,))
+        with patch('arc.species.species.generate_resonance_structures_safely', side_effect=KeyError('atom')):
+            with self.assertLogs('arc', level='WARNING') as logs:
+                record = self.record(spc)
+        self.assertEqual(record['internal_rotors'], self.searched(1, None, 0, 0, 1))
+        self.assertEqual(self.delocalised_marks(record), {(1, 2): None})
+        self.assertIn('Could not generate the resonance structures of allyl', '\n'.join(logs.output))
+
+    def test_a_rotor_free_ion_states_no_delocalisation(self):
+        """Hydroxide and ammonium have no rotor, and no delocalised count; water and methane state 0"""
+        for label, smiles, delocalised in (('hydroxide', '[OH-]', None), ('ammonium', '[NH4+]', None),
+                                           ('water', 'O', 0), ('methane', 'C', 0)):
+            with self.subTest(label=label):
+                record = self.record(self.searched_species(label, smiles))
+                self.assertEqual(record['internal_rotors'], self.searched(0, delocalised, 0, 0, 0))
+
+    def test_a_memory_error_while_generating_the_resonance_structures_propagates(self):
+        """Only a MemoryError is not turned into an unknown delocalisation"""
+        spc = self.searched_species('allyl', '[CH2]C=C', successes=(None,))
+        with patch('arc.species.species.generate_resonance_structures_safely', side_effect=MemoryError()):
+            with self.assertRaises(MemoryError):
+                self.record(spc)
+
+    def test_a_species_whose_rotors_were_not_determined_counts_its_delocalised_rotors(self):
+        """Allyl marked to skip rotor scans"""
+        spc = ARCSpecies(label='allyl', smiles='[CH2]C=C')
+        spc.rotors_dict = None
+        self.assertEqual(self.record(spc)['internal_rotors'], self.searched(1, 1))
 
     def test_a_monoatomic_species(self):
         """Argon: searched, no rotor, no statmech block"""
         record = self.record(self.searched_species('Ar', '[Ar]'))
         self.assertIs(record['is_cyclic'], False)
-        self.assertEqual(record['internal_rotors'],
-                         {'searched': True, 'identified': 0, 'succeeded': 0, 'failed': 0, 'not_run': 0})
+        self.assertEqual(record['internal_rotors'], self.searched(0, 0, 0, 0, 0))
         self.assertIsNone(record['statmech'])
 
-    def test_a_species_whose_rotor_search_did_not_run(self):
-        """Ethanol never searched: searched is false and every count is null, not 0"""
-        record = self.record(ARCSpecies(label='ethanol', smiles='CCO'))
-        self.assertIs(record['is_cyclic'], False)
-        self.assertEqual(record['internal_rotors'], self.NOT_SEARCHED)
-
     def test_a_species_without_a_graph(self):
-        """No 2D graph: is_cyclic is null and the search could not run"""
+        """No 2D graph: is_cyclic is null and nothing is searched"""
         spc = ARCSpecies(label='ethanol', smiles='CCO')
         spc.mol, spc.mol_list = None, None
         with self.assertLogs('arc', level='ERROR'):
@@ -3250,28 +3439,33 @@ class TestRingAndRotorKeys(unittest.TestCase):
         self.assertIsNone(record['is_cyclic'])
         self.assertEqual(record['internal_rotors'], self.NOT_SEARCHED)
 
-    def test_a_species_from_a_restart_dict_without_the_record(self):
-        """A species from a restart dict that predates the record and holds no rotor is not searched"""
-        old = ARCSpecies(label='ethanol', smiles='CCO').as_dict()
-        del old['rotor_search_ran']
-        record = self.record(ARCSpecies(species_dict=old))
-        self.assertIs(record['is_cyclic'], False)
-        self.assertEqual(record['internal_rotors'], self.NOT_SEARCHED)
-
     def test_an_unconverged_species_states_its_search(self):
         """The keys do not depend on convergence"""
         record = self.record(self.searched_species('ethanol', 'CCO', successes=(False,)), converged=False)
         self.assertIsNone(record['statmech'])
-        self.assertEqual(record['internal_rotors'],
-                         {'searched': True, 'identified': 2, 'succeeded': 0, 'failed': 1, 'not_run': 1})
+        self.assertEqual(record['internal_rotors'], self.searched(2, 0, 0, 1, 1))
 
-    def test_a_transition_state_record_has_neither_key(self):
-        """The keys are on species records only"""
+    def ts_record(self, ts: ARCSpecies) -> dict:
+        """The TS record the writer builds for ``ts``, unconverged."""
+        return _spc_to_dict(ts, {ts.label: {'convergence': False, 'paths': {}, 'job_types': {}}},
+                            self.project_directory)
+
+    def test_a_transition_state_with_a_perceived_graph_is_not_searched(self):
+        """A TS has no ring flag, and states no search, whether or not its rotors were determined"""
         ts = ARCSpecies(label='TS0', is_ts=True, xyz=ARCSpecies(label='x', smiles='CCO').get_xyz())
-        record = _spc_to_dict(ts, {'TS0': {'convergence': False, 'paths': {}, 'job_types': {}}},
-                              self.project_directory)
+        self.assertIsNotNone(ts.mol)
+        record = self.ts_record(ts)
         self.assertNotIn('is_cyclic', record)
-        self.assertNotIn('internal_rotors', record)
+        self.assertEqual(record['internal_rotors'], self.NOT_SEARCHED)
+        ts.determine_rotors()
+        self.assertEqual(len(ts.rotors_dict), 2)
+        self.assertEqual(self.ts_record(ts)['internal_rotors'], self.NOT_SEARCHED)
+
+    def test_a_transition_state_without_a_graph_is_not_searched(self):
+        """A TS ARC holds no 2D graph of"""
+        ts = ARCSpecies(label='TS0', is_ts=True)
+        self.assertIsNone(ts.mol)
+        self.assertEqual(self.ts_record(ts)['internal_rotors'], self.NOT_SEARCHED)
 
 
 class TestIrcAndCompositeEssPrograms(unittest.TestCase):

@@ -149,8 +149,7 @@ class TestARC(unittest.TestCase):
                                               'multiplicity': 1,
                                               'props': {}},
                                       'multiplicity': 1,
-                                      'number_of_rotors': 0,
-                                      'rotor_search_ran': False}],
+                                      'number_of_rotors': 0}],
                          'ts_adapters': ['heuristics', 'linear', 'AutoTST', 'GCN', 'xtb_gsm', 'orca_neb']}
         # import pprint  # left intentionally for debugging
         # print(pprint.pprint(restart_dict))

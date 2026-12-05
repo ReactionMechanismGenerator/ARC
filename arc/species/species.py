@@ -272,9 +272,6 @@ class ARCSpecies(object):
         is_ts (bool):  Whether the species represents a transition state. `True` if it does.
         number_of_rotors (int): The number of potential rotors to scan.
         rotors_dict (dict): A dictionary of rotors. structure given below.
-        rotor_search_ran (bool): Whether :meth:`determine_rotors` searched a 2D graph of this species for rotors,
-                                 so that ``rotors_dict`` holds that search's result. Restored from a species dict
-                                 without it as whether the dict holds rotors.
         conformers (list): A list of selected conformers XYZs (dict format).
         conformer_energies (list): One absolute energy per conformer, in lockstep with ``conformers``. The unit is
                                    kcal/mol for a force-field energy and kJ/mol for a parsed electronic energy;
@@ -566,7 +563,6 @@ class ARCSpecies(object):
             self.final_xyz = None
             self.number_of_rotors = 0
             self.rotors_dict = dict()
-            self.rotor_search_ran = False
             self.tsg_spawned = False
             regen_mol = True
             if bond_corrections is None:
@@ -878,7 +874,6 @@ class ARCSpecies(object):
         if not self.include_in_thermo_lib:
             species_dict['include_in_thermo_lib'] = self.include_in_thermo_lib
         species_dict['number_of_rotors'] = self.number_of_rotors
-        species_dict['rotor_search_ran'] = self.rotor_search_ran
         if self.external_symmetry is not None and 'external_symmetry' not in self.statmech_derived:
             species_dict['external_symmetry'] = self.external_symmetry
         if self.adjlist:
@@ -1242,10 +1237,6 @@ class ARCSpecies(object):
                                     self.rotors_dict[index][key][dihedrals][directed_scan_key] = directed_scan_val
                     else:
                         self.rotors_dict[index][key] = val
-        if 'rotor_search_ran' in species_dict:
-            self.rotor_search_ran = bool(species_dict['rotor_search_ran'])
-        else:
-            self.rotor_search_ran = bool(self.rotors_dict)
 
     def from_yml_file(self, label: str = None) -> bool:
         """
@@ -1328,6 +1319,48 @@ class ARCSpecies(object):
             success = order_atoms_in_mol_list(ref_mol=self.mol.copy(deep=True), mol_list=self.mol_list)
             if not success:
                 self.mol_list = [self.mol]
+
+    def has_net_charge(self) -> bool:
+        """
+        Determine whether the species has a nonzero net charge, by its ``charge`` or by its 2D graph.
+
+        Returns:
+            bool: Whether ``charge`` or the net charge of ``self.mol`` is nonzero.
+        """
+        return bool(self.charge) or self.mol is not None and bool(self.mol.get_net_charge())
+
+    def get_resonance_multiple_bonds(self) -> set[tuple[int, int]] | None:
+        """
+        Get the bonds of the 2D graph whose order exceeds 1 in at least one resonance structure of the species.
+
+        The resonance structures are generated from ``self.mol`` as :meth:`set_mol_list` generates them, except that
+        structures isomorphic to another one are kept.
+
+        Returns:
+            set[tuple[int, int]] | None: The bonds as pairs of 1-indexed atom indices of ``self.mol``, the lower index
+                first. ``None`` for a TS, for a species without a 2D graph, for a species whose ``charge`` or graph
+                has a nonzero net charge, and when the resonance structures cannot be generated or do not keep the
+                atom order of ``self.mol``.
+        """
+        if self.is_ts or self.mol is None or self.has_net_charge():
+            return None
+        mol_copy = self.mol.copy(deep=True)
+        mol_copy.reactive = True
+        structures = generate_resonance_structures_safely(mol_copy, keep_isomorphic=True, save_order=True)
+        if not structures:
+            return None
+        ids_valid = mol_copy.atom_ids_valid()
+        multiple_bonds = set()
+        for structure in structures:
+            if [atom.element.symbol for atom in structure.atoms] != [atom.element.symbol for atom in mol_copy.atoms] \
+                    or ids_valid and [atom.id for atom in structure.atoms] != [atom.id for atom in mol_copy.atoms]:
+                return None
+            index_by_atom = {atom: index for index, atom in enumerate(structure.atoms, start=1)}
+            for atom, index in index_by_atom.items():
+                for neighbor, bond in atom.bonds.items():
+                    if index < index_by_atom[neighbor] and bond.order > 1:
+                        multiple_bonds.add((index, index_by_atom[neighbor]))
+        return multiple_bonds
 
     def is_monoatomic(self) -> bool | None:
         """
@@ -1614,34 +1647,44 @@ class ARCSpecies(object):
             xyz = xyz_to_str(xyz)
         return xyz
 
+    def search_rotors(self) -> list[dict] | None:
+        """
+        Search the 2D graph for the rotors :meth:`determine_rotors` records, without recording them.
+
+        Every localized structure in ``self.mol_list`` (``self.mol`` when there is none) is searched, and each pivot
+        pair is kept once, with the rotor dictionary of the first structure it is found in.
+
+        Returns:
+            list[dict] | None: The rotor dictionaries, in the order found. ``None`` when there is no 2D graph.
+        """
+        mol_list = [mol for mol in self.mol_list or [self.mol] if mol is not None]
+        if not mol_list:
+            return None
+        rotors = list()
+        for mol in mol_list:
+            for new_rotor in conformers.find_internal_rotors(mol.copy(deep=True)):
+                if all(rotor['pivots'] != new_rotor['pivots'] for rotor in rotors):
+                    rotors.append(new_rotor)
+        return rotors
+
     def determine_rotors(self, verbose: bool = False) -> None:
         """
         Determine possible unique rotors in the species to be treated as hindered rotors,
         taking into account all localized structures.
         The resulting rotors are saved in a ``{'pivots': [1, 3], 'top': [3, 7], 'scan': [2, 1, 3, 7]}`` format
-        in ``self.rotors_dict``. Also updates ``self.number_of_rotors``, and sets ``self.rotor_search_ran``
-        when a 2D graph was searched, whether or not it has rotors.
+        in ``self.rotors_dict``. Also updates ``self.number_of_rotors``.
         """
         if self.rotors_dict != {}:
             # This species was marked to skip rotor scans (when ``rotors_dict`` is ``None``), or a rotors dictionary already exist.
             return
-        mol_list = self.mol_list or [self.mol]
-        if mol_list is None or not len(mol_list) or all([mol is None for mol in mol_list]):
+        rotors = self.search_rotors()
+        if rotors is None:
             if not self.is_ts:
                 logger.error(f'Could not determine rotors for {self.label} without a 2D graph structure')
         else:
-            self.rotor_search_ran = True
-            for mol in mol_list:
-                if mol is None:
-                    continue
-                rotors = conformers.find_internal_rotors(mol.copy(deep=True))
-                for new_rotor in rotors:
-                    for existing_rotor in self.rotors_dict.values():
-                        if existing_rotor['pivots'] == new_rotor['pivots']:
-                            break
-                    else:
-                        self.rotors_dict[self.number_of_rotors] = new_rotor
-                        self.number_of_rotors += 1
+            for rotor in rotors:
+                self.rotors_dict[self.number_of_rotors] = rotor
+                self.number_of_rotors += 1
         if verbose:
             if self.number_of_rotors == 1:
                 logger.info(f'\nFound one possible rotor for {self.label}')

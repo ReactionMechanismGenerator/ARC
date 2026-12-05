@@ -10,13 +10,14 @@ file will not exist rather than be partially written.
 """
 
 import datetime
+import functools
 import glob
 import json
 import math
 import os
 import re
 import tempfile
-from typing import Any, NamedTuple
+from typing import Any, Callable, NamedTuple
 import uuid
 
 import yaml
@@ -3216,7 +3217,8 @@ def _spc_to_dict(spc, output_dict: dict, project_directory: str,
         d['irc_endpoint_of'] = endpoint_of
         d['irc_endpoint_direction'] = direction if endpoint_of and direction in ('forward', 'reverse') else None
         d['is_cyclic'] = _get_is_cyclic(spc)
-        d['internal_rotors'] = _get_internal_rotors(spc)
+    multiple_bonds = _resonance_multiple_bonds_once(spc)
+    d['internal_rotors'] = _get_internal_rotors(spc, multiple_bonds=multiple_bonds)
 
     if spc.is_ts:
         d['chosen_ts_method'] = getattr(spc, 'chosen_ts_method', None)
@@ -3316,6 +3318,7 @@ def _spc_to_dict(spc, output_dict: dict, project_directory: str,
             spc, project_directory, point_group=pg,
             scan_keys={entry['key'] for entry in rotor_scans},
             rotors_requested=rotors_requested,
+            multiple_bonds=multiple_bonds,
         )
     else:
         d['statmech'] = None
@@ -3648,11 +3651,12 @@ def _statmech_to_dict(spc,
                       point_group: str | None = None,
                       scan_keys: set[str] | None = None,
                       rotors_requested: bool | None = None,
+                      multiple_bonds: Callable[[], set[tuple[int, int]] | None] | None = None,
                       ) -> dict:
     """Build the statmech sub-section for a non-monoatomic converged species/TS.
 
-    ``scan_keys`` is forwarded unchanged to :func:`_get_torsions`, and
-    ``rotors_requested`` to :func:`_get_rotor_scans_enabled`.
+    ``scan_keys`` is forwarded unchanged to :func:`_get_torsions`, ``rotors_requested`` to
+    :func:`_get_rotor_scans_enabled`, and ``multiple_bonds`` to the three torsion list builders.
     """
     # Use the cached private attribute to avoid triggering a geometry re-read
     is_linear = spc._is_linear
@@ -3681,9 +3685,9 @@ def _statmech_to_dict(spc,
         'rigid_rotor_kind': rotor_kind,
         'harmonic_frequencies_cm1': [float(f) for f in freqs] if freqs is not None else None,
         'rotor_scans_enabled': _get_rotor_scans_enabled(spc, rotors_requested),
-        'torsions': _get_torsions(spc, project_directory, scan_keys=scan_keys),
-        'rejected_torsions': _get_rejected_torsions(spc, project_directory),
-        'unresolved_torsions': _get_unresolved_torsions(spc, project_directory),
+        'torsions': _get_torsions(spc, project_directory, scan_keys=scan_keys, multiple_bonds=multiple_bonds),
+        'rejected_torsions': _get_rejected_torsions(spc, project_directory, multiple_bonds=multiple_bonds),
+        'unresolved_torsions': _get_unresolved_torsions(spc, project_directory, multiple_bonds=multiple_bonds),
     }
 
 
@@ -3732,26 +3736,89 @@ def _get_is_cyclic(spc) -> bool | None:
     return bool(spc.mol.is_cyclic()) if spc.mol is not None else None
 
 
-def _get_internal_rotors(spc) -> dict:
-    """Build the ``internal_rotors`` record of a species from its rotor search.
-
-    ``searched`` is ``spc.rotor_search_ran``: ``True`` when ARC's rotor search ran over the species' 2D graph, and
-    ``False`` otherwise, in which case every count is ``None``. ``identified`` is the number of ``rotors_dict``
-    entries, a multi-dimensional rotor counting as one. ``succeeded``, ``failed`` and ``not_run`` are the numbers
-    of rotors :func:`_get_torsions`, :func:`_get_rejected_torsions` and :func:`_get_unresolved_torsions` are built
-    from.
+def _resonance_multiple_bonds_once(spc) -> Callable[[], set[tuple[int, int]] | None]:
     """
-    if getattr(spc, 'rotor_search_ran', False) is not True:
-        return {'searched': False, 'identified': None, 'succeeded': None, 'failed': None, 'not_run': None}
+    Get a callable returning :func:`_get_resonance_multiple_bonds` of ``spc``, which generates the resonance
+    structures on its first call and returns the same result on every later call.
+    """
+    return functools.cache(lambda: _get_resonance_multiple_bonds(spc))
+
+
+def _get_resonance_multiple_bonds(spc) -> set[tuple[int, int]] | None:
+    """
+    Get :meth:`ARCSpecies.get_resonance_multiple_bonds` of ``spc``. When generating the resonance structures raises
+    an exception other than ``MemoryError``, a warning is logged and ``None`` is returned; a ``MemoryError`` is
+    raised.
+    """
+    try:
+        return spc.get_resonance_multiple_bonds()
+    except MemoryError:
+        raise
+    except Exception as e:
+        logger.warning(f'Could not generate the resonance structures of {spc.label} ({type(e).__name__}: {e}); '
+                       f'the delocalisation of its rotors is reported as unknown.')
+        return None
+
+
+def _get_internal_rotors(spc, multiple_bonds: Callable[[], set[tuple[int, int]] | None] | None = None) -> dict:
+    """Build the ``internal_rotors`` record of a species or TS from the rotor search over its 2D graph.
+
+    ``searched`` is ``True`` for a species of which ARC holds a 2D graph (``spc.mol`` or ``spc.mol_list``), and
+    ``False`` for a TS and for a species without one, in which case every count is ``None``. The rotors counted are
+    the ``rotors_dict`` entries when it holds any, a multi-dimensional rotor counting as one, and otherwise the
+    rotors :meth:`ARCSpecies.search_rotors` finds on the graph, whether or not rotor scans run for the species.
+    ``identified`` is their number and ``delocalised`` the number of them :func:`_is_delocalised_rotor` marks
+    ``True``, ``None`` when it marks any of them ``None`` and for a species with a nonzero net charge, with or
+    without rotors. ``succeeded``, ``failed`` and ``not_run`` are the numbers
+    of rotors :func:`_get_torsions`, :func:`_get_rejected_torsions` and :func:`_get_unresolved_torsions` are built
+    from, and are ``None`` when the rotors counted are not in ``rotors_dict``.
+
+    Args:
+        spc: The species or TS.
+        multiple_bonds (Callable, optional): A callable from :func:`_resonance_multiple_bonds_once` for ``spc``.
+            One is made when it is not given.
+    """
+    if spc.is_ts or spc.mol is None and not spc.mol_list:
+        return {'searched': False, 'identified': None, 'delocalised': None, 'succeeded': None, 'failed': None,
+                'not_run': None}
+    rotors = list(spc.rotors_dict.values()) if spc.rotors_dict else spc.search_rotors()
+    bonds = (multiple_bonds or _resonance_multiple_bonds_once(spc))() if rotors else None
+    marks = [_is_delocalised_rotor(rotor.get('pivots'), bonds) for rotor in rotors]
+    recorded = bool(spc.rotors_dict) or not rotors
     return {'searched': True,
-            'identified': len(getattr(spc, 'rotors_dict', None) or {}),
-            'succeeded': len(_rotors_with_success(spc, True)),
-            'failed': len(_rotors_with_success(spc, False)),
-            'not_run': len(_rotors_with_success(spc, None)),
+            'identified': len(rotors),
+            'delocalised': None if None in marks or spc.has_net_charge() else marks.count(True),
+            'succeeded': len(_rotors_with_success(spc, True)) if recorded else None,
+            'failed': len(_rotors_with_success(spc, False)) if recorded else None,
+            'not_run': len(_rotors_with_success(spc, None)) if recorded else None,
             }
 
 
-def _get_torsions(spc, project_directory: str, scan_keys: set[str] | None = None) -> list[dict]:
+def _is_delocalised_rotor(pivots, multiple_bonds: set[tuple[int, int]] | None) -> bool | None:
+    """Whether a rotor's pivot bond, or any pivot bond of a multi-dimensional rotor, is in ``multiple_bonds``.
+
+    Args:
+        pivots: The rotor's 1-indexed ``pivots``: a pair of atom indices, or a list of pairs.
+        multiple_bonds (set[tuple[int, int]] | None): The bonds :meth:`ARCSpecies.get_resonance_multiple_bonds`
+            returns for the species.
+
+    Returns:
+        bool | None: ``None`` when ``multiple_bonds`` is ``None`` or ``pivots`` is not a pair or a list of pairs of
+            atom indices.
+    """
+    if multiple_bonds is None or not isinstance(pivots, (list, tuple)) or not pivots:
+        return None
+    pairs = pivots if all(isinstance(pair, (list, tuple)) for pair in pivots) else [pivots]
+    if any(len(pair) != 2 or not all(isinstance(index, int) for index in pair) for pair in pairs):
+        return None
+    return any(tuple(sorted(pair)) in multiple_bonds for pair in pairs)
+
+
+def _get_torsions(spc,
+                  project_directory: str,
+                  scan_keys: set[str] | None = None,
+                  multiple_bonds: Callable[[], set[tuple[int, int]] | None] | None = None,
+                  ) -> list[dict]:
     """Build the torsions list from spc.rotors_dict.
 
     Each emitted torsion carries a ``source_scan_key`` (e.g.
@@ -3759,6 +3826,7 @@ def _get_torsions(spc, project_directory: str, scan_keys: set[str] | None = None
     record under that key, so a torsion can never reference a scan record that
     is absent from ``rotor_scans``. Rotors with no corresponding record get the
     field set to ``None`` rather than fabricating a key that points at no calc.
+    Each torsion's ``delocalised`` is :func:`_is_delocalised_rotor` of its pivots.
 
     Args:
         spc: The species whose ``rotors_dict`` is being rendered.
@@ -3767,6 +3835,9 @@ def _get_torsions(spc, project_directory: str, scan_keys: set[str] | None = None
             emitted for this species. When ``None`` the keys are derived here
             via the same builder, which costs an extra parse; callers that
             already built the records should pass them in.
+        multiple_bonds (Callable, optional): A callable from
+            :func:`_resonance_multiple_bonds_once` for ``spc``. One is made when
+            it is not given.
     """
     if not getattr(spc, 'rotors_dict', None):
         return []
@@ -3774,6 +3845,7 @@ def _get_torsions(spc, project_directory: str, scan_keys: set[str] | None = None
         scan_keys = {entry['key'] for entry in _build_rotor_scans(spc, project_directory)}
     torsions = []
     treated_rotors = _rotors_with_success(spc, True)
+    bonds = (multiple_bonds or _resonance_multiple_bonds_once(spc))() if treated_rotors else None
     rotor_modes = getattr(spc, 'arkane_rotor_modes', None)
     arkane_treatments = (
         [ARKANE_TORSION_TREATMENT_BY_MODE.get(mode) for mode in rotor_modes]
@@ -3793,6 +3865,7 @@ def _get_torsions(spc, project_directory: str, scan_keys: set[str] | None = None
             'dimension': dimension,
             'atom_indices': scan,
             'pivot_atoms': pivots,
+            'delocalised': _is_delocalised_rotor(pivots, bonds),
             'barrier_kj_mol': (_get_rotor_barrier(rotor, project_directory)
                                if dimension == 1 else None),
             'source_scan_key': scan_key,
@@ -3800,7 +3873,10 @@ def _get_torsions(spc, project_directory: str, scan_keys: set[str] | None = None
     return torsions
 
 
-def _get_rejected_torsions(spc, project_directory: str) -> list[dict]:
+def _get_rejected_torsions(spc,
+                           project_directory: str,
+                           multiple_bonds: Callable[[], set[tuple[int, int]] | None] | None = None,
+                           ) -> list[dict]:
     """Build the rejected-torsions list from spc.rotors_dict.
 
     ``_get_torsions`` above emits only rotors ARC actually treated
@@ -3873,13 +3949,20 @@ def _get_rejected_torsions(spc, project_directory: str) -> list[dict]:
     Args:
         spc: The species whose ``rotors_dict`` is being rendered.
         project_directory (str): The run's project directory.
+        multiple_bonds (Callable, optional): A callable from :func:`_resonance_multiple_bonds_once` for ``spc``. One
+            is made when it is not given.
     """
-    return [_untreated_torsion_entry(rotor_index, rotor, project_directory,
+    rejected_rotors = _rotors_with_success(spc, False)
+    bonds = (multiple_bonds or _resonance_multiple_bonds_once(spc))() if rejected_rotors else None
+    return [_untreated_torsion_entry(rotor_index, rotor, project_directory, bonds,
                                      invalidation_reason=rotor.get('invalidation_reason', ''))
-            for rotor_index, rotor in _rotors_with_success(spc, False)]
+            for rotor_index, rotor in rejected_rotors]
 
 
-def _get_unresolved_torsions(spc, project_directory: str) -> list[dict]:
+def _get_unresolved_torsions(spc,
+                             project_directory: str,
+                             multiple_bonds: Callable[[], set[tuple[int, int]] | None] | None = None,
+                             ) -> list[dict]:
     """Build the unresolved-torsions list from spc.rotors_dict.
 
     Emits every rotor whose ``success`` is ``None`` or absent: not yet
@@ -3903,10 +3986,14 @@ def _get_unresolved_torsions(spc, project_directory: str) -> list[dict]:
     Args:
         spc: The species whose ``rotors_dict`` is being rendered.
         project_directory (str): The run's project directory.
+        multiple_bonds (Callable, optional): A callable from :func:`_resonance_multiple_bonds_once` for ``spc``. One
+            is made when it is not given.
     """
-    return [_untreated_torsion_entry(rotor_index, rotor, project_directory,
+    unresolved_rotors = _rotors_with_success(spc, None)
+    bonds = (multiple_bonds or _resonance_multiple_bonds_once(spc))() if unresolved_rotors else None
+    return [_untreated_torsion_entry(rotor_index, rotor, project_directory, bonds,
                                      invalidation_reason=rotor.get('invalidation_reason') or None)
-            for rotor_index, rotor in _rotors_with_success(spc, None)]
+            for rotor_index, rotor in unresolved_rotors]
 
 
 def _rotors_with_success(spc, success: bool | None) -> list[tuple[int, dict]]:
@@ -3921,18 +4008,20 @@ def _rotors_with_success(spc, success: bool | None) -> list[tuple[int, dict]]:
 def _untreated_torsion_entry(rotor_index: int,
                              rotor: dict,
                              project_directory: str,
+                             multiple_bonds: set[tuple[int, int]] | None,
                              invalidation_reason: str | None = None,
                              ) -> dict:
     """Build a ``rejected_torsions`` or ``unresolved_torsions`` entry for one ``rotors_dict`` rotor.
 
     ``atom_indices`` is the rotor's 1-indexed ``scan`` dihedral and ``pivot_atoms`` its 1-indexed ``pivots``.
-    ``source_log`` is the rotor's scan log relative to ``project_directory`` when one exists on disk inside it,
-    and is omitted otherwise.
+    ``delocalised`` is :func:`_is_delocalised_rotor` of its pivots. ``source_log`` is the rotor's scan log relative
+    to ``project_directory`` when one exists on disk inside it, and is omitted otherwise.
 
     Args:
         rotor_index (int): The rotor's key in ``rotors_dict``.
         rotor (dict): The ``rotors_dict`` entry.
         project_directory (str): The run's project directory.
+        multiple_bonds (set[tuple[int, int]] | None): The species' bonds that are multiple in a resonance structure.
         invalidation_reason (str, optional): Emitted as ``invalidation_reason`` unless ``None``.
     """
     entry: dict[str, Any] = {'rotor_index': rotor_index}
@@ -3940,6 +4029,7 @@ def _untreated_torsion_entry(rotor_index: int,
         entry['invalidation_reason'] = invalidation_reason
     entry['atom_indices'] = rotor.get('scan')
     entry['pivot_atoms'] = rotor.get('pivots')
+    entry['delocalised'] = _is_delocalised_rotor(entry['pivot_atoms'], multiple_bonds)
     entry['dimension'] = int(rotor.get('dimensions', 1) or 1)
     source_log = _make_rel_path(_resolve_scan_path(rotor, project_directory), project_directory)
     if source_log is not None:

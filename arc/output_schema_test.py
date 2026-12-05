@@ -329,6 +329,9 @@ OPEN_RECORD_ALLOWLIST = {
     '#/$defs/species_record/properties/levels':
         'A refinement of common_species_fields.levels that pins irc to null on a non-TS record; the '
         'levels object itself is closed where it is declared.',
+    '#/$defs/ts_record/properties/internal_rotors':
+        'A refinement of common_species_fields.internal_rotors that pins searched to false on a TS record; '
+        'the internal_rotors object itself is closed where it is declared.',
     '#/$defs/common_species_fields':
         'A base composed into species_record and ts_record through allOf. Closing it here would '
         'reject the TS-only fields on a ts_record; the two composed records each declare '
@@ -594,7 +597,7 @@ class TestRichDocumentValidates(SchemaAssertionMixin, unittest.TestCase):
         self.assertTrue(species['statmech']['torsions'])
         self.assertEqual(species['statmech']['rejected_torsions'], [
             {'rotor_index': 2, 'invalidation_reason': 'rotor set too many (5) times',
-             'atom_indices': [3, 4, 5, 6], 'pivot_atoms': [4, 5], 'dimension': 1},
+             'atom_indices': [3, 4, 5, 6], 'pivot_atoms': [4, 5], 'delocalised': False, 'dimension': 1},
         ])
         self.assertTrue(species['thermo']['thermo_points'])
         self.assertIsNotNone(species['thermo']['nasa_low'])
@@ -1024,7 +1027,6 @@ class TestRotorReportingValidates(SchemaAssertionMixin, unittest.TestCase):
         }
         ts.rotors_dict = {0: {'success': None, 'scan': [1, 2, 3, 4], 'pivots': [2, 3], 'scan_path': '',
                               'dimensions': 1, 'invalidation_reason': ''}}
-        spc.rotor_search_ran = True
         no_scans.rotors_dict = None
         return {species.label: species for species in (spc, ts, irc_endpoint, no_scans)}
 
@@ -1053,14 +1055,15 @@ class TestRotorReportingValidates(SchemaAssertionMixin, unittest.TestCase):
         self.assertEqual([entry['rotor_index'] for entry in statmech['rejected_torsions']], [1])
         self.assertEqual(statmech['unresolved_torsions'], [
             {'rotor_index': 2, 'invalidation_reason': 'Rotor scan is not smooth. ', 'atom_indices': [3, 4, 5, 6],
-             'pivot_atoms': [4, 5], 'dimension': 1}])
+             'pivot_atoms': [4, 5], 'delocalised': False, 'dimension': 1}])
 
     def test_the_ts_states_its_unresolved_rotor(self):
         statmech = self.statmech_by_label(self.build(rotors_requested=True))['TS0']
         self.assertIs(statmech['rotor_scans_enabled'], True)
         self.assertEqual(statmech['torsions'], [])
         self.assertEqual(statmech['unresolved_torsions'], [
-            {'rotor_index': 0, 'atom_indices': [1, 2, 3, 4], 'pivot_atoms': [2, 3], 'dimension': 1}])
+            {'rotor_index': 0, 'atom_indices': [1, 2, 3, 4], 'pivot_atoms': [2, 3], 'delocalised': None,
+             'dimension': 1}])
 
     def test_rotor_scans_enabled_follows_the_run_and_the_species(self):
         expected = {True: {'threeStates': True, 'TS0': True, 'IRC_TS0_1': False, 'fragment': False},
@@ -1094,12 +1097,16 @@ class TestRotorReportingValidates(SchemaAssertionMixin, unittest.TestCase):
         self.assert_valid(document)
 
     def test_internal_rotors_counts_the_rotors_the_statmech_lists_hold(self):
-        """The counts of a searched species are the lengths of its statmech rotor lists."""
+        """
+        The counts of a species with rotors are the lengths of its statmech rotor lists. An IRC endpoint and a species
+        marked to skip rotor scans state the rotors of their graph, with no scan counts. A TS states no search.
+        """
         document = self.build(rotors_requested=True)
-        records = {record['label']: record for record in document['species']}
+        records = {record['label']: record for record in document['species'] + document['transition_states']}
         rotors = records['threeStates']['internal_rotors']
         statmech = records['threeStates']['statmech']
-        self.assertEqual(rotors, {'searched': True, 'identified': 3, 'succeeded': 1, 'failed': 1, 'not_run': 1})
+        self.assertEqual(rotors, {'searched': True, 'identified': 3, 'delocalised': 0, 'succeeded': 1, 'failed': 1,
+                                  'not_run': 1})
         self.assertEqual(rotors['succeeded'], len(statmech['torsions']))
         self.assertEqual(rotors['failed'], len(statmech['rejected_torsions']))
         self.assertEqual(rotors['not_run'], len(statmech['unresolved_torsions']))
@@ -1107,16 +1114,70 @@ class TestRotorReportingValidates(SchemaAssertionMixin, unittest.TestCase):
         for label in ('IRC_TS0_1', 'fragment'):
             with self.subTest(label=label):
                 self.assertEqual(records[label]['internal_rotors'],
-                                 {'searched': False, 'identified': None, 'succeeded': None, 'failed': None,
-                                  'not_run': None})
-        for key in ('is_cyclic', 'internal_rotors'):
-            self.assertNotIn(key, document['transition_states'][0])
+                                 {'searched': True, 'identified': 2, 'delocalised': 0, 'succeeded': None,
+                                  'failed': None, 'not_run': None})
+                self.assertEqual(records[label]['statmech']['unresolved_torsions'], [])
+        self.assertEqual(records['TS0']['internal_rotors'],
+                         {'searched': False, 'identified': None, 'delocalised': None, 'succeeded': None, 'failed': None,
+                          'not_run': None})
+        self.assertNotIn('is_cyclic', records['TS0'])
+
+
+class TestIonsValidate(SchemaAssertionMixin, unittest.TestCase):
+    """The records the real writer emits for ions, with and without rotors, and for a zwitterion."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.schema = load_output_schema()
+        cls.validator = Draft202012Validator(cls.schema)
+        cls.tmp_dir = tempfile.mkdtemp()
+        cls.addClassCleanup(shutil.rmtree, cls.tmp_dir, ignore_errors=True)
+
+    def build(self, smiles_by_label: dict) -> dict:
+        """The document of a run of converged species built from ``smiles_by_label``."""
+        species_dict = dict()
+        for label, smiles in smiles_by_label.items():
+            spc = ARCSpecies(label=label, smiles=smiles)
+            spc.determine_rotors()
+            spc.initial_xyz = spc.get_xyz()
+            spc.final_xyz = spc.get_xyz()
+            spc.e_elect = -105236.6
+            spc.e0 = -105136.6
+            spc.freqs = [1300.0, 1500.0]
+            spc.optical_isomers = 1
+            spc.external_symmetry = 1
+            spc._is_linear = False
+            species_dict[label] = spc
+        output_dict = {label: {'convergence': True, 'paths': {}, 'job_types': {'opt': True}}
+                       for label in species_dict}
+        return build_output_document(project_directory=self.tmp_dir, species_dict=species_dict,
+                                     output_dict=output_dict, rotors_requested=True)
+
+    def test_every_ion_states_a_null_delocalised_count_and_validates(self):
+        """Rotor-free ions and an ion with a rotor state a null count; the zwitterion states an integer."""
+        document = self.build({'hydroxide': '[OH-]', 'ammonium': '[NH4+]', 'hydronium': '[OH3+]',
+                               'methyl_cation': '[CH3+]', 'methyl_anion': '[CH3-]', 'allyl_cation': '[CH2+]C=C',
+                               'glycine_zwitterion': '[NH3+]CC(=O)[O-]'})
+        self.assert_valid(document)
+        records = {record['label']: record for record in document['species']}
+        for label in ('hydroxide', 'ammonium', 'hydronium', 'methyl_cation', 'methyl_anion'):
+            with self.subTest(label=label):
+                self.assertNotEqual(records[label]['charge'], 0)
+                self.assertEqual(records[label]['internal_rotors'],
+                                 {'searched': True, 'identified': 0, 'delocalised': None, 'succeeded': 0, 'failed': 0,
+                                  'not_run': 0})
+        self.assertEqual(records['allyl_cation']['internal_rotors'],
+                         {'searched': True, 'identified': 1, 'delocalised': None, 'succeeded': 0, 'failed': 0,
+                          'not_run': 1})
+        self.assertEqual(records['glycine_zwitterion']['internal_rotors'],
+                         {'searched': True, 'identified': 2, 'delocalised': 0, 'succeeded': 0, 'failed': 0,
+                          'not_run': 2})
 
 
 class TestSchema14AddsOnlyTheRingAndRotorKeys(unittest.TestCase):
-    """A fixed run's 1.4 document is the document the writer wrote for it before ``is_cyclic`` and
-    ``internal_rotors`` existed, plus those two keys on species records, a null ``upgraded_from`` and the new
-    ``schema_version``.
+    """A fixed run's 1.4 document is the document the writer wrote for it before ``is_cyclic``, ``internal_rotors``
+    and ``delocalised`` existed, plus ``is_cyclic`` on species records, ``internal_rotors`` on species and TS
+    records, ``delocalised`` on each statmech rotor, a null ``upgraded_from`` and the new ``schema_version``.
 
     The earlier documents were written from the same fixtures. The run-time header values (``arc_git_commit``,
     ``arc_version``, ``datetime_completed`` and the evidence ``document_id``) are nulled in both.
@@ -1149,7 +1210,9 @@ class TestSchema14AddsOnlyTheRingAndRotorKeys(unittest.TestCase):
 
     def assert_adds_only_the_new_keys(self, document: dict, name: str) -> list[dict]:
         """
-        Strip the new keys from ``document``, compare it to the earlier document ``name``, return the stripped keys.
+        Strip the new keys from ``document``, compare it to the earlier document ``name``, and return the stripped
+        keys of each species and TS record, the ``delocalised`` marks of its statmech rotors listed under
+        ``delocalised_marks``.
 
         ``cost_metrics``, which the earlier documents do not hold, is removed as well and must count no jobs.
         """
@@ -1161,16 +1224,19 @@ class TestSchema14AddsOnlyTheRingAndRotorKeys(unittest.TestCase):
         self.assertNotIn('upgraded_from', expected)
         self.assertIsNone(document.pop('upgraded_from'))
         added = list()
-        for record in document['species']:
-            added.append({key: record.pop(key) for key in ('is_cyclic', 'internal_rotors')})
-        for record in document['transition_states']:
-            self.assertNotIn('is_cyclic', record)
-            self.assertNotIn('internal_rotors', record)
+        for record in document['species'] + document['transition_states']:
+            keys = ('internal_rotors',) if record['is_ts'] else ('is_cyclic', 'internal_rotors')
+            stripped = {key: record.pop(key) for key in keys}
+            statmech = record.get('statmech') or dict()
+            stripped['delocalised_marks'] = [entry.pop('delocalised')
+                                             for key in ('torsions', 'rejected_torsions', 'unresolved_torsions')
+                                             for entry in statmech.get(key) or list()]
+            added.append(stripped)
         self.assert_equal_documents(self.without_run_time_values(document), expected)
         return added
 
     def test_the_restart_fixture_differs_only_by_the_new_keys(self):
-        """Species restored from a restart file that predates the record and holds no rotor state no search."""
+        """Species restored from a restart file that holds no rotors state the search of their graph; the TS none."""
         tmp_dir = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp_dir, ignore_errors=True)
         restart = read_yaml_file(RESTART_YML)
@@ -1179,11 +1245,21 @@ class TestSchema14AddsOnlyTheRingAndRotorKeys(unittest.TestCase):
                                          output_dict=restart['output'],
                                          corrections=EnergyCorrections(aec={}, bac={}, aec_key=None, bac_key=None))
         added = self.assert_adds_only_the_new_keys(document, 'restart_rate')
-        not_searched = {'searched': False, 'identified': None, 'succeeded': None, 'failed': None, 'not_run': None}
-        self.assertEqual(added, [{'is_cyclic': False, 'internal_rotors': not_searched}] * 4)
+        no_rotor = {'searched': True, 'identified': 0, 'delocalised': 0, 'succeeded': 0, 'failed': 0, 'not_run': 0}
+        not_searched = {'searched': False, 'identified': None, 'delocalised': None, 'succeeded': None, 'failed': None,
+                        'not_run': None}
+        one_unrecorded_rotor = {'searched': True, 'identified': 1, 'delocalised': 0, 'succeeded': None,
+                                'failed': None, 'not_run': None}
+        self.assertEqual(added, [
+            {'is_cyclic': False, 'internal_rotors': no_rotor, 'delocalised_marks': []},
+            {'is_cyclic': False, 'internal_rotors': one_unrecorded_rotor, 'delocalised_marks': []},
+            {'is_cyclic': False, 'internal_rotors': no_rotor, 'delocalised_marks': []},
+            {'is_cyclic': False, 'internal_rotors': one_unrecorded_rotor, 'delocalised_marks': []},
+            {'internal_rotors': not_searched, 'delocalised_marks': []},
+        ])
 
     def test_the_rotor_reporting_fixture_differs_only_by_the_new_keys(self):
-        """A searched species with a rotor in each state, and two species that were not searched."""
+        """A species with a rotor in each state, two species whose rotors were not recorded, and a TS."""
         tmp_dir = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp_dir, ignore_errors=True)
         species_dict = TestRotorReportingValidates.make_species_dict()
@@ -1193,12 +1269,18 @@ class TestSchema14AddsOnlyTheRingAndRotorKeys(unittest.TestCase):
                          for label in species_dict},
             rotors_requested=True)
         added = self.assert_adds_only_the_new_keys(document, 'rotor_reporting')
-        not_searched = {'searched': False, 'identified': None, 'succeeded': None, 'failed': None, 'not_run': None}
+        unrecorded = {'searched': True, 'identified': 2, 'delocalised': 0, 'succeeded': None, 'failed': None,
+                      'not_run': None}
         self.assertEqual(added, [
             {'is_cyclic': False,
-             'internal_rotors': {'searched': True, 'identified': 3, 'succeeded': 1, 'failed': 1, 'not_run': 1}},
-            {'is_cyclic': False, 'internal_rotors': not_searched},
-            {'is_cyclic': False, 'internal_rotors': not_searched},
+             'internal_rotors': {'searched': True, 'identified': 3, 'delocalised': 0, 'succeeded': 1, 'failed': 1,
+                                 'not_run': 1},
+             'delocalised_marks': [False, False, False]},
+            {'is_cyclic': False, 'internal_rotors': unrecorded, 'delocalised_marks': []},
+            {'is_cyclic': False, 'internal_rotors': unrecorded, 'delocalised_marks': []},
+            {'internal_rotors': {'searched': False, 'identified': None, 'delocalised': None, 'succeeded': None,
+                                 'failed': None, 'not_run': None},
+             'delocalised_marks': [None]},
         ])
 
 
@@ -2655,48 +2737,68 @@ class TestSchemaRejectsInvalidDocuments(SchemaAssertionMixin, unittest.TestCase)
         self.assert_invalid(self.document, 'irc_endpoint_of')
 
     def test_the_writer_emits_ring_and_rotor_keys_that_validate(self):
-        """The baseline species is acyclic and was never searched for rotors."""
+        """The baseline species is acyclic and its three rotors are counted; the TS states no search."""
         self.assertIs(self.species['is_cyclic'], False)
         self.assertEqual(self.species['internal_rotors'],
-                         {'searched': False, 'identified': None, 'succeeded': None, 'failed': None, 'not_run': None})
+                         {'searched': True, 'identified': 3, 'delocalised': 0, 'succeeded': 2, 'failed': 1,
+                          'not_run': 0})
+        self.assertIs(self.ts['internal_rotors']['searched'], False)
+        self.assertEqual([entry['delocalised'] for entry in self.species['statmech']['torsions']], [False, False])
 
     def test_each_state_of_the_ring_and_rotor_keys_validates(self):
-        """A searched record with counts, including zero, and an unsearched record with nulls are valid."""
+        """
+        A searched record with scan counts, including zero, or with null scan counts, and an unsearched record with
+        nulls are valid.
+        """
         for is_cyclic in (True, False, None):
             with self.subTest(is_cyclic=is_cyclic):
                 self.species['is_cyclic'] = is_cyclic
                 self.assert_valid(self.document)
-        for rotors in ({'searched': True, 'identified': 0, 'succeeded': 0, 'failed': 0, 'not_run': 0},
-                       {'searched': True, 'identified': 3, 'succeeded': 1, 'failed': 1, 'not_run': 1},
-                       {'searched': False, 'identified': None, 'succeeded': None, 'failed': None, 'not_run': None}):
+        for rotors in ({'searched': True, 'identified': 0, 'delocalised': 0, 'succeeded': 0, 'failed': 0,
+                        'not_run': 0},
+                       {'searched': True, 'identified': 3, 'delocalised': 1, 'succeeded': 1, 'failed': 1,
+                        'not_run': 1},
+                       {'searched': True, 'identified': 2, 'delocalised': None, 'succeeded': None, 'failed': None,
+                        'not_run': None},
+                       {'searched': False, 'identified': None, 'delocalised': None, 'succeeded': None,
+                        'failed': None, 'not_run': None}):
             with self.subTest(rotors=rotors):
                 self.species['internal_rotors'] = rotors
                 self.assert_valid(self.document)
 
     def test_a_count_without_a_search_is_rejected(self):
-        """identified: 0 never comes with searched: false."""
-        self.species['internal_rotors'] = {'searched': False, 'identified': 0, 'succeeded': None, 'failed': None,
-                                           'not_run': None}
-        self.assert_invalid(self.document, 'internal_rotors')
+        """identified: 0 and delocalised: 0 never come with searched: false."""
+        unsearched = {'searched': False, 'identified': None, 'delocalised': None, 'succeeded': None, 'failed': None,
+                      'not_run': None}
+        for key in ('identified', 'delocalised'):
+            with self.subTest(key=key):
+                document = copy.deepcopy(self.document)
+                document['species'][0]['internal_rotors'] = {**unsearched, key: 0}
+                self.assert_invalid(document, 'internal_rotors')
 
     def test_a_null_searched_is_rejected(self):
         """searched is true or false."""
-        self.species['internal_rotors'] = {'searched': None, 'identified': None, 'succeeded': None, 'failed': None,
-                                           'not_run': None}
+        self.species['internal_rotors'] = {'searched': None, 'identified': None, 'delocalised': None,
+                                           'succeeded': None, 'failed': None, 'not_run': None}
         self.assert_invalid(self.document, 'internal_rotors')
 
-    def test_a_search_without_counts_is_rejected(self):
-        """A searched record states every count."""
-        self.species['internal_rotors'] = {'searched': True, 'identified': 2, 'succeeded': None, 'failed': 0,
-                                           'not_run': 2}
-        self.assert_invalid(self.document, 'internal_rotors')
+    def test_a_search_states_its_number_and_all_or_none_of_the_scan_counts(self):
+        """A searched record states identified, and its three scan counts are all integers or all null."""
+        searched = {'searched': True, 'identified': 2, 'delocalised': 0, 'succeeded': 0, 'failed': 0, 'not_run': 2}
+        for rotors in ({**searched, 'succeeded': None}, {**searched, 'not_run': None},
+                       {**searched, 'succeeded': None, 'failed': None}, {**searched, 'identified': None}):
+            with self.subTest(rotors=rotors):
+                document = copy.deepcopy(self.document)
+                document['species'][0]['internal_rotors'] = rotors
+                self.assert_invalid(document, 'internal_rotors')
 
     def test_malformed_ring_and_rotor_keys_are_rejected(self):
         """A negative count, an unknown key, a missing key, and a non-boolean ring flag are rejected."""
-        searched = {'searched': True, 'identified': 1, 'succeeded': 1, 'failed': 0, 'not_run': 0}
-        for rotors in ({**searched, 'failed': -1}, {**searched, 'scans': 2},
+        searched = {'searched': True, 'identified': 1, 'delocalised': 0, 'succeeded': 1, 'failed': 0, 'not_run': 0}
+        for rotors in ({**searched, 'failed': -1}, {**searched, 'delocalised': -1}, {**searched, 'scans': 2},
                        {key: value for key, value in searched.items() if key != 'not_run'},
-                       {**searched, 'searched': 'yes'}):
+                       {key: value for key, value in searched.items() if key != 'delocalised'},
+                       {**searched, 'searched': 'yes'}, {**searched, 'delocalised': True}):
             with self.subTest(rotors=rotors):
                 document = copy.deepcopy(self.document)
                 document['species'][0]['internal_rotors'] = rotors
@@ -2712,15 +2814,62 @@ class TestSchemaRejectsInvalidDocuments(SchemaAssertionMixin, unittest.TestCase)
                 del document['species'][0][key]
                 self.assert_invalid(document, key)
 
-    def test_the_ring_and_rotor_keys_are_not_allowed_on_a_transition_state(self):
-        """The TS record does not carry the species-only keys."""
-        for key, value in (('is_cyclic', False), ('internal_rotors', {'searched': False, 'identified': None,
-                                                                       'succeeded': None, 'failed': None,
-                                                                       'not_run': None})):
-            with self.subTest(key=key):
+    def test_a_transition_state_requires_internal_rotors_and_has_no_ring_key(self):
+        """The TS record carries internal_rotors and not the species-only is_cyclic."""
+        document = copy.deepcopy(self.document)
+        del document['transition_states'][0]['internal_rotors']
+        self.assert_invalid(document, 'internal_rotors')
+        self.ts['is_cyclic'] = False
+        self.assert_invalid(self.document, 'is_cyclic')
+
+    def test_a_transition_state_states_no_search(self):
+        """A searched TS record is rejected, whatever its counts."""
+        for rotors in ({'searched': True, 'identified': 0, 'delocalised': 0, 'succeeded': 0, 'failed': 0,
+                        'not_run': 0},
+                       {'searched': True, 'identified': 2, 'delocalised': None, 'succeeded': None, 'failed': None,
+                        'not_run': None}):
+            with self.subTest(rotors=rotors):
                 document = copy.deepcopy(self.document)
-                document['transition_states'][0][key] = value
-                self.assert_invalid(document, key)
+                document['transition_states'][0]['internal_rotors'] = rotors
+                self.assert_invalid(document, 'searched')
+
+    def test_an_ion_states_no_delocalisation(self):
+        """A species with a nonzero charge states a null delocalised count; a neutral one may state either."""
+        searched = {'searched': True, 'identified': 3, 'delocalised': 0, 'succeeded': 2, 'failed': 1, 'not_run': 0}
+        for charge, delocalised, valid in ((1, 0, False), (-1, 1, False), (1, None, True), (0, 0, True),
+                                           (0, None, True), (None, 0, True)):
+            with self.subTest(charge=charge, delocalised=delocalised):
+                document = copy.deepcopy(self.document)
+                document['species'][0]['charge'] = charge
+                document['species'][0]['internal_rotors'] = {**searched, 'delocalised': delocalised}
+                if valid:
+                    self.assert_valid(document)
+                else:
+                    self.assert_invalid(document, 'delocalised')
+
+    def test_every_statmech_rotor_states_a_boolean_or_null_delocalised_mark(self):
+        """The mark is required on torsions, rejected and unresolved torsions, and is a boolean or null."""
+        for key in ('torsions', 'rejected_torsions'):
+            for value in (True, False, None):
+                with self.subTest(key=key, value=value):
+                    document = copy.deepcopy(self.document)
+                    document['species'][0]['statmech'][key][0]['delocalised'] = value
+                    self.assert_valid(document)
+            for value in ('yes', 1):
+                with self.subTest(key=key, value=value):
+                    document = copy.deepcopy(self.document)
+                    document['species'][0]['statmech'][key][0]['delocalised'] = value
+                    self.assert_invalid(document, 'delocalised')
+            with self.subTest(key=key, value='missing'):
+                document = copy.deepcopy(self.document)
+                del document['species'][0]['statmech'][key][0]['delocalised']
+                self.assert_invalid(document, 'delocalised')
+        document = copy.deepcopy(self.document)
+        document['species'][0]['statmech']['unresolved_torsions'] = [
+            {'rotor_index': 3, 'atom_indices': [1, 2, 3, 4], 'pivot_atoms': [2, 3], 'dimension': 1}]
+        self.assert_invalid(document, 'delocalised')
+        document['species'][0]['statmech']['unresolved_torsions'][0]['delocalised'] = None
+        self.assert_valid(document)
 
     def test_adaptive_levels_in_the_restart_list_form_validate(self):
         """The header list form: heavy-atom ranges ending in 'inf', with job types joined by a space."""

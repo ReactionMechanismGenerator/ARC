@@ -929,7 +929,6 @@ H      -1.67091600   -1.35164600   -0.93286400"""
         """Test Species.as_dict()"""
         spc_dict = self.spc3.as_dict()
         expected_dict = {'number_of_rotors': 0,
-                         'rotor_search_ran': False,
                          'multiplicity': 1,
                          'mol': {'atom_order': spc_dict['mol']['atom_order'],
                                  'atoms': spc_dict['mol']['atoms'],
@@ -4314,88 +4313,121 @@ H      -1.47626400   -0.10694600   -1.88883800"""
                 lift_legacy_extension_keys({'label': 'H', 'qm_label': 'a', 'extensions': bad})
 
 
-class TestRotorSearchRan(unittest.TestCase):
-    """Test the record of whether the rotor search of a species ran."""
+class TestRotorSearch(unittest.TestCase):
+    """Test the rotor search of a species' 2D graph and the bonds that are multiple in its resonance structures."""
 
-    def test_a_new_species_is_not_searched(self):
-        """A species built from its structure starts unsearched"""
+    def test_search_rotors_finds_the_rotors_determine_rotors_records(self):
+        """search_rotors() returns what determine_rotors() records, and records nothing itself"""
+        for label, smiles in (('ethanol', 'CCO'), ('allyl', '[CH2]C=C'), ('pentenyl', '[CH2]C=CCC'),
+                              ('N2H3', '[NH]N'), ('water', 'O')):
+            with self.subTest(label=label):
+                spc = ARCSpecies(label=label, smiles=smiles)
+                rotors = spc.search_rotors()
+                self.assertEqual(spc.rotors_dict, dict())
+                self.assertEqual(spc.number_of_rotors, 0)
+                spc.determine_rotors()
+                self.assertEqual(list(spc.rotors_dict.values()), rotors)
+                self.assertEqual(spc.number_of_rotors, len(rotors))
+
+    def test_search_rotors_searches_every_localized_structure(self):
+        """Pent-2-enyl: the rotor about the bond that is double in its first structure is found in its second"""
+        spc = ARCSpecies(label='pentenyl', smiles='[CH2]C=CCC')
+        self.assertEqual(len(spc.mol_list), 2)
+        self.assertEqual([rotor['pivots'] for rotor in spc.search_rotors()], [[1, 2], [3, 4], [4, 5], [2, 3]])
+
+    def test_search_rotors_without_a_graph(self):
+        """No 2D graph, nothing to search"""
         spc = ARCSpecies(label='ethanol', smiles='CCO')
-        self.assertIs(spc.rotor_search_ran, False)
-        self.assertEqual(spc.rotors_dict, dict())
+        spc.mol, spc.mol_list = None, None
+        self.assertIsNone(spc.search_rotors())
 
-    def test_a_search_that_finds_no_rotor_is_recorded(self):
-        """Searching a graph without rotors records the search"""
-        spc = ARCSpecies(label='H2O', smiles='O')
-        spc.determine_rotors()
-        self.assertEqual(spc.rotors_dict, dict())
-        self.assertEqual(spc.number_of_rotors, 0)
-        self.assertIs(spc.rotor_search_ran, True)
-
-    def test_a_search_that_finds_rotors_is_recorded(self):
-        """Searching a graph with rotors records the search"""
-        spc = ARCSpecies(label='ethanol', smiles='CCO')
-        spc.determine_rotors()
-        self.assertEqual(len(spc.rotors_dict), 2)
-        self.assertIs(spc.rotor_search_ran, True)
-
-    def test_a_species_marked_to_skip_rotors_is_not_searched(self):
-        """determine_rotors() leaves a species whose rotors_dict is None unsearched"""
+    def test_a_species_marked_to_skip_rotor_scans_keeps_its_mark_and_its_graph_is_searched(self):
+        """determine_rotors() leaves a None rotors_dict alone; search_rotors() still searches the graph"""
         spc = ARCSpecies(label='ethanol', smiles='CCO')
         spc.rotors_dict = None
         spc.determine_rotors()
         self.assertIsNone(spc.rotors_dict)
-        self.assertIs(spc.rotor_search_ran, False)
+        self.assertEqual(len(spc.search_rotors()), 2)
 
-    def test_a_species_without_a_graph_is_not_searched(self):
-        """determine_rotors() without a 2D graph does not record a search"""
-        spc = ARCSpecies(label='ethanol', smiles='CCO')
-        spc.mol, spc.mol_list = None, None
-        with self.assertLogs('arc', level='ERROR'):
-            spc.determine_rotors()
-        self.assertEqual(spc.rotors_dict, dict())
-        self.assertIs(spc.rotor_search_ran, False)
+    def test_resonance_multiple_bonds(self):
+        """The bonds whose order exceeds 1 in some resonance structure, isomorphic structures included"""
+        expected = {'ethane': ('CC', set()),
+                    'butadiene': ('C=CC=C', {(1, 2), (3, 4)}),
+                    'allyl': ('[CH2]C=C', {(1, 2), (2, 3)}),
+                    'vinoxy': ('[CH2]C=O', {(1, 2), (2, 3)}),
+                    'methyl': ('[CH3]', set())}
+        for label, (smiles, bonds) in expected.items():
+            with self.subTest(label=label):
+                self.assertEqual(ARCSpecies(label=label, smiles=smiles).get_resonance_multiple_bonds(), bonds)
 
-    def test_the_record_round_trips_through_the_restart_dict(self):
-        """as_dict() and from_dict() keep both states"""
-        for value in (True, False):
-            with self.subTest(rotor_search_ran=value):
-                spc = ARCSpecies(label='H2O', smiles='O')
-                spc.rotor_search_ran = value
-                spc_dict = spc.as_dict()
-                self.assertIn('rotor_search_ran', spc_dict)
-                self.assertIs(ARCSpecies(species_dict=spc_dict).rotor_search_ran, value)
+    def test_resonance_multiple_bonds_of_benzyl_include_its_exocyclic_bond(self):
+        """Benzyl's ring-CH2 bond is double in the structures with the radical on the ring"""
+        spc = ARCSpecies(label='benzyl', smiles='[CH2]c1ccccc1')
+        self.assertIn((1, 2), spc.get_resonance_multiple_bonds())
 
-    def test_a_restart_dict_without_the_record_with_rotors_loads_as_searched(self):
-        """A dict that predates the record but holds rotors loads as searched"""
-        spc = ARCSpecies(label='ethanol', smiles='CCO')
-        spc.determine_rotors()
-        old = spc.as_dict()
-        del old['rotor_search_ran']
-        restored = ARCSpecies(species_dict=old)
-        self.assertEqual(len(restored.rotors_dict), 2)
-        self.assertIs(restored.rotor_search_ran, True)
+    def test_resonance_multiple_bonds_are_unknown_without_resonance_structures(self):
+        """A TS and a species without a graph"""
+        ts = ARCSpecies(label='TS0', is_ts=True, xyz=ARCSpecies(label='x', smiles='C=C').get_xyz())
+        self.assertIsNotNone(ts.mol)
+        self.assertIsNone(ts.get_resonance_multiple_bonds())
+        no_graph = ARCSpecies(label='ethanol', smiles='CCO')
+        no_graph.mol = None
+        self.assertIsNone(no_graph.get_resonance_multiple_bonds())
 
-    def test_a_restart_dict_without_the_record_or_rotors_loads_as_not_searched(self):
-        """A dict that predates the record and holds no rotor loads as not searched"""
-        for label, smiles in (('H2O', 'O'), ('ethanol', 'CCO')):
+    def test_resonance_multiple_bonds_of_an_ion_are_unknown(self):
+        """Ions have no answer; a zwitterion, with a zero net charge, has one"""
+        for label, smiles in (('allyl_cation', '[CH2+]C=C'), ('benzyl_anion', '[CH2-]c1ccccc1'),
+                              ('acetaldehyde_enolate', '[CH2-]C=O')):
             with self.subTest(label=label):
                 spc = ARCSpecies(label=label, smiles=smiles)
-                old = spc.as_dict()
-                del old['rotor_search_ran']
-                self.assertNotIn('rotors_dict', old)
-                self.assertIs(ARCSpecies(species_dict=old).rotor_search_ran, False)
-        skipped = ARCSpecies(label='ethanol', smiles='CCO')
-        skipped.rotors_dict = None
-        old = skipped.as_dict()
-        del old['rotor_search_ran']
-        self.assertIs(ARCSpecies(species_dict=old).rotor_search_ran, False)
+                self.assertNotEqual(spc.charge, 0)
+                self.assertIsNone(spc.get_resonance_multiple_bonds())
+        glycine = ARCSpecies(label='glycine_zwitterion', smiles='[NH3+]CC(=O)[O-]')
+        self.assertEqual(glycine.charge, 0)
+        self.assertEqual(glycine.get_resonance_multiple_bonds(), {(3, 4), (3, 5)})
 
-    def test_an_input_dict_without_the_record_loads_as_not_searched(self):
-        """A species dict as written in an input file starts unsearched"""
-        spc = ARCSpecies(species_dict={'label': 'ethanol', 'smiles': 'CCO'})
-        self.assertEqual(spc.rotors_dict, dict())
-        self.assertIs(spc.rotor_search_ran, False)
-        self.assertIs(spc.as_dict()['rotor_search_ran'], False)
+    def test_has_net_charge(self):
+        """By the charge, or by the graph"""
+        for label, smiles, charged in (('hydroxide', '[OH-]', True), ('ammonium', '[NH4+]', True),
+                                       ('glycine_zwitterion', '[NH3+]CC(=O)[O-]', False), ('water', 'O', False)):
+            with self.subTest(label=label):
+                self.assertIs(ARCSpecies(label=label, smiles=smiles).has_net_charge(), charged)
+        water = ARCSpecies(label='water', smiles='O')
+        water.charge = -1
+        self.assertIs(water.has_net_charge(), True)
+        no_graph = ARCSpecies(label='water', smiles='O')
+        no_graph.mol = None
+        self.assertIs(no_graph.has_net_charge(), False)
+
+    def test_resonance_multiple_bonds_of_an_ion_whose_charge_was_given_are_unknown(self):
+        """A charge given for a neutral graph"""
+        spc = ARCSpecies(label='butadiene', smiles='C=CC=C')
+        spc.charge = 1
+        self.assertIsNone(spc.get_resonance_multiple_bonds())
+
+    def test_resonance_multiple_bonds_are_unknown_when_generation_fails(self):
+        """No resonance structures, no answer"""
+        spc = ARCSpecies(label='butadiene', smiles='C=CC=C')
+        with unittest.mock.patch('arc.species.species.generate_resonance_structures_safely', return_value=None):
+            self.assertIsNone(spc.get_resonance_multiple_bonds())
+
+    def test_determine_rotors_records_these_rotors(self):
+        """The pivots, top and scan of the rotors determine_rotors() records, in order"""
+        expected = {
+            'ethane': ('CC', dict(), [([1, 2], [1, 3, 4, 5], [3, 1, 2, 6])]),
+            'pentenyl': ('[CH2]C=CCC', dict(), [([1, 2], [1, 6, 7], [6, 1, 2, 3]),
+                                                ([3, 4], [3, 9, 2, 8, 1, 6, 7], [2, 3, 4, 5]),
+                                                ([4, 5], [5, 12, 13, 14], [3, 4, 5, 12]),
+                                                ([2, 3], [2, 8, 1, 6, 7], [1, 2, 3, 4])]),
+            'ethanol_brute_force': ('CCO', {'directed_rotors': {'brute_force_sp': [['all']]}},
+                                    [([[1, 2], [2, 3]], [[1, 4, 5, 6], [3, 9]], [[4, 1, 2, 3], [1, 2, 3, 9]])]),
+        }
+        for label, (smiles, kwargs, rotors) in expected.items():
+            with self.subTest(label=label):
+                spc = ARCSpecies(label=label, smiles=smiles, **kwargs)
+                spc.determine_rotors()
+                self.assertEqual([(rotor['pivots'], rotor['top'], rotor['scan']) for rotor in spc.rotors_dict.values()],
+                                 rotors)
 
 
 class TestConformerProvenance(unittest.TestCase):
