@@ -27,6 +27,44 @@ _OVERRIDDEN_DEPENDENTS = (
     ('RITS_REPO_PATH', 'RITS_CKPT_PATH', find_rits_ckpt),
 )
 
+SETTINGS_MERGED_ONTO_DEFAULTS = ('default_job_types', 'default_levels_of_theory', 'preserve_params_in_scan')
+
+
+def _merge_settings_dict(defaults: dict, overrides: dict) -> dict:
+    """Merge local settings onto defaults without changing either input.
+
+    Only ``freq_for_composite``, a mapping from method names to levels, merges
+    one level deeper, with method names normalized to lowercase for lookup.
+    Each level is a single value, so a local level dictionary replaces the
+    whole default level rather than inheriting omitted fields.
+
+    Args:
+        defaults (dict): ARC's default values.
+        overrides (dict): Local values, which replace defaults except in the name-keyed mapping.
+
+    Raises:
+        ValueError: If local composite method keys differ only by case but specify different levels.
+
+    Returns:
+        dict: The combined settings, with missing keys supplied by the defaults.
+    """
+    merged = defaults.copy()
+    for key, value in overrides.items():
+        if key == 'freq_for_composite' and isinstance(value, dict) and isinstance(defaults.get(key), dict):
+            frequencies = {method.lower(): level for method, level in defaults[key].items()}
+            local_methods = {}
+            for method, level in value.items():
+                normalized = method.lower()
+                if normalized in local_methods and frequencies[normalized] != level:
+                    raise ValueError(f'Conflicting freq_for_composite keys {local_methods[normalized]!r} '
+                                     f'and {method!r} differ only by case but specify different levels.')
+                local_methods[normalized] = method
+                frequencies[normalized] = level
+            merged[key] = frequencies
+        else:
+            merged[key] = value
+    return merged
+
 
 def resolve_overridden_dependents(settings: dict, local_settings_dict: dict) -> None:
     """
@@ -116,6 +154,9 @@ if os.path.isfile(local_arc_settings_path):
     if local_settings:
         local_settings_dict = {key: val for key, val in vars(local_settings).items() if '__' not in key}
         settings.update(local_settings_dict)
+        for key in SETTINGS_MERGED_ONTO_DEFAULTS:
+            if isinstance(local_settings_dict.get(key), dict):
+                settings[key] = _merge_settings_dict(getattr(arc_settings, key), local_settings_dict[key])
         resolve_overridden_dependents(settings, local_settings_dict)
         # Set global_ess_settings to None if using a local settings file (ARC's defaults are dummies)
         settings['global_ess_settings'] = local_settings_dict['global_ess_settings'] \
