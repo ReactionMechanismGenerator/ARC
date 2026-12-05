@@ -12,8 +12,10 @@ from unittest import mock
 from arc.common import ARC_PATH, read_yaml_file
 from arc.level import (Level,
                        assign_frequency_scale_factor,
+                       get_default_dlpno_auxiliary_basis,
                        get_freq_level_for_composite_method,
                        get_freq_scale_factor_key,
+                       repair_dlpno_auxiliary_basis,
                        )
 from arc.settings.settings import default_levels_of_theory as repo_default_levels_of_theory
 
@@ -220,6 +222,122 @@ class TestLevel(unittest.TestCase):
         with self.assertRaises(AssertionError):
             with self.assertLogs('arc', level='WARNING'):
                 level_no_year.warn_if_year_set('opt_level')
+
+    def test_get_default_dlpno_auxiliary_basis(self):
+        """Test choosing the default DLPNO auxiliary basis set"""
+        self.assertEqual(get_default_dlpno_auxiliary_basis('def2-tzvp'), 'def2-tzvp/c')
+        for basis in ['cc-pvtz', 'aug-cc-pvtz', 'cc-pwcvtz', 'aug-cc-pwcvqz', 'cc-pvdz-pp', 'cc-pv5z', 'def2tzvp',
+                      'def2-svpd', 'def2-qzvpp', 'def2-qzvppd', 'def2tzvppd', 'cc-pv6z', 'aug-cc-pv6z', 'aug-cc-pwcv5z',
+                      'aug-cc-pwcvqz-pp', 'aug-cc-pvqz-pp']:
+            self.assertEqual(get_default_dlpno_auxiliary_basis(basis), f'{basis}/c')
+        # Not in ORCA's /C list: def2 sets without a /C partner, and Dunning sets beyond the n ORCA covers.
+        for basis in ['6-311+g(d,p)', 'cc-pvtz-f12', 'pcseg-1', 'ano-rcc', 'cc-pv7z', 'jun-cc-pvtz', 'def2-qzvp',
+                      'def2-sv(p)', 'def2-qzvpd', 'def2-msvp', 'def2-svpp', 'cc-pwcv6z', 'cc-pv5z-pp',
+                      'aug-cc-pwcv5z-pp', 'ma-def2-tzvp']:
+            self.assertEqual(get_default_dlpno_auxiliary_basis(basis), 'autoaux')
+        self.assertEqual(get_default_dlpno_auxiliary_basis(''), 'autoaux')
+        self.assertEqual(get_default_dlpno_auxiliary_basis('DEF2-TZVP'), 'def2-tzvp/c')
+        self.assertEqual(get_default_dlpno_auxiliary_basis('Aug-CC-pVTZ'), 'aug-cc-pvtz/c')
+
+    def test_dlpno_level_gets_a_default_auxiliary_basis(self):
+        """Test that a DLPNO level without an auxiliary basis set gets one, and warns exactly once"""
+        for kwargs in [{'repr': 'dlpno-ccsd(t)/def2-tzvp'},
+                       {'repr': {'method': 'DLPNO-CCSD(T)', 'basis': 'def2-TZVP'}},
+                       {'method': 'dlpno-ccsd(t)', 'basis': 'def2-tzvp'}]:
+            with self.assertLogs('arc', level='WARNING') as cm:
+                level = Level(**kwargs)
+            self.assertEqual(level.auxiliary_basis, 'def2-tzvp/c')
+            self.assertEqual(len(cm.records), 1)
+            self.assertIn('def2-tzvp/c', cm.output[0])
+            self.assertIn('matching correlation fitting set', cm.output[0])
+        with self.assertLogs('arc', level='WARNING') as cm:
+            level = Level(repr='dlpno-ccsd(t)/6-311+g(d,p)')
+        self.assertEqual(level.auxiliary_basis, 'autoaux')
+        self.assertEqual(len(cm.records), 1)
+        self.assertIn('AutoAux', cm.output[0])
+        self.assertIn('6-311+g(d,p)', cm.output[0])
+        # Copies and re-wrapped levels already carry the default, so they do not warn again.
+        with self.assertNoLogs('arc', level='WARNING'):
+            self.assertEqual(level.copy().auxiliary_basis, 'autoaux')
+            self.assertEqual(Level(repr=level).auxiliary_basis, 'autoaux')
+
+    def test_dlpno_default_auxiliary_basis_leaves_other_levels_alone(self):
+        """Test that a user-given fitting set, a DLPNO level without a basis, and non-DLPNO levels are untouched"""
+        with self.assertNoLogs('arc', level='WARNING'):
+            for aux in ['def2-tzvp/c', 'aug-cc-pvtz/c def2/jk', 'cc-pvtz-f12-mp2fit', 'autoaux', 'def2/j']:
+                self.assertEqual(Level(method='dlpno-ccsd(t)', basis='def2-tzvp', auxiliary_basis=aux).auxiliary_basis,
+                                 aux)
+            self.assertIsNone(Level(repr='dlpno-ccsd(t)').auxiliary_basis)
+            self.assertIsNone(Level(repr='ccsd(t)/cc-pvtz').auxiliary_basis)
+            self.assertIsNone(Level(repr='wb97xd/def2tzvp').auxiliary_basis)
+            self.assertEqual(Level(method='mp2', basis='def2-tzvp', auxiliary_basis='def2-tzvp').auxiliary_basis,
+                             'def2-tzvp')
+            # /C and AutoAux are ORCA names: a DLPNO level explicitly set to run in another ESS is not touched.
+            self.assertIsNone(Level(method='dlpno-ccsd(t)', basis='def2-tzvp', software='molpro').auxiliary_basis)
+            self.assertEqual(Level(method='dlpno-ccsd(t)', basis='def2-tzvp', auxiliary_basis='def2-tzvpd',
+                                   software='Molpro').auxiliary_basis, 'def2-tzvpd')
+        self.assertEqual(Level(method='dlpno-ccsd(t)', basis='def2-tzvp', software='orca').auxiliary_basis,
+                         'def2-tzvp/c')
+        self.assertEqual(Level(repr='dlpno-ccsd(t)/def2-tzvp').software, 'orca')
+
+    def test_repair_dlpno_auxiliary_basis(self):
+        """
+        Test repairing a DLPNO auxiliary basis set. A Coulomb fitting set (/j, /jk) is kept even when no /C set is
+        given, e.g. 'def2-tzvp def2/j': this is the deliberate no-guess rule, troubleshooting is the net for it.
+        """
+        # trivial: nothing given
+        self.assertEqual(repair_dlpno_auxiliary_basis('def2-tzvp', None), 'def2-tzvp/c')
+        self.assertEqual(repair_dlpno_auxiliary_basis('def2-tzvp', ''), 'def2-tzvp/c')
+        self.assertEqual(repair_dlpno_auxiliary_basis('6-31g*', None), 'autoaux')
+        # normal: correlation fitting sets are kept, non-fitting sets keep the user's choice
+        for aux in ['def2-tzvp/c', 'cc-pvtz-f12-mp2fit', 'autoaux', 'def2-tzvp/c def2/j']:
+            self.assertEqual(repair_dlpno_auxiliary_basis('def2-tzvp', aux), aux)
+        self.assertEqual(repair_dlpno_auxiliary_basis('def2-tzvp', 'def2-tzvpd'), 'def2-tzvpd/c')
+        self.assertEqual(repair_dlpno_auxiliary_basis('def2-tzvpd', 'def2-tzvpd'), 'def2-tzvpd/c')
+        self.assertEqual(repair_dlpno_auxiliary_basis('def2-tzvp', 'cc-pvtz'), 'cc-pvtz/c')
+        self.assertEqual(repair_dlpno_auxiliary_basis('def2-tzvp', 'def2-tzvpd def2/j'), 'def2-tzvpd def2/j')
+        # wild: a set ORCA has no /C for falls back to the orbital basis set's default
+        self.assertEqual(repair_dlpno_auxiliary_basis('def2-tzvp', '6-31g*'), 'def2-tzvp/c')
+        self.assertEqual(repair_dlpno_auxiliary_basis('6-31g*', '6-31g*'), 'autoaux')
+        self.assertEqual(repair_dlpno_auxiliary_basis('def2-tzvp', 'def2/j'), 'def2/j')
+        self.assertEqual(repair_dlpno_auxiliary_basis('def2-tzvp', 'def2-svp/jk'), 'def2-svp/jk')
+        self.assertEqual(repair_dlpno_auxiliary_basis('def2-tzvp', 'cc-pvtz cc-pvtz-f12'), 'cc-pvtz/c cc-pvtz-f12')
+        # extreme: uppercase, no basis, whitespace only
+        self.assertEqual(repair_dlpno_auxiliary_basis('def2-tzvp', 'DEF2-TZVPD'), 'def2-tzvpd/c')
+        self.assertEqual(repair_dlpno_auxiliary_basis('def2-tzvp', 'DEF2-TZVP/C'), 'DEF2-TZVP/C')
+        self.assertEqual(repair_dlpno_auxiliary_basis('DEF2-TZVP', None), 'def2-tzvp/c')
+        self.assertIsNone(repair_dlpno_auxiliary_basis(None, None))
+        self.assertIsNone(repair_dlpno_auxiliary_basis(None, '6-31g*'))
+        self.assertEqual(repair_dlpno_auxiliary_basis(None, 'def2-tzvpd'), 'def2-tzvpd/c')
+        self.assertEqual(repair_dlpno_auxiliary_basis(None, 'def2/j'), 'def2/j')
+        self.assertEqual(repair_dlpno_auxiliary_basis('def2-tzvp', '   '), 'def2-tzvp/c')
+
+    def test_dlpno_level_repairs_a_non_fitting_auxiliary_basis(self):
+        """Test that a DLPNO auxiliary basis set that is not a fitting set is repaired with exactly one warning"""
+        for kwargs, old, expected in [
+                ({'method': 'dlpno-ccsd(t)', 'basis': 'def2-tzvp', 'auxiliary_basis': 'def2-tzvp'},
+                 'def2-tzvp', 'def2-tzvp/c'),
+                ({'repr': {'method': 'DLPNO-CCSD(T)', 'basis': 'def2-TZVPD', 'auxiliary_basis': 'def2-TZVPD'}},
+                 'def2-tzvpd', 'def2-tzvpd/c'),
+                ({'repr': {'method': 'dlpno-ccsd(t)', 'basis': 'def2-tzvp', 'auxiliary_basis': 'CC-PVTZ'}},
+                 'cc-pvtz', 'cc-pvtz/c'),
+                ({'repr': {'method': 'dlpno-mp2', 'basis': '6-31g(d)', 'auxiliary_basis': '6-31G(d)'}},
+                 '6-31g(d)', 'autoaux')]:
+            with self.assertLogs('arc', level='WARNING') as cm:
+                level = Level(**kwargs)
+            self.assertEqual(level.auxiliary_basis, expected)
+            self.assertEqual(len(cm.records), 1)
+            self.assertIn(f'The auxiliary basis set {old} given for the DLPNO level', cm.output[0])
+            self.assertIn('is not a correlation fitting set', cm.output[0])
+            self.assertIn(f'ARC will use {expected}.', cm.output[0])
+            with self.assertNoLogs('arc', level='WARNING'):
+                self.assertEqual(level.copy().auxiliary_basis, expected)
+                self.assertEqual(Level(repr=level).auxiliary_basis, expected)
+                self.assertEqual(Level(repr=level.as_dict()).auxiliary_basis, expected)
+        # A DLPNO level with no basis and a non-fitting set has no answer, so it is left alone.
+        with self.assertNoLogs('arc', level='WARNING'):
+            self.assertEqual(Level(repr={'method': 'dlpno-ccsd(t)', 'auxiliary_basis': '6-31g*'}).auxiliary_basis,
+                             '6-31g*')
 
     def test_ess_methods_yml(self):
         """Test reading the ess_methods.yml file"""

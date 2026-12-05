@@ -16,6 +16,7 @@ import arc.job.trsh as trsh
 from arc.common import ARC_TESTING_PATH, save_yaml_file
 from arc.exceptions import TrshError
 from arc.imports import settings
+from arc.level import Level
 from arc.parser.parser import parse_1d_scan_energies, parse_geometry, parse_normal_mode_displacement
 
 supported_ess = settings["supported_ess"]
@@ -834,6 +835,131 @@ class TestTrsh(unittest.TestCase):
                               job_type, software, fine, memory_gb,
                               num_heavy_atoms, cpu_cores, ess_trsh_methods,
                               is_h=True, is_monoatomic=True)
+
+    def test_orca_dlpno_missing_auxiliary_basis(self):
+        """Test that a DLPNO job with no usable auxiliary basis set is an AuxBasis error, not Unknown"""
+        path = os.path.join(self.base_path['orca'], 'orca_dlpno_no_aux_basis.log')
+        status, keywords, error, line = trsh.determine_ess_status(output_path=path, species_label='test',
+                                                                  job_type='sp', software='orca')
+        self.assertEqual(status, 'errored')
+        self.assertEqual(keywords, ['Basis', 'AuxBasis'])
+        self.assertEqual(error, 'The DLPNO calculation needs an auxiliary (correlation fitting) basis set, but ORCA '
+                                'found none it recognized. Set `auxiliary_basis` in the level of theory, for example '
+                                '<basis>/C (like def2-tzvp/c) or autoaux.')
+        self.assertEqual(line, 'WARNING: For DLPNO calculations we need at least one auxiliary basis set')
+
+    def test_trsh_ess_job_orca_auxiliary_basis(self):
+        """Test that an auxiliary basis set ORCA rejected is replaced once, then given up on"""
+        path = os.path.join(self.base_path['orca'], 'orca_dlpno_no_aux_basis.log')
+        status, keywords, error, line = trsh.determine_ess_status(output_path=path, species_label='test',
+                                                                  job_type='sp', software='orca')
+        job_status = {'keywords': keywords, 'error': error, 'line': line}
+        # A Coulomb fitting set passes the up-front check (ARC does not guess), but ORCA rejects it for DLPNO.
+        coulomb_level = {'method': 'dlpno-ccsd(t)', 'basis': 'def2-tzvp', 'auxiliary_basis': 'def2/j'}
+        with self.assertLogs('arc', level='WARNING') as cm:
+            output_errors, ess_trsh_methods, remove_checkfile, level_of_theory, software, job_type, fine, \
+                trsh_keyword, memory, shift, cpu_cores, couldnt_trsh = trsh.trsh_ess_job(
+                    'test', coulomb_level, 'server1', job_status, 'sp', 'orca', False, 16, 2, 8, ['trsh_attempt'])
+        self.assertFalse(couldnt_trsh)
+        self.assertEqual(ess_trsh_methods, ['trsh_attempt', 'auxiliary_basis'])
+        self.assertNotIn('change_node', ess_trsh_methods)
+        self.assertEqual(level_of_theory.auxiliary_basis, 'def2/j def2-tzvp/c')
+        self.assertEqual((cpu_cores, memory, output_errors), (8, 16, []))
+        self.assertTrue(any('def2/j' in out and 'def2-tzvp/c' in out and 'Resubmitting' in out
+                            for out in cm.output))
+        # The scheduler rebuilds the level with Level(repr=...); the new auxiliary basis set must survive it.
+        self.assertEqual(Level(repr=level_of_theory).auxiliary_basis, 'def2/j def2-tzvp/c')
+        self.assertEqual(Level(repr=level_of_theory.as_dict()).auxiliary_basis, 'def2/j def2-tzvp/c')
+
+        # Second attempt: give up rather than loop.
+        output_errors, ess_trsh_methods, remove_checkfile, level_of_theory, software, job_type, fine, trsh_keyword, \
+            memory, shift, cpu_cores, couldnt_trsh = trsh.trsh_ess_job(
+                'test', coulomb_level, 'server1', job_status, 'sp', 'orca', False, 16, 2, 8,
+                ['trsh_attempt', 'auxiliary_basis'])
+        self.assertTrue(couldnt_trsh)
+        self.assertNotIn('change_node', ess_trsh_methods)
+        self.assertEqual(level_of_theory.auxiliary_basis, 'def2/j')
+
+        # A Pople basis whose (kept) /C set ORCA rejected falls back to autoaux.
+        result = trsh.trsh_ess_job('test', {'method': 'dlpno-ccsd(t)', 'basis': '6-311+g(d,p)',
+                                            'auxiliary_basis': 'def2-svp/c'},
+                                   'server1', job_status, 'sp', 'orca', False, 16, 2, 8, [])
+        self.assertFalse(result[-1])
+        self.assertEqual(result[3].auxiliary_basis, 'autoaux')
+
+        # The default /C set was rejected (e.g., def2-SVPD/C, which ORCA 4 lacks): last resort is autoaux.
+        result = trsh.trsh_ess_job('test', 'dlpno-ccsd(t)/def2-svpd', 'server1', job_status, 'sp', 'orca',
+                                   False, 16, 2, 8, [])
+        self.assertFalse(result[-1])
+        self.assertEqual(result[3].auxiliary_basis, 'autoaux')
+
+        # autoaux was already in use: nothing different to try.
+        result = trsh.trsh_ess_job('test', 'dlpno-ccsd(t)/6-31g*', 'server1', job_status, 'sp', 'orca',
+                                   False, 16, 2, 8, [])
+        self.assertTrue(result[-1])
+        self.assertNotIn('auxiliary_basis', result[1])
+
+        # No orbital basis set to derive a fitting set from: give up.
+        no_basis = trsh.trsh_ess_job('test', {'method': 'dlpno-ccsd(t)'}, 'server1', job_status, 'sp', 'orca',
+                                     False, 16, 2, 8, [])
+        self.assertTrue(no_basis[-1])
+        self.assertNotIn('auxiliary_basis', no_basis[1])
+
+    def test_get_trsh_auxiliary_basis(self):
+        """Test choosing the auxiliary basis set to resubmit an ORCA job with"""
+        self.assertEqual(trsh.get_trsh_auxiliary_basis(Level(repr='dlpno-ccsd(t)/def2-tzvp')), 'autoaux')
+        self.assertEqual(trsh.get_trsh_auxiliary_basis(Level(repr='dlpno-ccsd(t)/def2-svpd')), 'autoaux')
+        self.assertEqual(trsh.get_trsh_auxiliary_basis(
+            Level(method='dlpno-ccsd(t)', basis='def2-tzvp', auxiliary_basis='def2/j')), 'def2/j def2-tzvp/c')
+        # Several sets: the rejected /C set is not retried; a /J set is kept next to a /C set, but not next to autoaux.
+        self.assertEqual(trsh.get_trsh_auxiliary_basis(
+            Level(method='dlpno-ccsd(t)', basis='def2-svpd', auxiliary_basis='def2-svpd/c def2/j')), 'autoaux')
+        self.assertEqual(trsh.get_trsh_auxiliary_basis(
+            Level(method='ri-mp2', basis='def2-tzvp', auxiliary_basis='DEF2/JK def2-svp/c')), 'def2/jk def2-tzvp/c')
+        self.assertIsNone(trsh.get_trsh_auxiliary_basis(
+            Level(method='dlpno-ccsd(t)', basis='6-31g*', auxiliary_basis='autoaux def2/j')))
+        self.assertEqual(trsh.get_trsh_auxiliary_basis(
+            Level(method='dlpno-ccsd(t)', basis='def2-tzvp', auxiliary_basis='def2-tzvpd/c')), 'def2-tzvp/c')
+        self.assertEqual(trsh.get_trsh_auxiliary_basis(
+            Level(method='dlpno-ccsd(t)', basis='cc-pvtz-f12', auxiliary_basis='cc-pvtz/c')), 'autoaux')
+        self.assertIsNone(trsh.get_trsh_auxiliary_basis(Level(repr='dlpno-ccsd(t)/6-31g*')))
+        self.assertIsNone(trsh.get_trsh_auxiliary_basis(Level(repr='dlpno-ccsd(t)')))
+
+    def test_orca_unknown_auxiliary_basis_keyword(self):
+        """Test that ORCA rejecting a /C set as an unknown keyword (a real ORCA 6.0.0 log for def2-QZVP/C) retries"""
+        path = os.path.join(self.base_path['orca'], 'orca_unknown_aux_basis.log')
+        status, keywords, error, line = trsh.determine_ess_status(output_path=path, species_label='test',
+                                                                  job_type='sp', software='orca')
+        self.assertEqual(status, 'errored')
+        self.assertEqual(keywords, ['Syntax', 'AuxBasis'])
+        self.assertIn('does not recognize the auxiliary basis set DEF2-QZVP/C', error)
+        job_status = {'keywords': keywords, 'error': error, 'line': line}
+        # The job of this log: a /C set ORCA does not ship is replaced by the /C set for the orbital basis set.
+        result = trsh.trsh_ess_job('test', {'method': 'dlpno-ccsd(t)', 'basis': 'def2-tzvp',
+                                            'auxiliary_basis': 'def2-qzvp/c'},
+                                   'server1', job_status, 'sp', 'orca', False, 16, 2, 8, [])
+        self.assertFalse(result[-1])
+        self.assertIn('auxiliary_basis', result[1])
+        self.assertNotIn('change_node', result[1])
+        self.assertEqual(result[3].auxiliary_basis, 'def2-tzvp/c')
+        # The rejected set was already the default /C set (e.g., def2-SVPD/C in ORCA 4): autoaux.
+        result = trsh.trsh_ess_job('test', 'dlpno-ccsd(t)/def2-svpd', 'server1', job_status, 'sp', 'orca',
+                                   False, 16, 2, 8, [])
+        self.assertFalse(result[-1])
+        self.assertEqual(result[3].auxiliary_basis, 'autoaux')
+        # Not a DLPNO job: any method that takes a correlation fitting set gets the same one retry.
+        result = trsh.trsh_ess_job('test', {'method': 'ri-mp2', 'basis': 'def2-svpd', 'auxiliary_basis': 'def2-svpd/c'},
+                                   'server1', job_status, 'sp', 'orca', False, 16, 2, 8, [])
+        self.assertFalse(result[-1])
+        self.assertIn('auxiliary_basis', result[1])
+        self.assertEqual(result[3].auxiliary_basis, 'autoaux')
+
+    def test_cabs_error_is_not_an_auxiliary_basis_error(self):
+        """Test that the CABS basis error keeps only the 'Basis' keyword"""
+        path = os.path.join(self.base_path['orca'], 'orca_basis_error.log')
+        keywords = trsh.determine_ess_status(output_path=path, species_label='test', job_type='sp',
+                                             software='orca')[1]
+        self.assertEqual(keywords, ['Basis'])
 
     def test_trsh_ess_job_terachem_trsh_attempt_only(self):
         """Isolate the terachem trsh_attempt-only case from Gaussian stateful flow."""

@@ -1204,7 +1204,9 @@ class Scheduler(object):
         if torsions is None and rotor_index is not None:
             torsions = species.rotors_dict[rotor_index]['torsion']
             torsions = [torsions] if not isinstance(torsions[0], list) else torsions
-        if self.adaptive_levels is not None and label is not None:
+        if self.adaptive_levels is not None and label is not None and not ess_trsh_methods:
+            # A troubleshooting resubmission keeps the level troubleshooting chose (e.g., a new auxiliary basis set);
+            # its level otherwise already is the adaptive level the failed job ran with.
             spc = self.species_dict[label]
             heavy_atoms = spc.adaptive_lot_n_heavy if spc.adaptive_lot_n_heavy is not None else spc.number_of_heavy_atoms
             level_of_theory = self.determine_adaptive_level(original_level_of_theory=level_of_theory, job_type=job_type,
@@ -4694,7 +4696,7 @@ class Scheduler(object):
         else:
             self.troubleshoot_ess(label=label,
                                   job=job,
-                                  level_of_theory=self.scan_level)
+                                  level_of_theory=job.level)
 
     def check_all_done(self, label: str):
         """
@@ -5053,7 +5055,7 @@ class Scheduler(object):
                 if trsh_opt:
                     self.troubleshoot_ess(label=label,
                                           job=job,
-                                          level_of_theory=self.opt_level)
+                                          level_of_theory=job.level)
         else:
             job.troubleshoot_server()
 

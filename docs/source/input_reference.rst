@@ -208,6 +208,17 @@ or a dictionary:
      cabs: cc-pVTZ-F12-CABS
      software: orca
 
+For DLPNO methods, if no ``auxiliary_basis`` is given, ARC uses ``<basis>/C`` for the def2 and Dunning
+basis sets ORCA ships a ``/C`` set for (e.g., ``def2-tzvp/c``, ``cc-pvtz/c``) and ORCA's ``AutoAux`` otherwise,
+and logs which one it chose. The list of ``/C`` sets is the one in the ORCA 5 and 6 manuals; ORCA 4 lacks some
+of them (e.g., ``def2-SVPD/C``).
+A given ``auxiliary_basis`` that holds a correlation fitting set (``/C``, ``-MP2Fit`` or ``AutoAux``) or a Coulomb
+fitting set (``/J``, ``/JK``) is kept as given. Otherwise ARC repairs it before submitting, keeping your choice where
+it can: ``def2-tzvpd`` becomes ``def2-tzvpd/c``, and a set with no ``/C`` counterpart is replaced by the default
+above. If ORCA still reports that it found no usable auxiliary basis set, ARC resubmits the job once with a
+correlation fitting set (the default above, or ``AutoAux`` if the default was the one rejected) before
+giving up.
+
 Accepted level dictionary keys are:
 
 * ``method``

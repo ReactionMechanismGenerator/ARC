@@ -22,7 +22,7 @@ from arc.common import (check_torsion_change,
                         )
 from arc.exceptions import InputError, SpeciesError, TrshError
 from arc.imports import settings
-from arc.level import Level
+from arc.level import Level, get_default_dlpno_auxiliary_basis
 from arc.job.local import execute_command
 from arc.job.ssh_pool import borrow_ssh_client
 from arc.species import ARCSpecies
@@ -375,6 +375,12 @@ def determine_ess_status(output_path: str,
                             f'{problematic_keyword} can either be duplicated or illegal. Please check your Orca ' \
                             f'input file template under arc/job/inputs.py. Alternatively, perhaps the level of ' \
                             f'theory or the job option is not supported by Orca in the format it was given.'
+                    if problematic_keyword.lower().endswith(('/c', '-mp2fit')):
+                        # A fitting set this ORCA version does not ship (a mistyped /C set, or def2-SVPD/C in ORCA 4).
+                        keywords.append('AuxBasis')
+                        error = f'This ORCA version does not recognize the auxiliary basis set ' \
+                                f'{problematic_keyword}. Set `auxiliary_basis` in the level of theory to one it ' \
+                                f'ships, or to autoaux.'
                     break
                 elif 'There are no CABS' in line:
                     # e.g., ** There are no CABS   basis functions on atom number   2 (Br) **
@@ -382,6 +388,14 @@ def determine_ess_status(output_path: str,
                     problematic_atom = line.split()[-2].strip('()')
                     error = f'There was a basis set error in the Orca input file. In particular, basis for atom type ' \
                             f'{problematic_atom} is missing. Please check if specified basis set supports this atom.'
+                    break
+                elif 'we need at least one auxiliary basis set' in line:
+                    # e.g., WARNING: For DLPNO calculations we need at least one auxiliary basis set
+                    keywords = ['Basis', 'AuxBasis']
+                    line = line.strip()
+                    error = 'The DLPNO calculation needs an auxiliary (correlation fitting) basis set, but ORCA found ' \
+                            'none it recognized. Set `auxiliary_basis` in the level of theory, for example ' \
+                            '<basis>/C (like def2-tzvp/c) or autoaux.'
                     break
                 elif 'This wavefunction IS NOT FULLY CONVERGED!' in line:
                     keywords = ['Convergence']
@@ -1153,6 +1167,16 @@ def trsh_ess_job(label: str,
             logger.info(f'Troubleshooting {job_type} job in {software} for {label} using {cpu_cores} cpu cores.')
             if 'cpu' not in ess_trsh_methods:
                 ess_trsh_methods.append('cpu')
+        elif 'AuxBasis' in job_status['keywords'] and 'auxiliary_basis' not in ess_trsh_methods \
+                and level_of_theory.basis \
+                and (new_auxiliary_basis := get_trsh_auxiliary_basis(level_of_theory)) is not None:
+            # ORCA found no usable auxiliary basis set; resubmit once with a correlation fitting set.
+            ess_trsh_methods.append('auxiliary_basis')
+            old_auxiliary_basis = level_of_theory.auxiliary_basis or 'none'
+            level_of_theory.auxiliary_basis = new_auxiliary_basis
+            logger.warning(f'ORCA found no usable auxiliary basis set for {label} (auxiliary basis set: '
+                           f'{old_auxiliary_basis}). Resubmitting the {job_type} job with auxiliary basis set '
+                           f'{level_of_theory.auxiliary_basis}.')
         else:
             couldnt_trsh = True
 
@@ -1255,6 +1279,34 @@ def trsh_ess_job(label: str,
             cpu_cores,
             couldnt_trsh,
             )
+
+
+def get_trsh_auxiliary_basis(level_of_theory: Level) -> str | None:
+    """
+    Get the auxiliary basis set to resubmit an ORCA job with after ORCA found no usable auxiliary basis set.
+    The correlation fitting set becomes the default for the orbital basis set, or AutoAux if the default is already
+    one of the given sets (e.g., a /C set an older ORCA does not ship, such as def2-SVPD/C in ORCA 4).
+    Coulomb fitting sets (/J, /JK) are kept next to a /C set; any other given set is dropped. AutoAux is returned
+    alone, since on the simple input line it fills the /J, /JK and /C slots (ORCA 5.0.3 manual, section 9.5.2).
+
+    Args:
+        level_of_theory (Level): The level of theory of the failed job.
+
+    Returns:
+        str | None: The new auxiliary basis set, or ``None`` if there is no orbital basis set or nothing different
+                    to try.
+    """
+    if not level_of_theory.basis:
+        return None
+    tokens = level_of_theory.auxiliary_basis.lower().split() if level_of_theory.auxiliary_basis else list()
+    new = get_default_dlpno_auxiliary_basis(level_of_theory.basis)
+    if new in tokens:
+        new = 'autoaux'
+    if new in tokens:
+        return None
+    if new == 'autoaux':
+        return new
+    return ' '.join([token for token in tokens if token.endswith(('/j', '/jk'))] + [new])
 
 
 def trsh_conformer_isomorphism(software: str,

@@ -221,6 +221,23 @@ end
         self.assertIn('aug-cc-pvtz/c', bang_line)
         self.assertIn('cc-pvtz-f12-cabs', bang_line)
 
+    def test_write_input_file_dlpno_default_auxiliary_basis(self):
+        """A DLPNO level without an auxiliary basis set gets <basis>/c for def2, and autoaux for a Pople basis."""
+        for basis, expected_bang_line in [('def2tzvp', '!uHF dlpno-ccsd(t) def2-tzvp def2-tzvp/c tightscf normalpno'),
+                                          ('6-311+g(d,p)', '!uHF dlpno-ccsd(t) 6-311+g(d,p) autoaux tightscf normalpno')]:
+            job = OrcaAdapter(execution_type='queue',
+                              job_type='sp',
+                              level=Level(method='DLPNO-CCSD(T)', basis=basis),
+                              project='test_dlpno_aux',
+                              project_directory=os.path.join(self.scratch_dir, 'test_OrcaAdapter_dlpno_aux'),
+                              species=[ARCSpecies(label='CH3O', xyz=self.job_1.species[0].get_xyz())],
+                              testing=True,
+                              )
+            job.write_input_file()
+            with open(os.path.join(job.local_path, input_filenames[job.job_adapter]), 'r') as f:
+                bang_line = f.read().splitlines()[0]
+            self.assertEqual(bang_line, expected_bang_line)
+
     def test_write_input_file_f12_without_cabs_raises(self):
         """F12 sp_level without a cabs basis raises at input-file generation."""
         # _initialize_adapter calls set_files() which calls write_input_file(),
