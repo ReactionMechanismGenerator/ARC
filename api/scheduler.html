@@ -147,6 +147,7 @@
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.get_completed_incore_jobs"><code class="docutils literal notranslate"><span class="pre">Scheduler.get_completed_incore_jobs()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.get_server_job_ids"><code class="docutils literal notranslate"><span class="pre">Scheduler.get_server_job_ids()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.has_pending_pipe_work"><code class="docutils literal notranslate"><span class="pre">Scheduler.has_pending_pipe_work()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.has_running_conformer_jobs"><code class="docutils literal notranslate"><span class="pre">Scheduler.has_running_conformer_jobs()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.initialize_output_dict"><code class="docutils literal notranslate"><span class="pre">Scheduler.initialize_output_dict()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.log_open_shell_character_sources"><code class="docutils literal notranslate"><span class="pre">Scheduler.log_open_shell_character_sources()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.make_reaction_labels_info_file"><code class="docutils literal notranslate"><span class="pre">Scheduler.make_reaction_labels_info_file()</span></code></a></li>
@@ -200,6 +201,8 @@
 </ul>
 </li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.scheduler.exception_summary_line"><code class="docutils literal notranslate"><span class="pre">exception_summary_line()</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="#arc.scheduler.get_conformer_isomorphism_trsh_history"><code class="docutils literal notranslate"><span class="pre">get_conformer_isomorphism_trsh_history()</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="#arc.scheduler.is_conformer_isomorphism_trsh_exhausted"><code class="docutils literal notranslate"><span class="pre">is_conformer_isomorphism_trsh_exhausted()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.scheduler.species_has_freq"><code class="docutils literal notranslate"><span class="pre">species_has_freq()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.scheduler.species_has_geo"><code class="docutils literal notranslate"><span class="pre">species_has_geo()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.scheduler.species_has_sp"><code class="docutils literal notranslate"><span class="pre">species_has_sp()</span></code></a></li>
@@ -1505,6 +1508,23 @@ marked as converged even once every one of its piped jobs had succeeded.</p>
 </dd></dl>
 
 <dl class="py method">
+<dt class="sig sig-object py" id="arc.scheduler.Scheduler.has_running_conformer_jobs">
+<span class="sig-name descname"><span class="pre">has_running_conformer_jobs</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">label</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#Scheduler.has_running_conformer_jobs"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.Scheduler.has_running_conformer_jobs" title="Link to this definition"></a></dt>
+<dd><p>Check whether a species has a conformer job (conf_opt or conf_sp) listed as running.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><p><strong>label</strong> (<em>str</em>) – The species label.</p>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p><code class="docutils literal notranslate"><span class="pre">True</span></code> if a conformer job of the species is running.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>bool</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py method">
 <dt class="sig sig-object py" id="arc.scheduler.Scheduler.initialize_output_dict">
 <span class="sig-name descname"><span class="pre">initialize_output_dict</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">label</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#Scheduler.initialize_output_dict"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.Scheduler.initialize_output_dict" title="Link to this definition"></a></dt>
 <dd><p>Initialize self.output.
@@ -2389,7 +2409,8 @@ verdict is measured and logged without being acted on.</p>
 <dt class="sig sig-object py" id="arc.scheduler.Scheduler.troubleshoot_negative_freq">
 <span class="sig-name descname"><span class="pre">troubleshoot_negative_freq</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">label</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">job</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#Scheduler.troubleshoot_negative_freq"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.Scheduler.troubleshoot_negative_freq" title="Link to this definition"></a></dt>
 <dd><p>Troubleshooting cases where non-TS species have negative frequencies.
-Run newly generated conformers.</p>
+Run newly generated conformers, logging the previous set’s isomorphism troubleshooting history and marking
+its end before submitting any replacement job.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">
@@ -2515,6 +2536,44 @@ or its type name when the message is empty, cut to <code class="docutils literal
 </dd>
 <dt class="field-odd">Return type<span class="colon">:</span></dt>
 <dd class="field-odd"><p>str</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py function">
+<dt class="sig sig-object py" id="arc.scheduler.get_conformer_isomorphism_trsh_history">
+<span class="sig-prename descclassname"><span class="pre">arc.scheduler.</span></span><span class="sig-name descname"><span class="pre">get_conformer_isomorphism_trsh_history</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">conformers_note</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#get_conformer_isomorphism_trsh_history"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.get_conformer_isomorphism_trsh_history" title="Link to this definition"></a></dt>
+<dd><p>Recover the conformer isomorphism troubleshooting levels already tried for a species from its
+<code class="docutils literal notranslate"><span class="pre">output[label]['conformers']</span></code> entry, in the <code class="docutils literal notranslate"><span class="pre">ess_trsh_methods</span></code> form <code class="docutils literal notranslate"><span class="pre">trsh_conformer_isomorphism</span></code> reads.
+Only the levels noted after the last replacement of the conformer set count.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><p><strong>conformers_note</strong> (<em>str</em><em>, </em><em>optional</em>) – The species’ <code class="docutils literal notranslate"><span class="pre">output[label]['conformers']</span></code> entry.</p>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>The tried levels, each as <code class="docutils literal notranslate"><span class="pre">'conformer</span> <span class="pre">&lt;level&gt;'</span></code>, in the order they were tried.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>list[str]</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py function">
+<dt class="sig sig-object py" id="arc.scheduler.is_conformer_isomorphism_trsh_exhausted">
+<span class="sig-prename descclassname"><span class="pre">arc.scheduler.</span></span><span class="sig-name descname"><span class="pre">is_conformer_isomorphism_trsh_exhausted</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">conformers_note</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#is_conformer_isomorphism_trsh_exhausted"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.is_conformer_isomorphism_trsh_exhausted" title="Link to this definition"></a></dt>
+<dd><p>Check whether the conformer isomorphism troubleshooting of the species’ current conformer set is exhausted,
+reading only the part of its <code class="docutils literal notranslate"><span class="pre">output[label]['conformers']</span></code> entry after the last replacement of the set.
+Scoped as <code class="docutils literal notranslate"><span class="pre">get_conformer_isomorphism_trsh_history</span></code> is; a change to one applies to the other.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><p><strong>conformers_note</strong> (<em>str</em><em>, </em><em>optional</em>) – The species’ <code class="docutils literal notranslate"><span class="pre">output[label]['conformers']</span></code> entry.</p>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>Whether the current conformer set is marked exhausted.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>bool</p>
 </dd>
 </dl>
 </dd></dl>
