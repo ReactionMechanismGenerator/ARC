@@ -41,6 +41,8 @@ The keys that affect the SSH connection itself are:
   **private key** to authenticate with;
 * ``strict_host_key_checking`` - optional, ``False`` by default. See
   `Host Key Verification`_.
+* ``connect_gate``, ``connect_gate_success``, ``connect_gate_failure`` - optional.
+  See `Connection Gate`_.
 
 Authentication
 --------------
@@ -193,6 +195,58 @@ checks ``known_hosts`` at startup (see `Startup Checks`_), so an unseeded host i
 named before any calculation is submitted, and
 ``'strict_host_key_checking': True`` remains available per server for anyone who
 wants the connection refused instead.
+
+Connection Gate
+---------------
+
+Some cluster accounts allow only a fixed number of SSH connections per hour, shared by
+every machine that uses the account. ARC opens its connections itself through paramiko,
+so a limiter that wraps the ``ssh`` command never sees them, and on a transport error ARC
+retries once a minute for up to 24 hours. A server may therefore name an external command
+that ARC runs before every connection it opens, each retry included:
+
+.. code-block:: python
+
+   servers = {
+       'cluster_a': {
+           'cluster_soft': 'PBS',
+           'address': 'login.cluster.edu',
+           'un': 'my_user',
+           'connect_gate': ['conn-budget', 'acquire', '--host', 'workstation'],
+           'connect_gate_success': ['conn-budget', 'report-success', '--host', 'workstation'],
+           'connect_gate_failure': ['conn-budget', 'report-failure', '--host', 'workstation'],
+       },
+   }
+
+Each entry is a list of argv words, run without a shell and with a 60 second timeout. A
+string is refused rather than split. Without ``connect_gate``, ARC connects exactly as
+before. The exit code of ``connect_gate`` decides the attempt:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 22 78
+
+   * - Exit code
+     - Behavior
+   * - ``0``
+     - ARC connects.
+   * - ``75``
+     - ARC does not connect now. The attempt counts as a failed one, and the next is made
+       after the usual one-minute interval, or later if the command printed a refill time:
+       either ``retry_after=<seconds>`` or a local time stamp ``YYYY-MM-DD HH:MM:SS``. The
+       wait is capped at one hour.
+   * - any other, or the command cannot be run or times out
+     - ARC refuses with a ``ServerError`` naming the command, without connecting and
+       without retrying. A configured gate is never bypassed.
+
+``connect_gate_success`` runs after a connection opens, and ``connect_gate_failure``
+after a transport failure. They are best-effort: whatever they do is logged, never
+raised. A permanent failure (a rejected key or a host key mismatch) is reported as before
+and runs neither.
+
+With a gate set, each attempt is a single connection: the immediate second try that ARC
+otherwise makes after a transport failure is left to the once-a-minute loop. A pooled
+connection that is reused takes no gate call; only opening a new one does.
 
 Running in the Docker Image
 ---------------------------
