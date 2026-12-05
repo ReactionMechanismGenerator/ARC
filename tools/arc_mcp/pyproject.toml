@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "arc-mcp"
+version = "0.1.0"
+description = "An optional stdio Model Context Protocol (MCP) server for ARC, the Automated Rate Calculator"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "MIT"
+dependencies = [
+    "mcp>=2.3,<2.4",
+    "PyYAML",
+]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[project.scripts]
+arc-mcp = "arc_mcp.server:main"
+
+[tool.setuptools]
+packages = ["arc_mcp"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
