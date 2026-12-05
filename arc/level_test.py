@@ -36,6 +36,15 @@ class TestLevel(unittest.TestCase):
                          "b3lyp/def2tzvp, auxiliary_basis: aug-def2-svp, dispersion: gd3bj, software: gaussian")
         self.assertEqual(level_1.simple(), "b3lyp/def2tzvp")
 
+    def test_solvation_scheme_level_still_parses(self):
+        """Saved levels that carry solvation_scheme_level (restart.yml, output.yml, libraries) still parse."""
+        level = Level(repr={'method': 'wb97xd', 'basis': 'def2tzvp', 'solvation_method': 'smd', 'solvent': 'water',
+                            'solvation_scheme_level': 'b3lyp/6-31g'})
+        self.assertEqual(level.solvation_scheme_level.simple(), 'b3lyp/6-31g')
+        rebuilt = Level(repr=level.as_dict())
+        self.assertEqual(rebuilt, level)
+        self.assertEqual(rebuilt.solvation_scheme_level.simple(), 'b3lyp/6-31g')
+
     def test_deduce_software(self):
         """Test deducing an ESS by the level"""
         self.assertEqual(Level(method='B3LYP', basis='6-311g+(d,f)').software, 'gaussian')

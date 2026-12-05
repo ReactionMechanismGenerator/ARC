@@ -418,6 +418,7 @@ class ARC(object):
             self.job_types['opt'] = True  # Run the optimizations, self.fine_only will make sure that they are fine.
 
         self.set_levels_of_theory()  # All level of theories should be Level types after this call.
+        self.check_solvation_scheme_levels()
         self._warn_year_on_non_arkane_levels()
         if self.thermo_adapter == 'arkane':
             self.check_arkane_level_of_theory()
@@ -1259,6 +1260,27 @@ class ARC(object):
                     self.scan_level = opt
 
         self.level_of_theory = ''  # Reset the level_of_theory argument to avoid conflicts upon restarting ARC.
+
+    def check_solvation_scheme_levels(self):
+        """
+        Stop the run if a job level sets ``solvation_scheme_level``.
+        ARC does not apply the solvation-scheme correction, so such a run would report an uncorrected energy.
+        Runs before any job is spawned and before the restart file is backed up.
+
+        Raises:
+            InputError: If a job level or an adaptive level sets ``solvation_scheme_level``.
+        """
+        levels = [(name, getattr(self, name, None))
+                  for name in ('sp_level', 'opt_level', 'freq_level', 'scan_level', 'irc_level', 'conformer_opt_level',
+                               'conformer_sp_level', 'ts_guess_level', 'orbitals_level', 'composite_method')]
+        for atom_range, levels_by_job_types in (self.adaptive_levels or dict()).items():
+            for job_types, level in levels_by_job_types.items():
+                levels.append((f'adaptive_levels[{atom_range}][{job_types}]', level))
+        for name, level in levels:
+            if isinstance(level, Level) and level.solvation_scheme_level is not None:
+                raise InputError(f'{name} sets solvation_scheme_level, but ARC does not apply the solvation-scheme '
+                                 f'correction. Remove solvation_scheme_level from {name}; ARC never applied this '
+                                 f'correction, so earlier results of this project do not change.')
 
     def _warn_year_on_non_arkane_levels(self):
         """

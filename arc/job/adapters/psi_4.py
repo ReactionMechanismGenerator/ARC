@@ -13,6 +13,7 @@ from arc.common import get_logger
 from arc.imports import incore_commands, settings
 from arc.job.adapter import JobAdapter
 from arc.job.adapters.common import (check_argument_consistency,
+                                     check_solvation_support,
                                      set_job_args,
                                      which)
 from arc.job.factory import register_job_adapter
@@ -231,6 +232,7 @@ class Psi4Adapter(JobAdapter):
             or ['initializing', {'status': 'initializing', 'keywords': list(), 'error': '', 'line': ''}]
         # When restarting ARC and re-setting the jobs, ``level`` is a string, convert it to a Level object instance
         self.level = Level(repr=level) if not isinstance(level, Level) else level
+        check_solvation_support(level=self.level, job_adapter=self.job_adapter)
         self.max_job_time = max_job_time or default_job_settings.get('job_time_limit_hrs', 120)
         self.reactions = [reactions] if reactions is not None and not isinstance(reactions, list) else reactions
         self.rotor_index = rotor_index

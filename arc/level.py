@@ -43,6 +43,8 @@ class Level(object):
         solvent (str, optional): The solvent. Values are strings of "known" solvents, see https://gaussian.com/scrf/.
         solvation_scheme_level (Level, optional): A Level class representing the level of theory to calculate a
                                                   solvation energy correction at. Not in ``LevelOfTheory``.
+                                                  Parsed and saved, but the correction is not applied: a run
+                                                  whose job level sets it stops at start.
         args (dict[dict[str, str]], optional): Additional arguments provided to the software.
                                                Different than the ``args`` in ``LevelOfTheory``.
         compatible_ess (list, optional): Entries are names of compatible ESS. Not in ``LevelOfTheory``.
