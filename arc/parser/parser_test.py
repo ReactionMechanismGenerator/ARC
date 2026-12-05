@@ -1968,6 +1968,24 @@ class TestParseRealStabilityLogs(unittest.TestCase):
         self.assertEqual(result['n_analyses'], 1)
         self.assertFalse(result['followed_to_stable'])
 
+    def test_stable_opt_unrestricted_singlet_biradical(self):
+        """Test a real stable=opt log of a broken-symmetry singlet biradical (p-benzyne, UwB97XD, SMD) that was stable"""
+        result = self._parse('stable_opt_unrestricted_singlet_biradical.out')
+        self.assertEqual(result['verdict'], 'stable')
+        self.assertFalse(result['restricted'])
+        self.assertFalse(result['internal_instability'])
+        self.assertIsNone(result['external_instability'])
+        self.assertFalse(result['invalidates_analytic_freq'])
+        self.assertEqual(result['relaxations'], [])
+        self.assertEqual(result['negative_eigenvectors'], [])
+        self.assertAlmostEqual(result['lowest_eigenvalue'], 0.0932894, places=6)
+        self.assertEqual(result['n_analyses'], 1)
+        self.assertFalse(result['followed_to_stable'])
+        s_squared = parser.parse_s_squared(os.path.join(ARC_TESTING_PATH, 'stability',
+                                                        'stable_opt_unrestricted_singlet_biradical.out'))
+        self.assertAlmostEqual(s_squared['s_squared'], 0.9736, places=4)
+        self.assertEqual(s_squared['s_squared_expected'], 0.0)
+
     def test_an_unrestricted_analysis_holds_no_spin_flip_block(self):
         """Test that the unrestricted fixtures carry no <AB,BA matrix, so no external root was computed"""
         for name in ['stable_unrestricted_doublet_ts.out', 'stable_spin_contaminated_doublet_ts.out']:

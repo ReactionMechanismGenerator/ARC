@@ -1940,7 +1940,7 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         species = self.sched1.species_dict['C2H6']
         self.addCleanup(setattr, species, 'number_of_radicals', species.number_of_radicals)
         species.number_of_radicals = 2
-        records = self._run_check_stability('stable_unrestricted_doublet_ts.out')
+        records = self._run_check_stability('stable_opt_unrestricted_singlet_biradical.out')
         self.assertEqual(species.derived_stability_verdict['verdict'], 'stable')
         warnings = ' '.join(r.getMessage() for r in records if r.levelno == logging.WARNING)
         self.assertNotIn('biradical', warnings)
