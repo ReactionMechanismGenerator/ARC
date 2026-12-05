@@ -2717,6 +2717,31 @@ class TSGuess(object):
                 normalized.append(method)
         return normalized
 
+    def add_method_source(self, method: str) -> None:
+        """
+        Record that another method produced this guess's geometry.
+
+        The method is added to ``method_sources`` in the normalized form (lowercase, unique, in order
+        of addition) that ``ARCSpecies.cluster_tsgs`` uses when it folds two guesses.
+
+        Args:
+            method (str): The name of the method, e.g., ``'GoFlow'`` or ``'Linear (w=0.35, 1)'``.
+        """
+        self.method_sources = self._normalize_method_sources((self.method_sources or []) + [method])
+
+    def other_method_sources(self) -> list[str]:
+        """
+        List the sources of this guess that its ``method`` name does not already name.
+
+        A guess may carry other sources in its ``method`` name as ``'<method> and <Adapter>'``, so each part of
+        ``method`` split on ``' and '`` counts as named. The comparison is case-insensitive.
+
+        Returns:
+            list[str]: The other sources, in ``method_sources`` order.
+        """
+        named = {part.strip().lower() for part in (self.method or '').split(' and ')}
+        return [source for source in self.method_sources or [] if source.lower() not in named]
+
     def as_dict(self, for_report: bool = False) -> dict:
         """
         A helper function for dumping this object as a dictionary.
