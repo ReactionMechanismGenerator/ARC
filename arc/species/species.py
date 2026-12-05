@@ -34,6 +34,8 @@ from arc.molecule.resonance import generate_aromatic_resonance_structure, genera
 from arc.parser.parser import (parse_1d_scan_energies,
                                parse_dipole_moment,
                                parse_geometry,
+                               parse_neb_ts_failure,
+                               parse_neb_ts_geometry,
                                parse_polarizability,
                                process_conformers_file,
                                )
@@ -1879,7 +1881,15 @@ class ARCSpecies(object):
 
     def process_completed_tsg_queue_jobs(self, path: str):
         """
-        Process YAML files which are the output of running a TS guess job in the queue.
+        Process the output of a TS guess job that ran in the queue, and add the resulting TS guesses.
+
+        A ``.yml``/``.yaml`` file holds a list of TSGuess dictionaries; each guess with a usable
+        geometry is added. A ``.log`` file is an ORCA NEB-TS (orca_neb) output. If the NEB did not
+        converge, a failed, coordinate-less ``orca_neb`` guess is added with the cause in ``errors``.
+        After NEB convergence the last complete climbing-image or TS optimization geometry is
+        retained as a successful guess, including an interrupted TS optimization. If no usable
+        post-convergence geometry exists, a failed, coordinate-less guess is added with the cause
+        in ``errors``. The guesses are then clustered.
 
         Args:
             path (str): The path to the output file.
@@ -1887,21 +1897,27 @@ class ARCSpecies(object):
         if not isinstance(path, str) or not os.path.isfile(path):
             return None
         if path.endswith('.log'):
-            xyz = parse_geometry(path)
+            failure = parse_neb_ts_failure(path)
+            if parse_neb_ts_failure(path, require_finished=False) is not None:
+                tsg = TSGuess(method='orca_neb', success=False, log_path=path)
+                tsg.errors = failure
+                self.append_ts_guess(tsg)
+                logger.warning(f'The orca_neb TS-guess job at {path} is a failed guess: {failure}')
+                self.cluster_tsgs()
+                return None
+            xyz = parse_neb_ts_geometry(path)
+            usable = xyz is not None and not colliding_atoms(xyz)
             tsg = TSGuess(method='orca_neb',
-                          success=True,
-                          xyz=xyz,
+                          success=usable,
+                          xyz=xyz if usable else None,
                           log_path=path,
                           )
-            if tsg.initial_xyz is not None and not colliding_atoms(tsg.initial_xyz):
-                self.append_ts_guess(tsg)
-            else:
-                # The queue TS-search job produced no usable geometry (nothing parseable, or
-                # colliding atoms). Mark it failed and do NOT add it as a clusterable guess: a
-                # coordinate-less "successful" guess would break equivalent-guess clustering.
-                tsg.success = False
+            tsg.errors = failure or ''
+            if not usable:
+                tsg.errors += ('; ' if tsg.errors else '') + 'no usable post-convergence geometry'
                 logger.warning(f"The queue TS-guess job at {path} produced no usable geometry; "
-                               f"marking this '{tsg.method}' guess as failed and not clustering it.")
+                               f"marking this '{tsg.method}' guess as failed.")
+            self.append_ts_guess(tsg)
         elif path.endswith('.yml') or path.endswith('.yaml'):
             yml_path = path
             tsg_list = read_yaml_file(yml_path)

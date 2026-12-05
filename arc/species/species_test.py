@@ -6,14 +6,18 @@ This module contains unit tests of the arc.species.species module
 """
 
 import datetime
+import math
 import os
 import shutil
 import tempfile
 import unittest
+
 from unittest import mock
+from unittest.mock import patch
 
 from arc.common import (ARC_PATH,
                         ARC_TESTING_PATH,
+                        almost_equal_coords,
                         almost_equal_coords_lists,
                         check_that_all_entries_are_in_list,
                         save_yaml_file,
@@ -22,7 +26,7 @@ from arc.species.converter import check_xyz_dict
 from arc.exceptions import InputError, SpeciesError
 from arc.level import Level
 from arc.molecule.molecule import Molecule
-from arc.parser.parser import parse_e_elect
+from arc.parser.parser import parse_e_elect, parse_geometry
 from arc.plotter import save_conformers_file
 from arc.species.converter import (check_isomorphism,
                                    str_to_xyz,
@@ -1651,10 +1655,10 @@ H      -1.67091600   -1.35164600   -0.93286400"""
         spc = ARCSpecies(label='isoxazole', smiles='c1ccno1')
         spc.final_xyz = str_to_xyz(isoxazole_xyz)
         self.assertEqual(spc.mol.copy(deep=True).to_smiles(), 'c1ccno1')
-        with mock.patch('arc.species.species.perceive_molecule_from_xyz',
-                        side_effect=lambda *args, **kwargs: Molecule().from_adjacency_list(
-                            zwitterion_adjlist, raise_atomtype_exception=False,
-                            raise_charge_exception=False)) as perceive:
+        with patch('arc.species.species.perceive_molecule_from_xyz',
+                   side_effect=lambda *args, **kwargs: Molecule().from_adjacency_list(
+                       zwitterion_adjlist, raise_atomtype_exception=False,
+                       raise_charge_exception=False)) as perceive:
             spc_copy = spc.copy()
         perceive.assert_not_called()
         self.assertEqual(spc_copy.mol.copy(deep=True).to_smiles(), 'c1ccno1')
@@ -1692,10 +1696,10 @@ H      -1.67091600   -1.35164600   -0.93286400"""
         spc = ARCSpecies(label='butadiene', smiles='C=CC=C')
         spc.final_xyz = str_to_xyz(butadiene_xyz)
         self.assertEqual(len(spc.mol.get_all_edges()), 9)
-        with mock.patch('arc.species.species.perceive_molecule_from_xyz',
-                        side_effect=lambda *args, **kwargs: Molecule().from_adjacency_list(
-                            cyclobutene_adjlist, raise_atomtype_exception=False,
-                            raise_charge_exception=False)) as perceive:
+        with patch('arc.species.species.perceive_molecule_from_xyz',
+                   side_effect=lambda *args, **kwargs: Molecule().from_adjacency_list(
+                       cyclobutene_adjlist, raise_atomtype_exception=False,
+                       raise_charge_exception=False)) as perceive:
             spc_copy = spc.copy()
         perceive.assert_not_called()
         self.assertEqual(len(spc_copy.mol.get_all_edges()), 9)
@@ -2994,6 +2998,141 @@ H       1.11582953    0.94384729   -0.10134685"""
         self.assertTrue(all(tsg.get_xyz() is not None or not tsg.success for tsg in spc.ts_guesses))
         self.assertFalse(any(tsg.success and tsg.get_xyz() is None for tsg in spc.ts_guesses))
 
+    def test_process_completed_tsg_queue_jobs_killed_orca_neb(self):
+        """Pre-NEB kills fail; post-NEB kills retain a usable guess and the interruption cause."""
+        cases = {'neb_killed_preopt_reactant.log': 'before the NEB iterations',
+                 'neb_killed_preopt_product.log': 'before the NEB iterations',
+                 'neb_killed_neb_iterations.log': 'during the NEB iterations',
+                 'neb_killed_ts_opt.log': 'during the TS optimization',
+                 'neb_killed_after_ts_opt.log': 'after the TS optimization',
+                 }
+        for file_name, phase in cases.items():
+            with self.subTest(file_name=file_name):
+                spc = ARCSpecies(label='TS_neb_killed', is_ts=True)
+                path = os.path.join(ARC_TESTING_PATH, 'neb', 'killed', file_name)
+                spc.process_completed_tsg_queue_jobs(path=path)
+                self.assertEqual(len(spc.ts_guesses), 1)
+                tsg = spc.ts_guesses[0]
+                self.assertEqual(tsg.method, 'orca_neb')
+                usable = file_name in ('neb_killed_ts_opt.log', 'neb_killed_after_ts_opt.log')
+                self.assertIs(tsg.success, usable)
+                if usable:
+                    self.assertIsNotNone(tsg.initial_xyz)
+                    expected_first_atom = ((0.834661, 1.084279, 0.041290)
+                                           if file_name == 'neb_killed_ts_opt.log'
+                                           else (0.827642, 1.091217, 0.088192))
+                    self.assertEqual(tsg.initial_xyz['coords'][0], expected_first_atom)
+                    self.assertEqual(len(tsg.initial_xyz['symbols']), 14)
+                else:
+                    self.assertIsNone(tsg.initial_xyz)
+                    self.assertIsNone(tsg.get_xyz())
+                self.assertEqual(tsg.log_path, path)
+                self.assertIn(phase, tsg.errors)
+                if not usable:
+                    self.assertIsNone(spc.get_xyz(generate=False))
+                restored = TSGuess(ts_dict=tsg.as_dict())
+                self.assertIs(restored.success, usable)
+                self.assertEqual(restored.errors, tsg.errors)
+
+    def test_neb_queue_interruption_before_first_ts_cycle(self):
+        """The neb_res.out line-2140 cut retains the climbing image instead of the product."""
+        path = os.path.join(ARC_TESTING_PATH, 'neb', 'killed', 'neb_killed_before_ts_cycle.log')
+        spc = ARCSpecies(label='TS_neb_before_cycle', is_ts=True)
+        spc.process_completed_tsg_queue_jobs(path)
+        tsg, = spc.ts_guesses
+        expected = str_to_xyz("""C -1.418476 -0.060465 0.002272
+                                 C -0.021913 0.550356 -0.045914
+                                 C 1.243473 -0.318881 -0.019816
+                                 H -0.842487 0.646685 0.981788
+                                 H -1.502985 -1.119285 0.256347
+                                 H -2.222036 0.406717 -0.573499
+                                 H 0.041176 1.524310 -0.543710
+                                 H 1.439351 -0.747827 0.977821
+                                 H 2.122621 0.278796 -0.304938
+                                 H 1.161276 -1.160406 -0.730350""")
+        self.assertTrue(tsg.success)
+        self.assertTrue(almost_equal_coords(tsg.initial_xyz, expected))
+        coords = tsg.initial_xyz['coords']
+        self.assertAlmostEqual(math.dist(coords[0], coords[3]), 1.338, places=2)
+        self.assertAlmostEqual(math.dist(coords[1], coords[3]), 1.319, places=2)
+        self.assertGreater(abs(math.dist(coords[0], coords[3]) - 2.16), 0.5)
+        self.assertNotEqual(tsg.initial_xyz, parse_geometry(path))
+        self.assertIn('during the TS optimization', tsg.errors)
+        restored = TSGuess(ts_dict=tsg.as_dict())
+        self.assertTrue(restored.success)
+        self.assertTrue(almost_equal_coords(restored.initial_xyz, expected))
+        self.assertEqual(restored.errors, tsg.errors)
+
+    def test_neb_queue_without_post_convergence_geometry(self):
+        """Missing, truncated and previous-run geometries yield a recorded failed guess."""
+        path = os.path.join(ARC_TESTING_PATH, 'neb', 'killed', 'neb_killed_before_ts_cycle.log')
+        with open(path) as f:
+            log = f.read()
+        before_saddle = log.split('  SADDLE POINT (ANGSTROEM)')[0]
+        partial_saddle = before_saddle + '  SADDLE POINT (ANGSTROEM)\n-----\nC -1.418476 -0.060465 0.002272\n'
+        no_coordinates = '* O   R   C   A *\nTHE NEB OPTIMIZATION HAS CONVERGED\n'
+        for content in (before_saddle, partial_saddle, partial_saddle + '\n', log + before_saddle, no_coordinates):
+            with self.subTest(tail=content[-80:]), tempfile.TemporaryDirectory() as directory:
+                truncated = os.path.join(directory, 'input.log')
+                with open(truncated, 'w') as f:
+                    f.write(content)
+                spc = ARCSpecies(label='TS_neb_missing_geometry', is_ts=True)
+                spc.process_completed_tsg_queue_jobs(truncated)
+                tsg, = spc.ts_guesses
+                self.assertFalse(tsg.success)
+                self.assertIsNone(tsg.initial_xyz)
+                self.assertIsNone(spc.get_xyz(generate=False))
+                self.assertIn('geometry', tsg.errors)
+                self.assertIn('during the TS optimization', tsg.errors)
+
+    def test_killed_neb_guess_stays_apart_from_successful_guess(self):
+        """A killed pre-NEB guess cannot replace a successful guess in either insertion order."""
+        path = os.path.join(ARC_TESTING_PATH, 'neb', 'killed', 'neb_killed_neb_iterations.log')
+        for failed_first in (False, True):
+            with self.subTest(failed_first=failed_first):
+                spc = ARCSpecies(label='TS_mixed_neb', is_ts=True)
+                good = TSGuess(method='heuristics', success=True, xyz=parse_geometry(path))
+                if not failed_first:
+                    spc.append_ts_guess(good)
+                spc.process_completed_tsg_queue_jobs(path)
+                failed = next(tsg for tsg in spc.ts_guesses if not tsg.success)
+                if failed_first:
+                    spc.append_ts_guess(good)
+                spc.cluster_tsgs()
+                self.assertEqual(len(spc.ts_guesses), 2)
+                self.assertIn(good, spc.ts_guesses)
+                self.assertIn(failed, spc.ts_guesses)
+                self.assertEqual(good.initial_xyz, parse_geometry(path))
+                self.assertIsNone(failed.initial_xyz)
+                failed.initial_xyz = good.initial_xyz
+                self.assertFalse(good.almost_equal_tsgs(failed))
+                self.assertFalse(failed.almost_equal_tsgs(good))
+
+    def test_process_completed_tsg_queue_jobs_finished_orca_neb(self):
+        """A finished orca_neb log still gives one successful guess at the converged TS geometry."""
+        ts_xyz = str_to_xyz("""C       0.827642    1.091217    0.088192
+                               C       1.170850   -0.369911    0.204307
+                               C      -0.022957   -1.228334   -0.303762
+                               C      -1.220350   -0.516629    0.234891
+                               C      -1.368843    0.773643   -0.184568
+                               H       0.904955    1.717127    0.968478
+                               H       1.063932    1.597148   -0.841716
+                               H       1.360301   -0.622452    1.250089
+                               H       2.080546   -0.612238   -0.352099
+                               H      -0.030875   -1.225858   -1.398254
+                               H       0.060229   -2.264688    0.024987
+                               H      -1.648810   -0.842078    1.177244
+                               H      -2.018418    1.461368    0.345938
+                               H      -1.158201    1.041685   -1.213726""")
+        spc = ARCSpecies(label='TS_neb_finished', is_ts=True)
+        spc.process_completed_tsg_queue_jobs(path=os.path.join(ARC_TESTING_PATH, 'neb', 'killed', 'neb_finished.log'))
+        self.assertEqual(len(spc.ts_guesses), 1)
+        tsg = spc.ts_guesses[0]
+        self.assertEqual(tsg.method, 'orca_neb')
+        self.assertIs(tsg.success, True)
+        self.assertEqual(tsg.errors, '')
+        self.assertTrue(almost_equal_coords(tsg.initial_xyz, ts_xyz))
+
     def test_next_ts_guess_index_survives_clustering(self):
         """A TSGuess identity must never be reused after clustering shrank the ts_guesses list."""
         xyz_1 = """N       0.9177905887     0.5194617797     0.0000000000
@@ -3904,6 +4043,7 @@ class TestTSGuess(unittest.TestCase):
         ts_dict = self.tsg1.as_dict()
         tsg = TSGuess(ts_dict=ts_dict)
         self.assertEqual(tsg.method, 'autotst')
+        self.assertEqual(tsg.method_sources, ['autotst'])
         ts_dict_for_report = self.tsg1.as_dict(for_report=True)
         self.assertEqual(list(ts_dict_for_report.keys()), ['method', 'method_sources', 'method_index', 'success', 'index',
                                                            'conformer_index', 'initial_xyz', 'opt_xyz'])
