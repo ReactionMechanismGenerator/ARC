@@ -4187,6 +4187,71 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         args['keyword']['dft_grid'] = 'defgrid2'
         self.assertEqual(level.args, {'keyword': {'opt': 'opt=(verytight)'}, 'block': dict()})
 
+    @patch('arc.scheduler.job_factory')
+    def test_run_job_keeps_the_level_troubleshooting_chose_under_adaptive_levels(self, mock_job_factory):
+        """Test that a troubleshooting resubmission keeps its level instead of the adaptive one"""
+        job_mock = MagicMock()
+        job_mock.job_name = 'sp_a0000'
+        job_mock.server = None
+        mock_job_factory.return_value = job_mock
+        adaptive_sp = Level(repr='dlpno-ccsd(t)/def2-svpd')
+        project_directory = os.path.join(ARC_PATH, 'Projects', 'arc_project_run_job_adaptive_trsh')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        sched = Scheduler(project='test_run_job_adaptive_trsh', ess_settings=self.ess_settings,
+                          species_list=[ARCSpecies(label='C2H6', smiles='CC')],
+                          opt_level=Level(repr=default_levels_of_theory['opt']),
+                          freq_level=Level(repr=default_levels_of_theory['freq']),
+                          sp_level=adaptive_sp,
+                          adaptive_levels={(1, 'inf'): {('sp',): adaptive_sp}},
+                          project_directory=project_directory,
+                          testing=True,
+                          job_types=self.job_types1,
+                          )
+        self.assertEqual(adaptive_sp.auxiliary_basis, 'def2-svpd/c')
+        # A fresh job gets the adaptive level, whatever level it is handed.
+        sched.run_job(label='C2H6', job_type='sp', level_of_theory=Level(repr='dlpno-ccsd(t)/def2-tzvp'),
+                      job_adapter='orca')
+        self.assertEqual(mock_job_factory.call_args.kwargs['level'].auxiliary_basis, 'def2-svpd/c')
+        # A troubleshooting resubmission keeps the level troubleshooting chose: ORCA rejected def2-svpd/c.
+        repaired = Level(method='dlpno-ccsd(t)', basis='def2-svpd', auxiliary_basis='autoaux')
+        sched.run_job(label='C2H6', job_type='sp', level_of_theory=repaired, job_adapter='orca',
+                      ess_trsh_methods=['trsh_attempt', 'auxiliary_basis'])
+        self.assertEqual(mock_job_factory.call_args.kwargs['level'].auxiliary_basis, 'autoaux')
+
+    @patch('arc.scheduler.job_factory')
+    def test_failed_adaptive_opt_is_troubleshot_at_its_own_level(self, mock_job_factory):
+        """Test that troubleshooting a failed optimization resubmits it at the adaptive level it ran with"""
+        new_job = MagicMock()
+        new_job.job_name = 'opt_a0001'
+        new_job.server = None
+        mock_job_factory.return_value = new_job
+        base_opt, adaptive_opt = Level(repr='b3lyp/6-31g(d,p)'), Level(repr='wb97xd/def2tzvp')
+        project_directory = os.path.join(ARC_PATH, 'Projects', 'arc_project_adaptive_opt_trsh')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        sched = Scheduler(project='test_adaptive_opt_trsh', ess_settings=self.ess_settings,
+                          species_list=[ARCSpecies(label='C2H6', smiles='CC')],
+                          opt_level=base_opt,
+                          freq_level=base_opt,
+                          sp_level=Level(repr=default_levels_of_theory['sp']),
+                          adaptive_levels={(1, 'inf'): {('opt', 'freq'): adaptive_opt}},
+                          project_directory=project_directory,
+                          testing=True,
+                          job_types=self.job_types1,
+                          )
+        failed_job = MagicMock()
+        failed_job.job_name, failed_job.job_type, failed_job.job_adapter = 'opt_a0000', 'opt', 'gaussian'
+        failed_job.level, failed_job.fine, failed_job.server = adaptive_opt, False, 'server1'
+        failed_job.job_memory_gb, failed_job.cpu_cores, failed_job.ess_trsh_methods = 14, 8, list()
+        failed_job.torsions = failed_job.dihedrals = failed_job.directed_scan_type = failed_job.rotor_index = None
+        failed_job.job_status = ['done', {'status': 'errored', 'keywords': ['MaxOptCycles'],
+                                          'error': 'Maximum optimization cycles reached.', 'line': ''}]
+        sched.job_dict['C2H6'] = {'opt': {'opt_a0000': failed_job}}
+        sched.troubleshoot_opt_jobs(label='C2H6')
+        self.assertTrue(mock_job_factory.called)
+        resubmitted = mock_job_factory.call_args.kwargs
+        self.assertEqual(resubmitted['level'].simple(), adaptive_opt.simple())
+        self.assertIn('trsh_attempt', resubmitted['ess_trsh_methods'])
+
     @patch('arc.scheduler.Scheduler.check_max_simultaneous_jobs_limit')
     @patch('arc.scheduler.job_factory')
     def test_run_job_records_the_remote_project_path_of_each_server(self, mock_job_factory, mock_limit):
