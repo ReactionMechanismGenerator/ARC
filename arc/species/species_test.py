@@ -935,6 +935,19 @@ H      -1.67091600   -1.35164600   -0.93286400"""
             with self.assertRaises(SpeciesError):
                 process_run_time(non_finite)
 
+    def test_stability_keyword_round_trip(self):
+        """Test that the per-species stability keyword is kept only when it was set"""
+        spc = ARCSpecies(label='ozone', smiles='[O-][O+]=O')
+        self.assertIsNone(spc.stability)
+        self.assertNotIn('stability', spc.as_dict())
+        self.assertIsNone(ARCSpecies(species_dict=spc.as_dict()).stability)
+        for value in [True, False]:
+            spc = ARCSpecies(label='ozone', smiles='[O-][O+]=O', stability=value)
+            self.assertIs(spc.as_dict()['stability'], value)
+            self.assertIs(ARCSpecies(species_dict=spc.as_dict()).stability, value)
+        input_dict = {'label': 'CH2', 'smiles': '[CH2]', 'multiplicity': 1, 'number_of_radicals': 2, 'stability': True}
+        self.assertTrue(ARCSpecies(species_dict=input_dict).stability)
+
     def test_derived_stability_verdict_round_trip(self):
         """Test that a measured stability verdict and the SCF references used round-trip through a restart"""
         default_spc = ARCSpecies(label='ozone', smiles='[O-][O+]=O')

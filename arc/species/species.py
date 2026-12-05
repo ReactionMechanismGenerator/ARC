@@ -124,6 +124,8 @@ class ARCSpecies(object):
             reaction-consistent (coarser) level and no copy is made.
         include_in_thermo_lib (bool, optional): Whether to include in the output RMG library.
         e0_only (bool, optional): Whether to only run statmech (w/o thermo) to compute E0.
+        stability (bool, optional): Whether to run a wavefunction stability analysis for this species. ``None``
+                                    follows the run's ``job_types['stability']``; ``True`` or ``False`` overrides it.
         extensions (dict, optional): Data owned by a downstream tool, keyed by the tool's name (e.g., ``'t3'``).
                                      ARC does not read it, and writes it back to the restart file verbatim.
         species_dict (dict, optional): A dictionary to create this object from (used when restarting ARC).
@@ -248,6 +250,8 @@ class ARCSpecies(object):
                                       species on an unrestricted reference. Defaults to False. At most one such
                                       re-optimization is run per species, and this attribute is what holds that
                                       across a restart.
+        stability_reoptimizations (int): How many times a wavefunction stability verdict has re-optimized this
+                                         species. Defaults to 0. Capped by ``MAX_STABILITY_REOPTIMIZATIONS``.
         e_elect (float): The total electronic energy (without ZPE) at the chosen sp level, in kJ/mol.
         e0 (float): The 0 Kelvin energy (total electronic energy plus ZPE) at the chosen sp level, in kJ/mol.
         is_ts (bool):  Whether the species represents a transition state. `True` if it does.
@@ -282,6 +286,8 @@ class ARCSpecies(object):
             ``None`` means use the species' own heavy-atom count.
         include_in_thermo_lib (bool): Whether to include in the output RMG library.
         e0_only (bool): Whether to only run statmech (w/o thermo) to compute E0.
+        stability (bool): Whether to run a wavefunction stability analysis for this species,
+                          ``None`` to follow the run's ``job_types['stability']``.
         extensions (dict): Data owned by a downstream tool, keyed by the tool's name, kept verbatim.
         thermo (ThermoData): The thermo data calculated by ARC with 'H298' in kJ/mol and 'S298' in J/mol*K.
         rmg_thermo (ThermoData): The thermo data estimated by RMG with 'H298' in kJ/mol and 'S298' in J/mol*K for comparison.
@@ -375,6 +381,7 @@ class ARCSpecies(object):
                  consider_all_diastereomers: bool = True,
                  directed_rotors: dict | None = None,
                  e0_only: bool = False,
+                 stability: bool | None = None,
                  extensions: dict[str, dict] | None = None,
                  external_symmetry: int | None = None,
                  fragments: list[list[int]] | None = None,
@@ -445,6 +452,7 @@ class ARCSpecies(object):
         self.stability_analysis_ran = False
         self.stability_pending_opt_job = None
         self.stability_reoptimized = False
+        self.stability_reoptimizations = 0
         self.project_directory = project_directory
         self.label = label
         self.symmetry_number = None
@@ -487,6 +495,7 @@ class ARCSpecies(object):
             self.adaptive_lot_n_heavy = adaptive_lot_n_heavy
             self.include_in_thermo_lib = include_in_thermo_lib
             self.e0_only = e0_only
+            self.stability = stability
             self.long_thermo_description = ''
             self.opt_level = None
             self.ts_report = ''
@@ -851,6 +860,8 @@ class ARCSpecies(object):
             species_dict['e0'] = self.e0
         if self.e0_only is not False:
             species_dict['e0_only'] = self.e0_only
+        if self.stability is not None:
+            species_dict['stability'] = self.stability
         if self.tsg_spawned is not False:
             species_dict['tsg_spawned'] = self.tsg_spawned
         if self.yml_path is not None:
@@ -871,6 +882,8 @@ class ARCSpecies(object):
             species_dict['stability_pending_opt_job'] = self.stability_pending_opt_job
         if self.stability_reoptimized:
             species_dict['stability_reoptimized'] = self.stability_reoptimized
+        if self.stability_reoptimizations:
+            species_dict['stability_reoptimizations'] = self.stability_reoptimizations
         if self.opt_level is not None:
             species_dict['opt_level'] = self.opt_level
         if self.directed_rotors:
@@ -1009,6 +1022,7 @@ class ARCSpecies(object):
         self.adaptive_lot_n_heavy = species_dict['adaptive_lot_n_heavy'] if 'adaptive_lot_n_heavy' in species_dict else None
         self.include_in_thermo_lib = species_dict['include_in_thermo_lib'] if 'include_in_thermo_lib' in species_dict else True
         self.e0_only = species_dict['e0_only'] if 'e0_only' in species_dict else False
+        self.stability = species_dict.get('stability', None)
         self.number_of_radicals = species_dict['number_of_radicals'] if 'number_of_radicals' in species_dict else None
         self.derived_stability_verdict = species_dict['derived_stability_verdict'] \
             if 'derived_stability_verdict' in species_dict else None
@@ -1019,6 +1033,7 @@ class ARCSpecies(object):
             if 'stability_pending_opt_job' in species_dict else None
         self.stability_reoptimized = species_dict['stability_reoptimized'] \
             if 'stability_reoptimized' in species_dict else False
+        self.stability_reoptimizations = species_dict.get('stability_reoptimizations', 0)
         self.opt_level = species_dict['opt_level'] if 'opt_level' in species_dict else None
         self.number_of_rotors = species_dict['number_of_rotors'] if 'number_of_rotors' in species_dict else 0
         self.external_symmetry = species_dict['external_symmetry'] if 'external_symmetry' in species_dict else None

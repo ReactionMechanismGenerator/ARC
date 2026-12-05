@@ -147,6 +147,8 @@ Thermo and output behavior:
 * ``bond_corrections`` - custom bond correction data.
 * ``bdes`` - bond dissociation energy atom-pair list.
 * ``checkfile`` - ESS checkfile path.
+* ``stability`` - run a wavefunction stability analysis for this species (``true``/``false``).
+  Omit it to follow ``stability`` in ``job_types``; see `Wavefunction Stability Analysis`_.
 * ``run_time`` - restart/runtime metadata.
 
 Conformers, rotors, and geometry controls:
@@ -270,7 +272,29 @@ default to ``false``.
 Wavefunction Stability Analysis
 -------------------------------
 
-``stability`` is off by default and is opt-in through ``job_types``. ARC has implemented
+``stability`` is off by default and is opt-in through ``job_types``. It is recommended for
+TSs, open-shell singlets and singlet biradicals, systems with low-lying excited states, and
+molecules not studied before at this level of theory; while it is off for any species, ARC
+logs one note per run saying so.
+
+A species can override the run-level setting with its own ``stability`` keyword. Omitted, the
+species follows ``job_types``; ``true`` or ``false`` turns the analysis on or off for that
+species only. A TS that ARC builds from a reaction has no keyword and follows ``job_types``; a
+TS defined in the ``species`` list can set it. For example, to test only one singlet biradical:
+
+.. code-block:: yaml
+
+   job_types:
+     stability: false
+
+   species:
+     - label: CH2_singlet
+       smiles: '[CH2]'
+       multiplicity: 1
+       number_of_radicals: 2
+       stability: true
+
+ARC has implemented
 the analysis for Gaussian and for ORCA so far; other ESSs are not wired up yet, and a run
 whose optimization jobs go to another ESS is told so once per ESS in the log rather than
 silently producing nothing. The two ESSs test the same space and agree on the verdict; in
@@ -280,12 +304,12 @@ off the solution it relaxes into.
 
 It runs once per species, as soon as that species' optimization converges and before the
 frequency job, the single point, the IRC and the rotor scans, so that those jobs inherit
-the reference and the geometry the verdict settles on. It runs only for a transition state
-or for a species whose optimization actually ran with a restricted reference - a restricted
-reference is the only one the analysis can inform, since a restricted solution gives the
-same energy as an unrestricted one if and only if it is stable. It is further limited to
-DFT and Hartree-Fock optimization levels, and needs the checkfile the optimization job
-wrote, so that the SCF under test is the converged one the later jobs build on.
+the reference and the geometry the verdict settles on. It runs for every species, restricted
+or not: a restricted reference can have a lower unrestricted solution, and any reference can
+have a lower solution of its own kind. It is limited to DFT and Hartree-Fock optimization
+levels, and needs the checkfile the optimization job wrote, so that the SCF under test is the
+converged one the later jobs build on. A species found unstable is re-optimized from the
+lower solution and tested again, up to three times, and flagged if it is still unstable.
 
 What it buys you: a verdict recorded in the log and in ``output.yml`` saying whether the
 converged wavefunction is a genuine minimum in the space of orbital rotations, together
