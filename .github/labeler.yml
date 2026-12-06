@@ -86,7 +86,7 @@ tests:
 'Module: trsh':
   - changed-files:
     - any-glob-to-any-file:
-      - 'arc/job/trsh.py'
+      - 'arc/job/trsh/**/*'
 
 'Module: Utils':
   - changed-files:
