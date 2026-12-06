@@ -70,6 +70,7 @@
 <li class="toctree-l2"><a class="reference internal" href="zmat.html">arc.species.zmat</a></li>
 <li class="toctree-l2"><a class="reference internal" href="reaction.html">arc.reaction</a></li>
 <li class="toctree-l2 current"><a class="current reference internal" href="#">arc.scheduler</a><ul>
+<li class="toctree-l3"><a class="reference internal" href="#arc.scheduler.IRC_BONDED_PAIR_TOLERANCE"><code class="docutils literal notranslate"><span class="pre">IRC_BONDED_PAIR_TOLERANCE</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.scheduler.SYMMETRY_BREAKING_ADAPTERS"><code class="docutils literal notranslate"><span class="pre">SYMMETRY_BREAKING_ADAPTERS</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.scheduler.Scheduler"><code class="docutils literal notranslate"><span class="pre">Scheduler</span></code></a><ul>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.project"><code class="docutils literal notranslate"><span class="pre">Scheduler.project</span></code></a></li>
@@ -140,6 +141,7 @@
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.determine_adaptive_level"><code class="docutils literal notranslate"><span class="pre">Scheduler.determine_adaptive_level()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.determine_most_likely_ts_conformer"><code class="docutils literal notranslate"><span class="pre">Scheduler.determine_most_likely_ts_conformer()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.determine_most_stable_conformer"><code class="docutils literal notranslate"><span class="pre">Scheduler.determine_most_stable_conformer()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.end_irc_job"><code class="docutils literal notranslate"><span class="pre">Scheduler.end_irc_job()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.end_job"><code class="docutils literal notranslate"><span class="pre">Scheduler.end_job()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.flush_pending_pipe_batches"><code class="docutils literal notranslate"><span class="pre">Scheduler.flush_pending_pipe_batches()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.generate_final_ts_guess_report"><code class="docutils literal notranslate"><span class="pre">Scheduler.generate_final_ts_guess_report()</span></code></a></li>
@@ -163,6 +165,7 @@
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.process_conformers"><code class="docutils literal notranslate"><span class="pre">Scheduler.process_conformers()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.process_directed_scans"><code class="docutils literal notranslate"><span class="pre">Scheduler.process_directed_scans()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.process_irc_verdict"><code class="docutils literal notranslate"><span class="pre">Scheduler.process_irc_verdict()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.record_failed_irc"><code class="docutils literal notranslate"><span class="pre">Scheduler.record_failed_irc()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.record_scf_reference"><code class="docutils literal notranslate"><span class="pre">Scheduler.record_scf_reference()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.record_tsg_job_error"><code class="docutils literal notranslate"><span class="pre">Scheduler.record_tsg_job_error()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.refuse_conformer_isomorphism_trsh_recovery"><code class="docutils literal notranslate"><span class="pre">Scheduler.refuse_conformer_isomorphism_trsh_recovery()</span></code></a></li>
@@ -206,10 +209,14 @@
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.warn_on_collapsible_unrestricted_reference"><code class="docutils literal notranslate"><span class="pre">Scheduler.warn_on_collapsible_unrestricted_reference()</span></code></a></li>
 </ul>
 </li>
+<li class="toctree-l3"><a class="reference internal" href="#arc.scheduler.describe_irc_path_progress"><code class="docutils literal notranslate"><span class="pre">describe_irc_path_progress()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.scheduler.exception_summary_line"><code class="docutils literal notranslate"><span class="pre">exception_summary_line()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.scheduler.get_conformer_isomorphism_trsh_history"><code class="docutils literal notranslate"><span class="pre">get_conformer_isomorphism_trsh_history()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.scheduler.get_conformer_trsh_levels"><code class="docutils literal notranslate"><span class="pre">get_conformer_trsh_levels()</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="#arc.scheduler.get_irc_path_progress"><code class="docutils literal notranslate"><span class="pre">get_irc_path_progress()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.scheduler.get_respawned_conformer_trsh_methods"><code class="docutils literal notranslate"><span class="pre">get_respawned_conformer_trsh_methods()</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="#arc.scheduler.irc_ended_usably"><code class="docutils literal notranslate"><span class="pre">irc_ended_usably()</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="#arc.scheduler.irc_path_got_far_enough"><code class="docutils literal notranslate"><span class="pre">irc_path_got_far_enough()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.scheduler.is_conformer_isomorphism_trsh_exhausted"><code class="docutils literal notranslate"><span class="pre">is_conformer_isomorphism_trsh_exhausted()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.scheduler.species_has_freq"><code class="docutils literal notranslate"><span class="pre">species_has_freq()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.scheduler.species_has_geo"><code class="docutils literal notranslate"><span class="pre">species_has_geo()</span></code></a></li>
@@ -270,6 +277,16 @@
 <span id="arc-scheduler"></span><span id="scheduler"></span><h1>arc.scheduler<a class="headerlink" href="#module-arc.scheduler" title="Link to this heading"></a></h1>
 <p>A module for scheduling ARC jobs
 Includes spawning, terminating, checking, and troubleshooting various jobs</p>
+<dl class="py data">
+<dt class="sig sig-object py" id="arc.scheduler.IRC_BONDED_PAIR_TOLERANCE">
+<span class="sig-prename descclassname"><span class="pre">arc.scheduler.</span></span><span class="sig-name descname"><span class="pre">IRC_BONDED_PAIR_TOLERANCE</span></span><span class="property"><span class="w"> </span><span class="p"><span class="pre">=</span></span><span class="w"> </span><span class="pre">2.0</span></span><a class="headerlink" href="#arc.scheduler.IRC_BONDED_PAIR_TOLERANCE" title="Link to this definition"></a></dt>
+<dd><p>How far an IRC job that did not end normally must have got from its TS for its last converged point to be
+an IRC endpoint (see <code class="docutils literal notranslate"><span class="pre">get_irc_path_progress()</span></code>): <code class="docutils literal notranslate"><span class="pre">IRC_MIN_ENERGY_DROP</span></code> (kJ/mol) below the TS energy its log
+reports, or, where the log reports none, a change of more than <code class="docutils literal notranslate"><span class="pre">IRC_MIN_ENDPOINT_DISPLACEMENT</span></code> (Angstrom)
+in the distance of a TS-bonded atom pair: a pair whose distance in the TS is at most <code class="docutils literal notranslate"><span class="pre">IRC_BONDED_PAIR_TOLERANCE</span></code>
+times the single bond length of its two elements.</p>
+</dd></dl>
+
 <dl class="py data">
 <dt class="sig sig-object py" id="arc.scheduler.SYMMETRY_BREAKING_ADAPTERS">
 <span class="sig-prename descclassname"><span class="pre">arc.scheduler.</span></span><span class="sig-name descname"><span class="pre">SYMMETRY_BREAKING_ADAPTERS</span></span><span class="property"><span class="w"> </span><span class="p"><span class="pre">=</span></span><span class="w"> </span><span class="pre">{'gaussian',</span> <span class="pre">'orca'}</span></span><a class="headerlink" href="#arc.scheduler.SYMMETRY_BREAKING_ADAPTERS" title="Link to this definition"></a></dt>
@@ -1402,6 +1419,23 @@ Save the resulting xyz as <cite>initial_xyz</cite>.</p>
 </dd></dl>
 
 <dl class="py method">
+<dt class="sig sig-object py" id="arc.scheduler.Scheduler.end_irc_job">
+<span class="sig-name descname"><span class="pre">end_irc_job</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">label</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">job</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#Scheduler.end_irc_job"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.Scheduler.end_irc_job" title="Link to this definition"></a></dt>
+<dd><p>End an IRC job, then spawn the jobs that follow it or record it as a failed IRC.</p>
+<p>A job that <code class="docutils literal notranslate"><span class="pre">end_job()</span></code> ended is passed to <code class="docutils literal notranslate"><span class="pre">spawn_post_irc_jobs()</span></code>, and so is a job the server reports
+as <code class="docutils literal notranslate"><span class="pre">errored</span></code>, for which <code class="docutils literal notranslate"><span class="pre">end_job()</span></code> does not return <code class="docutils literal notranslate"><span class="pre">True</span></code>. A job <code class="docutils literal notranslate"><span class="pre">end_job()</span></code> reran is left alone,
+whatever its server status: <code class="docutils literal notranslate"><span class="pre">end_job()</span></code> reran it if it added a new job of the TS to <code class="docutils literal notranslate"><span class="pre">running_jobs</span></code>.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>label</strong> (<em>str</em>) – The TS species label.</p></li>
+<li><p><strong>job</strong> (<em>JobAdapter</em>) – The IRC job object.</p></li>
+</ul>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py method">
 <dt class="sig sig-object py" id="arc.scheduler.Scheduler.end_job">
 <span class="sig-name descname"><span class="pre">end_job</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">job</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">label</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">job_name</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#Scheduler.end_job"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.Scheduler.end_job" title="Link to this definition"></a></dt>
 <dd><p>A helper function for checking job status, saving in csv file, and downloading output files if needed.</p>
@@ -1822,6 +1856,27 @@ Once every guess was tried, the TS is marked unconverged and the verdict is rest
 <dd class="field-odd"><ul class="simple">
 <li><p><strong>ts_label</strong> (<em>str</em>) – The label of the TS species the IRC check was performed for.</p></li>
 <li><p><strong>rxn</strong> (<em>ARCReaction</em><em>, </em><em>optional</em>) – The reaction the TS species belongs to.</p></li>
+</ul>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py method">
+<dt class="sig sig-object py" id="arc.scheduler.Scheduler.record_failed_irc">
+<span class="sig-name descname"><span class="pre">record_failed_irc</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">label</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">job</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">ess_status</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">parse_error</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">server_status</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">path_note</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#Scheduler.record_failed_irc"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.Scheduler.record_failed_irc" title="Link to this definition"></a></dt>
+<dd><p>Record an IRC job that gave no usable endpoint as a failed IRC of its TS.</p>
+<p>Nothing is spawned and no IRC path is stored, so the IRC check of the TS is never performed
+and its verdict stays <code class="docutils literal notranslate"><span class="pre">None</span></code> (not verified). The cause goes to the TS’s <code class="docutils literal notranslate"><span class="pre">errors</span></code> output entry
+and to its <code class="docutils literal notranslate"><span class="pre">ts_checks['warnings']</span></code>, which output.yml publishes. The job’s files are left on disk.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>label</strong> (<em>str</em>) – The TS species label.</p></li>
+<li><p><strong>job</strong> (<em>JobAdapter</em>) – The failed IRC job object.</p></li>
+<li><p><strong>ess_status</strong> (<em>dict</em>) – The ESS status of the job, with optional <code class="docutils literal notranslate"><span class="pre">error</span></code> and <code class="docutils literal notranslate"><span class="pre">keywords</span></code> entries.</p></li>
+<li><p><strong>parse_error</strong> (<em>str</em><em>, </em><em>optional</em>) – The error the geometry parser raised, if it raised one.</p></li>
+<li><p><strong>server_status</strong> (<em>str</em><em>, </em><em>optional</em>) – The server status of the job.</p></li>
+<li><p><strong>path_note</strong> (<em>str</em><em>, </em><em>optional</em>) – How far the converged IRC points got from the TS.</p></li>
 </ul>
 </dd>
 </dl>
@@ -2364,7 +2419,15 @@ The differentiation between <code class="docutils literal notranslate"><span cla
 <dl class="py method">
 <dt class="sig sig-object py" id="arc.scheduler.Scheduler.spawn_post_irc_jobs">
 <span class="sig-name descname"><span class="pre">spawn_post_irc_jobs</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">label</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">job</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#Scheduler.spawn_post_irc_jobs"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.Scheduler.spawn_post_irc_jobs" title="Link to this definition"></a></dt>
-<dd><p>Spawn additional jobs after IRC has converged.</p>
+<dd><p>Spawn the jobs that follow an IRC job, or record it as a failed IRC.</p>
+<p>The last geometry of the IRC output becomes a new IRC species, which is then optimized. If the ESS status
+is not <code class="docutils literal notranslate"><span class="pre">done</span></code>, the last converged IRC point is used instead, and a warning is logged.
+Only an IRC job <code class="docutils literal notranslate"><span class="pre">irc_ended_usably()</span></code> accepts spawns: its server status is <code class="docutils literal notranslate"><span class="pre">done</span></code>, and its ESS status
+is <code class="docutils literal notranslate"><span class="pre">done</span></code> or its converged path got far enough from the TS (see <code class="docutils literal notranslate"><span class="pre">irc_path_got_far_enough()</span></code>).
+Any other job, e.g., one the server errored, or one that stopped near the TS on whatever ESS error,
+is recorded as a failed IRC (see <code class="docutils literal notranslate"><span class="pre">record_failed_irc()</span></code>), with how far its path got, and nothing
+is spawned.
+So is an output that holds no complete geometry, or one whose parsing raises <code class="docutils literal notranslate"><span class="pre">IndexError</span></code> or <code class="docutils literal notranslate"><span class="pre">ValueError</span></code>.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">
@@ -2652,6 +2715,23 @@ not reported either.</p>
 </dd></dl>
 
 <dl class="py function">
+<dt class="sig sig-object py" id="arc.scheduler.describe_irc_path_progress">
+<span class="sig-prename descclassname"><span class="pre">arc.scheduler.</span></span><span class="sig-name descname"><span class="pre">describe_irc_path_progress</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">progress</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#describe_irc_path_progress"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.describe_irc_path_progress" title="Link to this definition"></a></dt>
+<dd><p>Describe how far the converged points of an IRC path got from its TS.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><p><strong>progress</strong> (<em>tuple</em><em>[</em><em>float</em><em>, </em><em>str</em><em>]</em><em>, </em><em>optional</em>) – The measure <code class="docutils literal notranslate"><span class="pre">get_irc_path_progress()</span></code> returns.</p>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>The description, e.g., <code class="docutils literal notranslate"><span class="pre">'got</span> <span class="pre">5.13</span> <span class="pre">kJ/mol</span> <span class="pre">below</span> <span class="pre">the</span> <span class="pre">TS'</span></code>.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>str</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py function">
 <dt class="sig sig-object py" id="arc.scheduler.exception_summary_line">
 <span class="sig-prename descclassname"><span class="pre">arc.scheduler.</span></span><span class="sig-name descname"><span class="pre">exception_summary_line</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">exception</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">max_length</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">300</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#exception_summary_line"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.exception_summary_line" title="Link to this definition"></a></dt>
 <dd><p>Summarize an exception in one line for a record: the first non-empty line of its message,
@@ -2710,6 +2790,34 @@ Only the levels noted after the last replacement of the conformer set count.</p>
 </dd></dl>
 
 <dl class="py function">
+<dt class="sig sig-object py" id="arc.scheduler.get_irc_path_progress">
+<span class="sig-prename descclassname"><span class="pre">arc.scheduler.</span></span><span class="sig-name descname"><span class="pre">get_irc_path_progress</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">irc_points</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">ts_energy</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">ts_xyz</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#get_irc_path_progress"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.get_irc_path_progress" title="Link to this definition"></a></dt>
+<dd><p>Measure how far the converged points of an IRC path got from the TS the path started from.</p>
+<p>With <code class="docutils literal notranslate"><span class="pre">ts_energy</span></code> and at least one point energy, the measure is the largest drop of a point energy below
+<code class="docutils literal notranslate"><span class="pre">ts_energy</span></code>, in kJ/mol. Otherwise, it is the largest change of the distance of a TS-bonded atom pair
+(see <code class="docutils literal notranslate"><span class="pre">IRC_BONDED_PAIR_TOLERANCE</span></code>) from its distance in <code class="docutils literal notranslate"><span class="pre">ts_xyz</span></code>, in Angstrom.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>irc_points</strong> (<em>list</em><em>[</em><em>dict</em><em>]</em><em>, </em><em>optional</em>) – The converged IRC points, as <code class="docutils literal notranslate"><span class="pre">parser.parse_irc_path()</span></code> returns them.</p></li>
+<li><p><strong>ts_energy</strong> (<em>float</em><em>, </em><em>optional</em>) – The electronic energy of the TS in Hartree.</p></li>
+<li><p><strong>ts_xyz</strong> (<em>dict</em><em>, </em><em>optional</em>) – The TS geometry.</p></li>
+</ul>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p><dl class="simple">
+<dt>The measure and its unit, <code class="docutils literal notranslate"><span class="pre">'kJ/mol'</span></code> or <code class="docutils literal notranslate"><span class="pre">'Angstrom'</span></code>, or <code class="docutils literal notranslate"><span class="pre">None</span></code> if there</dt><dd><p>are no points, or nothing to measure them against.</p>
+</dd>
+</dl>
+</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>tuple[float, str] | None</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py function">
 <dt class="sig sig-object py" id="arc.scheduler.get_respawned_conformer_trsh_methods">
 <span class="sig-prename descclassname"><span class="pre">arc.scheduler.</span></span><span class="sig-name descname"><span class="pre">get_respawned_conformer_trsh_methods</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">ess_trsh_methods</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">level</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#get_respawned_conformer_trsh_methods"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.get_respawned_conformer_trsh_methods" title="Link to this definition"></a></dt>
 <dd><p>Build the <code class="docutils literal notranslate"><span class="pre">ess_trsh_methods</span></code> of a conformer that a conformer isomorphism troubleshooting respawn submits
@@ -2726,6 +2834,52 @@ with no job of its own: the species’ troubleshooting history plus the tags of 
 </dd>
 <dt class="field-odd">Return type<span class="colon">:</span></dt>
 <dd class="field-odd"><p>list[str]</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py function">
+<dt class="sig sig-object py" id="arc.scheduler.irc_ended_usably">
+<span class="sig-prename descclassname"><span class="pre">arc.scheduler.</span></span><span class="sig-name descname"><span class="pre">irc_ended_usably</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">server_status</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">ess_status</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">ts_xyz</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">irc_points</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">ts_energy</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#irc_ended_usably"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.irc_ended_usably" title="Link to this definition"></a></dt>
+<dd><p>Determine whether an IRC job ended in a way that gives an IRC endpoint.</p>
+<p>It did when the server status is <code class="docutils literal notranslate"><span class="pre">done</span></code> and either the ESS status is <code class="docutils literal notranslate"><span class="pre">done</span></code>, or its converged path got
+far enough from the TS (see <code class="docutils literal notranslate"><span class="pre">irc_path_got_far_enough()</span></code>). The ESS termination keywords are not considered.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>server_status</strong> (<em>str</em><em>, </em><em>optional</em>) – The server status of the job, <code class="docutils literal notranslate"><span class="pre">job.job_status[0]</span></code>.</p></li>
+<li><p><strong>ess_status</strong> (<em>dict</em>) – The ESS status of the job, <code class="docutils literal notranslate"><span class="pre">job.job_status[1]</span></code>.</p></li>
+<li><p><strong>ts_xyz</strong> (<em>dict</em><em>, </em><em>optional</em>) – The TS geometry the IRC started from.</p></li>
+<li><p><strong>irc_points</strong> (<em>list</em><em>[</em><em>dict</em><em>]</em><em>, </em><em>optional</em>) – The converged IRC points, as <code class="docutils literal notranslate"><span class="pre">parser.parse_irc_path()</span></code> returns them.</p></li>
+<li><p><strong>ts_energy</strong> (<em>float</em><em>, </em><em>optional</em>) – The electronic energy in Hartree of the TS the IRC started from.</p></li>
+</ul>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>Whether the IRC job ended usably.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>bool</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py function">
+<dt class="sig sig-object py" id="arc.scheduler.irc_path_got_far_enough">
+<span class="sig-prename descclassname"><span class="pre">arc.scheduler.</span></span><span class="sig-name descname"><span class="pre">irc_path_got_far_enough</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">progress</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#irc_path_got_far_enough"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.irc_path_got_far_enough" title="Link to this definition"></a></dt>
+<dd><p>Determine whether an IRC path got far enough from its TS for its last converged point to be an IRC endpoint.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><p><strong>progress</strong> (<em>tuple</em><em>[</em><em>float</em><em>, </em><em>str</em><em>]</em><em>, </em><em>optional</em>) – The measure <code class="docutils literal notranslate"><span class="pre">get_irc_path_progress()</span></code> returns.</p>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p><dl class="simple">
+<dt>Whether the measure is at least <code class="docutils literal notranslate"><span class="pre">IRC_MIN_ENERGY_DROP</span></code> kJ/mol,</dt><dd><p>or more than <code class="docutils literal notranslate"><span class="pre">IRC_MIN_ENDPOINT_DISPLACEMENT</span></code> Angstrom.</p>
+</dd>
+</dl>
+</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>bool</p>
 </dd>
 </dl>
 </dd></dl>

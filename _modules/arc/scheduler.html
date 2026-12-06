@@ -117,12 +117,14 @@
 
 <span class="kn">import</span><span class="w"> </span><span class="nn">arc.parser.parser</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">parser</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">arc</span><span class="w"> </span><span class="kn">import</span> <span class="n">plotter</span>
-<span class="kn">from</span><span class="w"> </span><span class="nn">arc.checks.common</span><span class="w"> </span><span class="kn">import</span> <span class="n">get_conformer_job_name</span><span class="p">,</span> <span class="n">get_i_from_job_name</span><span class="p">,</span> <span class="n">is_conformer_job</span><span class="p">,</span> <span class="n">sum_time_delta</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">arc.checks.common</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span><span class="n">IRC_JOB_FAILED_WARNING</span><span class="p">,</span> <span class="n">get_conformer_job_name</span><span class="p">,</span> <span class="n">get_i_from_job_name</span><span class="p">,</span> <span class="n">is_conformer_job</span><span class="p">,</span>
+                               <span class="n">record_ts_check_warning</span><span class="p">,</span> <span class="n">sum_time_delta</span><span class="p">)</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">arc.checks.ts</span><span class="w"> </span><span class="kn">import</span> <span class="n">check_imaginary_frequencies</span><span class="p">,</span> <span class="n">check_ts</span><span class="p">,</span> <span class="n">check_irc_species_and_rxn</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">arc.common</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span><span class="n">extremum_list</span><span class="p">,</span>
                         <span class="n">get_angle_in_180_range</span><span class="p">,</span>
                         <span class="n">get_logger</span><span class="p">,</span>
                         <span class="n">get_number_with_ordinal_indicator</span><span class="p">,</span>
+                        <span class="n">get_single_bond_length</span><span class="p">,</span>
                         <span class="n">is_angle_linear</span><span class="p">,</span>
                         <span class="n">read_yaml_file</span><span class="p">,</span>
                         <span class="n">safe_copy_file</span><span class="p">,</span>
@@ -130,6 +132,7 @@
                         <span class="n">sort_two_lists_by_the_first</span><span class="p">,</span>
                         <span class="n">torsions_to_scans</span><span class="p">,</span>
                         <span class="p">)</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">arc.constants</span><span class="w"> </span><span class="kn">import</span> <span class="n">E_h_kJmol</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">arc.exceptions</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span><span class="n">DependencyError</span><span class="p">,</span>
                             <span class="n">InputError</span><span class="p">,</span>
                             <span class="n">SchedulerError</span><span class="p">,</span>
@@ -168,6 +171,7 @@
 <span class="kn">from</span><span class="w"> </span><span class="nn">arc.species.converter</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span><span class="n">check_isomorphism</span><span class="p">,</span>
                                    <span class="n">compare_confs</span><span class="p">,</span>
                                    <span class="n">xyz_to_coords_list</span><span class="p">,</span>
+                                   <span class="n">xyz_to_dmat</span><span class="p">,</span>
                                    <span class="n">xyz_to_str</span><span class="p">,</span>
                                    <span class="p">)</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">arc.species.perceive</span><span class="w"> </span><span class="kn">import</span> <span class="n">perceive_molecule_from_xyz</span>
@@ -242,6 +246,17 @@
 
 <span class="n">MAX_S_SQUARED_DEVIATION</span> <span class="o">=</span> <span class="mf">0.1</span>
 
+<span class="n">IRC_MIN_ENERGY_DROP</span> <span class="o">=</span> <span class="mf">5.0</span>
+<span class="n">IRC_MIN_ENDPOINT_DISPLACEMENT</span> <span class="o">=</span> <span class="mf">0.3</span>
+<span class="n">IRC_BONDED_PAIR_TOLERANCE</span> <span class="o">=</span> <span class="mf">2.0</span>
+<span class="sd">"""</span>
+<span class="sd">How far an IRC job that did not end normally must have got from its TS for its last converged point to be</span>
+<span class="sd">an IRC endpoint (see ``get_irc_path_progress()``): ``IRC_MIN_ENERGY_DROP`` (kJ/mol) below the TS energy its log</span>
+<span class="sd">reports, or, where the log reports none, a change of more than ``IRC_MIN_ENDPOINT_DISPLACEMENT`` (Angstrom)</span>
+<span class="sd">in the distance of a TS-bonded atom pair: a pair whose distance in the TS is at most ``IRC_BONDED_PAIR_TOLERANCE``</span>
+<span class="sd">times the single bond length of its two elements.</span>
+<span class="sd">"""</span>
+
 <span class="n">STABILITY_ANALYSIS_ADAPTERS</span> <span class="o">=</span> <span class="p">{</span><span class="s1">'gaussian'</span><span class="p">,</span> <span class="s1">'orca'</span><span class="p">}</span>
 <span class="n">SYMMETRY_BREAKING_ADAPTERS</span> <span class="o">=</span> <span class="p">{</span><span class="s1">'gaussian'</span><span class="p">,</span> <span class="s1">'orca'</span><span class="p">}</span>
 <span class="sd">"""</span>
@@ -310,6 +325,125 @@
         <span class="k">return</span> <span class="n">text</span><span class="o">.</span><span class="n">lower</span><span class="p">()</span><span class="o">.</span><span class="n">replace</span><span class="p">(</span><span class="s1">'-'</span><span class="p">,</span> <span class="s1">''</span><span class="p">)</span><span class="o">.</span><span class="n">replace</span><span class="p">(</span><span class="s1">'_'</span><span class="p">,</span> <span class="s1">''</span><span class="p">)</span>
 
     <span class="k">return</span> <span class="n">normalize</span><span class="p">(</span><span class="n">job_adapter</span><span class="p">)</span> <span class="ow">in</span> <span class="n">normalize</span><span class="p">(</span><span class="n">method</span><span class="p">)</span></div>
+
+
+
+<div class="viewcode-block" id="get_irc_path_progress">
+<a class="viewcode-back" href="../../api/scheduler.html#arc.scheduler.get_irc_path_progress">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">get_irc_path_progress</span><span class="p">(</span><span class="n">irc_points</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="nb">dict</span><span class="p">]</span> <span class="o">|</span> <span class="kc">None</span><span class="p">,</span>
+                          <span class="n">ts_energy</span><span class="p">:</span> <span class="nb">float</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+                          <span class="n">ts_xyz</span><span class="p">:</span> <span class="nb">dict</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+                          <span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">float</span><span class="p">,</span> <span class="nb">str</span><span class="p">]</span> <span class="o">|</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""</span>
+<span class="sd">    Measure how far the converged points of an IRC path got from the TS the path started from.</span>
+
+<span class="sd">    With ``ts_energy`` and at least one point energy, the measure is the largest drop of a point energy below</span>
+<span class="sd">    ``ts_energy``, in kJ/mol. Otherwise, it is the largest change of the distance of a TS-bonded atom pair</span>
+<span class="sd">    (see ``IRC_BONDED_PAIR_TOLERANCE``) from its distance in ``ts_xyz``, in Angstrom.</span>
+
+<span class="sd">    Args:</span>
+<span class="sd">        irc_points (list[dict], optional): The converged IRC points, as ``parser.parse_irc_path()`` returns them.</span>
+<span class="sd">        ts_energy (float, optional): The electronic energy of the TS in Hartree.</span>
+<span class="sd">        ts_xyz (dict, optional): The TS geometry.</span>
+
+<span class="sd">    Returns:</span>
+<span class="sd">        tuple[float, str] | None: The measure and its unit, ``'kJ/mol'`` or ``'Angstrom'``, or ``None`` if there</span>
+<span class="sd">                                  are no points, or nothing to measure them against.</span>
+<span class="sd">    """</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="n">irc_points</span><span class="p">:</span>
+        <span class="k">return</span> <span class="kc">None</span>
+    <span class="n">energies</span> <span class="o">=</span> <span class="p">[</span><span class="n">point</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'electronic_energy_hartree'</span><span class="p">)</span> <span class="k">for</span> <span class="n">point</span> <span class="ow">in</span> <span class="n">irc_points</span>
+                <span class="k">if</span> <span class="n">point</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'electronic_energy_hartree'</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">]</span>
+    <span class="k">if</span> <span class="n">ts_energy</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">energies</span><span class="p">:</span>
+        <span class="k">return</span> <span class="nb">float</span><span class="p">((</span><span class="n">ts_energy</span> <span class="o">-</span> <span class="nb">min</span><span class="p">(</span><span class="n">energies</span><span class="p">))</span> <span class="o">*</span> <span class="n">E_h_kJmol</span><span class="p">),</span> <span class="s1">'kJ/mol'</span>
+    <span class="n">ts_dmat</span> <span class="o">=</span> <span class="n">xyz_to_dmat</span><span class="p">(</span><span class="n">ts_xyz</span><span class="p">)</span> <span class="k">if</span> <span class="n">ts_xyz</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="kc">None</span>
+    <span class="k">if</span> <span class="n">ts_dmat</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="k">return</span> <span class="kc">None</span>
+    <span class="n">symbols</span> <span class="o">=</span> <span class="n">ts_xyz</span><span class="p">[</span><span class="s1">'symbols'</span><span class="p">]</span>
+    <span class="n">max_distances</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">array</span><span class="p">([[</span><span class="n">IRC_BONDED_PAIR_TOLERANCE</span> <span class="o">*</span> <span class="n">get_single_bond_length</span><span class="p">(</span><span class="n">symbol_i</span><span class="p">,</span> <span class="n">symbol_j</span><span class="p">)</span>
+                               <span class="k">for</span> <span class="n">symbol_j</span> <span class="ow">in</span> <span class="n">symbols</span><span class="p">]</span> <span class="k">for</span> <span class="n">symbol_i</span> <span class="ow">in</span> <span class="n">symbols</span><span class="p">])</span>
+    <span class="n">bonded</span> <span class="o">=</span> <span class="p">(</span><span class="n">ts_dmat</span> <span class="o">&lt;=</span> <span class="n">max_distances</span><span class="p">)</span> <span class="o">&amp;</span> <span class="o">~</span><span class="n">np</span><span class="o">.</span><span class="n">eye</span><span class="p">(</span><span class="nb">len</span><span class="p">(</span><span class="n">symbols</span><span class="p">),</span> <span class="n">dtype</span><span class="o">=</span><span class="nb">bool</span><span class="p">)</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="n">bonded</span><span class="o">.</span><span class="n">any</span><span class="p">():</span>
+        <span class="k">return</span> <span class="kc">None</span>
+    <span class="n">changes</span> <span class="o">=</span> <span class="nb">list</span><span class="p">()</span>
+    <span class="k">for</span> <span class="n">point</span> <span class="ow">in</span> <span class="n">irc_points</span><span class="p">:</span>
+        <span class="n">point_dmat</span> <span class="o">=</span> <span class="n">xyz_to_dmat</span><span class="p">(</span><span class="n">point</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'xyz'</span><span class="p">))</span>
+        <span class="k">if</span> <span class="n">point_dmat</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">point_dmat</span><span class="o">.</span><span class="n">shape</span> <span class="o">==</span> <span class="n">ts_dmat</span><span class="o">.</span><span class="n">shape</span><span class="p">:</span>
+            <span class="n">changes</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="nb">float</span><span class="p">(</span><span class="n">np</span><span class="o">.</span><span class="n">max</span><span class="p">(</span><span class="n">np</span><span class="o">.</span><span class="n">abs</span><span class="p">(</span><span class="n">point_dmat</span> <span class="o">-</span> <span class="n">ts_dmat</span><span class="p">)[</span><span class="n">bonded</span><span class="p">])))</span>
+    <span class="k">return</span> <span class="p">(</span><span class="nb">max</span><span class="p">(</span><span class="n">changes</span><span class="p">),</span> <span class="s1">'Angstrom'</span><span class="p">)</span> <span class="k">if</span> <span class="n">changes</span> <span class="k">else</span> <span class="kc">None</span></div>
+
+
+
+<div class="viewcode-block" id="irc_path_got_far_enough">
+<a class="viewcode-back" href="../../api/scheduler.html#arc.scheduler.irc_path_got_far_enough">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">irc_path_got_far_enough</span><span class="p">(</span><span class="n">progress</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">float</span><span class="p">,</span> <span class="nb">str</span><span class="p">]</span> <span class="o">|</span> <span class="kc">None</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""</span>
+<span class="sd">    Determine whether an IRC path got far enough from its TS for its last converged point to be an IRC endpoint.</span>
+
+<span class="sd">    Args:</span>
+<span class="sd">        progress (tuple[float, str], optional): The measure ``get_irc_path_progress()`` returns.</span>
+
+<span class="sd">    Returns:</span>
+<span class="sd">        bool: Whether the measure is at least ``IRC_MIN_ENERGY_DROP`` kJ/mol,</span>
+<span class="sd">              or more than ``IRC_MIN_ENDPOINT_DISPLACEMENT`` Angstrom.</span>
+<span class="sd">    """</span>
+    <span class="k">if</span> <span class="n">progress</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="k">return</span> <span class="kc">False</span>
+    <span class="n">value</span><span class="p">,</span> <span class="n">unit</span> <span class="o">=</span> <span class="n">progress</span>
+    <span class="k">return</span> <span class="n">value</span> <span class="o">&gt;=</span> <span class="n">IRC_MIN_ENERGY_DROP</span> <span class="k">if</span> <span class="n">unit</span> <span class="o">==</span> <span class="s1">'kJ/mol'</span> <span class="k">else</span> <span class="n">value</span> <span class="o">&gt;</span> <span class="n">IRC_MIN_ENDPOINT_DISPLACEMENT</span></div>
+
+
+
+<div class="viewcode-block" id="describe_irc_path_progress">
+<a class="viewcode-back" href="../../api/scheduler.html#arc.scheduler.describe_irc_path_progress">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">describe_irc_path_progress</span><span class="p">(</span><span class="n">progress</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">float</span><span class="p">,</span> <span class="nb">str</span><span class="p">]</span> <span class="o">|</span> <span class="kc">None</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""</span>
+<span class="sd">    Describe how far the converged points of an IRC path got from its TS.</span>
+
+<span class="sd">    Args:</span>
+<span class="sd">        progress (tuple[float, str], optional): The measure ``get_irc_path_progress()`` returns.</span>
+
+<span class="sd">    Returns:</span>
+<span class="sd">        str: The description, e.g., ``'got 5.13 kJ/mol below the TS'``.</span>
+<span class="sd">    """</span>
+    <span class="k">if</span> <span class="n">progress</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="k">return</span> <span class="s1">'could not be compared with the TS'</span>
+    <span class="n">value</span><span class="p">,</span> <span class="n">unit</span> <span class="o">=</span> <span class="n">progress</span>
+    <span class="k">if</span> <span class="n">unit</span> <span class="o">==</span> <span class="s1">'kJ/mol'</span><span class="p">:</span>
+        <span class="k">return</span> <span class="sa">f</span><span class="s1">'got </span><span class="si">{</span><span class="n">value</span><span class="si">:</span><span class="s1">.2f</span><span class="si">}</span><span class="s1"> kJ/mol below the TS'</span>
+    <span class="k">return</span> <span class="sa">f</span><span class="s1">'changed the distance of a TS-bonded atom pair by </span><span class="si">{</span><span class="n">value</span><span class="si">:</span><span class="s1">.3f</span><span class="si">}</span><span class="s1"> Angstrom'</span></div>
+
+
+
+<div class="viewcode-block" id="irc_ended_usably">
+<a class="viewcode-back" href="../../api/scheduler.html#arc.scheduler.irc_ended_usably">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">irc_ended_usably</span><span class="p">(</span><span class="n">server_status</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span><span class="p">,</span>
+                     <span class="n">ess_status</span><span class="p">:</span> <span class="nb">dict</span><span class="p">,</span>
+                     <span class="n">ts_xyz</span><span class="p">:</span> <span class="nb">dict</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+                     <span class="n">irc_points</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="nb">dict</span><span class="p">]</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+                     <span class="n">ts_energy</span><span class="p">:</span> <span class="nb">float</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+                     <span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""</span>
+<span class="sd">    Determine whether an IRC job ended in a way that gives an IRC endpoint.</span>
+
+<span class="sd">    It did when the server status is ``done`` and either the ESS status is ``done``, or its converged path got</span>
+<span class="sd">    far enough from the TS (see ``irc_path_got_far_enough()``). The ESS termination keywords are not considered.</span>
+
+<span class="sd">    Args:</span>
+<span class="sd">        server_status (str, optional): The server status of the job, ``job.job_status[0]``.</span>
+<span class="sd">        ess_status (dict): The ESS status of the job, ``job.job_status[1]``.</span>
+<span class="sd">        ts_xyz (dict, optional): The TS geometry the IRC started from.</span>
+<span class="sd">        irc_points (list[dict], optional): The converged IRC points, as ``parser.parse_irc_path()`` returns them.</span>
+<span class="sd">        ts_energy (float, optional): The electronic energy in Hartree of the TS the IRC started from.</span>
+
+<span class="sd">    Returns:</span>
+<span class="sd">        bool: Whether the IRC job ended usably.</span>
+<span class="sd">    """</span>
+    <span class="k">if</span> <span class="n">server_status</span> <span class="o">!=</span> <span class="s1">'done'</span><span class="p">:</span>
+        <span class="k">return</span> <span class="kc">False</span>
+    <span class="k">if</span> <span class="n">ess_status</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'status'</span><span class="p">)</span> <span class="o">==</span> <span class="s1">'done'</span><span class="p">:</span>
+        <span class="k">return</span> <span class="kc">True</span>
+    <span class="k">return</span> <span class="n">irc_path_got_far_enough</span><span class="p">(</span><span class="n">get_irc_path_progress</span><span class="p">(</span><span class="n">irc_points</span><span class="o">=</span><span class="n">irc_points</span><span class="p">,</span> <span class="n">ts_energy</span><span class="o">=</span><span class="n">ts_energy</span><span class="p">,</span> <span class="n">ts_xyz</span><span class="o">=</span><span class="n">ts_xyz</span><span class="p">))</span></div>
 
 
 
@@ -1236,9 +1370,7 @@
                     <span class="k">elif</span> <span class="s1">'irc'</span> <span class="ow">in</span> <span class="n">job_name</span><span class="p">:</span>
                         <span class="n">job</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">job_dict</span><span class="p">[</span><span class="n">label</span><span class="p">][</span><span class="s1">'irc'</span><span class="p">][</span><span class="n">job_name</span><span class="p">]</span>
                         <span class="k">if</span> <span class="ow">not</span> <span class="p">(</span><span class="n">job</span><span class="o">.</span><span class="n">job_id</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">server_job_ids</span> <span class="ow">and</span> <span class="n">job</span><span class="o">.</span><span class="n">job_id</span> <span class="ow">not</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">completed_incore_jobs</span><span class="p">):</span>
-                            <span class="n">successful_server_termination</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">end_job</span><span class="p">(</span><span class="n">job</span><span class="o">=</span><span class="n">job</span><span class="p">,</span> <span class="n">label</span><span class="o">=</span><span class="n">label</span><span class="p">,</span> <span class="n">job_name</span><span class="o">=</span><span class="n">job_name</span><span class="p">)</span>
-                            <span class="k">if</span> <span class="n">successful_server_termination</span><span class="p">:</span>
-                                <span class="bp">self</span><span class="o">.</span><span class="n">spawn_post_irc_jobs</span><span class="p">(</span><span class="n">label</span><span class="o">=</span><span class="n">label</span><span class="p">,</span> <span class="n">job</span><span class="o">=</span><span class="n">job</span><span class="p">)</span>
+                            <span class="bp">self</span><span class="o">.</span><span class="n">end_irc_job</span><span class="p">(</span><span class="n">label</span><span class="o">=</span><span class="n">label</span><span class="p">,</span> <span class="n">job</span><span class="o">=</span><span class="n">job</span><span class="p">)</span>
                             <span class="bp">self</span><span class="o">.</span><span class="n">timer</span> <span class="o">=</span> <span class="kc">False</span>
                             <span class="k">break</span>
                     <span class="k">elif</span> <span class="s1">'orbitals'</span> <span class="ow">in</span> <span class="n">job_name</span><span class="p">:</span>
@@ -5012,12 +5144,58 @@
                             <span class="n">job</span><span class="p">:</span> <span class="n">JobAdapter</span><span class="p">,</span>
                             <span class="p">):</span>
 <span class="w">        </span><span class="sd">"""</span>
-<span class="sd">        Spawn additional jobs after IRC has converged.</span>
+<span class="sd">        Spawn the jobs that follow an IRC job, or record it as a failed IRC.</span>
+
+<span class="sd">        The last geometry of the IRC output becomes a new IRC species, which is then optimized. If the ESS status</span>
+<span class="sd">        is not ``done``, the last converged IRC point is used instead, and a warning is logged.</span>
+<span class="sd">        Only an IRC job ``irc_ended_usably()`` accepts spawns: its server status is ``done``, and its ESS status</span>
+<span class="sd">        is ``done`` or its converged path got far enough from the TS (see ``irc_path_got_far_enough()``).</span>
+<span class="sd">        Any other job, e.g., one the server errored, or one that stopped near the TS on whatever ESS error,</span>
+<span class="sd">        is recorded as a failed IRC (see ``record_failed_irc()``), with how far its path got, and nothing</span>
+<span class="sd">        is spawned.</span>
+<span class="sd">        So is an output that holds no complete geometry, or one whose parsing raises ``IndexError`` or ``ValueError``.</span>
 
 <span class="sd">        Args:</span>
 <span class="sd">            label (str): The species label.</span>
 <span class="sd">            job (JobAdapter): The IRC job object.</span>
 <span class="sd">        """</span>
+        <span class="n">job_status</span> <span class="o">=</span> <span class="n">job</span><span class="o">.</span><span class="n">job_status</span> <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">job</span><span class="o">.</span><span class="n">job_status</span><span class="p">,</span> <span class="nb">list</span><span class="p">)</span> <span class="k">else</span> <span class="nb">list</span><span class="p">()</span>
+        <span class="n">ess_status</span> <span class="o">=</span> <span class="n">job_status</span><span class="p">[</span><span class="mi">1</span><span class="p">]</span> <span class="k">if</span> <span class="nb">len</span><span class="p">(</span><span class="n">job_status</span><span class="p">)</span> <span class="o">&gt;</span> <span class="mi">1</span> <span class="ow">and</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">job_status</span><span class="p">[</span><span class="mi">1</span><span class="p">],</span> <span class="nb">dict</span><span class="p">)</span> <span class="k">else</span> <span class="nb">dict</span><span class="p">()</span>
+        <span class="n">server_status</span> <span class="o">=</span> <span class="n">job_status</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="k">if</span> <span class="n">job_status</span> <span class="k">else</span> <span class="kc">None</span>
+        <span class="n">ended_normally</span> <span class="o">=</span> <span class="n">ess_status</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'status'</span><span class="p">)</span> <span class="o">==</span> <span class="s1">'done'</span>
+        <span class="n">ts_xyz</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">job</span><span class="p">,</span> <span class="s1">'xyz'</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span> <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">species_dict</span><span class="p">[</span><span class="n">label</span><span class="p">]</span><span class="o">.</span><span class="n">get_xyz</span><span class="p">(</span><span class="n">generate</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span>
+        <span class="n">judge_path</span> <span class="o">=</span> <span class="n">server_status</span> <span class="o">==</span> <span class="s1">'done'</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">ended_normally</span>
+        <span class="k">try</span><span class="p">:</span>
+            <span class="n">irc_points</span> <span class="o">=</span> <span class="n">parser</span><span class="o">.</span><span class="n">parse_irc_path</span><span class="p">(</span><span class="n">log_file_path</span><span class="o">=</span><span class="n">job</span><span class="o">.</span><span class="n">local_path_to_output_file</span><span class="p">)</span> <span class="k">if</span> <span class="n">judge_path</span> <span class="k">else</span> <span class="kc">None</span>
+            <span class="n">ts_energy</span> <span class="o">=</span> <span class="n">parser</span><span class="o">.</span><span class="n">parse_irc_ts_energy</span><span class="p">(</span><span class="n">log_file_path</span><span class="o">=</span><span class="n">job</span><span class="o">.</span><span class="n">local_path_to_output_file</span><span class="p">)</span> \
+                <span class="k">if</span> <span class="n">judge_path</span> <span class="k">else</span> <span class="kc">None</span>
+            <span class="n">usable</span> <span class="o">=</span> <span class="n">irc_ended_usably</span><span class="p">(</span><span class="n">server_status</span><span class="o">=</span><span class="n">server_status</span><span class="p">,</span> <span class="n">ess_status</span><span class="o">=</span><span class="n">ess_status</span><span class="p">,</span>
+                                      <span class="n">ts_xyz</span><span class="o">=</span><span class="n">ts_xyz</span><span class="p">,</span> <span class="n">irc_points</span><span class="o">=</span><span class="n">irc_points</span><span class="p">,</span> <span class="n">ts_energy</span><span class="o">=</span><span class="n">ts_energy</span><span class="p">)</span>
+            <span class="n">xyz</span> <span class="o">=</span> <span class="n">parser</span><span class="o">.</span><span class="n">parse_geometry</span><span class="p">(</span><span class="n">log_file_path</span><span class="o">=</span><span class="n">job</span><span class="o">.</span><span class="n">local_path_to_output_file</span><span class="p">)</span> \
+                <span class="k">if</span> <span class="n">usable</span> <span class="ow">and</span> <span class="n">ended_normally</span> <span class="k">else</span> <span class="kc">None</span>
+        <span class="k">except</span> <span class="p">(</span><span class="ne">IndexError</span><span class="p">,</span> <span class="ne">ValueError</span><span class="p">)</span> <span class="k">as</span> <span class="n">e</span><span class="p">:</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">record_failed_irc</span><span class="p">(</span><span class="n">label</span><span class="o">=</span><span class="n">label</span><span class="p">,</span> <span class="n">job</span><span class="o">=</span><span class="n">job</span><span class="p">,</span> <span class="n">ess_status</span><span class="o">=</span><span class="n">ess_status</span><span class="p">,</span>
+                                   <span class="n">parse_error</span><span class="o">=</span><span class="sa">f</span><span class="s1">'</span><span class="si">{</span><span class="nb">type</span><span class="p">(</span><span class="n">e</span><span class="p">)</span><span class="o">.</span><span class="vm">__name__</span><span class="si">}</span><span class="s1">: </span><span class="si">{</span><span class="n">e</span><span class="si">}</span><span class="s1">'</span><span class="p">)</span>
+            <span class="k">return</span>
+        <span class="n">n_points</span> <span class="o">=</span> <span class="nb">len</span><span class="p">(</span><span class="n">irc_points</span> <span class="ow">or</span> <span class="nb">list</span><span class="p">())</span>
+        <span class="n">progress</span> <span class="o">=</span> <span class="n">describe_irc_path_progress</span><span class="p">(</span>
+            <span class="n">get_irc_path_progress</span><span class="p">(</span><span class="n">irc_points</span><span class="o">=</span><span class="n">irc_points</span><span class="p">,</span> <span class="n">ts_energy</span><span class="o">=</span><span class="n">ts_energy</span><span class="p">,</span> <span class="n">ts_xyz</span><span class="o">=</span><span class="n">ts_xyz</span><span class="p">))</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="n">usable</span><span class="p">:</span>
+            <span class="n">path_note</span> <span class="o">=</span> <span class="kc">None</span>
+            <span class="k">if</span> <span class="n">judge_path</span><span class="p">:</span>
+                <span class="n">path_note</span> <span class="o">=</span> <span class="sa">f</span><span class="s1">'its </span><span class="si">{</span><span class="n">n_points</span><span class="si">}</span><span class="s1"> converged IRC point</span><span class="si">{</span><span class="s2">"s"</span><span class="w"> </span><span class="k">if</span><span class="w"> </span><span class="n">n_points</span><span class="w"> </span><span class="o">!=</span><span class="w"> </span><span class="mi">1</span><span class="w"> </span><span class="k">else</span><span class="w"> </span><span class="s2">""</span><span class="si">}</span><span class="s1"> </span><span class="si">{</span><span class="n">progress</span><span class="si">}</span><span class="s1">, '</span> \
+                            <span class="sa">f</span><span class="s1">'too near the TS for an endpoint'</span> <span class="k">if</span> <span class="n">n_points</span> <span class="k">else</span> <span class="s1">'no IRC point converged'</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">record_failed_irc</span><span class="p">(</span><span class="n">label</span><span class="o">=</span><span class="n">label</span><span class="p">,</span> <span class="n">job</span><span class="o">=</span><span class="n">job</span><span class="p">,</span> <span class="n">ess_status</span><span class="o">=</span><span class="n">ess_status</span><span class="p">,</span> <span class="n">server_status</span><span class="o">=</span><span class="n">server_status</span><span class="p">,</span>
+                                   <span class="n">path_note</span><span class="o">=</span><span class="n">path_note</span><span class="p">)</span>
+            <span class="k">return</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="n">ended_normally</span><span class="p">:</span>
+            <span class="n">xyz</span> <span class="o">=</span> <span class="n">irc_points</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">][</span><span class="s1">'xyz'</span><span class="p">]</span>
+            <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span><span class="sa">f</span><span class="s1">'IRC job </span><span class="si">{</span><span class="n">job</span><span class="o">.</span><span class="n">job_name</span><span class="si">}</span><span class="s1"> of </span><span class="si">{</span><span class="n">label</span><span class="si">}</span><span class="s1"> did not end normally (ESS keywords: '</span>
+                           <span class="sa">f</span><span class="s1">'</span><span class="si">{</span><span class="s2">", "</span><span class="o">.</span><span class="n">join</span><span class="p">(</span><span class="n">ess_status</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"keywords"</span><span class="p">)</span><span class="w"> </span><span class="ow">or</span><span class="w"> </span><span class="nb">list</span><span class="p">())</span><span class="w"> </span><span class="ow">or</span><span class="w"> </span><span class="s2">"none"</span><span class="si">}</span><span class="s1">) after </span><span class="si">{</span><span class="n">n_points</span><span class="si">}</span><span class="s1"> '</span>
+                           <span class="sa">f</span><span class="s1">'converged points, which </span><span class="si">{</span><span class="n">progress</span><span class="si">}</span><span class="s1">. Its endpoint is its last converged point.'</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">xyz</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">record_failed_irc</span><span class="p">(</span><span class="n">label</span><span class="o">=</span><span class="n">label</span><span class="p">,</span> <span class="n">job</span><span class="o">=</span><span class="n">job</span><span class="p">,</span> <span class="n">ess_status</span><span class="o">=</span><span class="n">ess_status</span><span class="p">)</span>
+            <span class="k">return</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">output</span><span class="p">[</span><span class="n">label</span><span class="p">][</span><span class="s1">'paths'</span><span class="p">][</span><span class="s1">'irc'</span><span class="p">]</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">job</span><span class="o">.</span><span class="n">local_path_to_output_file</span><span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">output</span><span class="p">[</span><span class="n">label</span><span class="p">][</span><span class="s1">'paths'</span><span class="p">]</span><span class="o">.</span><span class="n">setdefault</span><span class="p">(</span><span class="s1">'irc_directions'</span><span class="p">,</span> <span class="nb">list</span><span class="p">())</span><span class="o">.</span><span class="n">append</span><span class="p">(</span>
             <span class="nb">getattr</span><span class="p">(</span><span class="n">job</span><span class="p">,</span> <span class="s1">'irc_direction'</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
@@ -5032,7 +5210,7 @@
                                                                   <span class="s1">'rxns'</span><span class="p">,</span> <span class="n">label</span><span class="p">,</span> <span class="s1">'irc_traj.gjf'</span><span class="p">))</span>
         <span class="n">irc_label</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">add_label_to_unique_species_labels</span><span class="p">(</span><span class="n">label</span><span class="o">=</span><span class="sa">f</span><span class="s1">'IRC_</span><span class="si">{</span><span class="n">label</span><span class="si">}</span><span class="s1">_</span><span class="si">{</span><span class="n">index</span><span class="si">}</span><span class="s1">'</span><span class="p">)</span>
         <span class="n">irc_spc</span> <span class="o">=</span> <span class="n">ARCSpecies</span><span class="p">(</span><span class="n">label</span><span class="o">=</span><span class="n">irc_label</span><span class="p">,</span>
-                             <span class="n">xyz</span><span class="o">=</span><span class="n">parser</span><span class="o">.</span><span class="n">parse_geometry</span><span class="p">(</span><span class="n">log_file_path</span><span class="o">=</span><span class="n">job</span><span class="o">.</span><span class="n">local_path_to_output_file</span><span class="p">),</span>
+                             <span class="n">xyz</span><span class="o">=</span><span class="n">xyz</span><span class="p">,</span>
                              <span class="n">irc_label</span><span class="o">=</span><span class="n">label</span><span class="p">,</span>
                              <span class="n">compute_thermo</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
                              <span class="n">multiplicity</span><span class="o">=</span><span class="n">job</span><span class="o">.</span><span class="n">species</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span><span class="o">.</span><span class="n">multiplicity</span><span class="p">,</span>
@@ -5051,6 +5229,79 @@
                      <span class="n">job_type</span><span class="o">=</span><span class="s1">'opt'</span><span class="p">,</span>
                      <span class="n">fine</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
                      <span class="p">)</span></div>
+
+
+<div class="viewcode-block" id="Scheduler.end_irc_job">
+<a class="viewcode-back" href="../../api/scheduler.html#arc.scheduler.Scheduler.end_irc_job">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">end_irc_job</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span>
+                    <span class="n">label</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span>
+                    <span class="n">job</span><span class="p">:</span> <span class="n">JobAdapter</span><span class="p">,</span>
+                    <span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""</span>
+<span class="sd">        End an IRC job, then spawn the jobs that follow it or record it as a failed IRC.</span>
+
+<span class="sd">        A job that ``end_job()`` ended is passed to ``spawn_post_irc_jobs()``, and so is a job the server reports</span>
+<span class="sd">        as ``errored``, for which ``end_job()`` does not return ``True``. A job ``end_job()`` reran is left alone,</span>
+<span class="sd">        whatever its server status: ``end_job()`` reran it if it added a new job of the TS to ``running_jobs``.</span>
+
+<span class="sd">        Args:</span>
+<span class="sd">            label (str): The TS species label.</span>
+<span class="sd">            job (JobAdapter): The IRC job object.</span>
+<span class="sd">        """</span>
+        <span class="n">jobs_before</span> <span class="o">=</span> <span class="nb">set</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">running_jobs</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">label</span><span class="p">,</span> <span class="nb">list</span><span class="p">()))</span>
+        <span class="n">successful_server_termination</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">end_job</span><span class="p">(</span><span class="n">job</span><span class="o">=</span><span class="n">job</span><span class="p">,</span> <span class="n">label</span><span class="o">=</span><span class="n">label</span><span class="p">,</span> <span class="n">job_name</span><span class="o">=</span><span class="n">job</span><span class="o">.</span><span class="n">job_name</span><span class="p">)</span>
+        <span class="k">if</span> <span class="nb">set</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">running_jobs</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">label</span><span class="p">,</span> <span class="nb">list</span><span class="p">()))</span> <span class="o">-</span> <span class="n">jobs_before</span><span class="p">:</span>
+            <span class="k">return</span>
+        <span class="k">if</span> <span class="n">successful_server_termination</span> <span class="ow">or</span> <span class="n">job</span><span class="o">.</span><span class="n">job_status</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="o">==</span> <span class="s1">'errored'</span><span class="p">:</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">spawn_post_irc_jobs</span><span class="p">(</span><span class="n">label</span><span class="o">=</span><span class="n">label</span><span class="p">,</span> <span class="n">job</span><span class="o">=</span><span class="n">job</span><span class="p">)</span></div>
+
+
+<div class="viewcode-block" id="Scheduler.record_failed_irc">
+<a class="viewcode-back" href="../../api/scheduler.html#arc.scheduler.Scheduler.record_failed_irc">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">record_failed_irc</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span>
+                          <span class="n">label</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span>
+                          <span class="n">job</span><span class="p">:</span> <span class="n">JobAdapter</span><span class="p">,</span>
+                          <span class="n">ess_status</span><span class="p">:</span> <span class="nb">dict</span><span class="p">,</span>
+                          <span class="n">parse_error</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+                          <span class="n">server_status</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+                          <span class="n">path_note</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+                          <span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""</span>
+<span class="sd">        Record an IRC job that gave no usable endpoint as a failed IRC of its TS.</span>
+
+<span class="sd">        Nothing is spawned and no IRC path is stored, so the IRC check of the TS is never performed</span>
+<span class="sd">        and its verdict stays ``None`` (not verified). The cause goes to the TS's ``errors`` output entry</span>
+<span class="sd">        and to its ``ts_checks['warnings']``, which output.yml publishes. The job's files are left on disk.</span>
+
+<span class="sd">        Args:</span>
+<span class="sd">            label (str): The TS species label.</span>
+<span class="sd">            job (JobAdapter): The failed IRC job object.</span>
+<span class="sd">            ess_status (dict): The ESS status of the job, with optional ``error`` and ``keywords`` entries.</span>
+<span class="sd">            parse_error (str, optional): The error the geometry parser raised, if it raised one.</span>
+<span class="sd">            server_status (str, optional): The server status of the job.</span>
+<span class="sd">            path_note (str, optional): How far the converged IRC points got from the TS.</span>
+<span class="sd">        """</span>
+        <span class="n">error</span> <span class="o">=</span> <span class="n">ess_status</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'error'</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">server_status</span> <span class="ow">not</span> <span class="ow">in</span> <span class="p">(</span><span class="kc">None</span><span class="p">,</span> <span class="s1">'done'</span><span class="p">):</span>
+            <span class="n">error</span> <span class="o">=</span> <span class="n">error</span> <span class="ow">or</span> <span class="sa">f</span><span class="s1">'server status: </span><span class="si">{</span><span class="n">server_status</span><span class="si">}</span><span class="s1">'</span>
+        <span class="n">reason</span> <span class="o">=</span> <span class="n">error</span> <span class="ow">or</span> <span class="n">path_note</span> <span class="ow">or</span> <span class="s1">'no geometry could be parsed from its output'</span>
+        <span class="k">if</span> <span class="n">ess_status</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'keywords'</span><span class="p">):</span>
+            <span class="n">reason</span> <span class="o">+=</span> <span class="sa">f</span><span class="s1">' (keywords: </span><span class="si">{</span><span class="s2">", "</span><span class="o">.</span><span class="n">join</span><span class="p">(</span><span class="n">ess_status</span><span class="p">[</span><span class="s2">"keywords"</span><span class="p">])</span><span class="si">}</span><span class="s1">)'</span>
+        <span class="k">if</span> <span class="n">path_note</span> <span class="ow">and</span> <span class="n">error</span><span class="p">:</span>
+            <span class="n">reason</span> <span class="o">+=</span> <span class="sa">f</span><span class="s1">'; </span><span class="si">{</span><span class="n">path_note</span><span class="si">}</span><span class="s1">'</span>
+        <span class="k">if</span> <span class="n">parse_error</span><span class="p">:</span>
+            <span class="n">reason</span> <span class="o">+=</span> <span class="sa">f</span><span class="s1">'; parsing raised </span><span class="si">{</span><span class="n">parse_error</span><span class="si">}</span><span class="s1">'</span>
+        <span class="n">direction</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">job</span><span class="p">,</span> <span class="s1">'irc_direction'</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+        <span class="n">job_description</span> <span class="o">=</span> <span class="sa">f</span><span class="s1">'IRC job </span><span class="si">{</span><span class="n">job</span><span class="o">.</span><span class="n">job_name</span><span class="si">}</span><span class="s1"> (</span><span class="si">{</span><span class="n">direction</span><span class="si">}</span><span class="s1">)'</span> <span class="k">if</span> <span class="n">direction</span> <span class="k">else</span> <span class="sa">f</span><span class="s1">'IRC job </span><span class="si">{</span><span class="n">job</span><span class="o">.</span><span class="n">job_name</span><span class="si">}</span><span class="s1">'</span>
+        <span class="n">logger</span><span class="o">.</span><span class="n">error</span><span class="p">(</span><span class="sa">f</span><span class="s1">'</span><span class="si">{</span><span class="n">job_description</span><span class="si">}</span><span class="s1"> of TS </span><span class="si">{</span><span class="n">label</span><span class="si">}</span><span class="s1"> gave no usable endpoint in '</span>
+                     <span class="sa">f</span><span class="s1">'</span><span class="si">{</span><span class="n">job</span><span class="o">.</span><span class="n">local_path_to_output_file</span><span class="si">}</span><span class="s1">: </span><span class="si">{</span><span class="n">reason</span><span class="si">}</span><span class="s1">. The IRC of </span><span class="si">{</span><span class="n">label</span><span class="si">}</span><span class="s1"> is not verified; '</span>
+                     <span class="sa">f</span><span class="s1">'continuing with the other jobs.'</span><span class="p">)</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">output</span><span class="p">[</span><span class="n">label</span><span class="p">][</span><span class="s1">'errors'</span><span class="p">]</span> <span class="o">+=</span> <span class="sa">f</span><span class="s1">'Error: </span><span class="si">{</span><span class="n">job_description</span><span class="si">}</span><span class="s1"> failed: </span><span class="si">{</span><span class="n">reason</span><span class="si">}</span><span class="s1">; '</span>
+        <span class="n">ts_species</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">species_dict</span><span class="p">[</span><span class="n">label</span><span class="p">]</span>
+        <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">ts_species</span><span class="o">.</span><span class="n">ts_checks</span><span class="p">,</span> <span class="nb">dict</span><span class="p">):</span>
+            <span class="n">ts_species</span><span class="o">.</span><span class="n">ts_checks</span><span class="o">.</span><span class="n">setdefault</span><span class="p">(</span><span class="s1">'warnings'</span><span class="p">,</span> <span class="s1">''</span><span class="p">)</span>
+            <span class="n">record_ts_check_warning</span><span class="p">(</span><span class="n">ts_species</span><span class="p">,</span> <span class="sa">f</span><span class="s1">'</span><span class="si">{</span><span class="n">IRC_JOB_FAILED_WARNING</span><span class="si">}{</span><span class="n">job_description</span><span class="si">}</span><span class="s1"> failed: </span><span class="si">{</span><span class="n">reason</span><span class="si">}</span><span class="s1">; '</span><span class="p">)</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">save_restart_dict</span><span class="p">()</span></div>
 
 
 <div class="viewcode-block" id="Scheduler.add_label_to_unique_species_labels">

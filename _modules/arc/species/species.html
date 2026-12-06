@@ -713,7 +713,7 @@
 
         <span class="bp">self</span><span class="o">.</span><span class="n">set_mol_list</span><span class="p">()</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">is_ts</span> <span class="ow">and</span> <span class="ow">not</span> <span class="nb">any</span><span class="p">(</span><span class="n">value</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">for</span> <span class="n">key</span><span class="p">,</span> <span class="n">value</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">ts_checks</span><span class="o">.</span><span class="n">items</span><span class="p">()</span> <span class="k">if</span> <span class="n">key</span> <span class="o">!=</span> <span class="s1">'warnings'</span><span class="p">):</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">populate_ts_checks</span><span class="p">()</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">populate_ts_checks</span><span class="p">(</span><span class="n">keep_warnings</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_set_final_xyz_for_monoatomic</span><span class="p">()</span>
 
     <span class="k">def</span><span class="w"> </span><span class="fm">__str__</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
@@ -2625,12 +2625,20 @@
 
 <div class="viewcode-block" id="ARCSpecies.populate_ts_checks">
 <a class="viewcode-back" href="../../../api/species.html#arc.species.species.ARCSpecies.populate_ts_checks">[docs]</a>
-    <span class="k">def</span><span class="w"> </span><span class="nf">populate_ts_checks</span><span class="p">(</span><span class="bp">self</span><span class="p">):</span>
-<span class="w">        </span><span class="sd">"""Populate (or restart) the .ts_checks attribute with default (``None``) values."""</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">populate_ts_checks</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">keep_warnings</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">):</span>
+<span class="w">        </span><span class="sd">"""</span>
+<span class="sd">        Populate (or restart) the .ts_checks attribute with default (``None``) values.</span>
+
+<span class="sd">        Args:</span>
+<span class="sd">            keep_warnings (bool, optional): Whether to keep an existing ``warnings`` string, as when the TS is</span>
+<span class="sd">                                            restored, instead of resetting it to an empty string, as when a new</span>
+<span class="sd">                                            TS guess replaces the previous one.</span>
+<span class="sd">        """</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">is_ts</span><span class="p">:</span>
+            <span class="n">warnings</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">ts_checks</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'warnings'</span><span class="p">)</span> <span class="k">if</span> <span class="n">keep_warnings</span> <span class="ow">and</span> <span class="nb">isinstance</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">ts_checks</span><span class="p">,</span> <span class="nb">dict</span><span class="p">)</span> <span class="k">else</span> <span class="kc">None</span>
             <span class="n">keys</span> <span class="o">=</span> <span class="p">[</span><span class="s1">'E0'</span><span class="p">,</span> <span class="s1">'e_elect'</span><span class="p">,</span> <span class="s1">'IRC'</span><span class="p">,</span> <span class="s1">'freq'</span><span class="p">,</span> <span class="s1">'NMD'</span><span class="p">]</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">ts_checks</span> <span class="o">=</span> <span class="p">{</span><span class="n">key</span><span class="p">:</span> <span class="kc">None</span> <span class="k">for</span> <span class="n">key</span> <span class="ow">in</span> <span class="n">keys</span><span class="p">}</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">ts_checks</span><span class="p">[</span><span class="s1">'warnings'</span><span class="p">]</span> <span class="o">=</span> <span class="s1">''</span></div>
+            <span class="bp">self</span><span class="o">.</span><span class="n">ts_checks</span><span class="p">[</span><span class="s1">'warnings'</span><span class="p">]</span> <span class="o">=</span> <span class="n">warnings</span> <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">warnings</span><span class="p">,</span> <span class="nb">str</span><span class="p">)</span> <span class="k">else</span> <span class="s1">''</span></div>
 
 
 <div class="viewcode-block" id="ARCSpecies.get_symmetry_number">
