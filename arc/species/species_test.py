@@ -3680,6 +3680,33 @@ H       1.11582953    0.94384729   -0.10134685"""
         self.assertTrue(are_coords_compliant_with_graph(xyz=xyz_non_split, mol=mol))
         self.assertFalse(are_coords_compliant_with_graph(xyz=xyz_split, mol=mol))
 
+    def test_original_label_survives_a_round_trip_through_as_dict(self):
+        """Test that a restored, already sanitized label does not erase the original label"""
+        spc = ARCSpecies(label='rxn_30_CC(C)C=O', smiles='CC(C)C=O')
+        self.assertEqual(spc.label, 'rxn_30_CC[C]C=O')
+        self.assertEqual(spc.original_label, 'rxn_30_CC(C)C=O')
+        species_dict = spc.as_dict()
+        self.assertEqual(species_dict['label'], 'rxn_30_CC[C]C=O')
+        self.assertEqual(species_dict['original_label'], 'rxn_30_CC(C)C=O')
+        restored = ARCSpecies(species_dict=species_dict)
+        self.assertEqual(restored.label, 'rxn_30_CC[C]C=O')
+        self.assertEqual(restored.original_label, 'rxn_30_CC(C)C=O')
+        again = ARCSpecies(species_dict=restored.as_dict())
+        self.assertEqual(again.original_label, 'rxn_30_CC(C)C=O')
+
+    def test_original_label_of_a_clean_label_stays_none(self):
+        """Test that a species whose label needs no sanitizing has no original label, also after a restart"""
+        spc = ARCSpecies(label='isobutanal', smiles='CC(C)C=O')
+        self.assertIsNone(spc.original_label)
+        self.assertNotIn('original_label', spc.as_dict())
+        self.assertIsNone(ARCSpecies(species_dict=spc.as_dict()).original_label)
+
+    def test_a_label_that_needs_sanitizing_in_a_restart_dict_sets_the_original_label(self):
+        """Test that a dict holding an unsanitized label and no original label records the label it was given"""
+        restored = ARCSpecies(species_dict={'label': 'C#N', 'smiles': 'C#N'})
+        self.assertEqual(restored.label, 'CtN')
+        self.assertEqual(restored.original_label, 'C#N')
+
     def test_check_label(self):
         """Test the species check_label() method"""
         label, original_label = check_label('HCN')

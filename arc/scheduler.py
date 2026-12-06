@@ -5854,6 +5854,29 @@ class Scheduler(object):
                 content += '\n\n'
                 logger.info(content)
 
+    def save_atom_maps_in_restart_dict(self):
+        """
+        Record the stored atom map of each reaction, with its source and method, in the restart dictionary.
+
+        Only the atom map entries of the reaction entries already in ``restart_dict['reactions']`` are updated.
+        A reaction is matched to its entry by its index, or by its label if it has no index. A reaction without
+        an entry is skipped, and nothing happens if the restart dictionary has no reactions. A map is never
+        computed here.
+        """
+        entries = self.restart_dict.get('reactions') if self.restart_dict is not None else None
+        if not entries:
+            return
+        for rxn in self.rxn_list:
+            if rxn.index is not None:
+                matches = [entry for entry in entries if entry.get('index') == rxn.index]
+            else:
+                matches = [entry for entry in entries if entry.get('label') == rxn.label]
+            if len(matches) != 1:
+                logger.debug(f'Not recording the atom map of reaction {rxn.label} in the restart file: '
+                             f'found {len(matches)} matching reaction entries.')
+                continue
+            rxn.write_atom_map_to_dict(matches[0])
+
     def save_restart_dict(self):
         """
         Update the restart_dict and save the restart.yml file.
@@ -5873,6 +5896,7 @@ class Scheduler(object):
                     species_dict.pop('tsg_spawned', None)
                 species_dicts.append(species_dict)
             self.restart_dict['species'] = species_dicts
+            self.save_atom_maps_in_restart_dict()
             self.restart_dict['running_jobs'] = dict()
             for spc in self.species_dict.values():
                 if spc.label in self.running_jobs:

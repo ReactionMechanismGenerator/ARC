@@ -490,6 +490,23 @@ class TestARCReaction(unittest.TestCase):
                     self.assertEqual(restored.copy().atom_map_source, source)
                     map_reaction.assert_not_called()
 
+    def test_write_atom_map_to_dict_replaces_the_atom_map_entries_without_computing(self):
+        """Test that the stored map, source and method replace those of a reaction dict, and no map is computed."""
+        rxn = self._make_h2o_isomorphic_rxn()
+        stale = {'label': 'x', 'atom_map': [0, 1, 2], 'atom_map_source': 'declared', 'atom_map_method': 'old'}
+        with mock.patch('arc.reaction.reaction.map_reaction') as map_reaction:
+            self.assertEqual(rxn.write_atom_map_to_dict(dict(stale)), {'label': 'x'})
+            map_reaction.assert_not_called()
+        rxn._set_atom_map([2, 0, 1], 'inferred', 'some method')
+        written = rxn.write_atom_map_to_dict(dict(stale))
+        self.assertEqual(written, {'label': 'x', 'atom_map': [2, 0, 1], 'atom_map_source': 'inferred',
+                                   'atom_map_method': 'some method'})
+        rxn._set_atom_map([2, 0, 1], 'declared')
+        self.assertEqual(rxn.write_atom_map_to_dict(dict(stale)),
+                         {'label': 'x', 'atom_map': [2, 0, 1], 'atom_map_source': 'declared'})
+        self.assertEqual({key: value for key, value in rxn.as_dict().items() if key.startswith('atom_map')},
+                         {'atom_map': [2, 0, 1], 'atom_map_source': 'declared'})
+
     def test_atom_map_source_is_dropped_when_the_map_is_reset(self):
         """Test that a flipped reaction does not carry the source of a map it does not carry."""
         rxn = self._make_h2o_isomorphic_rxn()

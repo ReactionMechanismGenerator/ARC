@@ -43,7 +43,7 @@ from arc.job.pipe.pipe_coordinator import PipeCoordinator
 from arc.job.pipe.pipe_run import build_rotor_scan_1d_tasks
 from arc.job.pipe.pipe_state import TaskState, initialize_task, update_task_state
 from arc.level import Level, get_freq_level_for_composite_method
-from arc.output import _get_internal_rotors
+from arc.output import _get_internal_rotors, _rxn_to_dict
 from arc.plotter import save_conformers_file
 from arc.scheduler import (COLLAPSED_REFERENCE_MESSAGE, INVALID_ANALYTIC_FREQ_MESSAGE, MAX_S_SQUARED_DEVIATION,
                            MIXED_SCF_REFERENCE_MESSAGE, SPIN_CONTAMINATION_MESSAGE, STABILITY_ANALYSIS_ADAPTERS,
@@ -5856,6 +5856,165 @@ class TestSchedulerReactionChargeBalance(unittest.TestCase):
         rxn = ARCReaction(label='HO- + CH3OH <=> H2O + CH3O-')
         self.build_scheduler(rxn, species)
         self.assertEqual(rxn.charge, -1)
+
+
+class TestRestartDictReactions(unittest.TestCase):
+    """
+    Contains the tests of the atom maps that Scheduler.save_restart_dict() writes into restart.yml.
+    """
+    H2O_XYZ_1 = """O      -0.00032832    0.39781490    0.00000000
+                   H      -0.76330345   -0.19953755    0.00000000
+                   H       0.76363177   -0.19827735    0.00000000"""
+    H2O_XYZ_2 = """H      -0.76330345   -0.19953755    0.00000000
+                   H       0.76363177   -0.19827735    0.00000000
+                   O      -0.00032832    0.39781490    0.00000000"""
+    METHOD = 'arc.mapping.driver.map_reaction (family: test)'
+
+    def build_scheduler(self, r_label='H2O_r', p_label='H2O_p', n_reactions=1):
+        """
+        Build a testing Scheduler for water to water reactions, with the restart dict ARC builds at its start.
+
+        Args:
+            r_label (str, optional): The reactant label.
+            p_label (str, optional): The product label.
+            n_reactions (int, optional): The number of reactions, each with its own species.
+
+        Returns:
+            tuple[Scheduler, list[ARCReaction]]: The scheduler, which saves a restart file, and its reactions.
+        """
+        species_list, rxn_list = list(), list()
+        for i in range(n_reactions):
+            r_spc = ARCSpecies(label=f'{r_label}{i}' if i else r_label, smiles='O', xyz=self.H2O_XYZ_1)
+            p_spc = ARCSpecies(label=f'{p_label}{i}' if i else p_label, smiles='O', xyz=self.H2O_XYZ_2)
+            for spc in (r_spc, p_spc):
+                spc.final_xyz = spc.get_xyz(generate=False)
+            species_list.extend([r_spc, p_spc])
+            rxn_list.append(ARCReaction(r_species=[r_spc], p_species=[p_spc]))
+        for index, rxn in enumerate(rxn_list):
+            rxn.index = index
+        restart_dict = {'species': [spc.as_dict() for spc in species_list],
+                        'reactions': [rxn.as_dict() for rxn in rxn_list]}
+        project_directory = tempfile.mkdtemp(prefix='arc_test_restart_reactions_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        sched = Scheduler(project='restart_reactions',
+                          ess_settings={'gaussian': ['server1']},
+                          species_list=species_list,
+                          rxn_list=rxn_list,
+                          opt_level=Level(repr='b3lyp/6-31g(d,p)'),
+                          sp_level=Level(repr='b3lyp/6-311+g(d,p)'),
+                          freq_level=Level(repr='b3lyp/6-31g(d,p)'),
+                          project_directory=project_directory,
+                          job_types=initialize_job_types(),
+                          testing=True)
+        sched.restart_dict = restart_dict
+        sched.save_restart = True
+        return sched, rxn_list
+
+    def test_an_inferred_atom_map_reaches_the_restart_file(self):
+        """Test that a map set after the restart dict was first built is saved with its source and method"""
+        sched, rxn_list = self.build_scheduler()
+        self.assertNotIn('atom_map', sched.restart_dict['reactions'][0])
+        rxn_list[0]._set_atom_map([2, 0, 1], 'inferred', self.METHOD)
+        sched.save_restart_dict()
+        saved = read_yaml_file(sched.restart_path)['reactions']
+        self.assertEqual(len(saved), 1)
+        self.assertEqual(saved[0]['atom_map'], [2, 0, 1])
+        self.assertEqual(saved[0]['atom_map_source'], 'inferred')
+        self.assertEqual(saved[0]['atom_map_method'], self.METHOD)
+
+    def test_the_saved_reaction_entries_are_otherwise_those_of_the_start_of_the_run(self):
+        """Test that only the atom map keys change, so no TS species is copied into a reaction entry"""
+        sched, rxn_list = self.build_scheduler()
+        self.assertIsNotNone(rxn_list[0].ts_species)
+        before = copy.deepcopy(sched.restart_dict['reactions'])
+        rxn_list[0]._set_atom_map([2, 0, 1], 'inferred', self.METHOD)
+        sched.save_restart_dict()
+        saved = read_yaml_file(sched.restart_path)['reactions']
+        self.assertNotIn('ts_species', saved[0])
+        expected = copy.deepcopy(before)
+        expected[0].update({'atom_map': [2, 0, 1], 'atom_map_source': 'inferred', 'atom_map_method': self.METHOD})
+        self.assertEqual(saved, expected)
+
+    def test_saving_the_restart_dict_computes_neither_a_map_nor_a_multiplicity(self):
+        """Test that the save reads stored values only"""
+        sched, rxn_list = self.build_scheduler()
+        rxn_list[0]._multiplicity = None
+        with patch('arc.reaction.reaction.map_reaction') as map_reaction, \
+                patch.object(ARCReaction, 'get_rxn_multiplicity') as get_rxn_multiplicity:
+            sched.save_restart_dict()
+            map_reaction.assert_not_called()
+            get_rxn_multiplicity.assert_not_called()
+        self.assertIsNone(rxn_list[0]._atom_map)
+
+    def test_a_reaction_without_a_stored_map_keeps_its_entry(self):
+        """Test that the entry of a reaction with no map is unchanged, while another reaction's map is saved"""
+        sched, rxn_list = self.build_scheduler(n_reactions=2)
+        before = copy.deepcopy(sched.restart_dict['reactions'])
+        rxn_list[1]._set_atom_map([2, 0, 1], 'declared')
+        sched.save_restart_dict()
+        saved = read_yaml_file(sched.restart_path)['reactions']
+        self.assertEqual(saved[0], before[0])
+        self.assertEqual(saved[1]['atom_map'], [2, 0, 1])
+        self.assertEqual(saved[1]['atom_map_source'], 'declared')
+        self.assertNotIn('atom_map_method', saved[1])
+
+    def test_a_map_goes_to_the_entry_of_its_own_reaction(self):
+        """Test that entries are matched by reaction index, not by their position in the restart dict"""
+        sched, rxn_list = self.build_scheduler(n_reactions=2)
+        sched.restart_dict['reactions'].reverse()
+        rxn_list[1]._set_atom_map([2, 0, 1], 'declared')
+        sched.save_restart_dict()
+        by_index = {entry['index']: entry for entry in read_yaml_file(sched.restart_path)['reactions']}
+        self.assertNotIn('atom_map', by_index[0])
+        self.assertEqual(by_index[1]['atom_map'], [2, 0, 1])
+
+    def test_a_reaction_without_an_entry_does_not_break_the_save(self):
+        """Test that a reaction absent from the restart dict is skipped"""
+        sched, rxn_list = self.build_scheduler(n_reactions=2)
+        sched.restart_dict['reactions'] = sched.restart_dict['reactions'][:1]
+        rxn_list[1]._set_atom_map([2, 0, 1], 'declared')
+        sched.save_restart_dict()
+        saved = read_yaml_file(sched.restart_path)['reactions']
+        self.assertEqual(len(saved), 1)
+        self.assertNotIn('atom_map', saved[0])
+
+    def test_a_run_without_reactions_gets_no_reactions_key(self):
+        """Test that a run with species only does not gain a reactions entry in its restart file"""
+        project_directory = tempfile.mkdtemp(prefix='arc_test_restart_no_reactions_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        sched = Scheduler(project='restart_no_reactions',
+                          ess_settings={'gaussian': ['server1']},
+                          species_list=[ARCSpecies(label='H2O', smiles='O')],
+                          opt_level=Level(repr='b3lyp/6-31g(d,p)'),
+                          sp_level=Level(repr='b3lyp/6-311+g(d,p)'),
+                          freq_level=Level(repr='b3lyp/6-31g(d,p)'),
+                          project_directory=project_directory,
+                          job_types=initialize_job_types(),
+                          testing=True)
+        sched.restart_dict = dict()
+        sched.save_restart = True
+        sched.save_restart_dict()
+        self.assertNotIn('reactions', read_yaml_file(sched.restart_path))
+
+    def test_the_atom_map_and_the_original_label_are_exported_after_a_restart(self):
+        """Test that a run restarted from the saved restart file exports the map and keeps the original label"""
+        sched, rxn_list = self.build_scheduler(r_label='rxn_30_H2O(r)')
+        self.assertEqual(rxn_list[0].r_species[0].label, 'rxn_30_H2O[r]')
+        rxn_list[0]._set_atom_map([2, 0, 1], 'inferred', self.METHOD)
+        sched.save_restart_dict()
+        saved = read_yaml_file(sched.restart_path)
+        species = [ARCSpecies(species_dict=spc_dict) for spc_dict in saved['species']]
+        with patch('arc.reaction.reaction.map_reaction') as map_reaction:
+            restarted = ARCReaction(reaction_dict=saved['reactions'][0], species_list=species)
+            result = _rxn_to_dict(restarted)
+            map_reaction.assert_not_called()
+        self.assertEqual(species[0].original_label, 'rxn_30_H2O(r)')
+        self.assertEqual(restarted.r_species[0].original_label, 'rxn_30_H2O(r)')
+        self.assertEqual(result['atom_map'], [2, 0, 1])
+        self.assertEqual(result['atom_map_source'], 'inferred')
+        self.assertEqual(result['atom_map_method'], self.METHOD)
+        self.assertEqual(result['atom_map_reactant_labels'], ['rxn_30_H2O[r]'])
+        self.assertEqual(result['atom_map_product_labels'], ['H2O_p'])
 
 
 class TestSpawnTsJobsCrestQueueJob(unittest.TestCase):

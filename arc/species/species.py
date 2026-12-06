@@ -665,7 +665,9 @@ class ARCSpecies(object):
                                        f'{self.preserve_param_in_scan}')
                 if 0 in entry:
                     raise SpeciesError(f'preserve_param_in_scan must be 1-indexed, got:\n{self.preserve_param_in_scan}')
-        self.label, self.original_label = check_label(label=self.label, is_ts=self.is_ts)
+        self.label, sanitized_from = check_label(label=self.label, is_ts=self.is_ts)
+        if sanitized_from is not None:
+            self.original_label = sanitized_from
         allowed_keys = ['brute_force_sp', 'brute_force_opt', 'cont_opt', 'ess',
                         'brute_force_sp_diagonal', 'brute_force_opt_diagonal', 'cont_opt_diagonal']
         for key in self.directed_rotors.keys():

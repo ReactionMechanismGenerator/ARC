@@ -289,6 +289,29 @@ class ARCReaction(object):
         self._atom_map_source = source if value is not None and source in ATOM_MAP_SOURCES else None
         self._atom_map_method = method if self._atom_map_source == 'inferred' else None
 
+    def write_atom_map_to_dict(self, reaction_dict: dict) -> dict:
+        """
+        Write the stored atom map, with its source and method when they are known, into a reaction dictionary.
+
+        The ``atom_map``, ``atom_map_source`` and ``atom_map_method`` entries already in the dictionary are replaced
+        by the stored ones, or removed if no map is stored. A map is never computed.
+
+        Args:
+            reaction_dict (dict): A reaction dictionary as returned by ``as_dict()``, which is modified in place.
+
+        Returns:
+            dict: The same reaction dictionary.
+        """
+        for key in ('atom_map', 'atom_map_source', 'atom_map_method'):
+            reaction_dict.pop(key, None)
+        if self._atom_map is not None:
+            reaction_dict['atom_map'] = self._atom_map
+            if self._atom_map_source is not None:
+                reaction_dict['atom_map_source'] = self._atom_map_source
+            if self._atom_map_method is not None:
+                reaction_dict['atom_map_method'] = self._atom_map_method
+        return reaction_dict
+
     def _get_atom_map_state(self) -> tuple[list[int] | None, str | None, str | None]:
         """The stored atom map with its source and method, without computing a map."""
         return self._atom_map, self._atom_map_source, self._atom_map_method
@@ -503,12 +526,7 @@ class ARCReaction(object):
         reaction_dict['p_species'] = [spc.as_dict(reset_atom_ids=reset_atom_ids) for spc in self.p_species]
         if self.ts_species is not None:
             reaction_dict['ts_species'] = self.ts_species.as_dict()
-        if self._atom_map is not None:
-            reaction_dict['atom_map'] = self._atom_map
-            if self._atom_map_source is not None:
-                reaction_dict['atom_map_source'] = self._atom_map_source
-            if self._atom_map_method is not None:
-                reaction_dict['atom_map_method'] = self._atom_map_method
+        self.write_atom_map_to_dict(reaction_dict)
         if self.done_opt_r_n_p is not None:
             reaction_dict['done_opt_r_n_p'] = self.done_opt_r_n_p
         if self.preserve_param_in_scan is not None:
