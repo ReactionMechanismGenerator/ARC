@@ -145,6 +145,8 @@
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.generate_final_ts_guess_report"><code class="docutils literal notranslate"><span class="pre">Scheduler.generate_final_ts_guess_report()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.get_chosen_tsg"><code class="docutils literal notranslate"><span class="pre">Scheduler.get_chosen_tsg()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.get_completed_incore_jobs"><code class="docutils literal notranslate"><span class="pre">Scheduler.get_completed_incore_jobs()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.get_conformer_isomorphism_trsh_basis"><code class="docutils literal notranslate"><span class="pre">Scheduler.get_conformer_isomorphism_trsh_basis()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.get_job_level"><code class="docutils literal notranslate"><span class="pre">Scheduler.get_job_level()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.get_server_job_ids"><code class="docutils literal notranslate"><span class="pre">Scheduler.get_server_job_ids()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.has_pending_pipe_work"><code class="docutils literal notranslate"><span class="pre">Scheduler.has_pending_pipe_work()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.has_running_conformer_jobs"><code class="docutils literal notranslate"><span class="pre">Scheduler.has_running_conformer_jobs()</span></code></a></li>
@@ -163,9 +165,13 @@
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.process_irc_verdict"><code class="docutils literal notranslate"><span class="pre">Scheduler.process_irc_verdict()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.record_scf_reference"><code class="docutils literal notranslate"><span class="pre">Scheduler.record_scf_reference()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.record_tsg_job_error"><code class="docutils literal notranslate"><span class="pre">Scheduler.record_tsg_job_error()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.refuse_conformer_isomorphism_trsh_recovery"><code class="docutils literal notranslate"><span class="pre">Scheduler.refuse_conformer_isomorphism_trsh_recovery()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.release_held_stability_work"><code class="docutils literal notranslate"><span class="pre">Scheduler.release_held_stability_work()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.report_running_jobs_snapshot"><code class="docutils literal notranslate"><span class="pre">Scheduler.report_running_jobs_snapshot()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.respawn_conformers"><code class="docutils literal notranslate"><span class="pre">Scheduler.respawn_conformers()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.restore_running_jobs"><code class="docutils literal notranslate"><span class="pre">Scheduler.restore_running_jobs()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.resume_conformer_isomorphism_trsh"><code class="docutils literal notranslate"><span class="pre">Scheduler.resume_conformer_isomorphism_trsh()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.resume_idle_conformer_isomorphism_trsh"><code class="docutils literal notranslate"><span class="pre">Scheduler.resume_idle_conformer_isomorphism_trsh()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.rotor_scan_owed_to_a_pipe_run"><code class="docutils literal notranslate"><span class="pre">Scheduler.rotor_scan_owed_to_a_pipe_run()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.rotor_scans_pending_on_restart"><code class="docutils literal notranslate"><span class="pre">Scheduler.rotor_scans_pending_on_restart()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.run_composite_job"><code class="docutils literal notranslate"><span class="pre">Scheduler.run_composite_job()</span></code></a></li>
@@ -202,6 +208,8 @@
 </li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.scheduler.exception_summary_line"><code class="docutils literal notranslate"><span class="pre">exception_summary_line()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.scheduler.get_conformer_isomorphism_trsh_history"><code class="docutils literal notranslate"><span class="pre">get_conformer_isomorphism_trsh_history()</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="#arc.scheduler.get_conformer_trsh_levels"><code class="docutils literal notranslate"><span class="pre">get_conformer_trsh_levels()</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="#arc.scheduler.get_respawned_conformer_trsh_methods"><code class="docutils literal notranslate"><span class="pre">get_respawned_conformer_trsh_methods()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.scheduler.is_conformer_isomorphism_trsh_exhausted"><code class="docutils literal notranslate"><span class="pre">is_conformer_isomorphism_trsh_exhausted()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.scheduler.species_has_freq"><code class="docutils literal notranslate"><span class="pre">species_has_freq()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.scheduler.species_has_geo"><code class="docutils literal notranslate"><span class="pre">species_has_geo()</span></code></a></li>
@@ -1475,6 +1483,49 @@ case there may be several successful guesses and <code class="docutils literal n
 </dd></dl>
 
 <dl class="py method">
+<dt class="sig sig-object py" id="arc.scheduler.Scheduler.get_conformer_isomorphism_trsh_basis">
+<span class="sig-name descname"><span class="pre">get_conformer_isomorphism_trsh_basis</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">label</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#Scheduler.get_conformer_isomorphism_trsh_basis"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.Scheduler.get_conformer_isomorphism_trsh_basis" title="Link to this definition"></a></dt>
+<dd><p>Get the job adapter and the troubleshooting history a conformer isomorphism troubleshooting respawn starts
+from: the history recorded in the species’ conformers note, kept only for the levels a tracked conf_opt
+job is tagged with.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><p><strong>label</strong> (<em>str</em>) – The species label.</p>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>The job adapter, and the history as <code class="docutils literal notranslate"><span class="pre">'conformer</span> <span class="pre">&lt;level&gt;'</span></code> entries.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>tuple[str, list[str]]</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py method">
+<dt class="sig sig-object py" id="arc.scheduler.Scheduler.get_job_level">
+<span class="sig-name descname"><span class="pre">get_job_level</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">label</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">level_of_theory</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">job_type</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">ess_trsh_methods</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#Scheduler.get_job_level"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.Scheduler.get_job_level" title="Link to this definition"></a></dt>
+<dd><p>Get the level of theory a job of a species runs at: the adaptive level for the job type if one applies,
+otherwise the given level. A conf_opt job tagged with a conformer isomorphism troubleshooting level runs at
+the given level.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>label</strong> (<em>str</em><em> | </em><em>list</em><em>[</em><em>str</em><em>]</em>) – The species label.</p></li>
+<li><p><strong>level_of_theory</strong> (<a class="reference internal" href="level.html#arc.level.Level" title="arc.level.Level"><em>Level</em></a><em> | </em><em>dict</em><em> | </em><em>str</em>) – The level of theory requested for the job.</p></li>
+<li><p><strong>job_type</strong> (<em>str</em>) – The job’s type.</p></li>
+<li><p><strong>ess_trsh_methods</strong> (<em>list</em><em>[</em><em>str</em><em>]</em><em>, </em><em>optional</em>) – The job’s troubleshooting methods.</p></li>
+</ul>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>The level of theory the job runs at.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p><a class="reference internal" href="level.html#arc.level.Level" title="arc.level.Level">Level</a> | dict | str | None</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py method">
 <dt class="sig sig-object py" id="arc.scheduler.Scheduler.get_server_job_ids">
 <span class="sig-name descname"><span class="pre">get_server_job_ids</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">specific_server</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#Scheduler.get_server_job_ids"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.Scheduler.get_server_job_ids" title="Link to this definition"></a></dt>
 <dd><p>Check job status on a specific server or on all active servers, get a list of relevant running job IDs.</p>
@@ -1834,6 +1885,24 @@ generated so far. Match on the adapter that produced each guess instead.</p>
 </dd></dl>
 
 <dl class="py method">
+<dt class="sig sig-object py" id="arc.scheduler.Scheduler.refuse_conformer_isomorphism_trsh_recovery">
+<span class="sig-name descname"><span class="pre">refuse_conformer_isomorphism_trsh_recovery</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">label</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#Scheduler.refuse_conformer_isomorphism_trsh_recovery"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.Scheduler.refuse_conformer_isomorphism_trsh_recovery" title="Link to this definition"></a></dt>
+<dd><p>Check whether conformer isomorphism troubleshooting is disabled or exhausted for a species. If so, warn
+naming the species, and record the warning once in the species’ output warnings.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><p><strong>label</strong> (<em>str</em>) – The species label.</p>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>Whether the recovery is refused.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>bool</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py method">
 <dt class="sig sig-object py" id="arc.scheduler.Scheduler.release_held_stability_work">
 <span class="sig-name descname"><span class="pre">release_held_stability_work</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">label</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#Scheduler.release_held_stability_work"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.Scheduler.release_held_stability_work" title="Link to this definition"></a></dt>
 <dd><p>Release the post-optimization work of every species held for an analysis that is not running.</p>
@@ -1860,6 +1929,22 @@ heartbeat is logged to ARC.log.</p>
 </dd></dl>
 
 <dl class="py method">
+<dt class="sig sig-object py" id="arc.scheduler.Scheduler.respawn_conformers">
+<span class="sig-name descname"><span class="pre">respawn_conformers</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">label</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">level_of_theory</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">conformers</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#Scheduler.respawn_conformers"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.Scheduler.respawn_conformers" title="Link to this definition"></a></dt>
+<dd><p>Submit conf_opt jobs at a conformer isomorphism troubleshooting level for conformers that have no job,
+from their geometries before optimization, clearing their energies.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>label</strong> (<em>str</em>) – The species label.</p></li>
+<li><p><strong>level_of_theory</strong> (<em>str</em>) – The troubleshooting level.</p></li>
+<li><p><strong>conformers</strong> (<em>list</em><em>[</em><em>int</em><em>]</em>) – The conformer indices to submit.</p></li>
+</ul>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py method">
 <dt class="sig sig-object py" id="arc.scheduler.Scheduler.restore_running_jobs">
 <span class="sig-name descname"><span class="pre">restore_running_jobs</span></span><span class="sig-paren">(</span><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#Scheduler.restore_running_jobs"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.Scheduler.restore_running_jobs" title="Link to this definition"></a></dt>
 <dd><p>Make Job objects for jobs which were running in the previous session.
@@ -1868,6 +1953,53 @@ Important for the restart feature so long jobs won’t run twice.</p>
 from the species’ state as it is now. The reference the queued job actually ran with is
 therefore restored onto the rebuilt adapter from the restart file, so that a job which was
 submitted before a stability verdict was adopted still reports the reference it declared.</p>
+</dd></dl>
+
+<dl class="py method">
+<dt class="sig sig-object py" id="arc.scheduler.Scheduler.resume_conformer_isomorphism_trsh">
+<span class="sig-name descname"><span class="pre">resume_conformer_isomorphism_trsh</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">label</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#Scheduler.resume_conformer_isomorphism_trsh"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.Scheduler.resume_conformer_isomorphism_trsh" title="Link to this definition"></a></dt>
+<dd><p>Continue a conformer isomorphism troubleshooting round on restart. If a running conf_opt job is tagged
+with a level that the species’ troubleshooting note does not record yet, the respawn was caught midway:
+every conformer without a running job is resubmitted at that level and the note for the level is written.
+If the running conf_opt jobs are at the last noted level, or a conf_sp job is running after a noted level,
+conformers with no energy and no running job are resubmitted at that level. With conf_sp jobs on, a
+conformer with an energy and no running job gets its conf_sp again with that energy cleared. The energy
+of a conformer whose conf_sp is running is cleared too.
+If troubleshooting is disabled or exhausted, nothing is submitted, and a respawn caught midway clears the
+energies of the conformers without a running job; with conf_sp jobs on, so does a restart at a noted level.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><p><strong>label</strong> (<em>str</em>) – The species label.</p>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>Whether the conformers of the species were handled at a troubleshooting level.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>bool</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py method">
+<dt class="sig sig-object py" id="arc.scheduler.Scheduler.resume_idle_conformer_isomorphism_trsh">
+<span class="sig-name descname"><span class="pre">resume_idle_conformer_isomorphism_trsh</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">label</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#Scheduler.resume_idle_conformer_isomorphism_trsh"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.Scheduler.resume_idle_conformer_isomorphism_trsh" title="Link to this definition"></a></dt>
+<dd><p>Resume unfinished conformers, delegating rounds with running jobs to <code class="docutils literal notranslate"><span class="pre">resume_conformer_isomorphism_trsh</span></code>.
+For a round with no running jobs, at a noted troubleshooting level,
+conformers without energies are resubmitted for optimization at that level. With conf_sp jobs on, stored
+energies in an unfinished first or troubleshooting round are cleared and their single points repeated.
+If troubleshooting is disabled or exhausted, a troubleshooting round clears its energies and submits
+nothing. Species with completed conformer SP selection or optimization are left unchanged.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><p><strong>label</strong> (<em>str</em>) – The species label (not a TS).</p>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>Whether the unfinished conformer round was handled.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>bool</p>
+</dd>
+</dl>
 </dd></dl>
 
 <dl class="py method">
@@ -2552,6 +2684,45 @@ Only the levels noted after the last replacement of the conformer set count.</p>
 </dd>
 <dt class="field-even">Returns<span class="colon">:</span></dt>
 <dd class="field-even"><p>The tried levels, each as <code class="docutils literal notranslate"><span class="pre">'conformer</span> <span class="pre">&lt;level&gt;'</span></code>, in the order they were tried.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>list[str]</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py function">
+<dt class="sig sig-object py" id="arc.scheduler.get_conformer_trsh_levels">
+<span class="sig-prename descclassname"><span class="pre">arc.scheduler.</span></span><span class="sig-name descname"><span class="pre">get_conformer_trsh_levels</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">jobs</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#get_conformer_trsh_levels"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.get_conformer_trsh_levels" title="Link to this definition"></a></dt>
+<dd><p>Read the conformer isomorphism troubleshooting levels named by the <code class="docutils literal notranslate"><span class="pre">'conformer</span> <span class="pre">&lt;level&gt;'</span></code> and
+<code class="docutils literal notranslate"><span class="pre">'conf_opt:</span> <span class="pre">&lt;level&gt;'</span></code> tags in the <code class="docutils literal notranslate"><span class="pre">ess_trsh_methods</span></code> of conformer jobs.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><p><strong>jobs</strong> (<em>Iterable</em><em>[</em><em>JobAdapter</em><em>]</em>) – The conf_opt jobs.</p>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>The levels, de-duplicated, in the order the jobs’ tags name them.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>list[str]</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py function">
+<dt class="sig sig-object py" id="arc.scheduler.get_respawned_conformer_trsh_methods">
+<span class="sig-prename descclassname"><span class="pre">arc.scheduler.</span></span><span class="sig-name descname"><span class="pre">get_respawned_conformer_trsh_methods</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">ess_trsh_methods</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">level</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#get_respawned_conformer_trsh_methods"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.get_respawned_conformer_trsh_methods" title="Link to this definition"></a></dt>
+<dd><p>Build the <code class="docutils literal notranslate"><span class="pre">ess_trsh_methods</span></code> of a conformer that a conformer isomorphism troubleshooting respawn submits
+with no job of its own: the species’ troubleshooting history plus the tags of the respawn level.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>ess_trsh_methods</strong> (<em>list</em><em>[</em><em>str</em><em>]</em>) – The species’ conformer isomorphism troubleshooting history.</p></li>
+<li><p><strong>level</strong> (<em>str</em>) – The respawn level.</p></li>
+</ul>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>A new list of the tags.</p>
 </dd>
 <dt class="field-odd">Return type<span class="colon">:</span></dt>
 <dd class="field-odd"><p>list[str]</p>
