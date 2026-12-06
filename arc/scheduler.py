@@ -1109,7 +1109,11 @@ class Scheduler(object):
                     # (check self.output) or whether they are "currently running" (check self.job_dict)
                     # This section takes care of restarting a Species (including a TS), but does not
                     # deal with conformers nor with ts_guesses
-                    if self.composite_method:
+                    if is_conformer_isomorphism_trsh_exhausted(self.output[species.label]['conformers']):
+                        logger.warning(f'Not restarting jobs for {species.label}: its conformer isomorphism '
+                                       f'troubleshooting is exhausted. The species is reported as failed. '
+                                       f'To run it again, give it a new geometry in a new project.')
+                    elif self.composite_method:
                         # composite-related restart
                         if not self.output[species.label]['job_types']['composite'] \
                                 and 'composite' not in list(self.job_dict[species.label].keys())\
