@@ -1628,7 +1628,7 @@ H       1.27889520   -0.81548721   -0.12940984"""
         """
         label = 'methylamine'
         stale_xyz = str_to_xyz(self._METHYLAMINE_NON_ISOMORPHIC_XYZ)
-        for stale_attr in ('initial_xyz', 'final_xyz', None):
+        for stale_attr in ('initial_xyz', 'final_xyz', None, 'no opt'):
             for composite in (None, 'cbs-qb3'):
                 with self.subTest(stale=stale_attr or 'single conformer', composite=composite):
                     kwargs, restart_dict = self._exhausted_restart_with_stale_geometry(label, stale_xyz, stale_attr,
@@ -1636,15 +1636,17 @@ H       1.27889520   -0.81548721   -0.12940984"""
                     with patch.object(Scheduler, 'schedule_jobs'), \
                             patch.object(Scheduler, 'run_job') as submitted, \
                             patch.object(Scheduler, 'run_opt_job') as opt, \
-                            patch.object(Scheduler, 'run_composite_job') as composite_job:
+                            patch.object(Scheduler, 'run_composite_job') as composite_job, \
+                            patch.object(Scheduler, 'run_freq_job') as freq, \
+                            patch.object(Scheduler, 'run_sp_job') as sp, \
+                            patch.object(Scheduler, 'run_scan_jobs') as scan:
                         sched = Scheduler(testing=False, restart_dict=restart_dict, **kwargs)
-                    self.assertTrue(sched.job_types['opt'])
-                    if stale_attr is None:
+                    self.assertEqual(sched.job_types['opt'], stale_attr != 'no opt')
+                    if stale_attr in (None, 'no opt'):
                         self.assertEqual(sched.species_dict[label].initial_xyz, stale_xyz)
                     self.assertEqual(sched.job_dict[label], dict())
-                    opt.assert_not_called()
-                    composite_job.assert_not_called()
-                    submitted.assert_not_called()
+                    for job in (opt, composite_job, freq, sp, scan, submitted):
+                        job.assert_not_called()
 
     def test_restart_of_an_exhausted_species_with_a_stale_geometry_ends_failed(self):
         """
@@ -1654,13 +1656,16 @@ H       1.27889520   -0.81548721   -0.12940984"""
         """
         label = 'methylamine'
         stale_xyz = str_to_xyz(self._METHYLAMINE_NON_ISOMORPHIC_XYZ)
-        for stale_attr in ('initial_xyz', 'final_xyz', None):
+        for stale_attr in ('initial_xyz', 'final_xyz', None, 'no opt'):
             for composite in (None, 'cbs-qb3'):
                 with self.subTest(stale=stale_attr or 'single conformer', composite=composite):
                     kwargs, restart_dict = self._exhausted_restart_with_stale_geometry(label, stale_xyz, stale_attr,
                                                                                        composite)
                     with patch.object(Scheduler, 'run_opt_job') as opt, \
-                            patch.object(Scheduler, 'run_composite_job') as composite_job:
+                            patch.object(Scheduler, 'run_composite_job') as composite_job, \
+                            patch.object(Scheduler, 'run_freq_job') as freq, \
+                            patch.object(Scheduler, 'run_sp_job') as sp, \
+                            patch.object(Scheduler, 'run_scan_jobs') as scan:
                         with patch.object(Scheduler, 'schedule_jobs'), \
                                 patch.object(Scheduler, 'run_job') as submitted_at_restart:
                             sched = Scheduler(testing=False, restart_dict=restart_dict, **kwargs)
@@ -1674,8 +1679,8 @@ H       1.27889520   -0.81548721   -0.12940984"""
                     self.assertIn(f'Species {label} did not converge.', '\n'.join(logs.output))
                     submitted_at_restart.assert_not_called()
                     submitted.assert_not_called()
-                    opt.assert_not_called()
-                    composite_job.assert_not_called()
+                    for job in (opt, composite_job, freq, sp, scan):
+                        job.assert_not_called()
                     self.assertEqual(sched.job_dict[label], dict())
                     self.assertFalse(sched.output[label]['convergence'])
                     self.assertEqual(sched.output[label]['conformers'].count(CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED), 1)
@@ -1691,30 +1696,35 @@ H       1.27889520   -0.81548721   -0.12940984"""
             label (str): The species label.
             stale_xyz (dict): The stale geometry.
             stale_attr (str, optional): 'initial_xyz' or 'final_xyz'. If ``None``, the species holds ``stale_xyz``
-                                        as its only conformer, and conf_opt is off.
+                                        as its only conformer, and conf_opt is off. If 'no opt', as for ``None``,
+                                        and also opt is off and rotors are on.
             composite (str, optional): The composite method.
 
         Returns:
             tuple[dict, dict]: The Scheduler kwargs and the restart dict.
         """
         spc = ARCSpecies(label=label, smiles='CN')
-        n_confs = 2 if stale_attr is not None else 1
+        geometry_attr = stale_attr if stale_attr in ('initial_xyz', 'final_xyz') else None
+        n_confs = 2 if geometry_attr is not None else 1
         spc.conformers = [stale_xyz] * n_confs
         spc.conformers_before_opt = [str_to_xyz(self._METHYLAMINE_XYZ)] * n_confs
         spc.conformer_energies = [0.0, 5.0][:n_confs]
-        if stale_attr is not None:
-            setattr(spc, stale_attr, stale_xyz)
+        if geometry_attr is not None:
+            setattr(spc, geometry_attr, stale_xyz)
         restored_spc = ARCSpecies(species_dict=spc.as_dict())
         for attr in ('initial_xyz', 'final_xyz'):
-            if attr == stale_attr:
+            if attr == geometry_attr:
                 self.assertEqual(getattr(restored_spc, attr), stale_xyz)
             else:
                 self.assertIsNone(getattr(restored_spc, attr))
         overrides = dict(composite_method=composite)
         if stale_attr is None:
             overrides['job_types'] = self.job_types1 | {'conf_opt': False}
+        elif stale_attr == 'no opt':
+            overrides['job_types'] = self.job_types1 | {'conf_opt': False, 'opt': False, 'rotors': True}
         kwargs = self._conformer_test_kwargs([restored_spc], **overrides)
-        output = Scheduler(testing=True, **kwargs).output
+        with patch.object(Scheduler, 'run_job'), patch.object(Scheduler, 'run_sp_job'):
+            output = Scheduler(testing=True, **kwargs).output
         output[label]['conformers'] += CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED
         self.assertFalse(output[label]['paths']['geo'])
         self.assertFalse(output[label]['convergence'])
