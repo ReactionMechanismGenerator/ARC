@@ -161,6 +161,16 @@ UNREACHABLE_REFERENCE_MESSAGE = 'the restricted reference is not the ground stat
                                 'reference followed by MRCI or CASPT2) is what this species calls for; '
 
 MAX_S_SQUARED_DEVIATION = 0.1
+CONFORMER_ENERGY_TOLERANCE = 0.1
+"""
+Energy tolerance in kJ/mol for judging a re-optimization after a conformer change.
+
+An electronic energy change between the geometry before the conformer change and the re-optimized one that is
+smaller than ``CONFORMER_ENERGY_TOLERANCE`` counts as the same energy (see ``is_same_conformer``).
+
+A rise of that energy by ``CONFORMER_ENERGY_TOLERANCE`` or more marks the re-optimized geometry as higher than
+the one it replaced, whatever the dihedral (see ``Scheduler.check_change_conformer_reopt``).
+"""
 
 # A new convergence remedy in trsh.py must be added here.
 GAUSSIAN_OPT_REMEDY_OPTION = r'(?:maxcycles?=\d+|rfo|gdiis|gediis|cartesian|noeigen)'
@@ -264,9 +274,10 @@ def is_same_conformer(d_dihedral: float | None,
     Returns:
         bool: Whether the re-optimization returned to the same conformer.
     """
-    if d_energy is not None and (energy_gap is None or energy_gap >= 0.1):
-        return d_energy < 0.1
-    return d_dihedral is not None and d_dihedral < 2.0 and (d_energy is None or d_energy < 0.1)
+    if d_energy is not None and (energy_gap is None or energy_gap >= CONFORMER_ENERGY_TOLERANCE):
+        return d_energy < CONFORMER_ENERGY_TOLERANCE
+    return d_dihedral is not None and d_dihedral < 2.0 \
+        and (d_energy is None or d_energy < CONFORMER_ENERGY_TOLERANCE)
 
 
 def job_level_signature(job: JobAdapter) -> str:
@@ -4890,7 +4901,7 @@ class Scheduler(object):
         Check that a re-optimization started from a lower conformer found by a rotor scan reached a new geometry.
         The same energy as before the change (or, without a comparable energy, the same scanned dihedral) means the
         lower conformer was not reached, and the species is flagged as not verified (see ``is_same_conformer``).
-        An electronic energy higher than before the change by 0.1 kJ/mol or more marks the
+        An electronic energy higher than before the change by ``CONFORMER_ENERGY_TOLERANCE`` or more marks the
         record as not verified and flags the species, whatever the dihedral.
         The latest change (by ``change_index``) is judged, and its verdict closes every older pending change.
         A dihedral that cannot be computed (collinear atoms), or a non-finite energy, counts as not compared. Without
@@ -4935,13 +4946,13 @@ class Scheduler(object):
             e_rise = None
         d_energy = abs(e_rise) if e_rise is not None else None
         energy_gap = record.get('energy_gap')
-        energy_decides = d_energy is not None and (energy_gap is None or energy_gap >= 0.1)
-        if d_dihedral is None and not energy_decides and (d_energy is None or d_energy < 0.1):
+        energy_decides = d_energy is not None and (energy_gap is None or energy_gap >= CONFORMER_ENERGY_TOLERANCE)
+        if d_dihedral is None and not energy_decides and (d_energy is None or d_energy < CONFORMER_ENERGY_TOLERANCE):
             logger.warning(f'Could not compare the re-optimized geometry of {label} with the one before the '
                            f'conformer change; its conformer stays unverified.')
             return
         same_conformer = is_same_conformer(d_dihedral=d_dihedral, d_energy=d_energy, energy_gap=energy_gap)
-        energy_rose = e_rise is not None and e_rise >= 0.1
+        energy_rose = e_rise is not None and e_rise >= CONFORMER_ENERGY_TOLERANCE
         for method in pending:
             method['verified'] = not same_conformer and not energy_rose
         if energy_rose:
