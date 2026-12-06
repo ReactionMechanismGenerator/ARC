@@ -70,7 +70,9 @@ def _make_mock_sched(project_directory):
     # A real Scheduler defaults this to None (the rotor_scan_resolution input key was not given);
     # spell it out, since a bare MagicMock attribute is truthy and would pose as a run-level value.
     sched.rotor_scan_resolution = None
-    sched.get_single_electron_level = functools.partial(Scheduler.get_single_electron_level, sched)
+    sched.adaptive_levels = None
+    for method in ('get_job_level', 'determine_adaptive_level', 'get_single_electron_level'):
+        setattr(sched, method, functools.partial(getattr(Scheduler, method), sched))
     return sched
 
 
@@ -359,6 +361,95 @@ class TestSingleElectronSpeciesAreNotPiped(unittest.TestCase):
         """Test that the levels above pipe the jobs of a species with electron pairs"""
         self.assertEqual(self.planner.try_pipe_conformers('H2O'), set(range(12)))
         self.assertEqual(self.planner.try_pipe_rotor_scans_1d('H2O', list(range(12))), set(range(12)))
+
+
+class TestAdaptiveLevelsAndPipeBatches(unittest.TestCase):
+    """Tests that a species is piped only if the level of its individual job is the level the batch carries."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix='pipe_planner_adaptive_')
+        self.sched = _make_mock_sched(self.tmpdir)
+        self.dlpno_level = Level(method='dlpno-ccsd(t)', basis='def2-tzvp', auxiliary_basis='def2-tzvp/c',
+                                 software='orca')
+        for label, kwargs in [('H', dict(smiles='[H]')),
+                              ('H2_cation', dict(xyz='H 0.0 0.0 0.0\nH 0.0 0.0 1.06', charge=1, multiplicity=2))]:
+            self.sched.species_dict[label] = ARCSpecies(label=label, compute_thermo=False, **kwargs)
+        for i in range(12):
+            lbl = f'spc_{i}'
+            self.sched.species_dict[lbl] = ARCSpecies(label=lbl, smiles='O')
+        self.labels = [f'spc_{i}' for i in range(12)]
+        self.coord = PipeCoordinator(self.sched)
+        self.planner = PipePlanner(self.sched, self.coord)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def piped_owners(self):
+        """The owner keys of all tasks in the active pipes."""
+        return {task.owner_key for pipe in self.coord.active_pipes.values() for task in pipe.tasks}
+
+    def test_without_adaptive_levels_species_are_piped(self):
+        """Test that species with electron pairs are piped, and H and H2+ at a non-DLPNO level are piped too"""
+        handled = self.planner.try_pipe_species_sp(self.labels + ['H', 'H2_cation'])
+        self.assertEqual(handled, set(self.labels + ['H', 'H2_cation']))
+
+    def test_adaptive_levels_not_applying_to_the_job_type_keep_species_piped(self):
+        """Test that species are piped if the adaptive levels hold no level for the job type of the batch"""
+        self.sched.adaptive_levels = {(0, 'inf'): {('opt', 'freq'): self.dlpno_level}}
+        handled = self.planner.try_pipe_species_sp(self.labels)
+        self.assertEqual(handled, set(self.labels))
+
+    def test_adaptive_levels_not_applying_to_the_heavy_atom_count_keep_species_piped(self):
+        """Test that species are piped if the adaptive level of their heavy-atom range is the level of the batch"""
+        self.sched.adaptive_levels = {(0, 0): {('sp',): self.dlpno_level},
+                                      (1, 'inf'): {('sp',): self.sched.sp_level}}
+        handled = self.planner.try_pipe_species_sp(self.labels)
+        self.assertEqual(handled, set(self.labels))
+
+    def test_an_adaptive_level_equal_to_the_batch_level_keeps_species_piped(self):
+        """Test that an adaptive level that is another object with the content of the batch level does not unpipe"""
+        same_level = Level(method='wb97xd', basis='def2-tzvp')
+        self.assertIsNot(same_level, self.sched.sp_level)
+        self.sched.adaptive_levels = {(1, 'inf'): {('sp',): same_level}}
+        handled = self.planner.try_pipe_species_sp(self.labels)
+        self.assertEqual(handled, set(self.labels))
+
+    def test_an_adaptive_level_differing_from_the_batch_level_unpipes_the_species(self):
+        """Test that no species is piped if its individual sp job would run at another, adaptive, level"""
+        self.sched.adaptive_levels = {(1, 'inf'): {('sp',): self.dlpno_level}}
+        handled = self.planner.try_pipe_species_sp(self.labels)
+        self.assertEqual(handled, set())
+        self.assertEqual(len(self.coord.active_pipes), 0)
+
+    def test_a_single_electron_species_with_an_adaptive_dlpno_level_is_not_piped(self):
+        """Test that H and H2+ are left out if the batch level is B3LYP-like and their adaptive sp level is DLPNO"""
+        self.sched.adaptive_levels = {(0, 0): {('sp',): self.dlpno_level},
+                                      (1, 'inf'): {('sp',): self.sched.sp_level}}
+        self.sched.species_dict['H2_cation'].adaptive_lot_n_heavy = 0
+        handled = self.planner.try_pipe_species_sp(self.labels + ['H', 'H2_cation'])
+        self.assertEqual(handled, set(self.labels))
+        self.assertEqual(self.piped_owners(), set(self.labels))
+        self.assertEqual(self.sched.get_job_level(label='H', level_of_theory=self.sched.sp_level,
+                                                  job_type='sp').method, 'hf')
+
+    def test_every_pipe_family_resolves_the_level_of_its_individual_job(self):
+        """Test that the other pipe families leave a species out if its adaptive level for their job type differs"""
+        self.sched.irc_level = Level(method='wb97xd', basis='def2-tzvp')
+        self.sched.species_dict['H2O'].rotors_dict = {i: {'torsion': [0, 1, 2, 3], 'success': None}
+                                                      for i in range(12)}
+        for job_types, handled_fn in [
+                (('freq',), lambda: self.planner.try_pipe_species_freq(self.labels)),
+                (('irc',), lambda: self.planner.try_pipe_irc([(label, 'forward') for label in self.labels])),
+                (('conf_opt',), lambda: self.planner.try_pipe_conformers('H2O')),
+                (('conf_sp',), lambda: self.planner.try_pipe_conf_sp('H2O', list(range(12)))),
+                (('scan',), lambda: self.planner.try_pipe_rotor_scans_1d('H2O', list(range(12)))),
+                (('conf_opt',), lambda: self.planner.try_pipe_ts_opt(
+                    'H2O', self.sched.species_dict['H2O'].conformers, self.sched.conformer_opt_level))]:
+            self.sched.adaptive_levels = {(1, 'inf'): {job_types: self.dlpno_level}}
+            self.assertEqual(handled_fn(), set(), job_types)
+            self.sched.adaptive_levels = {(1, 'inf'): {('opt',): self.dlpno_level}}
+            self.assertNotEqual(handled_fn(), set(), job_types)
+            self.coord.active_pipes.clear()
 
 
 class TestTryPipeTsg(unittest.TestCase):
