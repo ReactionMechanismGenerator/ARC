@@ -14,6 +14,7 @@ All QA, troubleshooting, and downstream branching remain in mother ARC.
 
 import json
 import os
+import shlex
 import stat
 import subprocess
 import sys
@@ -25,7 +26,7 @@ except ImportError:
     psutil = None
 
 import arc.parser.parser as parser
-from arc.common import get_logger
+from arc.common import ARC_PATH, get_logger
 from arc.imports import pipe_submit, settings
 
 from arc.job.local import SUBMISSION_CAP_REACHED
@@ -43,6 +44,8 @@ from arc.job.pipe.pipe_state import (
 )
 
 logger = get_logger()
+
+_warned_template_keys = set()
 
 RESUBMIT_GRACE = 120  # seconds – grace period after resubmission before flagging again
 
@@ -242,6 +245,10 @@ class PipeRun:
           2. User-configured ``pre_cmd`` from ``pipe_settings``.
           3. Engine-specific ``env_setup`` from ``pipe_settings``.
           4. Scratch directory setup from ``pipe_settings``.
+          5. The root of the ``arc`` package running this driver, put first on ``PYTHONPATH``
+             (any existing value follows it), so that the worker imports the driver's ARC
+             whatever ``PYTHONPATH`` its shell provides. This step comes last, after
+             ``pre_cmd`` and ``env_setup``.
         """
         lines = []
         prefix_lib = os.path.join(sys.prefix, 'lib')
@@ -267,6 +274,8 @@ class PipeRun:
             else:
                 subdir = '${PBS_JOBID%%[*}/$PBS_ARRAY_INDEX'
             lines.append(f'export TMPDIR="{scratch_base}/{subdir}"\nmkdir -p "$TMPDIR"')
+        arc_root = shlex.quote(ARC_PATH)
+        lines.append(f'export PYTHONPATH={arc_root}"${{PYTHONPATH:+:$PYTHONPATH}}"')
         return '\n'.join(lines)
 
     def write_submit_script(self) -> str:
@@ -289,7 +298,13 @@ class PipeRun:
         server = servers_dict.get('local', {})
         queue, _ = next(iter(server.get('queues', {}).items()), ('', None))
         env_setup = self._build_env_preamble()
-        content = pipe_submit[template_key].format(
+        template = pipe_submit[template_key]
+        carrier = '{arc_root}' if template_key == 'htcondor' else '{env_setup}'
+        if carrier not in template and template_key not in _warned_template_keys:
+            _warned_template_keys.add(template_key)
+            logger.warning(f'The pipe submit template "{template_key}" has no {carrier} placeholder, so its workers '
+                           f'are not pinned to the ARC checkout of this driver ({ARC_PATH}) and may import another one.')
+        content = template.format(
             name=f'pipe_{self.run_id}',
             max_task_num=array_size,
             pipe_root=self.pipe_root,
@@ -298,6 +313,7 @@ class PipeRun:
             memory=memory_mb,
             queue=queue,
             env_setup=env_setup,
+            arc_root=ARC_PATH.replace("'", "''").replace('"', '""'),
         )
         filename = 'submit.sub' if self.cluster_software == 'htcondor' else 'submit.sh'
         submit_path = os.path.join(self.pipe_root, filename)
