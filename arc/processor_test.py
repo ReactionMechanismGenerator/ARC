@@ -9,6 +9,7 @@ import os
 import shutil
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import arc.processor as processor
 from arc.checks.common import TS_IRC_FAILED_MARKER
@@ -113,29 +114,42 @@ class TestProcessor(unittest.TestCase):
                                       compare_to_rmg=False)
         self.assertFalse(os.path.isdir(lib_path))
 
-    def test_process_arc_project_logs_a_stale_kinetics_library_it_cannot_remove(self):
-        """A stale kinetics library that cannot be removed is reported, not dropped silently"""
-        project_directory = tempfile.mkdtemp(prefix='arc_test_stuck_kinetics_lib_')
-        lib_path = os.path.join(project_directory, 'output', 'RMG libraries', 'kinetics')
-        locked = os.path.join(lib_path, 'locked')
-        os.makedirs(locked)
-        with open(os.path.join(locked, 'reactions.py'), 'w') as f:
-            f.write('# a rate computed by a previous session\n')
-        os.chmod(locked, 0o500)
-        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
-        self.addCleanup(os.chmod, locked, 0o700)
+    def run_stale_kinetics_project(self, project_directory):
+        """Run process_arc_project so that no rate coefficient survives, with a stale kinetics library in place"""
         ch3, h2 = ARCSpecies(label='CH3', smiles='[CH3]'), ARCSpecies(label='H2', smiles='[H][H]')
         rxn = ARCReaction(r_species=[self.ch4, self.h], p_species=[ch3, h2])
         rxn.ts_label = 'TS0'
         output_dict = {label: {'convergence': label != 'TS0'} for label in ['CH4', 'H', 'CH3', 'H2', 'TS0']}
-        with self.assertLogs('arc', level='ERROR') as logs:
-            processor.process_arc_project(thermo_adapter='arkane', kinetics_adapter='arkane', project='stuck',
-                                          project_directory=project_directory,
-                                          species_dict={spc.label: spc for spc in [self.ch4, self.h, ch3, h2]},
-                                          reactions=[rxn], output_dict=output_dict, compute_thermo=False,
-                                          compare_to_rmg=False)
-        self.assertTrue(any('Could not remove the stale kinetics library' in line for line in logs.output))
+        processor.process_arc_project(thermo_adapter='arkane', kinetics_adapter='arkane', project='stuck',
+                                      project_directory=project_directory,
+                                      species_dict={spc.label: spc for spc in [self.ch4, self.h, ch3, h2]},
+                                      reactions=[rxn], output_dict=output_dict, compute_thermo=False,
+                                      compare_to_rmg=False)
 
+    def test_process_arc_project_moves_a_partly_removed_kinetics_library_aside(self):
+        """A stale kinetics library whose removal fails part-way leaves nothing at the path T3 reads"""
+        project_directory = tempfile.mkdtemp(prefix='arc_test_stuck_kinetics_lib_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        libraries_path = os.path.join(project_directory, 'output', 'RMG libraries')
+        lib_path = make_stale_library(libraries_path, 'kinetics', ['reactions.py', 'dictionary.txt'])
+        with patch('arc.processor.shutil.rmtree', side_effect=remove_one_file_then_fail), \
+                self.assertLogs('arc', level='ERROR') as logs:
+            self.run_stale_kinetics_project(project_directory)
+        self.assertFalse(os.path.exists(lib_path))
+        stale = [name for name in os.listdir(libraries_path) if name.startswith('kinetics.stale-')]
+        self.assertEqual(len(stale), 1)
+        self.assertTrue(any('kinetics' in line and lib_path in line for line in logs.output))
+
+    def test_process_arc_project_fails_when_the_kinetics_library_cannot_be_moved(self):
+        """A stale kinetics library that can be neither removed nor moved ends the run failed"""
+        project_directory = tempfile.mkdtemp(prefix='arc_test_stuck_kinetics_lib_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        make_stale_library(os.path.join(project_directory, 'output', 'RMG libraries'), 'kinetics', ['reactions.py'])
+        with patch('arc.processor.shutil.rmtree', side_effect=OSError('rmtree failed')), \
+                patch('arc.processor.os.rename', side_effect=OSError('rename failed')) as rename, \
+                self.assertRaisesRegex(OSError, 'rename failed'):
+            self.run_stale_kinetics_project(project_directory)
+        rename.assert_called_once()
 
 class TestNotVerifiedGate(unittest.TestCase):
     """
@@ -292,6 +306,62 @@ class TestNotVerifiedGate(unittest.TestCase):
         self.assertTrue(os.path.isdir(lib_path))
         processor.remove_gated_out_library(libraries_path=libraries_path, library='thermo', gated_out=True)
         self.assertFalse(os.path.isdir(lib_path))
+
+    def test_remove_gated_out_library_moves_a_partly_removed_thermo_library_aside(self):
+        """A stale thermo library whose removal fails part-way leaves nothing at the path T3 reads"""
+        libraries_path = tempfile.mkdtemp(prefix='arc_test_stuck_thermo_lib_')
+        self.addCleanup(shutil.rmtree, libraries_path, ignore_errors=True)
+        lib_path = make_stale_library(libraries_path, 'thermo', ['stuck.py', 'species_dictionary.txt'])
+        with patch('arc.processor.shutil.rmtree', side_effect=remove_one_file_then_fail), \
+                self.assertLogs('arc', level='ERROR') as logs:
+            processor.remove_gated_out_library(libraries_path=libraries_path, library='thermo', gated_out=True)
+        self.assertFalse(os.path.exists(lib_path))
+        stale = [name for name in os.listdir(libraries_path) if name.startswith('thermo.stale-')]
+        self.assertEqual(len(stale), 1)
+        self.assertTrue(any('thermo' in line and lib_path in line for line in logs.output))
+
+    def test_remove_gated_out_library_fails_when_the_thermo_library_cannot_be_moved(self):
+        """A stale thermo library that can be neither removed nor moved ends the run failed"""
+        libraries_path = tempfile.mkdtemp(prefix='arc_test_stuck_thermo_lib_')
+        self.addCleanup(shutil.rmtree, libraries_path, ignore_errors=True)
+        make_stale_library(libraries_path, 'thermo', ['stuck.py'])
+        with patch('arc.processor.shutil.rmtree', side_effect=OSError('rmtree failed')), \
+                patch('arc.processor.os.rename', side_effect=OSError('rename failed')) as rename, \
+                self.assertRaisesRegex(OSError, 'rename failed'):
+            processor.remove_gated_out_library(libraries_path=libraries_path, library='thermo', gated_out=True)
+        rename.assert_called_once()
+
+
+def make_stale_library(libraries_path: str, library: str, file_names: list[str]) -> str:
+    """
+    Write a library folder as a previous session would leave it.
+
+    Args:
+        libraries_path (str): The path of the RMG libraries directory.
+        library (str): The library directory name.
+        file_names (list[str]): The files to write in it.
+
+    Returns:
+        str: The library path.
+    """
+    lib_path = os.path.join(libraries_path, library)
+    os.makedirs(lib_path)
+    for file_name in file_names:
+        with open(os.path.join(lib_path, file_name), 'w') as f:
+            f.write('# written by a previous session\n')
+    return lib_path
+
+
+def remove_one_file_then_fail(path: str) -> None:
+    """
+    Stand in for ``shutil.rmtree`` that removes one file and then fails, as a removal that stops part-way.
+
+    Args:
+        path (str): The directory to remove.
+    """
+    os.remove(os.path.join(path, sorted(os.listdir(path))[0]))
+    raise OSError(f'Permission denied: {path}')
+
 
 if __name__ == '__main__':
     unittest.main(testRunner=unittest.TextTestRunner(verbosity=2))

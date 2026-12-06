@@ -2,6 +2,7 @@
 Processor module for computing thermodynamic properties and rate coefficients using statistical mechanics.
 """
 
+import datetime
 import os
 import shutil
 
@@ -157,9 +158,31 @@ def remove_gated_out_library(libraries_path: str, library: str, gated_out: bool)
         library (str): The library directory name, 'thermo' or 'kinetics'.
         gated_out (bool): Whether this run had entries to write that the gate left out.
     """
+    if gated_out:
+        remove_stale_library(libraries_path=libraries_path, library=library)
+
+
+def remove_stale_library(libraries_path: str, library: str) -> None:
+    """
+    Remove a library a previous session left at the path readers such as T3 copy from.
+    If the removal fails, move what is left to a ``<library>.stale-<UTC time>`` folder, which no reader matches.
+    If the move fails as well, the error propagates and the run fails.
+
+    Args:
+        libraries_path (str): The path of the RMG libraries directory.
+        library (str): The library directory name, 'thermo' or 'kinetics'.
+    """
     lib_path = os.path.join(libraries_path, library)
-    if gated_out and os.path.isdir(lib_path):
+    if not os.path.isdir(lib_path):
+        return
+    try:
         shutil.rmtree(lib_path)
+    except OSError as e:
+        timestamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
+        stale_path = os.path.join(libraries_path, f'{library}.stale-{timestamp}')
+        logger.error(f'Could not remove the stale {library} library at {lib_path}: {e}\n'
+                     f'Moving it to {stale_path}; it may hold results that this session discarded, do not use it.')
+        os.rename(lib_path, stale_path)
 
 
 def process_arc_project(thermo_adapter: str,
@@ -291,13 +314,8 @@ def process_arc_project(thermo_adapter: str,
                                       )
         elif os.path.isdir(os.path.join(libraries_path, 'kinetics')):
             # A previous session's library may hold rates this session discarded.
-            stale_lib_path = os.path.join(libraries_path, 'kinetics')
             logger.warning('No rate coefficient survived; removing the kinetics library of a previous session.')
-            try:
-                shutil.rmtree(stale_lib_path)
-            except OSError as e:
-                logger.error(f'Could not remove the stale kinetics library at {stale_lib_path}: {e}\n'
-                             f'It may hold rate coefficients that this session discarded; do not use it.')
+            remove_stale_library(libraries_path=libraries_path, library='kinetics')
 
     # 2. Thermo
     if compute_thermo:
