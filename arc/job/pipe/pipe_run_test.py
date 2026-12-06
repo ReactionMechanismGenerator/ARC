@@ -5,10 +5,13 @@
 This module contains unit tests for the arc.job.pipe_run module
 """
 
+import importlib.util
 import json
 import os
 import re
+import shlex
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -24,11 +27,20 @@ from arc.job.pipe.pipe_state import (TaskState, TaskStateRecord, PipeRunState, T
 from arc.job.pipe.pipe_run import (PipeRun, SCHEDULER_JOB_GONE, build_rotor_scan_1d_tasks, build_species_leaf_task,
                                    is_stale_ts_task, local_cpu_budget, local_worker_limit, worker_cpu_cores)
 import arc.parser.parser as parser
-from arc.common import ARC_TESTING_PATH
+from arc.common import ARC_PATH, ARC_TESTING_PATH
 from arc.level import Level
 from arc.species import ARCSpecies
 from arc.species.converter import str_to_xyz
 from arc.species.species import TSGuess
+
+
+def _repo_pipe_submit():
+    """A copy of the pipe submit templates in the repository's ``arc/settings/submit.py``, without any user overlay."""
+    spec = importlib.util.spec_from_file_location('_repo_submit_settings',
+                                                  os.path.join(ARC_PATH, 'arc', 'settings', 'submit.py'))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return dict(module.pipe_submit)
 
 
 def _make_spec(task_id, label='H2O', smiles='O', task_family='conf_opt',
@@ -141,6 +153,8 @@ class TestPipeRunFromDir(unittest.TestCase):
 class TestPipeRunWriteSubmitScript(unittest.TestCase):
 
     def setUp(self):
+        pipe_run_module._warned_template_keys.clear()
+        self.addCleanup(pipe_run_module._warned_template_keys.clear)
         self.tmpdir = tempfile.mkdtemp(prefix='pipe_submit_script_')
 
     def tearDown(self):
@@ -181,6 +195,110 @@ class TestPipeRunWriteSubmitScript(unittest.TestCase):
         with open(path) as f:
             content = f.read()
         self.assertIn('queue 12', content)
+
+    def _arc_root(self):
+        """The directory containing the ``arc`` package that is running this test."""
+        return os.path.dirname(os.path.dirname(os.path.abspath(sys.modules['arc'].__file__)))
+
+    def _render(self, cluster_software, run_id='root_test'):
+        tasks = [_make_spec(f't_{i}') for i in range(2)]
+        run = PipeRun(project_directory=self.tmpdir, run_id=run_id, tasks=tasks,
+                      cluster_software=cluster_software, max_workers=2)
+        run.stage()
+        with open(run.write_submit_script()) as f:
+            return f.read()
+
+    def test_shell_templates_put_the_arc_root_first_on_pythonpath_before_the_worker(self):
+        """Every shell template exports the driver's ARC root on PYTHONPATH before the worker starts."""
+        for soft in ('slurm', 'pbs', 'sge', 'local'):
+            with self.subTest(cluster_software=soft):
+                lines = self._render(soft, run_id=f'root_{soft}').splitlines()
+                export_idx = next(i for i, line in enumerate(lines) if line.lstrip().startswith('export PYTHONPATH='))
+                worker_idx = next(i for i, line in enumerate(lines) if '-m arc.scripts.pipe_worker' in line)
+                self.assertLess(export_idx, worker_idx)
+                self.assertEqual(shlex.split(lines[export_idx])[1],
+                                 f'PYTHONPATH={self._arc_root()}${{PYTHONPATH:+:$PYTHONPATH}}')
+                self.assertFalse(any(line.lstrip().startswith('cd ') for line in lines))
+
+    def test_arc_root_follows_pre_cmd_and_env_setup(self):
+        """A pre_cmd or an engine env_setup cannot displace the ARC root, because it is exported after them."""
+        pipe = dict(pipe_run_module.pipe_settings,
+                    pre_cmd='export PYTHONPATH=/somewhere/else',
+                    env_setup={'mockter': 'export MOCKTER_FLAG=1'})
+        with unittest.mock.patch.object(pipe_run_module, 'pipe_settings', pipe):
+            content = self._render('pbs', run_id='root_order')
+        self.assertLess(content.index('export PYTHONPATH=/somewhere/else'), content.index('MOCKTER_FLAG=1'))
+        self.assertLess(content.index('MOCKTER_FLAG=1'), content.rindex('export PYTHONPATH='))
+
+    def test_arc_root_with_spaces_and_quotes_is_quoted(self):
+        """An ARC root containing spaces or quotes survives the shell script and the HTCondor environment line."""
+        root = '/opt/my arc/it\'s "here"'
+        with unittest.mock.patch.object(pipe_run_module, 'ARC_PATH', root):
+            pbs = self._render('pbs', run_id='root_quote_pbs').splitlines()
+            condor = self._render('htcondor', run_id='root_quote_condor')
+        export_line = next(line for line in pbs if line.startswith('export PYTHONPATH='))
+        self.assertEqual(shlex.split(export_line)[1], f'PYTHONPATH={root}${{PYTHONPATH:+:$PYTHONPATH}}')
+        self.assertIn('environment = "PYTHONPATH=\'/opt/my arc/it\'\'s ""here""\'"', condor)
+
+    def test_htcondor_sets_the_arc_root_in_the_job_environment(self):
+        """HTCondor does not run env_setup, so its submit file carries the ARC root in its own environment line."""
+        content = self._render('htcondor', run_id='root_condor')
+        self.assertIn(f'environment = "PYTHONPATH=\'{self._arc_root()}\'"', content)
+        self.assertLess(content.index('environment ='), content.index('queue '))
+
+    def test_worker_imports_the_driver_arc_despite_a_shadowing_pythonpath(self):
+        """The rendered preamble makes ``import arc`` resolve to the driver's ARC, whatever PYTHONPATH the shell has."""
+        decoy = tempfile.mkdtemp(prefix='pipe_decoy_arc_')
+        start_dir = tempfile.mkdtemp(prefix='pipe_start_dir_')
+        self.addCleanup(shutil.rmtree, decoy, ignore_errors=True)
+        self.addCleanup(shutil.rmtree, start_dir, ignore_errors=True)
+        os.makedirs(os.path.join(decoy, 'arc'))
+        with open(os.path.join(decoy, 'arc', '__init__.py'), 'w') as f:
+            f.write('DECOY = True\n')
+        with unittest.mock.patch.object(pipe_run_module, 'pipe_settings', dict()):
+            lines = self._render('pbs', run_id='root_exec').splitlines()
+        worker_idx = next(i for i, line in enumerate(lines) if '-m arc.scripts.pipe_worker' in line)
+        probe = f'{shlex.quote(sys.executable)} -c "import arc, os; print(os.path.dirname(arc.__file__))"'
+        script = '\n'.join(lines[:worker_idx] + [probe])
+        env = dict(os.environ, PYTHONPATH=decoy, PBS_ARRAY_INDEX='1')
+        result = subprocess.run(['bash', '-c', script], cwd=start_dir, env=env,
+                                capture_output=True, text=True, timeout=120)
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertEqual(os.path.realpath(result.stdout.strip()), os.path.realpath(os.path.join(self._arc_root(), 'arc')))
+
+    def test_a_template_that_cannot_carry_the_arc_root_is_warned_about(self):
+        """Rendering a template without ``{env_setup}`` (shell) or ``{arc_root}`` (HTCondor) logs a warning naming it."""
+        repo_templates = _repo_pipe_submit()
+        for soft, carrier in (('pbs', '{env_setup}'), ('slurm', '{env_setup}'), ('htcondor', '{arc_root}')):
+            with self.subTest(cluster_software=soft):
+                templates = dict(repo_templates)
+                templates[soft] = repo_templates[soft].replace(carrier, '')
+                with unittest.mock.patch.object(pipe_run_module, 'pipe_submit', templates):
+                    with self.assertLogs('arc', level='WARNING') as context_manager:
+                        self._render(soft, run_id=f'warn_{soft}')
+                message = '\n'.join(context_manager.output)
+                self.assertIn(f'"{soft}"', message)
+                self.assertIn(carrier, message)
+
+    def test_a_template_that_cannot_carry_the_arc_root_is_warned_about_once(self):
+        """Rendering the same unsuitable template repeatedly logs its warning once, not on every render."""
+        templates = _repo_pipe_submit()
+        templates['pbs'] = templates['pbs'].replace('{env_setup}', '')
+        with unittest.mock.patch.object(pipe_run_module, 'pipe_submit', templates):
+            with self.assertLogs('arc', level='WARNING') as context_manager:
+                self._render('pbs', run_id='warn_once_1')
+                self._render('pbs', run_id='warn_once_2')
+                self._render('pbs', run_id='warn_once_3')
+        self.assertEqual(len([line for line in context_manager.output if '"pbs"' in line]), 1)
+
+    def test_the_default_templates_render_without_an_arc_root_warning(self):
+        """The repository's own templates all carry the ARC root, so rendering them logs no warning."""
+        templates = _repo_pipe_submit()
+        for soft in ('slurm', 'pbs', 'sge', 'htcondor', 'local'):
+            with self.subTest(cluster_software=soft):
+                with unittest.mock.patch.object(pipe_run_module, 'pipe_submit', templates):
+                    with self.assertNoLogs('arc', level='WARNING'):
+                        self._render(soft, run_id=f'nowarn_{soft}')
 
     def test_local_content(self):
         """A local pipe run renders a plain background worker pool, with no queue directives."""
