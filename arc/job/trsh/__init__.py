@@ -1,0 +1,90 @@
+"""
+The ARC troubleshooting ("trsh") package.
+``ess`` determines the status of an ESS job and troubleshoots it, delegating to one module per ESS
+(``gaussian``, ``qchem``, ``orca``, ``molpro``, ``terachem``). ``scan`` and ``freq`` troubleshoot rotor scans and
+negative frequencies; ``server`` troubleshoots queues and nodes.
+The dispatchers, troubleshooting helpers and constants listed in ``__all__`` are importable from this package.
+"""
+
+from arc.job.trsh.ess import (determine_ess_status,
+                              determine_ess_status_from_yaml,
+                              determine_job_log_memory_issues,
+                              trsh_conformer_isomorphism,
+                              trsh_ess_job
+                              )
+from arc.job.trsh.freq import trsh_negative_freq
+from arc.job.trsh.gaussian import (CC_MAXCYC_LADDER,
+                                   GAUSSIAN_CARTESIAN_JOB_TYPES,
+                                   GAUSSIAN_CC_METHOD_PATTERN,
+                                   GAUSSIAN_COMPOSITE_CC_STEPS,
+                                   GAUSSIAN_METHODS_WITHOUT_ANALYTIC_HESSIAN,
+                                   GAUSSIAN_NON_RETRYABLE_KEYWORDS,
+                                   GAUSSIAN_OPT_JOB_TYPES,
+                                   GAUSSIAN_PROJECTION_FAILURES,
+                                   GAUSSIAN_SCF_FAILURE_KEYWORDS,
+                                   MEGAWORD_MIB,
+                                   gaussian_method_has_analytic_hessian,
+                                   get_gaussian_cc_maxcyc_target,
+                                   get_gaussian_non_retryable_keyword,
+                                   get_gaussian_opt_steps,
+                                   get_gaussian_requested_memory_gb,
+                                   get_gaussian_restart_xyz,
+                                   get_scf_route_parameters,
+                                   prioritize_opt_methods,
+                                   select_gaussian_restart_step,
+                                   trsh_keyword_cartesian,
+                                   trsh_keyword_cc_maxcyc,
+                                   trsh_keyword_checkfile,
+                                   trsh_keyword_inaccurate_quadrature,
+                                   trsh_keyword_intaccuracy,
+                                   trsh_keyword_l123,
+                                   trsh_keyword_loose_disp,
+                                   trsh_keyword_no_qc,
+                                   trsh_keyword_nosymm,
+                                   trsh_keyword_opt_maxcycles,
+                                   trsh_keyword_scf
+                                   )
+from arc.job.trsh.scan import scan_quality_check, trsh_scan_job, trsh_special_rotor
+from arc.job.trsh.server import trsh_job_on_server, trsh_job_queue
+
+__all__ = ['CC_MAXCYC_LADDER',
+           'GAUSSIAN_CARTESIAN_JOB_TYPES',
+           'GAUSSIAN_CC_METHOD_PATTERN',
+           'GAUSSIAN_COMPOSITE_CC_STEPS',
+           'GAUSSIAN_METHODS_WITHOUT_ANALYTIC_HESSIAN',
+           'GAUSSIAN_NON_RETRYABLE_KEYWORDS',
+           'GAUSSIAN_OPT_JOB_TYPES',
+           'GAUSSIAN_PROJECTION_FAILURES',
+           'GAUSSIAN_SCF_FAILURE_KEYWORDS',
+           'MEGAWORD_MIB',
+           'determine_ess_status',
+           'determine_ess_status_from_yaml',
+           'determine_job_log_memory_issues',
+           'gaussian_method_has_analytic_hessian',
+           'get_gaussian_cc_maxcyc_target',
+           'get_gaussian_non_retryable_keyword',
+           'get_gaussian_opt_steps',
+           'get_gaussian_requested_memory_gb',
+           'get_gaussian_restart_xyz',
+           'get_scf_route_parameters',
+           'prioritize_opt_methods',
+           'scan_quality_check',
+           'select_gaussian_restart_step',
+           'trsh_conformer_isomorphism',
+           'trsh_ess_job',
+           'trsh_job_on_server',
+           'trsh_job_queue',
+           'trsh_keyword_cartesian',
+           'trsh_keyword_cc_maxcyc',
+           'trsh_keyword_checkfile',
+           'trsh_keyword_inaccurate_quadrature',
+           'trsh_keyword_intaccuracy',
+           'trsh_keyword_l123',
+           'trsh_keyword_loose_disp',
+           'trsh_keyword_no_qc',
+           'trsh_keyword_nosymm',
+           'trsh_keyword_opt_maxcycles',
+           'trsh_keyword_scf',
+           'trsh_negative_freq',
+           'trsh_scan_job',
+           'trsh_special_rotor']

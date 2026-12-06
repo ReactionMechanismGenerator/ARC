@@ -1,0 +1,916 @@
+#!/usr/bin/env python3
+# encoding: utf-8
+
+"""
+This module contains unit tests of the arc.job.trsh.ess module
+"""
+
+import os
+import shutil
+import tempfile
+import unittest
+
+import arc.job.trsh as trsh
+from arc.common import ARC_TESTING_PATH, save_yaml_file
+from arc.exceptions import TrshError
+from arc.imports import settings
+
+supported_ess = settings["supported_ess"]
+
+
+class TestTrsh(unittest.TestCase):
+    """
+    Contains unit tests for the arc.job.trsh.ess module
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        """
+        A method that is run before all unit tests in this class.
+        """
+        cls.maxDiff = None
+        path = os.path.join(ARC_TESTING_PATH, 'trsh')
+        cls.base_path = {ess: os.path.join(path, ess) for ess in supported_ess}
+        cls.server = "test_server"
+        cls.job_name = "test_job"
+        cls.job_id = "123"
+        cls.servers = {
+            "test_server": {
+                "queue": {"short_queue": "1:00:00", "long_queue": "100:00:00"},
+                " cluster_soft": "pbs",
+            }
+        }
+
+    def test_determine_ess_status(self):
+        """Test the determine_ess_status() function"""
+
+        # Gaussian
+
+        path = os.path.join(self.base_path["gaussian"], "converged.out")
+        status, keywords, error, line = trsh.determine_ess_status(
+            output_path=path, species_label="OH", job_type="opt"
+        )
+        self.assertEqual(status, "done")
+        self.assertEqual(keywords, list())
+        self.assertEqual(error, "")
+        self.assertEqual(line, "")
+
+        path = os.path.join(self.base_path["gaussian"], "l913.out")
+        status, keywords, error, line = trsh.determine_ess_status(
+            output_path=path, species_label="tst", job_type="composite"
+        )
+        self.assertEqual(status, "errored")
+        self.assertEqual(keywords, ["CCMaxCycles", "GL913"])
+        self.assertIn("coupled-cluster amplitude equations did not converge", error)
+        self.assertIn("Error termination via Lnk1e", line)
+        self.assertIn("g09/l913.exe", line)
+
+        path = os.path.join(self.base_path["gaussian"], "l301_checkfile.out")
+        status, keywords, error, line = trsh.determine_ess_status(
+            output_path=path, species_label="Zr2O4H", job_type="opt"
+        )
+        self.assertEqual(status, "errored")
+        self.assertEqual(keywords, ["CheckFile"])
+        self.assertEqual(error, "No data on chk file.")
+        self.assertIn("Error termination via Lnk1e", line)
+        self.assertIn("g09/l301.exe", line)
+
+        path = os.path.join(self.base_path["gaussian"], "l301.out")
+        status, keywords, error, line = trsh.determine_ess_status(
+            output_path=path, species_label="Zr2O4H", job_type="opt"
+        )
+        self.assertEqual(status, "errored")
+        self.assertEqual(keywords, ["GL301", "BasisSet"])
+        self.assertEqual(
+            error, "The basis set 6-311G is not appropriate for the this chemistry."
+        )
+        self.assertIn("Error termination via Lnk1e", line)
+        self.assertIn("g16/l301.exe", line)
+
+        path = os.path.join(self.base_path["gaussian"], "l401.out")
+        status, keywords, error, line = trsh.determine_ess_status(
+            output_path=path, species_label="Zr2O4H", job_type="opt"
+        )
+        self.assertEqual(status, "errored")
+        self.assertEqual(keywords, ["CheckFile"])
+        self.assertEqual(error, "Basis set data is not on the checkpoint file.")
+        self.assertIn("Error termination via Lnk1e", line)
+        self.assertIn("g09/l401.exe", line)
+
+        path = os.path.join(self.base_path["gaussian"], "l401_projection.out")
+        status, keywords, error, line = trsh.determine_ess_status(
+            output_path=path, species_label="Zr2O4H", job_type="opt"
+        )
+        self.assertEqual(status, "errored")
+        self.assertEqual(keywords, ["CheckFile"])
+        self.assertNotIn("BasisSet", keywords)
+        self.assertIn("projection from the old to the new basis set", error)
+        self.assertIn("removing the checkfile", error)
+        self.assertIn("g09/l401.exe", line)
+
+        path = os.path.join(self.base_path["gaussian"], "l506_rohf_diagonalization.out")
+        status, keywords, error, line = trsh.determine_ess_status(
+            output_path=path, species_label="H2O", job_type="composite", software="gaussian"
+        )
+        self.assertEqual(status, "errored")
+        self.assertEqual(keywords, ["no_xqc", "GL506"])
+        self.assertIn("link 506", error)
+        self.assertIn("g16/l506.exe", line)
+
+        path = os.path.join(self.base_path["gaussian"], "l9999.out")
+        status, keywords, error, line = trsh.determine_ess_status(
+            output_path=path, species_label="Zr2O4H", job_type="opt"
+        )
+        self.assertEqual(status, "errored")
+        self.assertEqual(keywords, ["Unconverged", "GL9999"])
+        self.assertEqual(error, "Unconverged")
+        self.assertIn("Error termination via Lnk1e", line)
+        self.assertIn("g16/l9999.exe", line)
+
+        path = os.path.join(self.base_path["gaussian"], "syntax.out")
+        status, keywords, error, line = trsh.determine_ess_status(
+            output_path=path, species_label="Zr2O4H", job_type="opt"
+        )
+        self.assertEqual(status, "errored")
+        self.assertEqual(keywords, ["Syntax"])
+        self.assertEqual(
+            error,
+            "There was a syntax error in the Gaussian input file. Check your Gaussian input file "
+            "template under arc/job/inputs.py. Alternatively, perhaps the level of theory is not "
+            "supported by Gaussian in the specific format it was given.",
+        )
+        self.assertFalse(line)
+
+        path = os.path.join(self.base_path["gaussian"], "maxsteps.out")
+        status, keywords, error, line = trsh.determine_ess_status(
+            output_path=path, species_label="Zr2O4H", job_type="opt"
+        )
+        self.assertEqual(status, "errored")
+        self.assertEqual(keywords, ["MaxOptCycles", "GL9999",])
+        self.assertEqual(error, "Maximum optimization cycles reached.")
+        self.assertIn("Number of steps exceeded", line)
+        
+        path = os.path.join(self.base_path["gaussian"], "inaccurate_quadrature.out")
+        status, keywords, error, line = trsh.determine_ess_status(
+            output_path=path, species_label="Zr2O4H", job_type="opt"
+        )
+        self.assertEqual(status, "errored")
+        self.assertEqual(keywords, ["InaccurateQuadrature", "GL502"])
+        self.assertEqual(error, "Inaccurate quadrature in CalDSu")
+        self.assertIn("Inaccurate quadrature in CalDSu", line)
+        
+        path = os.path.join(self.base_path["gaussian"], "l123_deltax.out")
+        status, keywords, error, line = trsh.determine_ess_status(
+            output_path=path, species_label="Zr2O4H", job_type="irc"
+        )
+        self.assertEqual(status, "errored")
+        self.assertEqual(keywords, ["DeltaX", "GL123"])
+        self.assertEqual(error, 'Delta-x Convergence NOT Met')
+        self.assertIn("Delta-x Convergence NOT Met", line)
+
+
+        # QChem
+
+        path = os.path.join(self.base_path["qchem"], "H2_opt.out")
+        status, keywords, error, line = trsh.determine_ess_status(
+            output_path=path, species_label="H2", job_type="opt"
+        )
+        self.assertEqual(status, "done")
+        self.assertEqual(keywords, list())
+        self.assertEqual(error, "")
+        self.assertEqual(line, "")
+
+        # Molpro
+
+        path = os.path.join(self.base_path["molpro"], "unrecognized_basis_set.out")
+        status, keywords, error, line = trsh.determine_ess_status(
+            output_path=path, species_label="I", job_type="sp"
+        )
+        self.assertEqual(status, "errored")
+        self.assertEqual(keywords, ["BasisSet"])
+        self.assertEqual(error, "Unrecognized basis set 6-311G**")
+        self.assertIn(" ? Basis library exhausted", line)  # line includes '\n'
+
+        # Orca
+
+        # test detection of a successful job
+        path = os.path.join(self.base_path["orca"], "orca_successful_sp.log")
+        status, keywords, error, line = trsh.determine_ess_status(
+            output_path=path, species_label="test", job_type="sp", software="orca"
+        )
+        self.assertEqual(status, "done")
+        self.assertEqual(keywords, list())
+        self.assertEqual(error, "")
+        self.assertEqual(line, "")
+        path = os.path.join(self.base_path["orca"], "O2_MRCI.log")
+        status, keywords, error, line = trsh.determine_ess_status(
+            output_path=path, species_label="test", job_type="sp", software="orca"
+        )
+        self.assertEqual(status, "done")
+        self.assertEqual(keywords, list())
+        self.assertEqual(error, "")
+        self.assertEqual(line, "")
+
+        # test detection of a successful job
+        # notice that the log file in this example has a different format under the line
+        # ***  Starting incremental Fock matrix formation  ***
+        # compared to the above example. It is important to make sure that ARC's Orca trsh algorithm parse this
+        # log file successfully
+        path = os.path.join(self.base_path["orca"], "orca_successful_sp_scf.log")
+        status, keywords, error, line = trsh.determine_ess_status(
+            output_path=path, species_label="test", job_type="sp", software="orca"
+        )
+        self.assertEqual(status, "done")
+        self.assertEqual(keywords, list())
+        self.assertEqual(error, "")
+        self.assertEqual(line, "")
+
+        # test detection of SCF energy diverge issue
+        path = os.path.join(self.base_path["orca"], "orca_scf_blow_up_error.log")
+        status, keywords, error, line = trsh.determine_ess_status(
+            output_path=path, species_label="test", job_type="sp", software="orca"
+        )
+        self.assertEqual(status, "errored")
+        self.assertEqual(keywords, ["SCF"])
+        expected_error_msg = (
+            "The SCF energy seems diverged during iterations. "
+            "SCF energy after initial iteration is -1076.6615662471. "
+            "SCF energy after final iteration is -20006124.68383977. "
+            "The ratio between final and initial SCF energy is 18581.627979509627. "
+            "This ratio is greater than the default threshold of 2. "
+            "Please consider using alternative methods or larger basis sets."
+        )
+        self.assertEqual(error, expected_error_msg)
+        self.assertIn("", line)
+
+        # test detection of insufficient memory causes SCF failure
+        path = os.path.join(self.base_path["orca"], "orca_scf_memory_error.log")
+        status, keywords, error, line = trsh.determine_ess_status(
+            output_path=path, species_label="test", job_type="sp", software="orca"
+        )
+        self.assertEqual(status, "errored")
+        self.assertEqual(keywords, ["SCF", "Memory"])
+        expected_error_msg = (
+            "Orca suggests to increase per cpu core memory to 789.0 MB."
+        )
+        self.assertEqual(error, expected_error_msg)
+        self.assertEqual(" Error  (ORCA_SCF): Not enough memory available!", line)
+
+        # test detection of insufficient memory causes MDCI failure
+        path = os.path.join(self.base_path["orca"], "orca_mdci_memory_error.log")
+        status, keywords, error, line = trsh.determine_ess_status(
+            output_path=path, species_label="test", job_type="sp", software="orca"
+        )
+        self.assertEqual(status, "errored")
+        self.assertEqual(keywords, ["MDCI", "Memory"])
+        expected_error_msg = (
+            "Orca suggests to increase per cpu core memory to 10218 MB."
+        )
+        self.assertEqual(error, expected_error_msg)
+        self.assertIn("Please increase MaxCore", line)
+
+        # test detection of too many cpu cores causes MDCI failure
+        path = os.path.join(self.base_path["orca"], "orca_too_many_cores.log")
+        status, keywords, error, line = trsh.determine_ess_status(
+            output_path=path, species_label="test", job_type="sp", software="orca"
+        )
+        self.assertEqual(status, "errored")
+        self.assertEqual(keywords, ["MDCI", "cpu"])
+        expected_error_msg = (
+            "Orca cannot utilize cpu cores more than electron pairs in a molecule. "
+            "The maximum number of cpu cores can be used for this job is 10."
+        )
+        self.assertEqual(error, expected_error_msg)
+        self.assertIn("parallel calculation exceeds", line)
+
+        # test detection of generic GTOInt failure
+        path = os.path.join(self.base_path["orca"], "orca_GTOInt_error.log")
+        status, keywords, error, line = trsh.determine_ess_status(
+            output_path=path, species_label="test", job_type="sp", software="orca"
+        )
+        self.assertEqual(status, "errored")
+        self.assertEqual(keywords, ["GTOInt", "Memory"])
+        expected_error_msg = "GTOInt error in Orca. Assuming memory allocation error."
+        self.assertEqual(error, expected_error_msg)
+        self.assertIn("ORCA finished by error termination in GTOInt", line)
+
+        # test detection of generic MDCI failure
+        path = os.path.join(self.base_path["orca"], "orca_mdci_error.log")
+        status, keywords, error, line = trsh.determine_ess_status(
+            output_path=path, species_label="test", job_type="sp", software="orca"
+        )
+        self.assertEqual(status, "errored")
+        self.assertEqual(keywords, ["MDCI", "Memory"])
+        expected_error_msg = "MDCI error in Orca. Assuming memory allocation error."
+        self.assertEqual(error, expected_error_msg)
+        self.assertIn("ORCA finished by error termination in MDCI", line)
+
+        # test detection of generic MDCI failure in Orca version 4.2.x log files
+        path = os.path.join(self.base_path["orca"], "orca_mdci_error_2.log")
+        status, keywords, error, line = trsh.determine_ess_status(
+            output_path=path, species_label="test", job_type="sp", software="orca"
+        )
+        self.assertEqual(status, "errored")
+        self.assertEqual(keywords, ["MDCI", "Memory"])
+        expected_error_msg = "MDCI error in Orca. Assuming memory allocation error."
+        self.assertEqual(error, expected_error_msg)
+        self.assertIn("ORCA finished by error termination in MDCI", line)
+
+        # test detection of MDCI failure in Orca version 4.1.x log files (no memory/cpu suggestions compared to 4.2.x)
+        path = os.path.join(self.base_path["orca"], "orca_mdci_error_3.log")
+        status, keywords, error, line = trsh.determine_ess_status(
+            output_path=path, species_label="test", job_type="sp", software="orca"
+        )
+        self.assertEqual(status, "errored")
+        self.assertEqual(keywords, ["MDCI", "cpu"])
+        expected_error_msg = (
+            "Orca cannot utilize cpu cores more than electron pairs in a molecule. ARC will "
+            "estimate the number of cpu cores needed based on the number of heavy atoms in the "
+            "molecule."
+        )
+        self.assertEqual(error, expected_error_msg)
+        self.assertIn(
+            "Number of processes in parallel calculation exceeds number of pairs", line
+        )
+
+        # test detection of multiplicty and charge combination error
+        path = os.path.join(self.base_path["orca"], "orca_multiplicity_error.log")
+        status, keywords, error, line = trsh.determine_ess_status(
+            output_path=path, species_label="test", job_type="sp", software="orca"
+        )
+        self.assertEqual(status, "errored")
+        self.assertEqual(keywords, ["Input"])
+        expected_error_msg = (
+            "The multiplicity and charge combination for species test are wrong."
+        )
+        self.assertEqual(error, expected_error_msg)
+        self.assertIn("Error : multiplicity", line)
+
+        # test detection of input keyword error
+        path = os.path.join(self.base_path["orca"], "orca_input_error.log")
+        status, keywords, error, line = trsh.determine_ess_status(
+            output_path=path, species_label="test", job_type="sp", software="orca"
+        )
+        self.assertEqual(status, "errored")
+        self.assertEqual(keywords, ["Syntax"])
+        expected_error_msg = (
+            "There was keyword syntax error in the Orca input file. In particular, keywords "
+            "XTB1 can either be duplicated or illegal. Please check your Orca "
+            "input file template under arc/job/inputs.py. Alternatively, perhaps the level of "
+            "theory or the job option is not supported by Orca in the format it was given."
+        )
+        self.assertEqual(error, expected_error_msg)
+        self.assertIn("XTB1", line)
+
+        # test detection of basis set error (e.g., input contains elements not supported by specified basis)
+        path = os.path.join(self.base_path["orca"], "orca_basis_error.log")
+        status, keywords, error, line = trsh.determine_ess_status(
+            output_path=path, species_label="test", job_type="sp", software="orca"
+        )
+        self.assertEqual(status, "errored")
+        self.assertEqual(keywords, ["Basis"])
+        expected_error_msg = (
+            "There was a basis set error in the Orca input file. In particular, basis for atom type "
+            "Br is missing. Please check if specified basis set supports this atom."
+        )
+        self.assertEqual(error, expected_error_msg)
+        self.assertIn("There are no CABS", line)
+
+        # test detection of wavefunction convergence failure
+        path = os.path.join(
+            self.base_path["orca"], "orca_wavefunction_not_converge_error.log"
+        )
+        status, keywords, error, line = trsh.determine_ess_status(
+            output_path=path, species_label="test", job_type="sp", software="orca"
+        )
+        self.assertEqual(status, "errored")
+        self.assertEqual(keywords, ["Convergence"])
+        expected_error_msg = (
+            "Specified wavefunction method is not converged. Please restart calculation with larger "
+            "max iterations or with different convergence flags."
+        )
+        self.assertEqual(error, expected_error_msg)
+        self.assertIn("This wavefunction IS NOT FULLY CONVERGED!", line)
+
+    def test_trsh_ess_job(self):
+        """Test the trsh_ess_job() function"""
+
+        # Test Gaussian
+        label = 'ethanol'
+        level_of_theory = {'method': 'ccsd', 'basis': 'vdz'}
+        server = 'server1'
+        job_type = 'opt'
+        software = 'gaussian'
+        fine = False
+        memory_gb = 16
+        num_heavy_atoms = 2
+        ess_trsh_methods = ['change_node', 'int=(Acc2E=14)']
+        cpu_cores = 8
+
+        # Gaussian: test 1
+        job_status = {'keywords': ['CheckFile']}
+        output_errors, ess_trsh_methods, remove_checkfile, level_of_theory, software, job_type, fine, trsh_keyword, \
+            memory, shift, cpu_cores, couldnt_trsh = trsh.trsh_ess_job(label, level_of_theory, server, job_status,
+                                                                       job_type, software, fine, memory_gb,
+                                                                       num_heavy_atoms, cpu_cores, ess_trsh_methods)
+
+        self.assertTrue(remove_checkfile)
+        self.assertEqual(software, 'gaussian')
+        self.assertEqual(memory, 16)
+        self.assertFalse(couldnt_trsh)
+
+        # Gaussian: test 2
+        job_status = {'keywords': ['InternalCoordinateError', 'NoSymm']}
+        output_errors, ess_trsh_methods, remove_checkfile, level_of_theory, software, job_type, fine, trsh_keyword, \
+            memory, shift, cpu_cores, couldnt_trsh = trsh.trsh_ess_job(label, level_of_theory, server, job_status,
+                                                                       job_type, software, fine, memory_gb,
+                                                                       num_heavy_atoms, cpu_cores, ess_trsh_methods)
+
+        self.assertTrue(remove_checkfile)
+        self.assertEqual(ess_trsh_methods, ['change_node', 'int=(Acc2E=14)', 'checkfile=None', 'cartesian', 'NoSymm'])
+        self.assertEqual(trsh_keyword, ['opt=(cartesian)', 'int=(Acc2E=14)', 'nosymm'] )
+
+        # Gaussian: test 3
+        job_status = {'keywords': ['SCF', 'GL502', 'NoSymm']}
+        output_errors, ess_trsh_methods, remove_checkfile, level_of_theory, software, job_type, fine, trsh_keyword, \
+            memory, shift, cpu_cores, couldnt_trsh = trsh.trsh_ess_job(label, level_of_theory, server, job_status,
+                                                                    job_type, software, fine, memory_gb,
+                                                                    num_heavy_atoms, cpu_cores, ess_trsh_methods)
+
+        self.assertTrue(remove_checkfile)
+        self.assertIn('scf=(qc)', ess_trsh_methods)
+        self.assertIn('scf=(qc)', trsh_keyword)
+        self.assertFalse(any('MaxCycle' in method for method in ess_trsh_methods))
+        self.assertFalse(any('MaxCycle' in keyword for keyword in trsh_keyword))
+        self.assertFalse(couldnt_trsh)
+
+        # Gaussian: test 5
+        job_status = {'keywords': ['DiskSpace']}
+        output_errors, ess_trsh_methods, remove_checkfile, level_of_theory, software, job_type, fine, trsh_keyword, \
+            memory, shift, cpu_cores, couldnt_trsh = trsh.trsh_ess_job(label, level_of_theory, server, job_status,
+                                                                    job_type, software, fine, memory_gb,
+                                                                    num_heavy_atoms, cpu_cores, ess_trsh_methods)
+
+        self.assertTrue(couldnt_trsh)
+        self.assertIn('Error: Could not troubleshoot opt for ethanol! The job ran out of disc space on server1; ', output_errors)
+
+        # Gaussian: test 6
+        job_status = {'keywords': ['Memory', 'max_total_job_memory'],
+                      'error': 'Memory allocation failed (did you ask for too much?)'}
+        capped_memory_gb = settings['default_job_settings']['job_max_server_node_memory_allocation'] * \
+            settings['servers']['server2']['memory']
+        output_errors, ess_trsh_methods, remove_checkfile, level_of_theory, software, job_type, fine, trsh_keyword, \
+            memory, shift, cpu_cores, couldnt_trsh = trsh.trsh_ess_job(label, level_of_theory, 'server2', job_status,
+                                                                       job_type, software, fine, capped_memory_gb,
+                                                                       num_heavy_atoms, cpu_cores, [])
+
+        self.assertTrue(couldnt_trsh)
+        self.assertEqual(memory, capped_memory_gb)
+        self.assertIn('Use a higher-memory node or lower the job cost', output_errors[0])
+
+        # Gaussian: test 7 - part 1
+        job_status = {'keywords': ['SCF', 'GL502', 'NoSymm']}
+        ess_trsh_methods = ['scf=(NoDIIS)', 'int=(Acc2E=14)', 'checkfile=None', 'scf=(qc)', 'NoSymm',
+                            'scf=(CDIIS,NDamp=30)', 'guess=INDO', 'scf=(Fermi)', 'scf=(Noincfock)', 'scf=(NoVarAcc)']
+        output_errors, ess_trsh_methods, remove_checkfile, level_of_theory, software, job_type, fine, trsh_keyword, \
+            memory, shift, cpu_cores, couldnt_trsh = trsh.trsh_ess_job(label, level_of_theory, server, job_status,
+                                                                    job_type, software, fine, memory_gb,
+                                                                    num_heavy_atoms, cpu_cores, ess_trsh_methods)
+        self.assertTrue(couldnt_trsh)
+        self.assertTrue(any('Tried troubleshooting' in e for e in output_errors))
+        self.assertTrue(any('with the following methods' in e for e in output_errors))
+        self.assertTrue(any('all_attempted' in e for e in output_errors))
+        self.assertTrue(all('trsh_attempt' not in e for e in output_errors))
+
+        # Gaussian: test 7 - part 2
+        job_status = {'keywords': ['MaxOptCycles', 'GL9999']}
+        ess_trsh_methods = ['trsh_attempt',
+                            'int=(Acc2E=14)', 'opt=(maxcycle=200)',
+                            'trsh_attempt', 'opt=(recalcfc=5)',
+                            'trsh_attempt', 'opt=(calcall)',
+                            'trsh_attempt']
+        output_errors, ess_trsh_methods, remove_checkfile, level_of_theory, software, job_type, fine, trsh_keyword, \
+            memory, shift, cpu_cores, couldnt_trsh = trsh.trsh_ess_job(label, level_of_theory, server, job_status,
+                                                                    job_type, software, fine, memory_gb,
+                                                                    num_heavy_atoms, cpu_cores, ess_trsh_methods)
+        self.assertTrue(couldnt_trsh)
+        e = output_errors[-1]
+        self.assertIn('Tried troubleshooting 4 time(s)', e)
+        self.assertNotIn('trsh_attempt', e)
+        for opt in ("opt=(maxcycle=200)", "opt=(recalcfc=5)", "opt=(calcall)"):
+            self.assertIn(opt, e)
+        self.assertIn('all_attempted', e)
+
+        # Gaussian: test 8
+        job_status = {'keywords': ['MaxOptCycles', 'GL9999','SCF']}
+        ess_trsh_methods = ['int=(Acc2E=14)']
+        output_errors, ess_trsh_methods, remove_checkfile, level_of_theory, software, job_type, fine, trsh_keyword, \
+            memory, shift, cpu_cores, couldnt_trsh = trsh.trsh_ess_job(label, level_of_theory, server, job_status,
+                                                                    job_type, software, fine, memory_gb,
+                                                                    num_heavy_atoms, cpu_cores, ess_trsh_methods)
+        self.assertFalse(couldnt_trsh)
+        self.assertIn('opt=(maxcycle=200)', ess_trsh_methods)
+
+        # Gaussian: test 9 - part 1
+        # 'InaccurateQuadrature', 'GL502'
+        job_status = {'keywords': ['InaccurateQuadrature', 'GL502']}
+        ess_trsh_methods = ['int=(Acc2E=14)']
+        output_errors, ess_trsh_methods, remove_checkfile, level_of_theory, software, job_type, fine, trsh_keyword, \
+            memory, shift, cpu_cores, couldnt_trsh = trsh.trsh_ess_job(label, level_of_theory, server, job_status,
+                                                                    job_type, software, fine, memory_gb,
+                                                                    num_heavy_atoms, cpu_cores, ess_trsh_methods)
+        self.assertFalse(couldnt_trsh)
+        self.assertIn('int=(Acc2E=14)', ess_trsh_methods)
+        self.assertIn('int=grid=300590', ess_trsh_methods)
+        
+        # Gaussian: test 9 - part 2
+        # 'InaccurateQuadrature', 'GL502'
+        job_status = {'keywords': ['InaccurateQuadrature', 'GL502']}
+        ess_trsh_methods = ['int=(Acc2E=14)', 'int=grid=300590']
+        output_errors, ess_trsh_methods, remove_checkfile, level_of_theory, software, job_type, fine, trsh_keyword, \
+            memory, shift, cpu_cores, couldnt_trsh = trsh.trsh_ess_job(label, level_of_theory, server, job_status,
+                                                                    job_type, software, fine, memory_gb,
+                                                                    num_heavy_atoms, cpu_cores, ess_trsh_methods)
+        self.assertFalse(couldnt_trsh)
+        self.assertIn('int=(Acc2E=14)', ess_trsh_methods)
+        self.assertIn('int=grid=300590', ess_trsh_methods)
+        self.assertIn('scf=(NoVarAcc)', ess_trsh_methods)
+        
+        # Gaussian: test 9 - part 3
+        # 'InaccurateQuadrature', 'GL502'
+        job_status = {'keywords': ['InaccurateQuadrature', 'GL502']}
+        ess_trsh_methods = ['int=(Acc2E=14)', 'int=grid=300590', 'scf=(NoVarAcc)']
+        output_errors, ess_trsh_methods, remove_checkfile, level_of_theory, software, job_type, fine, trsh_keyword, \
+            memory, shift, cpu_cores, couldnt_trsh = trsh.trsh_ess_job(label, level_of_theory, server, job_status,
+                                                                    job_type, software, fine, memory_gb,
+                                                                    num_heavy_atoms, cpu_cores, ess_trsh_methods)
+        self.assertFalse(couldnt_trsh)
+        self.assertIn('int=(Acc2E=14)', ess_trsh_methods)
+        self.assertIn('int=grid=300590', ess_trsh_methods)
+        self.assertIn('scf=(NoVarAcc)', ess_trsh_methods)
+        self.assertIn('guess=INDO', ess_trsh_methods)
+        
+        # Gaussian: test 10 - part 1
+        # 'MaxOptCycles', 'GL9999'
+        # Adding maxcycle=200 to opt
+        job_status = {'keywords': ['MaxOptCycles', 'GL9999']}
+        ess_trsh_methods = ['int=(Acc2E=14)']
+        output_errors, ess_trsh_methods, remove_checkfile, level_of_theory, software, job_type, fine, trsh_keyword, \
+            memory, shift, cpu_cores, couldnt_trsh = trsh.trsh_ess_job(label, level_of_theory, server, job_status,
+                                                                    job_type, software, fine, memory_gb,
+                                                                    num_heavy_atoms, cpu_cores, ess_trsh_methods)
+        self.assertFalse(couldnt_trsh)
+        self.assertIn('opt=(maxcycle=200)', ess_trsh_methods)
+        
+        # Gaussian: test 10 - part 2
+        job_status = {'keywords': ['MaxOptCycles', 'GL9999']}
+        ess_trsh_methods = ['int=(Acc2E=14)', 'opt=(maxcycle=200)']
+        output_errors, ess_trsh_methods, remove_checkfile, level_of_theory, software, job_type, fine, trsh_keyword, \
+            memory, shift, cpu_cores, couldnt_trsh = trsh.trsh_ess_job(label, level_of_theory, server, job_status,
+                                                                    job_type, software, fine, memory_gb,
+                                                                    num_heavy_atoms, cpu_cores, ess_trsh_methods)
+        self.assertFalse(couldnt_trsh)
+        self.assertIn('opt=(recalcfc=5)', ess_trsh_methods)
+        self.assertNotIn('opt=(RFO)', ess_trsh_methods)
+        self.assertIn('opt=(maxcycle=200,recalcfc=5)', trsh_keyword)
+
+        # Gaussian: test 10 - part 3
+        job_status = {'keywords': ['MaxOptCycles', 'GL9999']}
+        ess_trsh_methods = ['int=(Acc2E=14)', 'opt=(maxcycle=200)', 'opt=(recalcfc=5)']
+        output_errors, ess_trsh_methods, remove_checkfile, level_of_theory, software, job_type, fine, trsh_keyword, \
+            memory, shift, cpu_cores, couldnt_trsh = trsh.trsh_ess_job(label, level_of_theory, server, job_status,
+                                                                    job_type, software, fine, memory_gb,
+                                                                    num_heavy_atoms, cpu_cores, ess_trsh_methods)
+        self.assertFalse(couldnt_trsh)
+        self.assertIn('opt=(calcall)', ess_trsh_methods)
+        self.assertIn('opt=(maxcycle=200,calcall)', trsh_keyword)
+
+        # Gaussian: test 10 - part 4
+        job_status = {'keywords': ['MaxOptCycles', 'GL9999']}
+        ess_trsh_methods = ['int=(Acc2E=14)', 'opt=(maxcycle=200)', 'opt=(recalcfc=5)', 'opt=(calcall)']
+        output_errors, ess_trsh_methods, remove_checkfile, level_of_theory, software, job_type, fine, trsh_keyword, \
+            memory, shift, cpu_cores, couldnt_trsh = trsh.trsh_ess_job(label, level_of_theory, server, job_status,
+                                                                    job_type, software, fine, memory_gb,
+                                                                    num_heavy_atoms, cpu_cores, ess_trsh_methods)
+        self.assertIn('all_attempted', ess_trsh_methods)
+        self.assertTrue(couldnt_trsh)
+
+        # Gaussian: test 10 - part 1
+        # 'GL123', 'DeltaX'
+        # Adding maxcycle=200 to irc
+        job_status = {'keywords': ['GL123', 'DeltaX']}
+        ess_trsh_methods = ['int=(Acc2E=14)']
+        job_type = 'irc'
+        output_errors, ess_trsh_methods, remove_checkfile, level_of_theory, software, job_type, fine, trsh_keyword, \
+            memory, shift, cpu_cores, couldnt_trsh = trsh.trsh_ess_job(label, level_of_theory, server, job_status,
+                                                                    job_type, software, fine, memory_gb,
+                                                                    num_heavy_atoms, cpu_cores, ess_trsh_methods)
+        self.assertFalse(couldnt_trsh)
+        self.assertIn('irc=(maxcycle=200)', ess_trsh_methods)
+        self.assertIn('irc=(maxcycle=200)', trsh_keyword)
+        
+        # Gaussian: test 10 - part 2
+        # 'GL123', 'DeltaX'
+        # Changing algorithm
+        job_status = {'keywords': ['GL123', 'DeltaX']}
+        ess_trsh_methods = ['int=(Acc2E=14)', 'irc=(maxcycle=200)']
+        job_type = 'irc'
+        output_errors, ess_trsh_methods, remove_checkfile, level_of_theory, software, job_type, fine, trsh_keyword, \
+            memory, shift, cpu_cores, couldnt_trsh = trsh.trsh_ess_job(label, level_of_theory, server, job_status,
+                                                                    job_type, software, fine, memory_gb,
+                                                                    num_heavy_atoms, cpu_cores, ess_trsh_methods)
+        self.assertFalse(couldnt_trsh)
+        self.assertIn('irc=(maxcycle=200)', ess_trsh_methods)
+        self.assertIn('irc=(LQA)', ess_trsh_methods)
+        self.assertIn('irc=(maxcycle=200,LQA)', trsh_keyword)
+        
+        # Gaussian: test 11
+        job_status = {'keywords': ['NegEigenvalues', 'GL9999'], 'error': 'Wrong number of Negative eigenvalues'}
+        output_errors, ess_trsh_methods, remove_checkfile, level_of_theory, software, job_type, fine, trsh_keyword, \
+            memory, shift, cpu_cores, couldnt_trsh = trsh.trsh_ess_job(label, level_of_theory, server, job_status,
+                                                                    'opt', software, fine, memory_gb,
+                                                                    num_heavy_atoms, cpu_cores, ['int=(Acc2E=14)'])
+        self.assertTrue(couldnt_trsh)
+        self.assertNotIn('opt=(noeigen)', ess_trsh_methods)
+        self.assertTrue(any('non-retryable "NegEigenvalues"' in e for e in output_errors))
+
+        # Test Q-Chem
+        software = "qchem"
+        ess_trsh_methods = ["change_node"]
+        job_status = {"keywords": ["MaxOptCycles", "Unconverged"]}
+        # Q-Chem: test 1
+        output_errors, ess_trsh_methods, remove_checkfile, level_of_theory, software, job_type, fine, trsh_keyword, \
+            memory, shift, cpu_cores, couldnt_trsh = trsh.trsh_ess_job(label, level_of_theory, server, job_status,
+                                                                       job_type, software, fine, memory_gb,
+                                                                       num_heavy_atoms, cpu_cores, ess_trsh_methods)
+        self.assertIn('max_cycles', ess_trsh_methods)
+
+        # Q-Chem: test 2
+        job_status = {'keywords': ['SCF']}
+        output_errors, ess_trsh_methods, remove_checkfile, level_of_theory, software, job_type, fine, trsh_keyword, \
+            memory, shift, cpu_cores, couldnt_trsh = trsh.trsh_ess_job(label, level_of_theory, server, job_status,
+                                                                       job_type, software, fine, memory_gb,
+                                                                       num_heavy_atoms, cpu_cores, ess_trsh_methods)
+        self.assertIn('DIIS_GDM', ess_trsh_methods)
+
+        # Test Molpro
+        software = "molpro"
+
+        # Molpro: test
+        path = os.path.join(self.base_path["molpro"], "insufficient_memory.out")
+        label = "TS"
+        level_of_theory = {"method": "mrci", "basis": "aug-cc-pV(T+d)Z"}
+        server = "server1"
+        status, keywords, error, line = trsh.determine_ess_status(
+            output_path=path, species_label="TS", job_type="sp"
+        )
+        job_status = {"keywords": keywords, "error": error}
+        job_type = "sp"
+        fine = True
+        memory_gb = 32.0
+        ess_trsh_methods = ['change_node']
+        output_errors, ess_trsh_methods, remove_checkfile, level_of_theory, software, job_type, fine, trsh_keyword, \
+            memory, shift, cpu_cores, couldnt_trsh = trsh.trsh_ess_job(label, level_of_theory, server, job_status,
+                                                                       job_type, software, fine, memory_gb,
+                                                                       num_heavy_atoms, cpu_cores, ess_trsh_methods)
+        self.assertIn('memory', ess_trsh_methods)
+        self.assertAlmostEqual(memory, 222.15625)
+
+        path = os.path.join(self.base_path['molpro'], 'insufficient_memory_2.out')
+        status, keywords, error, line = trsh.determine_ess_status(output_path=path, species_label='TS', job_type='sp')
+        job_status = {'keywords': keywords, 'error': error}
+        output_errors, ess_trsh_methods, remove_checkfile, level_of_theory, software, job_type, fine, trsh_keyword, \
+            memory, shift, cpu_cores, couldnt_trsh = trsh.trsh_ess_job(label, level_of_theory, server, job_status,
+                                                                       job_type, software, fine, memory_gb,
+                                                                       num_heavy_atoms, cpu_cores, ess_trsh_methods)
+        self.assertIn('memory', ess_trsh_methods)
+        self.assertEqual(memory, 96.0)
+
+        # Molpro: Insuffienct Memory 3 Test
+        path = os.path.join(self.base_path['molpro'], 'insufficient_memory_3.out')
+        status, keywords, error, line = trsh.determine_ess_status(output_path=path,
+                                                                  species_label='TS',
+                                                                  job_type='sp')
+        job_status = {'keywords': keywords, 'error': error}
+        output_errors, ess_trsh_methods, remove_checkfile, level_of_theory, software, job_type, fine, trsh_keyword, \
+            memory, shift, cpu_cores, couldnt_trsh = trsh.trsh_ess_job(label, level_of_theory, server, job_status,
+                                                                       job_type, software, fine, memory_gb,
+                                                                       num_heavy_atoms, cpu_cores, ess_trsh_methods)
+        self.assertIn('memory', ess_trsh_methods)
+        self.assertEqual(memory, 62.0)
+
+        # Test Orca
+        # Orca: test 1
+        # Test troubleshooting insufficient memory issue
+        # Automatically increase memory provided not exceeding maximum available memory
+        label = 'test'
+        level_of_theory = {'method': 'dlpno-ccsd(T)'}
+        server = 'server1'
+        job_type = 'sp'
+        software = 'orca'
+        fine = True
+        memory_gb = 250
+        cpu_cores = 32
+        num_heavy_atoms = 20
+        ess_trsh_methods = ['memory']
+        path = os.path.join(self.base_path['orca'], 'orca_mdci_memory_error.log')
+        status, keywords, error, line = trsh.determine_ess_status(output_path=path, species_label='TS', job_type='sp',
+                                                                  software=software)
+        job_status = {'keywords': keywords, 'error': error}
+        output_errors, ess_trsh_methods, remove_checkfile, level_of_theory, software, job_type, fine, trsh_keyword, \
+            memory, shift, cpu_cores, couldnt_trsh = trsh.trsh_ess_job(label, level_of_theory, server, job_status,
+                                                                       job_type, software, fine, memory_gb,
+                                                                       num_heavy_atoms, cpu_cores, ess_trsh_methods)
+        self.assertIn('memory', ess_trsh_methods)
+        self.assertEqual(cpu_cores, 32)
+        self.assertAlmostEqual(memory, 327)
+
+        # Orca: test 2
+        # Test troubleshooting insufficient memory issue
+        # Automatically reduce cpu cores to ensure enough memory per core when maximum available memory is limited
+        label = 'test'
+        level_of_theory = {'method': 'dlpno-ccsd(T)'}
+        server = 'server1'
+        job_type = 'sp'
+        software = 'orca'
+        fine = True
+        memory_gb = 250
+        cpu_cores = 32
+        num_heavy_atoms = 20
+        ess_trsh_methods = ['memory']
+        path = os.path.join(self.base_path['orca'], 'orca_mdci_memory_error.log')
+        status, keywords, error, line = trsh.determine_ess_status(output_path=path, species_label='TS', job_type='sp',
+                                                                  software=software)
+        keywords.append('max_total_job_memory')
+        job_status = {'keywords': keywords, 'error': error}
+        output_errors, ess_trsh_methods, remove_checkfile, level_of_theory, software, job_type, fine, trsh_keyword, \
+            memory, shift, cpu_cores, couldnt_trsh = trsh.trsh_ess_job(label, level_of_theory, server, job_status,
+                                                                       job_type, software, fine, memory_gb,
+                                                                       num_heavy_atoms, cpu_cores, ess_trsh_methods)
+        self.assertIn('memory', ess_trsh_methods)
+        self.assertEqual(cpu_cores, 22)
+        self.assertAlmostEqual(memory, 227)
+
+        # Orca: test 3
+        # Test troubleshooting insufficient memory issue
+        # Stop troubleshooting when ARC determined there is not enough computational resource to accomplish the job
+        label = 'test'
+        level_of_theory = {'method': 'dlpno-ccsd(T)'}
+        server = 'server1'
+        job_type = 'sp'
+        software = 'orca'
+        fine = True
+        memory_gb = 1
+        cpu_cores = 32
+        num_heavy_atoms = 20
+        ess_trsh_methods = ['memory']
+        path = os.path.join(self.base_path['orca'], 'orca_mdci_memory_error.log')
+        status, keywords, error, line = trsh.determine_ess_status(output_path=path, species_label='TS', job_type='sp',
+                                                                  software=software)
+        keywords.append('max_total_job_memory')
+        job_status = {'keywords': keywords, 'error': error}
+        output_errors, ess_trsh_methods, remove_checkfile, level_of_theory, software, job_type, fine, trsh_keyword, \
+            memory, shift, cpu_cores, couldnt_trsh = trsh.trsh_ess_job(label, level_of_theory, server, job_status,
+                                                                       job_type, software, fine, memory_gb,
+                                                                       num_heavy_atoms, cpu_cores, ess_trsh_methods)
+        self.assertIn('memory', ess_trsh_methods)
+        self.assertEqual(couldnt_trsh, True)
+        self.assertLess(cpu_cores, 1)  # can't really run job with less than 1 cpu ^o^
+
+        # Orca: test 4
+        # Test troubleshooting too many cpu cores
+        # Automatically reduce cpu cores
+        label = 'test'
+        level_of_theory = {'method': 'dlpno-ccsd(T)'}
+        server = 'server1'
+        job_type = 'sp'
+        software = 'orca'
+        fine = True
+        memory_gb = 16
+        cpu_cores = 16
+        num_heavy_atoms = 1
+        ess_trsh_methods = ['cpu']
+        path = os.path.join(self.base_path['orca'], 'orca_too_many_cores.log')
+        status, keywords, error, line = trsh.determine_ess_status(output_path=path, species_label='TS', job_type='sp',
+                                                                  software=software)
+        job_status = {'keywords': keywords, 'error': error}
+        output_errors, ess_trsh_methods, remove_checkfile, level_of_theory, software, job_type, fine, trsh_keyword, \
+            memory, shift, cpu_cores, couldnt_trsh = trsh.trsh_ess_job(label, level_of_theory, server, job_status,
+                                                                       job_type, software, fine, memory_gb,
+                                                                       num_heavy_atoms, cpu_cores, ess_trsh_methods)
+        self.assertIn('cpu', ess_trsh_methods)
+        self.assertEqual(cpu_cores, 10)
+
+        # Orca: test 5
+        # Test that DLPNO + monoatomic species raises TrshError
+        label = 'H'
+        level_of_theory = {'method': 'dlpno-ccsd(T)'}
+        server = 'server1'
+        job_type = 'sp'
+        software = 'orca'
+        fine = True
+        memory_gb = 16
+        cpu_cores = 12
+        num_heavy_atoms = 0
+        ess_trsh_methods = []
+        job_status = {'keywords': ['MDCI', 'Memory'],
+                      'error': 'MDCI error in Orca. Assuming memory allocation error.'}
+        with self.assertRaises(TrshError):
+            trsh.trsh_ess_job(label, level_of_theory, server, job_status,
+                              job_type, software, fine, memory_gb,
+                              num_heavy_atoms, cpu_cores, ess_trsh_methods,
+                              is_h=True, is_monoatomic=True)
+
+    def test_trsh_ess_job_terachem_trsh_attempt_only(self):
+        """Isolate the terachem trsh_attempt-only case from Gaussian stateful flow."""
+        label = 'ethanol'
+        level_of_theory = {'method': 'ccsd', 'basis': 'vdz'}
+        server = 'server1'
+        job_type = 'opt'
+        software = 'terachem'
+        fine = False
+        memory_gb = 16
+        num_heavy_atoms = 2
+        cpu_cores = 8
+        job_status = {'keywords': []}
+        ess_trsh_methods = ['trsh_attempt']
+
+        output_errors, ess_trsh_methods, remove_checkfile, level_of_theory, software, job_type, fine, trsh_keyword, \
+            memory, shift, cpu_cores, couldnt_trsh = trsh.trsh_ess_job(label, level_of_theory, server, job_status,
+                                                                       job_type, software, fine, memory_gb,
+                                                                       num_heavy_atoms, cpu_cores, ess_trsh_methods)
+
+        self.assertTrue(couldnt_trsh)
+        self.assertTrue(any('No applicable troubleshooting methods found' in out for out in output_errors))
+
+    def test_determine_job_log_memory_issues(self):
+        """Test the determine_job_log_memory_issues() function."""
+        job_log_path_1 = os.path.join(ARC_TESTING_PATH, 'job_log', 'no_issues.log')
+        keywords, error, line = trsh.determine_job_log_memory_issues(job_log=job_log_path_1)
+        self.assertEqual(keywords, [])
+        self.assertEqual(error, '')
+        self.assertEqual(line, '')
+
+        job_log_path_2 = os.path.join(ARC_TESTING_PATH, 'job_log', 'memory_exceeded.log')
+        keywords, error, line = trsh.determine_job_log_memory_issues(job_log=job_log_path_2)
+        self.assertEqual(keywords, ['Memory'])
+        self.assertEqual(error, 'Insufficient job memory.')
+        self.assertEqual(line, '\tMEMORY EXCEEDED\n')
+
+        job_log_path_3 = os.path.join(ARC_TESTING_PATH, 'job_log', 'using_to_few.log')
+        keywords, error, line = trsh.determine_job_log_memory_issues(job_log=job_log_path_3)
+        self.assertEqual(keywords, ['Memory'])
+        self.assertIn('Memory requested is too high, used only', error)
+        self.assertEqual(line, '\tJob Is Wasting Memory using less than 20 percent of requested Memory\n')
+
+        with open(job_log_path_3, 'r') as f:
+            job_log_content = f.read()
+        keywords, error, line = trsh.determine_job_log_memory_issues(job_log=job_log_content)
+        self.assertEqual(keywords, ['Memory'])
+        self.assertIn('Memory requested is too high, used only', error)
+        self.assertEqual(line, '\tJob Is Wasting Memory using less than 20 percent of requested Memory')
+
+    def test_determine_ess_status_of_a_yaml_output(self):
+        """Test determining the status of an in-core adapter that reports results via YAML.
+
+        These adapters write ARC's internal schema rather than a text log, so the per-software
+        textual error signatures do not apply and the job's own ``success`` key is authoritative.
+        """
+        tmp_dir = tempfile.mkdtemp()
+        try:
+            path = os.path.join(tmp_dir, 'output.yml')
+
+            save_yaml_file(path=path, content={'schema_version': 1, 'adapter': 'pyscf',
+                                               'success': True, 'sp': -397940.79})
+            status, keywords, error, line = trsh.determine_ess_status(
+                output_path=path, species_label='H2O2', job_type='opt', software='pyscf')
+            self.assertEqual(status, 'done')
+            self.assertEqual(keywords, list())
+            self.assertEqual(error, '')
+
+            save_yaml_file(path=path, content={'schema_version': 1, 'adapter': 'pyscf',
+                                               'success': False, 'error': 'SCF did not converge'})
+            status, keywords, error, line = trsh.determine_ess_status(
+                output_path=path, species_label='H2O2', job_type='opt', software='pyscf')
+            self.assertEqual(status, 'errored')
+            self.assertEqual(error, 'SCF did not converge')
+
+            # Adapters predating the ``success`` key (ase, torchani, openbabel) write an ``error``
+            # key only on failure, so a missing ``success`` must not be read as a failure.
+            save_yaml_file(path=path, content={'xyz': {'symbols': ('O', 'O')}, 'energy': -1.5})
+            status, keywords, error, line = trsh.determine_ess_status(
+                output_path=path, species_label='H2O2', job_type='opt', software='ase')
+            self.assertEqual(status, 'done')
+            self.assertEqual(error, '')
+
+            save_yaml_file(path=path, content={'error': 'Optimization failed: boom'})
+            status, keywords, error, line = trsh.determine_ess_status(
+                output_path=path, species_label='H2O2', job_type='opt', software='ase')
+            self.assertEqual(status, 'errored')
+            self.assertEqual(error, 'Optimization failed: boom')
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    unittest.main(testRunner=unittest.TextTestRunner(verbosity=2))
