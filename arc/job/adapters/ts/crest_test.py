@@ -1502,19 +1502,15 @@ class TestCrestHydrolysisRegistration(unittest.TestCase):
         self.assertEqual(sorted(get_hydrolysis_families()), from_family_sets)
         self.assertEqual(sorted(HYDROLYSIS_FAMILIES), from_family_sets)
 
-    def test_crest_is_not_a_default_ts_adapter(self):
-        """CREST stays opt-in: it is absent from the default ts_adapters list.
+    def test_crest_is_a_default_ts_adapter(self):
+        """CREST is in the default ts_adapters list, so it runs for every family it is registered for."""
+        self.assertIn('crest', [adapter.lower() for adapter in ts_adapters])
 
-        An adapter runs only if it is both registered for the family and listed in ts_adapters,
-        so registering the hydrolysis families does not change ARC's default behaviour.
-        """
-        self.assertNotIn('crest', [adapter.lower() for adapter in ts_adapters])
-
-    def test_xy_addition_is_reached_only_through_crest(self):
-        """The heuristics adapter is not registered for XY_Addition_MultipleBond, so its seed builder is opt-in."""
+    def test_xy_addition_is_reached_through_heuristics_and_crest(self):
+        """Both the heuristics and the CREST adapter are registered for XY_Addition_MultipleBond."""
         registered = [adapter.lower() for adapter in ts_adapters_by_rmg_family['XY_Addition_MultipleBond']]
-        self.assertEqual(registered, ['crest', 'goflow', 'rits', 'linear'])
-        self.assertNotIn('heuristics', registered)
+        self.assertIn('heuristics', registered)
+        self.assertIn('crest', registered)
 
 
 if __name__ == '__main__':

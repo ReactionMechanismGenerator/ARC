@@ -12,7 +12,10 @@ import shutil
 import tempfile
 import unittest
 
-from arc.job.adapters.gaussian import STABILITY_KEYWORD, GaussianAdapter, get_memory_headroom_fraction
+from arc.common import ARC_TESTING_PATH
+from arc.job.adapters.gaussian import (STABILITY_KEYWORD, GaussianAdapter, fold_integral_options,
+                                       get_integral_option_name, get_memory_headroom_fraction,
+                                       pop_integral_options)
 from arc.level import Level
 from arc.settings.settings import input_filenames, output_filenames, servers, submit_filenames
 from arc.species import ARCSpecies
@@ -467,7 +470,8 @@ class TestGaussianAdapter(unittest.TestCase):
                                             )
         
         # Gaussian MaxOptCycles error - Part 2
-        # Intend to troubleshoot a MaxOptCycles error by adding opt=(RFO) to the input file
+        # Intend to troubleshoot a MaxOptCycles error by recomputing the Hessian (opt=(recalcfc=5),
+        # which supersedes the base calcfc) before any step-algorithm flip.
         job_status = {'keywords': ['MaxOptCycles']}
         ess_trsh_methods = ['opt=(maxcycle=200)']
         output_errors, ess_trsh_methods, remove_checkfile, level_of_theory, software, job_type, fine, trsh_keyword, \
@@ -490,7 +494,8 @@ class TestGaussianAdapter(unittest.TestCase):
                                             )
         
         # Gaussian MaxOptCycles error - Part 3
-        # Intend to troubleshoot a MaxOptCycles error by adding opt=(GDIIS) and removing opt=(RFO) to the input file
+        # With maxcycle+RFO already tried, the next remedy is the Hessian recompute opt=(recalcfc=5)
+        # (it precedes the DIIS accelerators); RFO is retained as the single step algorithm.
         job_status = {'keywords': ['MaxOptCycles']}
         ess_trsh_methods = ['opt=(maxcycle=200)', 'opt=(RFO)']
         output_errors, ess_trsh_methods, remove_checkfile, level_of_theory, software, job_type, fine, trsh_keyword, \
@@ -623,6 +628,69 @@ H       0.04768200    1.19305700   -0.88359100
 """
         self.assertEqual(content_multi, job_multi_expected_input_file)
 
+    def test_input_options_of_a_multi_species_deck(self):
+        """Each species of a --Link1-- deck records the route of its own step"""
+        self.job_multi.write_input_file()
+        self.assertEqual(self.job_multi.input_options,
+                         {'spc1': '#P opt=(calcfc) SCRF=(smd, Solvent=water) uwb97xd/def2tzvp   IOp(2/9=2000)',
+                          'spc2': '#P opt=(calcfc) SCRF=(smd, Solvent=water) uwb97xd/def2tzvp   IOp(2/9=2000)',
+                          'ethanol': '#P opt=(calcfc) SCRF=(smd, Solvent=water) wb97xd/def2tzvp   IOp(2/9=2000)'})
+
+    def test_input_options_keep_the_basis_and_ecp_sections_after_the_geometry(self):
+        """A gen or genecp level's basis and ECP sections are recorded after the route, the geometry is not"""
+        gen = 'O 0\ncc-pvtz\n****\nH 0\ncc-pvdz\n****'
+        genecp = 'I 0\nLANL2DZ\n****\nH 0\n6-31G(d)\n****\n\nI 0\nLANL2DZ'
+        cases = (('opt', Level(method='b3lyp', basis='gen', args={'block': {'1': gen}}),
+                  ARCSpecies(label='H2O', smiles='O'),
+                  '#P opt=(calcfc)  b3lyp/gen   IOp(2/9=2000)\n\no 0\ncc-pvtz\n****\nh 0\ncc-pvdz\n****'),
+                 ('sp', Level(method='b3lyp', basis='genecp', args={'block': {'1': genecp}}),
+                  ARCSpecies(label='HI', smiles='I', xyz='H 0 0 0\nI 0 0 1.6'),
+                  '#P integral=(grid=ultrafine, Acc2E=12) b3lyp/genecp   IOp(2/9=2000)    scf=(direct,tight)'
+                  '\n\ni 0\nlanl2dz\n****\nh 0\n6-31g(d)\n****\n\ni 0\nlanl2dz'))
+        for job_type, level, species, expected in cases:
+            with self.subTest(basis=level.basis):
+                job = GaussianAdapter(execution_type='queue',
+                                      job_type=job_type,
+                                      level=level,
+                                      project='test',
+                                      project_directory=tempfile.mkdtemp(prefix='input_options_gen_',
+                                                                         dir=self.project_directory),
+                                      species=[species],
+                                      testing=True,
+                                      )
+                with open(os.path.join(job.local_path, input_filenames[job.job_adapter]), 'r') as f:
+                    deck = f.read()
+                options = job.input_options[species.label]
+                self.assertEqual(options, expected)
+                self.assertIn('\n\n'.join(expected.split('\n\n')[1:]), deck)
+                self.assertNotIn('%mem', options)
+                self.assertNotIn(species.label, options)
+                self.assertNotIn('0 1', options)
+
+    def test_input_options_are_the_route_as_written(self):
+        """The recorded options are the route of the deck, with ARC's defaults, the level's args and the remedies"""
+        level = Level(method='wb97xd', basis='def2-TZVP', args={'keyword': {'general': 'Int=DKH2'}})
+        for job_type, args in (('freq', None), ('sp', None), ('opt', {'keyword': {'scf': 'scf=(qc)'}})):
+            with self.subTest(job_type=job_type):
+                job = GaussianAdapter(execution_type='queue',
+                                      job_type=job_type,
+                                      level=level,
+                                      args=args,
+                                      project='test',
+                                      project_directory=tempfile.mkdtemp(prefix='input_options_',
+                                                                         dir=self.project_directory),
+                                      species=[ARCSpecies(label='H2O', smiles='O')],
+                                      testing=True,
+                                      )
+                with open(os.path.join(job.local_path, input_filenames[job.job_adapter]), 'r') as f:
+                    route = [line.strip() for line in f.read().splitlines() if line.startswith('#P')][0]
+                options = job.input_options['H2O']
+                self.assertEqual(options, route)
+                self.assertEqual(options.lower().count('int'), 1)
+                self.assertIn('dkh2', options)
+                if args is not None:
+                    self.assertIn('scf=(qc)', options)
+
 
     def test_write_input_file(self):
         """Test writing Gaussian input files"""
@@ -669,7 +737,7 @@ O       0.00000000    0.00000000    1.00000000
 %mem=14193mb
 %NProcShared=8
 
-#P opt=(calcfc,maxStep=5,modredundant,noeigentest) integral=(grid=ultrafine, Acc2E=12) guess=mix wb97xd/def2tzvp   IOp(2/9=2000)    scf=(direct,tight)
+#P opt=(calcfc,maxStep=5,modredundant,noeigentest) integral=(grid=ultrafine, Acc2E=12) wb97xd/def2tzvp   IOp(2/9=2000)    scf=(direct,tight)
 
 ethanol
 
@@ -793,13 +861,42 @@ O       0.00000000    0.00000000    1.00000000
         self.assertEqual(self.job_3.files_to_download, job_3_files_to_download)
 
     def test_gaussian_def2tzvp(self):
-        """Test a Gaussian job using def2-tzvp"""
-        self.assertEqual(self.job_9.level.basis.lower(), 'def2tzvp')
+        """Test that a Gaussian job using def2-tzvp keeps its level and writes the Gaussian spelling"""
+        self.assertEqual(self.job_9.level.basis.lower(), 'def2-tzvp')
+        self.job_9.write_input_file()
+        with open(os.path.join(self.job_9.local_path, input_filenames[self.job_9.job_adapter]), 'r') as f:
+            content = f.read()
+        self.assertIn('/def2tzvp', content)
+        self.assertNotIn('def2-tzvp', content.lower())
+        self.assertEqual(self.job_9.level.basis.lower(), 'def2-tzvp')
+
+    def test_the_paraskevas_method_is_written_as_cbs_qb3_and_the_level_is_kept(self):
+        """Test that the input deck names cbs-qb3 while the job's level still states the requested method"""
+        self.job_1.write_input_file()
+        with open(os.path.join(self.job_1.local_path, input_filenames[self.job_1.job_adapter]), 'r') as f:
+            content = f.read()
+        self.assertIn('cbs-qb3', content)
+        self.assertNotIn('paraskevas', content)
+        self.assertEqual(self.job_1.level.method, 'cbs-qb3-paraskevas')
+
+    def test_a_respawned_job_and_a_restored_job_record_the_same_basis_spelling(self):
+        """Test that a level passed back to a new job, or restored from a job's dictionary, is unchanged"""
+        first = GaussianAdapter(execution_type='incore', job_type='opt',
+                                level=Level(method='wb97xd', basis='def2-tzvp'), project='test',
+                                project_directory=self.project_directory,
+                                species=[ARCSpecies(label='spc_respawn', xyz=['O 0 0 1'], multiplicity=3)],
+                                testing=True)
+        second = GaussianAdapter(execution_type='incore', job_type='opt', level=Level(repr=first.level),
+                                 project='test', project_directory=self.project_directory,
+                                 species=[ARCSpecies(label='spc_respawn', xyz=['O 0 0 1'], multiplicity=3)],
+                                 testing=True)
+        restored = Level(repr=first.as_dict()['level'])
+        self.assertEqual({first.level.basis, second.level.basis, restored.basis}, {'def2-tzvp'})
     
     def test_trsh_write_input_file(self):
         """Test writing a trsh input file
         10. Create an input file for a job with int=(Acc2E=14) included
-        11. Create an input file for a job with guess=mix included (removal of Checkfile via ess_trsh_methods)
+        11. Create an input file for a job after checkfile removal via ess_trsh_methods (no guess keyword: closed-shell)
         12. Create an input file for a job with nosymm included, and also the first pass of SCF error troubleshooting
         13. Create an input file for a job with NDamp=30 included, and also the previous pass of SCF error troubleshooting
         14. Create an input file for a job with NoDIIS included, and also previous passes of SCF error troubleshooting
@@ -811,8 +908,8 @@ O       0.00000000    0.00000000    1.00000000
         20. Create an input file for a job with L502 error but had already been troubleshooted with L502 error and InaccurateQuadrature
         21. Create an input file for a job with L502 error but had already been troubleshooted with L502 error and InaccurateQuadrature
         22. Create an input file for a job with MaxOptCycles error - changes maxcycle to 200 from 100
-        23. Create an input file for a job with MaxOptCycles error - Add RFO to the input file
-        24. Create an input file for a job with MaxOptCycles error - Add GDIIS and remove RFO from the input file
+        23. Create an input file for a job with MaxOptCycles error - recompute the Hessian (recalcfc=5), superseding calcfc
+        24. Create an input file for a job with MaxOptCycles error - recalcfc=5 with RFO retained as the step algorithm
         """
         self.job_10.write_input_file()
         with open(os.path.join(self.job_10.local_path, input_filenames[self.job_10.job_adapter]), 'r') as f:
@@ -839,7 +936,7 @@ O       0.00000000    0.00000000    1.00000000
 %mem=14193mb
 %NProcShared=8
 
-#P opt=(calcfc,maxcycle=100,maxstep=5,tight)  guess=mix wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)    scf=(direct,tight)
+#P opt=(calcfc,maxcycle=100,maxstep=5,tight)  wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)    scf=(direct,tight)
 
 ethanol
 
@@ -865,7 +962,7 @@ H       0.04768200    1.19305700   -0.88359100
 %mem=14193mb
 %NProcShared=8
 
-#P opt=(calcfc,maxcycle=100,maxstep=5,tight)  guess=mix wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)      nosymm scf=(direct,tight,xqc)
+#P opt=(calcfc,maxcycle=100,maxstep=5,tight)  wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)      nosymm scf=(direct,tight,xqc)
 
 ethanol
 
@@ -891,7 +988,7 @@ H       0.04768200    1.19305700   -0.88359100
 %mem=14193mb
 %NProcShared=8
 
-#P opt=(calcfc,maxcycle=100,maxstep=5,tight)  guess=mix wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)      nosymm scf=(NDamp=30,direct,tight,xqc)
+#P opt=(calcfc,maxcycle=100,maxstep=5,tight)  wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)      nosymm scf=(NDamp=30,direct,tight,xqc)
 
 ethanol
 
@@ -917,7 +1014,7 @@ H       0.04768200    1.19305700   -0.88359100
 %mem=14193mb
 %NProcShared=8
 
-#P opt=(calcfc,maxcycle=100,maxstep=5,tight)  guess=mix wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)      nosymm scf=(NDamp=30,NoDIIS,direct,tight,xqc)
+#P opt=(calcfc,maxcycle=100,maxstep=5,tight)  wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)      nosymm scf=(NDamp=30,NoDIIS,direct,tight,xqc)
 
 ethanol
 
@@ -943,7 +1040,7 @@ H       0.04768200    1.19305700   -0.88359100
 %mem=14193mb
 %NProcShared=8
 
-#P opt=(calcfc,cartesian,maxcycle=100,maxstep=5,tight)  guess=mix wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)       nosymm scf=(NDamp=30,NoDIIS,direct,tight,xqc)
+#P opt=(calcfc,cartesian,maxcycle=100,maxstep=5,tight)  wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)       nosymm scf=(NDamp=30,NoDIIS,direct,tight,xqc)
 
 ethanol
 
@@ -970,7 +1067,7 @@ H       0.04768200    1.19305700   -0.88359100
 %mem=14193mb
 %NProcShared=8
 
-#P opt=(cartesian) integral=(grid=ultrafine, Acc2E=14) guess=INDO wb97xd   IOp(2/9=2000)        nosymm  scf=(Fermi,NDamp=30,NoDIIS,NoVarAcc,Noincfock,direct,tight,xqc)
+#P opt=(cartesian) integral=(grid=ultrafine, Acc2E=14) guess=INDO wb97xd   IOp(2/9=2000)        nosymm scf=(Fermi,NDamp=30,NoDIIS,NoVarAcc,Noincfock,direct,tight,xqc)
 
 ethanol
 
@@ -997,7 +1094,7 @@ H       0.04768200    1.19305700   -0.88359100
 %mem=14193mb
 %NProcShared=8
 
-#P opt=(calcfc,maxcycle=200,maxstep=5,tight)  guess=mix wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)       scf=(direct,tight,xqc)
+#P opt=(calcfc,maxcycle=200,maxstep=5,tight)  wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)       scf=(direct,tight,xqc)
 
 ethanol
 
@@ -1023,7 +1120,7 @@ H       0.04768200    1.19305700   -0.88359100
 %mem=14193mb
 %NProcShared=8
 
-#P opt=(calcfc,maxcycle=100,maxstep=5,tight)  guess=mix wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)    int=grid=300590  scf=(direct,tight)
+#P opt=(calcfc,maxcycle=100,maxstep=5,tight)  wb97xd  integral=(grid=300590, Acc2E=14) IOp(2/9=2000)     scf=(direct,tight)
 
 ethanol
 
@@ -1049,7 +1146,7 @@ H       0.04768200    1.19305700   -0.88359100
 %mem=14193mb
 %NProcShared=8
 
-#P opt=(calcfc,maxcycle=100,maxstep=5,tight)  guess=mix wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)      nosymm scf=(Fermi,NDamp=30,NoDIIS,NoVarAcc,Noincfock,direct,tight,xqc)
+#P opt=(calcfc,maxcycle=100,maxstep=5,tight)  wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)      nosymm scf=(Fermi,NDamp=30,NoDIIS,NoVarAcc,Noincfock,direct,tight,xqc)
 
 ethanol
 
@@ -1075,7 +1172,7 @@ H       0.04768200    1.19305700   -0.88359100
 %mem=14193mb
 %NProcShared=8
 
-#P opt=(calcfc,maxcycle=100,maxstep=5,tight)  guess=mix wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)      scf=(NDamp=30,NoDIIS,NoVarAcc,direct,tight,xqc)
+#P opt=(calcfc,maxcycle=100,maxstep=5,tight)  wb97xd  integral=(grid=300590, Acc2E=14) IOp(2/9=2000)      scf=(NDamp=30,NoDIIS,NoVarAcc,direct,tight,xqc)
 
 ethanol
 
@@ -1102,7 +1199,7 @@ H       0.04768200    1.19305700   -0.88359100
 %mem=14193mb
 %NProcShared=8
 
-#P opt=(calcfc,maxcycle=100,maxstep=5,tight) guess=INDO wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)     int=grid=300590   scf=(NDamp=30,NoDIIS,NoVarAcc,direct,tight,xqc)
+#P opt=(calcfc,maxcycle=100,maxstep=5,tight)  wb97xd  integral=(grid=300590, Acc2E=14) IOp(2/9=2000)      scf=(NDamp=30,NoDIIS,NoVarAcc,direct,tight,xqc)
 
 ethanol
 
@@ -1129,7 +1226,7 @@ H       0.04768200    1.19305700   -0.88359100
 %mem=14193mb
 %NProcShared=8
 
-#P opt=(calcfc,maxcycle=200,maxstep=5,tight)  guess=mix wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)      scf=(direct,tight)
+#P opt=(calcfc,maxcycle=200,maxstep=5,tight)  wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)     scf=(direct,tight)
 
 ethanol
 
@@ -1156,7 +1253,7 @@ H       0.04768200    1.19305700   -0.88359100
 %mem=14193mb
 %NProcShared=8
 
-#P opt=(RFO,calcfc,maxcycle=200,maxstep=5,tight)  guess=mix wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)      scf=(direct,tight)
+#P opt=(maxcycle=200,maxstep=5,recalcfc=5,tight)  wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)     scf=(direct,tight)
 
 ethanol
 
@@ -1183,7 +1280,7 @@ H       0.04768200    1.19305700   -0.88359100
 %mem=14193mb
 %NProcShared=8
 
-#P opt=(GDIIS,calcfc,maxcycle=200,maxstep=5,tight)  guess=mix wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)      scf=(direct,tight)
+#P opt=(RFO,maxcycle=200,maxstep=5,recalcfc=5,tight)  wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)     scf=(direct,tight)
 
 ethanol
 
@@ -1202,6 +1299,28 @@ H       0.04768200    1.19305700   -0.88359100
 """
 
         self.assertEqual(content_24, job_24_expected_input_file)
+
+    def test_user_requested_verytight(self):
+        """Detection only fires for word-bounded ``verytight`` in the keyword channel."""
+        cases = [
+            ({'keyword': {'opt': 'opt=(verytight)'}, 'block': {}, 'trsh': {}}, True),
+            ({'keyword': {'opt': 'opt=(VeryTight)'}, 'block': {}, 'trsh': {}}, True),
+            ({'keyword': {'general': 'opt=(calcfc)'}, 'block': {}, 'trsh': {}}, False),
+            ({'keyword': {'opt': 'opt=(tight)'}, 'block': {}, 'trsh': {}}, False),
+            ({'keyword': {'general': 'verytightscf'}, 'block': {}, 'trsh': {}}, False),
+            ({'keyword': {}, 'block': {}, 'trsh': {}}, False),
+            # verytight smuggled in via block/trsh must not count
+            ({'keyword': {}, 'block': {'1': 'opt=(verytight)'}, 'trsh': {}}, False),
+            ({'keyword': {}, 'block': {}, 'trsh': {'opt': 'opt=(verytight)'}}, False),
+        ]
+        original_args = self.job_3.args
+        try:
+            for args, expected in cases:
+                with self.subTest(args=args):
+                    self.job_3.args = args
+                    self.assertEqual(self.job_3._user_requested_verytight(), expected)
+        finally:
+            self.job_3.args = original_args
 
     def test_user_keyword_args_survive_a_level_round_trip(self):
         """
@@ -1242,6 +1361,177 @@ H       0.04768200    1.19305700   -0.88359100
         with open(os.path.join(job.local_path, input_filenames[job.job_adapter]), 'r') as f:
             content = f.read()
         return [line for line in content.splitlines() if line.startswith('#P')][0]
+
+    def _route_with_level_args(self,
+                               job_type: str,
+                               level_args: dict,
+                               trsh: list | None = None,
+                               ess_trsh_methods: list | None = None,
+                               checkfile: str | None = None,
+                               fine: bool = False,
+                               torsions: list | None = None,
+                               ) -> str:
+        """Write a Gaussian input file for a level carrying args and return its route line."""
+        job = GaussianAdapter(execution_type='queue',
+                              job_type=job_type,
+                              level=Level(method='wb97xd', basis='def2-TZVP', args=level_args),
+                              args={'trsh': {'trsh': trsh}} if trsh else None,
+                              ess_trsh_methods=ess_trsh_methods,
+                              checkfile=checkfile,
+                              fine=fine,
+                              irc_direction='forward' if job_type == 'irc' else None,
+                              torsions=torsions,
+                              project='test',
+                              project_directory=self.project_directory,
+                              species=[ARCSpecies(label='TS0', is_ts=True,
+                                                  xyz=['O 0 0 1\nH 0 0 2'] if torsions is None else
+                                                  ['O 0 0 0\nO 0 0 1.45\nH 0.9 0 -0.3\nH -0.9 0.5 1.75'])],
+                              testing=True,
+                              )
+        job.write_input_file()
+        with open(os.path.join(job.local_path, input_filenames[job.job_adapter]), 'r') as f:
+            content = f.read()
+        return [line for line in content.splitlines() if line.startswith('#P')][0]
+
+    def test_a_user_integral_option_is_folded_into_the_single_integral_keyword(self):
+        """Test that a freq route carries one Integral keyword holding ARC's and the user's options."""
+        for user_keyword in ['int=dkh2', 'integral=(dkh2)', 'Int(DKH2)']:
+            route = self._route_with_level_args('freq', {'keyword': {'general': user_keyword}})
+            self.assertEqual(len(re.findall(r'\bint(?:egral)?\b', route, flags=re.IGNORECASE)), 1, route)
+            self.assertIn('integral=(grid=ultrafine, Acc2E=12, dkh2)', route)
+
+    def test_a_user_integral_grid_wins_over_the_default_grid(self):
+        """Test that a user's grid replaces ARC's ultrafine grid and a user's Acc2E replaces ARC's."""
+        route = self._route_with_level_args('sp', {'keyword': {'general': 'int=(grid=superfine, acc2e=11) scf=(qc)'}})
+        self.assertIn('integral=(grid=superfine, acc2e=11)', route)
+        self.assertEqual(len(re.findall(r'\bint(?:egral)?\b', route, flags=re.IGNORECASE)), 1, route)
+        self.assertIn('scf=', route)
+
+    def test_a_troubleshooting_grid_and_a_user_option_share_the_integral_keyword(self):
+        """Test that the grid remedy of a retry and a user's option end up in one Integral keyword."""
+        route = self._route_with_level_args('freq', {'keyword': {'general': 'int=dkh2'}},
+                                            trsh=['int=grid=300590', 'int=(Acc2E=14)'])
+        self.assertIn('integral=(grid=300590, Acc2E=14, dkh2)', route)
+        self.assertEqual(len(re.findall(r'\bint(?:egral)?\b', route, flags=re.IGNORECASE)), 1, route)
+
+    def test_a_user_integral_option_survives_on_a_job_without_an_arc_integral_keyword(self):
+        """Test that a user's Integral option is kept, once, on a job type for which ARC adds none."""
+        route = self._route_with_level_args('optfreq', {'keyword': {'general': 'int=dkh2'}})
+        self.assertEqual(len(re.findall(r'\bint(?:egral)?\b', route, flags=re.IGNORECASE)), 1, route)
+        self.assertIn('dkh2', route)
+
+    def test_integral_grid_and_relativistic_options_compete_by_group(self):
+        """Test that named grids, pruned-grid integers and relativistic Hamiltonians each survive once."""
+        for user_keyword, expected in [('int=SG1Grid', 'integral=(sg1grid, Acc2E=12)'),
+                                       ('int=UltraFineGrid', 'integral=(ultrafinegrid, Acc2E=12)'),
+                                       ('int=-96032', 'integral=(-96032, Acc2E=12)'),
+                                       ('int=(grid=superfine, DKH0)', 'integral=(grid=superfine, Acc2E=12, dkh0)')]:
+            route = self._route_with_level_args('sp', {'keyword': {'general': user_keyword}})
+            self.assertIn(expected, route)
+        route = self._route_with_level_args('freq', {'keyword': {'general': 'int=dkh0'}}, trsh=['int=dkh2'])
+        self.assertIn('integral=(grid=ultrafine, Acc2E=12, dkh2)', route)
+        self.assertNotIn('dkh0', route.lower())
+
+    def test_the_grid_remedy_persists_when_the_current_trsh_does_not_repeat_it(self):
+        """Test that int=grid=300590 in ess_trsh_methods is written although the trsh string lacks it."""
+        route = self._route_with_level_args('freq', {'keyword': {'general': 'int=dkh2'}},
+                                            trsh=['scf=(NoVarAcc)'],
+                                            ess_trsh_methods=['int=grid=300590', 'scf=(NoVarAcc)'])
+        self.assertIn('integral=(grid=300590, Acc2E=12, dkh2)', route)
+        self.assertEqual(len(re.findall(r'\bint(?:egral)?\b', route, flags=re.IGNORECASE)), 1, route)
+        route = self._route_with_level_args('optfreq', {'keyword': {'general': 'scf=(tight)'}},
+                                            ess_trsh_methods=['int=grid=300590'])
+        self.assertIn('integral=(grid=300590)', route)
+
+    def test_no_xqc_remedy_removes_a_level_xqc(self):
+        """Test that the no_xqc remedy removes the xqc a level's keywords ask for, and its absence keeps it."""
+        route = self._route_with_level_args('sp', {'keyword': {'general': 'scf=(xqc, maxcycle=64)'}})
+        self.assertIn('xqc', route)
+        route = self._route_with_level_args('sp', {'keyword': {'general': 'scf=(xqc, maxcycle=64)'}},
+                                            ess_trsh_methods=['no_xqc'])
+        self.assertNotIn('qc', route)
+        self.assertIn('maxcycle=64', route)
+
+    def test_a_trsh_guess_replaces_a_level_guess(self):
+        """Test that exactly one guess option is written: the level's over ARC's, the remedy's over both."""
+        route = self._route_with_level_args('opt', {'keyword': {'general': 'guess=core'}})
+        self.assertEqual(len(re.findall(r'guess', route)), 1, route)
+        self.assertIn('guess=core', route)
+        route = self._route_with_level_args('opt', {'keyword': {'general': 'guess=core'}}, trsh=['guess=INDO'])
+        self.assertEqual(len(re.findall(r'guess', route)), 1, route)
+        self.assertIn('guess=INDO', route)
+        self.assertNotIn('core', route)
+
+    def test_a_trsh_opt_option_replaces_the_same_option_of_the_level(self):
+        """Test that the trsh value of an opt option wins over the level's and ARC's, and the level's over ARC's."""
+        route = self._route_with_level_args('opt', {'keyword': {'general': 'opt=(maxcycle=50, verytight)'}})
+        self.assertEqual(route.count('maxcycle='), 1, route)
+        self.assertIn('maxcycle=50', route)
+        self.assertIn('verytight', route)
+        self.assertNotIn(',tight', route)
+        route = self._route_with_level_args('opt', {'keyword': {'general': 'opt=(maxcycle=50)'}},
+                                            trsh=['opt=(maxcycle=200)'])
+        self.assertEqual(route.count('maxcycle='), 1, route)
+        self.assertIn('maxcycle=200', route)
+
+    def test_guess_modifiers_do_not_compete_with_guess_sources(self):
+        """Test that only guess sources compete, and that ARC's own read is kept beside a modifier-only level guess."""
+        checkfile = os.path.join(self._scratch_for_guess(), 'check.chk')
+        with open(checkfile, 'w') as handle:
+            handle.write('chk')
+        for level_guess, expected in [('guess=(read,mix)', 'guess=(read,mix)'),
+                                      ('guess=(read,alter)', 'guess=(read,alter)'),
+                                      ('guess=(mix,always)', 'guess=(mix,always)'),
+                                      ('guess=(read,always)', 'guess=(read,always)'),
+                                      ('guess=(alter)', 'guess=(read,alter)')]:
+            route = self._route_with_level_args('opt', {'keyword': {'general': level_guess}}, checkfile=checkfile)
+            self.assertIn(expected, route)
+            self.assertEqual(route.count('guess'), 1, route)
+        route = self._route_with_level_args('opt', {'keyword': {'general': 'guess=(mix,always)'}})
+        self.assertIn('guess=(mix,always)', route)
+        route = self._route_with_level_args('opt', {'keyword': {'general': 'guess=(core,always)'}},
+                                            trsh=['guess=INDO'])
+        self.assertIn('guess=(INDO,always)', route)
+
+    def _scratch_for_guess(self) -> str:
+        """Return a scratch directory which is removed when the test ends."""
+        scratch_dir = tempfile.mkdtemp(prefix='arc_test_gaussian_guess_')
+        self.addCleanup(shutil.rmtree, scratch_dir, ignore_errors=True)
+        return scratch_dir
+
+    def test_arc_job_defaults_yield_to_the_level_and_the_level_to_the_remedy(self):
+        """Test that a level scf=(verytight) survives every job type and that a trsh scf remedy still wins."""
+        for job_type, fine in [('sp', False), ('stability', False), ('scan', False), ('opt', True), ('freq', False),
+                               ('irc', True)]:
+            route = self._route_with_level_args(job_type, {'keyword': {'general': 'scf=(verytight)'}}, fine=fine,
+                                                torsions=[[0, 1, 2, 3]] if job_type == 'scan' else None)
+            self.assertEqual(route.count('scf='), 1, (job_type, route))
+            scf_options = re.search(r'scf=\(([^)]*)\)', route).group(1).split(',')
+            self.assertIn('verytight', scf_options, (job_type, route))
+            self.assertNotIn('tight', scf_options, (job_type, route))
+        route = self._route_with_level_args('sp', {'keyword': {'general': 'scf=(verytight)'}}, trsh=['scf=(tight)'])
+        self.assertNotIn('verytight', route)
+        route = self._route_with_level_args('opt', {'keyword': {'general': 'opt=(loose)'}}, fine=True)
+        opt_options = re.search(r'opt=\(([^)]*)\)', route).group(1).split(',')
+        self.assertIn('loose', opt_options)
+        self.assertNotIn('tight', opt_options)
+
+    def test_integral_option_helpers(self):
+        """Test the Integral keyword helpers."""
+        self.assertEqual(get_integral_option_name('grid=ultrafine'), 'grid')
+        self.assertEqual(get_integral_option_name('UltraFine'), 'grid')
+        self.assertEqual(get_integral_option_name('99590'), 'grid')
+        self.assertEqual(get_integral_option_name('Acc2E=12'), 'acc2e')
+        self.assertEqual(get_integral_option_name('DKH2'), 'relativistic')
+        self.assertEqual(get_integral_option_name('SG1Grid'), 'grid')
+        self.assertEqual(get_integral_option_name('UltraFineGrid'), 'grid')
+        self.assertEqual(get_integral_option_name('-96032'), 'grid')
+        self.assertEqual(pop_integral_options('print=1 int=dkh2 scf=(tight)'), ('print=1  scf=(tight)', ['dkh2']))
+        self.assertEqual(pop_integral_options('Integral(grid=fine, acc2e=10)')[1], ['grid=fine', 'acc2e=10'])
+        self.assertEqual(pop_integral_options('scf=(tight)'), ('scf=(tight)', []))
+        self.assertEqual(fold_integral_options(['grid=ultrafine', 'Acc2E=12'], ['dkh2'], ['grid=300590']),
+                         'integral=(grid=300590, Acc2E=12, dkh2)')
+        self.assertEqual(fold_integral_options(list(), list()), '')
 
     def test_stability_keyword_in_route(self):
         """Test that the wavefunction stability keyword is written for a stability job only"""
@@ -1408,6 +1698,215 @@ class TestGaussianConstraintBlock(unittest.TestCase):
                 tail = deck.split(last_directive)[-1]
                 self.assertTrue(tail.startswith('\n'))
                 self.assertEqual(tail.strip(), '')
+
+
+class TestGaussianAdapterNoXqc(unittest.TestCase):
+    """
+    Contains unit tests for the GaussianAdapter qc -> xqc upgrade and its 'no_xqc' opt-out.
+
+    Self-contained (does not depend on the server settings used by TestGaussianAdapter's fixtures).
+    """
+
+    def write_input(self, ess_trsh_methods: list) -> str:
+        """Render a Gaussian input with scf=(qc) requested via trsh args and return its content."""
+        project_directory = os.path.join(ARC_TESTING_PATH, 'test_GaussianAdapterNoXqc')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        job = GaussianAdapter(execution_type='incore',
+                              job_type='opt',
+                              level=Level(method='wb97xd', basis='def2tzvp'),
+                              project='test',
+                              project_directory=project_directory,
+                              species=[ARCSpecies(label='spc1', xyz=['O 0 0 1'], multiplicity=3)],
+                              testing=True,
+                              ess_trsh_methods=ess_trsh_methods,
+                              # the scheduler passes the trsh keywords as a list under args['trsh']['trsh']
+                              args={'trsh': {'trsh': ['scf=(qc)']}},
+                              )
+        job.write_input_file()
+        with open(os.path.join(job.local_path, input_filenames[job.job_adapter]), 'r') as f:
+            return f.read()
+
+    def test_write_input_file_upgrades_qc_to_xqc_by_default(self):
+        """By default, a requested scf=(qc) is upgraded to scf=(xqc)."""
+        content = self.write_input(ess_trsh_methods=['scf=(qc)'])
+        self.assertIn('scf=(xqc)', content)
+        self.assertNotIn('scf=(qc)', content)
+
+    def test_write_input_file_no_xqc_blocks_qc_upgrade(self):
+        """Once 'no_xqc' is recorded (Gaussian l508 failed), qc is neither upgraded to xqc nor written."""
+        content = self.write_input(ess_trsh_methods=['no_xqc'])
+        self.assertNotIn('scf=(qc)', content)
+        self.assertNotIn('xqc', content)
+
+
+class TestGaussianAdapterAcc2E(unittest.TestCase):
+    """
+    P2: int=(Acc2E=14) must take effect on non-fine opt/IRC jobs (self-contained).
+    """
+
+    def render(self, fine, trsh_list, job_type='opt'):
+        project_directory = os.path.join(ARC_TESTING_PATH, 'test_GaussianAdapterAcc2E')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        kwargs = dict(execution_type='incore', job_type=job_type,
+                      level=Level(method='wb97xd', basis='def2tzvp'), project='test',
+                      project_directory=project_directory,
+                      species=[ARCSpecies(label='spc1', xyz=['O 0 0 1'], multiplicity=3)],
+                      testing=True, fine=fine, args={'trsh': {'trsh': trsh_list}})
+        if job_type == 'irc':
+            kwargs['irc_direction'] = 'forward'
+        job = GaussianAdapter(**kwargs)
+        job.write_input_file()
+        with open(os.path.join(job.local_path, input_filenames[job.job_adapter]), 'r') as f:
+            return next(line for line in f if line.startswith('#'))
+
+    def test_non_fine_opt_emits_acc2e(self):
+        """A non-fine opt with int=(Acc2E=14) in trsh must actually emit the integral setting."""
+        route = self.render(fine=False, trsh_list=['int=(Acc2E=14)'])
+        self.assertIn('integral=(Acc2E=14)', route)
+        self.assertIn('Acc2E=14', route)
+
+    def test_non_fine_opt_without_acc2e_unchanged(self):
+        """A normal non-fine opt (no Acc2E trsh) must not gain any integral= setting."""
+        route = self.render(fine=False, trsh_list=[])
+        self.assertNotIn('integral=', route)
+        self.assertNotIn('Acc2E', route)
+
+    def test_fine_opt_still_folds_acc2e_into_ultrafine(self):
+        """A fine opt keeps folding Acc2E=14 into the ultrafine integral grid (unchanged)."""
+        route = self.render(fine=True, trsh_list=['int=(Acc2E=14)'])
+        self.assertIn('integral=(grid=ultrafine, Acc2E=14)', route)
+
+    def test_non_fine_irc_emits_acc2e(self):
+        """A non-fine IRC with int=(Acc2E=14) in trsh must emit the integral setting too."""
+        route = self.render(fine=False, trsh_list=['int=(Acc2E=14)'], job_type='irc')
+        self.assertIn('integral=(Acc2E=14)', route)
+
+
+class TestGaussianAdapterOptLadder(unittest.TestCase):
+    """
+    P3: the opt=() clause the adapter renders from the MaxOptCycles remedy ladder must carry a
+    single, non-conflicting force-constant directive, and a TS route must never receive GDIIS.
+    """
+
+    def render(self, trsh_list, is_ts):
+        project_directory = os.path.join(ARC_TESTING_PATH, 'test_GaussianAdapterOptLadder')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        # GaussianAdapter derives self.is_ts from species[0].is_ts.
+        if is_ts:
+            spc = ARCSpecies(label='TS0', is_ts=True,
+                             xyz=['O 0.0 0.0 0.0', 'H 0.0 0.0 0.97', 'H 0.94 0.0 -0.24'])
+        else:
+            spc = ARCSpecies(label='spc1', xyz=['O 0 0 1'], multiplicity=3)
+        job = GaussianAdapter(execution_type='incore', job_type='opt',
+                              level=Level(method='wb97xd', basis='def2tzvp'), project='test',
+                              project_directory=project_directory, species=[spc], testing=True,
+                              fine=False, args={'trsh': {'trsh': trsh_list}})
+        job.write_input_file()
+        with open(os.path.join(job.local_path, input_filenames[job.job_adapter]), 'r') as f:
+            return next(line for line in f if line.startswith('#'))
+
+    def test_recalcfc_supersedes_base_calcfc(self):
+        """When the ladder adds recalcfc, the base calcfc must be dropped (no conflicting FC opts)."""
+        route = self.render(['opt=(maxcycle=200)', 'opt=(recalcfc=5)'], is_ts=False)
+        self.assertIn('recalcfc=5', route)
+        self.assertNotIn('calcfc,', route.replace('recalcfc', ''))  # no standalone calcfc token
+
+    def test_calcall_supersedes_recalcfc_and_calcfc(self):
+        """calcall is most aggressive: it must drop both recalcfc and calcfc."""
+        route = self.render(['opt=(recalcfc=5)', 'opt=(calcall)'], is_ts=False)
+        self.assertIn('calcall', route)
+        self.assertNotIn('recalcfc', route)
+        self.assertNotIn('calcfc', route)
+
+    def test_ts_route_renders_rfo_ladder(self):
+        """
+        A TS opt route built from the (TS-aware) ladder renders with ts + RFO + Hessian recompute,
+        with the base calcfc superseded by recalcfc. (GDIIS is never produced for a TS - that guard
+        lives in arc.job.trsh.prioritize_opt_methods, covered by the trsh tests.)
+        """
+        route = self.render(['opt=(maxcycle=200)', 'opt=(recalcfc=5)', 'opt=(RFO)'], is_ts=True)
+        self.assertIn('ts', route)
+        self.assertIn('RFO', route)
+        self.assertIn('recalcfc=5', route)
+        self.assertNotIn('GDIIS', route)
+
+
+class TestGaussianAdapterGuessMixGating(unittest.TestCase):
+    """
+    guess=mix seeds a broken-symmetry initial guess and must only be rendered where such a guess
+    is wanted: open-shell (biradical) singlets and TSs. Restricted closed-shell singlets and simple
+    high-spin radicals (doublets/triplets) must not carry it. guess=read (checkfile present) and
+    guess=INDO (troubleshooting) take precedence.
+    """
+
+    OH_XYZ = ['O 0.0 0.0 0.0\nH 0.0 0.0 0.97']
+    C2H4_XYZ = ["""C -0.6 0.0 0.0
+                   C 0.6 0.0 0.0
+                   H -1.2 0.9 0.0
+                   H -1.2 -0.9 0.0
+                   H 1.2 0.9 0.0
+                   H 1.2 -0.9 0.0"""]
+    O2_XYZ = ['O 0.0 0.0 0.0\nO 0.0 0.0 1.2']
+    TS_XYZ = ['O 0.0 0.0 0.0\nH 0.0 0.0 0.97\nH 1.25 0.0 -0.30\nH 1.98 0.0 -0.48']
+
+    def make_directory(self):
+        """Make a scratch directory that is removed after the test."""
+        directory = tempfile.mkdtemp(prefix='test_GaussianAdapterGuessMixGating_')
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        return directory
+
+    def render(self, species, checkfile=None, args=None):
+        project_directory = self.make_directory()
+        job = GaussianAdapter(execution_type='incore', job_type='opt',
+                              level=Level(method='wb97xd', basis='def2tzvp'), project='test',
+                              project_directory=project_directory, species=[species], testing=True,
+                              checkfile=checkfile, args=args)
+        job.write_input_file()
+        with open(os.path.join(job.local_path, input_filenames[job.job_adapter]), 'r') as f:
+            return next(line for line in f if line.startswith('#'))
+
+    def test_closed_shell_singlet_has_no_guess_mix(self):
+        """A restricted closed-shell singlet must not carry guess=mix (it cannot break spin symmetry)."""
+        route = self.render(ARCSpecies(label='C2H4', xyz=self.C2H4_XYZ, multiplicity=1))
+        self.assertNotIn('guess=', route)
+        self.assertIn(' wb97xd', route)  # restricted
+
+    def test_doublet_radical_has_no_guess_mix(self):
+        """A simple doublet radical converges to a clean <S**2> from the default guess; no mix."""
+        route = self.render(ARCSpecies(label='OH', xyz=self.OH_XYZ, multiplicity=2))
+        self.assertNotIn('guess=', route)
+        self.assertIn('uwb97xd', route)  # unrestricted
+
+    def test_singlet_biradical_keeps_guess_mix(self):
+        """An open-shell singlet needs the broken-symmetry guess."""
+        route = self.render(ARCSpecies(label='O2_singlet', xyz=self.O2_XYZ,
+                                       multiplicity=1, number_of_radicals=2))
+        self.assertIn('guess=mix', route)
+        self.assertIn('uwb97xd', route)
+
+    def test_ts_keeps_guess_mix(self):
+        """A TS opt keeps guess=mix (partial diradical character along the breaking bonds)."""
+        route = self.render(ARCSpecies(label='TS0', is_ts=True, multiplicity=2, xyz=self.TS_XYZ))
+        self.assertIn('guess=mix', route)
+        self.assertIn('ts', route)
+
+    def test_checkfile_guess_read_takes_precedence(self):
+        """With a checkfile present, guess=read is rendered for any species, including a TS."""
+        checkfile = os.path.join(self.make_directory(), 'check.chk')
+        with open(checkfile, 'w') as f:
+            f.write('dummy')
+        for spc in [ARCSpecies(label='TS0', is_ts=True, multiplicity=2, xyz=self.TS_XYZ),
+                    ARCSpecies(label='OH', xyz=self.OH_XYZ, multiplicity=2)]:
+            route = self.render(spc, checkfile=checkfile)
+            self.assertIn('guess=read', route)
+            self.assertNotIn('guess=mix', route)
+
+    def test_trsh_guess_indo_takes_precedence(self):
+        """guess=INDO requested via troubleshooting overrides everything, even for a TS."""
+        route = self.render(ARCSpecies(label='TS0', is_ts=True, multiplicity=2, xyz=self.TS_XYZ),
+                            args={'trsh': {'trsh': ['guess=INDO']}})
+        self.assertIn('guess=INDO', route)
+        self.assertNotIn('guess=mix', route)
 
 
 class TestGetMemoryHeadroomFraction(unittest.TestCase):

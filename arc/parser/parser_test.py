@@ -23,7 +23,7 @@ from arc.parser.adapters.orca import OrcaParser, SPIN_SYMMETRY_BREAKING_S_SQUARE
 from arc.parser.factory import ess_factory
 from arc.species import ARCSpecies
 from arc.species.converter import str_to_xyz, xyz_to_str
-from arc.species.vectors import calculate_distance
+from arc.species.vectors import calculate_dihedral_angle, calculate_distance
 
 
 class TestParser(unittest.TestCase):
@@ -1152,11 +1152,18 @@ H      -1.69381305    0.40788834    0.90078104"""
 
         path_4 = os.path.join(ARC_TESTING_PATH, 'rotor_scans', 'TS_scan.out')
         traj_4 = parser.parse_1d_scan_coords(path_4)
-        self.assertEqual(len(traj_4), 3)  # output file trimmed
+        self.assertEqual(len(traj_4), 10)
         self.assertEqual(traj_4[0]['symbols'], ('C', 'C', 'H', 'H', 'H', 'H', 'H', 'C', 'C', 'C', 'C', 'C', 'C', 'C',
                                                 'C', 'C', 'C', 'C', 'H', 'H', 'H', 'H', 'H', 'H', 'H', 'H', 'H', 'H',
                                                 'H', 'H', 'H', 'H', 'H', 'H', 'H', 'H', 'H', 'H', 'H', 'H', 'H', 'H'))
         
+        path_negligible_forces = os.path.join(ARC_TESTING_PATH, 'rotor_scans', 'OOC1CCOCO1.out')
+        traj_negligible_forces = parser.parse_1d_scan_coords(path_negligible_forces)
+        self.assertEqual(len(traj_negligible_forces), len(parser.parse_1d_scan_energies(path_negligible_forces)[0]))
+        for index, dihedral in {9: 19.44, 16: 99.44}.items():
+            self.assertAlmostEqual(calculate_dihedral_angle(traj_negligible_forces[index], [6, 3, 4, 16], index=1),
+                                   dihedral, places=1)
+
         path_5 = os.path.join(ARC_TESTING_PATH, 'rotor_scans', 'orca', 'cc.txt')
         traj_5 = parser.parse_1d_scan_coords(path_5)
         self.assertEqual(len(traj_5), 45)
@@ -1184,6 +1191,21 @@ H      -1.69381305    0.40788834    0.90078104"""
         path = os.path.join(ARC_TESTING_PATH, 'mockter.yml')
         t1 = parser.parse_t1(path)
         self.assertEqual(t1, 0.0002)
+
+    def test_parse_t1_molpro_open_shell_skips_the_mp2_step(self):
+        """Test that the UCCSD T1 diagnostic is parsed, not the RMP2 one printed before it"""
+        for name, expected in (('TS_x118_sp_CCSD(T).out', 0.04469461),
+                               ('ONHO(T)_sp_CCSD(T).out', 0.08392018),
+                               ('N_CCSD.out', 0.00030073),
+                               ('H_CCSD.out', 0.0)):
+            with self.subTest(fixture=name):
+                self.assertAlmostEqual(parser.parse_t1(os.path.join(ARC_TESTING_PATH, 'sp', name)), expected,
+                                       places=7)
+
+    def test_parse_t1_molpro_closed_shell(self):
+        """Test that closed-shell Molpro T1 diagnostics are unchanged"""
+        path = os.path.join(ARC_TESTING_PATH, 'freq', 'CH2O_freq_molpro.out')
+        self.assertAlmostEqual(parser.parse_t1(path), 0.01583694, places=7)
 
     def test_parse_s_squared_gaussian_doublet(self):
         """Test parsing the S**2 diagnostic of a Gaussian open-shell doublet"""

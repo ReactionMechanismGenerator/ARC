@@ -14,6 +14,7 @@ All QA, troubleshooting, and downstream branching remain in mother ARC.
 
 import json
 import os
+import shlex
 import stat
 import subprocess
 import sys
@@ -25,8 +26,16 @@ except ImportError:
     psutil = None
 
 import arc.parser.parser as parser
-from arc.common import get_logger
+from arc.common import ARC_PATH, get_logger
 from arc.imports import pipe_submit, settings
+
+from arc.job.local import SUBMISSION_CAP_REACHED
+from arc.job.pipe.queue_limit import discover_job_allowance, next_array_size
+from arc.job.ssh import SUBMISSION_CAP_WAIT_SECONDS
+from arc.job.input_options import set_recorded_input_options
+from arc.level import (Level, append_irc_log_entry, set_recorded_irc_level, set_recorded_irc_log_level,
+                       set_recorded_level)
+from arc.species.species import CONFORMER_ENERGY_KIND_ELECTRONIC
 
 from arc.job.local import SUBMISSION_CAP_REACHED
 from arc.job.pipe.queue_limit import discover_job_allowance, next_array_size
@@ -44,7 +53,12 @@ from arc.job.pipe.pipe_state import (
 
 logger = get_logger()
 
+_warned_template_keys = set()
+
 RESUBMIT_GRACE = 120  # seconds – grace period after resubmission before flagging again
+SCHEDULER_VISIBILITY_GRACE = 60
+SCHEDULER_JOB_GONE = 'scheduler_job_gone'
+TS_GUESS_KEY = 'ts_guess'
 
 pipe_settings = settings['pipe_settings']
 default_job_settings = settings['default_job_settings']
@@ -242,6 +256,10 @@ class PipeRun:
           2. User-configured ``pre_cmd`` from ``pipe_settings``.
           3. Engine-specific ``env_setup`` from ``pipe_settings``.
           4. Scratch directory setup from ``pipe_settings``.
+          5. The root of the ``arc`` package running this driver, put first on ``PYTHONPATH``
+             (any existing value follows it), so that the worker imports the driver's ARC
+             whatever ``PYTHONPATH`` its shell provides. This step comes last, after
+             ``pre_cmd`` and ``env_setup``.
         """
         lines = []
         prefix_lib = os.path.join(sys.prefix, 'lib')
@@ -267,6 +285,8 @@ class PipeRun:
             else:
                 subdir = '${PBS_JOBID%%[*}/$PBS_ARRAY_INDEX'
             lines.append(f'export TMPDIR="{scratch_base}/{subdir}"\nmkdir -p "$TMPDIR"')
+        arc_root = shlex.quote(ARC_PATH)
+        lines.append(f'export PYTHONPATH={arc_root}"${{PYTHONPATH:+:$PYTHONPATH}}"')
         return '\n'.join(lines)
 
     def write_submit_script(self) -> str:
@@ -289,7 +309,13 @@ class PipeRun:
         server = servers_dict.get('local', {})
         queue, _ = next(iter(server.get('queues', {}).items()), ('', None))
         env_setup = self._build_env_preamble()
-        content = pipe_submit[template_key].format(
+        template = pipe_submit[template_key]
+        carrier = '{arc_root}' if template_key == 'htcondor' else '{env_setup}'
+        if carrier not in template and template_key not in _warned_template_keys:
+            _warned_template_keys.add(template_key)
+            logger.warning(f'The pipe submit template "{template_key}" has no {carrier} placeholder, so its workers '
+                           f'are not pinned to the ARC checkout of this driver ({ARC_PATH}) and may import another one.')
+        content = template.format(
             name=f'pipe_{self.run_id}',
             max_task_num=array_size,
             pipe_root=self.pipe_root,
@@ -298,6 +324,7 @@ class PipeRun:
             memory=memory_mb,
             queue=queue,
             env_setup=env_setup,
+            arc_root=ARC_PATH.replace("'", "''").replace('"', '""'),
         )
         filename = 'submit.sub' if self.cluster_software == 'htcondor' else 'submit.sh'
         submit_path = os.path.join(self.pipe_root, filename)
@@ -412,10 +439,19 @@ class PipeRun:
         logger.info(f'Launched a local pipe worker pool for {self.run_id} (pid {process.pid}).')
         return 'running', str(process.pid)
 
-    def reconcile(self) -> dict[str, int]:
+    def reconcile(self, scheduler_job_alive: bool = True) -> dict[str, int]:
         """
         Poll all tasks, detect orphans, schedule retries, and check for completion.
         Does not regress an already-terminal run status.
+
+        Args:
+            scheduler_job_alive: Whether the scheduler (PBS/Slurm) job for this
+                pipe run is still present in the queue.  When False, any
+                CLAIMED/RUNNING tasks are still orphaned only when their lease
+                has expired, orphaned tasks are not retried, and unreachable
+                PENDING tasks are failed terminally.
+                Tasks failed this way that still had attempts left carry
+                ``failure_class=SCHEDULER_JOB_GONE``.
 
         Returns:
             dict[str, int]: Counts of tasks in each state.
@@ -480,7 +516,7 @@ class PipeRun:
                 try:
                     # FAILED_ESS tasks are handled separately (ejected to Scheduler).
                     # Only FAILED_RETRYABLE and ORPHANED reach here.
-                    if state.attempt_index + 1 < state.max_attempts:
+                    if state.attempt_index + 1 < state.max_attempts and scheduler_job_alive:
                         update_task_state(self.pipe_root, task_id,
                                           new_status=TaskState.PENDING,
                                           attempt_index=state.attempt_index + 1,
@@ -493,9 +529,11 @@ class PipeRun:
                         retried_pending += 1
                     else:
                         ended = state.ended_at or now
+                        gone = not scheduler_job_alive and state.attempt_index + 1 < state.max_attempts
                         update_task_state(self.pipe_root, task_id,
                                           new_status=TaskState.FAILED_TERMINAL,
-                                          ended_at=ended)
+                                          ended_at=ended,
+                                          failure_class=SCHEDULER_JOB_GONE if gone else state.failure_class)
                         counts[current.value] -= 1
                         counts[TaskState.FAILED_TERMINAL.value] += 1
                 except (ValueError, TimeoutError) as e:
@@ -521,6 +559,28 @@ class PipeRun:
                              f'waiting, but {fresh_pending} fresh tasks still pending — '
                              f'scheduler workers still starting, skipping resubmission.')
             self._needs_resubmission = False
+
+        if not scheduler_job_alive and counts[TaskState.PENDING.value] > 0:
+            for task_id in task_ids:
+                if not os.path.isdir(os.path.join(tasks_dir, task_id)):
+                    continue
+                try:
+                    state = read_task_state(self.pipe_root, task_id)
+                except (FileNotFoundError, ValueError, KeyError):
+                    continue
+                if TaskState(state.status) != TaskState.PENDING:
+                    continue
+                try:
+                    update_task_state(self.pipe_root, task_id,
+                                     new_status=TaskState.FAILED_TERMINAL,
+                                     ended_at=now, failure_class=SCHEDULER_JOB_GONE)
+                    counts[TaskState.PENDING.value] -= 1
+                    counts[TaskState.FAILED_TERMINAL.value] += 1
+                    logger.info(f'Task {task_id}: no workers remain '
+                                f'(scheduler job gone). Marked FAILED_TERMINAL.')
+                except (ValueError, TimeoutError) as e:
+                    logger.warning(f'Task {task_id}: failed to mark stranded pending task '
+                                   f'during reconciliation: {e}')
 
         terminal = (counts[TaskState.COMPLETED.value]
                     + counts[TaskState.FAILED_ESS.value]
@@ -629,6 +689,44 @@ def check_ess_convergence(pipe_run_id: str, spec: TaskSpec, output_file: str, la
     return True
 
 
+def ts_guess_stamp(species) -> dict:
+    """
+    The ``ingestion_metadata`` entry that ties a task to the TS guess its species is currently
+    using.
+
+    Args:
+        species (ARCSpecies): The species the task is built for.
+
+    Returns:
+        dict: ``{'ts_guess': <chosen_ts>}`` for a TS with a chosen guess, otherwise ``{}``.
+    """
+    if getattr(species, 'is_ts', False) and getattr(species, 'chosen_ts', None) is not None:
+        return {TS_GUESS_KEY: species.chosen_ts}
+    return {}
+
+
+def is_stale_ts_task(spec: TaskSpec, species_dict: dict) -> bool:
+    """
+    Whether a task was created for a TS guess other than the one its species uses now.
+
+    A task without a ``ts_guess`` stamp, or whose species is unknown, is never stale.
+
+    Args:
+        spec (TaskSpec): The task.
+        species_dict (dict): The Scheduler's species, keyed by label.
+
+    Returns:
+        bool: ``True`` if the stamped guess differs from the species' current ``chosen_ts``.
+    """
+    meta = spec.ingestion_metadata or {}
+    if TS_GUESS_KEY not in meta:
+        return False
+    species = species_dict.get(spec.owner_key)
+    if species is None:
+        return False
+    return meta[TS_GUESS_KEY] != species.chosen_ts
+
+
 def ingest_completed_task(pipe_run_id: str, pipe_root: str, spec: TaskSpec,
                           state: 'TaskStateRecord', species_dict: dict,
                           output: dict) -> None:
@@ -673,8 +771,37 @@ def ingest_completed_task(pipe_run_id: str, pipe_root: str, spec: TaskSpec,
         _ingest_rotor_scan_1d(pipe_run_id, pipe_root, spec, state, species_dict, label)
 
 
+def _task_level(spec) -> Level | None:
+    """The level a pipe task requested, as a ``Level``, or ``None`` if the task states none."""
+    return Level(repr=spec.level) if spec.level else None
+
+
+def task_input_options(attempt_dir: str, label: str) -> str | None:
+    """
+    The options a pipe task's job wrote into the input deck of a species, as the worker stored them in the
+    attempt's ``result.json`` (``input_options``, keyed by species label). ``None`` when the file is missing or
+    unreadable, or states no options for the species (e.g., a result written before the worker stored them).
+    """
+    result_path = os.path.join(attempt_dir, 'result.json')
+    if not os.path.isfile(result_path):
+        return None
+    try:
+        with open(result_path) as f:
+            result_data = json.load(f)
+    except (json.JSONDecodeError, OSError) as e:
+        logger.warning(f'Could not read the input options in {result_path}: {type(e).__name__}: {e}')
+        return None
+    options = result_data.get('input_options') if isinstance(result_data, dict) else None
+    value = options.get(label) if isinstance(options, dict) else None
+    return value if isinstance(value, str) and value else None
+
+
 def _ingest_conf_opt(run_id, pipe_root, spec, state, species_dict, label, conformer_index):
-    """Ingest a completed conf_opt task: update geometry and opt-level energy."""
+    """
+    Ingest a completed conf_opt task: update the geometry and the opt-level energy, and record the task's level, log
+    and the input options its worker reported.
+    Where the optimized geometry parses but the energy does not, the energy is ``None`` with no recorded kind.
+    """
     attempt_dir = get_task_attempt_dir(pipe_root, spec.task_id, state.attempt_index)
     species = species_dict[label]
     try:
@@ -690,13 +817,22 @@ def _ingest_conf_opt(run_id, pipe_root, spec, state, species_dict, label, confor
                      f'parsing failed for {attempt_dir}: {type(e).__name__}: {e}')
         return
     if conformer_index < len(species.conformers) and xyz is not None:
+        input_options = task_input_options(attempt_dir, label)
         species.conformers[conformer_index] = xyz
-    if conformer_index < len(species.conformer_energies) and e_elect is not None:
-        species.conformer_energies[conformer_index] = e_elect
+        species.record_conformer_geometry_level(conformer_index, _task_level(spec), log_path=str(output_file),
+                                                input_options=input_options)
+        if conformer_index < len(species.conformer_energies):
+            species.conformer_energies[conformer_index] = e_elect
+            species.record_conformer_energy_source(
+                conformer_index, CONFORMER_ENERGY_KIND_ELECTRONIC if e_elect is not None else None,
+                _task_level(spec), input_options=input_options if e_elect is not None else None)
 
 
 def _ingest_conf_sp(run_id, pipe_root, spec, state, species_dict, label, conformer_index):
-    """Ingest a completed conf_sp task: update energy only."""
+    """
+    Ingest a completed conf_sp task: update the energy and record the task's level and the input options its worker
+    reported as its source.
+    """
     attempt_dir = get_task_attempt_dir(pipe_root, spec.task_id, state.attempt_index)
     species = species_dict[label]
     try:
@@ -712,6 +848,8 @@ def _ingest_conf_sp(run_id, pipe_root, spec, state, species_dict, label, conform
         return
     if conformer_index < len(species.conformer_energies) and e_elect is not None:
         species.conformer_energies[conformer_index] = e_elect
+        species.record_conformer_energy_source(conformer_index, CONFORMER_ENERGY_KIND_ELECTRONIC, _task_level(spec),
+                                               input_options=task_input_options(attempt_dir, label))
 
 
 def _ingest_ts_guess_batch(run_id, pipe_root, spec, state, species_dict, label):
@@ -813,6 +951,8 @@ def _ingest_species_freq(run_id, pipe_root, spec, state, species_dict, label, ou
         elif 'paths' not in output[label]:
             output[label]['paths'] = {}
         output[label]['paths']['freq'] = output_file
+        set_recorded_level(output[label].setdefault('levels', dict()), 'freq', _task_level(spec))
+        set_recorded_input_options(output[label], 'freq', task_input_options(attempt_dir, label))
 
 
 def _ingest_irc(run_id, pipe_root, spec, state, species_dict, label, output):
@@ -835,6 +975,11 @@ def _ingest_irc(run_id, pipe_root, spec, state, species_dict, label, output):
         irc_paths = output[label]['paths'].get('irc', [])
         irc_paths.append(output_file)
         output[label]['paths']['irc'] = irc_paths
+        append_irc_log_entry(output[label]['paths'], 'irc_directions',
+                             (spec.ingestion_metadata or dict()).get('irc_direction'))
+        set_recorded_irc_level(output[label].setdefault('levels', dict()), _task_level(spec), len(irc_paths))
+        set_recorded_irc_log_level(output[label]['paths'], _task_level(spec))
+        append_irc_log_entry(output[label]['paths'], 'irc_input_options', task_input_options(attempt_dir, label))
 
 
 def _ingest_rotor_scan_1d(run_id, pipe_root, spec, state, species_dict, label):
@@ -1030,7 +1175,7 @@ def build_species_leaf_task(species, label: str, task_family: str,
                             extra_ingestion: dict | None = None) -> TaskSpec:
     """Build a single TaskSpec for a species-side leaf job (sp, freq, irc)."""
     cores = default_job_settings.get('job_cpu_cores', 8)
-    meta = extra_ingestion or {}
+    meta = {**ts_guess_stamp(species), **(extra_ingestion or {})}
     return TaskSpec(
         task_id=f'{label}_{task_family}',
         task_family=task_family,
@@ -1158,6 +1303,6 @@ def build_rotor_scan_1d_tasks(species, label: str, rotor_indices: list[int],
             required_cores=cores,
             required_memory_mb=memory_mb,
             input_payload=input_payload,
-            ingestion_metadata={'rotor_index': ri},
+            ingestion_metadata={'rotor_index': ri, **ts_guess_stamp(species)},
         ))
     return tasks

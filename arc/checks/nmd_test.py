@@ -5,6 +5,7 @@
 This module contains unit tests for the arc.checks.nmd module
 """
 
+import copy
 import unittest
 import math
 import os
@@ -17,6 +18,7 @@ import numpy as np
 import arc.checks.nmd as nmd
 from arc.checks.ts import check_ts
 from arc.common import ARC_PATH, ARC_TESTING_PATH, get_element_mass
+from arc.exceptions import ReactionError
 from arc.job.factory import job_factory
 from arc.level import Level
 from arc.molecule import Molecule
@@ -760,6 +762,45 @@ class TestNMD(unittest.TestCase):
         valid = nmd.analyze_ts_normal_mode_displacement(reaction=rxn, job=self.generic_job, amplitude=amplitude)
         self.assertFalse(valid)
 
+    def test_analyze_ts_normal_mode_displacement_when_the_bonds_are_undetermined(self):
+        """Test analyze_ts_normal_mode_displacement() when the bonds that change cannot be determined."""
+        def raise_reaction_error():
+            raise ReactionError('Cannot get bonds without an atom map.')
+
+        def raise_value_error():
+            raise ValueError('11 is not in list')
+
+        self.generic_job.local_path_to_output_file = os.path.join(ARC_TESTING_PATH, 'freq', 'TS_CH4_OH.log')
+        rxn = copy.deepcopy(self.rxn_1)
+        rxn.get_formed_and_broken_bonds = raise_reaction_error
+        valid = nmd.analyze_ts_normal_mode_displacement(reaction=rxn, job=self.generic_job, amplitude=0.25)
+        self.assertIsNone(valid)
+        self.assertIn(nmd.NMD_UNDETERMINED_BONDS_WARNING, rxn.ts_species.ts_checks['warnings'])
+
+        rxn.get_formed_and_broken_bonds = raise_value_error
+        with self.assertRaises(ValueError):
+            nmd.analyze_ts_normal_mode_displacement(reaction=rxn, job=self.generic_job, amplitude=0.25)
+
+
+    def test_analyze_ts_nmd_records_the_position_of_the_mode_it_analysed(self):
+        """Test that the recorded mode_index is the position of the most negative frequency of the parsed list, whatever
+        the verdict, together with the number of modes of that list and the log it was parsed from."""
+        base_path = os.path.join(ARC_TESTING_PATH, 'composite', 'C3H7')
+        rxn = ARCReaction(r_species=[ARCSpecies(label='iC3H7', smiles='C[CH]C',
+                                                xyz=os.path.join(base_path, 'iC3H7.gjf'))],
+                          p_species=[ARCSpecies(label='nC3H7', smiles='[CH2]CC',
+                                                xyz=os.path.join(base_path, 'nC3H7.gjf'))])
+        for name, verdict in (('TS3', True), ('TS1', False)):
+            log_path = os.path.join(base_path, f'{name}.log')
+            self.generic_job.local_path_to_output_file = log_path
+            rxn.ts_species = ARCSpecies(label='TS', is_ts=True, xyz=log_path)
+            self.assertIs(nmd.analyze_ts_normal_mode_displacement(reaction=rxn, job=self.generic_job,
+                                                                  amplitude=0.25), verdict)
+            freqs, _ = parse_normal_mode_displacement(log_file_path=log_path)
+            self.assertEqual(rxn.ts_species.nmd_record['mode_index'], list(freqs).index(min(freqs)))
+            self.assertEqual(rxn.ts_species.nmd_record['n_modes'], len(freqs))
+            self.assertEqual(rxn.ts_species.nmd_record['freq_log_path'], log_path)
+
     def test_analyze_ts_normal_mode_displacement_for_hypervalence_nitrogen(self):
         """Test the analyze_ts_normal_mode_displacement() function for a hypervalence nitrogen."""
         # C2H5NO2 <=> C2H5ONO
@@ -1183,18 +1224,21 @@ class TestNMD(unittest.TestCase):
         self.assertIs(valid, True)
         self.assertEqual(check.call_args_list[0].kwargs['amplitude'], 0.9)
 
-    def test_the_default_amplitudes_accept_the_irc_verified_c2h5cl_hcl_elimination_saddle(self):
-        """Test that the default amplitudes accept the IRC-verified four-center saddle of C2H5Cl <=> C2H4 + HCl.
+    def test_the_default_amplitude_rejects_the_irc_verified_c2h5cl_hcl_elimination_saddle_that_1_1_accepts(self):
+        """Test that the default amplitude 0.9 rejects the IRC-verified four-center saddle of C2H5Cl <=> C2H4 + HCl.
 
         The saddle (-1703 cm^-1) has a C-Cl bond that is already long at the TS, so it changes by 4.55% at
-        amplitude 0.9, below the 5% reactive-bond gate. An IRC with optimized ends connects it to C2H5Cl and
-        to C2H4 + HCl.
+        amplitude 0.9, below the 5% reactive-bond gate, and by 5.59% at amplitude 1.1, which accepts it. An IRC
+        with optimized ends connects it to C2H5Cl and to C2H4 + HCl.
         """
         rxn = self.get_c2h5cl_hcl_elimination_reaction()
         log_path = os.path.join(ARC_TESTING_PATH, 'freq', 'TS_C2H5Cl_HCl_elimination.log')
         self.generic_job.local_path_to_output_file = log_path
         rxn.ts_species = ARCSpecies(label='TS', is_ts=True, xyz=log_path)
-        self.assertTrue(nmd.analyze_ts_normal_mode_displacement(reaction=rxn, job=self.generic_job))
+        self.assertEqual(nmd.DEFAULT_AMPLITUDE, [0.9])
+        self.assertIs(nmd.analyze_ts_normal_mode_displacement(reaction=rxn, job=self.generic_job), False)
+        self.assertIs(nmd.analyze_ts_normal_mode_displacement(reaction=rxn, job=self.generic_job, amplitude=1.1),
+                      True)
 
     def test_the_default_amplitudes_reject_the_second_c2h5cl_saddle_whose_reactive_c_cl_bond_is_already_broken(self):
         """Test that the default amplitudes reject a higher, weak saddle of C2H5Cl <=> C2H4 + HCl.

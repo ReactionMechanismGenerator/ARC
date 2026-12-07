@@ -8,9 +8,10 @@ This module owns the lifecycle of pipe runs once they are created.
 Family-specific task planning lives in ``pipe_planner.py``.
 """
 
+import json
 import os
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Dict, List, Optional
 
 import arc.parser.parser as parser
 from arc.common import get_logger
@@ -18,9 +19,10 @@ from arc.imports import settings
 from arc.job.adapters.common import resolve_job_server
 from arc.level import Level
 
+from arc.job.factory import job_factory
 from arc.job.pipe.pipe_run import (
-    PipeRun, check_ess_convergence, find_output_file, get_task_attempt_dir,
-    ingest_completed_task,
+    PipeRun, SCHEDULER_JOB_GONE, SCHEDULER_VISIBILITY_GRACE, check_ess_convergence, find_output_file,
+    get_task_attempt_dir, ingest_completed_task, is_stale_ts_task, task_input_options,
 )
 from arc.job.pipe.pipe_state import (
     TASK_FAMILY_TO_JOB_TYPE, PipeRunState, TaskState, TaskSpec,
@@ -49,15 +51,19 @@ class PipedJobView:
     checks grow to consult them. Job-resubmitting troubleshooting is not reachable through this
     view, which is why ``post_freq_actions()`` and not ``check_freq_job()`` is the shared entry
     point: the former is the whole success path, the latter also owns the failure path.
+    ``input_options`` are the options the task's job wrote into its input deck, keyed by species
+    label as on a ``JobAdapter``, so the scheduler records them as it does for any job.
 
     Args:
         output_file (str): Path to the task's canonical output file.
         level (Level, optional): The level of theory the task ran at.
+        input_options (dict, optional): The options the task's job wrote into its input deck, by species label.
     """
 
-    def __init__(self, output_file: str, level: Level | None = None):
+    def __init__(self, output_file: str, level: Level | None = None, input_options: dict | None = None):
         self.local_path_to_output_file = output_file
         self.level = level
+        self.input_options = input_options
         self.job_status = ['done', {'status': 'done'}]
 
 
@@ -285,6 +291,8 @@ class PipeCoordinator:
                 pipe.status = PipeRunState.SUBMITTED
                 pipe.submitted_at = time.time()
                 self.sched.server_job_ids.append(job_id)
+                if 'local' not in self.sched.servers:
+                    self.sched.servers.append('local')
                 self._submit_failures.pop(pipe.pipe_root, None)
                 logger.info(f'Pipe run {pipe.run_id} submitted as job {job_id}.')
                 submitted = True
@@ -319,7 +327,7 @@ class PipeCoordinator:
         handed = self._handed_tasks.setdefault(pipe_key, set())
         pending = []
         for spec in pipe.tasks:
-            if spec.task_id in handed:
+            if spec.task_id in handed or is_stale_ts_task(spec, self.sched.species_dict):
                 continue
             try:
                 state = read_task_state(pipe.pipe_root, spec.task_id)
@@ -357,7 +365,33 @@ class PipeCoordinator:
         self.active_pipes[pipe.pipe_root] = pipe
         return pipe
 
-    def poll_pipes(self) -> None:
+    @staticmethod
+    def _is_scheduler_job_alive(pipe: PipeRun,
+                                server_job_ids: Optional[List[str]],
+                                ) -> bool:
+        """
+        Check whether a pipe run's scheduler job is still in the cluster queue.
+
+        For PBS/Slurm array jobs the stored ``scheduler_job_id`` is the base
+        ID (e.g. ``'4018898[]'`` for PBS, ``'12345'`` for Slurm), while the
+        queue lists individual elements (``'4018898[0]'`` for PBS,
+        ``'12345_7'`` for Slurm).  We match on the numeric prefix with both
+        ``[`` and ``_`` array separators so both formats are recognised.
+
+        A job submitted less than ``SCHEDULER_VISIBILITY_GRACE`` seconds ago is
+        taken to be alive, since the queue may not list it yet.
+
+        Returns True (optimistic) when *server_job_ids* is unavailable, or when the pipe runs on a local
+        worker pool, whose PID is not a queue job ID.
+        """
+        if server_job_ids is None or pipe.scheduler_job_id is None or pipe.cluster_software == 'local':
+            return True
+        base = pipe.scheduler_job_id.rstrip('[]')
+        if any(jid == base or jid.startswith(base + '[') or jid.startswith(base + '_') for jid in server_job_ids):
+            return True
+        return pipe.submitted_at is not None and time.time() - pipe.submitted_at < SCHEDULER_VISIBILITY_GRACE
+
+    def poll_pipes(self, server_job_ids: Optional[List[str]] = None) -> None:
         """
         Reconcile all active pipe runs.
 
@@ -366,6 +400,12 @@ class PipeCoordinator:
 
         Tolerates up to 3 consecutive reconciliation failures per run before
         marking it as FAILED and removing it.
+
+        Args:
+            server_job_ids: Job IDs currently present in the cluster queue
+                (from ``check_running_jobs_ids``).  Used to detect when a
+                pipe's scheduler job has left the queue so that orphaned
+                tasks can be cleaned up immediately.
         """
         max_consecutive_failures = 3
         for pipe_key in list(self.active_pipes.keys()):
@@ -382,8 +422,9 @@ class PipeCoordinator:
                 if not self._submit(pipe):
                     continue
             run_id = pipe.run_id
+            job_alive = self._is_scheduler_job_alive(pipe, server_job_ids)
             try:
-                counts = pipe.reconcile()
+                counts = pipe.reconcile(scheduler_job_alive=job_alive)
             except Exception:
                 n_failures = self._pipe_poll_failures.get(pipe_key, 0) + 1
                 self._pipe_poll_failures[pipe_key] = n_failures
@@ -416,6 +457,49 @@ class PipeCoordinator:
                 self.ingest_pipe_results(pipe)
                 self._forget_pipe(pipe_key)
 
+    def cancel_stale_ts_tasks(self, label: str) -> None:
+        """
+        Stop the tasks of a TS that were created for a guess it no longer uses.
+
+        Called after the TS' ``chosen_ts`` changed. In every active run, each task of ``label``
+        stamped with another guess is moved out of the schedulable states: PENDING, CLAIMED and
+        RUNNING become CANCELLED, FAILED_RETRYABLE and ORPHANED become FAILED_TERMINAL so they are
+        not retried. COMPLETED, FAILED_ESS, FAILED_TERMINAL and CANCELLED tasks are left as they
+        are. Tasks of other owners in the same run are not touched. The job of a RUNNING task is not
+        killed and runs to completion. A worker that finishes a cancelled task still writes its
+        ``result.json`` and outputs, but finds it no longer owns the task and writes no task state.
+        If a task's state keeps changing under the update, three attempts are made and a warning
+        is logged.
+
+        Args:
+            label (str): The TS label.
+        """
+        cancel_to = {TaskState.PENDING: TaskState.CANCELLED, TaskState.CLAIMED: TaskState.CANCELLED,
+                     TaskState.RUNNING: TaskState.CANCELLED, TaskState.FAILED_RETRYABLE: TaskState.FAILED_TERMINAL,
+                     TaskState.ORPHANED: TaskState.FAILED_TERMINAL}
+        for pipe in self.active_pipes.values():
+            for spec in pipe.tasks:
+                if spec.owner_key != label or not is_stale_ts_task(spec, self.sched.species_dict):
+                    continue
+                for attempt in range(3):
+                    try:
+                        target = cancel_to.get(TaskState(read_task_state(pipe.pipe_root, spec.task_id).status))
+                        if target is None:
+                            break
+                        update_task_state(pipe.pipe_root, spec.task_id, target, ended_at=time.time())
+                        logger.info(f'Pipe run {pipe.run_id}, task {spec.task_id}: {target.value}, '
+                                    f'created for an abandoned TS guess of {label}.')
+                        break
+                    except (FileNotFoundError, KeyError):
+                        break
+                    except (ValueError, TimeoutError) as e:
+                        if attempt == 2:
+                            logger.warning(f'Pipe run {pipe.run_id}, task {spec.task_id}: could not cancel the '
+                                           f'task of an abandoned TS guess of {label}: {e}')
+                        else:
+                            logger.debug(f'Pipe run {pipe.run_id}, task {spec.task_id}: '
+                                         f'state changed while cancelling, re-reading: {e}')
+
     def _forget_pipe(self, pipe_key: str) -> None:
         """
         Remove a pipe run from the registry together with its poll-failure count and its last
@@ -447,18 +531,23 @@ class PipeCoordinator:
         self._write_task_summary(pipe)
         ejected_count = 0
         for spec in pipe.tasks:
+            if is_stale_ts_task(spec, self.sched.species_dict):
+                logger.info(f'Pipe run {pipe.run_id}, task {spec.task_id}: '
+                            f'created for an abandoned TS guess of {spec.owner_key}, not ingested.')
+                continue
             try:
                 state = read_task_state(pipe.pipe_root, spec.task_id)
             except (FileNotFoundError, ValueError, KeyError):
                 logger.error(f'Pipe run {pipe.run_id}, task {spec.task_id}: '
                              f'could not read state, skipping.')
                 continue
+            self._record_pipe_task_cost(pipe=pipe, spec=spec, state=state)
             if state.status == TaskState.COMPLETED.value:
                 ingest_completed_task(pipe.run_id, pipe.pipe_root, spec, state,
                                       self.sched.species_dict, self.sched.output)
                 if spec.task_family in SPECIES_LEAF_FAMILIES:
                     self._finalize_species_leaf_task(pipe, spec, state)
-            elif state.status == TaskState.FAILED_ESS.value:
+            elif state.status == TaskState.FAILED_ESS.value or state.failure_class == SCHEDULER_JOB_GONE:
                 self._eject_to_scheduler(pipe, spec, state)
                 ejected_count += 1
             elif state.status == TaskState.FAILED_TERMINAL.value:
@@ -473,6 +562,45 @@ class PipeCoordinator:
                         f'for troubleshooting. Deferring post-ingestion workflow.')
         else:
             self._post_ingest_pipe_run(pipe)
+
+    def _record_pipe_task_cost(self, pipe: PipeRun, spec: TaskSpec, state: TaskStateRecord) -> None:
+        """
+        Record a per-task cost entry for a terminal pipe task, matching the shape of
+        ``Scheduler._record_completed_job`` records so the output.yml cost metrics
+        aggregate pipe tasks and Scheduler jobs uniformly.
+
+        Timing covers the task's last attempt (``started_at``..``ended_at`` from the
+        task state); tasks that never ran are counted with a missing run time rather
+        than dropped. Ingestion may be re-entered for a pipe run after a restart, so
+        records are deduplicated by job name.
+
+        Args:
+            pipe (PipeRun): The pipe run being ingested.
+            spec (TaskSpec): The task's specification (engine, cores, family, owner).
+            state (TaskStateRecord): The task's terminal state record.
+        """
+        terminal_statuses = (TaskState.COMPLETED.value, TaskState.FAILED_ESS.value,
+                             TaskState.FAILED_TERMINAL.value, TaskState.CANCELLED.value)
+        if state.status not in terminal_statuses:
+            return
+        records = getattr(self.sched, 'completed_job_records', None)
+        if records is None:
+            return
+        job_name = f'pipe_{pipe.run_id}/{spec.task_id}'
+        if any(record.get('job_name') == job_name for record in records):
+            return
+        run_time_sec = state.ended_at - state.started_at \
+            if state.started_at is not None and state.ended_at is not None else None
+        records.append({
+            'job_name': job_name,
+            'label': spec.owner_key,
+            'job_type': spec.task_family,
+            'job_adapter': spec.engine,
+            'server': 'pipe',
+            'cpu_cores': spec.required_cores,
+            'run_time_sec': run_time_sec,
+            'job_status': state.status,
+        })
 
     def _finalize_species_leaf_task(self, pipe: PipeRun, spec: TaskSpec, state: TaskStateRecord) -> None:
         """
@@ -520,13 +648,15 @@ class PipeCoordinator:
         if not check_ess_convergence(pipe.run_id, spec, output_file, label):
             return
         level = Level(repr=spec.level) if spec.level else None
+        input_options = task_input_options(attempt_dir, label)
         try:
             if spec.task_family == 'species_sp':
-                self.sched.post_sp_actions(label=label, sp_path=output_file, level=level)
+                self.sched.post_sp_actions(label=label, sp_path=output_file, level=level,
+                                           input_options=input_options)
             elif spec.task_family == 'species_freq':
                 vibfreqs = parser.parse_frequencies(log_file_path=str(output_file))
                 self.sched.post_freq_actions(label=label,
-                                             job=PipedJobView(output_file, level),
+                                             job=PipedJobView(output_file, level, {label: input_options}),
                                              vibfreqs=vibfreqs)
         except Exception as e:
             logger.error(f'Pipe run {pipe.run_id}, task {spec.task_id}: '
@@ -612,6 +742,19 @@ class PipeCoordinator:
             else:
                 self.sched.run_composite_job(label)
 
+    def _read_task_parser_summary(self, pipe_root: str, task_id: str, attempt_index: int) -> Dict:
+        """Read parser_summary from a worker-written result.json for a failed task attempt."""
+        result_path = os.path.join(get_task_attempt_dir(pipe_root, task_id, attempt_index), 'result.json')
+        if not os.path.isfile(result_path):
+            return {}
+        try:
+            with open(result_path, 'r') as f:
+                result_data = json.load(f)
+        except (OSError, json.JSONDecodeError):
+            return {}
+        parser_summary = result_data.get('parser_summary')
+        return parser_summary if isinstance(parser_summary, dict) else {}
+
     def _eject_to_scheduler(self, pipe: 'PipeRun', spec: TaskSpec,
                             state: 'TaskStateRecord') -> bool:
         """
@@ -648,6 +791,7 @@ class PipeCoordinator:
             return False
         payload = spec.input_payload or {}
         meta = spec.ingestion_metadata or {}
+        parser_summary = self._read_task_parser_summary(pipe.pipe_root, spec.task_id, state.attempt_index)
         kwargs = {
             'job_type': job_type,
             'label': label,
@@ -655,6 +799,8 @@ class PipeCoordinator:
             'job_adapter': spec.engine,
             'xyz': payload.get('xyz'),
             'conformer': meta.get('conformer_index'),
+            'cpu_cores': spec.required_cores,
+            'memory': spec.required_memory_mb / 1024.0,
         }
         if spec.task_family == 'irc':
             kwargs['irc_direction'] = meta.get('irc_direction')
@@ -663,9 +809,45 @@ class PipeCoordinator:
             kwargs['torsions'] = payload.get('torsions')
         owned = len(self.sched.running_jobs.get(label, []))
         try:
-            logger.info(f'Pipe run {pipe.run_id}, task {spec.task_id}: '
-                        f'ejecting to Scheduler as individual {job_type} job for {label}.')
-            self.sched.run_job(**kwargs)
+            if parser_summary:
+                job = job_factory(
+                    job_adapter=spec.engine,
+                    project=self.sched.project,
+                    project_directory=self.sched.project_directory,
+                    job_type=job_type,
+                    level=Level(repr=spec.level),
+                    ess_settings=self.sched.ess_settings,
+                    species=[self.sched.species_dict[label]],
+                    xyz=payload.get('xyz'),
+                    conformer=meta.get('conformer_index'),
+                    cpu_cores=spec.required_cores,
+                    job_memory_gb=spec.required_memory_mb / 1024.0,
+                    ess_trsh_methods=list(),
+                    execution_type='queue',
+                    irc_direction=meta.get('irc_direction'),
+                    rotor_index=meta.get('rotor_index'),
+                    torsions=payload.get('torsions'),
+                    args=spec.args,
+                    testing=getattr(self.sched, 'testing', False),
+                )
+                parser_summary.setdefault('status', 'errored')
+                parser_summary.setdefault('keywords', list())
+                parser_summary.setdefault('error', '')
+                parser_summary.setdefault('line', '')
+                job.job_status = ['done', parser_summary]
+                logger.info(f'Pipe run {pipe.run_id}, task {spec.task_id}: '
+                            f'ejecting to Scheduler for immediate troubleshooting as individual '
+                            f'{job_type} job for {label}.')
+                self.sched.troubleshoot_ess(
+                    label=label,
+                    job=job,
+                    level_of_theory=Level(repr=spec.level),
+                    conformer=meta.get('conformer_index'),
+                )
+            else:
+                logger.info(f'Pipe run {pipe.run_id}, task {spec.task_id}: '
+                            f'ejecting to Scheduler as individual {job_type} job for {label}.')
+                self.sched.run_job(**kwargs)
         except Exception:
             logger.error(f'Pipe run {pipe.run_id}, task {spec.task_id}: '
                          f'failed to eject to Scheduler.', exc_info=True)

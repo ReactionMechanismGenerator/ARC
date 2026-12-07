@@ -7,6 +7,7 @@ https://orcaforum.kofo.mpg.de/app.php/portal
 import datetime
 import math
 import os
+import re
 from typing import TYPE_CHECKING
 
 from mako.template import Template
@@ -24,6 +25,7 @@ from arc.job.adapters.common import (_initialize_adapter,
                                      which,
                                      )
 from arc.job.factory import register_job_adapter
+from arc.job.input_options import capture_input_options
 from arc.job.local import execute_command
 from arc.level import Level
 from arc.settings.settings import orca_default_options_dict
@@ -37,9 +39,127 @@ if TYPE_CHECKING:
 
 logger = get_logger()
 
+ORCA_PNO_THRESHOLD_TOKENS = ('loosepno', 'normalpno', 'tightpno')
+
+
+def _keywords_carry_pno_threshold(keywords: dict) -> bool:
+    """
+    Whether any keyword value already carries a DLPNO accuracy keyword (LoosePNO, NormalPNO or TightPNO).
+    The match is case-insensitive and on whole whitespace-separated tokens, ignoring non-alphanumeric characters
+    around and within a token (so ``!TightPNO`` matches). Values which are not strings, and a ``keywords`` which is
+    not a dictionary, carry no threshold.
+
+    Args:
+        keywords (dict): The ``keyword`` entry of the job args.
+
+    Returns:
+        bool: Whether a PNO threshold keyword is present.
+    """
+    if not isinstance(keywords, dict):
+        return False
+    return any(re.sub(r'[^a-z0-9]', '', token) in ORCA_PNO_THRESHOLD_TOKENS
+               for val in keywords.values() if isinstance(val, str)
+               for token in val.lower().split())
+
+
 ORCA_METHOD_ALIASES = {
     'wb97xd3': 'wb97x-d3',
 }
+
+ORCA_RI_COSX_KEYWORDS = frozenset({'ri', 'ri-j', 'splitrij', 'split-ri-j', 'rijonx', 'rijdx', 'rijcosx', 'rijk', 'ri-jk',
+                                   'nocosx', 'norijcosx'})
+ORCA_OFF_VALUES = frozenset({'off', 'false', '0', 'no'})
+
+
+def strip_orca_ri_cosx_keywords(args: dict) -> tuple[dict, list[str], list[str]]:
+    """
+    Remove the keywords that select an RI or COSX approximation of the Coulomb and exchange integrals
+    from the ``keyword`` entries and the ``!`` lines of the ``block`` entries of a level's args.
+
+    Keywords are matched token by token, case-insensitively, so a value holding several keywords loses only the
+    matching ones. An entry or a ``!`` line left without any token is removed. Also removes ``NoCOSX`` and
+    ``NoRIJCOSX``, which switch ORCA to RIJONX rather than to exact integrals.
+    All other keywords, and the lines of the ``block`` entries which do not start with ``!``, are kept as given.
+    A line of the latter kind that selects an RI or COSX approximation (e.g., ``RI on`` within a ``%method`` block)
+    is not rewritten; the key of its block entry is reported instead.
+
+    Args:
+        args (dict): The level's args, e.g. ``{'keyword': {'general': 'rijcosx tightpno'}, 'block': {}}``.
+
+    Returns:
+        tuple[dict, list[str], list[str]]: A new args dictionary (``args`` itself is not modified), the removed
+                                           keyword tokens as given in order of appearance, and the keys of the
+                                           ``block`` entries still selecting an RI or COSX approximation.
+    """
+    new_args = {key: (dict(val) if isinstance(val, dict) else val) for key, val in args.items()}
+    removed, unresolved_blocks = list(), list()
+    keywords = new_args.get('keyword')
+    if isinstance(keywords, dict):
+        for key, value in list(keywords.items()):
+            kept, removed_tokens = _split_orca_ri_cosx_tokens(str(value).split())
+            if not removed_tokens:
+                continue
+            removed.extend(removed_tokens)
+            if kept:
+                keywords[key] = ' '.join(kept)
+            else:
+                del keywords[key]
+    blocks = new_args.get('block')
+    if isinstance(blocks, dict):
+        for key, value in list(blocks.items()):
+            if not isinstance(value, str):
+                continue
+            lines = list()
+            for line in value.split('\n'):
+                stripped = line.strip()
+                if stripped.startswith('!'):
+                    kept, removed_tokens = _split_orca_ri_cosx_tokens(stripped[1:].split())
+                    removed.extend(removed_tokens)
+                    if removed_tokens and not kept:
+                        continue
+                    if removed_tokens:
+                        line = line[:len(line) - len(line.lstrip())] + '!' + ' '.join(kept)
+                elif _selects_orca_ri_cosx(stripped.split('#')[0].split()) and key not in unresolved_blocks:
+                    unresolved_blocks.append(key)
+                lines.append(line)
+            blocks[key] = '\n'.join(lines)
+    return new_args, removed, unresolved_blocks
+
+
+def _split_orca_ri_cosx_tokens(tokens: list[str]) -> tuple[list[str], list[str]]:
+    """
+    Split keyword tokens into those which are not and those which are an RI or COSX keyword.
+
+    Args:
+        tokens (list[str]): The keyword tokens.
+
+    Returns:
+        tuple[list[str], list[str]]: The kept tokens and the removed tokens, each in the given order.
+    """
+    kept = [token for token in tokens if token.lower() not in ORCA_RI_COSX_KEYWORDS]
+    removed = [token for token in tokens if token.lower() in ORCA_RI_COSX_KEYWORDS]
+    return kept, removed
+
+
+def _selects_orca_ri_cosx(tokens: list[str]) -> bool:
+    """
+    Determine whether the tokens of an ORCA input line select an RI or COSX approximation.
+
+    A ``RI`` token selects it unless it is followed by a value that switches it off (e.g., ``RI off``).
+
+    Args:
+        tokens (list[str]): The tokens of the line.
+
+    Returns:
+        bool: Whether an RI or COSX approximation is selected.
+    """
+    for i, token in enumerate(tokens):
+        if token.lower() not in ORCA_RI_COSX_KEYWORDS:
+            continue
+        if token.lower() == 'ri' and i + 1 < len(tokens) and tokens[i + 1].lower() in ORCA_OFF_VALUES:
+            continue
+        return True
+    return False
 
 
 def _format_orca_method(method: str) -> str:
@@ -487,10 +607,11 @@ class OrcaAdapter(JobAdapter):
         elif self.level.method_type == 'wavefunction':
             input_dict['method_class'] = 'HF'
             if 'dlpno' in self.level.method:
-                self.args['keyword'].setdefault(
-                    'dlpno_threshold',
-                    orca_default_options_dict['global']['keyword'].get('dlpno_threshold', '').lower())
-                if not self.args['keyword']['dlpno_threshold']:
+                if 'dlpno_threshold' not in self.args['keyword'] \
+                        and not _keywords_carry_pno_threshold(self.args['keyword']):
+                    self.args['keyword']['dlpno_threshold'] = \
+                        orca_default_options_dict['global']['keyword'].get('dlpno_threshold', '').lower()
+                if not self.args['keyword'].get('dlpno_threshold', True):
                     raise ValueError('Orca DLPNO threshold is not specified. Please specify this variable either in '
                                      'settings.py as default or in the input file as additional options.')
         else:
@@ -599,8 +720,10 @@ end
 
         input_dict = update_input_dict_with_args(args=self.args, input_dict=input_dict)
 
+        input_file = Template(input_template).render(**input_dict)
+        capture_input_options(self, input_file)
         with open(os.path.join(self.local_path, input_filenames[self.job_adapter]), 'w') as f:
-            f.write(Template(input_template).render(**input_dict))
+            f.write(input_file)
 
     def set_files(self) -> None:
         """

@@ -606,6 +606,10 @@ Current ARC family support for CREST:
   oxygen and the transferring water hydrogen). Four atoms have six internal degrees of freedom, so
   a smaller set would leave the reactive core free to relax away from the saddle. These are
   ARC-native families and are always available.
+- ``intra_NO2_ONO_conversion``, constrained on the breaking C--N, forming C--O and retained N--O distances
+  of the carbon ``*1``, nitrogen ``*2`` and migrating oxygen ``*3``. The family yields no heuristics seeds,
+  so CREST reaches it through the backup seeds (the TS guesses of the other adapters), and the three atoms
+  are read from the reaction's RMG family label map.
 
 A reaction runs as one queue job of the local server that ARC tracks like any other job: ARC builds the
 seeds, submits the job, and goes on; the TS conformer jobs of the reaction wait for it. A heuristics sweep

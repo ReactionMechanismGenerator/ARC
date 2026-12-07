@@ -14,6 +14,7 @@ import time
 import unittest
 from unittest.mock import MagicMock, PropertyMock, patch
 
+from arc.job.input_options import job_input_options
 from arc.job.pipe.pipe_coordinator import SUBMIT_FALLBACK_DELAY, PipeCoordinator
 from arc.job.pipe.pipe_run import PipeRun, get_task_attempt_dir
 from arc.job.pipe.pipe_state import (
@@ -71,8 +72,13 @@ def _make_spec(task_id, task_family='conf_opt', engine='mockter', level=None,
 def _make_mock_sched(project_directory, ess_settings=None):
     """Create a mock Scheduler with the attributes PipeCoordinator needs."""
     sched = MagicMock()
+    sched.project = 'pipe_test_project'
     sched.project_directory = project_directory
+    sched.ess_settings = {'orca': ['local'], 'mockter': ['local']}
+    sched.testing = True
     sched.server_job_ids = list()
+    sched.completed_job_records = list()
+    sched.servers = list()
     sched.ess_settings = ess_settings if ess_settings is not None else {'mockter': ['local']}
     spc = ARCSpecies(label='H2O', smiles='O')
     spc.conformers = [None] * 5
@@ -377,7 +383,7 @@ class TestPollPipes(unittest.TestCase):
         """Resubmitted pipe job ID is added to server_job_ids."""
         pipe = self.coord.submit_pipe_run('run_resub', [_make_spec('t_resub')])
 
-        def fake_reconcile():
+        def fake_reconcile(scheduler_job_alive=True):
             pipe._needs_resubmission = True
             return {TaskState.PENDING.value: 1}
 
@@ -385,6 +391,64 @@ class TestPollPipes(unittest.TestCase):
              patch.object(pipe, 'submit_to_scheduler', return_value=('submitted', '77777[]')):
             self.coord.poll_pipes()
         self.assertIn('77777[]', self.coord.sched.server_job_ids)
+
+
+class TestIsSchedulerJobAlive(unittest.TestCase):
+    """Tests for PipeCoordinator._is_scheduler_job_alive()."""
+
+    def test_is_scheduler_job_alive(self):
+        for job_id, queue, submitted_ago, cluster_software, expected in [
+                ('12345[]', None, None, 'pbs', True),
+                (None, ['12345[0]'], None, 'pbs', True),
+                ('4018898[]', ['4018898[2]', '9999'], None, 'pbs', True),
+                ('12345', ['12345_7', '9999'], None, 'slurm', True),
+                ('12345', ['12345', '9999'], None, 'slurm', True),
+                ('12345', ['123456[0]'], None, 'pbs', False),
+                ('12345[]', [], None, 'pbs', False),
+                ('12345[]', [], 10, 'pbs', True),
+                ('4242', [], 3600, 'local', True),
+        ]:
+            with self.subTest(job_id=job_id, queue=queue, submitted_ago=submitted_ago,
+                              cluster_software=cluster_software):
+                pipe = MagicMock(scheduler_job_id=job_id, cluster_software=cluster_software,
+                                 submitted_at=None if submitted_ago is None else time.time() - submitted_ago)
+                self.assertIs(PipeCoordinator._is_scheduler_job_alive(pipe, queue), expected)
+
+
+class TestPollPipesJobGone(unittest.TestCase):
+    """Test that poll_pipes passes server_job_ids to reconcile for orphan detection."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix='pipe_coord_gone_')
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        submit = patch.object(PipeRun, 'submit_to_scheduler', return_value=('submitted', '4242[]'))
+        submit.start()
+        self.addCleanup(submit.stop)
+        self.coord = PipeCoordinator(_make_mock_sched(self.tmpdir))
+
+    def test_poll_with_server_job_ids_cleans_stuck_pipe(self):
+        """A pipe whose scheduler job left the queue has its running and pending tasks ejected to the Scheduler."""
+        pipe = self.coord.submit_pipe_run('run_stuck', [_make_spec('t0'), _make_spec('t1')])
+        pipe.scheduler_job_id = '99999[]'
+        now = time.time()
+        pipe.submitted_at = now - 3600
+        update_task_state(pipe.pipe_root, 't0', new_status=TaskState.CLAIMED,
+                          claimed_by='w', claim_token='tok',
+                          claimed_at=now - 100, lease_expires_at=now - 10)
+        update_task_state(pipe.pipe_root, 't0', new_status=TaskState.RUNNING, started_at=now)
+        self.coord.poll_pipes(server_job_ids=[])
+        self.assertNotIn(pipe.pipe_root, self.coord.active_pipes)
+        self.assertEqual(self.coord.sched.run_job.call_count, 2)
+
+    def test_a_submitted_pipe_is_seen_in_the_queue_of_a_scheduler_with_no_other_job(self):
+        """A pipe submitted by a Scheduler that has no other job is listed in the queue snapshot it takes."""
+        sched = self.coord.sched
+        pipe = self.coord.submit_pipe_run('run_only', [_make_spec('t_only')])
+        pipe.submitted_at = time.time() - 3600
+        with patch('arc.scheduler.check_running_jobs_ids', return_value=['4242[0]']):
+            Scheduler.get_server_job_ids(sched)
+        self.assertEqual(sched.servers, ['local'])
+        self.assertTrue(PipeCoordinator._is_scheduler_job_alive(pipe, sched.server_job_ids))
 
 
 class TestUnsubmittedPipeRun(unittest.TestCase):
@@ -603,6 +667,50 @@ class TestIngestPipeResults(unittest.TestCase):
             self.coord.ingest_pipe_results(pipe)
             mock_ingest.assert_called_once()
 
+    def test_ingest_records_task_cost(self):
+        """A terminal task yields one cost record shaped like Scheduler job records."""
+        task = _make_spec('t_cost', conformer_index=1)
+        pipe = self.coord.submit_pipe_run('run_cost', [task])
+        _complete_task(pipe.pipe_root, 't_cost')
+        with patch('arc.job.pipe.pipe_coordinator.ingest_completed_task'):
+            self.coord.ingest_pipe_results(pipe)
+        self.assertEqual(len(self.sched.completed_job_records), 1)
+        record = self.sched.completed_job_records[0]
+        self.assertEqual(record['job_name'], 'pipe_run_cost/t_cost')
+        self.assertEqual(record['label'], 'H2O')
+        self.assertEqual(record['job_type'], 'conf_opt')
+        self.assertEqual(record['job_adapter'], 'mockter')
+        self.assertEqual(record['server'], 'pipe')
+        self.assertEqual(record['cpu_cores'], 4)
+        self.assertIsNotNone(record['run_time_sec'])
+        self.assertGreaterEqual(record['run_time_sec'], 0.0)
+        self.assertEqual(record['job_status'], TaskState.COMPLETED.value)
+
+    def test_ingest_cost_dedup_on_reingest(self):
+        """Re-ingesting the same pipe run (e.g., after a restart) must not double-count."""
+        task = _make_spec('t_dedup')
+        pipe = self.coord.submit_pipe_run('run_dedup', [task])
+        _complete_task(pipe.pipe_root, 't_dedup')
+        with patch('arc.job.pipe.pipe_coordinator.ingest_completed_task'):
+            self.coord.ingest_pipe_results(pipe)
+            self.coord.ingest_pipe_results(pipe)
+        self.assertEqual(len(self.sched.completed_job_records), 1)
+
+    def test_ingest_cost_skips_non_terminal_and_handles_missing_timing(self):
+        """Non-terminal tasks are not recorded; cancelled tasks are, with a None run time."""
+        now = time.time()
+        pending_task = _make_spec('t_pending')
+        cancelled_task = _make_spec('t_cancelled')
+        pipe = self.coord.submit_pipe_run('run_mixed', [pending_task, cancelled_task])
+        update_task_state(pipe.pipe_root, 't_cancelled', new_status=TaskState.CANCELLED,
+                          ended_at=now)
+        self.coord.ingest_pipe_results(pipe)
+        self.assertEqual(len(self.sched.completed_job_records), 1)
+        record = self.sched.completed_job_records[0]
+        self.assertEqual(record['job_name'], 'pipe_run_mixed/t_cancelled')
+        self.assertIsNone(record['run_time_sec'])
+        self.assertEqual(record['job_status'], TaskState.CANCELLED.value)
+
     def test_ingest_skips_unreadable_state(self):
         """Ingestion continues when a task's state.json is missing."""
         task = _make_spec('t_missing')
@@ -612,6 +720,62 @@ class TestIngestPipeResults(unittest.TestCase):
         # Remove state.json to simulate corruption
         os.remove(os.path.join(pipe.pipe_root, 'tasks', 't_missing', 'state.json'))
         self.coord.ingest_pipe_results(pipe)  # should not raise
+
+    @patch('arc.job.pipe.pipe_coordinator.job_factory')
+    def test_failed_ess_ejects_to_scheduler_troubleshooting_with_parser_summary(self, mock_job_factory):
+        """FAILED_ESS tasks with parser_summary should be troubleshooted immediately, not blindly rerun."""
+        task = _make_spec('t_ess', task_family='species_sp', engine='orca', cores=12, mem=37888)
+        pipe = self.coord.submit_pipe_run('run_ess', [task])
+        now = time.time()
+        update_task_state(pipe.pipe_root, 't_ess', new_status=TaskState.CLAIMED,
+                          claimed_by='w', claim_token='tok',
+                          claimed_at=now, lease_expires_at=now + 300)
+        update_task_state(pipe.pipe_root, 't_ess', new_status=TaskState.RUNNING, started_at=now)
+        update_task_state(pipe.pipe_root, 't_ess', new_status=TaskState.FAILED_ESS,
+                          ended_at=now + 1, failure_class='ess_error')
+        result_path = os.path.join(pipe.pipe_root, 'tasks', 't_ess', 'attempts', '0', 'result.json')
+        os.makedirs(os.path.dirname(result_path), exist_ok=True)
+        with open(result_path, 'w') as f:
+            json.dump({'parser_summary': {'status': 'errored',
+                                          'keywords': ['MDCI', 'Memory', 'max_total_job_memory'],
+                                          'error': 'Orca suggests to increase per cpu core memory to 10218 MB.',
+                                          'line': 'Please increase MaxCore'}}, f)
+
+        fake_job = MagicMock()
+        mock_job_factory.return_value = fake_job
+
+        self.coord.ingest_pipe_results(pipe)
+
+        self.coord.sched.troubleshoot_ess.assert_called_once()
+        self.coord.sched.run_job.assert_not_called()
+        kwargs = self.coord.sched.troubleshoot_ess.call_args.kwargs
+        self.assertEqual(kwargs['label'], 'H2O')
+        self.assertIs(kwargs['job'], fake_job)
+        self.assertEqual(kwargs['conformer'], 0)
+        mock_job_factory.assert_called_once()
+        factory_kwargs = mock_job_factory.call_args.kwargs
+        self.assertEqual(factory_kwargs['cpu_cores'], 12)
+        self.assertAlmostEqual(factory_kwargs['job_memory_gb'], 37.0)
+
+    def test_failed_ess_without_parser_summary_preserves_resources_on_rerun(self):
+        """FAILED_ESS tasks without parser_summary fall back to Scheduler.run_job with original resources."""
+        task = _make_spec('t_ess_fallback', task_family='species_sp', engine='orca', cores=10, mem=20480)
+        pipe = self.coord.submit_pipe_run('run_ess_fallback', [task])
+        now = time.time()
+        update_task_state(pipe.pipe_root, 't_ess_fallback', new_status=TaskState.CLAIMED,
+                          claimed_by='w', claim_token='tok',
+                          claimed_at=now, lease_expires_at=now + 300)
+        update_task_state(pipe.pipe_root, 't_ess_fallback', new_status=TaskState.RUNNING, started_at=now)
+        update_task_state(pipe.pipe_root, 't_ess_fallback', new_status=TaskState.FAILED_ESS,
+                          ended_at=now + 1, failure_class='ess_error')
+
+        self.coord.ingest_pipe_results(pipe)
+
+        self.coord.sched.troubleshoot_ess.assert_not_called()
+        self.coord.sched.run_job.assert_called_once()
+        kwargs = self.coord.sched.run_job.call_args.kwargs
+        self.assertEqual(kwargs['cpu_cores'], 10)
+        self.assertAlmostEqual(kwargs['memory'], 20.0)
 
 
 class TestFinalizeSpeciesLeafTask(unittest.TestCase):
@@ -631,8 +795,8 @@ class TestFinalizeSpeciesLeafTask(unittest.TestCase):
         self.mock_convergence = convergence_patch.start()
         self.addCleanup(convergence_patch.stop)
 
-    def _stage_completed(self, task_id, task_family):
-        """Stage a single-task pipe run, complete it, and give it a canonical output file."""
+    def _stage_completed(self, task_id, task_family, input_options=None):
+        """Stage a single-task pipe run, complete it, and give it a canonical output file and input options."""
         task = _make_spec(task_id, task_family=task_family)
         pipe = self.coord.submit_pipe_run(f'run_{task_id}', [task])
         _complete_task(pipe.pipe_root, task_id)
@@ -642,7 +806,7 @@ class TestFinalizeSpeciesLeafTask(unittest.TestCase):
         with open(output_file, 'w') as f:
             f.write('mock output\n')
         with open(os.path.join(attempt_dir, 'result.json'), 'w') as f:
-            json.dump({'canonical_output_path': output_file}, f)
+            json.dump({'canonical_output_path': output_file, 'input_options': input_options}, f)
         return pipe, output_file
 
     def test_species_sp_is_finalized(self):
@@ -665,6 +829,19 @@ class TestFinalizeSpeciesLeafTask(unittest.TestCase):
         self.assertEqual(kwargs['label'], 'H2O')
         self.assertEqual(kwargs['vibfreqs'], [1500.0, 3000.0])
         self.assertEqual(kwargs['job'].local_path_to_output_file, output_file)
+
+    def test_the_task_input_options_reach_the_scheduler(self):
+        """The options the worker stored in result.json are handed to post_sp_actions and on the freq job view"""
+        pipe, _ = self._stage_completed('t_sp_options', 'species_sp', input_options={'H2O': '#P sp b3lyp/6-31g'})
+        self.coord.ingest_pipe_results(pipe)
+        self.assertEqual(self.sched.post_sp_actions.call_args.kwargs['input_options'], '#P sp b3lyp/6-31g')
+        pipe, _ = self._stage_completed('t_sp_no_options', 'species_sp')
+        self.coord.ingest_pipe_results(pipe)
+        self.assertIsNone(self.sched.post_sp_actions.call_args.kwargs['input_options'])
+        pipe, _ = self._stage_completed('t_freq_options', 'species_freq', input_options={'H2O': '#P freq'})
+        with patch('arc.job.pipe.pipe_coordinator.parser.parse_frequencies', return_value=[1500.0]):
+            self.coord.ingest_pipe_results(pipe)
+        self.assertEqual(job_input_options(self.sched.post_freq_actions.call_args.kwargs['job'], 'H2O'), '#P freq')
 
     def test_other_families_are_not_finalized(self):
         """conf_opt has its own post-ingestion handler and must not be finalized here."""
@@ -750,7 +927,7 @@ class TestPipedFreqArtifacts(unittest.TestCase):
         ingest_patch.start()
         self.addCleanup(ingest_patch.stop)
 
-    def _ingest_freq_task(self, task_id, vibfreqs):
+    def _ingest_freq_task(self, task_id, vibfreqs, input_options=None):
         """Stage, complete and ingest a single species_freq task yielding ``vibfreqs``."""
         task = _make_spec(task_id, task_family='species_freq')
         pipe = self.coord.submit_pipe_run(f'run_{task_id}', [task])
@@ -761,7 +938,7 @@ class TestPipedFreqArtifacts(unittest.TestCase):
         with open(output_file, 'w') as f:
             f.write('mock freq output\n')
         with open(os.path.join(attempt_dir, 'result.json'), 'w') as f:
-            json.dump({'canonical_output_path': output_file}, f)
+            json.dump({'canonical_output_path': output_file, 'input_options': input_options}, f)
         with patch('arc.job.pipe.pipe_coordinator.parser.parse_frequencies', return_value=vibfreqs):
             self.coord.ingest_pipe_results(pipe)
 
@@ -774,6 +951,12 @@ class TestPipedFreqArtifacts(unittest.TestCase):
                         f'Expected the freq output to be copied to {self.freq_out}')
         with open(self.freq_out, 'r') as f:
             self.assertIn('mock freq output', f.read())
+
+    def test_converged_freq_records_the_options_the_task_wrote(self):
+        """The real post_freq_actions records the piped freq job's input options beside its level"""
+        self._ingest_freq_task('t_freq_options', [1500.0, 3000.0, 3700.0],
+                               input_options={'H2O': '#P freq wb97xd/def2tzvp'})
+        self.assertEqual(self.sched.output['H2O']['input_options'], {'freq': '#P freq wb97xd/def2tzvp'})
 
     def test_imaginary_freq_leaves_no_artifacts(self):
         """
@@ -864,6 +1047,152 @@ class TestNextIndexedDir(unittest.TestCase):
             f.write('not a dir')
         result = PipeCoordinator._next_indexed_dir(self.tmpdir, 'pipe_opt')
         self.assertTrue(result.endswith('pipe_opt_1'))
+
+
+def _drive(pipe_root, task_id, final):
+    """Move a PENDING task to ``final`` through the allowed transitions."""
+    now = time.time()
+    if final == TaskState.PENDING:
+        return
+    if final == TaskState.CANCELLED:
+        update_task_state(pipe_root, task_id, new_status=final, ended_at=now)
+        return
+    update_task_state(pipe_root, task_id, new_status=TaskState.CLAIMED, claimed_by='w', claim_token='tok',
+                      claimed_at=now, lease_expires_at=now + 300)
+    if final == TaskState.CLAIMED:
+        return
+    update_task_state(pipe_root, task_id, new_status=TaskState.RUNNING, started_at=now)
+    if final == TaskState.RUNNING:
+        return
+    extra = {'ended_at': now} if final in (TaskState.COMPLETED, TaskState.FAILED_TERMINAL) else {}
+    update_task_state(pipe_root, task_id, new_status=final, **extra)
+
+
+class TestStaleTsTasks(unittest.TestCase):
+    """
+    A TS guess switch must not let tasks created for the abandoned guess be ingested into the
+    species, ejected to the Scheduler or retried, whatever state they are in, while the tasks of
+    other owners in the same run are unaffected.
+    """
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix='pipe_coord_stale_ts_')
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        self.sched = _make_mock_sched(self.tmpdir)
+        self.ts = MagicMock(chosen_ts=0)
+        self.sched.species_dict['tsx'] = self.ts
+        self.coord = PipeCoordinator(self.sched)
+
+    def _scan(self, task_id, label='tsx', stamp=0):
+        spec = _make_spec(task_id, task_family='rotor_scan_1d', species_label=label)
+        spec.ingestion_metadata = {'rotor_index': 0}
+        if stamp is not None:
+            spec.ingestion_metadata['ts_guess'] = stamp
+        return spec
+
+    def _run(self, states):
+        """A run with one stamped tsx task per entry of ``states`` and an unstamped H2O task."""
+        tasks = [self._scan(f'ts_{s.value}', label='tsx') for s in states]
+        tasks.append(self._scan('other_owner', label='H2O', stamp=None))
+        pipe = self.coord.submit_pipe_run('run_stale', tasks)
+        for s in states:
+            _drive(pipe.pipe_root, f'ts_{s.value}', s)
+        return pipe
+
+    def test_stale_completed_and_failed_ess_tasks_are_neither_ingested_nor_ejected(self):
+        pipe = self._run([TaskState.COMPLETED, TaskState.FAILED_ESS])
+        _complete_task(pipe.pipe_root, 'other_owner')
+        self.ts.chosen_ts = 1
+        with patch('arc.job.pipe.pipe_coordinator.ingest_completed_task') as ingest, \
+                patch.object(self.coord, '_eject_to_scheduler') as eject:
+            self.coord.ingest_pipe_results(pipe)
+        self.assertEqual([c.args[2].task_id for c in ingest.call_args_list], ['other_owner'])
+        eject.assert_not_called()
+
+    def test_current_guess_tasks_are_still_ingested_and_ejected(self):
+        pipe = self._run([TaskState.COMPLETED, TaskState.FAILED_ESS])
+        with patch('arc.job.pipe.pipe_coordinator.ingest_completed_task') as ingest, \
+                patch.object(self.coord, '_eject_to_scheduler') as eject:
+            self.coord.ingest_pipe_results(pipe)
+        self.assertEqual(ingest.call_count, 1)
+        self.assertEqual(eject.call_count, 1)
+
+    def test_unstamped_task_is_ingested_after_a_switch(self):
+        pipe = self.coord.submit_pipe_run('run_unstamped', [self._scan('legacy', stamp=None)])
+        _complete_task(pipe.pipe_root, 'legacy')
+        self.ts.chosen_ts = 1
+        with patch('arc.job.pipe.pipe_coordinator.ingest_completed_task') as ingest:
+            self.coord.ingest_pipe_results(pipe)
+        ingest.assert_called_once()
+
+    def test_cancel_handles_every_task_state(self):
+        states = [TaskState.PENDING, TaskState.CLAIMED, TaskState.RUNNING, TaskState.FAILED_RETRYABLE,
+                  TaskState.ORPHANED, TaskState.COMPLETED, TaskState.FAILED_ESS, TaskState.FAILED_TERMINAL]
+        pipe = self._run(states)
+        self.ts.chosen_ts = 1
+        self.coord.cancel_stale_ts_tasks('tsx')
+        got = {s: read_task_state(pipe.pipe_root, f'ts_{s.value}').status for s in states}
+        self.assertEqual(got, {TaskState.PENDING: 'CANCELLED', TaskState.CLAIMED: 'CANCELLED',
+                               TaskState.RUNNING: 'CANCELLED', TaskState.FAILED_RETRYABLE: 'FAILED_TERMINAL',
+                               TaskState.ORPHANED: 'FAILED_TERMINAL', TaskState.COMPLETED: 'COMPLETED',
+                               TaskState.FAILED_ESS: 'FAILED_ESS', TaskState.FAILED_TERMINAL: 'FAILED_TERMINAL'})
+        self.assertEqual(read_task_state(pipe.pipe_root, 'other_owner').status, 'PENDING')
+
+    def test_cancel_leaves_current_guess_tasks_alone(self):
+        pipe = self._run([TaskState.PENDING, TaskState.RUNNING])
+        self.coord.cancel_stale_ts_tasks('tsx')
+        self.assertEqual(read_task_state(pipe.pipe_root, 'ts_PENDING').status, 'PENDING')
+        self.assertEqual(read_task_state(pipe.pipe_root, 'ts_RUNNING').status, 'RUNNING')
+
+    def test_a_cancelled_run_is_not_resubmitted_and_is_forgotten(self):
+        tasks = [self._scan(f'scan{i}') for i in range(2)]
+        pipe = self.coord.submit_pipe_run('run_cancelled', tasks)
+        self.coord._submit_failures.pop(pipe.pipe_root, None)
+        _drive(pipe.pipe_root, 'scan0', TaskState.FAILED_RETRYABLE)
+        _drive(pipe.pipe_root, 'scan1', TaskState.RUNNING)
+        self.ts.chosen_ts = 1
+        self.coord.cancel_stale_ts_tasks('tsx')
+        pipe.reconcile()
+        self.assertEqual(pipe.status, PipeRunState.COMPLETED_PARTIAL)
+        self.assertFalse(pipe.needs_resubmission)
+        with patch.object(self.coord, '_eject_to_scheduler') as eject:
+            self.coord.poll_pipes()
+        eject.assert_not_called()
+        self.assertNotIn(pipe.pipe_root, self.coord.active_pipes)
+
+    def test_cancel_retries_when_the_state_changes_underneath(self):
+        pipe = self._run([TaskState.PENDING])
+        self.ts.chosen_ts = 1
+        real_update = update_task_state
+        calls = []
+
+        def flaky(*args, **kwargs):
+            calls.append(args)
+            if len(calls) == 1:
+                raise ValueError('state changed')
+            return real_update(*args, **kwargs)
+
+        with patch('arc.job.pipe.pipe_coordinator.update_task_state', side_effect=flaky):
+            self.coord.cancel_stale_ts_tasks('tsx')
+        self.assertEqual(read_task_state(pipe.pipe_root, 'ts_PENDING').status, 'CANCELLED')
+        self.assertEqual(len(calls), 2)
+
+    def test_cancel_warns_when_it_gives_up(self):
+        pipe = self._run([TaskState.PENDING])
+        self.ts.chosen_ts = 1
+        with patch('arc.job.pipe.pipe_coordinator.update_task_state', side_effect=ValueError('busy')), \
+                self.assertLogs('arc', level='WARNING') as logs:
+            self.coord.cancel_stale_ts_tasks('tsx')
+        self.assertIn('ts_PENDING', ''.join(logs.output))
+        self.assertEqual(read_task_state(pipe.pipe_root, 'ts_PENDING').status, 'PENDING')
+
+    def test_stale_pending_task_is_not_handed_to_the_scheduler(self):
+        pipe = self._run([TaskState.PENDING])
+        self.ts.chosen_ts = 1
+        self.coord._submit_failures[pipe.pipe_root] = (3, time.time())
+        with patch.object(self.coord, '_eject_to_scheduler', return_value=True) as eject:
+            self.coord._hand_to_scheduler(pipe.pipe_root)
+        self.assertEqual([c.args[1].task_id for c in eject.call_args_list], ['other_owner'])
 
 
 if __name__ == '__main__':

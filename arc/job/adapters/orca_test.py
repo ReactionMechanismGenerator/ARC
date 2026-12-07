@@ -18,10 +18,13 @@ from arc.job.adapters.orca import (MULTIREFERENCE_METHOD_TOKENS,
                                    ORBITALS_DOWNLOAD_JOB_TYPES,
                                    ORBITALS_GUESS_JOB_TYPES,
                                    SYMMETRY_BREAKING_JOB_TYPES,
+                                   ORCA_RI_COSX_KEYWORDS,
                                    OrcaAdapter,
                                    _format_orca_basis,
                                    _format_orca_basis_token,
                                    _format_orca_method,
+                                   _keywords_carry_pno_threshold,
+                                   strip_orca_ri_cosx_keywords,
                                    )
 from arc.level import Level
 from arc.settings.settings import input_filenames, output_filenames
@@ -108,6 +111,34 @@ class TestOrcaAdapter(unittest.TestCase):
         """Test setting the input_file_memory argument"""
         expected_memory = math.ceil(14 * 1024 / 8)
         self.assertEqual(self.job_1.input_file_memory, expected_memory)
+
+    def test_set_input_file_memory_with_configured_core_count(self):
+        """Test ORCA %%maxcore calculation for a configured total memory and cpu count."""
+        original_memory = self.job_1.job_memory_gb
+        original_cpu_cores = self.job_1.cpu_cores
+        self.job_1.job_memory_gb = 250
+        self.job_1.cpu_cores = 22
+        self.job_1.set_input_file_memory()
+        self.assertEqual(self.job_1.input_file_memory, math.ceil(250 * 1024 / 22))
+        self.job_1.job_memory_gb = original_memory
+        self.job_1.cpu_cores = original_cpu_cores
+        self.job_1.set_input_file_memory()
+
+    def test_write_input_file_with_configured_core_count(self):
+        """Test rendering ORCA input for a configured total memory and cpu count."""
+        original_memory = self.job_1.job_memory_gb
+        original_cpu_cores = self.job_1.cpu_cores
+        self.job_1.job_memory_gb = 250
+        self.job_1.cpu_cores = 22
+        self.job_1.set_input_file_memory()
+        self.job_1.write_input_file()
+        with open(os.path.join(self.job_1.local_path, input_filenames[self.job_1.job_adapter]), 'r') as f:
+            content = f.read()
+        self.assertIn('%maxcore 11637', content)
+        self.assertIn('%pal nprocs 22 end', content)
+        self.job_1.job_memory_gb = original_memory
+        self.job_1.cpu_cores = original_cpu_cores
+        self.job_1.set_input_file_memory()
 
     def test_write_input_file(self):
         """Test writing Orca input files"""
@@ -238,6 +269,76 @@ end
                                             xyz='O 0.0 0.0 0.0')],
                         testing=True,
                         )
+
+    def _write_dlpno_sp_bang_line(self, project: str, args: dict | None = None) -> str:
+        """Write a DLPNO sp input with the given level args and return its keyword (!) line."""
+        job = OrcaAdapter(execution_type='queue',
+                          job_type='sp',
+                          level=Level(method='DLPNO-CCSD(T)', basis='def2-tzvp', auxiliary_basis='def2-tzvp/c',
+                                      args=args),
+                          project=project,
+                          project_directory=os.path.join(self.scratch_dir, 'test_OrcaAdapter'),
+                          species=[ARCSpecies(label='O_atom', smiles='[O]', xyz='O 0.0 0.0 0.0')],
+                          testing=True,
+                          )
+        job.write_input_file()
+        with open(os.path.join(job.local_path, input_filenames[job.job_adapter]), 'r') as f:
+            return f.read().splitlines()[0].lower().lstrip('!')
+
+    def test_input_options_state_the_keyword_lines_and_blocks_as_written(self):
+        """The recorded options are the deck's ! lines and % blocks, without coordinates, %maxcore and %pal"""
+        for project, args, threshold in (('test_options_default', None, 'normalpno'),
+                                         ('test_options_tight', {'keyword': {'general': 'TightPNO'}}, 'tightpno')):
+            with self.subTest(project=project):
+                job = OrcaAdapter(execution_type='queue',
+                                  job_type='sp',
+                                  level=Level(method='DLPNO-CCSD(T)', basis='def2-tzvp',
+                                              auxiliary_basis='def2-tzvp/c', args=args),
+                                  project=project,
+                                  project_directory=os.path.join(self.scratch_dir, 'test_OrcaAdapter'),
+                                  species=[ARCSpecies(label='O_atom', smiles='[O]', xyz='O 0.0 0.0 0.0')],
+                                  testing=True,
+                                  )
+                options = job.input_options['O_atom']
+                lines = options.splitlines()
+                self.assertTrue(lines[0].startswith('!'))
+                self.assertEqual(sum(token.endswith('pno') for token in lines[0].lower().split()), 1)
+                self.assertIn(threshold, lines[0].lower().split())
+                self.assertEqual(lines[1:], ['!sp', '%scf', 'MaxIter 999', 'end'])
+                with open(os.path.join(job.local_path, input_filenames[job.job_adapter]), 'r') as f:
+                    deck = [line.strip() for line in f.read().splitlines()]
+                self.assertEqual(lines[0], deck[0])
+                self.assertNotIn('%maxcore', options)
+                self.assertNotIn('%pal', options)
+                self.assertNotIn('* xyz', options)
+
+    def test_dlpno_default_threshold_added_when_user_gives_none(self):
+        """The default PNO threshold is added when no keyword carries one."""
+        tokens = self._write_dlpno_sp_bang_line('test_pno_default', {'keyword': {'general': 'tightscf'}}).split()
+        self.assertEqual(tokens.count('normalpno'), 1)
+        self.assertNotIn('tightpno', tokens)
+
+    def test_dlpno_user_threshold_not_duplicated(self):
+        """A user's PNO threshold in any keyword entry suppresses the default one."""
+        for project, args in [('test_pno_general', {'keyword': {'general': 'TightSCF TightPNO'}}),
+                              ('test_pno_other_key', {'keyword': {'dlpno_threshold': 'LoosePNO'}}),
+                              ('test_pno_other_name', {'keyword': {'accuracy': 'tightpno'}})]:
+            tokens = self._write_dlpno_sp_bang_line(project, args).split()
+            self.assertNotIn('normalpno', tokens)
+            self.assertEqual(sum(token.endswith('pno') for token in tokens), 1)
+
+    def test_dlpno_threshold_detection_ignores_punctuation_and_non_string_entries(self):
+        """A '!'-prefixed threshold counts, an explicit dlpno_threshold value is kept, other entries are skipped."""
+        tokens = self._write_dlpno_sp_bang_line('test_pno_bang', {'keyword': {'general': '!TightPNO tightscf'}}).split()
+        self.assertNotIn('normalpno', tokens)
+        tokens = self._write_dlpno_sp_bang_line('test_pno_explicit',
+                                                {'keyword': {'dlpno_threshold': 'MyPNO'}}).split()
+        self.assertIn('mypno', tokens)
+        self.assertNotIn('normalpno', tokens)
+        self.assertTrue(_keywords_carry_pno_threshold({'use_num_freq': True, 'n': 3, 'none': None,
+                                                       'general': 'LoosePNO'}))
+        self.assertFalse(_keywords_carry_pno_threshold({'use_num_freq': True, 'general': 'tightscf'}))
+        self.assertFalse(_keywords_carry_pno_threshold('tightpno'))
 
     def test_format_orca_method(self):
         """Test ORCA method formatting helper."""
@@ -1336,6 +1437,83 @@ end
         self.assertEqual(points, gaussian_steps + 1)
         self.assertAlmostEqual(end - start, gaussian_steps * gaussian_step, places=6)
         self.assertAlmostEqual((end - start) / (points - 1), gaussian_step, places=6)
+
+
+class TestStripOrcaRiCosxKeywords(unittest.TestCase):
+    """
+    Tests for strip_orca_ri_cosx_keywords().
+    """
+
+    def test_every_keyword_in_the_set_is_removed_whatever_its_case(self):
+        """Test that each keyword in ORCA_RI_COSX_KEYWORDS is removed in lower, upper and mixed case"""
+        for keyword in sorted(ORCA_RI_COSX_KEYWORDS):
+            for variant in (keyword, keyword.upper(), keyword.title()):
+                args, removed, blocks = strip_orca_ri_cosx_keywords({'keyword': {'any_key': variant},
+                                                                     'block': dict()})
+                self.assertEqual(args, {'keyword': dict(), 'block': dict()})
+                self.assertEqual(removed, [variant])
+                self.assertEqual(blocks, list())
+
+    def test_the_set_holds_the_ri_and_cosx_keywords_removed(self):
+        """Test that the set holds the keywords that select RI, RI-J, RIJONX, RIJCOSX or RI-JK, and the NoCOSX ones"""
+        self.assertEqual(ORCA_RI_COSX_KEYWORDS,
+                         {'ri', 'ri-j', 'splitrij', 'split-ri-j', 'rijonx', 'rijdx', 'rijcosx', 'rijk', 'ri-jk',
+                          'nocosx', 'norijcosx'})
+
+    def test_other_keywords_are_kept_in_a_multi_keyword_value(self):
+        """Test that only the matching tokens of a value holding several keywords are removed"""
+        args, removed, blocks = strip_orca_ri_cosx_keywords({'keyword': {'general': 'TightPNO RIJCOSX DEFGRID3 uno'}})
+        self.assertEqual(args, {'keyword': {'general': 'TightPNO DEFGRID3 uno'}})
+        self.assertEqual(removed, ['RIJCOSX'])
+        self.assertEqual(blocks, list())
+
+    def test_similar_keywords_are_not_matched(self):
+        """Test that keywords which merely contain or resemble an RI/COSX keyword are kept"""
+        keywords = {'a': 'NoRI', 'b': 'RI-MP2', 'c': 'DLPNO-CCSD(T)', 'd': 'def2/J', 'e': 'NoSplitRIJ', 'f': 'COSX'}
+        args, removed, blocks = strip_orca_ri_cosx_keywords({'keyword': dict(keywords)})
+        self.assertEqual(args['keyword'], keywords)
+        self.assertEqual(removed, list())
+        self.assertEqual(blocks, list())
+
+    def test_the_input_args_are_not_modified(self):
+        """Test that the returned args are a new object and the input args keep their keywords"""
+        original = {'keyword': {'rijcosx': 'RIJCOSX', 'grid': 'DEFGRID3'}, 'block': {'bang': '! RIJK\n! TightSCF'}}
+        args, removed, blocks = strip_orca_ri_cosx_keywords(original)
+        self.assertEqual(original, {'keyword': {'rijcosx': 'RIJCOSX', 'grid': 'DEFGRID3'},
+                                    'block': {'bang': '! RIJK\n! TightSCF'}})
+        self.assertEqual(args, {'keyword': {'grid': 'DEFGRID3'}, 'block': {'bang': '! TightSCF'}})
+        self.assertIsNot(args['keyword'], original['keyword'])
+        self.assertIsNot(args['block'], original['block'])
+        self.assertEqual(removed, ['RIJCOSX', 'RIJK'])
+
+    def test_args_without_keywords_or_blocks_pass_through(self):
+        """Test that args lacking a keyword or a block dictionary are returned unchanged"""
+        for original in (dict(), {'block': {'scf': '%scf\nend'}}, {'keyword': None, 'block': None}):
+            args, removed, blocks = strip_orca_ri_cosx_keywords(original)
+            self.assertEqual(args, original)
+            self.assertEqual(removed, list())
+            self.assertEqual(blocks, list())
+
+    def test_bang_lines_of_blocks_lose_only_the_ri_cosx_tokens(self):
+        """Test that ! lines in block values are stripped token by token, and a line left empty is removed"""
+        block = {'cpcm': '\n!CPCM(water)\n', 'ri': '! RIJCOSX', 'mixed': '  !TightSCF NoCOSX uno\n%scf\n  maxiter 5\nend'}
+        args, removed, blocks = strip_orca_ri_cosx_keywords({'keyword': dict(), 'block': block})
+        self.assertEqual(args['block'], {'cpcm': '\n!CPCM(water)\n', 'ri': '',
+                                         'mixed': '  !TightSCF uno\n%scf\n  maxiter 5\nend'})
+        self.assertEqual(removed, ['RIJCOSX', 'NoCOSX'])
+        self.assertEqual(blocks, list())
+
+    def test_an_ri_switch_in_a_percent_block_is_reported_and_left_in_place(self):
+        """Test that a line selecting RI within a % block is not rewritten, and the key of its block is reported"""
+        block = {'method': '%method\n  RI on\nend',
+                 'inline': '%method RI true end',
+                 'cosx': '%method\n  RIJCOSX\nend',
+                 'off': '%method\n  RI off\nend',
+                 'scf': '%scf\n  maxiter 5\nend'}
+        args, removed, blocks = strip_orca_ri_cosx_keywords({'keyword': dict(), 'block': block})
+        self.assertEqual(args['block'], block)
+        self.assertEqual(removed, list())
+        self.assertEqual(blocks, ['method', 'inline', 'cosx'])
 
 
 if __name__ == '__main__':
