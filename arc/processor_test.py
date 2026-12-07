@@ -9,6 +9,7 @@ import os
 import shutil
 import tempfile
 import unittest
+import unittest.mock
 
 import arc.processor as processor
 from arc.checks.common import TS_IRC_FAILED_MARKER
@@ -135,6 +136,62 @@ class TestProcessor(unittest.TestCase):
                                           reactions=[rxn], output_dict=output_dict, compute_thermo=False,
                                           compare_to_rmg=False)
         self.assertTrue(any('Could not remove the stale kinetics library' in line for line in logs.output))
+
+    def run_compare_thermo(self, stderr: list, rmg_species: list, species: ARCSpecies) -> list:
+        """Run compare_thermo() with a mocked RMG script and return the captured arc log lines"""
+        output_directory = tempfile.mkdtemp(prefix='arc_test_compare_thermo_')
+        self.addCleanup(shutil.rmtree, output_directory, ignore_errors=True)
+        with unittest.mock.patch.object(processor, 'execute_command', return_value=([], stderr)), \
+                unittest.mock.patch.object(processor, 'read_yaml_file', return_value=rmg_species), \
+                unittest.mock.patch.object(processor.plotter, 'draw_thermo_parity_plots'), \
+                self.assertLogs('arc', level='DEBUG') as logs:
+            processor.compare_thermo(species_for_thermo_lib=[species], output_directory=output_directory)
+        return logs.output
+
+    def test_compare_thermo_ignores_rmg_log_lines_on_stderr(self):
+        """RMG's normal INFO/WARNING stderr output is not logged as an error when the thermo was computed"""
+        stderr = ['INFO:root:Loading thermodynamics library from primaryThermoLibrary.py ...',
+                  'WARNING:root:Setting a default value for tolerance.',
+                  '']
+        ch4 = ARCSpecies(label='CH4', smiles='C')
+        output = self.run_compare_thermo(stderr=stderr,
+                                         rmg_species=[{'label': 'CH4', 'h298': -17.9, 's298': 44.5, 'comment': 'GAV'}],
+                                         species=ch4)
+        self.assertEqual([line for line in output if line.startswith('ERROR')], [])
+        self.assertIn('INFO:root:Loading thermodynamics library', '\n'.join(output))
+        self.assertAlmostEqual(ch4.rmg_thermo.H298, -17.9)
+
+    def test_compare_thermo_reports_a_traceback_on_stderr(self):
+        """A traceback on stderr is logged as an error even though the thermo was computed"""
+        stderr = ['INFO:root:Loading thermodynamics library ...',
+                  'Traceback (most recent call last):',
+                  'RuntimeError: RMG database failed to load']
+        output = self.run_compare_thermo(stderr=stderr, rmg_species=[{'label': 'CH4', 'h298': 1.0, 's298': 2.0}],
+                                         species=ARCSpecies(label='CH4', smiles='C'))
+        errors = [line for line in output if line.startswith('ERROR')]
+        self.assertEqual(len(errors), 1)
+        self.assertIn('Error while running RMG thermo script', errors[0])
+        self.assertIn('RuntimeError: RMG database failed to load', errors[0])
+
+    def test_compare_thermo_reports_an_unpopulated_deliverable(self):
+        """Log-only stderr with no species holding h298 and s298 is logged as an error"""
+        stderr = ['INFO:root:Loading thermodynamics library ...',
+                  'WARNING:root:Setting a default value for tolerance.']
+        output = self.run_compare_thermo(stderr=stderr, rmg_species=[{'label': 'CH4', 'adjlist': 'x'}],
+                                         species=ARCSpecies(label='CH4', smiles='C'))
+        errors = [line for line in output if line.startswith('ERROR')]
+        self.assertEqual(len(errors), 1)
+        self.assertIn('Error while running RMG thermo script', errors[0])
+
+    def test_compare_thermo_without_species_does_not_run_rmg(self):
+        """With no species to compare the RMG script is not run"""
+        output_directory = tempfile.mkdtemp(prefix='arc_test_compare_thermo_empty_')
+        self.addCleanup(shutil.rmtree, output_directory, ignore_errors=True)
+        with unittest.mock.patch.object(processor, 'execute_command') as execute_mock:
+            processor.compare_thermo(species_for_thermo_lib=[], output_directory=output_directory)
+        execute_mock.assert_not_called()
+        self.assertFalse(os.path.exists(os.path.join(output_directory, 'RMG_thermo.yml')))
+
 
 if __name__ == '__main__':
     unittest.main(testRunner=unittest.TextTestRunner(verbosity=2))
