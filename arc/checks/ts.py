@@ -26,6 +26,7 @@ from arc.common import (ARC_PATH,
                         sum_list_entries,
                         )
 from arc.imports import settings
+from arc.job.trsh import determine_ess_status
 from arc.species.converter import check_isomorphism, check_xyz_dict, kabsch, xyz_from_data, xyz_to_dmat
 from arc.species.perceive import perceive_molecule_from_xyz
 from arc.statmech.factory import statmech_factory
@@ -588,8 +589,9 @@ def check_irc_species_and_rxn(xyz_1: dict,
         irc_log_paths (list[str], optional): The IRC logs, in the order of the endpoints. Their starting geometries
                                              must be the TS geometry for a TS atom map to be recorded.
         endpoint_log_paths (list[str], optional): The optimization logs of the two endpoint species, in the order of
-                                                  ``xyz_1`` and ``xyz_2``, which must start from the last geometry of
-                                                  the IRC log of the same index and end at ``xyz_1`` and ``xyz_2``.
+                                                  ``xyz_1`` and ``xyz_2``, which must start from the geometry
+                                                  their endpoint was created from (see ``get_irc_endpoint_start_xyz``)
+                                                  and end at ``xyz_1`` and ``xyz_2``.
 
     When the isomorphism comparison establishes the verdict, ``rxn.ts_species.irc_participant_mapping`` records which
     atoms of each endpoint geometry belong to which participant species (see ``_get_irc_participant_mapping``);
@@ -1385,19 +1387,47 @@ def get_irc_start_geometry_reason(ts_xyz: dict,
     return None
 
 
+def get_irc_endpoint_start_xyz(irc_log_path: str,
+                               ended_normally: bool | None = None,
+                               ) -> dict | None:
+    """
+    Get the geometry ARC starts the optimization of an IRC endpoint from, for an IRC log.
+
+    An IRC that ended normally gives the last geometry of its log. An IRC that did not end normally, and which ARC
+    accepts for its converged path (see ``irc_ended_usably()``), gives its last converged IRC point, which differs
+    from the last geometry of its log, the predictor step that follows that point.
+
+    Args:
+        irc_log_path (str): The path to the IRC log.
+        ended_normally (bool, optional): Whether the ESS reports that the IRC job ended normally. By default,
+                                         it is determined from the log.
+
+    Returns:
+        dict | None: The geometry, or ``None`` when the log has none.
+    """
+    if ended_normally is None:
+        ended_normally = determine_ess_status(output_path=irc_log_path, species_label='', job_type='irc')[0] == 'done'
+    if ended_normally:
+        return parser.parse_geometry(log_file_path=irc_log_path)
+    irc_points = parser.parse_irc_path(log_file_path=irc_log_path)
+    return irc_points[-1]['xyz'] if irc_points else None
+
+
 def get_irc_endpoint_chain_reason(endpoint_xyzs: dict[int, dict],
                                   endpoint_log_paths: list[str] | None,
                                   irc_log_paths: list[str] | None,
                                   ) -> str | None:
     """
     Verify, from the logs, that each IRC endpoint geometry follows from the IRC log of the same index, which is what
-    keeps endpoint atom ``i`` the atom ``i`` that the IRC started from. ARC optimizes the geometry parsed from the
-    last point of an IRC log (the IRC log of index ``k`` is the one whose geometry the species of endpoint ``k + 1``
-    was created from) and passes the final geometry of that optimization to the IRC check.
+    keeps endpoint atom ``i`` the atom ``i`` that the IRC started from. ARC optimizes the geometry it takes from an
+    IRC log (the IRC log of index ``k`` is the one whose geometry the species of endpoint ``k + 1`` was created from)
+    and passes the final geometry of that optimization to the IRC check.
 
-    For each endpoint the optimization log's first geometry (``parse_irc_start_geometry``) must be congruent with
-    the last geometry of the IRC log (``are_geometries_congruent``), and the endpoint geometry must be the final
-    geometry of the optimization log, exactly.
+    For each endpoint the optimization log's first geometry (``parse_irc_start_geometry``) must be congruent
+    (``are_geometries_congruent``) with the geometry ARC started the endpoint from, which is the last geometry of an
+    IRC log that ended normally and the last converged IRC point of one that did not
+    (``get_irc_endpoint_start_xyz``), and the endpoint geometry must be the final geometry of the optimization log,
+    exactly.
 
     Args:
         endpoint_xyzs (dict[int, dict]): The two IRC endpoint geometries, keyed ``1`` and ``2``.
@@ -1418,7 +1448,7 @@ def get_irc_endpoint_chain_reason(endpoint_xyzs: dict[int, dict],
             final_xyz = parser.parse_geometry(log_file_path=endpoint_log_paths[k]) if paths_exist else None
             opt_start_xyz = parser.parse_irc_start_geometry(log_file_path=endpoint_log_paths[k]) \
                 if paths_exist else None
-            irc_last_xyz = parser.parse_geometry(log_file_path=irc_log_paths[k]) if paths_exist else None
+            irc_last_xyz = get_irc_endpoint_start_xyz(irc_log_paths[k]) if paths_exist else None
         except Exception as e:
             logger.warning(f'Could not read the geometries of the logs of IRC endpoint {k + 1}, '
                            f'got:\n{e.__class__.__name__}: {e}')
@@ -1434,8 +1464,8 @@ def get_irc_endpoint_chain_reason(endpoint_xyzs: dict[int, dict],
                            f'so no TS atom map is recorded.')
             return 'irc_endpoint_geometry_differs'
         if not are_geometries_congruent(irc_last_xyz, opt_start_xyz):
-            logger.warning(f'The optimization of IRC endpoint {k + 1} did not start from the last geometry of its '
-                           f'IRC log, so no TS atom map is recorded.')
+            logger.warning(f'The optimization of IRC endpoint {k + 1} did not start from the geometry '
+                           f'its endpoint was created from, so no TS atom map is recorded.')
             return 'irc_endpoint_geometry_differs'
     return None
 

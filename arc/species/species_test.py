@@ -1095,6 +1095,30 @@ H      -1.67091600   -1.35164600   -0.93286400"""
         species_dict['ts_checks'] = {'IRC': None}
         self.assertEqual(ARCSpecies(species_dict=species_dict).ts_checks['warnings'], '')
 
+    def test_restoring_a_ts_keeps_its_irc_and_nmd_records(self):
+        """Test that restoring a TS whose verdicts are all None keeps its IRC and NMD records, while a reset clears them"""
+        ts = ARCSpecies(label='TS0', is_ts=True, xyz=self.spc2.get_xyz(), multiplicity=2)
+        nmd_record = {'mode_index': 0, 'forced': False}
+        irc_participant_mapping = {'reactants': {'endpoint_label': 'IRC_TS0_1', 'participants': list()},
+                                   'products': {'endpoint_label': 'IRC_TS0_2', 'participants': list()},
+                                   'sides_distinguishable': True, 'atom_order_matches_ts': True}
+        ts_atom_map = {'ts_label': 'TS0', 'reactants': [0, 1], 'products': [1, 0]}
+        ts.nmd_record = nmd_record
+        ts.irc_participant_mapping = irc_participant_mapping
+        ts.ts_atom_map = ts_atom_map
+        ts.ts_atom_map_unavailable_reason = 'irc_not_passed'
+        restored = ARCSpecies(species_dict=ts.as_dict())
+        self.assertTrue(all(value is None for key, value in restored.ts_checks.items() if key != 'warnings'))
+        self.assertEqual(restored.nmd_record, nmd_record)
+        self.assertEqual(restored.irc_participant_mapping, irc_participant_mapping)
+        self.assertEqual(restored.ts_atom_map, ts_atom_map)
+        self.assertEqual(restored.ts_atom_map_unavailable_reason, 'irc_not_passed')
+        restored.populate_ts_checks()
+        self.assertEqual(restored.nmd_record, dict())
+        self.assertIsNone(restored.irc_participant_mapping)
+        self.assertIsNone(restored.ts_atom_map)
+        self.assertIsNone(restored.ts_atom_map_unavailable_reason)
+
     def test_from_dict(self):
         """Test Species.from_dict()"""
         species_dict = self.spc2.as_dict()

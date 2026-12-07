@@ -25,6 +25,7 @@ from typing import Callable
 
 from jsonschema import Draft202012Validator
 
+from arc.checks.common import get_ts_validation_caution
 from arc.common import ARC_PATH, get_logger, read_yaml_file, save_yaml_file
 from arc.exceptions import (AtomTypeError,
                             ConverterError,
@@ -159,6 +160,8 @@ def upgrade_document(document: dict,
     ``not_recorded``. The keys schema 1.3 removed (``rmg_database.quantum_corrections_path``,
     ``rmg_database.matches_arc_rmg_db_path`` and the IRC participant sides' ``endpoint``) are deleted. Values held
     only by ESS logs, and value sources and TS adapter failures ``restart.yml`` does not record, are ``null``.
+    A reaction that holds a rate gets the ``ts_validation_caution`` the current writer states for its TS, which no 1.3
+    writer stated.
 
     Args:
         document (dict): The 1.3 ``output.yml`` content. It is changed in place.
@@ -196,8 +199,10 @@ def upgrade_document(document: dict,
         else:
             record['is_cyclic'] = _get_is_cyclic(types.SimpleNamespace(mol=held_graphs[spc.label]))
         _add_rotor_keys(record, spc, multiple_bonds)
+    irc_requested = (restart.get('job_types') or dict()).get('irc', True)
     for record in document['reactions']:
-        _add_reaction_keys(record, reactions[record['label']], species_dicts, held_graphs, shape)
+        _add_reaction_keys(record, reactions[record['label']], species_dicts, held_graphs, shape,
+                           irc_requested=irc_requested, output_dict=output_dict)
     _upgrade_header(document, shape)
     document['schema_version'] = TARGET_SCHEMA_VERSION
     document['upgraded_from'] = SOURCE_SCHEMA_VERSION
@@ -555,6 +560,8 @@ def _add_reaction_keys(record: dict,
                        species_dicts: dict,
                        held_graphs: dict,
                        shape: int,
+                       irc_requested: bool = True,
+                       output_dict: dict | None = None,
                        ) -> None:
     """
     Add the reaction keys a record lacks, and null the atom maps its writer stated without the 1.4 guarantees.
@@ -564,6 +571,9 @@ def _add_reaction_keys(record: dict,
     The family record is the one ``restart.yml`` holds, as ARC restores it, and ``null`` when it holds no family.
     ``identity_reaction`` is ``null`` unless ``restart.yml`` holds the graph of every participant.
     ``ts_adapter_failures`` is ``null`` unless the restart dictionary of the reaction's TS records them.
+    ``ts_validation_caution`` is added, as the writer states it, to a record that holds a rate, from the TS's
+    ``ts_checks``, whether IRC jobs were requested and the Scheduler output dictionary ``restart.yml`` holds;
+    no 1.3 writer stated it.
     """
     reactants, products = rxn.get_reactants_and_products(return_copies=False)
     record.setdefault('reactant_species_labels', _get_species_labels(reactants))
@@ -577,6 +587,10 @@ def _add_reaction_keys(record: dict,
     ts_dict = species_dicts.get(rxn.ts_label) or dict()
     record.setdefault('ts_adapter_failures',
                       _get_ts_adapter_failures(rxn) if 'ts_adapter_failures' in ts_dict else None)
+    if record.get('kinetics') is not None and 'ts_validation_caution' not in record:
+        caution = get_ts_validation_caution(rxn.ts_species, irc_requested=irc_requested, output_dict=output_dict)
+        if caution is not None:
+            record['ts_validation_caution'] = caution
     if shape < COMPOSITE_STEP_ROUTES:
         for key in ('reactant_species_labels', 'product_species_labels'):
             if record[key] == list():

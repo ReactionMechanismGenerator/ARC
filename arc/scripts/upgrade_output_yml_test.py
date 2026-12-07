@@ -12,6 +12,7 @@ import stat
 import tempfile
 import unittest
 import unittest.mock
+from typing import Callable
 
 from arc.common import ARC_TESTING_PATH, read_yaml_file, save_yaml_file
 from arc.output import EnergyCorrections, _compute_cost_metrics, _resonance_multiple_bonds_once, _spc_to_dict
@@ -47,6 +48,10 @@ N2H4_ZWITTERION = """1 N u0 p2 c-1 {2,S} {4,S}
 5 H u0 p0 c0 {2,S}
 6 H u0 p0 c0 {2,S}
 """
+KINETICS = {'A': (1.2e5, 'cm^3/(mol*s)'), 'n': 2.1, 'Ea': (12.3, 'kJ/mol'), 'Tmin': (300.0, 'K'),
+            'Tmax': (3000.0, 'K'), 'dA': 1.48, 'dn': 0.05, 'dEa': 0.29, 'dEa_units': 'kJ/mol', 'n_data_points': 50,
+            'tunneling': 'Eckart', 'atom_corrections_applied': True, 'comment': 'Fitted to 50 data points',
+            'ts_validation': None}
 RECORDED_COST_METRICS = {'wall_time_hrs': 5.5, 'total_job_count': 3, 'total_execution_time_hrs': 2.0,
                          'total_core_hours': 16.0, 'jobs_missing_time': 0, 'jobs_missing_cores': 0,
                          'per_ess': {'gaussian': {'job_count': 3, 'execution_time_hrs': 2.0, 'core_hours': 16.0,
@@ -83,21 +88,35 @@ def restart_with_coarse_opt(project_directory: str) -> dict:
     return restart
 
 
-def writer_document() -> dict:
-    """The document the current writer produces for the fixtures' restart dictionary, with their header values."""
+def writer_document(change_restart: Callable[[dict], None] | None = None,
+                    kinetics: dict | None = None,
+                    irc_requested: bool = True,
+                    ) -> dict:
+    """
+    The document the current writer produces for the fixtures' restart dictionary, with their header values.
+
+    Args:
+        change_restart (Callable, optional): Changes the restart dictionary in place before the writer reads it.
+        kinetics (dict, optional): The kinetics of every reaction.
+        irc_requested (bool, optional): Whether the run requested IRC jobs.
+    """
     project_directory = tempfile.mkdtemp()
     try:
         restart = restart_with_coarse_opt(project_directory)
+        if change_restart is not None:
+            change_restart(restart)
         species = [ARCSpecies(species_dict=entry) for entry in restart['species']]
         species_dict = {spc.label: spc for spc in species}
         reactions = [ARCReaction(reaction_dict=entry, species_list=species) for entry in restart['reactions']]
         for rxn in reactions:
+            rxn.kinetics = copy.deepcopy(kinetics)
             if rxn.ts_label in species_dict:
                 rxn.ts_species = species_dict[rxn.ts_label]
         document = build_output_document(project_directory=project_directory, species_dict=species_dict,
                                          output_dict=restart['output'], reactions=reactions,
                                          corrections=EnergyCorrections(aec={}, bac={}, aec_key=None, bac_key=None),
-                                         rotors_requested=restart['job_types']['rotors'])
+                                         rotors_requested=restart['job_types']['rotors'],
+                                         irc_requested=irc_requested)
     finally:
         shutil.rmtree(project_directory, ignore_errors=True)
     document.update(FIXTURE_HEADER)
@@ -181,6 +200,12 @@ class TestUpgradeOutputYml(unittest.TestCase):
                 entry.pop(key, None)
             else:
                 entry[key] = value
+        return restart
+
+    def restart_after(self, change_restart: Callable[[dict], None]) -> dict:
+        """A copy of the restart dictionary, changed in place by ``change_restart``."""
+        restart = copy.deepcopy(self.restart)
+        change_restart(restart)
         return restart
 
     def expected_upgrade(self, shape: int) -> dict:
@@ -417,6 +442,76 @@ class TestUpgradeOutputYml(unittest.TestCase):
         restart['reactions'][0]['ts_label'] = 'TS0'
         upgraded = self.upgrade(self.make_project(load_document(0), restart))
         self.assertIsNone(upgraded['reactions'][0]['ts_adapter_failures'])
+
+    @staticmethod
+    def with_ts_checks(ts_checks: dict) -> Callable[[dict], None]:
+        """A change of the restart dictionary that gives the reaction its TS, with the given ``ts_checks``, and IRC."""
+        def change_restart(restart: dict) -> None:
+            restart['reactions'][0]['ts_label'] = 'TS0'
+            restart['job_types']['irc'] = True
+            next(entry for entry in restart['species'] if entry['label'] == 'TS0')['ts_checks'] = ts_checks
+        return change_restart
+
+    def document_of_the_1_3_writer(self, written: dict) -> dict:
+        """The 1.4 writer's document without the 1.4 keys and the ts_validation_caution no 1.3 writer stated."""
+        document = copy.deepcopy(written)
+        document['schema_version'] = '1.3'
+        document.pop('upgraded_from', None)
+        for record in document['species'] + document['transition_states']:
+            record.pop('is_cyclic', None)
+            record.pop('internal_rotors', None)
+            for key in ('torsions', 'rejected_torsions', 'unresolved_torsions'):
+                for torsion in (record.get('statmech') or dict()).get(key) or list():
+                    torsion.pop('delocalised', None)
+        for record in document['reactions']:
+            record.pop('ts_validation_caution', None)
+        return document
+
+    def test_an_unconfirmed_ts_gets_the_ts_validation_caution_the_writer_states(self):
+        """Test that a kept rate whose TS has no IRC verdict gets the caution, as in the writer's document"""
+        unconfirmed = {'E0': True, 'e_elect': True, 'IRC': None, 'freq': True, 'NMD': True, 'warnings': ''}
+        written = writer_document(self.with_ts_checks(unconfirmed), kinetics=KINETICS)
+        caution = written['reactions'][0]['ts_validation_caution']
+        self.assertTrue(caution.startswith('IRC NOT CONFIRMED (IRC not completed)'))
+        project_directory = self.make_project(self.document_of_the_1_3_writer(written),
+                                              restart=self.restart_after(self.with_ts_checks(unconfirmed)))
+        upgraded = self.upgrade(project_directory)
+        self.assertEqual(upgraded['reactions'][0]['ts_validation_caution'], caution)
+        expected = copy.deepcopy(written)
+        expected['upgraded_from'] = '1.3'
+        self.assertEqual(upgraded, expected)
+
+    def test_a_confirmed_ts_gets_no_ts_validation_caution(self):
+        """Test that a kept rate whose TS passed its IRC gets none, as the writer states none"""
+        confirmed = {'E0': True, 'e_elect': True, 'IRC': True, 'freq': True, 'NMD': True, 'warnings': ''}
+        written = writer_document(self.with_ts_checks(confirmed), kinetics=KINETICS)
+        self.assertNotIn('ts_validation_caution', written['reactions'][0])
+        project_directory = self.make_project(self.document_of_the_1_3_writer(written),
+                                              restart=self.restart_after(self.with_ts_checks(confirmed)))
+        upgraded = self.upgrade(project_directory)
+        self.assertNotIn('ts_validation_caution', upgraded['reactions'][0])
+        expected = copy.deepcopy(written)
+        expected['upgraded_from'] = '1.3'
+        self.assertEqual(upgraded, expected)
+
+    def test_a_reaction_without_a_rate_or_without_a_requested_irc_gets_no_ts_validation_caution(self):
+        """Test that no caution is stated for a reaction without kinetics, or when the run requested no IRC"""
+        unconfirmed = {'E0': True, 'e_elect': True, 'IRC': None, 'freq': True, 'NMD': True, 'warnings': ''}
+        no_rate = writer_document(self.with_ts_checks(unconfirmed), kinetics=None)
+        self.assertNotIn('ts_validation_caution', no_rate['reactions'][0])
+        upgraded = self.upgrade(self.make_project(self.document_of_the_1_3_writer(no_rate),
+                                                  restart=self.restart_after(self.with_ts_checks(unconfirmed))))
+        self.assertNotIn('ts_validation_caution', upgraded['reactions'][0])
+
+        def without_irc(restart: dict) -> None:
+            self.with_ts_checks(unconfirmed)(restart)
+            restart['job_types']['irc'] = False
+
+        no_irc = writer_document(without_irc, kinetics=KINETICS, irc_requested=False)
+        self.assertNotIn('ts_validation_caution', no_irc['reactions'][0])
+        upgraded = self.upgrade(self.make_project(self.document_of_the_1_3_writer(no_irc),
+                                                  restart=self.restart_after(without_irc)))
+        self.assertNotIn('ts_validation_caution', upgraded['reactions'][0])
 
     def test_only_a_1_3_document_is_upgraded(self):
         """1.0, 1.1, 1.2 and 1.4 documents are refused."""

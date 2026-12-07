@@ -1862,8 +1862,8 @@ class TestTsAtomMap(unittest.TestCase):
 
     @staticmethod
     def _gaussian_irc_log(path, xyz, last=None):
-        """Write a minimal Gaussian log whose first Input orientation table holds ``xyz`` and, when given, whose
-        last one holds ``last``."""
+        """Write a minimal Gaussian log, that ended normally, whose first Input orientation table holds ``xyz`` and,
+        when given, whose last one holds ``last``."""
         rule = ' ' + '-' * 69 + '\n'
 
         def table(geometry):
@@ -1878,6 +1878,7 @@ class TestTsAtomMap(unittest.TestCase):
             f.write(table(xyz) + ' Point Number:   0          Path Number:   1\n')
             if last is not None:
                 f.write(table(last))
+            f.write(' Normal termination of Gaussian 16 at Thu Jan  1 00:00:00 2026.\n')
 
     def _irc_logs(self, rxn, xyz=None, frames=(None, None), last=None):
         """Write the two IRC logs of a reaction's TS (or of ``xyz``), the second optionally reoriented, each ending at
@@ -2744,6 +2745,86 @@ class TestTsAtomMap(unittest.TestCase):
         different = ts._get_condensed_graph_of_reaction(['C', 'H', 'H', 'H', 'H'],
                                                        [(0, 1), (0, 2), (0, 3), (0, 4)], [(0, 1), (0, 2), (0, 3)])
         self.assertIsNone(ts._find_cgr_isomorphism(graph, different))
+
+
+class TestIrcEndpointStartGeometry(unittest.TestCase):
+    """
+    Test the geometry ARC starts an IRC endpoint optimization from, and the endpoint chain check that compares
+    against it, for an IRC that ended normally and for one that was cut after a converged point.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        """Build the complete IRC log and the same log cut after the predictor geometry of point 37."""
+        cls.scratch = tempfile.mkdtemp()
+        cls.addClassCleanup(shutil.rmtree, cls.scratch, True)
+        cls.complete = os.path.join(ARC_TESTING_PATH, 'irc', 'rxn_1_irc_1.out')
+        with open(cls.complete, 'r') as f:
+            lines = f.readlines()
+        start = next(i for i, line in enumerate(lines) if 'Point Number 37 in FORWARD path direction' in line)
+        cut = next(i for i, line in enumerate(lines) if i > start and 'SCF Done' in line)
+        cls.cut = os.path.join(cls.scratch, 'irc_cut.out')
+        with open(cls.cut, 'w') as f:
+            f.write(''.join(lines[:cut]))
+        cls.last_point = parse_irc_path(log_file_path=cls.cut)[-1]['xyz']
+        cls.predictor_step = parse_geometry(log_file_path=cls.cut)
+        cls.complete_last = parse_geometry(log_file_path=cls.complete)
+
+    @staticmethod
+    def _shifted(xyz, dx):
+        """The geometry with every x coordinate moved by ``dx``, rounded to what a log table prints."""
+        return xyz_from_data(coords=tuple((round(x + dx, 6), round(y, 6), round(z, 6)) for x, y, z in xyz['coords']),
+                             symbols=xyz['symbols'])
+
+    def _chain_reason(self, irc_log, started_from):
+        """
+        Get the chain check's verdict for two IRC logs of ``irc_log`` and two endpoint optimizations that started
+        from ``started_from`` and ended at a geometry other than it.
+        """
+        endpoints = {1: self._shifted(started_from, 0.01), 2: self._shifted(started_from, -0.01)}
+        endpoint_logs = list()
+        for i in (1, 2):
+            path = os.path.join(self.scratch, f'endpoint_{i}.out')
+            TestTsAtomMap._gaussian_irc_log(path, started_from, last=endpoints[i])
+            endpoint_logs.append(path)
+        return ts.get_irc_endpoint_chain_reason(endpoints, endpoint_logs, [irc_log, irc_log])
+
+    def test_the_start_geometry_of_an_irc_that_ended_normally_is_the_last_geometry_of_its_log(self):
+        """Test that a complete IRC log gives the geometry the job ended at"""
+        self.assertEqual(ts.get_irc_endpoint_start_xyz(self.complete), self.complete_last)
+        self.assertEqual(ts.get_irc_endpoint_start_xyz(self.complete, ended_normally=True), self.complete_last)
+
+    def test_the_start_geometry_of_a_cut_irc_is_its_last_converged_point_and_not_the_predictor_step(self):
+        """Test that a log cut after the predictor step of point 37 gives converged point 36"""
+        self.assertEqual(ts.get_irc_endpoint_start_xyz(self.cut), self.last_point)
+        self.assertEqual(ts.get_irc_endpoint_start_xyz(self.cut, ended_normally=False), self.last_point)
+        self.assertNotEqual(self.last_point, self.predictor_step)
+        self.assertEqual(ts.get_irc_endpoint_start_xyz(self.cut, ended_normally=True), self.predictor_step)
+
+    def test_a_log_without_a_converged_point_has_no_start_geometry(self):
+        """Test that a log cut before its first converged point gives None, not an error"""
+        with open(self.complete, 'r') as f:
+            lines = f.readlines()
+        first_point = next(i for i, line in enumerate(lines) if 'Point Number' in line and 'FORWARD' in line)
+        path = os.path.join(self.scratch, 'irc_no_point.out')
+        with open(path, 'w') as f:
+            f.write(''.join(lines[:first_point]))
+        self.assertIsNone(ts.get_irc_endpoint_start_xyz(path, ended_normally=False))
+
+    def test_an_endpoint_started_from_the_last_converged_point_of_a_cut_irc_passes_the_chain_check(self):
+        """Test that the chain holds for a cut IRC whose endpoint started from its last converged point"""
+        self.assertIsNone(self._chain_reason(self.cut, self.last_point))
+
+    def test_an_endpoint_started_from_the_last_geometry_of_a_complete_irc_passes_the_chain_check(self):
+        """Test that the chain holds as before for an IRC that ended normally"""
+        self.assertIsNone(self._chain_reason(self.complete, self.complete_last))
+
+    def test_an_endpoint_started_from_another_geometry_than_the_irc_gave_fails_the_chain_check(self):
+        """Test that an endpoint that did not start from the geometry ARC took from its IRC log is flagged"""
+        with self.assertLogs('arc', level='WARNING'):
+            self.assertEqual(self._chain_reason(self.cut, self.predictor_step), 'irc_endpoint_geometry_differs')
+        with self.assertLogs('arc', level='WARNING'):
+            self.assertEqual(self._chain_reason(self.complete, self.last_point), 'irc_endpoint_geometry_differs')
 
 
 if __name__ == '__main__':

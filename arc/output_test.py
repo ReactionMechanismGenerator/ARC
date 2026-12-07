@@ -2699,6 +2699,7 @@ class TestRxnToDict(unittest.TestCase):
             MagicMock: The reaction.
         """
         rxn = MagicMock()
+        rxn.get_reactants_and_products.return_value = ([], [])
         rxn.label = 'CH4 + OH <=> CH3 + H2O'
         rxn.reactants = ['CH4', 'OH']
         rxn.products = ['CH3', 'H2O']
@@ -7571,7 +7572,7 @@ class TestTsAtomMapExport(unittest.TestCase):
 
     @staticmethod
     def _write_gaussian_log(path, first, last):
-        """Write a minimal Gaussian log whose first and last Input orientation tables are the given geometries."""
+        """Write a minimal Gaussian log that ended normally, with the given first and last Input orientation tables."""
         rule = ' ' + '-' * 69 + '\n'
         with open(path, 'w') as f:
             f.write(' Entering Gaussian System, Link 0=g16\n')
@@ -7582,6 +7583,7 @@ class TestTsAtomMapExport(unittest.TestCase):
                 for i, (symbol, (x, y, z)) in enumerate(zip(geometry['symbols'], geometry['coords'])):
                     f.write(f'{i + 1:7d}{NUMBER_BY_SYMBOL[symbol]:11d}{0:12d}{x:16.6f}{y:12.6f}{z:12.6f}\n')
                 f.write(rule)
+            f.write(' Normal termination of Gaussian 16 at Thu Jan  1 00:00:00 2026.\n')
 
     def test_the_map_the_ts_check_records_is_exported_and_agrees_with_the_atom_map(self):
         """Test the exported ts_atom_map, end to end, for a TS that does not follow the reactant order"""
