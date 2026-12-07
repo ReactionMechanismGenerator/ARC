@@ -22,6 +22,7 @@ import uuid
 
 import yaml
 
+from arc.checks.common import get_ts_validation_caution
 from arc.common import (
     ARC_PATH,
     NUMBER_BY_SYMBOL,
@@ -335,7 +336,8 @@ def write_output_yml(
     doc['gsm_level'] = _state_gsm_provenance(doc['transition_states'], project_directory)
 
     # ---- reactions --------------------------------------------------------------
-    doc['reactions'] = [_rxn_to_dict(rxn) for rxn in reactions]
+    doc['reactions'] = [_rxn_to_dict(rxn, irc_requested=irc_requested, output_dict=output_dict)
+                        for rxn in reactions]
 
     # ---- atomic write -----------------------------------------------------------
     out_dir = os.path.join(project_directory, 'output')
@@ -4851,8 +4853,21 @@ def _get_ts_adapter_failures(rxn) -> list[dict]:
     return [dict(failure) for failure in getattr(getattr(rxn, 'ts_species', None), 'ts_adapter_failures', None) or []]
 
 
-def _rxn_to_dict(rxn) -> dict:
-    """Convert an ARCReaction to a plain dict for output.yml."""
+def _rxn_to_dict(rxn,
+                 irc_requested: bool = True,
+                 output_dict: dict | None = None,
+                 ) -> dict:
+    """
+    Convert an ARCReaction to a plain dict for output.yml.
+
+    Args:
+        rxn (ARCReaction): The reaction.
+        irc_requested (bool, optional): Whether IRC jobs were requested for this run.
+        output_dict (dict, optional): The Scheduler output dictionary, keyed by species label.
+
+    Returns:
+        dict: The reaction entry of output.yml.
+    """
     reactants, products = rxn.get_reactants_and_products(return_copies=False)
     kinetics = rxn.kinetics
     kin_dict: dict | None = None
@@ -4924,4 +4939,9 @@ def _rxn_to_dict(rxn) -> dict:
     long_kin_desc = getattr(rxn, 'long_kinetic_description', None)
     if long_kin_desc:
         rxn_dict['long_kinetic_description'] = long_kin_desc
+    ts_validation_caution = get_ts_validation_caution(getattr(rxn, 'ts_species', None),
+                                                      irc_requested=irc_requested, output_dict=output_dict) \
+        if kin_dict is not None else None
+    if ts_validation_caution is not None:
+        rxn_dict['ts_validation_caution'] = ts_validation_caution
     return rxn_dict

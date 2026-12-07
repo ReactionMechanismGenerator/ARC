@@ -254,6 +254,12 @@ parse_irc_path = make_parser(
     error_message='Could not parse rich IRC path from {path}',
 )
 
+parse_irc_ts_energy = make_parser(
+    parse_method='parse_irc_ts_energy',
+    return_type=float | None,
+    error_message='Could not parse the energy of the IRC TS from {path}',
+)
+
 parse_irc_start_geometry = make_parser(
     parse_method='parse_irc_start_geometry',
     return_type=dict[str, tuple] | None,

@@ -10,6 +10,7 @@ import glob
 import itertools
 import os
 import pprint
+import re
 import shutil
 import time
 import traceback
@@ -19,14 +20,19 @@ from typing import TYPE_CHECKING
 
 import arc.parser.parser as parser
 from arc import plotter
-from arc.checks.common import get_conformer_job_name, get_i_from_job_name, is_conformer_job, sum_time_delta
-from arc.checks.ts import check_imaginary_frequencies, check_ts, check_irc_species_and_rxn
+from arc.checks.common import (IRC_JOB_FAILED_WARNING, get_conformer_job_name, get_i_from_job_name, is_conformer_job,
+                               record_ts_check_warning, sum_time_delta)
+from arc.checks.ts import (check_imaginary_frequencies,
+                           check_irc_species_and_rxn,
+                           check_ts,
+                           get_irc_endpoint_start_xyz)
 from arc.common import (extremum_list,
                         format_duration,
                         format_table,
                         get_angle_in_180_range,
                         get_logger,
                         get_number_with_ordinal_indicator,
+                        get_single_bond_length,
                         is_angle_linear,
                         read_yaml_file,
                         safe_copy_file,
@@ -34,6 +40,7 @@ from arc.common import (extremum_list,
                         sort_two_lists_by_the_first,
                         torsions_to_scans,
                         )
+from arc.constants import E_h_kJmol
 from arc.exceptions import (DependencyError,
                             InputError,
                             JobError,
@@ -79,6 +86,7 @@ from arc.species.species import (ARCSpecies,
 from arc.species.converter import (check_isomorphism,
                                    compare_confs,
                                    xyz_to_coords_list,
+                                   xyz_to_dmat,
                                    xyz_to_str,
                                    )
 from arc.species.perceive import perceive_molecule_from_xyz
@@ -134,6 +142,16 @@ LOWEST_MAJOR_TS_FREQ, HIGHEST_MAJOR_TS_FREQ, default_job_settings, \
 
 WRONG_FREQ_MESSAGE = 'wrong number of negative frequencies; '
 
+CONFORMER_ISOMORPHISM_TRSH_NOTE = 'Troubleshooting conformer isomorphism at {level}; '
+CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED = 'Error: No conformer was found to be isomorphic with the 2D graph representation!; '
+CONFORMER_SET_REPLACED_NOTE = 'Conformers replaced after a negative frequency; '
+CONFORMER_TRSH_TAG_PREFIXES = ('conformer ', 'conf_opt: ')
+UNREADABLE_CONFORMER_TRSH_LEVEL_MESSAGE = 'a restart found running conformer jobs with no conformer isomorphism ' \
+                                          'troubleshooting level recorded; conformers with no energy and no ' \
+                                          'running job, if any, are resubmitted at the conformer level; '
+REFUSED_CONFORMER_TRSH_RECOVERY_MESSAGE = 'a restart did not continue the conformer isomorphism troubleshooting, ' \
+                                          'which is disabled or exhausted; no conformer was resubmitted; '
+
 MIXED_SCF_REFERENCE_MESSAGE = 'the electronic energy and the ZPE were computed with different SCF references; '
 SCF_REFERENCE_JOB_TYPES = {'sp': 'sp', 'freq': 'freq', 'optfreq': 'freq'}
 
@@ -150,6 +168,17 @@ UNREACHABLE_REFERENCE_MESSAGE = 'the restricted reference is not the ground stat
                                 'reference followed by MRCI or CASPT2) is what this species calls for; '
 
 MAX_S_SQUARED_DEVIATION = 0.1
+
+IRC_MIN_ENERGY_DROP = 5.0
+IRC_MIN_ENDPOINT_DISPLACEMENT = 0.3
+IRC_BONDED_PAIR_TOLERANCE = 2.0
+"""
+How far an IRC job that did not end normally must have got from its TS for its last converged point to be
+an IRC endpoint (see ``get_irc_path_progress()``): ``IRC_MIN_ENERGY_DROP`` (kJ/mol) below the TS energy its log
+reports, or, where the log reports none, a change of more than ``IRC_MIN_ENDPOINT_DISPLACEMENT`` (Angstrom)
+in the distance of a TS-bonded atom pair: a pair whose distance in the TS is at most ``IRC_BONDED_PAIR_TOLERANCE``
+times the single bond length of its two elements.
+"""
 
 STABILITY_ANALYSIS_ADAPTERS = {'gaussian', 'orca'}
 SYMMETRY_BREAKING_ADAPTERS = {'gaussian', 'orca'}
@@ -214,6 +243,189 @@ def tsg_method_matches_adapter(method: str | None, job_adapter: str | None) -> b
         return text.lower().replace('-', '').replace('_', '')
 
     return normalize(job_adapter) in normalize(method)
+
+
+def get_irc_path_progress(irc_points: list[dict] | None,
+                          ts_energy: float | None = None,
+                          ts_xyz: dict | None = None,
+                          ) -> tuple[float, str] | None:
+    """
+    Measure how far the converged points of an IRC path got from the TS the path started from.
+
+    With ``ts_energy`` and at least one point energy, the measure is the largest drop of a point energy below
+    ``ts_energy``, in kJ/mol. Otherwise, it is the largest change of the distance of a TS-bonded atom pair
+    (see ``IRC_BONDED_PAIR_TOLERANCE``) from its distance in ``ts_xyz``, in Angstrom.
+
+    Args:
+        irc_points (list[dict], optional): The converged IRC points, as ``parser.parse_irc_path()`` returns them.
+        ts_energy (float, optional): The electronic energy of the TS in Hartree.
+        ts_xyz (dict, optional): The TS geometry.
+
+    Returns:
+        tuple[float, str] | None: The measure and its unit, ``'kJ/mol'`` or ``'Angstrom'``, or ``None`` if there
+                                  are no points, or nothing to measure them against.
+    """
+    if not irc_points:
+        return None
+    energies = [point.get('electronic_energy_hartree') for point in irc_points
+                if point.get('electronic_energy_hartree') is not None]
+    if ts_energy is not None and energies:
+        return float((ts_energy - min(energies)) * E_h_kJmol), 'kJ/mol'
+    ts_dmat = xyz_to_dmat(ts_xyz) if ts_xyz is not None else None
+    if ts_dmat is None:
+        return None
+    symbols = ts_xyz['symbols']
+    max_distances = np.array([[IRC_BONDED_PAIR_TOLERANCE * get_single_bond_length(symbol_i, symbol_j)
+                               for symbol_j in symbols] for symbol_i in symbols])
+    bonded = (ts_dmat <= max_distances) & ~np.eye(len(symbols), dtype=bool)
+    if not bonded.any():
+        return None
+    changes = list()
+    for point in irc_points:
+        point_dmat = xyz_to_dmat(point.get('xyz'))
+        if point_dmat is not None and point_dmat.shape == ts_dmat.shape:
+            changes.append(float(np.max(np.abs(point_dmat - ts_dmat)[bonded])))
+    return (max(changes), 'Angstrom') if changes else None
+
+
+def irc_path_got_far_enough(progress: tuple[float, str] | None) -> bool:
+    """
+    Determine whether an IRC path got far enough from its TS for its last converged point to be an IRC endpoint.
+
+    Args:
+        progress (tuple[float, str], optional): The measure ``get_irc_path_progress()`` returns.
+
+    Returns:
+        bool: Whether the measure is at least ``IRC_MIN_ENERGY_DROP`` kJ/mol,
+              or more than ``IRC_MIN_ENDPOINT_DISPLACEMENT`` Angstrom.
+    """
+    if progress is None:
+        return False
+    value, unit = progress
+    return value >= IRC_MIN_ENERGY_DROP if unit == 'kJ/mol' else value > IRC_MIN_ENDPOINT_DISPLACEMENT
+
+
+def describe_irc_path_progress(progress: tuple[float, str] | None) -> str:
+    """
+    Describe how far the converged points of an IRC path got from its TS.
+
+    Args:
+        progress (tuple[float, str], optional): The measure ``get_irc_path_progress()`` returns.
+
+    Returns:
+        str: The description, e.g., ``'got 5.13 kJ/mol below the TS'``.
+    """
+    if progress is None:
+        return 'could not be compared with the TS'
+    value, unit = progress
+    if unit == 'kJ/mol':
+        return f'got {value:.2f} kJ/mol below the TS'
+    return f'changed the distance of a TS-bonded atom pair by {value:.3f} Angstrom'
+
+
+def irc_ended_usably(server_status: str | None,
+                     ess_status: dict,
+                     ts_xyz: dict | None = None,
+                     irc_points: list[dict] | None = None,
+                     ts_energy: float | None = None,
+                     ) -> bool:
+    """
+    Determine whether an IRC job ended in a way that gives an IRC endpoint.
+
+    It did when the server status is ``done`` and either the ESS status is ``done``, or its converged path got
+    far enough from the TS (see ``irc_path_got_far_enough()``). The ESS termination keywords are not considered.
+
+    Args:
+        server_status (str, optional): The server status of the job, ``job.job_status[0]``.
+        ess_status (dict): The ESS status of the job, ``job.job_status[1]``.
+        ts_xyz (dict, optional): The TS geometry the IRC started from.
+        irc_points (list[dict], optional): The converged IRC points, as ``parser.parse_irc_path()`` returns them.
+        ts_energy (float, optional): The electronic energy in Hartree of the TS the IRC started from.
+
+    Returns:
+        bool: Whether the IRC job ended usably.
+    """
+    if server_status != 'done':
+        return False
+    if ess_status.get('status') == 'done':
+        return True
+    return irc_path_got_far_enough(get_irc_path_progress(irc_points=irc_points, ts_energy=ts_energy, ts_xyz=ts_xyz))
+
+
+def get_conformer_isomorphism_trsh_history(conformers_note: str | None) -> list[str]:
+    """
+    Recover the conformer isomorphism troubleshooting levels already tried for a species from its
+    ``output[label]['conformers']`` entry, in the ``ess_trsh_methods`` form ``trsh_conformer_isomorphism`` reads.
+    Only the levels noted after the last replacement of the conformer set count.
+
+    Args:
+        conformers_note (str, optional): The species' ``output[label]['conformers']`` entry.
+
+    Returns:
+        list[str]: The tried levels, each as ``'conformer <level>'``, in the order they were tried.
+    """
+    if not isinstance(conformers_note, str):
+        return list()
+    conformers_note = conformers_note.rsplit(CONFORMER_SET_REPLACED_NOTE, 1)[-1]
+    prefix, suffix = CONFORMER_ISOMORPHISM_TRSH_NOTE.split('{level}')
+    return [f'conformer {level}' for level in re.findall(f'{re.escape(prefix)}(.+?){re.escape(suffix)}', conformers_note)]
+
+
+def get_conformer_trsh_levels(jobs) -> list[str]:
+    """
+    Read the conformer isomorphism troubleshooting levels named by the ``'conformer <level>'`` and
+    ``'conf_opt: <level>'`` tags in the ``ess_trsh_methods`` of conformer jobs.
+
+    Args:
+        jobs (Iterable[JobAdapter]): The conf_opt jobs.
+
+    Returns:
+        list[str]: The levels, de-duplicated, in the order the jobs' tags name them.
+    """
+    levels = list()
+    for job in jobs:
+        for method in job.ess_trsh_methods or list():
+            if method.startswith(CONFORMER_TRSH_TAG_PREFIXES):
+                level = method.split(' ', 1)[1]
+                if level not in levels:
+                    levels.append(level)
+    return levels
+
+
+def get_respawned_conformer_trsh_methods(ess_trsh_methods: list[str], level: str) -> list[str]:
+    """
+    Build the ``ess_trsh_methods`` of a conformer that a conformer isomorphism troubleshooting respawn submits
+    with no job of its own: the species' troubleshooting history plus the tags of the respawn level.
+
+    Args:
+        ess_trsh_methods (list[str]): The species' conformer isomorphism troubleshooting history.
+        level (str): The respawn level.
+
+    Returns:
+        list[str]: A new list of the tags.
+    """
+    methods = list(ess_trsh_methods)
+    for tag in (f'conformer {level}', f'conf_opt: {level}'):
+        if tag not in methods:
+            methods.append(tag)
+    return methods
+
+
+def is_conformer_isomorphism_trsh_exhausted(conformers_note: str | None) -> bool:
+    """
+    Check whether the conformer isomorphism troubleshooting of the species' current conformer set is exhausted,
+    reading only the part of its ``output[label]['conformers']`` entry after the last replacement of the set.
+    Scoped as ``get_conformer_isomorphism_trsh_history`` is; a change to one applies to the other.
+
+    Args:
+        conformers_note (str, optional): The species' ``output[label]['conformers']`` entry.
+
+    Returns:
+        bool: Whether the current conformer set is marked exhausted.
+    """
+    if not isinstance(conformers_note, str):
+        return False
+    return CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED in conformers_note.rsplit(CONFORMER_SET_REPLACED_NOTE, 1)[-1]
 
 
 class Scheduler(object):
@@ -879,7 +1091,13 @@ class Scheduler(object):
         self._pending_pipe_conf_sp.clear()
         for label in sorted(pending):
             conformer_indices = pending[label]
-            piped = self.pipe_planner.try_pipe_conf_sp(label, sorted(conformer_indices))
+            try:
+                piped = self.pipe_planner.try_pipe_conf_sp(label, sorted(conformer_indices))
+            except Exception as e:
+                logger.warning(f'Could not route the conf_sp jobs of {label} to pipe mode '
+                               f'({exception_summary_line(e)}); '
+                               f'submitting them as individual jobs.')
+                piped = set()
             for i in sorted(conformer_indices - piped):
                 self.run_sp_job(label=label, level=self.conformer_sp_level, conformer=i)
 
@@ -896,8 +1114,12 @@ class Scheduler(object):
         """
         self.release_held_stability_work()
         for species in self.species_dict.values():
+            if not species.is_ts and not self.has_running_conformer_jobs(species.label) \
+                    and self.resume_idle_conformer_isomorphism_trsh(species.label):
+                continue
             if species.initial_xyz is None and species.final_xyz is None and species.conformers \
-                    and any([e is not None for e in species.conformer_energies]):
+                    and any([e is not None for e in species.conformer_energies]) \
+                    and not self.has_running_conformer_jobs(species.label):
                 # The species has no xyz, but has conformers and at least one of the conformers has energy.
                 self.determine_most_stable_conformer(species.label)
                 if species.initial_xyz is not None:
@@ -933,7 +1155,9 @@ class Scheduler(object):
                             successful_server_termination = self.end_job(job=job, label=label, job_name=job_name)
                             if successful_server_termination:
                                 troubleshooting_conformer = self.parse_conformer(job=job, label=label, i=i)
-                                if 'conf_opt' in job_name and self.job_types['conf_sp'] and not troubleshooting_conformer:
+                                if 'conf_opt' in job_name and self.job_types['conf_sp'] \
+                                        and self.conformer_sp_level != self.conformer_opt_level \
+                                        and not troubleshooting_conformer:
                                     # Accumulate for deferred pipe batching of conf_sp.
                                     self._pending_pipe_conf_sp.setdefault(label, set()).add(i)
                                 if troubleshooting_conformer:
@@ -959,9 +1183,11 @@ class Scheduler(object):
                                 logger.info(f'\nConformer jobs for {label} successfully terminated.\n')
                                 if self.species_dict[label].is_ts:
                                     self.determine_most_likely_ts_conformer(label)
-                                else:
+                                elif label not in self._pending_pipe_conf_sp:
                                     self.determine_most_stable_conformer(label, sp_flag=True if self.job_types['conf_sp'] else False)  # also checks isomorphism
-                                if self.species_dict[label].initial_xyz is not None:
+                                if self.species_dict[label].initial_xyz is not None \
+                                        and not self.has_running_conformer_jobs(label) \
+                                        and (self.species_dict[label].is_ts or label not in self._pending_pipe_conf_sp):
                                     # if initial_xyz is None, then we're probably troubleshooting conformers, don't opt
                                     if not self.composite_method:
                                         self.run_opt_job(label, fine=self.fine_only)
@@ -1062,9 +1288,7 @@ class Scheduler(object):
                     elif 'irc' in job_name:
                         job = self.job_dict[label]['irc'][job_name]
                         if self.job_terminated_on_server(job):
-                            successful_server_termination = self.end_job(job=job, label=label, job_name=job_name)
-                            if successful_server_termination:
-                                self.spawn_post_irc_jobs(label=label, job=job)
+                            self.end_irc_job(label=label, job=job)
                             self.timer = False
                             break
                     elif 'orbitals' in job_name:
@@ -1265,7 +1489,8 @@ class Scheduler(object):
             torsions = species.rotors_dict[rotor_index]['torsion']
             torsions = [torsions] if not isinstance(torsions[0], list) else torsions
         if label is not None:
-            level_of_theory = self.get_job_level(label=label, level_of_theory=level_of_theory, job_type=job_type)
+            level_of_theory = self.get_job_level(label=label, level_of_theory=level_of_theory, job_type=job_type,
+                                                 ess_trsh_methods=ess_trsh_methods)
         job_adapter = job_adapter.lower() if job_adapter is not None else \
             self.deduce_job_adapter(level=Level(repr=level_of_theory), job_type=job_type)
         args = {'keyword': {}, 'block': {}}
@@ -1386,21 +1611,26 @@ class Scheduler(object):
                       label: str | list[str],
                       level_of_theory: Level | dict | str | None,
                       job_type: str,
+                      ess_trsh_methods: list[str] | None = None,
                       ) -> Level | dict | str | None:
         """
         Get the level of theory a job of a species runs at: the adaptive level for the job type if one applies,
-        otherwise the given level. The level of a job of a species with a single electron is then adjusted
+        otherwise the given level. A conf_opt job tagged with a conformer isomorphism troubleshooting level runs at
+        the given level. The level of a job of a species with a single electron is then adjusted
         by :meth:`get_single_electron_level`.
 
         Args:
             label (str | list[str]): The species label.
             level_of_theory (Level | dict | str): The level of theory requested for the job.
             job_type (str): The job's type.
+            ess_trsh_methods (list[str], optional): The job's troubleshooting methods.
 
         Returns:
             Level | dict | str | None: The level of theory the job runs at.
         """
-        if self.adaptive_levels is not None:
+        conformer_trsh_tagged = job_type == 'conf_opt' \
+            and any(method.startswith(CONFORMER_TRSH_TAG_PREFIXES) for method in ess_trsh_methods or list())
+        if self.adaptive_levels is not None and not conformer_trsh_tagged:
             spc = self.species_dict[label]
             heavy_atoms = spc.adaptive_lot_n_heavy if spc.adaptive_lot_n_heavy is not None \
                 else spc.number_of_heavy_atoms
@@ -1721,6 +1951,209 @@ class Scheduler(object):
                      xyz=job.xyz,
                      )
 
+    def has_running_conformer_jobs(self, label: str) -> bool:
+        """
+        Check whether a species has a conformer job (conf_opt or conf_sp) listed as running.
+
+        Args:
+            label (str): The species label.
+
+        Returns:
+            bool: ``True`` if a conformer job of the species is running.
+        """
+        return any(is_conformer_job(job_name) for job_name in self.running_jobs.get(label, []))
+
+    def get_conformer_isomorphism_trsh_basis(self, label: str) -> tuple[str, list[str]]:
+        """
+        Get the job adapter and the troubleshooting history a conformer isomorphism troubleshooting respawn starts
+        from: the history recorded in the species' conformers note, kept only for the levels a tracked conf_opt
+        job is tagged with.
+
+        Args:
+            label (str): The species label.
+
+        Returns:
+            tuple[str, list[str]]: The job adapter, and the history as ``'conformer <level>'`` entries.
+        """
+        conf_opt_jobs = self.job_dict[label].get('conf_opt', dict())
+        ess_trsh_methods = get_conformer_isomorphism_trsh_history(self.output[label]['conformers'])
+        if conf_opt_jobs:
+            job_adapter = conf_opt_jobs[min(conf_opt_jobs)].job_adapter
+            tracked_levels = set(get_conformer_trsh_levels(conf_opt_jobs.values()))
+            ess_trsh_methods = [method for method in ess_trsh_methods if method.split(' ', 1)[1] in tracked_levels]
+        else:
+            level = self.get_job_level(label=label, level_of_theory=self.conformer_opt_level, job_type='conf_opt')
+            job_adapter = self.deduce_job_adapter(level=Level(repr=level), job_type='conf_opt')
+            if not ess_trsh_methods:
+                logger.warning(f'No conf_opt job of species {label} is tracked and no conformer isomorphism '
+                               f'troubleshooting level is recorded; starting from the first troubleshooting level.')
+        return job_adapter, ess_trsh_methods
+
+    def refuse_conformer_isomorphism_trsh_recovery(self, label: str) -> bool:
+        """
+        Check whether conformer isomorphism troubleshooting is disabled or exhausted for a species. If so, warn
+        naming the species, and record the warning once in the species' output warnings.
+
+        Args:
+            label (str): The species label.
+
+        Returns:
+            bool: Whether the recovery is refused.
+        """
+        if self.trsh_ess_jobs and not is_conformer_isomorphism_trsh_exhausted(self.output[label]['conformers']):
+            return False
+        logger.warning(f'Species {label}: {REFUSED_CONFORMER_TRSH_RECOVERY_MESSAGE}')
+        if REFUSED_CONFORMER_TRSH_RECOVERY_MESSAGE not in self.output[label]['warnings']:
+            self.output[label]['warnings'] += REFUSED_CONFORMER_TRSH_RECOVERY_MESSAGE
+        return True
+
+    def respawn_conformers(self, label: str, level_of_theory: str, conformers: list[int]):
+        """
+        Submit conf_opt jobs at a conformer isomorphism troubleshooting level for conformers that have no job,
+        from their geometries before optimization, clearing their energies.
+
+        Args:
+            label (str): The species label.
+            level_of_theory (str): The troubleshooting level.
+            conformers (list[int]): The conformer indices to submit.
+        """
+        species = self.species_dict[label]
+        job_adapter, ess_trsh_methods = self.get_conformer_isomorphism_trsh_basis(label)
+        xyzs = species.conformers_before_opt if species.conformers_before_opt is not None else species.conformers
+        for i in conformers:
+            if i < len(species.conformer_energies):
+                species.conformer_energies[i] = None
+            self.run_job(label=label,
+                         xyz=xyzs[i],
+                         level_of_theory=level_of_theory,
+                         job_adapter=job_adapter,
+                         job_type='conf_opt',
+                         ess_trsh_methods=get_respawned_conformer_trsh_methods(ess_trsh_methods, level_of_theory),
+                         conformer=i,
+                         )
+
+    def resume_conformer_isomorphism_trsh(self, label: str) -> bool:
+        """
+        Continue a conformer isomorphism troubleshooting round on restart. If a running conf_opt job is tagged
+        with a level that the species' troubleshooting note does not record yet, the respawn was caught midway:
+        every conformer without a running job is resubmitted at that level and the note for the level is written.
+        If the running conf_opt jobs are at the last noted level, or a conf_sp job is running after a noted level,
+        conformers with no energy and no running job are resubmitted at that level. With conf_sp jobs on, a
+        conformer with an energy and no running job gets its conf_sp again with that energy cleared. The energy
+        of a conformer whose conf_sp is running is cleared too.
+        If troubleshooting is disabled or exhausted, nothing is submitted, and a respawn caught midway clears the
+        energies of the conformers without a running job; with conf_sp jobs on, so does a restart at a noted level.
+
+        Args:
+            label (str): The species label.
+
+        Returns:
+            bool: Whether the conformers of the species were handled at a troubleshooting level.
+        """
+        species = self.species_dict[label]
+        conf_opt_jobs = self.job_dict[label].get('conf_opt', dict())
+        conformers_note = self.output[label]['conformers']
+        history = get_conformer_isomorphism_trsh_history(conformers_note)
+        tagged_levels = get_conformer_trsh_levels(conf_opt_jobs.values())
+        pending_levels = [level for level in tagged_levels if f'conformer {level}' not in history]
+        running_conf_sp = [get_i_from_job_name(job_name) for job_name in self.running_jobs.get(label, [])
+                           if 'conf_sp' in job_name]
+        xyzs = species.conformers_before_opt if species.conformers_before_opt is not None else species.conformers
+        num_of_conformers = min(len(species.conformers), len(xyzs))
+        if not pending_levels:
+            noted_level = history[-1].split(' ', 1)[1] if history else None
+            if noted_level is not None and (noted_level in tagged_levels or running_conf_sp):
+                energies = species.conformer_energies
+                idle = [i for i in range(num_of_conformers) if i not in conf_opt_jobs and i not in running_conf_sp]
+                conformers = [i for i in idle if i >= len(energies) or energies[i] is None]
+                conf_sp_on = self.job_types['conf_sp'] and self.conformer_sp_level != self.conformer_opt_level
+                owed_conf_sp = [i for i in idle if i not in conformers] if conf_sp_on else list()
+                for i in running_conf_sp if conf_sp_on else list():
+                    if i < len(energies):
+                        energies[i] = None
+                if conformers or owed_conf_sp:
+                    refused = self.refuse_conformer_isomorphism_trsh_recovery(label)
+                    if not refused:
+                        self.respawn_conformers(label=label, level_of_theory=noted_level, conformers=conformers)
+                    for i in owed_conf_sp:
+                        energies[i] = None
+                        if not refused:
+                            self.run_sp_job(label=label, level=self.conformer_sp_level, conformer=i)
+                return True
+            if conf_opt_jobs and not tagged_levels and not history:
+                logger.warning(f'No conformer isomorphism troubleshooting level is recorded for species {label}; '
+                               f'conformers with no energy and no running job, if any, are resubmitted at the '
+                               f'conformer level.')
+                if UNREADABLE_CONFORMER_TRSH_LEVEL_MESSAGE not in self.output[label]['warnings']:
+                    self.output[label]['warnings'] += UNREADABLE_CONFORMER_TRSH_LEVEL_MESSAGE
+            return False
+        level_of_theory = pending_levels[-1]
+        if self.refuse_conformer_isomorphism_trsh_recovery(label):
+            for i in range(len(species.conformer_energies)):
+                if i not in conf_opt_jobs:
+                    species.conformer_energies[i] = None
+            return True
+        logger.info(f'Completing the conformer isomorphism troubleshooting respawn of species {label} '
+                    f'at {level_of_theory}')
+        self.respawn_conformers(label=label,
+                                level_of_theory=level_of_theory,
+                                conformers=[i for i in range(num_of_conformers) if i not in conf_opt_jobs])
+        self.output[label]['conformers'] += CONFORMER_ISOMORPHISM_TRSH_NOTE.format(level=level_of_theory)
+        self.save_restart_dict()
+        return True
+
+    def resume_idle_conformer_isomorphism_trsh(self, label: str) -> bool:
+        """
+        Resume unfinished conformers, delegating rounds with running jobs to ``resume_conformer_isomorphism_trsh``.
+        For a round with no running jobs, at a noted troubleshooting level,
+        conformers without energies are resubmitted for optimization at that level. With conf_sp jobs on, stored
+        energies in an unfinished first or troubleshooting round are cleared and their single points repeated.
+        If troubleshooting is disabled or exhausted, a troubleshooting round clears its energies and submits
+        nothing. Species with completed conformer SP selection or optimization are left unchanged.
+
+        Args:
+            label (str): The species label (not a TS).
+
+        Returns:
+            bool: Whether the unfinished conformer round was handled.
+        """
+        if self.has_running_conformer_jobs(label):
+            return self.resume_conformer_isomorphism_trsh(label)
+        species = self.species_dict[label]
+        history = get_conformer_isomorphism_trsh_history(self.output[label].get('conformers'))
+        conf_sp_on = self.job_types['conf_sp'] and self.conformer_sp_level != self.conformer_opt_level
+        energies = species.conformer_energies
+        has_energy = any(e is not None for e in energies)
+        if not species.conformers or (not history and not (conf_sp_on and has_energy)) \
+                or species.initial_xyz is not None or species.final_xyz is not None \
+                or (has_energy and not conf_sp_on) \
+                or self.output[label]['job_types']['opt'] \
+                or (conf_sp_on and self.output[label]['job_types']['conf_sp']) \
+                or 'opt' in self.job_dict[label] or 'composite' in self.job_dict[label] \
+                or self.output[label]['convergence']:
+            return False
+        xyzs = species.conformers_before_opt if species.conformers_before_opt is not None else species.conformers
+        indices = range(min(len(species.conformers), len(xyzs)))
+        owed_sp = [i for i in indices if i < len(energies) and energies[i] is not None] if conf_sp_on else list()
+        conformers = [i for i in indices if i not in owed_sp]
+        species.conformer_energies = [None] * len(species.conformers)
+        if history and self.refuse_conformer_isomorphism_trsh_recovery(label):
+            return True
+        if history:
+            level_of_theory = history[-1].split(' ', 1)[1]
+            self.respawn_conformers(label=label, level_of_theory=level_of_theory, conformers=conformers)
+        else:
+            for i in conformers:
+                self.run_job(label=label,
+                             xyz=xyzs[i],
+                             job_type='conf_opt',
+                             level_of_theory=self.conformer_opt_level,
+                             conformer=i,
+                             )
+        for i in owed_sp:
+            self.run_sp_job(label=label, level=self.conformer_sp_level, conformer=i)
+        return True
+
     def run_conformer_jobs(self, labels: list[str] | None = None):
         """
         Select the most stable conformer for each species using molecular dynamics (force fields) and subsequently
@@ -1734,6 +2167,39 @@ class Scheduler(object):
         labels_to_consider = labels if labels is not None else [spc.label for spc in self.species_list]
         log_info_printed = False
         for label in labels_to_consider:
+            if not self.species_dict[label].is_ts and self.has_running_conformer_jobs(label):
+                species = self.species_dict[label]
+                conf_opt_jobs = self.job_dict[label].get('conf_opt', dict())
+                conf_sp_jobs = self.job_dict[label].get('conf_sp', dict())
+                conformers_note = self.output[label]['conformers']
+                first_round = not get_conformer_isomorphism_trsh_history(conformers_note) \
+                    and not is_conformer_isomorphism_trsh_exhausted(conformers_note) \
+                    and not get_conformer_trsh_levels(conf_opt_jobs.values())
+                if first_round:
+                    species.conformer_energies = [None] * len(species.conformers)
+                    xyzs = species.conformers_before_opt if species.conformers_before_opt is not None \
+                        else species.conformers
+                elif self.resume_idle_conformer_isomorphism_trsh(label):
+                    continue
+                else:
+                    xyzs = species.conformers
+                energies = species.conformer_energies
+                conf_sp_on = self.job_types['conf_sp'] and self.conformer_sp_level != self.conformer_opt_level
+                for i, xyz in enumerate(xyzs):
+                    if i in conf_opt_jobs or i in conf_sp_jobs or (i < len(energies) and energies[i] is not None):
+                        continue
+                    if first_round and conf_sp_on and i < len(species.conformers) and species.conformers[i] != xyz:
+                        self.run_sp_job(label=label, level=self.conformer_sp_level, conformer=i)
+                    else:
+                        self.run_job(label=label,
+                                     xyz=xyz,
+                                     job_type='conf_opt',
+                                     level_of_theory=self.conformer_opt_level,
+                                     conformer=i,
+                                     )
+                continue
+            if not self.species_dict[label].is_ts and self.resume_idle_conformer_isomorphism_trsh(label):
+                continue
             if not self.species_dict[label].is_ts and not self.output[label]['job_types']['opt'] \
                     and 'opt' not in self.job_dict[label] and 'composite' not in self.job_dict[label] \
                     and all([e is None for e in self.species_dict[label].conformer_energies]) \
@@ -3559,6 +4025,11 @@ class Scheduler(object):
             logger.error(f'No conformer converged for species {label}! Trying to troubleshoot conformer jobs...')
             for i, job in self.job_dict[label]['conf_opt'].items():
                 self.troubleshoot_ess(label, job, level_of_theory=job.level, conformer=job.conformer)
+            if not self.has_running_conformer_jobs(label) \
+                    and get_conformer_isomorphism_trsh_history(self.output[label]['conformers']):
+                logger.warning(f'No conformer of species {label} converged at the current conformer isomorphism '
+                               f'troubleshooting level. Trying the next level.')
+                self.troubleshoot_conformer_isomorphism(label=label)
         else:
             conformer_xyz = None
             xyzs = list()
@@ -4640,12 +5111,57 @@ class Scheduler(object):
                             job: JobAdapter,
                             ):
         """
-        Spawn additional jobs after IRC has converged.
+        Spawn the jobs that follow an IRC job, or record it as a failed IRC.
+
+        The last geometry of the IRC output becomes a new IRC species, which is then optimized. If the ESS status
+        is not ``done``, the last converged IRC point is used instead, and a warning is logged.
+        Only an IRC job ``irc_ended_usably()`` accepts spawns: its server status is ``done``, and its ESS status
+        is ``done`` or its converged path got far enough from the TS (see ``irc_path_got_far_enough()``).
+        Any other job, e.g., one the server errored, or one that stopped near the TS on whatever ESS error,
+        is recorded as a failed IRC (see ``record_failed_irc()``), with how far its path got, and nothing
+        is spawned.
+        So is an output that holds no complete geometry, or one whose parsing raises ``IndexError`` or ``ValueError``.
 
         Args:
             label (str): The species label.
             job (JobAdapter): The IRC job object.
         """
+        job_status = job.job_status if isinstance(job.job_status, list) else list()
+        ess_status = job_status[1] if len(job_status) > 1 and isinstance(job_status[1], dict) else dict()
+        server_status = job_status[0] if job_status else None
+        ended_normally = ess_status.get('status') == 'done'
+        ts_xyz = getattr(job, 'xyz', None) or self.species_dict[label].get_xyz(generate=False)
+        judge_path = server_status == 'done' and not ended_normally
+        try:
+            irc_points = parser.parse_irc_path(log_file_path=job.local_path_to_output_file) if judge_path else None
+            ts_energy = parser.parse_irc_ts_energy(log_file_path=job.local_path_to_output_file) \
+                if judge_path else None
+            usable = irc_ended_usably(server_status=server_status, ess_status=ess_status,
+                                      ts_xyz=ts_xyz, irc_points=irc_points, ts_energy=ts_energy)
+            xyz = get_irc_endpoint_start_xyz(job.local_path_to_output_file, ended_normally=ended_normally) \
+                if usable else None
+        except (IndexError, ValueError) as e:
+            self.record_failed_irc(label=label, job=job, ess_status=ess_status,
+                                   parse_error=f'{type(e).__name__}: {e}')
+            return
+        n_points = len(irc_points or list())
+        progress = describe_irc_path_progress(
+            get_irc_path_progress(irc_points=irc_points, ts_energy=ts_energy, ts_xyz=ts_xyz))
+        if not usable:
+            path_note = None
+            if judge_path:
+                path_note = f'its {n_points} converged IRC point{"s" if n_points != 1 else ""} {progress}, ' \
+                            f'too near the TS for an endpoint' if n_points else 'no IRC point converged'
+            self.record_failed_irc(label=label, job=job, ess_status=ess_status, server_status=server_status,
+                                   path_note=path_note)
+            return
+        if not ended_normally:
+            logger.warning(f'IRC job {job.job_name} of {label} did not end normally (ESS keywords: '
+                           f'{", ".join(ess_status.get("keywords") or list()) or "none"}) after {n_points} '
+                           f'converged points, which {progress}. Its endpoint is its last converged point.')
+        if xyz is None:
+            self.record_failed_irc(label=label, job=job, ess_status=ess_status)
+            return
         self.output[label]['paths']['irc'].append(job.local_path_to_output_file)
         irc_direction = getattr(job, 'irc_direction', None)
         append_irc_log_entry(self.output[label]['paths'], 'irc_directions', irc_direction)
@@ -4660,7 +5176,7 @@ class Scheduler(object):
                                                                   'rxns', label, 'irc_traj.gjf'))
         irc_label = self.add_label_to_unique_species_labels(label=f'IRC_{label}_{index}')
         irc_spc = ARCSpecies(label=irc_label,
-                             xyz=parser.parse_geometry(log_file_path=job.local_path_to_output_file),
+                             xyz=xyz,
                              irc_label=label,
                              compute_thermo=False,
                              multiplicity=job.species[0].multiplicity,
@@ -4680,6 +5196,73 @@ class Scheduler(object):
                      job_type='opt',
                      fine=False,
                      )
+
+    def end_irc_job(self,
+                    label: str,
+                    job: JobAdapter,
+                    ) -> None:
+        """
+        End an IRC job, then spawn the jobs that follow it or record it as a failed IRC.
+
+        A job that ``end_job()`` ended is passed to ``spawn_post_irc_jobs()``, and so is a job the server reports
+        as ``errored``, for which ``end_job()`` does not return ``True``. A job ``end_job()`` reran is left alone,
+        whatever its server status: ``end_job()`` reran it if it added a new job of the TS to ``running_jobs``.
+
+        Args:
+            label (str): The TS species label.
+            job (JobAdapter): The IRC job object.
+        """
+        jobs_before = set(self.running_jobs.get(label, list()))
+        successful_server_termination = self.end_job(job=job, label=label, job_name=job.job_name)
+        if set(self.running_jobs.get(label, list())) - jobs_before:
+            return
+        if successful_server_termination or job.job_status[0] == 'errored':
+            self.spawn_post_irc_jobs(label=label, job=job)
+
+    def record_failed_irc(self,
+                          label: str,
+                          job: JobAdapter,
+                          ess_status: dict,
+                          parse_error: str | None = None,
+                          server_status: str | None = None,
+                          path_note: str | None = None,
+                          ) -> None:
+        """
+        Record an IRC job that gave no usable endpoint as a failed IRC of its TS.
+
+        Nothing is spawned and no IRC path is stored, so the IRC check of the TS is never performed
+        and its verdict stays ``None`` (not verified). The cause goes to the TS's ``errors`` output entry
+        and to its ``ts_checks['warnings']``, which output.yml publishes. The job's files are left on disk.
+
+        Args:
+            label (str): The TS species label.
+            job (JobAdapter): The failed IRC job object.
+            ess_status (dict): The ESS status of the job, with optional ``error`` and ``keywords`` entries.
+            parse_error (str, optional): The error the geometry parser raised, if it raised one.
+            server_status (str, optional): The server status of the job.
+            path_note (str, optional): How far the converged IRC points got from the TS.
+        """
+        error = ess_status.get('error')
+        if server_status not in (None, 'done'):
+            error = error or f'server status: {server_status}'
+        reason = error or path_note or 'no geometry could be parsed from its output'
+        if ess_status.get('keywords'):
+            reason += f' (keywords: {", ".join(ess_status["keywords"])})'
+        if path_note and error:
+            reason += f'; {path_note}'
+        if parse_error:
+            reason += f'; parsing raised {parse_error}'
+        direction = getattr(job, 'irc_direction', None)
+        job_description = f'IRC job {job.job_name} ({direction})' if direction else f'IRC job {job.job_name}'
+        logger.error(f'{job_description} of TS {label} gave no usable endpoint in '
+                     f'{job.local_path_to_output_file}: {reason}. The IRC of {label} is not verified; '
+                     f'continuing with the other jobs.')
+        self.output[label]['errors'] += f'Error: {job_description} failed: {reason}; '
+        ts_species = self.species_dict[label]
+        if isinstance(ts_species.ts_checks, dict):
+            ts_species.ts_checks.setdefault('warnings', '')
+            record_ts_check_warning(ts_species, f'{IRC_JOB_FAILED_WARNING}{job_description} failed: {reason}; ')
+        self.save_restart_dict()
 
     def add_label_to_unique_species_labels(self, label: str) -> str:
         """
@@ -5140,7 +5723,8 @@ class Scheduler(object):
                                    ):
         """
         Troubleshooting cases where non-TS species have negative frequencies.
-        Run newly generated conformers.
+        Run newly generated conformers, logging the previous set's isomorphism troubleshooting history and marking
+        its end before submitting any replacement job.
 
         Args:
             label (str): The species label.
@@ -5168,8 +5752,15 @@ class Scheduler(object):
                         f'negative frequency with perturbed conformers...')
             logger.info(f'conformers:')
             self.delete_all_species_jobs(label)
+            conformers_note = self.output[label]['conformers']
+            history = get_conformer_isomorphism_trsh_history(conformers_note)
+            if history or is_conformer_isomorphism_trsh_exhausted(conformers_note):
+                logger.info(f'Conformer isomorphism history for {label} before negative-frequency perturbation: '
+                            f'{conformers_note}')
             self.species_dict[label].conformers = confs
+            self.species_dict[label].conformers_before_opt = tuple(confs)
             self.species_dict[label].conformer_energies = [None] * len(confs)
+            self.output[label]['conformers'] += CONFORMER_SET_REPLACED_NOTE
             self.species_dict[label].reset_conformer_provenance()
             self.job_dict[label]['conf_opt'] = dict()  # initialize the conformer job dictionary
             for i, xyz in enumerate(self.species_dict[label].conformers):
@@ -5640,40 +6231,58 @@ class Scheduler(object):
         if not num_of_conformers:
             raise SchedulerError('The troubleshoot_conformer_isomorphism() method got zero conformers.')
 
-        # use the first conformer of a species to determine applicable troubleshooting method
-        job = self.job_dict[label]['conf_opt'][0]
+        if is_conformer_isomorphism_trsh_exhausted(self.output[label]['conformers']):
+            logger.error(f'ARC already attempted all built-in conformer isomorphism troubleshoot methods for species '
+                         f'{label}. NOT optimizing this species.')
+            if self.species_dict[label].initial_xyz is not None:
+                logger.info(f'Dropping stale initial geometry for {label}: conformer isomorphism troubleshooting exhausted.')
+                self.species_dict[label].initial_xyz = None
+            return None
 
-        level_of_theory = trsh_conformer_isomorphism(software=job.job_adapter, ess_trsh_methods=job.ess_trsh_methods)
+        conf_opt_jobs = self.job_dict[label].get('conf_opt', dict())
+        job_adapter, ess_trsh_methods = self.get_conformer_isomorphism_trsh_basis(label)
+
+        level_of_theory = trsh_conformer_isomorphism(software=job_adapter, ess_trsh_methods=ess_trsh_methods)
 
         if level_of_theory is None:
             logger.error(f'ARC has attempted all built-in conformer isomorphism troubleshoot methods for species '
                          f'{label}. No conformer for this species was found to be isomorphic with the 2D graph '
                          f'representation {self.species_dict[label].mol.copy(deep=True).to_smiles()}. '
                          f'NOT optimizing this species.')
-            self.output[label]['conformers'] += 'Error: No conformer was found to be isomorphic with the 2D ' \
-                                                'graph representation!; '
+            self.output[label]['conformers'] += CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED
+            if self.species_dict[label].initial_xyz is not None:
+                logger.info(f'Dropping stale initial geometry for {label}: conformer isomorphism troubleshooting exhausted.')
+                self.species_dict[label].initial_xyz = None
         else:
-            logger.info(f'Troubleshooting conformer job in {job.job_adapter} using {level_of_theory} for species {label}')
+            logger.info(f'Troubleshooting conformer job in {job_adapter} using {level_of_theory} for species {label}')
+            species = self.species_dict[label]
+            xyzs = species.conformers_before_opt if species.conformers_before_opt is not None else species.conformers
 
             # rerun conformer job at higher level for all conformers
-            for conformer in range(0, num_of_conformers):
-                if conformer >= len(self.species_dict[label].conformers_before_opt):
-                    break
-                # initial xyz before troubleshooting
-                xyz = self.species_dict[label].conformers_before_opt[conformer]
-
-                job = self.job_dict[label]['conf_opt'][conformer]
-                if 'conf_opt: ' + level_of_theory not in job.ess_trsh_methods:
-                    job.ess_trsh_methods.append('conf_opt: ' + level_of_theory)
+            for conformer in range(min(num_of_conformers, len(xyzs))):
+                job = conf_opt_jobs.get(conformer)
+                if job is not None:
+                    conformer_job_adapter, conformer_trsh_methods = job.job_adapter, job.ess_trsh_methods
+                    if 'conformer ' + level_of_theory not in conformer_trsh_methods:
+                        conformer_trsh_methods.append('conformer ' + level_of_theory)
+                    if 'conf_opt: ' + level_of_theory not in conformer_trsh_methods:
+                        conformer_trsh_methods.append('conf_opt: ' + level_of_theory)
+                else:
+                    conformer_job_adapter = job_adapter
+                    conformer_trsh_methods = get_respawned_conformer_trsh_methods(ess_trsh_methods, level_of_theory)
+                if conformer < len(species.conformer_energies):
+                    species.conformer_energies[conformer] = None
 
                 self.run_job(label=label,
-                             xyz=xyz,
+                             xyz=xyzs[conformer],
                              level_of_theory=level_of_theory,
-                             job_adapter=job.job_adapter,
+                             job_adapter=conformer_job_adapter,
                              job_type='conf_opt',
-                             ess_trsh_methods=job.ess_trsh_methods,
+                             ess_trsh_methods=conformer_trsh_methods,
                              conformer=conformer,
                              )
+            self.output[label]['conformers'] += CONFORMER_ISOMORPHISM_TRSH_NOTE.format(level=level_of_theory)
+            self.save_restart_dict()
 
     def delete_all_species_jobs(self, label: str):
         """
