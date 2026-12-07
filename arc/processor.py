@@ -3,6 +3,7 @@ Processor module for computing thermodynamic properties and rate coefficients us
 """
 
 import os
+import re
 import shutil
 
 import arc.plotter as plotter
@@ -19,6 +20,7 @@ logger = get_logger()
 
 THERMO_SCRIPT_PATH = os.path.join(ARC_PATH, 'arc', 'scripts', 'rmg_thermo.py')
 KINETICS_SCRIPT_PATH = os.path.join(ARC_PATH, 'arc', 'scripts', 'rmg_kinetics.py')
+RMG_LOG_LINE_REGEX = re.compile(r'^(INFO|WARNING|DEBUG):root')
 EA_UNIT_CONVERSION = {'J/mol': 1, 'kJ/mol': 1e+3, 'cal/mol': 4.184, 'kcal/mol': 4.184e+3}
 
 
@@ -283,10 +285,19 @@ def compare_thermo(species_for_thermo_lib: list,
     """
     Compare the calculated thermo with RMG's estimations or libraries.
 
+    An error is logged if the RMG thermo script wrote anything but ``INFO:root``, ``WARNING:root`` and
+    ``DEBUG:root`` lines to stderr, and a different one if it did not but ``RMG_thermo.yml`` holds no species
+    with both ``h298`` and ``s298``. Both carry all the non-blank stderr lines, in order. The first is logged
+    before ``RMG_thermo.yml`` is read. A stderr that holds only those three kinds of lines is logged at
+    debug level, and its ``WARNING:root`` lines also as a warning unless an error already carries them.
+    Nothing is run when there are no species.
+
     Args:
         species_for_thermo_lib (list): Species for which thermochemical properties were computed.
         output_directory (str): The path to the project's output folder.
     """
+    if not species_for_thermo_lib:
+        return
     species_to_compare = list()  # species for which thermo was both calculated and estimated.
     species_thermo_path = os.path.join(output_directory, 'RMG_thermo.yml')
     save_yaml_file(path=species_thermo_path,
@@ -295,9 +306,22 @@ def compare_thermo(species_for_thermo_lib: list,
     command = rmg_env_command(py_args=[THERMO_SCRIPT_PATH, species_thermo_path],
                               env_vars={'RMG_DB_PATH': rmg_db_path, 'RMG_DATABASE': rmg_db_path})
     stdout, stderr = execute_command(command=command, shell=True, no_fail=True, executable='/bin/bash')
-    if len(stderr):
-        logger.error(f'Error while running RMG thermo script: {stderr}')
-    species_list = read_yaml_file(path=species_thermo_path)
+    stderr_text = '\n'.join(line for line in stderr or list() if line.strip())
+    has_error_lines = any(not RMG_LOG_LINE_REGEX.match(line) for line in stderr_text.splitlines())
+    warning_lines = [line for line in stderr_text.splitlines() if line.startswith('WARNING:root')]
+    if has_error_lines:
+        logger.error(f'Error while running RMG thermo script:\n{stderr_text}')
+    elif stderr_text:
+        logger.debug(f'RMG thermo script log output (stderr):\n{stderr_text}')
+    species_list = read_yaml_file(path=species_thermo_path) or list()
+    thermo_computed = any(isinstance(spc, dict) and spc.get('h298') is not None and spc.get('s298') is not None
+                          for spc in species_list)
+    if not thermo_computed and not has_error_lines:
+        stderr_report = f'Its stderr was:\n{stderr_text}' if stderr_text else 'It wrote nothing to stderr.'
+        logger.error(f'The RMG thermo script computed no thermo: {species_thermo_path} holds no species with '
+                     f'h298 and s298. {stderr_report}')
+    elif warning_lines and not has_error_lines:
+        logger.warning('The RMG thermo script gave the following warnings:\n' + '\n'.join(warning_lines))
     for original_spc, rmg_spc in zip(species_for_thermo_lib, species_list):
         h298, s298, comment = rmg_spc.get('h298', None), rmg_spc.get('s298', None), rmg_spc.get('comment', None)
         if h298 is not None and s298 is not None:
