@@ -40,7 +40,7 @@ from arc.reaction import ARCReaction
 from arc.scheduler import Scheduler
 from arc.species.converter import str_to_xyz
 from arc.species.species import ARCSpecies
-from arc.statmech.adapter import StatmechEnum
+from arc.statmech.adapter import THERMO_NOT_COMPUTED_MESSAGE, StatmechEnum
 from arc.statmech.arkane import check_arkane_aec, check_arkane_bacs
 from arc.utils.scale import determine_scaling_factors
 
@@ -643,7 +643,8 @@ class ARC(object):
                                    )
 
         self.output = self.scheduler.output
-        save_yaml_file(path=os.path.join(self.project_directory, 'output', 'status.yml'), content=self.output)
+        status_path = os.path.join(self.project_directory, 'output', 'status.yml')
+        save_yaml_file(path=status_path, content=self.output)
 
         self.clean_check_files(remote_project_paths=self.scheduler.remote_project_paths)
         self.delete_leftovers()
@@ -671,6 +672,7 @@ class ARC(object):
                             freq_level=self.freq_level,
                             skip_nmd=self.skip_nmd,
                             )
+        save_yaml_file(path=status_path, content=self.output)
 
         # Determine whether the user supplied the scale factor explicitly, or ARC looked it up.
         _freq_level_for_lookup = self.composite_method if self.composite_method is not None else self.freq_level
@@ -787,6 +789,9 @@ class ARC(object):
         reference, an analytic Hessian outside the range in which it is defined and a
         spin-contaminated wavefunction are all raised on a species that converges.
 
+        A converged species whose requested thermo was not computed is reported as such, with its
+        errors, and still counts as converged in the returned dictionary.
+
         Returns: dict
             Status dictionary indicating which species converged successfully.
         """
@@ -795,7 +800,11 @@ class ARC(object):
         for label, output in self.output.items():
             if output['convergence']:
                 status_dict[label] = True
-                logger.info(f'Species {label} converged successfully')
+                if THERMO_NOT_COMPUTED_MESSAGE in (output.get('errors') or ''):
+                    logger.info(f'Species {label} converged, but its thermo was not computed')
+                    logger.info(f'  with errors: {output["errors"]}')
+                else:
+                    logger.info(f'Species {label} converged successfully')
                 if output.get('wavefunction_stability'):
                     logger.info(f'  Wavefunction stability: {output["wavefunction_stability"]}')
                 if output.get('warnings'):

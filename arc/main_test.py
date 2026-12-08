@@ -14,7 +14,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from arc.common import ARC_INPUT_SCHEMA_VERSION, VERSION, get_logger
+from arc.common import ARC_INPUT_SCHEMA_VERSION, VERSION, get_logger, read_yaml_file
 from arc.exceptions import InputError
 from arc.imports import settings
 from arc.job.adapters.gaussian import GaussianAdapter
@@ -23,6 +23,7 @@ from arc.level import Level
 from arc.main import ARC, process_adaptive_levels, ts_adapter_failure_lines
 from arc.settings.settings import default_levels_of_theory as repo_default_levels_of_theory
 from arc.species.species import ARCSpecies
+from arc.statmech.adapter import THERMO_NOT_COMPUTED_MESSAGE, record_thermo_not_computed
 
 servers = settings['servers']
 
@@ -725,6 +726,84 @@ class TestARC(unittest.TestCase):
         self.assertTrue(status_dict['spc1'])
         self.assertTrue(any('different SCF references' in record for record in captured.output))
         self.assertTrue(any('external_instability' in record for record in captured.output))
+
+    def test_summary_reports_a_converged_species_whose_thermo_was_not_computed(self):
+        """Test that the run summary states that a species converged but its thermo was not computed, and why"""
+        arc0 = ARC(project='arc_test',
+                   project_directory=os.path.join(self.scratch_dir, 'arc_test'),
+                   job_types=self.job_types1,
+                   species=[ARCSpecies(label='spc1', smiles='CC')],
+                   level_of_theory='ccsd(t)-f12/cc-pvdz-f12//b3lyp/6-311+g(3df,2p)',
+                   )
+        arc0.output = {'spc1': {'convergence': True, 'job_types': {}, 'info': '', 'warnings': '', 'errors': ''}}
+        record_thermo_not_computed(output_dict=arc0.output, label='spc1', reported_by='Arkane',
+                                   reported_line='arkane.exceptions.LogError: Could not find geometry')
+        with self.assertLogs(logger=get_logger(), level=logging.INFO) as captured:
+            status_dict = arc0.summary()
+        self.assertTrue(status_dict['spc1'])
+        messages = [record.getMessage() for record in captured.records]
+        self.assertEqual([message for message in messages if message.startswith('Species spc1')],
+                         ['Species spc1 converged, but its thermo was not computed'])
+        self.assertIn('  with errors: Error: thermo was not computed; Arkane reported: '
+                      'arkane.exceptions.LogError: Could not find geometry; ', messages)
+
+
+class TestStatusAfterProcessing(unittest.TestCase):
+    """
+    Contains unit tests for re-writing status.yml once the project was processed.
+    """
+
+    def setUp(self):
+        """
+        A method that is run before each unit test in this class.
+        """
+        self.project_directory = tempfile.mkdtemp(prefix='arc_test_status_after_processing_')
+        self.addCleanup(shutil.rmtree, self.project_directory, ignore_errors=True)
+
+    def tearDown(self):
+        """
+        A method that is run after each unit test in this class.
+        Detach ARC's log file handler before the directory it writes into is removed.
+        """
+        arc_logger = get_logger()
+        for handler in arc_logger.handlers[:]:
+            if isinstance(handler, logging.FileHandler):
+                handler.close()
+                arc_logger.removeHandler(handler)
+
+    def test_status_yml_carries_a_thermo_failure_recorded_during_processing(self):
+        """Test that status.yml, written before output.yml, holds the thermo failure and keeps convergence true"""
+        arc0 = ARC(project='arc_status_test',
+                   project_directory=self.project_directory,
+                   species=[ARCSpecies(label='spc1', smiles='CC')],
+                   level_of_theory='ccsd(t)-f12/cc-pvdz-f12//b3lyp/6-311+g(3df,2p)',
+                   )
+        scheduler = SchedulerStub(remote_project_paths=dict())
+        scheduler.output = {'spc1': {'convergence': True, 'job_types': {}, 'info': '', 'warnings': '', 'errors': ''}}
+        status_path = os.path.join(self.project_directory, 'output', 'status.yml')
+        status_seen_by_output_yml = dict()
+
+        def process_arc_project_stub(output_dict, **kwargs):
+            """Record a thermo failure, as the thermo adapter does when Arkane computes no thermo."""
+            record_thermo_not_computed(output_dict=output_dict, label='spc1', reported_by='Arkane',
+                                       reported_line='arkane.exceptions.LogError: Could not find geometry')
+
+        def write_output_yml_stub(**kwargs):
+            """Capture status.yml as it is on disk when output.yml is written."""
+            status_seen_by_output_yml.update(read_yaml_file(status_path))
+
+        with patch('arc.main.Scheduler', return_value=scheduler), \
+                patch('arc.main.process_arc_project', side_effect=process_arc_project_stub), \
+                patch('arc.main.write_output_yml', side_effect=write_output_yml_stub), \
+                patch.object(ARC, 'clean_check_files'), \
+                patch.object(ARC, 'delete_leftovers'):
+            arc0.execute()
+        expected = f'{THERMO_NOT_COMPUTED_MESSAGE}Arkane reported: arkane.exceptions.LogError: Could not find geometry; '
+        self.assertEqual(status_seen_by_output_yml['spc1']['errors'], expected)
+        status = read_yaml_file(status_path)
+        self.assertIs(status['spc1']['convergence'], True)
+        self.assertEqual(status['spc1']['errors'], expected)
+
 
 class TestExecuteReleasesPooledConnections(unittest.TestCase):
     """The SSH connections a run holds open must be released by the run, not by interpreter exit."""
