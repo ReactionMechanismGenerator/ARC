@@ -46,6 +46,16 @@ hydrogen-transfer reactions - where the migrating atom *is* a hydrogen - fully r
 Reaction path degeneracy is not counted from the enumeration, which only ever sees the maps RMG's templates
 happened to produce. It is the orbit size of the reaction center under the *full* automorphism group - the
 core group extended by permutations of the hydrogens on each core atom - see :func:`center_degeneracy`.
+
+Stereochemistry
+---------------
+Everything above works on the molecular graph, where the hydrogens of one parent are interchangeable. In three
+dimensions they need not be: next to a stereocenter the two hydrogens of a CH2 group are diastereotopic, and
+moving one or the other goes through different transition states (2-methylbutyl's two faces), and the same
+holds without any stereocenter when substitution would create two at once (the CH2 hydrogens of 3-pentanol).
+:func:`split_stereochemical_channels` therefore splits each graph-level channel by the substitution class of the
+hydrogens its centers name, see there. Enantiotopic hydrogens, which a
+reflection relates, stay together, as they should for a gas-phase rate. Stereo double bonds are not considered.
 """
 
 import itertools
@@ -64,6 +74,10 @@ MAX_AUTOMORPHISMS = 100_000
 
 # An upper bound on the number of maps enumerated for one reaction.
 MAX_ENUMERATED_MAPS = 5_000
+
+# An upper bound on the work of listing one channel's reaction centers for the stereochemical split: the core
+# group order times the ordered choices of named hydrogens. A channel above it is left unsplit, with a warning.
+MAX_ORBIT_WORK = 200_000
 
 # Endpoint descriptor tags used in a changed-bond set.
 CORE = 'A'
@@ -113,6 +127,10 @@ class MapCluster:
                                  behind it. ``False`` alongside an implausibly large center - 13 changed
                                  bonds for a recombination that forms one - marks a scrambled enumeration
                                  rather than a real reaction channel.
+        stereo_split (bool): Whether this channel was separated from others of the same graph-level channel
+                             because the hydrogens they name are diastereotopic, see
+                             :func:`split_stereochemical_channels`. Such a channel differs from its siblings
+                             only in three dimensions.
     """
     representative: list[int]
     members: list[list[int]] = field(default_factory=list)
@@ -122,6 +140,7 @@ class MapCluster:
     signature: tuple = ()
     truncated: bool = False
     recipe_validated: bool = True
+    stereo_split: bool = False
 
     @property
     def enumerated_degeneracy(self) -> int:
@@ -737,6 +756,7 @@ def cluster_atom_maps(atom_maps: list[list[int]],
                       rxn,
                       ignore_bond_orders: bool = True,
                       validate_centers: bool = True,
+                      split_stereo: bool = True,
                       ) -> list[MapCluster]:
     """
     Group atom maps into equivalence classes, one per distinct reaction channel.
@@ -753,6 +773,9 @@ def cluster_atom_maps(atom_maps: list[list[int]],
                                            family recipe is used as an absolute reference where available
                                            (:func:`expected_reaction_centers`), otherwise the relative
                                            minimal-center heuristic (:func:`filter_minimal_centers`).
+        split_stereo (bool, optional): Whether to split channels whose centers name diastereotopic hydrogens,
+                                       see :func:`split_stereochemical_channels`. ``False`` returns the
+                                       graph-level channels.
 
     Returns:
         list[MapCluster]: The clusters, ordered by descending degeneracy.
@@ -785,7 +808,7 @@ def cluster_atom_maps(atom_maps: list[list[int]],
         logger.debug(f'Every enumerated atom map for {rxn} changes only bond orders; re-clustering with '
                      f'bond orders honored.')
         return cluster_atom_maps(atom_maps, rxn, ignore_bond_orders=False,
-                                 validate_centers=validate_centers)
+                                 validate_centers=validate_centers, split_stereo=split_stereo)
 
     recipe_validated = False
     if validate_centers and scored:
@@ -817,7 +840,263 @@ def cluster_atom_maps(atom_maps: list[list[int]],
                                        recipe_validated=recipe_validated)
         clusters[key].members.append(list(atom_map))
         clusters[key].centers.add(center)
-    return sorted(clusters.values(), key=lambda cluster: (-cluster.degeneracy, cluster.key))
+    result = sorted(clusters.values(), key=lambda cluster: (-cluster.degeneracy, cluster.key))
+    if split_stereo:
+        result = split_stereochemical_channels(result, reactants, r_graph, p_graph, automorphisms,
+                                               ignore_bond_orders=ignore_bond_orders)
+    return result
+
+
+def _mirror_smiles(smiles: str) -> str:
+    """
+    The canonical SMILES of the mirror image of a molecule, made by inverting every tetrahedral descriptor.
+
+    Args:
+        smiles (str): A canonical isomeric SMILES.
+
+    Returns:
+        str: The canonical isomeric SMILES of the mirror image.
+    """
+    from rdkit import Chem
+    mirrored = smiles.replace('@@', '\x00').replace('@', '@@').replace('\x00', '@')
+    rd_mol = Chem.MolFromSmiles(mirrored)
+    return Chem.MolToSmiles(rd_mol, isomericSmiles=True) if rd_mol is not None else mirrored
+
+
+def hydrogen_stereo_classes(species_list: list[ARCSpecies], graph: ComplexGraph) -> dict[int, str] | None:
+    """
+    Label every hydrogen of the reactant complex by its substitution class: two hydrogens share a label exactly
+    when replacing either by fluorine in the three-dimensional structure gives the same molecule or its mirror
+    image, that is, when they are homotopic or enantiotopic. Diastereotopic hydrogens get different labels.
+
+    Every species with two or more hydrogens is probed, not only those with a stereocenter: in 3-pentanol,
+    ``CCC(O)CC``, substituting a CH2 hydrogen creates two stereocenters at once, so those hydrogens are
+    diastereotopic although the molecule has none. Configurations are read from the species' geometry; which
+    stereoisomer that is does not matter, only that the geometry is consistent. Only tetrahedral
+    stereochemistry is considered.
+
+    Args:
+        species_list (list[ARCSpecies]): The species of the complex, in the order of ``graph``.
+        graph (ComplexGraph): The complex graph.
+
+    Returns:
+        dict[int, str] | None: The label of every hydrogen, by complex index, the empty label for a species
+                               with fewer than two hydrogens. ``None`` when a species has no geometry or the
+                               test fails for it, in which case no channel can be split.
+    """
+    from rdkit import Chem
+    from arc.molecule.converter import to_rdkit_mol
+
+    from rdkit.Geometry import Point3D
+
+    labels: dict[int, str] = dict()
+    offset = 0
+    for spc in species_list:
+        n_atoms = len(spc.mol.atoms)
+        hydrogens = [i for i in range(n_atoms) if graph.symbols[offset + i] == 'H']
+        for i in hydrogens:
+            labels[offset + i] = ''
+        if len(hydrogens) < 2:
+            offset += n_atoms
+            continue
+        try:
+            mol = spc.mol.copy(deep=True)
+            rd_mol, mapping = to_rdkit_mol(mol, remove_h=False, return_mapping=True, save_order=True)
+            position = {i: mapping[atom] for i, atom in enumerate(mol.atoms)}
+        except Exception as e:
+            logger.debug(f'Could not convert {spc.label} to RDKit to test the topicity of its hydrogens: {e}')
+            return None
+        xyz = spc.get_xyz(generate=False)
+        if xyz is None:
+            logger.debug(f'{spc.label} has no geometry; its diastereotopic hydrogens, if any, cannot be '
+                         f'separated.')
+            return None
+        conformer = Chem.Conformer(rd_mol.GetNumAtoms())
+        for i, coordinate in enumerate(xyz['coords']):
+            conformer.SetAtomPosition(position[i], Point3D(*(float(c) for c in coordinate)))
+        rd_mol = Chem.Mol(rd_mol)
+        rd_mol.RemoveAllConformers()
+        rd_mol.AddConformer(conformer, assignId=True)
+        for i in hydrogens:
+            probe = Chem.RWMol(rd_mol)
+            atom = probe.GetAtomWithIdx(position[i])
+            atom.SetAtomicNum(9)
+            atom.SetNoImplicit(True)
+            atom.SetNumExplicitHs(0)
+            probe = probe.GetMol()
+            try:
+                Chem.SanitizeMol(probe)
+                Chem.AssignStereochemistryFrom3D(probe)
+                for bond in probe.GetBonds():
+                    # Only tetrahedral stereochemistry is in scope; a double bond's E/Z descriptor would
+                    # otherwise separate the cis and trans hydrogens of a vinyl group as well.
+                    bond.SetStereo(Chem.BondStereo.STEREONONE)
+                smiles = Chem.MolToSmiles(Chem.RemoveHs(probe), isomericSmiles=True)
+            except Exception as e:
+                logger.debug(f'The substitution test failed for hydrogen {i} of {spc.label}: {e}')
+                return None
+            labels[offset + i] = min(smiles, _mirror_smiles(smiles))
+        offset += n_atoms
+    return labels
+
+
+def center_orbit(center: frozenset,
+                 graph: ComplexGraph,
+                 automorphisms: list[dict[int, int]],
+                 ) -> dict[frozenset, dict[int, int]] | None:
+    """
+    List the orbit of a reaction center under the full automorphism group of the reactant complex, each member
+    with an automorphism that carries ``center`` to it.
+
+    The full group is the core group extended by every permutation of the hydrogens of each core atom, so a
+    member is made by mapping the core atoms by a core automorphism and the hydrogens the center names to any
+    distinct hydrogens of the image parent; the hydrogens it does not name follow in index order. The number of
+    members equals :func:`center_degeneracy`.
+
+    Args:
+        center (frozenset): The changed-bond set, in reactant indices and not hydrogen-collapsed.
+        graph (ComplexGraph): The reactant complex.
+        automorphisms (list[dict[int, int]]): The core-skeleton automorphism group.
+
+    Returns:
+        dict[frozenset, dict[int, int]] | None: Each center of the orbit, with an automorphism of the full
+                                                complex (atom index to atom index) carrying ``center`` to it.
+                                                ``None`` if listing them would exceed ``MAX_ORBIT_WORK``.
+    """
+    hydrogens_of: dict[int, list[int]] = dict()
+    for hydrogen, parent in sorted(graph.parent.items()):
+        hydrogens_of.setdefault(parent, list()).append(hydrogen)
+    named: dict[int, list[int]] = dict()
+    for i, j, _, _ in center:
+        for index in (i, j):
+            if index in graph.parent and index not in named.get(graph.parent[index], list()):
+                named.setdefault(graph.parent[index], list()).append(index)
+    parents = sorted(named)
+    automorphisms = automorphisms or [{v: v for v in graph.core}]
+    work = len(automorphisms)
+    for parent in parents:
+        n, k = len(hydrogens_of[parent]), len(named[parent])
+        for offset in range(k):
+            work *= n - offset
+    if work > MAX_ORBIT_WORK:
+        return None
+
+    orbit: dict[frozenset, dict[int, int]] = dict()
+    for alpha in automorphisms:
+        choices = [itertools.permutations(hydrogens_of[alpha.get(parent, parent)], len(named[parent]))
+                   for parent in parents]
+        for assignment in itertools.product(*choices):
+            permutation = {v: alpha.get(v, v) for v in graph.core}
+            for parent, targets in zip(parents, assignment):
+                permutation.update(zip(named[parent], targets))
+            for parent, hydrogens in hydrogens_of.items():
+                image_parent = alpha.get(parent, parent)
+                mapped = [h for h in hydrogens if h in permutation]
+                free = [h for h in hydrogens_of[image_parent] if h not in {permutation[m] for m in mapped}]
+                permutation.update(zip([h for h in hydrogens if h not in permutation], free))
+            image = frozenset(tuple(sorted((permutation[i], permutation[j]))) + (before, after)
+                              for i, j, before, after in center)
+            orbit.setdefault(image, permutation)
+    return orbit
+
+
+def split_stereochemical_channels(clusters: list[MapCluster],
+                                  reactants: list[ARCSpecies],
+                                  r_graph: ComplexGraph,
+                                  p_graph: ComplexGraph,
+                                  automorphisms: list[dict[int, int]],
+                                  ignore_bond_orders: bool = True,
+                                  ) -> list[MapCluster]:
+    """
+    Split graph-level channels whose reaction centers name diastereotopic hydrogens.
+
+    The core-skeleton clustering treats the hydrogens of one parent as interchangeable, which they are on the
+    graph but not in space: 2-methylbutyl's two CH2 hydrogens next to its stereocenter migrate through two
+    transition states, yet form one channel of degeneracy 2. Here every center in the channel's orbit
+    (:func:`center_orbit`) is labeled by the substitution classes of the hydrogens it names
+    (:func:`hydrogen_stereo_classes`), and the channel is split into one channel per label, of degeneracy equal
+    to the number of centers carrying it. The new degeneracies sum to the old one.
+
+    Two centers that a symmetry of the three-dimensional reactant relates, or a reflection when the reactant
+    is achiral, always name hydrogens of the same classes, so a channel is never split where it should not be.
+    For a center naming two or more hydrogens the label is the multiset of their classes, which may leave
+    together centers that no symmetry relates; every case seen so far names one hydrogen per parent.
+
+    A label the enumeration did not reach still becomes a channel: its representative is a member map composed
+    with the automorphism that carries that map's center to the new one, which is a valid map with the new
+    center (see the module docstring).
+
+    Args:
+        clusters (list[MapCluster]): The graph-level channels.
+        reactants (list[ARCSpecies]): The reactant species, in the order of ``r_graph``.
+        r_graph (ComplexGraph): The reactant complex.
+        p_graph (ComplexGraph): The product complex.
+        automorphisms (list[dict[int, int]]): The core-skeleton automorphism group.
+        ignore_bond_orders (bool, optional): The setting the clusters were built with.
+
+    Returns:
+        list[MapCluster]: The channels, ordered by descending degeneracy.
+    """
+    if not clusters or not any(cluster.degeneracy > 1 for cluster in clusters):
+        return clusters
+    labels = hydrogen_stereo_classes(reactants, r_graph)
+    if labels is None:
+        return clusters
+
+    def label_of(center: frozenset) -> tuple:
+        named = {index for i, j, _, _ in center for index in (i, j) if index in r_graph.parent}
+        return tuple(sorted(labels[index] for index in named))
+
+    result: list[MapCluster] = list()
+    for cluster in clusters:
+        members = [(atom_map, changed_bonds(r_graph, p_graph, atom_map, ignore_bond_orders=ignore_bond_orders))
+                   for atom_map in cluster.members]
+        if cluster.degeneracy < 2 or not any(any(label_of(center)) for _, center in members):
+            # A channel of one path, or one that names no hydrogen of a species with two or more of them,
+            # has nothing to split.
+            result.append(cluster)
+            continue
+        reference_map, reference_center = members[0]
+        orbit = center_orbit(reference_center, r_graph, automorphisms)
+        if orbit is None:
+            logger.warning(f'Not testing a channel of degeneracy {cluster.degeneracy} for diastereotopic '
+                           f'hydrogens: listing its reaction centers exceeds {MAX_ORBIT_WORK} steps.')
+            result.append(cluster)
+            continue
+        groups: dict[tuple, list[frozenset]] = dict()
+        for center in orbit:
+            groups.setdefault(label_of(center), list()).append(center)
+        if len(groups) == 1:
+            result.append(cluster)
+            continue
+        if len(orbit) != cluster.degeneracy:
+            logger.warning(f'The orbit of a reaction center lists {len(orbit)} centers against a degeneracy of '
+                           f'{cluster.degeneracy}; the channel is not split.')
+            result.append(cluster)
+            continue
+        for label, centers in sorted(groups.items()):
+            in_group = set(centers)
+            group_members = [(atom_map, center) for atom_map, center in members if center in in_group]
+            if not group_members:
+                permutation = orbit[centers[0]]
+                inverse = {image: index for index, image in permutation.items()}
+                atom_map = [reference_map[inverse[index]] for index in range(r_graph.n_atoms)]
+                center = changed_bonds(r_graph, p_graph, atom_map, ignore_bond_orders=ignore_bond_orders)
+                if center not in in_group:
+                    logger.warning(f'Could not build an atom map for a stereochemical channel of degeneracy '
+                                   f'{len(centers)}; it is missing from the result.')
+                    continue
+                group_members = [(atom_map, center)]
+            result.append(MapCluster(representative=list(group_members[0][0]),
+                                     members=[list(atom_map) for atom_map, _ in group_members],
+                                     centers={center for _, center in group_members},
+                                     degeneracy=len(centers),
+                                     key=cluster.key + (('stereo',) + label,),
+                                     signature=cluster.signature,
+                                     truncated=cluster.truncated,
+                                     recipe_validated=cluster.recipe_validated,
+                                     stereo_split=True))
+    return sorted(result, key=lambda cluster: (-cluster.degeneracy, cluster.key))
 
 
 def resolve_duplicate_label(index: int, r_label_map: dict) -> int | None:
