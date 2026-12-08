@@ -21,6 +21,7 @@ from arc.checks.common import TS_IRC_FAILED_MARKER
 from arc.common import ARC_PATH, ARC_TESTING_PATH, read_yaml_file, save_yaml_file
 from arc.exceptions import InputError
 from arc.level import Level
+from arc.output import _level_to_dict, _thermo_to_dict
 from arc.reaction import ARCReaction
 from arc.species import ARCSpecies
 from arc.statmech.adapter import StatmechEnum
@@ -29,12 +30,15 @@ from arc.statmech.arkane import (
     AEC_SECTION_END,
     AEC_SECTION_START,
     FREQ_SECTION_START,
+    MBAC_SECTION_END,
+    MBAC_SECTION_START,
     PBAC_SECTION_END,
     PBAC_SECTION_START,
     _all_available_years,
     _available_years_for_level,
     _effective_method,
     _extract_section,
+    _iter_level_keys_from_section,
     _match_aec_yml_key,
     find_best_across_files,
     find_unphysical_frequencies,
@@ -169,7 +173,7 @@ class TestArkaneAdapter(unittest.TestCase):
                     stderr_text = f.read()
             self.fail(f'Arkane did not generate {plot_path}.\nstdout.log:\n{stdout_text}\nstderr.log:\n{stderr_text}')
         self.assertTrue(os.path.isfile(plot_path))
-        self.assertAlmostEqual(self.ic3h7.e0, 6.75565e+07)
+        self.assertAlmostEqual(self.ic3h7.e0, -281127.0, delta=1.0)
         self.assertIsNotNone(self.ic3h7.thermo.H298)
         self.assertIs(self.ic3h7.thermo.atom_corrections_applied, True)
         self.assertIs(self.ic3h7.thermo.bond_corrections_applied, False)
@@ -725,9 +729,10 @@ class TestDispersionAndSolvationMatching(unittest.TestCase):
     def test_aec_yml_lookup(self):
         """ARC's data/AEC.yml is matched like Arkane's keys: dispersion folded in, and no solvated match."""
         aec_dict = read_yaml_file(os.path.join(ARC_PATH, 'data', 'AEC.yml'))
-        self.assertEqual(_match_aec_yml_key(Level('gfn2'), aec_dict), 'gfn2')
-        self.assertIsNone(_match_aec_yml_key(Level(method='gfn2', solvation_method='alpb', solvent='water'),
+        self.assertEqual(_match_aec_yml_key(Level('torchani'), aec_dict), 'torchani')
+        self.assertIsNone(_match_aec_yml_key(Level(method='torchani', solvation_method='alpb', solvent='water'),
                                              aec_dict))
+        self.assertIsNone(_match_aec_yml_key(Level(method='gfn2', software='xtb'), aec_dict))
         self.assertIsNone(_match_aec_yml_key(Level(method='wb97xd', basis='def2tzvp'), aec_dict))
         aec_dict = {'b3lyp-d3bj/def2-tzvp': {'H': 1}, 'b3lyp/def2tzvp': {'H': 2}, 'b3lyp/def2tzvp (2023)': {'H': 3}}
         for level in (Level(method='b3lyp', basis='def2tzvp', dispersion='gd3bj'),
@@ -741,6 +746,153 @@ class TestDispersionAndSolvationMatching(unittest.TestCase):
         self.assertIsNone(_match_aec_yml_key(Level(method='b3lyp', basis='def2tzvp', dispersion='gd3'), aec_dict))
         self.assertIsNone(_match_aec_yml_key(Level(method='b3lyp', basis='def2tzvp', solvation_method='smd',
                                                    solvent='water'), aec_dict))
+
+
+GFN2_KEY = "LevelOfTheory(method='gfn2-xTB',software='xtb')"
+
+
+class TestGfn2XtbAtomEnergyCorrections(unittest.TestCase):
+    """
+    Contains unit tests for matching ARC's GFN2-xTB level (method ``gfn2``, software ``xtb``) to the RMG database's
+    ``gfn2-xTB`` atom energies, whose key is written with a space inside its quotes, and for the Arkane input and
+    thermo of a GFN2-xTB run.
+    """
+    gfn2 = Level(method='gfn2', software='xtb')
+
+    def _write_data_file(self, aec_keys):
+        """Write a quantum corrections data.py into a scratch directory, with ``aec_keys`` written verbatim in quotes
+        as the keys of its atom energy section and empty BAC and frequency sections."""
+        tmpdir = tempfile.mkdtemp(prefix='test_Arkane_gfn2_')
+        self.addCleanup(shutil.rmtree, tmpdir, ignore_errors=True)
+        path = os.path.join(tmpdir, 'data.py')
+        lines = ['atom_energies = {'] + [f'    "{key}": {{\n        "H": -0.4,\n    }},' for key in aec_keys]
+        lines += ['}', 'pbac = {', '}', 'mbac = {', '}', 'freq_dict = {', '}']
+        with open(path, 'w') as f:
+            f.write('\n'.join(lines) + '\n')
+        return path
+
+    def test_a_key_with_whitespace_inside_its_quotes_is_harvested(self):
+        """The RMG database writes the GFN2-xTB key with a trailing space inside the quotes; the key is read
+        without the whitespace, and a level with no entry still matches nothing."""
+        path = self._write_data_file([GFN2_KEY + ' ', ' ' + "LevelOfTheory(method='b3lyp',basis='631g(d)')"])
+        self.assertEqual(_iter_level_keys_from_section(path, AEC_SECTION_START, AEC_SECTION_END),
+                         [GFN2_KEY, "LevelOfTheory(method='b3lyp',basis='631g(d)')"])
+        self.assertEqual(_find_best_level_key_for_sp_level(self.gfn2, path, AEC_SECTION_START, AEC_SECTION_END),
+                         GFN2_KEY)
+        for level in (Level(method='gfn1', software='xtb'), Level(method='gfnff', software='xtb')):
+            with self.subTest(level=level.simple()):
+                self.assertIsNone(_find_best_level_key_for_sp_level(level, path, AEC_SECTION_START,
+                                                                    AEC_SECTION_END))
+        with unittest.mock.patch('arc.statmech.arkane.get_qm_corrections_files', return_value=[path]):
+            self.assertEqual(get_arkane_model_chemistry(sp_level=self.gfn2, freq_scale_factor=1.0), GFN2_KEY)
+
+    def test_gfn2_is_matched_as_arkanes_gfn2_xtb(self):
+        """ARC's ``gfn2`` and the database's ``gfn2-xTB`` are one method; GFN1-xTB and GFN-FF stay their own."""
+        self.assertEqual(_effective_method('gfn2'), ('gfn2xtb', None))
+        self.assertEqual(_effective_method('gfn2-xTB'), ('gfn2xtb', None))
+        self.assertEqual(_effective_method('gfn1'), ('gfn1', None))
+        self.assertEqual(_effective_method('gfnff'), ('gfnff', None))
+        self.assertEqual(normalized_method_and_basis(self.gfn2),
+                         normalized_method_and_basis(Level(method='gfn2-xtb', software='xtb')))
+
+    def test_the_rmg_database_gfn2_atom_energies_are_found(self):
+        """Against the RMG database: GFN2-xTB has atom energies and no Petersson or Melius BAC, and the other xtb
+        methods have no atom energies."""
+        qm_corr_files = get_qm_corrections_files()
+        self.assertEqual(find_best_across_files(self.gfn2, qm_corr_files, AEC_SECTION_START, AEC_SECTION_END),
+                         GFN2_KEY)
+        self.assertEqual(find_best_across_files(Level('gfn2'), qm_corr_files, AEC_SECTION_START, AEC_SECTION_END),
+                         GFN2_KEY)
+        self.assertIsNone(find_best_across_files(self.gfn2, qm_corr_files, PBAC_SECTION_START, PBAC_SECTION_END))
+        self.assertIsNone(find_best_across_files(self.gfn2, qm_corr_files, MBAC_SECTION_START, MBAC_SECTION_END))
+        self.assertEqual(get_arkane_model_chemistry(sp_level=self.gfn2, freq_scale_factor=1.0), GFN2_KEY)
+        for level in (Level(method='gfn1', software='xtb'), Level(method='gfnff', software='xtb')):
+            with self.subTest(level=level.simple()):
+                self.assertIsNone(find_best_across_files(level, qm_corr_files, AEC_SECTION_START, AEC_SECTION_END))
+
+    def test_the_startup_checks_accept_gfn2_atom_corrections_and_name_the_bac_remedy(self):
+        """GFN2-xTB passes the AEC-only check. The AEC-and-BAC check refuses it, saying to set bac_type to null, when
+        it raises, and says that AEC is applied without BAC when it only warns; neither message gives year advice,
+        since no GFN2-xTB entry is dated."""
+        self.assertTrue(check_arkane_aec(sp_level=self.gfn2, raise_error=True))
+        found = (f"Arkane atom energy corrections (AEC) matched for {GFN2_KEY}, but bond additivity corrections "
+                 f"(BAC) were NOT found in the RMG database. ")
+        for bac_type in ('p', 'm'):
+            with self.subTest(bac_type=bac_type):
+                with self.assertRaises(ValueError) as error:
+                    check_arkane_bacs(sp_level=self.gfn2, bac_type=bac_type, raise_error=True)
+                self.assertEqual(str(error.exception), found + 'To run Arkane with atom energy corrections only, '
+                                                               'set bac_type to null in the ARC input.')
+                with unittest.mock.patch('arc.statmech.arkane.logger.warning') as mock_warning:
+                    self.assertFalse(check_arkane_bacs(sp_level=self.gfn2, bac_type=bac_type))
+                mock_warning.assert_called_once_with(found + 'Thermo/kinetics results will use AEC but lack BAC.')
+
+    def test_the_rendered_input_takes_gfn2_atom_energies_from_arkane(self):
+        """The Arkane input of a GFN2-xTB run names Arkane's GFN2-xTB model chemistry, applies atom corrections
+        and no bond corrections, and does not pass ARC's own data/AEC.yml atom energies."""
+        tmpdir = tempfile.mkdtemp(prefix='test_Arkane_gfn2_render_')
+        self.addCleanup(shutil.rmtree, tmpdir, ignore_errors=True)
+        adapter = ArkaneAdapter(output_directory=tmpdir, calcs_directory=tmpdir, output_dict=dict(),
+                                species=[ARCSpecies(label='iC3H7', smiles='C[CH]C')], bac_type=None,
+                                sp_level=self.gfn2, freq_level=self.gfn2, freq_scale_factor=1.0)
+        content = adapter.render_arkane_input_template(statmech_dir=tmpdir)
+        self.assertIn(f'modelChemistry = {GFN2_KEY}\n', content)
+        self.assertNotIn('atomEnergies', content)
+        self.assertIn('useAtomCorrections = True\n', content)
+        self.assertIn('useBondCorrections = False\n', content)
+        self.assertNotIn('bondCorrectionType', content)
+        self.assertIsNone(adapter.aec_yml_sha256)
+
+    def test_a_gfn2_level_never_gets_aec_yml_atom_energies(self):
+        """Without a frequency scale factor, a GFN2-xTB frequency level has no Arkane frequency entry, so the input
+        has no model chemistry; it then has no atomEnergies either, and atom corrections are off."""
+        tmpdir = tempfile.mkdtemp(prefix='test_Arkane_gfn2_no_aec_yml_')
+        self.addCleanup(shutil.rmtree, tmpdir, ignore_errors=True)
+        for freq_scale_factor in (1.0, None):
+            with self.subTest(freq_scale_factor=freq_scale_factor):
+                adapter = ArkaneAdapter(output_directory=tmpdir, calcs_directory=tmpdir, output_dict=dict(),
+                                        species=[ARCSpecies(label='iC3H7', smiles='C[CH]C')], bac_type=None,
+                                        sp_level=self.gfn2, freq_level=self.gfn2,
+                                        freq_scale_factor=freq_scale_factor)
+                content = adapter.render_arkane_input_template(statmech_dir=tmpdir)
+                self.assertNotIn('atomEnergies', content)
+                self.assertIsNone(adapter.aec_yml_sha256)
+                self.assertIn(f'useAtomCorrections = {freq_scale_factor is not None}\n', content)
+
+    def test_arkane_computes_a_gfn2_formation_enthalpy(self):
+        """Arkane runs on the xtb iC3H7 opt and freq logs with the input ARC renders for GFN2-xTB and returns the
+        GFN2-xTB formation enthalpy, and the thermo records the GFN2-xTB atom corrections and no bond corrections.
+        The test writes the Arkane species file itself, reading the energy and geometry from the opt log and the
+        frequencies from the freq log."""
+        tmpdir = tempfile.mkdtemp(prefix='test_Arkane_gfn2_e2e_')
+        self.addCleanup(shutil.rmtree, tmpdir, ignore_errors=True)
+        xtb_dir = os.path.join(ARC_TESTING_PATH, 'statmech', 'iC3H7_xtb')
+        opt_path = os.path.join(xtb_dir, 'opt_a1596', 'output.out')
+        freq_path = os.path.join(xtb_dir, 'freq_a1597', 'output.out')
+        spc = ARCSpecies(label='iC3H7', smiles='C[CH]C')
+        adapter = ArkaneAdapter(output_directory=os.path.join(tmpdir, 'output'),
+                                calcs_directory=os.path.join(tmpdir, 'calcs'),
+                                output_dict=dict(), species=[spc], bac_type=None,
+                                sp_level=self.gfn2, freq_level=self.gfn2, freq_scale_factor=1.0)
+
+        def write_species_file(statmech_dir, skip_rotors, check_compute_thermo=False):
+            species_dir = os.path.join(statmech_dir, 'species')
+            os.makedirs(species_dir, exist_ok=True)
+            with open(os.path.join(species_dir, 'iC3H7.py'), 'w') as f:
+                f.write(f"linear = False\nspinMultiplicity = 2\nexternalSymmetry = 1\nopticalIsomers = 1\n\n"
+                        f"energy = Log('{opt_path}')\ngeometry = Log('{opt_path}')\n"
+                        f"frequencies = Log('{freq_path}')\n")
+
+        with unittest.mock.patch.object(ArkaneAdapter, 'generate_species_files', side_effect=write_species_file):
+            adapter.compute_thermo()
+        with open(os.path.join(tmpdir, 'calcs', 'statmech', 'thermo', 'input.py'), 'r') as f:
+            self.assertIn(f'modelChemistry = {GFN2_KEY}\n', f.read())
+        self.assertIsNotNone(spc.thermo.H298)
+        self.assertAlmostEqual(spc.thermo.H298, 2.56, delta=0.5)
+        exported = _thermo_to_dict(spc.thermo)
+        self.assertIs(exported['atom_corrections_applied'], True)
+        self.assertIs(exported['bond_corrections_applied'], False)
+        self.assertEqual(exported['atom_corrections_level'], _level_to_dict(self.gfn2))
 
 
 class TestArkaneCorrectionFlags(unittest.TestCase):
@@ -827,14 +979,27 @@ class TestArkaneCorrectionFlags(unittest.TestCase):
     def test_thermo_records_arc_aec_yml_atom_corrections(self):
         """A level only ARC's data/AEC.yml has atom energies for: AEC is applied although no
         Arkane key matched, which is the case the ``energy_corrections`` list cannot show."""
-        spc, input_py = self._compute_thermo_with_mocked_arkane(sp_level=Level('gfn2'), bac_type=None)
+        spc, input_py = self._compute_thermo_with_mocked_arkane(sp_level=Level('torchani'), bac_type=None)
         self.assertNotIn('modelChemistry = ', input_py)
         self.assertIn('atomEnergies = ', input_py)
         self.assertIn('useAtomCorrections = True\n', input_py)
         self.assertIn('useBondCorrections = False\n', input_py)
         self.assertIs(spc.thermo.atom_corrections_applied, True)
         self.assertIs(spc.thermo.bond_corrections_applied, False)
-        self.assertEqual(spc.thermo.atom_corrections_level, Level('gfn2'))
+        self.assertEqual(spc.thermo.atom_corrections_level, Level('torchani'))
+
+    def test_thermo_records_gfn2_xtb_atom_corrections(self):
+        """A GFN2-xTB level, which Arkane has atom energies and no BAC for, run with bac_type null: the thermo
+        records AEC, no BAC, and the GFN2-xTB level as the level whose atom energies were subtracted."""
+        gfn2 = Level(method='gfn2', software='xtb')
+        spc, input_py = self._compute_thermo_with_mocked_arkane(sp_level=gfn2, bac_type=None)
+        self.assertIn("modelChemistry = LevelOfTheory(method='gfn2-xTB',software='xtb')\n", input_py)
+        self.assertNotIn('atomEnergies = ', input_py)
+        self.assertIn('useAtomCorrections = True\n', input_py)
+        self.assertIn('useBondCorrections = False\n', input_py)
+        self.assertIs(spc.thermo.atom_corrections_applied, True)
+        self.assertIs(spc.thermo.bond_corrections_applied, False)
+        self.assertEqual(spc.thermo.atom_corrections_level, gfn2)
 
     def test_thermo_records_the_no_atom_corrections_fallback(self):
         """A level neither Arkane nor ARC has atom energies for: Arkane runs without corrections,
@@ -1074,14 +1239,15 @@ class TestArkaneE0CorrectionsAndTreatment(unittest.TestCase):
             expected = hashlib.sha256(f.read()).hexdigest()
         content = conformer_block('CH4', -88.8, [])
         for e0_only in (False, True):
-            for sp_level, digest in ((Level('gfn2'), expected), (self.no_corrections, None)):
+            for sp_level, digest in ((Level('torchani'), expected), (Level(method='gfn2', software='xtb'), None),
+                                     (self.no_corrections, None)):
                 with self.subTest(e0_only=e0_only, level=sp_level.simple()):
                     spc, _ = self._compute_thermo(sp_level, None, content, e0_only=e0_only)
                     self.assertEqual(spc.e0_aec_yml_sha256, digest)
         yml_spc = ARCSpecies(label='H2O', smiles='O')
         yml_spc.yml_path = os.path.join(ARC_TESTING_PATH, 'yml_testing', 'H2O.yml')
         computed = ARCSpecies(label='CH4', smiles='C')
-        self._compute_thermo(Level('gfn2'), None, conformer_block('H2O', -240.0, []) + content,
+        self._compute_thermo(Level('torchani'), None, conformer_block('H2O', -240.0, []) + content,
                              species=[yml_spc, computed])
         self.assertIsNone(yml_spc.e0_aec_yml_sha256)
         self.assertEqual(computed.e0_aec_yml_sha256, expected)
@@ -1182,7 +1348,7 @@ class TestArkaneE0CorrectionsAndTreatment(unittest.TestCase):
         self.addCleanup(shutil.rmtree, tmpdir, ignore_errors=True)
         with open(os.path.join(ARC_PATH, 'data', 'AEC.yml'), 'rb') as f:
             expected = hashlib.sha256(f.read()).hexdigest()
-        for sp_level, recorded in ((Level('gfn2'), {expected}),
+        for sp_level, recorded in ((Level('torchani'), {expected}),
                                    (Level(method='b3lyp', basis='sto-3g', software='gaussian'), set())):
             with self.subTest(sp_level=sp_level):
                 arkane = ArkaneAdapter(output_directory=tmpdir, calcs_directory=tmpdir, output_dict=dict(),
@@ -1265,7 +1431,7 @@ class TestArkaneE0CorrectionsAndTreatment(unittest.TestCase):
                    + TestArkaneOutputParsing.kinetics_output_content.replace(
                        "conformer(label='TS0', E0=(50.0, 'kJ/mol'), modes=[], spin_multiplicity=2, optical_isomers=1)",
                        conformer_block('TS0', 50.0, [])))
-        self.assertEqual(self._compute_kinetics(Level('gfn2'), content).ts_species.e0_aec_yml_sha256, expected)
+        self.assertEqual(self._compute_kinetics(Level('torchani'), content).ts_species.e0_aec_yml_sha256, expected)
         self.assertIsNone(self._compute_kinetics(self.no_corrections, content).ts_species.e0_aec_yml_sha256)
 
     def test_kinetics_parsed_without_a_rendered_input_state_no_switch(self):

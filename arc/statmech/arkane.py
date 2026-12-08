@@ -1008,13 +1008,31 @@ def _canonical_dispersion(dispersion: str | None) -> str:
 
 SEPARATELY_PARAMETRIZED_DISPERSION_BASES = ('b97', 'wb97x', 'wb97m')
 
+ARKANE_METHOD_NAMES = {'gfn2': 'gfn2xtb'}
+
+
+def _arkane_method_name(base: str) -> str:
+    """
+    Return the normalized method name Arkane's database uses for a normalized ARC method name. ARC's ``gfn2`` (the
+    xtb adapter's GFN2-xTB) is Arkane's ``gfn2xtb``; ``ARKANE_METHOD_NAMES`` lists such names, and any other name is
+    returned unchanged.
+
+    Args:
+        base (str): The normalized method, without a refit year.
+
+    Returns:
+        str: The normalized method as Arkane names it.
+    """
+    return ARKANE_METHOD_NAMES.get(base, base)
+
 
 def _effective_method(method: str | None, dispersion: str | None = None) -> tuple:
     """
-    Split a method into the normalized base it is matched on and its refit year, with the dispersion correction
-    folded into the base in a canonical spelling. The dispersion may be carried in the method string or passed
-    separately (a ``Level.dispersion`` value), so ``b3lyp`` + ``gd3bj``, ``b3lyp-d3bj`` and ``b3lyp-d3(bj)`` all
-    give ``b3lypd3bj``, while ``wb97xd`` and ``wb97xd3`` stay two methods.
+    Split a method into the normalized base it is matched on and its refit year, with the base named as Arkane names
+    it (see ``_arkane_method_name``) and the dispersion correction folded into the base in a canonical spelling.
+    The dispersion may be carried in the method string or passed separately (a ``Level.dispersion`` value), so
+    ``b3lyp`` + ``gd3bj``, ``b3lyp-d3bj`` and ``b3lyp-d3(bj)`` all give ``b3lypd3bj``, while ``wb97xd`` and
+    ``wb97xd3`` stay two methods.
 
     The dispersion suffix of a normalized method is matched by ``DISPERSION_SUFFIX_REGEX`` (e.g., the ``d3(bj)`` of
     ``b3lypd3(bj)``).
@@ -1039,6 +1057,7 @@ def _effective_method(method: str | None, dispersion: str | None = None) -> tupl
         ("b97-d3", None)       -> ("b97d3", None)
         ("b97", "gd3")         -> ("b97 + d3", None)
         ("wb97x-gd3", None)    -> ("wb97x + d3", None)
+        ("gfn2", None)         -> ("gfn2xtb", None)
 
     Args:
         method (str | None): The method, as written in a level or an Arkane key.
@@ -1051,6 +1070,7 @@ def _effective_method(method: str | None, dispersion: str | None = None) -> tupl
     if method_norm is None:
         return None, None
     base, year = _split_method_year(method_norm)
+    base = _arkane_method_name(base)
     added = ''
     suffix = DISPERSION_SUFFIX_REGEX.search(base)
     if suffix is not None:
@@ -1068,8 +1088,8 @@ def _effective_method(method: str | None, dispersion: str | None = None) -> tupl
 
 def _legacy_key_method(method: str | None) -> tuple:
     """
-    Split a method into the normalized base and refit year without folding in a dispersion correction. Used for
-    frequency keys (see ``_key_method``).
+    Split a method into the normalized base, named as Arkane names it (see ``_arkane_method_name``), and refit year
+    without folding in a dispersion correction. Used for frequency keys (see ``_key_method``).
 
     Args:
         method (str | None): The method.
@@ -1080,7 +1100,8 @@ def _legacy_key_method(method: str | None) -> tuple:
     method_norm = _normalize_name(method)
     if method_norm is None:
         return None, None
-    return _split_method_year(method_norm)
+    base, year = _split_method_year(method_norm)
+    return _arkane_method_name(base), year
 
 
 def _reads_level_fields(section_start: str) -> bool:
@@ -1121,8 +1142,8 @@ def _key_method(method: str | None, dispersion: str | None, section_start: str) 
 def normalized_method_and_basis(level: 'Level') -> tuple:
     """
     Return a level's effective method and basis, normalized the way ARC matches levels against Arkane's database:
-    case, hyphens and spaces are ignored, a trailing four-digit refit year is stripped from the method, and the
-    dispersion correction is folded into the method (see ``_effective_method``).
+    case, hyphens and spaces are ignored, a trailing four-digit refit year is stripped from the method, the method is
+    named as Arkane names it, and the dispersion correction is folded into the method (see ``_effective_method``).
 
     Args:
         level (Level): The level of theory.
@@ -1232,17 +1253,18 @@ def _iter_level_keys_from_section(file_path: str,
                                   section_end: str | None = None) -> list[str]:
     """
     Return all LevelOfTheory(...) key strings that appear as dictionary keys
-    in a given section of data.py.
+    in a given section of data.py, without any whitespace written inside the quotes around them.
 
     These look like:
         "LevelOfTheory(method='...',basis='...',software='...')" : { ... }
+        "LevelOfTheory(method='gfn2-xTB',software='xtb') " : { ... }
     """
     section = _extract_section(file_path, section_start, section_end)
     if section is None:
         return []
 
     # Match things like: "LevelOfTheory(...)" : { ... }
-    pattern = r'"(LevelOfTheory\([^"]*\))"\s*:'
+    pattern = r'"\s*(LevelOfTheory\([^"]*\))\s*"\s*:'
     return re.findall(pattern, section, flags=re.DOTALL)
 
 
@@ -1600,7 +1622,7 @@ def check_arkane_bacs(sp_level: Level,
                 f" Available AEC years: {_format_years(aec_years)}; "
                 f"available BAC years: {_format_years(bac_years)}."
             )
-        elif aec_years or bac_years:
+        elif any(year is not None for year in aec_years + bac_years):
             year_note = (
                 f" Available AEC years: {_format_years(aec_years)}; "
                 f"available BAC years: {_format_years(bac_years)}. "
@@ -1608,10 +1630,12 @@ def check_arkane_bacs(sp_level: Level,
             )
         year_note += _startup_remedy_note(sp_level)
         if has_aec and not has_bac:
+            outcome = "To run Arkane with atom energy corrections only, set bac_type to null in the ARC input." \
+                if raise_error else "Thermo/kinetics results will use AEC but lack BAC."
             mssg = (
                 f"Arkane atom energy corrections (AEC) matched for {repr_level}, "
                 f"but bond additivity corrections (BAC) were NOT found in the RMG database. "
-                f"Thermo/kinetics results will use AEC but lack BAC.{year_note}"
+                f"{outcome}{year_note}"
             )
         elif has_bac and not has_aec:
             mssg = (

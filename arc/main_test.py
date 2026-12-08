@@ -913,6 +913,23 @@ class TestArkaneLevelWarningAtStartup(unittest.TestCase):
         messages = [str(call.args[0]) for call in mock_warning.call_args_list if call.args]
         self.assertTrue(any('solvated' in message for message in messages))
 
+    def test_startup_accepts_gfn2_xtb_thermo_with_atom_corrections_only(self):
+        """A GFN2-xTB run with no arkane_level_of_theory falls back to its sp level, whose atom energies Arkane has
+        and whose BAC it has not: with bac_type null it starts, with its own energy level as the Arkane level; with
+        the default bac_type it is refused with a message that names bac_type null."""
+        gfn2 = {'method': 'gfn2', 'software': 'xtb'}
+        arc0 = ARC(project='arc_test_arkane_level_warning', project_directory=self.project_directory,
+                   opt_level=gfn2, freq_level=gfn2, sp_level=gfn2, freq_scale_factor=1.0, bac_type=None)
+        self.assertEqual(arc0.arkane_level_of_theory.method, 'gfn2')
+        self.assertEqual(arc0.arkane_level_of_theory.software, 'xtb')
+        self.assertFalse(warn_if_arkane_level_differs(arkane_level=arc0.arkane_level_of_theory,
+                                                      energy_level=arc0.sp_level))
+        with self.assertRaises(ValueError) as error:
+            ARC(project='arc_test_arkane_level_warning', project_directory=self.project_directory,
+                opt_level=gfn2, freq_level=gfn2, sp_level=gfn2, freq_scale_factor=1.0)
+        self.assertIn('bac_type', str(error.exception))
+        self.assertIn('null', str(error.exception))
+
     def test_startup_warns_about_a_dummy_arkane_level(self):
         """The examples/Stationary/bde setup warns when ARC is initialized.
 
