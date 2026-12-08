@@ -54,8 +54,10 @@ dimensions they need not be: next to a stereocenter the two hydrogens of a CH2 g
 moving one or the other goes through different transition states (2-methylbutyl's two faces), and the same
 holds without any stereocenter when substitution would create two at once (the CH2 hydrogens of 3-pentanol).
 :func:`split_stereochemical_channels` therefore splits each graph-level channel by the substitution class of the
-hydrogens its centers name, see there. Enantiotopic hydrogens, which a
-reflection relates, stay together, as they should for a gas-phase rate. Stereo double bonds are not considered.
+hydrogens its centers name, see there. Enantiotopic hydrogens, which a reflection relates, stay together, as
+they should for a gas-phase rate. The classes are taken over every resonance structure, so where the stored
+structure draws the radical cannot separate hydrogens the graph-level channels treat as equivalent, and stereo
+double bonds are not considered, so a vinyl group's cis and trans hydrogens stay together.
 """
 
 import itertools
@@ -78,6 +80,9 @@ MAX_ENUMERATED_MAPS = 5_000
 # An upper bound on the work of listing one channel's reaction centers for the stereochemical split: the core
 # group order times the ordered choices of named hydrogens. A channel above it is left unsplit, with a warning.
 MAX_ORBIT_WORK = 200_000
+
+# The isotope that marks the probed hydrogen in the topicity test of :func:`hydrogen_stereo_classes`.
+HYDROGEN_MARKER_ISOTOPE = 2
 
 # Endpoint descriptor tags used in a changed-bond set.
 CORE = 'A'
@@ -866,14 +871,22 @@ def _mirror_smiles(smiles: str) -> str:
 def hydrogen_stereo_classes(species_list: list[ARCSpecies], graph: ComplexGraph) -> dict[int, str] | None:
     """
     Label every hydrogen of the reactant complex by its substitution class: two hydrogens share a label exactly
-    when replacing either by fluorine in the three-dimensional structure gives the same molecule or its mirror
+    when marking either as deuterium in the three-dimensional structure gives the same molecule or its mirror
     image, that is, when they are homotopic or enantiotopic. Diastereotopic hydrogens get different labels.
 
     Every species with two or more hydrogens is probed, not only those with a stereocenter: in 3-pentanol,
-    ``CCC(O)CC``, substituting a CH2 hydrogen creates two stereocenters at once, so those hydrogens are
-    diastereotopic although the molecule has none. Configurations are read from the species' geometry; which
-    stereoisomer that is does not matter, only that the geometry is consistent. Only tetrahedral
-    stereochemistry is considered.
+    ``CCC(O)CC``, marking a CH2 hydrogen creates two stereocenters at once, so those hydrogens are
+    diastereotopic although the molecule has none. The marker is an isotope rather than a substituent, so it
+    cannot coincide with a group the atom already carries: replacing a hydrogen of a CH2F group by fluorine
+    would give the same CHF2 group from either hydrogen and hide that they are diastereotopic.
+
+    The label is the smallest over the species' resonance structures, kept in the species' atom order and
+    including those that are isomorphic to one another. A resonance form fixes where the radical and the double
+    bonds are drawn, which the graph-level channels deliberately ignore; without this minimum the two ends of
+    allyl would get different labels. Configurations are read from the species' geometry; which stereoisomer
+    that is does not matter, only that the geometry is consistent. Only tetrahedral stereochemistry is
+    considered: double-bond descriptors are cleared, so the cis and trans hydrogens of a vinyl group share a
+    label.
 
     Args:
         species_list (list[ARCSpecies]): The species of the complex, in the order of ``graph``.
@@ -884,11 +897,6 @@ def hydrogen_stereo_classes(species_list: list[ARCSpecies], graph: ComplexGraph)
                                with fewer than two hydrogens. ``None`` when a species has no geometry or the
                                test fails for it, in which case no channel can be split.
     """
-    from rdkit import Chem
-    from arc.molecule.converter import to_rdkit_mol
-
-    from rdkit.Geometry import Point3D
-
     labels: dict[int, str] = dict()
     offset = 0
     for spc in species_list:
@@ -899,44 +907,101 @@ def hydrogen_stereo_classes(species_list: list[ARCSpecies], graph: ComplexGraph)
         if len(hydrogens) < 2:
             offset += n_atoms
             continue
-        try:
-            mol = spc.mol.copy(deep=True)
-            rd_mol, mapping = to_rdkit_mol(mol, remove_h=False, return_mapping=True, save_order=True)
-            position = {i: mapping[atom] for i, atom in enumerate(mol.atoms)}
-        except Exception as e:
-            logger.debug(f'Could not convert {spc.label} to RDKit to test the topicity of its hydrogens: {e}')
-            return None
         xyz = spc.get_xyz(generate=False)
         if xyz is None:
             logger.debug(f'{spc.label} has no geometry; its diastereotopic hydrogens, if any, cannot be '
                          f'separated.')
             return None
-        conformer = Chem.Conformer(rd_mol.GetNumAtoms())
-        for i, coordinate in enumerate(xyz['coords']):
-            conformer.SetAtomPosition(position[i], Point3D(*(float(c) for c in coordinate)))
-        rd_mol = Chem.Mol(rd_mol)
-        rd_mol.RemoveAllConformers()
-        rd_mol.AddConformer(conformer, assignId=True)
-        for i in hydrogens:
-            probe = Chem.RWMol(rd_mol)
-            atom = probe.GetAtomWithIdx(position[i])
-            atom.SetAtomicNum(9)
-            atom.SetNoImplicit(True)
-            atom.SetNumExplicitHs(0)
-            probe = probe.GetMol()
-            try:
-                Chem.SanitizeMol(probe)
-                Chem.AssignStereochemistryFrom3D(probe)
-                for bond in probe.GetBonds():
-                    # Only tetrahedral stereochemistry is in scope; a double bond's E/Z descriptor would
-                    # otherwise separate the cis and trans hydrogens of a vinyl group as well.
-                    bond.SetStereo(Chem.BondStereo.STEREONONE)
-                smiles = Chem.MolToSmiles(Chem.RemoveHs(probe), isomericSmiles=True)
-            except Exception as e:
-                logger.debug(f'The substitution test failed for hydrogen {i} of {spc.label}: {e}')
+        structures = _resonance_structures_in_order(spc.mol)
+        for structure in structures:
+            structure_labels = _probe_hydrogens(structure, xyz, hydrogens)
+            if structure_labels is None:
+                logger.debug(f'The substitution test failed for a resonance structure of {spc.label}.')
                 return None
-            labels[offset + i] = min(smiles, _mirror_smiles(smiles))
+            for i, label in zip(hydrogens, structure_labels):
+                if not labels[offset + i] or label < labels[offset + i]:
+                    labels[offset + i] = label
         offset += n_atoms
+    return labels
+
+
+def _resonance_structures_in_order(mol) -> list:
+    """
+    The resonance structures of a molecule with its atom order, isomorphic ones included, or the molecule alone
+    when they cannot be generated in that order.
+
+    Args:
+        mol (Molecule): The molecule.
+
+    Returns:
+        list[Molecule]: The structures, each with the atoms of ``mol`` at the same indices.
+    """
+    try:
+        structures = mol.copy(deep=True).generate_resonance_structures(keep_isomorphic=True, save_order=True)
+    except Exception as e:
+        logger.debug(f'Could not generate the resonance structures of {mol.to_smiles()}: {e}')
+        return [mol.copy(deep=True)]
+    neighbors = lambda m: [sorted(m.atoms.index(n) for n in atom.edges) for atom in m.atoms]
+    symbols, reference = [atom.element.symbol for atom in mol.atoms], neighbors(mol)
+    in_order = [structure for structure in structures
+                if [atom.element.symbol for atom in structure.atoms] == symbols and neighbors(structure) == reference]
+    if len(in_order) != len(structures):
+        logger.debug(f'A resonance structure of {mol.to_smiles()} changed the atom order; using the molecule alone.')
+        return [mol.copy(deep=True)]
+    return in_order or [mol.copy(deep=True)]
+
+
+def _probe_hydrogens(mol, xyz: dict, hydrogens: list[int]) -> list[str] | None:
+    """
+    The topicity label of each given hydrogen in one structure: the smaller of the canonical isomeric SMILES of
+    the structure with that hydrogen marked as deuterium and of its mirror image, with the configurations read
+    from the coordinates.
+
+    Args:
+        mol (Molecule): The structure, with explicit hydrogens.
+        xyz (dict): Its coordinates, in the atom order of ``mol``.
+        hydrogens (list[int]): The indices of the hydrogens to probe.
+
+    Returns:
+        list[str] | None: The labels, in the order of ``hydrogens``, or ``None`` if the test failed.
+    """
+    from rdkit import Chem
+    from rdkit.Geometry import Point3D
+    from arc.molecule.converter import to_rdkit_mol
+
+    try:
+        mol = mol.copy(deep=True)
+        rd_mol, mapping = to_rdkit_mol(mol, remove_h=False, return_mapping=True, save_order=True)
+        position = {i: mapping[atom] for i, atom in enumerate(mol.atoms)}
+    except Exception as e:
+        logger.debug(f'Could not convert {mol.to_smiles()} to RDKit to test the topicity of its hydrogens: {e}')
+        return None
+    conformer = Chem.Conformer(rd_mol.GetNumAtoms())
+    for i, coordinate in enumerate(xyz['coords']):
+        conformer.SetAtomPosition(position[i], Point3D(*(float(c) for c in coordinate)))
+    rd_mol = Chem.Mol(rd_mol)
+    rd_mol.RemoveAllConformers()
+    rd_mol.AddConformer(conformer, assignId=True)
+    marker = max([HYDROGEN_MARKER_ISOTOPE] + [atom.GetIsotope() + 1 for atom in rd_mol.GetAtoms()
+                                              if atom.GetAtomicNum() == 1])
+    labels = list()
+    for i in hydrogens:
+        probe = Chem.RWMol(rd_mol)
+        probe.GetAtomWithIdx(position[i]).SetIsotope(marker)
+        probe = probe.GetMol()
+        try:
+            Chem.SanitizeMol(probe)
+            Chem.AssignStereochemistryFrom3D(probe)
+            for bond in probe.GetBonds():
+                # Only tetrahedral stereochemistry is in scope. A double bond's E/Z descriptor, and the bond
+                # directions it is written from, would otherwise separate a vinyl group's cis and trans hydrogens.
+                bond.SetStereo(Chem.BondStereo.STEREONONE)
+                bond.SetBondDir(Chem.BondDir.NONE)
+            smiles = Chem.MolToSmiles(Chem.RemoveHs(probe), isomericSmiles=True)
+        except Exception as e:
+            logger.debug(f'The substitution test failed for hydrogen {i} of {mol.to_smiles()}: {e}')
+            return None
+        labels.append(min(smiles, _mirror_smiles(smiles)))
     return labels
 
 

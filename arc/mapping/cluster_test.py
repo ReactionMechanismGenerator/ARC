@@ -1102,6 +1102,41 @@ class TestStereochemicalSplit(unittest.TestCase):
         self.assertEqual([channel.degeneracy for channel in channels], [2, 2])
         self.assert_valid_channels(rxn, channels)
 
+    def test_diastereotopic_hydrogens_of_a_fluorinated_carbon_are_split(self):
+        """Test that the CH2F hydrogens next to a stereocenter, which fluorine substitution would merge, are split."""
+        rxn = ARCReaction(r_species=[ARCSpecies(label='R', smiles='[CH2]C(C)CF')],
+                          p_species=[ARCSpecies(label='P', smiles='CC(C)[CH]F')])
+        maps = cluster.enumerate_atom_maps(rxn)
+        graph_level = cluster.cluster_atom_maps(maps, rxn, split_stereo=False)
+        self.assertEqual([channel.degeneracy for channel in graph_level], [2])
+        channels = cluster.cluster_atom_maps(maps, rxn)
+        self.assertEqual([channel.degeneracy for channel in channels], [1, 1])
+        self.assert_valid_channels(rxn, channels)
+
+    def test_resonance_equivalent_hydrogens_are_not_split(self):
+        """Test that allyl's terminal hydrogens, at the radical end and at the alkene end, stay one channel."""
+        rxn = ARCReaction(r_species=[ARCSpecies(label='allyl', smiles='[CH2]C=C'),
+                                     ARCSpecies(label='CH3', smiles='[CH3]')],
+                          p_species=[ARCSpecies(label='CH4', smiles='C'),
+                                     ARCSpecies(label='P', smiles='[CH]=C[CH2]')])
+        channels = cluster.map_reaction_clusters(rxn)
+        self.assertEqual([(channel.degeneracy, channel.stereo_split) for channel in channels], [(4, False)])
+        reactants, _ = rxn.get_reactants_and_products(return_copies=True)
+        r_graph = cluster.build_complex_graph(reactants)
+        labels = cluster.hydrogen_stereo_classes(reactants, r_graph)
+        terminal = [h for h, parent in r_graph.parent.items() if parent in (0, 2)]
+        self.assertEqual(len(terminal), 4)
+        self.assertEqual(len({labels[h] for h in terminal}), 1)
+
+    def test_cis_and_trans_vinyl_hydrogens_are_not_split(self):
+        """Test that the cis and trans hydrogens of butadiene's terminal CH2 groups stay one channel."""
+        rxn = ARCReaction(r_species=[ARCSpecies(label='C4H6', smiles='C=CC=C'),
+                                     ARCSpecies(label='OH', smiles='[OH]')],
+                          p_species=[ARCSpecies(label='C4H5', smiles='[CH]=CC=C'),
+                                     ARCSpecies(label='H2O', smiles='O')])
+        channels = cluster.map_reaction_clusters(rxn)
+        self.assertEqual([(channel.degeneracy, channel.stereo_split) for channel in channels], [(4, False)])
+
     def test_homotopic_hydrogens_are_not_split(self):
         """Test that propane's secondary hydrogens, exchanged by its twofold axis, stay one channel."""
         rxn = ARCReaction(r_species=[ARCSpecies(label='propane', smiles='CCC'), ARCSpecies(label='OH', smiles='[OH]')],
