@@ -53,6 +53,7 @@ from arc.job.pipe.pipe_state import TaskState, initialize_task, update_task_stat
 from arc.job.ssh import SSHClient
 from arc.job.trsh import determine_ess_status
 from arc.level import Level, get_freq_level_for_composite_method
+from arc.main import ARC
 from arc.output import _statmech_to_dict, _ts_checks_to_dict, write_output_yml
 from arc.plotter import save_conformers_file
 from arc.processor import not_verified_causes
@@ -1720,12 +1721,10 @@ H       1.27889520   -0.81548721   -0.12940984"""
 
     def test_restart_with_a_stale_geometry_of_an_exhausted_species_submits_no_opt(self):
         """
-        PR 1110 restart measure: a restart of a species whose conformer isomorphism troubleshooting is exhausted,
-        with a stale geometry restored, no geometry path and no running jobs, submits no opt or composite job
-        from that geometry while the Scheduler is constructed. The stale geometry is either an initial_xyz
-        (a restart file written before the exhausted ladder dropped it), a final_xyz (left by an opt whose
-        negative frequency was troubleshot with new conformers, after delete_all_species_jobs reset the paths),
-        or, with conf_opt off and a single conformer, the initial_xyz that __init__ itself sets from it.
+        Constructing the restarted Scheduler of an exhausted species that holds a stale geometry, with no geometry
+        path and no running jobs, submits no opt, composite, freq, sp or scan job and leaves its job_dict empty.
+        Checked for a stale initial_xyz, a stale final_xyz, a single conformer with conf_opt off, and the same
+        with opt off and rotors on, each with and without a composite method.
         """
         label = 'methylamine'
         stale_xyz = str_to_xyz(self._METHYLAMINE_NON_ISOMORPHIC_XYZ)
@@ -1752,8 +1751,8 @@ H       1.27889520   -0.81548721   -0.12940984"""
     def test_restart_of_an_exhausted_species_with_a_stale_geometry_ends_failed(self):
         """
         A restart of an exhausted species with a stale geometry runs its main loop to the end with nothing
-        submitted: the species is unconverged, so ARC.summary() reports it as failed and prints the exhausted
-        reason from its 'conformers' entry, and the processor computes no thermo for it.
+        submitted, and leaves the species unconverged: ARC.summary() reports it as failed and prints the exhausted
+        reason from its 'conformers' entry.
         """
         label = 'methylamine'
         stale_xyz = str_to_xyz(self._METHYLAMINE_NON_ISOMORPHIC_XYZ)
@@ -1785,8 +1784,15 @@ H       1.27889520   -0.81548721   -0.12940984"""
                     self.assertEqual(sched.job_dict[label], dict())
                     self.assertFalse(sched.output[label]['convergence'])
                     self.assertEqual(sched.output[label]['conformers'].count(CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED), 1)
-                    spc = sched.species_dict[label]
-                    self.assertFalse((spc.compute_thermo or spc.e0_only) and sched.output[label]['convergence'])
+                    arc_stub = SimpleNamespace(project='project_test_conformers', output=sched.output,
+                                               job_types=sched.job_types, reactions=list())
+                    with self.assertLogs('arc', level='INFO') as summary_logs:
+                        status = ARC.summary(arc_stub)
+                    self.assertIs(status[label], False)
+                    self.assertTrue(any(f'Species {label} failed with status' in line
+                                        for line in summary_logs.output))
+                    self.assertTrue(any(CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED in line
+                                        for line in summary_logs.output))
 
     def _exhausted_restart_with_stale_geometry(self, label, stale_xyz, stale_attr, composite, conformer_xyz=None):
         """
