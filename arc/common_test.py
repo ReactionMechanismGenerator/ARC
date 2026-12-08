@@ -120,6 +120,14 @@ class TestCommon(unittest.TestCase):
         git_branch = common.get_git_branch()
         self.assertIsInstance(git_branch, str)
 
+    def test_submit_script_memory_mib(self):
+        """Test the submit_script_memory_mib() function"""
+        self.assertEqual(common.submit_script_memory_mib(14), 15770)
+        self.assertEqual(common.submit_script_memory_mib(14, capped=True), 15053)
+        self.assertEqual(common.submit_script_memory_mib(7.3), 8223)
+        self.assertEqual(common.submit_script_memory_mib(7.3, capped=True), 7849)
+        self.assertEqual(common.submit_script_memory_mib(0.5), 564)
+
     def test_time_lapse(self):
         """Test the time_lapse() function"""
         t0 = time.time()
