@@ -19,7 +19,7 @@ from arc.exceptions import InputError
 from arc.level import Level
 from arc.reaction import ARCReaction
 from arc.species import ARCSpecies
-from arc.statmech.adapter import StatmechEnum
+from arc.statmech.adapter import THERMO_NOT_COMPUTED_MESSAGE, StatmechEnum
 from arc.statmech.arkane import ArkaneAdapter
 from arc.statmech.arkane import (
     _all_available_years,
@@ -37,6 +37,7 @@ from arc.statmech.arkane import (
     check_arkane_aec,
     check_arkane_bacs,
     get_arkane_model_chemistry,
+    get_geometry_log_path,
     parse_e0,
     parse_reaction_kinetics,
     parse_thermo_data_block,
@@ -1010,6 +1011,187 @@ conformer(
         self.assertEqual(spc.statmech_derived, {'optical_isomers'})
 
 
+class TestArkaneSpeciesFileGeometry(unittest.TestCase):
+    """Tests for the log an Arkane species file reads the species geometry from."""
+
+    @classmethod
+    def setUpClass(cls):
+        """Locate the xTB and Gaussian iC3H7 fixtures."""
+        xtb_dir = os.path.join(ARC_TESTING_PATH, 'statmech', 'iC3H7_xtb')
+        cls.xtb_opt = os.path.join(xtb_dir, 'opt_a1596', 'output.out')
+        cls.xtb_freq = os.path.join(xtb_dir, 'freq_a1597', 'output.out')
+        cls.gaussian_opt = os.path.join(ARC_TESTING_PATH, 'opt', 'iC3H7.out')
+        cls.gaussian_freq = os.path.join(ARC_TESTING_PATH, 'freq', 'iC3H7.out')
+
+    def setUp(self):
+        """Create a fresh scratch directory for each test."""
+        self.tmpdir = tempfile.mkdtemp(prefix='test_Arkane_geometry_')
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+
+    def render(self, species: ARCSpecies, paths: dict, is_ts: bool = False) -> dict[str, str]:
+        """
+        Generate the Arkane species (or TS) file for a species and return the logs it points at.
+
+        Args:
+            species (ARCSpecies): The species to render.
+            paths (dict): The species' ``paths`` entry of the ARC output dictionary.
+            is_ts (bool, optional): Whether to render it through ``generate_ts_files``.
+
+        Returns:
+            dict[str, str]: The log path of each of ``energy``, ``geometry`` and ``frequencies``.
+        """
+        output_dict = {species.label: {'paths': paths}}
+        if is_ts:
+            rxn = ARCReaction(r_species=[ARCSpecies(label='R', smiles='C[NH]')],
+                              p_species=[ARCSpecies(label='P', smiles='[CH2]N')])
+            rxn.ts_species = species
+            adapter = ArkaneAdapter(output_directory=self.tmpdir, calcs_directory=self.tmpdir,
+                                    output_dict=output_dict, species=list(), reactions=[rxn])
+            adapter.generate_ts_files(statmech_dir=self.tmpdir, skip_rotors=True)
+            file_path = os.path.join(self.tmpdir, 'TSs', f'{species.label}.py')
+        else:
+            adapter = ArkaneAdapter(output_directory=self.tmpdir, calcs_directory=self.tmpdir,
+                                    output_dict=output_dict, species=[species])
+            adapter.generate_species_files(statmech_dir=self.tmpdir, skip_rotors=True)
+            file_path = os.path.join(self.tmpdir, 'species', f'{species.label}.py')
+        with open(file_path, 'r', encoding='utf-8') as f:
+            content = f.read()
+        return dict(re.findall(r"^(energy|geometry|frequencies) = Log\('(.*)'\)$", content, re.MULTILINE))
+
+    def test_xtb_frequency_log_without_a_geometry_reads_the_geometry_from_the_opt_log(self):
+        """An xTB ``--hess`` output has no geometry, so Arkane reads it from the opt log and the frequencies from the freq log."""
+        logs = self.render(ARCSpecies(label='iC3H7', smiles='C[CH]C'),
+                           {'freq': self.xtb_freq, 'sp': self.xtb_opt, 'geo': self.xtb_opt, 'composite': ''})
+        self.assertEqual(logs, {'energy': self.xtb_opt, 'geometry': self.xtb_opt, 'frequencies': self.xtb_freq})
+
+    def xtb_ts_opt_output(self) -> str:
+        """
+        Write an xTB TS optimization output, the YAML file ARC's Sella runner produces, into the scratch directory.
+
+        Returns:
+            str: The path to the YAML file.
+        """
+        path = os.path.join(self.tmpdir, 'opt_ts', 'output.yml')
+        os.makedirs(os.path.dirname(path))
+        save_yaml_file(path=path, content={'coords': [[0.0, 0.0, 0.0], [0.0, 0.0, 1.1]], 'sp': -5.07})
+        return path
+
+    def xtb_opt_with_frequencies(self) -> str:
+        """
+        Write an xTB output that holds both a geometry and frequencies into the scratch directory.
+
+        Returns:
+            str: The path to the output file.
+        """
+        path = os.path.join(self.tmpdir, 'optfreq', 'output.out')
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, 'w', encoding='utf-8') as out:
+            for source in (self.xtb_opt, self.xtb_freq):
+                with open(source, 'r', encoding='utf-8') as f:
+                    out.write(f.read())
+        return path
+
+    def test_xtb_opt_log_with_frequencies_is_not_the_geometry_log(self):
+        """An xTB opt log that also holds frequencies is not used as the geometry log of an xTB ``--hess`` freq log."""
+        logs = self.render(ARCSpecies(label='iC3H7', smiles='C[CH]C'),
+                           {'freq': self.xtb_freq, 'sp': self.xtb_opt, 'geo': self.xtb_opt_with_frequencies(),
+                            'composite': ''})
+        self.assertEqual(logs, {'energy': self.xtb_opt, 'geometry': self.xtb_freq, 'frequencies': self.xtb_freq})
+
+    def test_xtb_ts_with_a_yaml_opt_output_keeps_the_geometry_in_the_frequency_log(self):
+        """The YAML output of an xTB TS optimization is not an xTB log, so the TS file keeps the freq log."""
+        ts = ARCSpecies(label='TS0', is_ts=True, multiplicity=2)
+        logs = self.render(ts, {'freq': self.xtb_freq, 'sp': self.xtb_opt, 'geo': self.xtb_ts_opt_output(),
+                                'composite': ''},
+                           is_ts=True)
+        self.assertEqual(logs['geometry'], self.xtb_freq)
+        self.assertEqual(logs['frequencies'], self.xtb_freq)
+
+    def test_xtb_frequency_log_with_a_gaussian_opt_log_keeps_the_geometry_in_the_frequency_log(self):
+        """An opt log from another ESS is not used as the geometry of an xTB freq log."""
+        logs = self.render(ARCSpecies(label='iC3H7', smiles='C[CH]C'),
+                           {'freq': self.xtb_freq, 'sp': self.xtb_opt, 'geo': self.gaussian_opt, 'composite': ''})
+        self.assertEqual(logs['geometry'], self.xtb_freq)
+        self.assertEqual(logs['frequencies'], self.xtb_freq)
+
+    def test_xtb_sp_log_with_a_geometry_is_the_geometry_log(self):
+        """Without a freq log the frequencies come from the sp log, and an xTB sp log that has a geometry also supplies it."""
+        geo = os.path.join(self.tmpdir, 'opt', 'output.out')
+        os.makedirs(os.path.dirname(geo))
+        shutil.copyfile(self.xtb_opt, geo)
+        logs = self.render(ARCSpecies(label='iC3H7', smiles='C[CH]C'),
+                           {'freq': '', 'sp': self.xtb_opt, 'geo': geo, 'composite': ''})
+        self.assertEqual(logs['geometry'], self.xtb_opt)
+        self.assertEqual(logs['frequencies'], self.xtb_opt)
+
+    def test_gaussian_frequency_log_keeps_the_geometry_in_the_frequency_log(self):
+        """A Gaussian freq log is both the geometry and the frequencies log even when the opt log is a different file."""
+        logs = self.render(ARCSpecies(label='iC3H7', smiles='C[CH]C'),
+                           {'freq': self.gaussian_freq, 'sp': self.gaussian_opt, 'geo': self.gaussian_opt,
+                            'composite': ''})
+        self.assertEqual(logs['geometry'], self.gaussian_freq)
+        self.assertEqual(logs['frequencies'], self.gaussian_freq)
+
+    def test_missing_opt_log_keeps_the_geometry_in_the_frequency_log(self):
+        """Without a usable opt log the geometry stays in the freq log and the file is still written."""
+        missing = os.path.join(self.tmpdir, 'no_such_dir', 'output.out')
+        for geo in ({}, {'geo': ''}, {'geo': None}, {'geo': missing}):
+            with self.subTest(geo=geo):
+                paths = {'freq': self.xtb_freq, 'sp': self.xtb_opt, 'composite': ''}
+                paths.update(geo)
+                logs = self.render(ARCSpecies(label='iC3H7', smiles='C[CH]C'), paths)
+                self.assertEqual(logs['geometry'], self.xtb_freq)
+                self.assertEqual(logs['frequencies'], self.xtb_freq)
+
+    def test_get_geometry_log_path(self):
+        """The opt log is returned only for an xTB freq log without a geometry and an xTB opt log with one."""
+        missing = os.path.join(self.tmpdir, 'missing.out')
+        self.assertEqual(get_geometry_log_path(freq_path=self.xtb_freq, geo_path=self.xtb_opt), self.xtb_opt)
+        self.assertEqual(get_geometry_log_path(freq_path=self.xtb_opt, geo_path=self.xtb_freq), self.xtb_opt)
+        self.assertEqual(get_geometry_log_path(freq_path=self.gaussian_freq, geo_path=self.xtb_opt),
+                         self.gaussian_freq)
+        self.assertEqual(get_geometry_log_path(freq_path=self.xtb_freq, geo_path=self.gaussian_opt), self.xtb_freq)
+        self.assertEqual(get_geometry_log_path(freq_path=self.xtb_freq, geo_path=self.xtb_ts_opt_output()),
+                         self.xtb_freq)
+        self.assertEqual(get_geometry_log_path(freq_path=self.xtb_freq, geo_path=self.xtb_freq), self.xtb_freq)
+        self.assertEqual(get_geometry_log_path(freq_path=self.xtb_freq, geo_path=self.xtb_opt_with_frequencies()),
+                         self.xtb_freq)
+        self.assertEqual(get_geometry_log_path(freq_path=self.xtb_freq, geo_path=missing), self.xtb_freq)
+        self.assertEqual(get_geometry_log_path(freq_path=missing, geo_path=self.xtb_opt), missing)
+        self.assertEqual(get_geometry_log_path(freq_path='', geo_path=self.xtb_opt), '')
+
+    def test_arkane_computes_statmech_from_an_xtb_frequency_log(self):
+        """Arkane loads the conformer of a species whose frequencies come from an xTB ``--hess`` output."""
+        spc = ARCSpecies(label='iC3H7', smiles='C[CH]C')
+        calcs_directory = os.path.join(self.tmpdir, 'calcs')
+        adapter = ArkaneAdapter(output_directory=os.path.join(self.tmpdir, 'output'),
+                                calcs_directory=calcs_directory,
+                                output_dict={'iC3H7': {'paths': {'freq': self.xtb_freq, 'sp': self.xtb_opt,
+                                                                 'geo': self.xtb_opt, 'composite': ''}}},
+                                bac_type=None,
+                                species=[spc],
+                                sp_level=Level('gfn2'),
+                                )
+        adapter.compute_thermo()
+        output_path = os.path.join(calcs_directory, 'statmech', 'thermo', 'output.py')
+        self.assertTrue(os.path.isfile(output_path))
+        with open(output_path, 'r', encoding='utf-8') as f:
+            block = _extract_conformer_block('iC3H7', f.read())
+        self.assertIsNotNone(block)
+        self.assertIn('symmetry = 1,', block)
+        self.assertIn('optical_isomers = 1,', block)
+        self.assertIn('spin_multiplicity = 2,', block)
+        self.assertEqual(spc.external_symmetry, 1)
+        self.assertEqual(spc.optical_isomers, 1)
+        self.assertIn('HarmonicOscillator(', block)
+        frequencies = re.search(r'frequencies = \(\[([^\]]*)\]', block)
+        self.assertIsNotNone(frequencies)
+        self.assertEqual(len(frequencies.group(1).split(',')), 24)
+        self.assertIsNotNone(spc.thermo.S298)
+        self.assertTrue(math.isfinite(spc.thermo.S298))
+        self.assertAlmostEqual(spc.thermo.S298, 300.4, delta=1.0)
+
+
 class TestCheckArkaneCorrections(unittest.TestCase):
     """Tests for check_arkane_aec and check_arkane_bacs logging and matching."""
 
@@ -1119,15 +1301,210 @@ class TestCheckArkaneCorrections(unittest.TestCase):
         self.assertTrue(result)
 
 
+class TestThermoFailureRecording(unittest.TestCase):
+    """
+    Contains unit tests for recording the species whose requested thermo Arkane did not compute.
+    """
+
+    ARKANE_TRACEBACK = ['Traceback (most recent call last):',
+                        '  File "arkane/ess/xtb.py", line 135, in load_geometry',
+                        'arkane.exceptions.LogError: Could not find geometry in freq_a12/output.out',
+                        ]
+    COSMETIC_STDERR = ['fatal: not a git repository (or any of the parent directories): .git',
+                       '*** Open Babel Warning  in InChI code',
+                       '  #1 :Accepted unusual valence(s): C(3)',
+                       ]
+
+    def setUp(self):
+        """
+        A method that is run before each unit test in this class.
+        """
+        self.tmpdir = tempfile.mkdtemp(prefix='test_Arkane_thermo_failure_')
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        self.opt_path = os.path.join(ARC_TESTING_PATH, 'opt', 'iC3H7.out')
+        self.freq_path = os.path.join(ARC_TESTING_PATH, 'freq', 'iC3H7.out')
+        self.output_dict = {label: {'convergence': True, 'errors': '', 'warnings': '', 'info': '',
+                                    'paths': {'freq': self.freq_path, 'sp': self.opt_path,
+                                              'opt': self.opt_path, 'composite': ''}}
+                            for label in ['spc_a', 'spc_b']}
+        self.spc_a = ARCSpecies(label='spc_a', smiles='C[CH]C')
+        self.spc_b = ARCSpecies(label='spc_b', smiles='C[CH]C')
+
+    @staticmethod
+    def thermo_block(label: str) -> str:
+        """Return an Arkane ``output.py`` thermo block for a species."""
+        return (f"thermo(\n    label = '{label}',\n    thermo = NASA(\n        polynomials = [],\n"
+                f"        Tmin = (10, 'K'), Tmax = (3000, 'K'),\n    ),\n)\n\n")
+
+    @staticmethod
+    def thermo_entry(h298: float) -> dict:
+        """Return a ``thermo.yaml`` entry as ARC's thermo script writes it."""
+        return {'H298': h298, 'S298': 290.0, 'data': 'NASA()'}
+
+    def run_thermo(self,
+                   output_py: str,
+                   thermo_yaml: dict,
+                   stderr: list,
+                   species: list | None = None,
+                   e0_only: bool = False,
+                   ) -> ArkaneAdapter:
+        """
+        Run ``compute_thermo`` with Arkane and ARC's thermo script replaced by stubs that write their files.
+
+        Args:
+            output_py (str): The content the Arkane stub writes to ``output.py``.
+            thermo_yaml (dict): The content the thermo script stub writes to ``thermo.yaml``.
+            stderr (list): The stderr lines the Arkane stub returns.
+            species (list, optional): The species to compute thermo for, ``spc_a`` and ``spc_b`` by default.
+            e0_only (bool, optional): Whether to only compute E0.
+
+        Returns:
+            ArkaneAdapter: The adapter that ran.
+        """
+        calcs_dir = os.path.join(self.tmpdir, 'calcs')
+        statmech_dir = os.path.join(calcs_dir, 'statmech', 'thermo')
+
+        def execute_command_stub(command, **kwargs):
+            """Write the file Arkane or the thermo script would write, and return its output streams."""
+            if 'save_arkane_thermo' in command:
+                save_yaml_file(path=os.path.join(statmech_dir, 'thermo.yaml'), content=thermo_yaml)
+                return list(), list()
+            with open(os.path.join(statmech_dir, 'output.py'), 'w') as f:
+                f.write(output_py)
+            return ['ok'], stderr
+
+        adapter = ArkaneAdapter(output_directory=os.path.join(self.tmpdir, 'output'),
+                                calcs_directory=calcs_dir,
+                                output_dict=self.output_dict,
+                                bac_type=None,
+                                species=species or [self.spc_a, self.spc_b],
+                                sp_level=Level('gfn2'),
+                                )
+        with unittest.mock.patch('arc.statmech.arkane.execute_command', side_effect=execute_command_stub):
+            adapter.compute_thermo(e0_only=e0_only)
+        return adapter
+
+    def test_empty_output_py_records_every_requested_species_as_failed(self):
+        """An empty output.py fails the run: its Arkane error line is logged as an error and recorded per species."""
+        with self.assertLogs('arc', level='WARNING') as logs:
+            self.run_thermo(output_py='', thermo_yaml=dict(), stderr=self.ARKANE_TRACEBACK)
+        self.assertEqual({record.levelname for record in logs.records if 'LogError' in record.getMessage()},
+                         {'ERROR'})
+        messages = [record.getMessage() for record in logs.records]
+        self.assertIn('Arkane run failed: arkane.exceptions.LogError: Could not find geometry in '
+                      'freq_a12/output.out [+2 more stderr line(s)]', messages)
+        for label in ['spc_a', 'spc_b']:
+            self.assertIn(f'No thermo was read for species {label}; Arkane reported: '
+                          f'arkane.exceptions.LogError: Could not find geometry in freq_a12/output.out', messages)
+            self.assertEqual(self.output_dict[label]['errors'],
+                             'Error: thermo was not computed; Arkane reported: '
+                             'arkane.exceptions.LogError: Could not find geometry in freq_a12/output.out; ')
+            self.assertIs(self.output_dict[label]['convergence'], True)
+
+    def test_a_species_missing_without_an_arkane_error_records_the_bare_message(self):
+        """A requested species that got no thermo, in a run whose stderr holds no error, records no Arkane line."""
+        with self.assertLogs('arc', level='ERROR') as logs:
+            self.run_thermo(output_py=self.thermo_block('spc_a') + self.thermo_block('spc_b'),
+                            thermo_yaml={'spc_a': self.thermo_entry(h298=89.5)},
+                            stderr=self.COSMETIC_STDERR)
+        self.assertEqual([record.getMessage() for record in logs.records], ['No thermo was read for species spc_b'])
+        self.assertEqual(self.output_dict['spc_a']['errors'], '')
+        self.assertEqual(self.output_dict['spc_b']['errors'], THERMO_NOT_COMPUTED_MESSAGE)
+
+    def test_partial_output_py_keeps_the_thermo_arkane_computed(self):
+        """A species whose thermo Arkane wrote before failing keeps it; only the other one is a failure."""
+        self.run_thermo(output_py=self.thermo_block('spc_a'),
+                        thermo_yaml={'spc_a': self.thermo_entry(h298=89.5)},
+                        stderr=['Traceback (most recent call last):', 'ValueError: Hund rule violated'])
+        self.assertAlmostEqual(self.spc_a.thermo.H298, 89.5)
+        self.assertEqual(self.output_dict['spc_a']['errors'], '')
+        self.assertIsNone(self.spc_b.thermo.H298)
+        self.assertEqual(self.output_dict['spc_b']['errors'],
+                         'Error: thermo was not computed; Arkane reported: ValueError: Hund rule violated; ')
+
+    def test_cosmetic_stderr_with_a_complete_output_py_records_no_failure(self):
+        """Cosmetic stderr never fails a run whose output.py holds every species' thermo."""
+        with self.assertNoLogs('arc', level='ERROR'):
+            self.run_thermo(output_py=self.thermo_block('spc_a') + self.thermo_block('spc_b'),
+                            thermo_yaml={'spc_a': self.thermo_entry(h298=89.5),
+                                         'spc_b': self.thermo_entry(h298=90.5)},
+                            stderr=self.COSMETIC_STDERR)
+        self.assertAlmostEqual(self.spc_b.thermo.H298, 90.5)
+        for label in ['spc_a', 'spc_b']:
+            self.assertEqual(self.output_dict[label]['errors'], '')
+
+    def test_a_successful_run_removes_an_earlier_thermo_failure(self):
+        """A run that delivers the thermo removes the earlier run's record and keeps the other errors."""
+        self.run_thermo(output_py='', thermo_yaml=dict(), stderr=self.ARKANE_TRACEBACK)
+        self.assertIn(THERMO_NOT_COMPUTED_MESSAGE, self.output_dict['spc_a']['errors'])
+        other_error = 'Error: ESS troubleshooting attempts exhausted for spc_a opt; '
+        self.output_dict['spc_a']['errors'] += other_error
+        self.output_dict['spc_b']['errors'] = THERMO_NOT_COMPUTED_MESSAGE + other_error
+        self.run_thermo(output_py=self.thermo_block('spc_a') + self.thermo_block('spc_b'),
+                        thermo_yaml={'spc_a': self.thermo_entry(h298=89.5),
+                                     'spc_b': self.thermo_entry(h298=90.5)},
+                        stderr=list())
+        self.assertEqual(self.output_dict['spc_a']['errors'], other_error)
+        self.assertEqual(self.output_dict['spc_b']['errors'], other_error)
+
+    def test_two_failed_runs_leave_one_thermo_failure(self):
+        """A second failed run replaces the first run's record rather than adding to it."""
+        self.run_thermo(output_py='', thermo_yaml=dict(), stderr=self.ARKANE_TRACEBACK)
+        self.run_thermo(output_py='', thermo_yaml=dict(),
+                        stderr=['Traceback (most recent call last):', 'ValueError: Hund rule violated'])
+        for label in ['spc_a', 'spc_b']:
+            self.assertEqual(self.output_dict[label]['errors'],
+                             'Error: thermo was not computed; Arkane reported: ValueError: Hund rule violated; ')
+
+    def test_a_species_whose_thermo_was_not_requested_is_not_recorded(self):
+        """A species with compute_thermo off gets no thermo() job, so missing thermo is not a failure."""
+        self.spc_b.compute_thermo = False
+        self.run_thermo(output_py='', thermo_yaml=dict(), stderr=self.ARKANE_TRACEBACK)
+        self.assertIn(THERMO_NOT_COMPUTED_MESSAGE, self.output_dict['spc_a']['errors'])
+        self.assertEqual(self.output_dict['spc_b']['errors'], '')
+
+    def test_an_e0_only_run_records_no_thermo_failure(self):
+        """An E0-only run requests no thermo, so it records no thermo failure."""
+        self.run_thermo(output_py='', thermo_yaml=dict(), stderr=self.ARKANE_TRACEBACK, e0_only=True)
+        for label in ['spc_a', 'spc_b']:
+            self.assertEqual(self.output_dict[label]['errors'], '')
+
+    def test_real_arkane_failure_is_recorded(self):
+        """Real Arkane, given a species whose frequency file it cannot read, fails and the failure is recorded."""
+        unreadable_path = os.path.join(self.tmpdir, 'unreadable', 'output.out')
+        os.makedirs(os.path.dirname(unreadable_path))
+        with open(unreadable_path, 'w') as f:
+            f.write('not an ESS output file\n')
+        self.output_dict['spc_a']['paths'] = {'freq': unreadable_path, 'sp': unreadable_path,
+                                              'opt': unreadable_path, 'composite': ''}
+        adapter = ArkaneAdapter(output_directory=os.path.join(self.tmpdir, 'output'),
+                                calcs_directory=os.path.join(self.tmpdir, 'calcs'),
+                                output_dict=self.output_dict,
+                                bac_type=None,
+                                species=[self.spc_a, self.spc_b],
+                                sp_level=Level('gfn2'),
+                                )
+        with self.assertLogs('arc', level='ERROR') as logs:
+            adapter.compute_thermo()
+        output_py = os.path.join(self.tmpdir, 'calcs', 'statmech', 'thermo', 'output.py')
+        self.assertTrue(os.path.isfile(output_py))
+        self.assertEqual(os.path.getsize(output_py), 0)
+        self.assertTrue(any('Arkane run failed' in line for line in logs.output))
+        for label in ['spc_a', 'spc_b']:
+            self.assertTrue(self.output_dict[label]['errors'].startswith(
+                f'{THERMO_NOT_COMPUTED_MESSAGE}Arkane reported: '))
+            self.assertIs(self.output_dict[label]['convergence'], True)
+
+
 class TestRunArkaneOutputPySignal(unittest.TestCase):
-    """``run_arkane``'s pass/fail signal is whether ``output.py`` was
-    produced — NOT whether stderr is empty. The stderr classification
+    """``run_arkane``'s pass/fail signal is whether a non-empty ``output.py``
+    was produced — NOT whether stderr is empty. The stderr classification
     is now advisory (logged) but doesn't gate the return value.
 
     Pre-fix bug: complete Arkane runs were discarded because cosmetic
     stderr noise (git rev-parse failure, OpenBabel warnings) tripped
     a false-failure gate. Both the thermo and kinetics callers now
-    use the same authoritative output.py-existence signal.
+    use the same authoritative non-empty-output.py signal.
     """
 
     def setUp(self):
@@ -1187,6 +1564,22 @@ class TestRunArkaneOutputPySignal(unittest.TestCase):
         """No output.py = Arkane never wrote its result. That's the
         only condition that should mean 'failure'."""
         self.assertFalse(self._run_with_stderr([]))
+
+    def test_empty_output_py_returns_false_and_logs_the_arkane_error(self):
+        """An empty output.py fails the run, and the Arkane error line is logged as an error."""
+        with open(os.path.join(self.tmp, 'output.py'), 'w') as f:
+            f.write('')
+        with self.assertLogs('arc', level='WARNING') as logs:
+            result = self._run_with_stderr([
+                'Traceback (most recent call last):',
+                'arkane.exceptions.LogError: Could not find geometry in freq_a12/output.out',
+            ])
+        self.assertFalse(result)
+        self.assertEqual({record.levelname for record in logs.records if 'LogError' in record.getMessage()},
+                         {'ERROR'})
+        self.assertIn('Arkane run failed: arkane.exceptions.LogError: Could not find geometry in '
+                      'freq_a12/output.out [+1 more stderr line(s)]',
+                      [record.getMessage() for record in logs.records])
 
     def test_missing_output_py_with_real_error_logs_both_diagnostics(self):
         """When output is missing AND stderr has real errors, log both
