@@ -53,6 +53,7 @@ from arc.job.pipe.pipe_state import TaskState, initialize_task, update_task_stat
 from arc.job.ssh import SSHClient
 from arc.job.trsh import determine_ess_status
 from arc.level import Level, get_freq_level_for_composite_method
+from arc.main import ARC
 from arc.output import _statmech_to_dict, _ts_checks_to_dict, write_output_yml
 from arc.plotter import save_conformers_file
 from arc.processor import not_verified_causes
@@ -728,13 +729,14 @@ H       4.27889520   -0.81548721   -0.22940984"""
                     job_types=self.job_types1, orbitals_level=default_levels_of_theory['orbitals'],
                     adaptive_levels=None) | overrides
 
-    def _restarted_scheduler_with_non_isomorphic_conformers(self, conformers_note=''):
+    def _restarted_scheduler_with_non_isomorphic_conformers(self, conformers_note='', allow_nonisomorphic_2d=False):
         """
         Rebuild a Scheduler from a restart dict holding a species with two optimized, non-isomorphic conformers,
         no initial_xyz, and no running conformer jobs.
 
         Args:
             conformers_note (str, optional): Text appended to the species' output 'conformers' entry before the restart.
+            allow_nonisomorphic_2d (bool, optional): The Scheduler's ``allow_nonisomorphic_2d`` argument.
 
         Returns:
             Scheduler: The restarted scheduler, with ``schedule_jobs`` not yet called.
@@ -747,7 +749,7 @@ H       4.27889520   -0.81548721   -0.22940984"""
         spc.conformer_energies = [0.0, 5.0]
         restored_spc = ARCSpecies(species_dict=spc.as_dict())
         self.assertIsNone(restored_spc.initial_xyz)
-        kwargs = self._conformer_test_kwargs([restored_spc])
+        kwargs = self._conformer_test_kwargs([restored_spc], allow_nonisomorphic_2d=allow_nonisomorphic_2d)
         output = Scheduler(testing=True, **kwargs).output
         output[label]['conformers'] += conformers_note
         restart_dict = {'output': output, 'running_jobs': {}}
@@ -1591,31 +1593,250 @@ H       1.27889520   -0.81548721   -0.12940984"""
             sched.troubleshoot_conformer_isomorphism(label=label)
         self.assertEqual(run_job.call_count, 2)
 
+    _EXHAUSTED_RESTART_REFUSED = ('Not restarting jobs for methylamine: its conformer isomorphism troubleshooting is '
+                                  'exhausted. The species is reported as failed. To optimize its most stable '
+                                  'conformer anyway, restart with allow_nonisomorphic_2d: True.')
+
     def test_restart_of_an_exhausted_species_spawns_no_opt(self):
-        """A restart of an exhausted species with no geometry submits nothing and logs the exhaustion once."""
+        """A restart of an exhausted species with no geometry picks no conformer, submits nothing and warns once."""
         label = 'methylamine'
         for composite in (None, 'cbs-qb3'):
             with self.subTest(composite=composite):
-                sched = self._restarted_scheduler_with_non_isomorphic_conformers(
-                    conformers_note=CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED)
-                sched.composite_method = composite
-                self.assertIsNone(sched.species_dict[label].initial_xyz)
-                with patch.object(Scheduler, 'determine_most_stable_conformer',
-                                  wraps=sched.determine_most_stable_conformer) as determine, \
+                with patch.object(Scheduler, 'determine_most_stable_conformer') as determine, \
                         patch.object(Scheduler, 'spawn_ts_jobs'), \
                         patch.object(Scheduler, 'run_job') as submitted, \
                         patch.object(Scheduler, 'run_opt_job') as opt, \
                         patch.object(Scheduler, 'run_composite_job') as composite_job, \
-                        self.assertLogs('arc', level='ERROR') as logs:
+                        self.assertLogs('arc', level='WARNING') as logs:
+                    sched = self._restarted_scheduler_with_non_isomorphic_conformers(
+                        conformers_note=CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED)
+                    sched.composite_method = composite
+                    self.assertIsNone(sched.species_dict[label].initial_xyz)
                     sched.schedule_jobs()
-                determine.assert_called_once_with(label)
+                determine.assert_not_called()
                 submitted.assert_not_called()
                 opt.assert_not_called()
                 composite_job.assert_not_called()
                 self.assertIsNone(sched.species_dict[label].initial_xyz)
-                self.assertEqual(sum('already attempted all built-in conformer isomorphism troubleshoot methods'
-                                     in line for line in logs.output), 1)
+                self.assertEqual(sum(self._EXHAUSTED_RESTART_REFUSED in line for line in logs.output), 1)
                 self.assertEqual(sched.output[label]['conformers'].count(CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED), 1)
+
+    def _restart_exhausted_species(self, geometry, allow_nonisomorphic_2d, composite):
+        """
+        Restart an exhausted species and run ``schedule_jobs`` to its end, with job spawning mocked.
+
+        Args:
+            geometry (str): 'none' for a species with no geometry, 'stale' for one holding a stale initial_xyz.
+                            Every conformer is the non-isomorphic geometry; the stale initial_xyz differs from it.
+            allow_nonisomorphic_2d (bool): The Scheduler's ``allow_nonisomorphic_2d`` argument.
+            composite (str, optional): The composite method.
+
+        Returns:
+            tuple[list, list]: The started opt/composite jobs as (job type, initial_xyz, final_xyz) at the call,
+                               and the INFO-level log lines from the Scheduler construction to the end of the run.
+        """
+        label = 'methylamine'
+        holder, starts = dict(), list()
+
+        def start(job_type):
+            """Record the species' geometry when an opt or composite job is started."""
+            def record(*args, **kwargs):
+                """Record the call."""
+                spc = holder.get('spc')
+                starts.append((job_type, getattr(spc, 'initial_xyz', None), getattr(spc, 'final_xyz', None)))
+            return record
+
+        with patch.object(Scheduler, 'run_opt_job', side_effect=start('opt')), \
+                patch.object(Scheduler, 'run_composite_job', side_effect=start('composite')), \
+                patch.object(Scheduler, 'run_job'), \
+                patch.object(Scheduler, 'spawn_ts_jobs'), \
+                patch.object(Scheduler, 'save_restart_dict'), \
+                patch.object(Scheduler, 'get_server_job_ids'), \
+                self.assertLogs('arc', level='INFO') as logs:
+            if geometry == 'none':
+                sched = self._restarted_scheduler_with_non_isomorphic_conformers(
+                    conformers_note=CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED, allow_nonisomorphic_2d=allow_nonisomorphic_2d)
+                sched.composite_method = composite
+            else:
+                kwargs, restart_dict = self._exhausted_restart_with_stale_geometry(
+                    label, str_to_xyz(self._METHYLAMINE_XYZ), 'initial_xyz', composite,
+                    conformer_xyz=str_to_xyz(self._METHYLAMINE_NON_ISOMORPHIC_XYZ))
+                kwargs['allow_nonisomorphic_2d'] = allow_nonisomorphic_2d
+                with patch.object(Scheduler, 'schedule_jobs'):
+                    sched = Scheduler(testing=False, restart_dict=restart_dict, **kwargs)
+            holder['spc'] = sched.species_dict[label]
+            sched.schedule_jobs()
+        return starts, logs.output
+
+    def test_restart_of_an_exhausted_species_without_allow_nonisomorphic_2d_starts_no_opt(self):
+        """
+        Without allow_nonisomorphic_2d, a restart of an exhausted species, with no geometry or with a stale
+        initial_xyz, warns once that it is not restarted and starts no opt or composite job.
+        """
+        for geometry in ('none', 'stale'):
+            for composite in (None, 'cbs-qb3'):
+                with self.subTest(geometry=geometry, composite=composite):
+                    starts, logs = self._restart_exhausted_species(geometry, False, composite)
+                    self.assertEqual(starts, list())
+                    self.assertEqual(sum(self._EXHAUSTED_RESTART_REFUSED in line for line in logs), 1)
+
+    def test_restart_of_an_exhausted_species_with_allow_nonisomorphic_2d_optimizes_conformer_0(self):
+        """
+        With allow_nonisomorphic_2d, a restart of an exhausted species, with no geometry or with a stale
+        initial_xyz, starts one opt (or composite) job from its most stable conformer, not from the stale
+        geometry, and does not warn that it is not restarted.
+        """
+        conformer_0 = str_to_xyz(self._METHYLAMINE_NON_ISOMORPHIC_XYZ)
+        self.assertNotEqual(conformer_0, str_to_xyz(self._METHYLAMINE_XYZ))
+        for geometry in ('none', 'stale'):
+            for composite in (None, 'cbs-qb3'):
+                with self.subTest(geometry=geometry, composite=composite):
+                    starts, logs = self._restart_exhausted_species(geometry, True, composite)
+                    self.assertEqual(starts, [('composite' if composite else 'opt', conformer_0, None)])
+                    self.assertFalse(any('Not restarting jobs for' in line for line in logs))
+
+    def test_get_exhausted_conformers_restart(self):
+        """
+        An exhausted species is refused without allow_nonisomorphic_2d. With it, the species restarts from its most
+        stable conformer, restarts as any other species once it has a geometry or an unfinished job, and is
+        refused if none of its conformers has an energy. A species that is not exhausted is not affected.
+        """
+        label = 'methylamine'
+        sched = self._restarted_scheduler_with_non_isomorphic_conformers()
+        sched.allow_nonisomorphic_2d = True
+        self.assertIsNone(sched.get_exhausted_conformers_restart(label))
+        sched.output[label]['conformers'] += CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED
+        self.assertEqual(sched.get_exhausted_conformers_restart(label), 'conformer')
+        sched.allow_nonisomorphic_2d = False
+        self.assertEqual(sched.get_exhausted_conformers_restart(label), 'refuse')
+        sched.allow_nonisomorphic_2d = True
+        sched.running_jobs[label] = ['opt_a1']
+        self.assertIsNone(sched.get_exhausted_conformers_restart(label))
+        sched.running_jobs[label] = list()
+        sched.output[label]['paths']['geo'] = 'geo.log'
+        self.assertIsNone(sched.get_exhausted_conformers_restart(label))
+        sched.output[label]['paths']['geo'] = ''
+        sched.species_dict[label].conformer_energies = [None, None]
+        self.assertEqual(sched.get_exhausted_conformers_restart(label), 'refuse')
+
+    def test_restart_with_a_stale_geometry_of_an_exhausted_species_submits_no_opt(self):
+        """
+        Constructing the restarted Scheduler of an exhausted species that holds a stale geometry, with no geometry
+        path and no running jobs, submits no opt, composite, freq, sp or scan job and leaves its job_dict empty.
+        Checked for a stale initial_xyz, a stale final_xyz, a single conformer with conf_opt off, and the same
+        with opt off and rotors on, each with and without a composite method.
+        """
+        label = 'methylamine'
+        stale_xyz = str_to_xyz(self._METHYLAMINE_NON_ISOMORPHIC_XYZ)
+        for stale_attr in ('initial_xyz', 'final_xyz', None, 'no opt'):
+            for composite in (None, 'cbs-qb3'):
+                with self.subTest(stale=stale_attr or 'single conformer', composite=composite):
+                    kwargs, restart_dict = self._exhausted_restart_with_stale_geometry(label, stale_xyz, stale_attr,
+                                                                                       composite)
+                    with patch.object(Scheduler, 'schedule_jobs'), \
+                            patch.object(Scheduler, 'run_job') as submitted, \
+                            patch.object(Scheduler, 'run_opt_job') as opt, \
+                            patch.object(Scheduler, 'run_composite_job') as composite_job, \
+                            patch.object(Scheduler, 'run_freq_job') as freq, \
+                            patch.object(Scheduler, 'run_sp_job') as sp, \
+                            patch.object(Scheduler, 'run_scan_jobs') as scan:
+                        sched = Scheduler(testing=False, restart_dict=restart_dict, **kwargs)
+                    self.assertEqual(sched.job_types['opt'], stale_attr != 'no opt')
+                    if stale_attr in (None, 'no opt'):
+                        self.assertEqual(sched.species_dict[label].initial_xyz, stale_xyz)
+                    self.assertEqual(sched.job_dict[label], dict())
+                    for job in (opt, composite_job, freq, sp, scan, submitted):
+                        job.assert_not_called()
+
+    def test_restart_of_an_exhausted_species_with_a_stale_geometry_ends_failed(self):
+        """
+        A restart of an exhausted species with a stale geometry runs its main loop to the end with nothing
+        submitted, and leaves the species unconverged: ARC.summary() reports it as failed and prints the exhausted
+        reason from its 'conformers' entry.
+        """
+        label = 'methylamine'
+        stale_xyz = str_to_xyz(self._METHYLAMINE_NON_ISOMORPHIC_XYZ)
+        for stale_attr in ('initial_xyz', 'final_xyz', None, 'no opt'):
+            for composite in (None, 'cbs-qb3'):
+                with self.subTest(stale=stale_attr or 'single conformer', composite=composite):
+                    kwargs, restart_dict = self._exhausted_restart_with_stale_geometry(label, stale_xyz, stale_attr,
+                                                                                       composite)
+                    with patch.object(Scheduler, 'run_opt_job') as opt, \
+                            patch.object(Scheduler, 'run_composite_job') as composite_job, \
+                            patch.object(Scheduler, 'run_freq_job') as freq, \
+                            patch.object(Scheduler, 'run_sp_job') as sp, \
+                            patch.object(Scheduler, 'run_scan_jobs') as scan:
+                        with patch.object(Scheduler, 'schedule_jobs'), \
+                                patch.object(Scheduler, 'run_job') as submitted_at_restart:
+                            sched = Scheduler(testing=False, restart_dict=restart_dict, **kwargs)
+                        with patch.object(Scheduler, 'spawn_ts_jobs'), \
+                                patch.object(Scheduler, 'save_restart_dict'), \
+                                patch.object(Scheduler, 'get_server_job_ids'), \
+                                patch.object(Scheduler, 'run_job') as submitted, \
+                                self.assertLogs('arc', level='ERROR') as logs:
+                            sched.schedule_jobs()
+                    self.assertEqual(sched.running_jobs, dict())
+                    self.assertIn(f'Species {label} did not converge.', '\n'.join(logs.output))
+                    submitted_at_restart.assert_not_called()
+                    submitted.assert_not_called()
+                    for job in (opt, composite_job, freq, sp, scan):
+                        job.assert_not_called()
+                    self.assertEqual(sched.job_dict[label], dict())
+                    self.assertFalse(sched.output[label]['convergence'])
+                    self.assertEqual(sched.output[label]['conformers'].count(CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED), 1)
+                    arc_stub = SimpleNamespace(project='project_test_conformers', output=sched.output,
+                                               job_types=sched.job_types, reactions=list())
+                    with self.assertLogs('arc', level='INFO') as summary_logs:
+                        status = ARC.summary(arc_stub)
+                    self.assertIs(status[label], False)
+                    self.assertTrue(any(f'Species {label} failed with status' in line
+                                        for line in summary_logs.output))
+                    self.assertTrue(any(CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED in line
+                                        for line in summary_logs.output))
+
+    def _exhausted_restart_with_stale_geometry(self, label, stale_xyz, stale_attr, composite, conformer_xyz=None):
+        """
+        Build the Scheduler kwargs and restart dict of an exhausted species holding a stale geometry,
+        with no geometry path and no running jobs.
+
+        Args:
+            label (str): The species label.
+            stale_xyz (dict): The stale geometry.
+            stale_attr (str, optional): 'initial_xyz' or 'final_xyz'. If ``None``, the species holds ``stale_xyz``
+                                        as its only conformer, and conf_opt is off. If 'no opt', as for ``None``,
+                                        and also opt is off and rotors are on.
+            composite (str, optional): The composite method.
+            conformer_xyz (dict, optional): The geometry of every conformer. Defaults to ``stale_xyz``.
+
+        Returns:
+            tuple[dict, dict]: The Scheduler kwargs and the restart dict.
+        """
+        spc = ARCSpecies(label=label, smiles='CN')
+        geometry_attr = stale_attr if stale_attr in ('initial_xyz', 'final_xyz') else None
+        n_confs = 2 if geometry_attr is not None else 1
+        spc.conformers = [conformer_xyz or stale_xyz] * n_confs
+        spc.conformers_before_opt = [str_to_xyz(self._METHYLAMINE_XYZ)] * n_confs
+        spc.conformer_energies = [0.0, 5.0][:n_confs]
+        if geometry_attr is not None:
+            setattr(spc, geometry_attr, stale_xyz)
+        restored_spc = ARCSpecies(species_dict=spc.as_dict())
+        for attr in ('initial_xyz', 'final_xyz'):
+            if attr == geometry_attr:
+                self.assertEqual(getattr(restored_spc, attr), stale_xyz)
+            else:
+                self.assertIsNone(getattr(restored_spc, attr))
+        overrides = dict(composite_method=composite)
+        if stale_attr is None:
+            overrides['job_types'] = self.job_types1 | {'conf_opt': False}
+        elif stale_attr == 'no opt':
+            overrides['job_types'] = self.job_types1 | {'conf_opt': False, 'opt': False, 'rotors': True}
+        kwargs = self._conformer_test_kwargs([restored_spc], **overrides)
+        with patch.object(Scheduler, 'run_job'), patch.object(Scheduler, 'run_sp_job'):
+            output = Scheduler(testing=True, **kwargs).output
+        output[label]['conformers'] += CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED
+        self.assertFalse(output[label]['paths']['geo'])
+        self.assertFalse(output[label]['convergence'])
+        return kwargs, {'output': output, 'running_jobs': {}}
 
     def test_restored_conformer_finishing_triggers_one_decision(self):
         """
