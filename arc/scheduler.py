@@ -1080,10 +1080,20 @@ class Scheduler(object):
                     if restored_rotor_scans_owed:
                         self.run_scan_jobs(species.label)
                     continue
-                if is_conformer_isomorphism_trsh_exhausted(self.output[species.label]['conformers']):
-                    logger.warning(f'Not restarting jobs for {species.label}: its conformer isomorphism '
-                                   f'troubleshooting is exhausted. The species is reported as failed. '
-                                   f'To run it again, give it a new geometry in a new project.')
+                exhausted_restart = self.get_exhausted_conformers_restart(species.label)
+                if exhausted_restart == 'refuse':
+                    if self.allow_nonisomorphic_2d:
+                        logger.warning(f'Not restarting jobs for {species.label}: its conformer isomorphism '
+                                       f'troubleshooting is exhausted and none of its conformers has an energy. '
+                                       f'The species is reported as failed.')
+                    else:
+                        logger.warning(f'Not restarting jobs for {species.label}: its conformer isomorphism '
+                                       f'troubleshooting is exhausted. The species is reported as failed. '
+                                       f'To optimize its most stable conformer anyway, restart with '
+                                       f'allow_nonisomorphic_2d: True.')
+                elif exhausted_restart == 'conformer':
+                    logger.info(f'Restarting {species.label} from its most stable conformer: its conformer '
+                                f'isomorphism troubleshooting is exhausted, and allow_nonisomorphic_2d is True.')
                 elif species.is_monoatomic():
                     if not self.output[species.label]['job_types']['sp'] \
                             and not self.output[species.label]['job_types']['composite'] \
@@ -1414,6 +1424,12 @@ class Scheduler(object):
             if not species.is_ts and not self.has_running_conformer_jobs(species.label) \
                     and self.resume_idle_conformer_isomorphism_trsh(species.label):
                 continue
+            exhausted_restart = self.get_exhausted_conformers_restart(species.label)
+            if exhausted_restart == 'refuse':
+                continue
+            if exhausted_restart == 'conformer':
+                # A geometry left from the exhausted run is not where the restart starts.
+                species.initial_xyz = species.final_xyz = None
             if species.initial_xyz is None and species.final_xyz is None and species.conformers \
                     and any([e is not None for e in species.conformer_energies]) \
                     and not self.has_running_conformer_jobs(species.label):
@@ -2183,6 +2199,30 @@ class Scheduler(object):
             bool: ``True`` if a conformer job of the species has not finished.
         """
         return any(is_conformer_job(job_name) for job_name in self.unfinished_job_names(label))
+
+    def get_exhausted_conformers_restart(self, label: str) -> str | None:
+        """
+        Decide how a restart treats a species whose conformer isomorphism troubleshooting is exhausted.
+        With ``allow_nonisomorphic_2d`` the species restarts from its most stable conformer, unless it already
+        has a geometry or an unfinished job from such a restart, or none of its conformers has an energy.
+
+        Args:
+            label (str): The species label.
+
+        Returns:
+            str | None: 'refuse' if the restart runs no job for the species, 'conformer' if it optimizes the
+                        species' most stable conformer, ``None`` if the species restarts as any other species.
+        """
+        if not is_conformer_isomorphism_trsh_exhausted(self.output[label].get('conformers')):
+            return None
+        if not self.allow_nonisomorphic_2d:
+            return 'refuse'
+        if self.output[label]['paths']['geo'] or self.unfinished_job_names(label):
+            return None
+        species = self.species_dict[label]
+        if species.conformers and any(e is not None for e in species.conformer_energies):
+            return 'conformer'
+        return 'refuse'
 
     def get_conformer_isomorphism_trsh_basis(self, label: str) -> tuple[str, list[str]]:
         """
