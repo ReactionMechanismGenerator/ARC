@@ -19,7 +19,9 @@ from arc.imports import incore_commands, settings
 from arc.molecule.molecule import Molecule
 from arc.job.env_run import rmg_env_command
 from arc.job.local import execute_command
-from arc.statmech.adapter import StatmechAdapter
+from arc.parser.factory import ess_factory
+from arc.parser.parser import determine_ess
+from arc.statmech.adapter import StatmechAdapter, clear_thermo_not_computed, record_thermo_not_computed
 from arc.statmech.factory import register_statmech_adapter
 
 from arc.species.species import ThermoData, adopt_arkane_statmech_value
@@ -126,7 +128,7 @@ opticalIsomers = ${optical_isomers}
 %endif
 
 energy = Log('${sp_path}')
-geometry = Log('${freq_path}')
+geometry = Log('${geo_path}')
 frequencies = Log('${freq_path}')
 
 %if use_hindered_rotors:
@@ -231,6 +233,12 @@ class ArkaneAdapter(StatmechAdapter, ABC):
         """
         Generate thermodynamic data for a species. Populates the species.thermo attribute.
 
+        Thermo is requested for every species with ``compute_thermo`` set, unless ``e0_only`` is set or the
+        adapter holds reactions. A requested species that was assigned no thermo from this run is logged as an
+        error and recorded in its ``output_dict`` entry, together with the salient error line of Arkane's
+        stderr when there is one. A requested species that was assigned thermo has any earlier such record
+        removed.
+
         Args:
             e0_only (bool, optional): Whether to only run statmech (w/o thermo) to compute E0.
             skip_rotors (bool, optional): Whether to skip internal rotor consideration. Default: ``False``.
@@ -240,8 +248,20 @@ class ArkaneAdapter(StatmechAdapter, ABC):
                                            delete_existing_subdir=True)
         self.generate_arkane_input(statmech_dir=statmech_dir, skip_rotors=skip_rotors, e0_only=e0_only)
         self.generate_species_files(statmech_dir, skip_rotors, check_compute_thermo=not e0_only)
-        run_arkane(statmech_dir)
-        self.parse_arkane_thermo_output(statmech_dir)
+        _, stderr_line = _run_arkane(statmech_dir)
+        labels_with_thermo = self.parse_arkane_thermo_output(statmech_dir)
+        if e0_only or self.reactions:
+            return
+        reported = f'; Arkane reported: {stderr_line}' if stderr_line else ''
+        for species in self.species:
+            if not species.compute_thermo:
+                continue
+            if species.label in labels_with_thermo:
+                clear_thermo_not_computed(output_dict=self.output_dict, label=species.label)
+                continue
+            logger.error(f'No thermo was read for species {species.label}{reported}')
+            record_thermo_not_computed(output_dict=self.output_dict, label=species.label,
+                                       reported_by='Arkane', reported_line=stderr_line)
 
     def compute_high_p_rate_coefficient(self,
                                         skip_rotors: bool = False,
@@ -491,11 +511,14 @@ class ArkaneAdapter(StatmechAdapter, ABC):
             os.remove(file_path)
         rotors = [rotor for rotor in species.rotors_dict.values() if rotor['success']] if species.rotors_dict else list()
         use_rotors = not skip_rotors and bool(rotors)
+        paths = self.output_dict[species.label]['paths']
+        freq_path = paths['freq'] or paths['sp']
         content = Template(species_input_template).render(
             linear=species.is_linear,
             spin_multiplicity=species.multiplicity,
-            sp_path=self.output_dict[species.label]['paths']['composite'] or self.output_dict[species.label]['paths']['sp'],
-            freq_path=self.output_dict[species.label]['paths']['freq'] or self.output_dict[species.label]['paths']['sp'],
+            sp_path=paths['composite'] or paths['sp'],
+            geo_path=get_geometry_log_path(freq_path=freq_path, geo_path=paths.get('geo')),
+            freq_path=freq_path,
             use_hindered_rotors=use_rotors,
             rotors=rotors,
             external_symmetry=None if 'external_symmetry' in species.statmech_derived else species.external_symmetry,
@@ -504,16 +527,26 @@ class ArkaneAdapter(StatmechAdapter, ABC):
         with open(file_path, 'w', encoding='utf-8') as f:
             f.write(content)
 
-    def parse_arkane_thermo_output(self, statmech_dir: str) -> None:
-        """Parse Arkane thermodynamic output and assign results to species."""
+    def parse_arkane_thermo_output(self, statmech_dir: str) -> set[str]:
+        """
+        Parse Arkane thermodynamic output and assign results to species.
+
+        Args:
+            statmech_dir (str): The path to the statmech directory holding Arkane's ``output.py``.
+
+        Returns:
+            set[str]: The labels of the species that were assigned thermo from this output.
+        """
+        labels_with_thermo = set()
         output_path = os.path.join(statmech_dir, 'output.py')
         if not os.path.isfile(output_path):
             logger.error(f'Missing Arkane output: {output_path}')
-            return
+            return labels_with_thermo
         with open(output_path, 'r', encoding='utf-8') as f:
             output_content = f.read()
         for species in self.species:
-            parse_species_thermo(species, output_content)
+            if parse_species_thermo(species, output_content):
+                labels_with_thermo.add(species.label)
             clean_output_directory(os.path.join(self.output_directory, 'Species', species.label))
 
         script_path = os.path.join(ARC_PATH, 'arc', 'scripts', 'save_arkane_thermo.py')
@@ -566,6 +599,7 @@ class ArkaneAdapter(StatmechAdapter, ABC):
                     spc.thermo.nasa_low = content[lbl].get('nasa_low')
                     spc.thermo.nasa_high = content[lbl].get('nasa_high')
                     spc.thermo.thermo_points = content[lbl].get('thermo_points')
+                    labels_with_thermo.add(lbl)
 
                     line = (
                         f"   {lbl:<{label_width}}  "
@@ -578,6 +612,7 @@ class ArkaneAdapter(StatmechAdapter, ABC):
         for species in self.species:
             if species.thermo is not None and species.thermo.H298 is not None:
                 species.thermo.standard_state_pressure_pa = pressure_pa
+        return labels_with_thermo
 
     def parse_arkane_kinetics_output(self, statmech_dir: str) -> None:
         """Parse Arkane kinetic output and assign results to reactions."""
@@ -640,14 +675,37 @@ def run_arkane(statmech_dir: str) -> bool:
 
     Args:
         statmech_dir (str): The path to the statmech directory containing the 'input.py' file.
+
+    Returns:
+        bool: Whether Arkane wrote a non-empty ``output.py``. See :func:`_run_arkane`.
+    """
+    return _run_arkane(statmech_dir)[0]
+
+
+def _run_arkane(statmech_dir: str) -> tuple[bool, str]:
+    """
+    Execute an Arkane calculation within statmech_dir that contains an 'input.py' file.
+
+    The run succeeds when Arkane wrote a non-empty ``output.py``, whatever its stderr holds; a missing or
+    empty ``output.py`` is a failed run. Stderr lines that are not known cosmetic noise
+    (see :func:`_classify_arkane_stderr`) are condensed by :func:`_summarize_arkane_stderr`, which is logged
+    as an error when the run failed and as a warning otherwise; the full stderr is kept in the run
+    directory's ``stderr.log``.
+
+    Args:
+        statmech_dir (str): The path to the statmech directory containing the 'input.py' file.
+
+    Returns:
+        tuple[bool, str]: Whether the run succeeded, and the salient error line of Arkane's stderr
+                          (see :func:`_salient_arkane_stderr_line`), empty when stderr holds only cosmetic noise.
     """
     if not os.path.isdir(statmech_dir):
         logger.error(f'Cannot run Arkane in {statmech_dir} because it does not exist.')
-        return False
+        return False, ''
     input_file = os.path.join(statmech_dir, 'input.py')
     if not os.path.isfile(input_file):
         logger.error(f'Cannot run Arkane in {statmech_dir} because it does not contain an input.py file.')
-        return False
+        return False, ''
     rmg_db_path = RMG_DB_PATH or ""
     arkane_suffix = ' 2> >(tee -a stderr.log >&2) | tee -a stdout.log'
     shell_script = rmg_env_command(py_args=['-m', 'arkane', 'input.py'],
@@ -660,38 +718,30 @@ def run_arkane(statmech_dir: str) -> bool:
                                        no_fail=True,
                                        executable='/bin/bash')
 
-    # The authoritative success signal is whether Arkane wrote
-    # ``output.py``. Stderr content alone is unreliable — upstream tools
-    # (OpenBabel, Arkane's ``git rev-parse`` provenance stamp, JAX/XLA's
-    # TPU probe) emit lines that look like errors but don't represent
-    # failure, and using stderr-non-empty as a gate caused us to discard
-    # complete Arkane runs (see the kinetics caller, which bails on a
-    # False return). The classification below is now advisory: if stderr
-    # has lines that don't match a known-cosmetic pattern, we log them
-    # at WARNING so they're visible without making them load-bearing.
     real_errors = _classify_arkane_stderr(std_err)
+    stderr_summary = _summarize_arkane_stderr(real_errors)
+    stderr_line = _salient_arkane_stderr_line(real_errors)
     output_file = os.path.join(statmech_dir, 'output.py')
     output_present = os.path.isfile(output_file)
+    output_written = output_present and os.path.getsize(output_file) > 0
 
-    if real_errors and output_present:
-        logger.warning(
-            "Arkane emitted errors but still produced output.py (proceeding): %s",
-            _summarize_arkane_stderr(real_errors),
-        )
-    elif real_errors and not output_present:
-        # Genuine failure: stderr has real errors AND no output. Log the salient error (the full
-        # traceback is preserved in the run directory's stderr.log if a deeper look is needed).
-        logger.error("Arkane run failed: %s", _summarize_arkane_stderr(real_errors))
+    if real_errors and output_written:
+        logger.warning("Arkane emitted errors but still produced output.py (proceeding): %s", stderr_summary)
+    elif real_errors:
+        logger.error("Arkane run failed: %s", stderr_summary)
 
     if not output_present:
         logger.error(
             f'Arkane run finished but {output_file} was not created. '
             'Check stdout/stderr.'
         )
-        return False
+        return False, stderr_line
+    if not output_written:
+        logger.error(f'Arkane run finished but {output_file} is empty. Check stdout/stderr.')
+        return False, stderr_line
 
     logger.debug(f'Arkane run completed:\n{std_out}')
-    return True
+    return True, stderr_line
 
 
 # Cosmetic stderr lines from upstream tools that Arkane shells out to.
@@ -715,7 +765,7 @@ def _classify_arkane_stderr(std_err: list[str] | None) -> list[str]:
     """Return the subset of ``std_err`` lines that aren't known cosmetic noise.
 
     Used by :func:`run_arkane` for advisory logging only — the boolean
-    success signal is whether Arkane produced ``output.py``, not whether
+    success signal is whether Arkane produced a non-empty ``output.py``, not whether
     this list is empty.
     """
     if not std_err:
@@ -740,13 +790,29 @@ def _summarize_arkane_stderr(real_errors: list[str]) -> str:
     """
     if not real_errors:
         return ''
-    # Prefer the Python exception line, e.g. "ValueError: ...". Skip the conda wrapper's own
-    # "ERROR conda.cli..." line, which only reports that the child process exited non-zero.
-    exception_lines = [ln for ln in real_errors
-                       if re.match(r'^[A-Za-z_][A-Za-z0-9_.]*(Error|Exception):', ln)]
-    salient = exception_lines[-1] if exception_lines else real_errors[-1]
+    salient = _salient_arkane_stderr_line(real_errors)
     extra = len(real_errors) - 1
     return salient + (f' [+{extra} more stderr line(s)]' if extra > 0 else '')
+
+
+def _salient_arkane_stderr_line(real_errors: list[str]) -> str:
+    """
+    Return the salient line of classified Arkane stderr.
+
+    This is the last Python exception line (e.g. ``ValueError: ...``), and the last line when there is none.
+    The conda wrapper's own ``ERROR conda.cli...`` line does not count as an exception line.
+
+    Args:
+        real_errors (list[str]): The stderr lines that are not known cosmetic noise.
+
+    Returns:
+        str: The salient line, empty when ``real_errors`` is empty.
+    """
+    if not real_errors:
+        return ''
+    exception_lines = [ln for ln in real_errors
+                       if re.match(r'^[A-Za-z_][A-Za-z0-9_.]*(Error|Exception):', ln)]
+    return exception_lines[-1] if exception_lines else real_errors[-1]
 
 
 def clean_output_directory(species_path: str,  # todo
@@ -831,6 +897,32 @@ def create_statmech_dir(calcs_directory: str,
     if not os.path.isdir(statmech_dir):
         os.makedirs(statmech_dir, exist_ok=True)
     return statmech_dir
+
+
+def get_geometry_log_path(freq_path: str, geo_path: str | None) -> str:
+    """
+    Get the log an Arkane species file reads the species geometry from.
+
+    This is ``geo_path`` when both logs are xTB outputs, the frequency log carries no geometry block
+    (an ``xtb --hess`` output), a geometry parses from ``geo_path`` and no frequencies parse from it.
+    In every other case it is the frequency log.
+
+    Args:
+        freq_path (str): The path to the log Arkane reads the frequencies from.
+        geo_path (str | None): The path to the geometry optimization log.
+
+    Returns:
+        str: The path to the log Arkane reads the geometry from.
+    """
+    if not all(path and os.path.isfile(path) and determine_ess(log_file_path=path, raise_error=False) == 'xtb'
+               for path in (freq_path, geo_path)):
+        return freq_path
+    if ess_factory(log_file_path=freq_path, ess_adapter='xtb').parse_geometry() is not None:
+        return freq_path
+    geo_log = ess_factory(log_file_path=geo_path, ess_adapter='xtb')
+    if geo_log.parse_geometry() is None or geo_log.parse_frequencies() is not None:
+        return freq_path
+    return geo_path
 
 
 def _extract_section(file_path: str, section_start: str, section_end: str | None = None) -> str | None:
@@ -1339,8 +1431,17 @@ def get_standard_state_pressure(content: dict) -> float | None:
     return None
 
 
-def parse_species_thermo(species, output_content: str) -> None:
-    """Parse thermodynamic data for a single species."""
+def parse_species_thermo(species, output_content: str) -> bool:
+    """
+    Parse thermodynamic data for a single species.
+
+    Args:
+        species (ARCSpecies): The species to assign E0, statmech properties and thermo to.
+        output_content (str): The contents of Arkane's ``output.py``.
+
+    Returns:
+        bool: Whether a ``ThermoData`` thermo block was found and assigned to the species.
+    """
     # Parse E0
     e0 = parse_e0(species.label, output_content)
     if e0 is not None:
@@ -1356,6 +1457,7 @@ def parse_species_thermo(species, output_content: str) -> None:
     if thermo_match:
         thermo_block = thermo_match.group(1)
         species.thermo.update(parse_thermo_block(thermo_block))
+    return thermo_match is not None
 
 
 def parse_reaction_kinetics(reaction, output_content: str) -> None:
