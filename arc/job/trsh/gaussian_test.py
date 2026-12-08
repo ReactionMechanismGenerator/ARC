@@ -1,0 +1,1203 @@
+#!/usr/bin/env python3
+# encoding: utf-8
+
+"""
+This module contains unit tests of the arc.job.trsh.gaussian module
+"""
+
+import math
+import re
+import os
+import shutil
+import tempfile
+import unittest
+
+import arc.job.trsh as trsh
+from arc.common import ARC_TESTING_PATH, submit_script_memory_mib
+from arc.imports import settings
+from arc.job.adapters.gaussian import GaussianAdapter
+from arc.level import Level
+from arc.parser.parser import parse_geometry
+from arc.species import ARCSpecies
+
+supported_ess = settings["supported_ess"]
+
+
+class TestTrsh(unittest.TestCase):
+    """
+    Contains unit tests for the arc.job.trsh.gaussian module
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        """
+        A method that is run before all unit tests in this class.
+        """
+        cls.maxDiff = None
+        path = os.path.join(ARC_TESTING_PATH, 'trsh')
+        cls.base_path = {ess: os.path.join(path, ess) for ess in supported_ess}
+
+    def test_determine_ess_status_gaussian_error_classes(self):
+        """
+        Classification of Gaussian failures. The logs of the overlapping-atoms, out-of-memory and disk
+        failures are minimal synthetic logs: the head of a real g09 log (l401.out), ended with the message
+        Gaussian prints for each failure.
+        """
+        gaussian = self.base_path['gaussian']
+
+        status, keywords, error, line = trsh.determine_ess_status(
+            output_path=os.path.join(gaussian, 'l202_distance_matrix.out'), species_label='X', job_type='opt')
+        self.assertEqual((status, keywords), ('errored', ['CloseAtoms', 'GL202']))
+        self.assertIn('Small interatomic distances', line)
+
+        status, keywords, error, line = trsh.determine_ess_status(
+            output_path=os.path.join(gaussian, 'memory_request.out'), species_label='X', job_type='opt')
+        self.assertEqual((status, keywords), ('errored', ['Memory']))
+        self.assertIn('%mem=2000MW', error)
+        self.assertIn('Use %mem=2000MW', line)
+
+        status, keywords, error, line = trsh.determine_ess_status(
+            output_path=os.path.join(gaussian, 'disk_ntrerr.out'), species_label='X', job_type='opt')
+        self.assertEqual((status, keywords), ('errored', ['DiskSpace']))
+        self.assertEqual(error, 'Ran out of disk space.')
+
+        status, keywords, error, line = trsh.determine_ess_status(
+            output_path=os.path.join(gaussian, 'ntrerr_checkfile.out'), species_label='X', job_type='opt')
+        self.assertEqual((status, keywords), ('errored', ['CheckFile']))
+
+    def write_l401_log(self, message):
+        """Write l401.out with the message of its link 401 failure replaced, and return the path."""
+        with open(os.path.join(self.base_path['gaussian'], 'l401.out'), 'r') as f:
+            content = f.read()
+        self.assertIn('Basis set data is not on the checkpoint file.', content)
+        directory = tempfile.mkdtemp(prefix='test_trsh_l401_')
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        path = os.path.join(directory, 'l401_other.out')
+        with open(path, 'w') as f:
+            f.write(content.replace('Basis set data is not on the checkpoint file.', message))
+        return path
+
+    def test_determine_ess_status_gaussian_l401_projection_failures_drop_the_checkfile(self):
+        """
+        Both phrasings of a failed projection of the checkpoint guess are classified as CheckFile:
+        ``Unable to project read-in occupied orbitals`` and ``The projection from the old to the new basis set has
+        failed``. The log l401_projection.out is a g09 log that carries the first one.
+        """
+        for message in ('Unable to project read-in occupied orbitals.',
+                        'The projection from the old to the new basis set has failed.'):
+            path = self.write_l401_log(message)
+            status, keywords, error, line = trsh.determine_ess_status(output_path=path, species_label='X',
+                                                                     job_type='opt')
+            self.assertEqual((status, keywords), ('errored', ['CheckFile']), message)
+            self.assertIn('removing the checkfile', error)
+
+    def test_determine_ess_status_gaussian_l401_not_a_projection_failure(self):
+        """
+        A link 401 failure that is neither a missing checkfile entry nor a failed projection keeps its own
+        classification and does not remove the checkfile. The message is a placeholder written for this test,
+        not one of Gaussian's: the knowledge base documents no other link 401 failure to quote.
+        """
+        path = self.write_l401_log('Placeholder message of an unrelated link 401 failure.')
+        status, keywords, error, line = trsh.determine_ess_status(output_path=path, species_label='X', job_type='opt')
+        self.assertEqual((status, keywords), ('errored', ['GL401', 'InitialGuess']))
+        self.assertNotIn('CheckFile', keywords)
+        self.assertNotIn('BasisSet', keywords)
+        self.assertNotIn('projection', error)
+
+    def test_determine_ess_status_gaussian_disp_unconverged(self):
+        """An opt that ran out of steps with converged forces and unmet displacements is tagged DispUnconverged."""
+        with open(os.path.join(ARC_TESTING_PATH, 'trsh', 'gaussian', 'opt_disp_unconverged_a2354.out'), 'r') as f:
+            tables = f.read()
+        directory = tempfile.mkdtemp(prefix='test_trsh_disp_')
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        path = os.path.join(directory, 'output.out')
+        with open(path, 'w') as f:
+            f.write(' Entering Gaussian System, Link 0=g16\n' + tables + ' -- Number of steps exceeded,  NStep=  27\n'
+                             ' Error termination via Lnk1e in /usr/local/g16/l9999.exe at Mon Apr 24 20:17:17 2023.\n')
+        status, keywords, error, line = trsh.determine_ess_status(output_path=path, species_label='X', job_type='opt')
+        self.assertEqual((status, keywords), ('errored', ['MaxOptCycles', 'GL9999', 'DispUnconverged']))
+        maxsteps = os.path.join(self.base_path['gaussian'], 'maxsteps.out')
+        self.assertEqual(trsh.determine_ess_status(output_path=maxsteps, species_label='X', job_type='opt')[1],
+                         ['MaxOptCycles', 'GL9999'])
+
+    @staticmethod
+    def convergence_lines(cycles):
+        """Render (max force, rms force, max displacement, rms displacement) threshold ratios as a Gaussian table."""
+        thresholds = (1.5e-5, 1.0e-5, 6.0e-5, 4.0e-5)
+        names = ('Maximum Force', 'RMS     Force', 'Maximum Displacement', 'RMS     Displacement')
+        lines = list()
+        for ratios in cycles:
+            lines.append('         Item               Value     Threshold  Converged?\n')
+            for name, ratio, threshold in zip(names, ratios, thresholds):
+                value = ratio * threshold
+                lines.append(f' {name}            {value:.6f}     {threshold:.6f}     '
+                             f'{"YES" if value <= threshold else "NO "}\n')
+        return lines
+
+    def test_disp_only_unconverged(self):
+        """The flat-surface signature needs forces near threshold and displacements that stay away from it."""
+        flat = [(1.0, 0.5, 37.0, 17.0), (2.3, 0.9, 28.0, 12.0), (4.5, 1.8, 25.0, 10.0),
+                (4.6, 1.7, 15.0, 10.0), (1.7, 0.8, 40.0, 21.0)]
+        self.assertTrue(trsh.gaussian._disp_only_unconverged(self.convergence_lines(flat)))
+        converging = [(1.5, 0.6, 80.0, 35.0), (1.4, 0.6, 40.0, 18.0), (1.2, 0.5, 20.0, 9.0),
+                      (1.1, 0.4, 10.0, 5.0), (0.9, 0.3, 4.0, 2.0)]
+        self.assertFalse(trsh.gaussian._disp_only_unconverged(self.convergence_lines(converging)))
+        large_forces = [(20.0, 8.0, 30.0, 12.0), (50.0, 22.0, 28.0, 11.0), (100.0, 40.0, 25.0, 10.0),
+                        (60.0, 25.0, 18.0, 8.0), (40.0, 18.0, 35.0, 15.0)]
+        self.assertFalse(trsh.gaussian._disp_only_unconverged(self.convergence_lines(large_forces)))
+        self.assertFalse(trsh.gaussian._disp_only_unconverged(self.convergence_lines(flat[:4])))
+        self.assertFalse(trsh.gaussian._disp_only_unconverged([]))
+        self.assertFalse(trsh.gaussian._disp_only_unconverged(['not a log line\n'] * 50))
+        with open(os.path.join(ARC_TESTING_PATH, 'trsh', 'gaussian', 'opt_disp_unconverged_a2354.out'), 'r') as f:
+            self.assertTrue(trsh.gaussian._disp_only_unconverged(f.readlines()))
+
+    def test_trsh_ess_job_gaussian_non_retryable_refusal(self):
+        """
+        Gaussian errors that a resubmit cannot fix refuse immediately (couldnt_trsh=True) without adding
+        int=(Acc2E=14) or any other remedy: input and method errors, overlapping atoms (l202), a wrong
+        number of Hessian eigenvalues, and a z-matrix error (l716) of a job that cannot switch to Cartesian
+        coordinates.
+        """
+        def call(job_status, job_type='opt'):
+            return trsh.trsh_ess_job('lbl', {'method': 'wb97xd', 'basis': 'def2tzvp'}, None, job_status,
+                                     job_type, 'gaussian', False, 16, 2, 8, [])
+        non_retryable_cases = [
+            (['Syntax'], 'There was a syntax error in the Gaussian input file.'),
+            (['InputError', 'GL101'], 'The blank line after the coordinate section is missing.'),
+            (['MP2', 'GL906'], 'The MP2 calculation has failed.'),
+            (['Scratch'], 'Wrongly specified the scratch directory.'),
+            (['CloseAtoms', 'GL202'], 'Atoms are too close to each other, or the distance matrix is degenerate.'),
+            (['NegEigenvalues', 'GL9999'], 'Wrong number of Negative eigenvalues'),
+            (['GL401', 'InitialGuess'], 'Gaussian terminated while generating the initial guess (link 401).'),
+        ]
+        for keywords, error in non_retryable_cases:
+            out = call({'keywords': keywords, 'error': error})
+            output_errors, ess_trsh_methods, couldnt_trsh = out[0], out[1], out[11]
+            self.assertTrue(couldnt_trsh, f'{keywords} should refuse (couldnt_trsh=True)')
+            self.assertEqual(ess_trsh_methods, [], f'{keywords} must not append any remedy')
+            self.assertTrue(any('non-retryable' in e for e in output_errors),
+                            f'{keywords} should report a non-retryable error: {output_errors}')
+
+        zmat_status = {'keywords': ['ZMat', 'GL716'], 'error': 'Angle in z-matrix outside the allowed range 0 < x < 180.'}
+        for job_type in ('opt', 'conf_opt', 'optfreq', 'composite'):
+            out = call(zmat_status, job_type)
+            self.assertFalse(out[11], f'ZMat of a {job_type} job must be troubleshot')
+            self.assertIn('cartesian', out[1])
+            self.assertIn('opt=(cartesian)', out[7])
+        for job_type in ('freq', 'sp', 'conf_sp', 'scan', 'irc'):
+            out = call(zmat_status, job_type)
+            self.assertTrue(out[11], f'ZMat of a {job_type} job must be refused')
+            self.assertEqual(out[1], [], f'ZMat of a {job_type} job must not append any remedy')
+            self.assertTrue(any('non-retryable "ZMat"' in e and job_type in e for e in out[0]), out[0])
+
+        self.assertNotIn('BasisSet', trsh.GAUSSIAN_NON_RETRYABLE_KEYWORDS)
+        bad_basis = call({'keywords': ['GL301', 'BasisSet'],
+                          'error': 'The basis set 6-311G is not appropriate for the this chemistry.'})
+        self.assertTrue(bad_basis[11], 'genuine BasisSet dead-end must still be refused')
+        self.assertEqual(bad_basis[1], [], 'refused BasisSet must not append any remedy')
+
+        scf = call({'keywords': ['SCF', 'GL502', 'NoSymm'], 'error': 'Unconverged SCF'})
+        self.assertFalse(scf[11])
+        self.assertIn('scf=(qc)', scf[1])
+        self.assertFalse(any('MaxCycle' in method for method in scf[1]))
+        opt = call({'keywords': ['MaxOptCycles', 'GL9999'], 'error': 'steps exceeded'})
+        self.assertFalse(opt[11])
+        self.assertIn('opt=(maxcycle=200)', opt[1])
+
+    def test_trsh_ess_job_gaussian_zmat_cartesian_then_terminates(self):
+        """
+        A ZMat (L716) error - the optimizer drove atoms collinear - must be troubleshot with
+        opt=(cartesian) on the first retry (same remedy L103 uses) and must terminate (not loop)
+        if it recurs after Cartesian has already been tried. Verified for both opt and conf_opt.
+        """
+        for job_type in ('opt', 'conf_opt'):
+            ess_trsh_methods = list()
+            history = list()
+            for _ in range(5):
+                out = trsh.trsh_ess_job('lbl', {'method': 'wb97xd', 'basis': 'def2tzvp'}, None,
+                                        {'keywords': ['ZMat', 'GL716'],
+                                         'error': 'Angle in z-matrix outside the allowed range 0 < x < 180.'},
+                                        job_type, 'gaussian', False, 16, 2, 8, ess_trsh_methods)
+                ess_trsh_methods, trsh_keyword, couldnt_trsh = out[1], out[7], out[11]
+                history.append((list(ess_trsh_methods), list(trsh_keyword), couldnt_trsh))
+                if couldnt_trsh or 'all_attempted' in ess_trsh_methods:
+                    break
+            self.assertIn('cartesian', history[0][0], f'{job_type}: first ZMat retry must record cartesian')
+            self.assertIn('opt=(cartesian)', history[0][1], f'{job_type}: first ZMat retry must emit opt=(cartesian)')
+            self.assertFalse(history[0][2], f'{job_type}: first ZMat retry must resubmit, not give up')
+            self.assertTrue(history[-1][2], f'{job_type}: recurring ZMat after cartesian must terminate')
+            self.assertIn('all_attempted', history[-1][0], f'{job_type}: must reach all_attempted')
+            self.assertLessEqual(len(history), 2, f'{job_type}: cartesian tried once then terminate: {history}')
+
+    def test_trsh_ess_job_gaussian_optorientation_nosymm_then_terminates(self):
+        """
+        An l202 "OptOrientation" error (the standard orientation / point group changed mid-opt) is a
+        symmetry glitch that nosymm cures - the same remedy l101/l103 use - so it must be troubleshot
+        with nosymm on the first retry, NOT refused as a non-retryable dead-end, and must terminate
+        (not loop) if it recurs after nosymm has already been applied.
+        """
+        self.assertNotIn('OptOrientation', trsh.GAUSSIAN_NON_RETRYABLE_KEYWORDS)
+        ess_trsh_methods, history = list(), list()
+        for _ in range(5):
+            out = trsh.trsh_ess_job('lbl', {'method': 'wb97xd', 'basis': 'def2tzvp'}, None,
+                                    {'keywords': ['OptOrientation', 'GL202', 'NoSymm'],
+                                     'error': 'During the optimization process, either the standard '
+                                              'orientation or the point group of the molecule has changed.'},
+                                    'opt', 'gaussian', False, 16, 2, 8, ess_trsh_methods)
+            output_errors, ess_trsh_methods, trsh_keyword, couldnt_trsh = out[0], out[1], out[7], out[11]
+            history.append((list(ess_trsh_methods), list(trsh_keyword), couldnt_trsh,
+                            any('non-retryable' in e for e in output_errors)))
+            if couldnt_trsh or 'all_attempted' in ess_trsh_methods:
+                break
+        self.assertIn('NoSymm', history[0][0], 'first OptOrientation retry must record NoSymm')
+        self.assertEqual(history[0][1].count('nosymm'), 1, 'nosymm must be emitted exactly once')
+        self.assertFalse(history[0][2], 'first OptOrientation retry must resubmit, not give up')
+        self.assertFalse(history[0][3], 'OptOrientation must not be reported non-retryable')
+        self.assertTrue(history[-1][2], 'recurring OptOrientation after nosymm must terminate')
+        self.assertIn('all_attempted', history[-1][0])
+        self.assertLessEqual(len(history), 2, f'nosymm tried once then terminate: {history}')
+
+    def test_trsh_ess_job_gaussian_gl401_projection_checkfile_then_terminates(self):
+        """
+        A GL401 "projection from the old to the new basis set has failed" error is reclassified as
+        CheckFile (see determine_ess_status), so trsh_ess_job must remove the checkfile (drop
+        guess=read) and resubmit - NOT refuse it as a dead-end BasisSet error - and must terminate
+        (not loop) if it recurs after the checkfile was already removed.
+        """
+        error = ('The projection from the old to the new basis set has failed; '
+                 'removing the checkfile to restart from a fresh SCF guess.')
+        ess_trsh_methods, history = list(), list()
+        for _ in range(5):
+            out = trsh.trsh_ess_job('lbl', {'method': 'wb97xd', 'basis': 'def2tzvp'}, None,
+                                    {'keywords': ['CheckFile'], 'error': error},
+                                    'opt', 'gaussian', False, 16, 2, 8, ess_trsh_methods)
+            output_errors, ess_trsh_methods, remove_checkfile, couldnt_trsh = out[0], out[1], out[2], out[11]
+            history.append((list(ess_trsh_methods), remove_checkfile, couldnt_trsh,
+                            any('non-retryable' in e for e in output_errors)))
+            if couldnt_trsh or 'all_attempted' in ess_trsh_methods:
+                break
+        self.assertTrue(history[0][1], 'first pass must remove the checkfile')
+        self.assertIn('checkfile=None', history[0][0])
+        self.assertFalse(history[0][2], 'first pass must resubmit, not give up')
+        self.assertFalse(history[0][3], 'GL401 projection must not be reported non-retryable')
+        self.assertTrue(history[-1][2], 'recurring GL401 after checkfile removal must terminate')
+        self.assertIn('all_attempted', history[-1][0])
+        self.assertLessEqual(len(history), 2, f'checkfile removed once then terminate: {history}')
+
+    def test_determine_ess_status_memory_overallocation(self):
+        """
+        Test that a Gaussian galloc/malloc failure (a malloc failure inside an already-granted queue
+        allocation) is classified as 'GaussianMemoryAllocation'.
+        """
+        path = os.path.join(self.base_path['gaussian'], 'galloc.out')
+        status, keywords, error, line = trsh.determine_ess_status(
+            output_path=path, species_label='CH3CHO', job_type='opt', software='gaussian')
+        self.assertEqual(status, 'errored')
+        self.assertEqual(keywords, ['GaussianMemoryAllocation'])
+        self.assertIn('could not allocate memory', error)
+
+    def test_trsh_ess_job_memory_overallocation(self):
+        """
+        Test that a 'GaussianMemoryAllocation' keyword holds the memory request constant and instead
+        steps down the %mem headroom ladder, giving up with a clear, actionable message once the
+        ladder is exhausted.
+        """
+        label, level_of_theory, server = 'ethanol', {'method': 'wb97xd', 'basis': 'def2tzvp'}, 'server1'
+        job_type, software, fine, num_heavy_atoms, cpu_cores = 'opt', 'gaussian', False, 2, 8
+        job_status = {'keywords': ['GaussianMemoryAllocation'],
+                      'error': 'Gaussian could not allocate memory within its allocation.'}
+
+        # First galloc: memory is unchanged, and the ladder steps to its second rung. No other
+        # memory-related marker (e.g. 'memory', from the separate increase-memory branch) is added.
+        output_errors, ess_trsh_methods, *_, memory, shift, cpu_cores_out, couldnt_trsh = trsh.trsh_ess_job(
+            label, level_of_theory, server, job_status, job_type, software, fine, 32,
+            num_heavy_atoms, cpu_cores, [])
+        self.assertFalse(couldnt_trsh)
+        self.assertEqual(memory, 32)
+        memory_markers = [m for m in ess_trsh_methods if m.startswith('memory')]
+        self.assertEqual(memory_markers, ['memory_headroom_0.75'])
+
+        # Repeated galloc: feed the previous ess_trsh_methods back in; the ladder steps once more.
+        output_errors, ess_trsh_methods, *_, memory, shift, cpu_cores_out, couldnt_trsh = trsh.trsh_ess_job(
+            label, level_of_theory, server, job_status, job_type, software, fine, memory,
+            num_heavy_atoms, cpu_cores, ess_trsh_methods)
+        self.assertFalse(couldnt_trsh)
+        self.assertEqual(memory, 32)
+        memory_markers = [m for m in ess_trsh_methods if m.startswith('memory')]
+        self.assertEqual(memory_markers, ['memory_headroom_0.75', 'memory_headroom_0.6'])
+
+        # Ladder exhausted: couldnt_trsh with an actionable message, terminated by the '; ' separator
+        # used throughout output_errors (entries are concatenated into output[label]['errors']).
+        output_errors, ess_trsh_methods, *_, memory, shift, cpu_cores_out, couldnt_trsh = trsh.trsh_ess_job(
+            label, level_of_theory, server, job_status, job_type, software, fine, memory,
+            num_heavy_atoms, cpu_cores, ess_trsh_methods)
+        self.assertTrue(couldnt_trsh)
+        self.assertEqual(memory, 32)
+        ladder_exhausted_messages = [out for out in output_errors if 'job_total_memory_gb' in out]
+        self.assertEqual(len(ladder_exhausted_messages), 1)
+        self.assertTrue(ladder_exhausted_messages[0].endswith('; '))
+
+    def test_trsh_ess_job_gaussian_memory_alternation_terminates(self):
+        """
+        Test that alternating 'GaussianMemoryAllocation' and 'Memory' troubleshooting statuses
+        terminates within a bounded number of rounds rather than oscillating forever, since the
+        headroom-ladder marker ('memory_headroom_<fraction>') is distinct from the increase-memory
+        marker ('memory').
+        """
+        label, level_of_theory, server = 'ethanol', {'method': 'wb97xd', 'basis': 'def2tzvp'}, 'server1'
+        job_type, software, fine, num_heavy_atoms, cpu_cores = 'opt', 'gaussian', False, 2, 8
+        memory_status = {'keywords': ['GaussianMemoryAllocation'],
+                         'error': 'Gaussian could not allocate memory within its allocation.'}
+        increase_status = {'keywords': ['Memory'],
+                           'error': 'Insufficient job memory.'}
+        memory, ess_trsh_methods, couldnt_trsh = 32, [], False
+        for round_num in range(12):
+            job_status = memory_status if round_num % 2 == 0 else increase_status
+            result = trsh.trsh_ess_job(label, level_of_theory, server, job_status, job_type, software, fine,
+                                       memory, num_heavy_atoms, cpu_cores, ess_trsh_methods)
+            output_errors, ess_trsh_methods, memory, couldnt_trsh = result[0], result[1], result[8], result[-1]
+            if couldnt_trsh:
+                break
+        self.assertTrue(couldnt_trsh)
+
+    def render_gaussian_scf_route(self, trsh_keyword, ess_trsh_methods):
+        """
+        Render the route of an optimization with the given troubleshooting state, as the Gaussian adapter
+        composes it, and return the ``scf=(...)`` parameters it carries.
+        """
+        project_directory = tempfile.mkdtemp(prefix='test_trsh_scf_route_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        job = GaussianAdapter(execution_type='incore', job_type='opt',
+                              level=Level(method='wb97xd', basis='def2tzvp'), project='test',
+                              project_directory=project_directory,
+                              species=[ARCSpecies(label='H2O', xyz=['O 0.0 0.0 0.0\nH 0.0 0.0 0.97\nH 0.94 0.0 -0.24'])],
+                              testing=True, fine=False, ess_trsh_methods=list(ess_trsh_methods),
+                              args={'trsh': {'trsh': list(trsh_keyword)}})
+        job.write_input_file()
+        with open(os.path.join(job.local_path, settings['input_filenames']['gaussian']), 'r') as f:
+            route = next(line for line in f if line.startswith('#'))
+        return [parameter for group in re.findall(r'scf=\((.*?)\)', route) for parameter in group.split(',')]
+
+    def test_trsh_ess_job_gaussian_scf_qc_progression(self):
+        """
+        Simulate a Gaussian job that persistently fails SCF convergence, feeding the returned
+        ess_trsh_methods back into trsh_ess_job() as the scheduler does on each retry. Gaussian's failure is
+        decided from the route the adapter renders for the retry: it fails in l508 when the route carries
+        qc or xqc, and in l502 otherwise.
+
+        The ladder must reach its remaining rungs after the quadratically convergent step failed in l508, with
+        no qc or xqc in any later route, and 'no_xqc' recorded exactly once.
+        """
+        scf_status = {'keywords': ['SCF', 'GL502', 'NoSymm'], 'error': 'Unconverged SCF'}
+        xqc_status = {'keywords': ['no_xqc', 'GL508'], 'error': 'Unconverged'}
+        ess_trsh_methods, trsh_keyword, routes = list(), list(), list()
+        job_status = scf_status
+        for _ in range(30):
+            output_errors, ess_trsh_methods, remove_checkfile, level_of_theory, software, job_type, fine, \
+                trsh_keyword, memory, shift, cpu_cores, couldnt_trsh = \
+                trsh.trsh_ess_job('ethanol', {'method': 'wb97xd', 'basis': 'def2tzvp'}, None, job_status,
+                                  'opt', 'gaussian', False, 16, 2, 8, ess_trsh_methods)
+            if couldnt_trsh or 'all_attempted' in ess_trsh_methods:
+                break
+            route_scf = self.render_gaussian_scf_route(trsh_keyword, ess_trsh_methods)
+            routes.append(route_scf)
+            job_status = xqc_status if any('qc' in parameter.lower() for parameter in route_scf) else scf_status
+            self.assertLessEqual(ess_trsh_methods.count('no_xqc'), 1, f'no_xqc re-appended: {ess_trsh_methods}')
+        else:
+            self.fail(f'Gaussian SCF troubleshooting cycle did not terminate: {ess_trsh_methods}')
+        self.assertIn('no_xqc', ess_trsh_methods)
+        qc_index = next(i for i, parameters in enumerate(routes) if any('qc' in p.lower() for p in parameters))
+        for parameters in routes[qc_index + 1:]:
+            self.assertFalse(any('qc' in parameter.lower() for parameter in parameters),
+                             f'qc or xqc is still on the route after it failed in l508: {parameters}')
+        for method in ('scf=(CDIIS,NDamp=30)', 'scf=(NoDIIS)', 'guess=INDO',
+                       'scf=(Fermi)', 'scf=(Noincfock)', 'scf=(NoVarAcc)'):
+            self.assertIn(method, ess_trsh_methods, f'the SCF ladder never reached {method}: {ess_trsh_methods}')
+
+    def test_trsh_ess_job_gaussian_l508_without_a_recorded_qc(self):
+        """
+        A link 508 failure of a job that never asked for qc (Gaussian ran the quadratically convergent step on its
+        own after a failed link 502) records no_xqc, adds no qc, and continues down the ladder.
+        """
+        out = trsh.trsh_ess_job('lbl', {'method': 'wb97xd', 'basis': 'def2tzvp'}, None,
+                                {'keywords': ['no_xqc', 'GL508'], 'error': 'Unconverged'},
+                                'opt', 'gaussian', False, 16, 2, 8, [])
+        self.assertFalse(out[11])
+        self.assertIn('no_xqc', out[1])
+        self.assertNotIn('scf=(qc)', out[1])
+        self.assertIn('scf=(CDIIS,NDamp=30)', out[1])
+
+    def test_scf_ladder_final_rung_is_self_consistent(self):
+        """The final SCF rung adds Fermi broadening, which needs DIIS, so NoDIIS is not part of its route."""
+        ess_trsh_methods = ['no_xqc', 'scf=(CDIIS,NDamp=30)', 'scf=(NoDIIS)', 'guess=INDO']
+        out = trsh.trsh_ess_job('lbl', {'method': 'wb97xd', 'basis': 'def2tzvp'}, None,
+                                {'keywords': ['SCF', 'GL502'], 'error': 'Unconverged SCF'},
+                                'opt', 'gaussian', False, 16, 2, 8, ess_trsh_methods)
+        self.assertIn('scf=(Fermi)', out[1])
+        route_scf = [kw for kw in out[7] if kw.startswith('scf=')][-1]
+        self.assertIn('Fermi', route_scf)
+        self.assertNotIn('NoDIIS', route_scf)
+        self.assertIn('CDIIS,NDamp=30', route_scf)
+
+    def _run_gaussian_ladder(self, keywords, error, n=10, is_ts=False, fine=False, job_type='opt',
+                             method='wb97xd'):
+        """
+        Drive trsh_ess_job() repeatedly for a Gaussian job that keeps failing with the same
+        (keywords, error), feeding ess_trsh_methods back in as the scheduler does. Returns the
+        list of (ess_trsh_methods snapshot, couldnt_trsh) tuples, one per retry, stopping once
+        the cycle gives up or emits 'all_attempted'.
+        """
+        job_status = {'keywords': keywords, 'error': error}
+        ess_trsh_methods, history = list(), list()
+        for _ in range(n):
+            out = trsh.trsh_ess_job('lbl', {'method': method, 'basis': 'def2tzvp'}, None, job_status,
+                                    job_type, 'gaussian', fine, 16, 2, 8, ess_trsh_methods, is_ts=is_ts)
+            ess_trsh_methods, fine, couldnt_trsh = out[1], out[6], out[11]
+            history.append((list(ess_trsh_methods), couldnt_trsh))
+            if couldnt_trsh or 'all_attempted' in ess_trsh_methods:
+                break
+        return history
+
+    @staticmethod
+    def _distinct_opts(history):
+        """Distinct opt=(...) remedies in first-seen (escalation) order across a ladder history."""
+        distinct = []
+        for snap, _ in history:
+            for m in snap:
+                if m.startswith('opt=') and m not in distinct:
+                    distinct.append(m)
+        return distinct
+
+    def test_trsh_ess_job_gaussian_inaccurate_quadrature_ladder(self):
+        """
+        Pin the InaccurateQuadrature (Gaussian l502 CalDSu) remedy ladder so the removal of the
+        dead 'int=ultrafine' branch in trsh_keyword_inaccurate_quadrature is provably behavior
+        preserving. Expected escalation, one remedy per retry, then termination:
+            int=grid=300590 -> scf=(NoVarAcc) -> guess=INDO -> all_attempted.
+        """
+        history = self._run_gaussian_ladder(['InaccurateQuadrature', 'GL502'], 'Inaccurate quadrature in CalDSu')
+        ess_snapshots = [snap for snap, _ in history]
+        self.assertEqual(ess_snapshots, [
+            ['int=(Acc2E=14)', 'int=grid=300590'],
+            ['int=(Acc2E=14)', 'int=grid=300590', 'scf=(NoVarAcc)'],
+            ['int=(Acc2E=14)', 'int=grid=300590', 'scf=(NoVarAcc)', 'guess=INDO'],
+            ['int=(Acc2E=14)', 'int=grid=300590', 'scf=(NoVarAcc)', 'guess=INDO', 'all_attempted'],
+        ])
+        self.assertTrue(history[-1][1])
+
+    def test_trsh_ess_job_gaussian_maxoptcycles_ladder_minimization(self):
+        """
+        MaxOptCycles ladder for a minimization (is_ts=False):
+            maxcycle=200 -> recalcfc=5 -> calcall -> all_attempted.
+        """
+        history = self._run_gaussian_ladder(['MaxOptCycles', 'GL9999'], 'Maximum optimization cycles reached.')
+        self.assertEqual([snap for snap, _ in history][0], ['int=(Acc2E=14)', 'opt=(maxcycle=200)'])
+        self.assertEqual(self._distinct_opts(history),
+                         ['opt=(maxcycle=200)', 'opt=(recalcfc=5)', 'opt=(calcall)'])
+        self.assertIn('all_attempted', history[-1][0])
+        self.assertFalse(any('GDIIS' in method or 'GEDIIS' in method or 'RFO' in method
+                             for snapshot, _ in history for method in snapshot))
+
+    def test_trsh_ess_job_gaussian_maxoptcycles_ladder_ts(self):
+        """
+        MaxOptCycles ladder for a TS (is_ts=True):
+            maxcycle=200 -> recalcfc=5 -> calcall -> all_attempted.
+        """
+        history = self._run_gaussian_ladder(['MaxOptCycles', 'GL9999'],
+                                            'Maximum optimization cycles reached.', is_ts=True)
+        distinct = self._distinct_opts(history)
+        self.assertEqual(distinct, ['opt=(maxcycle=200)', 'opt=(recalcfc=5)', 'opt=(calcall)'])
+        self.assertIn('all_attempted', history[-1][0])
+
+    def test_trsh_ess_job_gaussian_maxoptcycles_ladder_without_analytic_hessian(self):
+        """A method without analytic second derivatives (rocbs-qb3) gets no Hessian-recompute rung."""
+        history = self._run_gaussian_ladder(['MaxOptCycles', 'GL9999'], 'Maximum optimization cycles reached.',
+                                            method='rocbs-qb3', job_type='composite')
+        self.assertEqual(self._distinct_opts(history), ['opt=(maxcycle=200)'])
+        self.assertIn('all_attempted', history[-1][0])
+        ts_history = self._run_gaussian_ladder(['MaxOptCycles', 'GL9999'], 'Maximum optimization cycles reached.',
+                                               method='rocbs-qb3', job_type='composite', is_ts=True)
+        self.assertEqual(self._distinct_opts(ts_history), ['opt=(maxcycle=200)'])
+
+    def test_trsh_ess_job_gaussian_maxoptcycles_ladder_gradient_only_methods(self):
+        """A method with analytic gradients but no analytic Hessian gets the maxcycle rung and no Hessian rung."""
+        for is_ts in (False, True):
+            history = self._run_gaussian_ladder(['MaxOptCycles', 'GL9999'], 'Maximum optimization cycles reached.',
+                                                method='ccsd(t)', is_ts=is_ts)
+            self.assertEqual([snap for snap, _ in history],
+                             [['int=(Acc2E=14)', 'opt=(maxcycle=200)'],
+                              ['int=(Acc2E=14)', 'opt=(maxcycle=200)', 'all_attempted']])
+            self.assertEqual(self._distinct_opts(history), ['opt=(maxcycle=200)'])
+            self.assertTrue(history[-1][1])
+
+    def test_trsh_ess_job_gaussian_maxoptcycles_ladder_fine_ts_without_analytic_hessian(self):
+        """A fine TS optimization of a method without an analytic Hessian goes from maxcycle to cartesian only."""
+        history = self._run_gaussian_ladder(['MaxOptCycles', 'GL9999'], 'Maximum optimization cycles reached.',
+                                            method='ccsd(t)', is_ts=True, fine=True)
+        self.assertEqual([snap for snap, _ in history],
+                         [['int=(Acc2E=14)', 'opt=(maxcycle=200)'],
+                          ['int=(Acc2E=14)', 'opt=(maxcycle=200)', 'cartesian'],
+                          ['int=(Acc2E=14)', 'opt=(maxcycle=200)', 'cartesian', 'all_attempted']])
+        self.assertFalse(any('calcall' in m or 'recalcfc' in m for snap, _ in history for m in snap))
+
+    def test_trsh_ess_job_gaussian_unconverged_without_analytic_hessian(self):
+        """An Unconverged failure of a method without an analytic Hessian gets no opt remedy at all."""
+        history = self._run_gaussian_ladder(['Unconverged', 'GL9999'], 'Unconverged', method='ccsd(t)')
+        self.assertEqual(self._distinct_opts(history), [])
+        self.assertEqual([snap for snap, _ in history],
+                         [['int=(Acc2E=14)'], ['int=(Acc2E=14)', 'all_attempted']])
+        self.assertTrue(history[-1][1])
+
+    def test_trsh_ess_job_gaussian_maxoptcycles_ladder_by_method(self):
+        """The Hessian rungs of the opt ladder follow the allow-list of methods with an analytic Hessian."""
+        full_ladder = ['opt=(maxcycle=200)', 'opt=(recalcfc=5)', 'opt=(calcall)']
+        for method, job_type, expected in (('cbs-qb3', 'composite', full_ladder),
+                                           ('am1', 'opt', full_ladder),
+                                           ('wb97xd', 'opt', full_ladder),
+                                           ('cbs-apno', 'composite', full_ladder[:1]),
+                                           ('rob3lyp', 'opt', full_ladder[:1]),
+                                           ('rohf', 'opt', full_ladder[:1]),
+                                           ('pm7', 'opt', full_ladder[:1])):
+            history = self._run_gaussian_ladder(['MaxOptCycles', 'GL9999'], 'Maximum optimization cycles reached.',
+                                                method=method, job_type=job_type)
+            self.assertEqual(self._distinct_opts(history), expected, method)
+            self.assertIn('all_attempted', history[-1][0], method)
+
+    def test_trsh_ess_job_gaussian_stale_hessian_remedies_are_not_rendered(self):
+        """Hessian remedies in the history of a method without an analytic Hessian never reach the route."""
+        out = trsh.trsh_ess_job('lbl', {'method': 'ccsd(t)', 'basis': 'def2tzvp'}, None,
+                                {'keywords': ['MaxOptCycles', 'GL9999'], 'error': 'e'},
+                                'opt', 'gaussian', False, 16, 2, 8,
+                                ['int=(Acc2E=14)', 'opt=(maxcycle=200)', 'opt=(recalcfc=5)'])
+        self.assertIn('all_attempted', out[1])
+        self.assertNotIn('opt=(calcall)', out[1])
+        self.assertFalse(any('recalcfc' in kw or 'calcall' in kw for kw in out[7]))
+        out = trsh.trsh_ess_job('lbl', {'method': 'ccsd(t)', 'basis': 'def2tzvp'}, None,
+                                {'keywords': ['MaxOptCycles', 'GL9999'], 'error': 'e'},
+                                'opt', 'gaussian', False, 16, 2, 8, ['int=(Acc2E=14)', 'opt=(recalcfc=5)'])
+        self.assertIn('opt=(maxcycle=200)', out[1])
+        self.assertEqual([kw for kw in out[7] if kw.startswith('opt')], ['opt=(maxcycle=200)'])
+        out = trsh.trsh_ess_job('lbl', {'method': 'wb97xd', 'basis': 'def2tzvp'}, None,
+                                {'keywords': ['MaxOptCycles', 'GL9999'], 'error': 'e'},
+                                'opt', 'gaussian', False, 16, 2, 8,
+                                ['int=(Acc2E=14)', 'opt=(maxcycle=200)', 'opt=(recalcfc=5)'])
+        self.assertIn('opt=(calcall)', out[1])
+        self.assertIn('opt=(maxcycle=200,calcall)', out[7])
+
+    def test_trsh_keyword_l123_lqa_rung_follows_the_analytic_hessian(self):
+        """The IRC LQA rung is skipped for a method without an analytic Hessian, whose IRC uses GradientOnly."""
+        for keywords in (['DeltaX', 'GL123'], ['GS2Opt', 'GL123']):
+            for method, expect_lqa in (('wb97xd', True), ('ccsd', False), ('', True)):
+                ess_trsh_methods, trsh_keyword, couldnt_trsh = trsh.trsh_keyword_l123(
+                    {'keywords': keywords}, ['irc=(maxcycle=200)'], [], True, method)
+                self.assertEqual('irc=(LQA)' in ess_trsh_methods, expect_lqa, f'{keywords} {method}')
+                self.assertEqual(couldnt_trsh, not expect_lqa, f'{keywords} {method}')
+
+    def test_trsh_keyword_l123_drops_a_stale_lqa_for_a_method_without_an_analytic_hessian(self):
+        """A recorded LQA is left out of the merged irc keyword of a method without an analytic Hessian."""
+        history = ['irc=(maxcycle=200)', 'irc=(LQA)']
+        _, trsh_keyword, _ = trsh.trsh_keyword_l123({'keywords': ['DeltaX', 'GL123']}, list(history), [], False, 'ccsd')
+        self.assertEqual(trsh_keyword, ['irc=(maxcycle=200)'])
+        _, trsh_keyword, _ = trsh.trsh_keyword_l123({'keywords': ['DeltaX', 'GL123']}, list(history), [], False,
+                                                    'wb97xd')
+        self.assertEqual(trsh_keyword, ['irc=(maxcycle=200,LQA)'])
+        _, trsh_keyword, _ = trsh.trsh_keyword_l123({'keywords': ['GS2Opt', 'GL123']}, ['irc=(LQA)'], [], False,
+                                                    'ccsd')
+        self.assertEqual(trsh_keyword, [])
+
+    def test_trsh_ess_job_gaussian_irc_ladder_follows_the_analytic_hessian(self):
+        """The IRC ladder of a DeltaX failure reaches LQA for wb97xd and stops after maxcycle for ccsd."""
+        deltax = ['DeltaX', 'GL123']
+        history = self._run_gaussian_ladder(deltax, 'DeltaX', job_type='irc', is_ts=True, method='wb97xd')
+        self.assertIn('irc=(LQA)', history[-1][0])
+        history = self._run_gaussian_ladder(deltax, 'DeltaX', job_type='irc', is_ts=True, method='ccsd')
+        self.assertIn('irc=(maxcycle=200)', history[-1][0])
+        self.assertNotIn('irc=(LQA)', history[-1][0])
+        self.assertTrue(history[-1][1])
+
+    def test_trsh_ess_job_gaussian_opt_ladder_is_gated_by_job_type(self):
+        """
+        An opt ladder remedy never reaches a job that does not optimize, and a relaxed scan, which uses
+        modredundant coordinates, never gets Cartesian coordinates.
+        """
+        for job_type in ('sp', 'conf_sp', 'freq', 'irc'):
+            for keywords in (['MaxOptCycles', 'GL9999'], ['Unconverged', 'GL9999'], ['InternalCoordinateError', 'GL103']):
+                history = self._run_gaussian_ladder(keywords, 'error', job_type=job_type, is_ts=True, fine=True)
+                for snapshot, _ in history:
+                    self.assertFalse(any('opt=' in m or m == 'cartesian' for m in snapshot),
+                                     f'{job_type} {keywords} gained an optimization remedy: {snapshot}')
+        for keywords in (['MaxOptCycles', 'GL9999'], ['InternalCoordinateError', 'GL103'], ['ZMat', 'GL716']):
+            history = self._run_gaussian_ladder(keywords, 'error', job_type='scan', is_ts=True, fine=True)
+            for snapshot, _ in history:
+                self.assertNotIn('cartesian', snapshot)
+        scan_history = self._run_gaussian_ladder(['MaxOptCycles', 'GL9999'], 'error', job_type='scan')
+        self.assertEqual(self._distinct_opts(scan_history),
+                         ['opt=(maxcycle=200)', 'opt=(recalcfc=5)', 'opt=(calcall)'])
+
+    def test_trsh_ess_job_gaussian_cc_maxcycles_is_not_an_optimization_remedy(self):
+        """
+        Coupled-cluster amplitudes that fail to converge (link 913) get a higher iteration limit for any job
+        type, and never an opt= keyword, even for a single point.
+        """
+        for job_type in ('sp', 'opt'):
+            history = self._run_gaussian_ladder(['CCMaxCycles', 'GL913'], 'cc did not converge', job_type=job_type,
+                                                method='ccsd(t)')
+            self.assertEqual([snap for snap, _ in history],
+                             [['int=(Acc2E=14)', 'cc_maxcyc=100'],
+                              ['int=(Acc2E=14)', 'cc_maxcyc=100', 'cc_maxcyc=200'],
+                              ['int=(Acc2E=14)', 'cc_maxcyc=100', 'cc_maxcyc=200', 'all_attempted']])
+            self.assertFalse(any('opt=' in m for snap, _ in history for m in snap))
+
+    def test_trsh_ess_job_gaussian_unconverged_recomputes_the_hessian(self):
+        """
+        A generic l9999 failure gets a better Hessian rather than a tightened convergence: no fine grid is
+        switched on, and the cycle limit is not blamed.
+        """
+        history = self._run_gaussian_ladder(['Unconverged', 'GL9999'], 'Unconverged', fine=False)
+        self.assertEqual(self._distinct_opts(history), ['opt=(recalcfc=5)', 'opt=(calcall)'])
+        out = trsh.trsh_ess_job('lbl', {'method': 'wb97xd', 'basis': 'def2tzvp'}, None,
+                                {'keywords': ['Unconverged', 'GL9999'], 'error': 'Unconverged'},
+                                'opt', 'gaussian', False, 16, 2, 8, [])
+        self.assertFalse(out[6])
+        self.assertNotIn('fine', out[1])
+
+    def test_trsh_ess_job_gaussian_disp_unconverged_drops_tight(self):
+        """A displacement-only MaxOptCycles failure records no_tight, and the maxcycle rung still applies."""
+        out = trsh.trsh_ess_job('lbl', {'method': 'wb97xd', 'basis': 'def2tzvp'}, None,
+                                {'keywords': ['MaxOptCycles', 'GL9999', 'DispUnconverged'], 'error': 'e'},
+                                'opt', 'gaussian', True, 16, 2, 8, [])
+        self.assertFalse(out[11])
+        self.assertIn('no_tight', out[1])
+        self.assertIn('opt=(maxcycle=200)', out[1])
+
+    def test_trsh_ess_job_gaussian_memory_request(self):
+        """
+        An out-of-memory failure that names the memory it needs (%mem=N MW, 8 MB per word) raises the queue
+        memory to cover it through the %mem headroom, refuses when the node cannot hold it, and falls back to
+        doubling when the request is already covered.
+        """
+        label, level = 'lbl', {'method': 'wb97xd', 'basis': 'def2tzvp'}
+        cap = settings['default_job_settings']['job_max_server_node_memory_allocation'] * \
+            settings['servers']['server2']['memory']
+        status = {'keywords': ['Memory'], 'error': 'Gaussian requires at least %mem=2000MW to complete this step.'}
+        out = trsh.trsh_ess_job(label, level, 'server2', status, 'opt', 'gaussian', False, 4, 2, 8, [])
+        headroom = settings['gaussian_memory_headroom_fractions'][0]
+        self.assertFalse(out[11])
+        self.assertIn('memory', out[1])
+        input_mib = math.floor(submit_script_memory_mib(out[8]) * headroom)
+        self.assertGreaterEqual(input_mib, 2000 * 8)
+        below_mib = math.floor(submit_script_memory_mib(out[8] - 1) * headroom)
+        self.assertLess(below_mib, 2000 * 8)
+
+        huge = {'keywords': ['Memory'], 'error': f'Gaussian requires at least %mem={int(cap * 1024)}MW to complete this step.'}
+        out = trsh.trsh_ess_job(label, level, 'server2', huge, 'opt', 'gaussian', False, 4, 2, 8, [])
+        self.assertTrue(out[11])
+        self.assertTrue(any('requires about' in e and 'above the configured node-memory cap' in e for e in out[0]))
+
+        covered = {'keywords': ['Memory'], 'error': 'Gaussian requires at least %mem=10MW to complete this step.'}
+        out = trsh.trsh_ess_job(label, level, 'server2', covered, 'opt', 'gaussian', False, 4, 2, 8, [])
+        self.assertFalse(out[11])
+        self.assertEqual(out[8], 8)
+
+    def test_trsh_ess_job_gaussian_memory_request_covered_by_the_cap(self):
+        """
+        A request whose whole-GB queue memory is above the node cap, but which the %mem of a job at the cap
+        covers, is raised to the cap, and the %mem the adapter writes for that memory covers the request.
+        """
+        label, level = 'lbl', {'method': 'wb97xd', 'basis': 'def2tzvp'}
+        cap = settings['servers']['server2']['memory'] * \
+            settings['default_job_settings']['job_max_server_node_memory_allocation']
+        headroom = settings['gaussian_memory_headroom_fractions'][0]
+        covered_mib = math.floor(submit_script_memory_mib(cap) * headroom)
+        needed_mw = covered_mib // 8
+        status = {'keywords': ['Memory'], 'error': f'Gaussian requires at least %mem={needed_mw}MW to complete this step.'}
+        self.assertGreater(trsh.get_gaussian_requested_memory_gb(status['error'], []), cap)
+        self.assertEqual(trsh.get_gaussian_requested_memory_gb(status['error'], [], cap), cap)
+
+        out = trsh.trsh_ess_job(label, level, 'server2', status, 'opt', 'gaussian', False, 4, 2, 8, [])
+        self.assertFalse(out[11])
+        self.assertIn('memory', out[1])
+        self.assertEqual(out[8], cap)
+
+        project_directory = tempfile.mkdtemp(prefix='test_trsh_memory_cap_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        job = GaussianAdapter(execution_type='queue', job_type='opt', level=Level(**level), project='test',
+                              project_directory=project_directory, server='server2', job_memory_gb=out[8],
+                              species=[ARCSpecies(label='H2O', xyz=['O 0.0 0.0 0.0\nH 0.0 0.0 0.97\nH 0.94 0.0 -0.24'])],
+                              testing=True, ess_trsh_methods=list(out[1]))
+        job.set_cpu_and_mem()
+        self.assertNotIn('max_total_job_memory', job.job_status[1]['keywords'])
+        self.assertEqual(job.job_memory_gb, cap)
+        self.assertGreaterEqual(job.input_file_memory, needed_mw * 8)
+
+    def test_requested_memory_on_a_64_gb_node(self):
+        """A 7700 MW request on a node capped at 60.8 GB is whole-GB 61 GB, and 60.8 GB covers it."""
+        error = 'Gaussian requires at least %mem=7700MW to complete this step.'
+        headroom = settings['gaussian_memory_headroom_fractions'][0]
+        self.assertEqual(headroom, 0.9)
+        self.assertEqual(trsh.get_gaussian_requested_memory_gb(error, []), 61)
+        self.assertEqual(trsh.get_gaussian_requested_memory_gb(error, [], 60.8), 60.8)
+        self.assertGreaterEqual(math.floor(submit_script_memory_mib(60.8) * headroom), 7700 * 8)
+        self.assertEqual(trsh.get_gaussian_requested_memory_gb(error, [], 64 * 0.95), 60.8)
+        self.assertEqual(trsh.get_gaussian_requested_memory_gb(error, [], 61), 61)
+        self.assertEqual(trsh.get_gaussian_requested_memory_gb(error, [], 60), 61)
+        self.assertIsNone(trsh.get_gaussian_requested_memory_gb('no request here', [], 60.8))
+
+    def test_trsh_ess_job_gaussian_memory_request_of_a_capped_job_is_resubmitted_at_the_cap(self):
+        """
+        A job the adapter capped at the node memory, which ran with the capped overhead, is resubmitted at exactly
+        the cap, never below the memory it failed with, when Gaussian's request fits there with the default
+        overhead, whether or not an earlier memory remedy is on record.
+        """
+        label, level = 'lbl', {'method': 'wb97xd', 'basis': 'def2tzvp'}
+        cap = settings['servers']['server2']['memory'] * \
+            settings['default_job_settings']['job_max_server_node_memory_allocation']
+        headroom = settings['gaussian_memory_headroom_fractions'][0]
+        capped_mib = math.floor(submit_script_memory_mib(cap, capped=True) * headroom)
+        covered_mib = math.floor(submit_script_memory_mib(cap) * headroom)
+        project_directory = tempfile.mkdtemp(prefix='test_trsh_memory_capped_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        failed_job = GaussianAdapter(
+            execution_type='queue', job_type='opt', level=Level(**level), project='test',
+            project_directory=project_directory, server='server2', job_memory_gb=244,
+            species=[ARCSpecies(label='H2O', xyz=['O 0.0 0.0 0.0\nH 0.0 0.0 0.97\nH 0.94 0.0 -0.24'])],
+            testing=True)
+        self.assertEqual(failed_job.job_memory_gb, cap)
+        self.assertEqual(failed_job.input_file_memory, capped_mib)
+        for needed_mw in (capped_mib // 8 + 1, covered_mib // 8):
+            self.assertGreater(needed_mw * 8, capped_mib)
+            status = {'keywords': ['Memory'],
+                      'error': f'Gaussian requires at least %mem={needed_mw}MW to complete this step.'}
+            for failed_memory_gb in (failed_job.job_memory_gb, 244):
+                for methods in ([], ['memory'], ['memory', 'trsh_attempt']):
+                    out = trsh.trsh_ess_job(label, level, 'server2', status, 'opt', 'gaussian', False,
+                                            failed_memory_gb, 2, 8, list(methods))
+                    self.assertFalse(out[11], (needed_mw, failed_memory_gb, methods))
+                    self.assertIn('memory', out[1])
+                    self.assertEqual(out[8], cap)
+                    next_job = GaussianAdapter(
+                        execution_type='queue', job_type='opt', level=Level(**level), project='test',
+                        project_directory=project_directory, server='server2', job_memory_gb=out[8],
+                        species=[ARCSpecies(label='H2O', xyz=['O 0.0 0.0 0.0\nH 0.0 0.0 0.97\nH 0.94 0.0 -0.24'])],
+                        testing=True, ess_trsh_methods=list(out[1]))
+                    self.assertGreaterEqual(next_job.input_file_memory, needed_mw * 8)
+                    self.assertGreater(next_job.input_file_memory, capped_mib)
+
+    def test_gaussian_memory_raises_input_memory(self):
+        """The %mem of the next job is compared with that of the failed job under the overhead each one ran with."""
+        cap = 60.8
+        self.assertTrue(trsh.gaussian_memory_raises_input_memory(14, 28, cap, []))
+        self.assertFalse(trsh.gaussian_memory_raises_input_memory(28, 14, cap, []))
+        self.assertFalse(trsh.gaussian_memory_raises_input_memory(14, 14, cap, []))
+        self.assertTrue(trsh.gaussian_memory_raises_input_memory(cap, cap, cap, []))
+        self.assertTrue(trsh.gaussian_memory_raises_input_memory(64, cap, cap, []))
+        self.assertTrue(trsh.gaussian_memory_raises_input_memory(cap, cap, cap, ['memory']))
+        self.assertFalse(trsh.gaussian_memory_raises_input_memory(cap, 64, cap, ['memory']))
+        self.assertFalse(trsh.gaussian_memory_raises_input_memory(cap, 64, cap, []))
+        self.assertTrue(trsh.gaussian_memory_raises_input_memory(30, cap, cap, ['memory']))
+
+    def test_trsh_ess_job_gaussian_memory_request_beyond_the_cap_is_refused(self):
+        """A request one megaword beyond what the %mem of a job at the node cap covers is refused."""
+        label, level = 'lbl', {'method': 'wb97xd', 'basis': 'def2tzvp'}
+        cap = settings['servers']['server2']['memory'] * \
+            settings['default_job_settings']['job_max_server_node_memory_allocation']
+        headroom = settings['gaussian_memory_headroom_fractions'][0]
+        needed_mw = math.floor(submit_script_memory_mib(cap) * headroom) // 8 + 1
+        status = {'keywords': ['Memory'], 'error': f'Gaussian requires at least %mem={needed_mw}MW to complete this step.'}
+        self.assertGreater(trsh.get_gaussian_requested_memory_gb(status['error'], [], cap), cap)
+        out = trsh.trsh_ess_job(label, level, 'server2', status, 'opt', 'gaussian', False, 4, 2, 8, [])
+        self.assertTrue(out[11])
+        self.assertTrue(any('requires about' in e and 'above the configured node-memory cap' in e for e in out[0]))
+
+    def test_gaussian_method_has_analytic_hessian(self):
+        """Only the methods with analytic second derivatives are reported as such."""
+        for method in ('wb97xd', 'ub3lyp', 'cam-b3lyp', 'm062x', 'b2plypd3', 'hf', 'uhf', 'rhf', 'mp2', 'ump2',
+                       'mp2(full)', 'mp2=full', 'mp2=(full)', 'ump2=full', 'cis', 'cis(nstates=3)', 'casscf(4,4)',
+                       'am1', 'pm6', 'cbs-qb3', 'g4', 'w1u', 'WB97XD', 'CBS-QB3', 'hfs', 'hfb', 'mpwkcis1k',
+                       'pbekcis', 'tpsskcis', 'pbe1kcis'):
+            self.assertTrue(trsh.gaussian_method_has_analytic_hessian(method), method)
+        for method in ('rocbs-qb3', 'ROCBS-QB3', 'rohf', 'rob3lyp', 'romp2', 'ccsd', 'ccsd(t)', 'uccsd(t)', 'roccsd(t)',
+                       'ccsd(t,maxcyc=100)', 'qcisd(t)', 'bd(t)', 'cisd', 'cid', 'ccd', 'mp3', 'mp4', 'mp4(sdq)', 'mp5',
+                       'cis(d)', 'cis(d,nstates=3)', 'cis(nstates=3,d)', 'cis=(d)', 'cbs-apno', 'w1ro', 'pm7', 'pm6d3',
+                       'mndo', 'mindo3', 'dftb', 'dsdpbep86', 'gvb', 'ugvb', 'uff', ''):
+            self.assertFalse(trsh.gaussian_method_has_analytic_hessian(method), method)
+
+    def test_gaussian_method_has_analytic_hessian_with_a_method_type(self):
+        """The method type decides for a method that no rule names, and does not override a rule."""
+        self.assertTrue(trsh.gaussian_method_has_analytic_hessian('newfunc', None))
+        self.assertTrue(trsh.gaussian_method_has_analytic_hessian('newfunc', 'dft'))
+        self.assertFalse(trsh.gaussian_method_has_analytic_hessian('newfunc', 'wavefunction'))
+        self.assertFalse(trsh.gaussian_method_has_analytic_hessian('newfunc', 'force_field'))
+        self.assertFalse(trsh.gaussian_method_has_analytic_hessian('ccsd(t)', 'dft'))
+        self.assertTrue(trsh.gaussian_method_has_analytic_hessian('mp2', 'wavefunction'))
+
+    def test_gaussian_method_has_analytic_hessian_of_a_composite_method_goes_by_name(self):
+        """A composite method is decided by its name, whatever method type is given."""
+        for method_type in (None, 'composite', 'dft', 'wavefunction'):
+            self.assertTrue(trsh.gaussian_method_has_analytic_hessian('cbs-qb3', method_type), method_type)
+            self.assertTrue(trsh.gaussian_method_has_analytic_hessian('g3', method_type), method_type)
+            for method in ('rocbs-qb3', 'cbs-apno', 'w1ro'):
+                self.assertFalse(trsh.gaussian_method_has_analytic_hessian(method, method_type), method)
+        self.assertFalse(trsh.gaussian_method_has_analytic_hessian('newcomposite', 'composite'))
+
+    def test_split_gaussian_method_options(self):
+        """The options of a method keyword are found in the parenthesis and the equals spellings."""
+        self.assertEqual(trsh.split_gaussian_method_options('mp2(full)'), ('mp2', ['full']))
+        self.assertEqual(trsh.split_gaussian_method_options('mp2=full'), ('mp2', ['full']))
+        self.assertEqual(trsh.split_gaussian_method_options('mp2=(full)'), ('mp2', ['full']))
+        self.assertEqual(trsh.split_gaussian_method_options('casscf(4,4)'), ('casscf', ['4', '4']))
+        self.assertEqual(trsh.split_gaussian_method_options('wb97xd'), ('wb97xd', []))
+
+    def test_get_scf_route_parameters(self):
+        """The merged SCF parameters keep their order, appear once, and are self-consistent."""
+        self.assertEqual(trsh.get_scf_route_parameters(['x', 'scf=(qc)', 'scf=(NoDIIS)', 'scf=(qc)']),
+                         ['qc', 'NoDIIS'])
+        self.assertEqual(trsh.get_scf_route_parameters(['scf=(NoDIIS)', 'scf=(Fermi)', 'scf=(Noincfock)']),
+                         ['Fermi', 'Noincfock'])
+        self.assertEqual(trsh.get_scf_route_parameters(['scf=(CDIIS,NDamp=30)']), ['CDIIS', 'NDamp=30'])
+        self.assertEqual(trsh.get_scf_route_parameters(['scf=(CDIIS,NDamp=30)', 'scf=(NoDIIS)']),
+                         ['NDamp=30', 'NoDIIS', 'Damp'])
+        self.assertEqual(trsh.get_scf_route_parameters(['scf=(CDIIS,NDamp=30)', 'scf=(NoDIIS)', 'scf=(Fermi)']),
+                         ['CDIIS', 'NDamp=30', 'Fermi'])
+        self.assertEqual(trsh.get_scf_route_parameters(['int=(Acc2E=14)']), [])
+
+    def test_scf_ladder_first_rung_is_qc(self):
+        """The first retry of a link 502 failure asks for qc, and no rung raises the SCF cycle limit."""
+        level = {'method': 'wb97xd', 'basis': 'def2tzvp'}
+        status = {'keywords': ['SCF', 'GL502'], 'error': 'Unconverged SCF'}
+        methods = []
+        for expected in ('scf=(qc)', 'scf=(CDIIS,NDamp=30)', 'scf=(NoDIIS)', 'guess=INDO', 'scf=(Fermi)'):
+            out = trsh.trsh_ess_job('lbl', level, None, status, 'opt', 'gaussian', False, 16, 2, 8, methods)
+            self.assertFalse(out[11])
+            methods = out[1]
+            self.assertIn(expected, methods)
+            self.assertFalse(any('MaxCycle' in keyword for keyword in out[7]), out[7])
+        self.assertEqual({kw for kw in out[7] if kw.startswith('scf=')},
+                         {'scf=(qc,CDIIS,NDamp=30,Fermi,Noincfock,NoVarAcc)'})
+
+    def test_scf_ladder_accepts_a_legacy_maxcycle_remedy(self):
+        """A recorded scf=(MaxCycle=512) remedy is merged into the route and the ladder carries on from qc."""
+        out = trsh.trsh_ess_job('lbl', {'method': 'wb97xd', 'basis': 'def2tzvp'}, None,
+                                {'keywords': ['SCF', 'GL502'], 'error': 'Unconverged SCF'},
+                                'opt', 'gaussian', False, 16, 2, 8, ['scf=(MaxCycle=512)'])
+        self.assertFalse(out[11])
+        self.assertIn('scf=(qc)', out[1])
+        self.assertEqual({kw for kw in out[7] if kw.startswith('scf=')}, {'scf=(MaxCycle=512,qc)'})
+
+    def test_the_damping_rung_uses_cdiis(self):
+        """The damping rung asks for CDIIS with damping, and the NoDIIS rung that follows keeps damping without CDIIS."""
+        methods = ['no_xqc']
+        out = trsh.trsh_ess_job('lbl', {'method': 'wb97xd', 'basis': 'def2tzvp'}, None,
+                                {'keywords': ['SCF', 'GL502'], 'error': 'Unconverged SCF'},
+                                'opt', 'gaussian', False, 16, 2, 8, methods)
+        self.assertIn('scf=(CDIIS,NDamp=30)', out[1])
+        self.assertEqual({kw for kw in out[7] if kw.startswith('scf=')}, {'scf=(CDIIS,NDamp=30)'})
+        out = trsh.trsh_ess_job('lbl', {'method': 'wb97xd', 'basis': 'def2tzvp'}, None,
+                                {'keywords': ['SCF', 'GL502'], 'error': 'Unconverged SCF'},
+                                'opt', 'gaussian', False, 16, 2, 8, out[1])
+        self.assertEqual({kw for kw in out[7] if kw.startswith('scf=')}, {'scf=(NDamp=30,NoDIIS,Damp)'})
+
+    def test_guess_indo_stays_in_the_route_of_later_scf_rungs(self):
+        """The INDO guess applied by one rung is still in the route of the Fermi rung and of any later retry."""
+        methods = ['no_xqc', 'scf=(CDIIS,NDamp=30)', 'scf=(NoDIIS)']
+        status = {'keywords': ['SCF', 'GL502'], 'error': 'Unconverged SCF'}
+        level = {'method': 'wb97xd', 'basis': 'def2tzvp'}
+        out = trsh.trsh_ess_job('lbl', level, None, status, 'opt', 'gaussian', False, 16, 2, 8, methods)
+        self.assertIn('guess=INDO', out[7])
+        out = trsh.trsh_ess_job('lbl', level, None, status, 'opt', 'gaussian', False, 16, 2, 8, out[1])
+        self.assertIn('scf=(Fermi)', out[1])
+        self.assertEqual(out[7].count('guess=INDO'), 1)
+        out = trsh.trsh_ess_job('lbl', level, None, {'keywords': ['MaxOptCycles', 'GL9999'], 'error': 'e'},
+                                'opt', 'gaussian', False, 16, 2, 8, out[1])
+        self.assertEqual(out[7].count('guess=INDO'), 1)
+
+    def test_get_gaussian_cc_maxcyc_target(self):
+        """The iteration limit is an option of a CC, QCI, BD or CI method and a route keyword of a composite one."""
+        for method in ('ccsd', 'CCSD(T)', 'uccsd(t)', 'roccsd(t)', 'qcisd(t)', 'ccd', 'bd(t)', 'cisd', 'cid',
+                       'ccsd(t,maxcyc=100)'):
+            self.assertEqual(trsh.get_gaussian_cc_maxcyc_target(method), 'method', method)
+        for method in ('cbs-qb3', 'rocbs-qb3', 'G4', 'g4mp2'):
+            self.assertEqual(trsh.get_gaussian_cc_maxcyc_target(method), 'ccsd', method)
+        for method in ('cbs-apno', 'g1', 'g2', 'g2mp2', 'g3', 'g3mp2b3'):
+            self.assertEqual(trsh.get_gaussian_cc_maxcyc_target(method), 'qcisd', method)
+        for method in ('wb97xd', 'mp2', 'cbs-4m', 'w1u', 'w1ro', 'w1bd', 'ccsd(t)-f12', 'ccsdt', ''):
+            self.assertIsNone(trsh.get_gaussian_cc_maxcyc_target(method), method)
+
+    def test_cc_maxcycles_of_a_method_without_an_iteration_limit_is_refused(self):
+        """A coupled-cluster failure of a method that takes no iteration limit is refused, with no remedy recorded."""
+        status = {'keywords': ['CCMaxCycles', 'GL913'], 'error': 'cc did not converge'}
+        for method in ('ccsd(t)-f12', 'cbs-4m', 'w1u'):
+            out = trsh.trsh_ess_job('lbl', {'method': method, 'basis': 'cc-pvdz'}, None, status,
+                                    'sp', 'gaussian', False, 16, 2, 8, [])
+            self.assertTrue(out[11], method)
+            self.assertEqual(out[1], [], method)
+            self.assertTrue(any('non-retryable "CCMaxCycles"' in e for e in out[0]), method)
+        for method in ('cbs-qb3', 'g4', 'cbs-apno', 'ccsd(t)'):
+            out = trsh.trsh_ess_job('lbl', {'method': method, 'basis': 'cc-pvdz'}, None, status,
+                                    'composite' if 'cbs' in method or method == 'g4' else 'sp',
+                                    'gaussian', False, 16, 2, 8, [])
+            self.assertFalse(out[11], method)
+            self.assertIn('cc_maxcyc=100', out[1], method)
+
+    def test_cc_maxcycles_ladder_skips_rungs_not_above_the_user_limit(self):
+        """The iteration limits tried are the rungs above the MaxCyc option of the method, if it has one."""
+        expected = {'ccsd(t)': [100, 200], 'ccsd(t,maxcyc=30)': [100, 200], 'ccsd(t,maxcyc=100)': [200],
+                    'ccsd(t,maxcyc=150)': [200], 'ccsd(t,MaxCycle=150)': [200], 'ccsd(t,maxcyc=+150)': [200],
+                    'ccsd(t,maxcyc=0)': [100, 200], 'ccsd(t,maxcyc=abc)': [100, 200], 'ccsd(t,maxcyc=200)': [],
+                    'ccsd(t,maxcyc=300)': [], 'cbs-qb3': [100, 200], 'wb97xd': [100, 200]}
+        for method, rungs in expected.items():
+            self.assertEqual(trsh.get_gaussian_cc_maxcyc_rungs(method), rungs, method)
+        self.assertEqual(trsh.get_gaussian_cc_maxcyc_rungs(), [100, 200])
+        history = self._run_gaussian_ladder(['CCMaxCycles', 'GL913'], 'cc did not converge', job_type='sp',
+                                            method='ccsd(t,maxcyc=150)')
+        self.assertEqual([snap for snap, _ in history],
+                         [['int=(Acc2E=14)', 'cc_maxcyc=200'],
+                          ['int=(Acc2E=14)', 'cc_maxcyc=200', 'all_attempted']])
+
+    def test_cc_maxcycles_with_a_user_limit_above_every_rung_is_refused(self):
+        """A coupled-cluster failure of a method whose MaxCyc is not below the top rung is refused, with no remedy."""
+        status = {'keywords': ['CCMaxCycles', 'GL913'], 'error': 'cc did not converge'}
+        for method in ('ccsd(t,maxcyc=300)', 'uccsd(t,maxcycles=200)', 'CCSD(T,MaxCyc=250)', 'ccsd(t,maxcyc=+250)',
+                       'ccsd(t,maxcyc=0300)'):
+            out = trsh.trsh_ess_job('lbl', {'method': method, 'basis': 'cc-pvdz'}, None, status,
+                                    'sp', 'gaussian', False, 16, 2, 8, [])
+            self.assertTrue(out[11], method)
+            self.assertEqual(out[1], [], method)
+            self.assertTrue(any('non-retryable "CCMaxCycles"' in e for e in out[0]), method)
+
+    def test_get_gaussian_method_maxcyc(self):
+        """The MaxCyc option is read under its three spellings, in any case, from a positive integer of ASCII digits."""
+        self.assertEqual(trsh.get_gaussian_method_maxcyc('ccsd(t,maxcyc=300)'), 300)
+        self.assertEqual(trsh.get_gaussian_method_maxcyc('CCSD(T,MaxCycle=300)'), 300)
+        self.assertEqual(trsh.get_gaussian_method_maxcyc('uccsd(t,MAXCYCLES=300)'), 300)
+        self.assertEqual(trsh.get_gaussian_method_maxcyc('ccsd(maxcyc=20,t,maxcyc=40)'), 40)
+        self.assertEqual(trsh.get_gaussian_method_maxcyc('ccsd(t,maxcyc=+300)'), 300)
+        self.assertEqual(trsh.get_gaussian_method_maxcyc('ccsd(t,maxcyc=0300)'), 300)
+        self.assertEqual(trsh.get_gaussian_method_maxcyc('ccsd(t,maxcyc=+0150)'), 150)
+        for method in ('ccsd(t)', 'ccsd(t,maxcyc=abc)', 'ccsd(t,maxcyc=\u00b2)', 'ccsd(t,maxcyc=-5)', 'ccsd(t,maxcyc)',
+                       'ccsd(t,maxcyc=0)', 'ccsd(t,maxcyc=+0)', 'ccsd(t,maxcyc=000)', 'cbs-qb3', 'mp2(maxcyc=30)', ''):
+            self.assertIsNone(trsh.get_gaussian_method_maxcyc(method), method)
+
+    def test_split_gaussian_maxcyc_options(self):
+        """The MaxCyc options are removed from the options of a method, the others keep their order."""
+        self.assertEqual(trsh.split_gaussian_maxcyc_options(['full', 'MaxCyc=30', 't', 'maxcycle=50', ' conver=8 ']),
+                         (['full', 't', 'conver=8'], 50))
+        self.assertEqual(trsh.split_gaussian_maxcyc_options(['t', 'maxcyc=\u00b2', 'maxcyc=abc', '']), (['t'], None))
+        self.assertEqual(trsh.split_gaussian_maxcyc_options(['maxcyc=+30', 'maxcyc=0', 'maxcyc=050', 't']), (['t'], 50))
+        self.assertEqual(trsh.split_gaussian_maxcyc_options(['maxcyc=0', 'maxcyc=-5', 'maxcyc=\u00b2', 'maxcyc=abc']),
+                         ([], None))
+        self.assertEqual(trsh.split_gaussian_maxcyc_options([]), ([], None))
+
+    @staticmethod
+    def gaussian_log_lines(steps):
+        """
+        Render the lines of a minimal Gaussian optimization log with one geometry step per ``(x, energy)``
+        tuple. A ``None`` energy is a step whose SCF did not converge. The geometry is two atoms, the second at
+        ``(x, 2x, -x)`` Angstrom, so that a wrong table column is noticed.
+        """
+        lines = [' Entering Gaussian System, Link 0=g16\n']
+        for x, energy in steps:
+            lines += ['                         Standard orientation:                         \n',
+                      ' ---------------------------------------------------------------------\n',
+                      ' Center     Atomic      Atomic             Coordinates (Angstroms)\n',
+                      ' Number     Number       Type             X           Y           Z\n',
+                      ' ---------------------------------------------------------------------\n',
+                      '      1          1           0        0.000000    0.000000    0.000000\n',
+                      f'      2          1           0        {x:.6f}    {2 * x:.6f}    {-x:.6f}\n',
+                      ' ---------------------------------------------------------------------\n']
+            if energy is not None:
+                lines.append(f' SCF Done:  E(RB3LYP) =  {energy:.9f}     A.U. after   10 cycles\n')
+        return lines
+
+    def write_gaussian_log(self, steps):
+        directory = tempfile.mkdtemp(prefix='test_trsh_restart_step_')
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        path = os.path.join(directory, 'output.out')
+        with open(path, 'w') as f:
+            f.writelines(self.gaussian_log_lines(steps))
+        return path
+
+    def test_get_gaussian_opt_steps(self):
+        """The steps of a log carry their SCF energy, and a failed SCF has no energy."""
+        steps = trsh.get_gaussian_opt_steps(self.gaussian_log_lines([(0.8, -1.10), (0.7, -1.12), (0.6, None)]))
+        self.assertEqual([step['energy'] for step in steps], [-1.10, -1.12, None])
+        self.assertEqual(sorted(steps[0]), ['energy', 'line'])
+        self.assertEqual(trsh.get_gaussian_opt_steps(['nothing here\n']), [])
+
+    def test_the_restart_step_follows_the_kind_of_failure(self):
+        """
+        An SCF failure restarts from the last step whose SCF converged, an Unconverged failure of a minimum from
+        the lowest-energy step, and a MaxOptCycles failure from the last step.
+        """
+        steps = [(0.80, -1.10), (0.70, -1.15), (0.60, -1.12), (0.50, None)]
+        path = self.write_gaussian_log(steps)
+        for keywords in (['SCF', 'GL502', 'NoSymm'], ['no_xqc', 'GL508']):
+            xyz = trsh.get_gaussian_restart_xyz(path, keywords=keywords, is_ts=False)
+            self.assertEqual(xyz['coords'][1], (0.60, 1.20, -0.60), str(keywords))
+        xyz = trsh.get_gaussian_restart_xyz(path, keywords=['Unconverged', 'GL9999'], is_ts=False)
+        self.assertEqual(xyz['coords'][1], (0.70, 1.40, -0.70))
+        xyz = trsh.get_gaussian_restart_xyz(path, keywords=['MaxOptCycles', 'GL9999'], is_ts=False)
+        self.assertEqual(xyz['coords'][1], (0.50, 1.00, -0.50))
+        xyz = trsh.get_gaussian_restart_xyz(path, keywords=['ZMat', 'GL716'], is_ts=False)
+        self.assertEqual(xyz['coords'][1], (0.50, 1.00, -0.50))
+
+    def test_the_lowest_energy_step_is_used_only_when_the_scf_energy_is_the_optimized_energy(self):
+        """
+        The lowest ``SCF Done`` energy picks the restart step after an Unconverged failure only when that energy
+        is the one being optimized. For a correlated wavefunction method it is the Hartree-Fock reference energy,
+        so the last step is used.
+        """
+        path = self.write_gaussian_log([(0.80, -1.10), (0.70, -1.15), (0.60, -1.12)])
+        keywords = ['Unconverged', 'GL9999']
+        self.assertEqual(trsh.get_gaussian_restart_xyz(path, keywords=keywords, is_ts=False,
+                                                      energy_is_scf_energy=True)['coords'][1][0], 0.70)
+        self.assertEqual(trsh.get_gaussian_restart_xyz(path, keywords=keywords, is_ts=False,
+                                                      energy_is_scf_energy=False)['coords'][1][0], 0.60)
+        self.assertEqual(trsh.get_gaussian_restart_xyz(path, keywords=['SCF', 'GL502'], is_ts=False,
+                                                      energy_is_scf_energy=False)['coords'][1][0], 0.60)
+
+    def test_the_restart_geometry_is_the_table_of_the_chosen_step(self):
+        """
+        On real Gaussian logs the geometry read from the chosen step equals what ``parse_geometry`` reads from
+        the log cut just before the next step, so a table read with the wrong columns or at the wrong step is
+        caught.
+        """
+        for name in ('converged', 'maxsteps', 'inaccurate_quadrature', 'l123_deltax', 'l913', 'l9999'):
+            path = os.path.join(ARC_TESTING_PATH, 'trsh', 'gaussian', f'{name}.out')
+            with open(path, 'r') as f:
+                lines = f.readlines()
+            steps = trsh.get_gaussian_opt_steps(lines)
+            if not steps:
+                continue
+            for keywords in (['MaxOptCycles'], ['SCF'], ['Unconverged']):
+                index = trsh.select_gaussian_restart_step(steps, keywords=keywords, is_ts=False)
+                if index is None:
+                    continue
+                end = steps[index + 1]['line'] if index + 1 < len(steps) else len(lines)
+                directory = tempfile.mkdtemp(prefix='test_trsh_restart_table_')
+                self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+                truncated = os.path.join(directory, 'truncated.out')
+                with open(truncated, 'w') as f:
+                    f.writelines(lines[:end])
+                self.assertEqual(trsh.get_gaussian_restart_xyz(path, keywords=keywords, is_ts=False),
+                                 parse_geometry(log_file_path=truncated), f'{name} {keywords}')
+        path = os.path.join(ARC_TESTING_PATH, 'trsh', 'gaussian', 'maxsteps.out')
+        with open(path, 'r') as f:
+            self.assertGreater(len(trsh.get_gaussian_opt_steps(f.readlines())), 1)
+
+    def test_an_unusable_table_of_the_chosen_step_falls_back_to_the_previous_complete_table(self):
+        """
+        If the orientation table of the chosen step is cut by the end of the log, or has a malformed row, the
+        restart geometry is the last complete table before it.
+        """
+        lines = self.gaussian_log_lines([(0.80, -1.10), (0.70, -1.15), (0.60, None)])
+        last_header = max(index for index, line in enumerate(lines) if 'Standard orientation:' in line)
+        cut = lines[:last_header + 7]
+        malformed = list(lines)
+        malformed[last_header + 6] = '      2          1           0        abc    def    ghi\n'
+        directory = tempfile.mkdtemp(prefix='test_trsh_restart_fallback_')
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        for name, content in (('cut', cut), ('malformed', malformed)):
+            path = os.path.join(directory, f'{name}.out')
+            with open(path, 'w') as f:
+                f.writelines(content)
+            self.assertEqual(len(trsh.get_gaussian_opt_steps(content)), 3, name)
+            xyz = trsh.get_gaussian_restart_xyz(path, keywords=['MaxOptCycles', 'GL9999'], is_ts=False)
+            self.assertEqual(xyz['coords'][1], (0.70, 1.40, -0.70), name)
+
+    def test_a_ts_restarts_from_its_last_geometry_only_after_running_out_of_cycles(self):
+        """Any other failure of a TS restarts from its input geometry."""
+        path = self.write_gaussian_log([(0.80, -1.10), (0.70, -1.15), (0.60, None)])
+        xyz = trsh.get_gaussian_restart_xyz(path, keywords=['MaxOptCycles', 'GL9999'], is_ts=True)
+        self.assertAlmostEqual(xyz['coords'][1][0], 0.60, places=5)
+        for keywords in (['SCF', 'GL502'], ['no_xqc', 'GL508'], ['Unconverged', 'GL9999'],
+                         ['InternalCoordinateError', 'GL103'], ['ZMat', 'GL716']):
+            self.assertIsNone(trsh.get_gaussian_restart_xyz(path, keywords=keywords, is_ts=True), str(keywords))
+
+    def test_no_restart_step_without_a_converged_step_or_any_step(self):
+        """A log whose first SCF failed, or that has no geometry step, restarts from the input geometry."""
+        path = self.write_gaussian_log([(0.80, None)])
+        self.assertIsNone(trsh.get_gaussian_restart_xyz(path, keywords=['SCF', 'GL502'], is_ts=False))
+        self.assertIsNone(trsh.select_gaussian_restart_step([], keywords=['MaxOptCycles'], is_ts=False))
+        steps = [{'line': 0, 'energy': None}]
+        self.assertIsNone(trsh.select_gaussian_restart_step(steps, keywords=['Unconverged'], is_ts=False))
+
+    def test_the_dropped_tight_criterion_is_reported(self):
+        """Dropping opt=tight is logged as a warning that names the consequence for the frequencies."""
+        with self.assertLogs('arc', level='WARNING') as captured:
+            trsh.trsh_ess_job('lbl', {'method': 'wb97xd', 'basis': 'def2tzvp'}, None,
+                              {'keywords': ['MaxOptCycles', 'GL9999', 'DispUnconverged'], 'error': 'e'},
+                              'opt', 'gaussian', True, 16, 2, 8, [])
+        self.assertTrue(any('opt=tight' in message and 'not tight' in message for message in captured.output))
+
+    @staticmethod
+    def _maxoptcycles_trsh(ess_trsh_methods, is_ts, fine):
+        """One trsh_ess_job() retry for a MaxOptCycles (l9999) Gaussian opt; returns
+        (ess_trsh_methods, trsh_keyword, couldnt_trsh)."""
+        job_status = {'keywords': ['MaxOptCycles', 'GL9999'],
+                      'error': 'Maximum optimization cycles reached.'}
+        out = trsh.trsh_ess_job('lbl', {'method': 'wb97xd', 'basis': 'def2tzvp'}, None, job_status,
+                                'opt', 'gaussian', fine, 16, 2, 8, ess_trsh_methods, is_ts=is_ts)
+        return out[1], out[7], out[11]
+
+    def test_trsh_ess_job_gaussian_maxoptcycles_ladder_ts_fine_cartesian(self):
+        """
+        A FINE TS opt (is_ts=True, fine=True) that dead-ends on the l9999 "Optimization stopped"
+        MaxOptCycles oscillation must switch to Cartesian coordinates EARLY - after the cheap
+        maxcycle bump but before the expensive Hessian/algorithm escalation:
+            maxcycle=200 -> cartesian -> recalcfc=5 -> calcall -> all_attempted.
+        Cartesian is tried exactly once and is carried through (merged into) the rest of the route.
+        """
+        history = self._run_gaussian_ladder(['MaxOptCycles', 'GL9999'],
+                                            'Maximum optimization cycles reached.',
+                                            is_ts=True, fine=True)
+        snapshots = [snap for snap, _ in history]
+        final_methods = snapshots[-1]
+        self.assertIn('cartesian', final_methods,
+                      f'cartesian was never tried for the fine TS opt oscillation: {final_methods}')
+        self.assertEqual(final_methods.count('cartesian'), 1,
+                         f'cartesian must be recorded exactly once: {final_methods}')
+        self.assertLess(final_methods.index('opt=(maxcycle=200)'), final_methods.index('cartesian'))
+        self.assertLess(final_methods.index('cartesian'), final_methods.index('opt=(recalcfc=5)'))
+        ess, trsh_keyword, couldnt = self._maxoptcycles_trsh(
+            ['int=(Acc2E=14)', 'opt=(maxcycle=200)'], is_ts=True, fine=True)
+        self.assertIn('cartesian', ess)
+        self.assertFalse(couldnt)
+        self.assertIn('opt=(cartesian,maxcycle=200)', trsh_keyword)
+        self.assertIn('all_attempted', final_methods)
+        self.assertTrue(history[-1][1])
+        self.assertFalse(any('GDIIS' in m for m in final_methods))
+
+    def test_trsh_ess_job_gaussian_maxoptcycles_cartesian_gated(self):
+        """
+        The fine-TS-opt Cartesian remedy must NOT leak into the ground-state opt ladder
+        (is_ts=False) nor the coarse TS opt ladder (fine=False) - both are unchanged. The
+        recalcfc Hessian recompute (not cartesian) must be the second rung in those cases.
+        """
+        for is_ts, fine, tag in [(False, True, 'ground-state fine opt'),
+                                 (True, False, 'coarse TS opt'),
+                                 (False, False, 'ground-state coarse opt')]:
+            ess, trsh_keyword, couldnt = self._maxoptcycles_trsh(
+                ['int=(Acc2E=14)', 'opt=(maxcycle=200)'], is_ts=is_ts, fine=fine)
+            self.assertNotIn('cartesian', ess, f'cartesian must not fire for a {tag}: {ess}')
+            self.assertNotIn('opt=(cartesian)', trsh_keyword,
+                             f'cartesian route must not appear for a {tag}: {trsh_keyword}')
+            self.assertIn('opt=(recalcfc=5)', ess, f'{tag} must escalate to recalcfc: {ess}')
+
+    def test_prioritize_opt_methods(self):
+        """Only the most aggressive Hessian directive is kept, and the other parameters are untouched."""
+        self.assertEqual(trsh.prioritize_opt_methods(['maxcycle=200', 'recalcfc=5', 'calcall', 'calcfc']),
+                         ['maxcycle=200', 'calcall'])
+        self.assertEqual(trsh.prioritize_opt_methods(['maxcycle=200', 'recalcfc=5', 'calcfc', 'cartesian']),
+                         ['maxcycle=200', 'recalcfc=5', 'cartesian'])
+        self.assertEqual(trsh.prioritize_opt_methods(['calcfc', 'maxcycle=200']), ['calcfc', 'maxcycle=200'])
+        self.assertEqual(trsh.prioritize_opt_methods(['maxcycle=200', 'recalcfc=5', 'calcall', 'calcfc', 'cartesian'],
+                                                     analytic_hessian=False),
+                         ['maxcycle=200', 'cartesian'])
+        self.assertEqual(trsh.prioritize_opt_methods(['recalcfc=5', 'readfc', 'ts'], analytic_hessian=False),
+                         ['readfc', 'ts'])
+        self.assertEqual(trsh.prioritize_opt_methods(['recalcfc=5'], analytic_hessian=False), [])
+
+
+if __name__ == "__main__":
+    unittest.main(testRunner=unittest.TextTestRunner(verbosity=2))
