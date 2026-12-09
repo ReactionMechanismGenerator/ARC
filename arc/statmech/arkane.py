@@ -9,14 +9,17 @@ import shutil
 from abc import ABC
 from typing import TYPE_CHECKING
 
+import numpy as np
 from mako.template import Template
 
 import arc.plotter as plotter
-from arc.checks.common import get_ts_validation_comment
+from arc.checks.common import get_imaginary_freqs, get_ts_validation_comment
 from arc.common import ARC_PATH, get_logger, is_str_float, read_yaml_file
 from arc.exceptions import AtomTypeError, InputError
 from arc.imports import incore_commands, settings
 from arc.molecule.molecule import Molecule
+from arc.parser.adapters.qchem import QCHEM_HESSIAN_COLUMNS, QChemParser
+from arc.parser.parser import determine_ess, parse_1d_scan_energies
 from arc.job.env_run import rmg_env_command
 from arc.job.local import execute_command
 from arc.statmech.adapter import StatmechAdapter
@@ -133,7 +136,7 @@ frequencies = Log('${freq_path}')
 rotors = [
 % for rotor in rotors:
     HinderedRotor(
-        scanLog=Log('${rotor['scan_path']}'),
+        scanLog=${rotor['scan_log']},
         pivots = ${rotor['pivots']},
         top = ${rotor['top']},
         symmetry = ${rotor['symmetry']},
@@ -241,7 +244,7 @@ class ArkaneAdapter(StatmechAdapter, ABC):
         self.generate_arkane_input(statmech_dir=statmech_dir, skip_rotors=skip_rotors, e0_only=e0_only)
         self.generate_species_files(statmech_dir, skip_rotors, check_compute_thermo=not e0_only)
         run_arkane(statmech_dir)
-        self.parse_arkane_thermo_output(statmech_dir)
+        self.parse_arkane_thermo_output(statmech_dir, e0_only=e0_only)
 
     def compute_high_p_rate_coefficient(self,
                                         skip_rotors: bool = False,
@@ -489,13 +492,21 @@ class ArkaneAdapter(StatmechAdapter, ABC):
         species.arkane_file = file_path
         if os.path.isfile(file_path):
             os.remove(file_path)
-        rotors = [rotor for rotor in species.rotors_dict.values() if rotor['success']] if species.rotors_dict else list()
+        rotors = [dict(rotor, scan_log=get_arkane_scan_log(species=species,
+                                                          rotor_index=rotor_index,
+                                                          rotor=rotor,
+                                                          directory=species_dir))
+                  for rotor_index, rotor in species.rotors_dict.items() if rotor['success']] \
+            if species.rotors_dict else list()
         use_rotors = not skip_rotors and bool(rotors)
+        freq_path = self.output_dict[species.label]['paths']['freq'] or self.output_dict[species.label]['paths']['sp']
+        if use_rotors:
+            freq_path = get_arkane_freq_log(path=freq_path, label=species.label, directory=species_dir)
         content = Template(species_input_template).render(
             linear=species.is_linear,
             spin_multiplicity=species.multiplicity,
             sp_path=self.output_dict[species.label]['paths']['composite'] or self.output_dict[species.label]['paths']['sp'],
-            freq_path=self.output_dict[species.label]['paths']['freq'] or self.output_dict[species.label]['paths']['sp'],
+            freq_path=freq_path,
             use_hindered_rotors=use_rotors,
             rotors=rotors,
             external_symmetry=None if 'external_symmetry' in species.statmech_derived else species.external_symmetry,
@@ -504,8 +515,17 @@ class ArkaneAdapter(StatmechAdapter, ABC):
         with open(file_path, 'w', encoding='utf-8') as f:
             f.write(content)
 
-    def parse_arkane_thermo_output(self, statmech_dir: str) -> None:
-        """Parse Arkane thermodynamic output and assign results to species."""
+    def parse_arkane_thermo_output(self, statmech_dir: str, e0_only: bool = False) -> None:
+        """
+        Parse Arkane thermodynamic output and assign results to species.
+
+        The thermo of a species whose conformer carries an unphysical vibrational frequency is discarded,
+        except on an ``e0_only`` pass, which computes no thermo.
+
+        Args:
+            statmech_dir (str): The statmech directory that holds Arkane's ``output.py``.
+            e0_only (bool, optional): Whether the Arkane run computed only E0.
+        """
         output_path = os.path.join(statmech_dir, 'output.py')
         if not os.path.isfile(output_path):
             logger.error(f'Missing Arkane output: {output_path}')
@@ -515,6 +535,7 @@ class ArkaneAdapter(StatmechAdapter, ABC):
         for species in self.species:
             parse_species_thermo(species, output_content)
             clean_output_directory(os.path.join(self.output_directory, 'Species', species.label))
+        discarded_labels = set() if e0_only else self._discard_thermo_on_unphysical_frequencies(output_content)
 
         script_path = os.path.join(ARC_PATH, 'arc', 'scripts', 'save_arkane_thermo.py')
         rmg_db_path = RMG_DB_PATH or ""
@@ -528,7 +549,7 @@ class ArkaneAdapter(StatmechAdapter, ABC):
         content = dict()
         if os.path.isfile(thermo_yaml_path):
             content = read_yaml_file(thermo_yaml_path) or {}
-            valid_labels = [lbl for lbl in content if lbl in self.species_dict]
+            valid_labels = [lbl for lbl in content if lbl in self.species_dict and lbl not in discarded_labels]
             if valid_labels:
                 h_header = "H298 (kJ/mol)"
                 s_header = "S298 (J/mol/K)"
@@ -592,6 +613,7 @@ class ArkaneAdapter(StatmechAdapter, ABC):
         for rxn in self.reactions:
             parse_reaction_kinetics(rxn, output_content)
             self._reject_kinetics_on_unphysical_frequencies(rxn, output_content)
+            self._flag_kinetics_on_uncovered_imaginary_modes(rxn, output_content)
 
         # Parse conformer statmech (external_symmetry, optical_isomers) for all
         # species involved in the kinetics — the thermo path handles this via
@@ -601,37 +623,183 @@ class ArkaneAdapter(StatmechAdapter, ABC):
         for rxn in self.reactions:
             _parse_conformer_statmech(rxn.ts_species, output_content)
 
+    def _discard_thermo_on_unphysical_frequencies(self, output_content: str) -> set[str]:
+        """
+        Discard the thermo of every species whose conformer carries an unphysical vibrational frequency,
+        and record the reason in the species' ``long_thermo_description``.
+
+        Args:
+            output_content (str): The contents of Arkane's ``output.py``.
+
+        Returns:
+            set[str]: The labels of the species whose thermo was discarded.
+        """
+        offenders = get_unphysical_frequencies([species.label for species in self.species], output_content)
+        for species in self.species:
+            note = None
+            if species.label in offenders:
+                detail = describe_unphysical_frequencies({species.label: offenders[species.label]})
+                logger.error(f'Discarding the computed thermo of {species.label}: unphysical vibrational '
+                             f'frequencies ({detail}). '
+                             f'{explain_unphysical_frequencies({species.label: offenders[species.label]})}')
+                species.thermo = ThermoData()
+                note = f'{DISCARDED_THERMO_NOTE} unphysical vibrational frequencies ({detail}).'
+            species.long_thermo_description = replace_discard_note(description=species.long_thermo_description,
+                                                                   prefix=DISCARDED_THERMO_NOTE,
+                                                                   note=note)
+        return set(offenders)
+
     @staticmethod
     def _reject_kinetics_on_unphysical_frequencies(rxn: 'ARCReaction', output_content: str) -> None:
         """
-        Discard a rate coefficient computed from a conformer carrying a near-zero frequency,
-        and record the reason in the reaction's ``long_kinetic_description``.
+        Discard a rate coefficient computed from a reactant, product or TS conformer carrying an
+        unphysical vibrational frequency, and record the reason in the reaction's ``long_kinetic_description``.
 
         Args:
             rxn (ARCReaction): The reaction whose kinetics were just parsed.
             output_content (str): The contents of Arkane's ``output.py``.
         """
-        rxn.long_kinetic_description = '\n'.join(
-            line for line in (rxn.long_kinetic_description or '').split('\n')
-            if not line.startswith(DISCARDED_KINETICS_NOTE)).strip('\n')
-        if rxn.kinetics is None:
-            return
-        labels = [spc.label for spc in rxn.r_species + rxn.p_species]
-        if rxn.ts_species is not None:
-            labels.append(rxn.ts_species.label)
-        offenders = {label: find_unphysical_frequencies(label, output_content) for label in labels}
-        offenders = {label: freqs for label, freqs in offenders.items() if freqs}
-        if not offenders:
-            return
-        detail = '; '.join(f'{label}: {freqs} cm^-1' for label, freqs in offenders.items())
-        logger.error(f'Discarding the computed rate coefficient for {rxn.label}: near-zero vibrational '
-                     f'frequencies ({detail}) give a divergent harmonic partition function. This usually means '
-                     f'the TS has a second, small imaginary frequency that Arkane kept as a vibration; treat that '
-                     f'mode explicitly (e.g., as a hindered or free rotor).')
-        rxn.kinetics = None
-        note = f'{DISCARDED_KINETICS_NOTE} near-zero vibrational frequencies ({detail}).'
-        rxn.long_kinetic_description = f'{rxn.long_kinetic_description}\n{note}' \
-            if rxn.long_kinetic_description else note
+        ts_label = rxn.ts_species.label if rxn.ts_species is not None else None
+        offenders = dict()
+        if rxn.kinetics is not None:
+            labels = [spc.label for spc in rxn.r_species + rxn.p_species]
+            if ts_label is not None:
+                labels.append(ts_label)
+            offenders = get_unphysical_frequencies(labels, output_content)
+        note = None
+        if offenders:
+            detail = describe_unphysical_frequencies(offenders)
+            logger.error(f'Discarding the computed rate coefficient for {rxn.label}: unphysical vibrational '
+                         f'frequencies ({detail}). {explain_unphysical_frequencies(offenders, ts_label=ts_label)}')
+            rxn.kinetics = None
+            note = f'{DISCARDED_KINETICS_NOTE} unphysical vibrational frequencies ({detail}).'
+        rxn.long_kinetic_description = replace_discard_note(description=rxn.long_kinetic_description,
+                                                            prefix=DISCARDED_KINETICS_NOTE,
+                                                            note=note)
+
+    @staticmethod
+    def _flag_kinetics_on_uncovered_imaginary_modes(rxn: 'ARCReaction', output_content: str) -> None:
+        """
+        Flag a kept rate coefficient whose TS has additional imaginary modes that no internal rotor covers,
+        and record the flag in the reaction's ``long_kinetic_description``. The rate coefficient is kept.
+
+        The additional modes are the imaginary frequencies of the TS beyond its most negative one, as ARC's freq
+        check recorded them. They count as covered when Arkane's TS conformer has an internal rotor
+        (``HinderedRotor`` or ``FreeRotor``): Arkane then derives the vibrations from the Hessian with the rotors
+        projected out, and an additional mode that no rotor accounts for remains as a near-zero or ``nan``
+        vibration, which discards the rate coefficient instead.
+
+        Args:
+            rxn (ARCReaction): The reaction whose kinetics were just parsed and checked.
+            output_content (str): The contents of Arkane's ``output.py``.
+        """
+        note = None
+        if rxn.kinetics is not None and rxn.ts_species is not None:
+            extra_freqs = get_additional_imaginary_frequencies(rxn.ts_species)
+            ts_label = rxn.ts_species.label
+            if extra_freqs and not has_internal_rotor(ts_label, output_content):
+                logger.warning(f'The rate coefficient of {rxn.label} is kept, but TS {ts_label} has additional '
+                               f'imaginary frequencies {extra_freqs} cm^-1 that no hindered rotor covers, so '
+                               f"Arkane's conformer of the TS omits them. The rate coefficient misses their "
+                               f'partition function contribution and is likely underestimated. If a mode is a '
+                               f'torsion, treat it as a hindered rotor with a rotor scan; otherwise check whether '
+                               f'it is numerical noise.')
+                note = f'{UNCOVERED_IMAGINARY_MODES_NOTE} TS {ts_label} has additional imaginary frequencies ' \
+                       f'{extra_freqs} cm^-1 that no hindered rotor covers, so the rate coefficient misses their ' \
+                       f'partition function contribution.'
+        rxn.long_kinetic_description = replace_discard_note(description=rxn.long_kinetic_description,
+                                                            prefix=UNCOVERED_IMAGINARY_MODES_NOTE,
+                                                            note=note)
+
+
+QCHEM_HESSIAN_TITLE = 'Hessian of the SCF Energy'
+
+
+def get_arkane_freq_log(path: str,
+                        label: str,
+                        directory: str,
+                        ) -> str:
+    """
+    Get the log that Arkane reads the geometry and the force constants of a species with hindered rotors from.
+
+    Arkane reads the Cartesian Hessian of a Q-Chem log from the block below ``Hessian of the SCF Energy`` (or
+    ``Final Hessian.``), which Q-Chem 6.1 does not print. For a Q-Chem log without such a block, whose Hessian ARC
+    parses, return the path of a copy in ``directory`` with that block appended in the layout of Q-Chem 5, six
+    columns per page, in hartree/bohr^2 to seven decimals. The block is written only if the geometry of the Hessian
+    is the last orientation of the log, the one Arkane reads the geometry from. For any other log, return ``path``.
+
+    Args:
+        path (str): The path to the frequency log.
+        label (str): The species label.
+        directory (str): The directory to write the copy in.
+
+    Returns:
+        str: The path to the log for Arkane.
+    """
+    if not path or not os.path.isfile(path) or determine_ess(log_file_path=path, raise_error=False) != 'qchem':
+        return path
+    with open(path, 'r', encoding='utf-8', errors='replace') as f:
+        content = f.read()
+    if QCHEM_HESSIAN_TITLE in content or 'Final Hessian.' in content:
+        return path
+    parser = QChemParser(path)
+    triangle = parser.parse_cartesian_hessian_lower_triangle()
+    hessian_xyz = parser.parse_cartesian_hessian_geometry()[0]
+    if triangle is None or hessian_xyz != parser.parse_geometry():
+        logger.warning(f'The Q-Chem frequency log {path} of {label} holds no Cartesian Hessian in the frame of its '
+                       f'geometry, so Arkane cannot project out the internal rotors of {label}. Run the frequency job '
+                       f'with VIBMAN_PRINT 4.')
+        return path
+    dimension = 3 * len(hessian_xyz['symbols'])
+    hessian = np.zeros((dimension, dimension))
+    index = 0
+    for i in range(dimension):
+        for j in range(i + 1):
+            hessian[i, j] = hessian[j, i] = triangle[index]
+            index += 1
+    block = [f' {QCHEM_HESSIAN_TITLE}']
+    for first in range(0, dimension, QCHEM_HESSIAN_COLUMNS):
+        columns = range(first, min(first + QCHEM_HESSIAN_COLUMNS, dimension))
+        block.append(''.join(f'{column + 1:>12d}' for column in columns))
+        for row in range(dimension):
+            block.append(f'{row + 1:>5d}' + ''.join(f'{hessian[row, column]:>12.7f}' for column in columns))
+    copy_path = os.path.join(directory, f'{label}_freq_hessian.out')
+    with open(copy_path, 'w', encoding='utf-8') as f:
+        f.write(content.rstrip('\n') + '\n\n' + '\n'.join(block) + '\n')
+    return copy_path
+
+
+def get_arkane_scan_log(species,
+                        rotor_index: int,
+                        rotor: dict,
+                        directory: str,
+                        ) -> str:
+    """
+    Get the Arkane input expression that points a hindered rotor at its scan.
+
+    For a Q-Chem scan, write the scan that ARC parses from it, which starts at the grid point nearest to the optimized
+    conformer and ends at a copy of that point, as a ``ScanLog`` text file in ``directory``, and return the expression
+    for that file. For any other scan log, return the expression for the log itself.
+
+    Args:
+        species (ARCSpecies): The species the rotor belongs to.
+        rotor_index (int): The index of the rotor in ``species.rotors_dict``.
+        rotor (dict): The rotor dictionary.
+        directory (str): The directory to write the ``ScanLog`` file in.
+
+    Returns:
+        str: ``Log('<scan log>')``, or ``ScanLog('<scan file>')`` for a Q-Chem scan.
+    """
+    scan_path = rotor['scan_path']
+    if os.path.isfile(scan_path) and determine_ess(log_file_path=scan_path, raise_error=False) == 'qchem':
+        energies, angles = parse_1d_scan_energies(log_file_path=scan_path)
+        if energies is not None and angles is not None and len(energies):
+            scan_file = os.path.join(directory, f'{species.label}_rotor_{rotor_index}_scan.txt')
+            plotter.save_rotor_text_file(angles=angles, energies=energies, path=scan_file)
+            return f"ScanLog('{scan_file}')"
+        logger.warning(f'Could not parse the Q-Chem scan {scan_path} of rotor {rotor_index} of {species.label}, '
+                       f'giving Arkane the raw log, which starts at the first grid point.')
+    return f"Log('{scan_path}')"
 
 
 def run_arkane(statmech_dir: str) -> bool:
@@ -1516,20 +1684,18 @@ def _extract_conformer_block(label: str, content: str) -> str | None:
     return content[m_start.start():idx]
 
 
-# A harmonic oscillator's partition function, 1/(1 - exp(-h*nu/kT)), diverges as nu -> 0.
-# Real vibrations of a bound species are tens of cm^-1 or more, so a mode below this is an artifact.
-MIN_PHYSICAL_FREQ = 5.0  # cm^-1
+MIN_PHYSICAL_FREQ = 5.0
 DISCARDED_KINETICS_NOTE = 'Rate coefficient discarded:'
+DISCARDED_THERMO_NOTE = 'Thermo discarded:'
+UNCOVERED_IMAGINARY_MODES_NOTE = 'Rate coefficient likely underestimated:'
 
 
 def find_unphysical_frequencies(label: str, content: str) -> list[float]:
     """
-    Return the near-zero or ``nan`` vibrational frequencies in a species' Arkane conformer block.
+    Return the negative, near-zero or ``nan`` vibrational frequencies in a species' Arkane conformer block.
 
-    Arkane re-derives the frequencies from the projected Hessian whenever rotors are present, keeping
-    the ``n_vib`` largest eigenvalues (``np.sqrt(eig[-n_vib:])``). A TS with a second, small imaginary
-    mode then retains a residual ~0 eigenvalue as a vibration, or ``nan`` when it is slightly negative.
-    Hence this reads Arkane's output rather than the frequencies ARC passed in.
+    A frequency is unphysical when it is ``nan`` or below ``MIN_PHYSICAL_FREQ`` (5 cm^-1), which includes every
+    negative frequency. The frequencies are read from the ``HarmonicOscillator`` modes of the conformer block.
 
     Args:
         label (str): The species label whose conformer block to inspect.
@@ -1549,9 +1715,139 @@ def find_unphysical_frequencies(label: str, content: str) -> list[float]:
             if not is_str_float(token):
                 continue
             freq = float(token)
-            if math.isnan(freq) or abs(freq) < MIN_PHYSICAL_FREQ:
+            if math.isnan(freq) or freq < MIN_PHYSICAL_FREQ:
                 unphysical.append(freq)
     return unphysical
+
+
+def get_additional_imaginary_frequencies(ts_species: 'ARCSpecies') -> list[float]:
+    """
+    Return the imaginary frequencies of a TS beyond its most negative one, the reaction mode.
+
+    Args:
+        ts_species (ARCSpecies): The TS species.
+
+    Returns:
+        list[float]: The additional imaginary frequencies in cm^-1, most negative first; empty when there are none.
+    """
+    imaginary_freqs = get_imaginary_freqs(ts_species) or list()
+    return imaginary_freqs[1:]
+
+
+def has_internal_rotor(label: str, content: str) -> bool:
+    """
+    Return whether a conformer block in Arkane's output has an internal rotor, a ``HinderedRotor`` or ``FreeRotor``.
+
+    Args:
+        label (str): The label of the conformer.
+        content (str): The contents of Arkane's ``output.py``.
+
+    Returns:
+        bool: Whether the conformer has an internal rotor; ``False`` when Arkane's output has no such conformer.
+    """
+    block = _extract_conformer_block(label, content)
+    return block is not None and re.search(r'\b(?:HinderedRotor|FreeRotor)\s*\(', block) is not None
+
+
+def get_unphysical_frequencies(labels: list[str], content: str) -> dict[str, list[float]]:
+    """
+    Return the unphysical vibrational frequencies of each conformer in Arkane's output that carries any.
+
+    Args:
+        labels (list[str]): The labels of the conformers to inspect.
+        content (str): The contents of Arkane's ``output.py``.
+
+    Returns:
+        dict[str, list[float]]: The offending frequencies in cm^-1, keyed by the label of each offending conformer.
+    """
+    offenders = {label: find_unphysical_frequencies(label, content) for label in labels}
+    return {label: freqs for label, freqs in offenders.items() if freqs}
+
+
+def describe_unphysical_frequencies(offenders: dict[str, list[float]]) -> str:
+    """
+    Return the unphysical frequencies of each offending conformer as ``'label: [freqs] cm^-1'`` entries.
+
+    Args:
+        offenders (dict[str, list[float]]): The offending frequencies in cm^-1, keyed by conformer label.
+
+    Returns:
+        str: The entries, separated by ``'; '``.
+    """
+    return '; '.join(f'{label}: {freqs} cm^-1' for label, freqs in offenders.items())
+
+
+def explain_unphysical_frequencies(offenders: dict[str, list[float]], ts_label: str | None = None) -> str:
+    """
+    Return the cause of the unphysical frequencies and how to treat them, one sentence per kind of offender.
+
+    Args:
+        offenders (dict[str, list[float]]): The offending frequencies in cm^-1, keyed by conformer label.
+        ts_label (str, optional): The label of the TS conformer among the offenders, if any.
+
+    Returns:
+        str: The explanation.
+    """
+    sentences = list()
+    if any(freq < 0 for freq in offenders.get(ts_label, list())):
+        sentences.append(f'The negative frequency of {ts_label} is a second imaginary frequency of the TS that Arkane '
+                         f'kept as a vibration (Q-Chem logs). The harmonic partition function of a conformer with '
+                         f'negative frequencies is unphysical, and negative for an odd number of them; treat the '
+                         f'mode as a hindered rotor via a rotor scan, or check whether it is numerical noise.')
+    stable_negative = [label for label, freqs in offenders.items()
+                       if label != ts_label and any(freq < 0 for freq in freqs)]
+    if stable_negative:
+        sentences.append(f'The negative frequency of {", ".join(stable_negative)} is an imaginary mode that Arkane '
+                         f'kept as a vibration. The harmonic partition function of a conformer with negative '
+                         f'frequencies is unphysical, and negative for an odd number of them.')
+    if any(math.isnan(freq) or freq >= 0 for freqs in offenders.values() for freq in freqs):
+        sentences.append('A near-zero or nan frequency gives a divergent harmonic partition function. This usually '
+                         'means a small imaginary mode that Arkane kept as a vibration; treat that mode explicitly '
+                         '(e.g., as a hindered or free rotor).')
+    return ' '.join(sentences)
+
+
+def get_discard_reason(description: str | None, prefix: str) -> str | None:
+    """
+    Return the reason of the discard note in a description, the text after ``prefix`` on the note's line.
+
+    Args:
+        description (str): The description, e.g., a species' ``long_thermo_description``.
+        prefix (str): The prefix of the discard note line.
+
+    Returns:
+        str | None: The reason, or ``None`` when the description has no such note.
+    """
+    if not isinstance(description, str):
+        return None
+    for line in description.split('\n'):
+        if line.startswith(prefix):
+            return line[len(prefix):].strip() or None
+    return None
+
+
+def replace_discard_note(description: str | None, prefix: str, note: str | None) -> str:
+    """
+    Return a description without its lines that start with ``prefix``, with ``note`` appended on a line of its own.
+    A description with no such line is returned unchanged, or as ``''`` if it is ``None``, when there is no note
+    to append.
+
+    Args:
+        description (str): The description, e.g., a reaction's ``long_kinetic_description``.
+        prefix (str): The prefix of the note lines to remove.
+        note (str, optional): The note to append, if any.
+
+    Returns:
+        str: The updated description.
+    """
+    lines = (description or '').split('\n')
+    kept_lines = [line for line in lines if not line.startswith(prefix)]
+    if note is None and len(kept_lines) == len(lines):
+        return description or ''
+    description = '\n'.join(kept_lines).strip('\n')
+    if note is None:
+        return description
+    return f'{description}\n{note}' if description else note
 
 
 def parse_e0(label: str, content: str) -> float | None:

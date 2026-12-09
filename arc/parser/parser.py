@@ -237,6 +237,12 @@ parse_1d_scan_energies_hartree = make_parser(
     error_message='Could not parse 1d scan absolute energies (Hartree) from {path}',
 )
 
+parse_1d_scan_end_energies = make_parser(
+    parse_method='parse_1d_scan_end_energies',
+    return_type=tuple[float, float] | None,
+    error_message='Could not parse the energies of the scan end points from {path}',
+)
+
 parse_irc_traj = make_parser(
     parse_method='parse_irc_traj',
     return_type=list[dict[str, tuple]] | None,

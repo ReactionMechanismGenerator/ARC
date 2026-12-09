@@ -7,6 +7,7 @@ This module contains unit tests for the arc.checks.common module
 
 import datetime
 import unittest
+import unittest.mock
 
 import numpy as np
 
@@ -182,6 +183,86 @@ class TestChecks(unittest.TestCase):
         self.assertIn(common.IRC_CAUSE_ENDPOINT_OPT_NOT_CONVERGED,
                       common.get_ts_validation_caution(ts, irc_requested=True))
         self.assertIsNone(common.get_ts_validation_caution(None, irc_requested=True))
+
+
+class TestGetTsImagFreq(unittest.TestCase):
+    """Tests for get_imaginary_freqs falling back to the chosen TS guess."""
+
+    def test_no_ts_guesses(self):
+        spc = unittest.mock.MagicMock()
+        spc.freqs = None
+        spc.chosen_ts = None
+        spc.ts_guesses = []
+        self.assertIsNone(common.get_imaginary_freqs(spc))
+
+    def test_valid_imag_freq(self):
+        ts_guess = unittest.mock.MagicMock()
+        ts_guess.index = 0
+        ts_guess.imaginary_freqs = [-1500.0, -200.0]
+        spc = unittest.mock.MagicMock()
+        spc.freqs = None
+        spc.chosen_ts = 0
+        spc.ts_guesses = [ts_guess]
+        self.assertEqual(common.get_imaginary_freqs(spc), [-1500.0, -200.0])
+
+    def test_chosen_ts_is_an_index_not_a_position(self):
+        """``chosen_ts`` is the chosen TSGuess.index; the list position must not be used."""
+        other_guess, chosen_guess = unittest.mock.MagicMock(), unittest.mock.MagicMock()
+        other_guess.index, other_guess.imaginary_freqs = 0, [-100.0]
+        chosen_guess.index, chosen_guess.imaginary_freqs = 4, [-1500.0]
+        spc = unittest.mock.MagicMock()
+        spc.freqs = None
+        spc.chosen_ts = 4
+        spc.ts_guesses = [other_guess, chosen_guess]
+        self.assertEqual(common.get_imaginary_freqs(spc), [-1500.0])
+
+    def test_chosen_ts_matches_no_guess(self):
+        guess = unittest.mock.MagicMock()
+        guess.index, guess.imaginary_freqs = 0, [-100.0]
+        spc = unittest.mock.MagicMock()
+        spc.freqs = None
+        spc.chosen_ts = 5
+        spc.ts_guesses = [guess]
+        self.assertIsNone(common.get_imaginary_freqs(spc))
+
+
+class TestGetTsImagFreqFromFreqs(unittest.TestCase):
+    """Tests for get_imaginary_freqs using spc.freqs as the primary source."""
+
+    def test_from_spc_freqs(self):
+        spc = unittest.mock.MagicMock()
+        spc.freqs = [-1500.0, 100.0, 200.0, 300.0]
+        spc.chosen_ts = None
+        spc.ts_guesses = []
+        self.assertEqual(common.get_imaginary_freqs(spc), [-1500.0])
+
+    def test_most_negative_first(self):
+        spc = unittest.mock.MagicMock()
+        spc.freqs = [-200.0, -1500.0, 100.0, 300.0]
+        spc.chosen_ts = None
+        spc.ts_guesses = []
+        self.assertEqual(common.get_imaginary_freqs(spc), [-1500.0, -200.0])
+
+    def test_no_negative_freqs(self):
+        spc = unittest.mock.MagicMock()
+        spc.freqs = [100.0, 200.0, 300.0]
+        spc.chosen_ts = None
+        spc.ts_guesses = []
+        self.assertEqual(common.get_imaginary_freqs(spc), [])
+
+    def test_a_spurious_small_mode_is_reported_alongside_the_major_one(self):
+        spc = unittest.mock.MagicMock()
+        spc.freqs = [-1379.0, -42.0, 120.0, 800.0]
+        spc.chosen_ts = None
+        spc.ts_guesses = []
+        self.assertEqual(common.get_imaginary_freqs(spc), [-1379.0, -42.0])
+
+    def test_an_imaginary_mode_on_a_stable_species_is_reported(self):
+        spc = unittest.mock.MagicMock()
+        spc.freqs = [-31.0, 120.0, 800.0]
+        spc.chosen_ts = None
+        spc.ts_guesses = []
+        self.assertEqual(common.get_imaginary_freqs(spc), [-31.0])
 
 
 if __name__ == '__main__':
