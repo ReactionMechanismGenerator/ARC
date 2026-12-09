@@ -224,6 +224,18 @@ class ESSAdapter(ABC):
         """
         return None, None
 
+    def parse_1d_scan_end_energies(self) -> tuple[float, float] | None:
+        """
+        Parse the energies of the first and of the last scan point when they are two separate computations of the
+        same dihedral, a pair that ``parse_1d_scan_energies`` does not return as its first and last energies.
+
+        Default returns ``None``: the first and last energies of ``parse_1d_scan_energies`` are the pair.
+
+        Returns: tuple[float, float] | None
+            The energy of the first and of the last point in kJ/mol, relative to the lowest scan point.
+        """
+        return None
+
     def parse_cartesian_hessian_lower_triangle(self) -> list[float] | None:
         """
         Parse the Cartesian Hessian and return its packed lower triangle.

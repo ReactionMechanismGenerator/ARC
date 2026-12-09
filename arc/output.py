@@ -19,7 +19,7 @@ import uuid
 
 import yaml
 
-from arc.checks.common import get_ts_validation_caution
+from arc.checks.common import get_imaginary_freqs, get_ts_validation_caution
 from arc.common import (
     ARC_PATH,
     NUMBER_BY_SYMBOL,
@@ -59,7 +59,8 @@ from arc.statmech.arkane import (
     AEC_SECTION_START, AEC_SECTION_END,
     MBAC_SECTION_START, MBAC_SECTION_END,
     PBAC_SECTION_START, PBAC_SECTION_END,
-    find_best_across_files, get_qm_corrections_files,
+    DISCARDED_THERMO_NOTE,
+    find_best_across_files, get_discard_reason, get_qm_corrections_files,
 )
 from arc.parser_evidence import (
     EVIDENCE_FILENAME,
@@ -1830,7 +1831,7 @@ def _spc_to_dict(spc, output_dict: dict, project_directory: str,
         d['imag_freq_cm1'] = None
         d['imaginary_frequencies_cm1'] = None
     else:
-        imaginary_freqs = _get_imaginary_freqs(spc)
+        imaginary_freqs = get_imaginary_freqs(spc)
         d['freq_n_imag'] = len(imaginary_freqs) if imaginary_freqs is not None else None
         d['imag_freq_cm1'] = min(imaginary_freqs) if imaginary_freqs else None
         d['imaginary_frequencies_cm1'] = imaginary_freqs or None
@@ -1994,6 +1995,10 @@ def _spc_to_dict(spc, output_dict: dict, project_directory: str,
         d['thermo'] = _thermo_to_dict(spc.thermo)
     else:
         d['thermo'] = None
+    thermo_discarded_reason = None if spc.is_ts \
+        else get_discard_reason(getattr(spc, 'long_thermo_description', None), DISCARDED_THERMO_NOTE)
+    if thermo_discarded_reason is not None:
+        d['thermo_discarded_reason'] = thermo_discarded_reason
 
     rotor_scans = _build_rotor_scans(spc, project_directory) if not is_mono and converged else []
 
@@ -2010,36 +2015,6 @@ def _spc_to_dict(spc, output_dict: dict, project_directory: str,
     d['rotor_scans'] = rotor_scans
 
     return d
-
-
-def _get_imaginary_freqs(spc) -> list[float] | None:
-    """
-    Return every imaginary frequency (cm⁻¹) of a species, most negative first.
-
-    Imaginary frequencies are reported as negative numbers. The negative frequencies of the completed
-    freq job are used when it found any; otherwise the chosen TS guess's recorded imaginary
-    frequencies are used, falling back to the freq job's (empty) result. The chosen guess is
-    looked up by its ``TSGuess.index``, not by its position in ``ts_guesses``.
-
-    Returns:
-        Optional[list[float]]: The imaginary frequencies, an empty list when the species has none,
-                               or ``None`` when no frequency data is available at all.
-    """
-    freqs = getattr(spc, 'freqs', None)
-    negative_freqs = sorted(float(f) for f in freqs if f < 0) if freqs is not None and len(freqs) else None
-    if negative_freqs:
-        return negative_freqs
-    try:
-        chosen = spc.chosen_ts
-        if chosen is not None and spc.ts_guesses:
-            chosen_guess = next((tsg for tsg in spc.ts_guesses if tsg.index == chosen), None)
-            im_freqs = chosen_guess.imaginary_freqs if chosen_guess is not None else None
-            if im_freqs:
-                return sorted(float(f) for f in im_freqs)
-    except Exception as e:
-        logger.debug('Failed to obtain imaginary frequencies from ts_guesses for %s, got %s: %s',
-                     spc.label, type(e).__name__, e)
-    return negative_freqs
 
 
 def _thermo_to_dict(thermo) -> dict:

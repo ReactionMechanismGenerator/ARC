@@ -6,13 +6,15 @@ This module contains unit tests for the arc.lot module
 """
 
 import os
-import unittest
-from unittest import mock
+import unittest.mock
 
 from arc.common import ARC_PATH, read_yaml_file
-from arc.level import (Level,
+from arc.level import (ESS_METHOD_SPELLINGS,
+                       Level,
                        assign_frequency_scale_factor,
                        get_freq_level_for_composite_method,
+                       get_ess_method_spelling,
+                       get_ess_method_spellings,
                        get_freq_scale_factor_key,
                        )
 from arc.settings.settings import default_levels_of_theory as repo_default_levels_of_theory
@@ -50,6 +52,21 @@ class TestLevel(unittest.TestCase):
         level_3 = Level(method='B3LYP', basis='6-311g+(d,f)')
         level_3.deduce_software(job_type='irc')
         self.assertEqual(level_3.software, 'gaussian')
+        for kwargs, software_before in ((dict(method='wb97x-d', basis='def2-tzvp'), 'qchem'),
+                                        (dict(method='m06-2x', basis='def2-tzvp'), 'qchem'),
+                                        (dict(method='wb97x-d', basis='def2-tzvp', software='qchem'), 'qchem'),
+                                        (dict(method='b3lyp', basis='6-311g+(d,f)'), 'gaussian')):
+            with self.subTest(kwargs=kwargs):
+                level_irc = Level(**kwargs)
+                self.assertEqual(level_irc.software, software_before)
+                level_irc.deduce_software(job_type='irc')
+                self.assertEqual(level_irc.software, software_before)
+        for software in ('molpro', 'orca'):
+            with self.subTest(software=software):
+                level_irc = Level(method='wb97x-d', basis='def2-tzvp', software=software)
+                self.assertEqual(level_irc.software, software)
+                level_irc.deduce_software(job_type='irc')
+                self.assertEqual(level_irc.software, 'gaussian')
         self.assertEqual(Level(method='DLPNO-CCSD(T)', basis='def2-tzvp').software, 'orca')
         self.assertEqual(Level(method='PM6').software, 'gaussian')
         self.assertEqual(Level(method='HF').software, 'gaussian')
@@ -71,6 +88,128 @@ class TestLevel(unittest.TestCase):
         level_uma = Level(method='uma')
         level_uma.deduce_software(job_type='irc')  # UMA must stay on 'ase', not fall through to Gaussian
         self.assertEqual(level_uma.software, 'ase')
+
+    def test_deduce_software_raises_for_a_levels_ess_phrase_of_an_unsupported_ess(self):
+        """Test that a level whose method or basis matches a levels_ess phrase of a program that is not in
+        supported_ess raises, naming the phrase, the program and the fix, with the spelling of an ESS in
+        supported_ess where ESS_METHOD_SPELLINGS has one"""
+        cluster_ess = ['gaussian', 'molpro', 'orca']
+        for kwargs, phrase, ess, software, respelling in (
+                (dict(method='m06-2x', basis='def2tzvp'), 'm06-2x', 'qchem', 'gaussian',
+                 "'gaussian' writes this functional 'm062x'."),
+                (dict(method='pbe0', basis='def2tzvp'), 'pbe', 'terachem', 'gaussian',
+                 "'gaussian' writes this functional 'pbe1pbe'."),
+                (dict(method='casscf', basis='cc-pvdz'), 'casscf', 'cfour', '<program>', None)):
+            with self.subTest(phrase=phrase):
+                with unittest.mock.patch('arc.level.supported_ess', cluster_ess):
+                    with self.assertRaises(ValueError) as context:
+                        Level(**kwargs)
+                message = str(context.exception)
+                self.assertIn(f"The method '{kwargs['method']}' matches the phrase '{phrase}'", message)
+                self.assertIn(f"assigns to '{ess}'", message)
+                self.assertIn(f'is not in supported_ess {cluster_ess}', message)
+                self.assertIn('Set the software explicitly in this level of theory in the input file, e.g. '
+                              f"{{'method': '{kwargs['method']}', 'basis': '{kwargs['basis']}', "
+                              f"'software': '{software}'}}", message)
+                ending = respelling or ', where <program> is one of supported_ess.'
+                self.assertEqual(message[-len(ending):], ending)
+                if respelling is None:
+                    self.assertNotIn('writes this functional', message)
+
+    def test_deduce_software_raises_without_a_respelling_for_a_basis_match(self):
+        """Test that a basis that matches a levels_ess phrase of an unsupported program gets no respelling"""
+        with unittest.mock.patch('arc.level.supported_ess', ['gaussian', 'orca']):
+            with self.assertRaises(ValueError) as context:
+                Level(method='wb97x-d', basis='cc-pvpz')
+        message = str(context.exception)
+        self.assertIn("The basis 'cc-pvpz' matches the phrase 'vpz' that levels_ess in settings assigns to 'molpro'",
+                      message)
+        self.assertNotIn('writes this functional', message)
+
+    def test_deduce_software_with_an_unsupported_levels_ess_phrase_and_an_explicit_software(self):
+        """Test that a level whose software is given explicitly does not raise for a levels_ess phrase of a program
+        that is not in supported_ess, and stores the method in the spelling of its software"""
+        with unittest.mock.patch('arc.level.supported_ess', ['gaussian', 'molpro', 'orca']):
+            level = Level(method='m06-2x', basis='def2tzvp', software='gaussian')
+            self.assertEqual(Level(method='m062x', basis='def2tzvp').software, 'gaussian')
+        self.assertEqual(level.software, 'gaussian')
+        self.assertEqual(level.method, 'm062x')
+
+    def test_a_level_that_does_not_check_levels_ess_keeps_the_phrase_program(self):
+        """Test that a level made with check_levels_ess=False is assigned the program of a levels_ess phrase that is
+        not in supported_ess, without raising, and that its copy and dictionary do the same"""
+        with unittest.mock.patch('arc.level.supported_ess', ['gaussian', 'molpro', 'orca']):
+            level = Level(repr='m06-2x/def2tzvp', check_levels_ess=False)
+            self.assertEqual(level.software, 'qchem')
+            self.assertEqual(level.method, 'm06-2x')
+            self.assertNotIn('check_levels_ess', level.as_dict())
+            self.assertEqual(level.copy(), level)
+            with self.assertRaises(ValueError):
+                Level(repr='m06-2x/def2tzvp')
+
+    def test_ess_method_spellings(self):
+        """Test that every entry of ESS_METHOD_SPELLINGS has distinct lowercase spellings that belong to no other
+        entry, and that each spelling converts to every other ESS spelling of the entry and back"""
+        all_spellings = [spelling for spellings in ESS_METHOD_SPELLINGS for spelling in spellings.values()]
+        self.assertEqual(len(all_spellings), len(set(all_spellings)))
+        for spellings in ESS_METHOD_SPELLINGS:
+            with self.subTest(spellings=spellings):
+                self.assertGreater(len(spellings), 1)
+                for spelling in spellings.values():
+                    self.assertEqual(spelling, spelling.lower())
+                    self.assertEqual(get_ess_method_spellings(spelling.upper()), spellings)
+                    for software, expected in spellings.items():
+                        self.assertEqual(get_ess_method_spelling(spelling, software), expected)
+                        self.assertEqual(get_ess_method_spelling(expected, software), expected)
+                        for other_software, other in spellings.items():
+                            self.assertEqual(
+                                get_ess_method_spelling(get_ess_method_spelling(spelling, other_software), software),
+                                expected)
+
+    def test_get_ess_method_spelling(self):
+        """Test the spelling of methods with no entry, of ESS an entry has no spelling for, and of no software"""
+        self.assertEqual(get_ess_method_spelling('M06-2X', 'Gaussian'), 'm062x')
+        self.assertEqual(get_ess_method_spelling('m06-2x', 'orca'), 'm06-2x')
+        self.assertEqual(get_ess_method_spelling('m06-2x', None), 'm06-2x')
+        self.assertEqual(get_ess_method_spelling('wb97x-d3', 'gaussian'), 'wb97x-d3')
+        self.assertEqual(get_ess_method_spelling('b97-d3', 'gaussian'), 'b97-d3')
+        self.assertEqual(get_ess_method_spelling('B3LYP', 'qchem'), 'B3LYP')
+        self.assertIsNone(get_ess_method_spelling(None, 'gaussian'))
+        self.assertEqual(get_ess_method_spellings('b3lyp'), dict())
+
+    def test_a_level_stores_the_spelling_of_its_software(self):
+        """Test that the method is stored in the spelling of the software, whether given, deduced, or reloaded from
+        a dictionary written in another spelling, and that the frequency scale factor is found for it"""
+        level = Level(method='M06-2X', basis='def2tzvp', software='gaussian')
+        self.assertEqual(level.method, 'm062x')
+        self.assertEqual(str(level), 'm062x/def2tzvp, software: gaussian')
+        self.assertEqual(level, Level(repr='m062x/def2tzvp'))
+        self.assertEqual(assign_frequency_scale_factor(level), 0.984)
+        self.assertEqual(Level(repr={'method': 'm06-2x', 'basis': 'def2tzvp', 'software': 'gaussian'}).method,
+                         'm062x')
+        self.assertEqual(level.copy().method, 'm062x')
+        self.assertEqual(Level(method='pbe0', basis='def2tzvp', software='gaussian').method, 'pbe1pbe')
+        self.assertEqual(Level(method='m062x', basis='def2tzvp', software='qchem').method, 'm06-2x')
+        self.assertEqual(Level(method='m06-2x', basis='def2tzvp', software='orca').method, 'm06-2x')
+        self.assertEqual(Level(method='m06-2x', basis='def2tzvp').method, 'm06-2x')
+
+    def test_a_software_set_by_the_job_type_stores_its_spelling(self):
+        """Test that an IRC level moved to Gaussian stores the method in the Gaussian spelling"""
+        level = Level(method='wb97x-d', basis='def2tzvp', software='orca')
+        self.assertEqual(level.method, 'wb97x-d')
+        level.deduce_software(job_type='irc')
+        self.assertEqual(level.software, 'gaussian')
+        self.assertEqual(level.method, 'wb97xd')
+
+    def test_compatible_ess_by_the_spelling_of_the_ess(self):
+        """Test that a method that only another ESS lists as written is compatible with an ESS that lists it in its
+        own spelling, and is deduced to that ESS in its spelling, while an ESS that lists it as written is preferred"""
+        self.assertEqual(Level(method='wb97x-d', basis='def2tzvp').software, 'qchem')
+        with unittest.mock.patch('arc.level.supported_ess', ['gaussian', 'molpro', 'orca']):
+            level = Level(method='wb97x-d', basis='def2tzvp')
+        self.assertEqual(level.compatible_ess, ['gaussian'])
+        self.assertEqual(level.software, 'gaussian')
+        self.assertEqual(level.method, 'wb97xd')
 
     def test_lower(self):
         """Test the Level.lower() method"""
@@ -446,7 +585,7 @@ class TestLevel(unittest.TestCase):
 
     def test_get_freq_level_for_composite_method(self):
         """Test that each composite method resolves to the frequency level it prescribes."""
-        with mock.patch.dict('arc.level.default_levels_of_theory', {'freq_for_composite': self.MAPPING}):
+        with unittest.mock.patch.dict('arc.level.default_levels_of_theory', {'freq_for_composite': self.MAPPING}):
             # G4 prescribes B3LYP/6-31G(2df,p); its scale factor (0.9854 * 1.014) is defined against it.
             self.assertEqual(get_freq_level_for_composite_method('g4'), 'B3LYP/6-31G(2df,p)')
             # CBS-QB3 prescribes B3LYP/CBSB7, unchanged by this mapping.
@@ -468,7 +607,7 @@ class TestLevel(unittest.TestCase):
         self.assertIsInstance(shipped, dict)
         self.assertEqual(shipped['g4'], 'B3LYP/6-31G(2df,p)')
         self.assertEqual(shipped['cbs-qb3'], 'B3LYP/CBSB7')
-        with mock.patch.dict('arc.level.default_levels_of_theory', {'freq_for_composite': shipped}):
+        with unittest.mock.patch.dict('arc.level.default_levels_of_theory', {'freq_for_composite': shipped}):
             self.assertEqual(get_freq_level_for_composite_method('g4'), 'B3LYP/6-31G(2df,p)')
         # The factor is keyed on the composite itself; the prescribed level carries none of its own.
         self.assertEqual(assign_frequency_scale_factor('g4'), 0.9992)
@@ -480,14 +619,14 @@ class TestLevel(unittest.TestCase):
         Falling back would pair the composite's own ZPE-derived scale factor with another
         protocol's frequencies -- wrong, and silent, since such a job converges normally.
         """
-        with mock.patch.dict('arc.level.default_levels_of_theory', {'freq_for_composite': self.MAPPING}):
+        with unittest.mock.patch.dict('arc.level.default_levels_of_theory', {'freq_for_composite': self.MAPPING}):
             for method in ['g3', 'cbs-4m', 'w1bd']:
                 with self.assertRaises(ValueError):
                     get_freq_level_for_composite_method(method)
 
     def test_get_freq_level_for_composite_method_legacy_str(self):
         """Test that a pre-mapping local settings override is honored, with a warning, not a crash."""
-        with mock.patch.dict('arc.level.default_levels_of_theory', {'freq_for_composite': 'B3LYP/CBSB7'}):
+        with unittest.mock.patch.dict('arc.level.default_levels_of_theory', {'freq_for_composite': 'B3LYP/CBSB7'}):
             with self.assertLogs('arc', level='WARNING') as cm:
                 self.assertEqual(get_freq_level_for_composite_method('g4'), 'B3LYP/CBSB7')
             self.assertIn('predates per-composite frequency levels', ' '.join(cm.output))
