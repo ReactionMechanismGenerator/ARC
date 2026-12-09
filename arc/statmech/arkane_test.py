@@ -13,10 +13,15 @@ import tempfile
 import unittest
 import unittest.mock
 
+import numpy as np
+
 from arc.checks.common import TS_IRC_FAILED_MARKER
 from arc.common import ARC_TESTING_PATH, save_yaml_file
+from arc.constants import E_h_kJmol
 from arc.exceptions import InputError
 from arc.level import Level
+from arc.parser import parser
+from arc.parser.adapters.qchem import QChemParser
 from arc.reaction import ARCReaction
 from arc.species import ARCSpecies
 from arc.statmech.adapter import StatmechEnum
@@ -36,6 +41,7 @@ from arc.statmech.arkane import (
     _warn_no_match,
     check_arkane_aec,
     check_arkane_bacs,
+    get_arkane_freq_log,
     get_arkane_model_chemistry,
     parse_e0,
     parse_reaction_kinetics,
@@ -1008,6 +1014,194 @@ conformer(
         self.assertEqual(spc.external_symmetry, 2)
         self.assertEqual(spc.optical_isomers, 1)
         self.assertEqual(spc.statmech_derived, {'optical_isomers'})
+
+
+class TestArkaneScanLog(unittest.TestCase):
+    """Tests for the scan Arkane reads a hindered rotor from."""
+
+    def setUp(self):
+        """Create a fresh scratch directory for each test."""
+        self.tmpdir = tempfile.mkdtemp(prefix='test_Arkane_scan_log_')
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        self.qchem_scan = os.path.join(ARC_TESTING_PATH, 'rotor_scans', 'QChem_methanol', 'scan_nosym.out')
+
+    def render(self, scan_path: str) -> str:
+        """
+        Generate the Arkane file of a methanol with one hindered rotor that was scanned in ``scan_path``.
+
+        Args:
+            scan_path (str): The path to the scan output file.
+
+        Returns:
+            str: The content of the generated file.
+        """
+        spc = ARCSpecies(label='CH3OH', smiles='CO')
+        spc.rotors_dict = {0: {'success': True, 'scan_path': scan_path, 'pivots': [1, 2], 'top': [3, 4, 5],
+                               'symmetry': 3}}
+        output_dict = {'CH3OH': {'paths': {'freq': '/path/freq.out', 'sp': '/path/sp.out', 'composite': ''}}}
+        adapter = ArkaneAdapter(output_directory=self.tmpdir, calcs_directory=self.tmpdir,
+                                output_dict=output_dict, species=[spc])
+        adapter.generate_species_files(statmech_dir=self.tmpdir, skip_rotors=False)
+        with open(os.path.join(self.tmpdir, 'species', 'CH3OH.py'), 'r', encoding='utf-8') as f:
+            return f.read()
+
+    def read_scan_file(self) -> tuple[list[float], list[float]]:
+        """
+        Read the scan file ARC wrote for Arkane.
+
+        Returns:
+            tuple[list[float], list[float]]: The angles in degrees and the energies in kJ/mol.
+        """
+        path = os.path.join(self.tmpdir, 'species', 'CH3OH_rotor_0_scan.txt')
+        with open(path, 'r', encoding='utf-8') as f:
+            lines = f.read().splitlines()
+        self.assertEqual(lines[0].split(), ['Angle', '(degrees)', 'Energy', '(kJ/mol)'])
+        rows = [[float(token) for token in line.split()] for line in lines[1:]]
+        return [row[0] for row in rows], [row[1] for row in rows]
+
+    def test_a_qchem_rotor_is_given_to_arkane_as_a_scan_file_that_starts_at_the_minimum(self):
+        """A Q-Chem scan is handed to Arkane as the closed scan ARC parsed, not as the raw log."""
+        content = self.render(self.qchem_scan)
+        scan_file = os.path.join(self.tmpdir, 'species', 'CH3OH_rotor_0_scan.txt')
+        self.assertIn(f"scanLog=ScanLog('{scan_file}'),", content)
+        self.assertNotIn('scan_nosym.out', content)
+        angles, energies = self.read_scan_file()
+        self.assertEqual(angles, [30.0 * i for i in range(13)])
+        self.assertEqual(energies[0], 0.0)
+        self.assertEqual(energies[-1], 0.0)
+        self.assertEqual(min(energies), 0.0)
+        self.assertAlmostEqual(energies[6], (-115.6290350045 + 115.6311991954) * E_h_kJmol, places=3)
+
+    def test_the_scan_file_of_a_qchem_rotor_starts_at_the_optimized_conformer(self):
+        """The first row of the scan file is the grid point nearest to the optimized conformer, which is not at
+        -180 degrees, and the scan turns a full rotation from it."""
+        reference = parser.parse_1d_scan_energies_hartree(log_file_path=self.qchem_scan)[0]
+        by_value = {30.0 * i - 180.0: reference[i] for i in range(13)}
+        scan = QChemParser(self.qchem_scan)._read_scan_points()
+        with unittest.mock.patch.object(QChemParser, '_read_scan_points', return_value={**scan, 'd0': -88.0}):
+            content = self.render(self.qchem_scan)
+        self.assertIn('ScanLog(', content)
+        angles, energies = self.read_scan_file()
+        self.assertEqual(angles, [30.0 * i for i in range(13)])
+        values = [-90.0 + 30.0 * i for i in range(12)]
+        values = [value - 360.0 if value > 150.0 else value for value in values]
+        expected = [(by_value[value] - min(reference)) * E_h_kJmol for value in values + [-90.0]]
+        for found, wanted in zip(energies, expected):
+            self.assertAlmostEqual(found, wanted, places=3)
+        self.assertEqual(energies[0], energies[-1])
+        self.assertNotAlmostEqual(energies[0], 0.0, places=1)
+
+    def test_a_gaussian_rotor_is_given_to_arkane_as_its_log(self):
+        """A Gaussian scan log is read by Arkane as it is, and no scan file is written."""
+        path = os.path.join(ARC_TESTING_PATH, 'rotor_scans', 'sBuOH.out')
+        content = self.render(path)
+        self.assertIn(f"scanLog=Log('{path}'),", content)
+        self.assertNotIn('ScanLog', content)
+        self.assertFalse(os.path.isfile(os.path.join(self.tmpdir, 'species', 'CH3OH_rotor_0_scan.txt')))
+
+    def test_an_unparsable_qchem_scan_falls_back_to_the_log_with_a_warning(self):
+        """A Q-Chem scan ARC cannot parse is given to Arkane as its log, and the fallback is logged."""
+        with unittest.mock.patch.object(QChemParser, '_read_scan_points', return_value=None):
+            with self.assertLogs('arc', level='WARNING') as cm:
+                content = self.render(self.qchem_scan)
+        self.assertIn(f"scanLog=Log('{self.qchem_scan}'),", content)
+        self.assertTrue(any('Could not parse the Q-Chem scan' in line for line in cm.output))
+
+
+class TestArkaneFreqLog(unittest.TestCase):
+    """Tests for the log Arkane reads the geometry and the force constants of a species with rotors from."""
+
+    def setUp(self):
+        """Create a fresh scratch directory for each test."""
+        self.tmpdir = tempfile.mkdtemp(prefix='test_Arkane_freq_log_')
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        self.qchem_freq = os.path.join(ARC_TESTING_PATH, 'freq', 'QChem_hessian', 'freq_v4.out')
+        self.copy_path = os.path.join(self.tmpdir, 'species', 'CH3OH_freq_hessian.out')
+
+    def render(self, freq_path: str, skip_rotors: bool = False) -> str:
+        """
+        Generate the Arkane file of a methanol with one hindered rotor.
+
+        Args:
+            freq_path (str): The path to the frequency log.
+            skip_rotors (bool, optional): Whether to skip the rotors.
+
+        Returns:
+            str: The content of the generated file.
+        """
+        spc = ARCSpecies(label='CH3OH', smiles='CO')
+        spc.rotors_dict = {0: {'success': True, 'scan_path': os.path.join(ARC_TESTING_PATH, 'rotor_scans', 'sBuOH.out'),
+                               'pivots': [1, 2], 'top': [3, 4, 5], 'symmetry': 3}}
+        output_dict = {'CH3OH': {'paths': {'freq': freq_path, 'sp': '/path/sp.out', 'composite': ''}}}
+        adapter = ArkaneAdapter(output_directory=self.tmpdir, calcs_directory=self.tmpdir,
+                                output_dict=output_dict, species=[spc])
+        adapter.generate_species_files(statmech_dir=self.tmpdir, skip_rotors=skip_rotors)
+        with open(os.path.join(self.tmpdir, 'species', 'CH3OH.py'), 'r', encoding='utf-8') as f:
+            return f.read()
+
+    def test_a_qchem_6_log_is_given_to_arkane_with_the_hessian_block_it_reads(self):
+        """The geometry and the force constants are read from a copy of the log with the Hessian below
+        ``Hessian of the SCF Energy``, and the copy holds the Hessian of the log and the log as it was."""
+        content = self.render(self.qchem_freq)
+        self.assertIn(f"geometry = Log('{self.copy_path}')\n", content)
+        self.assertIn(f"frequencies = Log('{self.copy_path}')\n", content)
+        self.assertIn("energy = Log('/path/sp.out')\n", content)
+        with open(self.qchem_freq) as f:
+            original = f.read()
+        with open(self.copy_path) as f:
+            copy = f.read()
+        self.assertTrue(copy.startswith(original.rstrip('\n') + '\n'))
+        self.assertEqual(copy.count('Hessian of the SCF Energy'), 1)
+        lines = copy.splitlines()
+        title = lines.index(' Hessian of the SCF Energy')
+        self.assertEqual(lines[title + 1], ''.join(f'{column:>12d}' for column in range(1, 7)))
+        self.assertEqual(lines[title + 2].split()[0], '1')
+        self.assertEqual(len(lines[title + 2].split()), 7)
+        self.assertEqual(lines[title + 1 + 3 * 22].split(), ['19', '20', '21'])
+        self.assertEqual(len(lines[title + 2 + 3 * 22].split()), 4)
+        reference = QChemParser(self.qchem_freq).parse_cartesian_hessian_lower_triangle()
+        written = QChemParser(self.copy_path).parse_cartesian_hessian_lower_triangle()
+        np.testing.assert_allclose(written, reference, atol=1e-7)
+        self.assertEqual(QChemParser(self.copy_path).parse_geometry(), QChemParser(self.qchem_freq).parse_geometry())
+
+    def test_other_logs_and_species_without_rotors_are_given_to_arkane_as_they_are(self):
+        """A Gaussian log, a log that is not there, a Q-Chem log that has the block, and any log of a species whose
+        rotors are skipped are not copied."""
+        gaussian = os.path.join(ARC_TESTING_PATH, 'rotor_scans', 'sBuOH.out')
+        content = self.render(gaussian)
+        self.assertIn(f"frequencies = Log('{gaussian}')\n", content)
+        self.assertIn(f"geometry = Log('{gaussian}')\n", content)
+        self.assertIn("frequencies = Log('/path/freq.out')\n", self.render('/path/freq.out'))
+        content = self.render(self.qchem_freq, skip_rotors=True)
+        self.assertNotIn('rotors', content)
+        self.assertIn(f"frequencies = Log('{self.qchem_freq}')\n", content)
+        self.assertFalse(os.path.isfile(self.copy_path))
+        qchem_5 = os.path.join(ARC_TESTING_PATH, 'freq', 'C2H6_freq_QChem.out')
+        self.assertEqual(get_arkane_freq_log(path=qchem_5, label='C2H6', directory=self.tmpdir), qchem_5)
+        self.assertFalse(os.path.isfile(os.path.join(self.tmpdir, 'C2H6_freq_hessian.out')))
+        copy = get_arkane_freq_log(path=self.qchem_freq, label='first', directory=self.tmpdir)
+        self.assertEqual(get_arkane_freq_log(path=copy, label='second', directory=self.tmpdir), copy)
+        self.assertFalse(os.path.isfile(os.path.join(self.tmpdir, 'second_freq_hessian.out')))
+
+    def test_a_qchem_log_without_a_hessian_in_the_frame_of_its_geometry_is_not_copied(self):
+        """A log without the printed Hessian, and one with a geometry after the Hessian, are given to Arkane as they
+        are, with a warning, since Arkane would pair the Hessian with another frame"""
+        plain = os.path.join(ARC_TESTING_PATH, 'normal_mode', 'QChem_freq', 'output.out')
+        with self.assertLogs('arc', level='WARNING') as cm:
+            self.assertEqual(get_arkane_freq_log(path=plain, label='plain', directory=self.tmpdir), plain)
+        self.assertIn('VIBMAN_PRINT 4', cm.output[0])
+        with open(self.qchem_freq) as f:
+            lines = f.read().splitlines()
+        last = max(i for i, line in enumerate(lines) if 'Standard Nuclear Orientation' in line)
+        table = lines[last:last + 11]
+        shifted = [line if i < 3 or i > 9 else line.replace(line.split()[2], f'{float(line.split()[2]) + 1.0:.10f}')
+                   for i, line in enumerate(table)]
+        later = os.path.join(self.tmpdir, 'later_geometry.out')
+        with open(later, 'w') as f:
+            f.write('\n'.join(lines + [''] + shifted) + '\n')
+        with self.assertLogs('arc', level='WARNING'):
+            self.assertEqual(get_arkane_freq_log(path=later, label='later', directory=self.tmpdir), later)
+        self.assertFalse(os.path.isfile(os.path.join(self.tmpdir, 'later_freq_hessian.out')))
 
 
 class TestCheckArkaneCorrections(unittest.TestCase):

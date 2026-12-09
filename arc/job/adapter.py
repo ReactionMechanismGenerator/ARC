@@ -775,6 +775,16 @@ class JobAdapter(ABC):
             self.job_status[1]['keywords'].append('max_total_job_memory')  # Useful info when troubleshooting.
         else:
             total_submit_script_memory_mib = submit_script_memory_mib(self.job_memory_gb)
+        self.set_submit_script_memory(total_submit_script_memory_mib)
+        self.set_input_file_memory()
+
+    def set_submit_script_memory(self, total_submit_script_memory_mib: int) -> None:
+        """
+        Set the memory of the submit script from a total memory in MiB, in the form the cluster software requests.
+
+        Args:
+            total_submit_script_memory_mib (int): The total memory in MiB.
+        """
         self.submit_script_memory_mib = total_submit_script_memory_mib
         # Determine amount of memory in submit script based on cluster job scheduling system.
         cluster_software = servers[self.server].get('cluster_soft').lower() if self.server is not None else None
@@ -790,7 +800,6 @@ class JobAdapter(ABC):
             # In Slurm, "#SBATCH --mem-per-cpu=2000" is a per-core request, so
             # we divide ARC's total MiB budget across the requested cores.
             self.submit_script_memory = math.ceil(total_submit_script_memory_mib / self.cpu_cores)
-        self.set_input_file_memory()
 
     def as_dict(self) -> dict:
         """

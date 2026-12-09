@@ -2,7 +2,7 @@
 # encoding: utf-8
 
 """
-Unit tests for Cartesian-Hessian parsing in the Gaussian and Orca ESS adapters
+Unit tests for Cartesian-Hessian parsing in the Gaussian, Orca and Q-Chem ESS adapters
 (``parse_cartesian_hessian_lower_triangle`` and its frame-matched geometry
 partner ``parse_cartesian_hessian_geometry``).
 
@@ -30,6 +30,7 @@ from arc.constants import E_h, a0, amu, c
 from arc.parser.adapters.gaussian import GaussianParser
 from arc.parser.parser import _get_lines_from_file
 from arc.parser.adapters.orca import OrcaParser
+from arc.parser.adapters.qchem import QChemParser
 from arc.species.converter import get_element_mass_from_xyz, xyz_from_data
 
 ARC_TESTING_PATH = os.path.join(ARC_PATH, 'arc', 'testing')
@@ -325,6 +326,134 @@ class TestGaussianCartesianHessian(unittest.TestCase):
         reported = np.sort(np.array(parser.parse_frequencies()))
         wrong_frame = vibrational_frequencies_cm1(triangle, parser.parse_geometry(), len(reported))
         self.assertGreater(np.abs(wrong_frame - reported).max(), 50.0)
+
+
+class TestQChemCartesianHessian(unittest.TestCase):
+    """The Q-Chem 6.1 Hessian, which is printed only as the mass-weighted matrix of a job with ``VIBMAN_PRINT 4``."""
+
+    path = os.path.join(ARC_TESTING_PATH, 'freq', 'QChem_hessian', 'freq_v4.out')
+    hess_path = os.path.join(ARC_TESTING_PATH, 'freq', 'QChem_hessian', 'HESS')
+
+    def setUp(self):
+        """Make a scratch directory for the doctored copies of the log."""
+        self.tmpdir = tempfile.mkdtemp(prefix='arc_test_qchem_hessian_')
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+
+    def write_copy(self, lines: list[str]) -> str:
+        """Write lines to a log in the scratch directory and return its path."""
+        path = os.path.join(self.tmpdir, 'output.out')
+        with open(path, 'w') as f:
+            f.write('\n'.join(lines) + '\n')
+        return path
+
+    def test_the_hessian_is_the_one_q_chem_wrote_to_scratch(self):
+        """The triangle is the packed ``HESS`` file of the same job, in hartree/bohr^2, to the six decimals that the
+        mass-weighted matrix is printed with, un-mass-weighted with the masses of the log"""
+        triangle = QChemParser(self.path).parse_cartesian_hessian_lower_triangle()
+        with open(self.hess_path) as f:
+            reference = [float(value) for line in f.read().splitlines()[2:] if not line.startswith('$')
+                         for value in line.split()]
+        self.assertEqual(len(triangle), 21 * 22 // 2)
+        np.testing.assert_allclose(triangle, reference, atol=2e-5)
+
+    def test_the_hessian_reproduces_the_reported_frequencies(self):
+        """Mass-weighting the triangle against its geometry, with translation and rotation projected out,
+        reproduces the frequencies of the log, the two imaginary modes included"""
+        parser = QChemParser(self.path)
+        triangle = parser.parse_cartesian_hessian_lower_triangle()
+        xyz, _ = parser.parse_cartesian_hessian_geometry()
+        reported = np.sort(parser.parse_frequencies())
+        self.assertEqual(len(reported), 15)
+        self.assertLess(reported[0], -1000.0)
+        reconstructed = vibrational_frequencies_cm1(triangle, xyz, len(reported))
+        self.assertLess(np.abs(reconstructed - reported).max(), 0.2)
+
+    def test_the_geometry_is_in_the_frame_of_the_hessian(self):
+        """The geometry is the standard nuclear orientation, in which the rigid-body directions are null modes of the
+        Hessian, and not the input orientation, in which they are not"""
+        parser = QChemParser(self.path)
+        triangle = parser.parse_cartesian_hessian_lower_triangle()
+        xyz, frame = parser.parse_cartesian_hessian_geometry()
+        self.assertEqual(frame, 'qchem_standard_nuclear_orientation')
+        self.assertEqual(xyz, parser.parse_geometry())
+        self.assertLess(np.abs(rigid_body_frequencies_cm1(triangle, xyz)).max(), 25.0)
+        lines = _get_lines_from_file(self.path)
+        start = lines.index('$molecule\n') + 2
+        rows = [line.split() for line in lines[start:start + 7]]
+        input_orientation = xyz_from_data(coords=np.array([[float(value) for value in row[1:]] for row in rows]),
+                                          symbols=[row[0] for row in rows])
+        self.assertGreater(np.abs(rigid_body_frequencies_cm1(triangle, input_orientation)).max(), 60.0)
+
+    def test_the_geometry_is_anchored_to_the_hessian_block(self):
+        """A table after the Hessian, as the output of a later job holds, is not the frame of the Hessian"""
+        lines = [line.rstrip('\n') for line in _get_lines_from_file(self.path)]
+        last = max(i for i, line in enumerate(lines) if 'Standard Nuclear Orientation' in line)
+        table = lines[last:last + 11]
+        shifted = [line if i < 3 or i > 9 else line.replace(line.split()[2], f'{float(line.split()[2]) + 1.0:.10f}')
+                   for i, line in enumerate(table)]
+        path = self.write_copy(lines + [''] + shifted)
+        parser = QChemParser(path)
+        xyz, _ = parser.parse_cartesian_hessian_geometry()
+        self.assertEqual(xyz, QChemParser(self.path).parse_geometry())
+        self.assertNotEqual(parser.parse_geometry(), xyz)
+        self.assertEqual(parser.parse_cartesian_hessian_lower_triangle(),
+                         QChemParser(self.path).parse_cartesian_hessian_lower_triangle())
+
+    def test_an_output_without_a_complete_hessian_gives_none(self):
+        """An output without the printed matrix, with a truncated one, or without the masses is not parsed"""
+        plain = os.path.join(ARC_TESTING_PATH, 'normal_mode', 'QChem_freq', 'output.out')
+        self.assertIsNone(QChemParser(plain).parse_cartesian_hessian_lower_triangle())
+        self.assertEqual(QChemParser(plain).parse_cartesian_hessian_geometry(), (None, None))
+        lines = [line.rstrip('\n') for line in _get_lines_from_file(self.path)]
+        title = next(i for i, line in enumerate(lines) if line.strip() == 'Mass-Weighted Hessian Matrix:')
+        cases = {'a truncated matrix': lines[:title + 30],
+                 'a matrix cut inside a page': lines[:title + 2 + 21 * 2 + 5],
+                 'no masses': [line for line in lines if 'Has Mass' not in line],
+                 'masses of other elements': [line.replace('Element O', 'Element N') for line in lines],
+                 'a non-numeric row': lines[:title + 5] + ['  not a row'] + lines[title + 6:]}
+        for name, doctored in cases.items():
+            with self.subTest(name=name):
+                parser = QChemParser(self.write_copy(doctored))
+                self.assertIsNone(parser.parse_cartesian_hessian_lower_triangle())
+                self.assertEqual(parser.parse_cartesian_hessian_geometry(), (None, None))
+
+    def test_the_hessian_of_the_projected_matrix_is_not_read(self):
+        """The ``Projected Mass-Weighted Hessian Matrix`` of the same output is not the Hessian"""
+        lines = [line.rstrip('\n') for line in _get_lines_from_file(self.path)]
+        title = next(i for i, line in enumerate(lines) if line.strip() == 'Mass-Weighted Hessian Matrix:')
+        lines[title] = ' Something Else:'
+        self.assertIsNone(QChemParser(self.write_copy(lines)).parse_cartesian_hessian_lower_triangle())
+
+    def test_the_hessian_of_a_q_chem_5_output_reproduces_the_reported_frequencies(self):
+        """The Hessian that Q-Chem 5 prints below ``Hessian of the SCF Energy`` is read in the frame of the last
+        standard nuclear orientation, and reproduces the frequencies of the log"""
+        for name in ('C2H6_freq_QChem.out', 'NO3_freq_QChem_fails_on_cclib.out'):
+            with self.subTest(name=name):
+                parser = QChemParser(os.path.join(ARC_TESTING_PATH, 'freq', name))
+                triangle = parser.parse_cartesian_hessian_lower_triangle()
+                xyz, frame = parser.parse_cartesian_hessian_geometry()
+                self.assertEqual(frame, 'qchem_standard_nuclear_orientation')
+                reported = np.sort(parser.parse_frequencies())
+                reconstructed = vibrational_frequencies_cm1(triangle, xyz, len(reported))
+                self.assertLess(np.abs(reconstructed - reported).max(), 0.05)
+
+    def test_the_hessian_block_of_q_chem_5_is_read_with_its_labels(self):
+        """A Hessian printed below ``Hessian of the SCF Energy``, in pages of six columns that are labeled with the
+        column and row indices, is read, and is taken over a mass-weighted matrix that comes before it"""
+        reference = QChemParser(self.path).parse_cartesian_hessian_lower_triangle()
+        full = _unpack(reference)
+        lines = [line.rstrip('\n') for line in _get_lines_from_file(self.path)]
+        block = [' Hessian of the SCF Energy']
+        for first in range(0, 21, 6):
+            columns = range(first, min(first + 6, 21))
+            block.append(''.join(f'{column + 1:>12d}' for column in columns))
+            block.extend(f'{row + 1:>5d}' + ''.join(f'{full[row, column]:>12.7f}' for column in columns)
+                         for row in range(21))
+        parser = QChemParser(self.write_copy(lines + [''] + block))
+        np.testing.assert_allclose(parser.parse_cartesian_hessian_lower_triangle(), reference, atol=1e-7)
+        self.assertEqual(parser.parse_cartesian_hessian_geometry()[1], 'qchem_standard_nuclear_orientation')
+        self.assertIsNone(QChemParser(self.write_copy(lines + [''] + block[:-3]))
+                          .parse_cartesian_hessian_lower_triangle())
 
 
 class TestOrcaCartesianHessian(unittest.TestCase):

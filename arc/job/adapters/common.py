@@ -697,7 +697,7 @@ def check_argument_consistency(obj: JobAdapter):
     Args:
         obj (JobAdapter): The specific (not abstract) job adapter object instance.
     """
-    if obj.job_type == 'irc' and obj.job_adapter in ['molpro']:
+    if obj.job_type == 'irc' and obj.job_adapter == 'molpro':
         raise NotImplementedError(f'IRC is not implemented for the {obj.job_adapter} job adapter.')
     if obj.job_type == 'irc' and (obj.irc_direction is None or obj.irc_direction not in ['forward', 'reverse']):
         raise ValueError(f'Missing the irc_direction argument for job type irc. '
@@ -706,6 +706,9 @@ def check_argument_consistency(obj: JobAdapter):
         for species in obj.species:
             if any(rotor_dict['directed_scan_type'] == 'ess' for rotor_dict in species.rotors_dict.values()):
                 raise NotImplementedError(f'The {obj.job_adapter} job adapter does not support ESS scans.')
+    if obj.job_type == 'scan' and obj.job_adapter == 'qchem' and any(species.is_ts for species in obj.species):
+        raise NotImplementedError(f'The {obj.job_adapter} job adapter does not scan a transition state: its '
+                                  f'pes_scan job minimizes the energy at every scan point under constraints.')
     if obj.job_type == 'scan' and (obj.scan_res <= 0 or obj.scan_res > 20 or divmod(360, obj.scan_res)[1]):
         raise ValueError(f'Got an illegal rotor scan resolution of {obj.scan_res} degrees. It must be a '
                          f'positive value no coarser than 20 degrees that divides 360 evenly '

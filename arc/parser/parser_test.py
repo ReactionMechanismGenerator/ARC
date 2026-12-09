@@ -19,11 +19,41 @@ from ase.data import atomic_masses, atomic_numbers
 from arc.common import ARC_TESTING_PATH, almost_equal_coords, get_element_mass, read_yaml_file
 from arc.constants import E_h_kJmol
 from arc.parser.adapters.gaussian import GaussianParser, parse_ic_info, parse_ic_values
+from arc.parser.adapters.qchem import QChemParser
 from arc.parser.adapters.orca import OrcaParser, SPIN_SYMMETRY_BREAKING_S_SQUARED
+from arc.job.trsh.scan import scan_quality_check
 from arc.parser.factory import ess_factory
 from arc.species import ARCSpecies
+from arc.species.species import determine_rotor_symmetry
 from arc.species.converter import str_to_xyz, xyz_to_str
 from arc.species.vectors import calculate_distance
+
+
+def qchem_irc_truncations(path: str) -> dict[str, list[str]]:
+    """
+    Cut a real Q-Chem IRC output (two jobs, ``freq`` and ``rpath``) where a node fault, a kill or a crash could have
+    cut it.
+
+    Args:
+        path (str): The path to the complete output.
+
+    Returns:
+        dict[str, list[str]]: The lines of each truncation, by where it ends.
+    """
+    with open(path) as f:
+        lines = f.readlines()
+    second_job = next(i for i, line in enumerate(lines) if line.startswith('Running Job 2 of 2'))
+    starts = [i for i, line in enumerate(lines) if 'Starting direction for rxn path' in line]
+    forward = next(i for i, line in enumerate(lines) if 'FORWARD RXN PATH' in line)
+    backward = next(i for i, line in enumerate(lines) if 'BACKWARD RXN PATH' in line)
+    return {'after the first job': lines[:second_job],
+            'at the start of the second job': lines[:second_job + 2],
+            'in the first direction': lines[:starts[0] + 400],
+            'in the second direction': lines[:starts[1] + 400],
+            'before the final printout': lines[:forward - 1],
+            'in the first block of the final printout': lines[:forward + 20],
+            'in the second block of the final printout': lines[:backward + 20],
+            'before the closing banner': lines[:-8]}
 
 
 class TestParser(unittest.TestCase):
@@ -313,6 +343,154 @@ class TestParser(unittest.TestCase):
         stored_norm = np.linalg.norm(stored_normal_mode_0)
         np.testing.assert_allclose(normal_modes_disp[0], stored_normal_mode_0 / stored_norm, atol=1e-10)
 
+    def test_parse_qchem_normal_mode_displacement(self):
+        """Test parsing the frequencies and the normal mode displacements of a Q-Chem 6.1 freq job (20 atoms)"""
+        path = os.path.join(ARC_TESTING_PATH, 'normal_mode', 'QChem_freq', 'output.out')
+        freqs, normal_modes_disp = parser.parse_normal_mode_displacement(log_file_path=path)
+        self.assertEqual(freqs.shape, (54,))
+        self.assertEqual(normal_modes_disp.shape, (54, 20, 3))
+        np.testing.assert_allclose(freqs[:6], [-130.72, -98.07, 61.57, 99.45, 150.74, 170.44], atol=1e-6)
+        np.testing.assert_allclose(freqs[-3:], [3025.67, 3027.44, 3742.15], atol=1e-6)
+        self.assertEqual(int(np.sum(freqs < 0)), 2)
+        np.testing.assert_allclose(parser.parse_frequencies(log_file_path=path), freqs, atol=1e-6)
+        np.testing.assert_allclose(normal_modes_disp[0][4], [0.114, -0.526, -0.138], atol=1e-6)
+        np.testing.assert_allclose(normal_modes_disp[1][7], [-0.327, -0.121, -0.039], atol=1e-6)
+        np.testing.assert_allclose(normal_modes_disp[2][19], [0.350, 0.010, -0.495], atol=1e-6)
+        np.testing.assert_allclose(normal_modes_disp[3][0], [-0.064, 0.237, 0.177], atol=1e-6)
+        np.testing.assert_allclose(np.sum(normal_modes_disp ** 2, axis=(1, 2)), np.ones(54), atol=5e-3)
+
+        path = os.path.join(ARC_TESTING_PATH, 'freq', 'C2H6_freq_QChem.out')
+        freqs, normal_modes_disp = parser.parse_normal_mode_displacement(log_file_path=path)
+        self.assertEqual(freqs.shape, (18,))
+        self.assertEqual(normal_modes_disp.shape, (18, 8, 3))
+        np.testing.assert_allclose(freqs[:3], [352.37, 847.01, 861.68], atol=1e-6)
+        np.testing.assert_allclose(normal_modes_disp[0][2], [0.0, 0.396, 0.0], atol=1e-6)
+
+    def test_parse_geometry_of_a_qchem_output_is_the_last_orientation(self):
+        """Test that the geometry of a Q-Chem output with many orientation tables is the last one: the frequency
+        job's, in the frame of its normal modes, in an output of two jobs, and the final geometry of an
+        optimization"""
+        path = os.path.join(ARC_TESTING_PATH, 'xyz', 'qchem_output.out')
+        with open(path) as f:
+            lines = f.read().splitlines()
+        last = max(i for i, line in enumerate(lines) if 'Standard Nuclear Orientation' in line)
+        self.assertGreater(last, next(i for i, line in enumerate(lines) if line.startswith('Running Job 2 of 2')))
+        xyz = parser.parse_geometry(log_file_path=path)
+        expected = [[float(value) for value in lines[i].split()[2:5]] for i in range(last + 3, last + 9)]
+        np.testing.assert_allclose(xyz['coords'], expected, atol=1e-8)
+        ts_path = os.path.join(ARC_TESTING_PATH, 'trsh', 'qchem', 'ts_converged.out')
+        with open(ts_path) as f:
+            lines = f.read().splitlines()
+        last = max(i for i, line in enumerate(lines) if 'Standard Nuclear Orientation' in line)
+        self.assertGreater(last, next(i for i, line in enumerate(lines) if 'TRANSITION STATE CONVERGED' in line))
+        xyz = parser.parse_geometry(log_file_path=ts_path)
+        np.testing.assert_allclose(xyz['coords'][0], [float(value) for value in lines[last + 3].split()[2:5]],
+                                   atol=1e-8)
+
+    def test_a_truncated_last_qchem_orientation_table_falls_back_to_the_previous_complete_one(self):
+        """Test that an orientation table that is cut off before its closing dashed line is not parsed, and that the
+        last complete table is, as the geometry of a Gaussian output that is cut off inside its last table is"""
+        path = os.path.join(ARC_TESTING_PATH, 'N2H4_opt_QChem.out')
+        with open(path) as f:
+            lines = f.read().splitlines()
+        tables = [i for i, line in enumerate(lines) if 'Standard Nuclear Orientation' in line]
+        full = parser.parse_geometry(log_file_path=path)
+        self.assertEqual(len(full['symbols']), 6)
+        tmp = tempfile.mkdtemp(prefix='arc_test_qchem_geometry_')
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        previous = list()
+        for cut_rows in (0, 2, 5, 6):
+            truncated_path = os.path.join(tmp, f'truncated_{cut_rows}.out')
+            with open(truncated_path, 'w') as f:
+                f.write('\n'.join(lines[:tables[-1] + 3 + cut_rows]) + '\n')
+            xyz = parser.parse_geometry(log_file_path=truncated_path)
+            previous.append(xyz)
+            self.assertEqual(len(xyz['symbols']), 6)
+        with open(os.path.join(tmp, 'before_last.out'), 'w') as f:
+            f.write('\n'.join(lines[:tables[-1]]) + '\n')
+        expected = parser.parse_geometry(log_file_path=os.path.join(tmp, 'before_last.out'))
+        for xyz in previous:
+            self.assertEqual(xyz, expected)
+        self.assertNotEqual(expected, full)
+
+    def test_the_qchem_rpath_output_gives_the_path_that_q_chem_labels_with_the_direction_of_the_job(self):
+        """Test that the trajectory of a Q-Chem reaction path job is, from the transition state outward, the path
+        that the final printout labels FORWARD if the job has RPATH_DIRECTION -1 (irc_m1) and BACKWARD if it has
+        RPATH_DIRECTION 1 (irc_p1), and that the geometry is its last point"""
+        rpath = os.path.join(ARC_TESTING_PATH, 'irc', 'QChem_rpath')
+        freq = parser.parse_geometry(log_file_path=os.path.join(ARC_TESTING_PATH, 'freq', 'QChem_hessian',
+                                                                'freq_v4.out'))
+        for name, n_points in (('irc_p1.out', 7), ('irc_m1.out', 12)):
+            with self.subTest(name=name):
+                path = os.path.join(rpath, name)
+                traj = parser.parse_irc_traj(log_file_path=path)
+                self.assertEqual(len(traj), n_points)
+                self.assertEqual(traj[0]['symbols'], freq['symbols'])
+                np.testing.assert_allclose(traj[0]['coords'], freq['coords'], atol=1e-5)
+                self.assertEqual(parser.parse_geometry(log_file_path=path), traj[-1])
+        forward = parser.parse_irc_traj(log_file_path=os.path.join(rpath, 'irc_m1.out'))
+        backward = parser.parse_irc_traj(log_file_path=os.path.join(rpath, 'irc_p1.out'))
+        self.assertGreater(calculate_distance(forward[-1], [0, 4], index=0), 1.9)
+        self.assertLess(calculate_distance(forward[-1], [4, 5], index=0), 1.0)
+        self.assertLess(calculate_distance(backward[-1], [0, 4], index=0), 1.2)
+        self.assertGreater(calculate_distance(backward[-1], [4, 5], index=0), 1.6)
+
+    def test_a_qchem_rpath_output_without_its_final_printout_gives_no_trajectory_and_no_geometry(self):
+        """Test that a truncation of a real Q-Chem reaction path output that holds the echoed input of the rpath job
+        but not both complete blocks of the final printout gives no trajectory, and raises ValueError for the
+        geometry instead of returning an orientation table of the frequency job or the echoed input"""
+        tmp = tempfile.mkdtemp(prefix='arc_test_qchem_rpath_')
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        truncations = qchem_irc_truncations(os.path.join(ARC_TESTING_PATH, 'irc', 'QChem_rpath', 'irc_m1.out'))
+        for name in ('in the first direction', 'in the second direction', 'before the final printout',
+                     'in the first block of the final printout', 'in the second block of the final printout'):
+            cut = truncations[name]
+            with self.subTest(name=name):
+                path = os.path.join(tmp, 'output.out')
+                with open(path, 'w') as f:
+                    f.write(''.join(cut))
+                self.assertIsNone(parser.parse_irc_traj(log_file_path=path))
+                with self.assertRaisesRegex(ValueError, 'does not hold the complete final printout'):
+                    parser.parse_geometry(log_file_path=path)
+
+    def test_the_output_of_a_qchem_frequency_job_with_the_hessian_printout_is_parsed_as_before(self):
+        """Test that the frequencies, the normal modes and the geometry of a job with VIBMAN_PRINT 4, which also
+        prints the matrices of the Hessian, are those of the job"""
+        path = os.path.join(ARC_TESTING_PATH, 'freq', 'QChem_hessian', 'freq_v4.out')
+        freqs, modes = parser.parse_normal_mode_displacement(log_file_path=path)
+        self.assertEqual(len(freqs), 15)
+        self.assertAlmostEqual(freqs[0], -1046.30, places=2)
+        self.assertEqual(modes.shape, (15, 7, 3))
+        np.testing.assert_allclose(parser.parse_frequencies(log_file_path=path), freqs)
+        self.assertEqual(parser.parse_geometry(log_file_path=path)['symbols'], ('C', 'H', 'H', 'H', 'H', 'O', 'H'))
+
+    def test_the_qchem_normal_modes_are_in_the_frame_of_the_parsed_geometry(self):
+        """Test that the displacements of Q-Chem modes have no net translation and no net rotation in the frame of
+        the geometry that is parsed from the same output, within the three decimals that the log file prints"""
+        for path in (os.path.join(ARC_TESTING_PATH, 'freq', 'C2H6_freq_QChem.out'),
+                     os.path.join(ARC_TESTING_PATH, 'normal_mode', 'QChem_freq', 'output.out')):
+            freqs, normal_modes_disp = parser.parse_normal_mode_displacement(log_file_path=path)
+            xyz = parser.parse_geometry(log_file_path=path)
+            masses = np.array([get_element_mass(symbol)[0] for symbol in xyz['symbols']], np.float64)
+            coords = np.array(xyz['coords'], np.float64)
+            coords -= np.sum(masses[:, None] * coords, axis=0) / np.sum(masses)
+            for mode in normal_modes_disp:
+                self.assertLess(np.linalg.norm(np.sum(masses[:, None] * mode, axis=0)), 0.05)
+                angular_momentum = np.sum(masses[:, None] * np.cross(coords, mode), axis=0)
+                self.assertLess(np.linalg.norm(angular_momentum), 0.05 * np.linalg.norm(coords))
+
+    def test_parse_qchem_normal_mode_displacement_of_a_log_that_stops_inside_a_block(self):
+        """Test that a Q-Chem log file that stops before the displacements of the first block yields no modes"""
+        with open(os.path.join(ARC_TESTING_PATH, 'normal_mode', 'QChem_freq', 'output.out')) as f:
+            lines = f.read().splitlines()
+        cut = next(i for i, line in enumerate(lines) if line.strip().startswith('Frequency:'))
+        tmp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp_dir, ignore_errors=True)
+        truncated = os.path.join(tmp_dir, 'truncated.out')
+        with open(truncated, 'w') as f:
+            f.write('\n'.join(lines[:cut + 3]) + '\n')
+        self.assertEqual(parser.parse_normal_mode_displacement(log_file_path=truncated), (None, None))
+
     def test_parse_normal_mode_displacement_normalizes_yaml_modes_to_a_unit_norm(self):
         """Test that YAML normal modes are rescaled to a unit norm without being rotated."""
         path = os.path.join(ARC_TESTING_PATH, 'freq', 'output.yml')
@@ -481,6 +659,8 @@ class TestParser(unittest.TestCase):
                               os.path.join(ARC_TESTING_PATH, 'freq', 'output.yml'),
                               os.path.join(ARC_TESTING_PATH, 'freq', 'orca_neg_freq_ts.out'),
                               os.path.join(ARC_TESTING_PATH, 'freq', 'orca_example_freq.log'),
+                              os.path.join(ARC_TESTING_PATH, 'freq', 'C2H6_freq_QChem.out'),
+                              os.path.join(ARC_TESTING_PATH, 'normal_mode', 'QChem_freq', 'output.out'),
                               os.path.join(ARC_TESTING_PATH, 'normal_mode', 'TS_0', 'output.out')]:
             expected_freqs, expected_disp = parser.parse_normal_mode_displacement(log_file_path=log_file_path)
             parsed_modes = parser.get_normal_mode_displacement(log_file_path=log_file_path, label='TS')
@@ -490,7 +670,7 @@ class TestParser(unittest.TestCase):
 
     def test_get_normal_mode_displacement_returns_none_when_no_modes_are_reported(self):
         """Test that an output file yielding no normal mode displacements returns None, not the (None, None) sentinel."""
-        for file_name in ['orca6_example.out', 'CH2O_freq_molpro.out', 'C2H6_freq_QChem.out',
+        for file_name in ['orca6_example.out', 'CH2O_freq_molpro.out',
                           'CH2O_freq_terachem.dat',
                           'yml_no_freqs.yml']:
             log_file_path = os.path.join(ARC_TESTING_PATH, 'freq', file_name)
@@ -688,9 +868,9 @@ H       1.32677989   -0.80557411    0.33156013"""
         self.assertEqual(len(spc3.mol.atoms), 24)
         self.assertTrue('S      -0.42046822   -0.39099498    0.02453521' in xyz4_str)
         self.assertTrue('N      -1.99742564    0.38106573    0.09139807' in xyz5_str)
-        self.assertTrue('N       1.13406770    0.07087178   -0.11610755' in xyz6_str)
-        self.assertTrue('N      -0.17880580   -0.36436674   -0.02707612' in xyz6_str)
-        self.assertTrue('N      -1.16415052    0.33378302    0.04896778' in xyz6_str)
+        self.assertIn('N       1.10731991    0.09882718   -0.12121550', xyz6_str)
+        self.assertIn('N      -0.18056945   -0.41185713    0.06201488', xyz6_str)
+        self.assertIn('N      -1.17538406    0.34366165    0.03265021', xyz6_str)
         self.assertEqual(len(xyz7['symbols']), 34)
         self.assertEqual(len(xyz8['symbols']), 4)
         expected_xyz_9 = """N      -0.67665958    0.74524340   -0.41319355
@@ -1445,6 +1625,162 @@ H      -1.69381305    0.40788834    0.90078104"""
         self.assertAlmostEqual(max(energies_5), 204.8064, places=3)
         self.assertAlmostEqual(angles_5[0], 0.0, places=10)
         self.assertAlmostEqual(angles_5[-1], 360.0, places=6)
+
+    @staticmethod
+    def rewrite_qchem_scan(path: str, drop_values: tuple = (), grid: str | None = None,
+                           start_at: float | None = None, relabel: dict | None = None,
+                           shift_energy: dict | None = None) -> list[str]:
+        """
+        Rewrite the lines of a Q-Chem scan output: drop the scan points with the given values, replace the grid of
+        the echoed ``$scan`` line, start from the geometry of the scan point at ``start_at`` degrees by replacing the
+        echoed ``$molecule`` with it, and relabel scan point values.
+        """
+        with open(path) as f:
+            lines = f.read().splitlines()
+        ends = [i for i, line in enumerate(lines) if line.startswith('PES scan, value:')]
+        chunks, previous = list(), min(i for i, line in enumerate(lines) if line.startswith('Z-matrix') or
+                                       'OPTIMIZATION CONVERGED' in line) - 2
+        head = lines[:previous]
+        for end in ends:
+            chunks.append(lines[previous:end + 1])
+            previous = end + 1
+        tail = lines[previous:]
+        kept = list()
+        for chunk in chunks:
+            value = float(chunk[-1].split()[3])
+            if value in drop_values:
+                continue
+            if relabel and value in relabel:
+                chunk = chunk[:-1] + [chunk[-1].replace(f'{value:.4f}', f'{relabel[value]:.4f}')]
+            if shift_energy and value in shift_energy:
+                tokens = chunk[-1].split()
+                energy = float(tokens[5]) + shift_energy[value]
+                chunk = chunk[:-1] + [f'PES scan, value: {value:9.4f} energy: {energy:.10f}']
+            kept.append(chunk)
+        if grid is not None:
+            head = [f'tors 4 1 2 3 {grid}' if line.startswith('tors ') else line for line in head]
+        if start_at is not None:
+            chunk = next(chunk for chunk in chunks if float(chunk[-1].split()[3]) == start_at)
+            block = next(i for i, line in enumerate(chunk) if 'Coordinates (Angstroms)' in line)
+            rows = [line.split() for line in chunk[block + 2:block + 8]]
+            first = next(i for i, line in enumerate(head) if line.strip() == '$molecule')
+            head[first + 2:first + 8] = [f'{row[1]} {row[2]} {row[3]} {row[4]}' for row in rows]
+        return head + [line for chunk in kept for line in chunk] + tail
+
+    def test_parse_1d_scan_energies_qchem(self):
+        """Test the contract of a Q-Chem 1D scan: kJ/mol relative to the minimum, angles as the displacement from the
+        first point, and the full rotation that is closed by its last point"""
+        path = os.path.join(ARC_TESTING_PATH, 'rotor_scans', 'QChem_methanol', 'scan_nosym.out')
+        energies, angles = parser.parse_1d_scan_energies(log_file_path=path)
+        self.assertEqual(angles, [30.0 * i for i in range(13)])
+        self.assertEqual(len(energies), 13)
+        self.assertAlmostEqual(min(energies), 0.0, places=10)
+        self.assertAlmostEqual(energies[0], 0.0, places=10)
+        self.assertAlmostEqual(energies[6], (-115.6290350045 + 115.6311991954) * E_h_kJmol, places=6)
+        self.assertEqual(energies[-1], energies[0])
+        absolute, absolute_angles = parser.parse_1d_scan_energies_hartree(log_file_path=path)
+        self.assertEqual(absolute_angles, angles)
+        self.assertAlmostEqual(absolute[0], -115.6311991954, places=10)
+        self.assertEqual(absolute[-1], absolute[0])
+        coords = parser.parse_1d_scan_coords(log_file_path=path)
+        self.assertEqual(len(coords), 13)
+        self.assertEqual(coords[0]['symbols'], ('C', 'O', 'H', 'H', 'H', 'H'))
+
+    def test_the_qchem_scan_starts_at_the_grid_point_nearest_to_its_starting_geometry(self):
+        """Test that the scan is rotated to start at the grid point nearest to the dihedral of the starting
+        geometry, and that the first point is repeated at the end"""
+        path = os.path.join(ARC_TESTING_PATH, 'rotor_scans', 'QChem_methanol', 'scan_nosym.out')
+        reference, _ = parser.parse_1d_scan_energies_hartree(log_file_path=path)
+        by_value = {30.0 * i - 180.0: reference[i] for i in range(13)}
+        tmp = tempfile.mkdtemp(prefix='arc_test_qchem_scan_')
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        scan_path = os.path.join(tmp, 'scan.out')
+        with open(scan_path, 'w') as f:
+            f.write('\n'.join(self.rewrite_qchem_scan(path, start_at=-90.0)) + '\n')
+        absolute, angles = parser.parse_1d_scan_energies_hartree(log_file_path=scan_path)
+        self.assertEqual(angles, [30.0 * i for i in range(13)])
+        expected_values = [-90.0 + 30.0 * i for i in range(12)]
+        expected_values = [value - 360.0 if value > 150.0 else value for value in expected_values]
+        self.assertEqual(absolute, [by_value[value] for value in expected_values] + [by_value[-90.0]])
+        energies, _ = parser.parse_1d_scan_energies(log_file_path=scan_path)
+        self.assertAlmostEqual(energies[0], (by_value[-90.0] - min(reference)) * E_h_kJmol, places=6)
+        coords = parser.parse_1d_scan_coords(log_file_path=scan_path)
+        self.assertEqual(len(coords), len(energies))
+        self.assertEqual(coords[0], coords[-1])
+        scan = QChemParser(scan_path)._read_scan_points()
+        for dihedral, nearest in ((-80.0, -90.0), (-76.0, -90.0), (-74.0, -60.0), (179.0, 180.0 - 360.0),
+                                  (-179.0, -180.0), (175.0, -180.0)):
+            with self.subTest(dihedral=dihedral):
+                with unittest.mock.patch.object(QChemParser, '_read_scan_points',
+                                                return_value={**scan, 'd0': dihedral}):
+                    absolute, _ = parser.parse_1d_scan_energies_hartree(log_file_path=scan_path)
+                self.assertEqual(absolute[0], by_value[nearest if nearest >= -180.0 else nearest + 360.0])
+                self.assertEqual(absolute[0], absolute[-1])
+
+    def test_the_energies_of_the_qchem_scan_ends_are_a_computed_pair(self):
+        """Test that the energies of the two ends of the grid, which are separate computations of one dihedral, are
+        returned as they are and are what the start and end consistency check of a scan reads, so that a pair that
+        disagrees invalidates the rotor, as the first and last point of a Gaussian scan do"""
+        path = os.path.join(ARC_TESTING_PATH, 'rotor_scans', 'QChem_methanol', 'scan_nosym.out')
+        first, last = parser.parse_1d_scan_end_energies(log_file_path=path)
+        self.assertAlmostEqual(first, 0.0, places=10)
+        self.assertAlmostEqual(last, (-115.6311952164 + 115.6311991954) * E_h_kJmol, places=6)
+        energies, _ = parser.parse_1d_scan_energies(log_file_path=path)
+        reason = scan_quality_check(label='CH3OH', pivots=[1, 2], energies=energies, log_file=path)[1]
+        self.assertNotIn('initial and final', reason)
+        tmp = tempfile.mkdtemp(prefix='arc_test_qchem_scan_')
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        scan_path = os.path.join(tmp, 'scan.out')
+        for start_at in (-180.0, -90.0, 60.0):
+            with self.subTest(start_at=start_at):
+                with open(scan_path, 'w') as f:
+                    f.write('\n'.join(self.rewrite_qchem_scan(path, start_at=start_at, shift_energy={180.0: 0.003}))
+                            + '\n')
+                first, last = parser.parse_1d_scan_end_energies(log_file_path=scan_path)
+                self.assertAlmostEqual(last - first, 0.003 * E_h_kJmol + (-115.6311952164 + 115.6311991954) * E_h_kJmol,
+                                       places=6)
+                energies, _ = parser.parse_1d_scan_energies(log_file_path=scan_path)
+                self.assertEqual(energies[0], energies[-1])
+                invalidate, reason, _, actions = scan_quality_check(label='CH3OH', pivots=[1, 2], energies=energies,
+                                                                    log_file=scan_path)
+                self.assertTrue(invalidate)
+                self.assertIn('initial and final points are inconsistent', reason)
+                self.assertEqual(actions, {'inc_res': None, 'freeze': 'all'})
+
+    def test_an_incomplete_or_mislabeled_qchem_scan_is_not_parsed(self):
+        """Test that a scan that stopped at its second point (the symmetric molecule without SYM_IGNORE), a scan
+        that lacks a point, and a scan whose point is not at the value it reports, return None and not a short list"""
+        scans = os.path.join(ARC_TESTING_PATH, 'rotor_scans', 'QChem_methanol')
+        path = os.path.join(scans, 'scan_sym.out')
+        self.assertEqual(parser.parse_1d_scan_energies(log_file_path=path), (None, None))
+        self.assertEqual(parser.parse_1d_scan_energies_hartree(log_file_path=path), (None, None))
+        self.assertIsNone(parser.parse_1d_scan_coords(log_file_path=path))
+        tmp = tempfile.mkdtemp(prefix='arc_test_qchem_scan_')
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        scan_path = os.path.join(tmp, 'scan.out')
+        path = os.path.join(scans, 'scan_nosym.out')
+        for name, kwargs in (('a lacking point', {'drop_values': (60.0,)}),
+                             ('a mislabeled point', {'relabel': {-150.0: -120.0}}),
+                             ('a mislabeled point of the wrong turn', {'relabel': {60.0: -60.0}})):
+            with self.subTest(name=name):
+                with open(scan_path, 'w') as f:
+                    f.write('\n'.join(self.rewrite_qchem_scan(path, **kwargs)) + '\n')
+                self.assertEqual(parser.parse_1d_scan_energies(log_file_path=scan_path), (None, None))
+                self.assertIsNone(parser.parse_1d_scan_coords(log_file_path=scan_path))
+
+    def test_the_qchem_scan_of_the_symmetric_methyl_rotor(self):
+        """Test that the rotor analysis of the scan is the one of a three-fold symmetric methyl rotor with a barrier
+        of 1.36 kcal/mol, whose first point is the lowest one, so that it does not ask for another conformer"""
+        path = os.path.join(ARC_TESTING_PATH, 'rotor_scans', 'QChem_methanol', 'scan_nosym.out')
+        energies, _ = parser.parse_1d_scan_energies(log_file_path=path)
+        symmetry, barrier = determine_rotor_symmetry(label='CH3OH', pivots=[1, 2], rotor_path=path)[:2]
+        self.assertEqual(symmetry, 3)
+        self.assertAlmostEqual(barrier / 4.184, 1.36, places=2)
+        self.assertEqual(energies.index(min(energies)), 0)
+        invalidate, reason, _, actions = scan_quality_check(label='CH3OH', pivots=[1, 2], energies=energies,
+                                                            log_file=path)
+        self.assertNotIn('change conformer', actions)
+        self.assertNotIn('Another conformer', reason)
 
     def test_parse_1d_scan_energies_gaussian_scan_direction(self):
         """Test that Gaussian 1D scan angles stay monotonic and keep the scan direction"""

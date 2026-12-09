@@ -50,6 +50,21 @@ class TestLevel(unittest.TestCase):
         level_3 = Level(method='B3LYP', basis='6-311g+(d,f)')
         level_3.deduce_software(job_type='irc')
         self.assertEqual(level_3.software, 'gaussian')
+        for kwargs, software_before in ((dict(method='wb97x-d', basis='def2-tzvp'), 'qchem'),
+                                        (dict(method='m06-2x', basis='def2-tzvp'), 'qchem'),
+                                        (dict(method='wb97x-d', basis='def2-tzvp', software='qchem'), 'qchem'),
+                                        (dict(method='b3lyp', basis='6-311g+(d,f)'), 'gaussian')):
+            with self.subTest(kwargs=kwargs):
+                level_irc = Level(**kwargs)
+                self.assertEqual(level_irc.software, software_before)
+                level_irc.deduce_software(job_type='irc')
+                self.assertEqual(level_irc.software, software_before)
+        for software in ('molpro', 'orca'):
+            with self.subTest(software=software):
+                level_irc = Level(method='wb97x-d', basis='def2-tzvp', software=software)
+                self.assertEqual(level_irc.software, software)
+                level_irc.deduce_software(job_type='irc')
+                self.assertEqual(level_irc.software, 'gaussian')
         self.assertEqual(Level(method='DLPNO-CCSD(T)', basis='def2-tzvp').software, 'orca')
         self.assertEqual(Level(method='PM6').software, 'gaussian')
         self.assertEqual(Level(method='HF').software, 'gaussian')

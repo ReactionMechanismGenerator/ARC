@@ -58,29 +58,38 @@ builds a :class:`~arc.job.trsh.base.TrshContext` from its arguments, calls
 ``context.software`` (see `Software name resolution`_), instantiates it with the
 context, and calls its ``troubleshoot()`` method, which runs these steps in order:
 
-1. ``set_default_server_memory()``. If the context names a server whose entry in
-   the ``servers`` setting has no ``memory`` key, the entry is set to 64 GB and a
-   warning is logged. The memory remedies of Molpro and Gaussian read this
-   value.
-2. ``refuse_unfixable_failure()``. A ``DiskSpace`` keyword is refused, and so is
+1. ``warn_default_server_memory()``. If the context names a server whose entry in
+   the ``servers`` setting has no ``memory`` key, a warning is logged that names
+   the server and the 64 GB (``DEFAULT_SERVER_NODE_MEMORY_GB``) that this pass
+   assumes for it. The ``servers`` setting is never changed. The troubleshooter
+   keeps that node memory as ``node_memory_gb`` for the pass, which the memory
+   remedies of Q-Chem and Gaussian and the memory estimate of the Orca remedy read.
+   The Molpro remedy reads the ``memory`` key of the setting itself
+   (``get_declared_max_job_memory_gb``), so it sees that the server defines none.
+2. ``refuse_finished_job()``. A job that finished without an error (the status is
+   ``done`` and there are no keywords), which a check of its results failed, for
+   example the negative frequency check of a stable species, is not resubmitted with
+   a remedy of its ESS, whichever the ESS, and no error is recorded: it sets
+   ``couldnt_trsh`` and the pass ends without ``report_couldnt_trsh()``.
+3. ``refuse_unfixable_failure()``. A ``DiskSpace`` keyword is refused, and so is
    a ``BasisSet`` keyword whose error text contains ``Unrecognized basis set`` or
    ``is not appropriate for the this chemistry``. A refusal appends an error to
    ``output_errors`` and sets ``couldnt_trsh``.
-3. ``refuse()``, a hook for failures specific to the ESS. It returns ``False`` by
+4. ``refuse()``, a hook for failures specific to the ESS. It returns ``False`` by
    default. Gaussian uses it for the failures that
    ``get_gaussian_non_retryable_keyword()`` reports.
-4. ``apply_remedies()``, which runs only if neither refusal fired. It changes the
+5. ``apply_remedies()``, which runs only if no refusal fired. It changes the
    state of the instance and sets ``couldnt_trsh`` when no remedy is left. It may
    raise: the Orca troubleshooter raises ``TrshError`` for a DLPNO method with a
    single-electron species.
-5. ``report_couldnt_trsh()``, which runs if ``couldnt_trsh`` is set, whether by a
-   refusal or by ``apply_remedies()``. It logs an error and appends
+6. ``report_couldnt_trsh()``, which runs if ``couldnt_trsh`` is set, whether by a
+   refusal (but not by ``refuse_finished_job()``) or by ``apply_remedies()``. It logs an error and appends
    ``Error: Could not troubleshoot <job_type> for <label>! ...`` to
    ``output_errors``, naming the methods that were tried. ``trsh_attempt``
    entries of ``ess_trsh_methods`` are counted in the message and left out of the
    list of methods. A refusal therefore produces two ``output_errors`` entries,
    its own message and this report.
-6. ``result()``, which collects the state of the instance into a ``TrshResult``.
+7. ``result()``, which collects the state of the instance into a ``TrshResult``.
 
 ``TrshContext``
 ~~~~~~~~~~~~~~~
@@ -126,19 +135,21 @@ Field                   Meaning
 ``software``            Copied from the context unchanged.
 ``job_type``            Copied from the context unchanged.
 ``fine``                Copied from the context unchanged.
-``trsh_keyword``        The keyword(s) for the next input: a string, or a list of
-                        strings for Gaussian. A Gaussian job refused before
-                        ``apply_remedies()`` returns ``''``.
+``trsh_keyword``        The remedies for the next input: a dictionary holding
+                        ``remedies.as_dict()`` under ``REMEDIES_KEY`` (see
+                        `Remedies`_), or ``''`` if the pass has none.
 ``memory``              The memory for the next job, in GB.
-``shift``               The level shift (used by Molpro).
+``shift``               Always ``''``. The Molpro level shift is part of its
+                        remedies.
 ``cpu_cores``           The number of cpu cores for the next job.
 ``couldnt_trsh``        ``True`` if no remedy was found.
 ======================  ========================================================
 
 The other fields are the attributes of the same name on the troubleshooter
 instance, which start as: ``output_errors`` an empty list, ``remove_checkfile``
-and ``couldnt_trsh`` ``False``, ``trsh_keyword`` and ``shift`` empty strings, and
-``memory`` and ``cpu_cores`` the values of the context.
+and ``couldnt_trsh`` ``False``, and ``memory`` and ``cpu_cores`` the values of the
+context. The instance attribute ``remedies`` starts as ``None`` and holds the
+remedies of the pass, from which ``trsh_keyword`` is built.
 
 The ``ess_trsh_methods`` list
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -164,14 +175,15 @@ the existing troubleshooters do not all follow this form:
 * The Gaussian ladder ends through a comparison in ``apply_remedies()``: if the
   list was not empty on entry and is unchanged after all remedies ran,
   ``all_attempted`` is appended and ``couldnt_trsh`` is set.
-* The Molpro ``Memory`` branch, the Orca ``Memory`` and ``cpu`` branches, and
-  the Gaussian ``remedy_memory`` apply on every pass whether or not their marker
-  is in the list. The Molpro ``Memory`` branch appends ``memory`` each time and
-  never sets ``couldnt_trsh``; the number of passes is bounded by
-  ``max_ess_trsh``.
-* ``remedy_cartesian``, ``remedy_int_accuracy`` and ``remedy_nosymm`` in Gaussian
-  have an ``elif`` that re-adds their keyword and clears ``couldnt_trsh`` when the
-  marker is already in the list (see `Adding a remedy`_).
+* The Orca ``Memory`` and ``cpu`` branches, the Gaussian ``remedy_memory``, the
+  Q-Chem ``Memory`` branch and the Molpro ``Memory`` branch apply on every pass
+  whether or not their marker is in the list. The Q-Chem branch appends ``memory``
+  each time and the Molpro branch appends its stack marker; both set
+  ``couldnt_trsh`` when the memory of a node cannot be raised any further, and
+  otherwise the number of passes is bounded by ``max_ess_trsh``.
+* ``remedy_cartesian`` and ``remedy_nosymm`` in Gaussian have an ``elif``, and
+  ``remedy_int_accuracy`` an ``else``, that re-adds the keyword and clears
+  ``couldnt_trsh`` when the marker is already in the list (see `Adding a remedy`_).
 
 Where the result goes
 ~~~~~~~~~~~~~~~~~~~~~
@@ -181,11 +193,14 @@ Where the result goes
 species when ``remove_checkfile`` is set, and assigns ``ess_trsh_methods`` back to
 the job. Unless ``couldnt_trsh`` is set, it then calls ``Scheduler.run_job``, which
 builds the next job:
-a non-empty ``trsh_keyword`` becomes ``args['trsh'] = {'trsh': trsh_keyword}`` of
-the job, a non-empty ``shift`` becomes ``args['shift']``, ``memory`` becomes ``job_memory_gb``, and
-``cpu_cores`` and ``ess_trsh_methods`` are passed to the adapter constructor. The
-adapter of an ESS is responsible for writing these into its input file or
-submit script.
+a dictionary ``trsh_keyword`` becomes ``args['trsh'] = trsh_keyword`` of the job,
+``memory`` becomes ``job_memory_gb``, and ``cpu_cores`` and ``ess_trsh_methods`` are
+passed to the adapter constructor. The registered troubleshooters never return a
+string ``trsh_keyword`` or a non-empty ``shift``, which the scheduler would turn
+into ``args['trsh'] = {'trsh': trsh_keyword}`` and ``args['shift']``. The adapter of
+an ESS is responsible for writing the remedies into its input file, and the memory
+and the cpu cores into its input file or submit script. A job that is resubmitted
+to another server keeps ``args['trsh']``, so its remedies survive.
 
 
 Software name resolution
@@ -250,9 +265,9 @@ With troubleshooting
      ``determine_<ess>_status()`` function and call it from this method.
    * ``apply_remedies(self)``, which reads ``self.context`` and
      ``self.ess_trsh_methods`` and sets the result attributes (``memory``,
-     ``cpu_cores``, ``trsh_keyword``, ``shift``, ``remove_checkfile``,
-     ``output_errors``). It sets ``self.couldnt_trsh = True`` when no remedy
-     applies. The TeraChem troubleshooter does only that.
+     ``cpu_cores``, ``remedies``, ``remove_checkfile``, ``output_errors``). It
+     sets ``self.couldnt_trsh = True`` when no remedy applies. The TeraChem
+     troubleshooter does only that.
 
 3. Optionally set or override:
 
@@ -266,13 +281,17 @@ With troubleshooting
    * ``match_software_by_substring``, ``False`` by default. Set it to ``True`` if
      software names that contain the registered name (e.g., ``<ess>_neb``) are
      troubleshot by this class.
+   * ``remedies_class``, ``None`` by default: the ``ESSRemedies`` subclass that
+     holds the remedies which change the input text of the ESS (see `Remedies`_).
+     Set it, and set ``self.remedies`` in ``apply_remedies()``, only if the ESS
+     has such remedies.
 
 4. At the bottom of the module, register the class under the job adapter name
    with ``register_ess_troubleshooter('<job adapter name>', <Class>)``. It raises
    ``TypeError`` for a class that is not a subclass of ``ESSTroubleshooter``.
-5. Import the class in ``arc/job/trsh/__init__.py`` and add it to ``__all__``.
-   The import runs the registration, and its position among the other ESS imports
-   sets the precedence of substring matching.
+5. Import the class, and its remedies class, in ``arc/job/trsh/__init__.py`` and
+   add them to ``__all__``. The import runs the registration, and its position
+   among the other ESS imports sets the precedence of substring matching.
 6. Add an ``automodule`` section for the module to ``docs/source/api/trsh.rst``.
 7. Update ``test_registration_order`` in ``arc/job/trsh/base_test.py``, which
    hard-codes the list of registered names. The other tests of that file check
@@ -290,7 +309,10 @@ a conformer isomorphism failure.
 
 .. code-block:: python
 
-   from arc.job.trsh.base import ESSTroubleshooter, register_ess_troubleshooter
+   import dataclasses
+   from typing import ClassVar
+
+   from arc.job.trsh.base import ESSRemedies, ESSTroubleshooter, register_ess_troubleshooter
 
 
    def determine_fictionalc_status(reverse_lines: tuple[str, ...],
@@ -310,12 +332,26 @@ a conformer isomorphism failure.
        return 'errored', ['Unknown'], 'fictionalc job terminated for an unknown reason.', ''
 
 
+   @dataclasses.dataclass(frozen=True, kw_only=True)
+   class FictionalCRemedies(ESSRemedies):
+       """
+       The remedies of a fictionalc job, in the form its adapter renders them.
+       """
+       software: ClassVar[str] = 'fictionalc'
+       display_name: ClassVar[str] = 'FictionalC'
+       scf_damping: float | None = None
+
+       def __post_init__(self) -> None:
+           self.check_types(floats=('scf_damping',))
+
+
    class FictionalCTroubleshooter(ESSTroubleshooter):
        """
        Determine the status of a failed fictionalc job and troubleshoot it.
        """
 
        conformer_trsh_levels = ('b3lyp/def2-svp',)
+       remedies_class = FictionalCRemedies
 
        @classmethod
        def determine_status(cls,
@@ -343,7 +379,7 @@ a conformer isomorphism failure.
                self.memory = self.context.memory_gb * 2
            elif 'SCF' in keywords and 'scf_damping' not in self.ess_trsh_methods:
                self.ess_trsh_methods.append('scf_damping')
-               self.trsh_keyword = 'scf_damping 0.5'
+               self.remedies = FictionalCRemedies(scf_damping=0.5)
            else:
                self.couldnt_trsh = True
 
@@ -356,7 +392,343 @@ Adding a remedy
 
 In the Q-Chem, Orca and Molpro troubleshooters, ``apply_remedies()`` is a single
 ``if``/``elif`` chain that ends in ``else: self.couldnt_trsh = True``. A remedy is
-a branch of that chain, guarded by its marker.
+a branch of that chain. A branch of Q-Chem or Molpro appends the marker of the rung
+it applies to ``ess_trsh_methods``, and ``apply_remedies()`` then rebuilds the
+remedies of the whole history (see `Q-Chem remedies`_ and `Molpro remedies`_). A
+branch that changes only the memory or the cpu cores sets ``self.memory`` or
+``self.cpu_cores``.
+
+Remedies
+~~~~~~~~
+
+A remedy that changes the input text of a job is not passed to the adapter as a
+string. A troubleshooter whose ESS has such remedies defines a subclass of
+``ESSRemedies`` (``arc/job/trsh/base.py``): a frozen, keyword-only dataclass with
+one field per remedy, each defaulting to no remedy, and sets it as
+``remedies_class``. ``apply_remedies()`` sets ``self.remedies`` to an instance, and
+``trsh_keyword`` of the result is ``{REMEDIES_KEY: remedies.as_dict()}``. The
+scheduler stores that dictionary as ``args['trsh']`` of the next job, and it is
+saved in ``restart.yml`` with the arguments of the job.
+
+``ESSRemedies`` provides:
+
+* the class variables ``software``, which is the tag written into the dictionary
+  and equals the name of the job adapter (``base_test.py`` checks it for every
+  registered troubleshooter), and ``display_name``, the name of the ESS in error
+  messages;
+* ``as_dict()``, which holds the tag and the fields that differ from their
+  defaults, with lists in place of tuples, and ``as_trsh_keyword()``;
+* ``from_dict()``, which raises a ``ValueError`` if its argument is not a
+  dictionary tagged with ``software``, for an unknown key, and for a scalar where
+  a field that defaults to a tuple needs a list. It reads each value with the
+  class method ``read_field()``, which a subclass overrides to coerce a field, and
+  then calls the constructor;
+* ``check_types()``, which a subclass calls in ``__post_init__`` to raise a
+  ``ValueError`` naming the field for a value of the wrong type: a list of
+  strings, a bool, an int or ``None``, a number or ``None``, or a string or
+  ``None``. A bool is never accepted as an int or a number.
+
+The adapter reads the remedies when it writes the input file with
+``read_remedies(args['trsh'], <Remedies class>, upgrade_legacy)``. A dictionary
+that holds ``REMEDIES_KEY`` is read by ``from_dict()``, and any other ``args['trsh']``
+(or ``None``) goes to ``upgrade_legacy``, a pure function of the adapter module that
+returns the remedies that the arguments of an earlier version of ARC stand for, so
+that a ``restart.yml`` written before the change keeps rendering. Neither modifies
+the arguments of the job. Remedies tagged with another software are a
+``ValueError``: remedies are never translated between ESSs, so code that changes the
+software of a job drops its ``args['trsh']``.
+
+An ESS whose only remedies are the job memory and the cpu cores, which are not input
+text and travel as ``TrshResult.memory`` and ``TrshResult.cpu_cores``, has no
+remedies class: ``remedies_class`` stays ``None`` and ``trsh_keyword`` is ``''``.
+Orca and TeraChem are such ESSs. A remedies class there would make ``args['trsh']``
+non-empty and change ``restart.yml`` without changing an input.
+
+To add a remedy to an ESS with a remedies class, add a field, set it in a branch
+of ``apply_remedies()``, and render it in the adapter. To give another ESS remedies,
+define its class, set ``remedies_class``, render it in the adapter with
+``read_remedies()``, add the tag to the tests of ``base_test.py``, and, if
+``restart.yml`` files with text remedies exist, write the legacy upgrade.
+
+Q-Chem remedies
+~~~~~~~~~~~~~~~
+
+``QChemRemedies`` (``arc/job/trsh/qchem.py``) has the fields ``geom_opt_max_cycles``,
+``scf_algorithm`` (stored in upper case), ``max_scf_cycles``, ``scf_guess``,
+``incdft``, ``thresh``, ``geom_opt_initial_hessian``,
+``geom_opt_recompute_hessian_cycles``, ``geom_opt_coordinates`` and
+``ignore_symmetry``. The integers must be positive, ``thresh`` at most 14, and the
+strings single words; the initial Hessian and the coordinates must be options of
+Q-Chem 6.1.
+
+The remedies accumulate. Every rung that was attempted is recorded as a marker in
+``ess_trsh_methods``, and ``get_qchem_history_remedies()`` rebuilds the remedies of
+all of them on every pass, so a rung for one failure persists across the rungs for
+another, and the cycle limits only go up. An ``SCF`` failure takes the next rung of
+the SCF ladder, a ``MaxOptCycles`` failure the next rung of the geometry ladder:
+
+* ``SCF``, in order: ``SCF_ALGORITHM DIIS_GDM`` with ``MAX_SCF_CYCLES 200``;
+  ``ADIIS_DIIS``; ``LS_DIIS``; ``DIIS_GDM`` with ``SCF_GUESS SAP``; and
+  ``THRESH 14`` together with ``INCDFT FALSE`` (``INCDFT`` for a DFT method only).
+  The algorithm is that of the last rung that sets one. The ``SAP`` guess needs
+  ``GEN_SCFMAN``, which is on by default.
+* ``MaxOptCycles``, in order: ``GEOM_OPT_MAX_CYCLES 200`` together with ``$geom_opt``
+  ``MAXITER 200`` (the LIBOPT3 optimizer reads its limit from ``MAXITER``, which is
+  50 by default); an exact initial Hessian that is recomputed every 5 cycles,
+  ``$geom_opt`` ``INITIAL_HESSIAN EXACT``, ``RECOMPUTE_HESSIAN RECOMPUTE`` and
+  ``RECOMPUTE_HESSIAN_CYCLES 5``, for a method that has an analytic Hessian in
+  Q-Chem 6.1 (Hartree-Fock and the density functionals, VV10 functionals included,
+  but not the ``-NL`` functionals and the double hybrids, XYG3 and XYGJ-OS among
+  them); and ``$geom_opt`` ``COORDINATES CARTESIAN``.
+* A rung is recorded only if its remedies change the input of the job, compared with
+  the input of every earlier pass (the job as it first failed, and after each marker of the
+  history), and not only with the one before it. The
+  troubleshooter reads the ``keyword`` and ``block`` arguments of the failed job
+  (``job_args`` of the context) and whether it has constraints, and moves on to
+  the next rung if the user sets the variables of the rung, if the job has
+  constraints or sets ``GEOM_OPT_DRIVER OPTIMIZE`` (the ``$geom_opt`` rungs), or
+  if the user sets ``GEN_SCFMAN`` (the ``SAP`` guess). The troubleshooting ends if
+  no rung remains.
+* ``Memory``: the job memory is doubled, up to 95% of the node memory of the server
+  (the ``job_max_server_node_memory_allocation`` setting). The adapter writes
+  ``MEM_TOTAL`` as 90% of the job memory, in MB, so the Q-Chem memory follows the
+  job memory. A failure that reports ``Memory requested is too high`` does not
+  change the memory.
+* An ``InputError`` (``Illegal rem input``) is refused, since resubmitting the input
+  repeats it. An ``Unknown`` failure, and an ``SCF`` or ``MaxOptCycles`` failure
+  whose ladder is exhausted, end the troubleshooting.
+
+The Q-Chem adapter writes the fields of ``$rem`` as ``NAME VALUE`` lines of the first
+``$rem`` section, in the order ``MEM_TOTAL``, the remedies, the keywords of the user:
+``GEOM_OPT_MAX_CYCLES``, ``SCF_ALGORITHM``, ``MAX_SCF_CYCLES``, ``SCF_GUESS``,
+``INCDFT``, ``THRESH`` and ``POINT_GROUP_SYMMETRY FALSE``. Every ``$rem`` variable
+is on its own line, whatever the user wrote, and each line of a keyword entry is one
+variable. The ``$geom_opt`` fields (``MAXITER`` first) are written in a ``$geom_opt``
+section after the ``$rem`` section, which is skipped, with a warning, for a job with
+constraints and for ``GEOM_OPT_DRIVER OPTIMIZE``. If the user has a ``$geom_opt``
+section, the remedies are merged into it and the variables of the user win. The
+constraints are written in an ``$opt`` section (``CONSTRAINT`` to ``ENDCONSTRAINT``),
+one line each; the value of a torsion is written in the range -180 to 180 degrees.
+An ``optfreq`` job writes its frequency job as a second job after ``@@@``, with
+``SCF_GUESS read`` and everything of the first job that defines the surface and the
+resources: the method and basis set, the keywords and blocks of the user, the
+``XC_GRID``, the dispersion, solvation and ECP settings, ``MEM_TOTAL`` and the
+SCF remedies. Left out are ``JOBTYPE``, the geometry optimization tolerances and
+remedies, and what the user wrote for the geometry optimization alone: the
+``GEOM_OPT_*`` variables and the ``$geom_opt`` and ``$opt`` sections. A remedy for a ``$rem`` variable that
+the user sets in the ``keyword`` or ``block`` arguments, as ``NAME VALUE`` or
+``NAME=VALUE``, is not written, and a warning names the variable, so the value of the
+user wins and no variable is written twice. ``MEM_TOTAL`` is not written if the user
+sets it. A ``scan`` job is written as ``JOBTYPE pes_scan`` with ``SYM_IGNORE TRUE``
+(unless the user sets ``SYM_IGNORE`` or ``POINT_GROUP_SYMMETRY``: the constrained
+optimization of a symmetric molecule keeps the symmetric dihedral otherwise, runs out of
+optimization cycles, or reports a point at a dihedral that it does not have) and a
+``$scan`` section of one ``tors`` line per torsion, from -180 to 180 degrees in steps of
+the scan resolution, with the atoms numbered from one. The grid is the same whatever the
+dihedral of the job's geometry, so that its first and last rows are the same dihedral.
+The Arkane input of a Q-Chem rotor points at a ``ScanLog`` text file, written next to
+the species file, of the scan that the Q-Chem parser returns, which starts at the
+optimized conformer. The Arkane input of a Gaussian rotor points at the scan log. The
+adapter refuses these jobs when it is constructed (``NotImplementedError``): a scan of
+more than two variables (``$scan`` takes at most two), and the scan of a transition state
+(``pes_scan`` minimizes the energy at every point under constraints). The Scheduler marks
+the rotor of a refused ESS scan as failed,
+with the reason as its invalidation reason, and the run continues. The same refusal
+at a restart, for a running scan that the adapter refuses, marks the rotor as failed and
+does not restore the job.
+
+A ``freq`` job, and the frequency job of an ``optfreq`` job, is written with ``VIBMAN_PRINT 4``
+unless the user sets ``VIBMAN_PRINT``: Q-Chem 6.1 prints the Cartesian Hessian, which Arkane
+needs to project out the internal rotors, only as the ``Mass-Weighted Hessian Matrix`` of
+such a job. The Q-Chem parser reads that matrix, or the ``Hessian of the SCF Energy`` block
+of Q-Chem 5, as the packed lower triangle in hartree/bohr^2: the mass-weighted matrix is
+multiplied by the square roots of the masses that the ``Atom Element Has Mass`` lines of the
+log report, and the geometry of the Hessian is the last ``Standard Nuclear Orientation``
+table before it. For a Q-Chem frequency log without the ``Hessian of the SCF Energy`` block,
+the Arkane input of a species with rotors points its ``geometry`` and ``frequencies`` at a
+copy of the log, written next to the species file, with that block appended in the layout of
+Q-Chem 5; if the Hessian is not in the frame of the last orientation table of the log, the log
+is not copied and a warning says so.
+
+An ``irc`` job of the Q-Chem adapter is written as a ``freq`` job followed, after ``@@@``, by an
+``rpath`` job that reads the geometry and the orbitals of the first, with ``RPATH_MAX_CYCLES 100``
+and the same level, keywords, blocks and remedies as the job, unless the user sets those
+variables. One ``rpath`` job traces both directions, and ``RPATH_DIRECTION`` is the one it traces
+first; both jobs print the same two paths, labelled ``FORWARD RXN PATH (direction = +1)`` and
+``BACKWARD RXN PATH (direction = -1)`` in the final printout. The ``forward`` job has
+``RPATH_DIRECTION -1`` and is read for the path that Q-Chem labels FORWARD, and the ``reverse``
+job has ``RPATH_DIRECTION 1`` and is read for the path that Q-Chem labels BACKWARD. The parser
+takes that path, from the transition state outward, as the trajectory, and its last point as the
+geometry. The output of an ``rpath`` job (one that echoes ``JOBTYPE rpath``) whose final printout
+is absent or incomplete raises ``ValueError`` for the geometry, which the Scheduler records as a
+failed IRC. An output of an input of more than one job is ``done`` only if the closing banner is
+the one of its last job, so an ``irc`` or ``optfreq`` output that stops after its first job is not
+``done``. An IRC runs in Q-Chem when the software of its level is Q-Chem, named or deduced, and in
+Gaussian otherwise.
+
+Every Q-Chem job of a density functional method, of any job type and including the
+frequency job of an ``optfreq`` job, is written with ``XC_GRID 3`` (SG-3), unless the
+user sets ``XC_GRID``: the default grid of Q-Chem 6.1 depends on the functional (SG-1 for
+LDA and most GGAs and hybrids, SG-2 for meta-GGAs and B95- and B97-based functionals,
+which include wB97X-D, and SG-3 for the Minnesota functionals), and a frequency job on
+SG-1 gave two imaginary frequencies for a minimum. A job of a method that is not a
+density functional has no ``XC_GRID``. ``fine`` only adds the ``GEOM_OPT_TOL_*``
+tolerances.
+
+``POINT_GROUP_SYMMETRY FALSE`` controls the use of symmetry throughout all modules:
+it sets the point group to C1 and leaves the coordinates as they are in the input.
+No rung of the ladder sets it; it is written for ``ignore_symmetry`` only, which the
+markers of earlier versions of ARC stand for (``SYM_IGNORE`` with 250 SCF cycles,
+``DIIS_GDM`` with 1000 SCF cycles and ``max_cycles`` with 250 optimization cycles;
+the cycle limits never decrease).
+``$rem`` text under
+``args['trsh']['trsh']``, as an older ``restart.yml`` holds it, is read into the
+remedies (``SYM_IGNORE True`` as ``ignore_symmetry``), and any other line is dropped
+with a warning.
+
+The status of a Q-Chem job is ``MaxOptCycles`` for an ``opt``, ``conf_opt`` or
+``optfreq`` job whose output ends normally without the block that its optimizer
+prints on success: ``OPTIMIZATION CONVERGED`` for a minimization and
+``TRANSITION STATE CONVERGED`` or ``OPTIMIZATION CONVERGED`` for a transition state
+search (job type ``ts``, or an output that echoes ``JOBTYPE ts``, in any case, with or
+without ``=`` and with a trailing ``!`` comment): LIBOPT3 prints the first, and the
+earlier optimizer, which Q-Chem 6.1 still uses for a constrained optimization and for
+``GEOM_OPT_DRIVER OPTIMIZE``, the second. A search that ends normally with neither is
+``MaxOptCycles``, with the last ``Final energy is`` line as its parsed line. The two limit messages,
+``MAXIMUM OPTIMIZATION CYCLES REACHED`` of the earlier optimizer, which a ``scan`` job
+reaches at a scan point, and the ``Optimization reached max iterations`` error of LIBOPT3,
+which exits without the closing banner, are ``MaxOptCycles`` for every job that optimizes
+and for a ``scan``, even if the closing banner follows them. The
+``GEOM_OPT_MAX_CYCLES`` of ``$rem`` and the ``MAXITER`` of ``$geom_opt`` both set the
+limit that LIBOPT3 honours (a job with either limit of 2 stopped after 2 cycles), and
+the adapter writes both. The scan job has only the rung that raises the cycle limit.
+The status is ``SCF`` for ``SCF failed``, ``InputError`` for an ``Illegal rem input``,
+and ``Unknown`` for any other line that mentions an error.
+
+The Q-Chem parser reads the energies of a one-dimensional scan from the
+``PES scan, value`` lines. The scan is read only if it ended normally with every point of
+its grid and each point's optimized geometry has the dihedral that is reported for it,
+and is otherwise ``(None, None)``, which makes the Scheduler invalidate the rotor.
+The points are rotated to start at the grid point nearest to the geometry that the scan
+started from (at most half a step from the optimized conformer, as the quality check of the
+scan expects its first point), turn by a full rotation, and end at a copy of the first
+point. The energies are in kJ/mol relative to the lowest point and the angles are the
+displacement from the first point, as for Gaussian. The coordinates are in the same order.
+Because the closing point is a copy, the start and end consistency check of the scan
+quality check reads the two computed ends of the grid, ``-180`` and ``180`` degrees, from
+``parse_1d_scan_end_energies()``, which an adapter that does not define it leaves to the
+first and last energies, and compares them to the same ``inconsistency_az`` threshold.
+The ``parse_geometry()`` of a Q-Chem output is the last ``Standard Nuclear Orientation``
+table that is closed by its dashed line (an output that is cut off inside its last table
+gives the table before it): the final geometry of an optimization, and the frame of the
+normal modes of the frequency job of an output that has two jobs.
+
+Molpro remedies
+~~~~~~~~~~~~~~~
+
+``MolproRemedies`` (``arc/job/trsh/molpro.py``) has the fields ``shift_closed`` and
+``shift_open`` (set together, stored as floats), ``hf_so_sci``, ``hf_maxdis``,
+``hf_iptyp``, ``hf_nitord``, ``memory_mw_per_process`` and ``optg_numhess``. ARC
+runs the Hartree-Fock program as restricted, and as restricted open-shell for a
+species with unpaired electrons, so its two shifts are those of the closed-shell
+orbitals (``SHIFTA``) and the open-shell orbitals (``SHIFTB``); alpha and beta shifts
+belong to unrestricted Hartree-Fock only. The adapter writes the options after
+``{hf``, and the shift as ``shift,<closed>,<open>;`` directly after it.
+
+The failure is classified by the program that failed, which Molpro names in the
+trailer (``The problem occurs in <module>``, with or without the leading ``?``) of the
+error block that was matched, or in the closest ``Program *`` banner (any case, any
+of the 2021 to 2026 banners): ``HFUnconverged`` (Restricted or Unrestricted
+Hartree-Fock, ``RHF-SCF``, ``UHF-SCF``), ``KSUnconverged`` (``KS-SCF``, Kohn-Sham),
+``MCSCFUnconverged``, ``CCUnconverged`` (a coupled-cluster program name, not
+``frequencies``, and the random-phase approximation drivers ``RPA``, ``DIRPA`` and
+``KSRPA``), ``VibUnconverged`` (``VSCF``, ``VCI``, ``VPT2``), ``OptUnconverged``, and ``Unconverged`` for an unrecognized
+program, which takes the Hartree-Fock ladder. ``No convergence`` is matched in any
+case. The remedies accumulate: every rung is
+recorded as a marker in ``ess_trsh_methods``, and ``get_molpro_history_remedies()``
+rebuilds the remedies of all of them on every pass, so a level shift persists across
+a memory pass, and the memory persists across the next level shift pass. The
+Hartree-Fock ladder and the memory ladder have their own markers and do not use one
+another up.
+
+* ``HFUnconverged``, in order: ``shift,-1.0,-0.5;`` (``MOLPRO_TRSH_LEVEL_SHIFT``);
+  the second-order SO-SCI algorithm (``{hf,so-sci;``, which excludes the shift and
+  the DIIS options, so it replaces the shift); DIIS with ``maxdis=30``,
+  ``iptyp='DIIS'`` and ``nitord=20`` together with the shift; and KAIN with
+  ``maxdis=10``, ``iptyp='KAIN'`` and ``nitord=10`` together with the shift.
+* ``KSUnconverged`` takes the Hartree-Fock ladder, without the SO-SCI rung, which
+  the manual documents for the Hartree-Fock program only. The rungs are rendered
+  into the Kohn-Sham command, ``{rks,<functional>,maxdis=30,iptyp='DIIS',nitord=20;
+  maxit,999;shift,-1.0,-0.5;}`` (``uks`` for an open-shell species), which always
+  carries the ``maxit,999;`` that the Hartree-Fock block has. The adapter writes a DFT
+  level as that manual form, ``ks``, ``rks`` or ``uks`` followed by the functional.
+  The options of the Kohn-Sham program are those of the Hartree-Fock program, as the
+  manual states; ARC has not run them.
+* ``OptUnconverged``, for the optimization of a species that is not a TS with a
+  Hartree-Fock, DFT or MP2 method, or a density-fitted MP2-F12 method that has
+  analytic gradients: ``numhess=5`` on the ``optg`` command. A method that does
+  not have analytic gradients (the other F12 methods) is not given it. A Molpro
+  program that ARC labels as a density functional (``dcsd``, ``mp4``, ``rs2c``,
+  ``sapt``, ``mppt`` and the like) is not a functional and is not given it either.
+* ``Memory``: Molpro reports memory per process, in megawords, as the memory it asks
+  to increase to, the memory it requires (also in the single line ``insufficient
+  memory available - require N have M``), or the stack in use plus the array it
+  failed to allocate. The stack per process is set to that amount (or to more than
+  the current stack, if that is not larger), rounded up to the next 100 MW, and to
+  three times the current stack if no amount is reported. The job memory is what the
+  processes need, with 300 MW per process for the program itself. If that exceeds
+  what a job may request on the server (``get_declared_max_job_memory_gb``), the number of
+  processes is reduced to the number that fits, and the job is not troubleshooted if
+  not even one process fits. If the server defines no node memory, the memory of the
+  failed job is the limit. A failure that reports ``Memory requested is too high``
+  does not change the memory. The number of processes only goes down across passes.
+* The first submission of a Molpro job never requests more than the job memory. The
+  adapter writes ``memory,<stack>,m;``, the stack per process, which is what the job
+  memory allows after the 300 MW per process, at least 100 MW
+  (``MOLPRO_MIN_STACK_MW``); if less than that is left, the job runs on fewer
+  processes, and on one at least. The adapter never raises the job memory itself,
+  only the memory troubleshooting does, with one exception: if the job memory
+  (below about 3 GB) cannot hold even one process with ``MOLPRO_MIN_STACK_MW``, the
+  input has that stack on one process and the job memory is raised, with a
+  warning, to what that process needs.
+* ``MCSCFUnconverged`` (MULTI allows at most 40 iterations, and the adapter writes
+  ``maxiter,40;`` for it, ``maxit,999;`` for any other program), ``CCUnconverged``,
+  ``VibUnconverged``, ``UnreasonableNorm``, and an ``OptUnconverged`` that ``numhess`` does not apply to,
+  are not troubleshooted. The SO-SCI rung writes ``maxit,40;``.
+
+There is no retry at another basis set: the adapter always writes the basis set of
+the level of theory. A ``vdz`` marker in ``ess_trsh_methods`` is skipped, a ``vdz``
+text in ``args['trsh']`` of an older ``restart.yml`` is ignored with a warning, the
+``shift`` marker is read as the first Hartree-Fock rung, and ``args['shift']`` of an
+older ``restart.yml`` is read as the shift. The adapter writes no
+``ORBITAL,IGNORE_ERROR;`` directive, which Molpro warns can lead to meaningless
+results.
+
+Gaussian remedies
+~~~~~~~~~~~~~~~~~
+
+``GaussianRemedies`` (``arc/job/trsh/gaussian.py``) is a frozen dataclass of what
+the Gaussian retry changes: the ``opt``, ``scf`` and ``irc``
+option groups, ``opt_max_cycles``, ``opt_tight``, ``xqc_allowed``, ``guess``,
+``two_electron_accuracy``, ``integration_grid``, ``cc_max_cycles``, ``nosymm`` and
+``extra_keywords``. The option groups are normalised (split on commas, stripped,
+de-duplicated and sorted).
+
+Its tag is ``gaussian``. ``read_field()`` reads the integration grid as a string.
+The constructor raises a ``ValueError`` for a field of the wrong type, an option group (or
+``extra_keywords``) that is not a list or tuple of strings, a ``maxcycle=N`` option
+of ``opt`` (in any letter case) whose ``N`` is not plain decimal digits, and a
+``maxcycle=N`` option of ``opt`` that differs from ``opt_max_cycles``.
+
+The Gaussian adapter renders the remedies when it writes the input file. Route text
+under a ``trsh`` key is read into the remedies that stand for it by
+``upgrade_legacy_gaussian_trsh_args()``. In route text, only a
+``maxcycle=N`` option of an ``opt`` keyword is the cycle limit of the
+optimization; a ``maxcycle`` of an ``scf`` or ``irc`` keyword is not. The
+integration grid, the coupled-cluster iteration limit, ``no_tight`` and ``no_xqc``
+are read from ``ess_trsh_methods`` by ``get_gaussian_history_remedies()``. The
+memory headroom markers stay in the history, and the adapter reads them from
+there.
 
 ``GaussianTroubleshooter`` has one ``remedy_*`` method per failure class
 (``remedy_checkfile``, ``remedy_scf``, ``remedy_cartesian``, ``remedy_loose_disp``,
@@ -375,8 +747,17 @@ method needs its own method. ``remedy_loose_disp`` is the shortest example:
 
 A remedy method acts on the state of the instance. It reads
 ``self.context.job_status['keywords']`` and ``self.ess_trsh_methods``, and sets
-``self.trsh_keyword``, ``self.memory``, ``self.cpu_cores``, ``self.shift``,
-``self.remove_checkfile`` or ``self.output_errors``. It returns nothing. Use one
+the remedy fields of the pass (``self.opt_options`` through ``emit_opt_options()``,
+``self.scf_options`` through ``add_scf_options()``, ``self.irc_options`` through
+``add_irc_options()``, ``self.guess``, ``self.two_electron_accuracy`` and
+``self.nosymm``), ``self.memory``, ``self.cpu_cores``, ``self.remove_checkfile`` or
+``self.output_errors``. It returns nothing. To add a
+Gaussian remedy, set one of these fields. A remedy that none of the existing fields
+can express needs a new field on ``GaussianRemedies``, which ``apply_remedies()``
+passes to the constructor, and the rendering of that field in the adapter.
+``extra_keywords`` holds keywords that are read from route text and has no setter in
+the troubleshooter. ``apply_remedies()`` builds the ``GaussianRemedies`` from the
+fields after the last remedy ran. Use one
 marker per rung (``cc_maxcyc=<N>``, ``memory_headroom_<fraction>``, ``opt=(...)``).
 
 In ``GaussianTroubleshooter.apply_remedies()``:
@@ -386,15 +767,20 @@ In ``GaussianTroubleshooter.apply_remedies()``:
   (``remedy_memory_headroom`` when its fraction ladder is exhausted,
   ``remedy_memory`` at the node-memory cap). The remedies run in a fixed order, so
   the last one that sets it decides the outcome.
-* ``trsh_keyword`` is a list that is reset to empty on every pass, and the
-  scheduler replaces the ``trsh`` argument of the next job with the value of this
-  pass. A route keyword that must stay in the input of later retries therefore has
-  to be emitted again on every pass for as long as its marker is in the history.
-  ``remedy_cartesian``, ``remedy_int_accuracy`` and ``remedy_nosymm`` do this with
-  an ``elif`` branch for a marker that is already present, and ``remedy_scf``
-  rebuilds its ``scf=(...)`` keyword from the history on every pass. A keyword that
-  is appended only on the pass that records its marker is absent from the next
-  retry.
+* The remedies of the pass are rebuilt from empty on every pass, and the
+  scheduler replaces the ``trsh`` argument of the next job with the remedies of
+  this pass. A remedy that must stay in the input of later retries therefore has
+  to set its field again on every pass for as long as its marker is in the
+  history. ``remedy_cartesian`` and ``remedy_nosymm`` do this with an ``elif``
+  branch, and ``remedy_int_accuracy`` with an ``else`` branch, for a marker that is
+  already present,
+  ``remedy_scf`` rebuilds its ``scf`` options from the history on every pass, and
+  ``remedy_opt_maxcycles`` sets the opt options of every rung that is recorded in
+  the history, except that a method without an analytic Hessian (see
+  ``gaussian_method_has_analytic_hessian``) never gets the ``calcfc``, ``recalcfc``
+  or ``calcall`` rungs, and those already recorded in the history are left out of
+  its opt options. A field that is set only on the pass that records its marker is
+  absent from the next retry.
 * ``apply_remedies()`` builds ``logger_info`` phrases from the markers anywhere in
   the history, so a remedy recorded on an earlier pass is logged again and a remedy
   without a phrase is not logged. Nothing is logged when the pass ends with

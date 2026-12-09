@@ -5,6 +5,7 @@
 This module contains unit tests of the arc.job.trsh.gaussian module
 """
 
+import copy
 import math
 import re
 import os
@@ -13,7 +14,7 @@ import tempfile
 import unittest
 
 import arc.job.trsh as trsh
-from arc.common import ARC_TESTING_PATH, submit_script_memory_mib
+from arc.common import ARC_TESTING_PATH, read_yaml_file, save_yaml_file, submit_script_memory_mib
 from arc.imports import settings
 from arc.job.adapters.gaussian import GaussianAdapter
 from arc.level import Level
@@ -21,6 +22,13 @@ from arc.parser.parser import parse_geometry
 from arc.species import ARCSpecies
 
 supported_ess = settings["supported_ess"]
+
+
+def get_remedies(out):
+    """
+    Read the structured Gaussian remedies of a troubleshooting pass, given as the tuple ``trsh_ess_job`` returns.
+    """
+    return trsh.GaussianRemedies.from_dict(out[7][trsh.REMEDIES_KEY])
 
 
 class TestTrsh(unittest.TestCase):
@@ -183,7 +191,7 @@ class TestTrsh(unittest.TestCase):
             out = call(zmat_status, job_type)
             self.assertFalse(out[11], f'ZMat of a {job_type} job must be troubleshot')
             self.assertIn('cartesian', out[1])
-            self.assertIn('opt=(cartesian)', out[7])
+            self.assertEqual(get_remedies(out).opt, ('cartesian',))
         for job_type in ('freq', 'sp', 'conf_sp', 'scan', 'irc'):
             out = call(zmat_status, job_type)
             self.assertTrue(out[11], f'ZMat of a {job_type} job must be refused')
@@ -219,11 +227,12 @@ class TestTrsh(unittest.TestCase):
                                          'error': 'Angle in z-matrix outside the allowed range 0 < x < 180.'},
                                         job_type, 'gaussian', False, 16, 2, 8, ess_trsh_methods)
                 ess_trsh_methods, trsh_keyword, couldnt_trsh = out[1], out[7], out[11]
-                history.append((list(ess_trsh_methods), list(trsh_keyword), couldnt_trsh))
+                history.append((list(ess_trsh_methods), trsh_keyword, couldnt_trsh))
                 if couldnt_trsh or 'all_attempted' in ess_trsh_methods:
                     break
             self.assertIn('cartesian', history[0][0], f'{job_type}: first ZMat retry must record cartesian')
-            self.assertIn('opt=(cartesian)', history[0][1], f'{job_type}: first ZMat retry must emit opt=(cartesian)')
+            self.assertEqual(trsh.GaussianRemedies.from_dict(history[0][1][trsh.REMEDIES_KEY]).opt, ('cartesian',),
+                             f'{job_type}: first ZMat retry must emit opt=(cartesian)')
             self.assertFalse(history[0][2], f'{job_type}: first ZMat retry must resubmit, not give up')
             self.assertTrue(history[-1][2], f'{job_type}: recurring ZMat after cartesian must terminate')
             self.assertIn('all_attempted', history[-1][0], f'{job_type}: must reach all_attempted')
@@ -245,12 +254,13 @@ class TestTrsh(unittest.TestCase):
                                               'orientation or the point group of the molecule has changed.'},
                                     'opt', 'gaussian', False, 16, 2, 8, ess_trsh_methods)
             output_errors, ess_trsh_methods, trsh_keyword, couldnt_trsh = out[0], out[1], out[7], out[11]
-            history.append((list(ess_trsh_methods), list(trsh_keyword), couldnt_trsh,
+            history.append((list(ess_trsh_methods), trsh_keyword, couldnt_trsh,
                             any('non-retryable' in e for e in output_errors)))
             if couldnt_trsh or 'all_attempted' in ess_trsh_methods:
                 break
         self.assertIn('NoSymm', history[0][0], 'first OptOrientation retry must record NoSymm')
-        self.assertEqual(history[0][1].count('nosymm'), 1, 'nosymm must be emitted exactly once')
+        self.assertTrue(trsh.GaussianRemedies.from_dict(history[0][1][trsh.REMEDIES_KEY]).nosymm,
+                        'nosymm must be requested')
         self.assertFalse(history[0][2], 'first OptOrientation retry must resubmit, not give up')
         self.assertFalse(history[0][3], 'OptOrientation must not be reported non-retryable')
         self.assertTrue(history[-1][2], 'recurring OptOrientation after nosymm must terminate')
@@ -372,7 +382,7 @@ class TestTrsh(unittest.TestCase):
                               project_directory=project_directory,
                               species=[ARCSpecies(label='H2O', xyz=['O 0.0 0.0 0.0\nH 0.0 0.0 0.97\nH 0.94 0.0 -0.24'])],
                               testing=True, fine=False, ess_trsh_methods=list(ess_trsh_methods),
-                              args={'trsh': {'trsh': list(trsh_keyword)}})
+                              args={'trsh': copy.deepcopy(trsh_keyword)})
         job.write_input_file()
         with open(os.path.join(job.local_path, settings['input_filenames']['gaussian']), 'r') as f:
             route = next(line for line in f if line.startswith('#'))
@@ -390,7 +400,7 @@ class TestTrsh(unittest.TestCase):
         """
         scf_status = {'keywords': ['SCF', 'GL502', 'NoSymm'], 'error': 'Unconverged SCF'}
         xqc_status = {'keywords': ['no_xqc', 'GL508'], 'error': 'Unconverged'}
-        ess_trsh_methods, trsh_keyword, routes = list(), list(), list()
+        ess_trsh_methods, trsh_keyword, routes = list(), dict(), list()
         job_status = scf_status
         for _ in range(30):
             output_errors, ess_trsh_methods, remove_checkfile, level_of_theory, software, job_type, fine, \
@@ -434,10 +444,11 @@ class TestTrsh(unittest.TestCase):
                                 {'keywords': ['SCF', 'GL502'], 'error': 'Unconverged SCF'},
                                 'opt', 'gaussian', False, 16, 2, 8, ess_trsh_methods)
         self.assertIn('scf=(Fermi)', out[1])
-        route_scf = [kw for kw in out[7] if kw.startswith('scf=')][-1]
-        self.assertIn('Fermi', route_scf)
-        self.assertNotIn('NoDIIS', route_scf)
-        self.assertIn('CDIIS,NDamp=30', route_scf)
+        scf_options = get_remedies(out).scf
+        self.assertIn('Fermi', scf_options)
+        self.assertNotIn('NoDIIS', scf_options)
+        self.assertIn('CDIIS', scf_options)
+        self.assertIn('NDamp=30', scf_options)
 
     def _run_gaussian_ladder(self, keywords, error, n=10, is_ts=False, fine=False, job_type='opt',
                              method='wb97xd'):
@@ -571,37 +582,37 @@ class TestTrsh(unittest.TestCase):
                                 ['int=(Acc2E=14)', 'opt=(maxcycle=200)', 'opt=(recalcfc=5)'])
         self.assertIn('all_attempted', out[1])
         self.assertNotIn('opt=(calcall)', out[1])
-        self.assertFalse(any('recalcfc' in kw or 'calcall' in kw for kw in out[7]))
+        self.assertFalse(any('recalcfc' in option or 'calcall' in option for option in get_remedies(out).opt))
         out = trsh.trsh_ess_job('lbl', {'method': 'ccsd(t)', 'basis': 'def2tzvp'}, None,
                                 {'keywords': ['MaxOptCycles', 'GL9999'], 'error': 'e'},
                                 'opt', 'gaussian', False, 16, 2, 8, ['int=(Acc2E=14)', 'opt=(recalcfc=5)'])
         self.assertIn('opt=(maxcycle=200)', out[1])
-        self.assertEqual([kw for kw in out[7] if kw.startswith('opt')], ['opt=(maxcycle=200)'])
+        self.assertEqual(get_remedies(out).opt, ('maxcycle=200',))
         out = trsh.trsh_ess_job('lbl', {'method': 'wb97xd', 'basis': 'def2tzvp'}, None,
                                 {'keywords': ['MaxOptCycles', 'GL9999'], 'error': 'e'},
                                 'opt', 'gaussian', False, 16, 2, 8,
                                 ['int=(Acc2E=14)', 'opt=(maxcycle=200)', 'opt=(recalcfc=5)'])
         self.assertIn('opt=(calcall)', out[1])
-        self.assertIn('opt=(maxcycle=200,calcall)', out[7])
+        self.assertEqual(get_remedies(out).opt, ('calcall', 'maxcycle=200'))
 
     @staticmethod
     def _apply_l123_remedy(keywords, ess_trsh_methods, method, couldnt_trsh):
-        """Apply the l123 remedy of an IRC job once; returns (ess_trsh_methods, trsh_keyword, couldnt_trsh)."""
+        """Apply the l123 remedy of an IRC job once; returns (ess_trsh_methods, irc options, couldnt_trsh)."""
         context = trsh.TrshContext(label='lbl', level_of_theory=Level(method=method, basis='def2tzvp'), server=None,
                                    job_status={'keywords': keywords, 'error': ''}, job_type='irc',
                                    software='gaussian', fine=False, memory_gb=16, num_heavy_atoms=2, cpu_cores=8,
                                    ess_trsh_methods=list(ess_trsh_methods), is_ts=True)
         troubleshooter = trsh.GaussianTroubleshooter(context)
-        troubleshooter.trsh_keyword = list()
+        troubleshooter.irc_options = list()
         troubleshooter.couldnt_trsh = couldnt_trsh
         troubleshooter.remedy_l123()
-        return troubleshooter.ess_trsh_methods, troubleshooter.trsh_keyword, troubleshooter.couldnt_trsh
+        return troubleshooter.ess_trsh_methods, troubleshooter.irc_options, troubleshooter.couldnt_trsh
 
     def test_remedy_l123_lqa_rung_follows_the_analytic_hessian(self):
         """The IRC LQA rung is skipped for a method without an analytic Hessian, whose IRC uses GradientOnly."""
         for keywords in (['DeltaX', 'GL123'], ['GS2Opt', 'GL123']):
             for method, expect_lqa in (('wb97xd', True), ('ccsd', False), ('', True)):
-                ess_trsh_methods, trsh_keyword, couldnt_trsh = self._apply_l123_remedy(
+                ess_trsh_methods, _, couldnt_trsh = self._apply_l123_remedy(
                     keywords, ['irc=(maxcycle=200)'], method, True)
                 self.assertEqual('irc=(LQA)' in ess_trsh_methods, expect_lqa, f'{keywords} {method}')
                 self.assertEqual(couldnt_trsh, not expect_lqa, f'{keywords} {method}')
@@ -609,12 +620,12 @@ class TestTrsh(unittest.TestCase):
     def test_remedy_l123_drops_a_stale_lqa_for_a_method_without_an_analytic_hessian(self):
         """A recorded LQA is left out of the merged irc keyword of a method without an analytic Hessian."""
         history = ['irc=(maxcycle=200)', 'irc=(LQA)']
-        _, trsh_keyword, _ = self._apply_l123_remedy(['DeltaX', 'GL123'], history, 'ccsd', False)
-        self.assertEqual(trsh_keyword, ['irc=(maxcycle=200)'])
-        _, trsh_keyword, _ = self._apply_l123_remedy(['DeltaX', 'GL123'], history, 'wb97xd', False)
-        self.assertEqual(trsh_keyword, ['irc=(maxcycle=200,LQA)'])
-        _, trsh_keyword, _ = self._apply_l123_remedy(['GS2Opt', 'GL123'], ['irc=(LQA)'], 'ccsd', False)
-        self.assertEqual(trsh_keyword, [])
+        _, irc_options, _ = self._apply_l123_remedy(['DeltaX', 'GL123'], history, 'ccsd', False)
+        self.assertEqual(irc_options, ['maxcycle=200'])
+        _, irc_options, _ = self._apply_l123_remedy(['DeltaX', 'GL123'], history, 'wb97xd', False)
+        self.assertEqual(irc_options, ['maxcycle=200', 'LQA'])
+        _, irc_options, _ = self._apply_l123_remedy(['GS2Opt', 'GL123'], ['irc=(LQA)'], 'ccsd', False)
+        self.assertEqual(irc_options, [])
 
     def test_trsh_ess_job_gaussian_irc_ladder_follows_the_analytic_hessian(self):
         """The IRC ladder of a DeltaX failure reaches LQA for wb97xd and stops after maxcycle for ccsd."""
@@ -882,9 +893,8 @@ class TestTrsh(unittest.TestCase):
             self.assertFalse(out[11])
             methods = out[1]
             self.assertIn(expected, methods)
-            self.assertFalse(any('MaxCycle' in keyword for keyword in out[7]), out[7])
-        self.assertEqual({kw for kw in out[7] if kw.startswith('scf=')},
-                         {'scf=(qc,CDIIS,NDamp=30,Fermi,Noincfock,NoVarAcc)'})
+            self.assertFalse(any('MaxCycle' in option for option in get_remedies(out).scf), out[7])
+        self.assertEqual(get_remedies(out).scf, ('CDIIS', 'Fermi', 'NDamp=30', 'NoVarAcc', 'Noincfock', 'qc'))
 
     def test_scf_ladder_accepts_a_legacy_maxcycle_remedy(self):
         """A recorded scf=(MaxCycle=512) remedy is merged into the route and the ladder carries on from qc."""
@@ -893,7 +903,7 @@ class TestTrsh(unittest.TestCase):
                                 'opt', 'gaussian', False, 16, 2, 8, ['scf=(MaxCycle=512)'])
         self.assertFalse(out[11])
         self.assertIn('scf=(qc)', out[1])
-        self.assertEqual({kw for kw in out[7] if kw.startswith('scf=')}, {'scf=(MaxCycle=512,qc)'})
+        self.assertEqual(get_remedies(out).scf, ('MaxCycle=512', 'qc'))
 
     def test_the_damping_rung_uses_cdiis(self):
         """The damping rung asks for CDIIS with damping, and the NoDIIS rung that follows keeps damping without CDIIS."""
@@ -902,11 +912,11 @@ class TestTrsh(unittest.TestCase):
                                 {'keywords': ['SCF', 'GL502'], 'error': 'Unconverged SCF'},
                                 'opt', 'gaussian', False, 16, 2, 8, methods)
         self.assertIn('scf=(CDIIS,NDamp=30)', out[1])
-        self.assertEqual({kw for kw in out[7] if kw.startswith('scf=')}, {'scf=(CDIIS,NDamp=30)'})
+        self.assertEqual(get_remedies(out).scf, ('CDIIS', 'NDamp=30'))
         out = trsh.trsh_ess_job('lbl', {'method': 'wb97xd', 'basis': 'def2tzvp'}, None,
                                 {'keywords': ['SCF', 'GL502'], 'error': 'Unconverged SCF'},
                                 'opt', 'gaussian', False, 16, 2, 8, out[1])
-        self.assertEqual({kw for kw in out[7] if kw.startswith('scf=')}, {'scf=(NDamp=30,NoDIIS,Damp)'})
+        self.assertEqual(get_remedies(out).scf, ('Damp', 'NDamp=30', 'NoDIIS'))
 
     def test_guess_indo_stays_in_the_route_of_later_scf_rungs(self):
         """The INDO guess applied by one rung is still in the route of the Fermi rung and of any later retry."""
@@ -914,13 +924,13 @@ class TestTrsh(unittest.TestCase):
         status = {'keywords': ['SCF', 'GL502'], 'error': 'Unconverged SCF'}
         level = {'method': 'wb97xd', 'basis': 'def2tzvp'}
         out = trsh.trsh_ess_job('lbl', level, None, status, 'opt', 'gaussian', False, 16, 2, 8, methods)
-        self.assertIn('guess=INDO', out[7])
+        self.assertEqual(get_remedies(out).guess, 'INDO')
         out = trsh.trsh_ess_job('lbl', level, None, status, 'opt', 'gaussian', False, 16, 2, 8, out[1])
         self.assertIn('scf=(Fermi)', out[1])
-        self.assertEqual(out[7].count('guess=INDO'), 1)
+        self.assertEqual(get_remedies(out).guess, 'INDO')
         out = trsh.trsh_ess_job('lbl', level, None, {'keywords': ['MaxOptCycles', 'GL9999'], 'error': 'e'},
                                 'opt', 'gaussian', False, 16, 2, 8, out[1])
-        self.assertEqual(out[7].count('guess=INDO'), 1)
+        self.assertEqual(get_remedies(out).guess, 'INDO')
 
     def test_get_gaussian_cc_maxcyc_target(self):
         """The iteration limit is an option of a CC, QCI, BD or CI method and a route keyword of a composite one."""
@@ -1144,12 +1154,12 @@ class TestTrsh(unittest.TestCase):
     @staticmethod
     def _maxoptcycles_trsh(ess_trsh_methods, is_ts, fine):
         """One trsh_ess_job() retry for a MaxOptCycles (l9999) Gaussian opt; returns
-        (ess_trsh_methods, trsh_keyword, couldnt_trsh)."""
+        (ess_trsh_methods, remedies, couldnt_trsh)."""
         job_status = {'keywords': ['MaxOptCycles', 'GL9999'],
                       'error': 'Maximum optimization cycles reached.'}
         out = trsh.trsh_ess_job('lbl', {'method': 'wb97xd', 'basis': 'def2tzvp'}, None, job_status,
                                 'opt', 'gaussian', fine, 16, 2, 8, ess_trsh_methods, is_ts=is_ts)
-        return out[1], out[7], out[11]
+        return out[1], get_remedies(out), out[11]
 
     def test_trsh_ess_job_gaussian_maxoptcycles_ladder_ts_fine_cartesian(self):
         """
@@ -1170,11 +1180,12 @@ class TestTrsh(unittest.TestCase):
                          f'cartesian must be recorded exactly once: {final_methods}')
         self.assertLess(final_methods.index('opt=(maxcycle=200)'), final_methods.index('cartesian'))
         self.assertLess(final_methods.index('cartesian'), final_methods.index('opt=(recalcfc=5)'))
-        ess, trsh_keyword, couldnt = self._maxoptcycles_trsh(
+        ess, remedies, couldnt = self._maxoptcycles_trsh(
             ['int=(Acc2E=14)', 'opt=(maxcycle=200)'], is_ts=True, fine=True)
         self.assertIn('cartesian', ess)
         self.assertFalse(couldnt)
-        self.assertIn('opt=(cartesian,maxcycle=200)', trsh_keyword)
+        self.assertEqual(remedies.opt, ('cartesian', 'maxcycle=200'))
+        self.assertEqual(remedies.opt_max_cycles, 200)
         self.assertIn('all_attempted', final_methods)
         self.assertTrue(history[-1][1])
         self.assertFalse(any('GDIIS' in m for m in final_methods))
@@ -1188,12 +1199,163 @@ class TestTrsh(unittest.TestCase):
         for is_ts, fine, tag in [(False, True, 'ground-state fine opt'),
                                  (True, False, 'coarse TS opt'),
                                  (False, False, 'ground-state coarse opt')]:
-            ess, trsh_keyword, couldnt = self._maxoptcycles_trsh(
+            ess, remedies, couldnt = self._maxoptcycles_trsh(
                 ['int=(Acc2E=14)', 'opt=(maxcycle=200)'], is_ts=is_ts, fine=fine)
             self.assertNotIn('cartesian', ess, f'cartesian must not fire for a {tag}: {ess}')
-            self.assertNotIn('opt=(cartesian)', trsh_keyword,
-                             f'cartesian route must not appear for a {tag}: {trsh_keyword}')
+            self.assertNotIn('cartesian', remedies.opt,
+                             f'cartesian route must not appear for a {tag}: {remedies}')
             self.assertIn('opt=(recalcfc=5)', ess, f'{tag} must escalate to recalcfc: {ess}')
+
+    def test_gaussian_remedies_serialize_only_the_fields_that_differ_from_the_defaults(self):
+        """The dictionary form carries the software tag and the non-default fields, with tuples as lists."""
+        self.assertEqual(trsh.GaussianRemedies().as_dict(), {'software': 'gaussian'})
+        remedies = trsh.GaussianRemedies(opt=('recalcfc=5', 'maxcycle=200'), opt_max_cycles=200,
+                                         scf=('qc', 'CDIIS', 'NDamp=30'), two_electron_accuracy=14, nosymm=True,
+                                         opt_tight=False, xqc_allowed=False, integration_grid='300590',
+                                         cc_max_cycles=100, guess='INDO', irc=('LQA',), extra_keywords=('foo=bar',))
+        content = remedies.as_dict()
+        self.assertEqual(content, {'software': 'gaussian',
+                                   'opt': ['maxcycle=200', 'recalcfc=5'],
+                                   'opt_max_cycles': 200,
+                                   'opt_tight': False,
+                                   'scf': ['CDIIS', 'NDamp=30', 'qc'],
+                                   'xqc_allowed': False,
+                                   'irc': ['LQA'],
+                                   'guess': 'INDO',
+                                   'two_electron_accuracy': 14,
+                                   'integration_grid': '300590',
+                                   'cc_max_cycles': 100,
+                                   'nosymm': True,
+                                   'extra_keywords': ['foo=bar']})
+        self.assertEqual(trsh.GaussianRemedies.from_dict(content), remedies)
+
+    def test_gaussian_remedies_survive_a_yaml_round_trip(self):
+        """The dictionary form is stored in a restart file and read back as the same remedies."""
+        directory = tempfile.mkdtemp(prefix='test_trsh_remedies_')
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        remedies = trsh.GaussianRemedies(opt=('cartesian', 'maxcycle=200'), opt_max_cycles=200,
+                                         scf=('qc',), integration_grid='300590', two_electron_accuracy=14)
+        path = os.path.join(directory, 'restart.yml')
+        save_yaml_file(path, {trsh.REMEDIES_KEY: remedies.as_dict()})
+        self.assertEqual(trsh.GaussianRemedies.from_dict(read_yaml_file(path)[trsh.REMEDIES_KEY]), remedies)
+
+    def test_gaussian_remedies_normalize_their_option_groups(self):
+        """The option groups are split on commas, stripped, de-duplicated and sorted; the extra keywords keep order."""
+        remedies = trsh.GaussianRemedies(opt=['recalcfc=5, cartesian', 'cartesian', ''],
+                                         scf=['NoDIIS,CDIIS'], irc=['maxcycle=200', ' LQA '],
+                                         extra_keywords=[' int=grid=300590 ', '', 'foo=bar'])
+        self.assertEqual(remedies.opt, ('cartesian', 'recalcfc=5'))
+        self.assertEqual(remedies.scf, ('CDIIS', 'NoDIIS'))
+        self.assertEqual(remedies.irc, ('LQA', 'maxcycle=200'))
+        self.assertEqual(remedies.extra_keywords, ('int=grid=300590', 'foo=bar'))
+        self.assertEqual(trsh.GaussianRemedies(integration_grid=trsh.GaussianRemedies.from_dict(
+            {'software': 'gaussian', 'integration_grid': 300590}).integration_grid).integration_grid, '300590')
+
+    def test_gaussian_remedies_reject_malformed_dictionaries(self):
+        """Another software, a missing tag, an unknown key, and a scalar where a list is required are errors."""
+        for content in ({'software': 'orca'}, {}, {'opt': ['cartesian']}, {'software': 'gaussian', 'optt': ['x']},
+                        {'software': 'gaussian', 'opt': 'cartesian'}, {'software': 'gaussian', 'scf': 5}, None):
+            with self.assertRaises(ValueError, msg=str(content)):
+                trsh.GaussianRemedies.from_dict(content)
+
+    def test_get_gaussian_history_remedies(self):
+        """The grid, the coupled-cluster limit, no_tight and no_xqc are read from the troubleshooting history."""
+        self.assertEqual(trsh.get_gaussian_history_remedies([]),
+                         {'integration_grid': None, 'cc_max_cycles': None, 'opt_tight': True, 'xqc_allowed': True})
+        self.assertEqual(trsh.get_gaussian_history_remedies(
+            ['int=grid=300590', 'cc_maxcyc=100', 'cc_maxcyc=200', 'no_tight', 'no_xqc', 'trsh_attempt']),
+            {'integration_grid': '300590', 'cc_max_cycles': 200, 'opt_tight': False, 'xqc_allowed': False})
+        self.assertEqual(trsh.get_gaussian_history_remedies(None)['cc_max_cycles'], None)
+        self.assertIsNone(trsh.get_gaussian_history_remedies(['cc_maxcyc=x'])['cc_max_cycles'])
+
+    def test_a_refused_gaussian_pass_hands_over_no_remedies(self):
+        """A failure that no remedy can fix leaves the trsh keyword empty instead of a remedies dictionary."""
+        out = trsh.trsh_ess_job('lbl', {'method': 'wb97xd', 'basis': 'def2tzvp'}, None,
+                                {'keywords': ['Syntax'], 'error': 'Syntax error'}, 'opt', 'gaussian', False, 16, 2, 8,
+                                [])
+        self.assertTrue(out[11])
+        self.assertEqual(out[7], '')
+
+    def test_gaussian_remedies_carry_the_history_markers(self):
+        """The markers of the history that the adapter renders travel with the remedies of every pass."""
+        out = trsh.trsh_ess_job('lbl', {'method': 'wb97xd', 'basis': 'def2tzvp'}, None,
+                                {'keywords': ['SCF', 'GL502'], 'error': 'Unconverged SCF'}, 'opt', 'gaussian', True,
+                                16, 2, 8, ['int=grid=300590', 'no_tight', 'cc_maxcyc=100', 'no_xqc'])
+        remedies = get_remedies(out)
+        self.assertEqual(remedies.integration_grid, '300590')
+        self.assertFalse(remedies.opt_tight)
+        self.assertEqual(remedies.cc_max_cycles, 100)
+        self.assertFalse(remedies.xqc_allowed)
+        self.assertEqual(remedies.two_electron_accuracy, 14)
+
+    def test_a_recorded_opt_remedy_stays_in_the_remedies_of_a_later_scf_pass(self):
+        """An opt remedy recorded by an earlier pass is handed over again by a pass that is about something else."""
+        status = {'keywords': ['SCF', 'GL502'], 'error': 'Unconverged SCF'}
+        level = {'method': 'wb97xd', 'basis': 'def2tzvp'}
+        out = trsh.trsh_ess_job('lbl', level, None, status, 'opt', 'gaussian', True, 16, 2, 8,
+                                ['int=(Acc2E=14)', 'opt=(maxcycle=200)'])
+        remedies = get_remedies(out)
+        self.assertEqual(remedies.opt, ('maxcycle=200',))
+        self.assertEqual(remedies.opt_max_cycles, 200)
+        out = trsh.trsh_ess_job('lbl', level, None, status, 'opt', 'gaussian', True, 16, 2, 8,
+                                ['int=(Acc2E=14)', 'opt=(maxcycle=200)', 'opt=(recalcfc=5)'])
+        self.assertEqual(get_remedies(out).opt, ('maxcycle=200', 'recalcfc=5'))
+        out = trsh.trsh_ess_job('lbl', level, None, status, 'freq', 'gaussian', True, 16, 2, 8,
+                                ['int=(Acc2E=14)', 'opt=(maxcycle=200)'])
+        self.assertEqual(get_remedies(out).opt, ())
+        self.assertIsNone(get_remedies(out).opt_max_cycles)
+
+    def test_the_opt_cycle_limit_comes_from_the_opt_remedies_only(self):
+        """A maxcycle recorded for an scf or irc group is a remedy of that group and not of the optimization."""
+        status = {'keywords': ['SCF', 'GL502'], 'error': 'Unconverged SCF'}
+        level = {'method': 'wb97xd', 'basis': 'def2tzvp'}
+        out = trsh.trsh_ess_job('lbl', level, None, status, 'opt', 'gaussian', True, 16, 2, 8,
+                                ['int=(Acc2E=14)', 'scf=(maxcycle=128)'], is_ts=True)
+        remedies = get_remedies(out)
+        self.assertIsNone(remedies.opt_max_cycles)
+        self.assertIn('maxcycle=128', remedies.scf)
+        out = trsh.trsh_ess_job('lbl', level, None, status, 'irc', 'gaussian', True, 16, 2, 8,
+                                ['int=(Acc2E=14)', 'irc=(maxcycle=128)'], is_ts=True)
+        self.assertIsNone(get_remedies(out).opt_max_cycles)
+        self.assertEqual(get_remedies(out).irc, ('maxcycle=128',))
+
+    def test_gaussian_remedies_reject_fields_of_the_wrong_type(self):
+        """A scalar of the wrong type in any field is a ValueError, from the constructor and from a dictionary."""
+        for name, value in (('nosymm', 'yes'), ('opt_tight', 1), ('xqc_allowed', None), ('opt_max_cycles', 'abc'),
+                            ('opt_max_cycles', True), ('two_electron_accuracy', '14'), ('cc_max_cycles', 1.5),
+                            ('guess', ['INDO']), ('integration_grid', 300590)):
+            with self.assertRaises(ValueError, msg=f'{name}={value!r}'):
+                trsh.GaussianRemedies(**{name: value})
+        for content in ({'software': 'gaussian', 'nosymm': 'yes'}, {'software': 'gaussian', 'opt_max_cycles': 'abc'},
+                        {'software': 'gaussian', 'guess': ['INDO']}, {'software': 'gaussian', 'opt': [1]}):
+            with self.assertRaises(ValueError, msg=str(content)):
+                trsh.GaussianRemedies.from_dict(content)
+        self.assertEqual(trsh.GaussianRemedies.from_dict({'software': 'gaussian', 'integration_grid': 300590})
+                         .integration_grid, '300590')
+
+    def test_gaussian_remedies_reject_a_string_for_an_option_group(self):
+        """A string is not split into characters: every group and the extra keywords need a list or a tuple."""
+        for name in ('opt', 'scf', 'irc', 'extra_keywords'):
+            with self.assertRaises(ValueError, msg=name):
+                trsh.GaussianRemedies(**{name: 'cartesian'})
+
+    def test_gaussian_remedies_reject_an_opt_cycle_limit_that_disagrees_with_the_opt_options(self):
+        """A maxcycle option of opt must equal opt_max_cycles, so a route never holds two cycle limits."""
+        for kwargs in ({'opt': ('maxcycle=300',)}, {'opt': ('maxcycle=300',), 'opt_max_cycles': 200},
+                       {'opt': ('maxcycle=200', 'maxcycle=300'), 'opt_max_cycles': 200},
+                       {'opt': ('maxcycle=abc',), 'opt_max_cycles': 200}):
+            with self.assertRaises(ValueError, msg=str(kwargs)):
+                trsh.GaussianRemedies(**kwargs)
+        for option in ('MaxCycle=300', 'MAXCYCLE=300', 'maxcycle=+200', 'maxcycle=2_00', 'maxcycle=0200',
+                       'maxcycle=20.0', 'MaxCycle=-1'):
+            with self.assertRaises(ValueError, msg=option):
+                trsh.GaussianRemedies(opt=(option,), opt_max_cycles=200)
+        remedies = trsh.GaussianRemedies(opt=('maxcycle=300', 'recalcfc=5'), opt_max_cycles=300)
+        self.assertEqual(remedies.opt_max_cycles, 300)
+        self.assertEqual(trsh.GaussianRemedies(opt=('MaxCycle=300',), opt_max_cycles=300).opt_max_cycles, 300)
+        self.assertEqual(trsh.GaussianRemedies(opt_max_cycles=300).opt, ())
+        with self.assertRaises(ValueError):
+            trsh.GaussianRemedies.from_dict({'software': 'gaussian', 'opt': ['maxcycle=300']})
 
     def test_prioritize_opt_methods(self):
         """Only the most aggressive Hessian directive is kept, and the other parameters are untouched."""

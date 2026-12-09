@@ -9,6 +9,7 @@ import os
 import shutil
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import arc.job.trsh as trsh
 from arc.common import ARC_TESTING_PATH, save_yaml_file
@@ -17,6 +18,13 @@ from arc.imports import settings
 from arc.level import Level
 
 supported_ess = settings["supported_ess"]
+
+
+def get_remedies(trsh_keyword):
+    """
+    Read the structured Gaussian remedies of a troubleshooting pass.
+    """
+    return trsh.GaussianRemedies.from_dict(trsh_keyword[trsh.REMEDIES_KEY])
 
 
 class TestTrsh(unittest.TestCase):
@@ -429,7 +437,8 @@ class TestTrsh(unittest.TestCase):
 
         self.assertTrue(remove_checkfile)
         self.assertEqual(ess_trsh_methods, ['change_node', 'int=(Acc2E=14)', 'checkfile=None', 'cartesian', 'NoSymm'])
-        self.assertEqual(trsh_keyword, ['opt=(cartesian)', 'int=(Acc2E=14)', 'nosymm'] )
+        self.assertEqual(get_remedies(trsh_keyword),
+                         trsh.GaussianRemedies(opt=('cartesian',), two_electron_accuracy=14, nosymm=True))
 
         # Gaussian: test 3
         job_status = {'keywords': ['SCF', 'GL502', 'NoSymm']}
@@ -440,9 +449,9 @@ class TestTrsh(unittest.TestCase):
 
         self.assertTrue(remove_checkfile)
         self.assertIn('scf=(qc)', ess_trsh_methods)
-        self.assertIn('scf=(qc)', trsh_keyword)
+        self.assertEqual(get_remedies(trsh_keyword).scf, ('qc',))
         self.assertFalse(any('MaxCycle' in method for method in ess_trsh_methods))
-        self.assertFalse(any('MaxCycle' in keyword for keyword in trsh_keyword))
+        self.assertFalse(any('MaxCycle' in option for option in get_remedies(trsh_keyword).scf))
         self.assertFalse(couldnt_trsh)
 
         # Gaussian: test 5
@@ -562,7 +571,13 @@ class TestTrsh(unittest.TestCase):
         self.assertIn('all_attempted', ess_trsh_methods)
         self.assertNotIn('opt=(recalcfc=5)', ess_trsh_methods)
         self.assertNotIn('opt=(calcall)', ess_trsh_methods)
-        self.assertFalse(any('recalcfc' in keyword or 'calcall' in keyword for keyword in trsh_keyword))
+        remedies = trsh.GaussianRemedies.from_dict(trsh_keyword[trsh.REMEDIES_KEY])
+        self.assertFalse(any('recalcfc' in option or 'calcall' in option for option in remedies.opt))
+        ess_trsh_methods = ['int=(Acc2E=14)', 'opt=(maxcycle=200)', 'opt=(recalcfc=5)', 'opt=(calcall)']
+        trsh_keyword = trsh.trsh_ess_job(label, {'method': 'ccsd', 'basis': 'vdz'}, server, job_status, 'opt', software,
+                                         False, memory_gb, num_heavy_atoms, cpu_cores, ess_trsh_methods)[7]
+        remedies = trsh.GaussianRemedies.from_dict(trsh_keyword[trsh.REMEDIES_KEY])
+        self.assertFalse(any('recalcfc' in option or 'calcall' in option for option in remedies.opt))
 
         level_of_theory = {'method': 'wb97xd', 'basis': 'def2tzvp'}
 
@@ -588,7 +603,7 @@ class TestTrsh(unittest.TestCase):
         self.assertFalse(couldnt_trsh)
         self.assertIn('opt=(recalcfc=5)', ess_trsh_methods)
         self.assertNotIn('opt=(RFO)', ess_trsh_methods)
-        self.assertIn('opt=(maxcycle=200,recalcfc=5)', trsh_keyword)
+        self.assertEqual(get_remedies(trsh_keyword).opt, ('maxcycle=200', 'recalcfc=5'))
 
         # Gaussian: test 10 - part 3
         job_status = {'keywords': ['MaxOptCycles', 'GL9999']}
@@ -599,7 +614,7 @@ class TestTrsh(unittest.TestCase):
                                                                     num_heavy_atoms, cpu_cores, ess_trsh_methods)
         self.assertFalse(couldnt_trsh)
         self.assertIn('opt=(calcall)', ess_trsh_methods)
-        self.assertIn('opt=(maxcycle=200,calcall)', trsh_keyword)
+        self.assertEqual(get_remedies(trsh_keyword).opt, ('calcall', 'maxcycle=200'))
 
         # Gaussian: test 10 - part 4
         job_status = {'keywords': ['MaxOptCycles', 'GL9999']}
@@ -623,7 +638,7 @@ class TestTrsh(unittest.TestCase):
                                                                     num_heavy_atoms, cpu_cores, ess_trsh_methods)
         self.assertFalse(couldnt_trsh)
         self.assertIn('irc=(maxcycle=200)', ess_trsh_methods)
-        self.assertIn('irc=(maxcycle=200)', trsh_keyword)
+        self.assertEqual(get_remedies(trsh_keyword).irc, ('maxcycle=200',))
         
         # Gaussian: test 10 - part 2
         # 'GL123', 'DeltaX'
@@ -638,7 +653,7 @@ class TestTrsh(unittest.TestCase):
         self.assertFalse(couldnt_trsh)
         self.assertIn('irc=(maxcycle=200)', ess_trsh_methods)
         self.assertIn('irc=(LQA)', ess_trsh_methods)
-        self.assertIn('irc=(maxcycle=200,LQA)', trsh_keyword)
+        self.assertEqual(get_remedies(trsh_keyword).irc, ('LQA', 'maxcycle=200'))
         
         # Gaussian: test 11
         job_status = {'keywords': ['NegEigenvalues', 'GL9999'], 'error': 'Wrong number of Negative eigenvalues'}
@@ -661,7 +676,9 @@ class TestTrsh(unittest.TestCase):
             memory, shift, cpu_cores, couldnt_trsh = trsh.trsh_ess_job(label, level_of_theory, server, job_status,
                                                                        job_type, software, fine, memory_gb,
                                                                        num_heavy_atoms, cpu_cores, ess_trsh_methods)
-        self.assertIn('max_cycles', ess_trsh_methods)
+        self.assertIn('geom_opt_max_cycles=200', ess_trsh_methods)
+        self.assertEqual(trsh_keyword, {trsh.REMEDIES_KEY: {'software': 'qchem', 'geom_opt_max_cycles': 200}})
+        self.assertEqual(shift, '')
 
         # Q-Chem: test 2
         job_status = {'keywords': ['SCF']}
@@ -669,7 +686,23 @@ class TestTrsh(unittest.TestCase):
             memory, shift, cpu_cores, couldnt_trsh = trsh.trsh_ess_job(label, level_of_theory, server, job_status,
                                                                        job_type, software, fine, memory_gb,
                                                                        num_heavy_atoms, cpu_cores, ess_trsh_methods)
-        self.assertIn('DIIS_GDM', ess_trsh_methods)
+        self.assertIn('scf_algorithm=DIIS_GDM', ess_trsh_methods)
+        self.assertEqual(trsh_keyword, {trsh.REMEDIES_KEY: {'software': 'qchem', 'geom_opt_max_cycles': 200,
+                                                            'scf_algorithm': 'DIIS_GDM', 'max_scf_cycles': 200}})
+        self.assertEqual(shift, '')
+
+        job_status = {'keywords': ['MaxOptCycles']}
+        output_errors, ess_trsh_methods_3, *_, trsh_keyword, memory, shift, cpu_cores, couldnt_trsh = \
+            trsh.trsh_ess_job(label, level_of_theory, server, job_status, 'opt', software, fine, memory_gb,
+                              num_heavy_atoms, cpu_cores, list(), job_args={'keyword': {'a': 'GEOM_OPT_MAX_CYCLES 80'}},
+                              has_constraints=True)
+        self.assertTrue(couldnt_trsh)
+        self.assertEqual(ess_trsh_methods_3, list())
+        output_errors, ess_trsh_methods_3, *_, trsh_keyword, memory, shift, cpu_cores, couldnt_trsh = \
+            trsh.trsh_ess_job(label, level_of_theory, server, job_status, 'opt', software, fine, memory_gb,
+                              num_heavy_atoms, cpu_cores, list())
+        self.assertFalse(couldnt_trsh)
+        self.assertEqual(ess_trsh_methods_3, ['geom_opt_max_cycles=200'])
 
         # Test Molpro
         software = "molpro"
@@ -686,13 +719,16 @@ class TestTrsh(unittest.TestCase):
         job_type = "sp"
         fine = True
         memory_gb = 32.0
+        cpu_cores = 8
         ess_trsh_methods = ['change_node']
         output_errors, ess_trsh_methods, remove_checkfile, level_of_theory, software, job_type, fine, trsh_keyword, \
             memory, shift, cpu_cores, couldnt_trsh = trsh.trsh_ess_job(label, level_of_theory, server, job_status,
                                                                        job_type, software, fine, memory_gb,
                                                                        num_heavy_atoms, cpu_cores, ess_trsh_methods)
-        self.assertIn('memory', ess_trsh_methods)
-        self.assertAlmostEqual(memory, 222.15625)
+        self.assertTrue(couldnt_trsh)
+        self.assertEqual(ess_trsh_methods, ['change_node'])
+        self.assertEqual(trsh_keyword, '')
+        self.assertEqual(memory, 32.0)
 
         path = os.path.join(self.base_path['molpro'], 'insufficient_memory_2.out')
         status, keywords, error, line = trsh.determine_ess_status(output_path=path, species_label='TS', job_type='sp')
@@ -700,11 +736,14 @@ class TestTrsh(unittest.TestCase):
         output_errors, ess_trsh_methods, remove_checkfile, level_of_theory, software, job_type, fine, trsh_keyword, \
             memory, shift, cpu_cores, couldnt_trsh = trsh.trsh_ess_job(label, level_of_theory, server, job_status,
                                                                        job_type, software, fine, memory_gb,
-                                                                       num_heavy_atoms, cpu_cores, ess_trsh_methods)
-        self.assertIn('memory', ess_trsh_methods)
-        self.assertEqual(memory, 96.0)
+                                                                       num_heavy_atoms, 8, ess_trsh_methods)
+        self.assertIn('molpro_stack_mw=400', ess_trsh_methods)
+        self.assertEqual(trsh_keyword, {trsh.REMEDIES_KEY: {'software': 'molpro', 'memory_mw_per_process': 400}})
+        self.assertEqual(cpu_cores, 6)
+        self.assertEqual(memory, 32.0)
+        self.assertLessEqual(trsh.molpro_job_memory_gb(400, 6), memory)
 
-        # Molpro: Insuffienct Memory 3 Test
+        # Molpro: Insufficient Memory 3 Test
         path = os.path.join(self.base_path['molpro'], 'insufficient_memory_3.out')
         status, keywords, error, line = trsh.determine_ess_status(output_path=path,
                                                                   species_label='TS',
@@ -713,9 +752,23 @@ class TestTrsh(unittest.TestCase):
         output_errors, ess_trsh_methods, remove_checkfile, level_of_theory, software, job_type, fine, trsh_keyword, \
             memory, shift, cpu_cores, couldnt_trsh = trsh.trsh_ess_job(label, level_of_theory, server, job_status,
                                                                        job_type, software, fine, memory_gb,
-                                                                       num_heavy_atoms, cpu_cores, ess_trsh_methods)
-        self.assertIn('memory', ess_trsh_methods)
-        self.assertEqual(memory, 62.0)
+                                                                       num_heavy_atoms, 8, ess_trsh_methods)
+        self.assertIn('molpro_stack_mw=1200', ess_trsh_methods)
+        self.assertEqual(trsh_keyword, {trsh.REMEDIES_KEY: {'software': 'molpro', 'memory_mw_per_process': 1200}})
+        self.assertEqual(cpu_cores, 2)
+        self.assertEqual(memory, 32.0)
+        self.assertLessEqual(trsh.molpro_job_memory_gb(1200, 2), memory)
+
+        job_status = {'keywords': ['HFUnconverged'], 'error': 'Unconverged in rhf'}
+        ess_trsh_methods = list()
+        trsh_keyword, trsh_memory, shift = trsh.trsh_ess_job(label, level_of_theory, server, job_status, job_type,
+                                                             software, fine, memory_gb, num_heavy_atoms, cpu_cores,
+                                                             ess_trsh_methods)[7:10]
+        self.assertEqual(ess_trsh_methods, ['hf_shift'])
+        self.assertEqual(trsh_keyword, {trsh.REMEDIES_KEY: {'software': 'molpro', 'shift_closed': -1.0,
+                                                            'shift_open': -0.5}})
+        self.assertEqual(trsh_memory, memory_gb)
+        self.assertEqual(shift, '')
 
         # Test Orca
         # Orca: test 1
@@ -839,6 +892,43 @@ class TestTrsh(unittest.TestCase):
                               num_heavy_atoms, cpu_cores, ess_trsh_methods,
                               is_h=True, is_monoatomic=True)
 
+    def test_a_job_that_finished_without_an_error_is_not_troubleshot(self):
+        """Test that no remedy applies to a finished job without error keywords, whichever the ESS, with no error
+        recorded and nothing resubmitted"""
+        job_status = {'status': 'done', 'keywords': list(), 'error': '', 'line': ''}
+        for software, level in (('qchem', Level(method='b3lyp', basis='def2tzvp')),
+                                ('orca', Level(method='b3lyp', basis='def2tzvp')),
+                                ('molpro', Level(method='hf', basis='cc-pvdz')),
+                                ('terachem', Level(method='b3lyp', basis='def2tzvp')),
+                                ('gaussian', Level(method='b3lyp', basis='def2tzvp'))):
+            with self.subTest(software=software):
+                output_errors, ess_trsh_methods, _, _, _, _, _, trsh_keyword, memory, _, _, couldnt_trsh = \
+                    trsh.trsh_ess_job(label='R1', level_of_theory=level, server='server1', job_status=job_status,
+                                      job_type='freq', software=software, fine=False, memory_gb=14,
+                                      num_heavy_atoms=9, cpu_cores=8, ess_trsh_methods=list())
+                self.assertTrue(couldnt_trsh)
+                self.assertEqual(output_errors, list())
+                self.assertEqual(ess_trsh_methods, list())
+                self.assertEqual(trsh_keyword, '')
+
+    def test_the_orca_memory_estimate_uses_the_node_memory_the_pass_assumes(self):
+        """Test that the Orca memory remedy estimates against the node memory of the pass, which is the default of
+        64 GB for a server without a memory key, without changing the servers dictionary"""
+        job_status = {'status': 'errored', 'keywords': ['Memory'], 'error': 'ORCA memory error', 'line': ''}
+        expected_memory_gb = {None: 70.0, 64: 70.0, 128: 99.0}
+        for node_memory, expected in expected_memory_gb.items():
+            server = {'cpus': 48, 'cluster_soft': 'PBS', 'un': 'user'}
+            if node_memory is not None:
+                server['memory'] = node_memory
+            with self.subTest(node_memory=node_memory), patch.dict(settings['servers'], {'orca_test_server': server}):
+                output = trsh.trsh_ess_job(label='R1', level_of_theory=Level(method='b3lyp', basis='def2tzvp'),
+                                           server='orca_test_server', job_status=job_status, job_type='opt',
+                                           software='orca', fine=False, memory_gb=40, num_heavy_atoms=20,
+                                           cpu_cores=8, ess_trsh_methods=list())
+                self.assertEqual(output[8], expected)
+                self.assertEqual(output[10], 8)
+                self.assertEqual('memory' in settings['servers']['orca_test_server'], node_memory is not None)
+
     def test_trsh_ess_job_terachem_trsh_attempt_only(self):
         """Isolate the terachem trsh_attempt-only case from Gaussian stateful flow."""
         label = 'ethanol'
@@ -948,7 +1038,10 @@ class TestTrsh(unittest.TestCase):
             self.assertFalse(outcome[2])
             self.assertEqual(outcome[3].method, 'wb97xd')
             self.assertEqual(outcome[4:7], ('gaussian', 'opt', False))
-            self.assertEqual(outcome[7], ['int=(Acc2E=14)', 'opt=(maxcycle=200)'])
+            self.assertEqual(outcome[7], {trsh.REMEDIES_KEY: {'software': 'gaussian',
+                                                              'opt': ['maxcycle=200'],
+                                                              'opt_max_cycles': 200,
+                                                              'two_electron_accuracy': 14}})
             self.assertEqual(outcome[8:12], (16, '', 8, False))
         self.assertEqual(result.ess_trsh_methods, expected_methods)
         self.assertIs(result.ess_trsh_methods, context.ess_trsh_methods)

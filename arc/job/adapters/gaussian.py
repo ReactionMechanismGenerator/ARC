@@ -28,9 +28,14 @@ from arc.job.local import execute_command
 from arc.job.trsh import (GAUSSIAN_CARTESIAN_JOB_TYPES,
                           GAUSSIAN_CC_METHOD_PATTERN,
                           GAUSSIAN_OPT_JOB_TYPES,
+                          GaussianRemedies,
                           gaussian_method_has_analytic_hessian,
                           get_gaussian_cc_maxcyc_target,
+                          get_gaussian_history_remedies,
+                          get_maxcycle_value,
+                          is_maxcycle_option,
                           prioritize_opt_methods,
+                          read_remedies,
                           split_gaussian_maxcyc_options,
                           )
 from arc.level import Level
@@ -105,35 +110,86 @@ def set_cc_maxcyc(method: str, cycles: int) -> str:
     return f"{match.group('name')}({','.join(options + [f'maxcyc={max(cycles, user_limit or 0)}'])})"
 
 
-def replace_quadratic_scf_with_use_l506(trsh: str) -> str:
+def split_quadratic_scf_options(options: list[str]) -> tuple[list[str], bool]:
     """
-    Replace a quadratic-convergence SCF request in a route fragment by ``use=L506``.
+    Separate the quadratic-convergence options of an ``scf=(...)`` option list from the others.
 
-    The ``qc`` and ``xqc`` options are removed from each ``scf=(...)`` group and from a bare ``scf=qc``, in any
-    letter case, the other options of the group are kept, and a group left empty is dropped.
+    The ``qc`` and ``xqc`` options are removed, in any letter case, and the other options are kept in order.
 
     Args:
-        trsh (str): The route fragment of the troubleshooting keywords.
+        options (list[str]): The options of the ``scf=(...)`` keyword.
 
     Returns:
-        str: The fragment, with ``use=L506`` appended if a quadratic SCF request was removed.
+        tuple[list[str], bool]: The options that were kept, and whether a quadratic-convergence option was removed.
     """
-    removed = False
+    kept = [option for option in options if option.lower() not in ('qc', 'xqc')]
+    return kept, len(kept) != len(options)
 
-    def strip_quadratic(match: re.Match) -> str:
-        nonlocal removed
-        options = [option.strip() for option in (match.group(1) or match.group(2)).split(',') if option.strip()]
-        kept = [option for option in options if option.lower() not in ('qc', 'xqc')]
-        if len(kept) == len(options):
-            return match.group(0)
-        removed = True
-        return f"scf=({','.join(kept)})" if kept else ''
 
-    stripped = re.sub(r'scf=\(([^)]*)\)|scf=(\w+)', strip_quadratic, trsh, flags=re.IGNORECASE)
-    if not removed:
-        return trsh
-    stripped = re.sub(r'\s{2,}', ' ', stripped).strip()
-    return stripped if 'use=l506' in stripped.lower() else f'{stripped} use=L506'.strip()
+def upgrade_legacy_gaussian_trsh_args(trsh_args: dict | None,
+                                      ess_trsh_methods: list[str] | None,
+                                      ) -> GaussianRemedies:
+    """
+    Read the remedies of a Gaussian job whose ``args['trsh']`` holds route text instead of structured remedies.
+
+    The text is a string, or a list of route keywords, under the ``'trsh'`` key. The ``opt``, ``scf`` and ``irc``
+    option groups, the two-electron accuracy, the guess and ``nosymm`` are read from it, and any other keyword is
+    kept as an extra keyword, together with ``nosymm`` if there is one, so that the keywords keep their order. The
+    optimization cycle limit is the first ``maxcycle=N`` option of an ``opt`` keyword, and the other ``maxcycle``
+    options of the ``opt`` keyword are dropped; a ``maxcycle`` of an ``scf`` or ``irc`` keyword is not a limit of
+    the optimization. The integration grid, the coupled-cluster iteration limit, ``no_tight`` and ``no_xqc`` are
+    read from the troubleshooting history, and a ``'no_xqc'`` value of ``args['trsh']`` also disables the ``xqc``
+    upgrade. The arguments are not modified.
+
+    Args:
+        trsh_args (dict | None): The ``args['trsh']`` of the job.
+        ess_trsh_methods (list[str] | None): The troubleshooting methods tried for the job.
+
+    Returns:
+        GaussianRemedies: The remedies.
+    """
+    trsh_args = trsh_args if isinstance(trsh_args, dict) else dict()
+    history = get_gaussian_history_remedies(ess_trsh_methods)
+    texts = update_input_dict_with_args(args={'trsh': trsh_args}, input_dict={'trsh': ''})
+    two_electron_accuracy = 14 if 'Acc2E=14' in texts['trsh'] else None
+    texts['trsh'] = texts['trsh'].replace('int=(Acc2E=14)', '')
+    if history['integration_grid'] is not None:
+        texts['trsh'] = re.sub(r'\s*int=grid=\S+', '', texts['trsh'])
+    guess = 'INDO' if 'guess=INDO' in texts['trsh'] else None
+    texts['trsh'] = texts['trsh'].replace('guess=INDO', '')
+    groups = dict()
+    for group in ('opt', 'scf', 'irc'):
+        texts, groups[group] = combine_parameters(texts, [rf'{group}=\((.*?)\)', rf'{group}=(\w+)'])
+    opt_options, opt_max_cycles = list(), None
+    for option in groups['opt']:
+        if is_maxcycle_option(option):
+            value = get_maxcycle_value(option)
+            if value is None:
+                continue
+            if opt_max_cycles is None:
+                opt_max_cycles = value
+            if value != opt_max_cycles:
+                continue
+        opt_options.append(option)
+    tokens = texts['trsh'].split()
+    extra_keywords = [token for token in tokens if token != 'nosymm']
+    nosymm = 'nosymm' in tokens
+    if nosymm and extra_keywords:
+        extra_keywords, nosymm = tokens, False
+    xqc_allowed = history['xqc_allowed'] and 'no_xqc' not in list(trsh_args.values())
+    return GaussianRemedies(opt=opt_options,
+                            opt_max_cycles=opt_max_cycles,
+                            opt_tight=history['opt_tight'],
+                            scf=groups['scf'],
+                            xqc_allowed=xqc_allowed,
+                            irc=groups['irc'],
+                            guess=guess,
+                            two_electron_accuracy=two_electron_accuracy,
+                            integration_grid=history['integration_grid'],
+                            cc_max_cycles=history['cc_max_cycles'],
+                            nosymm=nosymm,
+                            extra_keywords=extra_keywords,
+                            )
 
 
 def needs_broken_symmetry_guess(species: ARCSpecies, restricted: bool) -> bool:
@@ -176,6 +232,9 @@ class GaussianAdapter(JobAdapter):
                                to be used either as keywords or as blocks in the respective software input file.
                                If 'trsh' is specified, an action might be taken instead of appending a keyword or a
                                block to the input file (e.g., change server or change scan resolution).
+                               The route remedies of troubleshooting are the ``GaussianRemedies`` dictionary stored
+                               under ``args['trsh']['remedies']``. Route text under ``args['trsh']['trsh']`` is
+                               read as remedies as well.
         bath_gas (str, optional): A bath gas. Currently only used in OneDMin to calculate L-J parameters. Allowed values
                                   are: ``'He'``, ``'Ne'``, ``'Ar'``, ``'Kr'``, ``'H2'``, ``'N2'``, or ``'O2'``.
         checkfile (str, optional): The path to a previous Gaussian checkfile to be used in the current job.
@@ -317,6 +376,9 @@ class GaussianAdapter(JobAdapter):
     def write_input_file(self) -> None:
         """
         Write the input file to execute the job on the server.
+
+        The route remedies of ``args['trsh']`` are rendered as structured ``GaussianRemedies``, see
+        ``read_remedies``. ``args`` is not modified.
         """
         input_dict = dict()
         for key in ['block',
@@ -332,7 +394,11 @@ class GaussianAdapter(JobAdapter):
                     'trsh'
                     ]:
             input_dict[key] = ''
-        update_input_dict_with_args(args=self.args, input_dict=input_dict)
+        update_input_dict_with_args(args={key: value for key, value in self.args.items() if key != 'trsh'},
+                                    input_dict=input_dict)
+        remedies = read_remedies(self.args.get('trsh'),
+                                 GaussianRemedies,
+                                 lambda trsh_args: upgrade_legacy_gaussian_trsh_args(trsh_args, self.ess_trsh_methods))
         input_dict['auxiliary_basis'] = self.level.auxiliary_basis or ''
         input_dict['basis'] = self.level.basis or ''
         input_dict['charge'] = self.charge
@@ -343,12 +409,10 @@ class GaussianAdapter(JobAdapter):
         input_dict['method'] = self.level.method
         input_dict['multiplicity'] = self.multiplicity
         input_dict['scan_trsh'] = self.args['keyword']['scan_trsh'] if 'scan_trsh' in self.args['keyword'] else ''
-        acc2e_requested = 'Acc2E=14' in input_dict['trsh']
-        integral_algorithm = 'Acc2E=14' if acc2e_requested else 'Acc2E=12'
-        input_dict['trsh'] = input_dict['trsh'].replace('int=(Acc2E=14)', '') if acc2e_requested else input_dict['trsh']
-        grid_remedy = next((m for m in (self.ess_trsh_methods or []) if m.startswith('int=grid=')), None)
-        integration_grid = grid_remedy.split('int=grid=', 1)[1] if grid_remedy else 'ultrafine'
-        input_dict['trsh'] = re.sub(r'\s*int=grid=\S+', '', input_dict['trsh']) if grid_remedy else input_dict['trsh']
+        integral_algorithm = f'Acc2E={remedies.two_electron_accuracy}' \
+            if remedies.two_electron_accuracy is not None else 'Acc2E=12'
+        grid_remedy = remedies.integration_grid is not None
+        integration_grid = remedies.integration_grid if grid_remedy else 'ultrafine'
         input_dict['xyz'] = [xyz_to_str(xyz) for xyz in self.xyz] if self.run_multi_species else xyz_to_str(self.xyz)
 
         if self.level.basis is not None:
@@ -363,64 +427,49 @@ class GaussianAdapter(JobAdapter):
             input_dict['dispersion'] = self.level.dispersion
 
         is_ro_method = self.level.method[:2] == 'ro'
-        if not is_ro_method and 'no_xqc' not in self.ess_trsh_methods \
-                and not('no_xqc' in list(self.args['trsh'].values())) and 'qc' in input_dict['trsh']:
-            # xqc will do qc (quadratic convergence) if the job fails w/o it, so use it by default.
-            # replace qc with xqc if it's not already there
-            input_dict['trsh'] = input_dict['trsh'].replace('qc', 'xqc')
+        scf_remedies = ['xqc' if option == 'qc' else option for option in remedies.scf] \
+            if not is_ro_method and remedies.xqc_allowed else list(remedies.scf)
 
         if self.level.method == 'cbs-qb3-paraskevas':
-            # convert cbs-qb3-paraskevas to cbs-qb3
             self.level.method = 'cbs-qb3'
 
         analytic_hessian = gaussian_method_has_analytic_hessian(self.level.method, self.level.method_type)
 
-        cc_cycles = [int(method.split('=')[1]) for method in self.ess_trsh_methods or list()
-                     if method.startswith('cc_maxcyc=')]
-        cc_target = get_gaussian_cc_maxcyc_target(self.level.method) if cc_cycles else None
+        cc_keyword = ''
+        cc_target = get_gaussian_cc_maxcyc_target(self.level.method) if remedies.cc_max_cycles is not None else None
         if cc_target == 'method':
-            input_dict['method'] = set_cc_maxcyc(self.level.method, max(cc_cycles))
+            input_dict['method'] = set_cc_maxcyc(self.level.method, remedies.cc_max_cycles)
         elif cc_target is not None:
-            input_dict['trsh'] = f"{input_dict['trsh']} {cc_target}=(maxcyc={max(cc_cycles)})".strip()
+            cc_keyword = f'{cc_target}=(maxcyc={remedies.cc_max_cycles})'
 
-        # Job type specific options
-        max_c = 100
-        if 'trsh' in self.args and 'trsh' in self.args['trsh']:
-            for item in self.args['trsh']['trsh']:
-                match = re.search(r'maxcycle=(\d+)', item)
-                if match:
-                    max_c = int(match.group(1))
-                    break
+        hoist_guess = self.species[0].number_of_atoms > 1
+        trsh_tokens = list()
+        if remedies.guess and not hoist_guess:
+            trsh_tokens.append(f'guess={remedies.guess}')
+        if remedies.nosymm:
+            trsh_tokens.append('nosymm')
+        trsh_tokens.extend(remedies.extra_keywords)
+        if cc_keyword:
+            trsh_tokens.append(cc_keyword)
+        input_dict['trsh'] = ' '.join(trsh_tokens)
+
+        max_c = remedies.opt_max_cycles or 100
 
         if self.job_type in GAUSSIAN_CARTESIAN_JOB_TYPES:
             keywords = ['ts', 'calcfc', 'noeigentest', f'maxcycle={max_c}'] if self.is_ts else ['calcfc']
             if not analytic_hessian:
-                # There are no analytical 2nd derivatives (FC) for this method.
                 keywords = ['ts', 'noeigentest', f'maxcycle={max_c}'] if self.is_ts else []
                 if self.is_ts:
                     logger.warning(f'The transition state optimization of {self.species_label} uses '
                                    f'{self.level.method}, which has no analytic Hessian. The search starts from an '
                                    f'estimated Hessian.')
             if self.fine:
-                tight_keyword = [] if 'no_tight' in self.ess_trsh_methods else ['tight']
+                tight_keyword = ['tight'] if remedies.opt_tight else []
                 if self.level.method_type in ['dft', 'composite']:
-                    # Note that the Acc2E argument is not available in Gaussian03
                     input_dict['fine'] = f'integral=(grid={integration_grid}, {integral_algorithm})'
-                    # input_dict['trsh'] may have scf=(...) in it, so we need to add the tight and direct keywords to it
-                    scf_start = input_dict['trsh'].find('scf=(')
-                    scf_end = input_dict['trsh'].find(')', scf_start)
-                    scf_fine_content = 'tight,direct'
-                    if scf_start != -1 and scf_end != -1:
-                        scf_content = input_dict['trsh'][scf_start + 5:scf_end]
-                        scf_fine_content += ',' + scf_content
-                        # Remove ')' if it's the last character in the scf content
-                        if scf_fine_content == ')':
-                            scf_fine_content = scf_fine_content[:-1]
-                        input_dict['trsh'] = input_dict['trsh'][:scf_start + 4] + '(' + scf_fine_content + ')' + input_dict['trsh'][scf_end + 1:]
-                    else:
-                        if input_dict['trsh']:
-                            input_dict['trsh'] += ' '
-                        input_dict['trsh'] += 'scf=(tight,direct)'
+                    if input_dict['trsh']:
+                        input_dict['trsh'] += ' '
+                    input_dict['trsh'] += 'scf=(tight,direct)'
                 if self.is_ts:
                     keywords.extend([*tight_keyword, 'maxstep=5'])
                 else:
@@ -474,30 +523,14 @@ class GaussianAdapter(JobAdapter):
 
         elif self.job_type == 'irc':
             if self.fine:
-                # Note that the Acc2E argument is not available in Gaussian03
                 input_dict['fine'] = f'integral=(grid={integration_grid}, {integral_algorithm})'
-                # We need to add scf=(direct) to the trsh argument
-                # But we to check if it's already there, and
-                if 'direct' not in input_dict['trsh']:
-                    scf_start = input_dict['trsh'].find('scf=(')
-                    scf_end = input_dict['trsh'].find(')', scf_start)
-                    scf_fine_content = 'direct'
-                    if scf_start != -1 and scf_end != -1:
-                        scf_content = input_dict['trsh'][scf_start + 5:scf_end]
-                        scf_fine_content += ',' + scf_content
-                        # Remove ')' if it's the last character in the scf content
-                        if scf_fine_content == ')':
-                            scf_fine_content = scf_fine_content[:-1]
-                        input_dict['trsh'] = input_dict['trsh'][:scf_start + 4] + '(' + scf_fine_content + ')' + input_dict['trsh'][scf_end + 1:]
-                    else:
-                        if input_dict['trsh']:
-                            input_dict['trsh'] += ' '
-                        input_dict['trsh'] += 'scf=(direct)'
-                
+                if input_dict['trsh']:
+                    input_dict['trsh'] += ' '
+                input_dict['trsh'] += 'scf=(direct)'
             force_constants = 'CalcAll' if analytic_hessian else 'CalcFC, GradientOnly'
             input_dict['job_type_1'] = f'irc=({force_constants}, {self.irc_direction}, maxpoints=50, stepsize=7)'
 
-        if (acc2e_requested or grid_remedy) and not input_dict['fine'] \
+        if (remedies.two_electron_accuracy is not None or grid_remedy) and not input_dict['fine'] \
                 and self.job_type in (*GAUSSIAN_CARTESIAN_JOB_TYPES, 'irc'):
             grid_part = f'grid={integration_grid}, ' if grid_remedy else ''
             input_dict['fine'] = f'integral=({grid_part}{integral_algorithm})'
@@ -517,10 +550,9 @@ class GaussianAdapter(JobAdapter):
                            if isinstance(restricted_flags, bool) else restricted_flags)]
 
         shared_guess = ''
-        if self.species[0].number_of_atoms > 1:
-            if 'guess=INDO' in input_dict['trsh']:
-                shared_guess = 'guess=INDO'
-                input_dict['trsh'] = input_dict['trsh'].replace('guess=INDO', '')
+        if hoist_guess:
+            if remedies.guess:
+                shared_guess = f'guess={remedies.guess}'
             elif self.checkfile is not None and os.path.isfile(self.checkfile):
                 shared_guess = 'guess=read'
         mix_guess_flags = [not shared_guess and spc.number_of_atoms > 1
@@ -529,11 +561,9 @@ class GaussianAdapter(JobAdapter):
         if shared_guess:
             input_dict['job_type_1'] = f"{input_dict['job_type_1']} {shared_guess}".strip()
 
-        # Fix OPT
         terms_opt = [r'opt=\((.*?)\)', r'opt=(\w+)']
-        trsh_field, trsh_opt_parameters = combine_parameters({'trsh': input_dict['trsh']}, terms_opt)
-        input_dict['trsh'] = trsh_field['trsh']
         input_dict, other_opt_parameters = combine_parameters(input_dict, terms_opt)
+        trsh_opt_parameters = list(remedies.opt)
         if trsh_opt_parameters or other_opt_parameters:
             if not analytic_hessian:
                 kept_trsh_parameters = prioritize_opt_methods(trsh_opt_parameters, analytic_hessian=False)
@@ -551,34 +581,44 @@ class GaussianAdapter(JobAdapter):
             else:
                 input_dict['job_type_1'] = bare_opt_removed
 
-        #Fix SCF
-        # This may be redundant due to additional fixes in the above code
         terms = [r'scf=\((.*?)\)', r'scf=(\w+)']
         input_dict, parameters = combine_parameters(input_dict, terms)
-        if parameters:
-            input_dict['trsh'] += f" scf=({','.join(parameters)})"
+        parameters = sorted(set(parameters) | set(scf_remedies))
+        trsh_base = ' '.join(input_dict['trsh'].split())
+        input_dict['trsh'] = trsh_base + (f" scf=({','.join(parameters)})" if parameters else '')
 
-        # Fix IRC
         terms_irc = [r'irc=\((.*?)\)', r'irc=(\w+)']
-        trsh_field, trsh_irc_parameters = combine_parameters({'trsh': input_dict['trsh']}, terms_irc)
-        input_dict['trsh'] = trsh_field['trsh']
+        input_dict, other_irc_parameters = combine_parameters(input_dict, terms_irc)
+        trsh_irc_parameters = list(remedies.irc)
         if not analytic_hessian:
             trsh_irc_parameters = [parameter for parameter in trsh_irc_parameters if parameter != 'LQA']
-        input_dict, other_irc_parameters = combine_parameters(input_dict, terms_irc)
         parameters_irc = sorted(set(trsh_irc_parameters) | set(other_irc_parameters))
         if parameters_irc:
             input_dict['job_type_1'] = f"irc=({','.join(parameters_irc)}) {input_dict['job_type_1']}"
-        
-        # Remove double spaces
+
         input_dict['job_type_1'] = input_dict['job_type_1'].replace('  ', ' ')
-        
+
         input_file = ''
         input_dict_origin = input_dict.copy()
 
+        def get_trsh_slot(spc: ARCSpecies) -> str:
+            """
+            Get the trsh slot of a species: the route fragment, with its quadratic-convergence SCF request replaced
+            by ``use=L506`` if the method is restricted open-shell and the species has unpaired electrons.
+            """
+            if not (is_ro_method and spc.multiplicity > 1):
+                return input_dict_origin['trsh']
+            kept, removed = split_quadratic_scf_options(parameters)
+            if not removed:
+                return input_dict_origin['trsh']
+            tokens = trsh_base.split() + ([f"scf=({','.join(kept)})"] if kept else [])
+            if not any('use=l506' in token.lower() for token in tokens):
+                tokens.append('use=L506')
+            return ' '.join(tokens)
+
         with open(os.path.join(self.local_path, input_filenames[self.job_adapter]), 'w') as f:
             if not self.run_multi_species:
-                if is_ro_method and self.species[0].multiplicity > 1:
-                    input_dict['trsh'] = replace_quadratic_scf_with_use_l506(input_dict_origin['trsh'])
+                input_dict['trsh'] = get_trsh_slot(self.species[0])
                 input_dict['restricted'] = restricted_list[0]
                 if mix_guess_flags[0]:
                     input_dict['job_type_1'] = f"{input_dict['job_type_1']} guess=mix".strip()
@@ -590,8 +630,7 @@ class GaussianAdapter(JobAdapter):
                     input_dict['multiplicity'] = input_dict_origin['multiplicity'][index]
                     input_dict['xyz'] = input_dict_origin['xyz'][index]
                     input_dict['restricted'] = restricted_list[index]
-                    input_dict['trsh'] = replace_quadratic_scf_with_use_l506(input_dict_origin['trsh']) \
-                        if is_ro_method and spc.multiplicity > 1 else input_dict_origin['trsh']
+                    input_dict['trsh'] = get_trsh_slot(spc)
                     input_dict['job_type_1'] = f"{input_dict_origin['job_type_1']} guess=mix".strip() \
                         if mix_guess_flags[index] else input_dict_origin['job_type_1']
                     input_file += Template(input_template).render(**input_dict)

@@ -8,7 +8,12 @@ import pandas as pd
 from arc.common import check_torsion_change, get_logger, is_same_pivot, is_same_sequence_sublist
 from arc.exceptions import InputError, TrshError
 from arc.imports import settings
-from arc.parser.parser import determine_ess, parse_1d_scan_coords, parse_scan_args, parse_scan_conformers
+from arc.parser.parser import (determine_ess,
+                               parse_1d_scan_coords,
+                               parse_1d_scan_end_energies,
+                               parse_scan_args,
+                               parse_scan_conformers,
+                               )
 from arc.species import ARCSpecies
 from arc.species.conformers import determine_smallest_atom_index_in_scan
 from arc.species.converter import ics_to_scan_constraints
@@ -426,12 +431,14 @@ def scan_quality_check(label: str,
             return invalidate, invalidation_reason, message, actions
 
     else:
-        if abs(energies[-1] - energies[0]) > inconsistency_az:
+        end_energies = parse_1d_scan_end_energies(log_file) if log_file else None
+        initial_energy, final_energy = end_energies if end_energies is not None else (energies[0], energies[-1])
+        if abs(final_energy - initial_energy) > inconsistency_az:
             invalidate = True
             invalidation_reason = (f'initial and final points are inconsistent by more than {inconsistency_az:.2f} kJ/mol')
             message = (f'Rotor scan of {label} between pivots {pivots} is inconsistent by more '
                        f'than {inconsistency_az:.2f} kJ/mol between initial and final positions. '
-                       f'Initial energy = {energies[0]:.2f}, final energy = {energies[-1]:.2f}. ARC will '
+                       f'Initial energy = {initial_energy:.2f}, final energy = {final_energy:.2f}. ARC will '
                        f'attempt to troubleshoot this rotor scan.')
             logger.error(message)
             actions = {'inc_res': None, 'freeze': 'all'}

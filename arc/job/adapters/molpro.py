@@ -7,11 +7,12 @@ https://www.molpro.net/
 import datetime
 import math
 import os
+import re
 from typing import TYPE_CHECKING
 
 from mako.template import Template
 
-from arc.common import get_logger
+from arc.common import get_logger, is_str_float, submit_script_memory_mib
 from arc.imports import incore_commands, settings
 from arc.job.adapter import JobAdapter
 from arc.job.adapters.common import (_initialize_adapter,
@@ -21,6 +22,15 @@ from arc.job.adapters.common import (_initialize_adapter,
                                      )
 from arc.job.factory import register_job_adapter
 from arc.job.local import execute_command
+from arc.job.trsh import (MOLPRO_MAX_ITERATIONS,
+                          MOLPRO_MIN_STACK_MW,
+                          MolproRemedies,
+                          is_molpro_functional,
+                          molpro_job_memory_gb,
+                          molpro_max_processes,
+                          molpro_stack_mw_per_process,
+                          read_remedies,
+                          )
 from arc.level import Level
 from arc.species.converter import xyz_to_str
 
@@ -44,8 +54,10 @@ MOLPRO_OPEN_SHELL_METHOD_NAMES = {'mp2': 'rmp2',
 
 MOLPRO_SUFFIX_WITHOUT_AN_OPEN_SHELL_FORM = '-f12c'
 
+MOLPRO_MAX_MULTI_ITERATIONS = 40
+
 input_template = """***,${label}
-memory,Total=${memory},m;
+memory,${memory},m;
 
 geometry={angstrom;
 ${xyz}}
@@ -56,8 +68,8 @@ ${auxiliary_basis}
 ${cabs}
 int;
 
-{hf;${shift}
- maxit,999;
+{hf${hf_options};${shift}
+ maxit,${hf_maxit};
  wf,spin=${spin},charge=${charge};
 }
 
@@ -68,6 +80,34 @@ ${job_type_2}${block}
 ---;
 
 """
+
+
+def upgrade_legacy_molpro_trsh_args(trsh_args: dict, shift: str | None) -> MolproRemedies:
+    """
+    Read the remedies of a Molpro job whose arguments hold the level shift as text instead of structured remedies.
+
+    Earlier versions of ARC wrote the level shift as the text ``shift,<closed>,<open>;`` under ``args['shift']``,
+    which is read here. They also wrote ``vdz`` under the ``'trsh'`` key of ``args['trsh']`` to request a smaller
+    basis set, which ARC no longer applies. It is dropped with a warning. The arguments are not modified.
+
+    Args:
+        trsh_args (dict): The ``args['trsh']`` of the job.
+        shift (str | None): The ``args['shift']`` of the job.
+
+    Returns:
+        MolproRemedies: The remedies.
+    """
+    text = update_input_dict_with_args(args={'trsh': trsh_args}, input_dict={'trsh': ''})['trsh']
+    if re.search(r'\bvdz\b', text):
+        logger.warning('Ignoring the legacy Molpro troubleshooting remedy "vdz", ARC no longer computes a job at a '
+                       'basis set other than the requested one.')
+    if not shift:
+        return MolproRemedies()
+    match = re.search(r'shift\s*,\s*([^,;\s]+)\s*,\s*([^,;\s]+)\s*;?', str(shift), flags=re.IGNORECASE)
+    if match is None or not is_str_float(match.group(1)) or not is_str_float(match.group(2)):
+        logger.warning(f'Dropping the Molpro level shift "{shift}", which is not of the form shift,<closed>,<open>;')
+        return MolproRemedies()
+    return MolproRemedies(shift_closed=float(match.group(1)), shift_open=float(match.group(2)))
 
 
 class MolproAdapter(JobAdapter):
@@ -215,6 +255,12 @@ class MolproAdapter(JobAdapter):
     def write_input_file(self) -> None:
         """
         Write the input file to execute the job on the server.
+
+        The troubleshooting remedies of ``args['trsh']`` are rendered as structured ``MolproRemedies``, see
+        ``read_remedies``: the options and the level shift of the Hartree-Fock command, the ``numhess`` option of
+        the geometry optimization, and the stack memory per process of the ``memory`` directive, which is derived from
+        the job memory otherwise. A DFT method is written as an ``rks`` or ``uks`` command with the functional, which
+        carries the remedies of the Hartree-Fock program except SO-SCI. ``args`` is not modified.
         """
         input_dict = dict()
         for key in ['block',
@@ -225,28 +271,34 @@ class MolproAdapter(JobAdapter):
                     'method',
                     ]:
             input_dict[key] = ''
+        remedies = self.get_remedies()
         input_dict['auxiliary_basis'] = self.level.auxiliary_basis or ''
-        input_dict['basis'] = 'cc-pVDZ' if 'trsh' in self.args and 'vdz' in self.args['trsh'] \
-            else self.level.basis or ''
+        input_dict['basis'] = self.level.basis or ''
         input_dict['cabs'] = self.level.cabs or ''
         input_dict['charge'] = self.charge
         input_dict['label'] = self.species_label
         input_dict['memory'] = self.input_file_memory
         input_dict['method'] = f'{self.level.method};'
-        input_dict['shift'] = self.args['trsh']['shift'] if 'shift' in self.args['trsh'].keys() else ''
+        input_dict['hf_options'] = remedies.get_hf_options()
+        input_dict['hf_maxit'] = remedies.get_hf_maxit()
+        input_dict['shift'] = remedies.get_shift_directive()
         input_dict['spin'] = self.multiplicity - 1
         input_dict['xyz'] = xyz_to_str(self.xyz)
         input_dict['orbitals'] = '\ngprint,orbitals;\n'
 
         restricted = is_restricted(self)
         multireference = 'mrci' in self.level.method or 'rs2' in self.level.method
-        if not restricted and not multireference:
+        if is_molpro_functional(self.level):
+            input_dict['method'] = get_kohn_sham_command(self.level.method, restricted, remedies)
+        elif not restricted and not multireference:
             input_dict['method'] = f'{get_open_shell_method(self.level.method)};'
 
         # Job type specific options
         if self.job_type in ['opt', 'optfreq', 'conf_opt']:
-            keywords = ['optg', 'root=2', 'method=qsd', 'readhess', "savexyz='geometry.xyz'"] if self.is_ts \
-                else ['optg', "savexyz='geometry.xyz'"]
+            keywords = ['optg', 'root=2', 'method=qsd', 'readhess'] if self.is_ts else ['optg']
+            if remedies.optg_numhess is not None:
+                keywords.append(f'numhess={remedies.optg_numhess}')
+            keywords.append("savexyz='geometry.xyz'")
             input_dict['job_type_1'] = ', '.join(key for key in keywords)
 
         elif self.job_type in ['freq', 'optfreq']:
@@ -259,9 +311,6 @@ class MolproAdapter(JobAdapter):
             # Todo: Automatically go with directed scans instead of ess scan
             pass
 
-        if 'IGNORE_ERROR in the ORBITAL directive' in self.args['trsh'].keys():
-            keywords.append(' ORBITAL,IGNORE_ERROR;')
-
         if multireference:
             active = self.species[0].active
             if '_' in self.level.method:
@@ -270,7 +319,7 @@ class MolproAdapter(JobAdapter):
                 for method in methods:
                     input_dict['method'] += '\n{' + method.lower() + ';\n'
                     if 'mp2' not in method.lower():
-                        input_dict['method'] += ' maxit,999;\n'
+                        input_dict['method'] += f' {get_maximum_iterations_directive(method)}\n'
                     input_dict['method'] += f' wf,spin={input_dict["spin"]},charge={input_dict["charge"]};\n'
                     if 'casscf' in method.lower() and active is not None:
                         if 'occ' in active:
@@ -281,7 +330,7 @@ class MolproAdapter(JobAdapter):
                     input_dict['method'] += '}\n'
             else:
                 input_dict['method'] = f"""{{casscf;
- maxit,999;
+ maxiter,{MOLPRO_MAX_MULTI_ITERATIONS};
  wf,spin={input_dict['spin']},charge={input_dict['charge']};
 """
                 if active is not None:
@@ -292,13 +341,14 @@ class MolproAdapter(JobAdapter):
                     input_dict['method'] += ' state,1;\n'  # ground state
                 input_dict['method'] += '}\n\n'
                 input_dict['method'] += f"""{{mrci{"-f12" if "f12" in self.level.method.lower() else ""};
- maxit,999;
+ maxit,{MOLPRO_MAX_ITERATIONS};
  wf,spin={input_dict['spin']},charge={input_dict['charge']};
 }}"""
             if 'mrci' in self.level.method:
                 input_dict['block'] += '\n\nE_mrci=energy;\nE_mrci_Davidson=energd;\n\ntable,E_mrci,E_mrci_Davidson;'
 
-        input_dict = update_input_dict_with_args(args=self.args, input_dict=input_dict)
+        args_without_trsh = {key: value for key, value in self.args.items() if key != 'trsh'}
+        input_dict = update_input_dict_with_args(args=args_without_trsh, input_dict=input_dict)
 
         with open(os.path.join(self.local_path, input_filenames[self.job_adapter]), 'w') as f:
             f.write(Template(input_template).render(**input_dict))
@@ -352,15 +402,47 @@ class MolproAdapter(JobAdapter):
         """
         pass
 
+    def get_remedies(self) -> MolproRemedies:
+        """
+        Read the troubleshooting remedies of the job from its arguments, see ``read_remedies``.
+
+        Returns:
+            MolproRemedies: The remedies.
+        """
+        return read_remedies(self.args.get('trsh'),
+                             MolproRemedies,
+                             lambda trsh_args: upgrade_legacy_molpro_trsh_args(trsh_args, self.args.get('shift')))
+
     def set_input_file_memory(self) -> None:
         """
-        Set the input_file_memory attribute.
+        Set the input_file_memory attribute: the stack memory per process in megawords.
+
+        The stack memory is what the job memory allows after the memory every process needs for the program itself.
+        The job memory is not raised, with one exception. If that leaves less than ``MOLPRO_MIN_STACK_MW``, or less
+        than the stack memory of the troubleshooting remedies, the number of processes is reduced to the number that
+        allows it (at least one). If the job memory does not allow ``MOLPRO_MIN_STACK_MW`` even for one process, the
+        stack memory is ``MOLPRO_MIN_STACK_MW`` for one process, and the job memory is raised, with a warning, to
+        what that process needs. A stack memory of the troubleshooting remedies that one process cannot reach is
+        what the job memory allows for one process.
         """
-        # Molpro's memory is per cpu core, but here we ask for Total memory.
-        # Molpro measures memory in MW (mega word; 1000 MW = 7.45 GB on a 64-bit machine)
-        # The conversion from mW to GB was done using https://www.molpro.net/manual/doku.php?id=general_program_structure#memory_option_in_command_line
-        # 3.2 GB = 100 mw (case sensitive) total (as in this implimentation) -> 31.25 mw/GB is the conversion rate
-        self.input_file_memory = math.ceil(self.job_memory_gb * 31.25)
+        cores = self.cpu_cores
+        target = max(self.get_remedies().memory_mw_per_process or 0, MOLPRO_MIN_STACK_MW)
+        if molpro_stack_mw_per_process(self.job_memory_gb, cores) < target:
+            fitting_cores = max(1, min(cores, molpro_max_processes(self.job_memory_gb, target)))
+            logger.warning(f'The job memory of {self.job_memory_gb:.1f} GB of Molpro job {self.job_name} does not '
+                           f'allow {target} MW per process on {cores} processes. Using {fitting_cores} processes.')
+            cores = fitting_cores
+            self.cpu_cores = cores
+            self.set_submit_script_memory(self.submit_script_memory_mib)
+        if molpro_stack_mw_per_process(self.job_memory_gb, cores) < MOLPRO_MIN_STACK_MW:
+            needed_gb = math.ceil(molpro_job_memory_gb(MOLPRO_MIN_STACK_MW, cores) * 100) / 100
+            logger.warning(f'The job memory of {self.job_memory_gb:.2f} GB of Molpro job {self.job_name} does not '
+                           f'allow {MOLPRO_MIN_STACK_MW} MW for one process. Raising it to {needed_gb:.2f} GB.')
+            self.job_memory_gb = needed_gb
+            self.set_submit_script_memory(submit_script_memory_mib(self.job_memory_gb))
+            self.input_file_memory = MOLPRO_MIN_STACK_MW
+        else:
+            self.input_file_memory = molpro_stack_mw_per_process(self.job_memory_gb, cores)
 
     def execute_incore(self):
         """
@@ -379,6 +461,44 @@ class MolproAdapter(JobAdapter):
         Execute a job to the server's queue.
         """
         self.legacy_queue_execution()
+
+
+def get_maximum_iterations_directive(method: str) -> str:
+    """
+    Get the directive that sets the maximum number of iterations of a program of a multi-step multireference method.
+
+    Args:
+        method (str): The program, e.g. ``casscf``, ``mrci-f12`` or ``rs2c``.
+
+    Returns:
+        str: ``maxiter,40;`` for the MCSCF program, whose maximum number of iterations is at most 40, and
+             ``maxit,999;`` for the others.
+    """
+    if method.lower() in ('casscf', 'multi', 'mcscf'):
+        return f'maxiter,{MOLPRO_MAX_MULTI_ITERATIONS};'
+    return f'maxit,{MOLPRO_MAX_ITERATIONS};'
+
+
+def get_kohn_sham_command(functional: str,
+                          restricted: bool,
+                          remedies: MolproRemedies,
+                          ) -> str:
+    """
+    Get the Molpro command of a Kohn-Sham calculation with a functional, with the options and directives of the
+    Hartree-Fock program that the Kohn-Sham program accepts: the iteration limit of the Hartree-Fock program and the
+    Hartree-Fock remedies that apply to the Kohn-Sham program.
+
+    Args:
+        functional (str): The functional, as the key name Molpro knows it by.
+        restricted (bool): Whether the calculation is spin-restricted (``rks``) or spin-unrestricted (``uks``).
+        remedies (MolproRemedies): The remedies of the job.
+
+    Returns:
+        str: The command in a block: the options of the remedies, if any, on the command line, then
+             ``maxit,<MOLPRO_MAX_ITERATIONS>;`` and the level shift of the remedies, if any.
+    """
+    command = f'{"rks" if restricted else "uks"},{functional.lower()}{remedies.get_hf_options(kohn_sham=True)}'
+    return f'{{{command};maxit,{MOLPRO_MAX_ITERATIONS};{remedies.get_shift_directive()}}}'
 
 
 def get_open_shell_method(method: str) -> str:
