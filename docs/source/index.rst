@@ -81,6 +81,7 @@ Reference
    release
    credits
    contribute
+   troubleshooting
    cite
    licence
 
