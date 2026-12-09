@@ -8,7 +8,12 @@ import pandas as pd
 from arc.common import check_torsion_change, get_logger, is_same_pivot, is_same_sequence_sublist
 from arc.exceptions import InputError, TrshError
 from arc.imports import settings
-from arc.parser.parser import determine_ess, parse_1d_scan_coords, parse_scan_args, parse_scan_conformers
+from arc.parser.parser import (determine_ess,
+                               parse_1d_scan_coords,
+                               parse_1d_scan_end_energies,
+                               parse_scan_args,
+                               parse_scan_conformers,
+                               )
 from arc.species import ARCSpecies
 from arc.species.conformers import determine_smallest_atom_index_in_scan
 from arc.species.converter import ics_to_scan_constraints
@@ -30,6 +35,7 @@ def trsh_scan_job(label: str,
                   scan_list: list,
                   methods: dict,
                   log_file: str | None = None,
+                  xyz: dict | None = None,
                   ) -> tuple[str, int]:
     """
     Troubleshooting rotor scans.
@@ -51,6 +57,8 @@ def trsh_scan_job(label: str,
                              'freeze': 'all' or [[1, 2, 3, 4], ...]}
 
         log_file (str, optional): The related output file path.
+        xyz (dict, optional): The initial geometry of the scan, at whose values Q-Chem holds the frozen internal
+                              coordinates.
 
     Raises:
         TrshError:
@@ -62,7 +70,9 @@ def trsh_scan_job(label: str,
         InputError: Invalid `methods` input.
 
     Returns: tuple[str, int]
-        - The scan troubleshooting keywords to be appended to the Gaussian input file.
+        - The scan troubleshooting keywords of the frozen internal coordinates, see ``ics_to_scan_constraints``.
+          Empty if the freeze method is not used, or if it cannot be written for the ESS of the scan, which is logged
+          and leaves the other methods to troubleshoot the scan.
         - The new scan resolution in degrees.
     """
     if scan not in scan_list:
@@ -144,8 +154,13 @@ def trsh_scan_job(label: str,
 
         # Convert to_freeze into an input block str
         to_freeze += already_frozen
-        software = determine_ess(log_file_path=log_file)
-        scan_trsh = ics_to_scan_constraints(ics=to_freeze, software=software)
+        try:
+            software = determine_ess(log_file_path=log_file)
+            scan_trsh = ics_to_scan_constraints(ics=to_freeze, software=software, xyz=xyz)
+        except (NotImplementedError, InputError) as e:
+            logger.warning(f'Not freezing internal coordinates to troubleshoot the rotor scan on {scan} of {label}, '
+                           f'since they cannot be written for its ESS. Got:\n{e}')
+            scan_trsh = ''
 
     else:
         # If 'freeze' is not included in the method
@@ -426,12 +441,14 @@ def scan_quality_check(label: str,
             return invalidate, invalidation_reason, message, actions
 
     else:
-        if abs(energies[-1] - energies[0]) > inconsistency_az:
+        end_energies = parse_1d_scan_end_energies(log_file) if log_file else None
+        initial_energy, final_energy = end_energies if end_energies is not None else (energies[0], energies[-1])
+        if abs(final_energy - initial_energy) > inconsistency_az:
             invalidate = True
             invalidation_reason = (f'initial and final points are inconsistent by more than {inconsistency_az:.2f} kJ/mol')
             message = (f'Rotor scan of {label} between pivots {pivots} is inconsistent by more '
                        f'than {inconsistency_az:.2f} kJ/mol between initial and final positions. '
-                       f'Initial energy = {energies[0]:.2f}, final energy = {energies[-1]:.2f}. ARC will '
+                       f'Initial energy = {initial_energy:.2f}, final energy = {final_energy:.2f}. ARC will '
                        f'attempt to troubleshoot this rotor scan.')
             logger.error(message)
             actions = {'inc_res': None, 'freeze': 'all'}

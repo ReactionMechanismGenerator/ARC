@@ -1,0 +1,23 @@
+
+Running Job 1 of 1 input.in
+qchem input.in_1.0 /scratch/qchem/ 1
+                  Welcome to Q-Chem
+     A Quantum Leap Into The Future Of Chemistry
+
+ SCF converges when DIIS error is below 1.0e-08
+ ---------------------------------------
+  Cycle       Energy         DIIS error
+ ---------------------------------------
+    1    -499.3518343457      1.39e-02  
+    2    -497.8565486141      1.74e-03  
+   18    -498.0203106895      5.22e-09  Convergence criterion met
+ ---------------------------------------
+ Total energy in the final basis set =     -498.0203106895
+
+ Total job time:  1469.04s(wall), 17483.61s(cpu) 
+
+        *************************************************************
+        *                                                           *
+        *  Thank you very much for using Q-Chem.  Have a nice day.  *
+        *                                                           *
+        *************************************************************

@@ -1,0 +1,11 @@
+
+ Working directory              : /scratch/molpro/job/
+ Global scratch directory       : /scratch/molpro/job/
+ Wavefunction directory         : /home/user/wfu/
+
+ Program * Restricted Hartree-Fock
+
+ ITER           ETOT              DE          GRAD        DDIFF     DIIS  NEXP   TIME(IT)  TIME(TOT)  DIAG
+
+ ? Error
+ This error exit can be avoided using the IGNORE_ERROR option on the ORBITAL directive.
