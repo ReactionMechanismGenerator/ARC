@@ -8,7 +8,7 @@ import numpy as np
 
 from arc.common import estimate_orca_mem_cpu_requirement, get_logger, is_str_float
 from arc.exceptions import TrshError
-from arc.level import Level
+from arc.job.trsh.base import ESSTroubleshooter, register_ess_troubleshooter
 
 logger = get_logger()
 
@@ -166,100 +166,99 @@ def determine_orca_status(forward_lines: tuple[str, ...],
     return 'errored', keywords, error, line
 
 
-def trsh_orca_job(label: str,
-                  level_of_theory: Level,
-                  server: str,
-                  job_status: dict,
-                  job_type: str,
-                  software: str,
-                  memory_gb: float,
-                  memory: float,
-                  num_heavy_atoms: int,
-                  cpu_cores: int,
-                  ess_trsh_methods: list,
-                  is_h: bool,
-                  couldnt_trsh: bool,
-                  ) -> tuple[float, int, bool]:
+class OrcaTroubleshooter(ESSTroubleshooter):
     """
-    Troubleshoot a failed Orca job.
+    Determine the status of a failed Orca job and troubleshoot it.
 
-    Args:
-        label (str): The species label.
-        level_of_theory (Level): The level of theory.
-        server (str): The server name.
-        job_status (dict): The job status dictionary, with the keys "keywords" and "error".
-        job_type (str): The job type.
-        software (str): The ESS software.
-        memory_gb (float): The memory (in GB) the job was run with.
-        memory (float): The memory (in GB) to use.
-        num_heavy_atoms (int): The number of heavy atoms of the species.
-        cpu_cores (int): The number of CPU cores the job was run with.
-        ess_trsh_methods (list): The troubleshooting methods already attempted. Appended to in place.
-        is_h (bool): Whether the species is a hydrogen atom.
-        couldnt_trsh (bool): Whether the job could not be troubleshooted.
-
-    Raises:
-        TrshError: If a DLPNO method is used for a single-electron species.
-
-    Returns: tuple[float, int, bool]
-        - The memory (in GB) to use.
-        - The number of CPU cores to use.
-        - Whether the job could not be troubleshooted.
+    A ``Memory`` failure increases the memory, using the per-core requirement Orca reports (e.g.,
+    ``Error  (ORCA_SCF): Not enough memory available! Please increase MaxCore to more than: 289 MB``) rounded up to
+    the next hundred MB, or an estimate when the message does not give one. When the job had already requested the
+    maximum node memory, the number of cpu cores is reduced instead. A ``cpu`` failure reduces the number of cpu
+    cores to the maximum Orca allows (e.g., ``Error (ORCA_MDCI): Number of processes (16) in parallel calculation
+    exceeds number of pairs (10)``), or to an estimate when the message does not give one. A software name that
+    contains ``orca`` (e.g., ``orca_neb``) is troubleshooted the same way.
     """
-    if 'dlpno' in level_of_theory.method and is_h:
-        raise TrshError(f'DLPNO methods are incompatible with single-electron species {label} in Orca. '
-                        f'This should have been caught by the Scheduler before job submission.')
-    elif 'Memory' in job_status['keywords']:
-        # Increase memory allocation.
-        # job_status will be for example
-        # `Error  (ORCA_SCF): Not enough memory available! Please increase MaxCore to more than: 289 MB`.
-        if 'memory' not in ess_trsh_methods:
-            ess_trsh_methods.append('memory')
-        try:
-            # parse Orca's memory requirement in MB
-            estimated_mem_per_core = float(job_status['error'].split()[-2])
-        except ValueError:
-            estimated_mem_per_core = estimate_orca_mem_cpu_requirement(num_heavy_atoms=num_heavy_atoms,
-                                                                       server=server,
-                                                                       consider_server_limits=True)[1]/cpu_cores
-        # round up to the next hundred
-        estimated_mem_per_core = int(np.ceil(estimated_mem_per_core / 100.0)) * 100
-        if 'max_total_job_memory' in job_status['keywords']:
-            per_cpu_core_memory = np.ceil(memory_gb / cpu_cores * 1024)
-            logger.info(f'The crashed Orca job {label} was ran with {cpu_cores} cpu cores and '
-                        f'{per_cpu_core_memory} MB memory per cpu core. It requires at least '
-                        f'{estimated_mem_per_core} MB per cpu core. Since the job had already requested the '
-                        f'maximum amount of available total node memory, ARC will attempt to reduce the number '
-                        f'of cpu cores to increase memory per cpu core.')
-            if 'cpu' not in ess_trsh_methods:
-                ess_trsh_methods.append('cpu')
-            cpu_cores = math.floor(cpu_cores * per_cpu_core_memory / estimated_mem_per_core) - 2  # be conservative
-            if cpu_cores > 1:
-                logger.info(f'Troubleshooting job {label} using {cpu_cores} cpu cores.')
-            elif cpu_cores == 1:  # last resort
-                logger.info(f'Troubleshooting job {label} using only {cpu_cores} cpu core. Notice that the '
-                            f'required job time may be unrealistically long or exceed limits on servers.')
-            else:
-                logger.info(f'Not enough computational resource to accomplish job {label}. Please consider cheaper '
-                            f'methods or allocate more resources if possible.')
-                couldnt_trsh = True
-        if not couldnt_trsh:
-            memory = estimated_mem_per_core * cpu_cores  # total memory for all cpu cores
-            memory = np.ceil(memory / 1024 + 5)  # convert MB to GB, add 5 extra GB (be conservative)
-            logger.info(f'Troubleshooting {job_type} job in {software} for {label} using {memory} GB total memory '
-                        f'and {cpu_cores} cpu cores.')
-    elif 'cpu' in job_status['keywords']:
-        # Reduce cpu allocation.
-        try:
-            # job_status will be for example (Orca varsion 4.2.x)
-            # Error (ORCA_MDCI): Number of processes (16) in parallel calculation exceeds number of pairs (10)
-            cpu_cores = int(job_status['error'].split()[-1].strip('.'))  # max_cpu_cores_allowed
-        except ValueError:
-            cpu_cores = estimate_orca_mem_cpu_requirement(num_heavy_atoms=num_heavy_atoms, server=server,
-                                                          consider_server_limits=True)[0]
-        logger.info(f'Troubleshooting {job_type} job in {software} for {label} using {cpu_cores} cpu cores.')
-        if 'cpu' not in ess_trsh_methods:
-            ess_trsh_methods.append('cpu')
-    else:
-        couldnt_trsh = True
-    return memory, cpu_cores, couldnt_trsh
+
+    match_software_by_substring = True
+    conformer_trsh_levels = ('wB97X-D3/def2-TZVP',)
+
+    @classmethod
+    def determine_status(cls,
+                         *,
+                         lines: list[str],
+                         forward_lines: tuple[str, ...],
+                         reverse_lines: tuple[str, ...],
+                         species_label: str,
+                         job_type: str,
+                         ) -> tuple[str, list[str], str, str]:
+        """
+        Determine the status of an Orca job from the lines of its output file.
+        """
+        return determine_orca_status(forward_lines=forward_lines,
+                                     reverse_lines=reverse_lines,
+                                     species_label=species_label)
+
+    def apply_remedies(self) -> None:
+        """
+        Apply the next Orca remedy, or mark the job as not troubleshooted.
+
+        Raises:
+            TrshError: If a DLPNO method is used for a single-electron species.
+        """
+        context = self.context
+        job_status = context.job_status
+        label = context.label
+        if 'dlpno' in context.level_of_theory.method and context.is_h:
+            raise TrshError(f'DLPNO methods are incompatible with single-electron species {label} in Orca. '
+                            f'This should have been caught by the Scheduler before job submission.')
+        elif 'Memory' in job_status['keywords']:
+            if 'memory' not in self.ess_trsh_methods:
+                self.ess_trsh_methods.append('memory')
+            try:
+                estimated_mem_per_core = float(job_status['error'].split()[-2])
+            except ValueError:
+                estimated_mem_per_core = estimate_orca_mem_cpu_requirement(num_heavy_atoms=context.num_heavy_atoms,
+                                                                           server=context.server,
+                                                                           consider_server_limits=True)[1] \
+                                         / self.cpu_cores
+            estimated_mem_per_core = int(np.ceil(estimated_mem_per_core / 100.0)) * 100
+            if 'max_total_job_memory' in job_status['keywords']:
+                per_cpu_core_memory = np.ceil(context.memory_gb / self.cpu_cores * 1024)
+                logger.info(f'The crashed Orca job {label} was ran with {self.cpu_cores} cpu cores and '
+                            f'{per_cpu_core_memory} MB memory per cpu core. It requires at least '
+                            f'{estimated_mem_per_core} MB per cpu core. Since the job had already requested the '
+                            f'maximum amount of available total node memory, ARC will attempt to reduce the number '
+                            f'of cpu cores to increase memory per cpu core.')
+                if 'cpu' not in self.ess_trsh_methods:
+                    self.ess_trsh_methods.append('cpu')
+                self.cpu_cores = math.floor(self.cpu_cores * per_cpu_core_memory / estimated_mem_per_core) - 2
+                if self.cpu_cores > 1:
+                    logger.info(f'Troubleshooting job {label} using {self.cpu_cores} cpu cores.')
+                elif self.cpu_cores == 1:
+                    logger.info(f'Troubleshooting job {label} using only {self.cpu_cores} cpu core. Notice that the '
+                                f'required job time may be unrealistically long or exceed limits on servers.')
+                else:
+                    logger.info(f'Not enough computational resource to accomplish job {label}. Please consider '
+                                f'cheaper methods or allocate more resources if possible.')
+                    self.couldnt_trsh = True
+            if not self.couldnt_trsh:
+                self.memory = estimated_mem_per_core * self.cpu_cores
+                self.memory = np.ceil(self.memory / 1024 + 5)
+                logger.info(f'Troubleshooting {context.job_type} job in {context.software} for {label} using '
+                            f'{self.memory} GB total memory and {self.cpu_cores} cpu cores.')
+        elif 'cpu' in job_status['keywords']:
+            try:
+                self.cpu_cores = int(job_status['error'].split()[-1].strip('.'))
+            except ValueError:
+                self.cpu_cores = estimate_orca_mem_cpu_requirement(num_heavy_atoms=context.num_heavy_atoms,
+                                                                   server=context.server,
+                                                                   consider_server_limits=True)[0]
+            logger.info(f'Troubleshooting {context.job_type} job in {context.software} for {label} using '
+                        f'{self.cpu_cores} cpu cores.')
+            if 'cpu' not in self.ess_trsh_methods:
+                self.ess_trsh_methods.append('cpu')
+        else:
+            self.couldnt_trsh = True
+
+
+register_ess_troubleshooter('orca', OrcaTroubleshooter)

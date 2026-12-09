@@ -471,8 +471,8 @@ class TestTrsh(unittest.TestCase):
     def test_trsh_ess_job_gaussian_inaccurate_quadrature_ladder(self):
         """
         Pin the InaccurateQuadrature (Gaussian l502 CalDSu) remedy ladder so the removal of the
-        dead 'int=ultrafine' branch in trsh_keyword_inaccurate_quadrature is provably behavior
-        preserving. Expected escalation, one remedy per retry, then termination:
+        dead 'int=ultrafine' branch in GaussianTroubleshooter.remedy_inaccurate_quadrature is provably
+        behavior preserving. Expected escalation, one remedy per retry, then termination:
             int=grid=300590 -> scf=(NoVarAcc) -> guess=INDO -> all_attempted.
         """
         history = self._run_gaussian_ladder(['InaccurateQuadrature', 'GL502'], 'Inaccurate quadrature in CalDSu')
@@ -584,25 +584,36 @@ class TestTrsh(unittest.TestCase):
         self.assertIn('opt=(calcall)', out[1])
         self.assertIn('opt=(maxcycle=200,calcall)', out[7])
 
-    def test_trsh_keyword_l123_lqa_rung_follows_the_analytic_hessian(self):
+    @staticmethod
+    def _apply_l123_remedy(keywords, ess_trsh_methods, method, couldnt_trsh):
+        """Apply the l123 remedy of an IRC job once; returns (ess_trsh_methods, trsh_keyword, couldnt_trsh)."""
+        context = trsh.TrshContext(label='lbl', level_of_theory=Level(method=method, basis='def2tzvp'), server=None,
+                                   job_status={'keywords': keywords, 'error': ''}, job_type='irc',
+                                   software='gaussian', fine=False, memory_gb=16, num_heavy_atoms=2, cpu_cores=8,
+                                   ess_trsh_methods=list(ess_trsh_methods), is_ts=True)
+        troubleshooter = trsh.GaussianTroubleshooter(context)
+        troubleshooter.trsh_keyword = list()
+        troubleshooter.couldnt_trsh = couldnt_trsh
+        troubleshooter.remedy_l123()
+        return troubleshooter.ess_trsh_methods, troubleshooter.trsh_keyword, troubleshooter.couldnt_trsh
+
+    def test_remedy_l123_lqa_rung_follows_the_analytic_hessian(self):
         """The IRC LQA rung is skipped for a method without an analytic Hessian, whose IRC uses GradientOnly."""
         for keywords in (['DeltaX', 'GL123'], ['GS2Opt', 'GL123']):
             for method, expect_lqa in (('wb97xd', True), ('ccsd', False), ('', True)):
-                ess_trsh_methods, trsh_keyword, couldnt_trsh = trsh.trsh_keyword_l123(
-                    {'keywords': keywords}, ['irc=(maxcycle=200)'], [], True, method)
+                ess_trsh_methods, trsh_keyword, couldnt_trsh = self._apply_l123_remedy(
+                    keywords, ['irc=(maxcycle=200)'], method, True)
                 self.assertEqual('irc=(LQA)' in ess_trsh_methods, expect_lqa, f'{keywords} {method}')
                 self.assertEqual(couldnt_trsh, not expect_lqa, f'{keywords} {method}')
 
-    def test_trsh_keyword_l123_drops_a_stale_lqa_for_a_method_without_an_analytic_hessian(self):
+    def test_remedy_l123_drops_a_stale_lqa_for_a_method_without_an_analytic_hessian(self):
         """A recorded LQA is left out of the merged irc keyword of a method without an analytic Hessian."""
         history = ['irc=(maxcycle=200)', 'irc=(LQA)']
-        _, trsh_keyword, _ = trsh.trsh_keyword_l123({'keywords': ['DeltaX', 'GL123']}, list(history), [], False, 'ccsd')
+        _, trsh_keyword, _ = self._apply_l123_remedy(['DeltaX', 'GL123'], history, 'ccsd', False)
         self.assertEqual(trsh_keyword, ['irc=(maxcycle=200)'])
-        _, trsh_keyword, _ = trsh.trsh_keyword_l123({'keywords': ['DeltaX', 'GL123']}, list(history), [], False,
-                                                    'wb97xd')
+        _, trsh_keyword, _ = self._apply_l123_remedy(['DeltaX', 'GL123'], history, 'wb97xd', False)
         self.assertEqual(trsh_keyword, ['irc=(maxcycle=200,LQA)'])
-        _, trsh_keyword, _ = trsh.trsh_keyword_l123({'keywords': ['GS2Opt', 'GL123']}, ['irc=(LQA)'], [], False,
-                                                    'ccsd')
+        _, trsh_keyword, _ = self._apply_l123_remedy(['GS2Opt', 'GL123'], ['irc=(LQA)'], 'ccsd', False)
         self.assertEqual(trsh_keyword, [])
 
     def test_trsh_ess_job_gaussian_irc_ladder_follows_the_analytic_hessian(self):
