@@ -4,6 +4,7 @@ Status determination and troubleshooting of Q-Chem jobs
 
 from arc.common import get_logger
 from arc.exceptions import SpeciesError
+from arc.job.trsh.base import ESSTroubleshooter, register_ess_troubleshooter
 
 logger = get_logger()
 
@@ -67,46 +68,51 @@ def determine_qchem_status(reverse_lines: tuple[str, ...],
     return 'errored', keywords, error, line
 
 
-def trsh_qchem_job(label: str,
-                   job_status: dict,
-                   job_type: str,
-                   software: str,
-                   ess_trsh_methods: list,
-                   trsh_keyword: str,
-                   couldnt_trsh: bool,
-                   ) -> tuple[str, bool]:
+class QChemTroubleshooter(ESSTroubleshooter):
     """
-    Troubleshoot a failed Q-Chem job.
+    Determine the status of a failed Q-Chem job and troubleshoot it.
 
-    Args:
-        label (str): The species label.
-        job_status (dict): The job status dictionary, with the keys "keywords" and "error".
-        job_type (str): The job type.
-        software (str): The ESS software.
-        ess_trsh_methods (list): The troubleshooting methods already attempted. Appended to in place.
-        trsh_keyword (str): The troubleshooting keyword to add to the job.
-        couldnt_trsh (bool): Whether the job could not be troubleshooted.
-
-    Returns: tuple[str, bool]
-        - The Q-Chem troubleshooting keyword to add to the job.
-        - Whether the job could not be troubleshooted.
+    The remedies, one per retry: raise the maximum number of optimization cycles to 250 after
+    ``MaxOptCycles``, switch the SCF algorithm to ``DIIS_GDM`` with more SCF cycles after an SCF failure, and
+    finally ignore the symmetry. The default ``GEOM_OPT_MAX_CYCLES`` and ``MAX_SCF_CYCLES`` are 50.
     """
-    if 'MaxOptCycles' in job_status['keywords'] and 'max_cycles' not in ess_trsh_methods:
-        # this is a common error, increase max cycles and continue running from last geometry
-        logger.info(f'Troubleshooting {job_type} job in {software} for {label} using max_cycles')
-        ess_trsh_methods.append('max_cycles')
-        trsh_keyword = '\n   GEOM_OPT_MAX_CYCLES 250'  # default is 50
-    elif 'SCF' in job_status['keywords'] and 'DIIS_GDM' not in ess_trsh_methods:
-        # change the SCF algorithm and increase max SCF cycles
-        logger.info(f'Troubleshooting {job_type} job in {software} for {label} using the DIIS_GDM SCF algorithm')
-        ess_trsh_methods.append('DIIS_GDM')
-        trsh_keyword = '\n   SCF_ALGORITHM DIIS_GDM\n   MAX_SCF_CYCLES 1000'  # default is 50
-    elif 'SYM_IGNORE' not in ess_trsh_methods:  # symmetry - look in manual, no symm if fails
-        # change the SCF algorithm and increase max SCF cycles
-        logger.info(f'Troubleshooting {job_type} job in {software} for {label} using SYM_IGNORE as well as the '
-                    f'DIIS_GDM SCF algorithm')
-        ess_trsh_methods.append('SYM_IGNORE')
-        trsh_keyword = '\n   SCF_ALGORITHM DIIS_GDM\n   MAX_SCF_CYCLES 250\n   SYM_IGNORE     True'
-    else:
-        couldnt_trsh = True
-    return trsh_keyword, couldnt_trsh
+
+    conformer_trsh_levels = ('wb97x-d3/def2-TZVP',)
+
+    @classmethod
+    def determine_status(cls,
+                         *,
+                         lines: list[str],
+                         forward_lines: tuple[str, ...],
+                         reverse_lines: tuple[str, ...],
+                         species_label: str,
+                         job_type: str,
+                         ) -> tuple[str, list[str], str, str]:
+        """
+        Determine the status of a Q-Chem job from the lines of its output file.
+        """
+        return determine_qchem_status(reverse_lines=reverse_lines, species_label=species_label, job_type=job_type)
+
+    def apply_remedies(self) -> None:
+        """
+        Apply the next Q-Chem remedy that was not yet attempted, or mark the job as not troubleshooted.
+        """
+        context = self.context
+        phrase = f'Troubleshooting {context.job_type} job in {context.software} for {context.label}'
+        if 'MaxOptCycles' in context.job_status['keywords'] and 'max_cycles' not in self.ess_trsh_methods:
+            logger.info(f'{phrase} using max_cycles')
+            self.ess_trsh_methods.append('max_cycles')
+            self.trsh_keyword = '\n   GEOM_OPT_MAX_CYCLES 250'
+        elif 'SCF' in context.job_status['keywords'] and 'DIIS_GDM' not in self.ess_trsh_methods:
+            logger.info(f'{phrase} using the DIIS_GDM SCF algorithm')
+            self.ess_trsh_methods.append('DIIS_GDM')
+            self.trsh_keyword = '\n   SCF_ALGORITHM DIIS_GDM\n   MAX_SCF_CYCLES 1000'
+        elif 'SYM_IGNORE' not in self.ess_trsh_methods:
+            logger.info(f'{phrase} using SYM_IGNORE as well as the DIIS_GDM SCF algorithm')
+            self.ess_trsh_methods.append('SYM_IGNORE')
+            self.trsh_keyword = '\n   SCF_ALGORITHM DIIS_GDM\n   MAX_SCF_CYCLES 250\n   SYM_IGNORE     True'
+        else:
+            self.couldnt_trsh = True
+
+
+register_ess_troubleshooter('qchem', QChemTroubleshooter)

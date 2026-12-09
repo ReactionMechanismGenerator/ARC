@@ -5,21 +5,11 @@ ESS-level determination of the status of a job and troubleshooting of an ESS job
 import os
 
 from arc.common import get_logger, read_yaml_file
-from arc.imports import settings
-from arc.job.trsh.gaussian import (determine_gaussian_status,
-                                   get_gaussian_non_retryable_keyword,
-                                   trsh_gaussian_job
-                                   )
-from arc.job.trsh.molpro import determine_molpro_status, trsh_molpro_job
-from arc.job.trsh.orca import determine_orca_status, trsh_orca_job
-from arc.job.trsh.qchem import determine_qchem_status, trsh_qchem_job
-from arc.job.trsh.terachem import determine_terachem_status
+from arc.job.trsh.base import TrshContext, TrshResult, UnsupportedESSTroubleshooter, get_ess_troubleshooter
 from arc.level import Level
 from arc.parser.parser import determine_ess
 
 logger = get_logger()
-
-servers = settings['servers']
 
 
 def determine_ess_status(output_path: str,
@@ -61,25 +51,12 @@ def determine_ess_status(output_path: str,
         forward_lines = tuple(lines)
         reverse_lines = tuple(lines[::-1])
 
-        if software == 'gaussian':
-            return determine_gaussian_status(forward_lines=forward_lines, reverse_lines=reverse_lines)
-
-        elif software == 'qchem':
-            return determine_qchem_status(reverse_lines=reverse_lines, species_label=species_label, job_type=job_type)
-
-        elif software == 'orca':
-            return determine_orca_status(
-                forward_lines=forward_lines,
-                reverse_lines=reverse_lines,
-                species_label=species_label)
-
-        elif software == 'molpro':
-            return determine_molpro_status(reverse_lines=reverse_lines)
-
-        elif software == 'terachem':
-            return determine_terachem_status(lines=lines)
-
-    return '', list(), '', ''
+    troubleshooter_class = get_ess_troubleshooter(software) or UnsupportedESSTroubleshooter
+    return troubleshooter_class.determine_status(lines=lines,
+                                                 forward_lines=forward_lines,
+                                                 reverse_lines=reverse_lines,
+                                                 species_label=species_label,
+                                                 job_type=job_type)
 
 
 def determine_ess_status_from_yaml(output_path: str) -> tuple[str, list[str], str, str]:
@@ -155,6 +132,25 @@ def determine_job_log_memory_issues(job_log: str | None = None) -> tuple[list[st
     return keywords, error, line
 
 
+def troubleshoot_ess_job(context: TrshContext) -> TrshResult:
+    """
+    Troubleshoot issues related to the electronic structure software, such as convergence.
+
+    The troubleshooter is the one registered for the software of the context, an exact name match taking priority
+    over a match by substring (e.g., ``orca_neb`` is troubleshooted as Orca). A software with no troubleshooter
+    cannot be troubleshooted.
+
+    Args:
+        context (TrshContext): The failed job. Its ``ess_trsh_methods`` is appended to in place.
+
+    Returns: TrshResult
+        The outcome of the troubleshooting pass, whose fields follow the order of the tuple ``trsh_ess_job`` returns.
+    """
+    troubleshooter_class = get_ess_troubleshooter(context.software, match_substring=True) \
+        or UnsupportedESSTroubleshooter
+    return troubleshooter_class(context).troubleshoot()
+
+
 def trsh_ess_job(label: str,
                  level_of_theory: Level | dict | str,
                  server: str,
@@ -208,151 +204,21 @@ def trsh_ess_job(label: str,
         - cpus (int): The total number of cpu cores requested for a job.
         - couldnt_trsh (bool): Whether a troubleshooting solution was found. `True` if it was not found.
     """
-    level_of_theory = Level(repr=level_of_theory)
-    output_errors = list()
-    remove_checkfile, couldnt_trsh = False, False
-    trsh_keyword, shift = '', ''
-    memory = memory_gb
-
-    if server is not None and 'memory' not in servers[server]:
-        servers[server]['memory'] = 64
-        logger.warning(f'A "memory" key (relating to the *maximum* physical node memory) was not defined '
-                       f'for server {server}. Setting it to 64 GB (as a guess). This will affect job troubleshooting '
-                       f'methods which attempt to increase the job memory. This value should be specified in the '
-                       f'servers dictionary in settings.py')
-
-    if 'DiskSpace' in job_status['keywords']:
-        output_errors.append(f'Error: Could not troubleshoot {job_type} for {label}! '
-                             f'The job ran out of disc space on {server}; ')
-        logger.error(f'Could not troubleshoot {job_type} for {label}! The job ran out of disc space on {server}')
-        couldnt_trsh = True
-    elif 'BasisSet' in job_status['keywords']\
-            and ('Unrecognized basis set' in job_status['error']
-                 or 'is not appropriate for the this chemistry' in job_status['error']):
-        output_errors.append(f'Error: Could not recognize basis set {job_status["error"].split()[-1]} in {software}; ')
-        couldnt_trsh = True
-        logger.error(f'Could not troubleshoot {job_type} job in {software} for {label}: the basis set is not '
-                     f'recognized or is not appropriate for this chemistry.')
-
-    elif software == 'gaussian' \
-            and get_gaussian_non_retryable_keyword(job_status['keywords'], job_type, level_of_theory.method) is not None:
-        non_retryable = get_gaussian_non_retryable_keyword(job_status['keywords'], job_type, level_of_theory.method)
-        output_errors.append(f'Error: Could not troubleshoot {job_type} for {label}! Gaussian reported a '
-                             f'non-retryable "{non_retryable}" error that resubmission cannot fix for a '
-                             f'{job_type} job ({job_status.get("error", "").strip() or "no further detail"}); ')
-        logger.error(f'Could not troubleshoot {job_type} job in {software} for {label}: non-retryable '
-                     f'"{non_retryable}" error for a {job_type} job. {job_status.get("error", "").strip()}')
-        couldnt_trsh = True
-
-    elif software == 'gaussian':
-        ess_trsh_methods, remove_checkfile, trsh_keyword, memory, couldnt_trsh = trsh_gaussian_job(
-            label=label,
-            level_of_theory=level_of_theory,
-            server=server,
-            job_status=job_status,
-            job_type=job_type,
-            software=software,
-            fine=fine,
-            memory_gb=memory_gb,
-            memory=memory,
-            ess_trsh_methods=ess_trsh_methods,
-            is_ts=is_ts,
-            output_errors=output_errors)
-
-    elif software == 'qchem':
-        trsh_keyword, couldnt_trsh = trsh_qchem_job(
-            label=label,
-            job_status=job_status,
-            job_type=job_type,
-            software=software,
-            ess_trsh_methods=ess_trsh_methods,
-            trsh_keyword=trsh_keyword,
-            couldnt_trsh=couldnt_trsh)
-
-    elif 'orca' in software:
-        memory, cpu_cores, couldnt_trsh = trsh_orca_job(
-            label=label,
-            level_of_theory=level_of_theory,
-            server=server,
-            job_status=job_status,
-            job_type=job_type,
-            software=software,
-            memory_gb=memory_gb,
-            memory=memory,
-            num_heavy_atoms=num_heavy_atoms,
-            cpu_cores=cpu_cores,
-            ess_trsh_methods=ess_trsh_methods,
-            is_h=is_h,
-            couldnt_trsh=couldnt_trsh)
-
-    elif 'molpro' in software:
-        trsh_keyword, memory, shift, couldnt_trsh = trsh_molpro_job(
-            label=label,
-            server=server,
-            job_status=job_status,
-            job_type=job_type,
-            software=software,
-            memory_gb=memory_gb,
-            memory=memory,
-            ess_trsh_methods=ess_trsh_methods,
-            trsh_keyword=trsh_keyword,
-            shift=shift,
-            couldnt_trsh=couldnt_trsh)
-
-    elif 'terachem' in software:
-        """
-        scf diis+a
-        maxit 50
-
-        solve in freq:
-        Maximum gradient component at reference geometry: 2.19e-02
-        Maximum component of gradient is too large
-        Optimize the geometry and try again
-        """
-        couldnt_trsh = True
-
-    else:
-        logger.error(f'Troubleshooting methods are not implemented for {software}')
-        couldnt_trsh = True
-
-    if couldnt_trsh:
-        # Count and remove 'trsh_attempt' entries for cleaner reporting
-        trsh_attempt_count = ess_trsh_methods.count('trsh_attempt')
-        filtered_methods = [method for method in ess_trsh_methods if method != 'trsh_attempt']
-
-        # Build the message with the count and filtered methods
-        if trsh_attempt_count > 0:
-            # We attempted troubleshooting some number of times.
-            if filtered_methods:
-                message = f'Tried troubleshooting {trsh_attempt_count} time(s), with the following methods: {filtered_methods}'
-            else:
-                # Edge case: scheduler/appender added 'trsh_attempt' but no concrete methods were applied
-                message = f'Tried troubleshooting {trsh_attempt_count} time(s); No applicable troubleshooting methods found'
-        else:
-            # No explicit 'trsh_attempt' marker present. Could be called directly (e.g. unit tests)
-            if filtered_methods:
-                message = f'Tried troubleshooting with the following methods: {filtered_methods}'
-            else:
-                # No methods at all
-                message = 'No applicable troubleshooting methods found'
-
-        logger.error(f'Could not troubleshoot {job_type} for {label}! '
-                     f'{message}')
-        output_errors.append(f'Error: Could not troubleshoot {job_type} for {label}! '
-                             f'{message}; ')
-    return (output_errors,
-            ess_trsh_methods,
-            remove_checkfile,
-            level_of_theory,
-            software,
-            job_type,
-            fine,
-            trsh_keyword,
-            memory,
-            shift,
-            cpu_cores,
-            couldnt_trsh,
-            )
+    context = TrshContext(label=label,
+                          level_of_theory=Level(repr=level_of_theory),
+                          server=server,
+                          job_status=job_status,
+                          job_type=job_type,
+                          software=software,
+                          fine=fine,
+                          memory_gb=memory_gb,
+                          num_heavy_atoms=num_heavy_atoms,
+                          cpu_cores=cpu_cores,
+                          ess_trsh_methods=ess_trsh_methods,
+                          is_h=is_h,
+                          is_monoatomic=is_monoatomic,
+                          is_ts=is_ts)
+    return tuple(troubleshoot_ess_job(context))
 
 
 def trsh_conformer_isomorphism(software: str,
@@ -366,30 +232,12 @@ def trsh_conformer_isomorphism(software: str,
         software (str): The ESS used.
         ess_trsh_methods (list, optional): The troubleshooting methods tried for this job.
 
-    Raises:
-        TrshError: If the requested ``ess_trsh_methods`` is not supported.
-
     Returns: str | None
         The level of theory to troubleshoot at.
     """
     ess_trsh_methods = ess_trsh_methods if ess_trsh_methods is not None else list()
-    if software == 'gaussian':
-        conformer_trsh_methods = ['wb97xd/def2TZVP', 'apfd/def2TZVP']
-    elif software == 'qchem':
-        conformer_trsh_methods = ['wb97x-d3/def2-TZVP']
-    elif software == 'orca':
-        conformer_trsh_methods = ['wB97X-D3/def2-TZVP']
-    elif software == 'terachem':
-        conformer_trsh_methods = ['wb97xd3/def2-TZVP']
-    else:
+    troubleshooter_class = get_ess_troubleshooter(software)
+    if troubleshooter_class is None or troubleshooter_class.conformer_trsh_levels is None:
         logger.warning(f'The troubleshoot_conformer_isomorphism() method is not implemented for {software}.')
         return None
-
-    level_of_theory = None
-    for method in conformer_trsh_methods:
-        if 'conformer ' + method in ess_trsh_methods:
-            continue
-        ess_trsh_methods.append('conformer ' + method)
-        level_of_theory = method
-        break
-    return level_of_theory
+    return troubleshooter_class.next_conformer_trsh_level(ess_trsh_methods)
