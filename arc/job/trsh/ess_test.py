@@ -14,6 +14,7 @@ import arc.job.trsh as trsh
 from arc.common import ARC_TESTING_PATH, save_yaml_file
 from arc.exceptions import TrshError
 from arc.imports import settings
+from arc.level import Level
 
 supported_ess = settings["supported_ess"]
 
@@ -927,6 +928,68 @@ class TestTrsh(unittest.TestCase):
             self.assertEqual(error, 'Optimization failed: boom')
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    def test_troubleshoot_ess_job_returns_the_result_trsh_ess_job_unpacks(self):
+        """Test that troubleshoot_ess_job() and trsh_ess_job() give the same outcome"""
+        job_status = {'keywords': ['MaxOptCycles', 'GL9999'], 'error': ''}
+        kwargs = dict(label='ethanol', server=None, job_status=job_status, job_type='opt', software='gaussian',
+                      fine=False, memory_gb=16, num_heavy_atoms=2, cpu_cores=8)
+        level = {'method': 'wb97xd', 'basis': 'def2tzvp'}
+        context = trsh.TrshContext(level_of_theory=Level(repr=level), ess_trsh_methods=['trsh_attempt'], **kwargs)
+        result = trsh.troubleshoot_ess_job(context)
+        legacy = trsh.trsh_ess_job(level_of_theory=level, ess_trsh_methods=['trsh_attempt'], **kwargs)
+        self.assertIsInstance(result, trsh.TrshResult)
+        self.assertIs(type(legacy), tuple)
+        expected_methods = ['trsh_attempt', 'int=(Acc2E=14)', 'opt=(maxcycle=200)']
+        for outcome in (tuple(result), legacy):
+            self.assertEqual(len(outcome), 12)
+            self.assertEqual(outcome[0], list())
+            self.assertEqual(outcome[1], expected_methods)
+            self.assertFalse(outcome[2])
+            self.assertEqual(outcome[3].method, 'wb97xd')
+            self.assertEqual(outcome[4:7], ('gaussian', 'opt', False))
+            self.assertEqual(outcome[7], ['int=(Acc2E=14)', 'opt=(maxcycle=200)'])
+            self.assertEqual(outcome[8:12], (16, '', 8, False))
+        self.assertEqual(result.ess_trsh_methods, expected_methods)
+        self.assertIs(result.ess_trsh_methods, context.ess_trsh_methods)
+
+    def test_trsh_conformer_isomorphism(self):
+        """Test the trsh_conformer_isomorphism() function"""
+        methods = list()
+        self.assertEqual(trsh.trsh_conformer_isomorphism(software='gaussian', ess_trsh_methods=methods),
+                         'wb97xd/def2TZVP')
+        self.assertEqual(methods, ['conformer wb97xd/def2TZVP'])
+        self.assertEqual(trsh.trsh_conformer_isomorphism(software='gaussian', ess_trsh_methods=methods),
+                         'apfd/def2TZVP')
+        self.assertEqual(methods, ['conformer wb97xd/def2TZVP', 'conformer apfd/def2TZVP'])
+        self.assertIsNone(trsh.trsh_conformer_isomorphism(software='gaussian', ess_trsh_methods=methods))
+        self.assertEqual(trsh.trsh_conformer_isomorphism(software='qchem'), 'wb97x-d3/def2-TZVP')
+        self.assertEqual(trsh.trsh_conformer_isomorphism(software='orca', ess_trsh_methods=['memory']),
+                         'wB97X-D3/def2-TZVP')
+        self.assertEqual(trsh.trsh_conformer_isomorphism(software='terachem'), 'wb97xd3/def2-TZVP')
+        for software in ['molpro', 'orca_neb', 'unknown']:
+            with self.assertLogs('arc', level='WARNING'):
+                self.assertIsNone(trsh.trsh_conformer_isomorphism(software=software))
+
+    def test_orca_neb_is_troubleshot_as_orca_but_has_no_status(self):
+        """Test that orca_neb gets the Orca remedies while its output status is not parsed"""
+        job_status = {'keywords': ['SCF', 'Memory'], 'error': 'Orca suggests to increase per cpu core memory to '
+                                                               '789.0 MB.'}
+        output_errors, ess_trsh_methods, _, _, software, _, _, _, memory, _, cpu_cores, couldnt_trsh = \
+            trsh.trsh_ess_job(label='ethanol', level_of_theory={'method': 'wb97xd', 'basis': 'def2tzvp'},
+                              server=None, job_status=job_status, job_type='opt', software='orca_neb', fine=False,
+                              memory_gb=16, num_heavy_atoms=2, cpu_cores=8, ess_trsh_methods=list())
+        self.assertEqual(software, 'orca_neb')
+        self.assertEqual(ess_trsh_methods, ['memory'])
+        self.assertEqual(memory, 12)
+        self.assertEqual(cpu_cores, 8)
+        self.assertFalse(couldnt_trsh)
+        self.assertEqual(output_errors, list())
+        path = os.path.join(self.base_path['orca'], 'orca_mdci_error.log')
+        self.assertEqual(trsh.determine_ess_status(output_path=path, species_label='ethanol', job_type='opt',
+                                                   software='orca_neb'), ('', list(), '', ''))
+        self.assertEqual(trsh.determine_ess_status(output_path=path, species_label='ethanol', job_type='opt',
+                                                   software='orca')[0], 'errored')
 
 
 if __name__ == "__main__":
