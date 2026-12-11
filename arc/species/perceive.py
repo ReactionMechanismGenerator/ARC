@@ -20,6 +20,9 @@ from arc.species.xyz_to_smiles import xyz_to_smiles
 
 logger = get_logger()
 
+# A reaction bond longer than this factor times its single bond length is not a TS bond.
+TS_REACTIVE_BOND_MAX_FACTOR = 2.0
+
 # valence electrons for main-group elements
 _VALENCE_ELECTRONS = {
     'H': 1, 'B': 3, 'C': 4, 'N': 5, 'O': 6, 'F': 7,
@@ -1215,3 +1218,147 @@ def reduce_charge_separation(mol: Molecule, target_rad: int) -> Molecule:
                 break
 
     return best
+
+
+def get_geometric_bonds(xyz: dict, tolerance: float = 1.2) -> set[tuple[int, int]]:
+    """
+    Get the bonds a geometry makes, by the distance rules ``perceive_molecule_from_xyz`` starts from:
+    two heavy atoms are bonded if they are within ``tolerance`` times their single bond length,
+    and an H atom is bonded to its nearest atom if it is within that distance of it.
+
+    Args:
+        xyz (dict): The geometry.
+        tolerance (float, optional): The factor by which the single bond length is multiplied.
+
+    Returns:
+        set[tuple[int, int]]: The bonds, each a sorted pair of 0-indexed atoms.
+    """
+    symbols = xyz['symbols']
+    dmat = distance_matrix(a=np.array(xyz_to_coords_list(xyz)), b=np.array(xyz_to_coords_list(xyz)))
+    bonds = set()
+    for i, j in combinations(range(len(symbols)), 2):
+        if symbols[i] != 'H' and symbols[j] != 'H' \
+                and dmat[i, j] <= tolerance * get_single_bond_length(symbols[i], symbols[j]):
+            bonds.add((i, j))
+    for i, symbol in enumerate(symbols):
+        if symbol != 'H' or len(symbols) < 2:
+            continue
+        j = min((k for k in range(len(symbols)) if k != i), key=lambda k: dmat[i, k])
+        if dmat[i, j] <= tolerance * get_single_bond_length(symbol, symbols[j]):
+            bonds.add((min(i, j), max(i, j)))
+    return bonds
+
+
+def get_graph_geometry_bond_mismatches(mol: Molecule,
+                                       xyz: dict,
+                                       reactive_bonds: list[tuple[int, int]] | None = None,
+                                       tolerance: float = 1.2,
+                                       ) -> dict[str, list[tuple[int, int]]]:
+    """
+    Compare the bonds of a 2D graph with the bonds its geometry makes (see ``get_geometric_bonds``),
+    except for ``reactive_bonds``, which a TS stretches by nature.
+
+    A bond the geometry makes and the graph lacks is reported as missing. A graph bond longer than
+    ``tolerance`` times its single bond length is reported as contradicted, unless it joins the two nearest
+    atoms of two geometric fragments: that is the link perception adds between the fragments of a TS
+    (see ``_add_interfragment_bonds``).
+
+    Args:
+        mol (Molecule): The 2D graph, in the atom order of ``xyz``.
+        xyz (dict): The geometry.
+        reactive_bonds (list[tuple[int, int]], optional): 0-indexed atom pairs that are not compared.
+        tolerance (float, optional): The factor by which the single bond length is multiplied.
+
+    Raises:
+        ValueError: If the graph and the geometry are not in the same atom order.
+
+    Returns:
+        dict[str, list[tuple[int, int]]]: The sorted 0-indexed atom pairs under the 'missing' and the 'contradicted' keys.
+    """
+    symbols = xyz['symbols']
+    graph_symbols = tuple(atom.element.symbol for atom in mol.atoms)
+    if graph_symbols != tuple(symbols):
+        raise ValueError(f'The graph atoms {graph_symbols} are not in the order of the geometry atoms {tuple(symbols)}.')
+    exempt = {tuple(sorted(bond)) for bond in reactive_bonds or list()}
+    geometric_bonds = get_geometric_bonds(xyz, tolerance=tolerance)
+    graph_bonds = {tuple(sorted((mol.atoms.index(bond.atom1), mol.atoms.index(bond.atom2))))
+                   for bond in mol.get_all_edges()}
+    fragment = list(range(len(symbols)))
+
+    def find(i: int) -> int:
+        while fragment[i] != i:
+            i = fragment[i]
+        return i
+
+    for i, j in geometric_bonds:
+        fragment[find(i)] = find(j)
+    dmat = distance_matrix(a=np.array(xyz_to_coords_list(xyz)), b=np.array(xyz_to_coords_list(xyz)))
+
+    def is_fragment_link(i: int, j: int) -> bool:
+        fragment_i, fragment_j = find(i), find(j)
+        if fragment_i == fragment_j:
+            return False
+        return all(dmat[i, j] <= dmat[k, l] + 1e-6 for k in range(len(symbols)) for l in range(len(symbols))
+                   if find(k) == fragment_i and find(l) == fragment_j)
+
+    missing = sorted(bond for bond in geometric_bonds - graph_bonds if bond not in exempt)
+    contradicted = sorted(bond for bond in graph_bonds - geometric_bonds
+                          if bond not in exempt
+                          and dmat[bond] > tolerance * get_single_bond_length(symbols[bond[0]], symbols[bond[1]])
+                          and not is_fragment_link(*bond))
+    return {'missing': missing, 'contradicted': contradicted}
+
+
+def add_reactive_bonds(mol: Molecule,
+                       xyz: dict,
+                       reactive_bonds: list[tuple[int, int]],
+                       max_factor: float = TS_REACTIVE_BOND_MAX_FACTOR,
+                       ) -> bool:
+    """
+    Add the bonds a reaction forms or breaks to the 2D graph of its TS, as reaction bonds,
+    where the graph lacks them. A bond the graph already has keeps its order.
+
+    The bonds are given in the atom order of the reaction's reactants. They are added only if the geometry
+    places every one of them within ``max_factor`` times its single bond length. A longer one means that the
+    geometry is not in that atom order, and then none of them is added.
+
+    Args:
+        mol (Molecule): The TS graph, in the atom order of ``xyz``. Modified in place.
+        xyz (dict): The TS geometry.
+        reactive_bonds (list[tuple[int, int]]): The 0-indexed atom pairs the reaction forms or breaks.
+        max_factor (float, optional): The factor by which the single bond length is multiplied.
+
+    Returns:
+        bool: Whether the graph holds all of ``reactive_bonds``.
+    """
+    symbols, coords = xyz['symbols'], xyz_to_coords_list(xyz)
+    for i, j in reactive_bonds:
+        if not (0 <= i < len(mol.atoms) and 0 <= j < len(mol.atoms) and len(mol.atoms) == len(symbols)) \
+                or dist(coords[i], coords[j]) > max_factor * get_single_bond_length(symbols[i], symbols[j]):
+            return False
+    for i, j in reactive_bonds:
+        if not mol.has_bond(mol.atoms[i], mol.atoms[j]):
+            mol.add_bond(Bond(mol.atoms[i], mol.atoms[j], order=0.05))
+    return True
+
+
+def graph_agrees_with_geometry(mol: Molecule,
+                               xyz: dict,
+                               reactive_bonds: list[tuple[int, int]] | None = None,
+                               ) -> bool:
+    """
+    Check whether a 2D graph agrees with its geometry (see ``get_graph_geometry_bond_mismatches``).
+
+    Args:
+        mol (Molecule): The 2D graph.
+        xyz (dict): The geometry.
+        reactive_bonds (list[tuple[int, int]], optional): 0-indexed atom pairs that are not compared.
+
+    Returns:
+        bool: Whether the graph is in the atom order of the geometry and no bond of it is missing or contradicted.
+    """
+    try:
+        mismatches = get_graph_geometry_bond_mismatches(mol, xyz, reactive_bonds=reactive_bonds)
+    except ValueError:
+        return False
+    return not any(mismatches.values())

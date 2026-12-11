@@ -14,13 +14,17 @@ from arc.parser.parser import parse_geometry
 from arc.species import ARCSpecies
 from arc.species.converter import str_to_xyz
 from arc.species.perceive import (
+    add_reactive_bonds,
+    get_geometric_bonds,
+    get_graph_geometry_bond_mismatches,
     get_representative_resonance_structure,
+    graph_agrees_with_geometry,
     infer_multiplicity,
     perceive_molecule_from_xyz,
     validate_xyz,
     xyz_to_str,
 )
-from arc.molecule.molecule import Molecule
+from arc.molecule.molecule import Atom, Bond, Molecule
 
 
 class TestPerceive(unittest.TestCase):
@@ -1564,6 +1568,125 @@ H      -0.57000001    0.25001318    0.00000000"""
         self.assertEqual(mol_c4h6.to_smiles(), 'C=CC=C')
         self.assertEqual(mol_c4h6.multiplicity, 1)
         self.assertEqual(mol_c4h6.get_net_charge(), 0)
+
+
+
+class TestTsGraphGeometryCheck(unittest.TestCase):
+    """
+    Contains unit tests of the check of a TS 2D graph against its geometry, and of the reactive bonds of a TS graph.
+    """
+    @classmethod
+    def setUpClass(cls):
+        """
+        A method that is run before all unit tests in this class. The TS is the optimized TS of a hexyl
+        1,5-H shift in reactant atom order, which moves H 15 from C 5 to C 1.
+        """
+        with open(os.path.join(ARC_TESTING_PATH, 'xyz', 'hexyl_1_5_H_shift_TS.xyz')) as f:
+            cls.ts_xyz = str_to_xyz(f.read())
+        coords = list(cls.ts_xyz['coords'])
+        coords[7], coords[18] = coords[18], coords[7]
+        cls.renumbered_xyz = dict(cls.ts_xyz, coords=tuple(coords))  # H 8 (on C 1) and H 19 (on C 6) swapped
+        cls.reactive_bonds = [(0, 14), (4, 14)]
+
+    @staticmethod
+    def perceive_ts(xyz: dict) -> Molecule:
+        """
+        Perceive a TS graph the way ``ARCSpecies.mol_from_xyz`` does for a TS with no graph yet.
+
+        Args:
+            xyz (dict): The TS geometry.
+
+        Returns:
+            Molecule: The TS graph.
+        """
+        return perceive_molecule_from_xyz(xyz, charge=0, multiplicity=2, n_fragments=2)
+
+    def test_get_geometric_bonds(self):
+        """Test that heavy atoms are bonded by distance and each H atom to its nearest atom if close enough"""
+        bonds = get_geometric_bonds(self.ts_xyz)
+        self.assertEqual(len(bonds), 17)
+        for bond in [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (0, 6), (0, 7), (5, 16), (5, 17), (5, 18)]:
+            self.assertIn(bond, bonds)
+        self.assertNotIn((0, 4), bonds)
+        # The migrating H is 1.331 A from C 5, beyond 1.2 times the C-H single bond length.
+        self.assertFalse(any(14 in bond for bond in bonds))
+        self.assertIn((4, 14), get_geometric_bonds(self.ts_xyz, tolerance=1.25))
+
+    def test_a_graph_perceived_from_its_geometry_agrees_with_it(self):
+        """Test that a TS graph perceived from a geometry agrees with that geometry"""
+        mol = self.perceive_ts(self.ts_xyz)
+        self.assertEqual(get_graph_geometry_bond_mismatches(mol, self.ts_xyz, reactive_bonds=self.reactive_bonds),
+                         {'missing': [], 'contradicted': []})
+
+    def test_a_graph_from_another_h_numbering_is_caught(self):
+        """Test that a TS graph perceived from a guess that numbers two H atoms the other way around is caught"""
+        mol = self.perceive_ts(self.renumbered_xyz)
+        mismatches = get_graph_geometry_bond_mismatches(mol, self.ts_xyz, reactive_bonds=self.reactive_bonds)
+        self.assertEqual(mismatches['missing'], [(0, 7), (5, 18)])
+        self.assertEqual(mismatches['contradicted'], [(0, 18), (5, 7)])
+
+    def test_a_graph_lacking_a_geometric_bond_is_caught(self):
+        """Test that a graph that lacks a bond its geometry makes is caught, though no graph bond is long"""
+        mol = self.perceive_ts(self.ts_xyz)
+        mol.remove_bond(mol.get_bond(mol.atoms[0], mol.atoms[7]))
+        self.assertEqual(get_graph_geometry_bond_mismatches(mol, self.ts_xyz, reactive_bonds=self.reactive_bonds),
+                         {'missing': [(0, 7)], 'contradicted': []})
+
+    def test_a_link_between_fragments_is_not_contradicted(self):
+        """Test that a link between the nearest atoms of two geometric fragments is accepted, and other long bonds are not"""
+        xyz = str_to_xyz("""C       0.00000000    0.00000000    0.00000000
+                            H       0.63000000    0.63000000    0.63000000
+                            H      -0.63000000   -0.63000000    0.63000000
+                            H      -0.63000000    0.63000000   -0.63000000
+                            H       0.63000000   -0.63000000   -0.63000000
+                            C       3.50000000    0.00000000    0.00000000
+                            H       4.13000000    0.63000000    0.63000000
+                            H       2.87000000   -0.63000000    0.63000000
+                            H       2.87000000    0.63000000   -0.63000000
+                            H       4.13000000   -0.63000000   -0.63000000""")
+        mol = Molecule(atoms=[Atom(element=symbol, radical_electrons=0, charge=0, lone_pairs=0)
+                              for symbol in xyz['symbols']])
+        for i, j in [(0, 1), (0, 2), (0, 3), (0, 4), (5, 6), (5, 7), (5, 8), (5, 9), (1, 7)]:
+            mol.add_bond(Bond(mol.atoms[i], mol.atoms[j], order=1))
+        self.assertEqual(get_graph_geometry_bond_mismatches(mol, xyz), {'missing': [], 'contradicted': []})
+        mol.add_bond(Bond(mol.atoms[0], mol.atoms[5], order=1))
+        mol.add_bond(Bond(mol.atoms[1], mol.atoms[2], order=1))
+        self.assertEqual(get_graph_geometry_bond_mismatches(mol, xyz),
+                         {'missing': [], 'contradicted': [(0, 5), (1, 2)]})
+
+    def test_a_graph_in_another_atom_order_raises(self):
+        """Test that a graph and a geometry that are not in the same atom order are not compared"""
+        with self.assertRaises(ValueError):
+            get_graph_geometry_bond_mismatches(Molecule(smiles='C'), self.ts_xyz)
+        mol = self.perceive_ts(self.ts_xyz)
+        mol.atoms = mol.atoms[1:] + mol.atoms[:1]
+        with self.assertRaises(ValueError):
+            get_graph_geometry_bond_mismatches(mol, self.ts_xyz)
+
+    def test_graph_agrees_with_geometry(self):
+        """Test whether a graph agrees with its geometry"""
+        self.assertTrue(graph_agrees_with_geometry(self.perceive_ts(self.ts_xyz), self.ts_xyz))
+        self.assertFalse(graph_agrees_with_geometry(self.perceive_ts(self.renumbered_xyz), self.ts_xyz))
+        self.assertFalse(graph_agrees_with_geometry(Molecule(smiles='C'), self.ts_xyz))
+
+    def test_add_reactive_bonds(self):
+        """Test that the bonds a reaction forms or breaks are added to a TS graph that lacks them"""
+        mol = self.perceive_ts(self.ts_xyz)
+        self.assertFalse(mol.has_bond(mol.atoms[0], mol.atoms[14]))
+        mol.add_bond(Bond(mol.atoms[4], mol.atoms[14], order=1))
+        self.assertTrue(add_reactive_bonds(mol, self.ts_xyz, self.reactive_bonds))
+        self.assertTrue(mol.get_bond(mol.atoms[0], mol.atoms[14]).is_reaction_bond())
+        self.assertEqual(mol.get_bond(mol.atoms[4], mol.atoms[14]).order, 1)
+        self.assertTrue(mol.is_bond_in_cycle(mol.get_bond(mol.atoms[1], mol.atoms[2])))
+
+    def test_reactive_bonds_the_geometry_does_not_hold_are_not_added(self):
+        """Test that no reactive bond is added if the geometry puts one of them far beyond a TS bond"""
+        mol = self.perceive_ts(self.ts_xyz)
+        edges = len(mol.get_all_edges())
+        self.assertFalse(add_reactive_bonds(mol, self.ts_xyz, [(0, 14), (4, 14), (0, 18)]))
+        self.assertEqual(len(mol.get_all_edges()), edges)
+        self.assertFalse(add_reactive_bonds(mol, self.ts_xyz, [(0, 19)]))
+        self.assertEqual(len(mol.get_all_edges()), edges)
 
 
 if __name__ == '__main__':
