@@ -20,7 +20,10 @@ from arc.species.xyz_to_smiles import xyz_to_smiles
 
 logger = get_logger()
 
-# A reaction bond longer than this factor times its single bond length is not a TS bond.
+# In 9 of 27 pilot TSs the chosen geometry was not in reactant atom order, and the reaction bonds measured
+# 2.5 to 7.5 times their single bond length; adding them would make false rings, so beyond this factor
+# no reaction bond is added (all or none). 2.0 is a chosen bound, not measured: it lies below the smallest
+# out-of-order ratio the 27-TS pilot sweep found (2.5).
 TS_REACTIVE_BOND_MAX_FACTOR = 2.0
 
 # valence electrons for main-group elements

@@ -7,9 +7,11 @@ This module contains unit tests of the arc.species.perceive module
 
 import os
 import unittest
+from math import dist
+
 import numpy as np
 
-from arc.common import ARC_TESTING_PATH
+from arc.common import ARC_TESTING_PATH, get_single_bond_length
 from arc.parser.parser import parse_geometry
 from arc.species import ARCSpecies
 from arc.species.converter import str_to_xyz
@@ -1687,6 +1689,44 @@ class TestTsGraphGeometryCheck(unittest.TestCase):
         self.assertEqual(len(mol.get_all_edges()), edges)
         self.assertFalse(add_reactive_bonds(mol, self.ts_xyz, [(0, 19)]))
         self.assertEqual(len(mol.get_all_edges()), edges)
+
+    @staticmethod
+    def methyl_and_h(factor: float) -> tuple[Molecule, dict]:
+        """
+        Make a methyl radical and an H atom on its C3 axis, ``factor`` times the C-H single bond length away from C.
+
+        Args:
+            factor (float): The C...H distance as a multiple of the C-H single bond length.
+
+        Returns:
+            tuple[Molecule, dict]: The graph (three C-H bonds, no C...H bond) and the geometry.
+        """
+        xyz = {'symbols': ('C', 'H', 'H', 'H', 'H'),
+               'isotopes': (12, 1, 1, 1, 1),
+               'coords': ((0.0, 0.0, 0.0),
+                          (1.08, 0.0, 0.0),
+                          (-0.54, 0.93530743, 0.0),
+                          (-0.54, -0.93530743, 0.0),
+                          (0.0, 0.0, factor * get_single_bond_length('C', 'H')))}
+        mol = Molecule(atoms=[Atom(element=symbol, radical_electrons=0, charge=0, lone_pairs=0)
+                              for symbol in xyz['symbols']])
+        for i in (1, 2, 3):
+            mol.add_bond(Bond(mol.atoms[0], mol.atoms[i], order=1))
+        return mol, xyz
+
+    def test_a_reactive_bond_just_inside_the_limit_is_added(self):
+        """Test that a reactive bond 1.95 times its single bond length is added"""
+        mol, xyz = self.methyl_and_h(1.95)
+        self.assertAlmostEqual(dist(xyz['coords'][0], xyz['coords'][4]) / get_single_bond_length('C', 'H'), 1.95)
+        self.assertTrue(add_reactive_bonds(mol, xyz, [(0, 4)]))
+        self.assertTrue(mol.get_bond(mol.atoms[0], mol.atoms[4]).is_reaction_bond())
+
+    def test_a_reactive_bond_just_outside_the_limit_is_not_added(self):
+        """Test that a reactive bond 2.05 times its single bond length is not added"""
+        mol, xyz = self.methyl_and_h(2.05)
+        self.assertAlmostEqual(dist(xyz['coords'][0], xyz['coords'][4]) / get_single_bond_length('C', 'H'), 2.05)
+        self.assertFalse(add_reactive_bonds(mol, xyz, [(0, 4)]))
+        self.assertFalse(mol.has_bond(mol.atoms[0], mol.atoms[4]))
 
 
 if __name__ == '__main__':
