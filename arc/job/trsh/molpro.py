@@ -8,6 +8,7 @@ import numpy as np
 
 from arc.common import get_logger
 from arc.imports import settings
+from arc.job.trsh.base import ESSTroubleshooter, register_ess_troubleshooter
 
 logger = get_logger()
 
@@ -94,81 +95,71 @@ def determine_molpro_status(reverse_lines: tuple[str, ...],
     return 'errored', keywords, error, line
 
 
-def trsh_molpro_job(label: str,
-                    server: str,
-                    job_status: dict,
-                    job_type: str,
-                    software: str,
-                    memory_gb: float,
-                    memory: float,
-                    ess_trsh_methods: list,
-                    trsh_keyword: str,
-                    shift: str,
-                    couldnt_trsh: bool,
-                    ) -> tuple[str, float, str, bool]:
+class MolproTroubleshooter(ESSTroubleshooter):
     """
-    Troubleshoot a failed Molpro job.
+    Determine the status of a failed Molpro job and troubleshoot it.
 
-    Args:
-        label (str): The species label.
-        server (str): The server name.
-        job_status (dict): The job status dictionary, with the keys "keywords" and "error".
-        job_type (str): The job type.
-        software (str): The ESS software.
-        memory_gb (float): The memory (in GB) the job was run with.
-        memory (float): The memory (in GB) to use.
-        ess_trsh_methods (list): The troubleshooting methods already attempted. Appended to in place.
-        trsh_keyword (str): The troubleshooting keyword to add to the job.
-        shift (str): The Molpro shift directive.
-        couldnt_trsh (bool): Whether the job could not be troubleshooted.
-
-    Returns: tuple[str, float, str, bool]
-        - The Molpro troubleshooting keyword to add to the job.
-        - The memory (in GB) to use.
-        - The Molpro shift directive.
-        - Whether the job could not be troubleshooted.
+    After a ``Memory`` failure the memory is increased: Molpro reports the additional memory required in
+    megawords (``Additional memory required: {0} MW``), which is rounded up to the next hundred, converted to GB
+    (128 MW per GB), and added to the current memory together with 5 extra GB. When the number is not specified, the
+    memory is tripled. Any other failure is retried with, in order: a level shift of the alpha and beta spin
+    orbitals (``shift,-1.0,-0.5;``, where large negative shifts often stabilize convergence at the expense of speed),
+    a degraded basis set (``vdz``), both together, and finally the memory of an entire node together with a shift.
     """
-    if 'Memory' in job_status['keywords']:
-        # Increase memory allocation.
-        # molpro gives something like `'errored: additional memory (mW) required: 996.31'`.
-        # job_status standardizes the format to be:  `'Additional memory required: {0} MW'`
-        # The number is the ADDITIONAL memory required in GB
-        ess_trsh_methods.append('memory')
-        add_mem_str = job_status['error'].split()[-2]  # parse Molpro's requirement in MW
-        if all(c.isdigit() or c == '.' for c in add_mem_str):
-            add_mem = float(add_mem_str)
-            add_mem = int(np.ceil(add_mem / 100.0)) * 100  # round up to the next hundred
-            memory = memory_gb + add_mem / 128. + 5  # convert MW to GB, add 5 extra GB (be conservative)
+
+    match_software_by_substring = True
+
+    @classmethod
+    def determine_status(cls,
+                         *,
+                         lines: list[str],
+                         forward_lines: tuple[str, ...],
+                         reverse_lines: tuple[str, ...],
+                         species_label: str,
+                         job_type: str,
+                         ) -> tuple[str, list[str], str, str]:
+        """
+        Determine the status of a Molpro job from the lines of its output file.
+        """
+        return determine_molpro_status(reverse_lines=reverse_lines)
+
+    def apply_remedies(self) -> None:
+        """
+        Apply the next Molpro remedy that was not yet attempted, or mark the job as not troubleshooted.
+        """
+        context = self.context
+        memory_gb = context.memory_gb
+        phrase = f'Troubleshooting {context.job_type} job in {context.software} for {context.label}'
+        if 'Memory' in context.job_status['keywords']:
+            self.ess_trsh_methods.append('memory')
+            add_mem_str = context.job_status['error'].split()[-2]
+            if all(c.isdigit() or c == '.' for c in add_mem_str):
+                add_mem = float(add_mem_str)
+                add_mem = int(np.ceil(add_mem / 100.0)) * 100
+                self.memory = memory_gb + add_mem / 128. + 5
+            else:
+                self.memory = memory_gb * 3
+            logger.info(f'{phrase} using memory: {self.memory:.2f} GB instead of {memory_gb} GB')
+        elif 'shift' not in self.ess_trsh_methods:
+            logger.info(f'{phrase} using shift')
+            self.ess_trsh_methods.append('shift')
+            self.shift = 'shift,-1.0,-0.5;'
+        elif 'vdz' not in self.ess_trsh_methods:
+            logger.info(f'{phrase} using vdz')
+            self.ess_trsh_methods.append('vdz')
+            self.trsh_keyword = 'vdz'
+        elif 'vdz & shift' not in self.ess_trsh_methods:
+            logger.info(f'{phrase} using vdz')
+            self.ess_trsh_methods.append('vdz & shift')
+            self.shift = 'shift,-1.0,-0.5;'
+            self.trsh_keyword = 'vdz'
+        elif 'memory' not in self.ess_trsh_methods:
+            self.ess_trsh_methods.append('memory')
+            self.memory = servers[context.server]['memory']
+            logger.info(f'{phrase} using memory: {self.memory:.2f} GB instead of {memory_gb} GB')
+            self.shift = 'shift,-1.0,-0.5;'
         else:
-            # The required memory is not specified
-            memory = memory_gb * 3  # convert MW to GB, add 5 extra GB (be conservative)
-        logger.info(f'Troubleshooting {job_type} job in {software} for {label} using memory: {memory:.2f} GB '
-                    f'instead of {memory_gb} GB')
-    elif 'shift' not in ess_trsh_methods:
-        # Try adding a level shift for alpha- and beta-spin orbitals
-        # Applying large negative level shifts like {rhf; shift,-1.0,-0.5}
-        # will often stabilize convergence at the expense of making it somewhat slower.
-        logger.info(f'Troubleshooting {job_type} job in {software} for {label} using shift')
-        ess_trsh_methods.append('shift')
-        shift = 'shift,-1.0,-0.5;'
-    elif 'vdz' not in ess_trsh_methods:
-        # degrade the basis set
-        logger.info(f'Troubleshooting {job_type} job in {software} for {label} using vdz')
-        ess_trsh_methods.append('vdz')
-        trsh_keyword = 'vdz'
-    elif 'vdz & shift' not in ess_trsh_methods:
-        # try adding a level shift for alpha- and beta-spin orbitals
-        logger.info(f'Troubleshooting {job_type} job in {software} for {label} using vdz')
-        ess_trsh_methods.append('vdz & shift')
-        shift = 'shift,-1.0,-0.5;'
-        trsh_keyword = 'vdz'
-    elif 'memory' not in ess_trsh_methods:
-        # Increase memory allocation, also run with a shift
-        ess_trsh_methods.append('memory')
-        memory = servers[server]['memory']  # set memory to the value of an entire node (in GB)
-        logger.info(f'Troubleshooting {job_type} job in {software} for {label} using memory: {memory:.2f} GB '
-                    f'instead of {memory_gb} GB')
-        shift = 'shift,-1.0,-0.5;'
-    else:
-        couldnt_trsh = True
-    return trsh_keyword, memory, shift, couldnt_trsh
+            self.couldnt_trsh = True
+
+
+register_ess_troubleshooter('molpro', MolproTroubleshooter)

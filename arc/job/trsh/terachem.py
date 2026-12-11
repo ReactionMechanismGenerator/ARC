@@ -1,6 +1,8 @@
 """
-Status determination of TeraChem jobs
+Status determination of TeraChem jobs, and the TeraChem troubleshooter, which has no remedies.
 """
+
+from arc.job.trsh.base import ESSTroubleshooter, register_ess_troubleshooter
 
 
 def determine_terachem_status(lines: list[str],
@@ -38,3 +40,35 @@ def determine_terachem_status(lines: list[str],
     error = error if error else 'TeraChem job terminated for an unknown reason.'
     keywords = keywords if keywords else ['Unknown']
     return 'errored', keywords, error, line
+
+
+class TeraChemTroubleshooter(ESSTroubleshooter):
+    """
+    Determine the status of a failed TeraChem job. TeraChem jobs cannot be troubleshooted.
+    """
+
+    match_software_by_substring = True
+    conformer_trsh_levels = ('wb97xd3/def2-TZVP',)
+
+    @classmethod
+    def determine_status(cls,
+                         *,
+                         lines: list[str],
+                         forward_lines: tuple[str, ...],
+                         reverse_lines: tuple[str, ...],
+                         species_label: str,
+                         job_type: str,
+                         ) -> tuple[str, list[str], str, str]:
+        """
+        Determine the status of a TeraChem job from the lines of its output file.
+        """
+        return determine_terachem_status(lines=lines)
+
+    def apply_remedies(self) -> None:
+        """
+        Mark the job as not troubleshooted.
+        """
+        self.couldnt_trsh = True
+
+
+register_ess_troubleshooter('terachem', TeraChemTroubleshooter)
