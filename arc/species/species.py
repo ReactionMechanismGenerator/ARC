@@ -55,7 +55,7 @@ from arc.species.converter import (check_isomorphism,
                                    xyz_to_str,
                                    kabsch,
                                    )
-from arc.species.perceive import perceive_molecule_from_xyz, is_mol_valid
+from arc.species.perceive import add_reactive_bonds, graph_agrees_with_geometry, is_mol_valid, perceive_molecule_from_xyz
 from arc.species.vectors import calculate_angle, calculate_distance, calculate_dihedral_angle
 
 logger = get_logger()
@@ -2015,6 +2015,54 @@ class ARCSpecies(object):
                 self.mol = perceived_mol
             else:
                 logger.error(f'Could not infer a 2D graph for species {self.label}')
+
+    def reperceive_ts_mol(self,
+                          xyz: dict,
+                          reactive_bonds: list[tuple[int, int]] | None = None,
+                          ) -> None:
+        """
+        Perceive the 2D graph of a TS again from ``xyz``, the geometry of the TS guess chosen for it
+        or its optimized geometry, and add the bonds its reaction forms or breaks (see ``add_reactive_bonds``).
+        A graph perceived from an earlier guess may number the H atoms differently and so put an H atom
+        on another heavy atom, and the rotor tops are taken from the graph.
+        The graph is not replaced if ``keep_mol`` is set, or if no graph can be perceived from ``xyz``.
+
+        Args:
+            xyz (dict): The TS geometry.
+            reactive_bonds (list[tuple[int, int]], optional): The 0-indexed atom pairs the reaction forms or breaks,
+                                                              in the atom order of its reactants.
+
+        Raises:
+            SpeciesError: If the species is not a TS.
+        """
+        if not self.is_ts:
+            raise SpeciesError(f'Only the 2D graph of a TS is perceived again from its chosen guess, '
+                               f'{self.label} is not a TS.')
+        if self.keep_mol:
+            return None
+        previous_mol, self.mol = self.mol, None
+        try:
+            self.mol_from_xyz(xyz=xyz)
+        except (RuntimeError, ValueError) as e:
+            logger.warning(f'Perceiving the 2D graph of TS {self.label} raised:\n{e}')
+            self.mol = None
+        if self.mol is None:
+            logger.warning(f'Could not perceive the 2D graph of TS {self.label} from its chosen guess, '
+                           f'keeping its earlier graph.')
+            self.mol = previous_mol
+            return None
+        if reactive_bonds and not add_reactive_bonds(self.mol, xyz, reactive_bonds):
+            logger.warning(f'The geometry of TS {self.label} is not in the atom order of the bonds its reaction '
+                           f'forms or breaks ({reactive_bonds}), these bonds were not added to its 2D graph.')
+        if previous_mol is not None and not graph_agrees_with_geometry(self.mol, xyz, reactive_bonds) \
+                and graph_agrees_with_geometry(previous_mol, xyz, reactive_bonds):
+            logger.warning(f'The 2D graph perceived for TS {self.label} from its chosen guess contradicts that '
+                           f'geometry, keeping its earlier graph, which agrees with it.')
+            self.mol = previous_mol
+            if reactive_bonds:
+                add_reactive_bonds(self.mol, xyz, reactive_bonds)
+            return None
+        self.mol_list = None
 
     def process_xyz(self, xyz_list: list | str | dict):
         """

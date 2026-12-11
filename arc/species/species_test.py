@@ -30,6 +30,7 @@ from arc.species.converter import (check_isomorphism,
                                    xyz_to_str,
                                    xyz_to_x_y_z,
                                    )
+from arc.species.perceive import get_graph_geometry_bond_mismatches
 from arc.species.perceive_test import perceive_molecule_from_xyz
 from arc.species.species import (ARCSpecies,
                                  TSGuess,
@@ -4021,6 +4022,85 @@ class TestTsAdapterFailuresPersistence(unittest.TestCase):
         species_dict = ARCSpecies(label='TS0', is_ts=True).as_dict()
         species_dict.pop('ts_adapter_failures', None)
         self.assertEqual(ARCSpecies(species_dict=species_dict).ts_adapter_failures, list())
+
+
+
+class TestReperceiveTsMol(unittest.TestCase):
+    """
+    Contains unit tests of ARCSpecies.reperceive_ts_mol().
+    """
+    @classmethod
+    def setUpClass(cls):
+        """
+        A method that is run before all unit tests in this class. The TS is the optimized TS of a hexyl
+        1,5-H shift in reactant atom order, which moves H 15 from C 5 to C 1.
+        """
+        with open(os.path.join(ARC_TESTING_PATH, 'xyz', 'hexyl_1_5_H_shift_TS.xyz')) as f:
+            cls.chosen_xyz = str_to_xyz(f.read())
+        coords = list(cls.chosen_xyz['coords'])
+        coords[7], coords[18] = coords[18], coords[7]
+        cls.first_guess_xyz = dict(cls.chosen_xyz, coords=tuple(coords))  # H 8 (on C 1) and H 19 (on C 6) swapped
+        cls.reactive_bonds = [(0, 14), (4, 14)]
+
+    def setUp(self):
+        """
+        A method that is run before each unit test. The TS graph is perceived from the first guess.
+        """
+        self.ts = ARCSpecies(label='TS0', is_ts=True, xyz=self.first_guess_xyz, multiplicity=2, charge=0)
+
+    def test_the_graph_follows_the_chosen_guess(self):
+        """Test that the graph of a TS is perceived again from the chosen guess, with its reactive bonds"""
+        self.ts.mol_list = [self.ts.mol]
+        self.assertTrue(self.ts.mol.has_bond(self.ts.mol.atoms[5], self.ts.mol.atoms[7]))
+        self.ts.reperceive_ts_mol(xyz=self.chosen_xyz, reactive_bonds=self.reactive_bonds)
+        self.assertIsNone(self.ts.mol_list)
+        self.assertEqual(get_graph_geometry_bond_mismatches(self.ts.mol, self.chosen_xyz,
+                                                            reactive_bonds=self.reactive_bonds),
+                         {'missing': [], 'contradicted': []})
+        self.assertTrue(self.ts.mol.has_bond(self.ts.mol.atoms[0], self.ts.mol.atoms[7]))
+        for i, j in self.reactive_bonds:
+            self.assertTrue(self.ts.mol.has_bond(self.ts.mol.atoms[i], self.ts.mol.atoms[j]))
+
+    def test_reactive_bonds_out_of_the_atom_order_are_not_added(self):
+        """Test that the reactive bonds are not added to the graph if the geometry is not in their atom order"""
+        with self.assertLogs('arc', level='WARNING') as captured:
+            self.ts.reperceive_ts_mol(xyz=self.chosen_xyz, reactive_bonds=[(0, 18), (4, 14)])
+        self.assertFalse(self.ts.mol.has_bond(self.ts.mol.atoms[0], self.ts.mol.atoms[18]))
+        self.assertTrue(any('not in the atom order' in message for message in captured.output), msg=captured.output)
+
+    def test_a_kept_graph_is_not_replaced(self):
+        """Test that the graph of a TS whose graph is kept is not perceived again"""
+        self.ts.keep_mol = True
+        mol = self.ts.mol
+        self.ts.reperceive_ts_mol(xyz=self.chosen_xyz, reactive_bonds=self.reactive_bonds)
+        self.assertIs(self.ts.mol, mol)
+
+    def test_the_graph_is_kept_if_perception_fails(self):
+        """Test that the earlier graph of a TS is kept if no graph can be perceived from the chosen guess"""
+        mol = self.ts.mol
+        with unittest.mock.patch('arc.species.species.perceive_molecule_from_xyz', return_value=None):
+            self.ts.reperceive_ts_mol(xyz=self.chosen_xyz, reactive_bonds=self.reactive_bonds)
+        self.assertIs(self.ts.mol, mol)
+        with unittest.mock.patch('arc.species.species.perceive_molecule_from_xyz',
+                                 side_effect=ValueError('Could not find a valid charge split')):
+            self.ts.reperceive_ts_mol(xyz=self.chosen_xyz, reactive_bonds=self.reactive_bonds)
+        self.assertIs(self.ts.mol, mol)
+
+    def test_an_earlier_graph_that_agrees_is_kept(self):
+        """Test that a newly perceived graph that contradicts the geometry does not replace an earlier one that agrees"""
+        self.ts.reperceive_ts_mol(xyz=self.chosen_xyz, reactive_bonds=self.reactive_bonds)
+        mol = self.ts.mol
+        contradicting_mol = perceive_molecule_from_xyz(self.first_guess_xyz, charge=0, multiplicity=2, n_fragments=2)
+        with unittest.mock.patch('arc.species.species.perceive_molecule_from_xyz', return_value=contradicting_mol), \
+                self.assertLogs('arc', level='WARNING') as captured:
+            self.ts.reperceive_ts_mol(xyz=self.chosen_xyz, reactive_bonds=self.reactive_bonds)
+        self.assertIs(self.ts.mol, mol)
+        self.assertTrue(any('contradicts' in message for message in captured.output), msg=captured.output)
+
+    def test_a_species_that_is_not_a_ts_raises(self):
+        """Test that only the graph of a TS is perceived again"""
+        with self.assertRaises(SpeciesError):
+            ARCSpecies(label='C2H6', smiles='CC').reperceive_ts_mol(xyz=self.chosen_xyz)
 
 
 if __name__ == '__main__':
