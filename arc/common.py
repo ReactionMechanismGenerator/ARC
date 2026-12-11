@@ -55,6 +55,9 @@ ARC_INPUT_SCHEMA_VERSION = 1
 
 R = 8.31446261815324  # J/(mol*K)
 EA_UNIT_CONVERSION = {'J/mol': 1, 'kJ/mol': 1e+3, 'cal/mol': 4.184, 'kcal/mol': 4.184e+3}
+MEMORY_GB_TO_MIB = 1024
+DEFAULT_JOB_MEMORY_OVERHEAD = 1.10
+CAPPED_JOB_MEMORY_OVERHEAD = 1.05
 FULL_CIRCLE = 360.0
 HALF_CIRCLE = 180.0
 
@@ -306,6 +309,24 @@ def get_memory_headroom_fraction(ess_trsh_methods: list[str] | None) -> float:
             except ValueError:
                 continue
     return min(fractions) if fractions else settings['gaussian_memory_headroom_fractions'][0]
+
+
+def submit_script_memory_mib(job_memory_gb: float, capped: bool = False) -> int:
+    """
+    Compute the total memory requested in a job submit script, in MiB.
+
+    The job memory is converted from GB to MiB and multiplied by an overhead factor, which is smaller when the job
+    memory was capped at the server's node memory.
+
+    Args:
+        job_memory_gb (float): The job memory in GB.
+        capped (bool, optional): Whether the job memory was capped at the server's node memory allocation.
+
+    Returns:
+        int: The submit-script memory in MiB, rounded up.
+    """
+    overhead = CAPPED_JOB_MEMORY_OVERHEAD if capped else DEFAULT_JOB_MEMORY_OVERHEAD
+    return math.ceil(job_memory_gb * MEMORY_GB_TO_MIB * overhead)
 
 
 def log_header(project: str,
