@@ -1031,28 +1031,88 @@ def transition_state_labels(reference: StereoComplex, center: frozenset, graph: 
     Returns:
         list[str]: The labels, one per arrangement, in a fixed order of the receiving atoms' configurations.
     """
-    ts = Chem.RWMol(reference.mol)
-    for i, j, before, after in center:
-        if not before and after and ts.GetBondBetweenAtoms(i, j) is None:
-            ts.AddBond(i, j, Chem.BondType.SINGLE)
+    ts = transition_state_graph(reference.mol, center)
     receiving = _receiving_atoms(center, graph)
-    for atom in ts.GetAtoms():
-        if atom.GetDegree() == 4 and atom.GetIdx() not in receiving:
-            neighbors = [bond.GetOtherAtomIdx(atom.GetIdx()) for bond in atom.GetBonds()]
-            atom.SetChiralTag(_tetrahedral_tag(neighbors, reference.positions))
+    tag_configurations(ts, reference.positions, skip=receiving)
     labels = list()
     for configuration in itertools.product((Chem.ChiralType.CHI_TETRAHEDRAL_CW,
                                             Chem.ChiralType.CHI_TETRAHEDRAL_CCW), repeat=len(receiving)):
         for index, tag in zip(receiving, configuration):
             ts.GetAtomWithIdx(index).SetChiralTag(tag)
-        mirrored = Chem.RWMol(ts)
-        for atom in mirrored.GetAtoms():
-            if atom.GetChiralTag() == Chem.ChiralType.CHI_TETRAHEDRAL_CW:
-                atom.SetChiralTag(Chem.ChiralType.CHI_TETRAHEDRAL_CCW)
-            elif atom.GetChiralTag() == Chem.ChiralType.CHI_TETRAHEDRAL_CCW:
-                atom.SetChiralTag(Chem.ChiralType.CHI_TETRAHEDRAL_CW)
-        labels.append(min(_canonical_smiles(ts.GetMol()), _canonical_smiles(mirrored.GetMol())))
+        labels.append(stereo_label(ts))
     return labels
+
+
+def saddle_point_label(reference: StereoComplex, center: frozenset, positions: np.ndarray) -> str:
+    """
+    Label a saddle point the way :func:`transition_state_labels` labels a path, with every configuration, the
+    receiving atoms' included, taken from the saddle point's geometry.
+
+    Args:
+        reference (StereoComplex): The reactant complex.
+        center (frozenset): The changed-bond set of the path the saddle point realizes, in reactant indices.
+        positions (np.ndarray): The saddle point's coordinates, in reactant atom order.
+
+    Returns:
+        str: The label.
+    """
+    ts = transition_state_graph(reference.mol, center)
+    tag_configurations(ts, positions)
+    return stereo_label(ts)
+
+
+def transition_state_graph(reactant: Chem.Mol, center: frozenset) -> Chem.RWMol:
+    """
+    The transition-state graph of a path: the reactant bonds and the bonds the center forms, all single.
+
+    Args:
+        reactant (Chem.Mol): The reactant complex.
+        center (frozenset): The changed-bond set, in reactant indices.
+
+    Returns:
+        Chem.RWMol: The graph, untagged.
+    """
+    ts = Chem.RWMol(reactant)
+    for i, j, before, after in center:
+        if not before and after and ts.GetBondBetweenAtoms(i, j) is None:
+            ts.AddBond(i, j, Chem.BondType.SINGLE)
+    return ts
+
+
+def tag_configurations(rd_mol: Chem.RWMol, positions: np.ndarray, skip: list[int] | None = None) -> None:
+    """
+    Tag every four-coordinate atom of a graph with its configuration in a geometry.
+
+    Args:
+        rd_mol (Chem.RWMol): The graph, tagged in place.
+        positions (np.ndarray): The coordinates of its atoms.
+        skip (list[int], optional): Atoms to leave untagged.
+    """
+    skip = skip or list()
+    for atom in rd_mol.GetAtoms():
+        if atom.GetDegree() == 4 and atom.GetIdx() not in skip:
+            neighbors = [bond.GetOtherAtomIdx(atom.GetIdx()) for bond in atom.GetBonds()]
+            atom.SetChiralTag(_tetrahedral_tag(neighbors, positions))
+
+
+def stereo_label(rd_mol: Chem.Mol) -> str:
+    """
+    The smaller of the canonical isomeric SMILES of a tagged graph and of its mirror image, which is the same for
+    two tagged graphs exactly when a relabeling of atoms, possibly with a reflection, carries one onto the other.
+
+    Args:
+        rd_mol (Chem.Mol): The tagged graph.
+
+    Returns:
+        str: The label.
+    """
+    mirrored = Chem.RWMol(rd_mol)
+    for atom in mirrored.GetAtoms():
+        if atom.GetChiralTag() == Chem.ChiralType.CHI_TETRAHEDRAL_CW:
+            atom.SetChiralTag(Chem.ChiralType.CHI_TETRAHEDRAL_CCW)
+        elif atom.GetChiralTag() == Chem.ChiralType.CHI_TETRAHEDRAL_CCW:
+            atom.SetChiralTag(Chem.ChiralType.CHI_TETRAHEDRAL_CW)
+    return min(_canonical_smiles(Chem.Mol(rd_mol)), _canonical_smiles(mirrored.GetMol()))
 
 
 def center_orbit(center: frozenset,

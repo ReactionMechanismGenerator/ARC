@@ -1094,6 +1094,21 @@ class TestStereochemicalSplit(unittest.TestCase):
         self.assertEqual([len(set(member_labels)) for member_labels in labels], [1, 1])
         self.assertNotEqual(labels[0][0], labels[1][0])
 
+    def test_saddle_point_label(self):
+        """Test that a geometry, labeled with the path of each of 2-methylbutyl's CH2 hydrogens, takes one of that
+        path's labels and not the other path's."""
+        rxn, maps = self.cases['2-methylbutyl']
+        reactants, _ = rxn.get_reactants_and_products(return_copies=True)
+        r_graph, p_graph = self.graphs(rxn)
+        automorphisms, _ = cluster.core_automorphisms(r_graph)
+        reference = cluster.stereo_complex(reactants, r_graph)
+        center = cluster.changed_bonds(r_graph, p_graph, maps[0])
+        orbit = list(cluster.center_orbit(center, r_graph, automorphisms))
+        for member, other in (orbit, orbit[::-1]):
+            label = cluster.saddle_point_label(reference, member, reference.positions)
+            self.assertIn(label, cluster.transition_state_labels(reference, member, r_graph))
+            self.assertNotIn(label, cluster.transition_state_labels(reference, other, r_graph))
+
     def test_diastereotopic_hydrogens_without_a_stereocenter_are_split(self):
         """Test that 3-pentanol's CH2 hydrogens, diastereotopic though it has no stereocenter, give two channels."""
         rxn = ARCReaction(r_species=[ARCSpecies(label='pentanol', smiles='CCC(O)CC'),
