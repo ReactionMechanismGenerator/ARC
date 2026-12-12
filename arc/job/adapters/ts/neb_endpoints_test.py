@@ -52,6 +52,31 @@ class TestNEBEndpoints(unittest.TestCase):
         self.assertEqual(report, {'applied': False, 'reason': 'element order differs'})
         self.assertIs(p_star, swapped)
 
+    def test_ring_bonds_are_not_rotated(self):
+        """Test that no torsion about a ring bond is changed, here for a hydrogen moving across the ring of cyclohexyl,
+        where the pivot bond and every heavy-atom bond are in the ring: a rotation about any of them would change the
+        angles at the bond's first atom (between its hydrogens and the rest of the ring), not turn a free torsion."""
+        r_xyz = ARCSpecies(label='cC6H11', smiles='[CH]1CCCCC1').get_xyz()
+        symbols, coords = list(r_xyz['symbols']), np.array(r_xyz['coords'])
+        bonds = ne.bonds_of(symbols, coords)
+        hydrogen = next(i for i in sorted(bonds[3]) if symbols[i] == 'H')  # a hydrogen of C3, across the ring from C0
+        p_coords = coords.copy()
+        p_coords[hydrogen] = coords[0] + 1.09 * (coords[hydrogen] - coords[3]) / np.linalg.norm(coords[hydrogen] - coords[3])
+        # A slightly different ring conformation in P, so that the ring torsions of R and P differ.
+        p_coords[:6] += np.random.default_rng(0).normal(scale=0.03, size=(6, 3))
+        r_star, p_star, report = ne.reactive_endpoints(symbols, coords, p_coords)
+        self.assertTrue(report['applied'])
+        heavy = [i for i, s in enumerate(symbols) if s != 'H']
+
+        def angles(x):
+            return [float(np.degrees(np.arccos(np.clip(np.dot(x[a] - x[b], x[c] - x[b])
+                                                       / np.linalg.norm(x[a] - x[b]) / np.linalg.norm(x[c] - x[b]),
+                                                       -1, 1))))
+                    for b in heavy for a in bonds[b] for c in bonds[b] if a < c and hydrogen not in (a, c)]
+
+        self.assertTrue(np.allclose(angles(r_star), angles(coords), atol=1e-6))
+        self.assertTrue(np.allclose(angles(p_star), angles(p_coords), atol=1e-6))
+
     def test_signed_volume_and_dihedral(self):
         """Test the geometric helpers on a regular tetrahedron and a planar trans arrangement."""
         tetrahedron = np.array([[0, 0, 0], [1, 1, 1], [1, -1, -1], [-1, 1, -1], [-1, -1, 1]], dtype=float)
