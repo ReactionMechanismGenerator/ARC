@@ -300,6 +300,7 @@ class Reaction(BaseModel):
     """
     label: str = ''
     atom_map: list | None = None
+    channel: dict | None = None
     charge: StrictInt | None = None
     done_opt_r_n_p: Flag | None = None
     extensions: dict[str, dict] | None = None
@@ -320,6 +321,7 @@ class Reaction(BaseModel):
     reactants: list[str] | None = None
     ts_label: str | None = None
     ts_methods: list | None = None
+    ts_per_channel: Flag | None = None
     ts_species: Species | None = None
     ts_xyz_guess: list | dict | str | None = None
     xyz: list | dict | str | None = None

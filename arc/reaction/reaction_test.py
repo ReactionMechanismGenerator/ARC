@@ -335,6 +335,34 @@ class TestARCReaction(unittest.TestCase):
         self.assertEqual(rxn.products, ['CH3', 'H2O'])
         self.assertIsNone(rxn.index)
 
+    def test_ts_per_channel_and_channel_round_trip(self):
+        """Test that the request for one TS per channel and the channel record survive as_dict() and from_dict()"""
+        rxn = ARCReaction(r_species=[ARCSpecies(label='nC3H7', smiles='[CH2]CC')],
+                          p_species=[ARCSpecies(label='iC3H7', smiles='C[CH]C')])
+        self.assertFalse(rxn.ts_per_channel)
+        self.assertIsNone(rxn.channel)
+        self.assertNotIn('ts_per_channel', rxn.as_dict())
+        self.assertNotIn('channel', rxn.as_dict())
+        rxn.ts_per_channel = True
+        rxn.channel = {'index': 1, 'n_channels': 2, 'degeneracy': 2, 'stereo_split': False,
+                       'atom_map': [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]}
+        restored = ARCReaction(reaction_dict=rxn.as_dict())
+        self.assertTrue(restored.ts_per_channel)
+        self.assertEqual(restored.channel, rxn.channel)
+        self.assertIsNot(restored.channel, rxn.channel)
+        self.assertTrue(ARCReaction(reaction_dict={'label': 'nC3H7 <=> iC3H7', 'ts_per_channel': True}).ts_per_channel)
+
+    def test_copy_family_record(self):
+        """Test that a reaction takes another's family and its record without determining it again"""
+        source = ARCReaction(r_species=[ARCSpecies(label='nC3H7', smiles='[CH2]CC')],
+                             p_species=[ARCSpecies(label='iC3H7', smiles='C[CH]C')])
+        family = source.family
+        target = ARCReaction(r_species=source.r_species, p_species=source.p_species)
+        target.copy_family_record(source)
+        self.assertEqual(target.family, family)
+        self.assertEqual(target.family_source, source.family_source)
+        self.assertEqual(target.family_candidates, source.family_candidates)
+
     def test_from_dict_charge(self):
         """Test that ARCReaction.from_dict() derives, preserves and round-trips the charge."""
         rxn = ARCReaction(label='HO- + CH3OH <=> H2O + CH3O-',

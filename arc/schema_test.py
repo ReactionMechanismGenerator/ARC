@@ -720,6 +720,15 @@ class TestReaction(unittest.TestCase):
             Reaction(label='H + O2 <=> HO2', ts_xyz_gues=['H 0 0 0'])
         self.assertIn('ts_xyz_gues', str(cm.exception))
 
+    def test_reaction_ts_per_channel_and_channel(self):
+        """Test that the request for one TS per channel and the channel record are accepted"""
+        reaction = Reaction(label='R <=> P', ts_per_channel=True,
+                            channel={'index': 0, 'n_channels': 2, 'degeneracy': 1, 'stereo_split': True,
+                                     'atom_map': [0, 1, 2]})
+        self.assertTrue(reaction.ts_per_channel)
+        self.assertEqual(reaction.channel['n_channels'], 2)
+        self.assertIsNone(Reaction(label='R <=> P').ts_per_channel)
+
     def test_reaction_identification_requires_label_or_reactants_and_products(self):
         """Test that a reaction is identified by a label or by both reactants and products, and that
         r_species/p_species dicts alone are rejected: ARCReaction.from_dict runs
