@@ -145,7 +145,7 @@ from arc.common import almost_equal_coords, get_logger, get_single_bond_length
 from arc.job.adapter import JobAdapter
 from arc.job.adapters.common import _initialize_adapter, ts_adapters_by_rmg_family
 from arc.job.factory import register_job_adapter
-from arc.mapping.channel_geometry import channel_bond_signature
+from arc.mapping.channel_geometry import bond_signature, channel_paths
 from arc.mapping.driver import map_rxn
 from arc.plotter import save_geo
 from arc.species.converter import order_mol_by_atom_map, order_xyz_by_atom_map
@@ -171,7 +171,7 @@ from arc.job.adapters.ts.linear_utils.postprocess import (
     has_excessive_backbone_drift,
     has_misdirected_migrating_h,
     orient_h_on_reactive_centers,
-    keep_reactant_configuration,
+    keep_channel_face,
     postprocess_ts_guess,
     validate_ts_guess,
 )
@@ -911,8 +911,6 @@ class LinearAdapter(JobAdapter):
                 for w_i, w in enumerate(weights):
                     t0 = datetime.datetime.now()
                     xyzs = interpolate(rxn=rxn, weight=w, existing_xyzs=all_xyzs_so_far, map_cache=map_cache)
-                    if xyzs and getattr(rxn, 'channel', None):
-                        xyzs = keep_reactant_configuration(rxn, xyzs)
                     t_ex = datetime.datetime.now() - t0
                     if not xyzs:
                         continue
@@ -1653,10 +1651,12 @@ def interpolate(rxn: ARCReaction,
             caching atom maps and the wider-family-set scan outcome; ``None`` disables caching.
 
     Returns:
-        list[dict] | None: XYZ coordinate guesses in reactant atom ordering.
+        list[dict] | None: XYZ coordinate guesses in reactant atom ordering, for a reaction searched per channel only
+                           those on the channel's face (:func:`keep_channel_face`).
     """
     if rxn.is_isomerization():
-        return interpolate_isomerization(rxn=rxn, weight=weight, existing_xyzs=existing_xyzs, map_cache=map_cache)
+        xyzs = interpolate_isomerization(rxn=rxn, weight=weight, existing_xyzs=existing_xyzs, map_cache=map_cache)
+        return keep_channel_face(rxn, xyzs) if xyzs and getattr(rxn, 'channel', None) else xyzs
     elif rxn.is_unimolecular():
         return interpolate_addition(rxn=rxn, weight=weight, existing_xyzs=existing_xyzs, map_cache=map_cache)
     return None
@@ -3461,14 +3461,14 @@ def _try_bespoke_family_fallbacks(r_xyz: dict,
     return out
 
 
-def _keep_channel_records(records: list, channel_signature: tuple, label: str = '') -> list:
+def _keep_channel_records(records: list, channel_signatures: set[tuple], label: str = '') -> list:
     """
     Drop the guesses built for another channel's bonds, as fallback builders that sweep every family path may.
 
     Args:
         records (list): The guesses, as :class:`GuessRecord` objects or plain xyz dictionaries.
-        channel_signature (tuple): The channel's ``(breaking, forming)`` bonds, see
-                                   :func:`arc.mapping.channel_geometry.channel_bond_signature`.
+        channel_signatures (set[tuple]): The ``(breaking, forming)`` bonds of the channel's paths, see
+                                         :func:`arc.mapping.channel_geometry.bond_signature`.
         label (str, optional): The reaction label, for logging.
 
     Returns:
@@ -3479,7 +3479,7 @@ def _keep_channel_records(records: list, channel_signature: tuple, label: str = 
         if isinstance(record, GuessRecord) and (record.bb or record.fb):
             signature = (tuple(sorted(tuple(sorted(b)) for b in record.bb)),
                          tuple(sorted(tuple(sorted(b)) for b in record.fb)))
-            if signature != channel_signature:
+            if signature not in channel_signatures:
                 logger.debug(f'Linear (rxn={label}): dropping a {record.strategy} guess that changes {signature}, '
                              f'not the channel\'s bonds.')
                 continue
@@ -3581,11 +3581,10 @@ def interpolate_isomerization(rxn: ARCReaction,
     _fallback_bb: list[tuple[int, int]] | None = None
     _fallback_changed: list[tuple[int, int]] | None = None
 
-    # A reaction searched per channel carries its channel's atom map: use only the family paths that change the
-    # channel's bonds, and that map rather than one derived per path.
-    channel_map = rxn.channel['atom_map'] if getattr(rxn, 'channel', None) else None
-    channel_signature = channel_bond_signature(rxn, channel_map)
-    channel_paths = 0
+    channel = getattr(rxn, 'channel', None)
+    paths = channel_paths(rxn, channel) if channel else None
+    channel_signatures = {bond_signature(center) for center in paths.centers} if paths is not None else None
+    n_channel_paths = 0
 
     seen_bond_signatures: set[tuple] = set()
     for i, product_dict in enumerate(rxn.product_dicts):
@@ -3611,12 +3610,12 @@ def interpolate_isomerization(rxn: ARCReaction,
             logger.debug(f'Linear (rxn={rxn.label}, path={i}): duplicate bond signature {bond_sig}; skipping path.')
             continue
         seen_bond_signatures.add(bond_sig)
-        if channel_signature is not None:
-            if bond_sig != channel_signature:
-                logger.debug(f'Linear (rxn={rxn.label}, path={i}): changes {bond_sig}, not the bonds of channel '
-                             f'{rxn.channel["index"]}; skipping path.')
+        if channel_signatures is not None:
+            if bond_sig not in channel_signatures:
+                logger.debug(f'Linear (rxn={rxn.label}, path={i}): changes {bond_sig}, not the bonds of a path of '
+                             f'channel {channel.get("index")}; skipping path.')
                 continue
-            channel_paths += 1
+            n_channel_paths += 1
 
         # Fires BEFORE the per-path atom map: map_rxn can fail for this
         # family (non-isomorphic mapping), but the bespoke builder only
@@ -3674,8 +3673,7 @@ def interpolate_isomerization(rxn: ARCReaction,
         # equivalent atoms (e.g., distinct H's in intra_H_migration), so
         # we must not reuse the global rxn.atom_map for all paths.
         try:
-            atom_map = list(channel_map) if channel_map is not None \
-                else cached_map_rxn(rxn=rxn, product_dict_index=i, map_cache=map_cache)
+            atom_map = cached_map_rxn(rxn=rxn, product_dict_index=i, map_cache=map_cache)
         except Exception as e:
             logger.debug(f'Linear (rxn={rxn.label}, path={i}): map_rxn raised {type(e).__name__}: {e}; skipping path.')
             continue
@@ -3739,10 +3737,10 @@ def interpolate_isomerization(rxn: ARCReaction,
             if result.halt:
                 break
 
-    if channel_signature is not None and not channel_paths:
-        logger.warning(f'Linear (rxn={rxn.label}): no path of the {rxn.family} family changes the bonds of channel '
-                       f'{rxn.channel["index"]} {channel_signature}; only fallback guesses that change those bonds, '
-                       f'or that do not record their bonds, are kept.')
+    if channel_signatures is not None and not n_channel_paths:
+        logger.warning(f'Linear (rxn={rxn.label}): no path of the {rxn.family} family changes the bonds of a path of '
+                       f'channel {channel.get("index")}; only fallback guesses that change those bonds, or that do '
+                       f'not record their bonds, are kept.')
 
     # Fast-exit bespoke fallback when the strategy pipeline produced
     # nothing (typically atom mapping failed on every path).
@@ -4233,8 +4231,8 @@ def interpolate_isomerization(rxn: ARCReaction,
                                                         fallback_changed=_fallback_changed,
                                                         )
 
-    if channel_signature is not None:
-        unique = _keep_channel_records(unique, channel_signature, label=rxn.label)
+    if channel_signatures is not None:
+        unique = _keep_channel_records(unique, channel_signatures, label=rxn.label)
 
     return _finalize_ts_guesses(unique, path_spec=None, rxn=rxn, r_mol=r_mol)
 
