@@ -110,7 +110,7 @@ output.yml
 │       ├── chosen_ts_method?, successful_ts_methods?
 │       ├── ts_guesses: []
 │       ├── neb_log?, gsm_log?, irc_logs: [], irc_log_directions: [], irc_converged?
-│       ├── ts_checks: {E0?, e_elect?, IRC?, freq?, NMD?, warnings}
+│       ├── ts_checks: {E0?, e_elect?, IRC?, freq?, NMD?, channel?, warnings}
 │       └── rxn_label
 │
 └── reactions: []
@@ -844,6 +844,7 @@ all `null` has not been shown to be wrong, only left unvalidated.
 | `IRC` | `bool?` | The intrinsic reaction coordinate connects this TS to the reaction's own reactants and products. This — not `irc_converged` — is the IRC verdict |
 | `freq` | `bool?` | The frequency calculation yielded exactly one imaginary mode, of a magnitude consistent with the reaction |
 | `NMD` | `bool?` | The imaginary mode's normal mode displacement moves the atoms whose bonds the reaction forms and breaks |
+| `channel` | `bool?` | The TS belongs to the reaction channel it was searched for (`ts_per_channel`); `null` when the reaction was not searched per channel or the check does not apply |
 | `warnings` | `str` | Free text accumulated by the checks above; `""` when none raised anything |
 
 ---

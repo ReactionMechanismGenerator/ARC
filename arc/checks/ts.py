@@ -10,7 +10,8 @@ from typing import TYPE_CHECKING
 
 from arc.parser import parser
 from arc.checks.common import get_index_of_abs_largest_neg_freq, is_ts_check_exempt, record_ts_check_warning
-from arc.checks.nmd import DEFAULT_AMPLITUDE, analyze_ts_normal_mode_displacement, get_ts_xyz_in_normal_mode_frame
+from arc.checks.nmd import (DEFAULT_AMPLITUDE, analyze_ts_normal_mode_displacement, get_ts_xyz_in_normal_mode_frame,
+                            is_ts_atom_order_consistent_with_reactants)
 from arc.common import (ARC_PATH,
                         convert_list_index_0_to_1,
                         extremum_list,
@@ -150,6 +151,12 @@ def check_ts_channel(reaction: ARCReaction,
     xyz = get_ts_xyz_in_normal_mode_frame(reaction=reaction, job=job) if job is not None else ts_species.get_xyz()
     if xyz is None:
         ts_species.ts_checks['channel'] = None
+        return
+    if not is_ts_atom_order_consistent_with_reactants(reaction=reaction, ts_xyz=xyz):
+        # The channel's atoms are reactant indices, so a TS listed in another order (a user guess) is not checked.
+        ts_species.ts_checks['channel'] = None
+        logger.warning(f'TS {ts_species.label} does not list its atoms in the reactant order of reaction '
+                       f'{reaction.label}, so its channel was not checked.')
         return
     imaginary_mode = None
     if job is not None:
