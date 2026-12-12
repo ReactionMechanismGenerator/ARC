@@ -803,6 +803,34 @@ class TestTSChecks(unittest.TestCase):
         self.assertEqual([key for key, rotor in rxn.ts_species.rotors_dict.items()
                           if 'pivTS' in rotor['invalidation_reason']], list())
 
+    def test_check_ts_channel(self):
+        """Test that a TS on the requested face passes the channel check, and one on the sibling's face fails it."""
+        import arc.mapping.channel_geometry as cg
+        from arc.mapping.channel_geometry_test import MAP_H12, P_XYZ, R_XYZ, bridged
+        from arc.species.converter import str_to_xyz
+        r_xyz = str_to_xyz(R_XYZ)
+        rxn = ARCReaction(r_species=[ARCSpecies(label='R', smiles='[CH2]C(C)CC', xyz=r_xyz)],
+                          p_species=[ARCSpecies(label='P', smiles='CC(C)[CH]C', xyz=str_to_xyz(P_XYZ))])
+        rxn.channel = {'index': 1, 'n_channels': 2, 'degeneracy': 1, 'stereo_split': True, 'atom_map': MAP_H12}
+        ts_h12 = bridged(r_xyz, hydrogen=12)
+        rxn.ts_species = ARCSpecies(label='TS1', is_ts=True, xyz=ts_h12, multiplicity=2)
+        rxn.ts_species.populate_ts_checks()
+        ts.check_ts(reaction=rxn, checks=['channel'])
+        self.assertTrue(rxn.ts_species.ts_checks['channel'])
+        other_face = cg.reflect_donor_substituents(rxn, cg.single_hydrogen_migration(rxn, MAP_H12), ts_h12)
+        rxn.ts_species = ARCSpecies(label='TS1', is_ts=True, xyz=other_face, multiplicity=2)
+        rxn.ts_species.populate_ts_checks()
+        ts.check_ts(reaction=rxn, checks=['channel'])
+        self.assertFalse(rxn.ts_species.ts_checks['channel'])
+        self.assertIn('Wrong channel', rxn.ts_species.ts_checks['warnings'])
+        self.assertFalse(ts.ts_passed_checks(species=rxn.ts_species, exemptions=['E0', 'e_elect', 'freq', 'warnings']))
+        # Without a channel, nothing is checked and the verdict is not recorded.
+        rxn.channel = None
+        rxn.ts_species.populate_ts_checks()
+        ts.check_ts(reaction=rxn, checks=['channel'])
+        self.assertNotIn('channel', rxn.ts_species.ts_checks)
+        self.assertTrue(ts.ts_passed_checks(species=rxn.ts_species, exemptions=['E0', 'e_elect', 'freq', 'warnings']))
+
     def test_ts_passed_checks_nmd(self):
         """Test that ts_passed_checks() treats the three-valued NMD check correctly."""
         spc = ARCSpecies(label='TS', is_ts=True)
