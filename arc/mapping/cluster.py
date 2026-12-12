@@ -942,20 +942,52 @@ def stereo_complex(species_list: list[ARCSpecies], graph: ComplexGraph) -> Stere
     return StereoComplex(mol=rd_mol, positions=positions)
 
 
-def _tetrahedral_tag(neighbors: list[int], positions: np.ndarray) -> Chem.ChiralType:
+def _tetrahedral_tag(atom: int,
+                     neighbors: list[int],
+                     positions: np.ndarray,
+                     omit: int | None = None,
+                     ) -> Chem.ChiralType:
     """
     The RDKit tag of a four-coordinate atom from the positions of its neighbors, listed in RDKit's bond order.
 
+    With ``omit``, the configuration is read from the other three neighbors around the atom, so that a neighbor at a
+    distorted position, such as a hydrogen bridging two atoms, does not decide it.
+
     Args:
+        atom (int): The atom.
         neighbors (list[int]): The four neighbors, in the order of the atom's bonds.
         positions (np.ndarray): The atom coordinates.
+        omit (int, optional): A neighbor whose position is not used.
 
     Returns:
         Chem.ChiralType: Clockwise or counterclockwise.
     """
-    p = positions[neighbors]
-    volume = float(np.dot(np.cross(p[1] - p[0], p[2] - p[0]), p[3] - p[0]))
+    if omit is None:
+        p = positions[neighbors]
+        volume = float(np.dot(np.cross(p[1] - p[0], p[2] - p[0]), p[3] - p[0]))
+    else:
+        k = neighbors.index(omit)
+        p = positions[[n for n in neighbors if n != omit]] - positions[atom]
+        volume = (-1) ** k * float(np.dot(np.cross(p[0], p[1]), p[2]))
     return Chem.ChiralType.CHI_TETRAHEDRAL_CW if volume > 0 else Chem.ChiralType.CHI_TETRAHEDRAL_CCW
+
+
+def _changed_partners(center: frozenset) -> dict[int, int]:
+    """
+    The atoms of a reaction center with exactly one changed bond, each with the atom at the other end of it.
+
+    Args:
+        center (frozenset): The changed-bond set.
+
+    Returns:
+        dict[int, int]: The partner of each such atom.
+    """
+    partners: dict[int, list[int]] = dict()
+    for i, j, before, after in center:
+        if bool(before) != bool(after):
+            partners.setdefault(i, list()).append(j)
+            partners.setdefault(j, list()).append(i)
+    return {atom: others[0] for atom, others in partners.items() if len(others) == 1}
 
 
 def _canonical_smiles(rd_mol: Chem.Mol) -> str:
@@ -1019,7 +1051,8 @@ def transition_state_labels(reference: StereoComplex, center: frozenset, graph: 
 
     A path is labeled by its transition-state graph: the reactant bonds and the bonds the center forms, with a
     configuration at every four-coordinate atom. Atoms that gain no bond keep the configuration of the reactant
-    geometry; each receiving atom takes either configuration, one per face it can be approached from. The label
+    geometry, read, for an atom that loses one bond, from its other three neighbors; each receiving atom takes either
+    configuration, one per face it can be approached from. The label
     is the smaller of the canonical isomeric SMILES of the graph and of its mirror image, so two paths share a
     label exactly when a rotation or a reflection of the transition state carries one onto the other.
 
@@ -1033,7 +1066,7 @@ def transition_state_labels(reference: StereoComplex, center: frozenset, graph: 
     """
     ts = transition_state_graph(reference.mol, center)
     receiving = _receiving_atoms(center, graph)
-    tag_configurations(ts, reference.positions, skip=receiving)
+    tag_configurations(ts, reference.positions, skip=receiving, omit=_changed_partners(center))
     labels = list()
     for configuration in itertools.product((Chem.ChiralType.CHI_TETRAHEDRAL_CW,
                                             Chem.ChiralType.CHI_TETRAHEDRAL_CCW), repeat=len(receiving)):
@@ -1046,7 +1079,8 @@ def transition_state_labels(reference: StereoComplex, center: frozenset, graph: 
 def saddle_point_label(reference: StereoComplex, center: frozenset, positions: np.ndarray) -> str:
     """
     Label a saddle point the way :func:`transition_state_labels` labels a path, with every configuration, the
-    receiving atoms' included, taken from the saddle point's geometry.
+    receiving atoms' included, taken from the saddle point's geometry. An atom with one changed bond takes its
+    configuration from its other three neighbors.
 
     Args:
         reference (StereoComplex): The reactant complex.
@@ -1057,7 +1091,7 @@ def saddle_point_label(reference: StereoComplex, center: frozenset, positions: n
         str: The label.
     """
     ts = transition_state_graph(reference.mol, center)
-    tag_configurations(ts, positions)
+    tag_configurations(ts, positions, omit=_changed_partners(center))
     return stereo_label(ts)
 
 
@@ -1079,7 +1113,11 @@ def transition_state_graph(reactant: Chem.Mol, center: frozenset) -> Chem.RWMol:
     return ts
 
 
-def tag_configurations(rd_mol: Chem.RWMol, positions: np.ndarray, skip: list[int] | None = None) -> None:
+def tag_configurations(rd_mol: Chem.RWMol,
+                       positions: np.ndarray,
+                       skip: list[int] | None = None,
+                       omit: dict[int, int] | None = None,
+                       ) -> None:
     """
     Tag every four-coordinate atom of a graph with its configuration in a geometry.
 
@@ -1087,12 +1125,15 @@ def tag_configurations(rd_mol: Chem.RWMol, positions: np.ndarray, skip: list[int
         rd_mol (Chem.RWMol): The graph, tagged in place.
         positions (np.ndarray): The coordinates of its atoms.
         skip (list[int], optional): Atoms to leave untagged.
+        omit (dict[int, int], optional): For some atoms, a neighbor whose position is not used, see
+                                         :func:`_tetrahedral_tag`.
     """
-    skip = skip or list()
+    skip, omit = skip or list(), omit or dict()
     for atom in rd_mol.GetAtoms():
-        if atom.GetDegree() == 4 and atom.GetIdx() not in skip:
-            neighbors = [bond.GetOtherAtomIdx(atom.GetIdx()) for bond in atom.GetBonds()]
-            atom.SetChiralTag(_tetrahedral_tag(neighbors, positions))
+        index = atom.GetIdx()
+        if atom.GetDegree() == 4 and index not in skip:
+            neighbors = [bond.GetOtherAtomIdx(index) for bond in atom.GetBonds()]
+            atom.SetChiralTag(_tetrahedral_tag(index, neighbors, positions, omit=omit.get(index)))
 
 
 def stereo_label(rd_mol: Chem.Mol) -> str:
