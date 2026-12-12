@@ -41,6 +41,7 @@ from arc.species.zmat import xyz_to_zmat
 
 if TYPE_CHECKING:
     from arc.molecule import Molecule
+    from arc.reaction import ARCReaction
 
 
 logger = get_logger()
@@ -2154,3 +2155,51 @@ def validate_ts_guess(xyz: dict,
         return True, ''
     logger.debug(f'Linear ({label}): discarded — {reason}.')
     return False, reason
+
+
+def keep_reactant_configuration(rxn: 'ARCReaction', xyzs: list[dict]) -> list[dict]:
+    """
+    Keep each TS guess of a channel on the reactant's face: repair a guess whose donor alone is inverted, and drop
+    one whose spectator stereocenters disagree with each other.
+
+    A guess interpolated toward the product takes the donor's configuration partly from the product, where the
+    donor is planar, so it can come out on the face of the sibling channel, the one that moves the donor's other
+    hydrogen. Such a guess is reflected back (:func:`arc.mapping.channel_geometry.reflect_donor_substituents`).
+    Only a single hydrogen migration within one molecule is checked; other channels, guesses with a planar donor,
+    and reactants without a spectator stereocenter pass unchanged.
+
+    Args:
+        rxn (ARCReaction): The reaction, with ``channel`` set.
+        xyzs (list[dict]): The guesses, in reactant atom order.
+
+    Returns:
+        list[dict]: The guesses kept, repaired where needed, in their original order.
+    """
+    from arc.mapping.channel_geometry import (compare_configuration, reflect_donor_substituents,
+                                              single_hydrogen_migration)
+    channel = getattr(rxn, 'channel', None)
+    if not channel or not xyzs:
+        return xyzs
+    migration = single_hydrogen_migration(rxn, channel['atom_map'])
+    if migration is None:
+        return xyzs
+    kept = list()
+    for i, xyz in enumerate(xyzs):
+        status = compare_configuration(rxn, migration, xyz)['status']
+        if status == 'donor_inverted':
+            repaired = reflect_donor_substituents(rxn, migration, xyz)
+            if repaired is not None and not colliding_atoms(repaired) \
+                    and compare_configuration(rxn, migration, repaired)['status'] == 'consistent':
+                logger.info(f'Linear (rxn={rxn.label}): guess {i} had the donor {migration["donor"]} inverted, '
+                            f'on the face of the sibling channel; reflected its substituents back.')
+                kept.append(repaired)
+            else:
+                logger.info(f'Linear (rxn={rxn.label}): guess {i} had the donor {migration["donor"]} inverted '
+                            f'and could not be repaired; dropped.')
+            continue
+        if status == 'spectator_inverted':
+            logger.info(f'Linear (rxn={rxn.label}): guess {i} inverts some spectator stereocenters but not others; '
+                        f'dropped.')
+            continue
+        kept.append(xyz)
+    return kept
