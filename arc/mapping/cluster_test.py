@@ -7,6 +7,10 @@ This module contains unit tests of the arc.mapping.cluster module
 
 import unittest
 import unittest.mock as mock
+from fractions import Fraction
+
+from rdkit import Chem
+from rdkit.Chem import AllChem
 
 import arc.mapping.cluster as cluster
 from arc.reaction import ARCReaction
@@ -1005,9 +1009,14 @@ class TestClusteringIntegration(unittest.TestCase):
         self.assertNotIn('atom_map_clusters', reaction_dict)
 
 
+def label_by_center(reference, center, graph):
+    """A stand-in for :func:`cluster.transition_state_labels` that gives every center its own label."""
+    return [str(sorted(center))] * 2
+
+
 class TestStereochemicalSplit(unittest.TestCase):
     """
-    Contains unit tests for separating channels whose centers name diastereotopic hydrogens.
+    Contains unit tests for splitting channels into stereochemical pathways.
     """
 
     @classmethod
@@ -1036,7 +1045,7 @@ class TestStereochemicalSplit(unittest.TestCase):
             self.assertFalse(seen & channel.centers)
             seen |= channel.centers
 
-    def test_diastereotopic_faces_of_2_methylbutyl_are_two_channels(self):
+    def test_diastereotopic_hydrogens_of_2_methylbutyl_are_two_channels(self):
         """Test that the two CH2 hydrogens next to 2-methylbutyl's stereocenter give two channels of degeneracy 1."""
         rxn, maps = self.cases['2-methylbutyl']
         graph_level = cluster.cluster_atom_maps(maps, rxn, split_stereo=False)
@@ -1048,8 +1057,8 @@ class TestStereochemicalSplit(unittest.TestCase):
         self.assertEqual(channels[0].signature, graph_level[0].signature)
         self.assert_valid_channels(rxn, channels)
 
-    def test_diastereotopic_faces_of_4_fluoropentyl_are_two_channels(self):
-        """Test that a stereocenter outside the cyclic transition state still separates the two faces."""
+    def test_diastereotopic_hydrogens_of_4_fluoropentyl_are_two_channels(self):
+        """Test that a stereocenter outside the cyclic transition state still separates the two hydrogens."""
         rxn, maps = self.cases['4-fluoropentyl']
         channels = cluster.cluster_atom_maps(maps, rxn)
         self.assertEqual([channel.degeneracy for channel in channels], [1, 1])
@@ -1063,31 +1072,27 @@ class TestStereochemicalSplit(unittest.TestCase):
         self.assertEqual([channel.degeneracy for channel in channels], [6])
         self.assertFalse(channels[0].stereo_split)
 
-    def test_a_face_the_enumeration_missed_is_still_a_channel(self):
-        """Test that a single enumerated map yields both faces, the second with a constructed valid map."""
+    def test_a_pathway_the_enumeration_missed_is_still_a_channel(self):
+        """Test that a single enumerated map yields both pathways, the second with a constructed valid map."""
         rxn, maps = self.cases['2-methylbutyl']
         channels = cluster.cluster_atom_maps(maps[:1], rxn)
         self.assertEqual([channel.degeneracy for channel in channels], [1, 1])
         self.assert_valid_channels(rxn, channels)
 
-    def test_hydrogen_stereo_classes(self):
-        """Test the substitution classes: the CH2 hydrogens next to the stereocenter differ, a methyl's do not."""
-        rxn, _ = self.cases['2-methylbutyl']
+    def test_transition_state_labels(self):
+        """Test that the two CH2 hydrogens of 2-methylbutyl label two transition states, each the same from either
+        face of the receiving CH2 group."""
+        rxn, maps = self.cases['2-methylbutyl']
         reactants, _ = rxn.get_reactants_and_products(return_copies=True)
-        r_graph = cluster.build_complex_graph(reactants)
-        labels = cluster.hydrogen_stereo_classes(reactants, r_graph)
-        hydrogens_of = dict()
-        for hydrogen, parent in r_graph.parent.items():
-            hydrogens_of.setdefault(parent, list()).append(hydrogen)
-        # [CH2]C(C)CC: atom 2 is the methyl on the stereocenter, atom 3 the CH2 whose hydrogens migrate.
-        self.assertEqual(len({labels[h] for h in hydrogens_of[2]}), 1)
-        self.assertEqual(len({labels[h] for h in hydrogens_of[3]}), 2)
-        # In 3-pentyl, CC[CH]CC, the two hydrogens of each CH2 group are enantiotopic and share a label.
-        rxn, _ = self.cases['3-pentyl']
-        reactants, _ = rxn.get_reactants_and_products(return_copies=True)
-        r_graph = cluster.build_complex_graph(reactants)
-        labels = cluster.hydrogen_stereo_classes(reactants, r_graph)
-        self.assertEqual(len({labels[h] for h, parent in r_graph.parent.items() if parent == 1}), 1)
+        r_graph, p_graph = self.graphs(rxn)
+        automorphisms, _ = cluster.core_automorphisms(r_graph)
+        reference = cluster.stereo_complex(reactants, r_graph)
+        center = cluster.changed_bonds(r_graph, p_graph, maps[0])
+        self.assertEqual(cluster.face_count(center, r_graph), 2)
+        labels = [cluster.transition_state_labels(reference, member, r_graph)
+                  for member in cluster.center_orbit(center, r_graph, automorphisms)]
+        self.assertEqual([len(set(member_labels)) for member_labels in labels], [1, 1])
+        self.assertNotEqual(labels[0][0], labels[1][0])
 
     def test_diastereotopic_hydrogens_without_a_stereocenter_are_split(self):
         """Test that 3-pentanol's CH2 hydrogens, diastereotopic though it has no stereocenter, give two channels."""
@@ -1121,15 +1126,20 @@ class TestStereochemicalSplit(unittest.TestCase):
                                      ARCSpecies(label='P', smiles='[CH]=C[CH2]')])
         channels = cluster.map_reaction_clusters(rxn)
         self.assertEqual([(channel.degeneracy, channel.stereo_split) for channel in channels], [(4, False)])
-        reactants, _ = rxn.get_reactants_and_products(return_copies=True)
-        r_graph = cluster.build_complex_graph(reactants)
-        labels = cluster.hydrogen_stereo_classes(reactants, r_graph)
-        terminal = [h for h, parent in r_graph.parent.items() if parent in (0, 2)]
-        self.assertEqual(len(terminal), 4)
-        self.assertEqual(len({labels[h] for h in terminal}), 1)
 
-    def test_cis_and_trans_vinyl_hydrogens_are_not_split(self):
-        """Test that the cis and trans hydrogens of butadiene's terminal CH2 groups stay one channel."""
+    def test_kekule_structures_do_not_split_a_channel(self):
+        """Test that the four symmetry-related CH hydrogens of the indenyl ring, drawn in a Kekule structure, stay
+        one channel."""
+        rxn = ARCReaction(r_species=[ARCSpecies(label='C9H8', smiles='C1=CC2=CC=CC2=C1'),
+                                     ARCSpecies(label='CH3', smiles='[CH3]')],
+                          p_species=[ARCSpecies(label='C9H7', smiles='C1=[C]C2=CC=CC2=C1'),
+                                     ARCSpecies(label='CH4', smiles='C')])
+        channels = cluster.map_reaction_clusters(rxn)
+        self.assertEqual([(channel.degeneracy, channel.stereo_split) for channel in channels], [(4, False)])
+
+    def test_cis_and_trans_vinyl_hydrogens_are_not_separated(self):
+        """Test that the cis and trans hydrogens of butadiene's terminal CH2 groups, which are diastereotopic, stay
+        one channel, since only tetrahedral configurations are considered."""
         rxn = ARCReaction(r_species=[ARCSpecies(label='C4H6', smiles='C=CC=C'),
                                      ARCSpecies(label='OH', smiles='[OH]')],
                           p_species=[ARCSpecies(label='C4H5', smiles='[CH]=CC=C'),
@@ -1143,6 +1153,91 @@ class TestStereochemicalSplit(unittest.TestCase):
                           p_species=[ARCSpecies(label='iC3H7', smiles='C[CH]C'), ARCSpecies(label='H2O', smiles='O')])
         channels = cluster.map_reaction_clusters(rxn)
         self.assertEqual([(channel.degeneracy, channel.stereo_split) for channel in channels], [(2, False)])
+
+    def test_the_reverse_reaction_has_the_same_pathways(self):
+        """Test that a reaction and its reverse split into the same number of pathways, the reverse by the face of
+        the radical carbon that takes the hydrogen."""
+        for forward, reverse, expected in [((['[CH2]C(C)CC'], ['CC(C)[CH]C']), (['CC(C)[CH]C'], ['[CH2]C(C)CC']),
+                                            ([1, 1], [3, 3])),
+                                           ((['CCC(C)O', '[OH]'], ['C[CH]C(C)O', 'O']),
+                                            (['C[CH]C(C)O', 'O'], ['CCC(C)O', '[OH]']), ([1, 1], [1, 1]))]:
+            for (r_smiles, p_smiles), degeneracies in zip((forward, reverse), expected):
+                rxn = ARCReaction(r_species=[ARCSpecies(label=f'R{i}', smiles=s) for i, s in enumerate(r_smiles)],
+                                  p_species=[ARCSpecies(label=f'P{i}', smiles=s) for i, s in enumerate(p_smiles)])
+                channels = cluster.map_reaction_clusters(rxn)
+                self.assertEqual([channel.degeneracy for channel in channels], degeneracies)
+                self.assertTrue(all(channel.stereo_split for channel in channels))
+
+    def test_a_chiral_partner_separates_enantiotopic_hydrogens(self):
+        """Test that ethanol's enantiotopic CH2 hydrogens give two pathways towards a chiral radical and one towards
+        an achiral one."""
+        for radical, product, expected in [('[CH2]C(C)CC', 'CC(C)CC', [1, 1]), ('[OH]', 'O', [2])]:
+            rxn = ARCReaction(r_species=[ARCSpecies(label='C2H6O', smiles='CCO'), ARCSpecies(label='X', smiles=radical)],
+                              p_species=[ARCSpecies(label='C2H5O', smiles='C[CH]O'), ARCSpecies(label='XH', smiles=product)])
+            channels = cluster.map_reaction_clusters(rxn)
+            self.assertEqual([channel.degeneracy for channel in channels], expected)
+
+    def test_the_faces_of_a_chiral_radical_share_a_path(self):
+        """Test that the two faces of a chiral radical abstracting the hydrogen of HBr are two pathways of degeneracy
+        one half, which sum to the single path on the graph."""
+        rxn = ARCReaction(r_species=[ARCSpecies(label='C6H13', smiles='C[CH]C(C)CC'), ARCSpecies(label='HBr', smiles='Br')],
+                          p_species=[ARCSpecies(label='C6H14', smiles='CCC(C)CC'), ARCSpecies(label='Br', smiles='[Br]')])
+        channels = cluster.map_reaction_clusters(rxn)
+        self.assertEqual([channel.degeneracy for channel in channels], [Fraction(1, 2), Fraction(1, 2)])
+        self.assertTrue(all(channel.stereo_split for channel in channels))
+
+    def test_diastereomers_need_a_given_configuration(self):
+        """Test that 2,4-pentanediol, whose CH2 hydrogens are diastereotopic in the meso form only, is split only
+        when its configuration is given."""
+        rxn = ARCReaction(r_species=[ARCSpecies(label='diol', smiles='CC(O)CC(O)C'), ARCSpecies(label='OH', smiles='[OH]')],
+                          p_species=[ARCSpecies(label='R', smiles='CC(O)[CH]C(O)C'), ARCSpecies(label='H2O', smiles='O')])
+        with self.assertLogs('arc', level='WARNING') as logs:
+            channels = cluster.map_reaction_clusters(rxn)
+        self.assertTrue(any('is not given' in line for line in logs.output))
+        self.assertEqual([(channel.degeneracy, channel.stereo_split) for channel in channels], [(2, False)])
+        for smiles, expected in [('C[C@H](O)C[C@@H](O)C', [2]), ('C[C@H](O)C[C@H](O)C', [1, 1])]:
+            rd_mol = Chem.AddHs(Chem.MolFromSmiles(smiles))
+            AllChem.EmbedMolecule(rd_mol, randomSeed=11)
+            xyz = '\n'.join(f'{atom.GetSymbol()} {x:.6f} {y:.6f} {z:.6f}' for atom, (x, y, z)
+                            in zip(rd_mol.GetAtoms(), rd_mol.GetConformer().GetPositions()))
+            rxn = ARCReaction(r_species=[ARCSpecies(label='diol', xyz=xyz, consider_all_diastereomers=False),
+                                         ARCSpecies(label='OH', smiles='[OH]')],
+                              p_species=[ARCSpecies(label='R', smiles='CC(O)[CH]C(O)C'),
+                                         ARCSpecies(label='H2O', smiles='O')])
+            channels = cluster.map_reaction_clusters(rxn)
+            self.assertEqual([channel.degeneracy for channel in channels], expected)
+
+    def test_a_reactant_without_geometry_is_not_labeled(self):
+        """Test that no reactant complex is built, and a warning is logged, when a species has no geometry."""
+        species = ARCSpecies(label='C3H8', smiles='CCC')
+        graph = cluster.build_complex_graph([species])
+        with self.assertLogs('arc', level='WARNING') as logs:
+            self.assertIsNone(cluster.stereo_complex([species], graph))
+        self.assertTrue(any('has no geometry' in line for line in logs.output))
+
+    def test_a_channel_with_an_inconsistent_orbit_is_not_split(self):
+        """Test that a channel stays whole, with a warning, when its orbit does not match its degeneracy or when a
+        map cannot be built for one of its pathways."""
+        rxn, maps = self.cases['2-methylbutyl']
+        r_graph, p_graph = self.graphs(rxn)
+        center = cluster.changed_bonds(r_graph, p_graph, maps[0])
+        for orbit in ({center: {i: i for i in range(r_graph.n_atoms)}},
+                      {center: {i: i for i in range(r_graph.n_atoms)},
+                       frozenset(): {i: i for i in range(r_graph.n_atoms)}}):
+            with mock.patch.object(cluster, 'center_orbit', return_value=orbit), \
+                    mock.patch.object(cluster, 'transition_state_labels', side_effect=label_by_center):
+                with self.assertLogs('arc', level='WARNING'):
+                    channels = cluster.cluster_atom_maps(maps[:1], rxn)
+            self.assertEqual([(channel.degeneracy, channel.stereo_split) for channel in channels], [(2, False)])
+
+    def test_center_orbit_can_be_smaller_than_the_degeneracy(self):
+        """Test that a center naming both hydrogens of H2 has an orbit smaller than its degeneracy."""
+        species_list = [ARCSpecies(label='C2H4', smiles='C=C'), ARCSpecies(label='H2', smiles='[H][H]')]
+        graph = cluster.build_complex_graph(species_list)
+        automorphisms, _ = cluster.core_automorphisms(graph)
+        center = frozenset({(2, 4, 0, 1), (3, 5, 0, 1)})
+        self.assertEqual(cluster.center_degeneracy(center, graph, automorphisms), 4)
+        self.assertEqual(len(cluster.center_orbit(center, graph, automorphisms)), 2)
 
     def test_center_orbit_matches_the_degeneracy(self):
         """Test that the listed orbit has the size center_degeneracy gives, and that each listed map is valid."""
