@@ -460,12 +460,32 @@ class TestUpgradeOutputYml(unittest.TestCase):
         for record in document['species'] + document['transition_states']:
             record.pop('is_cyclic', None)
             record.pop('internal_rotors', None)
+            record.pop('sp_energy_method_taken', None)
             for key in ('torsions', 'rejected_torsions', 'unresolved_torsions'):
                 for torsion in (record.get('statmech') or dict()).get(key) or list():
                     torsion.pop('delocalised', None)
         for record in document['reactions']:
             record.pop('ts_validation_caution', None)
+            if isinstance(record.get('kinetics'), dict):
+                record['kinetics'].pop('reverse_rate_computed', None)
         return document
+
+    def test_the_values_only_a_log_or_the_arkane_output_state_are_null(self):
+        """Test that the energy method of every record and whether a rate's Arkane run computed the reverse rate are
+        null in the upgraded document, where the writer stated the flag from its Arkane run"""
+        written = writer_document(kinetics=dict(KINETICS, reverse_rate_computed=True))
+        self.assertIs(written['reactions'][0]['kinetics']['reverse_rate_computed'], True)
+        upgraded = self.upgrade(self.make_project(self.document_of_the_1_3_writer(written)))
+        for record in upgraded['species'] + upgraded['transition_states']:
+            with self.subTest(label=record['label']):
+                self.assertIn('sp_energy_method_taken', record)
+                self.assertIsNone(record['sp_energy_method_taken'])
+        self.assertIn('reverse_rate_computed', upgraded['reactions'][0]['kinetics'])
+        self.assertIsNone(upgraded['reactions'][0]['kinetics']['reverse_rate_computed'])
+        expected = copy.deepcopy(written)
+        expected['upgraded_from'] = '1.3'
+        expected['reactions'][0]['kinetics']['reverse_rate_computed'] = None
+        self.assertEqual(upgraded, expected)
 
     def test_an_unconfirmed_ts_gets_the_ts_validation_caution_the_writer_states(self):
         """Test that a kept rate whose TS has no IRC verdict gets the caution, as in the writer's document"""

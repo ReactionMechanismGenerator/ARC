@@ -1496,10 +1496,11 @@
           ]
         },
         "treatment": {
-          "description": "The treatment Arkane applied to this rotor, read from its own output: 'hindered_rotor' or 'free_rotor'. Null when it is not known: the Arkane output was not parsed, Arkane kept a different number of rotors than ARC exported (it drops every rotor, and treats the species as a rigid rotor and harmonic oscillator, when the frequency log has no force-constant matrix), or Arkane used a multi-dimensional treatment. Never a default.",
+          "description": "The treatment Arkane applied to this rotor, read from its own output: 'hindered_rotor' or 'free_rotor' from the rotor mode at this torsion's position when Arkane kept as many rotor modes as this list holds, and 'harmonic' for every torsion when Arkane's conformer holds no rotor mode at all, so that its harmonic oscillator carries every internal mode (Arkane drops every rotor when the frequency log has no force-constant matrix). Null when it is not known: the Arkane output was not parsed, Arkane kept a different, non-zero number of rotors than ARC exported, or Arkane used a multi-dimensional treatment. Never a default.",
           "enum": [
             "hindered_rotor",
             "free_rotor",
+            "harmonic",
             null
           ]
         },
@@ -2547,6 +2548,16 @@
           "type": [
             "number",
             "null"
+          ]
+        },
+        "sp_energy_method_taken": {
+          "description": "The energy ARC's Molpro parser took for sp_energy_hartree, named by the line it read from the log the energy came from (sp_log, or opt_log when no sp log is recorded): 'ccsd(t)-f12a' and 'ccsd(t)-f12b' for a CCSD(T)-F12a or CCSD(T)-F12b energy line (also the open-shell RHF-UCCSD(T)-F12a/b lines), and for Molpro's closing 'CCSD(T)-F12/<basis> energy=' line when its value equals the log's own last CCSD(T)-F12a or CCSD(T)-F12b energy line (relative tolerance 1e-9) and not both; 'mrci+q' for the Davidson-corrected (relaxed reference) MRCI energy; 'mrci' for the MRCI energy of a closing summary table headed MRCI, MULTI and HF-SCF, which carries no cluster correction. Written from the code path that picks the energy, and only when the energy that path takes from that log equals the exported one. Null for a log that is not Molpro's, a log in which a line names MRCI-F12, a closing CCSD(T)-F12 line that equals neither or both F12a and F12b lines, any other line that does not name its method, energies that differ, a log that cannot be read, and a null sp_energy_hartree. Optional: absent from documents written before it existed.",
+          "enum": [
+            "ccsd(t)-f12a",
+            "ccsd(t)-f12b",
+            "mrci+q",
+            "mrci",
+            null
           ]
         },
         "zpe_hartree": {
@@ -3690,6 +3701,13 @@
         "tunneling": {
           "type": [
             "string",
+            "null"
+          ]
+        },
+        "reverse_rate_computed": {
+          "description": "Whether the Arkane kinetics job that fitted these parameters computed the reverse rate coefficient, read from that job's section of Arkane's output: true when the section holds the '# k_rev (TST+T) =' line, which Arkane writes for every rate it computes from transition state theory, so it is true for every rate ARC computed with Arkane; false only for an Arkane output whose section lacks that line. Null when the kinetics did not come from that run (user-supplied, restored from a restart file, or from a non-Arkane statmech adapter). Optional: absent from documents written before it existed.",
+          "type": [
+            "boolean",
             "null"
           ]
         },

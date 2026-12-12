@@ -31,6 +31,7 @@ from arc.common import ARC_PATH, ARC_TESTING_PATH, read_yaml_file
 from arc.constants import E_h_kJmol
 from arc.level import Level
 from arc.output import ArkaneProvenance, EnergyCorrections, write_output_yml
+from arc.parser.adapters.molpro import MOLPRO_E_ELECT_METHODS, MolproParser
 from arc.reaction.reaction import ARCReaction
 from arc.species.species import ARCSpecies, ThermoData, TSGuess, adopt_arkane_statmech_value
 from arc.parser_evidence import OUTPUT_SCHEMA_VERSION
@@ -1177,9 +1178,10 @@ class TestIonsValidate(SchemaAssertionMixin, unittest.TestCase):
 
 
 class TestSchema14AddsOnlyTheRingAndRotorKeys(unittest.TestCase):
-    """A fixed run's 1.4 document is the document the writer wrote for it before ``is_cyclic``, ``internal_rotors``
-    and ``delocalised`` existed, plus ``is_cyclic`` on species records, ``internal_rotors`` on species and TS
-    records, ``delocalised`` on each statmech rotor, a null ``upgraded_from`` and the new ``schema_version``.
+    """A fixed run's 1.4 document is the document the writer wrote for it before ``is_cyclic``, ``internal_rotors``,
+    ``delocalised`` and ``sp_energy_method_taken`` existed, plus ``is_cyclic`` on species records,
+    ``internal_rotors`` and ``sp_energy_method_taken`` on species and TS records, ``delocalised`` on each statmech
+    rotor, a null ``upgraded_from`` and the new ``schema_version``.
 
     The earlier documents were written from the same fixtures. The run-time header values (``arc_git_commit``,
     ``arc_version``, ``datetime_completed`` and the evidence ``document_id``) are nulled in both.
@@ -1227,7 +1229,8 @@ class TestSchema14AddsOnlyTheRingAndRotorKeys(unittest.TestCase):
         self.assertIsNone(document.pop('upgraded_from'))
         added = list()
         for record in document['species'] + document['transition_states']:
-            keys = ('internal_rotors',) if record['is_ts'] else ('is_cyclic', 'internal_rotors')
+            keys = ('internal_rotors', 'sp_energy_method_taken') if record['is_ts'] \
+                else ('is_cyclic', 'internal_rotors', 'sp_energy_method_taken')
             stripped = {key: record.pop(key) for key in keys}
             statmech = record.get('statmech') or dict()
             stripped['delocalised_marks'] = [entry.pop('delocalised')
@@ -1253,11 +1256,15 @@ class TestSchema14AddsOnlyTheRingAndRotorKeys(unittest.TestCase):
         one_unrecorded_rotor = {'searched': True, 'identified': 1, 'delocalised': 0, 'succeeded': None,
                                 'failed': None, 'not_run': None}
         self.assertEqual(added, [
-            {'is_cyclic': False, 'internal_rotors': no_rotor, 'delocalised_marks': []},
-            {'is_cyclic': False, 'internal_rotors': one_unrecorded_rotor, 'delocalised_marks': []},
-            {'is_cyclic': False, 'internal_rotors': no_rotor, 'delocalised_marks': []},
-            {'is_cyclic': False, 'internal_rotors': one_unrecorded_rotor, 'delocalised_marks': []},
-            {'internal_rotors': not_searched, 'delocalised_marks': []},
+            {'is_cyclic': False, 'internal_rotors': no_rotor, 'sp_energy_method_taken': None,
+             'delocalised_marks': []},
+            {'is_cyclic': False, 'internal_rotors': one_unrecorded_rotor, 'sp_energy_method_taken': None,
+             'delocalised_marks': []},
+            {'is_cyclic': False, 'internal_rotors': no_rotor, 'sp_energy_method_taken': None,
+             'delocalised_marks': []},
+            {'is_cyclic': False, 'internal_rotors': one_unrecorded_rotor, 'sp_energy_method_taken': None,
+             'delocalised_marks': []},
+            {'internal_rotors': not_searched, 'sp_energy_method_taken': None, 'delocalised_marks': []},
         ])
 
     def test_the_rotor_reporting_fixture_differs_only_by_the_new_keys(self):
@@ -1277,11 +1284,15 @@ class TestSchema14AddsOnlyTheRingAndRotorKeys(unittest.TestCase):
             {'is_cyclic': False,
              'internal_rotors': {'searched': True, 'identified': 3, 'delocalised': 0, 'succeeded': 1, 'failed': 1,
                                  'not_run': 1},
+             'sp_energy_method_taken': None,
              'delocalised_marks': [False, False, False]},
-            {'is_cyclic': False, 'internal_rotors': unrecorded, 'delocalised_marks': []},
-            {'is_cyclic': False, 'internal_rotors': unrecorded, 'delocalised_marks': []},
+            {'is_cyclic': False, 'internal_rotors': unrecorded, 'sp_energy_method_taken': None,
+             'delocalised_marks': []},
+            {'is_cyclic': False, 'internal_rotors': unrecorded, 'sp_energy_method_taken': None,
+             'delocalised_marks': []},
             {'internal_rotors': {'searched': False, 'identified': None, 'delocalised': None, 'succeeded': None,
                                  'failed': None, 'not_run': None},
+             'sp_energy_method_taken': None,
              'delocalised_marks': [None]},
         ])
 
@@ -1510,6 +1521,51 @@ class TestArkaneAppliedExportsValidate(SchemaAssertionMixin, unittest.TestCase):
                 document = self.build(reaction=reaction)
                 self.assert_valid(document)
                 self.assertIs(document['reactions'][0]['kinetics']['atom_corrections_applied'], switch)
+
+    def test_every_torsion_is_harmonic_when_arkane_kept_no_rotor(self):
+        """A species whose Arkane conformer holds no rotor mode states every torsion as harmonic."""
+        species = make_rich_species()
+        species.arkane_rotor_modes = []
+        document = build_output_document(
+            project_directory=self.tmp_dir,
+            species_dict={'sBuOH': species},
+            output_dict={'sBuOH': {'convergence': True, 'paths': {'geo': OPT_LOG, 'freq': FREQ_LOG, 'sp': OPT_LOG},
+                                   'job_types': {'opt': True}}},
+            bac_type='p',
+        )
+        self.assert_valid(document)
+        statmech = document['species'][0]['statmech']
+        self.assertEqual(statmech['arkane_treatment'], 'rrho')
+        self.assertEqual([torsion['treatment'] for torsion in statmech['torsions']], ['harmonic', 'harmonic'])
+
+    def test_the_kinetics_block_states_whether_its_run_computed_the_reverse_rate(self):
+        """The flag is exported as the Arkane run stated it, and null when the kinetics did not come from that
+        run."""
+        for computed in (True, False, None):
+            with self.subTest(computed=computed):
+                reaction = make_reaction()
+                reaction.kinetics['reverse_rate_computed'] = computed
+                document = self.build(reaction=reaction)
+                self.assert_valid(document)
+                self.assertIs(document['reactions'][0]['kinetics']['reverse_rate_computed'], computed)
+
+    def test_the_sp_energy_method_names_the_molpro_energy_the_writer_exported(self):
+        """A Molpro single point states the energy the parser took, and a Gaussian one states none."""
+        log = os.path.join(ARC_TESTING_PATH, 'sp', 'hydrazine_MRCI+Q_molpro_2022.out')
+        species = make_rich_species()
+        species.e_elect = MolproParser(log_file_path=log).parse_e_elect()
+        document = build_output_document(
+            project_directory=self.tmp_dir,
+            species_dict={'sBuOH': species, 'TS0': make_transition_state()},
+            output_dict={'sBuOH': {'convergence': True, 'paths': {'geo': OPT_LOG, 'freq': FREQ_LOG, 'sp': log},
+                                   'job_types': {'opt': True}},
+                         'TS0': {'convergence': True, 'paths': {'geo': OPT_LOG, 'freq': FREQ_LOG, 'sp': OPT_LOG},
+                                 'job_types': {'opt': True}}},
+            bac_type='p',
+        )
+        self.assert_valid(document)
+        self.assertEqual(document['species'][0]['sp_energy_method_taken'], 'mrci+q')
+        self.assertIsNone(document['transition_states'][0]['sp_energy_method_taken'])
 
     def test_the_ts_atom_energy_record_follows_the_switch_of_the_run_that_wrote_its_e0(self):
         """The TS's atom_energy record is dropped when its own E0 run did not apply atom corrections or when that is
@@ -2557,6 +2613,51 @@ class TestSchemaRejectsInvalidDocuments(SchemaAssertionMixin, unittest.TestCase)
                     container[key] = None
                     self.assert_valid(self.document)
                     container[key] = value
+
+    def test_the_sp_energy_method_enum_is_the_molpro_parser_token_set(self):
+        """The schema enum of sp_energy_method_taken holds exactly the Molpro parser's tokens and null."""
+        enum = load_output_schema()['$defs']['common_species_fields']['properties']['sp_energy_method_taken']['enum']
+        self.assertEqual(len(enum), len(set(enum)))
+        self.assertEqual(set(enum), set(MOLPRO_E_ELECT_METHODS) | {None})
+        self.assertEqual(len(MOLPRO_E_ELECT_METHODS), len(set(MOLPRO_E_ELECT_METHODS)))
+
+    def test_the_keys_added_within_1_4_are_optional_and_closed(self):
+        """A document without sp_energy_method_taken and reverse_rate_computed, as written before they existed, is
+        valid; each Molpro token, a null and either flag are valid; any other value is not."""
+        kinetics = self.document['reactions'][0]['kinetics']
+        for record in (self.species, self.ts):
+            for method in MOLPRO_E_ELECT_METHODS + (None,):
+                with self.subTest(record=record['label'], method=method):
+                    record['sp_energy_method_taken'] = method
+                    self.assert_valid(self.document)
+        for computed in (True, False, None):
+            with self.subTest(computed=computed):
+                kinetics['reverse_rate_computed'] = computed
+                self.assert_valid(self.document)
+        for record in (self.species, self.ts):
+            for bad in ('mrci-f12', 'MRCI+Q', 'ccsd(t)', 'ccsd(t)-f12', 'rhf', 1):
+                with self.subTest(record=record['label'], bad=bad):
+                    record['sp_energy_method_taken'] = bad
+                    self.assert_invalid(self.document, 'sp_energy_method_taken')
+            record['sp_energy_method_taken'] = None
+        for bad in ('yes', 1):
+            with self.subTest(bad=bad):
+                kinetics['reverse_rate_computed'] = bad
+                self.assert_invalid(self.document, 'reverse_rate_computed')
+        for record in (self.species, self.ts):
+            del record['sp_energy_method_taken']
+        del kinetics['reverse_rate_computed']
+        self.assert_valid(self.document)
+
+    def test_a_torsion_may_be_harmonic(self):
+        """``harmonic`` is a treatment Arkane can state for a torsion, next to the rotor treatments."""
+        torsion = self.species['statmech']['torsions'][0]
+        for treatment in ('hindered_rotor', 'free_rotor', 'harmonic', None):
+            with self.subTest(treatment=treatment):
+                torsion['treatment'] = treatment
+                self.assert_valid(self.document)
+        torsion['treatment'] = 'not_used'
+        self.assert_invalid(self.document, 'not_used')
 
     def test_the_latent_export_keys_reject_a_wrong_type(self):
         """Isotopes are positive integers, routes and kinetics text are strings, numbers are numbers."""

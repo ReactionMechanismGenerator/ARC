@@ -37,6 +37,8 @@ logger = get_logger()
 ARKANE_ONE_DIMENSIONAL_ROTOR_MODES = ('HinderedRotor', 'FreeRotor')
 ARKANE_MULTI_DIMENSIONAL_ROTOR_MODES = ('HinderedRotor2D', 'HinderedRotorClassicalND')
 ARKANE_UNKNOWN_ROTOR_MODE = 'Mode'
+ARKANE_KINETICS_STATEMENT_REGEX = re.compile(r"kinetics\(\s*label\s*=")
+ARKANE_REVERSE_RATE_REGEX = re.compile(r"^#\s*k_rev \(TST\+T\)\s*=", re.MULTILINE)
 ARKANE_ROTOR_MODE_REGEX = re.compile(
     rf"\b({'|'.join(ARKANE_ONE_DIMENSIONAL_ROTOR_MODES + ARKANE_MULTI_DIMENSIONAL_ROTOR_MODES)}"
     rf"|{ARKANE_UNKNOWN_ROTOR_MODE})\(")
@@ -1738,8 +1740,9 @@ def parse_reaction_kinetics(reaction,
                                         rendered its atom energies from.
 
     Populates:
-        reaction.kinetics (dict): A dictionary with Arrhenius parameters and units, and the ``use_aec`` switch
-            of the run as ``atom_corrections_applied``.
+        reaction.kinetics (dict): A dictionary with Arrhenius parameters and units, the ``use_aec`` switch
+            of the run as ``atom_corrections_applied``, and ``reverse_rate_computed`` from
+            :func:`arkane_computed_reverse_rate`.
     """
     e0 = parse_e0(reaction.ts_species.label, output_content)
     if e0 is not None:
@@ -1818,9 +1821,33 @@ def parse_reaction_kinetics(reaction,
     # produced by a future non-Arkane StatmechAdapter, none of which carry the
     # correction.
     kinetics['tunneling'] = ARKANE_TUNNELING_METHOD
+    kinetics['reverse_rate_computed'] = arkane_computed_reverse_rate(output_content, m_label.start())
     yml_species = [reaction.ts_species] + list(reaction.r_species) + list(reaction.p_species)
     kinetics['atom_corrections_applied'] = None if any(spc.yml_path for spc in yml_species) else use_aec
     reaction.kinetics = kinetics
+
+
+def arkane_computed_reverse_rate(output_content: str, kinetics_start: int) -> bool:
+    """
+    Whether the Arkane kinetics job whose ``kinetics(label=...)`` statement starts at ``kinetics_start`` computed the
+    reverse rate coefficient.
+
+    Arkane writes a reaction's output as one section that ends with its ``kinetics(label=...)`` statement; when the
+    job computed the rate from transition state theory, the section holds the reverse rate coefficients fitted to
+    Arrhenius expressions, as ``# k_rev (TST) = ...`` and ``# k_rev (TST+T) = ...`` lines. The section is the text
+    from the preceding ``kinetics(label=`` statement, or from the start of the output, to ``kinetics_start``.
+
+    Args:
+        output_content (str): The full Arkane output file content.
+        kinetics_start (int): The index in ``output_content`` at which the reaction's ``kinetics(`` statement starts.
+
+    Returns:
+        bool: ``True`` when the section holds a ``# k_rev (TST+T) =`` line, ``False`` when it does not.
+    """
+    section_start = 0
+    for match in ARKANE_KINETICS_STATEMENT_REGEX.finditer(output_content, 0, kinetics_start):
+        section_start = match.end()
+    return ARKANE_REVERSE_RATE_REGEX.search(output_content, section_start, kinetics_start) is not None
 
 
 def mark_ts_validation_in_kinetics(reaction, kinetics: dict) -> None:

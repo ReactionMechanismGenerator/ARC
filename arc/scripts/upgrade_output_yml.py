@@ -86,7 +86,8 @@ REMOVED_KEY_MARKERS = {
     'irc_participant_side': {'endpoint': COMPOSITE_STEP_ROUTES},
 }
 REMOVED_RMG_DATABASE_KEYS = ('quantum_corrections_path', 'matches_arc_rmg_db_path')
-LOG_ONLY_SPECIES_KEYS = ('opt_blocks', 'freq_blocks', 'sp_blocks', 'composite_blocks', 'composite_step_routes')
+LOG_ONLY_SPECIES_KEYS = ('opt_blocks', 'freq_blocks', 'sp_blocks', 'composite_blocks', 'composite_step_routes',
+                         'sp_energy_method_taken')
 GEOMETRY_ISOTOPE_KEYS = ('xyz_isotopes', 'opt_input_xyz_isotopes', 'coarse_opt_input_xyz_isotopes')
 ATOM_MAP_KEYS = ('atom_map', 'atom_map_reactant_labels', 'atom_map_product_labels', 'atom_map_source',
                  'atom_map_method')
@@ -159,7 +160,9 @@ def upgrade_document(document: dict,
     as the 1.4 writer spells it, and the ``ts_atom_map_unavailable_reason`` ``irc_fallback_path`` becomes
     ``not_recorded``. The keys schema 1.3 removed (``rmg_database.quantum_corrections_path``,
     ``rmg_database.matches_arc_rmg_db_path`` and the IRC participant sides' ``endpoint``) are deleted. Values held
-    only by ESS logs, and value sources and TS adapter failures ``restart.yml`` does not record, are ``null``.
+    only by ESS logs or by the Arkane output (among them ``sp_energy_method_taken`` and a rate's
+    ``reverse_rate_computed``), and value sources and TS adapter failures ``restart.yml`` does not record, are
+    ``null``.
     A reaction that holds a rate gets the ``ts_validation_caution`` the current writer states for its TS, which no 1.3
     writer stated.
 
@@ -571,6 +574,7 @@ def _add_reaction_keys(record: dict,
     The family record is the one ``restart.yml`` holds, as ARC restores it, and ``null`` when it holds no family.
     ``identity_reaction`` is ``null`` unless ``restart.yml`` holds the graph of every participant.
     ``ts_adapter_failures`` is ``null`` unless the restart dictionary of the reaction's TS records them.
+    A rate's ``reverse_rate_computed``, stated only by the Arkane run's output, is ``null``.
     ``ts_validation_caution`` is added, as the writer states it, to a record that holds a rate, from the TS's
     ``ts_checks``, whether IRC jobs were requested and the Scheduler output dictionary ``restart.yml`` holds;
     no 1.3 writer stated it.
@@ -587,6 +591,8 @@ def _add_reaction_keys(record: dict,
     ts_dict = species_dicts.get(rxn.ts_label) or dict()
     record.setdefault('ts_adapter_failures',
                       _get_ts_adapter_failures(rxn) if 'ts_adapter_failures' in ts_dict else None)
+    if isinstance(record.get('kinetics'), dict):
+        record['kinetics'].setdefault('reverse_rate_computed', None)
     if record.get('kinetics') is not None and 'ts_validation_caution' not in record:
         caution = get_ts_validation_caution(rxn.ts_species, irc_requested=irc_requested, output_dict=output_dict)
         if caution is not None:

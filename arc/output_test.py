@@ -49,6 +49,7 @@ from arc.output import (
     _get_log_stated_isotopes,
     _get_ess_software,
     _get_reversible,
+    _get_sp_energy_method_taken,
     _get_t1_diagnostic,
     _gaussian_route_text,
     _gaussian_route_texts,
@@ -98,7 +99,8 @@ import arc.checks.ts as ts_checks
 from arc.checks.common import get_index_of_abs_largest_neg_freq
 from arc.family.family import get_reaction_family
 from arc.molecule.resonance import generate_resonance_structures_safely
-from arc.parser.parser import get_normal_mode_displacement, parse_frequencies
+from arc.parser.adapters.molpro import MolproParser
+from arc.parser.parser import get_normal_mode_displacement, parse_e_elect, parse_frequencies
 from arc.reaction.reaction import ARCReaction
 from arc.species.converter import get_element_mass_from_xyz, xyz_from_data
 from arc.species.species import ARCSpecies, TSGuess, ThermoData, adopt_arkane_statmech_value
@@ -742,10 +744,18 @@ class TestGetTorsions(unittest.TestCase):
         result = _get_torsions(self.make_spc(['FreeRotor', 'HinderedRotor'], rotor_count=2), '/tmp')
         self.assertEqual([torsion['treatment'] for torsion in result], ['free_rotor', 'hindered_rotor'])
 
+    def test_every_torsion_is_harmonic_when_arkane_kept_no_rotor(self):
+        """A conformer Arkane kept no rotor mode for, which it writes after dropping every rotor for lack of a
+        force-constant matrix, treats every torsion in its harmonic oscillator."""
+        for rotor_count in (1, 3):
+            with self.subTest(rotor_count=rotor_count):
+                result = _get_torsions(self.make_spc([], rotor_count), '/tmp')
+                self.assertEqual([torsion['treatment'] for torsion in result], ['harmonic'] * rotor_count)
+
     def test_treatment_is_null_unless_arkane_is_known_to_have_kept_every_rotor(self):
-        """ARC's own ``type`` never decides the treatment. With no parsed Arkane output, with Arkane having
-        dropped every rotor, with a different number of rotors kept, or with a multi-dimensional mode, it is null."""
-        for rotor_modes, rotor_count in ((None, 1), ([], 1), (['HinderedRotor'], 2), (['Mode'], 1),
+        """ARC's own ``type`` never decides the treatment. With no parsed Arkane output, with a different, non-zero
+        number of rotors kept, or with a multi-dimensional mode, it is null."""
+        for rotor_modes, rotor_count in ((None, 1), (['HinderedRotor'], 2), (['Mode'], 1),
                                          (['HinderedRotorClassicalND'], 1)):
             with self.subTest(rotor_modes=rotor_modes, rotor_count=rotor_count):
                 result = _get_torsions(self.make_spc(rotor_modes, rotor_count), '/tmp')
@@ -7949,6 +7959,109 @@ class TestLatentExports(unittest.TestCase):
         project_directory = self._scratch()
         shutil.copy(os.path.join(ARC_TESTING_PATH, 'freq', 'CH2O_freq_molpro.out'), project_directory)
         self.assertEqual(_get_t1_diagnostic('CH2O_freq_molpro.out', project_directory), 0.01583694)
+
+    def _molpro_spc(self, log: str):
+        """A species mock whose electronic energy is the one ARC's Molpro parser takes from ``log``."""
+        spc = TestSpcToDict._make_spc_mock(self)
+        spc.e_elect = MolproParser(log_file_path=log).parse_e_elect()
+        return spc
+
+    def test_the_sp_energy_method_is_the_energy_the_molpro_parser_took(self):
+        """Test that sp_energy_method_taken names the energy ARC's Molpro parser took from the exported sp log"""
+        for name, expected in (('hydrazine_MRCI+Q_molpro_2022.out', 'mrci+q'),
+                               ('hydrazine_MRCI_molpro_2015.out', 'mrci'),
+                               ('ethylene_CCSD(T)-F12b_molpro.out', 'ccsd(t)-f12b'),
+                               ('ethylene_CCSD(T)-F12a_molpro.out', 'ccsd(t)-f12a'),
+                               ('mehylamine_CCSD(T).out', 'ccsd(t)-f12b')):
+            with self.subTest(log=name):
+                log = os.path.join(ARC_TESTING_PATH, 'sp', name)
+                spc = self._molpro_spc(log)
+                result = self._species_dict(spc, paths={'sp': log})
+                self.assertEqual(result['sp_energy_method_taken'], expected)
+                self.assertAlmostEqual(result['sp_energy_hartree'], spc.e_elect / E_h_kJmol, places=12)
+
+    def test_the_sp_energy_method_pairs_with_the_opt_log_when_no_sp_log_is_recorded(self):
+        """Test that the optimization log is read when the energy was read from it, and the sp log otherwise"""
+        mrci_q = os.path.join(ARC_TESTING_PATH, 'sp', 'hydrazine_MRCI+Q_molpro_2022.out')
+        mrci = os.path.join(ARC_TESTING_PATH, 'sp', 'hydrazine_MRCI_molpro_2015.out')
+        spc = self._molpro_spc(mrci_q)
+        self.assertEqual(self._species_dict(spc, paths={'geo': mrci_q})['sp_energy_method_taken'], 'mrci+q')
+        self.assertIsNone(self._species_dict(spc, paths={'geo': mrci_q, 'sp': mrci})['sp_energy_method_taken'])
+
+    def test_the_sp_energy_method_is_null_unless_the_parser_took_the_exported_energy(self):
+        """Test null for an energy that is not the one the parser takes from the log, a Gaussian log, a closing
+        energy line of a CCSD method other than CCSD(T)-F12, no or a missing log, an unconverged species, no energy,
+        and a parser that raises."""
+        mrci_q = os.path.join(ARC_TESTING_PATH, 'sp', 'hydrazine_MRCI+Q_molpro_2022.out')
+        spc = self._molpro_spc(mrci_q)
+        spc.e_elect += 1.0
+        self.assertIsNone(self._species_dict(spc, paths={'sp': mrci_q})['sp_energy_method_taken'])
+        spc = self._molpro_spc(mrci_q)
+        self.assertIsNone(self._species_dict(spc, paths={'sp': mrci_q}, converged=False)['sp_energy_method_taken'])
+        self.assertIsNone(self._species_dict(spc)['sp_energy_method_taken'])
+        self.assertIsNone(self._species_dict(spc, paths={'sp': '/nonexistent/sp.out'})['sp_energy_method_taken'])
+        spc.e_elect = None
+        result = self._species_dict(spc, paths={'sp': mrci_q})
+        self.assertIsNone(result['sp_energy_hartree'])
+        self.assertIsNone(result['sp_energy_method_taken'])
+        no_method = os.path.join(ARC_TESTING_PATH, 'freq', 'CH2O_freq_molpro.out')
+        spc = self._molpro_spc(no_method)
+        self.assertIsNotNone(spc.e_elect)
+        self.assertIsNone(self._species_dict(spc, paths={'sp': no_method})['sp_energy_method_taken'])
+        gaussian = self.gaussian_opt_log
+        spc = TestSpcToDict._make_spc_mock(self)
+        spc.e_elect = parse_e_elect(gaussian)
+        self.assertIsNotNone(spc.e_elect)
+        self.assertIsNone(self._species_dict(spc, paths={'sp': gaussian})['sp_energy_method_taken'])
+        energy = MolproParser(log_file_path=mrci_q).parse_e_elect()
+        with patch.object(MolproParser, 'parse_e_elect_and_method', side_effect=ValueError('unreadable')):
+            self.assertIsNone(_get_sp_energy_method_taken({'sp': mrci_q}, '/abs', energy))
+
+    def test_only_a_molpro_log_is_read_for_the_sp_energy_method(self):
+        """Test that the Molpro parser is never run on a log of another ESS, even when it would state a method"""
+        gaussian = self.gaussian_opt_log
+        energy = parse_e_elect(gaussian)
+        with patch.object(MolproParser, 'parse_e_elect_and_method', return_value=(energy, 'mrci')) as parsed:
+            self.assertIsNone(_get_sp_energy_method_taken({'sp': gaussian}, '/abs', energy))
+            parsed.assert_not_called()
+            mrci_q = os.path.join(ARC_TESTING_PATH, 'sp', 'hydrazine_MRCI+Q_molpro_2022.out')
+            self.assertEqual(_get_sp_energy_method_taken({'sp': mrci_q}, '/abs', energy), 'mrci')
+            parsed.assert_called_once()
+
+    def test_the_sp_energy_method_is_stated_within_a_relative_tolerance_of_1e_9(self):
+        """Test that an exported energy within a relative 1e-9 of the parsed one states the method, and one 2e-9
+        away does not"""
+        mrci_q = os.path.join(ARC_TESTING_PATH, 'sp', 'hydrazine_MRCI+Q_molpro_2022.out')
+        energy = MolproParser(log_file_path=mrci_q).parse_e_elect()
+        for relative in (5e-10, -5e-10):
+            with self.subTest(relative=relative):
+                self.assertEqual(_get_sp_energy_method_taken({'sp': mrci_q}, '/abs', energy * (1 + relative)),
+                                 'mrci+q')
+        for relative in (2e-9, -2e-9):
+            with self.subTest(relative=relative):
+                self.assertIsNone(_get_sp_energy_method_taken({'sp': mrci_q}, '/abs', energy * (1 + relative)))
+
+    def test_a_relative_sp_log_states_its_energy_method(self):
+        """Test that a log path relative to the project directory is read"""
+        project_directory = self._scratch()
+        shutil.copy(os.path.join(ARC_TESTING_PATH, 'sp', 'hydrazine_MRCI+Q_molpro_2022.out'), project_directory)
+        energy = MolproParser(log_file_path=os.path.join(project_directory, 'hydrazine_MRCI+Q_molpro_2022.out')) \
+            .parse_e_elect()
+        self.assertEqual(_get_sp_energy_method_taken({'sp': 'hydrazine_MRCI+Q_molpro_2022.out'}, project_directory,
+                                                     energy), 'mrci+q')
+
+    def test_the_reverse_rate_flag_of_the_arkane_run_reaches_the_kinetics_record(self):
+        """Test that reverse_rate_computed is exported as the kinetics dict states it, and null when it does not"""
+        rxn = MagicMock()
+        rxn.get_reactants_and_products.return_value = ([], [])
+        rxn.label = 'A <=> B'
+        rxn.reactants, rxn.products, rxn.family, rxn.multiplicity, rxn.ts_label = ['A'], ['B'], None, 1, 'TS0'
+        for value in (True, False, None):
+            with self.subTest(value=value):
+                rxn.kinetics = {'A': (1.0, 's^-1'), 'n': 0.0, 'Ea': (1.0, 'kJ/mol'), 'reverse_rate_computed': value}
+                self.assertIs(_rxn_to_dict(rxn)['kinetics']['reverse_rate_computed'], value)
+        rxn.kinetics = {'A': (1.0, 's^-1')}
+        self.assertIsNone(_rxn_to_dict(rxn)['kinetics']['reverse_rate_computed'])
 
     def test_kinetics_comment_and_ts_validation_are_exported_or_null(self):
         """Test that the comment and the TS-validation marker of the kinetics dict reach the reaction record."""

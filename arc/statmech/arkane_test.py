@@ -45,6 +45,7 @@ from arc.statmech.arkane import (
     _parse_lot_params,
     _split_method_year,
     _warn_no_match,
+    arkane_computed_reverse_rate,
     check_arkane_aec,
     check_arkane_bacs,
     get_arkane_model_chemistry,
@@ -1477,6 +1478,41 @@ kinetics(
             self.assertAlmostEqual(rxn.kinetics['A'][0], 5.0)
             self.assertNotIn('ts_validation', rxn.kinetics)
             self.assertNotIn(TS_IRC_FAILED_MARKER, rxn.kinetics['comment'])
+
+    def test_the_reverse_rate_is_read_from_the_arkane_output_of_the_reaction(self):
+        """A real Arkane kinetics output, which holds the reverse rate Arkane computed from transition state theory,
+        states that the reverse rate was computed; an output whose section of the reaction holds no reverse rate
+        states that it was not."""
+        with open(os.path.join(ARC_TESTING_PATH, 'statmech', 'kinetics_reverse_rate', 'output.py'), 'r') as f:
+            content = f.read()
+        rxn = self.isomerization_reaction()
+        rxn.label = 'rxn_209_C + rxn_209_CO[O] <=> rxn_209_[CH3] + rxn_209_COO'
+        parse_reaction_kinetics(rxn, content)
+        self.assertAlmostEqual(rxn.kinetics['A'][0], 8.38148e-05)
+        self.assertIs(rxn.kinetics['reverse_rate_computed'], True)
+        self.assertEqual(rxn.kinetics['tunneling'], 'Eckart')
+        rxn = self.isomerization_reaction()
+        parse_reaction_kinetics(rxn, self.kinetics_output_content)
+        self.assertIs(rxn.kinetics['reverse_rate_computed'], False)
+
+    def test_the_reverse_rate_of_one_reaction_is_not_read_for_the_next(self):
+        """The section of a reaction starts after the kinetics statement of the reaction before it."""
+        with_reverse = ("# k_rev (TST+T) = Arrhenius(A=(1,'s^-1'), n=0, Ea=(1,'kJ/mol'), T0=(1,'K')) \n\n"
+                        "kinetics(\n    label = 'A <=> B',\n    kinetics = Arrhenius(A = (1.0, 's^-1')),\n)\n\n")
+        without_reverse = "kinetics(\n    label = 'C <=> D',\n    kinetics = Arrhenius(A = (2.0, 's^-1')),\n)\n"
+        content = with_reverse + without_reverse
+        self.assertIs(arkane_computed_reverse_rate(content, content.index("kinetics(\n    label = 'A")), True)
+        self.assertIs(arkane_computed_reverse_rate(content, content.index("kinetics(\n    label = 'C")), False)
+        content = without_reverse + with_reverse
+        self.assertIs(arkane_computed_reverse_rate(content, content.index("kinetics(\n    label = 'C")), False)
+        self.assertIs(arkane_computed_reverse_rate(content, content.index("kinetics(\n    label = 'A")), True)
+
+    def test_kinetics_not_found_in_the_output_state_no_reverse_rate(self):
+        """A reaction whose kinetics statement Arkane did not write gets no kinetics, so no reverse rate flag."""
+        rxn = self.isomerization_reaction()
+        rxn.label = 'missing <=> reaction'
+        parse_reaction_kinetics(rxn, self.kinetics_output_content)
+        self.assertIsNone(rxn.kinetics)
 
     near_zero_freq_kinetics_output_content = """
 conformer(

@@ -45,6 +45,7 @@ from arc.job.local import execute_command
 from arc.level import (Level, RECORDED_LEVEL_STRIPPED_KEYS, adaptive_levels_as_list, get_freq_scale_factor_key,
                        level_as_plain_dict)
 from arc.parser.adapters.gaussian import parse_gaussian_constraints
+from arc.parser.adapters.molpro import MolproParser
 from arc.parser.adapters.orca import parse_orca_constraints
 from arc.parser.parser import (
     determine_ess,
@@ -163,6 +164,7 @@ ARKANE_VERSION_BANNER_REGEX = re.compile(r'^#\s+Version:(.*)$')
 ARKANE_GIT_HEAD_MARKER = 'The current git HEAD for RMG-Py is:'
 ARKANE_GIT_HASH_REGEX = re.compile(r'^[0-9a-f]{7,40}$')
 ARKANE_TORSION_TREATMENT_BY_MODE = {'HinderedRotor': 'hindered_rotor', 'FreeRotor': 'free_rotor'}
+ARKANE_HARMONIC_TORSION_TREATMENT = 'harmonic'
 RMG_DATABASE_CONDA_PACKAGE = 'rmgdatabase'
 RMG_DATABASE_CONDA_SEARCH_DEPTH = 6
 GIT_COMMIT_HASH_REGEX = re.compile(r'^[0-9a-f]{40}$')
@@ -1623,6 +1625,43 @@ def _get_t1_diagnostic(sp_log_path: str | None, project_directory: str) -> float
     return float(t1)
 
 
+def _get_sp_energy_method_taken(paths: dict,
+                                project_directory: str,
+                                e_elect: float | None,
+                                ) -> str | None:
+    """
+    The token of the energy ARC's Molpro parser takes from the log the exported single-point energy was read from.
+
+    That log is ``paths['sp']``, or ``paths['geo']`` when no sp log is recorded. Its energy and token come from
+    :meth:`MolproParser.parse_e_elect_and_method`, the code path behind ``parse_e_elect``, and the token is returned
+    only when that energy equals ``e_elect`` to a relative tolerance of ``1e-9``.
+
+    Args:
+        paths (dict): The species' recorded job paths, ``output_dict[label]['paths']``.
+        project_directory (str): The directory a relative path resolves against.
+        e_elect (float, optional): The species' exported electronic energy in kJ/mol.
+
+    Returns:
+        str | None: One of ``MOLPRO_E_ELECT_METHODS``. ``None`` when ``e_elect`` is ``None``, the log is missing or
+            is not a Molpro log, the parser states no method for the energy it reads, the energy differs from
+            ``e_elect``, or the log cannot be parsed. Never raises.
+    """
+    if e_elect is None:
+        return None
+    log_path = paths.get('sp') or paths.get('geo') or None
+    if _identify_log_ess(log_path, project_directory) != 'molpro':
+        return None
+    try:
+        energy, method = MolproParser(log_file_path=_abs_existing_path(log_path, project_directory)) \
+            .parse_e_elect_and_method()
+    except Exception:
+        logger.debug(f"Could not parse the energy method from '{log_path}'", exc_info=True)
+        return None
+    if energy is None or not math.isclose(energy, e_elect, rel_tol=1e-9, abs_tol=0.0):
+        return None
+    return method
+
+
 def _str_or_none(value) -> str | None:
     """``value`` when it is a non-empty string, else ``None``."""
     return value if isinstance(value, str) and value.strip() else None
@@ -3015,8 +3054,10 @@ def _spc_to_dict(spc, output_dict: dict, project_directory: str,
     # ── energies ────────────────────────────────────────────────────────────
     if converged and spc.e_elect is not None:
         d['sp_energy_hartree'] = spc.e_elect / E_h_kJmol
+        d['sp_energy_method_taken'] = _get_sp_energy_method_taken(paths, project_directory, spc.e_elect)
     else:
         d['sp_energy_hartree'] = None
+        d['sp_energy_method_taken'] = None
 
     d['zpe_hartree'] = _parse_zpe(paths.get('freq') or None, project_directory) \
         if converged and not is_mono else None
@@ -3829,6 +3870,10 @@ def _get_torsions(spc,
     is absent from ``rotor_scans``. Rotors with no corresponding record get the
     field set to ``None`` rather than fabricating a key that points at no calc.
     Each torsion's ``delocalised`` is :func:`_is_delocalised_rotor` of its pivots.
+    Each torsion's ``treatment`` is read from ``spc.arkane_rotor_modes``, the rotor modes of the Arkane conformer:
+    the treatment of the mode at the torsion's position when Arkane kept as many rotor modes as there are torsions
+    (``None`` for a mode without one), ``'harmonic'`` for every torsion when the conformer holds no rotor mode, and
+    ``None`` when the modes were not parsed or their number differs.
 
     Args:
         spc: The species whose ``rotors_dict`` is being rendered.
@@ -3849,10 +3894,12 @@ def _get_torsions(spc,
     treated_rotors = _rotors_with_success(spc, True)
     bonds = (multiple_bonds or _resonance_multiple_bonds_once(spc))() if treated_rotors else None
     rotor_modes = getattr(spc, 'arkane_rotor_modes', None)
-    arkane_treatments = (
-        [ARKANE_TORSION_TREATMENT_BY_MODE.get(mode) for mode in rotor_modes]
-        if rotor_modes is not None and len(rotor_modes) == len(treated_rotors) else [None] * len(treated_rotors)
-    )
+    if rotor_modes is not None and len(rotor_modes) == len(treated_rotors):
+        arkane_treatments = [ARKANE_TORSION_TREATMENT_BY_MODE.get(mode) for mode in rotor_modes]
+    elif rotor_modes is not None and not rotor_modes:
+        arkane_treatments = [ARKANE_HARMONIC_TORSION_TREATMENT] * len(treated_rotors)
+    else:
+        arkane_treatments = [None] * len(treated_rotors)
     for rotor_index, rotor in treated_rotors:
         scan = rotor.get('scan')       # 4-atom dihedral defining atoms, 1-indexed
         pivots = rotor.get('pivots')   # 2-atom rotation axis, 1-indexed
@@ -4899,6 +4946,7 @@ def _rxn_to_dict(rxn,
             # the template constant. A provenance field that cannot be false
             # carries no information.
             'tunneling': kinetics.get('tunneling'),
+            'reverse_rate_computed': kinetics.get('reverse_rate_computed'),
             'atom_corrections_applied': kinetics.get('atom_corrections_applied'),
             'comment': _str_or_none(kinetics.get('comment')),
             'ts_validation': _str_or_none(kinetics.get('ts_validation')),
