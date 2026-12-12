@@ -8,8 +8,8 @@ from rdkit import Chem
 
 from arc.common import get_element_mass, get_logger
 from arc.exceptions import ReactionError, InputError, RecipeError
-from arc.family.family import (ReactionFamily, check_family_name, get_reaction_family, get_reaction_family_products,
-                               get_undecided_family_ties)
+from arc.family.family import (ReactionFamily, family_is_defined, get_all_families, get_reaction_family,
+                               get_reaction_family_products, get_undecided_family_ties)
 from arc.molecule.resonance import generate_resonance_structures_safely
 from arc.species.conformers import embed_rdkit
 from arc.species.converter import (check_xyz_dict,
@@ -149,7 +149,7 @@ class ARCReaction(object):
         self.unavailable_families: dict[str, str] = {}
         self._identity_reaction_warned = False
         if family is not None:
-            if check_family_name(family):
+            if family_is_defined(family):
                 self.family = family
                 self._family_source = 'input'
             else:
@@ -250,8 +250,30 @@ class ARCReaction(object):
         if self._product_dicts is None:
             dropped_families = dict()
             self._product_dicts = self.restrict_product_dicts_to_family(
-                self.get_product_dicts(dropped_families=dropped_families), dropped_families=dropped_families)
+                self.get_product_dicts(rmg_family_set=self.family_set_with_pinned_family(),
+                                       dropped_families=dropped_families),
+                dropped_families=dropped_families)
         return self._product_dicts
+
+    def family_set_with_pinned_family(self) -> list[str] | None:
+        """
+        The family set to search for this reaction's product dictionaries: the configured set
+        (``settings['rmg_family_set']``), with this reaction's family added if it is defined but not in that set and
+        was not chosen by the ranking rule (``family_source`` 'rule'), which ranks only the configured set. A family
+        restored from a restart file that predates the source record ('restart_legacy') may have come from the input,
+        so it is added as well.
+
+        Returns:
+            list[str] | None: ``None`` (search the configured set) if the reaction has no family, the rule chose it,
+                              or it is in the configured set or is not defined; otherwise the configured set and the
+                              family.
+        """
+        if self._family is None or self._family_source == 'rule':
+            return None
+        family_set = get_all_families()
+        if self._family in family_set or self.get_reaction_family_object(family=self._family) is None:
+            return None
+        return family_set + [self._family]
 
     @product_dicts.setter
     def product_dicts(self, value):
