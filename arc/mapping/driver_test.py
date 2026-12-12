@@ -7,7 +7,7 @@ This module contains unit tests of the arc.mapping.driver module
 
 import os
 import unittest
-from unittest import mock
+import unittest.mock as mock
 
 from arc.common import ARC_PATH, logger
 from arc.imports import settings
@@ -20,21 +20,9 @@ from arc.species.species import ARCSpecies
 from itertools import permutations
 
 
-def changed_bonds_of_map(rxn: ARCReaction) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
-    """The bonds an atom map forms and breaks, in reactant indices, each a sorted list of sorted pairs."""
-    def bonds(species_list):
-        found, offset = set(), 0
-        for species in species_list:
-            for bond in species.mol.get_all_edges():
-                found.add(frozenset((species.mol.atoms.index(bond.atom1) + offset,
-                                     species.mol.atoms.index(bond.atom2) + offset)))
-            offset += len(species.mol.atoms)
-        return found
-    r_bonds = bonds(rxn.r_species)
-    reactant_index = {p_index: r_index for r_index, p_index in enumerate(rxn.atom_map)}
-    p_bonds = {frozenset(reactant_index[atom] for atom in bond) for bond in bonds(rxn.p_species)}
-    return (sorted(tuple(sorted(bond)) for bond in p_bonds - r_bonds),
-            sorted(tuple(sorted(bond)) for bond in r_bonds - p_bonds))
+def sorted_bonds(bonds: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """A list of bonds as a sorted list of sorted index pairs."""
+    return sorted(tuple(sorted(bond)) for bond in bonds)
 
 
 class TestMappingDriver(unittest.TestCase):
@@ -896,9 +884,13 @@ class TestMappingDriver(unittest.TestCase):
             self.assertEqual(flipped.family_source, 'input')
             self.assertEqual({(pd['family'], pd['discovered_in_reverse']) for pd in flipped.product_dicts},
                              {('R_Addition_MultipleBond_Disprop', False)})
+            recipe_formed, recipe_broken, _ = flipped.get_reactive_bonds_from_family()
             flipped.atom_map = map_reaction(flipped)
-            self.assertEqual(changed_bonds_of_map(flipped), flipped.get_formed_and_broken_bonds())
-            self.assertEqual(changed_bonds_of_map(pinned), ([(3, 13)], [(4, 5)]))
+            map_formed, map_broken = flipped.get_formed_and_broken_bonds()
+            self.assertEqual((sorted_bonds(map_formed), sorted_bonds(map_broken)),
+                             (sorted_bonds(recipe_formed), sorted_bonds(recipe_broken)))
+            pinned_formed, pinned_broken = pinned.get_formed_and_broken_bonds()
+            self.assertEqual((sorted_bonds(pinned_formed), sorted_bonds(pinned_broken)), ([(3, 13)], [(4, 5)]))
             unpinned = build_rxn()
             self.assertEqual(unpinned.family, 'Disproportionation')
             self.assertNotEqual(unpinned.atom_map, pinned.atom_map)
@@ -910,6 +902,14 @@ class TestMappingDriver(unittest.TestCase):
                           p_species=[ARCSpecies(label='C2H4', smiles='C=C'), ARCSpecies(label='HCl', smiles='Cl')])
         rxn.family = 'H_Abstraction'
         self.assertIsNone(prepare_flipped_reaction(rxn))
+
+    def test_map_reaction_with_a_named_family_that_matches_in_neither_direction(self):
+        """Test that mapping returns None, without raising, when the flipped copy of a reaction whose named family
+        matches it in neither direction is not made."""
+        rxn = ARCReaction(r_species=[ARCSpecies(label='C2H5Cl', smiles='CCCl')],
+                          p_species=[ARCSpecies(label='C2H4', smiles='C=C'), ARCSpecies(label='HCl', smiles='Cl')])
+        rxn.family = 'H_Abstraction'
+        self.assertIsNone(map_reaction(rxn, flip=True))
 
     def test_prepare_flipped_reaction_seeds_a_forward_template(self):
         """Test that the flipped reaction is given a family that matches it in the forward direction.

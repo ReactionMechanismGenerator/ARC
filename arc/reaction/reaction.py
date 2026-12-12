@@ -260,8 +260,7 @@ class ARCReaction(object):
         The family set to search for this reaction's product dictionaries: the configured set
         (``settings['rmg_family_set']``), with this reaction's family added if it is defined but not in that set and
         was not chosen by the ranking rule (``family_source`` 'rule'), which ranks only the configured set. A family
-        restored from a restart file that predates the source record ('restart_legacy') may have come from the input,
-        so it is added as well.
+        restored from a restart file that predates the source record ('restart_legacy') is added as well.
 
         Returns:
             list[str] | None: ``None`` (search the configured set) if the reaction has no family, the rule chose it,

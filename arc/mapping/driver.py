@@ -103,7 +103,8 @@ def prepare_flipped_reaction(rxn: ARCReaction) -> ARCReaction | None:
 
     Returns:
         ARCReaction | None: The flipped reaction, seeded with a family and product dictionaries where possible;
-                            ``None`` if the reaction's named family does not match it flipped.
+                            ``None`` if the reaction's named family gives no product dictionaries for the flipped
+                            reaction, either because it does not match it or because the family is unavailable.
     """
     flipped = rxn.flip_reaction()
     if rxn.family is not None and rxn.family_source != 'rule':
@@ -115,8 +116,8 @@ def prepare_flipped_reaction(rxn: ARCReaction) -> ARCReaction | None:
         except ReactionError:
             product_dicts = list()
         if not product_dicts:
-            logger.warning(f'The {family} family named for {rxn.label} matches it in neither direction; '
-                           f'no atom map is made from another family.')
+            logger.warning(f'The {family} family named for {rxn.label} gives no product dictionaries for the '
+                           f'flipped reaction; no atom map is made from another family.')
             return None
         flipped.family_own_reverse = product_dicts[0]['own_reverse']
         return flipped
