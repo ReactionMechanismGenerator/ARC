@@ -972,9 +972,10 @@ def _tetrahedral_tag(atom: int,
     return Chem.ChiralType.CHI_TETRAHEDRAL_CW if volume > 0 else Chem.ChiralType.CHI_TETRAHEDRAL_CCW
 
 
-def _changed_partners(center: frozenset) -> dict[int, int]:
+def _breaking_partners(center: frozenset) -> dict[int, int]:
     """
-    The atoms of a reaction center with exactly one changed bond, each with the atom at the other end of it.
+    The atoms of a reaction center that lose exactly one bond and gain none, each with the atom at the other end of
+    the bond it loses.
 
     Args:
         center (frozenset): The changed-bond set.
@@ -982,12 +983,62 @@ def _changed_partners(center: frozenset) -> dict[int, int]:
     Returns:
         dict[int, int]: The partner of each such atom.
     """
-    partners: dict[int, list[int]] = dict()
+    lost: dict[int, list[int]] = dict()
+    gaining = set()
     for i, j, before, after in center:
-        if bool(before) != bool(after):
-            partners.setdefault(i, list()).append(j)
-            partners.setdefault(j, list()).append(i)
-    return {atom: others[0] for atom, others in partners.items() if len(others) == 1}
+        if before and not after:
+            lost.setdefault(i, list()).append(j)
+            lost.setdefault(j, list()).append(i)
+        elif after and not before:
+            gaining.update((i, j))
+    return {atom: others[0] for atom, others in lost.items() if len(others) == 1 and atom not in gaining}
+
+
+def _ring_fixed_faces(reference: StereoComplex, center: frozenset, receiving: list[int]) -> dict[int, np.ndarray]:
+    """
+    The receiving atoms whose face a ring of the reactant fixes, with where the moving atom arrives at each.
+
+    A receiving atom that takes an atom from a donor in the same ring, joined to it only through ring bonds, cannot
+    be reached from the other face by any rotation: the moving atom arrives on the face of the ring it leaves from,
+    the side of the ring's mean plane it is on in the reactant. The arrival point is that side of the mean plane at
+    the receiving atom.
+
+    Args:
+        reference (StereoComplex): The reactant complex.
+        center (frozenset): The changed-bond set.
+        receiving (list[int]): The receiving atoms, see :func:`_receiving_atoms`.
+
+    Returns:
+        dict[int, np.ndarray]: The arrival point of the moving atom at each such receiving atom.
+    """
+    reactant, positions = reference.mol, reference.positions
+    rings = sorted(reactant.GetRingInfo().AtomRings(), key=len)
+    donors: dict[int, list[int]] = dict()
+    for i, j, before, after in center:
+        if before and not after:
+            donors.setdefault(i, list()).append(j)
+            donors.setdefault(j, list()).append(i)
+    fixed = dict()
+    for i, j, before, after in center:
+        if before or not after:
+            continue
+        for atom, moving in ((i, j), (j, i)):
+            if atom not in receiving:
+                continue
+            for donor in donors.get(moving, list()):
+                path = Chem.GetShortestPath(reactant, donor, atom) if donor != atom else ()
+                if not path or not all(reactant.GetBondBetweenAtoms(a, b).IsInRing()
+                                       for a, b in zip(path, path[1:])):
+                    continue
+                ring = next((ring for ring in rings if donor in ring and atom in ring), None)
+                if ring is None:
+                    continue
+                points = positions[list(ring)]
+                centroid = points.mean(axis=0)
+                normal = np.linalg.svd(points - centroid)[2][-1]
+                side = 1.0 if float(np.dot(positions[moving] - centroid, normal)) >= 0 else -1.0
+                fixed[atom] = positions[atom] + side * normal
+    return fixed
 
 
 def _canonical_smiles(rd_mol: Chem.Mol) -> str:
@@ -1009,16 +1060,16 @@ def _canonical_smiles(rd_mol: Chem.Mol) -> str:
 
 def face_count(center: frozenset, graph: ComplexGraph) -> int:
     """
-    The number of ways to arrange the atoms of a reaction center around its receiving atoms: two for each atom
-    that gains a bond, loses none, and has four neighbors in the transition state, one face of it for each
-    arrangement.
+    The most ways the atoms of a reaction center can be arranged around its receiving atoms: two for each atom that
+    gains a bond, loses none, and has four neighbors in the transition state, one face of it for each arrangement.
+    :func:`transition_state_labels` gives fewer when a ring fixes a receiving atom's face.
 
     Args:
         center (frozenset): The changed-bond set, in reactant indices.
         graph (ComplexGraph): The reactant complex.
 
     Returns:
-        int: The number of arrangements, ``2`` to the number of receiving atoms.
+        int: ``2`` to the number of receiving atoms.
     """
     return 2 ** len(_receiving_atoms(center, graph))
 
@@ -1046,13 +1097,13 @@ def _receiving_atoms(center: frozenset, graph: ComplexGraph) -> list[int]:
 
 def transition_state_labels(reference: StereoComplex, center: frozenset, graph: ComplexGraph) -> list[str]:
     """
-    Label the paths of a reaction center in three dimensions, one label for each arrangement around its receiving
-    atoms (:func:`face_count`).
+    Label the paths of a reaction center in three dimensions, one label for each arrangement around those of its
+    receiving atoms whose face is free.
 
     A path is labeled by its transition-state graph: the reactant bonds and the bonds the center forms, with a
     configuration at every four-coordinate atom. Atoms that gain no bond keep the configuration of the reactant
-    geometry, read, for an atom that loses one bond, from its other three neighbors; each receiving atom takes either
-    configuration, one per face it can be approached from. The label
+    geometry, read, for an atom that loses one bond, from its other three neighbors. Each receiving atom takes either
+    configuration, one per face it can be approached from, unless a ring fixes its face (:func:`_ring_fixed_faces`). The label
     is the smaller of the canonical isomeric SMILES of the graph and of its mirror image, so two paths share a
     label exactly when a rotation or a reflection of the transition state carries one onto the other.
 
@@ -1066,11 +1117,20 @@ def transition_state_labels(reference: StereoComplex, center: frozenset, graph: 
     """
     ts = transition_state_graph(reference.mol, center)
     receiving = _receiving_atoms(center, graph)
-    tag_configurations(ts, reference.positions, skip=receiving, omit=_changed_partners(center))
+    fixed = _ring_fixed_faces(reference, center, receiving)
+    free = [atom for atom in receiving if atom not in fixed]
+    tag_configurations(ts, reference.positions, skip=receiving, omit=_breaking_partners(center))
+    for atom, arrival in fixed.items():
+        neighbors = [bond.GetOtherAtomIdx(atom) for bond in ts.GetAtomWithIdx(atom).GetBonds()]
+        moving = next(n for n in neighbors if ts.GetBondBetweenAtoms(atom, n) is not None
+                      and reference.mol.GetBondBetweenAtoms(atom, n) is None)
+        positions = reference.positions.copy()
+        positions[moving] = arrival
+        ts.GetAtomWithIdx(atom).SetChiralTag(_tetrahedral_tag(atom, neighbors, positions))
     labels = list()
     for configuration in itertools.product((Chem.ChiralType.CHI_TETRAHEDRAL_CW,
-                                            Chem.ChiralType.CHI_TETRAHEDRAL_CCW), repeat=len(receiving)):
-        for index, tag in zip(receiving, configuration):
+                                            Chem.ChiralType.CHI_TETRAHEDRAL_CCW), repeat=len(free)):
+        for index, tag in zip(free, configuration):
             ts.GetAtomWithIdx(index).SetChiralTag(tag)
         labels.append(stereo_label(ts))
     return labels
@@ -1079,7 +1139,7 @@ def transition_state_labels(reference: StereoComplex, center: frozenset, graph: 
 def saddle_point_label(reference: StereoComplex, center: frozenset, positions: np.ndarray) -> str:
     """
     Label a saddle point the way :func:`transition_state_labels` labels a path, with every configuration, the
-    receiving atoms' included, taken from the saddle point's geometry. An atom with one changed bond takes its
+    receiving atoms' included, taken from the saddle point's geometry. An atom that loses one bond takes its
     configuration from its other three neighbors.
 
     Args:
@@ -1091,7 +1151,7 @@ def saddle_point_label(reference: StereoComplex, center: frozenset, positions: n
         str: The label.
     """
     ts = transition_state_graph(reference.mol, center)
-    tag_configurations(ts, positions, omit=_changed_partners(center))
+    tag_configurations(ts, positions, omit=_breaking_partners(center))
     return stereo_label(ts)
 
 
@@ -1234,7 +1294,7 @@ def split_stereochemical_channels(clusters: list[MapCluster],
     (:func:`center_orbit`) is labeled once for each arrangement around its receiving atoms
     (:func:`transition_state_labels`), and the channel is split into one channel per label. A channel's
     degeneracy is the number of (center, arrangement) pairs carrying its label divided by the number of
-    arrangements per center (:func:`face_count`), so the degeneracies sum to the graph-level one. It is an
+    arrangements per center, so the degeneracies sum to the graph-level one. It is an
     integer unless a face of a chiral reactant separates the paths of a single center, when it is a
     ``Fraction``.
 
@@ -1261,8 +1321,7 @@ def split_stereochemical_channels(clusters: list[MapCluster],
         members = [(atom_map, changed_bonds(r_graph, p_graph, atom_map, ignore_bond_orders=ignore_bond_orders))
                    for atom_map in cluster.members]
         reference_map, reference_center = members[0]
-        n_faces = face_count(reference_center, r_graph)
-        if cluster.degeneracy < 2 and n_faces < 2:
+        if cluster.degeneracy < 2 and face_count(reference_center, r_graph) < 2:
             result.append(cluster)
             continue
         if reference is None:
@@ -1281,8 +1340,11 @@ def split_stereochemical_channels(clusters: list[MapCluster],
             result.append(cluster)
             continue
         groups: dict[str, dict[frozenset, int]] = dict()
+        n_arrangements = 1
         for center in orbit:
-            for label in transition_state_labels(reference, center, r_graph):
+            labels = transition_state_labels(reference, center, r_graph)
+            n_arrangements = len(labels)
+            for label in labels:
                 groups.setdefault(label, dict())
                 groups[label][center] = groups[label].get(center, 0) + 1
         if len(groups) == 1:
@@ -1299,7 +1361,7 @@ def split_stereochemical_channels(clusters: list[MapCluster],
                 if changed_bonds(r_graph, p_graph, atom_map, ignore_bond_orders=ignore_bond_orders) != center:
                     break
                 found = [(atom_map, center)]
-            degeneracy = Fraction(sum(counts.values()), n_faces)
+            degeneracy = Fraction(sum(counts.values()), n_arrangements)
             split.append(MapCluster(representative=list(found[0][0]),
                                     members=[list(atom_map) for atom_map, _ in found],
                                     centers={center for _, center in found},

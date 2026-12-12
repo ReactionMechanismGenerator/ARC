@@ -1201,6 +1201,19 @@ class TestStereochemicalSplit(unittest.TestCase):
         self.assertEqual([channel.degeneracy for channel in channels], [Fraction(1, 2), Fraction(1, 2)])
         self.assertTrue(all(channel.stereo_split for channel in channels))
 
+    def test_a_ring_fixes_the_face_of_the_receiving_atom(self):
+        """Test that a hydrogen moving within a ring reaches the receiving atom only on the face of the ring it leaves
+        from, while a hydrogen moving across a rotatable bond reaches either face: 4-methylcyclohexyl's 1,2 shift has
+        two pathways, one per face of the ring, cyclohexyl's shifts are not split, and the 1,2 shift in
+        3-methylhexan-4-yl, a chiral radical, has four, one per hydrogen and face."""
+        for r_smiles, p_smiles, expected in [('CC1CC[CH]CC1', 'CC1C[CH]CCC1', [2, 2]),
+                                             ('[CH]1CCCCC1', '[CH]1CCCCC1', [4, 4, 2]),
+                                             ('CCC[CH]C(C)CC', 'CC[CH]CC(C)CC', [Fraction(1, 2)] * 4)]:
+            rxn = ARCReaction(r_species=[ARCSpecies(label='R', smiles=r_smiles)],
+                              p_species=[ARCSpecies(label='P', smiles=p_smiles)])
+            channels = cluster.map_reaction_clusters(rxn)
+            self.assertEqual([channel.degeneracy for channel in channels], expected)
+
     def test_diastereomers_need_a_given_configuration(self):
         """Test that 2,4-pentanediol, whose CH2 hydrogens are diastereotopic in the meso form only, is split only
         when its configuration is given."""
