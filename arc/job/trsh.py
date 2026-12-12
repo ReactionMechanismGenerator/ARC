@@ -48,6 +48,10 @@ delete_command, gaussian_memory_headroom_fractions, inconsistency_ab, inconsiste
     settings['rotor_scan_resolution'], settings['servers'], settings['submit_filenames'], \
     settings['default_job_settings']
 
+# Job types the Gaussian adapter writes as a plain optimisation; a scan uses modredundant, which Gaussian cannot combine with cartesian.
+GAUSSIAN_CARTESIAN_JOB_TYPES = {'opt', 'conf_opt', 'optfreq', 'composite'}
+# Job types whose Gaussian route carries an opt keyword, so earlier opt remedies may be appended to it.
+GAUSSIAN_OPT_KEYWORD_JOB_TYPES = GAUSSIAN_CARTESIAN_JOB_TYPES | {'scan'}
 
 def determine_ess_status(output_path: str,
                          species_label: str,
@@ -960,7 +964,7 @@ def trsh_ess_job(label: str,
 
         # Check if InternalCoordinateError is in the keyword or opt=(cartesian)
         ess_trsh_methods, trsh_keyword, couldnt_trsh = trsh_keyword_cartesian(job_status, ess_trsh_methods, job_type, trsh_keyword,couldnt_trsh)
-        if 'cartesian' in ess_trsh_methods:
+        if 'opt=(cartesian)' in trsh_keyword:
             logger_info.append('using opt=cartesian')
         ess_trsh_methods, trsh_keyword, couldnt_trsh = trsh_keyword_intaccuracy(ess_trsh_methods, trsh_keyword, couldnt_trsh)
         if 'int=(Acc2E=14)' in ess_trsh_methods:
@@ -993,7 +997,7 @@ def trsh_ess_job(label: str,
 
         # Troubleshoot by increasing opt max cycles
         #P opt=(calcfc,maxstep=5,tight,maxcycle=200) guess=mix wb97xd/def2tzvp integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000) scf=(direct,tight,maxcycle=512) iop(3/33=1)
-        ess_trsh_methods, trsh_keyword, couldnt_trsh = trsh_keyword_opt_maxcycles(job_status, ess_trsh_methods, trsh_keyword, couldnt_trsh)
+        ess_trsh_methods, trsh_keyword, couldnt_trsh = trsh_keyword_opt_maxcycles(job_status, ess_trsh_methods, trsh_keyword, couldnt_trsh, job_type)
         # print out any words that beging with 'opt='
         opt_list = [i for i in ess_trsh_methods if i.startswith('opt=')]
         if opt_list:
@@ -1889,13 +1893,14 @@ def trsh_keyword_cartesian(job_status, ess_trsh_methods, job_type, trsh_keyword:
     """
     Check if the job requires change of cartesian coordinate
     """
+    if job_type not in GAUSSIAN_CARTESIAN_JOB_TYPES:
+        return ess_trsh_methods, trsh_keyword, couldnt_trsh
     if 'InternalCoordinateError' in job_status['keywords'] \
                 and 'cartesian' not in ess_trsh_methods:
         ess_trsh_methods.append('cartesian')
         trsh_keyword.append('opt=(cartesian)')
         couldnt_trsh = False
-    elif 'cartesian' in ess_trsh_methods and \
-            job_type == 'opt' and 'cartesian' not in trsh_keyword:
+    elif 'cartesian' in ess_trsh_methods and 'cartesian' not in trsh_keyword:
         trsh_keyword.append('opt=(cartesian)')
         couldnt_trsh = False
 
@@ -1971,7 +1976,8 @@ def trsh_keyword_nosymm(job_status, ess_trsh_methods, trsh_keyword, couldnt_trsh
     return ess_trsh_methods, trsh_keyword, couldnt_trsh
 
 
-def trsh_keyword_opt_maxcycles(job_status, ess_trsh_methods, trsh_keyword, couldnt_trsh) -> tuple[list, list, bool]:
+def trsh_keyword_opt_maxcycles(job_status, ess_trsh_methods, trsh_keyword, couldnt_trsh,
+                               job_type: str | None = None) -> tuple[list, list, bool]:
     """
     Check if the job requires change of opt(maxcycle=200)
     """
@@ -1999,10 +2005,16 @@ def trsh_keyword_opt_maxcycles(job_status, ess_trsh_methods, trsh_keyword, could
         if opt_list:
 
             filtered_methods = prioritize_opt_methods(opt_list)
+            if job_type in GAUSSIAN_CARTESIAN_JOB_TYPES and 'opt=(cartesian)' in trsh_keyword \
+                    and 'cartesian' not in filtered_methods:
+                filtered_methods.append('cartesian')
 
             new_opt_keyword = 'opt=(' + ','.join(filtered_methods) + ')'
 
-            trsh_keyword = [kw if not kw.startswith('opt') else new_opt_keyword for kw in trsh_keyword]
+            if any(kw.startswith('opt') for kw in trsh_keyword):
+                trsh_keyword = [kw if not kw.startswith('opt') else new_opt_keyword for kw in trsh_keyword]
+            elif job_type in GAUSSIAN_OPT_KEYWORD_JOB_TYPES:
+                trsh_keyword.append(new_opt_keyword)
     
     return ess_trsh_methods, trsh_keyword, couldnt_trsh
 
