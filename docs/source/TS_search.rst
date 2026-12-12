@@ -351,6 +351,17 @@ more expensive than the heuristic methods.
 
 Requires a configured ORCA installation and server access.
 
+The ``orca_neb_settings`` dictionary in ARC's settings controls the band. Besides ``interpolation``, ``nnodes``
+and ``preopt``, its ``keyword`` entry takes:
+
+* ``neb_type`` - the ORCA NEB keyword, ``'NEB-TS'`` by default (``'FAST-NEB-TS'`` is a cheaper alternative).
+* ``maxiter`` - the maximum number of NEB iterations, or ``None`` for ORCA's default.
+* ``reactive_endpoints`` - whether to rebuild the reactant and product into reactive conformers before the band is
+  interpolated, ``False`` by default. This applies to a single hydrogen migration: the donor's side of the molecule
+  is rotated so that the moving hydrogen faces the atom that receives it, and the product is aligned on the reactant
+  with the configuration of every stereocenter away from the reaction matched to the reactant's. A reaction searched for one channel (``ts_per_channel``) always gets reactive endpoints, built from
+  that channel's hydrogen. ARC writes what it changed to ``endpoints.json`` in the job folder.
+
 General workflow
 ----------------
 

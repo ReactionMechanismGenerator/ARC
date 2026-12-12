@@ -241,8 +241,6 @@ class OrcaNEBAdapter(OrcaAdapter):
         input_dict['interpolation'] = neb_settings.get('interpolation', 'IDPP')
         input_dict['nnodes'] = neb_settings.get('nnodes', 15)
         input_dict['preopt'] = neb_settings.get('preopt', 'true')
-        # FAST-NEB-TS loosens the band's tolerances and leaves the precision to the saddle-point optimization that
-        # follows, which is all a guess generator needs; MaxIter stops a band that does not converge.
         input_dict['neb_type'] = neb_settings.get('neb_type', 'NEB-TS')
         maxiter = neb_settings.get('maxiter')
         input_dict['maxiter'] = f'   MaxIter          {int(maxiter)}\n' if maxiter else ''
@@ -255,10 +253,7 @@ class OrcaNEBAdapter(OrcaAdapter):
         reactant_xyz = self.reactions[0].get_reactants_xyz(return_format=dict)
         product_xyz = self.reactions[0].get_products_xyz(return_format=dict) # This implicitly uses the atom map.
         if getattr(self.reactions[0], 'channel', None) or neb_settings.get('reactive_endpoints', False):
-            # A band strung between R and P also has to carry R -> R* and P* -> P, the conformational changes on
-            # either side of the chemistry, and for a channel the reactant conformer is not pre-organized for those
-            # torsions are where the band and the saddle optimization end up. Use R* and P* instead.
-            reactant_xyz, product_xyz, report = reactive_endpoints_xyz(reactant_xyz, product_xyz)
+            reactant_xyz, product_xyz, report = reactive_endpoints_xyz(self.reactions[0], reactant_xyz, product_xyz)
             with open(os.path.join(self.local_path, 'endpoints.json'), 'w') as f:
                 json.dump(report, f, indent=2)
             if report.get('applied'):
