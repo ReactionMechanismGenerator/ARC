@@ -6,6 +6,7 @@ https://www.faccts.de/docs/orca/6.1/manual/contents/structurereactivity/neb.html
 """
 
 import datetime
+import json
 import os
 from typing import TYPE_CHECKING
 
@@ -22,6 +23,7 @@ from arc.level import Level
 from arc.parser.parser import parse_geometry
 from arc.species import TSGuess
 from arc.species.converter import xyz_to_xyz_file_format
+from arc.job.adapters.ts.neb_endpoints import reactive_endpoints_xyz
 
 from arc.species import ARCSpecies
 
@@ -36,7 +38,7 @@ input_filenames, output_filenames, servers, submit_filenames, orca_neb_settings 
     settings.get('orca_neb_settings', {})
 
 input_template = """
-!${restricted}HF ${method} ${basis} NEB-TS
+!${restricted}HF ${method} ${basis} ${neb_type}
 %%maxcore ${memory}
 %%pal nprocs ${cpus} end
 
@@ -45,7 +47,7 @@ input_template = """
    NImages  ${nnodes}
    PrintLevel   3
    PreOpt           ${preopt}
-   NEB_END_XYZFILE "${abs_path}/product.xyz"
+${maxiter}   NEB_END_XYZFILE "${abs_path}/product.xyz"
 END
 
 * XYZFILE ${charge} ${multiplicity} ${abs_path}/reactant.xyz
@@ -239,6 +241,11 @@ class OrcaNEBAdapter(OrcaAdapter):
         input_dict['interpolation'] = neb_settings.get('interpolation', 'IDPP')
         input_dict['nnodes'] = neb_settings.get('nnodes', 15)
         input_dict['preopt'] = neb_settings.get('preopt', 'true')
+        # FAST-NEB-TS loosens the band's tolerances and leaves the precision to the saddle-point optimization that
+        # follows, which is all a guess generator needs; MaxIter stops a band that does not converge.
+        input_dict['neb_type'] = neb_settings.get('neb_type', 'NEB-TS')
+        maxiter = neb_settings.get('maxiter')
+        input_dict['maxiter'] = f'   MaxIter          {int(maxiter)}\n' if maxiter else ''
 
         # Write reactant.xyz and product.xyz
         atom_map = self.reactions[0].atom_map
@@ -247,6 +254,15 @@ class OrcaNEBAdapter(OrcaAdapter):
 
         reactant_xyz = self.reactions[0].get_reactants_xyz(return_format=dict)
         product_xyz = self.reactions[0].get_products_xyz(return_format=dict) # This implicitly uses the atom map.
+        if getattr(self.reactions[0], 'channel', None) or neb_settings.get('reactive_endpoints', False):
+            # A band strung between R and P also has to carry R -> R* and P* -> P, the conformational changes on
+            # either side of the chemistry, and for a channel the reactant conformer is not pre-organized for those
+            # torsions are where the band and the saddle optimization end up. Use R* and P* instead.
+            reactant_xyz, product_xyz, report = reactive_endpoints_xyz(reactant_xyz, product_xyz)
+            with open(os.path.join(self.local_path, 'endpoints.json'), 'w') as f:
+                json.dump(report, f, indent=2)
+            if report.get('applied'):
+                logger.info(f'NEB endpoints for {self.reactions[0].label}: {report}')
 
         with open(os.path.join(self.local_path, 'reactant.xyz'), 'w') as f:
             f.write(xyz_to_xyz_file_format(reactant_xyz))

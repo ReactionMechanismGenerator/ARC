@@ -149,6 +149,43 @@ class TestOrcaNEB(unittest.TestCase):
             self.assertIn('reactant.xyz', content)
             self.assertIn('product.xyz', content)
 
+    def test_task_1aa_a_channel_reaction_uses_reactive_endpoints(self):
+        """A reaction searched per channel gets reactive endpoints; the NEB options come from the settings."""
+        import json
+        from arc.mapping.channel_geometry_test import MAP_H12, P_XYZ, R_XYZ
+        from arc.species.converter import str_to_xyz
+        rxn = ARCReaction(r_species=[ARCSpecies(label='R', smiles='[CH2]C(C)CC', xyz=str_to_xyz(R_XYZ))],
+                          p_species=[ARCSpecies(label='P', smiles='CC(C)[CH]C', xyz=str_to_xyz(P_XYZ))])
+        rxn.atom_map = MAP_H12
+        rxn.channel = {'index': 1, 'n_channels': 2, 'degeneracy': 1, 'stereo_split': True, 'atom_map': MAP_H12}
+        with unittest.mock.patch('arc.job.adapters.ts.orca_neb.orca_neb_settings',
+                                 {'keyword': {'neb_type': 'FAST-NEB-TS', 'maxiter': 60}}):
+            job = OrcaNEBAdapter(project='test_orca_neb_channel',
+                                 job_type='tsg',
+                                 project_directory=self.project_directory,
+                                 reactions=[rxn],
+                                 level=self.level,
+                                 server='local')
+            job.write_input_file()
+        with open(os.path.join(job.local_path, 'input.in'), 'r') as f:
+            content = f.read()
+        self.assertIn('FAST-NEB-TS', content)
+        self.assertIn('MaxIter          60', content)
+        with open(os.path.join(job.local_path, 'endpoints.json'), 'r') as f:
+            report = json.load(f)
+        self.assertTrue(report['applied'])
+        self.assertEqual((report['hydrogen'], report['donor'], report['acceptor']), (12, 3, 0))
+
+    def test_task_1ab_a_reaction_without_a_channel_keeps_the_default_input(self):
+        """Without a channel or a setting asking for them, the endpoints and the NEB keywords are unchanged."""
+        self.job.write_input_file()
+        with open(os.path.join(self.job.local_path, 'input.in'), 'r') as f:
+            content = f.read()
+        self.assertIn(' NEB-TS', content)
+        self.assertNotIn('FAST-NEB-TS', content)
+        self.assertNotIn('MaxIter', content)
+        self.assertFalse(os.path.exists(os.path.join(self.job.local_path, 'endpoints.json')))
+
     def test_task_1b_a_remote_server_resolves_the_endpoint_files_on_the_server(self):
         """Orca reads reactant.xyz and product.xyz on the machine the job runs on."""
         job = OrcaNEBAdapter(project='test_orca_neb',
