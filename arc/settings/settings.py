@@ -308,6 +308,11 @@ orca_neb_settings = {'keyword': {
                         'interpolation': 'IDPP',
                         'nnodes': 15,
                         'preopt': 'true',
+                        'neb_type': 'NEB-TS',  # 'FAST-NEB-TS' leaves the precision to the TS optimization.
+                        'maxiter': None,  # The band's iteration limit; None keeps Orca's default.
+                        # Build reactive endpoints R*/P* (arc/job/adapters/ts/neb_endpoints.py) for every reaction,
+                        # not only for those searched per channel, which always use them.
+                        'reactive_endpoints': False,
                     },
                     'level': 'wb97xd/def2tzvp',
                     }
