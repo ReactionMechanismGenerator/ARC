@@ -24,6 +24,7 @@ from arc.job.pipe.pipe_state import (TaskState, TaskStateRecord, PipeRunState, T
 from arc.job.pipe.pipe_run import (PipeRun, build_rotor_scan_1d_tasks, local_cpu_budget,
                                    local_worker_limit, worker_cpu_cores)
 import arc.parser.parser as parser
+from arc.parser.parser_test import qchem_irc_truncations
 from arc.common import ARC_TESTING_PATH
 from arc.level import Level
 from arc.species import ARCSpecies
@@ -924,6 +925,40 @@ class TestIngestTsOpt(unittest.TestCase):
             self.assertIsNone(tsg.opt_xyz)
             self.assertIsNone(tsg.energy)
         self.assertEqual(sorted(tsg.index for tsg in self.ts_species.ts_guesses), [3, 7])
+
+
+class TestIngestIrc(unittest.TestCase):
+    """Test the ingestion of a completed pipe irc task."""
+
+    def setUp(self):
+        self.pipe_root = tempfile.mkdtemp(prefix='pipe_ingest_irc_')
+        self.addCleanup(shutil.rmtree, self.pipe_root, ignore_errors=True)
+        self.complete = os.path.join(ARC_TESTING_PATH, 'irc', 'QChem_rpath', 'irc_m1.out')
+
+    def ingest(self, log_path: str, task_id: str) -> dict:
+        """Run _ingest_irc() against an attempt directory whose result.json names ``log_path``."""
+        spec = _make_spec(task_id, label='TS_pipe', task_family='irc', engine='qchem')
+        state = TaskStateRecord(status=TaskState.COMPLETED.value, attempt_index=0)
+        attempt_dir = get_task_attempt_dir(self.pipe_root, task_id, state.attempt_index)
+        os.makedirs(attempt_dir, exist_ok=True)
+        with open(os.path.join(attempt_dir, 'result.json'), 'w') as f:
+            json.dump({'canonical_output_path': log_path}, f)
+        output = dict()
+        pipe_run_module._ingest_irc('run_0', self.pipe_root, spec, state, {'TS_pipe': None}, 'TS_pipe', output)
+        return output
+
+    def test_a_complete_qchem_irc_output_is_ingested(self):
+        """Test that the output of a Q-Chem IRC job, which has no OPTIMIZATION CONVERGED line, is ingested."""
+        self.assertEqual(self.ingest(self.complete, 't_irc_complete')['TS_pipe']['paths']['irc'], [self.complete])
+
+    def test_a_truncated_qchem_irc_output_is_not_ingested(self):
+        """Test that a Q-Chem IRC output that ends after its first job, or in its second, is not ingested."""
+        for name, cut in qchem_irc_truncations(self.complete).items():
+            with self.subTest(name=name):
+                path = os.path.join(self.pipe_root, f'{name.replace(" ", "_")}.out')
+                with open(path, 'w') as f:
+                    f.write(''.join(cut))
+                self.assertEqual(self.ingest(path, f't_irc_{name.replace(" ", "_")}'), dict())
 
 
 class TestBuildRotorScan1dTasks(unittest.TestCase):

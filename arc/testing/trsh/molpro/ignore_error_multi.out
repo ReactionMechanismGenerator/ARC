@@ -1,0 +1,11 @@
+
+ Working directory              : /scratch/molpro/job/
+ Global scratch directory       : /scratch/molpro/job/
+ Wavefunction directory         : /home/user/wfu/
+
+ PROGRAM * MULTI (Direct Multiconfiguration SCF)       Authors: P.J. Knowles, H.-J. Werner (1984)     S.T. Elbert (1988)
+
+ ITER. MIC  NCI  NEG     ENERGY(VAR)     ENERGY(PROJ)   ENERGY CHANGE     GRAD(0)  GRAD(ORB)   GRAD(CI)     STEP       TIME
+
+ ? Error
+ This error exit can be avoided using the IGNORE_ERROR option on the ORBITAL directive.

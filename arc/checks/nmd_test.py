@@ -772,7 +772,7 @@ class TestNMD(unittest.TestCase):
 
     def test_analyze_ts_normal_mode_displacement_skips_an_unsupported_ess(self):
         """Test that an ESS ARC cannot parse normal mode displacements from is skipped rather than raising."""
-        for file_name in ['CH2O_freq_molpro.out', 'C2H6_freq_QChem.out', 'CH2O_freq_terachem.dat']:
+        for file_name in ['CH2O_freq_molpro.out', 'CH2O_freq_terachem.dat']:
             log_file_path = os.path.join(ARC_TESTING_PATH, 'freq', file_name)
             self.assertEqual(parse_normal_mode_displacement(log_file_path=log_file_path), (None, None))
             self.generic_job.local_path_to_output_file = log_file_path

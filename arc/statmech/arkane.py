@@ -9,6 +9,7 @@ import shutil
 from abc import ABC
 from typing import TYPE_CHECKING
 
+import numpy as np
 from mako.template import Template
 
 import arc.plotter as plotter
@@ -17,6 +18,8 @@ from arc.common import ARC_PATH, get_logger, is_str_float, read_yaml_file
 from arc.exceptions import AtomTypeError, InputError
 from arc.imports import incore_commands, settings
 from arc.molecule.molecule import Molecule
+from arc.parser.adapters.qchem import QCHEM_HESSIAN_COLUMNS, QChemParser
+from arc.parser.parser import determine_ess, parse_1d_scan_energies
 from arc.job.env_run import rmg_env_command
 from arc.job.local import execute_command
 from arc.statmech.adapter import StatmechAdapter
@@ -133,7 +136,7 @@ frequencies = Log('${freq_path}')
 rotors = [
 % for rotor in rotors:
     HinderedRotor(
-        scanLog=Log('${rotor['scan_path']}'),
+        scanLog=${rotor['scan_log']},
         pivots = ${rotor['pivots']},
         top = ${rotor['top']},
         symmetry = ${rotor['symmetry']},
@@ -489,13 +492,21 @@ class ArkaneAdapter(StatmechAdapter, ABC):
         species.arkane_file = file_path
         if os.path.isfile(file_path):
             os.remove(file_path)
-        rotors = [rotor for rotor in species.rotors_dict.values() if rotor['success']] if species.rotors_dict else list()
+        rotors = [dict(rotor, scan_log=get_arkane_scan_log(species=species,
+                                                          rotor_index=rotor_index,
+                                                          rotor=rotor,
+                                                          directory=species_dir))
+                  for rotor_index, rotor in species.rotors_dict.items() if rotor['success']] \
+            if species.rotors_dict else list()
         use_rotors = not skip_rotors and bool(rotors)
+        freq_path = self.output_dict[species.label]['paths']['freq'] or self.output_dict[species.label]['paths']['sp']
+        if use_rotors:
+            freq_path = get_arkane_freq_log(path=freq_path, label=species.label, directory=species_dir)
         content = Template(species_input_template).render(
             linear=species.is_linear,
             spin_multiplicity=species.multiplicity,
             sp_path=self.output_dict[species.label]['paths']['composite'] or self.output_dict[species.label]['paths']['sp'],
-            freq_path=self.output_dict[species.label]['paths']['freq'] or self.output_dict[species.label]['paths']['sp'],
+            freq_path=freq_path,
             use_hindered_rotors=use_rotors,
             rotors=rotors,
             external_symmetry=None if 'external_symmetry' in species.statmech_derived else species.external_symmetry,
@@ -632,6 +643,96 @@ class ArkaneAdapter(StatmechAdapter, ABC):
         note = f'{DISCARDED_KINETICS_NOTE} near-zero vibrational frequencies ({detail}).'
         rxn.long_kinetic_description = f'{rxn.long_kinetic_description}\n{note}' \
             if rxn.long_kinetic_description else note
+
+
+QCHEM_HESSIAN_TITLE = 'Hessian of the SCF Energy'
+
+
+def get_arkane_freq_log(path: str,
+                        label: str,
+                        directory: str,
+                        ) -> str:
+    """
+    Get the log that Arkane reads the geometry and the force constants of a species with hindered rotors from.
+
+    Arkane reads the Cartesian Hessian of a Q-Chem log from the block below ``Hessian of the SCF Energy`` (or
+    ``Final Hessian.``), which Q-Chem 6.1 does not print. For a Q-Chem log without such a block, whose Hessian ARC
+    parses, return the path of a copy in ``directory`` with that block appended in the layout of Q-Chem 5, six
+    columns per page, in hartree/bohr^2 to seven decimals. The block is written only if the geometry of the Hessian
+    is the last orientation of the log, the one Arkane reads the geometry from. For any other log, return ``path``.
+
+    Args:
+        path (str): The path to the frequency log.
+        label (str): The species label.
+        directory (str): The directory to write the copy in.
+
+    Returns:
+        str: The path to the log for Arkane.
+    """
+    if not path or not os.path.isfile(path) or determine_ess(log_file_path=path, raise_error=False) != 'qchem':
+        return path
+    with open(path, 'r', encoding='utf-8', errors='replace') as f:
+        content = f.read()
+    if QCHEM_HESSIAN_TITLE in content or 'Final Hessian.' in content:
+        return path
+    parser = QChemParser(path)
+    triangle = parser.parse_cartesian_hessian_lower_triangle()
+    hessian_xyz = parser.parse_cartesian_hessian_geometry()[0]
+    if triangle is None or hessian_xyz != parser.parse_geometry():
+        logger.warning(f'The Q-Chem frequency log {path} of {label} holds no Cartesian Hessian in the frame of its '
+                       f'geometry, so Arkane cannot project out the internal rotors of {label}. Run the frequency job '
+                       f'with VIBMAN_PRINT 4.')
+        return path
+    dimension = 3 * len(hessian_xyz['symbols'])
+    hessian = np.zeros((dimension, dimension))
+    index = 0
+    for i in range(dimension):
+        for j in range(i + 1):
+            hessian[i, j] = hessian[j, i] = triangle[index]
+            index += 1
+    block = [f' {QCHEM_HESSIAN_TITLE}']
+    for first in range(0, dimension, QCHEM_HESSIAN_COLUMNS):
+        columns = range(first, min(first + QCHEM_HESSIAN_COLUMNS, dimension))
+        block.append(''.join(f'{column + 1:>12d}' for column in columns))
+        for row in range(dimension):
+            block.append(f'{row + 1:>5d}' + ''.join(f'{hessian[row, column]:>12.7f}' for column in columns))
+    copy_path = os.path.join(directory, f'{label}_freq_hessian.out')
+    with open(copy_path, 'w', encoding='utf-8') as f:
+        f.write(content.rstrip('\n') + '\n\n' + '\n'.join(block) + '\n')
+    return copy_path
+
+
+def get_arkane_scan_log(species,
+                        rotor_index: int,
+                        rotor: dict,
+                        directory: str,
+                        ) -> str:
+    """
+    Get the Arkane input expression that points a hindered rotor at its scan.
+
+    For a Q-Chem scan, write the scan that ARC parses from it, which starts at the grid point nearest to the optimized
+    conformer and ends at a copy of that point, as a ``ScanLog`` text file in ``directory``, and return the expression
+    for that file. For any other scan log, return the expression for the log itself.
+
+    Args:
+        species (ARCSpecies): The species the rotor belongs to.
+        rotor_index (int): The index of the rotor in ``species.rotors_dict``.
+        rotor (dict): The rotor dictionary.
+        directory (str): The directory to write the ``ScanLog`` file in.
+
+    Returns:
+        str: ``Log('<scan log>')``, or ``ScanLog('<scan file>')`` for a Q-Chem scan.
+    """
+    scan_path = rotor['scan_path']
+    if os.path.isfile(scan_path) and determine_ess(log_file_path=scan_path, raise_error=False) == 'qchem':
+        energies, angles = parse_1d_scan_energies(log_file_path=scan_path)
+        if energies is not None and angles is not None and len(energies):
+            scan_file = os.path.join(directory, f'{species.label}_rotor_{rotor_index}_scan.txt')
+            plotter.save_rotor_text_file(angles=angles, energies=energies, path=scan_file)
+            return f"ScanLog('{scan_file}')"
+        logger.warning(f'Could not parse the Q-Chem scan {scan_path} of rotor {rotor_index} of {species.label}, '
+                       f'giving Arkane the raw log, which starts at the first grid point.')
+    return f"Log('{scan_path}')"
 
 
 def run_arkane(statmech_dir: str) -> bool:

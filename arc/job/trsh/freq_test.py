@@ -73,8 +73,7 @@ class TestTrsh(unittest.TestCase):
 
     def test_trsh_negative_freq_for_an_ess_without_normal_mode_displacements(self):
         """Test that an ESS output file reporting no normal mode displacements is reported, not indexed."""
-        for file_name in ['orca6_example.out', 'CH2O_freq_molpro.out', 'C2H6_freq_QChem.out',
-                          'CH2O_freq_terachem.dat']:
+        for file_name in ['orca6_example.out', 'CH2O_freq_molpro.out', 'CH2O_freq_terachem.dat']:
             log_file = os.path.join(ARC_TESTING_PATH, 'freq', file_name)
             self.assertEqual(parse_normal_mode_displacement(log_file_path=log_file), (None, None))
             current_neg_freqs_trshed, conformers, output_errors, output_warnings = \
@@ -83,6 +82,17 @@ class TestTrsh(unittest.TestCase):
             self.assertEqual(conformers, list())
             self.assertEqual(output_errors, list())
             self.assertEqual(output_warnings, list())
+
+    def test_trsh_negative_freq_for_a_qchem_species_with_two_negative_frequencies(self):
+        """Test that the normal modes of a Q-Chem output perturb the geometry along its largest negative frequency"""
+        log_file = os.path.join(ARC_TESTING_PATH, 'normal_mode', 'QChem_freq', 'output.out')
+        current_neg_freqs_trshed, conformers, output_errors, output_warnings = \
+            trsh.trsh_negative_freq(label='R1', log_file=log_file)
+        self.assertEqual(current_neg_freqs_trshed, [-130.72])
+        self.assertEqual(len(conformers), 2)
+        self.assertEqual(len(conformers[0]['symbols']), 20)
+        self.assertEqual(output_errors, list())
+        self.assertEqual(output_warnings, list())
 
 
 if __name__ == "__main__":

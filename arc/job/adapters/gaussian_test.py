@@ -5,6 +5,7 @@
 This module contains unit tests of the arc.job.adapters.gaussian module
 """
 
+import copy
 import logging
 import math
 import os
@@ -17,8 +18,11 @@ from arc.job.adapters.gaussian import (STABILITY_KEYWORD,
                                        GaussianAdapter,
                                        get_memory_headroom_fraction,
                                        needs_broken_symmetry_guess,
-                                       replace_quadratic_scf_with_use_l506,
-                                       set_cc_maxcyc)
+                                       set_cc_maxcyc,
+                                       split_quadratic_scf_options,
+                                       upgrade_legacy_gaussian_trsh_args)
+from arc.common import read_yaml_file, save_yaml_file
+from arc.job.factory import job_factory
 from arc.level import Level
 from arc.settings.settings import input_filenames, output_filenames, servers, submit_filenames
 from arc.species import ARCSpecies
@@ -204,7 +208,7 @@ class TestGaussianAdapter(unittest.TestCase):
                                                                        num_heavy_atoms, cpu_cores, ess_trsh_methods)
         args = {'keyword': {}, 'block': {}}
         if trsh_keyword:
-            args['trsh'] = {'trsh': trsh_keyword}
+            args['trsh'] = trsh_keyword
         spc_11 = ARCSpecies(label='ethanol', xyz=["""C	1.1658210	-0.4043550	0.0000000
                                                     C	0.0000000	0.5518050	0.0000000
                                                     O	-1.1894600	-0.2141940	0.0000000
@@ -236,7 +240,7 @@ class TestGaussianAdapter(unittest.TestCase):
                                                                        num_heavy_atoms, cpu_cores, ess_trsh_methods)
         args = {'keyword': {}, 'block': {}}
         if trsh_keyword:
-            args['trsh'] = {'trsh': trsh_keyword}
+            args['trsh'] = trsh_keyword
         cls.job_12 = GaussianAdapter(execution_type='local',
                                           job_type='optfreq',
                                           level=Level(method='wb97xd'),
@@ -258,7 +262,7 @@ class TestGaussianAdapter(unittest.TestCase):
                                                                        num_heavy_atoms, cpu_cores, ess_trsh_methods)
         args = {'keyword': {}, 'block': {}}
         if trsh_keyword:
-            args['trsh'] = {'trsh': trsh_keyword}
+            args['trsh'] = trsh_keyword
         cls.job_13 = GaussianAdapter(execution_type='local',
                                           job_type='optfreq',
                                           level=Level(method='wb97xd'),
@@ -280,7 +284,7 @@ class TestGaussianAdapter(unittest.TestCase):
                                                                        num_heavy_atoms, cpu_cores, ess_trsh_methods)
         args = {'keyword': {}, 'block': {}}
         if trsh_keyword:
-            args['trsh'] = {'trsh': trsh_keyword}
+            args['trsh'] = trsh_keyword
         cls.job_14 = GaussianAdapter(execution_type='local',
                                           job_type='optfreq',
                                           level=Level(method='wb97xd'),
@@ -303,7 +307,7 @@ class TestGaussianAdapter(unittest.TestCase):
                                                                             num_heavy_atoms, cpu_cores, ess_trsh_methods)
         args = {'keyword': {}, 'block': {}}
         if trsh_keyword:
-            args['trsh'] = {'trsh': trsh_keyword}
+            args['trsh'] = trsh_keyword
         cls.job_15 = GaussianAdapter(execution_type='local',
                                             job_type='opt',
                                             level=Level(method='wb97xd'),
@@ -325,7 +329,7 @@ class TestGaussianAdapter(unittest.TestCase):
                                                                        num_heavy_atoms, cpu_cores, ess_trsh_methods)
         args = {'keyword': {}, 'block': {}}
         if trsh_keyword:
-            args['trsh'] = {'trsh': trsh_keyword}
+            args['trsh'] = trsh_keyword
         cls.job_16 = GaussianAdapter(execution_type='local',
                                           job_type='opt',
                                           level=Level(method='wb97xd'),
@@ -348,7 +352,7 @@ class TestGaussianAdapter(unittest.TestCase):
                                                                           num_heavy_atoms, cpu_cores, ess_trsh_methods)
         args = {'keyword': {}, 'block': {}}
         if trsh_keyword:
-            args['trsh'] = {'trsh': trsh_keyword}
+            args['trsh'] = trsh_keyword
         cls.job_17 = GaussianAdapter(execution_type='local',
                                             job_type='opt',
                                             level=Level(method='wb97xd'),
@@ -370,7 +374,7 @@ class TestGaussianAdapter(unittest.TestCase):
                                                                             num_heavy_atoms, cpu_cores, ess_trsh_methods)
         args = {'keyword': {}, 'block': {}}
         if trsh_keyword:
-            args['trsh'] = {'trsh': trsh_keyword}
+            args['trsh'] = trsh_keyword
         cls.job_18 = GaussianAdapter(execution_type='local',
                                             job_type='opt',
                                             level=Level(method='wb97xd'),
@@ -392,7 +396,7 @@ class TestGaussianAdapter(unittest.TestCase):
                                                                             num_heavy_atoms, cpu_cores, ess_trsh_methods)
         args = {'keyword': {}, 'block': {}}
         if trsh_keyword:
-            args['trsh'] = {'trsh': trsh_keyword}
+            args['trsh'] = trsh_keyword
         cls.job_19 = GaussianAdapter(execution_type='local',
                                             job_type='opt',
                                             level=Level(method='wb97xd'),
@@ -414,7 +418,7 @@ class TestGaussianAdapter(unittest.TestCase):
                                                                             num_heavy_atoms, cpu_cores, ess_trsh_methods)
         args = {'keyword': {}, 'block': {}}
         if trsh_keyword:
-            args['trsh'] = {'trsh': trsh_keyword}
+            args['trsh'] = trsh_keyword
         cls.job_20 = GaussianAdapter(execution_type='local',
                                             job_type='opt',
                                             level=Level(method='wb97xd'),
@@ -436,7 +440,7 @@ class TestGaussianAdapter(unittest.TestCase):
                                                                             num_heavy_atoms, cpu_cores, ess_trsh_methods)
         args = {'keyword': {}, 'block': {}}
         if trsh_keyword:
-            args['trsh'] = {'trsh': trsh_keyword}
+            args['trsh'] = trsh_keyword
         cls.job_21 = GaussianAdapter(execution_type='local',
                                             job_type='opt',
                                             level=Level(method='wb97xd'),
@@ -459,7 +463,7 @@ class TestGaussianAdapter(unittest.TestCase):
                                                                             num_heavy_atoms, cpu_cores, ess_trsh_methods)
         args = {'keyword': {}, 'block': {}}
         if trsh_keyword:
-            args['trsh'] = {'trsh': trsh_keyword}
+            args['trsh'] = trsh_keyword
         cls.job_22 = GaussianAdapter(execution_type='local',
                                             job_type='opt',
                                             level=Level(method='wb97xd'),
@@ -481,7 +485,7 @@ class TestGaussianAdapter(unittest.TestCase):
                                                                             num_heavy_atoms, cpu_cores, ess_trsh_methods)
         args = {'keyword': {}, 'block': {}}
         if trsh_keyword:
-            args['trsh'] = {'trsh': trsh_keyword}
+            args['trsh'] = trsh_keyword
         cls.job_23 = GaussianAdapter(execution_type='local',
                                             job_type='opt',
                                             level=Level(method='wb97xd'),
@@ -504,7 +508,7 @@ class TestGaussianAdapter(unittest.TestCase):
             
         args = {'keyword': {}, 'block': {}}
         if trsh_keyword:
-            args['trsh'] = {'trsh': trsh_keyword}
+            args['trsh'] = trsh_keyword
         cls.job_24 = GaussianAdapter(execution_type='local',
                                             job_type='opt',
                                             level=Level(method='wb97xd'),
@@ -869,7 +873,7 @@ H       0.04768200    1.19305700   -0.88359100
 %mem=14193mb
 %NProcShared=8
 
-#P opt=(calcfc,maxcycle=100,maxstep=5,tight)  wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)      nosymm scf=(direct,tight,xqc)
+#P opt=(calcfc,maxcycle=100,maxstep=5,tight)  wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)   nosymm scf=(direct,tight,xqc)
 
 ethanol
 
@@ -895,7 +899,7 @@ H       0.04768200    1.19305700   -0.88359100
 %mem=14193mb
 %NProcShared=8
 
-#P opt=(calcfc,maxcycle=100,maxstep=5,tight)  wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)      nosymm scf=(CDIIS,NDamp=30,direct,tight,xqc)
+#P opt=(calcfc,maxcycle=100,maxstep=5,tight)  wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)   nosymm scf=(CDIIS,NDamp=30,direct,tight,xqc)
 
 ethanol
 
@@ -921,7 +925,7 @@ H       0.04768200    1.19305700   -0.88359100
 %mem=14193mb
 %NProcShared=8
 
-#P opt=(calcfc,maxcycle=100,maxstep=5,tight)  wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)      nosymm scf=(Damp,NDamp=30,NoDIIS,direct,tight,xqc)
+#P opt=(calcfc,maxcycle=100,maxstep=5,tight)  wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)   nosymm scf=(Damp,NDamp=30,NoDIIS,direct,tight,xqc)
 
 ethanol
 
@@ -947,7 +951,7 @@ H       0.04768200    1.19305700   -0.88359100
 %mem=14193mb
 %NProcShared=8
 
-#P opt=(calcfc,cartesian,maxcycle=100,maxstep=5,tight)  wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)       nosymm scf=(Damp,NDamp=30,NoDIIS,direct,tight,xqc)
+#P opt=(calcfc,cartesian,maxcycle=100,maxstep=5,tight)  wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)   nosymm scf=(Damp,NDamp=30,NoDIIS,direct,tight,xqc)
 
 ethanol
 
@@ -974,7 +978,7 @@ H       0.04768200    1.19305700   -0.88359100
 %mem=14193mb
 %NProcShared=8
 
-#P opt=(calcfc,cartesian,maxcycle=100,maxstep=5,tight) guess=INDO wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)        nosymm scf=(Damp,NDamp=30,NoDIIS,direct,tight,xqc)
+#P opt=(calcfc,cartesian,maxcycle=100,maxstep=5,tight) guess=INDO wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)   nosymm scf=(Damp,NDamp=30,NoDIIS,direct,tight,xqc)
 
 ethanol
 
@@ -1001,7 +1005,7 @@ H       0.04768200    1.19305700   -0.88359100
 %mem=14193mb
 %NProcShared=8
 
-#P opt=(calcfc,maxcycle=200,maxstep=5,tight)  wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)       scf=(direct,tight,xqc)
+#P opt=(calcfc,maxcycle=200,maxstep=5,tight)  wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)    scf=(direct,tight,xqc)
 
 ethanol
 
@@ -1053,7 +1057,7 @@ H       0.04768200    1.19305700   -0.88359100
 %mem=14193mb
 %NProcShared=8
 
-#P opt=(calcfc,maxcycle=100,maxstep=5,tight) guess=INDO wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)       nosymm scf=(CDIIS,Fermi,NDamp=30,NoVarAcc,Noincfock,direct,tight,xqc)
+#P opt=(calcfc,maxcycle=100,maxstep=5,tight) guess=INDO wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)   nosymm scf=(CDIIS,Fermi,NDamp=30,NoVarAcc,Noincfock,direct,tight,xqc)
 
 ethanol
 
@@ -1079,7 +1083,7 @@ H       0.04768200    1.19305700   -0.88359100
 %mem=14193mb
 %NProcShared=8
 
-#P opt=(calcfc,maxcycle=100,maxstep=5,tight) guess=INDO wb97xd  integral=(grid=300590, Acc2E=14) IOp(2/9=2000)       scf=(Damp,NDamp=30,NoDIIS,NoVarAcc,direct,tight,xqc)
+#P opt=(calcfc,maxcycle=100,maxstep=5,tight) guess=INDO wb97xd  integral=(grid=300590, Acc2E=14) IOp(2/9=2000)    scf=(Damp,NDamp=30,NoDIIS,NoVarAcc,direct,tight,xqc)
 
 ethanol
 
@@ -1106,7 +1110,7 @@ H       0.04768200    1.19305700   -0.88359100
 %mem=14193mb
 %NProcShared=8
 
-#P opt=(calcfc,maxcycle=100,maxstep=5,tight) guess=INDO wb97xd  integral=(grid=300590, Acc2E=14) IOp(2/9=2000)       scf=(Damp,NDamp=30,NoDIIS,NoVarAcc,direct,tight,xqc)
+#P opt=(calcfc,maxcycle=100,maxstep=5,tight) guess=INDO wb97xd  integral=(grid=300590, Acc2E=14) IOp(2/9=2000)    scf=(Damp,NDamp=30,NoDIIS,NoVarAcc,direct,tight,xqc)
 
 ethanol
 
@@ -1133,7 +1137,7 @@ H       0.04768200    1.19305700   -0.88359100
 %mem=14193mb
 %NProcShared=8
 
-#P opt=(calcfc,maxcycle=200,maxstep=5,tight)  wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)      scf=(direct,tight)
+#P opt=(calcfc,maxcycle=200,maxstep=5,tight)  wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)    scf=(direct,tight)
 
 ethanol
 
@@ -1160,7 +1164,7 @@ H       0.04768200    1.19305700   -0.88359100
 %mem=14193mb
 %NProcShared=8
 
-#P opt=(maxcycle=200,maxstep=5,recalcfc=5,tight)  wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)      scf=(direct,tight)
+#P opt=(maxcycle=200,maxstep=5,recalcfc=5,tight)  wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)    scf=(direct,tight)
 
 ethanol
 
@@ -1187,7 +1191,7 @@ H       0.04768200    1.19305700   -0.88359100
 %mem=14193mb
 %NProcShared=8
 
-#P opt=(calcall,maxcycle=200,maxstep=5,tight)  wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)      scf=(direct,tight)
+#P opt=(calcall,maxcycle=200,maxstep=5,tight)  wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)    scf=(direct,tight)
 
 ethanol
 
@@ -1610,7 +1614,8 @@ class TestGaussianAdapterOptLadder(unittest.TestCase):
         self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
         job = GaussianAdapter(execution_type='incore', job_type='composite', level=Level(method=method),
                               project='test', project_directory=project_directory, species=[species],
-                              testing=True, args={'trsh': {'trsh': remedies}}, ess_trsh_methods=ess_trsh_methods)
+                              testing=True, args={'trsh': remedies if isinstance(remedies, dict) else {'trsh': remedies}},
+                              ess_trsh_methods=ess_trsh_methods)
         job.write_input_file()
         with open(os.path.join(job.local_path, input_filenames[job.job_adapter]), 'r') as f:
             return next(line for line in f if line.startswith('#')).lower()
@@ -1661,6 +1666,13 @@ class TestGaussianAdapterOptLadder(unittest.TestCase):
             for spc in (water, hydroxyl):
                 self.assertNotIn('l506', self.render_ro_route('rocbs-qb3', spc, remedies))
 
+    def test_a_legacy_use_l506_keyword_is_not_added_twice(self):
+        """A route text that already carries use=L506 keeps one use=L506 when its qc option is removed."""
+        hydroxyl = ARCSpecies(label='OH', xyz=['O 0.0 0.0 0.0\nH 0.0 0.0 0.97'], multiplicity=2)
+        route = self.render_ro_route('rocbs-qb3', hydroxyl, ['scf=(qc)', 'use=L506'])
+        self.assertEqual(route.count('use=l506'), 1)
+        self.assertNotIn('qc', route)
+
     def test_a_quadratic_scf_remedy_is_decided_per_species_in_a_multi_species_ro_input(self):
         """
         In a multi-species input of an RO method, a ``qc`` remedy is rendered as ``use=L506`` for the open-shell
@@ -1675,6 +1687,32 @@ class TestGaussianAdapterOptLadder(unittest.TestCase):
         job = GaussianAdapter(execution_type='incore', job_type='composite', level=Level(method='rocbs-qb3'),
                               project='test', project_directory=project_directory, species=species,
                               testing=True, run_multi_species=True, args={'trsh': {'trsh': ['scf=(qc)']}})
+        job.write_input_file()
+        with open(os.path.join(job.local_path, input_filenames[job.job_adapter]), 'r') as f:
+            routes = [line.lower() for line in f if line.startswith('#')]
+        self.assertEqual(len(routes), 2)
+        self.assertIn('use=l506', routes[0])
+        self.assertNotIn('qc', routes[0])
+        self.assertNotIn('l506', routes[1])
+        self.assertIn('scf=(qc)', routes[1])
+        self.assertNotIn('xqc', routes[1])
+
+    def test_a_structured_quadratic_scf_remedy_is_decided_per_species_in_a_multi_species_ro_input(self):
+        """
+        Structured remedies with the quadratic SCF rung give ``use=L506`` for the open-shell species of a
+        multi-species RO input, and the closed-shell species keeps ``qc``.
+        """
+        project_directory = tempfile.mkdtemp(prefix='test_GaussianAdapterROStructured_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        species = [ARCSpecies(label='OH', xyz=['O 0.0 0.0 0.0\nH 0.0 0.0 0.97'], multiplicity=2),
+                   ARCSpecies(label='H2O', xyz=['O 0.0 0.0 0.12\nH 0.0 0.76 -0.48\nH 0.0 -0.76 -0.48'])]
+        for spc in species:
+            spc.multi_species = 'pair'
+        remedies = trsh.GaussianRemedies(scf=('qc',))
+        job = GaussianAdapter(execution_type='incore', job_type='composite', level=Level(method='rocbs-qb3'),
+                              project='test', project_directory=project_directory, species=species,
+                              testing=True, run_multi_species=True,
+                              args={'trsh': {trsh.REMEDIES_KEY: remedies.as_dict()}})
         job.write_input_file()
         with open(os.path.join(job.local_path, input_filenames[job.job_adapter]), 'r') as f:
             routes = [line.lower() for line in f if line.startswith('#')]
@@ -1711,20 +1749,14 @@ class TestGaussianAdapterOptLadder(unittest.TestCase):
             self.assertIn('ndamp=30', route)
             self.assertIn(option, route)
 
-    def test_replace_quadratic_scf_with_use_l506(self):
-        """The quadratic SCF options are removed from every scf group, the other options stay, and no group is empty."""
-        self.assertEqual(replace_quadratic_scf_with_use_l506('scf=(qc)'), 'use=L506')
-        self.assertEqual(replace_quadratic_scf_with_use_l506('scf=(xqc,NDamp=30) int=grid=300590'),
-                         'scf=(NDamp=30) int=grid=300590 use=L506')
-        self.assertEqual(replace_quadratic_scf_with_use_l506('scf=qc'), 'use=L506')
-        self.assertEqual(replace_quadratic_scf_with_use_l506('scf=(NDamp=30)'), 'scf=(NDamp=30)')
-        self.assertEqual(replace_quadratic_scf_with_use_l506('scf=(qc) use=L506'), 'use=L506')
-        self.assertEqual(replace_quadratic_scf_with_use_l506(''), '')
-        self.assertEqual(replace_quadratic_scf_with_use_l506('SCF=QC'), 'use=L506')
-        self.assertEqual(replace_quadratic_scf_with_use_l506('SCF=(XQC,NDamp=30)'), 'scf=(NDamp=30) use=L506')
-        self.assertEqual(replace_quadratic_scf_with_use_l506('scf=(qc,)'), 'use=L506')
-        self.assertEqual(replace_quadratic_scf_with_use_l506('scf=(qc, NDamp=30) scf=(tight)'),
-                         'scf=(NDamp=30) scf=(tight) use=L506')
+    def test_split_quadratic_scf_options(self):
+        """The quadratic options are removed in any letter case, the others stay in order, and removal is reported."""
+        self.assertEqual(split_quadratic_scf_options(['qc']), ([], True))
+        self.assertEqual(split_quadratic_scf_options(['xqc', 'NDamp=30']), (['NDamp=30'], True))
+        self.assertEqual(split_quadratic_scf_options(['NDamp=30']), (['NDamp=30'], False))
+        self.assertEqual(split_quadratic_scf_options([]), ([], False))
+        self.assertEqual(split_quadratic_scf_options(['QC']), ([], True))
+        self.assertEqual(split_quadratic_scf_options(['XQC', 'NDamp=30', 'qc']), (['NDamp=30'], True))
 
     def test_no_tight_drops_the_tight_criterion_from_a_fine_opt(self):
         """A recorded no_tight removes tight from the opt keywords of a fine optimization and keeps the rest."""
@@ -2270,6 +2302,281 @@ class TestGaussianAdapterAnalyticHessianGate(unittest.TestCase):
         self.assertEqual(self.opt_options(route), ['recalcfc=5'])
         self.assertFalse(any('Dropped the Hessian options' in message or 'no analytic Hessian' in message
                              for message in logs.output))
+
+
+class TestGaussianAdapterStructuredRemedies(unittest.TestCase):
+    """
+    Contains unit tests of the structured remedies a Gaussian job takes from ``args['trsh']`` (self-contained).
+    """
+
+    WATER = ['O 0.0 0.0 0.12\nH 0.0 0.76 -0.48\nH 0.0 -0.76 -0.48']
+
+    def make_job(self, trsh_args, job_type='opt', method='wb97xd', fine=False, ess_trsh_methods=None,
+                 multiplicity=1, xyz=None, is_ts=False, **kwargs):
+        """Make a job of one species with the given ``args['trsh']``."""
+        project_directory = tempfile.mkdtemp(prefix='test_GaussianAdapterStructured_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        args = {'trsh': trsh_args} if trsh_args is not None else None
+        return GaussianAdapter(execution_type='incore', job_type=job_type,
+                               level=Level(method=method, basis='def2tzvp' if method != 'rocbs-qb3' else ''),
+                               project='test', project_directory=project_directory,
+                               species=[ARCSpecies(label='spc1', xyz=xyz or self.WATER, multiplicity=multiplicity,
+                                                   is_ts=is_ts)],
+                               testing=True, fine=fine, ess_trsh_methods=ess_trsh_methods, args=args, **kwargs)
+
+    @staticmethod
+    def read_route(job):
+        """Write the input file of a job and return its route line."""
+        job.write_input_file()
+        with open(os.path.join(job.local_path, input_filenames[job.job_adapter]), 'r') as f:
+            return next(line for line in f if line.startswith('#'))
+
+    def render(self, trsh_args, **kwargs):
+        """Render the route of a job with the given ``args['trsh']``."""
+        return self.read_route(self.make_job(trsh_args, **kwargs))
+
+    def test_structured_and_legacy_remedies_render_the_same_route(self):
+        """Remedies given as a dictionary and as the route text they stand for give the same route."""
+        pairs = [
+            ({'trsh': ['opt=(cartesian)', 'int=(Acc2E=14)', 'nosymm']},
+             trsh.GaussianRemedies(opt=('cartesian',), two_electron_accuracy=14, nosymm=True)),
+            ({'trsh': ['scf=(qc)', 'nosymm']}, trsh.GaussianRemedies(scf=('qc',), nosymm=True)),
+            ({'trsh': ['scf=(CDIIS,NDamp=30)', 'guess=INDO']},
+             trsh.GaussianRemedies(scf=('CDIIS', 'NDamp=30'), guess='INDO')),
+            ({'trsh': ['opt=(maxcycle=200,recalcfc=5)', 'int=(Acc2E=14)']},
+             trsh.GaussianRemedies(opt=('maxcycle=200', 'recalcfc=5'), opt_max_cycles=200, two_electron_accuracy=14)),
+        ]
+        for fine in (False, True):
+            for legacy, remedies in pairs:
+                structured = {trsh.REMEDIES_KEY: remedies.as_dict()}
+                self.assertEqual(self.render(legacy, fine=fine), self.render(structured, fine=fine), str(legacy))
+
+    def test_every_remedy_field_is_rendered(self):
+        """Each field of the remedies shows up in the route, and the groups are merged into one keyword each."""
+        remedies = trsh.GaussianRemedies(opt=('maxcycle=200', 'recalcfc=5'), opt_max_cycles=200, scf=('CDIIS', 'NDamp=30'),
+                                         two_electron_accuracy=14, nosymm=True, guess='INDO')
+        route = self.render({trsh.REMEDIES_KEY: remedies.as_dict()}, is_ts=True)
+        self.assertEqual(len(re.findall(r'\bopt=', route)), 1)
+        self.assertIn('maxcycle=200', route)
+        self.assertIn('recalcfc=5', route)
+        self.assertNotIn('maxcycle=100', route)
+        self.assertEqual(len(re.findall(r'\bscf=', route)), 1)
+        self.assertIn('CDIIS', route)
+        self.assertIn('NDamp=30', route)
+        self.assertIn('Acc2E=14', route)
+        self.assertIn('nosymm', route)
+        self.assertIn('guess=INDO', route)
+
+    def test_an_opt_remedy_stays_in_the_route_of_a_later_scf_pass(self):
+        """The opt options of the remedies are rendered on every pass, also one that is about the SCF."""
+        remedies = trsh.GaussianRemedies(opt=('maxcycle=200', 'recalcfc=5'), opt_max_cycles=200, scf=('qc',))
+        route = self.render({trsh.REMEDIES_KEY: remedies.as_dict()})
+        self.assertIn('maxcycle=200', route)
+        self.assertIn('recalcfc=5', route)
+        self.assertIn('scf=(', route)
+        self.assertIn('xqc', route)
+
+    def test_an_scf_cycle_limit_does_not_set_the_opt_cycle_limit(self):
+        """A maxcycle carried by the scf group of structured remedies is not the cycle limit of the optimization."""
+        remedies = trsh.GaussianRemedies(scf=('MaxCycle=128',), two_electron_accuracy=14)
+        route = self.render({trsh.REMEDIES_KEY: remedies.as_dict()}, is_ts=True)
+        self.assertIn('maxcycle=100', route)
+        self.assertIn('MaxCycle=128', route)
+        self.assertNotIn('maxcycle=128', route)
+
+    def test_a_legacy_scf_or_irc_cycle_limit_does_not_set_the_opt_cycle_limit(self):
+        """In route text, only a maxcycle option of an opt keyword is the cycle limit of the optimization."""
+        for text in (['scf=(maxcycle=128)', 'int=(Acc2E=14)'], ['irc=(maxcycle=128)', 'int=(Acc2E=14)']):
+            route = self.render({'trsh': text}, is_ts=True)
+            self.assertIn('opt=(calcfc,maxcycle=100,', route)
+            self.assertNotIn('maxcycle=128,', route.split('wb97xd')[0])
+        route = self.render({'trsh': ['scf=(maxcycle=128)', 'opt=(maxcycle=200)']}, is_ts=True)
+        self.assertIn('opt=(calcfc,maxcycle=200,', route)
+
+    def test_the_trsh_slot_is_single_spaced(self):
+        """The troubleshooting keywords are separated by one space each, and an empty slot adds none."""
+        remedies = trsh.GaussianRemedies(nosymm=True, two_electron_accuracy=14, scf=('qc',))
+        route = self.render({trsh.REMEDIES_KEY: remedies.as_dict()})
+        self.assertIn('nosymm scf=(', route)
+        self.assertNotIn('nosymm  scf', route)
+
+    def test_no_xqc_keeps_the_quadratic_option_as_qc(self):
+        """With xqc disallowed the qc option is rendered unchanged, and with it allowed it becomes xqc."""
+        allowed = trsh.GaussianRemedies(scf=('qc',))
+        route = self.render({trsh.REMEDIES_KEY: allowed.as_dict()})
+        self.assertIn('xqc', route)
+        refused = trsh.GaussianRemedies(scf=('qc',), xqc_allowed=False)
+        route = self.render({trsh.REMEDIES_KEY: refused.as_dict()})
+        self.assertIn('qc', route)
+        self.assertNotIn('xqc', route)
+
+    def test_a_cc_iteration_limit_is_rendered_from_the_remedies(self):
+        """The coupled-cluster iteration limit of the remedies is added to the method of a CC job."""
+        remedies = trsh.GaussianRemedies(cc_max_cycles=100)
+        route = self.render({trsh.REMEDIES_KEY: remedies.as_dict()}, method='ccsd(t)', job_type='sp')
+        self.assertIn('maxcyc=100', route.lower())
+
+    def test_write_input_file_leaves_the_args_unchanged(self):
+        """Rendering an input file does not modify ``args`` of the job, whatever form the remedies have."""
+        remedies = trsh.GaussianRemedies(opt=('maxcycle=200',), opt_max_cycles=200, scf=('qc',), nosymm=True)
+        for trsh_args in ({trsh.REMEDIES_KEY: remedies.as_dict()}, {'trsh': ['scf=(qc)', 'opt=(maxcycle=200)']}):
+            job = self.make_job(copy.deepcopy(trsh_args))
+            before = copy.deepcopy(job.args)
+            first = self.read_route(job)
+            self.assertEqual(job.args, before)
+            self.assertEqual(self.read_route(job), first)
+
+    def test_remedies_survive_a_restart_round_trip(self):
+        """A job saved through ``as_dict`` to a YAML file and rebuilt by ``job_factory`` writes the same input."""
+        directory = tempfile.mkdtemp(prefix='test_GaussianAdapterRestart_')
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        remedies = trsh.GaussianRemedies(opt=('cartesian', 'maxcycle=200'), opt_max_cycles=200, scf=('qc',),
+                                         two_electron_accuracy=14, nosymm=True)
+        job = self.make_job({trsh.REMEDIES_KEY: remedies.as_dict()}, is_ts=True)
+        job.write_input_file()
+        input_path = os.path.join(job.local_path, input_filenames[job.job_adapter])
+        with open(input_path, 'rb') as f:
+            original = f.read()
+        route = next(line for line in original.decode().splitlines() if line.startswith('#'))
+        for rendered in ('cartesian', 'maxcycle=200', 'nosymm', 'Acc2E=14', 'xqc'):
+            self.assertIn(rendered, route)
+        path = os.path.join(directory, 'restart.yml')
+        save_yaml_file(path, job.as_dict())
+        restored = read_yaml_file(path)
+        self.assertEqual(restored['args']['trsh'], job.args['trsh'])
+        restored['species'] = job.species
+        for key in ('species_labels', 'reaction_indices', 'restricted_used'):
+            restored.pop(key, None)
+        restored['reactions'] = None
+        rebuilt = job_factory(**restored)
+        rebuilt.write_input_file()
+        with open(os.path.join(rebuilt.local_path, input_filenames[rebuilt.job_adapter]), 'rb') as f:
+            self.assertEqual(f.read(), original)
+
+    def test_a_malformed_remedies_dictionary_is_an_error(self):
+        """A job given remedies that are not Gaussian remedies refuses to write an input."""
+        for content in ({'software': 'orca'}, {'software': 'gaussian', 'bogus': 1}):
+            with self.assertRaises(ValueError):
+                self.make_job({trsh.REMEDIES_KEY: content})
+
+    def test_the_legacy_text_is_upgraded_to_remedies(self):
+        """Route text under the trsh key is read into the remedies that stand for it."""
+        remedies = upgrade_legacy_gaussian_trsh_args(
+            {'trsh': ['opt=(cartesian)', 'int=(Acc2E=14)', 'nosymm', 'scf=(qc)', 'guess=INDO', 'irc=(LQA)']}, [])
+        self.assertEqual(remedies.opt, ('cartesian',))
+        self.assertEqual(remedies.two_electron_accuracy, 14)
+        self.assertTrue(remedies.nosymm)
+        self.assertEqual(remedies.scf, ('qc',))
+        self.assertEqual(remedies.guess, 'INDO')
+        self.assertEqual(remedies.irc, ('LQA',))
+        self.assertEqual(remedies.extra_keywords, ())
+
+    def test_the_legacy_opt_cycle_limit_is_the_first_one(self):
+        """The first maxcycle option of opt is the cycle limit, later ones are dropped, and scf and irc have none."""
+        remedies = upgrade_legacy_gaussian_trsh_args({'trsh': ['opt=(maxcycle=200)', 'opt=(maxcycle=300)']}, [])
+        self.assertEqual(remedies.opt_max_cycles, 200)
+        self.assertEqual(remedies.opt, ('maxcycle=200',))
+        remedies = upgrade_legacy_gaussian_trsh_args({'trsh': 'opt=(maxcycle=200)'}, [])
+        self.assertEqual(remedies.opt_max_cycles, 200)
+        remedies = upgrade_legacy_gaussian_trsh_args(
+            {'trsh': ['scf=(maxcycle=128)', 'irc=(maxcycle=128)', 'opt=(cartesian,maxcycle=200)']}, [])
+        self.assertEqual(remedies.opt_max_cycles, 200)
+        self.assertEqual(remedies.scf, ('maxcycle=128',))
+        self.assertEqual(remedies.irc, ('maxcycle=128',))
+        remedies = upgrade_legacy_gaussian_trsh_args({'trsh': ['scf=(maxcycle=128)', 'irc=(maxcycle=128)']}, [])
+        self.assertIsNone(remedies.opt_max_cycles)
+        remedies = upgrade_legacy_gaussian_trsh_args({'trsh': ['opt=(maxcycle=abc,recalcfc=5)']}, [])
+        self.assertIsNone(remedies.opt_max_cycles)
+        self.assertEqual(remedies.opt, ('recalcfc=5',))
+        remedies = upgrade_legacy_gaussian_trsh_args({'trsh': ['opt=(MaxCycle=200)', 'opt=(maxcycle=300)']}, [])
+        self.assertEqual(remedies.opt_max_cycles, 200)
+        self.assertEqual(remedies.opt, ('MaxCycle=200',))
+        for spelling in ('+200', '2_00', '0200', '20.0', ' 200x'):
+            remedies = upgrade_legacy_gaussian_trsh_args({'trsh': [f'opt=(maxcycle={spelling},recalcfc=5)']}, [])
+            self.assertIsNone(remedies.opt_max_cycles, spelling)
+            self.assertEqual(remedies.opt, ('recalcfc=5',), spelling)
+
+    def test_a_legacy_ts_cycle_limit_is_read_only_from_the_opt_option(self):
+        """The maxcycle of a TS optimization is that of the opt option, and never one of an scf option."""
+        route = self.render({'trsh': ['scf=(maxcycle=128)']}, is_ts=True, multiplicity=1)
+        self.assertIn('maxcycle=100', route)
+        self.assertNotIn('maxcycle=128', route.replace('scf=(maxcycle=128)', ''))
+        route = self.render({'trsh': ['scf=(maxcycle=128)', 'opt=(maxcycle=200)']}, is_ts=True, multiplicity=1)
+        self.assertIn('maxcycle=200', route)
+        self.assertNotIn('maxcycle=100', route)
+
+    def test_the_legacy_upgrade_reads_the_history(self):
+        """The grid, the CC limit, no_tight and no_xqc come from the history, and a no_xqc value counts too."""
+        history = ['int=grid=300590', 'cc_maxcyc=100', 'no_tight', 'no_xqc']
+        remedies = upgrade_legacy_gaussian_trsh_args({'trsh': ['int=grid=300590']}, history)
+        self.assertEqual(remedies.integration_grid, '300590')
+        self.assertEqual(remedies.cc_max_cycles, 100)
+        self.assertFalse(remedies.opt_tight)
+        self.assertFalse(remedies.xqc_allowed)
+        self.assertEqual(remedies.extra_keywords, ())
+        remedies = upgrade_legacy_gaussian_trsh_args({'trsh': ['scf=(qc)'], 'no_xqc': 'no_xqc'}, [])
+        self.assertFalse(remedies.xqc_allowed)
+
+    def test_the_legacy_upgrade_keeps_the_order_of_other_keywords(self):
+        """Keywords the remedies have no field for, and nosymm among them, keep the order they had."""
+        remedies = upgrade_legacy_gaussian_trsh_args({'trsh': ['foo=bar', 'nosymm', 'baz']}, [])
+        self.assertEqual(remedies.extra_keywords, ('foo=bar', 'nosymm', 'baz'))
+        self.assertFalse(remedies.nosymm)
+        remedies = upgrade_legacy_gaussian_trsh_args({'trsh': ['nosymm']}, [])
+        self.assertTrue(remedies.nosymm)
+        self.assertEqual(remedies.extra_keywords, ())
+
+    def test_the_legacy_upgrade_does_not_modify_its_arguments(self):
+        """The arguments of the job and its history are left as they are."""
+        trsh_args = {'trsh': ['scf=(qc)', 'opt=(maxcycle=200)', 'nosymm']}
+        history = ['no_xqc']
+        before = copy.deepcopy((trsh_args, history))
+        upgrade_legacy_gaussian_trsh_args(trsh_args, history)
+        self.assertEqual((trsh_args, history), before)
+
+    def test_structured_hessian_options_are_dropped_for_a_method_without_an_analytic_hessian(self):
+        """The opt remedies of a method without an analytic Hessian keep maxcycle and lose the Hessian options."""
+        remedies = trsh.GaussianRemedies(opt=('maxcycle=200', 'recalcfc=5', 'calcall'), opt_max_cycles=200)
+        trsh_args = {trsh.REMEDIES_KEY: remedies.as_dict()}
+        route = self.render(trsh_args, method='ccsd(t)')
+        self.assertIn('maxcycle=200', route)
+        for hessian_option in ('calcall', 'recalcfc', 'calcfc'):
+            self.assertNotIn(hessian_option, route.lower())
+        route = self.render(trsh_args, method='wb97xd')
+        self.assertIn('calcall', route)
+        self.assertNotIn('recalcfc', route)
+
+    def test_structured_hessian_options_alone_leave_a_bare_opt_for_an_optimization(self):
+        """A method without an analytic Hessian whose only opt remedy is a Hessian option renders a bare opt."""
+        remedies = trsh.GaussianRemedies(opt=('calcall',))
+        route = self.render({trsh.REMEDIES_KEY: remedies.as_dict()}, method='ccsd(t)')
+        self.assertRegex(route, r'#P opt\s')
+        self.assertNotIn('opt=(', route)
+        route = self.render({trsh.REMEDIES_KEY: remedies.as_dict()}, method='ccsd(t)', job_type='sp')
+        self.assertNotRegex(route, r'(?<![\w-])opt(?![\w-])')
+
+    def test_structured_lqa_is_dropped_for_an_irc_of_a_method_without_an_analytic_hessian(self):
+        """The irc remedies of a method without an analytic Hessian lose LQA, whose route uses GradientOnly."""
+        remedies = trsh.GaussianRemedies(irc=('LQA', 'maxcycle=200'))
+        trsh_args = {trsh.REMEDIES_KEY: remedies.as_dict()}
+        route = self.render(trsh_args, method='ccsd(t)', job_type='irc', irc_direction='forward')
+        self.assertIn('GradientOnly', route)
+        self.assertIn('maxcycle=200', route)
+        self.assertNotIn('LQA', route)
+        route = self.render(trsh_args, method='wb97xd', job_type='irc', irc_direction='forward')
+        self.assertIn('LQA', route)
+
+    def test_read_remedies_prefers_the_structured_form(self):
+        """Structured remedies are read as given, and arguments without a trsh entry give no remedies."""
+        remedies = trsh.GaussianRemedies(opt=('cartesian',))
+
+        def upgrade(trsh_args):
+            return upgrade_legacy_gaussian_trsh_args(trsh_args, [])
+
+        self.assertEqual(trsh.read_remedies({trsh.REMEDIES_KEY: remedies.as_dict()}, trsh.GaussianRemedies, upgrade),
+                         remedies)
+        self.assertEqual(trsh.read_remedies(None, trsh.GaussianRemedies, upgrade), trsh.GaussianRemedies())
+        self.assertEqual(trsh.read_remedies({}, trsh.GaussianRemedies, upgrade), trsh.GaussianRemedies())
 
 
 if __name__ == '__main__':

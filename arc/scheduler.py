@@ -2423,13 +2423,19 @@ class Scheduler(object):
                         self.output_multi_spc[self.species_dict[label].multi_species]['scan'] = True
                         job_label = [species.label for species in self.species_list
                                      if species.multi_species == self.species_dict[label].multi_species]
-                    self.run_job(label=job_label,
-                                 xyz=self.species_dict[label].get_xyz(generate=False),
-                                 level_of_theory=self.scan_level,
-                                 job_type='scan',
-                                 torsions=torsions,
-                                 rotor_index=i,
-                                 )
+                    try:
+                        self.run_job(label=job_label,
+                                     xyz=self.species_dict[label].get_xyz(generate=False),
+                                     level_of_theory=self.scan_level,
+                                     job_type='scan',
+                                     torsions=torsions,
+                                     rotor_index=i,
+                                     )
+                    except NotImplementedError as e:
+                        logger.warning(f'Not scanning rotor {rotor["pivots"]} of {label} in ESS: {e}')
+                        rotor['success'] = False
+                        rotor['invalidation_reason'] = f'the scan is not implemented for the ESS: {e}'
+                        self.save_restart_dict()
 
     def run_irc_job(self, label, irc_direction='forward'):
         """
@@ -5734,7 +5740,9 @@ class Scheduler(object):
         level_of_theory = Level(repr=level_of_theory)
         logger.info('\n')
         # log job failure information before troubleshooting
-        warning_message = f'{label} Job {job.job_name} failed'
+        finished = job.job_status[1]['status'] == 'done'
+        warning_message = f'{label} Job {job.job_name} ' + \
+                          ('finished without an ESS error but its results were rejected' if finished else 'failed')
         if job.job_status[1]["status"] and job.job_status[1]["status"] != 'done':
             warning_message += f' with status: "{job.job_status[1]["status"]},"'
         if job.job_status[1]["keywords"]:
@@ -5804,6 +5812,8 @@ class Scheduler(object):
                          memory_gb=job.job_memory_gb,
                          cpu_cores=job.cpu_cores,
                          ess_trsh_methods=job.ess_trsh_methods,
+                         job_args=job.args,
+                         has_constraints=bool(job.constraints),
                          )
         for output_error in output_errors:
             self.output[label]['errors'] += output_error
@@ -6108,7 +6118,19 @@ class Scheduler(object):
                     if 'reaction_indices' in job_description:
                         del job_description['reaction_indices']
                     restricted_used = job_description.pop('restricted_used', None)
-                    job = job_factory(**job_description)
+                    try:
+                        job = job_factory(**job_description)
+                    except NotImplementedError as e:
+                        self.running_jobs[spc_label].pop()
+                        logger.warning(f"Not restoring job {job_description.get('job_name')} of {spc_label}, which "
+                                       f"its job adapter does not implement: {e}")
+                        rotor_index = job_description.get('rotor_index')
+                        rotors_dict = self.species_dict[spc_label].rotors_dict
+                        if job_description.get('job_type') == 'scan' and rotor_index in rotors_dict:
+                            rotors_dict[rotor_index]['success'] = False
+                            rotors_dict[rotor_index]['invalidation_reason'] = \
+                                f'the scan is not implemented for the ESS: {e}'
+                        continue
                     if isinstance(restricted_used, (bool, list)):
                         job.restricted_used = restricted_used
                     if spc_label not in self.job_dict.keys():

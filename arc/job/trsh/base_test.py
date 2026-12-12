@@ -5,7 +5,10 @@
 This module contains unit tests of the arc.job.trsh.base module
 """
 
+import copy
+import dataclasses
 import unittest
+from typing import ClassVar
 from unittest.mock import patch
 
 from arc.job.adapter import JobEnum
@@ -17,6 +20,24 @@ from arc.job.trsh import (GaussianTroubleshooter,
                           TeraChemTroubleshooter,
                           base)
 from arc.level import Level
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class SentinelRemedies(base.ESSRemedies):
+    """
+    Remedies with every kind of field. They are never registered.
+    """
+    software: ClassVar[str] = 'sentinel'
+    display_name: ClassVar[str] = 'Sentinel'
+    options: tuple[str, ...] = ()
+    cycles: int | None = None
+    flag: bool = False
+    name: str | None = None
+    level: float | None = None
+
+    def __post_init__(self) -> None:
+        self.check_types(string_tuples=('options',), bools=('flag',), ints=('cycles',), floats=('level',),
+                         strings=('name',))
 
 
 class RecordingTroubleshooter(base.ESSTroubleshooter):
@@ -75,6 +96,16 @@ class TestESSTroubleshooterRegistry(unittest.TestCase):
         """Test that no adapter declared as having no troubleshooting resolves to a troubleshooter"""
         self.assertEqual({name for name in base.ADAPTERS_WITHOUT_ESS_TROUBLESHOOTING
                           if base.get_ess_troubleshooter(name, match_substring=True) is not None}, set())
+
+    def test_a_remedies_class_carries_the_name_of_its_troubleshooter(self):
+        """Test that the software tag of the remedies class of every troubleshooter is its registered name"""
+        for name, troubleshooter in base.get_registered_ess_troubleshooters().items():
+            if troubleshooter.remedies_class is not None:
+                self.assertEqual(troubleshooter.remedies_class.software, name)
+                self.assertNotEqual(troubleshooter.remedies_class.display_name, '')
+        self.assertIsNone(OrcaTroubleshooter.remedies_class)
+        self.assertIsNone(TeraChemTroubleshooter.remedies_class)
+        self.assertIsNone(base.ESSTroubleshooter.remedies_class)
 
     def test_troubleshooter_names_are_job_adapter_names(self):
         """Test that every troubleshooter name and every declared adapter is a job adapter name"""
@@ -185,9 +216,8 @@ class TestESSTroubleshooter(unittest.TestCase):
                 self.output_errors.append('error text')
                 self.ess_trsh_methods.append('method')
                 self.remove_checkfile = True
-                self.trsh_keyword = ['keyword']
+                self.remedies = SentinelRemedies(options=('a', 'b'), cycles=5)
                 self.memory = 7.5
-                self.shift = 'shift text'
                 self.cpu_cores = 3
                 self.couldnt_trsh = True
 
@@ -203,25 +233,52 @@ class TestESSTroubleshooter(unittest.TestCase):
         self.assertEqual(result[4], 'sentinel_software')
         self.assertEqual(result[5], 'sentinel_job')
         self.assertIs(result[6], False)
-        self.assertEqual(result[7], ['keyword'])
+        self.assertEqual(result[7], {base.REMEDIES_KEY: {'software': 'sentinel', 'options': ['a', 'b'], 'cycles': 5}})
         self.assertEqual(result[8], 7.5)
-        self.assertEqual(result[9], 'shift text')
+        self.assertEqual(result[9], '')
         self.assertEqual(result[10], 3)
         self.assertIs(result[11], True)
 
+    def test_a_pass_without_remedies_returns_an_empty_trsh_keyword(self):
+        """Test that a pass that sets no remedies returns an empty string for the keyword and the shift"""
+        result = RecordingTroubleshooter(make_context()).troubleshoot()
+        self.assertEqual(result.trsh_keyword, '')
+        self.assertEqual(result.shift, '')
+
     def test_default_server_memory(self):
-        """Test that a server without a memory key is given 64 GB, with a warning"""
-        with patch.dict(base.servers, {'nomem': {'cluster_soft': 'Slurm', 'cpus': 8}}):
+        """Test that a server without a memory key is assumed to have 64 GB in the pass, with a warning, and that
+        the servers dictionary is not changed"""
+        entry = {'cluster_soft': 'Slurm', 'cpus': 8}
+        with patch.dict(base.servers, {'nomem': dict(entry)}):
             troubleshooter = RecordingTroubleshooter(make_context(server='nomem'))
+            self.assertEqual(troubleshooter.node_memory_gb, base.DEFAULT_SERVER_NODE_MEMORY_GB)
             with self.assertLogs('arc', level='WARNING'):
                 troubleshooter.troubleshoot()
-            self.assertEqual(base.servers['nomem']['memory'], 64)
+            self.assertEqual(base.servers['nomem'], entry)
+            self.assertEqual(troubleshooter.get_max_job_memory_gb(), 64 * 0.95)
+            self.assertIsNone(base.get_declared_max_job_memory_gb('nomem'))
+
+    def test_a_troubleshooting_pass_does_not_change_the_servers(self):
+        """Test that no pass changes the servers setting, for a server with and without a memory key and for an
+        unknown server"""
+        before = copy.deepcopy(base.servers)
+        with patch.dict(base.servers, {'nomem': {'cluster_soft': 'Slurm'}, 'withmem': {'memory': 32}}):
+            snapshot = copy.deepcopy(base.servers)
+            for server, warns in (('nomem', True), ('withmem', False), ('unknown', True), (None, False)):
+                with self.subTest(server=server), patch.object(base.logger, 'warning') as warning:
+                    RecordingTroubleshooter(make_context(server=server)).troubleshoot()
+                    self.assertEqual(warning.called, warns)
+                self.assertEqual(base.servers, snapshot)
+        self.assertEqual(base.servers, before)
 
     def test_server_memory_is_kept_when_defined(self):
         """Test that a defined server memory is not changed"""
         with patch.dict(base.servers, {'withmem': {'cluster_soft': 'Slurm', 'cpus': 8, 'memory': 32}}):
-            RecordingTroubleshooter(make_context(server='withmem')).troubleshoot()
+            troubleshooter = RecordingTroubleshooter(make_context(server='withmem'))
+            troubleshooter.troubleshoot()
             self.assertEqual(base.servers['withmem']['memory'], 32)
+            self.assertEqual(troubleshooter.node_memory_gb, 32)
+            self.assertEqual(troubleshooter.get_max_job_memory_gb(), 32 * 0.95)
 
     def test_unsupported_troubleshooter(self):
         """Test the troubleshooter of a software without troubleshooting"""
@@ -246,6 +303,89 @@ class TestESSTroubleshooter(unittest.TestCase):
         self.assertEqual(methods, ['conformer first', 'conformer second'])
         methods = ['conformer second']
         self.assertEqual(RecordingTroubleshooter.next_conformer_trsh_level(methods), 'first')
+
+
+class TestESSRemedies(unittest.TestCase):
+    """
+    Contains unit tests for the ESSRemedies contract
+    """
+
+    def test_as_dict_omits_the_defaults_and_writes_the_tag(self):
+        """Test that as_dict writes the software tag and the fields that differ from their defaults"""
+        self.assertEqual(SentinelRemedies().as_dict(), {'software': 'sentinel'})
+        remedies = SentinelRemedies(options=('a',), cycles=3, flag=True, name='x', level=-1.5)
+        self.assertEqual(remedies.as_dict(), {'software': 'sentinel', 'options': ['a'], 'cycles': 3, 'flag': True,
+                                              'name': 'x', 'level': -1.5})
+        self.assertEqual(remedies.as_trsh_keyword(), {base.REMEDIES_KEY: remedies.as_dict()})
+
+    def test_the_dictionary_round_trip(self):
+        """Test that from_dict rebuilds what as_dict wrote, with the lists as tuples"""
+        remedies = SentinelRemedies(options=('a', 'b'), cycles=3, flag=True, name='x', level=2)
+        self.assertEqual(SentinelRemedies.from_dict(remedies.as_dict()), remedies)
+        self.assertEqual(SentinelRemedies.from_dict({'software': 'sentinel'}), SentinelRemedies())
+        self.assertEqual(SentinelRemedies.from_dict({'software': 'sentinel', 'options': ['a']}).options, ('a',))
+
+    def test_from_dict_rejects_malformed_content(self):
+        """Test that from_dict raises for another software tag, an unknown key, a scalar list and a non-dict"""
+        with self.assertRaisesRegex(ValueError, 'tagged with software "sentinel"'):
+            SentinelRemedies.from_dict({'software': 'gaussian'})
+        with self.assertRaises(ValueError):
+            SentinelRemedies.from_dict({'cycles': 3})
+        with self.assertRaises(ValueError):
+            SentinelRemedies.from_dict('cycles')
+        with self.assertRaisesRegex(ValueError, r'Unknown Sentinel remedies: \[\'other\'\]'):
+            SentinelRemedies.from_dict({'software': 'sentinel', 'other': 1})
+        with self.assertRaisesRegex(ValueError, 'The Sentinel remedy "options" must be a list'):
+            SentinelRemedies.from_dict({'software': 'sentinel', 'options': 'a'})
+
+    def test_check_types_messages(self):
+        """Test that check_types names the field, the expected type and the value"""
+        cases = [({'options': 'ab'}, 'The Sentinel remedy "options" must be a list of strings'),
+                 ({'options': (1,)}, 'The Sentinel remedy "options" must be a list of strings'),
+                 ({'flag': 1}, 'The Sentinel remedy "flag" must be a bool, got 1'),
+                 ({'cycles': 1.5}, 'The Sentinel remedy "cycles" must be an int or None, got 1.5'),
+                 ({'cycles': True}, 'The Sentinel remedy "cycles" must be an int or None, got True'),
+                 ({'name': 3}, 'The Sentinel remedy "name" must be a string or None, got 3'),
+                 ({'level': 'x'}, 'The Sentinel remedy "level" must be a number or None'),
+                 ({'level': True}, 'The Sentinel remedy "level" must be a number or None, got True')]
+        for kwargs, message in cases:
+            with self.assertRaisesRegex(ValueError, message):
+                SentinelRemedies(**kwargs)
+        self.assertEqual(SentinelRemedies(level=1).level, 1)
+
+
+class TestReadRemedies(unittest.TestCase):
+    """
+    Contains unit tests for the read_remedies function
+    """
+
+    def test_the_structured_form_is_preferred(self):
+        """Test that remedies under the remedies key are read without calling the legacy upgrade"""
+        calls = list()
+        remedies = base.read_remedies({base.REMEDIES_KEY: {'software': 'sentinel', 'cycles': 4}, 'trsh': 'old text'},
+                                      SentinelRemedies,
+                                      lambda trsh_args: calls.append(trsh_args))
+        self.assertEqual(remedies, SentinelRemedies(cycles=4))
+        self.assertEqual(calls, list())
+
+    def test_other_arguments_go_to_the_legacy_upgrade(self):
+        """Test that arguments without the remedies key are passed to the legacy upgrade, a non-dict as empty"""
+        calls = list()
+
+        def upgrade(trsh_args):
+            calls.append(trsh_args)
+            return SentinelRemedies(cycles=9)
+
+        for trsh_args, expected in [(None, dict()), (dict(), dict()), ({'trsh': 'text'}, {'trsh': 'text'}),
+                                    ('text', dict())]:
+            self.assertEqual(base.read_remedies(trsh_args, SentinelRemedies, upgrade), SentinelRemedies(cycles=9))
+            self.assertEqual(calls[-1], expected)
+
+    def test_remedies_of_another_software_raise(self):
+        """Test that remedies tagged with another software raise instead of being translated"""
+        with self.assertRaisesRegex(ValueError, 'tagged with software "sentinel"'):
+            base.read_remedies({base.REMEDIES_KEY: {'software': 'gaussian'}}, SentinelRemedies,
+                               lambda trsh_args: SentinelRemedies())
 
 
 if __name__ == '__main__':

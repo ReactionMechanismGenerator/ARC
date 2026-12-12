@@ -219,7 +219,8 @@ class OrcaTroubleshooter(ESSTroubleshooter):
             except ValueError:
                 estimated_mem_per_core = estimate_orca_mem_cpu_requirement(num_heavy_atoms=context.num_heavy_atoms,
                                                                            server=context.server,
-                                                                           consider_server_limits=True)[1] \
+                                                                           consider_server_limits=True,
+                                                                           node_memory_gb=self.node_memory_gb)[1] \
                                          / self.cpu_cores
             estimated_mem_per_core = int(np.ceil(estimated_mem_per_core / 100.0)) * 100
             if 'max_total_job_memory' in job_status['keywords']:

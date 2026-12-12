@@ -14,6 +14,7 @@ from types import SimpleNamespace
 import arc.job.adapters.common as common
 from arc.job.adapters.gaussian import GaussianAdapter
 from arc.job.adapters.molpro import MolproAdapter
+from arc.job.adapters.qchem import QChemAdapter
 from arc.level import Level
 from arc.species import ARCSpecies
 
@@ -431,6 +432,25 @@ H      0.00000000   -0.76336400   -0.47261500"""
                           species=[ARCSpecies(label='spc1', xyz=['O 0 0 1'], multiplicity=1)],
                           testing=True,
                           )
+        qchem_irc = QChemAdapter(execution_type='incore',
+                                 job_type='irc',
+                                 irc_direction='forward',
+                                 level=Level(method='wb97xd', basis='def2svp'),
+                                 project='test',
+                                 project_directory=self.project_directory,
+                                 species=[ARCSpecies(label='spc1', xyz=['O 0 0 1'], multiplicity=1)],
+                                 testing=True,
+                                 )
+        self.assertEqual(qchem_irc.irc_direction, 'forward')
+        with self.assertRaises(ValueError):
+            QChemAdapter(execution_type='incore',
+                         job_type='irc',
+                         level=Level(method='wb97xd', basis='def2svp'),
+                         project='test',
+                         project_directory=self.project_directory,
+                         species=[ARCSpecies(label='spc1', xyz=['O 0 0 1'], multiplicity=1)],
+                         testing=True,
+                         )
         with self.assertRaises(ValueError):
             GaussianAdapter(execution_type='incore',
                             job_type='irc',

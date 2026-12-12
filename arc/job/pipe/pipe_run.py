@@ -606,18 +606,20 @@ def find_output_file(attempt_dir: str, engine: str, task_id: str = '') -> str | 
     return None
 
 
-def check_ess_convergence(pipe_run_id: str, spec: TaskSpec, output_file: str, label: str) -> bool:
+def check_ess_convergence(pipe_run_id: str, spec: TaskSpec, output_file: str, label: str,
+                          job_type: str = 'opt') -> bool:
     """
     Check whether an ESS job converged by inspecting the output file.
 
     Returns ``True`` if the job converged (status == 'done'), ``False`` otherwise.
     Families that don't run ESS (e.g., ts_guess_batch_method) should skip this check.
+    The status is determined for ``job_type``, ``opt`` by default.
     """
     from arc.job.trsh import determine_ess_status
     try:
         status, keywords, error, line = determine_ess_status(
             output_path=output_file, species_label=label,
-            job_type='opt', software=spec.engine)
+            job_type=job_type, software=spec.engine)
     except Exception as e:
         logger.warning(f'Pipe run {pipe_run_id}, task {spec.task_id}: '
                        f'could not determine ESS status: {type(e).__name__}: {e}')
@@ -827,7 +829,7 @@ def _ingest_irc(run_id, pipe_root, spec, state, species_dict, label, output):
         logger.error(f'Pipe run {run_id}, task {spec.task_id}: '
                      f'output lookup failed: {type(e).__name__}: {e}')
         return
-    if output_file is not None and check_ess_convergence(run_id, spec, output_file, label):
+    if output_file is not None and check_ess_convergence(run_id, spec, output_file, label, job_type='irc'):
         if label not in output:
             output[label] = {'paths': {'irc': []}}
         elif 'paths' not in output[label]:

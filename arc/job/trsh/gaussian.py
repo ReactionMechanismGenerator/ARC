@@ -2,25 +2,27 @@
 Status determination and troubleshooting of Gaussian jobs
 """
 
+import dataclasses
 import math
 import re
 from statistics import median
+from typing import ClassVar
 
 from arc.common import (DEFAULT_JOB_MEMORY_OVERHEAD,
                         MEMORY_GB_TO_MIB,
                         get_logger,
                         get_memory_headroom_fraction,
                         is_str_float,
+                        is_str_int,
                         submit_script_memory_mib)
 from arc.imports import settings
-from arc.job.trsh.base import ESSTroubleshooter, register_ess_troubleshooter
+from arc.job.trsh.base import ESSRemedies, ESSTroubleshooter, register_ess_troubleshooter
 from arc.level import Level
 from arc.parser.adapters.gaussian import _read_irc_geometry_table, extract_scf_done
 
 logger = get_logger()
 
 gaussian_memory_headroom_fractions = settings['gaussian_memory_headroom_fractions']
-servers = settings['servers']
 default_job_settings = settings['default_job_settings']
 
 
@@ -732,6 +734,157 @@ def prioritize_opt_methods(opt_methods, analytic_hessian: bool = True):
     return [method for method in opt_methods if _keep_fc(method)]
 
 
+_MAXCYCLE_OPTION = re.compile(rf'maxcycle=({GAUSSIAN_MAXCYC_VALUE_PATTERN})', re.IGNORECASE)
+
+
+def is_maxcycle_option(option: str) -> bool:
+    """
+    Check whether an ``opt`` option is a ``maxcycle=...`` option, in any letter case.
+
+    Args:
+        option (str): The route option.
+
+    Returns:
+        bool: Whether the option starts with ``maxcycle=``.
+    """
+    return option.lower().startswith('maxcycle=')
+
+
+def get_maxcycle_value(option: str) -> int | None:
+    """
+    Get the cycle limit of a ``maxcycle=N`` option, in any letter case.
+
+    Args:
+        option (str): The route option.
+
+    Returns:
+        int | None: ``N`` if it is written as plain decimal digits without a sign, underscore or leading zero,
+                    otherwise ``None``.
+    """
+    match = _MAXCYCLE_OPTION.fullmatch(option)
+    return int(match.group(1)) if match else None
+
+
+def _normalize_options(options) -> tuple[str, ...]:
+    """
+    Split route options on commas, strip them, drop the empty ones and de-duplicate them, in sorted order.
+
+    Args:
+        options: The route options, each of which may hold several comma-separated options.
+
+    Returns:
+        tuple[str, ...]: The sorted unique options.
+    """
+    parts = {part.strip() for option in options for part in str(option).split(',')}
+    return tuple(sorted(part for part in parts if part))
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class GaussianRemedies(ESSRemedies):
+    """
+    The route remedies of a Gaussian job, in the form the Gaussian adapter renders them.
+
+    The option groups (``opt``, ``scf``, ``irc``) are stored sorted and de-duplicated, which is the order the
+    adapter writes them in. A field left at its default requests no remedy.
+
+    Attributes:
+        opt (tuple[str, ...]): The options of the ``opt=(...)`` keyword, e.g. ``cartesian``, ``maxcycle=200``,
+                               ``recalcfc=5`` and ``calcall``.
+        opt_max_cycles (int | None): The ``maxcycle`` the adapter gives a transition state or fine optimization.
+                                     ``None`` leaves the adapter default of 100. A ``maxcycle=N`` option of ``opt``
+                                     must equal it.
+        opt_tight (bool): Whether a fine optimization keeps ``opt=tight``.
+        scf (tuple[str, ...]): The options of the ``scf=(...)`` keyword, e.g. ``qc``, ``CDIIS`` and ``NDamp=30``.
+        xqc_allowed (bool): Whether the adapter writes the quadratic-convergence option ``qc`` as ``xqc``.
+        irc (tuple[str, ...]): The options of the ``irc=(...)`` keyword, e.g. ``maxcycle=200`` and ``LQA``.
+        guess (str | None): The ``guess=`` keyword, e.g. ``INDO``.
+        two_electron_accuracy (int | None): The ``Acc2E`` exponent. ``None`` leaves the adapter default of 12.
+        integration_grid (str | None): The integration grid. ``None`` leaves the adapter default of ``ultrafine``.
+        cc_max_cycles (int | None): The iteration limit of a coupled-cluster, QCI, Brueckner or CI method.
+        nosymm (bool): Whether the route carries ``nosymm``.
+        extra_keywords (tuple[str, ...]): Route keywords that no other field represents, written as they are.
+    """
+    software: ClassVar[str] = 'gaussian'
+    display_name: ClassVar[str] = 'Gaussian'
+    opt: tuple[str, ...] = ()
+    opt_max_cycles: int | None = None
+    opt_tight: bool = True
+    scf: tuple[str, ...] = ()
+    xqc_allowed: bool = True
+    irc: tuple[str, ...] = ()
+    guess: str | None = None
+    two_electron_accuracy: int | None = None
+    integration_grid: str | None = None
+    cc_max_cycles: int | None = None
+    nosymm: bool = False
+    extra_keywords: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        """
+        Validate the fields, then normalize the option groups and the extra keywords.
+
+        Raises:
+            ValueError: If a field has the wrong type (a group that is not a list or tuple of strings, a boolean
+                        field that is not a bool, an integer field that is not an int, a text field that is not a
+                        string), or if the ``opt`` group holds a ``maxcycle=N`` option that is not an integer or
+                        that differs from ``opt_max_cycles``.
+        """
+        self.check_types(string_tuples=('opt', 'scf', 'irc', 'extra_keywords'),
+                         bools=('opt_tight', 'xqc_allowed', 'nosymm'),
+                         ints=('opt_max_cycles', 'two_electron_accuracy', 'cc_max_cycles'),
+                         strings=('guess', 'integration_grid'))
+        for name in ('opt', 'scf', 'irc'):
+            object.__setattr__(self, name, _normalize_options(getattr(self, name)))
+        extra = tuple(keyword.strip() for keyword in self.extra_keywords if keyword.strip())
+        object.__setattr__(self, 'extra_keywords', extra)
+        cycle_limits = set()
+        for option in self.opt:
+            if is_maxcycle_option(option):
+                value = get_maxcycle_value(option)
+                if value is None:
+                    raise ValueError(f'The Gaussian remedy "opt" has the option "{option}", which is not a '
+                                     f'maxcycle of plain decimal digits.')
+                cycle_limits.add(value)
+        if cycle_limits and cycle_limits != {self.opt_max_cycles}:
+            raise ValueError(f'The maxcycle options of the Gaussian remedy "opt" {sorted(cycle_limits)} must all '
+                             f'equal opt_max_cycles, which is {self.opt_max_cycles}.')
+
+    @classmethod
+    def read_field(cls, name: str, value):
+        """
+        Read the value of a field from its dictionary representation, see ``ESSRemedies.read_field``.
+
+        The integration grid is read as a string.
+        """
+        value = super().read_field(name, value)
+        if name == 'integration_grid' and value is not None:
+            return str(value)
+        return value
+
+
+def get_gaussian_history_remedies(ess_trsh_methods: list[str]) -> dict:
+    """
+    Read the remedies that the troubleshooting history records as markers.
+
+    Args:
+        ess_trsh_methods (list[str]): The troubleshooting methods tried for the job.
+
+    Returns:
+        dict: The ``integration_grid`` of the first ``int=grid=`` entry (or ``None``), the largest ``cc_max_cycles``
+              of the ``cc_maxcyc=`` entries (or ``None``), ``opt_tight`` (``False`` after ``no_tight``) and
+              ``xqc_allowed`` (``False`` after ``no_xqc``).
+    """
+    methods = ess_trsh_methods or list()
+    grid = next((method.split('int=grid=', 1)[1] for method in methods if method.startswith('int=grid=')), None)
+    cycles = [int(method.split('=')[1]) for method in methods
+              if method.startswith('cc_maxcyc=') and is_str_int(method.split('=')[1])]
+    return {'integration_grid': grid,
+            'cc_max_cycles': max(cycles) if cycles else None,
+            'opt_tight': 'no_tight' not in methods,
+            'xqc_allowed': 'no_xqc' not in methods,
+            }
+
+
 class GaussianTroubleshooter(ESSTroubleshooter):
     """
     Determine the status of a failed Gaussian job and apply the next remedy on the troubleshooting ladder.
@@ -741,9 +894,13 @@ class GaussianTroubleshooter(ESSTroubleshooter):
     its own ladder to ``ess_trsh_methods``. Each remedy that applies sets whether the job could not be
     troubleshooted, so the last such remedy decides the outcome, and ``all_attempted`` is appended and the job is
     marked as not troubleshooted when the attempted methods did not change.
+
+    The route remedies the pass derives from the attempted methods are returned as ``GaussianRemedies``, under
+    ``REMEDIES_KEY`` of the trsh keyword.
     """
 
     conformer_trsh_levels = ('wb97xd/def2TZVP', 'apfd/def2TZVP')
+    remedies_class = GaussianRemedies
 
     @classmethod
     def determine_status(cls,
@@ -792,7 +949,12 @@ class GaussianTroubleshooter(ESSTroubleshooter):
         """
         context = self.context
         job_type, software, label = context.job_type, context.software, context.label
-        self.trsh_keyword = list()
+        self.opt_options = list()
+        self.scf_options = list()
+        self.irc_options = list()
+        self.guess = None
+        self.two_electron_accuracy = None
+        self.nosymm = False
         logger_phrase = f'Troubleshooting {job_type} job in {software} for {label}'
         logger_info = list()
         self.couldnt_trsh = True
@@ -871,6 +1033,55 @@ class GaussianTroubleshooter(ESSTroubleshooter):
         elif logger_info:
             logger.info(f'{logger_phrase} {", ".join(logger_info)}')
 
+        self.remedies = GaussianRemedies(opt=self.opt_options,
+                                         opt_max_cycles=self.get_opt_max_cycles(),
+                                         scf=self.scf_options,
+                                         irc=self.irc_options,
+                                         guess=self.guess,
+                                         two_electron_accuracy=self.two_electron_accuracy,
+                                         nosymm=self.nosymm,
+                                         **get_gaussian_history_remedies(self.ess_trsh_methods))
+
+    def emit_opt_options(self, options: list[str]) -> None:
+        """
+        Add options to the ``opt=(...)`` remedy of the pass, skipping those it already has.
+
+        Args:
+            options (list[str]): The options to add.
+        """
+        self.opt_options.extend(option for option in options if option not in self.opt_options)
+
+    def add_scf_options(self, options: list[str]) -> None:
+        """
+        Add options to the ``scf=(...)`` remedy of the pass, skipping those it already has.
+
+        Args:
+            options (list[str]): The options to add.
+        """
+        self.scf_options.extend(option for option in options if option not in self.scf_options)
+
+    def add_irc_options(self, options: list[str]) -> None:
+        """
+        Add options to the ``irc=(...)`` remedy of the pass, skipping those it already has.
+
+        Args:
+            options (list[str]): The options to add.
+        """
+        self.irc_options.extend(option for option in options if option not in self.irc_options)
+
+    def get_opt_max_cycles(self) -> int | None:
+        """
+        Get the optimization cycle limit of the ``opt=(...)`` remedy of the pass.
+
+        Returns:
+            int | None: The value of the first ``maxcycle=N`` option, or ``None`` if there is none.
+        """
+        for option in self.opt_options:
+            value = get_maxcycle_value(option)
+            if value is not None:
+                return value
+        return None
+
     def remedy_checkfile(self) -> None:
         """
         Check if the job requires removal of the checkfile, and set ``remove_checkfile`` accordingly.
@@ -892,10 +1103,10 @@ class GaussianTroubleshooter(ESSTroubleshooter):
         """
         if 'int=(Acc2E=14)' not in self.ess_trsh_methods:
             self.ess_trsh_methods.append('int=(Acc2E=14)')
-            self.trsh_keyword.append('int=(Acc2E=14)')
+            self.two_electron_accuracy = 14
             self.couldnt_trsh = False
-        elif 'int=(Acc2E=14)' not in self.trsh_keyword and 'int=(Acc2E=14)' in self.ess_trsh_methods:
-            self.trsh_keyword.append('int=(Acc2E=14)')
+        else:
+            self.two_electron_accuracy = 14
             self.couldnt_trsh = False
 
     def remedy_cartesian(self) -> None:
@@ -914,10 +1125,10 @@ class GaussianTroubleshooter(ESSTroubleshooter):
         if ('InternalCoordinateError' in keywords or 'ZMat' in keywords) \
                 and 'cartesian' not in self.ess_trsh_methods:
             self.ess_trsh_methods.append('cartesian')
-            self.trsh_keyword.append('opt=(cartesian)')
+            self.emit_opt_options(['cartesian'])
             self.couldnt_trsh = False
-        elif 'cartesian' in self.ess_trsh_methods and 'opt=(cartesian)' not in self.trsh_keyword:
-            self.trsh_keyword.append('opt=(cartesian)')
+        elif 'cartesian' in self.ess_trsh_methods and 'cartesian' not in self.opt_options:
+            self.emit_opt_options(['cartesian'])
             self.couldnt_trsh = False
 
     def remedy_scf(self) -> None:
@@ -962,19 +1173,17 @@ class GaussianTroubleshooter(ESSTroubleshooter):
             methods.append('scf=(NoVarAcc)')
             self.couldnt_trsh = False
 
-        scf_parameters = get_scf_route_parameters(methods)
-        if scf_parameters:
-            self.trsh_keyword.append('scf=(' + ','.join(scf_parameters) + ')')
-        if 'guess=INDO' in methods and 'guess=INDO' not in self.trsh_keyword:
-            self.trsh_keyword.append('guess=INDO')
+        self.add_scf_options(get_scf_route_parameters(methods))
+        if 'guess=INDO' in methods:
+            self.guess = 'INDO'
 
     def remedy_loose_disp(self) -> None:
         """
         Drop ``opt=tight`` after an optimization ran out of cycles on its displacement criteria alone.
 
         A ``DispUnconverged`` failure (see ``_disp_only_unconverged``) has forces near their threshold while the
-        displacement criteria stay unmet. The remedy is recorded as ``no_tight``, which the Gaussian adapter reads to
-        omit ``tight`` while keeping the integration grid.
+        displacement criteria stay unmet. The remedy is recorded as ``no_tight``, which the remedies carry as
+        ``opt_tight=False`` so that the Gaussian adapter omits ``tight`` while keeping the integration grid.
         """
         if 'DispUnconverged' in self.context.job_status['keywords'] and 'no_tight' not in self.ess_trsh_methods:
             self.ess_trsh_methods.append('no_tight')
@@ -984,10 +1193,10 @@ class GaussianTroubleshooter(ESSTroubleshooter):
         """
         Raise the coupled-cluster iteration limit after the amplitude equations failed to converge (link 913).
 
-        The remedy is recorded as ``cc_maxcyc=N`` with N from ``CC_MAXCYC_LADDER``. The Gaussian adapter reads the
-        marker from the attempted methods and writes it as ``MaxCyc=N`` in the method's option list
+        The remedy is recorded as ``cc_maxcyc=N`` with N from ``CC_MAXCYC_LADDER``, and the remedies carry the largest
+        recorded N as ``cc_max_cycles``. The Gaussian adapter writes it as ``MaxCyc=N`` in the method's option list
         (e.g., ``ccsd(t,maxcyc=100)``) or, for a composite method, as a ``ccsd=(maxcyc=N)`` or ``qcisd=(maxcyc=N)``
-        route keyword, so no route keyword is added here. It applies to any job type. A method that takes no
+        route keyword. It applies to any job type. A method that takes no
         iteration limit, or whose limit is at or above the last rung, is refused before this remedy runs, see
         ``get_gaussian_non_retryable_keyword``. A ``MaxCyc`` option of the level's method removes the rungs that are
         not above it.
@@ -1005,10 +1214,10 @@ class GaussianTroubleshooter(ESSTroubleshooter):
         """
         if 'NoSymm' in self.context.job_status['keywords'] and 'NoSymm' not in self.ess_trsh_methods:
             self.ess_trsh_methods.append('NoSymm')
-            self.trsh_keyword.append('nosymm')
+            self.nosymm = True
             self.couldnt_trsh = False
-        elif 'nosymm' not in self.trsh_keyword and any('NoSymm' in keyword for keyword in self.ess_trsh_methods):
-            self.trsh_keyword.append('nosymm')
+        elif not self.nosymm and any('NoSymm' in keyword for keyword in self.ess_trsh_methods):
+            self.nosymm = True
             self.couldnt_trsh = False
 
     def remedy_opt_maxcycles(self) -> None:
@@ -1041,19 +1250,19 @@ class GaussianTroubleshooter(ESSTroubleshooter):
         if ladder_applies and stalled:
             if cycles_exceeded and 'opt=(maxcycle=200)' not in methods:
                 methods.append('opt=(maxcycle=200)')
-                self.trsh_keyword.append('opt=(maxcycle=200)')
+                self.emit_opt_options(['maxcycle=200'])
                 self.couldnt_trsh = False
             elif context.is_ts and context.fine and cartesian_applies and 'cartesian' not in methods:
                 methods.append('cartesian')
-                self.trsh_keyword.append('opt=(cartesian)')
+                self.emit_opt_options(['cartesian'])
                 self.couldnt_trsh = False
             elif recompute_hessian and 'opt=(recalcfc=5)' not in methods:
                 methods.append('opt=(recalcfc=5)')
-                self.trsh_keyword.append('opt=(recalcfc=5)')
+                self.emit_opt_options(['recalcfc=5'])
                 self.couldnt_trsh = False
             elif recompute_hessian and 'opt=(calcall)' not in methods:
                 methods.append('opt=(calcall)')
-                self.trsh_keyword.append('opt=(calcall)')
+                self.emit_opt_options(['calcall'])
                 self.couldnt_trsh = False
 
         if ladder_applies and any('opt' in keyword for keyword in methods):
@@ -1061,9 +1270,7 @@ class GaussianTroubleshooter(ESSTroubleshooter):
             if cartesian_applies and 'cartesian' in methods and 'cartesian' not in opt_list:
                 opt_list.insert(0, 'cartesian')
             if opt_list:
-                filtered_methods = prioritize_opt_methods(opt_list, analytic_hessian=recompute_hessian)
-                new_opt_keyword = 'opt=(' + ','.join(filtered_methods) + ')'
-                self.trsh_keyword = [kw if not kw.startswith('opt') else new_opt_keyword for kw in self.trsh_keyword]
+                self.opt_options = prioritize_opt_methods(opt_list, analytic_hessian=recompute_hessian)
 
     def remedy_inaccurate_quadrature(self) -> None:
         """
@@ -1082,7 +1289,6 @@ class GaussianTroubleshooter(ESSTroubleshooter):
         methods = self.ess_trsh_methods
         if 'InaccurateQuadrature' in self.context.job_status['keywords'] and 'int=grid=300590' not in methods:
             methods.append('int=grid=300590')
-            self.trsh_keyword.append('int=grid=300590')
             self.couldnt_trsh = False
         elif 'InaccurateQuadrature' in self.context.job_status['keywords'] \
                 and 'int=grid=300590' in methods and 'scf=(NoVarAcc)' not in methods:
@@ -1091,11 +1297,9 @@ class GaussianTroubleshooter(ESSTroubleshooter):
         elif 'InaccurateQuadrature' in self.context.job_status['keywords'] \
                 and 'int=grid=300590' in methods and 'scf=(NoVarAcc)' in methods and 'guess=INDO' not in methods:
             methods.append('guess=INDO')
-            self.trsh_keyword.append('guess=INDO')
+            self.guess = 'INDO'
             self.couldnt_trsh = False
-        scf_parameters = get_scf_route_parameters(methods)
-        if scf_parameters:
-            self.trsh_keyword.append('scf=(' + ','.join(scf_parameters) + ')')
+        self.add_scf_options(get_scf_route_parameters(methods))
 
     def remedy_l123(self) -> None:
         """
@@ -1116,24 +1320,22 @@ class GaussianTroubleshooter(ESSTroubleshooter):
             or gaussian_method_has_analytic_hessian(level_of_theory.method, level_of_theory.method_type)
         if 'DeltaX' in keywords and 'irc=(maxcycle=200)' not in methods:
             methods.append('irc=(maxcycle=200)')
-            self.trsh_keyword.append('irc=(maxcycle=200)')
+            self.add_irc_options(['maxcycle=200'])
             self.couldnt_trsh = False
         elif lqa_applies and 'DeltaX' in keywords and 'irc=(LQA)' not in methods:
             methods.append('irc=(LQA)')
-            self.trsh_keyword.append('irc=(LQA)')
+            self.add_irc_options(['LQA'])
             self.couldnt_trsh = False
         elif lqa_applies and 'GS2Opt' in keywords and 'irc=(LQA)' not in methods:
             methods.append('irc=(LQA)')
-            self.trsh_keyword.append('irc=(LQA)')
+            self.add_irc_options(['LQA'])
             self.couldnt_trsh = False
 
         if any('irc' in keyword for keyword in methods):
-            scf_list = [match for element in methods for match in re.findall(irc_pattern, element)] \
-                if any(re.search(irc_pattern, element) for element in methods) else []
+            irc_options = [match for element in methods for match in re.findall(irc_pattern, element)]
             if not lqa_applies:
-                scf_list = [option for option in scf_list if option != 'LQA']
-            if scf_list:
-                self.trsh_keyword.append('irc=(' + ','.join(scf_list) + ')')
+                irc_options = [option for option in irc_options if option != 'LQA']
+            self.add_irc_options(irc_options)
 
     def remedy_no_qc(self) -> None:
         """
@@ -1144,7 +1346,8 @@ class GaussianTroubleshooter(ESSTroubleshooter):
         restricted open-shell SCF, which the Gaussian adapter requests with ``use=L506`` in place of ``qc``. The
         failure is recorded once as ``no_xqc``, and an active ``scf=(qc)`` is removed from the attempted methods.
         The SCF ladder (``remedy_scf``) then continues from its next rung with a route that carries no
-        ``qc``/``xqc``, and the Gaussian adapter does not upgrade ``qc`` to ``xqc``.
+        ``qc``/``xqc``, and the remedies carry ``xqc_allowed=False`` so that the Gaussian adapter does not upgrade
+        ``qc`` to ``xqc``.
         """
         if 'no_xqc' in self.context.job_status['keywords']:
             if 'scf=(qc)' in self.ess_trsh_methods:
@@ -1192,7 +1395,7 @@ class GaussianTroubleshooter(ESSTroubleshooter):
 
         The new memory is the amount Gaussian asked for, or twice the current memory, capped at the node memory
         times ``job_max_server_node_memory_allocation``. The node memory is the ``memory`` entry of the server,
-        which defaults to 128 GB when it is not specified. The job cannot be troubleshooted when the request exceeds
+        which is 64 GB when it is not specified. The job cannot be troubleshooted when the request exceeds
         the cap, or when the cap leaves no increase.
         """
         context = self.context
@@ -1200,7 +1403,7 @@ class GaussianTroubleshooter(ESSTroubleshooter):
         memory_gb = context.memory_gb
         if 'Memory' in job_status['keywords'] and 'too high' not in job_status['error'] and context.server is not None:
             self.couldnt_trsh = False
-            max_mem = servers[context.server].get('memory', 128)
+            max_mem = self.node_memory_gb
             max_mem_allocation = max_mem * default_job_settings.get('job_max_server_node_memory_allocation', 0.95)
             requested_memory_gb = get_gaussian_requested_memory_gb(job_status['error'], self.ess_trsh_methods,
                                                                   max_mem_allocation)
