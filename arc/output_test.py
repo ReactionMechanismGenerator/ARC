@@ -7,6 +7,7 @@ import os
 import shutil
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import yaml
@@ -50,6 +51,7 @@ from arc.output import (
     _parse_zpe,
     _resolve_freq_scale_factor_entry,
     _rxn_to_dict,
+    _ts_checks_to_dict,
     _spc_to_dict,
     _statmech_to_dict,
     _thermo_to_dict,
@@ -516,11 +518,9 @@ class TestTsChecksToDict(unittest.TestCase):
 
     def test_the_channel_verdict_is_published(self):
         """The channel check's verdict is written next to the others, and is null when it was not recorded."""
-        from types import SimpleNamespace
-        from arc.output import _ts_checks_to_dict
         checks = _ts_checks_to_dict(SimpleNamespace(ts_checks={'NMD': True, 'channel': False, 'warnings': 'w'}))
         self.assertEqual(set(checks), {'E0', 'e_elect', 'IRC', 'freq', 'NMD', 'channel', 'warnings'})
-        self.assertFalse(checks['channel'])
+        self.assertIs(checks['channel'], False)
         self.assertTrue(checks['NMD'])
         self.assertIsNone(_ts_checks_to_dict(SimpleNamespace(ts_checks={'NMD': True}))['channel'])
 

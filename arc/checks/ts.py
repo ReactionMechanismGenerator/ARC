@@ -10,8 +10,7 @@ from typing import TYPE_CHECKING
 
 from arc.parser import parser
 from arc.checks.common import get_index_of_abs_largest_neg_freq, is_ts_check_exempt, record_ts_check_warning
-from arc.checks.nmd import (DEFAULT_AMPLITUDE, analyze_ts_normal_mode_displacement, get_ts_xyz_in_normal_mode_frame,
-                            is_ts_atom_order_consistent_with_reactants)
+from arc.checks.nmd import DEFAULT_AMPLITUDE, analyze_ts_normal_mode_displacement, get_ts_xyz_in_normal_mode_frame
 from arc.common import (ARC_PATH,
                         convert_list_index_0_to_1,
                         extremum_list,
@@ -21,6 +20,7 @@ from arc.common import (ARC_PATH,
                         sum_list_entries,
                         )
 from arc.imports import settings
+from arc.mapping.channel_geometry import check_saddle_point_channel
 from arc.species.converter import check_isomorphism, check_xyz_dict, xyz_from_data, xyz_to_dmat
 from arc.species.perceive import perceive_molecule_from_xyz
 from arc.statmech.factory import statmech_factory
@@ -131,19 +131,17 @@ def check_ts_channel(reaction: ARCReaction,
                      ) -> None:
     """
     Check that the TS belongs to the channel it was searched for, and record the verdict in
-    ``reaction.ts_species.ts_checks['channel']``: ``True`` or ``False``, or ``None`` if the check does not apply
-    (no channel, or a channel that is not a single hydrogen migration).
+    ``reaction.ts_species.ts_checks['channel']``: ``True`` or ``False``, or ``None`` if the TS could not be checked
+    (no geometry, atoms not in the reactant order, or a channel atom map that does not fit the reactants).
 
-    The check (:func:`arc.mapping.channel_geometry.check_saddle_point_channel`) asks that a hydrogen of the donor
-    bridge the donor and the acceptor, that it move the most in the imaginary mode, and that the structure be on
-    the channel's face. A TS that passes the normal mode displacement check can still fail this one, since another
-    channel of the same reaction changes the same kinds of bonds.
+    The check (:func:`arc.mapping.channel_geometry.check_saddle_point_channel`) asks that the changed bonds of a path
+    of the channel be at bonding distance, that an atom of that path move the most in the imaginary mode, and, for a
+    channel separated from a sibling, that the TS be on the channel's face.
 
     Args:
         reaction (ARCReaction): The reaction, with ``channel`` set.
         job (JobAdapter, optional): The frequency job, for the imaginary mode and the geometry in its frame.
     """
-    from arc.mapping.channel_geometry import check_saddle_point_channel, single_hydrogen_migration
     ts_species = reaction.ts_species
     channel = getattr(reaction, 'channel', None)
     if not channel or ts_species is None:
@@ -151,12 +149,6 @@ def check_ts_channel(reaction: ARCReaction,
     xyz = get_ts_xyz_in_normal_mode_frame(reaction=reaction, job=job) if job is not None else ts_species.get_xyz()
     if xyz is None:
         ts_species.ts_checks['channel'] = None
-        return
-    if not is_ts_atom_order_consistent_with_reactants(reaction=reaction, ts_xyz=xyz):
-        # The channel's atoms are reactant indices, so a TS listed in another order (a user guess) is not checked.
-        ts_species.ts_checks['channel'] = None
-        logger.warning(f'TS {ts_species.label} does not list its atoms in the reactant order of reaction '
-                       f'{reaction.label}, so its channel was not checked.')
         return
     imaginary_mode = None
     if job is not None:
@@ -167,12 +159,11 @@ def check_ts_channel(reaction: ARCReaction,
             mode_index = get_index_of_abs_largest_neg_freq(freqs)
             if mode_index is not None:
                 imaginary_mode = modes[mode_index]
-    passed, reason = check_saddle_point_channel(reaction,
-                                                single_hydrogen_migration(reaction, channel['atom_map']),
-                                                xyz,
-                                                imaginary_mode=imaginary_mode,
-                                                stereo_split=bool(channel.get('stereo_split')))
+    passed, reason = check_saddle_point_channel(reaction, xyz, imaginary_mode=imaginary_mode)
     ts_species.ts_checks['channel'] = passed
+    if passed is None:
+        logger.warning(f'The channel of TS {ts_species.label} of reaction {reaction.label} was not checked: '
+                       f'{reason}.')
     if passed is False:
         logger.warning(f'TS {ts_species.label} does not belong to channel {channel["index"]} of reaction '
                        f'{reaction.label}: {reason}.')
@@ -192,8 +183,9 @@ def ts_passed_checks(species: ARCSpecies,
     The 'IRC', 'NMD' and 'channel' checks are three-valued: ``True`` means the check was performed and passed,
     ``False`` means it was performed and positively failed, and ``None`` means it was not performed
     (IRC jobs were not requested; the ESS reported no normal mode displacements; the TS atom order does
-    not follow the reactant order). Only a ``False`` verdict is considered a failure for those two, so
-    that a check which could not run does not silently withhold the actions a passing TS receives.
+    not follow the reactant order; the reaction was not searched per channel, or its channel atom map does not fit
+    the reactants). Only a ``False`` verdict is considered a failure for these three, so that a check which could
+    not run does not silently withhold the actions a passing TS receives.
 
     A failed 'e_elect' check is excused once 'E0' passed, as determined by
     ``checks.common.is_ts_check_exempt()``.

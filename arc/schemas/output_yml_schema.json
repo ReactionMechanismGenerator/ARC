@@ -1871,7 +1871,7 @@
           ]
         },
         "channel": {
-          "description": "The transition state belongs to the reaction channel it was searched for (ts_per_channel): the migrating hydrogen bridges the donor and the acceptor, dominates the imaginary mode, and the structure is on the channel's face. null when the reaction was not searched per channel or the check does not apply.",
+          "description": "The transition state belongs to the reaction channel it was searched for (ts_per_channel): the changed bonds of a path of the channel are at bonding distance, an atom of that path dominates the imaginary mode, and, for a channel separated from a sibling, the structure is on the channel's face. null when the reaction was not searched per channel or the transition state could not be checked.",
           "type": [
             "boolean",
             "null"
