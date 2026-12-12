@@ -50,6 +50,8 @@ delete_command, gaussian_memory_headroom_fractions, inconsistency_ab, inconsiste
 
 # Job types the Gaussian adapter writes as a plain optimisation; a scan uses modredundant, which Gaussian cannot combine with cartesian.
 GAUSSIAN_CARTESIAN_JOB_TYPES = {'opt', 'conf_opt', 'optfreq', 'composite'}
+# Job types whose Gaussian route carries an opt keyword, so earlier opt remedies may be appended to it.
+GAUSSIAN_OPT_KEYWORD_JOB_TYPES = GAUSSIAN_CARTESIAN_JOB_TYPES | {'scan'}
 
 def determine_ess_status(output_path: str,
                          species_label: str,
@@ -2009,7 +2011,10 @@ def trsh_keyword_opt_maxcycles(job_status, ess_trsh_methods, trsh_keyword, could
 
             new_opt_keyword = 'opt=(' + ','.join(filtered_methods) + ')'
 
-            trsh_keyword = [kw if not kw.startswith('opt') else new_opt_keyword for kw in trsh_keyword]
+            if any(kw.startswith('opt') for kw in trsh_keyword):
+                trsh_keyword = [kw if not kw.startswith('opt') else new_opt_keyword for kw in trsh_keyword]
+            elif job_type in GAUSSIAN_OPT_KEYWORD_JOB_TYPES:
+                trsh_keyword.append(new_opt_keyword)
     
     return ess_trsh_methods, trsh_keyword, couldnt_trsh
 

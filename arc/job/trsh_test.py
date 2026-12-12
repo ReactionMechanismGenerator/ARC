@@ -1327,11 +1327,33 @@ class TestGaussianCartesianTrshRoute(unittest.TestCase):
         methods, trsh_keyword, _, route, log = self.troubleshoot_and_write_route(
             'scan_after_maxcycle', ['InternalCoordinateError'], ['opt=(maxcycle=200)'], job_type='scan')
         options = opt_options(route)
-        self.assertIn('modredundant', options, msg=route)
-        self.assertNotIn('cartesian', options, msg=route)
+        self.assertIn('maxcycle=200', options, msg=route)
+        self.assertEqual(sorted(options), ['calcfc', 'maxcycle=200', 'maxstep=5', 'modredundant', 'noeigentest'],
+                         msg=route)
         self.assertFalse(any('cartesian' in keyword for keyword in trsh_keyword), msg=trsh_keyword)
         self.assertNotIn('cartesian', methods)
         self.assertNotIn('opt=cartesian', log)
+
+    def test_opt_scf_failure_keeps_an_earlier_maxcycle(self):
+        """An opt job that fails on SCF after a MaxOptCycles round keeps maxcycle=200 in its route."""
+        methods, _, _, route, _ = self.troubleshoot_and_write_route(
+            'opt_scf_after_maxcycle', ['SCF'], ['opt=(maxcycle=200)'], job_type='opt')
+        self.assertIn('scf=(qc)', methods)
+        self.assertIn('maxcycle=200', opt_options(route), msg=route)
+
+    def test_non_optimising_job_types_get_no_opt_keyword_after_an_scf_round(self):
+        """A freq or sp job that fails on SCF after a MaxOptCycles round is not given an opt keyword."""
+        for job_type in ['freq', 'sp']:
+            with self.subTest(job_type=job_type):
+                methods, trsh_keyword, _, route, _ = self.troubleshoot_and_write_route(
+                    f'no_opt_{job_type}', ['SCF'], ['opt=(maxcycle=200)'], job_type=job_type)
+                self.assertIn('scf=(qc)', methods)
+                self.assertFalse(any(keyword.startswith('opt') for keyword in trsh_keyword), msg=trsh_keyword)
+                self.assertNotIn('opt=', route.lower(), msg=route)
+
+    def test_opt_keyword_job_types(self):
+        """Earlier opt remedies are appended only for job types whose route carries an opt keyword."""
+        self.assertEqual(trsh.GAUSSIAN_OPT_KEYWORD_JOB_TYPES, {'opt', 'conf_opt', 'optfreq', 'composite', 'scan'})
 
     def test_scan_internal_coordinate_error_adds_no_cartesian(self):
         """A scan whose first failure is an internal coordinate error is not given cartesian."""
