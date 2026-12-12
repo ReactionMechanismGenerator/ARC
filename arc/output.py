@@ -2797,12 +2797,13 @@ def _ts_checks_to_dict(spc) -> dict:
         spc (ARCSpecies): The transition state species.
 
     Returns: dict
-        ``{'E0', 'e_elect', 'IRC', 'freq', 'NMD'}`` mapped to ``bool | None``,
-        plus ``'warnings'`` as a string.
+        ``{'E0', 'e_elect', 'IRC', 'freq', 'NMD', 'channel'}`` mapped to ``bool | None``,
+        plus ``'warnings'`` as a string. ``'channel'`` is ``None`` unless the TS was searched for one channel of
+        its reaction (``ts_per_channel``) and the channel check applied.
     """
     checks = getattr(spc, 'ts_checks', None) or dict()
     result = {key: (checks.get(key) if isinstance(checks.get(key), bool) else None)
-              for key in ('E0', 'e_elect', 'IRC', 'freq', 'NMD')}
+              for key in ('E0', 'e_elect', 'IRC', 'freq', 'NMD', 'channel')}
     warnings = checks.get('warnings')
     result['warnings'] = warnings if isinstance(warnings, str) else ''
     return result
@@ -2872,6 +2873,10 @@ def _rxn_to_dict(rxn,
         'ts_adapter_failures': [dict(failure) for failure in
                                 getattr(getattr(rxn, 'ts_species', None), 'ts_adapter_failures', None) or []],
     }
+    if getattr(rxn, 'channel', None) is not None:
+        # The rate is for this channel's TS only; the reaction's total is the sum over its channels.
+        rxn_dict['channel'] = {key: rxn.channel[key] for key in ('index', 'n_channels', 'degeneracy', 'stereo_split',
+                                                                 'atom_map')}
     if rxn_dict['identity_reaction']:
         family = rxn_dict['family']
         if family is None:

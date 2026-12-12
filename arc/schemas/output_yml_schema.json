@@ -1870,6 +1870,13 @@
             "null"
           ]
         },
+        "channel": {
+          "description": "The transition state belongs to the reaction channel it was searched for (ts_per_channel): the migrating hydrogen bridges the donor and the acceptor, dominates the imaginary mode, and the structure is on the channel's face. null when the reaction was not searched per channel or the check does not apply.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "warnings": {
           "description": "Free text accumulated by the checks above. An empty string means no check raised anything.",
           "type": "string"
@@ -2100,6 +2107,19 @@
               "additionalProperties": false
             }
           ]
+        },
+        "channel": {
+          "description": "Set when the reaction asked for one TS per channel: the channel this reaction's TS was searched for. The rate is for this channel only.",
+          "type": "object",
+          "required": ["index", "n_channels", "degeneracy", "stereo_split", "atom_map"],
+          "properties": {
+            "index": {"type": "integer", "minimum": 0},
+            "n_channels": {"type": "integer", "minimum": 1},
+            "degeneracy": {"type": "integer", "minimum": 0},
+            "stereo_split": {"type": "boolean"},
+            "atom_map": {"type": "array", "items": {"type": "integer", "minimum": 0}}
+          },
+          "additionalProperties": false
         },
         "identity_reaction": {
           "description": "Whether the reactants and products are the same species. The IRC end points then do not discriminate the channel, so the rate is for the channel of the reported family.",

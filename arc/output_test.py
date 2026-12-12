@@ -511,6 +511,20 @@ class TestGetTsImagFreq(unittest.TestCase):
         self.assertIsNone(_get_imaginary_freqs(spc))
 
 
+class TestTsChecksToDict(unittest.TestCase):
+    """Tests for the transition state's validation verdicts in the output document."""
+
+    def test_the_channel_verdict_is_published(self):
+        """The channel check's verdict is written next to the others, and is null when it was not recorded."""
+        from types import SimpleNamespace
+        from arc.output import _ts_checks_to_dict
+        checks = _ts_checks_to_dict(SimpleNamespace(ts_checks={'NMD': True, 'channel': False, 'warnings': 'w'}))
+        self.assertEqual(set(checks), {'E0', 'e_elect', 'IRC', 'freq', 'NMD', 'channel', 'warnings'})
+        self.assertFalse(checks['channel'])
+        self.assertTrue(checks['NMD'])
+        self.assertIsNone(_ts_checks_to_dict(SimpleNamespace(ts_checks={'NMD': True}))['channel'])
+
+
 class TestStatmechToDict(unittest.TestCase):
     """Tests for _statmech_to_dict."""
 
@@ -1846,6 +1860,15 @@ class TestRxnToDict(unittest.TestCase):
         self.assertEqual(result['family_tie']['searched'], result['family'])
         self.assertEqual(set(result['family_tie']['families']), {'intra_H_migration', '1,2_shiftC'})
         self.assertEqual(list(result).index('family_tie'), list(result).index('kinetics') + 1)
+
+    def test_the_rate_of_a_channel_names_the_channel(self):
+        """A reaction searched per channel records, next to its rate, the channel its TS belongs to"""
+        rxn = ARCReaction(r_species=[ARCSpecies(label='R', smiles='[CH2]CCC')],
+                          p_species=[ARCSpecies(label='P', smiles='C[CH]CC')])
+        self.assertNotIn('channel', _rxn_to_dict(rxn))
+        rxn.channel = {'index': 1, 'n_channels': 2, 'degeneracy': 2, 'stereo_split': True,
+                       'atom_map': list(range(13))}
+        self.assertEqual(_rxn_to_dict(rxn)['channel'], rxn.channel)
 
     def identity_warnings(self, rxn: ARCReaction) -> tuple[dict, list[str]]:
         """

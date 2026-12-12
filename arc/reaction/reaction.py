@@ -62,6 +62,8 @@ class ARCReaction(object):
                                                                          n (value), and Ea (value, unit).
         extensions (dict, optional): Data owned by a downstream tool, keyed by the tool's name (e.g., ``'t3'``).
                                      ARC does not read it, and writes it back to the restart file verbatim.
+        ts_per_channel (bool, optional): Whether to search one transition state per reaction channel instead of one
+                                         per reaction. Default: ``False``.
 
     Attributes:
         label (str): The reaction's label in the format `r1 + r2 <=> p1 + p2`
@@ -110,6 +112,15 @@ class ARCReaction(object):
                               I.e., an atom map of [0, 2, 1] means that reactant atom 0 matches product atom 0,
                               reactant atom 1 matches product atom 2, and reactant atom 2 matches product atom 1.
         done_opt_r_n_p (bool): Whether the optimization of all reactants and products is complete.
+        ts_per_channel (bool): Whether to search one transition state per reaction channel. When the reactants and
+                               products are optimized, the Scheduler clusters the reaction's atom maps into
+                               channels (``atom_map_clusters``), keeps the first channel on this reaction and adds
+                               one reaction, with its own TS, for each other channel.
+        channel (dict): The channel this reaction's TS is searched for, set by the Scheduler when ``ts_per_channel``
+                        is ``True``: ``index`` and ``n_channels`` (its position among the reaction's channels),
+                        ``degeneracy``, ``stereo_split`` (whether it differs from a sibling only in three
+                        dimensions), and ``atom_map`` (the channel's representative map, also set as ``atom_map``).
+                        ``None`` otherwise.
     """
     def __init__(self,
                  label: str = '',
@@ -128,8 +139,11 @@ class ARCReaction(object):
                  preserve_param_in_scan: list | None = None,
                  kinetics: dict[str, float | tuple[float, str]] = None,
                  extensions: dict[str, dict] | None = None,
+                 ts_per_channel: bool = False,
                  ):
         self.arrow = ' <=> '
+        self.ts_per_channel = bool(ts_per_channel)
+        self.channel = None
         self.plus = ' + '
         self.r_species = r_species or list()
         self.p_species = p_species or list()
@@ -439,6 +453,10 @@ class ARCReaction(object):
             reaction_dict['extensions'] = copy.deepcopy(self.extensions)
         if self.ts_label is not None:
             reaction_dict['ts_label'] = self.ts_label
+        if self.ts_per_channel:
+            reaction_dict['ts_per_channel'] = True
+        if self.channel is not None:
+            reaction_dict['channel'] = copy.deepcopy(self.channel)
         return reaction_dict
 
     def from_dict(self,
@@ -449,6 +467,8 @@ class ARCReaction(object):
         A helper function for loading this object from a dictionary in a YAML file for restarting ARC.
         """
         self.index = reaction_dict['index'] if 'index' in reaction_dict else None
+        self.ts_per_channel = bool(reaction_dict.get('ts_per_channel', False)) or self.ts_per_channel
+        self.channel = copy.deepcopy(reaction_dict['channel']) if reaction_dict.get('channel') is not None else None
         self.extensions = copy.deepcopy(check_extensions(reaction_dict.get('extensions'))) or None
         self.label = reaction_dict['label'] if 'label' in reaction_dict else ''
         self.multiplicity = reaction_dict['multiplicity'] if 'multiplicity' in reaction_dict else None
@@ -1537,6 +1557,24 @@ class ARCReaction(object):
             if len(r_bos) and len(p_bos) and sum(r_bos) / len(r_bos) != sum(p_bos) / len(p_bos):
                 changed_bonds.append(bond)
         return changed_bonds
+
+    def copy_family_record(self, other_rxn: ARCReaction) -> None:
+        """
+        Take the family and its record from another reaction of the same species, without determining it again.
+
+        Args:
+            other_rxn (ARCReaction): The reaction to copy from.
+        """
+        self._family = other_rxn._family
+        self._family_determined = other_rxn._family_determined
+        self._family_own_reverse = other_rxn._family_own_reverse
+        self._family_source = other_rxn._family_source
+        self._family_candidates = copy.deepcopy(other_rxn._family_candidates)
+        self._n_family_candidates = other_rxn._n_family_candidates
+        self._family_tie = copy.deepcopy(other_rxn._family_tie)
+        self._family_candidates_attempted = other_rxn._family_candidates_attempted
+        self._product_dicts = list(other_rxn._product_dicts) if other_rxn._product_dicts is not None else None
+        self.unavailable_families = dict(other_rxn.unavailable_families)
 
     def copy_e0_values(self, other_rxn: ARCReaction | None):
         """

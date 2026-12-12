@@ -6372,5 +6372,65 @@ class TestPostprocessIsomerizationRecords(unittest.TestCase):
         self.assertIs(out[0], rec)
 
 
+
+class TestLinearPerChannel(unittest.TestCase):
+    """
+    Contains unit tests for the Linear adapter on a reaction searched per channel.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        """A method that is run before all unit tests in this class."""
+        from arc.mapping.channel_geometry_test import MAP_H11, MAP_H12, P_XYZ, R_XYZ
+        cls.map_h11, cls.map_h12 = MAP_H11, MAP_H12
+        cls.r_xyz = str_to_xyz(R_XYZ)
+        cls.rxn = ARCReaction(r_species=[ARCSpecies(label='R', smiles='[CH2]C(C)CC', xyz=cls.r_xyz)],
+                              p_species=[ARCSpecies(label='P', smiles='CC(C)[CH]C', xyz=str_to_xyz(P_XYZ))])
+
+    def setUp(self):
+        """Give each test the channel of H12, the hydrogen of C3 that migrates to C0."""
+        self.rxn.atom_map = list(self.map_h12)
+        self.rxn.channel = {'index': 1, 'n_channels': 2, 'degeneracy': 1, 'stereo_split': True,
+                            'atom_map': list(self.map_h12)}
+
+    def test_keep_channel_records(self):
+        """Test that guesses built for another channel's bonds are dropped, and those without bonds kept."""
+        from arc.job.adapters.ts.linear import _keep_channel_records
+        own = GuessRecord(xyz=self.r_xyz, bb=[(12, 3)], fb=[(0, 12)], strategy='own')
+        other = GuessRecord(xyz=self.r_xyz, bb=[(3, 11)], fb=[(0, 11)], strategy='other')
+        unknown = GuessRecord(xyz=self.r_xyz, strategy='unknown')
+        kept = _keep_channel_records([own, other, unknown, self.r_xyz], (((3, 12),), ((0, 12),)))
+        self.assertEqual(kept, [own, unknown, self.r_xyz])
+
+    def test_keep_reactant_configuration(self):
+        """Test that a guess on the sibling channel's face is reflected back, and the others are kept."""
+        import arc.mapping.channel_geometry as cg
+        from arc.job.adapters.ts.linear_utils.postprocess import keep_reactant_configuration
+        from arc.mapping.channel_geometry_test import bridged, mirrored
+        h12 = cg.single_hydrogen_migration(self.rxn, self.map_h12)
+        ts_h12 = bridged(self.r_xyz, hydrogen=12)
+        other_face = cg.reflect_donor_substituents(self.rxn, h12, ts_h12)
+        kept = keep_reactant_configuration(self.rxn, [ts_h12, other_face, mirrored(ts_h12)])
+        self.assertEqual(len(kept), 3)
+        self.assertIs(kept[0], ts_h12)
+        self.assertTrue(np.allclose(np.array(kept[1]['coords']), np.array(ts_h12['coords'])))
+        self.assertTrue(all(cg.compare_configuration(self.rxn, h12, xyz)['status'] == 'consistent' for xyz in kept))
+        self.rxn.channel = None
+        self.assertEqual(keep_reactant_configuration(self.rxn, [other_face]), [other_face])
+
+    def test_interpolate_isomerization_uses_the_channel(self):
+        """Test that every guess of the H12 channel moves H12, not its diastereotopic sibling H11."""
+        xyzs = interpolate_isomerization(self.rxn, weight=0.5)
+        self.assertTrue(xyzs)
+        for xyz in xyzs:
+            coords = np.array(xyz['coords'])
+            self.assertLess(np.linalg.norm(coords[12] - coords[0]), np.linalg.norm(coords[11] - coords[0]))
+        self.rxn.channel['atom_map'] = list(self.map_h11)
+        self.rxn.atom_map = list(self.map_h11)
+        for xyz in interpolate_isomerization(self.rxn, weight=0.5):
+            coords = np.array(xyz['coords'])
+            self.assertLess(np.linalg.norm(coords[11] - coords[0]), np.linalg.norm(coords[12] - coords[0]))
+
+
 if __name__ == '__main__':
     unittest.main(testRunner=unittest.TextTestRunner(verbosity=2))
