@@ -1267,6 +1267,15 @@ class TestSchemaRejectsInvalidDocuments(SchemaAssertionMixin, unittest.TestCase)
                                         'not_searched': ['intra_H_migration']}})
         self.assert_valid(self.document)
 
+    def test_the_channel_of_a_reaction_is_valid_and_complete(self):
+        """A channel record validates, and one without its degeneracy does not"""
+        reaction = self.document['reactions'][0]
+        reaction['channel'] = {'index': 0, 'n_channels': 2, 'degeneracy': 1, 'stereo_split': True,
+                               'atom_map': [0, 1, 2]}
+        self.assert_valid(self.document)
+        del reaction['channel']['degeneracy']
+        self.assert_invalid(self.document, 'degeneracy')
+
     def test_an_unknown_family_source_is_rejected(self):
         """family_source has three values"""
         self.document['reactions'][0]['family_source'] = 'guess'

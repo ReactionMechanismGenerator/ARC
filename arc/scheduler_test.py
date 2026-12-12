@@ -8027,6 +8027,68 @@ class TestSpawnTsJobsAdmission(unittest.TestCase):
                             for record in captured.records))
         self.assertEqual(sched.running_jobs[rxn_2.ts_label], ['tsg0', 'tsg1'])
 
+    def test_spawn_ts_jobs_searches_one_ts_per_channel(self):
+        """Test that a reaction asking for one TS per channel gets a reaction and a TS for each channel."""
+        from arc.mapping.channel_geometry import single_hydrogen_migration
+        from arc.mapping.channel_geometry_test import P_XYZ, R_XYZ
+        reactant = ARCSpecies(label='R', smiles='[CH2]C(C)CC', xyz=str_to_xyz(R_XYZ))
+        product = ARCSpecies(label='P', smiles='CC(C)[CH]C', xyz=str_to_xyz(P_XYZ))
+        for spc in (reactant, product):
+            spc.final_xyz = spc.get_xyz()  # Marks the well as optimized, gating spawn_ts_jobs().
+        rxn = ARCReaction(r_species=[reactant], p_species=[product], ts_per_channel=True)
+        rxn.index = 0
+        project = 'arc_project_for_testing_delete_after_usage_ts_per_channel'
+        sched = Scheduler(project=project,
+                          ess_settings=self.ess_settings,
+                          species_list=[reactant, product],
+                          rxn_list=[rxn],
+                          project_directory=os.path.join(self.projects_root, project),
+                          ts_adapters=['linear'],
+                          job_types=initialize_job_types(),
+                          conformer_opt_level=Level(repr=default_levels_of_theory['conformer']),
+                          opt_level=Level(repr=default_levels_of_theory['opt']),
+                          testing=True,
+                          )
+        spawned = list()
+
+        def stub_job_factory(job_type, job_adapter=None, reactions=None, **kwargs):
+            """Record the reaction a job is created for."""
+            spawned.append((job_type, job_adapter, reactions[0].ts_label))
+            return StubJob(job_type=job_type, job_adapter=job_adapter)
+
+        with patch('arc.scheduler.job_factory', new=stub_job_factory):
+            sched.spawn_ts_jobs()
+            # The two diastereotopic hydrogens of C3 migrate to C0 through two transition states.
+            self.assertEqual(len(sched.rxn_list), 2)
+            first, second = sched.rxn_list
+            self.assertIs(first, rxn)
+            self.assertEqual([r.channel['index'] for r in sched.rxn_list], [0, 1])
+            self.assertTrue(all(r.channel['n_channels'] == 2 and r.channel['stereo_split'] and
+                                r.channel['degeneracy'] == 1 and r.atom_map == r.channel['atom_map']
+                                for r in sched.rxn_list))
+            self.assertEqual({single_hydrogen_migration(r, r.atom_map)['hydrogen'] for r in sched.rxn_list},
+                             {11, 12})
+            self.assertEqual((first.ts_label, second.ts_label), ('TS0', 'TS1'))
+            self.assertEqual(second.index, 1)
+            self.assertIs(sched.rxn_dict[1], second)
+            self.assertIs(second.r_species[0], reactant)
+            self.assertEqual(second.family, rxn.family)
+            self.assertTrue(second.ts_species.is_ts)
+            self.assertIs(sched.species_dict['TS1'], second.ts_species)
+            # The main loop follows the new TS's jobs.
+            self.assertIn('TS1', sched.unique_species_labels)
+            self.assertIn('TS1', sched.job_dict)
+            self.assertIn('TS1', sched.running_jobs)
+            self.assertEqual(spawned, [('tsg', 'linear', 'TS0'), ('tsg', 'linear', 'TS1')])
+            # The channel survives a restart, and a restored reaction is not expanded again.
+            restored = ARCReaction(reaction_dict=second.as_dict(), species_list=[reactant, product])
+            self.assertEqual(restored.channel, second.channel)
+            self.assertEqual(restored.atom_map, second.atom_map)
+            self.assertTrue(restored.ts_per_channel)
+            sched.spawn_ts_jobs()
+            self.assertEqual(len(sched.rxn_list), 2)
+            self.assertEqual(len(spawned), 2)
+
 
 class TestExceptionSummaryLine(unittest.TestCase):
     """Contains unit tests for exception_summary_line()."""

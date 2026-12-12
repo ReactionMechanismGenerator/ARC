@@ -699,55 +699,7 @@ class Scheduler(object):
                 logger.info(f'Considering reaction: {rxn.label}')
                 if family_text:
                     logger.info(f'({family_text})')
-                rxn.ts_label = rxn.ts_label if rxn.ts_label is not None else f'TS{rxn.index}'
-                with open(rxn_info_path, 'a') as f:
-                    f.write(f'{rxn.ts_label}: {rxn.label}')
-                    if family_text:
-                        family_text = f'\n({family_text})'
-                        f.write(str(family_text))
-                    f.write(str('\n\n'))
-                # 2. Create the TS Species object if needed.
-                if not any([spc.label == rxn.ts_label for spc in self.species_list]):
-                    ts_species = ARCSpecies(
-                        is_ts=True,
-                        label=rxn.ts_label,
-                        rxn_label=rxn.label,
-                        rxn_index=rxn.index,
-                        multiplicity=rxn.multiplicity,
-                        charge=rxn.charge,
-                        compute_thermo=False,
-                        ts_number=rxn.index,
-                        preserve_param_in_scan=rxn.preserve_param_in_scan,
-                    )
-                    ts_species.number_of_atoms = sum(reactant.number_of_atoms for reactant in rxn.r_species)
-                    self.species_list.append(ts_species)
-                    self.species_dict[ts_species.label] = ts_species
-                    self.initialize_output_dict(ts_species.label)
-                else:
-                    # The TS species was already loaded from a restart dict or an Arkane YAML file.
-                    ts_species = None
-                    for spc in self.species_list:
-                        if spc.label == rxn.ts_label:
-                            ts_species = spc
-                            if ts_species.rxn_label is None:
-                                ts_species.rxn_label = rxn.label
-                            if ts_species.rxn_index is None:
-                                ts_species.rxn_index = rxn.index
-                            break
-                if ts_species is None:
-                    raise SchedulerError(f'Could not identify a TS species for {rxn}')
-                rxn.ts_species = ts_species
-                # 3. Generate TSGuess objects for all methods, start with the user guesses
-                for i, user_guess in enumerate(rxn.ts_xyz_guess):  # This is a list of user guesses, could be empty.
-                    ts_species.append_ts_guess(
-                        TSGuess(method=f'user guess {i}',
-                                xyz=user_guess,
-                                success=True,
-                                project_directory=self.project_directory,
-                                )
-                    )
-                rxn.check_atom_balance()
-                rxn.check_done_opt_r_n_p()
+                self.set_up_reaction_ts(rxn, rxn_info_path=rxn_info_path, family_text=family_text)
             logger.info('\n\n')
 
         for species in self.species_list:
@@ -3306,6 +3258,10 @@ class Scheduler(object):
                 if rxn.multiplicity is None:
                     logger.info(f'Not spawning TS search jobs for reaction {rxn} for which the multiplicity is unknown.')
                 else:
+                    if rxn.ts_per_channel and rxn.channel is None:
+                        # Reactions added here for the other channels are appended to rxn_list, so this loop
+                        # reaches them too.
+                        self.expand_reaction_channels(rxn)
                     rxn.ts_species.tsg_spawned = True
                     if rxn.family is not None:
                         rxn.warn_if_identity_reaction(family=rxn.family)
@@ -3397,6 +3353,72 @@ class Scheduler(object):
                 if all('user guess' in tsg.method for tsg in rxn.ts_species.ts_guesses):
                     rxn.ts_species.tsg_spawned = True
                     self.run_conformer_jobs(labels=[rxn.ts_label])
+
+    def expand_reaction_channels(self, rxn: ARCReaction) -> None:
+        """
+        Search one TS per reaction channel: cluster the reaction's atom maps into channels, keep the first channel
+        on this reaction and add a reaction, with its own TS species, for each other channel.
+
+        Each reaction gets its channel's representative atom map as ``atom_map`` and a ``channel`` record, both
+        saved in the restart file, so a restarted run neither remaps nor expands the reaction again. If the atom maps
+        cannot be clustered, the reaction is searched as usual, with one TS.
+
+        Args:
+            rxn (ARCReaction): A reaction with ``ts_per_channel`` set, whose reactants and products are optimized.
+        """
+        rxn.atom_map_clusters = None  # Cluster on the optimized geometries, not on any earlier ones.
+        clusters = rxn.atom_map_clusters
+        if not clusters:
+            logger.warning(f'Could not cluster the atom maps of reaction {rxn.label} into channels; '
+                           f'searching a single TS for it ({rxn.ts_label}), as without ts_per_channel.')
+            return
+        if rxn._atom_map is not None:
+            logger.info(f'Reaction {rxn.label} asks for one TS per channel, so its atom map is replaced by the '
+                        f'representative map of its first channel.')
+        from arc.reaction import ARCReaction
+        rxn_info_path = os.path.join(self.project_directory, 'output', 'rxns', 'reaction labels.info')
+        n_channels, targets = len(clusters), list()
+        for k, cluster in enumerate(clusters):
+            if k:
+                target = ARCReaction(label=rxn.label,
+                                     r_species=list(rxn.r_species),
+                                     p_species=list(rxn.p_species),
+                                     multiplicity=rxn.multiplicity,
+                                     charge=rxn.charge,
+                                     preserve_param_in_scan=rxn.preserve_param_in_scan,
+                                     ts_per_channel=True,
+                                     )
+                target.copy_family_record(rxn)
+                target.index = max(r.index for r in self.rxn_list if r.index is not None) + 1
+                target.ts_label = f'TS{target.index}'
+                while target.ts_label in self.species_dict:
+                    target.ts_label += '_ch'
+            else:
+                target = rxn
+            target.atom_map = list(cluster.representative)
+            target.channel = {'index': k,
+                              'n_channels': n_channels,
+                              'degeneracy': int(cluster.degeneracy),
+                              'stereo_split': bool(cluster.stereo_split),
+                              'atom_map': list(cluster.representative),
+                              }
+            targets.append(target)
+            if k:
+                self.rxn_list.append(target)
+                self.rxn_dict[target.index] = target
+                self.set_up_reaction_ts(target, rxn_info_path=rxn_info_path,
+                                        family_text=f'channel {k + 1} of {n_channels} of {rxn.ts_label}')
+                # Register the new TS as __init__ registers the TSs it sets up, or the main loop, which visits only
+                # unique_species_labels, would never collect the TS's finished jobs.
+                if target.ts_label not in self.unique_species_labels:
+                    self.unique_species_labels.append(target.ts_label)
+                self.job_dict.setdefault(target.ts_label, dict())
+                self.running_jobs.setdefault(target.ts_label, list())
+        logger.info(f'Reaction {rxn.label} has {n_channels} channel(s), searched as '
+                    + ', '.join(f'{r.ts_label} (degeneracy {r.channel["degeneracy"]}'
+                                + (', separated in three dimensions' if r.channel['stereo_split'] else '') + ')'
+                                for r in targets))
+        self.save_restart_dict()
 
     def _tsg_job_was_submitted(self, rxn: ARCReaction, tsg_index: int) -> bool:
         """
@@ -4416,12 +4438,17 @@ class Scheduler(object):
             if self.species_dict[label].rxn_index in self.rxn_dict.keys():
                 check_ts(reaction=self.rxn_dict[self.species_dict[label].rxn_index],
                          job=job,
-                         checks=['NMD'],
+                         checks=['NMD', 'channel'],
                          skip_nmd=self.skip_nmd,
                          )
             if self.species_dict[label].ts_checks['NMD'] is False:
                 logger.info(f'TS {label} did not pass the normal mode displacement check. '
                             f'Status is:\n{self.species_dict[label].ts_checks}\n'
+                            f'Searching for a better TS conformer...')
+                self.switch_ts(label)
+                switch_ts = True
+            elif self.species_dict[label].ts_checks.get('channel') is False:
+                logger.info(f'TS {label} belongs to another channel of its reaction. '
                             f'Searching for a better TS conformer...')
                 self.switch_ts(label)
                 switch_ts = True
@@ -6089,6 +6116,10 @@ class Scheduler(object):
                     species_dict.pop('tsg_spawned', None)
                 species_dicts.append(species_dict)
             self.restart_dict['species'] = species_dicts
+            if any(rxn.channel is not None for rxn in self.rxn_list):
+                # A reaction added for a channel exists only here, and the channel's atom map must survive a
+                # restart: recomputing it is what sent a restarted reaction to another channel.
+                self.restart_dict['reactions'] = [rxn.as_dict() for rxn in self.rxn_list]
             self.restart_dict['running_jobs'] = dict()
             for spc in self.species_dict.values():
                 if spc.label in self.running_jobs:
@@ -6117,6 +6148,70 @@ class Scheduler(object):
                         + _conformer_job_dicts('tsg', [n for n in self.running_jobs[spc.label] if 'tsg' in n])
             save_yaml_file(path=self.restart_path, content=self.restart_dict)    
     
+    def set_up_reaction_ts(self,
+                           rxn: ARCReaction,
+                           rxn_info_path: str,
+                           family_text: str = '',
+                           ) -> None:
+        """
+        Set the TS label of a reaction, record it in the reaction labels file, create or restore its TS species, and
+        add the user's TS guesses to it.
+
+        Args:
+            rxn (ARCReaction): The reaction.
+            rxn_info_path (str): The path to the reaction labels file.
+            family_text (str, optional): The family description to record with the reaction.
+        """
+        rxn.ts_label = rxn.ts_label if rxn.ts_label is not None else f'TS{rxn.index}'
+        with open(rxn_info_path, 'a') as f:
+            f.write(f'{rxn.ts_label}: {rxn.label}')
+            if family_text:
+                family_text = f'\n({family_text})'
+                f.write(str(family_text))
+            f.write(str('\n\n'))
+        # Create the TS species if needed.
+        if not any([spc.label == rxn.ts_label for spc in self.species_list]):
+            ts_species = ARCSpecies(
+                is_ts=True,
+                label=rxn.ts_label,
+                rxn_label=rxn.label,
+                rxn_index=rxn.index,
+                multiplicity=rxn.multiplicity,
+                charge=rxn.charge,
+                compute_thermo=False,
+                ts_number=rxn.index,
+                preserve_param_in_scan=rxn.preserve_param_in_scan,
+            )
+            ts_species.number_of_atoms = sum(reactant.number_of_atoms for reactant in rxn.r_species)
+            self.species_list.append(ts_species)
+            self.species_dict[ts_species.label] = ts_species
+            self.initialize_output_dict(ts_species.label)
+        else:
+            # The TS species was already loaded from a restart dict or an Arkane YAML file.
+            ts_species = None
+            for spc in self.species_list:
+                if spc.label == rxn.ts_label:
+                    ts_species = spc
+                    if ts_species.rxn_label is None:
+                        ts_species.rxn_label = rxn.label
+                    if ts_species.rxn_index is None:
+                        ts_species.rxn_index = rxn.index
+                    break
+        if ts_species is None:
+            raise SchedulerError(f'Could not identify a TS species for {rxn}')
+        rxn.ts_species = ts_species
+        # Start with the user guesses.
+        for i, user_guess in enumerate(rxn.ts_xyz_guess):  # This is a list of user guesses, could be empty.
+            ts_species.append_ts_guess(
+                TSGuess(method=f'user guess {i}',
+                        xyz=user_guess,
+                        success=True,
+                        project_directory=self.project_directory,
+                        )
+            )
+        rxn.check_atom_balance()
+        rxn.check_done_opt_r_n_p()
+
     def make_reaction_labels_info_file(self):
         """
         A helper function for creating the `reactions labels.info` file.

@@ -2872,6 +2872,10 @@ def _rxn_to_dict(rxn,
         'ts_adapter_failures': [dict(failure) for failure in
                                 getattr(getattr(rxn, 'ts_species', None), 'ts_adapter_failures', None) or []],
     }
+    if getattr(rxn, 'channel', None) is not None:
+        # The rate is for this channel's TS only; the reaction's total is the sum over its channels.
+        rxn_dict['channel'] = {key: rxn.channel[key] for key in ('index', 'n_channels', 'degeneracy', 'stereo_split',
+                                                                 'atom_map')}
     if rxn_dict['identity_reaction']:
         family = rxn_dict['family']
         if family is None:

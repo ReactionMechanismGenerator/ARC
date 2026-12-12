@@ -1847,6 +1847,15 @@ class TestRxnToDict(unittest.TestCase):
         self.assertEqual(set(result['family_tie']['families']), {'intra_H_migration', '1,2_shiftC'})
         self.assertEqual(list(result).index('family_tie'), list(result).index('kinetics') + 1)
 
+    def test_the_rate_of_a_channel_names_the_channel(self):
+        """A reaction searched per channel records, next to its rate, the channel its TS belongs to"""
+        rxn = ARCReaction(r_species=[ARCSpecies(label='R', smiles='[CH2]CCC')],
+                          p_species=[ARCSpecies(label='P', smiles='C[CH]CC')])
+        self.assertNotIn('channel', _rxn_to_dict(rxn))
+        rxn.channel = {'index': 1, 'n_channels': 2, 'degeneracy': 2, 'stereo_split': True,
+                       'atom_map': list(range(13))}
+        self.assertEqual(_rxn_to_dict(rxn)['channel'], rxn.channel)
+
     def identity_warnings(self, rxn: ARCReaction) -> tuple[dict, list[str]]:
         """
         Convert a reaction for output.yml, and capture the identity reaction WARNINGs it logs.
