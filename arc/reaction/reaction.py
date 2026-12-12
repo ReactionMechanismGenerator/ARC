@@ -19,6 +19,7 @@ from arc.species.converter import (check_xyz_dict,
                                    translate_xyz,
                                    xyz_to_str,
                                    )
+from arc.mapping.channel_geometry import check_channel_record
 from arc.mapping.cluster import map_reaction_clusters
 from arc.mapping.driver import map_reaction
 from arc.species.species import ARCSpecies, check_atom_balance, check_extensions, check_label
@@ -115,12 +116,15 @@ class ARCReaction(object):
         ts_per_channel (bool): Whether to search one transition state per reaction channel. When the reactants and
                                products are optimized, the Scheduler clusters the reaction's atom maps into
                                channels (``atom_map_clusters``), keeps the first channel on this reaction and adds
-                               one reaction, with its own TS, for each other channel.
+                               one reaction, with its own TS, for each other channel. Only a reaction whose every
+                               channel moves a single hydrogen between two heavy atoms is expanded; any other
+                               reaction is searched with one TS.
         channel (dict): The channel this reaction's TS is searched for, set by the Scheduler when ``ts_per_channel``
                         is ``True``: ``index`` and ``n_channels`` (its position among the reaction's channels),
                         ``degeneracy``, ``stereo_split`` (whether it differs from a sibling only in three
-                        dimensions), and ``atom_map`` (the channel's representative map, also set as ``atom_map``).
-                        ``None`` otherwise.
+                        dimensions), ``label`` (the channel's transition-state label when ``stereo_split``, else
+                        ``None``) and ``atom_map`` (the channel's representative map, also set as ``atom_map``), see
+                        :func:`arc.mapping.channel_geometry.channel_record`. ``None`` otherwise.
     """
     def __init__(self,
                  label: str = '',
@@ -203,6 +207,17 @@ class ARCReaction(object):
         self.remove_dup_species()
         self.check_atom_balance()
         self.check_charge_balance()
+
+    @property
+    def kinetics_label(self) -> str:
+        """
+        The label Arkane computes this reaction's kinetics under: ``label``, followed by the TS label for a reaction
+        searched for one channel, since all the channels of a reaction have the same reactants and products.
+        """
+        ts_label = self.ts_label or getattr(self.ts_species, 'label', None)
+        if self.channel is not None and ts_label is not None:
+            return f'{self.label} {ts_label}'
+        return self.label
 
     @property
     def atom_map(self):
@@ -468,7 +483,8 @@ class ARCReaction(object):
         """
         self.index = reaction_dict['index'] if 'index' in reaction_dict else None
         self.ts_per_channel = bool(reaction_dict.get('ts_per_channel', False)) or self.ts_per_channel
-        self.channel = copy.deepcopy(reaction_dict['channel']) if reaction_dict.get('channel') is not None else None
+        self.channel = check_channel_record(copy.deepcopy(reaction_dict['channel'])) \
+            if reaction_dict.get('channel') is not None else None
         self.extensions = copy.deepcopy(check_extensions(reaction_dict.get('extensions'))) or None
         self.label = reaction_dict['label'] if 'label' in reaction_dict else ''
         self.multiplicity = reaction_dict['multiplicity'] if 'multiplicity' in reaction_dict else None

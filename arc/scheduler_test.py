@@ -40,6 +40,8 @@ from arc.job.pipe.pipe_run import build_rotor_scan_1d_tasks
 from arc.job.pipe.pipe_state import TaskState, initialize_task, update_task_state
 from arc.job.trsh import determine_ess_status
 from arc.level import Level, get_freq_level_for_composite_method
+from arc.mapping.channel_geometry import single_hydrogen_migration
+from arc.mapping.channel_geometry_test import P_XYZ, R_XYZ, bridged
 from arc.output import write_output_yml
 from arc.plotter import save_conformers_file
 from arc.scheduler import (COLLAPSED_REFERENCE_MESSAGE, CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED,
@@ -8027,21 +8029,23 @@ class TestSpawnTsJobsAdmission(unittest.TestCase):
                             for record in captured.records))
         self.assertEqual(sched.running_jobs[rxn_2.ts_label], ['tsg0', 'tsg1'])
 
-    def test_spawn_ts_jobs_searches_one_ts_per_channel(self):
-        """Test that a reaction asking for one TS per channel gets a reaction and a TS for each channel."""
-        from arc.mapping.channel_geometry import single_hydrogen_migration
-        from arc.mapping.channel_geometry_test import P_XYZ, R_XYZ
-        reactant = ARCSpecies(label='R', smiles='[CH2]C(C)CC', xyz=str_to_xyz(R_XYZ))
-        product = ARCSpecies(label='P', smiles='CC(C)[CH]C', xyz=str_to_xyz(P_XYZ))
-        for spc in (reactant, product):
-            spc.final_xyz = spc.get_xyz()  # Marks the well as optimized, gating spawn_ts_jobs().
-        rxn = ARCReaction(r_species=[reactant], p_species=[product], ts_per_channel=True)
-        rxn.index = 0
-        project = 'arc_project_for_testing_delete_after_usage_ts_per_channel'
+    def per_channel_scheduler(self, rxns: list, species: list, project: str) -> tuple:
+        """
+        A Scheduler for reactions searched per channel, and a stub job factory that records the reaction each job is
+        created for.
+
+        Args:
+            rxns (list): The reactions.
+            species (list): The species.
+            project (str): The project name.
+
+        Returns:
+            tuple: The Scheduler, the list of recorded jobs, and the stub job factory.
+        """
         sched = Scheduler(project=project,
                           ess_settings=self.ess_settings,
-                          species_list=[reactant, product],
-                          rxn_list=[rxn],
+                          species_list=species,
+                          rxn_list=rxns,
                           project_directory=os.path.join(self.projects_root, project),
                           ts_adapters=['linear'],
                           job_types=initialize_job_types(),
@@ -8056,38 +8060,107 @@ class TestSpawnTsJobsAdmission(unittest.TestCase):
             spawned.append((job_type, job_adapter, reactions[0].ts_label))
             return StubJob(job_type=job_type, job_adapter=job_adapter)
 
+        return sched, spawned, stub_job_factory
+
+    def two_channel_reaction(self) -> tuple:
+        """2-methylbutyl's 1,3 shift, whose two diastereotopic hydrogens migrate through two transition states, with
+        optimized wells and a user TS guess."""
+        reactant = ARCSpecies(label='R', smiles='[CH2]C(C)CC', xyz=str_to_xyz(R_XYZ))
+        product = ARCSpecies(label='P', smiles='CC(C)[CH]C', xyz=str_to_xyz(P_XYZ))
+        for spc in (reactant, product):
+            spc.final_xyz = spc.get_xyz()
+        rxn = ARCReaction(r_species=[reactant], p_species=[product], ts_per_channel=True,
+                          ts_xyz_guess=[xyz_to_str(bridged(str_to_xyz(R_XYZ), hydrogen=12))])
+        rxn.index = 0
+        return rxn, [reactant, product]
+
+    def test_spawn_ts_jobs_searches_one_ts_per_channel(self):
+        """Test that a reaction asking for one TS per channel gets a reaction, a TS and the user's guesses for each
+        channel, each computed under its own kinetics label."""
+        rxn, species = self.two_channel_reaction()
+        sched, spawned, stub_job_factory = self.per_channel_scheduler(
+            [rxn], species, 'arc_project_for_testing_delete_after_usage_ts_per_channel')
         with patch('arc.scheduler.job_factory', new=stub_job_factory):
             sched.spawn_ts_jobs()
-            # The two diastereotopic hydrogens of C3 migrate to C0 through two transition states.
-            self.assertEqual(len(sched.rxn_list), 2)
-            first, second = sched.rxn_list
-            self.assertIs(first, rxn)
-            self.assertEqual([r.channel['index'] for r in sched.rxn_list], [0, 1])
-            self.assertTrue(all(r.channel['n_channels'] == 2 and r.channel['stereo_split'] and
-                                r.channel['degeneracy'] == 1 and r.atom_map == r.channel['atom_map']
-                                for r in sched.rxn_list))
-            self.assertEqual({single_hydrogen_migration(r, r.atom_map)['hydrogen'] for r in sched.rxn_list},
-                             {11, 12})
-            self.assertEqual((first.ts_label, second.ts_label), ('TS0', 'TS1'))
-            self.assertEqual(second.index, 1)
-            self.assertIs(sched.rxn_dict[1], second)
-            self.assertIs(second.r_species[0], reactant)
-            self.assertEqual(second.family, rxn.family)
-            self.assertTrue(second.ts_species.is_ts)
-            self.assertIs(sched.species_dict['TS1'], second.ts_species)
-            # The main loop follows the new TS's jobs.
-            self.assertIn('TS1', sched.unique_species_labels)
-            self.assertIn('TS1', sched.job_dict)
-            self.assertIn('TS1', sched.running_jobs)
-            self.assertEqual(spawned, [('tsg', 'linear', 'TS0'), ('tsg', 'linear', 'TS1')])
-            # The channel survives a restart, and a restored reaction is not expanded again.
-            restored = ARCReaction(reaction_dict=second.as_dict(), species_list=[reactant, product])
-            self.assertEqual(restored.channel, second.channel)
-            self.assertEqual(restored.atom_map, second.atom_map)
-            self.assertTrue(restored.ts_per_channel)
+        self.assertEqual(len(sched.rxn_list), 2)
+        first, second = sched.rxn_list
+        self.assertIs(first, rxn)
+        self.assertEqual([r.channel['index'] for r in sched.rxn_list], [0, 1])
+        self.assertTrue(all(r.channel['n_channels'] == 2 and r.channel['stereo_split'] and
+                            r.channel['degeneracy'] == 1 and r.atom_map == r.channel['atom_map']
+                            for r in sched.rxn_list))
+        self.assertNotEqual(first.channel['label'], second.channel['label'])
+        self.assertEqual({single_hydrogen_migration(r, r.atom_map)['hydrogen'] for r in sched.rxn_list}, {11, 12})
+        self.assertEqual((first.ts_label, second.ts_label), ('TS0', 'TS1'))
+        self.assertNotEqual(first.kinetics_label, second.kinetics_label)
+        self.assertEqual(second.index, 1)
+        self.assertIs(sched.rxn_dict[1], second)
+        self.assertIs(second.r_species[0], species[0])
+        self.assertEqual(second.family, rxn.family)
+        self.assertIs(sched.species_dict['TS1'], second.ts_species)
+        self.assertEqual([len(r.ts_species.ts_guesses) for r in sched.rxn_list], [1, 1])
+        self.assertIn('TS1', sched.unique_species_labels)
+        self.assertIn('TS1', sched.job_dict)
+        self.assertIn('TS1', sched.running_jobs)
+        self.assertEqual(spawned, [('tsg', 'linear', 'TS0'), ('tsg', 'linear', 'TS1')])
+
+    def test_the_channels_survive_a_restart(self):
+        """Test that the restart file keeps every channel's reaction, and that a Scheduler restarted from it searches
+        the same channels without expanding the reactions again."""
+        rxn, species = self.two_channel_reaction()
+        sched, _, stub_job_factory = self.per_channel_scheduler(
+            [rxn], species, 'arc_project_for_testing_delete_after_usage_ts_per_channel_restart')
+        sched.save_restart, sched.restart_dict = True, dict()
+        with patch('arc.scheduler.job_factory', new=stub_job_factory):
             sched.spawn_ts_jobs()
-            self.assertEqual(len(sched.rxn_list), 2)
-            self.assertEqual(len(spawned), 2)
+        saved = sched.restart_dict['reactions']
+        self.assertEqual([d['channel'] for d in saved], [r.channel for r in sched.rxn_list])
+        wells = [spc for spc in species if not spc.is_ts]
+        restored = [ARCReaction(reaction_dict=d, species_list=wells) for d in saved]
+        restarted, spawned, stub_job_factory = self.per_channel_scheduler(
+            restored, wells, 'arc_project_for_testing_delete_after_usage_ts_per_channel_restarted')
+        with patch('arc.scheduler.job_factory', new=stub_job_factory):
+            restarted.spawn_ts_jobs()
+        self.assertEqual(len(restarted.rxn_list), 2)
+        self.assertEqual([r.atom_map for r in restarted.rxn_list], [r.atom_map for r in sched.rxn_list])
+        self.assertEqual(sorted(label for _, _, label in spawned), ['TS0', 'TS1'])
+
+    def test_only_a_hydrogen_migration_is_searched_per_channel(self):
+        """Test that a bimolecular reaction asking for one TS per channel is searched with a single TS."""
+        reactants = [ARCSpecies(label='C3H8', smiles='CCC'), ARCSpecies(label='OH', smiles='[OH]')]
+        products = [ARCSpecies(label='C3H7', smiles='[CH2]CC'), ARCSpecies(label='H2O', smiles='O')]
+        for spc in reactants + products:
+            spc.final_xyz = spc.get_xyz()
+        rxn = ARCReaction(r_species=reactants, p_species=products, ts_per_channel=True)
+        rxn.index = 0
+        sched, _, stub_job_factory = self.per_channel_scheduler(
+            [rxn], reactants + products, 'arc_project_for_testing_delete_after_usage_ts_per_channel_bimolecular')
+        with patch('arc.scheduler.job_factory', new=stub_job_factory):
+            sched.spawn_ts_jobs()
+        self.assertEqual(len(sched.rxn_list), 1)
+        self.assertIsNone(rxn.channel)
+
+    def test_a_ts_of_another_channel_is_switched(self):
+        """Test that a TS failing the channel check, and only such a TS, makes the Scheduler try the next guess."""
+        rxn, species = self.two_channel_reaction()
+        sched, _, stub_job_factory = self.per_channel_scheduler(
+            [rxn], species, 'arc_project_for_testing_delete_after_usage_ts_per_channel_switch')
+        with patch('arc.scheduler.job_factory', new=stub_job_factory):
+            sched.spawn_ts_jobs()
+        label = 'TS1'
+        job = SimpleNamespace(local_path_to_output_file=os.path.join(ARC_TESTING_PATH, 'freq', 'C2H6_freq_QChem.out'))
+        for verdict, expected in ((False, True), (True, False), (None, False)):
+            def stub_check_ts(reaction, **kwargs):
+                """Record the verdicts of a TS that passes NMD."""
+                reaction.ts_species.ts_checks.update({'NMD': True, 'channel': verdict})
+
+            with patch.object(Scheduler, 'check_negative_freq', return_value=(True, False)), \
+                    patch('arc.scheduler.check_ts', new=stub_check_ts), \
+                    patch.object(Scheduler, 'switch_ts') as switch_ts, \
+                    patch.object(Scheduler, 'check_rxn_e0_by_spc'):
+                _, switched = sched.post_freq_actions(label=label, job=job, vibfreqs=[-1500.0, 300.0])
+            self.assertIs(switched, expected)
+            self.assertEqual(switch_ts.call_count, int(expected))
 
 
 class TestExceptionSummaryLine(unittest.TestCase):

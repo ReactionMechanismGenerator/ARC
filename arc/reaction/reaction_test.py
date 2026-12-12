@@ -344,13 +344,26 @@ class TestARCReaction(unittest.TestCase):
         self.assertNotIn('ts_per_channel', rxn.as_dict())
         self.assertNotIn('channel', rxn.as_dict())
         rxn.ts_per_channel = True
-        rxn.channel = {'index': 1, 'n_channels': 2, 'degeneracy': 2, 'stereo_split': False,
+        rxn.channel = {'index': 1, 'n_channels': 2, 'degeneracy': 2, 'stereo_split': False, 'label': None,
                        'atom_map': [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]}
         restored = ARCReaction(reaction_dict=rxn.as_dict())
         self.assertTrue(restored.ts_per_channel)
         self.assertEqual(restored.channel, rxn.channel)
         self.assertIsNot(restored.channel, rxn.channel)
         self.assertTrue(ARCReaction(reaction_dict={'label': 'nC3H7 <=> iC3H7', 'ts_per_channel': True}).ts_per_channel)
+        incomplete = {**rxn.as_dict(), 'channel': {'atom_map': [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]}}
+        with self.assertRaises(InputError):
+            ARCReaction(reaction_dict=incomplete)
+
+    def test_kinetics_label(self):
+        """Test that a reaction searched for one channel computes its kinetics under a label that names its TS"""
+        rxn = ARCReaction(r_species=[ARCSpecies(label='nC3H7', smiles='[CH2]CC')],
+                          p_species=[ARCSpecies(label='iC3H7', smiles='C[CH]C')])
+        rxn.ts_label = 'TS3'
+        self.assertEqual(rxn.kinetics_label, rxn.label)
+        rxn.channel = {'index': 1, 'n_channels': 2, 'degeneracy': 2, 'stereo_split': False, 'label': None,
+                       'atom_map': list(range(10))}
+        self.assertEqual(rxn.kinetics_label, f'{rxn.label} TS3')
 
     def test_copy_family_record(self):
         """Test that a reaction takes another's family and its record without determining it again"""

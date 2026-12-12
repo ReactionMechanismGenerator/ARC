@@ -2109,14 +2109,15 @@
           ]
         },
         "channel": {
-          "description": "Set when the reaction asked for one TS per channel: the channel this reaction's TS was searched for. The rate is for this channel only.",
+          "description": "Set when the reaction asked for one TS per channel: the channel this reaction's TS was searched for. The rate is for this channel only; the reaction's total is the sum over its channels.",
           "type": "object",
-          "required": ["index", "n_channels", "degeneracy", "stereo_split", "atom_map"],
+          "required": ["index", "n_channels", "degeneracy", "stereo_split", "label", "atom_map"],
           "properties": {
             "index": {"type": "integer", "minimum": 0},
             "n_channels": {"type": "integer", "minimum": 1},
-            "degeneracy": {"type": "integer", "minimum": 0},
+            "degeneracy": {"type": "number", "exclusiveMinimum": 0},
             "stereo_split": {"type": "boolean"},
+            "label": {"type": ["string", "null"]},
             "atom_map": {"type": "array", "items": {"type": "integer", "minimum": 0}}
           },
           "additionalProperties": false

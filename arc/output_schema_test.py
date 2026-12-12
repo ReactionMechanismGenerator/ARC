@@ -1270,8 +1270,10 @@ class TestSchemaRejectsInvalidDocuments(SchemaAssertionMixin, unittest.TestCase)
     def test_the_channel_of_a_reaction_is_valid_and_complete(self):
         """A channel record validates, and one without its degeneracy does not"""
         reaction = self.document['reactions'][0]
-        reaction['channel'] = {'index': 0, 'n_channels': 2, 'degeneracy': 1, 'stereo_split': True,
+        reaction['channel'] = {'index': 0, 'n_channels': 2, 'degeneracy': 0.5, 'stereo_split': True, 'label': 'C',
                                'atom_map': [0, 1, 2]}
+        self.assert_valid(self.document)
+        reaction['channel']['label'] = None
         self.assert_valid(self.document)
         del reaction['channel']['degeneracy']
         self.assert_invalid(self.document, 'degeneracy')

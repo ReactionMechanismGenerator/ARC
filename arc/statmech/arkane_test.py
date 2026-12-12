@@ -460,6 +460,22 @@ class TestArkaneAdapter(unittest.TestCase):
         for expected_line in expected_lines:
             self.assertIn(expected_line + '\n', lines, f"Expected line '{expected_line}' not found in {input_path}")
 
+    def test_generate_arkane_input_for_a_channel(self):
+        """Test that a reaction searched for one channel is computed under a kinetics label that names its TS"""
+        statmech_dir = os.path.join(self.tmpdir, 'arkane_input_tests_channel_delete')
+        os.makedirs(statmech_dir, exist_ok=True)
+        rxn = self.arkane_1.reactions[0]
+        rxn.channel = {'index': 0, 'n_channels': 2, 'degeneracy': 1, 'stereo_split': True, 'label': 'C',
+                       'atom_map': list()}
+        try:
+            self.arkane_1.generate_arkane_input(statmech_dir=statmech_dir)
+        finally:
+            rxn.channel = None
+        with open(os.path.join(statmech_dir, 'input.py'), 'r') as f:
+            lines = f.readlines()
+        self.assertIn("    label='CH3NH <=> CH2NH2 TS1',\n", lines)
+        self.assertIn("kinetics(label='CH3NH <=> CH2NH2 TS1',\n", lines)
+
     def test_lone_pair_species_uses_adjacency_list(self):
         """A lone-pair singlet (singlet carbene [CH2], mult 1) whose SMILES round-trips to a different
         multiplicity must be written to Arkane as an adjacency list, not SMILES + spinMultiplicity —

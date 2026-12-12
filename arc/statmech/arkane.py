@@ -87,7 +87,7 @@ transitionState('${ts['label']}', '${ts['path']}')
 
 % for rxn in reaction_list:
 reaction(
-    label='${rxn.label}',
+    label='${rxn.kinetics_label}',
     reactants=${rxn.reactants},
     products=${rxn.products},
     transitionState='${rxn.ts_species.label}',
@@ -97,7 +97,7 @@ reaction(
 
 % if len(reaction_list):
 % for rxn in reaction_list:
-kinetics(label='${rxn.label}',
+kinetics(label='${rxn.kinetics_label}',
          Tmin=${t_min or (300, 'K')}, Tmax=${t_max or (3000, 'K')}, Tcount=${t_count or 25})
 % endfor
 % endif
@@ -1372,7 +1372,7 @@ def parse_reaction_kinetics(reaction, output_content: str) -> None:
     e0 = parse_e0(reaction.ts_species.label, output_content)
     if e0 is not None:
         reaction.ts_species.e0 = e0
-    label_pat = rf"kinetics\(\s*label\s*=\s*['\"]{re.escape(reaction.label)}['\"],"
+    label_pat = rf"kinetics\(\s*label\s*=\s*['\"]{re.escape(reaction.kinetics_label)}['\"],"
     m_label = re.search(label_pat, output_content)
     if not m_label:
         logger.warning(f"Kinetics block not found for reaction: {reaction.label}")

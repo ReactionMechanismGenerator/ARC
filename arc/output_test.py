@@ -1590,7 +1590,7 @@ kinetics(
 )
 """
         rxn = MagicMock()
-        rxn.label = 'A + B <=> C + D'
+        rxn.label = rxn.kinetics_label = 'A + B <=> C + D'
         rxn.ts_species = MagicMock()
         rxn.ts_species.label = 'TS0'
         rxn.ts_species.e0 = None
@@ -1866,7 +1866,7 @@ class TestRxnToDict(unittest.TestCase):
         rxn = ARCReaction(r_species=[ARCSpecies(label='R', smiles='[CH2]CCC')],
                           p_species=[ARCSpecies(label='P', smiles='C[CH]CC')])
         self.assertNotIn('channel', _rxn_to_dict(rxn))
-        rxn.channel = {'index': 1, 'n_channels': 2, 'degeneracy': 2, 'stereo_split': True,
+        rxn.channel = {'index': 1, 'n_channels': 2, 'degeneracy': 2, 'stereo_split': True, 'label': 'C',
                        'atom_map': list(range(13))}
         self.assertEqual(_rxn_to_dict(rxn)['channel'], rxn.channel)
 

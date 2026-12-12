@@ -79,10 +79,11 @@ from arc.species.converter import (check_isomorphism,
                                    )
 from arc.species.perceive import perceive_molecule_from_xyz
 from arc.species.vectors import get_angle, calculate_dihedral_angle
+from arc.mapping.channel_geometry import channel_record, single_hydrogen_migration
+from arc.reaction import ARCReaction
 
 if TYPE_CHECKING:
     from arc.job.adapter import JobAdapter
-    from arc.reaction import ARCReaction
 
 
 logger = get_logger()
@@ -3259,8 +3260,6 @@ class Scheduler(object):
                     logger.info(f'Not spawning TS search jobs for reaction {rxn} for which the multiplicity is unknown.')
                 else:
                     if rxn.ts_per_channel and rxn.channel is None:
-                        # Reactions added here for the other channels are appended to rxn_list, so this loop
-                        # reaches them too.
                         self.expand_reaction_channels(rxn)
                     rxn.ts_species.tsg_spawned = True
                     if rxn.family is not None:
@@ -3357,25 +3356,30 @@ class Scheduler(object):
     def expand_reaction_channels(self, rxn: ARCReaction) -> None:
         """
         Search one TS per reaction channel: cluster the reaction's atom maps into channels, keep the first channel
-        on this reaction and add a reaction, with its own TS species, for each other channel.
+        on this reaction and add a reaction, with its own TS species and the user's TS guesses, for each other channel.
 
         Each reaction gets its channel's representative atom map as ``atom_map`` and a ``channel`` record, both
-        saved in the restart file, so a restarted run neither remaps nor expands the reaction again. If the atom maps
-        cannot be clustered, the reaction is searched as usual, with one TS.
+        saved in the restart file, so a restarted run neither remaps nor expands the reaction again. The reaction is
+        searched as usual, with one TS, when its atom maps cannot be clustered, or when a channel is not a single
+        hydrogen migrating within one molecule, the only kind of channel the TS searches are held to.
 
         Args:
             rxn (ARCReaction): A reaction with ``ts_per_channel`` set, whose reactants and products are optimized.
         """
-        rxn.atom_map_clusters = None  # Cluster on the optimized geometries, not on any earlier ones.
+        rxn.atom_map_clusters = None
         clusters = rxn.atom_map_clusters
         if not clusters:
             logger.warning(f'Could not cluster the atom maps of reaction {rxn.label} into channels; '
                            f'searching a single TS for it ({rxn.ts_label}), as without ts_per_channel.')
             return
+        if not all(single_hydrogen_migration(rxn, cluster.representative) for cluster in clusters):
+            logger.warning(f'Reaction {rxn.label} asks for one TS per channel, but only a single hydrogen migrating '
+                           f'within one molecule is searched per channel; searching a single TS for it '
+                           f'({rxn.ts_label}).')
+            return
         if rxn._atom_map is not None:
             logger.info(f'Reaction {rxn.label} asks for one TS per channel, so its atom map is replaced by the '
                         f'representative map of its first channel.')
-        from arc.reaction import ARCReaction
         rxn_info_path = os.path.join(self.project_directory, 'output', 'rxns', 'reaction labels.info')
         n_channels, targets = len(clusters), list()
         for k, cluster in enumerate(clusters):
@@ -3386,6 +3390,7 @@ class Scheduler(object):
                                      multiplicity=rxn.multiplicity,
                                      charge=rxn.charge,
                                      preserve_param_in_scan=rxn.preserve_param_in_scan,
+                                     ts_xyz_guess=rxn.ts_xyz_guess,
                                      ts_per_channel=True,
                                      )
                 target.copy_family_record(rxn)
@@ -3396,20 +3401,13 @@ class Scheduler(object):
             else:
                 target = rxn
             target.atom_map = list(cluster.representative)
-            target.channel = {'index': k,
-                              'n_channels': n_channels,
-                              'degeneracy': int(cluster.degeneracy),
-                              'stereo_split': bool(cluster.stereo_split),
-                              'atom_map': list(cluster.representative),
-                              }
+            target.channel = channel_record(cluster, index=k, n_channels=n_channels)
             targets.append(target)
             if k:
                 self.rxn_list.append(target)
                 self.rxn_dict[target.index] = target
                 self.set_up_reaction_ts(target, rxn_info_path=rxn_info_path,
                                         family_text=f'channel {k + 1} of {n_channels} of {rxn.ts_label}')
-                # Register the new TS as __init__ registers the TSs it sets up, or the main loop, which visits only
-                # unique_species_labels, would never collect the TS's finished jobs.
                 if target.ts_label not in self.unique_species_labels:
                     self.unique_species_labels.append(target.ts_label)
                 self.job_dict.setdefault(target.ts_label, dict())
@@ -6117,8 +6115,6 @@ class Scheduler(object):
                 species_dicts.append(species_dict)
             self.restart_dict['species'] = species_dicts
             if any(rxn.channel is not None for rxn in self.rxn_list):
-                # A reaction added for a channel exists only here, and the channel's atom map must survive a
-                # restart: recomputing it is what sent a restarted reaction to another channel.
                 self.restart_dict['reactions'] = [rxn.as_dict() for rxn in self.rxn_list]
             self.restart_dict['running_jobs'] = dict()
             for spc in self.species_dict.values():
@@ -6169,7 +6165,6 @@ class Scheduler(object):
                 family_text = f'\n({family_text})'
                 f.write(str(family_text))
             f.write(str('\n\n'))
-        # Create the TS species if needed.
         if not any([spc.label == rxn.ts_label for spc in self.species_list]):
             ts_species = ARCSpecies(
                 is_ts=True,
@@ -6187,7 +6182,6 @@ class Scheduler(object):
             self.species_dict[ts_species.label] = ts_species
             self.initialize_output_dict(ts_species.label)
         else:
-            # The TS species was already loaded from a restart dict or an Arkane YAML file.
             ts_species = None
             for spc in self.species_list:
                 if spc.label == rxn.ts_label:
@@ -6200,8 +6194,7 @@ class Scheduler(object):
         if ts_species is None:
             raise SchedulerError(f'Could not identify a TS species for {rxn}')
         rxn.ts_species = ts_species
-        # Start with the user guesses.
-        for i, user_guess in enumerate(rxn.ts_xyz_guess):  # This is a list of user guesses, could be empty.
+        for i, user_guess in enumerate(rxn.ts_xyz_guess):
             ts_species.append_ts_guess(
                 TSGuess(method=f'user guess {i}',
                         xyz=user_guess,

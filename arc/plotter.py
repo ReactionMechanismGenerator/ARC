@@ -980,10 +980,11 @@ longDesc = \"\"\"\n{lib_long_desc}\n\"\"\"\n
             arrhenius_comment = f",\n                         comment=\"{ts_validation}\""
             logger.error(f'Saving a rate coefficient for reaction {rxn.label} in the kinetics library although its '
                          f'TS failed the IRC check. {ts_validation}')
+        duplicate = '    duplicate = True,\n' if getattr(rxn, 'channel', None) is not None else ''
         rxn_txt = f"""entry(
     index = {i},
     label = "{rxn.label}",
-    kinetics = Arrhenius(A=({rxn.kinetics['A'][0]:.2e}, '{rxn.kinetics['A'][1]}'), n={rxn.kinetics['n']:.2f}, Ea=({rxn.kinetics['Ea'][0]:.2f}, '{rxn.kinetics['Ea'][1]}'),
+{duplicate}    kinetics = Arrhenius(A=({rxn.kinetics['A'][0]:.2e}, '{rxn.kinetics['A'][1]}'), n={rxn.kinetics['n']:.2f}, Ea=({rxn.kinetics['Ea'][0]:.2f}, '{rxn.kinetics['Ea'][1]}'),
                          T0=(1, 'K'), Tmin=({T_min}, 'K'), Tmax=({T_max}, 'K'){arrhenius_comment}),
     longDesc = 
 \"\"\"

@@ -37,6 +37,7 @@ from arc.job.adapters.common import open_shell_character_source
 from arc.job.env_run import rmg_env_command
 from arc.job.local import execute_command
 from arc.level import get_freq_scale_factor_key
+from arc.mapping.channel_geometry import CHANNEL_KEYS
 from arc.parser.adapters.gaussian import parse_gaussian_constraints
 from arc.parser.adapters.orca import parse_orca_constraints
 from arc.parser.parser import (
@@ -2874,9 +2875,7 @@ def _rxn_to_dict(rxn,
                                 getattr(getattr(rxn, 'ts_species', None), 'ts_adapter_failures', None) or []],
     }
     if getattr(rxn, 'channel', None) is not None:
-        # The rate is for this channel's TS only; the reaction's total is the sum over its channels.
-        rxn_dict['channel'] = {key: rxn.channel[key] for key in ('index', 'n_channels', 'degeneracy', 'stereo_split',
-                                                                 'atom_map')}
+        rxn_dict['channel'] = {key: rxn.channel.get(key) for key in CHANNEL_KEYS}
     if rxn_dict['identity_reaction']:
         family = rxn_dict['family']
         if family is None:
