@@ -178,12 +178,14 @@ def reactive_endpoints(symbols, R, P):
         return R, P, report
     pivot = path[1]                       # donor's neighbor toward the acceptor; 1,2-shifts pivot on the acceptor
     fragment = side(ar, donor, pivot)     # the donor side of the pivot bond
+    pivot_bond_in_ring = bool(fragment & (ar[pivot] - {donor}))  # rotating a ring bond would bend the ring
 
     def score(X):
         return min(np.linalg.norm(X[h] - t) for t in attack_point(X, ar, acceptor))
 
     # R*: the staggered rotamer about the pivot bond that best presents the hydrogen to the acceptor.
-    candidates = [(score(rotate(R, pivot, donor, fragment, a)), a) for a in (0.0, 2 * np.pi / 3, 4 * np.pi / 3)]
+    angles = (0.0,) if pivot_bond_in_ring else (0.0, 2 * np.pi / 3, 4 * np.pi / 3)
+    candidates = [(score(rotate(R, pivot, donor, fragment, a)), a) for a in angles]
     candidates = [(s, a) for s, a in candidates if clashes(symbols, rotate(R, pivot, donor, fragment, a), ar) > 0.9]
     best_score, best_angle = min(candidates) if candidates else (score(R), 0.0)
     R_star = rotate(R, pivot, donor, fragment, best_angle)
@@ -198,7 +200,7 @@ def reactive_endpoints(symbols, R, P):
             a_opts = [x for x in ar[b] if x != c and symbols[x] != 'H' and x in ap[b]]
             d_opts = [x for x in ar[c] if x != b and symbols[x] != 'H' and x in ap[c]]
             far = side(ap, c, b)
-            if not a_opts or not d_opts or b in far:   # terminal or in a ring
+            if not a_opts or not d_opts or far & (ap[b] - {c}):   # terminal, or in a ring (far reaches b's side)
                 continue
             delta = dihedral(R_star, a_opts[0], b, c, d_opts[0]) - dihedral(P_star, a_opts[0], b, c, d_opts[0])
             P_star = rotate(P_star, b, c, far - {c}, delta)
