@@ -2797,12 +2797,13 @@ def _ts_checks_to_dict(spc) -> dict:
         spc (ARCSpecies): The transition state species.
 
     Returns: dict
-        ``{'E0', 'e_elect', 'IRC', 'freq', 'NMD'}`` mapped to ``bool | None``,
-        plus ``'warnings'`` as a string.
+        ``{'E0', 'e_elect', 'IRC', 'freq', 'NMD', 'channel'}`` mapped to ``bool | None``,
+        plus ``'warnings'`` as a string. ``'channel'`` is ``None`` unless the TS was searched for one channel of
+        its reaction (``ts_per_channel``) and the channel check applied.
     """
     checks = getattr(spc, 'ts_checks', None) or dict()
     result = {key: (checks.get(key) if isinstance(checks.get(key), bool) else None)
-              for key in ('E0', 'e_elect', 'IRC', 'freq', 'NMD')}
+              for key in ('E0', 'e_elect', 'IRC', 'freq', 'NMD', 'channel')}
     warnings = checks.get('warnings')
     result['warnings'] = warnings if isinstance(warnings, str) else ''
     return result

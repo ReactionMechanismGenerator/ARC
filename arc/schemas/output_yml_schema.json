@@ -1870,6 +1870,13 @@
             "null"
           ]
         },
+        "channel": {
+          "description": "The transition state belongs to the reaction channel it was searched for (ts_per_channel): the migrating hydrogen bridges the donor and the acceptor, dominates the imaginary mode, and the structure is on the channel's face. null when the reaction was not searched per channel or the check does not apply.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "warnings": {
           "description": "Free text accumulated by the checks above. An empty string means no check raised anything.",
           "type": "string"

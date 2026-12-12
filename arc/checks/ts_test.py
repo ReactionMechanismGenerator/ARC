@@ -824,6 +824,16 @@ class TestTSChecks(unittest.TestCase):
         self.assertFalse(rxn.ts_species.ts_checks['channel'])
         self.assertIn('Wrong channel', rxn.ts_species.ts_checks['warnings'])
         self.assertFalse(ts.ts_passed_checks(species=rxn.ts_species, exemptions=['E0', 'e_elect', 'freq', 'warnings']))
+        # A TS that lists its atoms in another order than the reactant (a user guess) is not checked.
+        order = list(range(5, 16)) + list(range(5))
+        reordered = {'symbols': tuple(ts_h12['symbols'][i] for i in order),
+                     'isotopes': tuple(ts_h12['isotopes'][i] for i in order),
+                     'coords': tuple(ts_h12['coords'][i] for i in order)}
+        rxn.ts_species = ARCSpecies(label='TS1', is_ts=True, xyz=reordered, multiplicity=2)
+        rxn.ts_species.populate_ts_checks()
+        ts.check_ts(reaction=rxn, checks=['channel'])
+        self.assertIsNone(rxn.ts_species.ts_checks['channel'])
+        self.assertTrue(ts.ts_passed_checks(species=rxn.ts_species, exemptions=['E0', 'e_elect', 'freq', 'warnings']))
         # Without a channel, nothing is checked and the verdict is not recorded.
         rxn.channel = None
         rxn.ts_species.populate_ts_checks()
