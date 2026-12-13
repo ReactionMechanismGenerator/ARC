@@ -576,3 +576,60 @@ def get_delta_angle(a1: float,
     a1 %= 360
     a2 %= 360
     return min(abs(a1 - a2), abs(a1 + 360 - a2), abs(a1 - a2 - 360))
+
+
+def get_best_fit_line(coords: list | tuple) -> tuple[list[float], list[float]]:
+    """
+    Get the line that best fits a set of points, i.e., the line that minimizes the sum of the squared
+    perpendicular distances of the points from it. It passes through the centroid of the points along the
+    first principal direction of the centred points (the right singular vector of the largest singular value).
+
+    Args:
+        coords (list | tuple): The Cartesian coordinates of the points, one ``[x, y, z]`` entry per point.
+
+    Raises:
+        VectorsError: If there are fewer than two points, if a coordinate is not finite,
+                      or if all points coincide, so no line is defined.
+
+    Returns: tuple[list[float], list[float]]
+        - A point on the line (the centroid of the points).
+        - A unit vector along the line.
+    """
+    points = np.array(coords, dtype=float)
+    if points.ndim != 2 or points.shape[0] < 2 or points.shape[1] != 3:
+        raise VectorsError(f'A best-fit line requires at least two points in 3D, got {coords}.')
+    if not np.isfinite(points).all():
+        raise VectorsError(f'A best-fit line requires finite coordinates, got {coords}.')
+    centroid = points.mean(axis=0)
+    centered = points - centroid
+    _, singular_values, vh = np.linalg.svd(centered, full_matrices=False)
+    if singular_values[0] == 0:
+        raise VectorsError(f'All points coincide, a best-fit line is not defined for {coords}.')
+    return centroid.tolist(), unit_vector(vh[0].tolist())
+
+
+def project_onto_best_fit_line(coords: list | tuple) -> tuple[list[list[float]], float]:
+    """
+    Orthogonally project each point onto the best-fit line of the points (see ``get_best_fit_line``).
+    The points keep their order, and each keeps its position along the line, so the separations of the
+    points along the line are the ones they had before.
+
+    Args:
+        coords (list | tuple): The Cartesian coordinates of the points, one ``[x, y, z]`` entry per point.
+
+    Raises:
+        VectorsError: If there are fewer than two points, if a coordinate is not finite, or if all points coincide.
+
+    Returns: tuple[list[list[float]], float]
+        - The projected coordinates, one ``[x, y, z]`` entry per point, in the input order.
+        - The largest distance any point moved, i.e., the largest distance of a point from the line.
+    """
+    centroid, direction = get_best_fit_line(coords)
+    projected, max_distance = list(), 0.0
+    for point in coords:
+        offset = [point[i] - centroid[i] for i in range(3)]
+        along = float(np.dot(offset, direction))
+        new_point = [centroid[i] + along * direction[i] for i in range(3)]
+        max_distance = max(max_distance, get_vector_length([point[i] - new_point[i] for i in range(3)]))
+        projected.append(new_point)
+    return projected, max_distance
