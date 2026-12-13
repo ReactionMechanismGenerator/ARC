@@ -244,7 +244,10 @@ def process_arc_project(thermo_adapter: str,
         statmech_adapter.compute_thermo(e0_only=True)
         aec_yml_sha256s.update(getattr(statmech_adapter, 'aec_yml_sha256s', None) or set())
     for spc in converged_species:
-        if spc.thermo is not None and not _thermo_lib_has_isomorph(spc, species_for_thermo_lib):
+        if spc.thermo is None or not spc.thermo.data:
+            unconverged_species.append(spc)
+            logger.error(f'Could not compute thermo for {spc.label}.')
+        elif not _thermo_lib_has_isomorph(spc, species_for_thermo_lib):
             species_for_thermo_lib.append(spc)
         plotter.augment_arkane_yml_file_with_mol_repr(spc, output_directory)
     if species_for_thermo_lib:

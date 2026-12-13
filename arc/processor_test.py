@@ -9,12 +9,14 @@ import os
 import shutil
 import tempfile
 import unittest
+import unittest.mock
 
 import arc.processor as processor
 from arc.checks.common import TS_IRC_FAILED_MARKER
 from arc.common import read_yaml_file
 from arc.reaction import ARCReaction
 from arc.species import ARCSpecies
+from arc.species.species import ThermoData
 
 
 class TestProcessor(unittest.TestCase):
@@ -212,6 +214,38 @@ class TestProcessor(unittest.TestCase):
                                           reactions=[rxn], output_dict=output_dict, compute_thermo=False,
                                           compare_to_rmg=False)
         self.assertTrue(any('Could not remove the stale kinetics library' in line for line in logs.output))
+
+    def test_process_arc_project_reports_a_species_whose_thermo_was_discarded(self):
+        """A species whose thermo was discarded is reported unconverged, and is kept out of the library and plots"""
+        project_directory = tempfile.mkdtemp(prefix='arc_test_discarded_thermo_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        ch4, h2o = ARCSpecies(label='CH4', smiles='C'), ARCSpecies(label='H2O', smiles='O')
+
+        def compute_thermo(e0_only=False):
+            h2o.thermo = ThermoData(H298=-241.8, S298=188.8, data='NASA()')
+            ch4.thermo = ThermoData()
+            ch4.long_thermo_description = 'Thermo discarded: unphysical vibrational frequencies (CH4: [-35.2] cm^-1).'
+
+        statmech_adapter = unittest.mock.MagicMock()
+        statmech_adapter.compute_thermo.side_effect = compute_thermo
+        with unittest.mock.patch('arc.processor.statmech_factory', return_value=statmech_adapter), \
+                unittest.mock.patch('arc.processor.plotter.save_thermo_lib') as save_thermo_lib, \
+                unittest.mock.patch('arc.processor.compare_thermo') as compare_thermo, \
+                unittest.mock.patch('arc.processor.compare_rates'), \
+                unittest.mock.patch('arc.processor.compare_transport'), \
+                self.assertLogs('arc', level='ERROR') as logs:
+            processor.process_arc_project(thermo_adapter='arkane', kinetics_adapter='arkane', project='discarded',
+                                          project_directory=project_directory,
+                                          species_dict={'CH4': ch4, 'H2O': h2o}, reactions=[],
+                                          output_dict={'CH4': {'convergence': True}, 'H2O': {'convergence': True}},
+                                          compute_rates=False)
+        self.assertIn('Could not compute thermo for CH4.', '\n'.join(logs.output))
+        self.assertEqual(save_thermo_lib.call_args.kwargs['species_list'], [h2o])
+        self.assertEqual(compare_thermo.call_args.kwargs['species_for_thermo_lib'], [h2o])
+        with open(os.path.join(project_directory, 'output', 'unconverged_species.log')) as f:
+            unconverged_log = f.read()
+        self.assertIn('CH4', unconverged_log)
+        self.assertNotIn('H2O', unconverged_log)
 
 if __name__ == '__main__':
     unittest.main(testRunner=unittest.TextTestRunner(verbosity=2))

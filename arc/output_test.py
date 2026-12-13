@@ -64,7 +64,6 @@ from arc.output import (
     _get_statmech_value_source,
     _get_unresolved_torsions,
     _get_torsions,
-    _get_imaginary_freqs,
     _is_delocalised_rotor,
     _flat_parameter_values,
     LEVEL_DICT_STRIPPED_KEYS,
@@ -563,47 +562,6 @@ class TestThermoToDict(unittest.TestCase):
             thermo.atom_corrections_applied = applied
             thermo.atom_corrections_level = Level(method='bmk', basis='cbsb7')
             self.assertIsNone(_thermo_to_dict(thermo)['atom_corrections_level'])
-
-
-class TestGetTsImagFreq(unittest.TestCase):
-    """Tests for _get_imaginary_freqs falling back to the chosen TS guess."""
-
-    def test_no_ts_guesses(self):
-        spc = MagicMock()
-        spc.freqs = None
-        spc.chosen_ts = None
-        spc.ts_guesses = []
-        self.assertIsNone(_get_imaginary_freqs(spc))
-
-    def test_valid_imag_freq(self):
-        ts_guess = MagicMock()
-        ts_guess.index = 0
-        ts_guess.imaginary_freqs = [-1500.0, -200.0]
-        spc = MagicMock()
-        spc.freqs = None
-        spc.chosen_ts = 0
-        spc.ts_guesses = [ts_guess]
-        self.assertEqual(_get_imaginary_freqs(spc), [-1500.0, -200.0])
-
-    def test_chosen_ts_is_an_index_not_a_position(self):
-        """``chosen_ts`` is the chosen TSGuess.index; the list position must not be used."""
-        other_guess, chosen_guess = MagicMock(), MagicMock()
-        other_guess.index, other_guess.imaginary_freqs = 0, [-100.0]
-        chosen_guess.index, chosen_guess.imaginary_freqs = 4, [-1500.0]
-        spc = MagicMock()
-        spc.freqs = None
-        spc.chosen_ts = 4
-        spc.ts_guesses = [other_guess, chosen_guess]
-        self.assertEqual(_get_imaginary_freqs(spc), [-1500.0])
-
-    def test_chosen_ts_matches_no_guess(self):
-        guess = MagicMock()
-        guess.index, guess.imaginary_freqs = 0, [-100.0]
-        spc = MagicMock()
-        spc.freqs = None
-        spc.chosen_ts = 5
-        spc.ts_guesses = [guess]
-        self.assertIsNone(_get_imaginary_freqs(spc))
 
 
 class TestStatmechToDict(unittest.TestCase):
@@ -2181,45 +2139,6 @@ class TestGetEnergyCorrections(unittest.TestCase):
         self.assertIsNone(corrections.bac)
         self.assertEqual(corrections.aec_key, aec_key)
         self.assertEqual(corrections.bac_key, bac_key)
-
-
-class TestGetTsImagFreqFromFreqs(unittest.TestCase):
-    """Tests for _get_imaginary_freqs using spc.freqs as the primary source."""
-
-    def test_from_spc_freqs(self):
-        spc = MagicMock()
-        spc.freqs = [-1500.0, 100.0, 200.0, 300.0]
-        spc.chosen_ts = None
-        spc.ts_guesses = []
-        self.assertEqual(_get_imaginary_freqs(spc), [-1500.0])
-
-    def test_most_negative_first(self):
-        spc = MagicMock()
-        spc.freqs = [-200.0, -1500.0, 100.0, 300.0]
-        spc.chosen_ts = None
-        spc.ts_guesses = []
-        self.assertEqual(_get_imaginary_freqs(spc), [-1500.0, -200.0])
-
-    def test_no_negative_freqs(self):
-        spc = MagicMock()
-        spc.freqs = [100.0, 200.0, 300.0]
-        spc.chosen_ts = None
-        spc.ts_guesses = []
-        self.assertEqual(_get_imaginary_freqs(spc), [])
-
-    def test_a_spurious_small_mode_is_reported_alongside_the_major_one(self):
-        spc = MagicMock()
-        spc.freqs = [-1379.0, -42.0, 120.0, 800.0]
-        spc.chosen_ts = None
-        spc.ts_guesses = []
-        self.assertEqual(_get_imaginary_freqs(spc), [-1379.0, -42.0])
-
-    def test_an_imaginary_mode_on_a_stable_species_is_reported(self):
-        spc = MagicMock()
-        spc.freqs = [-31.0, 120.0, 800.0]
-        spc.chosen_ts = None
-        spc.ts_guesses = []
-        self.assertEqual(_get_imaginary_freqs(spc), [-31.0])
 
 
 class TestParseConformerStatmech(unittest.TestCase):

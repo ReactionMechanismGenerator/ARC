@@ -8,6 +8,8 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
+from arc.common import get_logger
+
 if TYPE_CHECKING:
     from arc.species.species import ARCSpecies
 
@@ -44,6 +46,8 @@ IRC_START_GEOMETRY_TOLERANCE = 1e-3
 """Largest root of the summed squared deviations (Angstrom) between an IRC log's starting geometry and the TS geometry
 it was started from, after superposition. It covers the print precision of the coordinates in the logs and inputs,
 and carries no chemical meaning."""
+
+logger = get_logger()
 
 
 def get_conformer_job_name(job_type: str, i: int) -> str:
@@ -246,3 +250,33 @@ def get_ts_validation_caution(ts_species: 'ARCSpecies | None',
             cause = IRC_CAUSE_NOT_COMPLETED
     return f'{TS_IRC_NOT_CONFIRMED_MARKER} ({cause}): {IRC_NOT_CONFIRMED_CAUSES[cause]}, so the TS was not confirmed ' \
            f'to connect the reactants and products of this reaction.'
+
+
+def get_imaginary_freqs(spc: 'ARCSpecies') -> list[float] | None:
+    """
+    Return every imaginary frequency (cm⁻¹) of a species, most negative first.
+
+    Imaginary frequencies are reported as negative numbers. The negative frequencies of the completed
+    freq job are used when it found any; otherwise the chosen TS guess's recorded imaginary
+    frequencies are used, falling back to the freq job's (empty) result. The chosen guess is
+    looked up by its ``TSGuess.index``, not by its position in ``ts_guesses``.
+
+    Returns:
+        Optional[list[float]]: The imaginary frequencies, an empty list when the species has none,
+                               or ``None`` when no frequency data is available at all.
+    """
+    freqs = getattr(spc, 'freqs', None)
+    negative_freqs = sorted(float(f) for f in freqs if f < 0) if freqs is not None and len(freqs) else None
+    if negative_freqs:
+        return negative_freqs
+    try:
+        chosen = spc.chosen_ts
+        if chosen is not None and spc.ts_guesses:
+            chosen_guess = next((tsg for tsg in spc.ts_guesses if tsg.index == chosen), None)
+            im_freqs = chosen_guess.imaginary_freqs if chosen_guess is not None else None
+            if im_freqs:
+                return sorted(float(f) for f in im_freqs)
+    except Exception as e:
+        logger.debug('Failed to obtain imaginary frequencies from ts_guesses for %s, got %s: %s',
+                     spc.label, type(e).__name__, e)
+    return negative_freqs

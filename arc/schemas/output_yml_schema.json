@@ -3227,6 +3227,11 @@
             "boolean",
             "null"
           ]
+        },
+        "thermo_discarded_reason": {
+          "description": "Why ARC discarded the thermo Arkane computed for this species, which then has null thermo: the conformer in Arkane's output has a negative, near-zero or nan vibrational frequency, listed here. Omitted (key absent, never null) when the thermo was not discarded.",
+          "type": "string",
+          "minLength": 1
         }
       },
       "unevaluatedProperties": false,
