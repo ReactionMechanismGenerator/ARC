@@ -7972,7 +7972,9 @@ class TestLatentExports(unittest.TestCase):
                                ('hydrazine_MRCI_molpro_2015.out', 'mrci'),
                                ('ethylene_CCSD(T)-F12b_molpro.out', 'ccsd(t)-f12b'),
                                ('ethylene_CCSD(T)-F12a_molpro.out', 'ccsd(t)-f12a'),
-                               ('mehylamine_CCSD(T).out', 'ccsd(t)-f12b')):
+                               ('mehylamine_CCSD(T).out', 'ccsd(t)-f12a'),
+                               ('CH3_UCCSD(T)-F12_molpro_2026.out', 'ccsd(t)-f12a'),
+                               ('hydrazine_MRCI+Q_molpro_2015.out', 'mrci+q')):
             with self.subTest(log=name):
                 log = os.path.join(ARC_TESTING_PATH, 'sp', name)
                 spc = self._molpro_spc(log)

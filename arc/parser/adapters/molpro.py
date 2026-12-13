@@ -173,7 +173,7 @@ class MolproParser(ESSAdapter, ABC):
 
     def parse_e_elect(self) -> float | None:
         """
-        Parse the electronic energy from an sp job output file.
+        Parse the electronic energy from an sp job output file, the energy of :meth:`parse_e_elect_and_method`.
 
         Returns: float | None
             The electronic energy in kJ/mol.
@@ -187,21 +187,36 @@ class MolproParser(ESSAdapter, ABC):
         The log is classified first, line by line from the top: ``f12`` when a line names both CCSD and F12,
         ``f12a`` when a line that names a basis names a VDZ or VTZ basis, ``f12b`` when it names a VQZ to V8Z basis,
         and ``mrci`` when a line names MRCI; such a line also clears the ``f12a`` and ``f12b`` flags that basis lines
-        above it set, and a later basis line sets them again. The lines are then read from the last one up, and the
-        first line that yields an energy gives the energy (see :func:`_read_molpro_e_elect`). Its token, one of
-        ``MOLPRO_E_ELECT_METHODS`` or ``None``, is:
+        above it set, and a later basis line sets them again.
 
-        - ``'ccsd(t)-f12a'`` or ``'ccsd(t)-f12b'``: a ``CCSD(T)-F12a`` or ``CCSD(T)-F12b`` energy line (also the
-          open-shell ``RHF-UCCSD(T)-F12a`` and ``RHF-UCCSD(T)-F12b`` lines), or Molpro's closing
-          ``CCSD(T)-F12/<basis> energy=`` line (also ``UCCSD(T)-F12/`` and ``RCCSD(T)-F12/``) whose value equals,
-          to a relative tolerance of ``1e-9``, the value of the last ``CCSD(T)-F12a`` energy line of the log or
-          that of its last ``CCSD(T)-F12b`` energy line, and not both.
+        A log without a geometry optimization (no ``PROGRAM * OPT`` header) is split into blocks, each starting at a
+        ``PROGRAM *`` header, and the energy is that of the last block that has one
+        (see :func:`_read_molpro_block_e_elect`):
+
+        - For an ``f12`` log classified ``f12a`` or ``f12b``, the energy of a block is its first CCSD(T)-F12 energy
+          line after a line containing ``F12a energy`` (``f12a``) or ``F12b energy`` (``f12b`` only).
+        - Otherwise, for an ``mrci`` log, the energy of a block is its first ``(Davidson, relaxed reference)``
+          energy, and when no block has one the energy is the first value under the last summary header naming
+          ``MRCI``, ``MULTI`` and ``HF-SCF``.
+
+        A log with a geometry optimization, or one in which none of these energies is found, is read from its last
+        line up, and the first line that yields an energy gives the energy (see :func:`_read_molpro_e_elect`); for an
+        optimization this is the energy at the final geometry.
+
+        The token, one of ``MOLPRO_E_ELECT_METHODS`` or ``None``, is:
+
+        - ``'ccsd(t)-f12a'`` or ``'ccsd(t)-f12b'``: a line naming ``CCSD(T)-F12a`` or ``CCSD(T)-F12b`` (also the
+          open-shell ``RHF-UCCSD(T)-F12a`` and ``RHF-UCCSD(T)-F12b`` lines); a block energy line naming neither and
+          not a closing line (e.g., ``!RHF-UCCSD(T)-F12 energy``), named by the section it follows; or Molpro's
+          closing ``CCSD(T)-F12/<basis> energy=`` line (also ``UCCSD(T)-F12/`` and ``RCCSD(T)-F12/``) whose value
+          equals, to a relative tolerance of ``1e-9``, the value of the last ``CCSD(T)-F12a`` energy line of the log
+          or that of its last ``CCSD(T)-F12b`` energy line, and not both.
         - ``'mrci+q'``: the ``(Davidson, relaxed reference)`` cluster-corrected energy of an ``mrci`` log.
         - ``'mrci'``: the first energy under a summary header naming ``MRCI``, ``MULTI`` and ``HF-SCF`` in an
           ``mrci`` log, the MRCI energy without a cluster correction.
         - ``None``: a closing ``CCSD(T)-F12/`` line that equals neither or both of those lines, a
           ``!RHF STATE  1.1 Energy`` line, a ``Total energy:`` line, a closing ``energy=`` line of another CCSD
-          method, and every line of a log in which a line names ``MRCI-F12``.
+          method, an RS2C energy line, and every line of a log in which a line names ``MRCI-F12``.
 
         Returns: tuple[float | None, str | None]
             The electronic energy in kJ/mol and its token. ``(None, None)`` when no line yields an energy.
@@ -223,7 +238,11 @@ class MolproParser(ESSAdapter, ABC):
             if 'mrci-f12' in line.lower():
                 mrci_f12 = True
 
-        value, token = _read_molpro_e_elect(lines, f12=f12, f12a=f12a, f12b=f12b, mrci=mrci)
+        value, token = None, None
+        if not any('PROGRAM * OPT' in line for line in lines):
+            value, token = _read_molpro_block_e_elect(lines, f12=f12, f12a=f12a, f12b=f12b, mrci=mrci)
+        if value is None:
+            value, token = _read_molpro_e_elect(lines, f12=f12, f12a=f12a, f12b=f12b, mrci=mrci)
         if value is None:
             return None, None
         if token == MOLPRO_CLOSING_F12_LINE:
@@ -370,7 +389,7 @@ def _read_molpro_e_elect(lines: list[str],
     ``MOLPRO_CLOSING_F12_LINE`` for a closing ``CCSD(T)-F12/<basis> energy=`` line, ``'mrci+q'`` for the
     ``(Davidson, relaxed reference)`` line and ``'mrci'`` for the first value under an ``MRCI``, ``MULTI``,
     ``HF-SCF`` summary header of an ``mrci`` log, and ``None`` for a ``!RHF STATE  1.1 Energy`` line, a
-    ``Total energy:`` line or another closing ``energy=`` line of a CCSD method.
+    ``Total energy:`` line, another closing ``energy=`` line of a CCSD method or an RS2C energy line.
 
     Args:
         lines (list[str]): The lines of the log.
@@ -431,7 +450,78 @@ def _read_molpro_e_elect(lines: list[str],
             except (ValueError, IndexError):
                 continue
 
+        if 'RS2C' in line and 'energy' in line and is_str_float(line.split()[-1]):
+            return float(line.split()[-1]), None
+
     return None, None
+
+
+def _read_molpro_block_e_elect(lines: list[str],
+                               f12: bool,
+                               f12a: bool,
+                               f12b: bool,
+                               mrci: bool,
+                               ) -> tuple[float | None, str | None]:
+    """
+    The energy of the last block of a Molpro log without a geometry optimization that has one, and the line's kind.
+
+    A block starts at a ``PROGRAM *`` header. For an ``f12`` log classified ``f12a`` or ``f12b``, the energy of a
+    block is the value of its first line naming ``CCSD(T)-F12`` and ``energy`` whose last field is a number, after a
+    line containing ``F12a energy`` (``f12a``) or ``F12b energy`` (``f12b`` only). Its kind is ``'ccsd(t)-f12a'`` or
+    ``'ccsd(t)-f12b'`` when the line names ``CCSD(T)-F12a`` or ``CCSD(T)-F12b``, ``MOLPRO_CLOSING_F12_LINE`` when it
+    is a closing ``CCSD(T)-F12/<basis>`` line, and otherwise the variant of the section it follows. When no block of
+    such a log has an energy, or for a log that is not, an ``mrci`` log is read: the energy of a block is its first
+    ``(Davidson, relaxed reference)`` value, of kind ``'mrci+q'``, and when no block has one, the energy is the first
+    value under the last summary header naming ``MRCI``, ``MULTI`` and ``HF-SCF``, of kind ``'mrci'``.
+
+    Args:
+        lines (list[str]): The lines of the log.
+        f12 (bool): Whether a line names both CCSD and F12.
+        f12a (bool): Whether the log is classified for the F12a energy.
+        f12b (bool): Whether the log is classified for the F12b energy.
+        mrci (bool): Whether a line names MRCI.
+
+    Returns:
+        tuple[float | None, str | None]: The energy in Hartree and the kind of the line it was read from.
+            ``(None, None)`` when no block has an energy.
+    """
+    energy, kind = None, None
+    if f12 and (f12a or f12b):
+        section_marker, section_kind = ('F12a energy', 'ccsd(t)-f12a') if f12a else ('F12b energy', 'ccsd(t)-f12b')
+        in_section, block_energy_found = False, False
+        for line in lines:
+            if 'PROGRAM *' in line:
+                in_section, block_energy_found = False, False
+            if section_marker in line:
+                in_section = True
+            if in_section and not block_energy_found and 'CCSD(T)-F12' in line and 'energy' in line \
+                    and is_str_float(line.split()[-1]):
+                energy = float(line.split()[-1])
+                if 'CCSD(T)-F12a' in line:
+                    kind = 'ccsd(t)-f12a'
+                elif 'CCSD(T)-F12b' in line:
+                    kind = 'ccsd(t)-f12b'
+                elif 'CCSD(T)-F12/' in line:
+                    kind = MOLPRO_CLOSING_F12_LINE
+                else:
+                    kind = section_kind
+                block_energy_found = True
+    if energy is None and mrci:
+        block_energy_found = False
+        for line in lines:
+            if 'PROGRAM *' in line:
+                block_energy_found = False
+            tokens = line.split()
+            if not block_energy_found and '(Davidson, relaxed reference)' in line \
+                    and len(tokens) > 3 and is_str_float(tokens[3]):
+                energy, kind = float(tokens[3]), 'mrci+q'
+                block_energy_found = True
+        if energy is None:
+            for line, next_line in zip(lines, lines[1:]):
+                tokens = next_line.split()
+                if 'MRCI' in line and 'MULTI' in line and 'HF-SCF' in line and tokens and is_str_float(tokens[0]):
+                    energy, kind = float(tokens[0]), 'mrci'
+    return energy, kind
 
 
 def _closing_f12_variant(lines: list[str], value: float) -> str | None:

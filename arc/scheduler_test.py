@@ -6338,7 +6338,9 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         sched.post_sp_actions(label='mehylamine',
                               sp_path=os.path.join(ARC_TESTING_PATH, 'sp', 'mehylamine_CCSD(T).out'))
         content = read_yaml_file(e_elect_summary_path)
-        self.assertEqual(content, {'formaldehyde': -300621.95378630824, 'mehylamine': -251360.00924747565})
+        self.assertEqual(sorted(content), ['formaldehyde', 'mehylamine'])
+        self.assertAlmostEqual(content['formaldehyde'], -300621.95378630824, delta=1e-6)
+        self.assertAlmostEqual(content['mehylamine'], -251377.4916099352, delta=1e-6)
 
     def test_species_has_geo_sp_freq(self):
         """Test the species_has_geo() / species_has_sp() / species_has_freq() functions."""

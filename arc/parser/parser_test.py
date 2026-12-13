@@ -1519,7 +1519,7 @@ H      -1.69381305    0.40788834    0.90078104"""
         """Test parsing the electronic energy from a single-point job output file"""
         path = os.path.join(ARC_TESTING_PATH, 'sp', 'mehylamine_CCSD(T).out')
         e_elect = parser.parse_e_elect(path)
-        self.assertAlmostEqual(e_elect, -251360.00924747565)
+        self.assertAlmostEqual(e_elect, -95.744622041865 * E_h_kJmol, delta=1e-6)
 
         path = os.path.join(ARC_TESTING_PATH, 'composite', 'SO2OO_CBS-QB3.log')
         e_elect = parser.parse_e_elect(path)
@@ -1569,16 +1569,21 @@ H      -1.69381305    0.40788834    0.90078104"""
 
     def test_parse_e_elect_and_method_names_the_molpro_energy_taken(self):
         """Real logs: the Davidson relaxed-reference MRCI energy of a log whose summary is headed MRCI, CASSCF,
-        RHF-SCF; the plain MRCI energy of one headed MRCI, MULTI, HF-SCF; the F12a and F12b total energy lines of
-        logs without a closing energy line; and the closing CCSD(T)-F12 or UCCSD(T)-F12 line of a VTZ-F12 log,
-        named by the F12b line of the same log its value equals."""
+        RHF-SCF, and of one headed MRCI, MULTI, HF-SCF; the plain MRCI energy of a log without a Davidson line; the
+        F12a and F12b total energy lines of logs without a closing energy line; the CCSD(T)-F12a or
+        RHF-UCCSD(T)-F12a line of a VTZ-F12 log, not its closing line, which holds the F12b value; the unlettered
+        RHF-UCCSD(T)-F12 line of the F12a section of a Molpro 2026 VTZ-F12 log; and the RS2C energy without a
+        method."""
         cases = (('hydrazine_MRCI+Q_molpro_2022.out', -111.69430030, 'mrci+q'),
+                 ('hydrazine_MRCI+Q_molpro_2015.out', -111.70597342, 'mrci+q'),
                  ('hydrazine_MRCI_molpro_2015.out', -111.68048252, 'mrci'),
                  ('ethylene_CCSD(T)-F12b_molpro.out', -78.472682755635, 'ccsd(t)-f12b'),
                  ('ethylene_CCSD(T)-F12a_molpro.out', -78.474353559604, 'ccsd(t)-f12a'),
-                 ('mehylamine_CCSD(T).out', -95.737963362222, 'ccsd(t)-f12b'),
-                 ('ONHO(T)_sp_CCSD(T).out', -205.390669651940, 'ccsd(t)-f12b'),
-                 ('TS_x118_sp_CCSD(T).out', -280.518626873808, 'ccsd(t)-f12b'))
+                 ('mehylamine_CCSD(T).out', -95.744622041865, 'ccsd(t)-f12a'),
+                 ('ONHO(T)_sp_CCSD(T).out', -205.400551635345, 'ccsd(t)-f12a'),
+                 ('TS_x118_sp_CCSD(T).out', -280.532074216284, 'ccsd(t)-f12a'),
+                 ('CH3_UCCSD(T)-F12_molpro_2026.out', -39.778648884742, 'ccsd(t)-f12a'),
+                 ('HO2_RS2C_molpro.out', -150.700151809954, None))
         for file_name, energy_hartree, method in cases:
             with self.subTest(file_name=file_name):
                 path = os.path.join(ARC_TESTING_PATH, 'sp', file_name)
@@ -1586,33 +1591,46 @@ H      -1.69381305    0.40788834    0.90078104"""
                 self.assertEqual(parser.parse_e_elect(path), MolproParser(log_file_path=path).parse_e_elect())
 
     def test_the_closing_f12_line_is_named_by_the_variant_its_value_equals(self):
-        """Synthetic copies of the real methylamine log. With its basis lines renamed to VQZ-F12 the closing line is
-        taken through the last fallback and is still the F12b energy. With the closing line given the F12a value it
-        is the F12a energy. An F12a line of an earlier calculation that holds the closing value is not compared,
-        only the last F12a and F12b lines are. With the F12a and F12b lines removed, or with the F12a line given the F12b value, the
-        closing line's variant is not stated; so it is not in a hand-edited real log whose closing value matches
-        neither line."""
+        """Synthetic copies of the real methylamine log given a geometry optimization header, so the energy is read
+        from the last line up and the closing line is taken. With its basis lines renamed to VQZ-F12 the closing
+        line is the F12b energy. With the closing line given the F12a value it is the F12a energy. An F12a line of
+        an earlier calculation that holds the closing value is not compared, only the last F12a and F12b lines are.
+        With the F12a and F12b lines removed, or with the F12a line given the F12b value, the closing line's variant
+        is not stated; so it is not in a hand-edited real log whose closing value matches neither line. Without the
+        optimization header, a block whose F12a section has no lettered or unlettered energy line before the closing
+        line takes the closing line, whose variant is not stated either."""
         source = os.path.join(ARC_TESTING_PATH, 'sp', 'mehylamine_CCSD(T).out')
         closing = -95.737963362222
-        vqz = self._molpro_variant(source, lambda lines: [
+        optimization = ' PROGRAM * OPT (Geometry optimization)     Authors: F. Eckert and H.-J. Werner\n'
+        vqz = self._molpro_variant(source, lambda lines: [optimization] + [
             re.sub('vtz', 'vqz', line, flags=re.IGNORECASE) if 'basis' in line.lower() else line for line in lines])
         self._assert_molpro_energy_and_method(vqz, closing, 'ccsd(t)-f12b')
-        as_f12a = self._molpro_variant(source, lambda lines: [
+        as_f12a = self._molpro_variant(source, lambda lines: [optimization] + [
             line.replace('-95.737963362222', '-95.744622041865') if 'CCSD(T)-F12/' in line else line
             for line in lines])
         self._assert_molpro_energy_and_method(as_f12a, -95.744622041865, 'ccsd(t)-f12a')
         earlier = self._molpro_variant(source, lambda lines: [
-            ' !CCSD(T)-F12a total energy           -95.737963362222\n'] + lines)
+            optimization, ' !CCSD(T)-F12a total energy           -95.737963362222\n'] + lines)
         self._assert_molpro_energy_and_method(earlier, closing, 'ccsd(t)-f12b')
-        without_variants = self._molpro_variant(source, lambda lines: [
+        without_variants = self._molpro_variant(source, lambda lines: [optimization] + [
             line for line in lines if 'CCSD(T)-F12a' not in line and 'CCSD(T)-F12b' not in line])
         self._assert_molpro_energy_and_method(without_variants, closing, None)
-        both = self._molpro_variant(source, lambda lines: [
+        both = self._molpro_variant(source, lambda lines: [optimization] + [
             ' !CCSD(T)-F12a total energy           -95.737963362222\n' if '!CCSD(T)-F12a total energy' in line
             else line for line in lines])
         self._assert_molpro_energy_and_method(both, closing, None)
-        neither = os.path.join(ARC_TESTING_PATH, 'restart', '5_TS1', 'sp_a7003', 'output.out')
+        neither = self._molpro_variant(os.path.join(ARC_TESTING_PATH, 'restart', '5_TS1', 'sp_a7003', 'output.out'),
+                                       lambda lines: [optimization] + lines)
         self._assert_molpro_energy_and_method(neither, -310.579780947651, None)
+        block_closing = self._molpro_variant(source, lambda lines: [
+            line for line in lines if 'CCSD(T)-F12a' not in line and 'CCSD(T)-F12b' not in line])
+        self._assert_molpro_energy_and_method(block_closing, closing, None)
+
+    def test_the_last_block_wins_over_the_closing_line_of_a_hand_edited_log(self):
+        """The real restart log whose closing value was hand-edited to match neither variant line is read on the
+        RHF-UCCSD(T)-F12a line of its F12a section."""
+        path = os.path.join(ARC_TESTING_PATH, 'restart', '5_TS1', 'sp_a7003', 'output.out')
+        self._assert_molpro_energy_and_method(path, -316.496194967601, 'ccsd(t)-f12a')
 
     def test_an_open_shell_f12a_line_is_named_f12a(self):
         """A synthetic copy of the real ONHO(T) log cut before its closing energy line: the VTZ-F12 log is read on
@@ -1652,6 +1670,79 @@ H      -1.69381305    0.40788834    0.90078104"""
         with open(empty, 'w') as f:
             f.write(banner)
         self.assertEqual(MolproParser(log_file_path=empty).parse_e_elect_and_method(), (None, None))
+
+
+    def test_parse_e_elect_molpro_ccsd_t_f12(self):
+        """Test that the CCSD(T)-F12a energy is parsed for a vdz/vtz basis and the CCSD(T)-F12b energy for vqz"""
+        path = os.path.join(ARC_TESTING_PATH, 'sp', 'CH3_UCCSD(T)-F12_molpro_2026.out')
+        e_elect = parser.parse_e_elect(path)
+        self.assertAlmostEqual(e_elect, -39.778648884742 * E_h_kJmol, delta=1e-6)
+
+        path = os.path.join(ARC_TESTING_PATH, 'sp', 'ethylene_CCSD(T)-F12b_molpro.out')
+        e_elect = parser.parse_e_elect(path)
+        self.assertAlmostEqual(e_elect, -78.472682755635 * E_h_kJmol, delta=1e-6)
+
+    def test_parse_e_elect_molpro_mrci(self):
+        """Test that the Davidson-corrected MRCI energy is parsed when present, and the MRCI energy otherwise"""
+        path = os.path.join(ARC_TESTING_PATH, 'sp', 'hydrazine_MRCI+Q_molpro_2015.out')
+        e_elect = parser.parse_e_elect(path)
+        self.assertAlmostEqual(e_elect, -111.70597342 * E_h_kJmol, delta=1e-6)
+
+        path = os.path.join(ARC_TESTING_PATH, 'sp', 'hydrazine_MRCI_molpro_2015.out')
+        e_elect = parser.parse_e_elect(path)
+        self.assertAlmostEqual(e_elect, -111.68048252 * E_h_kJmol, delta=1e-6)
+
+    def test_parse_e_elect_molpro_last_block(self):
+        """Test that the energy of the last CCSD(T)-F12 or MRCI block of a Molpro output file is parsed"""
+        tmp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp_dir, ignore_errors=True)
+
+        with open(os.path.join(ARC_TESTING_PATH, 'sp', 'mehylamine_CCSD(T).out'), 'r') as f:
+            content = f.read()
+        second_block = content[content.index(' PROGRAM * CCSD'):]
+        second_block = second_block.replace('-95.744622041865', '-95.844622041865')
+        second_block = second_block.replace('-95.737963362222', '-95.837963362222')
+        path = os.path.join(tmp_dir, 'mehylamine_two_blocks.out')
+        with open(path, 'w') as f:
+            f.write(content + second_block)
+        e_elect = parser.parse_e_elect(path)
+        self.assertAlmostEqual(e_elect, -95.844622041865 * E_h_kJmol, delta=1e-6)
+
+        with open(os.path.join(ARC_TESTING_PATH, 'sp', 'hydrazine_MRCI+Q_molpro_2015.out'), 'r') as f:
+            content = f.read()
+        second_block = content[content.index(' PROGRAM * CI'):]
+        second_block = second_block.replace('-111.70597342 (Davidson, relaxed reference)',
+                                            '-111.80597342 (Davidson, relaxed reference)')
+        path = os.path.join(tmp_dir, 'hydrazine_two_blocks.out')
+        with open(path, 'w') as f:
+            f.write(content + second_block)
+        e_elect = parser.parse_e_elect(path)
+        self.assertAlmostEqual(e_elect, -111.80597342 * E_h_kJmol, delta=1e-6)
+
+    def test_parse_e_elect_molpro_optimization(self):
+        """Test that the final-geometry energy of a Molpro CCSD(T)-F12 geometry optimization is parsed"""
+        tmp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp_dir, ignore_errors=True)
+
+        with open(os.path.join(ARC_TESTING_PATH, 'sp', 'mehylamine_CCSD(T).out'), 'r') as f:
+            content = f.read()
+        opt_section = (' PROGRAM * OPT (Geometry optimization)     Authors: F. Eckert and H.-J. Werner\n\n'
+                       ' ITER.   ENERGY(OLD)    ENERGY(NEW)      DE          GRADMAX\n'
+                       '   1   -95.73796336   -95.73796336     0.00000000  0.00010213\n\n'
+                       ' END OF GEOMETRY OPTIMIZATION.\n\n')
+        closing_line = ' CCSD(T)-F12/cc-pVTZ-F12 energy='
+        index = content.index(closing_line)
+        path = os.path.join(tmp_dir, 'mehylamine_optg.out')
+        with open(path, 'w') as f:
+            f.write(content[:index] + opt_section + content[index:])
+        e_elect = parser.parse_e_elect(path)
+        self.assertAlmostEqual(e_elect, -95.737963362222 * E_h_kJmol, delta=1e-6)
+
+    def test_parse_e_elect_molpro_rs2c(self):
+        """Test parsing the RS2C energy from a Molpro output file"""
+        path = os.path.join(ARC_TESTING_PATH, 'sp', 'HO2_RS2C_molpro.out')
+        e_elect = parser.parse_e_elect(path)
+        self.assertAlmostEqual(e_elect, -150.700151809954 * E_h_kJmol, delta=1e-6)
 
     def test_parse_zpe(self):
         """Test the parse_zpe() function for parsing zero point energies"""
