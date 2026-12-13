@@ -162,6 +162,47 @@ class TestTrsh(unittest.TestCase):
         with open(os.path.join(ARC_TESTING_PATH, 'trsh', 'gaussian', 'opt_disp_unconverged_a2354.out'), 'r') as f:
             self.assertTrue(trsh.gaussian._disp_only_unconverged(f.readlines()))
 
+    def test_disp_only_unconverged_needs_the_rms_force_near_its_threshold(self):
+        """
+        The RMS force must hover near its threshold under the same bounds as the maximum force: two histories with
+        the same maximum forces and displacements differ when the last RMS force is 0.5 or 7.0 times its threshold.
+        """
+        history = [(1.0, 0.5, 37.0, 17.0), (2.3, 0.9, 28.0, 12.0), (4.5, 1.8, 25.0, 10.0), (4.6, 1.7, 15.0, 10.0)]
+        near = history + [(4.8, 0.5, 40.0, 21.0)]
+        far = history + [(4.8, 7.0, 40.0, 21.0)]
+        self.assertTrue(trsh.gaussian._disp_only_unconverged(self.convergence_lines(near)))
+        self.assertFalse(trsh.gaussian._disp_only_unconverged(self.convergence_lines(far)))
+
+    def test_disp_only_unconverged_needs_the_rms_force_to_visit_or_center_near_its_threshold(self):
+        """
+        RMS-force ratios that all stay within five times their threshold still fail the signature when none is
+        within 1.5 times and their median is above 3 times, and pass it when either holds. The maximum forces and
+        displacements are the same in every history, and each RMS force is at most the maximum force.
+        """
+        max_forces = (1.4, 3.0, 4.5, 4.6, 4.8)
+        displacements = ((37.0, 17.0), (28.0, 12.0), (25.0, 10.0), (15.0, 10.0), (40.0, 21.0))
+
+        def history(rms_forces):
+            cycles = [(force, rms, disp[0], disp[1])
+                      for force, rms, disp in zip(max_forces, rms_forces, displacements)]
+            for force, rms, _, _ in cycles:
+                self.assertLessEqual(rms * 1.0e-5, force * 1.5e-5)
+            return self.convergence_lines(cycles)
+
+        self.assertFalse(trsh.gaussian._disp_only_unconverged(history((2.0, 3.5, 4.0, 4.5, 4.8))))
+        self.assertFalse(trsh.gaussian._disp_only_unconverged(history((1.6, 3.2, 3.1, 4.7, 4.9))))
+        self.assertTrue(trsh.gaussian._disp_only_unconverged(history((1.0, 3.5, 4.0, 4.5, 4.8))))
+        self.assertTrue(trsh.gaussian._disp_only_unconverged(history((2.0, 2.5, 2.8, 4.5, 4.8))))
+
+    def test_disp_only_unconverged_needs_the_rms_force_threshold(self):
+        """A convergence table without its RMS-force rows does not match the signature."""
+        flat = [(1.0, 0.5, 37.0, 17.0), (2.3, 0.9, 28.0, 12.0), (4.5, 1.8, 25.0, 10.0),
+                (4.6, 1.7, 15.0, 10.0), (1.7, 0.8, 40.0, 21.0)]
+        lines = self.convergence_lines(flat)
+        self.assertTrue(trsh.gaussian._disp_only_unconverged(lines))
+        lines = [line for line in lines if not line.lstrip().startswith('RMS     Force')]
+        self.assertFalse(trsh.gaussian._disp_only_unconverged(lines))
+
     def test_trsh_ess_job_gaussian_non_retryable_refusal(self):
         """
         Gaussian errors that a resubmit cannot fix refuse immediately (couldnt_trsh=True) without adding
@@ -1047,6 +1088,69 @@ class TestTrsh(unittest.TestCase):
         self.assertEqual([step['energy'] for step in steps], [-1.10, -1.12, None])
         self.assertEqual(sorted(steps[0]), ['energy', 'line'])
         self.assertEqual(trsh.get_gaussian_opt_steps(['nothing here\n']), [])
+
+    def test_a_step_whose_scf_did_not_converge_has_no_energy(self):
+        """
+        Gaussian prints ``SCF Done`` after an SCF that did not converge. The failure block of a real g09 log, from
+        ``Convergence criterion not met`` to ``Convergence failure -- run terminated``, leaves its step without an
+        energy, so an SCF failure restarts from the step before it.
+        """
+        with open(os.path.join(self.base_path['gaussian'], 'inaccurate_quadrature.out'), 'r') as f:
+            fixture = f.readlines()
+        start = next(i for i, line in enumerate(fixture) if 'Convergence criterion not met' in line)
+        end = next(i for i in range(start, len(fixture)) if 'Convergence failure -- run terminated' in fixture[i])
+        failure_block = fixture[start:end + 1]
+        self.assertIn('SCF Done:  E(UwB97XD) =  -668.941347932', ''.join(failure_block))
+        lines = self.gaussian_log_lines([(0.8, -668.95), (0.7, None)]) + failure_block
+        steps = trsh.get_gaussian_opt_steps(lines)
+        self.assertEqual([step['energy'] for step in steps], [-668.95, None])
+        self.assertEqual(trsh.select_gaussian_restart_step(steps, keywords=['SCF'], is_ts=False), 0)
+
+    def test_a_step_rescued_by_the_quadratically_convergent_scf_has_its_energy(self):
+        """
+        Under ``SCF=XQC`` a failed first-order SCF is followed by a converged quadratic SCF that prints its own
+        ``SCF Done`` line, as in this real g16 log, and that energy is the energy of the step.
+        """
+        with open(os.path.join(self.base_path['gaussian'], 'l9999.out'), 'r') as f:
+            lines = f.readlines()
+        self.assertIn('scf=xqc', ''.join(lines[80:90]))
+        self.assertTrue(any('Convergence criterion not met' in line for line in lines))
+        steps = trsh.get_gaussian_opt_steps(lines)
+        self.assertEqual([step['energy'] for step in steps], [-395.923591389])
+
+    def test_an_scf_done_after_the_not_met_marker_gives_no_energy(self):
+        """
+        The real g16 log, cut before the ``SCF Done`` of its quadratic SCF, ends its only step with the
+        ``Convergence criterion not met`` line and the ``SCF Done`` of the failed first-order SCF, and with no
+        ``Convergence failure`` line. That step has no energy.
+        """
+        with open(os.path.join(self.base_path['gaussian'], 'l9999.out'), 'r') as f:
+            lines = f.readlines()
+        rescue = next(i for i, line in enumerate(lines) if 'SCF Done' in line and '-395.923591389' in line)
+        lines = lines[:rescue]
+        self.assertIn('SCF Done:  E(UB3LYP) =  -395.878980048', ''.join(lines))
+        self.assertFalse(any('Convergence failure' in line for line in lines))
+        steps = trsh.get_gaussian_opt_steps(lines)
+        self.assertEqual([step['energy'] for step in steps], [None])
+
+    def test_a_convergence_failure_line_clears_the_energy_of_its_step(self):
+        """
+        A ``Convergence failure`` line, as a failed quadratic SCF prints, leaves its step without an energy even
+        after a converged ``SCF Done`` line and without a ``Convergence criterion not met`` line.
+        """
+        lines = self.gaussian_log_lines([(0.8, -1.10), (0.7, -1.12)]) + [' Convergence failure.\n']
+        steps = trsh.get_gaussian_opt_steps(lines)
+        self.assertEqual([step['energy'] for step in steps], [-1.10, None])
+
+    def test_the_not_met_marker_does_not_carry_over_to_the_next_step(self):
+        """
+        A ``Convergence criterion not met`` line with no ``SCF Done`` line before the next orientation table
+        leaves the converged ``SCF Done`` energy of the next step in place.
+        """
+        lines = self.gaussian_log_lines([(0.8, None)]) + [' >>>>>>>>>> Convergence criterion not met.\n'] \
+            + self.gaussian_log_lines([(0.7, -1.12)])[1:]
+        steps = trsh.get_gaussian_opt_steps(lines)
+        self.assertEqual([step['energy'] for step in steps], [None, -1.12])
 
     def test_the_restart_step_follows_the_kind_of_failure(self):
         """

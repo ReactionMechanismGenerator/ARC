@@ -88,11 +88,12 @@ def _disp_only_unconverged(forward_lines: list[str]) -> bool:
     """
     Check whether an optimization that ran out of cycles failed on its displacement criteria alone.
 
-    This is the case where, over the last five cycles, the forces hover near their threshold (at most five
-    times above it, with a visit within 1.5 times or a median within 3 times), while the maximum displacement
-    stays at least five times above its threshold (and at least ten times above it in three of the cycles),
-    without clearly improving or while oscillating. That is the signature of a flat potential energy surface
-    under ``opt=tight``, as opposed to a geometry that is still far from converged.
+    This is the case where, over the last five cycles, both the maximum and the RMS force hover near their
+    thresholds (each at most five times above its threshold, with a visit within 1.5 times or a median within
+    3 times), while the maximum displacement stays at least five times above its threshold (and at least ten
+    times above it in three of the cycles), without clearly improving or while oscillating. That is the
+    signature of a flat potential energy surface under ``opt=tight``, as opposed to a geometry that is still far
+    from converged.
 
     Args:
         forward_lines (list[str]): The output file lines.
@@ -105,10 +106,13 @@ def _disp_only_unconverged(forward_lines: list[str]) -> bool:
         return False
     recent = cycles[-5:]
     force_ratios = [cycle['max_force'] / cycle['max_force_thr'] for cycle in recent if cycle.get('max_force_thr', 0) > 0]
+    rms_force_ratios = [cycle['rms_force'] / cycle['rms_force_thr'] for cycle in recent
+                        if cycle.get('rms_force_thr', 0) > 0]
     disp_ratios = [cycle['max_disp'] / cycle['max_disp_thr'] for cycle in recent if cycle.get('max_disp_thr', 0) > 0]
-    if len(force_ratios) != len(recent) or len(disp_ratios) != len(recent):
+    if any(len(ratios) != len(recent) for ratios in (force_ratios, rms_force_ratios, disp_ratios)):
         return False
-    forces_near_threshold = max(force_ratios) <= 5.0 and (min(force_ratios) <= 1.5 or median(force_ratios) <= 3.0)
+    forces_near_threshold = all(max(ratios) <= 5.0 and (min(ratios) <= 1.5 or median(ratios) <= 3.0)
+                                for ratios in (force_ratios, rms_force_ratios))
     displacements_far_from_threshold = min(disp_ratios) >= 5.0 and sum(ratio >= 10.0 for ratio in disp_ratios) >= 3
     displacement_not_clearly_improving = disp_ratios[-1] > 0.5 * disp_ratios[0]
     deltas = [b - a for a, b in zip(disp_ratios, disp_ratios[1:])]
@@ -126,25 +130,41 @@ def get_gaussian_opt_steps(lines: list[str]) -> list[dict]:
     Split the log of a Gaussian optimization into its geometry steps.
 
     A step starts at a ``Standard orientation:`` table, or at an ``Input orientation:`` table if the log has no
-    standard one, and carries the last ``SCF Done`` energy printed before the next step.
+    standard one, and carries the energy of the last ``SCF Done`` line printed before the next step.
+
+    Gaussian prints ``SCF Done`` even for an SCF that did not converge, right after a
+    ``>>>>>>>>>> Convergence criterion not met.`` line, and such an ``SCF Done`` line leaves the step without an
+    energy. Under ``SCF=XQC`` the quadratically convergent SCF that runs after such a failure prints its own
+    ``SCF Done`` line, which gives the step its energy when that SCF converged. A ``Convergence failure`` line,
+    printed when Gaussian terminates on a failed SCF, also leaves the step without an energy.
 
     Args:
         lines (list[str]): The log file lines.
 
     Returns:
         list[dict]: The steps in order, each with the index of its table ``line`` and its ``energy`` in Hartree
-                    (``None`` if its SCF did not converge).
+                    (``None`` if its last SCF did not converge).
     """
     header = 'Standard orientation:' if any('Standard orientation:' in line for line in lines) \
         else 'Input orientation:'
     steps = list()
+    scf_not_converged = False
     for index, line in enumerate(lines):
         if header in line:
             steps.append({'line': index, 'energy': None})
+            scf_not_converged = False
+        elif 'Convergence criterion not met' in line:
+            scf_not_converged = True
         elif steps and 'SCF Done:' in line:
-            energy = extract_scf_done(line)
-            if energy is not None:
-                steps[-1]['energy'] = energy
+            if scf_not_converged:
+                steps[-1]['energy'] = None
+            else:
+                energy = extract_scf_done(line)
+                if energy is not None:
+                    steps[-1]['energy'] = energy
+            scf_not_converged = False
+        elif steps and line.lstrip().startswith('Convergence failure'):
+            steps[-1]['energy'] = None
     return steps
 
 
