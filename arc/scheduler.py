@@ -639,6 +639,7 @@ class Scheduler(object):
         server_job_ids (list): A list of relevant job IDs currently running on the server.
         output (dict): Output dictionary with status per job type and final QM file paths for all species.
         output_multi_spc (dict): Output dictionary with status per job type of multi-species clusters.
+        sp_at_opt_level_reported (set): Labels of species for which an sp job at the opt level was explained in the log.
         ess_settings (dict): A dictionary of available ESS and a corresponding server list.
         restart_dict (dict): A restart dictionary parsed from a YAML restart file.
         project_directory (str): Folder path for the project: the input file path or ARC/Projects/project-name.
@@ -764,6 +765,7 @@ class Scheduler(object):
         self.ts_adapters = [ts_adapter.lower() for ts_adapter in self.ts_adapters]
         self.output = output or dict()
         self.output_multi_spc = dict()
+        self.sp_at_opt_level_reported = set()
         self.report_e_elect = report_e_elect
         self.skip_nmd = skip_nmd
 
@@ -1214,6 +1216,8 @@ class Scheduler(object):
                 individual.add(label)
         batch = sorted(pending - individual)
         piped = self.pipe_planner.try_pipe_species_sp(batch) if batch else set()
+        for label in sorted(piped):
+            self.report_sp_at_opt_level(label)
         for label in sorted(pending - piped):
             self.run_sp_job(label)
 
@@ -2491,8 +2495,13 @@ class Scheduler(object):
         """
         Whether the sp energy of a species is parsed from its optimization output, so that no sp job is needed.
 
-        This holds when the sp level equals the optimization level, the method is not composite, the species
-        is not an xtb TS, and the optimization geometry path is known.
+        This holds when the method is not composite, the optimization geometry path is known, ``level`` equals
+        ``self.opt_level``, the level the species' sp job runs at equals the level its optimization runs at, and
+        that level's software resolves to an ESS other than Molpro and, for a TS, other than xtb. The levels the
+        jobs run at are the ones ``get_job_level`` returns, so an adaptive level replaces ``level`` and
+        ``self.opt_level`` where one applies. The software is the one ``Level.deduce_software`` sets on a copy of
+        the sp level for the sp job type, which is the software ``run_job`` runs the sp job in. A level whose
+        software does not resolve does not reuse the optimization output.
 
         Args:
             label (str): The species label.
@@ -2501,11 +2510,51 @@ class Scheduler(object):
         Returns:
             bool: ``True`` if the optimization output serves as the sp output.
         """
+        sp_level = self.get_sp_level_of_opt(label, level)
+        if sp_level is None or sp_level.software is None or sp_level.software == 'molpro':
+            return False
+        return not (sp_level.software == 'xtb' and self.species_dict[label].is_ts)
+
+    def get_sp_level_of_opt(self, label: str, level: Level | None = None) -> Level | None:
+        """
+        Get the level the sp job of a species runs at if its optimization, which is done, ran at the same level.
+
+        Args:
+            label (str): The species label.
+            level (Level, optional): The sp level. Defaults to ``self.sp_level``.
+
+        Returns:
+            Level | None: A copy of the level, with its software deduced for an sp job. ``None`` if the levels
+                          differ, if the method is composite, or if the optimization geometry path is not known.
+        """
         level = level or self.sp_level
-        return bool(level == self.opt_level and not self.composite_method
-                    and not (level.software == 'xtb' and self.species_dict[label].is_ts)
-                    and 'paths' in self.output[label] and 'geo' in self.output[label]['paths']
-                    and self.output[label]['paths']['geo'])
+        if self.composite_method or level != self.opt_level:
+            return None
+        sp_level = self.get_job_level(label=label, level_of_theory=level, job_type='sp')
+        opt_level = self.get_job_level(label=label, level_of_theory=self.opt_level, job_type='opt')
+        if sp_level is None or sp_level != opt_level or not self.output[label].get('paths', dict()).get('geo'):
+            return None
+        sp_level = Level(repr=sp_level)
+        sp_level.deduce_software(job_type='sp')
+        return sp_level
+
+    def report_sp_at_opt_level(self, label: str, level: Level | None = None) -> None:
+        """
+        Log why a species gets an sp job although its optimization was done at the same level, once per species.
+        Nothing is logged if the levels differ, or if the software of the level is known and is not Molpro.
+
+        Args:
+            label (str): The species label.
+            level (Level, optional): The sp level. Defaults to ``self.sp_level``.
+        """
+        sp_level = self.get_sp_level_of_opt(label, level)
+        if label in self.sp_at_opt_level_reported or sp_level is None or sp_level.software not in (None, 'molpro'):
+            return
+        self.sp_at_opt_level_reported.add(label)
+        reason = 'a Molpro optimization output holds the full energy output of the starting geometry only' \
+            if sp_level.software == 'molpro' else 'the software of this level could not be determined'
+        logger.info(f'Running an sp job for {label} at {sp_level} although the optimization was done at the same '
+                    f'level of theory: {reason}.')
 
     def lacks_active_space(self, label: str, level: Level | None) -> bool:
         """
@@ -2646,6 +2695,7 @@ class Scheduler(object):
             level_dict['method'] = 'hf'
             level = Level(repr=level_dict)
         if self.job_types['sp']:
+            self.report_sp_at_opt_level(label, level)
             if self.species_dict[label].multi_species:
                 if self.output_multi_spc[self.species_dict[label].multi_species].get('sp', False):
                     return
@@ -5139,6 +5189,8 @@ class Scheduler(object):
         if self.sp_level is not None and 'ccsd' in self.sp_level.method:
             self.species_dict[label].t1 = parser.parse_t1(self.output[label]['paths']['sp'])
         self.species_dict[label].e_elect = parser.parse_e_elect(self.output[label]['paths']['sp'])
+        if self.species_dict[label].e_elect is None:
+            self.report_missing_sp_energy(label=label, sp_path=sp_path)
         self.check_spin_contamination(label=label, sp_path=self.output[label]['paths']['sp'])
         if level is not None and level.method_type == 'wavefunction' and self.species_dict[label].active is None:
             self.species_dict[label].active = parser.parse_active_space(sp_path=self.output[label]['paths']['sp'],
@@ -5171,6 +5223,24 @@ class Scheduler(object):
             if has_scheme_level:
                 # last, since run_job() saves the restart file, and the E0 check is not repeated after a restart
                 self.spawn_solvation_scheme_sps(label)
+
+    def report_missing_sp_energy(self, label: str, sp_path: str) -> None:
+        """
+        Record that no electronic energy could be read from the output that holds the sp energy of a species.
+        Logs one ERROR and adds one error entry per output. The convergence of the species is not changed.
+
+        Args:
+            label (str): The species label.
+            sp_path (str): The path to the output.
+        """
+        reason = f'No electronic energy could be read for {label} from {sp_path}'
+        if reason in self.output[label]['errors']:
+            return
+        explanation = parser.explain_missing_e_elect(sp_path)
+        if explanation is not None:
+            reason += f': {explanation}'
+        logger.error(f'{reason}.')
+        self.output[label]['errors'] += f'Error: {reason}; '
 
     def spawn_solvation_scheme_sps(self, label: str):
         """
