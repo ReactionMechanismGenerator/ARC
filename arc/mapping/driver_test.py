@@ -7,6 +7,7 @@ This module contains unit tests of the arc.mapping.driver module
 
 import os
 import unittest
+import unittest.mock
 
 from arc.common import ARC_PATH, logger
 from arc.family import get_reaction_family_products
@@ -548,6 +549,16 @@ class TestMappingDriver(unittest.TestCase):
         self.assertIsNotNone(atom_map)
         rxn.atom_map = atom_map
         self.assertTrue(check_atom_map(rxn))
+
+    def test_map_reaction_returns_none_when_glueing_fails(self):
+        """Test that map_reaction() returns None instead of raising when the fragment maps cannot be glued."""
+        rxn = ARCReaction(r_species=[ARCSpecies(label='CH4', smiles='C'), ARCSpecies(label='OH', smiles='[OH]')],
+                          p_species=[ARCSpecies(label='CH3', smiles='[CH3]'), ARCSpecies(label='H2O', smiles='O')])
+        with unittest.mock.patch('arc.mapping.driver.glue_maps', side_effect=KeyError(0)):
+            self.assertIsNone(map_reaction(rxn=rxn, backend='ARC'))
+        with unittest.mock.patch('arc.mapping.driver.glue_maps', side_effect=AttributeError('a bug')):
+            with self.assertRaises(AttributeError):
+                map_reaction(rxn=rxn, backend='ARC')
 
     def test_map_abstractions_h_plus_ch4_to_ch3_plus_h2(self):
         """H + CH4 <=> CH3 + H2 (reversed product order)"""
