@@ -36,12 +36,14 @@ Module workflow::
 """
 
 import copy
+import functools
 import logging
 import sys
 import time
 import weakref
 from itertools import product
 
+import numpy as np
 from openbabel import openbabel as ob
 from openbabel import pybel as pyb
 from rdkit import Chem
@@ -109,6 +111,9 @@ WELL_GAP = 20
 
 # The maximum number of times to iteratively search for the lowest conformer
 MAX_COMBINATION_ITERATIONS = 25
+
+# The maximum number of heavy atom matches to examine when looking for equivalent stereocentres
+MAX_TOPOLOGICAL_MATCHES = 10000
 
 # The force field energy improvement (in kcal/mol) below which the iterative base conformer descent has converged
 BASE_CONFORMER_ENERGY_TOL = 0.01
@@ -182,6 +187,7 @@ def generate_conformers(mol_list: list[Molecule] | Molecule,
                         plot_path=None,
                         print_logs=True,
                         economic_generation=False,
+                        stereo_smiles=None,
                         ) -> list | tuple[list, list] | None:
     """
     Generate conformers for (non-TS) species starting from a list of RMG Molecules.
@@ -207,6 +213,9 @@ def generate_conformers(mol_list: list[Molecule] | Molecule,
                                                     for the lowest conformer.
         diastereomers (list, optional): Entries are xyz's in a dictionary format or conformer structures
                                         representing specific diastereomers to keep.
+        stereo_smiles (str, optional): A SMILES with stereo marks. If given, only conformers with the stereocentres
+                                       and double bonds specified in it are kept (see filter_stereo_conformers);
+                                       the other stereo elements are sampled as usual.
         return_all_conformers (bool, optional): Whether to return the full conformers list of conformer dictionaries
                                                 In addition to the lowest conformers list. Tru to return it.
         plot_path (str, optional): A folder path in which the plot will be saved.
@@ -293,6 +302,8 @@ def generate_conformers(mol_list: list[Molecule] | Molecule,
 
     lowest_confs = list()
     if len(conformers):
+        if stereo_smiles is not None:
+            conformers = filter_stereo_conformers(conformers, stereo_smiles, mol_list[0], label=label)
         conformers = determine_dihedrals(conformers, torsions)
 
         new_conformers, symmetries = deduce_new_conformers(
@@ -302,6 +313,8 @@ def generate_conformers(mol_list: list[Molecule] | Molecule,
             de_threshold=de_threshold)
 
         new_conformers = determine_chirality(conformers=new_conformers, label=label, mol=mol_list[0])
+        if stereo_smiles is not None:
+            new_conformers = filter_stereo_conformers(new_conformers, stereo_smiles, mol_list[0], label=label)
 
         if len(new_conformers):
             lowest_confs = get_lowest_confs(label, new_conformers, n=n_confs, e=e_confs)
@@ -2247,6 +2260,331 @@ def translate_group(mol, xyz, pivot, anchor, vector):
         coords[i] = vectors.rotate_vector(point_a=coords[pivot], point_b=coords[i], normal=normal, theta=theta)
     new_xyz = converter.xyz_from_data(coords=coords, symbols=xyz['symbols'], isotopes=xyz['isotopes'])
     return new_xyz
+
+
+def filter_stereo_conformers(conformers: list[dict],
+                             smiles: str,
+                             mol: Molecule,
+                             label: str = '',
+                             ) -> list[dict]:
+    """
+    Keep the conformers with the stereochemistry specified in a SMILES (see is_stereo_consistent).
+    A conformer with the opposite configuration at every specified stereocentre and the same specified double bond
+    configurations (an enantiomer) is replaced by its mirror image, which has the same force field energy.
+    If no conformer has the specified stereochemistry, all conformers are returned with a warning.
+
+    Args:
+        conformers (list[dict]): Conformer dictionaries, with an ``'xyz'`` entry in the atom order of ``mol``.
+        smiles (str): The SMILES, possibly with stereo marks.
+        mol (Molecule): The molecule.
+        label (str, optional): The species label, used in log messages.
+
+    Returns:
+        list[dict]: The conformers with the specified stereochemistry.
+    """
+    kept = list()
+    for conformer in conformers:
+        consistent = is_stereo_consistent(smiles, mol, conformer['xyz'], label=label)
+        if consistent is None:
+            return conformers
+        if not consistent:
+            xyz = conformer['xyz']
+            mirror_xyz = converter.check_xyz_dict({'symbols': xyz['symbols'], 'isotopes': xyz['isotopes'],
+                                                   'coords': tuple((-x, y, z) for x, y, z in xyz['coords'])})
+            if not is_stereo_consistent(smiles, mol, mirror_xyz, label=label):
+                continue
+            conformer = dict(conformer, xyz=mirror_xyz)
+            conformer = determine_chirality([conformer], label, mol, force=True)[0]
+        kept.append(conformer)
+    if not kept:
+        logger.warning(f'No conformer of species {label} has the stereochemistry of its SMILES {smiles}; '
+                       f'keeping all conformers.')
+        return conformers
+    return kept
+
+
+def embed_and_optimize_conformers(rd_mol: Chem.Mol,
+                                  num_conformers: int,
+                                  seed: int,
+                                  ) -> tuple[list[int], list[tuple[int, float]]]:
+    """
+    Embed conformers of an RDKit molecule with ETKDGv3, keeping the configuration of its atoms with a chiral tag,
+    and optimize them with MMFF94. The conformers are added to ``rd_mol``.
+
+    Args:
+        rd_mol (Chem.Mol): The RDKit molecule, with explicit hydrogens.
+        num_conformers (int): The number of conformers to embed.
+        seed (int): The random seed of the embedding.
+
+    Returns:
+        tuple[list[int], list[tuple[int, float]]]: The conformer IDs, and per conformer, whether its optimization
+                                                   did not converge (0 if it converged) and its MMFF94 energy
+                                                   (``(-1, -1.0)`` if MMFF94 could not be set up).
+    """
+    params = AllChem.ETKDGv3()
+    params.randomSeed = seed
+    params.numThreads = 1
+    conf_ids = list(AllChem.EmbedMultipleConfs(rd_mol, numConfs=num_conformers, params=params))
+    results = AllChem.MMFFOptimizeMoleculeConfs(rd_mol, numThreads=1, maxIters=2000)
+    return conf_ids, results
+
+
+def is_stereo_consistent(smiles: str | None,
+                         mol: Molecule,
+                         xyz: dict,
+                         label: str = '',
+                         ) -> bool | None:
+    """
+    Check whether coordinates have the stereochemistry given in a SMILES. Only the stereocentres and double bonds
+    specified in the SMILES are compared. If the SMILES specifies some of several equivalent stereocentres or double
+    bonds, the coordinates agree if any equivalent choice of them has the specified configuration.
+
+    Args:
+        smiles (str | None): The SMILES of the species, possibly with stereo marks.
+        mol (Molecule): The species molecule, with the same atom order as ``xyz``.
+        xyz (dict): The Cartesian coordinates of the species.
+        label (str, optional): The species label, used in log messages.
+
+    Returns:
+        bool | None: Whether the stereochemistry agrees, ``None`` if the SMILES specifies none or cannot be mapped.
+    """
+    reference = Chem.MolFromSmiles(smiles) if converter.get_stereo_smiles(smiles) is not None else None
+    if reference is None:
+        return None
+    has_stereo_atoms = any(atom.GetChiralTag() != Chem.ChiralType.CHI_UNSPECIFIED for atom in reference.GetAtoms())
+    has_stereo_bonds = any(bond.GetStereo() != Chem.BondStereo.STEREONONE for bond in reference.GetBonds())
+    if not has_stereo_atoms and not has_stereo_bonds:
+        return None
+    reference = Chem.AddHs(reference)
+    match = get_topological_match(reference, mol)
+    if match is None:
+        logger.warning(f'Could not map the SMILES {smiles} of species {label} onto its atoms; '
+                       f'its stereochemistry was not checked.')
+        return None
+    reference_stereo = get_specified_stereo_smiles(reference)
+    return any(get_specified_stereo_smiles(reference,
+                                           coords=[xyz['coords'][match[i]] for i in permutation]) == reference_stereo
+               for permutation in get_equivalent_stereo_permutations(smiles))
+
+
+def get_stereo_consistent_xyz(smiles: str | None,
+                              mol: Molecule,
+                              xyz: dict,
+                              label: str = '',
+                              num_conformers: int = 10,
+                              seed: int = 0xf00d,
+                              warn: bool = True,
+                              ) -> dict:
+    """
+    Get coordinates of a species consistent with the stereochemistry (e.g., cis/trans ring substituents) given in
+    its SMILES.
+
+    If the SMILES has stereo marks and the stereochemistry perceived from ``xyz`` differs from them (only the
+    stereocentres and double bonds specified in the SMILES are compared), the species is re-embedded from the
+    SMILES with RDKit (ETKDGv3, then MMFF94 optimization), and the lowest-energy conformer with the SMILES
+    stereochemistry is returned in the atom order of the species.
+
+    Args:
+        smiles (str | None): The SMILES of the species, possibly with stereo marks.
+        mol (Molecule): The species molecule, with the same atom order as ``xyz``.
+        xyz (dict): The Cartesian coordinates of the species.
+        label (str, optional): The species label, used in log messages.
+        num_conformers (int, optional): The number of conformers to embed.
+        seed (int, optional): The random seed of the embedding.
+        warn (bool, optional): Whether to log a warning if ``xyz`` is replaced. A warning is always logged if
+                               ``xyz`` has a different stereochemistry and a conformer with the SMILES
+                               stereochemistry could not be embedded.
+
+    Returns:
+        dict: The stereo-consistent coordinates, ``xyz`` itself if it is consistent, or if the SMILES has no stereo
+              marks or could not be used.
+    """
+    if is_stereo_consistent(smiles, mol, xyz, label=label) is not False:
+        return xyz
+    reference = Chem.AddHs(Chem.MolFromSmiles(smiles))
+    match = get_topological_match(reference, mol)
+    reference_stereo = get_specified_stereo_smiles(reference)
+    try:
+        embedded = Chem.Mol(reference)
+        conf_ids, results = embed_and_optimize_conformers(embedded, num_conformers=num_conformers, seed=seed)
+    except Exception as e:
+        conf_ids, results = list(), list()
+        logger.debug(f'Could not embed species {label} from its SMILES: {e}')
+    candidates = list()
+    for conf_id, (_, energy) in zip(conf_ids, results):
+        positions = embedded.GetConformer(conf_id).GetPositions()
+        if get_specified_stereo_smiles(reference, coords=positions) == reference_stereo:
+            candidates.append((energy, conf_id))
+    if not candidates:
+        logger.warning(f'The coordinates of species {label} do not have the stereochemistry of its SMILES '
+                       f'{smiles}, and a conformer with it could not be embedded; using the original coordinates.')
+        return xyz
+    positions = embedded.GetConformer(min(candidates)[1]).GetPositions()
+    coords = [None] * len(match)
+    for reference_index, species_index in enumerate(match):
+        coords[species_index] = tuple(float(v) for v in positions[reference_index])
+    if warn:
+        logger.warning(f'The coordinates of species {label} do not have the stereochemistry of its SMILES {smiles}; '
+                       f'using a conformer embedded from the SMILES instead.')
+    return {'symbols': xyz['symbols'], 'isotopes': xyz['isotopes'], 'coords': tuple(coords)}
+
+
+@functools.lru_cache(maxsize=128)
+def get_equivalent_stereo_permutations(smiles: str) -> tuple[tuple[int, ...], ...]:
+    """
+    Get the atom permutations of a molecule that place its specified stereocentres and stereo double bonds
+    differently on equivalent atoms, by elements and connectivity (see get_topology).
+
+    One permutation is given per placement, since the other atoms do not affect the specified stereochemistry.
+    At most MAX_TOPOLOGICAL_MATCHES permutations of the heavy atoms are examined, with a warning if there may be more.
+
+    Args:
+        smiles (str): The SMILES with stereo marks.
+
+    Returns:
+        tuple[tuple[int, ...], ...]: The permutations, the first being the identity. The atom indices are those of the
+                                     RDKit molecule of the SMILES with explicit hydrogens.
+    """
+    reference = Chem.AddHs(Chem.MolFromSmiles(smiles))
+    topology = get_topology(reference)
+    ranks = list(Chem.CanonicalRankAtoms(topology, breakTies=False))
+    hydrogens = {atom.GetIdx(): sorted((neighbor.GetIdx() for neighbor in atom.GetNeighbors()
+                                        if neighbor.GetAtomicNum() == 1 and neighbor.GetDegree() == 1),
+                                       key=lambda index: (ranks[index], index))
+                 for atom in topology.GetAtoms()}
+    terminal_hydrogens = {index for indices in hydrogens.values() for index in indices}
+    heavy_atoms = [i for i in range(topology.GetNumAtoms()) if i not in terminal_hydrogens]
+    skeleton = Chem.RWMol(topology)
+    for i in heavy_atoms:
+        skeleton.GetAtomWithIdx(i).SetIsotope(ranks[i] + 1)
+    for i in sorted(terminal_hydrogens, reverse=True):
+        skeleton.RemoveAtom(i)
+
+    stereo_atoms = [atom.GetIdx() for atom in reference.GetAtoms()
+                    if atom.GetChiralTag() != Chem.ChiralType.CHI_UNSPECIFIED]
+    stereo_bonds = [(bond.GetBeginAtomIdx(), bond.GetEndAtomIdx()) for bond in reference.GetBonds()
+                    if bond.GetStereo() != Chem.BondStereo.STEREONONE]
+    identity = tuple(range(reference.GetNumAtoms()))
+    permutations = {(tuple(stereo_atoms), tuple(frozenset(bond) for bond in stereo_bonds)): identity}
+    skeleton_matches = skeleton.GetSubstructMatches(skeleton, uniquify=False, maxMatches=MAX_TOPOLOGICAL_MATCHES)
+    if len(skeleton_matches) == MAX_TOPOLOGICAL_MATCHES:
+        logger.warning(f'Not all equivalent placements of the stereochemistry of {smiles} may have been examined.')
+    for skeleton_match in skeleton_matches:
+        permutation = list(identity)
+        for i, j in zip(heavy_atoms, [heavy_atoms[index] for index in skeleton_match]):
+            permutation[i] = j
+            for h_i, h_j in zip(hydrogens[i], hydrogens[j]):
+                permutation[h_i] = h_j
+        key = (tuple(permutation[i] for i in stereo_atoms),
+               tuple(frozenset(permutation[i] for i in bond) for bond in stereo_bonds))
+        permutations.setdefault(key, tuple(permutation))
+    return tuple(permutations.values())
+
+
+def get_topology(rd_mol: Chem.Mol) -> Chem.Mol:
+    """
+    Get a copy of an RDKit molecule with neutral, non-aromatic atoms and single bonds only, without stereochemistry.
+
+    Args:
+        rd_mol (Chem.Mol): The RDKit molecule, with explicit hydrogens.
+
+    Returns:
+        Chem.Mol: The copy, with the same atom order.
+    """
+    rw_mol = Chem.RWMol(rd_mol)
+    for atom in rw_mol.GetAtoms():
+        atom.SetFormalCharge(0)
+        atom.SetIsAromatic(False)
+        atom.SetNoImplicit(True)
+        atom.SetNumExplicitHs(0)
+        atom.SetChiralTag(Chem.ChiralType.CHI_UNSPECIFIED)
+    for bond in rw_mol.GetBonds():
+        bond.SetBondType(Chem.BondType.SINGLE)
+        bond.SetIsAromatic(False)
+        bond.SetStereo(Chem.BondStereo.STEREONONE)
+        bond.SetBondDir(Chem.BondDir.NONE)
+    rw_mol.UpdatePropertyCache(strict=False)
+    Chem.FastFindRings(rw_mol)
+    return rw_mol.GetMol()
+
+
+def get_topological_match(rd_mol: Chem.Mol,
+                          mol: Molecule,
+                          ) -> tuple[int, ...] | None:
+    """
+    Map the atoms of an RDKit molecule onto the atoms of a Molecule with the same constitution,
+    comparing elements and connectivity only (not bond orders, charges, or aromaticity).
+
+    Args:
+        rd_mol (Chem.Mol): The RDKit molecule, with explicit hydrogens.
+        mol (Molecule): The Molecule.
+
+    Returns:
+        tuple[int, ...] | None: The index in ``mol`` of each atom of ``rd_mol``, ``None`` if they do not match.
+    """
+    try:
+        species_rd_mol = converter.to_rdkit_mol(mol=mol, remove_h=False, sanitize=False)
+        if species_rd_mol.GetNumAtoms() != rd_mol.GetNumAtoms():
+            return None
+        match = get_topology(species_rd_mol).GetSubstructMatch(get_topology(rd_mol))
+    except Exception:
+        return None
+    return match if len(match) == rd_mol.GetNumAtoms() else None
+
+
+def get_specified_stereo_smiles(reference: Chem.Mol,
+                                coords: list | np.ndarray | None = None,
+                                ) -> str:
+    """
+    Get the canonical isomeric SMILES of a molecule, keeping only the stereocentres and stereo double bonds
+    specified in it (e.g., those given in its SMILES).
+
+    Args:
+        reference (Chem.Mol): The RDKit molecule, whose specified stereo elements are kept.
+        coords (list | np.ndarray, optional): Coordinates in the atom order of ``reference``. If given, the
+                                              configuration of the specified stereo elements is perceived from them
+                                              instead of taken from ``reference``.
+
+    Returns:
+        str: The canonical isomeric SMILES, without explicit hydrogens.
+    """
+    rd_mol = Chem.Mol(reference)
+    if coords is not None:
+        conformer = Chem.Conformer(rd_mol.GetNumAtoms())
+        conformer.Set3D(True)
+        for i, coord in enumerate(coords):
+            conformer.SetAtomPosition(i, [float(v) for v in coord])
+        rd_mol.RemoveAllConformers()
+        rd_mol.AddConformer(conformer, assignId=True)
+        Chem.AssignStereochemistryFrom3D(rd_mol, replaceExistingTags=True)
+    for atom, reference_atom in zip(rd_mol.GetAtoms(), reference.GetAtoms()):
+        if reference_atom.GetChiralTag() == Chem.ChiralType.CHI_UNSPECIFIED:
+            atom.SetChiralTag(Chem.ChiralType.CHI_UNSPECIFIED)
+    Chem.AssignStereochemistry(rd_mol, cleanIt=True, force=True)
+    for bond, reference_bond in zip(rd_mol.GetBonds(), reference.GetBonds()):
+        if reference_bond.GetStereo() == Chem.BondStereo.STEREONONE:
+            bond.SetStereo(Chem.BondStereo.STEREONONE)
+        elif bond.GetStereo() == Chem.BondStereo.STEREOE:
+            bond.SetStereo(Chem.BondStereo.STEREOTRANS)
+        elif bond.GetStereo() == Chem.BondStereo.STEREOZ:
+            bond.SetStereo(Chem.BondStereo.STEREOCIS)
+        bond.SetBondDir(Chem.BondDir.NONE)
+    Chem.SetDoubleBondNeighborDirections(rd_mol)
+    return get_rdkit_stereo_smiles(rd_mol)
+
+
+def get_rdkit_stereo_smiles(rd_mol: Chem.Mol) -> str:
+    """
+    Get the canonical isomeric SMILES (without explicit hydrogens) of an RDKit molecule,
+    encoding its assigned stereochemistry.
+
+    Args:
+        rd_mol (Chem.Mol): The RDKit molecule.
+
+    Returns:
+        str: The canonical isomeric SMILES.
+    """
+    return Chem.MolToSmiles(Chem.RemoveHs(rd_mol, sanitize=False))
 
 
 def get_number_of_chiral_centers(label, mol, conformer=None, xyz=None, just_get_the_number=True):
