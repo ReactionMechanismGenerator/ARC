@@ -495,6 +495,73 @@ H      -0.56460509    0.87663914    1.25780346""")
         self.assertEqual(vectors.get_delta_angle(372, 359), 13.0)
         self.assertAlmostEqual(vectors.get_delta_angle(730, 10.1), 0.1)
 
+    def test_get_best_fit_line(self):
+        """Test getting the best-fit line through a set of points"""
+        point, direction = vectors.get_best_fit_line([[0.0, 0.0, 1.0], [0.0, 0.0, 3.0]])
+        self.assertEqual(point, [0.0, 0.0, 2.0])
+        self.assertAlmostEqual(abs(direction[2]), 1.0)
+        self.assertAlmostEqual(vectors.get_vector_length(direction), 1.0)
+
+        coords = [[-1.0, 0.1, 0.0], [0.0, -0.1, 0.0], [1.0, 0.1, 0.0], [2.0, -0.1, 0.0]]
+        point, direction = vectors.get_best_fit_line(coords)
+        for value, expected in zip(point, [0.5, 0.0, 0.0]):
+            self.assertAlmostEqual(value, expected)
+        self.assertAlmostEqual(abs(direction[0]), 1.0, places=2)
+        self.assertAlmostEqual(direction[2], 0.0)
+
+        with self.assertRaises(VectorsError):
+            vectors.get_best_fit_line([[0.0, 0.0, 0.0]])
+        with self.assertRaises(VectorsError):
+            vectors.get_best_fit_line([[1.0, 2.0, 3.0], [1.0, 2.0, 3.0], [1.0, 2.0, 3.0]])
+        with self.assertRaises(VectorsError):
+            vectors.get_best_fit_line([[1.0, 2.0], [3.0, 4.0]])
+        with self.assertRaises(VectorsError):
+            vectors.get_best_fit_line([[0.0, 0.0, 0.0], [1.0, float('nan'), 0.0], [2.0, 0.0, 0.0]])
+        with self.assertRaises(VectorsError):
+            vectors.project_onto_best_fit_line([[0.0, 0.0, 0.0], [float('inf'), 0.0, 0.0]])
+
+    def test_project_onto_best_fit_line(self):
+        """Test projecting points onto their best-fit line"""
+        diatomic = [[0.1, 0.2, 0.3], [0.9, 1.0, 1.1]]
+        projected, max_distance = vectors.project_onto_best_fit_line(diatomic)
+        self.assertLess(max_distance, 1e-12)
+        for new_point, point in zip(projected, diatomic):
+            for new_value, value in zip(new_point, point):
+                self.assertAlmostEqual(new_value, value, places=12)
+
+        linear = [[0.0, 0.0, -1.16], [0.0, 0.0, 0.0], [0.0, 0.0, 1.16]]
+        projected, max_distance = vectors.project_onto_best_fit_line(linear)
+        self.assertLess(max_distance, 1e-12)
+        for new_point, point in zip(projected, linear):
+            for new_value, value in zip(new_point, point):
+                self.assertAlmostEqual(new_value, value, places=12)
+
+        hcch = [[0.59729531, -0.00691013, 0.00002568],
+                [-0.59734181, -0.00454574, -0.00306008],
+                [1.66217374, -0.00908476, 0.00277399],
+                [-1.66221980, -0.00248626, -0.00583902]]
+        projected, max_distance = vectors.project_onto_best_fit_line(hcch)
+        self.assertGreater(max_distance, 1e-5)
+        self.assertLess(max_distance, 1e-4)
+        _, re_projected_distance = vectors.project_onto_best_fit_line(projected)
+        self.assertLess(re_projected_distance, 1e-12)
+        for new_point, point in zip(projected, hcch):
+            self.assertLessEqual(vectors.get_vector_length([new_point[i] - point[i] for i in range(3)]),
+                                 max_distance + 1e-12)
+        for i, j in [(0, 1), (0, 2), (1, 3)]:
+            self.assertAlmostEqual(vectors.calculate_distance(coords=projected, atoms=[i, j], index=0),
+                                   vectors.calculate_distance(coords=hcch, atoms=[i, j], index=0), places=6)
+        xyz = converter.xyz_from_data(coords=projected, symbols=['C', 'C', 'H', 'H'])
+        self.assertAlmostEqual(vectors.calculate_angle(coords=xyz, atoms=[2, 0, 1], index=0), 180.0, places=6)
+        self.assertAlmostEqual(vectors.calculate_angle(coords=xyz, atoms=[0, 1, 3], index=0), 180.0, places=6)
+
+        bent = [[0.0, 0.0, 0.0], [1.2, 0.0, 0.0], [1.2 + 1.2 * math.cos(math.radians(10)),
+                                                  1.2 * math.sin(math.radians(10)), 0.0]]
+        projected, max_distance = vectors.project_onto_best_fit_line(bent)
+        self.assertGreater(max_distance, 0.05)
+        _, re_projected_distance = vectors.project_onto_best_fit_line(projected)
+        self.assertLess(re_projected_distance, 1e-12)
+
 
 if __name__ == '__main__':
     unittest.main(testRunner=unittest.TextTestRunner(verbosity=2))
