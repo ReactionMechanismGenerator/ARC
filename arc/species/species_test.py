@@ -25,6 +25,7 @@ from arc.level import Level
 from arc.molecule.molecule import Molecule
 from arc.parser.parser import parse_e_elect
 from arc.plotter import save_conformers_file
+from arc.species import conformers
 from arc.species.converter import (check_isomorphism,
                                    str_to_xyz,
                                    xyz_to_str,
@@ -1667,6 +1668,62 @@ H      -1.67091600   -1.35164600   -0.93286400"""
         self.assertIsNone(plain.stereo_smiles)
         self.assertNotIn('smiles', plain.as_dict())
         self.assertIsNone(plain.copy().stereo_smiles)
+
+    def test_conformers_keep_only_the_specified_stereo(self):
+        """
+        Test that conformers of a species whose SMILES specifies only some stereocentres keep those, and sample both
+        configurations of the others; and that a species without a cheap conformer still gets conformers.
+        """
+        smiles = 'C[C@H](O)C(C)CO'
+        spc = ARCSpecies(label='partial', smiles=smiles)
+        spc.generate_conformers(n_confs=10)
+        self.assertGreater(len(spc.conformers), 0)
+        configurations = set()
+        for conformer in spc.conformers:
+            self.assertTrue(conformers.is_stereo_consistent(smiles, spc.mol, conformer))
+            for other in ['C[C@H](O)[C@H](C)CO', 'C[C@H](O)[C@@H](C)CO']:
+                if conformers.is_stereo_consistent(other, spc.mol, conformer):
+                    configurations.add(other)
+        self.assertEqual(len(configurations), 2)
+
+        spc = ARCSpecies(label='no_cheap_conformer', smiles='C[C@H](O)CC')
+        with unittest.mock.patch.object(ARCSpecies, 'get_cheap_conformer',
+                                        lambda self: setattr(self, 'cheap_conformer', None)):
+            spc.cheap_conformer = None
+            spc.generate_conformers(n_confs=3)
+        self.assertGreater(len(spc.conformers), 0)
+
+    def test_conformers_keep_smiles_stereo(self):
+        """
+        Test that the cheap conformer and the generated conformers of a species have the stereochemistry given in
+        its SMILES, and that all diastereomers are still considered if the SMILES specifies none.
+        """
+        for smiles in ['C[C@@H]1CCCC[C@H]1[N+](C)(C)C', 'C[C@H]1CCCC[C@H]1[N+](C)(C)C',
+                       'C[C@H](O)[C@@H](C)CC', 'C/C=C\\CO']:
+            with self.subTest(smiles=smiles):
+                spc = ARCSpecies(label='stereo', smiles=smiles)
+                self.assertTrue(conformers.is_stereo_consistent(smiles, spc.mol, spc.get_xyz()))
+                spc.generate_conformers(n_confs=10)
+                self.assertGreater(len(spc.conformers), 0)
+                for conformer in spc.conformers:
+                    self.assertTrue(conformers.is_stereo_consistent(smiles, spc.mol, conformer))
+
+        trans_smiles, cis_smiles = 'C[C@@H]1CCCC[C@H]1[N+](C)(C)C', 'C[C@H]1CCCC[C@H]1[N+](C)(C)C'
+        spc = ARCSpecies(label='no_stereo', smiles='CC1CCCCC1[N+](C)(C)C')
+        spc.generate_conformers(n_confs=10)
+        diastereomers = set()
+        for conformer in spc.conformers:
+            for label, smiles in [('trans', trans_smiles), ('trans', 'C[C@H]1CCCC[C@@H]1[N+](C)(C)C'),
+                                  ('cis', cis_smiles), ('cis', 'C[C@@H]1CCCC[C@@H]1[N+](C)(C)C')]:
+                if conformers.is_stereo_consistent(smiles, spc.mol, conformer):
+                    diastereomers.add(label)
+        self.assertEqual(diastereomers, {'trans', 'cis'})
+
+        cis_xyz = ARCSpecies(label='cis', smiles=cis_smiles).get_xyz()
+        with self.assertLogs('arc', level='WARNING') as logs:
+            spc = ARCSpecies(label='trans', smiles=trans_smiles, xyz=cis_xyz)
+        self.assertTrue(any('coordinates are used as given' in message for message in logs.output))
+        self.assertEqual(spc.get_xyz(), cis_xyz)
 
     def test_as_dict_keeps_isotopes(self):
         """Test that isotope labels survive as_dict() and from_dict(), as used for restarts and copies."""

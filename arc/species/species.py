@@ -193,7 +193,11 @@ class ARCSpecies(object):
                                                      generating conformers. ``True`` to consider all. If no 3D
                                                      coordinates are given for the species, all diastereomers will be
                                                      considered, otherwise the chirality specified by the given
-                                                     coordinates will be preserved.
+                                                     coordinates will be preserved. The stereocentres and
+                                                     double bonds specified in the SMILES are kept where possible:
+                                                     coordinates given by the user, or conformers when none with
+                                                     that stereochemistry could be generated, are used as they are,
+                                                     with a warning.
         preserve_param_in_scan (list, optional): Entries are length two iterables of atom indices (1-indexed)
                                                  between which distances and dihedrals of these pivots must be
                                                  preserved. Used for identification of rotors which break a TS.
@@ -271,7 +275,8 @@ class ARCSpecies(object):
                         Atom order corresponds to the order in .initial_xyz
         mol_list (list): A list of localized structures generated from 'mol', if possible.
         stereo_smiles (str): The input SMILES if it specifies stereochemistry (``@``, ``/`` or ``\\`` marks),
-                             otherwise ``None``.
+                             otherwise ``None``. Conformers generated from the SMILES keep
+                             the stereocentres and double bonds it specifies.
         bond_corrections (dict): The bond additivity corrections (BAC) to be used. Determined from the structure
                                  if not directly given.
         run_time (timedelta): Overall species execution time.
@@ -345,7 +350,11 @@ class ARCSpecies(object):
                                 Data is in 3 levels of nested lists, converted from pivots to four-atom torsion indices.
         consider_all_diastereomers (bool, optional): Whether to consider all different chiralities (tetrahydral carbon
                                                      centers, nitrogen inversions, and cis/trans double bonds) when
-                                                     generating conformers. ``True`` to consider all.
+                                                     generating conformers. ``True`` to consider all. The stereocentres
+                                                     and double bonds specified in the SMILES are kept where possible:
+                                                     coordinates given by the user, or conformers when none with that
+                                                     stereochemistry could be generated, are used as they are, with a
+                                                     warning.
         zmat (dict): The species internal coordinates (Z Matrix).
         preserve_param_in_scan (list): Entries are length two iterables of atom indices (1-indexed) between which
                                        distances and dihedrals of these pivots must be preserved.
@@ -551,6 +560,11 @@ class ARCSpecies(object):
                 # It overrides self.mol generated from adjlist or smiles so xyz and mol will have the same atom order.
                 if self.final_xyz or self.initial_xyz or self.most_stable_conformer or self.conformers or self.ts_guesses:
                     self.mol_from_xyz(get_cheap=False)
+            if self.stereo_smiles is not None and self.mol is not None \
+                    and any(conformers.is_stereo_consistent(self.stereo_smiles, self.mol, conformer, label=self.label)
+                            is False for conformer in self.conformers):
+                logger.warning(f'The coordinates given for species {self.label} do not have the stereochemistry of '
+                               f'its SMILES {self.stereo_smiles}; the coordinates are used as given.')
             if not self.is_ts:
                 # We don't care about BACs in TSs
                 if self.mol is None:
@@ -1293,8 +1307,16 @@ class ARCSpecies(object):
         else:
             xyz = self.get_xyz(generate=False)
             diastereomers = [xyz] if xyz is not None else None
+        xyzs = None
+        if self.stereo_smiles is not None:
+            xyz = self.get_xyz(generate=False)
+            if xyz is None:
+                self.get_cheap_conformer()
+                xyz = self.cheap_conformer
+            xyzs = [xyz] if xyz is not None else None
         lowest_confs = conformers.generate_conformers(mol_list=self.mol_list,
                                                       label=self.label,
+                                                      xyzs=xyzs,
                                                       charge=self.charge,
                                                       multiplicity=self.multiplicity,
                                                       force_field=self.force_field,
@@ -1305,6 +1327,7 @@ class ARCSpecies(object):
                                                       plot_path=plot_path,
                                                       diastereomers=diastereomers,
                                                       economic_generation=economic_generation,
+                                                      stereo_smiles=self.stereo_smiles,
                                                       )
         if len(lowest_confs):
             self.conformers.extend([conf['xyz'] for conf in lowest_confs])
@@ -1346,6 +1369,10 @@ class ARCSpecies(object):
             else:
                 logger.warning(f'Could not generate a cheap conformer for {self.label}')
                 self.cheap_conformer = None
+            if self.cheap_conformer is not None and self.stereo_smiles is not None:
+                self.cheap_conformer = conformers.get_stereo_consistent_xyz(self.stereo_smiles, self.mol,
+                                                                            self.cheap_conformer, label=self.label,
+                                                                            warn=False)
 
     def get_xyz(self,
                 generate: bool = True,
