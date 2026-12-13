@@ -717,6 +717,23 @@ class QChemParser(ESSAdapter, ABC):
         """
         return _read_final_rpath(_get_lines_from_file(self.log_file_path))
 
+    def parse_irc_start_geometry(self) -> dict[str, tuple] | None:
+        """
+        Parse the first geometry the job printed (the TS for an IRC log, the starting geometry for an optimization
+        log): the first ``Standard Nuclear Orientation`` table of the output, that of its first job, which in an IRC
+        output is the ``freq`` job that precedes the ``rpath`` job. Its rows are in the atom order of the job's
+        input, in a frame that differs from that of the input by a rigid-body motion where Q-Chem reorients the
+        molecule.
+
+        Returns: dict[str, tuple] | None
+            The Cartesian coordinates, or ``None`` when the log has no such table or its first table is incomplete.
+        """
+        lines = _get_lines_from_file(self.log_file_path)
+        for idx, line in enumerate(lines):
+            if 'Standard Nuclear Orientation' in line:
+                return _read_last_orientation(lines, idx + 1)
+        return None
+
     def parse_scan_conformers(self) -> 'pd.DataFrame' | None:
         """
         Parse all internal coordinates of scan conformers into a DataFrame.

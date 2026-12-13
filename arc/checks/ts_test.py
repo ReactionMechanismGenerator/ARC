@@ -2137,6 +2137,79 @@ class TestTsAtomMap(unittest.TestCase):
         start = parse_irc_start_geometry(log_file_path=log)
         self.assertEqual(start['coords'], ((0.0, 0.0, 0.1173), (0.0, 0.7572, -0.4692), (0.0, -0.7572, -0.4692)))
 
+    def test_the_start_of_a_real_qchem_irc_log_is_the_first_orientation_of_its_freq_job(self):
+        """Test that the start of a Q-Chem freq @@@ rpath IRC log is the freq job's first Standard Nuclear
+        Orientation table, in the atom order of the input $molecule block, and not a later table of the path"""
+        log = os.path.join(ARC_TESTING_PATH, 'irc', 'qchem_irc_freq_rpath_start.out')
+        input_xyz = str_to_xyz("""C       0.48408056    0.32260108   -0.03877588
+                                  O      -0.81288128   -0.12056469    0.11891514
+                                  H       0.74905271    0.97948542    0.78662881
+                                  H       0.70475444    0.76625073   -1.01363316
+                                  H       1.30668613   -0.65139330    0.05330955
+                                  H      -1.08284910   -0.60699693   -0.66173853
+                                  H       1.92133573   -1.45743639    0.11670178""")
+        with open(log) as f:
+            lines = f.readlines()
+        tables = [i for i, line in enumerate(lines) if 'Standard Nuclear Orientation' in line]
+        self.assertEqual(len(tables), 3)
+        expected = tuple(tuple(float(value) for value in line.split()[2:5])
+                         for line in lines[tables[0] + 3:tables[0] + 10])
+        start = parse_irc_start_geometry(log_file_path=log)
+        self.assertEqual(start['symbols'], input_xyz['symbols'])
+        self.assertEqual(tuple(start['coords']), expected)
+        self.assertEqual(start['coords'][4], (1.3066168056, -0.6515195028, 0.0535786162))
+        self.assertLess(kabsch(input_xyz, start), IRC_START_GEOMETRY_TOLERANCE)
+        self.assertIsNone(ts.get_irc_start_geometry_reason(input_xyz, [log, log]))
+        swapped = [list(c) for c in input_xyz['coords']]
+        swapped[4], swapped[6] = swapped[6], swapped[4]
+        self.assertEqual(ts.get_irc_start_geometry_reason(dict(input_xyz, coords=tuple(map(tuple, swapped))), [log]),
+                         'irc_start_geometry_differs')
+        path_step = tuple(tuple(float(value) for value in line.split()[2:5])
+                          for line in lines[tables[2] + 3:tables[2] + 10])
+        self.assertGreater(kabsch(start, dict(start, coords=path_step)), 10 * IRC_START_GEOMETRY_TOLERANCE)
+
+    def test_the_start_of_a_qchem_opt_log_keeps_the_input_atom_order_in_a_reoriented_frame(self):
+        """Test that the start of a Q-Chem opt log that reoriented a C2 molecule is its first table, in the atom
+        order of the input $molecule block and congruent with it, though not in its frame"""
+        log = os.path.join(ARC_TESTING_PATH, 'N2H4_opt_QChem.out')
+        input_xyz = str_to_xyz("""N       0.70463401   -0.08446824   -0.03650418
+                                  N      -0.70463401    0.08446824   -0.03650418
+                                  H       1.13316987    0.79251582   -0.29922721
+                                  H       1.06859957   -0.36850038    0.86656756
+                                  H      -1.06859957    0.36850038    0.86656756
+                                  H      -1.13316987   -0.79251582   -0.29922721""")
+        start = parse_irc_start_geometry(log_file_path=log)
+        self.assertEqual(start['symbols'], ('N', 'N', 'H', 'H', 'H', 'H'))
+        self.assertEqual(start['coords'][0], (0.703075144, -0.0965883717, -0.0711498567))
+        self.assertEqual(start['coords'][5], (-1.1466477167, -0.7728869859, -0.3338728867))
+        unaligned = np.array(start['coords']) - np.array(input_xyz['coords'])
+        self.assertGreater(float(np.sqrt(np.sum(unaligned ** 2))), 50 * IRC_START_GEOMETRY_TOLERANCE)
+        self.assertLess(kabsch(input_xyz, start), IRC_START_GEOMETRY_TOLERANCE)
+
+    def test_a_qchem_log_whose_first_orientation_table_is_incomplete_has_no_start(self):
+        """Test that a Q-Chem log whose first Standard Nuclear Orientation table is cut off, holds a non-numeric row
+        or lacks its closing dashed line gives no start, rather than the rows read so far or a later complete table"""
+        with open(os.path.join(ARC_TESTING_PATH, 'irc', 'qchem_irc_freq_rpath_start.out')) as f:
+            lines = f.readlines()
+        tables = [i for i, line in enumerate(lines) if 'Standard Nuclear Orientation' in line]
+        first = tables[0]
+        self.assertEqual(len(tables), 3)
+        non_numeric = list(lines)
+        non_numeric[first + 5] = non_numeric[first + 5].replace('0.7490576668', '0.749057666x')
+        unclosed = lines[:first + 10] + lines[first + 11:]
+        for name, content in (('cut', lines[:first + 6]),
+                              ('without_table', lines[:first]),
+                              ('non_numeric', non_numeric),
+                              ('unclosed', unclosed)):
+            with self.subTest(log=name):
+                path = os.path.join(self.scratch, f'{name}.out')
+                with open(path, 'w') as f:
+                    f.writelines(content)
+                self.assertIsNone(parse_irc_start_geometry(log_file_path=path))
+        self.assertIn('0.7490576668', lines[first + 5])
+        self.assertIn('----', lines[first + 10])
+        self.assertEqual(sum('Standard Nuclear Orientation' in line for line in unclosed), 3)
+
     def test_the_rssd_separates_a_rigid_copy_rounding_and_a_real_difference(self):
         """Test the congruence criterion on a rigid copy, 1e-6 rounding, one IRC step and a same-element swap"""
         log = os.path.join(ARC_TESTING_PATH, 'irc', 'rxn_1_irc_1.out')
