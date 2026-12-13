@@ -115,6 +115,25 @@ def _report_unusable_overlay(path: str, module: str, error: ImportError, what: s
     queue_deferred_warning(msg)
 
 
+def _local_overlays_disabled() -> bool:
+    """
+    Check whether the ``~/.arc/{settings,submit,inputs}.py`` overlays should be skipped.
+
+    The repo's ``arc/settings/settings.py`` is always loaded as the baseline. This only controls whether a
+    user's personal ``~/.arc/*.py`` files are layered on top of it.
+
+    The overlays are skipped when ``ARC_IGNORE_LOCAL_SETTINGS=1``, or when a pytest session is running, which
+    pytest (and each of its xdist workers) signals by setting ``PYTEST_VERSION``, which needs pytest 8.2 or
+    later. Importing ``pytest`` into another program does not start a session and does not skip them.
+
+    Returns:
+        bool: Whether to skip the overlays.
+    """
+    if os.environ.get('ARC_IGNORE_LOCAL_SETTINGS') == '1':
+        return True
+    return 'PYTEST_VERSION' in os.environ
+
+
 # Common imports where the user can optionally put a modified copy of settings.py or submit.py file under ~/.arc
 home = os.getenv("HOME") or os.path.expanduser("~")
 local_arc_path = os.path.join(home, '.arc')

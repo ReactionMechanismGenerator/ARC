@@ -20,6 +20,59 @@ default_levels_of_theory = settings['default_levels_of_theory']
 # running queue jobs (see ASEAdapter.determine_submit_config).
 CASE_SENSITIVE_BLOCK_ARGS = ('python', 'env_setup', 'queue', 'gpu_resource')
 
+ESS_METHOD_SPELLINGS = (
+    {'gaussian': 'm062x', 'qchem': 'm06-2x'},
+    {'gaussian': 'wb97xd', 'qchem': 'wb97x-d'},
+    {'gaussian': 'm06hf', 'qchem': 'm06-hf'},
+    {'gaussian': 'm06l', 'qchem': 'm06-l'},
+    {'gaussian': 'm052x', 'qchem': 'm05-2x'},
+    {'gaussian': 'm08hx', 'qchem': 'm08-hx'},
+    {'gaussian': 'b97d', 'qchem': 'b97-d'},
+    {'gaussian': 'mn15l', 'qchem': 'mn15-l'},
+    {'gaussian': 'mn12l', 'qchem': 'mn12-l'},
+    {'gaussian': 'mn12sx', 'qchem': 'mn12-sx'},
+    {'gaussian': 'n12sx', 'qchem': 'n12-sx'},
+    {'gaussian': 'm11l', 'qchem': 'm11-l'},
+    {'gaussian': 'sogga11x', 'qchem': 'sogga11-x'},
+    {'gaussian': 'pbe1pbe', 'qchem': 'pbe0'},
+)
+
+
+def get_ess_method_spellings(method: str | None) -> dict[str, str]:
+    """
+    Get the spellings of a method by ESS, from the entry of ``ESS_METHOD_SPELLINGS`` that has the method.
+    The comparison is case-insensitive.
+
+    Args:
+        method (str): The method name, in the spelling of any ESS.
+
+    Returns:
+        dict[str, str]: Keys are ESS, values are their spellings of the method. Empty if no entry has the method.
+    """
+    if method:
+        for spellings in ESS_METHOD_SPELLINGS:
+            if method.lower() in spellings.values():
+                return dict(spellings)
+    return dict()
+
+
+def get_ess_method_spelling(method: str | None, software: str | None) -> str | None:
+    """
+    Get the spelling an ESS uses for a method that ESSs spell differently, according to ``ESS_METHOD_SPELLINGS``.
+    The comparison is case-insensitive.
+
+    Args:
+        method (str): The method name, in the spelling of any ESS.
+        software (str): The ESS.
+
+    Returns:
+        str | None: The method as ``software`` writes it, or ``method`` unchanged if no entry of
+                    ``ESS_METHOD_SPELLINGS`` has ``method`` or if that entry has no spelling for ``software``.
+    """
+    if not software:
+        return method
+    return get_ess_method_spellings(method).get(software.lower(), method)
+
 
 class Level(object):
     """
@@ -47,6 +100,11 @@ class Level(object):
                                                Different than the ``args`` in ``LevelOfTheory``.
         compatible_ess (list, optional): Entries are names of compatible ESS. Not in ``LevelOfTheory``.
         year (int, optional): Optional 4-digit year suffix for differentiating methods such as b97d3/b97d32023.
+        check_levels_ess (bool, optional): Whether deducing the software raises when the method or basis matches a
+                                           ``levels_ess`` phrase of a program not in ``supported_ess``. If ``False``,
+                                           that program is assigned. Not stored on the object.
+
+    Once the software is known, ``method`` is stored in that software's spelling (see ``ESS_METHOD_SPELLINGS``).
     """
 
     def __init__(self,
@@ -65,6 +123,7 @@ class Level(object):
                  solvation_scheme_level: Level | None = None,
                  args: dict[str, str] | Iterable | str | None = None,
                  year: int | None = None,
+                 check_levels_ess: bool = True,
                  ):
         self.repr = repr
         self.method = method
@@ -106,7 +165,7 @@ class Level(object):
         self.args = args or {'keyword': dict(), 'block': dict()}
 
         if self.repr is not None:
-            self.build()
+            self.build(check_levels_ess=check_levels_ess)
 
         self.lower()
 
@@ -117,7 +176,8 @@ class Level(object):
                              f'for {self.method} which is a {self.method_type}')
         if self.software is None:
             # it wasn't set by the user, try determining it
-            self.deduce_software()
+            self.deduce_software(check_levels_ess=check_levels_ess)
+        self.method = get_ess_method_spelling(self.method, self.software)
 
     def __eq__(self, other: Level) -> bool:
         """
@@ -220,10 +280,14 @@ class Level(object):
                 clean_dict[key] = val
         return clean_dict
 
-    def build(self):
+    def build(self, check_levels_ess: bool = True):
         """
         Assign object attributes from a dictionary representation of the object or a simple string ("method/basis").
         Useful for ARC restart files.
+
+        Args:
+            check_levels_ess (bool, optional): Whether deducing the software raises when the method or basis matches a
+                                               ``levels_ess`` phrase of a program not in ``supported_ess``.
         """
         level_dict = {'method': '',
                       'basis': None,
@@ -281,7 +345,7 @@ class Level(object):
                              f'Got {self.repr} which is a {type(self.repr)}.')
 
         self.repr = None  # reset
-        self.__init__(**level_dict)
+        self.__init__(**level_dict, check_levels_ess=check_levels_ess)
 
     def lower(self):
         """
@@ -395,13 +459,28 @@ class Level(object):
             self.method_type = 'dft'
 
     def deduce_software(self,
-                        job_type: str | None = None):
+                        job_type: str | None = None,
+                        check_levels_ess: bool = True,
+                        ):
         """
         Deduce the ESS to be used for a given level of theory.
-        Populates the .software attribute.
+        Populates the .software attribute, and stores ``method`` in the spelling of that software
+        (see ``ESS_METHOD_SPELLINGS``).
 
         Args:
             job_type (str, optional): An ARC job type, assists in determining the software.
+            check_levels_ess (bool, optional): Whether a method or basis that matches a ``levels_ess`` phrase of a
+                                               program not in ``supported_ess`` raises. If ``False``, that program
+                                               is assigned.
+
+        Raises:
+            ValueError: If ``job_type`` is ``'onedmin'`` and OneDMin is not in ``supported_ess``;
+                        if ``job_type`` is ``'orbitals'`` and Q-Chem is not in ``supported_ess``;
+                        if the method is a DLPNO method and ORCA is not in ``supported_ess``;
+                        if the method or ``job_type`` is composite, ``job_type`` is ``'irc'`` and the software is not
+                        Q-Chem, or the args contain an IOp, and Gaussian is not in ``supported_ess``;
+                        if the software is not otherwise set, ``check_levels_ess`` is ``True``, and the method or
+                        basis matches a ``levels_ess`` phrase of a program not in ``supported_ess``.
         """
         if self.software is not None and job_type is None:
             return
@@ -434,7 +513,8 @@ class Level(object):
             self.software = 'orca'
 
         # Gaussian
-        if self.method_type == 'composite' or job_type == 'composite' or job_type == 'irc' \
+        if self.method_type == 'composite' or job_type == 'composite' \
+                or (job_type == 'irc' and self.software != 'qchem') \
                 or any([sum(['iop' in value.lower() for value in subdict.values()]) for subdict in self.args.values()]):
             if 'gaussian' not in supported_ess:
                 raise ValueError(f'Could not find Gaussian to run the {self.method}.\n'
@@ -451,11 +531,12 @@ class Level(object):
 
         # User phrases from settings (levels_ess)
         if self.software is None:
-            for ess, phrase_list in levels_ess.items():
-                for phrase in phrase_list:
-                    if self.software is None and \
-                            (phrase in self.method or self.basis is not None and phrase in self.basis):
-                        self.software = ess.lower()
+            match = match_levels_ess(self.method, self.basis)
+            if match is not None:
+                phrase, ess = match
+                if check_levels_ess and ess not in supported_ess:
+                    raise ValueError(self.unsupported_levels_ess_message(phrase=phrase, ess=ess))
+                self.software = ess
 
         if self.software is None:
             preferred_ess_order = ['gaussian', 'qchem', 'orca', 'molpro', 'terachem', 'cfour']
@@ -473,10 +554,13 @@ class Level(object):
             relevant_software = get_ordered_intersection_of_two_lists(self.compatible_ess, supported_ess)
             self.software = get_ordered_intersection_of_two_lists(preferred_ess_order, relevant_software)[0] \
                 if relevant_software else None
+        self.method = get_ess_method_spelling(self.method, self.software)
 
     def determine_compatible_ess(self):
         """
-        Determine compatible ESS.
+        Determine compatible ESS: the ESS in ``supported_ess`` whose method list in ``data/ess_methods.yml`` has the
+        method as written. If there is none, the ESS whose list has the method in that ESS's spelling
+        (see ``ESS_METHOD_SPELLINGS``). A list the user already specified is kept.
         """
         if self.compatible_ess is None:
             # Don't append if the user already specified a restricted list.
@@ -486,6 +570,58 @@ class Level(object):
             for ess in supported_ess:
                 if ess in ess_methods and self.method in ess_methods[ess]:
                     self.compatible_ess.append(ess)
+            if not self.compatible_ess:
+                for ess in supported_ess:
+                    if ess in ess_methods and get_ess_method_spelling(self.method, ess) in ess_methods[ess]:
+                        self.compatible_ess.append(ess)
+
+    def unsupported_levels_ess_message(self, phrase: str, ess: str) -> str:
+        """
+        Compose the error message for a method or basis that matches a ``levels_ess`` phrase of a program
+        not in ``supported_ess``. It always asks to set ``software`` explicitly. If the phrase matched the method
+        and an ESS in ``supported_ess`` has a spelling of the method in ``ESS_METHOD_SPELLINGS``, the example names
+        that ESS and the message gives its spelling.
+
+        Args:
+            phrase (str): The matched ``levels_ess`` phrase.
+            ess (str): The program ``levels_ess`` assigns the phrase to.
+
+        Returns:
+            str: The error message.
+        """
+        field = 'method' if phrase in self.method else 'basis'
+        respelling = None
+        if field == 'method':
+            respelling = next(((other_ess, spelling) for other_ess, spelling
+                               in get_ess_method_spellings(self.method).items() if other_ess in supported_ess), None)
+        example = {'method': self.method, 'basis': self.basis,
+                   'software': respelling[0] if respelling is not None else '<program>'}
+        example = {key: value for key, value in example.items() if value is not None}
+        message = (f'The {field} {getattr(self, field)!r} matches the phrase {phrase!r} that levels_ess in settings '
+                   f'assigns to {ess!r}, but {ess!r} is not in supported_ess {supported_ess}.\n'
+                   f'Set the software explicitly in this level of theory in the input file, e.g. {example}')
+        if respelling is None:
+            return message + ', where <program> is one of supported_ess.'
+        return message + f'. {respelling[0]!r} writes this functional {respelling[1]!r}.'
+
+
+def match_levels_ess(method: str, basis: str | None) -> tuple[str, str] | None:
+    """
+    Find the first ``levels_ess`` phrase that is part of the method or of the basis.
+
+    Args:
+        method (str): The method.
+        basis (str, optional): The basis set.
+
+    Returns:
+        tuple[str, str] | None: The phrase and the lowercase program ``levels_ess`` assigns it to,
+                                or ``None`` if no phrase matches.
+    """
+    for ess, phrase_list in levels_ess.items():
+        for phrase in phrase_list:
+            if phrase in method or basis is not None and phrase in basis:
+                return phrase, ess.lower()
+    return None
 
 
 def plain_level_dict(level: Level | None) -> dict | None:

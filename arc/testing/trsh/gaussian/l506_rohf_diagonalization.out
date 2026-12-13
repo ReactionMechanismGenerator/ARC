@@ -1,0 +1,40 @@
+ Orbital-mixing vector lengths =    1    1    1    1
+ IFreez=    0    0
+
+
+     HAMILTONIAN INFORMATION FOR EACH SHELL
+     OCCUPATION NUMBERS, J AND K COEFFICIENTS, F,AJ AND AK RESP.
+
+       SHELL  1        F -   1.00000000
+                      AJ -   2.00000000  1.00000000
+                      AK -  -1.00000000 -0.50000000
+
+       SHELL  2        F -   0.50000000
+                      AJ -   2.00000000  0.00000000
+                      AK -  -1.00000000  0.00000000
+ Allocation parameters:
+   ISSS=     13030     IE=     13145  IJunk=     13168
+ ITrans=     13191  IISym=     13720 IMxSym=     13812
+    IDJ=     14088    IDK=     14364  IHold=     15364
+  ICScr=     16366     IH=     16642    INO=     16642
+   IEnd=     16917   NGet=     16917
+  NumDJ=   3890317   NMax=         1  NTT6D=       276   IndD=     14088
+   IndJ=     14364   IndK=     14640 IBuf2E=     12961
+ Initial vectors taken from RWF.
+
+
+     BFNS USED BY EACH OCCUPIED SYM TYPE 
+
+         1  A1       BFNS =    1    2    5    6    9   10   13   14   15   16   20   21   22   23
+         2  A2       BFNS =   17
+         3  B1       BFNS =    3    7   11   18
+         4  B2       BFNS =    4    8   12   19   20   21   22   23
+
+
+     WILL USE       142 MATRIX ELEMENTS OUT OF       276
+ DSYEV returned Info=          11 IAlg= 2 N=    12 NDim=    12 NE2=           2.
+ Diagonalization in DiagDN failed.
+ Error termination via Lnk1e in /usr/local/g16/l506.exe at Sun Dec  6 16:49:56 2026.
+ Job cpu time:       0 days  0 hours  0 minutes  1.0 seconds.
+ Elapsed time:       0 days  0 hours  0 minutes  0.5 seconds.
+ File lengths (MBytes):  RWF=      6 Int=      0 D2E=      0 Chk=      1 Scr=      1

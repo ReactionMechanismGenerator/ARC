@@ -336,7 +336,8 @@ class ARC(object):
         self.t0 = time.time()  # init time
         self.execution_time = None
         self.bac_type = bac_type
-        self.arkane_level_of_theory = Level(repr=arkane_level_of_theory) if arkane_level_of_theory is not None else None
+        self.arkane_level_of_theory = Level(repr=arkane_level_of_theory, check_levels_ess=False) \
+            if arkane_level_of_theory is not None else None
         self.freq_scale_factor = freq_scale_factor
         self.ts_adapters = ts_adapters
         self.report_e_elect = report_e_elect

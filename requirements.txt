@@ -31,7 +31,7 @@ sphinx_rtd_theme
 sphinxcontrib-jsmath
 
 # For running the unit tests
-pytest
+pytest>=8.2
 pytest-cov
 pytest-xdist
 coverage

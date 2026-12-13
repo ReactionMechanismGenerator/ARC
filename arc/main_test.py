@@ -11,9 +11,8 @@ import os
 import shutil
 import subprocess
 import tempfile
-import unittest
+import unittest.mock
 from types import SimpleNamespace
-from unittest.mock import patch
 
 from arc.common import ARC_INPUT_SCHEMA_VERSION, VERSION, get_logger
 from arc.exceptions import InputError
@@ -236,7 +235,7 @@ class TestARC(unittest.TestCase):
         self.assertIn('tst_spc', yml_content)
         self.assertNotIn('IRC_TS0_1', yml_content)
 
-    @patch('arc.scheduler.Scheduler.run_opt_job')
+    @unittest.mock.patch('arc.scheduler.Scheduler.run_opt_job')
     def test_save_project_info_file_after_a_scheduler_deleted_an_irc_species(self, mock_run_opt):
         """Test that an ARC run whose Scheduler abandoned a TS guess, and thereby deleted the IRC
         species spawned for it, can still write its project info files. Wires a real ARC to a real
@@ -357,6 +356,22 @@ class TestARC(unittest.TestCase):
         with self.assertRaises(InputError):
             ARC(project='ar%c')
 
+    def test_an_arkane_level_of_a_levels_ess_phrase_of_an_unsupported_ess_does_not_raise(self):
+        """Test that an Arkane level of theory, which runs no job, is assigned the program of a levels_ess phrase that
+        is not in supported_ess, while a level that runs jobs raises"""
+        project_directory = tempfile.mkdtemp(prefix='arc_test_main_arkane_level_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        with unittest.mock.patch('arc.level.supported_ess', ['gaussian', 'molpro', 'orca']):
+            arc0 = ARC(project='arc_arkane_level_test', project_directory=project_directory,
+                       sp_level='wb97xd/def2tzvp', opt_level='wb97xd/def2tzvp',
+                       arkane_level_of_theory='m06-2x/def2tzvp', bac_type=None,
+                       calc_freq_factor=False, compute_thermo=False)
+            with self.assertRaises(ValueError):
+                ARC(project='arc_arkane_level_test', project_directory=project_directory,
+                    sp_level='m06-2x/def2tzvp', opt_level='wb97xd/def2tzvp', bac_type=None,
+                    calc_freq_factor=False, compute_thermo=False)
+        self.assertEqual(str(arc0.arkane_level_of_theory), 'm06-2x/def2tzvp, software: qchem')
+
     def test_determine_model_chemistry_and_freq_scale_factor(self):
         """Test determining the model chemistry and the frequency scaling factor"""
         arc0 = ARC(project='arc_model_chemistry_test',
@@ -392,8 +407,8 @@ class TestARC(unittest.TestCase):
         G4 would then silently take CBS-QB3's frequency level. Asserting against the repository
         default is what makes this a check on the shipped data instead of on local configuration.
         """
-        with patch.dict('arc.level.default_levels_of_theory',
-                        {'freq_for_composite': repo_default_levels_of_theory['freq_for_composite']}):
+        with unittest.mock.patch.dict('arc.level.default_levels_of_theory',
+                                      {'freq_for_composite': repo_default_levels_of_theory['freq_for_composite']}):
             arc_g4 = ARC(project='test',
                          project_directory=os.path.join(self.scratch_dir, 'test'),
                          composite_method='g4')
@@ -420,8 +435,8 @@ class TestARC(unittest.TestCase):
         Returns:
             ARC: The initialized object.
         """
-        with patch.dict('arc.level.default_levels_of_theory',
-                        {'freq_for_composite': repo_default_levels_of_theory['freq_for_composite']}):
+        with unittest.mock.patch.dict('arc.level.default_levels_of_theory',
+                                      {'freq_for_composite': repo_default_levels_of_theory['freq_for_composite']}):
             return ARC(project='test',
                        project_directory=os.path.join(self.scratch_dir, 'test'),
                        calc_freq_factor=False, compute_thermo=False, compute_rates=False,
@@ -968,7 +983,7 @@ class TestArkaneLevelWarningAtStartup(unittest.TestCase):
 
     def test_startup_checks_the_arkane_level_against_the_energy_levels(self):
         """ARC checks the defaulted Arkane level at initialization, before any job runs."""
-        with patch('arc.main.warn_if_arkane_level_differs', return_value=False) as mock_warn:
+        with unittest.mock.patch('arc.main.warn_if_arkane_level_differs', return_value=False) as mock_warn:
             arc0 = ARC(project='arc_test_arkane_level_warning', project_directory=self.project_directory,
                        level_of_theory='CBS-QB3')
         mock_warn.assert_called_once_with(arkane_level=arc0.arkane_level_of_theory,
@@ -978,7 +993,7 @@ class TestArkaneLevelWarningAtStartup(unittest.TestCase):
 
     def test_startup_skips_the_check_without_thermo(self):
         """Without thermo there is no H298 for the atom energies to go into."""
-        with patch('arc.main.warn_if_arkane_level_differs', return_value=False) as mock_warn:
+        with unittest.mock.patch('arc.main.warn_if_arkane_level_differs', return_value=False) as mock_warn:
             ARC(project='arc_test_arkane_level_warning', project_directory=self.project_directory,
                 level_of_theory='CBS-QB3', compute_thermo=False)
         mock_warn.assert_not_called()
@@ -992,7 +1007,7 @@ class TestArkaneLevelWarningAtStartup(unittest.TestCase):
                 sp_level=solvated, opt_level='wb97xd/def2tzvp', freq_scale_factor=1.0)
         for remedy in ('solvated', 'compute_thermo', 'arkane_level_of_theory'):
             self.assertIn(remedy, str(error.exception))
-        with patch('arc.statmech.arkane.logger.warning') as mock_warning:
+        with unittest.mock.patch('arc.statmech.arkane.logger.warning') as mock_warning:
             ARC(project='arc_test_arkane_level_warning', project_directory=self.project_directory,
                 sp_level=solvated, opt_level='wb97xd/def2tzvp', freq_scale_factor=1.0, compute_thermo=False)
         messages = [str(call.args[0]) for call in mock_warning.call_args_list if call.args]
@@ -1004,7 +1019,7 @@ class TestArkaneLevelWarningAtStartup(unittest.TestCase):
         ARC re-initializes its logger's handlers in ``__init__``, which ``assertLogs`` does not survive,
         so the warning call itself is observed.
         """
-        with patch('arc.main.logger.warning') as mock_warning:
+        with unittest.mock.patch('arc.main.logger.warning') as mock_warning:
             ARC(project='arc_test_arkane_level_warning', project_directory=self.project_directory,
                 level_of_theory='apfd/def2svp', arkane_level_of_theory='bmk/cbsb7', freq_scale_factor=1.0,
                 bac_type=None)
@@ -1022,23 +1037,23 @@ class TestExecuteReleasesPooledConnections(unittest.TestCase):
 
     def test_the_pool_is_released_when_the_run_finishes(self):
         """A consumer that never goes through ARC.py must still release its connections."""
-        with patch.object(ARC, '_execute', return_value={'spc': 'converged'}), \
-                patch('arc.main.reset_default_pool') as released:
+        with unittest.mock.patch.object(ARC, '_execute', return_value={'spc': 'converged'}), \
+                unittest.mock.patch('arc.main.reset_default_pool') as released:
             status = self._arc().execute()
         self.assertEqual(status, {'spc': 'converged'})
         released.assert_called_once()
 
     def test_the_pool_is_released_when_the_run_raises(self):
         """An interrupted or failed run is exactly when connections would otherwise be left open."""
-        with patch.object(ARC, '_execute', side_effect=ValueError('the run went wrong')), \
-                patch('arc.main.reset_default_pool') as released:
+        with unittest.mock.patch.object(ARC, '_execute', side_effect=ValueError('the run went wrong')), \
+                unittest.mock.patch('arc.main.reset_default_pool') as released:
             self.assertRaises(ValueError, self._arc().execute)
         released.assert_called_once()
 
     def test_the_pool_is_released_on_a_keyboard_interrupt(self):
         """Ctrl-C is how a long run usually ends, and it is not an Exception."""
-        with patch.object(ARC, '_execute', side_effect=KeyboardInterrupt), \
-                patch('arc.main.reset_default_pool') as released:
+        with unittest.mock.patch.object(ARC, '_execute', side_effect=KeyboardInterrupt), \
+                unittest.mock.patch('arc.main.reset_default_pool') as released:
             self.assertRaises(KeyboardInterrupt, self._arc().execute)
         released.assert_called_once()
 
@@ -1052,8 +1067,8 @@ class TestServerMappingBorrowsItsConnection(unittest.TestCase):
         """Survey the remote servers with every find_package() answering ``found``."""
         arc_object = ARC.__new__(ARC)
         arc_object.ess_settings = dict()
-        with patch('arc.main.servers', self.REMOTE), \
-                patch('arc.main.borrow_ssh_client') as borrow:
+        with unittest.mock.patch('arc.main.servers', self.REMOTE), \
+                unittest.mock.patch('arc.main.borrow_ssh_client') as borrow:
             borrow.return_value.__enter__.return_value.find_package.return_value = found
             arc_object.determine_ess_settings()
         return arc_object, borrow
@@ -1102,15 +1117,15 @@ class TestRequestedLevelsInOutput(unittest.TestCase):
     def run_arc_and_get_output_kwargs(self, arc0, scheduler_ts_adapters, aec_yml_sha256s=None):
         """Run ``_execute`` with the scheduler and the post-processing replaced, and return the write_output_yml kwargs"""
         scheduler = self.stub_scheduler(arc0, scheduler_ts_adapters)
-        with patch('arc.main.Scheduler', return_value=scheduler), \
-                patch('arc.main.process_arc_project', return_value=aec_yml_sha256s), \
-                patch('arc.main.write_output_yml') as write_output_yml, \
-                patch('arc.main.display'), \
-                patch.object(ARC, 'summary', return_value=dict()), \
-                patch.object(ARC, 'save_project_info_file'), \
-                patch.object(ARC, 'clean_check_files'), \
-                patch.object(ARC, 'delete_leftovers'), \
-                patch('arc.main.log_footer'):
+        with unittest.mock.patch('arc.main.Scheduler', return_value=scheduler), \
+                unittest.mock.patch('arc.main.process_arc_project', return_value=aec_yml_sha256s), \
+                unittest.mock.patch('arc.main.write_output_yml') as write_output_yml, \
+                unittest.mock.patch('arc.main.display'), \
+                unittest.mock.patch.object(ARC, 'summary', return_value=dict()), \
+                unittest.mock.patch.object(ARC, 'save_project_info_file'), \
+                unittest.mock.patch.object(ARC, 'clean_check_files'), \
+                unittest.mock.patch.object(ARC, 'delete_leftovers'), \
+                unittest.mock.patch('arc.main.log_footer'):
             arc0._execute()
         return write_output_yml.call_args.kwargs
 
@@ -1120,7 +1135,7 @@ class TestRequestedLevelsInOutput(unittest.TestCase):
         self.assertIsNone(arc0.ts_adapters)
         default_adapters = [adapter.lower() for adapter in settings['ts_adapters']]
         self.assertIn('orca_neb', default_adapters)
-        with patch.dict('arc.processor.settings', {'orca_neb_settings': {'level': 'wb97x-d3/def2-svp'}}):
+        with unittest.mock.patch.dict('arc.processor.settings', {'orca_neb_settings': {'level': 'wb97x-d3/def2-svp'}}):
             kwargs = self.run_arc_and_get_output_kwargs(arc0, default_adapters)
         self.assertIsNotNone(kwargs['neb_level'])
         self.assertEqual(kwargs['neb_level'].method, 'wb97x-d3')
@@ -1129,7 +1144,7 @@ class TestRequestedLevelsInOutput(unittest.TestCase):
         """Test that an explicit list without orca_neb exports no neb_level"""
         arc0 = self.make_arc(species=[ARCSpecies(label='ethane', smiles='CC', compute_thermo=False), self.make_ts()],
                              ts_adapters=['heuristics'])
-        with patch.dict('arc.processor.settings', {'orca_neb_settings': {'level': 'wb97x-d3/def2-svp'}}):
+        with unittest.mock.patch.dict('arc.processor.settings', {'orca_neb_settings': {'level': 'wb97x-d3/def2-svp'}}):
             kwargs = self.run_arc_and_get_output_kwargs(arc0, ['heuristics'])
         self.assertIsNone(kwargs['neb_level'])
 
@@ -1138,7 +1153,7 @@ class TestRequestedLevelsInOutput(unittest.TestCase):
         arc0 = self.make_arc()
         default_adapters = [adapter.lower() for adapter in settings['ts_adapters']]
         self.assertIn('orca_neb', default_adapters)
-        with patch.dict('arc.processor.settings', {'orca_neb_settings': {'level': 'wb97x-d3/def2-svp'}}):
+        with unittest.mock.patch.dict('arc.processor.settings', {'orca_neb_settings': {'level': 'wb97x-d3/def2-svp'}}):
             kwargs = self.run_arc_and_get_output_kwargs(arc0, default_adapters)
         self.assertIsNone(kwargs['neb_level'])
 
@@ -1255,16 +1270,16 @@ class TestRequestedLevelsInOutput(unittest.TestCase):
         """Test that an error while resolving the header levels is logged and the run still finishes"""
         arc0 = self.make_arc(species=[ARCSpecies(label='ethane', smiles='CC', compute_thermo=False), self.make_ts()])
         scheduler = self.stub_scheduler(arc0)
-        with patch('arc.main.Scheduler', return_value=scheduler), \
-                patch('arc.main.process_arc_project'), \
-                patch('arc.main.write_output_yml') as write_output_yml, \
-                patch('arc.main.display'), \
-                patch('arc.main.resolve_neb_level', side_effect=RuntimeError('boom')), \
-                patch.object(ARC, 'summary', return_value=dict()), \
-                patch.object(ARC, 'save_project_info_file'), \
-                patch.object(ARC, 'clean_check_files'), \
-                patch.object(ARC, 'delete_leftovers'), \
-                patch('arc.main.log_footer'):
+        with unittest.mock.patch('arc.main.Scheduler', return_value=scheduler), \
+                unittest.mock.patch('arc.main.process_arc_project'), \
+                unittest.mock.patch('arc.main.write_output_yml') as write_output_yml, \
+                unittest.mock.patch('arc.main.display'), \
+                unittest.mock.patch('arc.main.resolve_neb_level', side_effect=RuntimeError('boom')), \
+                unittest.mock.patch.object(ARC, 'summary', return_value=dict()), \
+                unittest.mock.patch.object(ARC, 'save_project_info_file'), \
+                unittest.mock.patch.object(ARC, 'clean_check_files'), \
+                unittest.mock.patch.object(ARC, 'delete_leftovers'), \
+                unittest.mock.patch('arc.main.log_footer'):
             self.assertEqual(arc0._execute(), dict())
         write_output_yml.assert_not_called()
 
@@ -1313,12 +1328,12 @@ class TestCheckFileCleanup(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.remote_root, ignore_errors=True)
         self.addCleanup(shutil.rmtree, local_root, ignore_errors=True)
         self.project_directory = os.path.join(local_root, self.project)
-        for patcher in [patch.dict('arc.job.adapter.servers', {self.server: self.server_settings}),
-                        patch.dict('arc.job.ssh.servers', {self.server: self.server_settings}),
-                        patch.object(SSHClient, 'connect', lambda ssh_client: None),
-                        patch.object(SSHClient, '_send_command_to_server',
-                                     lambda ssh_client, command, remote_path='':
-                                     self.send_command_to_fake_server(command, remote_path))]:
+        for patcher in [unittest.mock.patch.dict('arc.job.adapter.servers', {self.server: self.server_settings}),
+                        unittest.mock.patch.dict('arc.job.ssh.servers', {self.server: self.server_settings}),
+                        unittest.mock.patch.object(SSHClient, 'connect', lambda ssh_client: None),
+                        unittest.mock.patch.object(SSHClient, '_send_command_to_server',
+                                                   lambda ssh_client, command, remote_path='':
+                                                   self.send_command_to_fake_server(command, remote_path))]:
             patcher.start()
             self.addCleanup(patcher.stop)
 
@@ -1424,8 +1439,8 @@ class TestCheckFileCleanup(unittest.TestCase):
         """Test that executing a project actually deletes the server's check files, the cleanup is wired"""
         arc0 = self.set_up_arc_and_check_files(keep_checks=False)
         scheduler = SchedulerStub(remote_project_paths=self.remote_project_paths)
-        with patch('arc.main.Scheduler', return_value=scheduler), \
-                patch.object(ARC, 'delete_leftovers', side_effect=ReachedTheCleanup):
+        with unittest.mock.patch('arc.main.Scheduler', return_value=scheduler), \
+                unittest.mock.patch.object(ARC, 'delete_leftovers', side_effect=ReachedTheCleanup):
             with self.assertRaises(ReachedTheCleanup):
                 arc0.execute()
         self.assertFalse(os.path.isfile(self.local_check_path))

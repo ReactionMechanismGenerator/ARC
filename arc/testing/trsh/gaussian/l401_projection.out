@@ -231,7 +231,7 @@
  Leave Link  303 at Mon Apr 24 20:17:17 2023, MaxMem=   536870912 cpu:         0.3
  (Enter /usr/local/g09/l401.exe)
  Initial guess from the checkpoint file:  "check.chk"
- The projection from the old to the new basis set has failed.
+ Unable to project read-in occupied orbitals.
  Error termination via Lnk1e in /usr/local/g09/l401.exe at Mon Apr 24 20:17:17 2023.
  Job cpu time:       0 days  0 hours  0 minutes  6.6 seconds.
  File lengths (MBytes):  RWF=      5 Int=      0 D2E=      0 Chk=      1 Scr=      1

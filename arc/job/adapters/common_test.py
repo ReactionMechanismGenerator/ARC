@@ -439,6 +439,25 @@ H      0.00000000   -0.76336400   -0.47261500"""
                           species=[ARCSpecies(label='spc1', xyz=['O 0 0 1'], multiplicity=1)],
                           testing=True,
                           )
+        qchem_irc = QChemAdapter(execution_type='incore',
+                                 job_type='irc',
+                                 irc_direction='forward',
+                                 level=Level(method='wb97xd', basis='def2svp'),
+                                 project='test',
+                                 project_directory=self.project_directory,
+                                 species=[ARCSpecies(label='spc1', xyz=['O 0 0 1'], multiplicity=1)],
+                                 testing=True,
+                                 )
+        self.assertEqual(qchem_irc.irc_direction, 'forward')
+        with self.assertRaises(ValueError):
+            QChemAdapter(execution_type='incore',
+                         job_type='irc',
+                         level=Level(method='wb97xd', basis='def2svp'),
+                         project='test',
+                         project_directory=self.project_directory,
+                         species=[ARCSpecies(label='spc1', xyz=['O 0 0 1'], multiplicity=1)],
+                         testing=True,
+                         )
         with self.assertRaises(ValueError):
             GaussianAdapter(execution_type='incore',
                             job_type='irc',
@@ -764,7 +783,8 @@ H 0.0 -0.7572 -0.4692"""
     def test_each_deck_writing_adapter_captures_its_options(self):
         """Each adapter that writes an input deck records the options it wrote, keyed by the species label"""
         cases = [(QChemAdapter, 'opt', Level(method='wb97x-d', basis='def2-tzvp'),
-                  '$rem\nJOBTYPE       opt\nMETHOD        wb97x-d\nUNRESTRICTED  False\nBASIS         def2-tzvp\n$end'),
+                  '$rem\nJOBTYPE       opt\nMETHOD        wb97x-d\nUNRESTRICTED  False\nBASIS         def2-tzvp\n'
+                  'XC_GRID 3\n$end'),
                  (MolproAdapter, 'sp', Level(method='ccsd(t)-f12', basis='cc-pvtz-f12'),
                   'gprint,orbitals;\nbasis=cc-pvtz-f12\nint;\n{hf;\nmaxit,999;\nwf,spin=0,charge=0;\n}\nccsd(t)-f12;'),
                  (TeraChemAdapter, 'opt', Level(method='wb97x-d3', basis='def2-tzvp'),
