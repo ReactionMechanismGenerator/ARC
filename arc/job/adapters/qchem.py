@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 
 from mako.template import Template
 
-from arc.common import get_angle_in_180_range, get_logger, is_str_int, torsions_to_scans
+from arc.common import get_angle_in_180_range, get_logger, is_str_int, is_xyz_linear, torsions_to_scans
 from arc.imports import incore_commands, settings
 from arc.job.adapter import JobAdapter
 from arc.job.adapters.common import (_initialize_adapter,
@@ -46,8 +46,10 @@ default_job_settings, global_ess_settings, input_filenames, output_filenames, se
 # job_type_2: the frequency job of 'optfreq' and the rpath job of 'irc', written after the first job.
 # fine: the GEOM_OPT_TOL_* lines of a fine geometry optimization, then XC_GRID 3 for a density functional
 # unrestricted: 'False' or 'True' for restricted / unrestricted
+IRC_RPATH_COORDS = '0'
 IRC_RPATH_DIRECTION = {'forward': '-1', 'reverse': '1'}
 IRC_RPATH_MAX_CYCLES = '100'
+QCHEM_SYM_IGNORE_JOB_TYPES = ('conf_opt', 'freq', 'opt', 'optfreq', 'orbitals', 'scan')
 QCHEM_GEOMETRY_SECTIONS = ('$geom_opt', '$opt')
 QCHEM_GEOMETRY_VARIABLE_PREFIX = 'geom_opt'
 
@@ -320,17 +322,23 @@ class QChemAdapter(JobAdapter):
         define the surface and the resources (the keywords and blocks of the user, the ``XC_GRID``, ``MEM_TOTAL`` and
         the SCF remedies) and not the ``JOBTYPE``, the ``GEOM_OPT_*`` variables and the ``$geom_opt`` and ``$opt``
         sections of the user, or the remedies of the geometry optimization. The constraints are written in an ``$opt``
-        section, with the values of torsions in the range from -180 to 180 degrees. A ``scan`` job is a
-        ``pes_scan`` job with ``SYM_IGNORE TRUE`` (unless the user sets ``SYM_IGNORE`` or
-        ``POINT_GROUP_SYMMETRY``), since the constrained optimization of a symmetric molecule does not reach the
-        scanned dihedral otherwise, and with a ``$scan`` section that has a ``tors`` line per torsion from -180 to
-        180 degrees in steps of the scan resolution; a scan of more than two variables, and the scan of a
-        transition state, are not implemented. A job of a density functional method has ``XC_GRID 3`` (SG-3) for
-        every job type, unless the user sets ``XC_GRID``, and a job of any other method
-        has no ``XC_GRID``; ``fine`` only adds the ``GEOM_OPT_TOL_*`` tolerances. ``args`` is not modified.
-        A ``freq`` job, and the frequency job of an ``optfreq`` job, has ``VIBMAN_PRINT 4``, which makes Q-Chem
-        6.1 print the mass-weighted Cartesian Hessian, unless the user sets ``VIBMAN_PRINT``. An ``irc`` job is a
-        ``freq`` job followed by an ``rpath`` job, which has ``SCF_GUESS read`` and ``RPATH_MAX_CYCLES 100``, and
+        section, with the values of torsions in the range from -180 to 180 degrees. An ``opt``, ``conf_opt``,
+        ``optfreq``, ``orbitals``, ``freq`` and ``scan`` job, of a stable species or of a transition state, has
+        ``SYM_IGNORE TRUE`` in every one of its jobs, with which Q-Chem neither reorients the molecule into its
+        standard orientation nor symmetrizes its geometry, so the geometries and the Hessian of the output are in
+        the frame of the input geometry, and the constrained optimization of a symmetric molecule reaches the
+        scanned dihedral. It is not written if the user sets ``SYM_IGNORE`` or ``POINT_GROUP_SYMMETRY``, if a
+        remedy sets ``POINT_GROUP_SYMMETRY``, or, for any of these job types but ``scan``, if the species is linear
+        (see ``is_species_linear``). An ``sp``, ``conf_sp`` and ``irc`` job does not have it. A ``scan`` job is a
+        ``pes_scan`` job with a ``$scan`` section
+        that has a ``tors`` line per torsion from -180 to 180 degrees in steps of the scan resolution; a scan of
+        more than two variables, and the scan of a transition state, are not implemented. A job of a density
+        functional method has ``XC_GRID 3`` (SG-3) for every job type, unless the user sets ``XC_GRID``, and a job of
+        any other method has no ``XC_GRID``; ``fine`` only adds the ``GEOM_OPT_TOL_*`` tolerances. ``args`` is not
+        modified. A ``freq`` job, and the frequency job of an ``optfreq`` job, has ``VIBMAN_PRINT 4``, which makes
+        Q-Chem 6.1 print the mass-weighted Cartesian Hessian, unless the user sets ``VIBMAN_PRINT``. An ``irc`` job
+        is a ``freq`` job followed by an ``rpath`` job, which has ``SCF_GUESS read``, ``RPATH_COORDS 0`` (the path is
+        followed in mass-weighted Cartesian coordinates), ``RPATH_MAX_CYCLES 100``, and
         ``RPATH_DIRECTION`` -1 for the ``forward`` and 1 for the ``reverse`` direction, unless the user sets them.
         Q-Chem traces both directions in one ``rpath`` job, and ``RPATH_DIRECTION`` is the one it traces first. The
         output of the ``forward`` job is read for the path that Q-Chem labels FORWARD, and the output of the
@@ -441,12 +449,16 @@ class QChemAdapter(JobAdapter):
             remedies, user_settings, has_constraints=bool(self.constraints))
         for description in suppressed:
             logger.warning(f'Not applying the troubleshooting remedy {description}, to job {self.job_name}.')
-        if self.job_type == 'scan':
+        sym_ignore = ''
+        if self.job_type in QCHEM_SYM_IGNORE_JOB_TYPES:
             if 'SYM_IGNORE' in user_settings or 'POINT_GROUP_SYMMETRY' in user_settings \
                     or any(name == 'POINT_GROUP_SYMMETRY' for name, _ in rem_variables):
                 logger.info(f'Not writing SYM_IGNORE for job {self.job_name}, since the symmetry is set.')
+            elif self.job_type != 'scan' and self.is_species_linear():
+                logger.info(f'Not writing SYM_IGNORE for job {self.job_name}, since the species is linear.')
             else:
-                input_dict['trsh'] += '\n   SYM_IGNORE    TRUE'
+                sym_ignore = '\n   SYM_IGNORE    TRUE'
+        input_dict['trsh'] += sym_ignore
         for name, value in rem_variables:
             input_dict['trsh'] += f'\n   {name} {value}'
         if geom_opt_variables:
@@ -470,7 +482,8 @@ class QChemAdapter(JobAdapter):
                     raise ValueError(f'The irc_direction of IRC job {self.job_name} must be "forward" or "reverse", '
                                      f'got {self.irc_direction}.')
                 second_job_type = 'rpath'
-                rpath_variables = (('RPATH_DIRECTION', IRC_RPATH_DIRECTION[self.irc_direction]),
+                rpath_variables = (('RPATH_COORDS', IRC_RPATH_COORDS),
+                                   ('RPATH_DIRECTION', IRC_RPATH_DIRECTION[self.irc_direction]),
                                    ('RPATH_MAX_CYCLES', IRC_RPATH_MAX_CYCLES))
                 second_job_options = ''.join(f'\n   {name} {value}' for name, value in rpath_variables
                                              if name not in user_settings)
@@ -479,12 +492,29 @@ class QChemAdapter(JobAdapter):
                                        f"\n   METHOD        {input_dict['method']}" \
                                        f"\n   UNRESTRICTED  {input_dict['unrestricted']}" \
                                        f"\n   BASIS         {self.level.basis}{fine_grid}{scf_guess}{mem_total}" \
-                                       f"{second_job_options}{freq_variables}{freq_keywords}{freq_block}\n$end\n"
+                                       f"{second_job_options}{sym_ignore}{freq_variables}{freq_keywords}" \
+                                       f"{freq_block}\n$end\n"
 
         input_file = Template(input_template).render(**input_dict)
         capture_input_options(self, input_file)
         with open(os.path.join(self.local_path, input_filenames[self.job_adapter]), 'w') as f:
             f.write(input_file)
+
+    def is_species_linear(self) -> bool:
+        """
+        Determine whether the species of the job is linear. The molecular graph of a species that is not a transition
+        state decides (``Molecule.is_linear``: a diatomic, a molecule of double bonds only, or a chain of alternating
+        single and triple bonds), whatever its geometry. A transition state, and a species without a molecular graph,
+        is linear if its geometry is (``is_xyz_linear``: two atoms, or every angle of three atoms that are consecutive
+        in the geometry within 0.1 degrees of 180 or of 0 degrees).
+
+        Returns:
+            bool: Whether the species is linear.
+        """
+        species = self.species[0] if self.species else None
+        if species is not None and not self.is_ts and species.mol is not None:
+            return species.mol.is_linear()
+        return bool(is_xyz_linear(self.xyz))
 
     def set_files(self) -> None:
         """

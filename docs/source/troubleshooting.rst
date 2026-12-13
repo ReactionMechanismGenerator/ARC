@@ -519,10 +519,24 @@ remedies, and what the user wrote for the geometry optimization alone: the
 the user sets in the ``keyword`` or ``block`` arguments, as ``NAME VALUE`` or
 ``NAME=VALUE``, is not written, and a warning names the variable, so the value of the
 user wins and no variable is written twice. ``MEM_TOTAL`` is not written if the user
-sets it. A ``scan`` job is written as ``JOBTYPE pes_scan`` with ``SYM_IGNORE TRUE``
-(unless the user sets ``SYM_IGNORE`` or ``POINT_GROUP_SYMMETRY``: the constrained
-optimization of a symmetric molecule keeps the symmetric dihedral otherwise, runs out of
-optimization cycles, or reports a point at a dihedral that it does not have) and a
+sets it. Every job of an ``opt``, ``conf_opt``, ``optfreq``, ``orbitals``, ``freq`` and
+``scan`` job, of a stable species or of a transition state, is written with
+``SYM_IGNORE TRUE``, so that Q-Chem neither reorients the molecule into its standard
+orientation nor symmetrizes it: the geometries and the Hessian of the output are in the
+frame of the input geometry, and the constrained optimization of a symmetric molecule
+reaches the scanned dihedral (otherwise it keeps the symmetric dihedral, runs out of
+optimization cycles, or reports a point at a dihedral that it does not have).
+``SYM_IGNORE TRUE`` is not written if the user sets ``SYM_IGNORE`` or
+``POINT_GROUP_SYMMETRY`` in the ``keyword`` or ``block`` arguments, or if a remedy sets
+``POINT_GROUP_SYMMETRY``; the setting of the user or of the remedy is then the only
+symmetry variable of the job. It is not written either for a linear species, in any of
+these job types but ``scan``: a species that is not a transition state is linear if its
+molecular graph is (a diatomic, a molecule of double bonds only, or a chain of alternating
+single and triple bonds), whatever its geometry, and a transition state or a species
+without a molecular graph is linear if every angle of three consecutive atoms of its
+geometry is within 0.1 degrees of 180 or of 0 degrees. ``sp``, ``conf_sp`` and ``irc``
+jobs are written without it.
+A ``scan`` job is written as ``JOBTYPE pes_scan`` with a
 ``$scan`` section of one ``tors`` line per torsion, from -180 to 180 degrees in steps of
 the scan resolution, with the atoms numbered from one. The grid is the same whatever the
 dihedral of the job's geometry, so that its first and last rows are the same dihedral.
@@ -551,7 +565,8 @@ Q-Chem 5; if the Hessian is not in the frame of the last orientation table of th
 is not copied and a warning says so.
 
 An ``irc`` job of the Q-Chem adapter is written as a ``freq`` job followed, after ``@@@``, by an
-``rpath`` job that reads the geometry and the orbitals of the first, with ``RPATH_MAX_CYCLES 100``
+``rpath`` job that reads the geometry and the orbitals of the first, with ``RPATH_COORDS 0``
+(the path is followed in mass-weighted Cartesian coordinates), ``RPATH_MAX_CYCLES 100``
 and the same level, keywords, blocks and remedies as the job, unless the user sets those
 variables. One ``rpath`` job traces both directions, and ``RPATH_DIRECTION`` is the one it traces
 first; both jobs print the same two paths, labelled ``FORWARD RXN PATH (direction = +1)`` and

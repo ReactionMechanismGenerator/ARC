@@ -784,7 +784,7 @@ H 0.0 -0.7572 -0.4692"""
         """Each adapter that writes an input deck records the options it wrote, keyed by the species label"""
         cases = [(QChemAdapter, 'opt', Level(method='wb97x-d', basis='def2-tzvp'),
                   '$rem\nJOBTYPE       opt\nMETHOD        wb97x-d\nUNRESTRICTED  False\nBASIS         def2-tzvp\n'
-                  'XC_GRID 3\n$end'),
+                  'XC_GRID 3\nSYM_IGNORE    TRUE\n$end'),
                  (MolproAdapter, 'sp', Level(method='ccsd(t)-f12', basis='cc-pvtz-f12'),
                   'gprint,orbitals;\nbasis=cc-pvtz-f12\nint;\n{hf;\nmaxit,999;\nwf,spin=0,charge=0;\n}\nccsd(t)-f12;'),
                  (TeraChemAdapter, 'opt', Level(method='wb97x-d3', basis='def2-tzvp'),

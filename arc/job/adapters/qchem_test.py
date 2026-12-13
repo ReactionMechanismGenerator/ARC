@@ -23,6 +23,7 @@ from arc.species import ARCSpecies
 
 MEMORY_ONLY_LINE = '\n   MEM_TOTAL     12902'
 MEMORY_LINE = '\n   XC_GRID 3' + MEMORY_ONLY_LINE
+SYM_IGNORE_LINE = '\n   SYM_IGNORE    TRUE'
 
 RUNGS = {1: QChemRemedies(geom_opt_max_cycles=200),
          2: QChemRemedies(scf_algorithm='DIIS_GDM', max_scf_cycles=200),
@@ -60,6 +61,14 @@ $end
 """
 
 WATER_XYZ = ['O 0.0 0.0 0.1173', 'H 0.0 0.7572 -0.4692', 'H 0.0 -0.7572 -0.4692']
+CO2_XYZ = ['C 0.0 0.0 0.0', 'O 0.0 0.0 1.16', 'O 0.0 0.0 -1.16']
+HCCH_XYZ = ['C 0.0 0.0 0.0', 'C 0.0 0.0 1.20', 'H 0.0 0.0 -1.06', 'H 0.0 0.0 2.26']
+HCCH_BENT_XYZ = ['C 0.31000000 -0.17000000 0.23000000', 'C 1.25140321 0.07508076 0.93263463',
+                 'H -0.53493105 -0.39669469 -0.36858252', 'H 2.07585868 0.30829814 1.55672023']
+OH_XYZ = ['O 0.31000000 -0.17000000 0.23000000', 'H 1.07096759 0.02810695 0.79796299']
+CH3OH_XYZ = ['C 0.65668324 -0.03944071 0.00239320', 'O -0.74456071 0.13025265 -0.00214804',
+             'H 1.01336027 -0.56916322 -0.88831238', 'H 1.00754504 -0.57159471 0.89392848',
+             'H 1.09903672 0.95612772 0.00524898', 'H -1.15949459 -0.73268233 0.00656897']
 
 
 class TestQChemAdapter(unittest.TestCase):
@@ -99,8 +108,9 @@ class TestQChemAdapter(unittest.TestCase):
 
     def test_an_input_without_remedies(self):
         """Test the input of a job with no remedies, for both an empty and an absent trsh argument"""
-        self.assertEqual(self.render(self.make_job()), PLAIN_INPUT.format(MEMORY_LINE))
-        self.assertEqual(self.render(self.make_job(args={'trsh': {}})), PLAIN_INPUT.format(MEMORY_LINE))
+        self.assertEqual(self.render(self.make_job()), PLAIN_INPUT.format(MEMORY_LINE + SYM_IGNORE_LINE))
+        self.assertEqual(self.render(self.make_job(args={'trsh': {}})),
+                         PLAIN_INPUT.format(MEMORY_LINE + SYM_IGNORE_LINE))
 
     def test_the_memory_is_always_written_from_the_job_memory(self):
         """Test that MEM_TOTAL is 90% of the job memory in MB, for every job type"""
@@ -124,7 +134,8 @@ class TestQChemAdapter(unittest.TestCase):
                 content = self.render(self.make_job(args={'trsh': remedies.as_trsh_keyword()}, fine=True))
                 fine_lines = '\n   GEOM_OPT_TOL_GRADIENT 15\n   GEOM_OPT_TOL_DISPLACEMENT 60\n' \
                              '   GEOM_OPT_TOL_ENERGY 5'
-                self.assertIn(f'   BASIS         def2tzvp{fine_lines}{MEMORY_LINE}{RUNG_LINES[rung]}\n$end\n',
+                self.assertIn(f'   BASIS         def2tzvp{fine_lines}{MEMORY_LINE}{SYM_IGNORE_LINE}{RUNG_LINES[rung]}'
+                              f'\n$end\n',
                               content)
                 self.assertEqual(content.count('$end'), 3 if rung == 1 else 2)
 
@@ -139,7 +150,7 @@ class TestQChemAdapter(unittest.TestCase):
         remedies = QChemRemedies(geom_opt_max_cycles=200, geom_opt_initial_hessian='EXACT',
                                  geom_opt_recompute_hessian_cycles=5, geom_opt_coordinates='CARTESIAN')
         content = self.render(self.make_job(args={'trsh': remedies.as_trsh_keyword()}))
-        self.assertIn(f'   BASIS         def2tzvp{MEMORY_LINE}\n   GEOM_OPT_MAX_CYCLES 200\n$end\n'
+        self.assertIn(f'   BASIS         def2tzvp{MEMORY_LINE}{SYM_IGNORE_LINE}\n   GEOM_OPT_MAX_CYCLES 200\n$end\n'
                       '$geom_opt\n   MAXITER 200\n   INITIAL_HESSIAN EXACT\n   RECOMPUTE_HESSIAN RECOMPUTE\n'
                       '   RECOMPUTE_HESSIAN_CYCLES 5\n   COORDINATES CARTESIAN\n$end\n', content)
         self.assertEqual(content.count('$geom_opt'), 1)
@@ -372,7 +383,7 @@ class TestQChemAdapter(unittest.TestCase):
 
     def test_a_scan_ignores_the_symmetry_of_the_molecule(self):
         """Test that a scan writes SYM_IGNORE TRUE once, and that the SYM_IGNORE of the user is not overridden,
-        whether it is a keyword or a block, and that no other job type writes it"""
+        whether it is a keyword or a block"""
         xyz = self.gauche_xyz(50.0)
         content = self.render(self.make_job(job_type='scan', xyz=xyz, multiplicity=1, torsions=[[0, 1, 2, 3]]))
         self.assertEqual(content.count('SYM_IGNORE'), 1)
@@ -388,8 +399,105 @@ class TestQChemAdapter(unittest.TestCase):
                                             args={'trsh': QChemRemedies(ignore_symmetry=True).as_trsh_keyword()}))
         self.assertNotIn('SYM_IGNORE', content)
         self.assertEqual(content.count('POINT_GROUP_SYMMETRY FALSE'), 1)
-        for job_type in ('opt', 'freq', 'sp', 'optfreq'):
-            self.assertNotIn('SYM_IGNORE', self.render(self.make_job(job_type=job_type)))
+
+    def test_every_job_that_optimizes_or_computes_a_hessian_ignores_the_symmetry(self):
+        """Test that SYM_IGNORE TRUE is written once in every job of an opt, conf_opt, optfreq, orbitals and freq job,
+        of a stable species and of a transition state, and in no job of an sp, conf_sp and irc job"""
+        for job_type, is_ts in itertools.product(('opt', 'conf_opt', 'optfreq', 'orbitals', 'freq'), (False, True)):
+            with self.subTest(job_type=job_type, is_ts=is_ts):
+                parts = self.render(self.make_job(job_type=job_type, is_ts=is_ts)).split('@@@')
+                self.assertEqual(len(parts), 2 if job_type == 'optfreq' else 1)
+                for part in parts:
+                    self.assertEqual(part.count('\n   SYM_IGNORE    TRUE\n'), 1)
+        for job_type, kwargs in (('sp', dict()), ('conf_sp', dict()),
+                                 ('irc', dict(irc_direction='forward', is_ts=True))):
+            with self.subTest(job_type=job_type):
+                self.assertNotIn('SYM_IGNORE', self.render(self.make_job(job_type=job_type, **kwargs)))
+
+    def test_a_linear_species_does_not_ignore_the_symmetry(self):
+        """Test that no job of an opt, conf_opt, optfreq, orbitals and freq job of CO2, HCCH (also bent by 1.5
+        degrees), and OH has SYM_IGNORE, since its molecular graph is linear, and that every job of CH3OH has it"""
+        for job_type in ('opt', 'conf_opt', 'optfreq', 'orbitals', 'freq'):
+            for label, xyz, multiplicity in (('CO2', CO2_XYZ, 1), ('HCCH', HCCH_XYZ, 1),
+                                             ('bent HCCH', HCCH_BENT_XYZ, 1), ('OH', OH_XYZ, 2)):
+                with self.subTest(job_type=job_type, species=label):
+                    job = self.make_job(job_type=job_type, xyz=xyz, multiplicity=multiplicity)
+                    self.assertTrue(job.is_species_linear())
+                    self.assertNotIn('SYM_IGNORE', self.render(job))
+            with self.subTest(job_type=job_type, species='CH3OH'):
+                job = self.make_job(job_type=job_type, xyz=CH3OH_XYZ, multiplicity=1)
+                self.assertFalse(job.is_species_linear())
+                parts = self.render(job).split('@@@')
+                self.assertEqual(len(parts), 2 if job_type == 'optfreq' else 1)
+                for part in parts:
+                    self.assertEqual(part.count('\n   SYM_IGNORE    TRUE\n'), 1)
+
+    def test_the_geometry_decides_the_linearity_without_a_molecular_graph(self):
+        """Test that the geometry decides whether a transition state, and a species without a molecular graph, is
+        linear: HCCH on an axis is, and HCCH bent by 1.5 degrees is not"""
+        for xyz, linear in ((HCCH_XYZ, True), (HCCH_BENT_XYZ, False)):
+            for is_ts in (False, True):
+                with self.subTest(linear=linear, is_ts=is_ts):
+                    job = self.make_job(job_type='freq', xyz=xyz, multiplicity=1, is_ts=is_ts)
+                    if not is_ts:
+                        job.species[0].mol = None
+                    self.assertEqual(job.is_species_linear(), linear)
+                    content = self.render(job)
+                    if linear:
+                        self.assertNotIn('SYM_IGNORE', content)
+                    else:
+                        self.assertIn('\n   SYM_IGNORE    TRUE\n', content)
+
+    def test_a_scan_of_a_linear_species_ignores_the_symmetry(self):
+        """Test that a scan of a species whose molecular graph is linear writes SYM_IGNORE TRUE once"""
+        job = self.make_job(job_type='scan', xyz=HCCH_BENT_XYZ, multiplicity=1, torsions=[[2, 0, 1, 3]])
+        self.assertTrue(job.is_species_linear())
+        content = self.render(job)
+        self.assertEqual(content.count('SYM_IGNORE'), 1)
+        self.assertIn('\n   SYM_IGNORE    TRUE\n', content)
+
+    def test_a_symmetry_setting_of_the_user_or_of_a_remedy_is_not_overridden(self):
+        """Test that SYM_IGNORE is not written in any job of an opt, optfreq and freq job if the user sets
+        SYM_IGNORE or POINT_GROUP_SYMMETRY, as a keyword or a block, or if a remedy sets POINT_GROUP_SYMMETRY"""
+        for job_type, arg_type, setting in itertools.product(('opt', 'optfreq', 'freq'), ('keyword', 'block'),
+                                                             ('SYM_IGNORE FALSE', 'POINT_GROUP_SYMMETRY TRUE')):
+            with self.subTest(job_type=job_type, arg_type=arg_type, setting=setting):
+                content = self.render(self.make_job(job_type=job_type, args={arg_type: {'1': setting}}))
+                for part in content.split('@@@'):
+                    self.assertEqual(part.count('SYM_IGNORE') + part.count('POINT_GROUP_SYMMETRY'), 1)
+                    self.assertIn(setting, part)
+        for job_type in ('opt', 'optfreq', 'freq'):
+            with self.subTest(job_type=job_type, remedy='ignore_symmetry'):
+                content = self.render(self.make_job(
+                    job_type=job_type, args={'trsh': QChemRemedies(ignore_symmetry=True).as_trsh_keyword()}))
+                self.assertNotIn('SYM_IGNORE', content)
+                for part in content.split('@@@'):
+                    self.assertEqual(part.count('\n   POINT_GROUP_SYMMETRY FALSE\n'), 1)
+
+    def test_the_rem_section_of_each_job_type(self):
+        """Test the exact $rem sections of an opt, a TS opt, a freq, an optfreq and an IRC job"""
+        head = '$rem\n   JOBTYPE       {}\n   METHOD        wb97x-d\n   UNRESTRICTED  True\n   BASIS         def2tzvp\n'
+        cases = (('opt', False, dict(), [head.format('opt') + '   XC_GRID 3\n   MEM_TOTAL     12902\n'
+                                                               '   SYM_IGNORE    TRUE\n$end']),
+                 ('opt', True, dict(), [head.format('ts') + '   XC_GRID 3\n   MEM_TOTAL     12902\n'
+                                                             '   SYM_IGNORE    TRUE\n$end']),
+                 ('freq', False, dict(), [head.format('freq') + '   XC_GRID 3\n   MEM_TOTAL     12902\n'
+                                                                 '   VIBMAN_PRINT  4\n   SYM_IGNORE    TRUE\n$end']),
+                 ('optfreq', False, dict(), [head.format('opt') + '   XC_GRID 3\n   MEM_TOTAL     12902\n'
+                                                                   '   SYM_IGNORE    TRUE\n$end',
+                                             head.format('freq') + '   XC_GRID 3\n   SCF_GUESS     read\n'
+                                                                    '   MEM_TOTAL     12902\n   VIBMAN_PRINT  4\n'
+                                                                    '   SYM_IGNORE    TRUE\n$end']),
+                 ('irc', True, dict(irc_direction='forward'),
+                  [head.format('freq') + '   XC_GRID 3\n   MEM_TOTAL     12902\n$end',
+                   head.format('rpath') + '   XC_GRID 3\n   SCF_GUESS     read\n   MEM_TOTAL     12902\n'
+                                          '   RPATH_COORDS 0\n   RPATH_DIRECTION -1\n   RPATH_MAX_CYCLES 100\n$end']))
+        for job_type, is_ts, kwargs, expected in cases:
+            with self.subTest(job_type=job_type, is_ts=is_ts):
+                content = self.render(self.make_job(job_type=job_type, is_ts=is_ts, **kwargs))
+                rem_sections = ['$rem' + part.split('$rem', 1)[1].split('$end', 1)[0] + '$end'
+                                for part in content.split('@@@')]
+                self.assertEqual(rem_sections, expected)
 
     def test_a_scan_of_two_torsions_has_a_line_for_each(self):
         """Test the scan section of two torsions and of a scan resolution set by troubleshooting"""
@@ -441,7 +549,8 @@ class TestQChemAdapter(unittest.TestCase):
     def test_every_keyword_entry_is_on_its_own_line(self):
         """Test that two keyword entries are two $rem lines, not one"""
         job = self.make_job(args={'keyword': {'first': 'SCF_CONVERGENCE 8', 'second': 'XC_GRID 3'}})
-        self.assertIn(f'def2tzvp{MEMORY_ONLY_LINE}\n   SCF_CONVERGENCE 8\n   XC_GRID 3\n$end\n', self.render(job))
+        self.assertIn(f'def2tzvp{MEMORY_ONLY_LINE}{SYM_IGNORE_LINE}\n   SCF_CONVERGENCE 8\n   XC_GRID 3\n$end\n',
+                      self.render(job))
         job = self.make_job(args={'keyword': {'first': 'SCF_CONVERGENCE 8\nTHRESH 12', 'second': '\n  XC_GRID 3\n'}})
         self.assertIn('\n   SCF_CONVERGENCE 8\n   THRESH 12\n   XC_GRID 3\n$end\n', self.render(job))
 
@@ -538,7 +647,7 @@ class TestQChemAdapter(unittest.TestCase):
     def test_a_remedy_precedes_the_user_keywords(self):
         """Test that the remedy lines come before the keyword text of the user, inside the $rem section"""
         job = self.make_job(args={'keyword': {'user': '\n   SCF_CONVERGENCE 8'}, 'trsh': RUNGS[1].as_trsh_keyword()})
-        self.assertIn(f'def2tzvp{MEMORY_LINE}\n   GEOM_OPT_MAX_CYCLES 200\n   SCF_CONVERGENCE 8\n$end',
+        self.assertIn(f'def2tzvp{MEMORY_LINE}{SYM_IGNORE_LINE}\n   GEOM_OPT_MAX_CYCLES 200\n   SCF_CONVERGENCE 8\n$end',
                       self.render(job))
 
     def test_every_rem_line_is_on_its_own_line_whatever_the_user_wrote(self):
@@ -644,7 +753,8 @@ class TestQChemAdapter(unittest.TestCase):
         """Test that the frequency job, alone or after the optimization of an optfreq job, has VIBMAN_PRINT 4, which
         makes Q-Chem 6.1 print the Hessian that Arkane needs, and no other job does"""
         content = self.render(self.make_job(job_type='freq'))
-        self.assertEqual(content, PLAIN_INPUT.format(MEMORY_LINE + '\n   VIBMAN_PRINT  4').replace('opt', 'freq', 1))
+        self.assertEqual(content, PLAIN_INPUT.format(MEMORY_LINE + '\n   VIBMAN_PRINT  4' + SYM_IGNORE_LINE)
+                         .replace('opt', 'freq', 1))
         first, second = self.render(self.make_job(job_type='optfreq')).split('@@@')
         self.assertNotIn('VIBMAN_PRINT', first)
         self.assertEqual(second.count('VIBMAN_PRINT  4'), 1)
@@ -673,7 +783,8 @@ class TestQChemAdapter(unittest.TestCase):
                             '@@@\n$molecule\nread\n$end\n'
                             '$rem\n   JOBTYPE       rpath\n   METHOD        wb97x-d\n   UNRESTRICTED  True\n'
                             '   BASIS         def2tzvp\n   XC_GRID 3\n   SCF_GUESS     read\n'
-                            f'   MEM_TOTAL     12902\n   RPATH_DIRECTION {sign}\n   RPATH_MAX_CYCLES 100\n$end\n\n\n\n')
+                            f'   MEM_TOTAL     12902\n   RPATH_COORDS 0\n   RPATH_DIRECTION {sign}\n'
+                            '   RPATH_MAX_CYCLES 100\n$end\n\n\n\n')
                 self.assertEqual(content, expected)
 
     def test_the_reaction_path_job_of_an_irc_job_has_the_resources_and_the_remedies_of_the_job(self):
@@ -695,13 +806,15 @@ class TestQChemAdapter(unittest.TestCase):
             self.assertIn(line, second)
 
     def test_a_user_reaction_path_setting_wins(self):
-        """Test that RPATH_DIRECTION and RPATH_MAX_CYCLES of the user are not written a second time"""
-        args = {'keyword': {'user': 'RPATH_MAX_CYCLES 30'}, 'block': {'user': 'RPATH_DIRECTION 1'}}
+        """Test that RPATH_COORDS, RPATH_DIRECTION and RPATH_MAX_CYCLES of the user are not written a second time"""
+        args = {'keyword': {'user': 'RPATH_MAX_CYCLES 30\nRPATH_COORDS 1'}, 'block': {'user': 'RPATH_DIRECTION 1'}}
         second = self.render(self.make_job(args=args, job_type='irc', irc_direction='forward')).split('@@@')[1]
         self.assertEqual(second.count('RPATH_MAX_CYCLES'), 1)
         self.assertEqual(second.count('RPATH_DIRECTION'), 1)
+        self.assertEqual(second.count('RPATH_COORDS'), 1)
         self.assertIn('RPATH_MAX_CYCLES 30', second)
         self.assertIn('RPATH_DIRECTION 1', second)
+        self.assertIn('RPATH_COORDS 1', second)
 
     def test_an_irc_job_needs_a_direction(self):
         """Test that an IRC job without a direction, or with another one, is not written"""
