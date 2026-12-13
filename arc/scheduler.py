@@ -2410,8 +2410,13 @@ class Scheduler(object):
         """
         Whether the sp energy of a species is parsed from its optimization output, so that no sp job is needed.
 
-        This holds when the sp level equals the optimization level, the method is not composite, the species
-        is not an xtb TS, and the optimization geometry path is known.
+        This holds when the method is not composite, the optimization geometry path is known, ``level`` equals
+        ``self.opt_level``, the level the species' sp job runs at equals the level its optimization runs at, and
+        that level's software resolves to an ESS other than Molpro and, for a TS, other than xtb. The levels the
+        jobs run at are the ones ``get_job_level`` returns, so an adaptive level replaces ``level`` and
+        ``self.opt_level`` where one applies. The software is the one ``Level.deduce_software`` sets on a copy of
+        the sp level for the sp job type, which is the software ``run_job`` runs the sp job in. A level whose
+        software does not resolve does not reuse the optimization output.
 
         Args:
             label (str): The species label.
@@ -2421,10 +2426,17 @@ class Scheduler(object):
             bool: ``True`` if the optimization output serves as the sp output.
         """
         level = level or self.sp_level
-        return bool(level == self.opt_level and not self.composite_method
-                    and not (level.software == 'xtb' and self.species_dict[label].is_ts)
-                    and 'paths' in self.output[label] and 'geo' in self.output[label]['paths']
-                    and self.output[label]['paths']['geo'])
+        if self.composite_method or level != self.opt_level:
+            return False
+        sp_level = self.get_job_level(label=label, level_of_theory=level, job_type='sp')
+        opt_level = self.get_job_level(label=label, level_of_theory=self.opt_level, job_type='opt')
+        if sp_level is None or sp_level != opt_level or not self.output[label].get('paths', dict()).get('geo'):
+            return False
+        sp_run_level = Level(repr=sp_level)
+        sp_run_level.deduce_software(job_type='sp')
+        if sp_run_level.software is None or sp_run_level.software == 'molpro':
+            return False
+        return not (sp_run_level.software == 'xtb' and self.species_dict[label].is_ts)
 
     def run_sp_job(self,
                    label: str,

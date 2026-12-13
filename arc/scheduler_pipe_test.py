@@ -1314,6 +1314,8 @@ class TestFlushPendingPipeSp(unittest.TestCase):
     def setUp(self):
         self.tmpdir = tempfile.mkdtemp(prefix='pipe_flush_sp_')
         self.sched = _make_scheduler(self.tmpdir)
+        for label in ('spc_A', 'spc_B'):
+            self.sched.species_dict[label] = ARCSpecies(label=label, smiles='O')
 
     def tearDown(self):
         shutil.rmtree(self.tmpdir, ignore_errors=True)
