@@ -1649,6 +1649,28 @@ H      -1.67091600   -1.35164600   -0.93286400"""
         self.assertIsNone(hnno.external_symmetry)
         self.assertEqual(hnno.statmech_derived, {'optical_isomers'})
 
+    def test_as_dict_keeps_isotopes(self):
+        """Test that isotope labels survive as_dict() and from_dict(), as used for restarts and copies."""
+        xyz = {'symbols': ('C', 'O', 'H', 'H', 'H', 'H'),
+               'isotopes': (13, 16, 2, 1, 1, 1),
+               'coords': ((-0.3906, 0.0, 0.0), (0.9928, 0.0, 0.0), (1.3089, 0.0, 0.9045),
+                          (-0.7531, 1.0275, 0.0), (-0.7531, -0.5138, 0.8899), (-0.7531, -0.5138, -0.8899))}
+        spc = ARCSpecies(label='labeled_methanol', smiles='CO', xyz=xyz)
+        spc.final_xyz = xyz
+        spc.conformers, spc.conformer_energies = [xyz], [0.0]
+        for rebuilt in (ARCSpecies(species_dict=spc.as_dict()), spc.copy()):
+            self.assertEqual(rebuilt.get_xyz()['isotopes'], xyz['isotopes'])
+            self.assertEqual(rebuilt.final_xyz['isotopes'], xyz['isotopes'])
+            self.assertEqual(rebuilt.conformers[0]['isotopes'], xyz['isotopes'])
+        unlabeled = ARCSpecies(label='methanol', smiles='CO', xyz=dict(xyz, isotopes=(12, 16, 1, 1, 1, 1)))
+        self.assertNotIn('Iso', unlabeled.as_dict()['conformers'][0])
+
+        tsg = TSGuess(method='user guess', xyz=xyz)
+        tsg.opt_xyz = xyz
+        rebuilt_tsg = TSGuess(ts_dict=tsg.as_dict())
+        self.assertEqual(rebuilt_tsg.initial_xyz['isotopes'], xyz['isotopes'])
+        self.assertEqual(rebuilt_tsg.opt_xyz['isotopes'], xyz['isotopes'])
+
     def test_copy(self):
         """Test the copy() method."""
         spc_copy = self.spc6.copy()

@@ -884,9 +884,9 @@ class ARCSpecies(object):
         if self.mol_list is not None and len(self.mol_list) > 1:
             species_dict['mol_list'] = [m.copy(deep=True).to_smiles() for m in self.mol_list]
         if self.initial_xyz is not None:
-            species_dict['initial_xyz'] = xyz_to_str(self.initial_xyz)
+            species_dict['initial_xyz'] = xyz_to_str(self.initial_xyz, isotope_format='gaussian')
         if self.final_xyz is not None:
-            species_dict['final_xyz'] = xyz_to_str(self.final_xyz)
+            species_dict['final_xyz'] = xyz_to_str(self.final_xyz, isotope_format='gaussian')
         if self.zmat is not None:
             species_dict['zmat'] = self.zmat
         if self.checkfile is not None:
@@ -896,16 +896,17 @@ class ARCSpecies(object):
         if self.most_stable_conformer is not None:
             species_dict['most_stable_conformer'] = self.most_stable_conformer
         if self.cheap_conformer is not None:
-            species_dict['cheap_conformer'] = xyz_to_str(self.cheap_conformer)
+            species_dict['cheap_conformer'] = xyz_to_str(self.cheap_conformer, isotope_format='gaussian')
         if self.recent_md_conformer is not None:
-            species_dict['recent_md_conformer'] = xyz_to_str(self.recent_md_conformer)
+            species_dict['recent_md_conformer'] = xyz_to_str(self.recent_md_conformer, isotope_format='gaussian')
         if self._radius is not None:
             species_dict['radius'] = self._radius
         if self.conformers:
-            species_dict['conformers'] = [xyz_to_str(conf) for conf in self.conformers]
+            species_dict['conformers'] = [xyz_to_str(conf, isotope_format='gaussian') for conf in self.conformers]
             species_dict['conformer_energies'] = self.conformer_energies
         if self.conformers_before_opt is not None:
-            species_dict['conformers_before_opt'] = [xyz_to_str(conf) for conf in self.conformers_before_opt]
+            species_dict['conformers_before_opt'] = [xyz_to_str(conf, isotope_format='gaussian')
+                                                     for conf in self.conformers_before_opt]
         if self.bdes is not None:
             species_dict['bdes'] = self.bdes
         if self.preserve_param_in_scan is not None:
@@ -923,7 +924,8 @@ class ARCSpecies(object):
                                 if result_key == 'energy':
                                     rotors_dict[index][key][dihedrals][result_key] = str(result_val)
                                 elif result_key == 'xyz':
-                                    rotors_dict[index][key][dihedrals][result_key] = xyz_to_str(result_val) \
+                                    rotors_dict[index][key][dihedrals][result_key] = \
+                                        xyz_to_str(result_val, isotope_format='gaussian') \
                                         if isinstance(result_val, dict) else result_val
                                 else:
                                     rotors_dict[index][key][dihedrals][result_key] = result_val
@@ -2750,9 +2752,9 @@ class TSGuess(object):
         if self.successful_normal_mode is not None:
             ts_dict['successful_normal_mode'] = self.successful_normal_mode
         if self.initial_xyz or for_report:
-            ts_dict['initial_xyz'] = xyz_to_str(self.initial_xyz)
+            ts_dict['initial_xyz'] = xyz_to_str(self.initial_xyz, isotope_format='gaussian')
         if self.opt_xyz or for_report:
-            ts_dict['opt_xyz'] = xyz_to_str(self.opt_xyz)
+            ts_dict['opt_xyz'] = xyz_to_str(self.opt_xyz, isotope_format='gaussian')
         if not for_report:
             ts_dict['t0'] = str(self.t0.isoformat()) if isinstance(self.t0, datetime.datetime) else self.t0
             if self.cluster is not None:
