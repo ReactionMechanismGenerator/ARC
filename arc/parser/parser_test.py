@@ -1719,6 +1719,51 @@ H      -1.69381305    0.40788834    0.90078104"""
         e_elect = parser.parse_e_elect(path)
         self.assertAlmostEqual(e_elect, -111.80597342 * E_h_kJmol, delta=1e-6)
 
+    def test_parse_e_elect_molpro_basis_per_block(self):
+        """Test that each CCSD(T)-F12 block of a Molpro output file is read as F12a or F12b by its own basis"""
+        tmp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp_dir, ignore_errors=True)
+
+        with open(os.path.join(ARC_TESTING_PATH, 'sp', 'mehylamine_CCSD(T).out'), 'r') as f:
+            content = f.read()
+        second_block = content[content.index(' PROGRAM * CCSD'):]
+        second_block = second_block.replace('-95.744622041865', '-95.844622041865')
+        second_block = second_block.replace('-95.737963362222', '-95.837963362222')
+        path = os.path.join(tmp_dir, 'mehylamine_vtz_then_vqz.out')
+        with open(path, 'w') as f:
+            f.write(content + ' SETTING BASIS          =    CC-PVQZ-F12\n\n' + second_block)
+        e_elect = parser.parse_e_elect(path)
+        self.assertAlmostEqual(e_elect, -95.837963362222 * E_h_kJmol, delta=1e-6)
+
+        with open(os.path.join(ARC_TESTING_PATH, 'sp', 'ethylene_CCSD(T)-F12b_molpro.out'), 'r') as f:
+            content = f.read()
+        second_block = content[content.rindex('\n', 0, content.index('PROGRAM * CCSD')) + 1:]
+        second_block = second_block.replace('-78.476059457958', '-78.576059457958')
+        second_block = second_block.replace('-78.472682755635', '-78.572682755635')
+        path = os.path.join(tmp_dir, 'ethylene_vqz_then_vtz.out')
+        with open(path, 'w') as f:
+            f.write(content + ' SETTING BASIS          =    CC-PVTZ-F12\n\n' + second_block)
+        e_elect = parser.parse_e_elect(path)
+        self.assertAlmostEqual(e_elect, -78.576059457958 * E_h_kJmol, delta=1e-6)
+
+    def test_parse_e_elect_molpro_mrci_per_block(self):
+        """Test that a later MRCI block without a Davidson correction is preferred over an earlier one with it"""
+        tmp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp_dir, ignore_errors=True)
+
+        with open(os.path.join(ARC_TESTING_PATH, 'sp', 'hydrazine_MRCI+Q_molpro_2015.out'), 'r') as f:
+            content = f.read()
+        with open(os.path.join(ARC_TESTING_PATH, 'sp', 'hydrazine_MRCI_molpro_2015.out'), 'r') as f:
+            plain_mrci = f.read()
+        second_block = plain_mrci[plain_mrci.index(' PROGRAM * CI'):]
+        second_block = second_block.replace('-111.680482516555', '-111.780482516555')
+        second_block = second_block.replace('-111.68048252', '-111.78048252')
+        path = os.path.join(tmp_dir, 'hydrazine_davidson_then_plain.out')
+        with open(path, 'w') as f:
+            f.write(content + second_block)
+        e_elect = parser.parse_e_elect(path)
+        self.assertAlmostEqual(e_elect, -111.78048252 * E_h_kJmol, delta=1e-6)
+
     def test_parse_e_elect_molpro_optimization(self):
         """Test that the final-geometry energy of a Molpro CCSD(T)-F12 geometry optimization is parsed"""
         tmp_dir = tempfile.mkdtemp()

@@ -18,6 +18,7 @@ from arc.parser.parser import _get_lines_from_file
 
 MOLPRO_E_ELECT_METHODS = ('ccsd(t)-f12a', 'ccsd(t)-f12b', 'mrci+q', 'mrci')
 MOLPRO_CLOSING_F12_LINE = 'closing_ccsd(t)-f12'
+MOLPRO_F12B_BASES = ('vqz', 'v5z', 'v6z', 'v7z', 'v8z')
 
 
 class MolproParser(ESSAdapter, ABC):
@@ -194,10 +195,14 @@ class MolproParser(ESSAdapter, ABC):
         (see :func:`_read_molpro_block_e_elect`):
 
         - For an ``f12`` log classified ``f12a`` or ``f12b``, the energy of a block is its first CCSD(T)-F12 energy
-          line after a line containing ``F12a energy`` (``f12a``) or ``F12b energy`` (``f12b`` only).
-        - Otherwise, for an ``mrci`` log, the energy of a block is its first ``(Davidson, relaxed reference)``
-          energy, and when no block has one the energy is the first value under the last summary header naming
-          ``MRCI``, ``MULTI`` and ``HF-SCF``.
+          line after a line containing ``F12a energy`` when the basis of the block is VDZ or VTZ, or ``F12b energy``
+          when it is VQZ to V8Z. The basis of a block is the one named by the last ``SETTING BASIS`` line printed
+          before it, and when that line names neither (or there is no such line), the log's classification
+          (``F12a energy`` when ``f12a``).
+        - Otherwise, for an ``mrci`` log, a block is an MRCI block when it prints an ``MRCI STATE`` energy or a
+          ``(Davidson, relaxed reference)`` energy. The energy is the first Davidson energy of the last MRCI block;
+          when that block has none, the first value under the last summary header naming ``MRCI``, ``MULTI`` and
+          ``HF-SCF``; when there is no such header, the first Davidson energy of the last block that has one.
 
         A log with a geometry optimization, or one in which none of these energies is found, is read from its last
         line up, and the first line that yields an energy gives the energy (see :func:`_read_molpro_e_elect`); for an
@@ -228,7 +233,7 @@ class MolproParser(ESSAdapter, ABC):
             if 'basis' in line.lower():
                 if 'vtz' in line.lower() or 'vdz' in line.lower():
                     f12a = True
-                elif any(high_basis in line.lower() for high_basis in ['vqz', 'v5z', 'v6z', 'v7z', 'v8z']):
+                elif any(high_basis in line.lower() for high_basis in MOLPRO_F12B_BASES):
                     f12b = True
             if 'ccsd' in line.lower() and 'f12' in line.lower():
                 f12 = True
@@ -467,12 +472,16 @@ def _read_molpro_block_e_elect(lines: list[str],
 
     A block starts at a ``PROGRAM *`` header. For an ``f12`` log classified ``f12a`` or ``f12b``, the energy of a
     block is the value of its first line naming ``CCSD(T)-F12`` and ``energy`` whose last field is a number, after a
-    line containing ``F12a energy`` (``f12a``) or ``F12b energy`` (``f12b`` only). Its kind is ``'ccsd(t)-f12a'`` or
-    ``'ccsd(t)-f12b'`` when the line names ``CCSD(T)-F12a`` or ``CCSD(T)-F12b``, ``MOLPRO_CLOSING_F12_LINE`` when it
-    is a closing ``CCSD(T)-F12/<basis>`` line, and otherwise the variant of the section it follows. When no block of
-    such a log has an energy, or for a log that is not, an ``mrci`` log is read: the energy of a block is its first
-    ``(Davidson, relaxed reference)`` value, of kind ``'mrci+q'``, and when no block has one, the energy is the first
-    value under the last summary header naming ``MRCI``, ``MULTI`` and ``HF-SCF``, of kind ``'mrci'``.
+    line containing the section marker: ``F12a energy`` or ``F12b energy``, set by the last ``SETTING BASIS`` line
+    read (VDZ or VTZ for F12a, VQZ to V8Z for F12b) and otherwise by the log's classification (F12a when ``f12a``).
+    Its kind is ``'ccsd(t)-f12a'`` or ``'ccsd(t)-f12b'`` when the line names ``CCSD(T)-F12a`` or ``CCSD(T)-F12b``,
+    ``MOLPRO_CLOSING_F12_LINE`` when it is a closing ``CCSD(T)-F12/<basis>`` line, and otherwise the variant of the
+    marker it follows. When no block of such a log has an energy, or for a log that is not, an ``mrci`` log is read.
+    A block is an MRCI block when it has a line naming ``MRCI STATE`` and ``Energy`` or a
+    ``(Davidson, relaxed reference)`` value. The energy is the first Davidson value of the last MRCI block, of kind
+    ``'mrci+q'``; when that block has none, the first value under the last summary header naming ``MRCI``,
+    ``MULTI`` and ``HF-SCF``, of kind ``'mrci'``; when there is no such header, the first Davidson value of the last
+    block that has one, of kind ``'mrci+q'``.
 
     Args:
         lines (list[str]): The lines of the log.
@@ -487,9 +496,18 @@ def _read_molpro_block_e_elect(lines: list[str],
     """
     energy, kind = None, None
     if f12 and (f12a or f12b):
-        section_marker, section_kind = ('F12a energy', 'ccsd(t)-f12a') if f12a else ('F12b energy', 'ccsd(t)-f12b')
+        default_section = ('F12a energy', 'ccsd(t)-f12a') if f12a else ('F12b energy', 'ccsd(t)-f12b')
+        section_marker, section_kind = default_section
         in_section, block_energy_found = False, False
         for line in lines:
+            if 'SETTING BASIS' in line:
+                basis = line.lower()
+                if 'vtz' in basis or 'vdz' in basis:
+                    section_marker, section_kind = 'F12a energy', 'ccsd(t)-f12a'
+                elif any(high_basis in basis for high_basis in MOLPRO_F12B_BASES):
+                    section_marker, section_kind = 'F12b energy', 'ccsd(t)-f12b'
+                else:
+                    section_marker, section_kind = default_section
             if 'PROGRAM *' in line:
                 in_section, block_energy_found = False, False
             if section_marker in line:
@@ -507,20 +525,30 @@ def _read_molpro_block_e_elect(lines: list[str],
                     kind = section_kind
                 block_energy_found = True
     if energy is None and mrci:
-        block_energy_found = False
-        for line in lines:
+        davidson_by_block, mrci_by_block, table_energy = [None], [False], None
+        for line, next_line in zip(lines, lines[1:] + ['']):
             if 'PROGRAM *' in line:
-                block_energy_found = False
+                davidson_by_block.append(None)
+                mrci_by_block.append(False)
             tokens = line.split()
-            if not block_energy_found and '(Davidson, relaxed reference)' in line \
-                    and len(tokens) > 3 and is_str_float(tokens[3]):
-                energy, kind = float(tokens[3]), 'mrci+q'
-                block_energy_found = True
-        if energy is None:
-            for line, next_line in zip(lines, lines[1:]):
-                tokens = next_line.split()
-                if 'MRCI' in line and 'MULTI' in line and 'HF-SCF' in line and tokens and is_str_float(tokens[0]):
-                    energy, kind = float(tokens[0]), 'mrci'
+            if '(Davidson, relaxed reference)' in line and len(tokens) > 3 and is_str_float(tokens[3]):
+                mrci_by_block[-1] = True
+                if davidson_by_block[-1] is None:
+                    davidson_by_block[-1] = float(tokens[3])
+            if 'MRCI STATE' in line and 'Energy' in line:
+                mrci_by_block[-1] = True
+            next_tokens = next_line.split()
+            if 'MRCI' in line and 'MULTI' in line and 'HF-SCF' in line and next_tokens \
+                    and is_str_float(next_tokens[0]):
+                table_energy = float(next_tokens[0])
+        mrci_blocks = [index for index, is_mrci_block in enumerate(mrci_by_block) if is_mrci_block]
+        if mrci_blocks and davidson_by_block[mrci_blocks[-1]] is not None:
+            energy, kind = davidson_by_block[mrci_blocks[-1]], 'mrci+q'
+        elif table_energy is not None:
+            energy, kind = table_energy, 'mrci'
+        else:
+            energy = next((value for value in reversed(davidson_by_block) if value is not None), None)
+            kind = 'mrci+q' if energy is not None else None
     return energy, kind
 
 
