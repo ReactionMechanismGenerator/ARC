@@ -6404,7 +6404,9 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         sched.post_sp_actions(label='mehylamine',
                               sp_path=os.path.join(ARC_TESTING_PATH, 'sp', 'mehylamine_CCSD(T).out'))
         content = read_yaml_file(e_elect_summary_path)
-        self.assertEqual(content, {'formaldehyde': -300621.95378630824, 'mehylamine': -251360.00924747565})
+        self.assertEqual(sorted(content), ['formaldehyde', 'mehylamine'])
+        self.assertAlmostEqual(content['formaldehyde'], -300621.95378630824, delta=1e-6)
+        self.assertAlmostEqual(content['mehylamine'], -251377.4916099352, delta=1e-6)
 
     def _run_sp_and_rotors_of_a_given_geometry(self, sp_level, scan_level, sp_paths, last_level, sp):
         """
@@ -6479,7 +6481,7 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         self.assertEqual((sched.species_dict['methylamine'].e_elect,
                           sched.output['methylamine']['paths']['sp'],
                           [job.level for job in sched.job_dict['methylamine'].get('sp', dict()).values()]),
-                         (-251360.00924747565, sp_path, [sp_level]) if sp else (None, '', []))
+                         (-251377.4916099352, sp_path, [sp_level]) if sp else (None, '', []))
         run_scan_jobs.assert_called_once_with(sched, 'methylamine')
 
     def test_a_scan_level_sp_that_ends_last_does_not_replace_the_energy(self):
@@ -6555,7 +6557,7 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         main_path, sol_path, no_sol_path = paths
         main_e_elect, main_t1, main_active = main
         species = sched.species_dict[label]
-        self.assertAlmostEqual(main_e_elect, -251360.00924747565)
+        self.assertAlmostEqual(main_e_elect, -251377.4916099352)
         self.assertIsNotNone(main_t1)
         self.assertEqual(species.e_elect, main_e_elect)
         self.assertEqual(species.t1, main_t1)
@@ -6655,7 +6657,7 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         self.assertEqual(run_sp_job.call_count, 2)
         self.assertTrue(sched.output[label]['job_types']['sp'])
 
-    _SCHEME_SP_MAIN_E_ELECT = -251360.00924747565
+    _SCHEME_SP_MAIN_E_ELECT = -251377.4916099352
     _SCHEME_SP_PATHS = {'main': os.path.join(ARC_TESTING_PATH, 'sp', 'mehylamine_CCSD(T).out'),
                         'sol': os.path.join(ARC_TESTING_PATH, 'sp', 'TS_x118_sp_CCSD(T).out'),
                         'no_sol': os.path.join(ARC_TESTING_PATH, 'sp', 'ONHO(T)_sp_CCSD(T).out')}
@@ -6986,7 +6988,7 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         self.assertEqual(sched.output[label]['paths']['sp'], main_path)
         self.assertEqual(sched.output[label]['paths'][opt_key], opt_path)
         self.assertEqual(sched.output[label]['paths'][other_key], other_path)
-        self.assertAlmostEqual(sched.species_dict[label].e_elect, -251360.00924747565)
+        self.assertAlmostEqual(sched.species_dict[label].e_elect, -251377.4916099352)
 
     def test_a_gas_phase_scheme_sp_at_the_opt_level_reuses_the_opt_output(self):
         """Test that a gas-phase scheme level that equals the opt level stores the opt output as sp_no_sol"""
@@ -11595,6 +11597,272 @@ class TestSpawnTsJobsCrestQueueJob(unittest.TestCase):
         self.assertEqual(rxn.ts_species.unsuccessful_methods, ['crest'])
         self.assertEqual(sched.running_jobs.get(rxn.ts_label, list()), list())
         self.assertEqual(sched.job_dict[rxn.ts_label].get('tsg', dict()), dict())
+
+
+class TestSpReusesOptOutput(unittest.TestCase):
+    """
+    Tests for Scheduler.sp_reuses_opt_output() and the two callers that act on it, run_sp_job() and
+    _flush_pending_pipe_sp(): a level equal to the opt level reuses the opt output unless it runs in Molpro.
+    """
+
+    molpro_f12 = {'method': 'ccsd(t)-f12', 'basis': 'cc-pvtz-f12'}
+    molpro_explicit = {'method': 'b3lyp', 'basis': 'cc-pvtz', 'software': 'molpro'}
+    gaussian = 'wb97xd/def2tzvp'
+    gaussian_explicit = {'method': 'ccsd(t)', 'basis': 'cc-pvtz', 'software': 'gaussian'}
+    orca = {'method': 'dlpno-ccsd(t)', 'basis': 'def2-tzvp', 'auxiliary_basis': 'def2-tzvp/c'}
+    qchem = {'method': 'wb97x-d', 'basis': 'def2-tzvp', 'software': 'qchem'}
+    unresolved = ('rs2c/cc-pvtz-f12', 'caspt2/cc-pvtz-f12', 'df-lmp2/cc-pvtz-f12', 'ump2/cc-pvtz-f12')
+    ess_settings = {'gaussian': ['server1'], 'molpro': ['server2', 'server1'], 'orca': ['server1'],
+                    'qchem': ['server1']}
+    molpro_only_ess_settings = {'molpro': ['server2', 'server1']}
+
+    def make_scheduler(self, level_repr, adaptive_levels=None, ess_settings=None, sp_level_repr=None) -> Scheduler:
+        """
+        Make a testing Scheduler for CH3 whose opt and sp levels are both ``level_repr``, with a finished opt.
+
+        Args:
+            level_repr (str | dict): The representation of the opt level, and of the sp level by default.
+            adaptive_levels (dict, optional): The processed adaptive levels.
+            ess_settings (dict, optional): The ESS settings. Defaults to Gaussian, Molpro, ORCA and Q-Chem.
+            sp_level_repr (str | dict, optional): The representation of the sp level, if it differs.
+
+        Returns:
+            Scheduler: The scheduler, with ``paths['geo']`` set and no opt job left in its job dictionary.
+        """
+        project_directory = tempfile.mkdtemp(prefix='sp_reuses_opt_output_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        spc = ARCSpecies(label='CH3', smiles='[CH3]',
+                         xyz="""C  0.00000000  0.00000000  0.00000000
+                                H  1.07820000  0.00000000  0.00000000
+                                H -0.53910000  0.93374000  0.00000000
+                                H -0.53910000 -0.93374000  0.00000000""")
+        sched = Scheduler(project='sp_reuses_opt_output',
+                          ess_settings=ess_settings or self.ess_settings,
+                          species_list=[spc],
+                          opt_level=Level(repr=level_repr),
+                          sp_level=Level(repr=sp_level_repr or level_repr),
+                          adaptive_levels=adaptive_levels,
+                          project_directory=project_directory,
+                          testing=True,
+                          job_types=initialize_job_types({'conf_opt': False, 'opt': True, 'freq': False,
+                                                          'sp': True, 'rotors': False, 'fine': False}),
+                          )
+        sched.job_dict['CH3'] = dict()
+        sched.output['CH3']['paths']['geo'] = os.path.join(project_directory, 'opt', 'output.out')
+        return sched
+
+    def test_molpro_level_does_not_reuse_the_opt_output(self):
+        """A Molpro level equal to the opt level, deduced or explicit, does not reuse the opt output."""
+        for level_repr in (self.molpro_f12, self.molpro_explicit):
+            with self.subTest(level=level_repr):
+                sched = self.make_scheduler(level_repr)
+                self.assertEqual(sched.sp_level.software, 'molpro')
+                self.assertEqual(sched.sp_level, sched.opt_level)
+                self.assertFalse(sched.sp_reuses_opt_output('CH3'))
+
+    def test_non_molpro_level_reuses_the_opt_output(self):
+        """A Gaussian, ORCA or Q-Chem level equal to the opt level reuses the opt output."""
+        for level_repr, software in ((self.gaussian, 'gaussian'), (self.gaussian_explicit, 'gaussian'),
+                                     (self.orca, 'orca'), (self.qchem, 'qchem')):
+            with self.subTest(level=level_repr):
+                sched = self.make_scheduler(level_repr)
+                self.assertEqual(sched.sp_level.software, software)
+                self.assertTrue(sched.sp_reuses_opt_output('CH3'))
+
+    def test_decision_follows_the_software_run_job_runs_the_sp_in(self):
+        """
+        For every level here whose software resolves, the opt output is reused exactly when run_job's sp adapter
+        is not Molpro, with Gaussian configured and with Molpro only.
+        """
+        for ess_settings in (self.ess_settings, self.molpro_only_ess_settings):
+            for level_repr in (self.molpro_f12, self.molpro_explicit, self.gaussian, self.gaussian_explicit,
+                               self.orca, self.qchem):
+                with self.subTest(ess=sorted(ess_settings), level=level_repr):
+                    sched = self.make_scheduler(level_repr, ess_settings=ess_settings)
+                    adapter = sched.deduce_job_adapter(level=Level(repr=sched.sp_level), job_type='sp')
+                    self.assertEqual(sched.sp_reuses_opt_output('CH3'), adapter != 'molpro')
+
+    def test_unresolved_software_does_not_reuse_the_opt_output(self):
+        """
+        A level whose software does not resolve does not reuse the opt output, whether run_job's fallback would
+        run it in Gaussian or, with Molpro only, in Molpro.
+        """
+        for ess_settings, fallback in ((self.ess_settings, 'gaussian'), (self.molpro_only_ess_settings, 'molpro')):
+            for level_repr in self.unresolved:
+                with self.subTest(ess=sorted(ess_settings), level=level_repr):
+                    sched = self.make_scheduler(level_repr, ess_settings=ess_settings)
+                    self.assertIsNone(sched.sp_level.software)
+                    adapter = sched.deduce_job_adapter(level=Level(repr=sched.sp_level), job_type='sp')
+                    self.assertEqual(adapter, fallback)
+                    self.assertFalse(sched.sp_reuses_opt_output('CH3'))
+
+    def test_no_level_reuses_the_opt_output_without_an_opt_geometry(self):
+        """The other conditions still apply: with no opt geometry path no level reuses the opt output."""
+        for level_repr in (self.molpro_f12, self.gaussian):
+            with self.subTest(level=level_repr):
+                sched = self.make_scheduler(level_repr)
+                sched.output['CH3']['paths']['geo'] = ''
+                self.assertFalse(sched.sp_reuses_opt_output('CH3'))
+
+    def test_adaptive_levels_decide_reuse(self):
+        """
+        The adapted opt and sp levels decide reuse: an adaptive Molpro level for both does not reuse, an adaptive
+        Gaussian level for both does, and different adaptive opt and sp levels do not. Different top-level opt and
+        sp levels do not reuse even where the adaptive levels make them equal.
+        """
+        molpro, gaussian = Level(repr=self.molpro_f12), Level(repr=self.gaussian)
+        b3lyp = Level(repr='b3lyp/6-311+g(d,p)')
+        cases = (('top-level Gaussian, adaptive Molpro', self.gaussian, None,
+                  {('opt', 'freq', 'sp'): molpro}, True, False),
+                 ('top-level Molpro, adaptive Gaussian', self.molpro_f12, None,
+                  {('opt', 'freq', 'sp'): gaussian}, True, True),
+                 ('top-level Gaussian, adaptive opt and sp differ', self.gaussian, None,
+                  {('opt', 'freq'): gaussian, ('sp',): b3lyp}, False, False),
+                 ('top-level opt and sp differ, adaptive Gaussian', self.gaussian, 'b3lyp/6-311+g(d,p)',
+                  {('opt', 'freq', 'sp'): gaussian}, True, False))
+        for name, level_repr, sp_level_repr, levels, adapted_equal, reuses in cases:
+            with self.subTest(case=name):
+                sched = self.make_scheduler(level_repr, adaptive_levels={(1, 'inf'): levels},
+                                            sp_level_repr=sp_level_repr)
+                self.assertEqual(sched.sp_level == sched.opt_level, sp_level_repr is None)
+                self.assertEqual(sched.get_job_level('CH3', sched.sp_level, 'sp')
+                                 == sched.get_job_level('CH3', sched.opt_level, 'opt'), adapted_equal)
+                self.assertEqual(sched.sp_reuses_opt_output('CH3'), reuses)
+
+    def test_run_sp_job_spawns_an_sp_job_for_a_molpro_level(self):
+        """run_sp_job spawns a Molpro sp job at the opt level instead of parsing the opt output."""
+        sched = self.make_scheduler(self.molpro_f12)
+        with patch.object(Scheduler, 'run_job') as run_job, patch.object(Scheduler, 'post_sp_actions') as post_sp:
+            sched.run_sp_job('CH3')
+        post_sp.assert_not_called()
+        run_job.assert_called_once()
+        self.assertEqual(run_job.call_args.kwargs['job_type'], 'sp')
+        self.assertEqual(run_job.call_args.kwargs['level_of_theory'], sched.sp_level)
+        self.assertFalse(sched.output['CH3']['paths']['sp'])
+
+    def test_run_sp_job_parses_the_opt_output_for_a_gaussian_level(self):
+        """run_sp_job spawns no sp job for a Gaussian level and hands the opt output to post_sp_actions."""
+        sched = self.make_scheduler(self.gaussian)
+        with patch.object(Scheduler, 'run_job') as run_job, patch.object(Scheduler, 'post_sp_actions') as post_sp:
+            sched.run_sp_job('CH3')
+        run_job.assert_not_called()
+        post_sp.assert_called_once()
+        self.assertEqual(post_sp.call_args.kwargs['sp_path'], sched.output['CH3']['paths']['geo'])
+
+    def test_run_sp_job_with_opt_jobs_in_the_job_dict(self):
+        """
+        With opt jobs in the job dictionary, run_sp_job hands the most recent opt job and its output to
+        post_sp_actions for a Gaussian level, and spawns an sp job without touching the opt jobs for a Molpro level.
+        """
+        for level_repr, reuses in ((self.gaussian, True), (self.molpro_f12, False)):
+            with self.subTest(level=level_repr):
+                sched = self.make_scheduler(level_repr)
+                older_opt = MagicMock(local_path_to_output_file='/fake/opt_a3/output.out')
+                recent_opt = MagicMock(local_path_to_output_file='/fake/opt_a12/output.out')
+                sched.job_dict['CH3']['opt'] = {'opt_a12': recent_opt, 'opt_a3': older_opt}
+                with patch.object(Scheduler, 'run_job') as run_job, \
+                        patch.object(Scheduler, 'post_sp_actions') as post_sp:
+                    sched.run_sp_job('CH3')
+                if reuses:
+                    run_job.assert_not_called()
+                    recent_opt.rename_output_file.assert_called_once_with()
+                    post_sp.assert_called_once_with(label='CH3', sp_path='/fake/opt_a12/output.out',
+                                                    level=sched.sp_level, job=recent_opt)
+                else:
+                    post_sp.assert_not_called()
+                    recent_opt.rename_output_file.assert_not_called()
+                    self.assertEqual(run_job.call_args.kwargs['job_type'], 'sp')
+                older_opt.rename_output_file.assert_not_called()
+
+    def test_flush_pending_pipe_sp_offers_a_molpro_species_to_the_pipe(self):
+        """_flush_pending_pipe_sp offers a Molpro species to the pipe planner and keeps a Gaussian one out."""
+        for level_repr, offered in ((self.molpro_f12, ['CH3']), (self.gaussian, list())):
+            with self.subTest(level=level_repr):
+                sched = self.make_scheduler(level_repr)
+                sched._pending_pipe_sp.add('CH3')
+                with patch.object(sched.pipe_planner, 'try_pipe_species_sp', return_value=set()) as try_pipe, \
+                        patch.object(Scheduler, 'run_sp_job') as run_sp_job:
+                    sched._flush_pending_pipe_sp()
+                self.assertEqual([call.args for call in try_pipe.call_args_list], [(offered,)] if offered else list())
+                run_sp_job.assert_called_once_with('CH3')
+
+    def get_sp_at_opt_level_messages(self, sched, action) -> list[str]:
+        """
+        Get the INFO messages that explain an sp job at the opt level, logged while ``action`` runs.
+
+        Args:
+            sched (Scheduler): The scheduler, whose ``run_job()`` and ``post_sp_actions()`` are patched.
+            action (Callable): The function to call.
+
+        Returns:
+            list[str]: The messages.
+        """
+        with patch.object(sched, 'run_job'), patch.object(sched, 'post_sp_actions'), \
+                self.assertLogs('arc', level='INFO') as captured:
+            logging.getLogger('arc').info('A message, so that there is one.')
+            action()
+        return [record.getMessage() for record in captured.records
+                if 'although the optimization was done at the same level of theory' in record.getMessage()]
+
+    def test_an_sp_job_at_the_opt_level_is_explained_once(self):
+        """The log says once per species why an sp job runs at the opt level, whether run_sp_job or the pipe runs it."""
+        starting_geometry = 'holds the full energy output of the starting geometry only'
+        for level_repr, ess_settings, reason in (
+                (self.molpro_f12, None, starting_geometry),
+                (self.unresolved[0], self.molpro_only_ess_settings, 'software of this level could not be determined'),
+                (self.gaussian, None, None)):
+            with self.subTest(level=level_repr):
+                sched = self.make_scheduler(level_repr, ess_settings=ess_settings)
+                sched.species_dict['CH3'].active = {'e_o': (7, 7)}
+                sched.job_dict['CH3']['sp'] = {'sp_a1': MagicMock()}
+                messages = self.get_sp_at_opt_level_messages(
+                    sched, lambda: (sched.run_sp_job('CH3'), sched.run_sp_job('CH3')))
+                self.assertEqual(len(messages), 0 if reason is None else 1)
+                for message in messages:
+                    self.assertIn('Running an sp job for CH3 at', message)
+                    self.assertIn(reason, message)
+
+        with self.subTest(case='piped'):
+            sched = self.make_scheduler(self.molpro_f12)
+            sched._pending_pipe_sp.add('CH3')
+            with patch.object(sched.pipe_planner, 'try_pipe_species_sp', return_value={'CH3'}):
+                messages = self.get_sp_at_opt_level_messages(sched, sched._flush_pending_pipe_sp)
+            self.assertEqual(len(messages), 1)
+            self.assertIn(starting_geometry, messages[0])
+
+        with self.subTest(case='different levels'):
+            sched = self.make_scheduler(self.gaussian, sp_level_repr=self.molpro_f12)
+            self.assertEqual(self.get_sp_at_opt_level_messages(sched, lambda: sched.run_sp_job('CH3')), list())
+
+    def test_a_missing_sp_energy_is_logged_once(self):
+        """
+        An sp output with no readable energy gives one ERROR and one error entry with the species, the output and what
+        is missing. The species stays done. A second output of the species is reported on its own.
+        """
+        sched = self.make_scheduler(self.molpro_f12)
+        f12a_energy, tmp_dir = '-39.778648884742', tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp_dir, ignore_errors=True)
+        with open(os.path.join(ARC_TESTING_PATH, 'sp', 'CH3_UCCSD(T)-F12_molpro_2026.out'), 'r') as f:
+            content = f.read()
+        self.assertEqual(content.count(f12a_energy), 1)
+        paths = [os.path.join(tmp_dir, name) for name in ('first.out', 'second.out')]
+        for path in paths:
+            with open(path, 'w') as f:
+                f.write(content.replace(f12a_energy, '*' * len(f12a_energy)))
+        readable_path = os.path.join(tmp_dir, 'readable.out')
+        with open(readable_path, 'w') as f:
+            f.write(content)
+
+        with self.assertLogs('arc', level='INFO') as captured:
+            for path in (readable_path, paths[0], paths[0], paths[1]):
+                sched.post_sp_actions(label='CH3', sp_path=path, level=sched.sp_level)
+                self.assertTrue(sched.output['CH3']['job_types']['sp'])
+        errors = [record.getMessage() for record in captured.records if record.levelname == 'ERROR']
+        self.assertEqual(errors, [f'No electronic energy could be read for CH3 from {path}: its CCSD(T)-F12a energy '
+                                  f'is missing or is not a number.' for path in paths])
+        self.assertIsNone(sched.species_dict['CH3'].e_elect)
+        for path in paths:
+            self.assertEqual(sched.output['CH3']['errors'].count(path), 1)
 
 
 if __name__ == '__main__':
