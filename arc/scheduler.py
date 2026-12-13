@@ -22,6 +22,8 @@ import arc.parser.parser as parser
 from arc import plotter
 from arc.checks.common import (IRC_JOB_FAILED_WARNING, get_conformer_job_name, get_i_from_job_name, is_conformer_job,
                                record_ts_check_warning, sum_time_delta)
+from arc.checks.freq import (FREQ_ONLY_LINEARIZATION_TOLERANCE, LinearModeShortfall, get_linear_mode_count_mismatch,
+                             is_same_linear_geometry)
 from arc.checks.ts import check_imaginary_frequencies, check_ts, check_irc_species_and_rxn
 from arc.common import (extremum_list,
                         get_angle_in_180_range,
@@ -73,6 +75,7 @@ from arc.species.species import (ARCSpecies,
                                  TSGuess)
 from arc.species.converter import (check_isomorphism,
                                    compare_confs,
+                                   str_to_xyz,
                                    xyz_to_coords_list,
                                    xyz_to_dmat,
                                    xyz_to_str,
@@ -121,6 +124,8 @@ LOWEST_MAJOR_TS_FREQ, HIGHEST_MAJOR_TS_FREQ, default_job_settings, \
     settings['rotor_scan_resolution'], settings['servers']
 
 WRONG_FREQ_MESSAGE = 'wrong number of negative frequencies; '
+LINEAR_MODE_COUNT_MESSAGE = 'wrong number of vibrational frequencies for a linear species; '
+LINEARIZED_GEOMETRY_NOTE = 'Geometry projected onto a line to recover the 3N-5 vibrational modes of a linear species; '
 
 CONFORMER_ISOMORPHISM_TRSH_NOTE = 'Troubleshooting conformer isomorphism at {level}; '
 CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED = 'Error: No conformer was found to be isomorphic with the 2D graph representation!; '
@@ -4162,6 +4167,8 @@ class Scheduler(object):
                         self.output[label]['isomorphism'] += 'composite did not pass isomorphism check; '
                     success &= is_isomorphic
                 return success
+            elif self.troubleshoot_linear_mode_count(label=label, job=job, vibfreqs=frequencies):
+                return False
             elif not self.species_dict[label].is_ts and self.trsh_ess_jobs:
                 self.troubleshoot_negative_freq(label=label, job=job)
         if job.job_status[1]['status'] != 'done' or (not freq_ok and not self.species_dict[label].is_ts):
@@ -4333,7 +4340,8 @@ class Scheduler(object):
                        ):
         """
         Check that a freq job converged successfully. Also checks (QA) that no imaginary frequencies were assigned for
-        stable species, and that exactly one imaginary frequency was assigned for a TS.
+        stable species, and that exactly one imaginary frequency was assigned for a TS. A stable species whose
+        frequencies fall short of the 3N-5 of a linear molecule is troubleshot by ``troubleshoot_linear_mode_count``.
 
         The SCF reference this job declared is recorded only if its geometry survives the check. A
         TS whose normal mode displacement fails is switched to a different guess inside
@@ -4355,6 +4363,8 @@ class Scheduler(object):
             if freq_ok and not switched_ts:
                 self.record_scf_reference(label=label, job=job)
             if not freq_ok:
+                if self.troubleshoot_linear_mode_count(label=label, job=job, vibfreqs=vibfreqs):
+                    return
                 if not self.species_dict[label].is_ts and self.trsh_ess_jobs:
                     # Only trsh neg freq here for non TS species, trsh TS species is done in check_negative_freq().
                     self.troubleshoot_negative_freq(label=label, job=job)
@@ -4425,8 +4435,9 @@ class Scheduler(object):
                             f'Searching for a better TS conformer...')
                 self.switch_ts(label)
                 switch_ts = True
-        if WRONG_FREQ_MESSAGE in self.output[label]['warnings']:
-            self.output[label]['warnings'] = ''.join(self.output[label]['warnings'].split(WRONG_FREQ_MESSAGE))
+        for message in [WRONG_FREQ_MESSAGE, LINEAR_MODE_COUNT_MESSAGE]:
+            if message in self.output[label]['warnings']:
+                self.output[label]['warnings'] = ''.join(self.output[label]['warnings'].split(message))
         if not switch_ts and species_has_sp(self.output[label], self.species_dict[label].yml_path):
             self.check_rxn_e0_by_spc(label)
         return True, switch_ts
@@ -4438,6 +4449,8 @@ class Scheduler(object):
                             ) -> tuple[bool, bool]:
         """
         A helper function for determining the number of negative frequencies. Also logs appropriate errors.
+        A species that is not a TS must not have fewer vibrational frequencies than the 3N-5 of a linear molecule
+        where its geometry makes it linear (see ``get_linear_mode_shortfall``).
 
         Args:
             label (str): The species label.
@@ -4445,7 +4458,8 @@ class Scheduler(object):
             vibfreqs (list | np.ndarray | None): The vibrational frequencies, or ``None`` if they could not be parsed.
 
         Returns:
-            tuple[bool, bool]: Whether the number of negative frequencies is as expected,
+            tuple[bool, bool]: Whether the number of negative frequencies (and of a linear species' frequencies)
+                               is as expected,
                                and whether a different TS guess was selected as a result.
         """
         if vibfreqs is None:
@@ -4469,6 +4483,14 @@ class Scheduler(object):
                                                       f'({neg_freqs}); '
                 return False, False
             else:
+                shortfall = self.get_linear_mode_shortfall(label=label, vibfreqs=vibfreqs, level=job.level)
+                if shortfall is not None:
+                    logger.error(f'Species {label} is linear and should have {shortfall.expected} (3N-5) vibrational '
+                                 f'frequencies, but its freq job gave {shortfall.found}. '
+                                 f'Treating the freq job as unsuccessful.')
+                    if LINEAR_MODE_COUNT_MESSAGE not in self.output[label]['warnings']:
+                        self.output[label]['warnings'] += LINEAR_MODE_COUNT_MESSAGE
+                    return False, False
                 self.output[label]['job_types']['freq'] = True
                 self.output[label]['paths']['freq'] = job.local_path_to_output_file
                 if not self.testing:
@@ -5462,6 +5484,161 @@ class Scheduler(object):
                              job_type='conf_opt',
                              conformer=i,
                              )
+
+    def can_reoptimize_linearized_geometry(self) -> bool:
+        """
+        Check whether a linearized geometry can be re-optimized: optimization is among the job types and there is an
+        optimization level (a composite method has none).
+
+        Returns:
+            bool: Whether a linearized geometry can be re-optimized.
+        """
+        return bool(self.job_types.get('opt')) and self.opt_level is not None
+
+    def get_linear_mode_shortfall(self,
+                                  label: str,
+                                  vibfreqs: list | np.ndarray | None,
+                                  level: Level | None = None,
+                                  ) -> LinearModeShortfall | None:
+        """
+        Check whether the frequencies of a species, computed at its current geometry, fall short of the 3N-5 of a
+        linear molecule (see ``get_linear_mode_count_mismatch``).
+
+        A shortfall that only the molecular graph makes linear (a geometry farther than
+        ``LINEAR_GEOMETRY_TOLERANCE`` from a line) is accepted as bent, with a warning, if a linearized geometry of
+        the species was already re-optimized after a freq job at ``level`` (a record with the ``'opt'`` remedy),
+        or if a linearized geometry cannot be re-optimized (``can_reoptimize_linearized_geometry``).
+
+        Args:
+            label (str): The species label.
+            vibfreqs (list | np.ndarray | None): The vibrational frequencies.
+            level (Level, optional): The level of the frequency job.
+
+        Returns:
+            LinearModeShortfall | None: The shortfall, ``None`` if there is none or it is accepted as bent.
+        """
+        species = self.species_dict[label]
+        shortfall = get_linear_mode_count_mismatch(species=species,
+                                                   xyz=species.get_xyz(generate=False),
+                                                   vibfreqs=vibfreqs)
+        if shortfall is None or not shortfall.graph_only:
+            return shortfall
+        records = self.output[label].get('linearized_geometries') or list()
+        if any(record.get('remedy') == 'opt' and record['level'] == str(level) for record in records):
+            logger.warning(f'The molecular graph of {label} is linear and its geometry is '
+                           f'{shortfall.max_distance:.3f} Angstrom from a line, after a linearized geometry of '
+                           f'{label} was re-optimized. Accepting its {shortfall.found} vibrational frequencies '
+                           f'(3N-6) for a bent geometry.')
+            return None
+        if not self.can_reoptimize_linearized_geometry():
+            logger.warning(f'The molecular graph of {label} is linear and its geometry is '
+                           f'{shortfall.max_distance:.3f} Angstrom from a line, but a linearized geometry cannot be '
+                           f're-optimized in this run. Accepting its {shortfall.found} vibrational frequencies '
+                           f'(3N-6) for a bent geometry.')
+            return None
+        return shortfall
+
+    def troubleshoot_linear_mode_count(self,
+                                       label: str,
+                                       job: JobAdapter,
+                                       vibfreqs: list | np.ndarray | None,
+                                       ) -> bool:
+        """
+        Troubleshoot a freq job (or an optfreq or a composite job) of a species whose frequencies fall short of the
+        3N-5 of a linear molecule (see ``get_linear_mode_shortfall``), typically the 3N-6 of an ESS that treated a
+        geometry a few thousandths of a degree from linear as bent.
+
+        The geometry is projected onto the best-fit line through its atoms and becomes the species' final
+        geometry. The remedy is:
+
+        - ``'composite'`` for a composite job: it is rerun as a composite job;
+        - ``'freq'`` for a geometry within ``FREQ_ONLY_LINEARIZATION_TOLERANCE`` of a line, or within
+          ``LINEAR_GEOMETRY_TOLERANCE`` when a linearized geometry cannot be re-optimized
+          (``can_reoptimize_linearized_geometry``): it is rerun as a freq job;
+        - ``'opt'`` otherwise: it is re-optimized at the optimization level, and the post-optimization jobs follow.
+
+        A rerun keeps the level, software, memory, cores, troubleshooting keywords and orbital shifts of the job.
+        The projected geometry is recorded under ``output[label]['linearized_geometries']`` with the job name,
+        level and remedy. If the same remedy was already applied at the level of the job to the same projected
+        geometry (``is_same_linear_geometry``), an error is recorded instead and nothing is rerun. A second call
+        for a job that was already linearized does nothing.
+
+        Args:
+            label (str): The species label.
+            job (JobAdapter): The frequency (or optfreq, or composite) job object.
+            vibfreqs (list | np.ndarray | None): The vibrational frequencies parsed from the job.
+
+        Returns:
+            bool: Whether the job fell short of the frequencies of a linear molecule, in which case it was handled
+                  here and must not also be troubleshot for negative frequencies.
+        """
+        species = self.species_dict[label]
+        if species.is_ts or vibfreqs is None or not len(vibfreqs) or any(freq < 0 for freq in vibfreqs):
+            return False
+        records = self.output[label].get('linearized_geometries') or list()
+        if any(record['job'] == job.job_name for record in records):
+            return True
+        shortfall = self.get_linear_mode_shortfall(label=label, vibfreqs=vibfreqs, level=job.level)
+        if shortfall is None:
+            return False
+        level = str(job.level)
+        if job.job_type == 'composite':
+            remedy = 'composite'
+        elif shortfall.max_distance > FREQ_ONLY_LINEARIZATION_TOLERANCE and self.can_reoptimize_linearized_geometry():
+            remedy = 'opt'
+        else:
+            remedy = 'freq'
+        for record in records:
+            if record.get('remedy') == remedy and record['level'] == level \
+                    and is_same_linear_geometry(str_to_xyz(record['xyz']), shortfall.linear_xyz):
+                logger.error(f'Job {job.job_name} of {label} gave {shortfall.found} instead of {shortfall.expected} '
+                             f'(3N-5) vibrational frequencies at a geometry {shortfall.max_distance:.1e} Angstrom from '
+                             f'a line, which projects onto the geometry already linearized after job '
+                             f'{record["job"]} at {level} and given the same remedy ({remedy}):\n{record["xyz"]}\n'
+                             f'Not troubleshooting it again. {label} may be quasi-linear, or have a symmetry-broken '
+                             f'2Pi reference that gives a spurious imaginary bend at the linear geometry.')
+                error = f'Error: {shortfall.found} instead of {shortfall.expected} (3N-5) vibrational frequencies ' \
+                        f'for {label} in job {job.job_name}, at the geometry already linearized after job ' \
+                        f'{record["job"]} with the {remedy} remedy; {label} may be quasi-linear or have a ' \
+                        f'symmetry-broken 2Pi reference (a spurious imaginary bend at linear); '
+                if error not in self.output[label]['errors']:
+                    self.output[label]['errors'] += error
+                return True
+        if not self.trsh_ess_jobs:
+            logger.warning(f'Not troubleshooting the vibrational frequency count of {label} in job {job.job_name}. '
+                           f'To enable troubleshooting, set the "trsh_ess_jobs" argument to "True".')
+            return True
+        logger.info(f'Projecting the geometry of {label} onto a line (largest atom displacement '
+                    f'{shortfall.max_distance:.2e} Angstrom) and running a {remedy} job from it:\n'
+                    f'{xyz_to_str(shortfall.linear_xyz)}')
+        records.append({'job': job.job_name, 'level': level, 'remedy': remedy,
+                        'xyz': xyz_to_str(shortfall.linear_xyz)})
+        self.output[label]['linearized_geometries'] = records
+        if LINEARIZED_GEOMETRY_NOTE not in self.output[label]['info']:
+            self.output[label]['info'] += LINEARIZED_GEOMETRY_NOTE
+        species.final_xyz = shortfall.linear_xyz
+        plotter.save_geo(species=species, project_directory=self.project_directory)
+        if remedy == 'opt':
+            self.run_job(label=label,
+                         xyz=shortfall.linear_xyz,
+                         level_of_theory=self.opt_level,
+                         job_type='opt',
+                         fine=False,
+                         )
+        else:
+            self.run_job(label=label,
+                         xyz=shortfall.linear_xyz,
+                         level_of_theory=job.level,
+                         job_adapter=job.job_adapter,
+                         job_type=remedy,
+                         fine=job.fine if remedy == 'composite' else False,
+                         memory=job.job_memory_gb,
+                         cpu_cores=job.cpu_cores,
+                         trsh=job.args['trsh'] if 'trsh' in job.args else {},
+                         shift=job.args['shift'] if 'shift' in job.args else '',
+                         ess_trsh_methods=list(job.ess_trsh_methods or list()),
+                         )
+        return True
 
     def troubleshoot_scan_job(self,
                               job: JobAdapter,

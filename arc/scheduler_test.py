@@ -44,7 +44,8 @@ from arc.output import write_output_yml
 from arc.plotter import save_conformers_file
 from arc.scheduler import (COLLAPSED_REFERENCE_MESSAGE, CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED,
                            CONFORMER_ISOMORPHISM_TRSH_NOTE,
-                           CONFORMER_SET_REPLACED_NOTE, INVALID_ANALYTIC_FREQ_MESSAGE, MAX_S_SQUARED_DEVIATION,
+                           CONFORMER_SET_REPLACED_NOTE, INVALID_ANALYTIC_FREQ_MESSAGE, LINEAR_MODE_COUNT_MESSAGE,
+                           LINEARIZED_GEOMETRY_NOTE, MAX_S_SQUARED_DEVIATION,
                            MIXED_SCF_REFERENCE_MESSAGE, REFUSED_CONFORMER_TRSH_RECOVERY_MESSAGE,
                            SPIN_CONTAMINATION_MESSAGE, STABILITY_ANALYSIS_ADAPTERS,
                            SYMMETRY_BREAKING_ADAPTERS, UNREACHABLE_REFERENCE_MESSAGE,
@@ -55,8 +56,9 @@ from arc.scheduler import (COLLAPSED_REFERENCE_MESSAGE, CONFORMER_ISOMORPHISM_TR
                            species_has_sp_and_freq, tsg_method_matches_adapter)
 from arc.imports import settings
 from arc.reaction import ARCReaction
-from arc.species.converter import str_to_xyz, xyz_to_str
+from arc.species.converter import str_to_xyz, xyz_from_data, xyz_to_str
 from arc.species.species import ARCSpecies, TSGuess
+from arc.species.vectors import project_onto_best_fit_line
 
 
 default_levels_of_theory = settings['default_levels_of_theory']
@@ -3138,6 +3140,408 @@ H       1.27889520   -0.81548721   -0.12940984"""
         self.assertFalse(self.sched1.check_negative_freq(label=label, job=self.job3, vibfreqs=None)[0])
         # An empty freqs list for a polyatomic non-TS species must not sneak through as successful.
         self.assertFalse(self.sched1.check_negative_freq(label=label, job=self.job3, vibfreqs=list())[0])
+
+    def _linear_species_scheduler(self, **overrides):
+        """
+        Build a scheduler of HCCH and CO2 whose final geometries are those of their Q-Chem freq logs,
+        and a done Q-Chem freq job of each.
+
+        Args:
+            **overrides: Scheduler kwargs that replace the shared ones.
+
+        Returns:
+            tuple[Scheduler, JobAdapter, JobAdapter]: The scheduler, the HCCH freq job (3N-6 frequencies),
+                                                      and the CO2 freq job (3N-5 frequencies).
+        """
+        hcch_path = os.path.join(ARC_TESTING_PATH, 'freq', 'C2H2_freq_QChem_missing_mode.out')
+        co2_path = os.path.join(ARC_TESTING_PATH, 'freq', 'CO2_freq_QChem.out')
+        hcch = ARCSpecies(label='HCCH', smiles='C#C', xyz=parser.parse_geometry(hcch_path))
+        co2 = ARCSpecies(label='CO2', smiles='O=C=O', xyz=parser.parse_geometry(co2_path))
+        hcch.final_xyz, co2.final_xyz = parser.parse_geometry(hcch_path), parser.parse_geometry(co2_path)
+        kwargs = self._conformer_test_kwargs([hcch, co2], project='project_test_linear', **overrides)
+        sched = Scheduler(testing=True, **kwargs)
+        jobs = [self._linear_freq_job(sched, spc, path, 301 + i)
+                for i, (spc, path) in enumerate([(hcch, hcch_path), (co2, co2_path)])]
+        return sched, jobs[0], jobs[1]
+
+    @staticmethod
+    def _linear_freq_job(sched, spc, path, job_num):
+        """
+        Make a done Q-Chem freq job of a species, at its final geometry, named after ``job_num``,
+        whose output file is ``path``.
+
+        Args:
+            sched (Scheduler): The scheduler.
+            spc (ARCSpecies): The species.
+            path (str): The freq log.
+            job_num (int): The job number, which makes the job name.
+
+        Returns:
+            JobAdapter: The job.
+        """
+        job = job_factory(job_adapter='qchem', project=sched.project, ess_settings=sched.ess_settings,
+                          species=[spc], xyz=spc.final_xyz, job_type='freq',
+                          level=Level(repr={'method': 'wb97x-d3', 'basis': 'def2-tzvp'}),
+                          project_directory=sched.project_directory, job_num=job_num)
+        job.job_name = f'freq_a{job_num}'
+        job.local_path_to_output_file = path
+        job.job_status = ['done', {'status': 'done', 'keywords': list(), 'error': '', 'line': ''}]
+        return job
+
+    @staticmethod
+    def _bent_hcch(offset):
+        """
+        Get an HCCH geometry along z whose first hydrogen is moved ``offset`` Angstrom off the axis.
+
+        Args:
+            offset (float): The displacement of the hydrogen atom, in Angstrom.
+
+        Returns:
+            dict: The geometry.
+        """
+        return xyz_from_data(coords=[[0.0, 0.0, 0.5973], [0.0, 0.0, -0.5973], [offset, 0.0, 1.6622],
+                                     [0.0, 0.0, -1.6622]], symbols=['C', 'C', 'H', 'H'])
+
+    def test_check_negative_freq_rejects_a_linear_species_missing_a_mode(self):
+        """
+        A linear species with 3N-6 frequencies fails the freq check, one with 3N-5 passes, and one with more
+        than 3N-5 is not flagged.
+
+        Q-Chem judged the HCCH geometry, 3.2e-5 Angstrom from a line, to be bent and printed 6 frequencies,
+        so Arkane would build a linear rotor next to only 6 of the 7 vibrations.
+        """
+        sched, hcch_job, co2_job = self._linear_species_scheduler()
+        hcch_freqs = parser.parse_frequencies(log_file_path=hcch_job.local_path_to_output_file)
+        self.assertEqual(len(hcch_freqs), 6)
+        self.assertEqual(sched.check_negative_freq(label='HCCH', job=hcch_job, vibfreqs=hcch_freqs), (False, False))
+        self.assertIn(LINEAR_MODE_COUNT_MESSAGE, sched.output['HCCH']['warnings'])
+        self.assertFalse(sched.output['HCCH']['job_types']['freq'])
+        self.assertEqual(sched.check_negative_freq(label='HCCH', job=hcch_job, vibfreqs=list(hcch_freqs) + [800.0,
+                                                                                                          900.0]),
+                         (True, False))
+        co2_freqs = parser.parse_frequencies(log_file_path=co2_job.local_path_to_output_file)
+        self.assertEqual(sched.check_negative_freq(label='CO2', job=co2_job, vibfreqs=co2_freqs), (True, False))
+        self.assertTrue(sched.output['CO2']['job_types']['freq'])
+
+    def test_post_freq_actions_clears_the_linear_mode_count_warning(self):
+        """A freq job that passes after a linear mode count failure removes the warning of the failure"""
+        sched, hcch_job, _ = self._linear_species_scheduler()
+        hcch_freqs = parser.parse_frequencies(log_file_path=hcch_job.local_path_to_output_file)
+        self.assertFalse(sched.post_freq_actions(label='HCCH', job=hcch_job, vibfreqs=hcch_freqs)[0])
+        self.assertIn(LINEAR_MODE_COUNT_MESSAGE, sched.output['HCCH']['warnings'])
+        self.assertTrue(sched.post_freq_actions(label='HCCH', job=hcch_job,
+                                                vibfreqs=list(hcch_freqs) + [700.0])[0])
+        self.assertNotIn(LINEAR_MODE_COUNT_MESSAGE, sched.output['HCCH']['warnings'])
+
+    def test_check_freq_job_linearizes_a_linear_species_missing_a_mode(self):
+        """
+        A geometry 3.2e-5 Angstrom from a line with 3N-6 frequencies is projected onto the line and its freq job
+        rerun with the job's level, software and remedies, without negative frequency troubleshooting.
+        """
+        sched, hcch_job, _ = self._linear_species_scheduler()
+        hcch_job.args['trsh'] = {'trsh': ['scf_algorithm gdm']}
+        hcch_job.args['shift'] = 'shift,-1.0,-0.5;'
+        hcch_job.job_memory_gb, hcch_job.cpu_cores = 31, 7
+        hcch_job.ess_trsh_methods = ['memory']
+        original_xyz = sched.species_dict['HCCH'].final_xyz
+        with patch.object(Scheduler, 'run_job') as run_job, \
+                patch.object(Scheduler, 'troubleshoot_negative_freq') as trsh_neg_freq, \
+                patch.object(Scheduler, 'troubleshoot_ess') as trsh_ess, \
+                patch('arc.scheduler.plotter.save_geo') as save_geo:
+            saved_xyzs = list()
+            save_geo.side_effect = lambda species, project_directory: saved_xyzs.append(species.final_xyz)
+            sched.check_freq_job(label='HCCH', job=hcch_job)
+            self.assertEqual(run_job.call_count, 1)
+            trsh_neg_freq.assert_not_called()
+            trsh_ess.assert_not_called()
+            kwargs = run_job.call_args.kwargs
+            self.assertEqual(kwargs['job_type'], 'freq')
+            self.assertEqual(kwargs['job_adapter'], 'qchem')
+            self.assertEqual(kwargs['level_of_theory'], hcch_job.level)
+            self.assertEqual(kwargs['trsh'], {'trsh': ['scf_algorithm gdm']})
+            self.assertEqual(kwargs['shift'], 'shift,-1.0,-0.5;')
+            self.assertEqual((kwargs['memory'], kwargs['cpu_cores']), (31, 7))
+            self.assertEqual(kwargs['ess_trsh_methods'], ['memory'])
+            linear_xyz = kwargs['xyz']
+            self.assertEqual(linear_xyz['symbols'], original_xyz['symbols'])
+            self.assertEqual(sched.species_dict['HCCH'].final_xyz, linear_xyz)
+            self.assertEqual(saved_xyzs, [linear_xyz])
+            self.assertLess(project_onto_best_fit_line(linear_xyz['coords'])[1], 1e-10)
+            for new_coord, coord in zip(linear_xyz['coords'], original_xyz['coords']):
+                for new_value, value in zip(new_coord, coord):
+                    self.assertAlmostEqual(new_value, value, places=4)
+            records = sched.output['HCCH']['linearized_geometries']
+            self.assertEqual([record['job'] for record in records], [hcch_job.job_name])
+            self.assertEqual(records[0]['level'], str(hcch_job.level))
+            self.assertEqual(records[0]['remedy'], 'freq')
+            self.assertIn(LINEARIZED_GEOMETRY_NOTE, sched.output['HCCH']['info'])
+            self.assertFalse(sched.output['HCCH']['job_types']['freq'])
+            self.assertNotIn('Error', sched.output['HCCH']['errors'])
+
+    def test_the_same_job_checked_twice_is_linearized_once_without_an_error(self):
+        """
+        An optfreq job is checked twice, once after its geometry is parsed and once when the post-optimization jobs
+        are spawned. The second check neither reruns the job nor records an error.
+        """
+        sched, hcch_job, _ = self._linear_species_scheduler()
+        with patch.object(Scheduler, 'run_job') as run_job, patch('arc.scheduler.plotter.save_geo'), \
+                patch.object(Scheduler, 'troubleshoot_negative_freq') as trsh_neg_freq:
+            sched.check_freq_job(label='HCCH', job=hcch_job)
+            sched.check_freq_job(label='HCCH', job=hcch_job)
+            self.assertEqual(run_job.call_count, 1)
+            trsh_neg_freq.assert_not_called()
+        self.assertEqual(sched.output['HCCH']['errors'], '')
+
+    def test_a_linearized_geometry_that_fails_again_is_an_error(self):
+        """
+        A freq job at the geometry ARC linearized that again falls short is not rerun: an error names the job,
+        the job whose geometry was linearized, and where to look.
+        """
+        sched, hcch_job, _ = self._linear_species_scheduler()
+        with patch.object(Scheduler, 'run_job') as run_job, patch('arc.scheduler.plotter.save_geo'), \
+                patch.object(Scheduler, 'troubleshoot_negative_freq') as trsh_neg_freq, \
+                patch.object(Scheduler, 'troubleshoot_ess') as trsh_ess:
+            sched.check_freq_job(label='HCCH', job=hcch_job)
+            rerun = self._linear_freq_job(sched, sched.species_dict['HCCH'], hcch_job.local_path_to_output_file, 311)
+            sched.check_freq_job(label='HCCH', job=rerun)
+            self.assertEqual(run_job.call_count, 1)
+            trsh_neg_freq.assert_not_called()
+            trsh_ess.assert_not_called()
+        errors = sched.output['HCCH']['errors']
+        self.assertIn(f'7 (3N-5) vibrational frequencies for HCCH in job {rerun.job_name}', errors)
+        self.assertIn(f'already linearized after job {hcch_job.job_name}', errors)
+        self.assertIn('quasi-linear', errors)
+        self.assertIn('2Pi', errors)
+        self.assertFalse(sched.output['HCCH']['job_types']['freq'])
+
+    def test_a_different_geometry_is_linearized_once_more(self):
+        """
+        A later geometry whose interatomic distances differ from the linearized one, or a freq job at another level
+        at the same geometry, is linearized once more.
+        """
+        sched, hcch_job, _ = self._linear_species_scheduler()
+        with patch.object(Scheduler, 'run_job') as run_job, patch('arc.scheduler.plotter.save_geo'):
+            sched.check_freq_job(label='HCCH', job=hcch_job)
+            linear_xyz = sched.species_dict['HCCH'].final_xyz
+            sched.species_dict['HCCH'].final_xyz = xyz_from_data(
+                coords=[[c[0] * 1.01, c[1] * 1.01, c[2] * 1.01] for c in linear_xyz['coords']],
+                symbols=linear_xyz['symbols'])
+            later = self._linear_freq_job(sched, sched.species_dict['HCCH'], hcch_job.local_path_to_output_file, 312)
+            sched.check_freq_job(label='HCCH', job=later)
+            self.assertEqual(run_job.call_count, 2)
+            other_level = self._linear_freq_job(sched, sched.species_dict['HCCH'],
+                                                hcch_job.local_path_to_output_file, 313)
+            other_level.level = Level(repr={'method': 'b3lyp', 'basis': 'def2-tzvp'})
+            sched.check_freq_job(label='HCCH', job=other_level)
+            self.assertEqual(run_job.call_count, 3)
+        self.assertEqual([record['job'] for record in sched.output['HCCH']['linearized_geometries']],
+                         [hcch_job.job_name, later.job_name, other_level.job_name])
+        self.assertEqual(sched.output['HCCH']['errors'], '')
+
+    def test_the_linearized_geometry_record_survives_a_restart(self):
+        """A run restarted from its restart file still stops at a geometry it linearized before the restart"""
+        sched, hcch_job, _ = self._linear_species_scheduler()
+        with patch.object(Scheduler, 'run_job'), patch('arc.scheduler.plotter.save_geo'):
+            sched.check_freq_job(label='HCCH', job=hcch_job)
+        restart_path = os.path.join(sched.project_directory, 'restart.yml')
+        save_yaml_file(path=restart_path, content={'output': sched.output})
+        restored = [ARCSpecies(species_dict=spc.as_dict()) for spc in sched.species_list]
+        with patch.object(Scheduler, 'schedule_jobs'), patch.object(Scheduler, 'run_job'):
+            restarted = Scheduler(testing=False, restart_dict=read_yaml_file(restart_path),
+                                  **self._conformer_test_kwargs(restored, project='project_test_linear',
+                                                                project_directory=sched.project_directory))
+        rerun = self._linear_freq_job(restarted, restarted.species_dict['HCCH'],
+                                      hcch_job.local_path_to_output_file, 314)
+        hcch_freqs = parser.parse_frequencies(log_file_path=hcch_job.local_path_to_output_file)
+        with patch.object(Scheduler, 'run_job') as run_job:
+            self.assertTrue(restarted.troubleshoot_linear_mode_count(label='HCCH', job=rerun, vibfreqs=hcch_freqs))
+            run_job.assert_not_called()
+        self.assertIn(f'already linearized after job {hcch_job.job_name}', restarted.output['HCCH']['errors'])
+
+    def test_a_geometry_farther_than_the_freq_only_tolerance_is_reoptimized(self):
+        """A geometry 1e-3 to 0.02 Angstrom from a line with 3N-6 frequencies is re-optimized from the projection"""
+        sched, hcch_job, _ = self._linear_species_scheduler()
+        sched.species_dict['HCCH'].final_xyz = self._bent_hcch(0.015)
+        max_distance = project_onto_best_fit_line(sched.species_dict['HCCH'].final_xyz['coords'])[1]
+        self.assertGreater(max_distance, 1e-3)
+        self.assertLess(max_distance, 0.02)
+        with patch.object(Scheduler, 'run_job') as run_job, patch('arc.scheduler.plotter.save_geo'):
+            sched.check_freq_job(label='HCCH', job=hcch_job)
+        self.assertEqual(run_job.call_count, 1)
+        kwargs = run_job.call_args.kwargs
+        self.assertEqual(kwargs['job_type'], 'opt')
+        self.assertEqual(kwargs['level_of_theory'], sched.opt_level)
+        self.assertLess(project_onto_best_fit_line(kwargs['xyz']['coords'])[1], 1e-10)
+
+    def test_a_graph_linear_species_in_the_band_is_reoptimized_once_then_accepted_bent(self):
+        """
+        A graph-linear species 0.02 to 0.15 Angstrom from a line with 3N-6 frequencies is re-optimized from the
+        projection. Once it was, a later 3N-6 at a geometry in that band is accepted as bent.
+        """
+        sched, _, co2_job = self._linear_species_scheduler()
+        bent = xyz_from_data(coords=[[0.06, 0.0, 0.0], [0.0, 0.0, 1.16], [0.0, 0.0, -1.16]], symbols=['C', 'O', 'O'])
+        sched.species_dict['CO2'].final_xyz = bent
+        three_freqs = [667.0, 1333.0, 2349.0]
+        with patch.object(Scheduler, 'run_job') as run_job, patch('arc.scheduler.plotter.save_geo'):
+            self.assertEqual(sched.check_negative_freq(label='CO2', job=co2_job, vibfreqs=three_freqs), (False, False))
+            self.assertTrue(sched.troubleshoot_linear_mode_count(label='CO2', job=co2_job, vibfreqs=three_freqs))
+            self.assertEqual(run_job.call_args.kwargs['job_type'], 'opt')
+            sched.species_dict['CO2'].final_xyz = bent
+            self.assertEqual(sched.check_negative_freq(label='CO2', job=co2_job, vibfreqs=three_freqs), (True, False))
+            self.assertEqual(run_job.call_count, 1)
+
+    def test_a_freq_only_rerun_follows_a_reoptimization_once(self):
+        """
+        A geometry 1e-3 to 0.15 Angstrom from a line is re-optimized from its projection. When the re-optimized
+        geometry, 1e-5 Angstrom from the line, again falls short, it gets a freq-only rerun at the line, and only
+        a shortfall after that rerun is an error.
+        """
+        for offset in [0.015, 0.03, 0.05, 0.10, 0.14]:
+            with self.subTest(offset=offset):
+                sched, hcch_job, _ = self._linear_species_scheduler()
+                sched.species_dict['HCCH'].final_xyz = self._bent_hcch(offset)
+                with patch.object(Scheduler, 'run_job') as run_job, patch('arc.scheduler.plotter.save_geo'):
+                    sched.check_freq_job(label='HCCH', job=hcch_job)
+                    self.assertEqual(run_job.call_args.kwargs['job_type'], 'opt')
+                    linear_coords = run_job.call_args.kwargs['xyz']['coords']
+                    sched.species_dict['HCCH'].final_xyz = xyz_from_data(
+                        coords=[[c[0] + (1e-5 if i == 2 else 0.0), c[1], c[2]] for i, c in enumerate(linear_coords)],
+                        symbols=['C', 'C', 'H', 'H'])
+                    after_opt = self._linear_freq_job(sched, sched.species_dict['HCCH'],
+                                                      hcch_job.local_path_to_output_file, 321)
+                    sched.check_freq_job(label='HCCH', job=after_opt)
+                    self.assertEqual(run_job.call_count, 2)
+                    self.assertEqual(run_job.call_args.kwargs['job_type'], 'freq')
+                    self.assertEqual(sched.output['HCCH']['errors'], '')
+                    after_freq = self._linear_freq_job(sched, sched.species_dict['HCCH'],
+                                                       hcch_job.local_path_to_output_file, 322)
+                    sched.check_freq_job(label='HCCH', job=after_freq)
+                    self.assertEqual(run_job.call_count, 2)
+                self.assertEqual([record['remedy'] for record in sched.output['HCCH']['linearized_geometries']],
+                                 ['opt', 'freq'])
+                self.assertIn(f'already linearized after job {after_opt.job_name} with the freq remedy',
+                              sched.output['HCCH']['errors'])
+
+    def test_a_composite_run_without_an_opt_level_is_not_reoptimized(self):
+        """
+        A composite run has no optimization level: a geometry within 0.02 Angstrom of a line gets a freq-only
+        rerun, and a graph-linear geometry 0.02 to 0.15 Angstrom from a line is accepted as bent and left in place.
+        """
+        sched, hcch_job, _ = self._linear_species_scheduler(composite_method=Level(repr='CBS-QB3'), opt_level=None)
+        self.assertIsNone(sched.opt_level)
+        self.assertFalse(sched.can_reoptimize_linearized_geometry())
+        sched.species_dict['HCCH'].final_xyz = self._bent_hcch(0.015)
+        with patch.object(Scheduler, 'run_job') as run_job, patch('arc.scheduler.plotter.save_geo'):
+            sched.check_freq_job(label='HCCH', job=hcch_job)
+            self.assertEqual(run_job.call_count, 1)
+            self.assertEqual(run_job.call_args.kwargs['job_type'], 'freq')
+            self.assertEqual(run_job.call_args.kwargs['level_of_theory'], hcch_job.level)
+        self._assert_band_accepted_in_place(sched, hcch_job)
+
+    def test_a_band_geometry_is_accepted_in_place_without_opt(self):
+        """
+        Without optimization among the job types, a geometry within 0.02 Angstrom of a line gets a freq-only rerun,
+        and a graph-linear geometry 0.02 to 0.15 Angstrom from a line is accepted as bent and left in place.
+        """
+        sched, hcch_job, _ = self._linear_species_scheduler(job_types=dict(self.job_types1, opt=False))
+        self.assertFalse(sched.can_reoptimize_linearized_geometry())
+        sched.species_dict['HCCH'].final_xyz = self._bent_hcch(0.015)
+        with patch.object(Scheduler, 'run_job') as run_job, patch('arc.scheduler.plotter.save_geo'):
+            sched.check_freq_job(label='HCCH', job=hcch_job)
+            self.assertEqual(run_job.call_args.kwargs['job_type'], 'freq')
+        self._assert_band_accepted_in_place(sched, hcch_job)
+
+    def _assert_band_accepted_in_place(self, sched, hcch_job):
+        """
+        Assert that an HCCH geometry 0.02 to 0.15 Angstrom from a line with 3N-6 frequencies passes the freq check
+        with a warning naming the species, the distance and the count, leaves the geometry in place, and is not
+        rerun.
+
+        Args:
+            sched (Scheduler): A scheduler that cannot re-optimize a linearized geometry.
+            hcch_job (JobAdapter): The HCCH freq job.
+        """
+        bent = self._bent_hcch(0.05)
+        max_distance = project_onto_best_fit_line(bent['coords'])[1]
+        self.assertGreater(max_distance, 0.02)
+        self.assertLess(max_distance, 0.15)
+        sched.species_dict['HCCH'].final_xyz = bent
+        hcch_freqs = parser.parse_frequencies(log_file_path=hcch_job.local_path_to_output_file)
+        band_job = self._linear_freq_job(sched, sched.species_dict['HCCH'], hcch_job.local_path_to_output_file, 331)
+        with patch.object(Scheduler, 'run_job') as run_job, patch('arc.scheduler.plotter.save_geo'), \
+                self.assertLogs('arc', level='WARNING') as logs:
+            self.assertEqual(sched.check_negative_freq(label='HCCH', job=band_job, vibfreqs=hcch_freqs), (True, False))
+            self.assertFalse(sched.troubleshoot_linear_mode_count(label='HCCH', job=band_job, vibfreqs=hcch_freqs))
+            run_job.assert_not_called()
+        self.assertTrue(any('HCCH' in line and f'{max_distance:.3f} Angstrom' in line and '6 vibrational' in line
+                            for line in logs.output))
+        self.assertEqual(sched.species_dict['HCCH'].final_xyz, bent)
+
+    def test_a_band_shortfall_after_a_freq_or_composite_remedy_is_reoptimized(self):
+        """
+        Only an earlier re-optimization at the level of the freq job accepts a band shortfall as bent:
+        a record of a freq-only or composite remedy, or of an opt remedy at another level, does not.
+        """
+        for remedy, level in [('freq', None), ('composite', None), ('opt', 'b3lyp/def2-tzvp')]:
+            with self.subTest(remedy=remedy, level=level):
+                sched, _, co2_job = self._linear_species_scheduler()
+                bent = xyz_from_data(coords=[[0.06, 0.0, 0.0], [0.0, 0.0, 1.16], [0.0, 0.0, -1.16]],
+                                     symbols=['C', 'O', 'O'])
+                sched.species_dict['CO2'].final_xyz = bent
+                sched.output['CO2']['linearized_geometries'] = [
+                    {'job': 'freq_a1', 'level': level or str(co2_job.level), 'remedy': remedy,
+                     'xyz': xyz_to_str(xyz_from_data(coords=[[0.0, 0.0, 0.0], [0.0, 0.0, 1.16], [0.0, 0.0, -1.16]],
+                                                     symbols=['C', 'O', 'O']))}]
+                three_freqs = [667.0, 1333.0, 2349.0]
+                with patch.object(Scheduler, 'run_job') as run_job, patch('arc.scheduler.plotter.save_geo'):
+                    self.assertEqual(sched.check_negative_freq(label='CO2', job=co2_job, vibfreqs=three_freqs),
+                                     (False, False))
+                    self.assertTrue(sched.troubleshoot_linear_mode_count(label='CO2', job=co2_job,
+                                                                          vibfreqs=three_freqs))
+                    self.assertEqual(run_job.call_args.kwargs['job_type'], 'opt')
+
+    def test_troubleshoot_linear_mode_count_with_troubleshooting_off(self):
+        """With ESS troubleshooting off, the failure is handled (no negative frequency trsh) but nothing is rerun"""
+        sched, hcch_job, _ = self._linear_species_scheduler(trsh_ess_jobs=False)
+        hcch_freqs = parser.parse_frequencies(log_file_path=hcch_job.local_path_to_output_file)
+        with patch.object(Scheduler, 'run_job') as run_job:
+            self.assertTrue(sched.troubleshoot_linear_mode_count(label='HCCH', job=hcch_job, vibfreqs=hcch_freqs))
+            run_job.assert_not_called()
+        self.assertIsNone(sched.output['HCCH'].get('linearized_geometries'))
+        self.assertNotIn(LINEARIZED_GEOMETRY_NOTE, sched.output['HCCH']['info'])
+
+    def test_composite_job_of_a_linear_species_missing_a_mode_is_rerun_as_a_composite_job(self):
+        """
+        A composite job of a linear species with 3N-6 frequencies is rerun as a composite job from the
+        linearized geometry, and is not troubleshot for negative frequencies (it has none).
+        """
+        sched, hcch_job, _ = self._linear_species_scheduler()
+        hcch_job.job_type = 'composite'
+        hcch_job.fine = True
+        with patch.object(Scheduler, 'run_job') as run_job, \
+                patch.object(Scheduler, 'troubleshoot_negative_freq') as trsh_neg_freq, \
+                patch.object(Scheduler, 'troubleshoot_ess') as trsh_ess, \
+                patch('arc.scheduler.plotter.save_geo'), patch('arc.scheduler.plotter.draw_structure'):
+            self.assertFalse(sched.parse_composite_geo(label='HCCH', job=hcch_job))
+            self.assertEqual(run_job.call_count, 1)
+            self.assertEqual(run_job.call_args.kwargs['job_type'], 'composite')
+            self.assertTrue(run_job.call_args.kwargs['fine'])
+            trsh_neg_freq.assert_not_called()
+            trsh_ess.assert_not_called()
+
+    def test_troubleshoot_linear_mode_count_leaves_other_failures_alone(self):
+        """A non-linear species, a linear one with all its modes, and imaginary frequencies are not handled"""
+        sched, hcch_job, co2_job = self._linear_species_scheduler()
+        hcch_freqs = parser.parse_frequencies(log_file_path=hcch_job.local_path_to_output_file)
+        co2_freqs = parser.parse_frequencies(log_file_path=co2_job.local_path_to_output_file)
+        with patch.object(Scheduler, 'run_job') as run_job:
+            self.assertFalse(sched.troubleshoot_linear_mode_count(label='CO2', job=co2_job, vibfreqs=co2_freqs))
+            self.assertFalse(sched.troubleshoot_linear_mode_count(label='HCCH', job=hcch_job,
+                                                                  vibfreqs=[-300.0] + list(hcch_freqs)))
+            self.assertFalse(sched.troubleshoot_linear_mode_count(label='HCCH', job=hcch_job, vibfreqs=None))
+            self.assertFalse(self.sched1.troubleshoot_linear_mode_count(
+                label='methylamine', job=self.job1, vibfreqs=list(range(100, 1900, 100))[:14]))
+            run_job.assert_not_called()
 
     def test_post_freq_actions(self):
         """
