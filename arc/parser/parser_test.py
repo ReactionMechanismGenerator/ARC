@@ -58,6 +58,74 @@ def qchem_irc_truncations(path: str) -> dict[str, list[str]]:
             'before the closing banner': lines[:-8]}
 
 
+def read_molpro_sp_fixture(file_name: str) -> str:
+    """
+    Read a Molpro output file from the sp fixtures.
+
+    Args:
+        file_name (str): The fixture file name under ``ARC_TESTING_PATH/sp``.
+
+    Returns: str
+        The file content.
+    """
+    with open(os.path.join(ARC_TESTING_PATH, 'sp', file_name), 'r') as f:
+        return f.read()
+
+
+def get_molpro_block(content: str, header: str) -> str:
+    """
+    Get the part of a Molpro output that starts at the line containing a program header.
+
+    Args:
+        content (str): The output file content.
+        header (str): The program header, e.g., ``'PROGRAM * CCSD'``.
+
+    Returns: str
+        The content from the start of the first line containing ``header`` to the end.
+    """
+    return content[content.rindex('\n', 0, content.index(header)) + 1:]
+
+
+def remove_mrci_tables(content: str) -> str:
+    """
+    Remove every MRCI/MULTI/HF-SCF summary table header and the value line under it.
+
+    Args:
+        content (str): The output file content.
+
+    Returns: str
+        The content without the summary tables.
+    """
+    lines, kept = content.splitlines(keepends=True), list()
+    skip_next = False
+    for line in lines:
+        if skip_next:
+            skip_next = False
+        elif 'MRCI' in line and 'MULTI' in line and 'HF-SCF' in line:
+            skip_next = True
+        else:
+            kept.append(line)
+    return ''.join(kept)
+
+
+def write_molpro_log(directory: str, file_name: str, content: str) -> str:
+    """
+    Write a Molpro output file.
+
+    Args:
+        directory (str): The directory to write into.
+        file_name (str): The file name.
+        content (str): The content to write.
+
+    Returns: str
+        The path of the written file.
+    """
+    path = os.path.join(directory, file_name)
+    with open(path, 'w') as f:
+        f.write(content)
+    return path
+
+
 class TestParser(unittest.TestCase):
     """
     Contains unit tests for the parser functions
@@ -1597,8 +1665,8 @@ H      -1.69381305    0.40788834    0.90078104"""
         an earlier calculation that holds the closing value is not compared, only the last F12a and F12b lines are.
         With the F12a and F12b lines removed, or with the F12a line given the F12b value, the closing line's variant
         is not stated; so it is not in a hand-edited real log whose closing value matches neither line. Without the
-        optimization header, a block whose F12a section has no lettered or unlettered energy line before the closing
-        line takes the closing line, whose variant is not stated either."""
+        optimization header, a log whose F12a section has no lettered or unlettered energy line gives no energy and
+        no method, since the closing line holds the F12b value."""
         source = os.path.join(ARC_TESTING_PATH, 'sp', 'mehylamine_CCSD(T).out')
         closing = -95.737963362222
         optimization = ' PROGRAM * OPT (Geometry optimization)     Authors: F. Eckert and H.-J. Werner\n'
@@ -1624,7 +1692,8 @@ H      -1.69381305    0.40788834    0.90078104"""
         self._assert_molpro_energy_and_method(neither, -310.579780947651, None)
         block_closing = self._molpro_variant(source, lambda lines: [
             line for line in lines if 'CCSD(T)-F12a' not in line and 'CCSD(T)-F12b' not in line])
-        self._assert_molpro_energy_and_method(block_closing, closing, None)
+        self.assertEqual(MolproParser(log_file_path=block_closing).parse_e_elect_and_method(), (None, None))
+        self.assertIsNone(MolproParser(log_file_path=block_closing).parse_e_elect())
 
     def test_the_last_block_wins_over_the_closing_line_of_a_hand_edited_log(self):
         """The real restart log whose closing value was hand-edited to match neither variant line is read on the
@@ -1692,77 +1761,234 @@ H      -1.69381305    0.40788834    0.90078104"""
         e_elect = parser.parse_e_elect(path)
         self.assertAlmostEqual(e_elect, -111.68048252 * E_h_kJmol, delta=1e-6)
 
-    def test_parse_e_elect_molpro_last_block(self):
-        """Test that the energy of the last CCSD(T)-F12 or MRCI block of a Molpro output file is parsed"""
+    def test_parse_e_elect_molpro_first_block(self):
+        """Test that the energy of the first CCSD(T)-F12 or MRCI block of a Molpro output file is parsed"""
         tmp_dir = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp_dir, ignore_errors=True)
 
-        with open(os.path.join(ARC_TESTING_PATH, 'sp', 'mehylamine_CCSD(T).out'), 'r') as f:
-            content = f.read()
-        second_block = content[content.index(' PROGRAM * CCSD'):]
+        content = read_molpro_sp_fixture('mehylamine_CCSD(T).out')
+        second_block = get_molpro_block(content, 'PROGRAM * CCSD')
         second_block = second_block.replace('-95.744622041865', '-95.844622041865')
         second_block = second_block.replace('-95.737963362222', '-95.837963362222')
-        path = os.path.join(tmp_dir, 'mehylamine_two_blocks.out')
-        with open(path, 'w') as f:
-            f.write(content + second_block)
-        e_elect = parser.parse_e_elect(path)
-        self.assertAlmostEqual(e_elect, -95.844622041865 * E_h_kJmol, delta=1e-6)
+        path = write_molpro_log(tmp_dir, 'mehylamine_two_blocks.out', content + second_block)
+        self.assertAlmostEqual(parser.parse_e_elect(path), -95.744622041865 * E_h_kJmol, delta=1e-6)
 
-        with open(os.path.join(ARC_TESTING_PATH, 'sp', 'hydrazine_MRCI+Q_molpro_2015.out'), 'r') as f:
-            content = f.read()
-        second_block = content[content.index(' PROGRAM * CI'):]
+        content = read_molpro_sp_fixture('CH3_UCCSD(T)-F12_molpro_2026.out')
+        second_block = get_molpro_block(content, 'PROGRAM * CCSD')
+        second_block = second_block.replace('-39.778648884742', '-39.878648884742')
+        second_block = second_block.replace('-39.775626640916', '-39.875626640916')
+        path = write_molpro_log(tmp_dir, 'CH3_two_blocks.out', content + second_block)
+        self.assertAlmostEqual(parser.parse_e_elect(path), -39.778648884742 * E_h_kJmol, delta=1e-6)
+
+        content = read_molpro_sp_fixture('hydrazine_MRCI+Q_molpro_2015.out')
+        second_block = get_molpro_block(content, 'PROGRAM * CI')
         second_block = second_block.replace('-111.70597342 (Davidson, relaxed reference)',
                                             '-111.80597342 (Davidson, relaxed reference)')
-        path = os.path.join(tmp_dir, 'hydrazine_two_blocks.out')
-        with open(path, 'w') as f:
-            f.write(content + second_block)
-        e_elect = parser.parse_e_elect(path)
-        self.assertAlmostEqual(e_elect, -111.80597342 * E_h_kJmol, delta=1e-6)
+        path = write_molpro_log(tmp_dir, 'hydrazine_two_blocks.out', content + second_block)
+        self.assertAlmostEqual(parser.parse_e_elect(path), -111.70597342 * E_h_kJmol, delta=1e-6)
 
-    def test_parse_e_elect_molpro_basis_per_block(self):
-        """Test that each CCSD(T)-F12 block of a Molpro output file is read as F12a or F12b by its own basis"""
+    def test_parse_e_elect_molpro_basis_read_from_top_of_log(self):
+        """Test that an unlettered CCSD(T)-F12 log is read as F12a or F12b by the basis named at its top"""
         tmp_dir = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp_dir, ignore_errors=True)
 
-        with open(os.path.join(ARC_TESTING_PATH, 'sp', 'mehylamine_CCSD(T).out'), 'r') as f:
-            content = f.read()
-        second_block = content[content.index(' PROGRAM * CCSD'):]
+        content = read_molpro_sp_fixture('mehylamine_CCSD(T).out')
+        second_block = get_molpro_block(content, 'PROGRAM * CCSD')
         second_block = second_block.replace('-95.744622041865', '-95.844622041865')
         second_block = second_block.replace('-95.737963362222', '-95.837963362222')
-        path = os.path.join(tmp_dir, 'mehylamine_vtz_then_vqz.out')
-        with open(path, 'w') as f:
-            f.write(content + ' SETTING BASIS          =    CC-PVQZ-F12\n\n' + second_block)
-        e_elect = parser.parse_e_elect(path)
-        self.assertAlmostEqual(e_elect, -95.837963362222 * E_h_kJmol, delta=1e-6)
+        second_block = ' SETTING BASIS          =    CC-PVQZ-F12\n\n' + second_block
+        path = write_molpro_log(tmp_dir, 'mehylamine_vtz_then_vqz.out', content + second_block)
+        self.assertAlmostEqual(parser.parse_e_elect(path), -95.744622041865 * E_h_kJmol, delta=1e-6)
+        echo = content.replace(' ccsd(t)-f12;\n', ' ccsd(t)-f12;\n basis=cc-pvqz-f12\n ccsd(t)-f12;\n', 1)
+        path = write_molpro_log(tmp_dir, 'mehylamine_vtz_then_vqz_echo.out', echo + second_block)
+        self.assertAlmostEqual(parser.parse_e_elect(path), -95.744622041865 * E_h_kJmol, delta=1e-6)
 
-        with open(os.path.join(ARC_TESTING_PATH, 'sp', 'ethylene_CCSD(T)-F12b_molpro.out'), 'r') as f:
-            content = f.read()
-        second_block = content[content.rindex('\n', 0, content.index('PROGRAM * CCSD')) + 1:]
+        content = read_molpro_sp_fixture('ethylene_CCSD(T)-F12b_molpro.out')
+        second_block = get_molpro_block(content, 'PROGRAM * CCSD')
         second_block = second_block.replace('-78.476059457958', '-78.576059457958')
         second_block = second_block.replace('-78.472682755635', '-78.572682755635')
-        path = os.path.join(tmp_dir, 'ethylene_vqz_then_vtz.out')
-        with open(path, 'w') as f:
-            f.write(content + ' SETTING BASIS          =    CC-PVTZ-F12\n\n' + second_block)
-        e_elect = parser.parse_e_elect(path)
-        self.assertAlmostEqual(e_elect, -78.576059457958 * E_h_kJmol, delta=1e-6)
+        second_block = ' SETTING BASIS          =    CC-PVTZ-F12\n\n' + second_block
+        path = write_molpro_log(tmp_dir, 'ethylene_vqz_then_vtz.out', content + second_block)
+        self.assertAlmostEqual(parser.parse_e_elect(path), -78.472682755635 * E_h_kJmol, delta=1e-6)
+        ccsd_command = next(line for line in content.splitlines(keepends=True)
+                            if 'ccsd' in line.lower() and 'f12' in line.lower())
+        echo = content.replace(ccsd_command, ccsd_command + ' basis=cc-pvtz-f12\n' + ccsd_command, 1)
+        path = write_molpro_log(tmp_dir, 'ethylene_vqz_then_vtz_echo.out', echo + second_block)
+        self.assertAlmostEqual(parser.parse_e_elect(path), -78.476059457958 * E_h_kJmol, delta=1e-6)
 
-    def test_parse_e_elect_molpro_mrci_per_block(self):
-        """Test that a later MRCI block without a Davidson correction is preferred over an earlier one with it"""
+    def test_parse_e_elect_molpro_mrci_first_davidson(self):
+        """Test that the first Davidson-corrected MRCI energy is parsed, and else the first MRCI table value"""
         tmp_dir = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp_dir, ignore_errors=True)
 
-        with open(os.path.join(ARC_TESTING_PATH, 'sp', 'hydrazine_MRCI+Q_molpro_2015.out'), 'r') as f:
-            content = f.read()
-        with open(os.path.join(ARC_TESTING_PATH, 'sp', 'hydrazine_MRCI_molpro_2015.out'), 'r') as f:
-            plain_mrci = f.read()
-        second_block = plain_mrci[plain_mrci.index(' PROGRAM * CI'):]
-        second_block = second_block.replace('-111.680482516555', '-111.780482516555')
-        second_block = second_block.replace('-111.68048252', '-111.78048252')
-        path = os.path.join(tmp_dir, 'hydrazine_davidson_then_plain.out')
-        with open(path, 'w') as f:
-            f.write(content + second_block)
-        e_elect = parser.parse_e_elect(path)
-        self.assertAlmostEqual(e_elect, -111.78048252 * E_h_kJmol, delta=1e-6)
+        davidson = read_molpro_sp_fixture('hydrazine_MRCI+Q_molpro_2015.out')
+        plain = read_molpro_sp_fixture('hydrazine_MRCI_molpro_2015.out')
+        plain_block = get_molpro_block(plain, 'PROGRAM * CI')
+        plain_block = plain_block.replace('-111.680482516555', '-111.780482516555')
+        plain_block = plain_block.replace('-111.68048252', '-111.78048252')
+        davidson_block = get_molpro_block(davidson, 'PROGRAM * CI')
+        davidson_block = davidson_block.replace('-111.70597342 (Davidson, relaxed reference)',
+                                                '-111.80597342 (Davidson, relaxed reference)')
+        davidson_block = davidson_block.replace('-111.680482516555', '-111.780482516555')
+        davidson_block = davidson_block.replace('-111.68048252', '-111.78048252')
+
+        for name, content in [('davidson_then_plain.out', davidson + plain_block),
+                              ('davidson_then_plain_no_tables.out', remove_mrci_tables(davidson + plain_block)),
+                              ('davidson_then_plain_first_table.out', davidson + remove_mrci_tables(plain_block))]:
+            path = write_molpro_log(tmp_dir, name, content)
+            self.assertAlmostEqual(parser.parse_e_elect(path), -111.70597342 * E_h_kJmol, delta=1e-6, msg=name)
+
+        for name, content in [('plain_then_davidson.out', plain + davidson_block),
+                              ('plain_then_davidson_no_tables.out', remove_mrci_tables(plain + davidson_block))]:
+            path = write_molpro_log(tmp_dir, name, content)
+            self.assertAlmostEqual(parser.parse_e_elect(path), -111.80597342 * E_h_kJmol, delta=1e-6, msg=name)
+
+        path = write_molpro_log(tmp_dir, 'plain_then_plain.out', plain + plain_block)
+        self.assertAlmostEqual(parser.parse_e_elect(path), -111.68048252 * E_h_kJmol, delta=1e-6)
+
+        path = write_molpro_log(tmp_dir, 'plain_no_table.out', remove_mrci_tables(plain))
+        self.assertIsNone(parser.parse_e_elect(path))
+
+    def test_parse_e_elect_molpro_unparsable_energy(self):
+        """Test that no energy is parsed when the selected F12 or MRCI energy is not a number or is missing"""
+        tmp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp_dir, ignore_errors=True)
+
+        for fixture, energy in [('CH3_UCCSD(T)-F12_molpro_2026.out', '-39.778648884742'),
+                                ('mehylamine_CCSD(T).out', '-95.744622041865'),
+                                ('ethylene_CCSD(T)-F12b_molpro.out', '-78.472682755635'),
+                                ('hydrazine_MRCI+Q_molpro_2015.out', '-111.70597342 (Davidson, relaxed')]:
+            content = read_molpro_sp_fixture(fixture)
+            self.assertEqual(content.count(energy), 1)
+            value = energy.split()[0]
+            content = content.replace(energy, energy.replace(value, '*' * len(value)))
+            path = write_molpro_log(tmp_dir, f'stars_{fixture}', content)
+            self.assertIsNone(parser.parse_e_elect(path), msg=fixture)
+
+        content = read_molpro_sp_fixture('CH3_UCCSD(T)-F12_molpro_2026.out')
+        f12a_line = ' !RHF-UCCSD(T)-F12 energy             -39.778648884742\n'
+        self.assertEqual(content.count(f12a_line), 1)
+        path = write_molpro_log(tmp_dir, 'CH3_without_f12a.out', content.replace(f12a_line, ''))
+        self.assertIsNone(parser.parse_e_elect(path))
+
+    def test_parse_e_elect_molpro_explicit_variant(self):
+        """Test that a CCSD(T)-F12 command naming its variant selects that variant whatever the basis"""
+        tmp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp_dir, ignore_errors=True)
+
+        lines = read_molpro_sp_fixture('CH3_UCCSD(T)-F12_molpro_2026.out').splitlines(keepends=True)
+        self.assertIn('F12 corrections', lines[452])
+        self.assertIn('F12 corrections', lines[465])
+        f12b_only = ''.join(lines[:452] + lines[465:]).replace(' uccsd(t)-f12;\n', ' uccsd(t)-f12b;\n', 1)
+        path = write_molpro_log(tmp_dir, 'CH3_f12b_vtz.out', f12b_only)
+        self.assertAlmostEqual(parser.parse_e_elect(path), -39.775626640916 * E_h_kJmol, delta=1e-6)
+
+        f12a_only = ''.join(lines[:465] + lines[478:]).replace(' uccsd(t)-f12;\n', ' uccsd(t)-f12a;\n', 1)
+        f12a_only = f12a_only.replace('basis=cc-pvtz-f12', 'basis=cc-pvqz-f12', 1)
+        f12a_only = f12a_only.replace('CC-PVTZ-F12\n', 'CC-PVQZ-F12\n', 1)
+        path = write_molpro_log(tmp_dir, 'CH3_f12a_vqz.out', f12a_only)
+        self.assertAlmostEqual(parser.parse_e_elect(path), -39.778648884742 * E_h_kJmol, delta=1e-6)
+
+        content = read_molpro_sp_fixture('CH3_UCCSD(T)-F12_molpro_2026.out')
+        for command in [' uccsd(t)-f12b;\n', ' hf;uccsd(t)-f12b\n', ' {hf};{uccsd(t)-f12b}\n',
+                        ' uccsd(t)-f12b ! F12b only\n']:
+            path = write_molpro_log(tmp_dir, 'CH3_both_sections_f12b.out',
+                                    content.replace(' uccsd(t)-f12;\n', command, 1))
+            self.assertAlmostEqual(parser.parse_e_elect(path), -39.775626640916 * E_h_kJmol, delta=1e-6, msg=command)
+
+        content = read_molpro_sp_fixture('ethylene_CCSD(T)-F12b_molpro.out')
+        self.assertEqual(content.count(' ccsd(t)-f12,scale_trip=1\n'), 1)
+        path = write_molpro_log(tmp_dir, 'ethylene_both_sections_f12a.out',
+                                content.replace(' ccsd(t)-f12,scale_trip=1\n', ' ccsd(t)-f12a,scale_trip=1\n'))
+        self.assertAlmostEqual(parser.parse_e_elect(path), -78.476059457958 * E_h_kJmol, delta=1e-6)
+
+        lines = read_molpro_sp_fixture('mehylamine_CCSD(T).out').splitlines(keepends=True)
+        self.assertIn('F12a singlet correction', lines[415])
+        self.assertIn('Timing summary', lines[447])
+        f12c_section = [' F12c corrections for ansatz F12/3C(FIX) added to CCSD energy\n', '\n',
+                        '  CCSD-F12c total energy              -95.731776615707\n',
+                        ' !CCSD(T)-F12c total energy           -95.747537601621\n', '\n']
+        for name, section in [('lettered', f12c_section), ('closing_line_only', list())]:
+            content = ''.join(lines[:414] + section + lines[447:])
+            content = content.replace(' ccsd(t)-f12;\n', ' ccsd(t)-f12c;\n', 1)
+            content = content.replace('CCSD(T)-F12/cc-pVTZ-F12 energy=    -95.737963362222',
+                                      'CCSD(T)-F12C/cc-pVTZ-F12 energy=    -95.747537601621')
+            path = write_molpro_log(tmp_dir, f'mehylamine_f12c_{name}.out', content)
+            self.assertAlmostEqual(parser.parse_e_elect(path), -95.747537601621 * E_h_kJmol, delta=1e-6, msg=name)
+
+    def test_parse_e_elect_molpro_basis_from_later_lines(self):
+        """Test that the F12 variant follows the first basis line of the log when the top names none"""
+        tmp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp_dir, ignore_errors=True)
+
+        lines = read_molpro_sp_fixture('mehylamine_CCSD(T).out').splitlines(keepends=True)
+        self.assertEqual(lines[31], ' basis=cc-pvtz-f12\n')
+        self.assertIn('SETTING BASIS', lines[70])
+        block = lines[:31] + [' basis={\n', ' default,cc-pvtz-f12\n', ' }\n'] + lines[32:70] + lines[71:]
+        path = write_molpro_log(tmp_dir, 'mehylamine_basis_block.out', ''.join(block))
+        self.assertAlmostEqual(parser.parse_e_elect(path), -95.744622041865 * E_h_kJmol, delta=1e-6)
+
+        no_basis = [line for line in block if 'basis' not in line.lower() and 'pvtz' not in line.lower()]
+        path = write_molpro_log(tmp_dir, 'mehylamine_no_basis.out', ''.join(no_basis))
+        self.assertIsNone(parser.parse_e_elect(path))
+
+    def test_parse_e_elect_molpro_lettered_line_after_other_marker(self):
+        """Test that a CCSD(T)-F12 energy line carrying the selected letter counts outside its section"""
+        tmp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp_dir, ignore_errors=True)
+
+        lines = read_molpro_sp_fixture('mehylamine_CCSD(T).out').splitlines(keepends=True)
+        self.assertTrue(lines[431].startswith(' !CCSD(T)-F12a total energy'))
+        self.assertIn('added to CCSD(T)-F12a energy', lines[433])
+        self.assertTrue(lines[443].startswith('  CCSD[T]-F12b energy'))
+        reordered = lines[:431] + lines[432:433] + lines[434:444] + [lines[431]] + lines[444:]
+        path = write_molpro_log(tmp_dir, 'mehylamine_f12a_after_f12b_marker.out', ''.join(reordered))
+        self.assertAlmostEqual(parser.parse_e_elect(path), -95.744622041865 * E_h_kJmol, delta=1e-6)
+
+    def test_parse_e_elect_molpro_non_finite_energy(self):
+        """Test that no energy is parsed when the selected F12 or MRCI energy is NaN or infinite"""
+        tmp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp_dir, ignore_errors=True)
+
+        f12 = read_molpro_sp_fixture('CH3_UCCSD(T)-F12_molpro_2026.out')
+        davidson = read_molpro_sp_fixture('hydrazine_MRCI+Q_molpro_2015.out')
+        plain = read_molpro_sp_fixture('hydrazine_MRCI_molpro_2015.out')
+        for token in ['NaN', '-inf', 'Infinity']:
+            for name, content in [('f12', f12.replace('-39.778648884742', token)),
+                                  ('davidson', davidson.replace('-111.70597342 (Davidson, relaxed',
+                                                                f'{token} (Davidson, relaxed')),
+                                  ('table', plain.replace('   -111.68048252   -111.36172907',
+                                                          f'   {token}   -111.36172907'))]:
+                path = write_molpro_log(tmp_dir, f'{name}_{token}.out', content)
+                self.assertIsNone(parser.parse_e_elect(path), msg=f'{name} {token}')
+
+    def test_parse_e_elect_molpro_ccsd_with_f12_basis(self):
+        """Test that a CCSD job with an F12 basis is not read as a CCSD(T)-F12 job"""
+        tmp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp_dir, ignore_errors=True)
+
+        content = read_molpro_sp_fixture('N_CCSD.out')
+        content = re.sub('cc-pvdz', 'cc-pVTZ-F12', content, flags=re.IGNORECASE)
+        self.assertIn('UCCSD/cc-pVTZ-F12 energy=', content)
+        path = write_molpro_log(tmp_dir, 'N_CCSD_f12_basis.out', content)
+        self.assertAlmostEqual(parser.parse_e_elect(path), -54.477748721781 * E_h_kJmol, delta=1e-6)
+
+        self.assertEqual(content.count(' uccsd;\n'), 1)
+        path = write_molpro_log(tmp_dir, 'N_MP2-F12_then_CCSD_f12_basis.out',
+                                content.replace(' uccsd;\n', ' mp2-f12;\n uccsd;\n'))
+        self.assertAlmostEqual(parser.parse_e_elect(path), -54.477748721781 * E_h_kJmol, delta=1e-6)
+
+    def test_parse_e_elect_molpro_first_counted_line_decides(self):
+        """Test that no energy is parsed when the first counted F12 energy line does not end with a number"""
+        tmp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp_dir, ignore_errors=True)
+
+        content = read_molpro_sp_fixture('mehylamine_CCSD(T).out')
+        second_block = get_molpro_block(content, 'PROGRAM * CCSD')
+        second_block = second_block.replace('-95.744622041865', '-95.844622041865')
+        first_block = content.replace('-95.744622041865\n', '-95.744622041865 Hartree\n', 1)
+        path = write_molpro_log(tmp_dir, 'mehylamine_unit_then_second_block.out', first_block + second_block)
+        self.assertIsNone(parser.parse_e_elect(path))
 
     def test_parse_e_elect_molpro_optimization(self):
         """Test that the final-geometry energy of a Molpro CCSD(T)-F12 geometry optimization is parsed"""
