@@ -94,6 +94,10 @@ MAX_ORBIT_WORK = 200_000
 CORE = 'A'
 HYDROGEN = 'H'
 
+# Isotopes of the dummy atoms that stand for the bonds a path forms and breaks in its transition-state graph.
+FORMED_SITE = 1
+BROKEN_SITE = 2
+
 
 @dataclass
 class ComplexGraph:
@@ -1100,8 +1104,8 @@ def transition_state_labels(reference: StereoComplex, center: frozenset, graph: 
     Label the paths of a reaction center in three dimensions, one label for each arrangement around those of its
     receiving atoms whose face is free.
 
-    A path is labeled by its transition-state graph: the reactant bonds and the bonds the center forms, with a
-    configuration at every four-coordinate atom. Atoms that gain no bond keep the configuration of the reactant
+    A path is labeled by its transition-state graph (:func:`transition_state_graph`), with a configuration at every
+    four-coordinate atom. Atoms that gain no bond keep the configuration of the reactant
     geometry, read, for an atom that loses one bond, from its other three neighbors. Each receiving atom takes either
     configuration, one per face it can be approached from, unless a ring fixes its face (:func:`_ring_fixed_faces`). The label
     is the smaller of the canonical isomeric SMILES of the graph and of its mirror image, so two paths share a
@@ -1119,14 +1123,15 @@ def transition_state_labels(reference: StereoComplex, center: frozenset, graph: 
     receiving = _receiving_atoms(center, graph)
     fixed = _ring_fixed_faces(reference, center, receiving)
     free = [atom for atom in receiving if atom not in fixed]
-    tag_configurations(ts, reference.positions, skip=receiving, omit=_breaking_partners(center))
+    positions = site_positions(ts, reference.positions)
+    tag_configurations(ts, positions, skip=receiving, omit=_breaking_sites(ts, center))
     for atom, arrival in fixed.items():
         neighbors = [bond.GetOtherAtomIdx(atom) for bond in ts.GetAtomWithIdx(atom).GetBonds()]
-        moving = next(n for n in neighbors if ts.GetBondBetweenAtoms(atom, n) is not None
-                      and reference.mol.GetBondBetweenAtoms(atom, n) is None)
-        positions = reference.positions.copy()
-        positions[moving] = arrival
-        ts.GetAtomWithIdx(atom).SetChiralTag(_tetrahedral_tag(atom, neighbors, positions))
+        site = next(n for n in neighbors if ts.GetAtomWithIdx(n).GetAtomicNum() == 0
+                    and ts.GetAtomWithIdx(n).GetIsotope() == FORMED_SITE)
+        arranged = positions.copy()
+        arranged[site] = arrival
+        ts.GetAtomWithIdx(atom).SetChiralTag(_tetrahedral_tag(atom, neighbors, arranged))
     labels = list()
     for configuration in itertools.product((Chem.ChiralType.CHI_TETRAHEDRAL_CW,
                                             Chem.ChiralType.CHI_TETRAHEDRAL_CCW), repeat=len(free)):
@@ -1151,13 +1156,20 @@ def saddle_point_label(reference: StereoComplex, center: frozenset, positions: n
         str: The label.
     """
     ts = transition_state_graph(reference.mol, center)
-    tag_configurations(ts, positions, omit=_breaking_partners(center))
+    tag_configurations(ts, site_positions(ts, positions), omit=_breaking_sites(ts, center))
     return stereo_label(ts)
 
 
 def transition_state_graph(reactant: Chem.Mol, center: frozenset) -> Chem.RWMol:
     """
-    The transition-state graph of a path: the reactant bonds and the bonds the center forms, all single.
+    The transition-state graph of a path: the reactant bonds, all single, with every bond the center forms or breaks
+    drawn through a site, a dummy atom whose isotope tells which (``FORMED_SITE`` or ``BROKEN_SITE``).
+
+    The sites keep the role of each bond in the graph. Without them, an atom that arrives or leaves through a single
+    bond, such as a hydrogen atom adding to an alkene or leaving a radical, looks like the atom's other substituents,
+    and the paths that differ only in which of two diastereotopic atoms leaves, or in the face an atom arrives at,
+    would share a label. A site replaces the bond at both of its atoms, so it changes no atom's number of neighbors;
+    its new indices follow the reactant's atoms (see :func:`site_positions`).
 
     Args:
         reactant (Chem.Mol): The reactant complex.
@@ -1167,10 +1179,57 @@ def transition_state_graph(reactant: Chem.Mol, center: frozenset) -> Chem.RWMol:
         Chem.RWMol: The graph, untagged.
     """
     ts = Chem.RWMol(reactant)
-    for i, j, before, after in center:
-        if not before and after and ts.GetBondBetweenAtoms(i, j) is None:
-            ts.AddBond(i, j, Chem.BondType.SINGLE)
+    for i, j, before, after in sorted(center):
+        if bool(before) == bool(after):
+            continue
+        if before:
+            ts.RemoveBond(i, j)
+        site = Chem.Atom(0)
+        site.SetIsotope(FORMED_SITE if after else BROKEN_SITE)
+        site.SetNoImplicit(True)
+        k = ts.AddAtom(site)
+        ts.AddBond(i, k, Chem.BondType.SINGLE)
+        ts.AddBond(k, j, Chem.BondType.SINGLE)
     return ts
+
+
+def site_positions(ts: Chem.Mol, positions: np.ndarray) -> np.ndarray:
+    """
+    The coordinates of a transition-state graph's atoms, each site at the midpoint of the two atoms it joins, so that
+    from either atom it points along the bond it stands for.
+
+    Args:
+        ts (Chem.Mol): The graph, see :func:`transition_state_graph`.
+        positions (np.ndarray): The coordinates of the reactant's atoms.
+
+    Returns:
+        np.ndarray: The coordinates of the graph's atoms.
+    """
+    positions = np.asarray(positions, dtype=float)
+    sites = [[neighbor.GetIdx() for neighbor in ts.GetAtomWithIdx(k).GetNeighbors()]
+             for k in range(len(positions), ts.GetNumAtoms())]
+    return np.vstack([positions] + [positions[ends].mean(axis=0) for ends in sites])
+
+
+def _breaking_sites(ts: Chem.Mol, center: frozenset) -> dict[int, int]:
+    """
+    For each atom that loses exactly one bond and gains none (:func:`_breaking_partners`), the site of that bond in a
+    transition-state graph.
+
+    Args:
+        ts (Chem.Mol): The graph, see :func:`transition_state_graph`.
+        center (frozenset): The changed-bond set.
+
+    Returns:
+        dict[int, int]: The site of each such atom.
+    """
+    sites = dict()
+    for atom, partner in _breaking_partners(center).items():
+        for neighbor in ts.GetAtomWithIdx(atom).GetNeighbors():
+            if neighbor.GetAtomicNum() == 0 and neighbor.GetIsotope() == BROKEN_SITE \
+                    and partner in [n.GetIdx() for n in neighbor.GetNeighbors()]:
+                sites[atom] = neighbor.GetIdx()
+    return sites
 
 
 def tag_configurations(rd_mol: Chem.RWMol,

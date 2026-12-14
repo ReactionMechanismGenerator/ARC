@@ -9,6 +9,7 @@ import unittest
 import unittest.mock as mock
 from fractions import Fraction
 
+import numpy as np
 from rdkit import Chem
 from rdkit.Chem import AllChem
 
@@ -1094,6 +1095,31 @@ class TestStereochemicalSplit(unittest.TestCase):
         self.assertEqual([len(set(member_labels)) for member_labels in labels], [1, 1])
         self.assertNotEqual(labels[0][0], labels[1][0])
 
+    def test_transition_state_graph_marks_the_bonds_that_change(self):
+        """Test that the transition-state graph of 2-methylbutyl's shift draws the bond that breaks and the bond that
+        forms through one site each, between the right atoms and at their midpoints, and leaves every atom's number of
+        neighbors as in the reactant."""
+        rxn, maps = self.cases['2-methylbutyl']
+        reactants, _ = rxn.get_reactants_and_products(return_copies=True)
+        r_graph, p_graph = self.graphs(rxn)
+        reference = cluster.stereo_complex(reactants, r_graph)
+        center = cluster.changed_bonds(r_graph, p_graph, maps[0])
+        ts = cluster.transition_state_graph(reference.mol, center)
+        n_atoms = reference.mol.GetNumAtoms()
+        self.assertEqual(ts.GetNumAtoms(), n_atoms + 2)
+        sites = {ts.GetAtomWithIdx(k).GetIsotope(): sorted(n.GetIdx() for n in ts.GetAtomWithIdx(k).GetNeighbors())
+                 for k in range(n_atoms, ts.GetNumAtoms())}
+        expected = {cluster.FORMED_SITE if after else cluster.BROKEN_SITE: sorted((i, j))
+                    for i, j, before, after in center}
+        self.assertEqual(sites, expected)
+        for index in range(n_atoms):
+            self.assertEqual(ts.GetAtomWithIdx(index).GetDegree(), reference.mol.GetAtomWithIdx(index).GetDegree()
+                             + sum(1 for i, j, before, after in center if after and not before and index in (i, j)))
+        positions = cluster.site_positions(ts, reference.positions)
+        for k in range(n_atoms, ts.GetNumAtoms()):
+            ends = [n.GetIdx() for n in ts.GetAtomWithIdx(k).GetNeighbors()]
+            np.testing.assert_allclose(positions[k], reference.positions[ends].mean(axis=0))
+
     def test_saddle_point_label(self):
         """Test that a geometry, labeled with the path of each of 2-methylbutyl's CH2 hydrogens, takes one of that
         path's labels and not the other path's."""
@@ -1171,11 +1197,15 @@ class TestStereochemicalSplit(unittest.TestCase):
 
     def test_the_reverse_reaction_has_the_same_pathways(self):
         """Test that a reaction and its reverse split into the same number of pathways, the reverse by the face of
-        the radical carbon that takes the hydrogen."""
+        the radical carbon that takes the hydrogen. A hydrogen atom leaving one of two diastereotopic positions next
+        to a radical center, and adding to either face of the alkene in reverse, is one such pair."""
         for forward, reverse, expected in [((['[CH2]C(C)CC'], ['CC(C)[CH]C']), (['CC(C)[CH]C'], ['[CH2]C(C)CC']),
                                             ([1, 1], [3, 3])),
                                            ((['CCC(C)O', '[OH]'], ['C[CH]C(C)O', 'O']),
-                                            (['C[CH]C(C)O', 'O'], ['CCC(C)O', '[OH]']), ([1, 1], [1, 1]))]:
+                                            (['C[CH]C(C)O', 'O'], ['CCC(C)O', '[OH]']), ([1, 1], [1, 1])),
+                                           ((['C[CH]CC(C)CC'], ['CC=CC(C)CC', '[H]']),
+                                            (['CC=CC(C)CC', '[H]'], ['C[CH]CC(C)CC']),
+                                            ([1, 1], [Fraction(1, 2), Fraction(1, 2)]))]:
             for (r_smiles, p_smiles), degeneracies in zip((forward, reverse), expected):
                 rxn = ARCReaction(r_species=[ARCSpecies(label=f'R{i}', smiles=s) for i, s in enumerate(r_smiles)],
                                   p_species=[ARCSpecies(label=f'P{i}', smiles=s) for i, s in enumerate(p_smiles)])
