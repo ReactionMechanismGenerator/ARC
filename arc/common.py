@@ -1374,6 +1374,23 @@ def is_str_float(value: str | None) -> bool:
         return False
 
 
+def get_finite_float(value: str | None) -> float | None:
+    """
+    Convert a string to a finite floating number.
+
+    Args:
+        value (str): The string to convert.
+
+    Returns: float | None
+        The number, or ``None`` if the string cannot be converted to a floating number or the number
+        is NaN or infinite.
+    """
+    if not is_str_float(value):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) else None
+
+
 def is_str_int(value: str | None) -> bool:
     """
     Check whether a string can be converted to an integer.
