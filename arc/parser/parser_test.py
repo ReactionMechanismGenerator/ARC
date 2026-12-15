@@ -8,17 +8,20 @@ This module contains unit tests for the parser functions
 import math
 import numpy as np
 import os
+import re
 import shutil
 import tempfile
 import time
 import unittest
+import unittest.mock
 
 import arc.parser.parser as parser
 from ase.data import atomic_masses, atomic_numbers
 
-from arc.common import ARC_TESTING_PATH, almost_equal_coords, get_element_mass, read_yaml_file
+from arc.common import ARC_TESTING_PATH, almost_equal_coords, get_element_mass, read_yaml_file, save_yaml_file
 from arc.constants import E_h_kJmol
 from arc.parser.adapters.gaussian import GaussianParser, parse_ic_info, parse_ic_values
+from arc.parser.adapters.molpro import MolproParser
 from arc.parser.adapters.orca import OrcaParser, SPIN_SYMMETRY_BREAKING_S_SQUARED
 from arc.parser.factory import ess_factory
 from arc.species import ARCSpecies
@@ -1345,6 +1348,110 @@ H      -1.69381305    0.40788834    0.90078104"""
         e_elect = parser.parse_e_elect(path)
         self.assertAlmostEqual(e_elect, 50)
 
+    def _molpro_variant(self, source: str, change) -> str:
+        """Write a copy of the real Molpro log ``source`` whose lines ``change`` maps, and return its path."""
+        scratch = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, scratch, True)
+        path = os.path.join(scratch, 'output.out')
+        with open(source, 'r') as f:
+            lines = f.readlines()
+        with open(path, 'w') as f:
+            f.writelines(change(lines))
+        return path
+
+    def _assert_molpro_energy_and_method(self, path: str, energy_hartree: float, method: str | None) -> None:
+        """Assert the Molpro parser takes ``energy_hartree`` from ``path`` with ``method``, as parse_e_elect does."""
+        energy, taken = MolproParser(log_file_path=path).parse_e_elect_and_method()
+        self.assertEqual(taken, method)
+        self.assertAlmostEqual(energy, energy_hartree * E_h_kJmol, places=6)
+        self.assertEqual(MolproParser(log_file_path=path).parse_e_elect(), energy)
+
+    def test_parse_e_elect_and_method_names_the_molpro_energy_taken(self):
+        """Real logs: the Davidson relaxed-reference MRCI energy of a log whose summary is headed MRCI, CASSCF,
+        RHF-SCF; the plain MRCI energy of one headed MRCI, MULTI, HF-SCF; the F12a and F12b total energy lines of
+        logs without a closing energy line; and the closing CCSD(T)-F12 or UCCSD(T)-F12 line of a VTZ-F12 log,
+        named by the F12b line of the same log its value equals."""
+        cases = (('hydrazine_MRCI+Q_molpro_2022.out', -111.69430030, 'mrci+q'),
+                 ('hydrazine_MRCI_molpro_2015.out', -111.68048252, 'mrci'),
+                 ('ethylene_CCSD(T)-F12b_molpro.out', -78.472682755635, 'ccsd(t)-f12b'),
+                 ('ethylene_CCSD(T)-F12a_molpro.out', -78.474353559604, 'ccsd(t)-f12a'),
+                 ('mehylamine_CCSD(T).out', -95.737963362222, 'ccsd(t)-f12b'),
+                 ('ONHO(T)_sp_CCSD(T).out', -205.390669651940, 'ccsd(t)-f12b'),
+                 ('TS_x118_sp_CCSD(T).out', -280.518626873808, 'ccsd(t)-f12b'))
+        for file_name, energy_hartree, method in cases:
+            with self.subTest(file_name=file_name):
+                path = os.path.join(ARC_TESTING_PATH, 'sp', file_name)
+                self._assert_molpro_energy_and_method(path, energy_hartree, method)
+                self.assertEqual(parser.parse_e_elect(path), MolproParser(log_file_path=path).parse_e_elect())
+
+    def test_the_closing_f12_line_is_named_by_the_variant_its_value_equals(self):
+        """Synthetic copies of the real methylamine log. With its basis lines renamed to VQZ-F12 the closing line is
+        taken through the last fallback and is still the F12b energy. With the closing line given the F12a value it
+        is the F12a energy. An F12a line of an earlier calculation that holds the closing value is not compared,
+        only the last F12a and F12b lines are. With the F12a and F12b lines removed, or with the F12a line given the F12b value, the
+        closing line's variant is not stated; so it is not in a hand-edited real log whose closing value matches
+        neither line."""
+        source = os.path.join(ARC_TESTING_PATH, 'sp', 'mehylamine_CCSD(T).out')
+        closing = -95.737963362222
+        vqz = self._molpro_variant(source, lambda lines: [
+            re.sub('vtz', 'vqz', line, flags=re.IGNORECASE) if 'basis' in line.lower() else line for line in lines])
+        self._assert_molpro_energy_and_method(vqz, closing, 'ccsd(t)-f12b')
+        as_f12a = self._molpro_variant(source, lambda lines: [
+            line.replace('-95.737963362222', '-95.744622041865') if 'CCSD(T)-F12/' in line else line
+            for line in lines])
+        self._assert_molpro_energy_and_method(as_f12a, -95.744622041865, 'ccsd(t)-f12a')
+        earlier = self._molpro_variant(source, lambda lines: [
+            ' !CCSD(T)-F12a total energy           -95.737963362222\n'] + lines)
+        self._assert_molpro_energy_and_method(earlier, closing, 'ccsd(t)-f12b')
+        without_variants = self._molpro_variant(source, lambda lines: [
+            line for line in lines if 'CCSD(T)-F12a' not in line and 'CCSD(T)-F12b' not in line])
+        self._assert_molpro_energy_and_method(without_variants, closing, None)
+        both = self._molpro_variant(source, lambda lines: [
+            ' !CCSD(T)-F12a total energy           -95.737963362222\n' if '!CCSD(T)-F12a total energy' in line
+            else line for line in lines])
+        self._assert_molpro_energy_and_method(both, closing, None)
+        neither = os.path.join(ARC_TESTING_PATH, 'restart', '5_TS1', 'sp_a7003', 'output.out')
+        self._assert_molpro_energy_and_method(neither, -310.579780947651, None)
+
+    def test_an_open_shell_f12a_line_is_named_f12a(self):
+        """A synthetic copy of the real ONHO(T) log cut before its closing energy line: the VTZ-F12 log is read on
+        its RHF-UCCSD(T)-F12a line."""
+        source = os.path.join(ARC_TESTING_PATH, 'sp', 'ONHO(T)_sp_CCSD(T).out')
+
+        def cut(lines):
+            return lines[:next(index for index, line in enumerate(lines) if 'UCCSD(T)-F12/' in line)]
+
+        self._assert_molpro_energy_and_method(self._molpro_variant(source, cut), -205.400551635345, 'ccsd(t)-f12a')
+
+    def test_an_mrci_f12_log_states_no_method(self):
+        """A synthetic copy of the real 2022 MRCI log whose input line requests MRCI-F12 keeps its energy and states
+        no method."""
+        source = os.path.join(ARC_TESTING_PATH, 'sp', 'hydrazine_MRCI+Q_molpro_2022.out')
+        path = self._molpro_variant(source, lambda lines: [
+            line.replace('{mrci;', '{mrci-f12;') for line in lines])
+        self._assert_molpro_energy_and_method(path, -111.69430030, None)
+
+    def test_parse_e_elect_and_method_states_no_method_the_line_does_not_name(self):
+        """A closing energy line of a CCSD method other than CCSD(T)-F12 (real log), and synthetic logs holding only a
+        two-space !RHF STATE line or only a Total energy line, give the energy without a method; a log without an
+        energy gives neither."""
+        self._assert_molpro_energy_and_method(os.path.join(ARC_TESTING_PATH, 'freq', 'CH2O_freq_molpro.out'),
+                                              -114.342933637879, None)
+        scratch = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, scratch, True)
+        banner = ' ***  PROGRAM SYSTEM MOLPRO  ***\n'
+        for name, text in (('rhf.out', ' !RHF STATE  1.1 Energy             -78.068929700630\n'),
+                           ('total.out', ' Total energy:   -78.068929700630\n')):
+            with self.subTest(name=name):
+                path = os.path.join(scratch, name)
+                with open(path, 'w') as f:
+                    f.write(banner + text)
+                self._assert_molpro_energy_and_method(path, -78.068929700630, None)
+        empty = os.path.join(scratch, 'empty.out')
+        with open(empty, 'w') as f:
+            f.write(banner)
+        self.assertEqual(MolproParser(log_file_path=empty).parse_e_elect_and_method(), (None, None))
+
     def test_parse_zpe(self):
         """Test the parse_zpe() function for parsing zero point energies"""
         path1 = os.path.join(ARC_TESTING_PATH, 'freq', 'C2H6_freq_QChem.out')
@@ -1844,6 +1951,61 @@ H      -1.69381305    0.40788834    0.90078104"""
                     '\n'
                     ' Variable memory set to 100.0 MB\n')
         self.assertIsNone(parser.parse_ess_version(path))
+
+    def test_determine_ess_software(self):
+        """Test that a program's own log gives its ESS and an in-core handoff file the program it names."""
+        self.assertEqual(parser.determine_ess_software(os.path.join(ARC_TESTING_PATH, 'opt', 'iC3H7.out')),
+                         'gaussian')
+        self.assertEqual(parser.determine_ess_software(os.path.join(ARC_TESTING_PATH, 'orca_example_opt.log')),
+                         'orca')
+        scratch_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, scratch_dir, ignore_errors=True)
+        named_path = os.path.join(scratch_dir, 'named.yml')
+        save_yaml_file(path=named_path, content={'adapter': 'PySCF', 'sp': -3081.0})
+        self.assertEqual(parser.determine_ess_software(named_path), 'pyscf')
+        unnamed_path = os.path.join(scratch_dir, 'unnamed.yml')
+        save_yaml_file(path=unnamed_path, content={'sp': -3081.0})
+        self.assertEqual(parser.determine_ess_software(unnamed_path), 'yaml')
+        unknown_path = os.path.join(scratch_dir, 'unknown.out')
+        with open(unknown_path, 'w') as f:
+            f.write('no program banner\n')
+        self.assertIsNone(parser.determine_ess_software(unknown_path))
+
+    def test_determine_ess_software_falls_back_where_determine_ess_did(self):
+        """Test that a missing handoff file is yaml without being opened, and that one holding malformed YAML or a
+        list is yaml with a logged warning."""
+        scratch_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, scratch_dir, ignore_errors=True)
+        with unittest.mock.patch('arc.parser.parser.ess_factory') as factory:
+            self.assertEqual(parser.determine_ess_software(os.path.join(scratch_dir, 'missing.yml')), 'yaml')
+        factory.assert_not_called()
+        malformed_path = os.path.join(scratch_dir, 'malformed.yml')
+        with open(malformed_path, 'w') as f:
+            f.write('adapter: [pyscf\nsp: -3081.0\n')
+        with self.assertLogs('arc', level='WARNING') as logs:
+            self.assertEqual(parser.determine_ess_software(malformed_path), 'yaml')
+        self.assertIn(malformed_path, logs.output[0])
+        list_path = os.path.join(scratch_dir, 'list.yml')
+        save_yaml_file(path=list_path, content=['pyscf', -3081.0])
+        with self.assertLogs('arc', level='WARNING') as logs:
+            self.assertEqual(parser.determine_ess_software(list_path), 'yaml')
+        self.assertIn('mapping', logs.output[0])
+        with self.assertLogs('arc', level='WARNING'):
+            self.assertIsNone(parser.parse_ess_version(list_path))
+
+    def test_parse_native_log(self):
+        """Test that only a handoff file naming an existing log beside it gives a native log."""
+        self.assertIsNone(parser.parse_native_log(os.path.join(ARC_TESTING_PATH, 'opt', 'iC3H7.out')))
+        scratch_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, scratch_dir, ignore_errors=True)
+        path = os.path.join(scratch_dir, 'output.yml')
+        save_yaml_file(path=path, content={'adapter': 'pyscf', 'log_file': 'pyscf.log'})
+        self.assertIsNone(parser.parse_native_log(path))
+        with open(os.path.join(scratch_dir, 'pyscf.log'), 'w') as f:
+            f.write('PySCF version 2.13.1\n')
+        self.assertEqual(parser.parse_native_log(path), os.path.join(scratch_dir, 'pyscf.log'))
+        save_yaml_file(path=path, content={'adapter': 'pyscf', 'log_file': os.path.join(scratch_dir, 'pyscf.log')})
+        self.assertIsNone(parser.parse_native_log(path))
 
     def test_yaml_parser(self):
         """Test the YAMLParser adapter for all its parse methods."""
