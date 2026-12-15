@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 
 from arc.parser import parser
 from arc.checks.common import get_index_of_abs_largest_neg_freq, is_ts_check_exempt, record_ts_check_warning
-from arc.checks.nmd import DEFAULT_AMPLITUDE, analyze_ts_normal_mode_displacement
+from arc.checks.nmd import DEFAULT_AMPLITUDE, analyze_ts_normal_mode_displacement, get_ts_xyz_in_normal_mode_frame
 from arc.common import (ARC_PATH,
                         convert_list_index_0_to_1,
                         extremum_list,
@@ -20,6 +20,7 @@ from arc.common import (ARC_PATH,
                         sum_list_entries,
                         )
 from arc.imports import settings
+from arc.mapping.channel_geometry import check_saddle_point_channel
 from arc.species.converter import check_isomorphism, check_xyz_dict, xyz_from_data, xyz_to_dmat
 from arc.species.perceive import perceive_molecule_from_xyz
 from arc.statmech.factory import statmech_factory
@@ -59,7 +60,8 @@ def check_ts(reaction: ARCReaction,
     Args:
         reaction (ARCReaction): The reaction for which the TS is checked.
         job (JobAdapter, optional): The frequency job object instance.
-        checks (list[str], optional): Specific checks to run. Optional values: 'energy', 'NMD', 'IRC', 'rotors'.
+        checks (list[str], optional): Specific checks to run. Optional values: 'energy', 'NMD', 'IRC', 'rotors',
+                                      'channel'.
         rxn_zone_atom_indices (list[int], optional): The 0-indices of atoms identified by the normal mode displacement
                                                      as the reaction zone. Automatically determined if not given.
         species_dict (dict, optional): The Scheduler species dictionary.
@@ -73,8 +75,9 @@ def check_ts(reaction: ARCReaction,
     """
     checks = checks or list()
     for entry in checks:
-        if entry not in ['energy', 'NMD', 'IRC', 'rotors']:
-            raise ValueError(f"Requested checks could be 'energy', 'IRC', 'NMD', or 'rotors', got:\n{checks}")
+        if entry not in ['energy', 'NMD', 'IRC', 'rotors', 'channel']:
+            raise ValueError(f"Requested checks could be 'energy', 'IRC', 'NMD', 'rotors', or 'channel', "
+                             f"got:\n{checks}")
 
     if 'energy' in checks:
         if not reaction.ts_species.ts_checks['E0']:
@@ -113,10 +116,61 @@ def check_ts(reaction: ARCReaction,
             logger.warning(f'Skipping failed normal mode displacement check for TS {reaction.ts_species.label}')
             reaction.ts_species.ts_checks['NMD'] = True
 
+    if 'channel' in checks and getattr(reaction, 'channel', None) \
+            and reaction.ts_species.ts_checks.get('channel') is None:
+        check_ts_channel(reaction, job=job)
+
     if 'rotors' in checks or (ts_passed_checks(species=reaction.ts_species, exemptions=['E0', 'warnings'])
                               and job is not None):
         invalidate_rotors_with_both_pivots_in_a_reactive_zone(reaction, job,
                                                               rxn_zone_atom_indices=rxn_zone_atom_indices)
+
+
+def check_ts_channel(reaction: ARCReaction,
+                     job: JobAdapter | None = None,
+                     ) -> None:
+    """
+    Check that the TS belongs to the channel it was searched for, and record the verdict in
+    ``reaction.ts_species.ts_checks['channel']``: ``True`` or ``False``, or ``None`` if the TS could not be checked
+    (no geometry, atoms not in the reactant order, or a channel atom map that does not fit the reactants).
+
+    The check (:func:`arc.mapping.channel_geometry.check_saddle_point_channel`) asks that the changed bonds of a path
+    of the channel be at bonding distance, that an atom of that path move the most in the imaginary mode, and, for a
+    channel separated from a sibling, that the TS be on the channel's face.
+
+    Args:
+        reaction (ARCReaction): The reaction, with ``channel`` set.
+        job (JobAdapter, optional): The frequency job, for the imaginary mode and the geometry in its frame.
+    """
+    ts_species = reaction.ts_species
+    channel = getattr(reaction, 'channel', None)
+    if not channel or ts_species is None:
+        return
+    xyz = get_ts_xyz_in_normal_mode_frame(reaction=reaction, job=job) if job is not None else ts_species.get_xyz()
+    if xyz is None:
+        ts_species.ts_checks['channel'] = None
+        return
+    imaginary_mode = None
+    if job is not None:
+        parsed_modes = parser.get_normal_mode_displacement(log_file_path=job.local_path_to_output_file,
+                                                           label=ts_species.label)
+        if parsed_modes is not None:
+            freqs, modes = parsed_modes
+            mode_index = get_index_of_abs_largest_neg_freq(freqs)
+            if mode_index is not None:
+                imaginary_mode = modes[mode_index]
+    passed, reason = check_saddle_point_channel(reaction, xyz, imaginary_mode=imaginary_mode)
+    ts_species.ts_checks['channel'] = passed
+    if passed is None:
+        logger.warning(f'The channel of TS {ts_species.label} of reaction {reaction.label} was not checked: '
+                       f'{reason}.')
+    if passed is False:
+        logger.warning(f'TS {ts_species.label} does not belong to channel {channel["index"]} of reaction '
+                       f'{reaction.label}: {reason}.')
+        record_ts_check_warning(species=ts_species, warning=f'Wrong channel: {reason}.')
+    elif passed:
+        logger.info(f'TS {ts_species.label} belongs to channel {channel["index"]} of reaction {reaction.label}: '
+                    f'{reason}.')
 
 
 def ts_passed_checks(species: ARCSpecies,
@@ -126,11 +180,12 @@ def ts_passed_checks(species: ARCSpecies,
     """
     Check whether the TS species passes all checks other than ones specified in ``exemptions``.
 
-    The 'IRC' and 'NMD' checks are three-valued: ``True`` means the check was performed and passed,
+    The 'IRC', 'NMD' and 'channel' checks are three-valued: ``True`` means the check was performed and passed,
     ``False`` means it was performed and positively failed, and ``None`` means it was not performed
     (IRC jobs were not requested; the ESS reported no normal mode displacements; the TS atom order does
-    not follow the reactant order). Only a ``False`` verdict is considered a failure for those two, so
-    that a check which could not run does not silently withhold the actions a passing TS receives.
+    not follow the reactant order; the reaction was not searched per channel, or its channel atom map does not fit
+    the reactants). Only a ``False`` verdict is considered a failure for these three, so that a check which could
+    not run does not silently withhold the actions a passing TS receives.
 
     A failed 'e_elect' check is excused once 'E0' passed, as determined by
     ``checks.common.is_ts_check_exempt()``.
@@ -145,7 +200,7 @@ def ts_passed_checks(species: ARCSpecies,
     """
     exemptions = exemptions or list()
     for check, value in species.ts_checks.items():
-        if check in exemptions or (check in ['IRC', 'NMD'] and value is None):
+        if check in exemptions or (check in ['IRC', 'NMD', 'channel'] and value is None):
             continue
         if not value and not is_ts_check_exempt(check, species.ts_checks):
             if verbose:

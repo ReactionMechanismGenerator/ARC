@@ -9,6 +9,7 @@ import unittest
 import os
 import shutil
 import tempfile
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import numpy as np
@@ -18,9 +19,11 @@ from arc.common import ARC_PATH, ARC_TESTING_PATH, almost_equal_lists
 from arc.exceptions import ReactionError
 from arc.job.factory import job_factory
 from arc.level import Level
+import arc.mapping.channel_geometry as cg
+from arc.mapping.channel_geometry_test import MAP_H12, P_XYZ, R_XYZ, bridged, channel_records
 from arc.parser.parser import parse_normal_mode_displacement, parse_geometry
 from arc.reaction import ARCReaction
-from arc.species.converter import xyz_from_data
+from arc.species.converter import str_to_xyz, xyz_from_data
 from arc.species.species import ARCSpecies, TSGuess
 
 
@@ -802,6 +805,69 @@ class TestTSChecks(unittest.TestCase):
             ts.invalidate_rotors_with_both_pivots_in_a_reactive_zone(rxn, self.job1)
         self.assertEqual([key for key, rotor in rxn.ts_species.rotors_dict.items()
                           if 'pivTS' in rotor['invalidation_reason']], list())
+
+    def test_check_ts_channel(self):
+        """Test that a TS on the requested face passes the channel check, and one on the sibling's face fails it."""
+        r_xyz = str_to_xyz(R_XYZ)
+        rxn = ARCReaction(r_species=[ARCSpecies(label='R', smiles='[CH2]C(C)CC', xyz=r_xyz)],
+                          p_species=[ARCSpecies(label='P', smiles='CC(C)[CH]C', xyz=str_to_xyz(P_XYZ))])
+        rxn.channel = channel_records(rxn)[12]
+        ts_h12 = bridged(r_xyz, hydrogen=12)
+        rxn.ts_species = ARCSpecies(label='TS1', is_ts=True, xyz=ts_h12, multiplicity=2)
+        rxn.ts_species.populate_ts_checks()
+        ts.check_ts(reaction=rxn, checks=['channel'])
+        self.assertTrue(rxn.ts_species.ts_checks['channel'])
+        other_face = cg.reflect_substituents(cg.build_complex_graph(rxn.r_species), ts_h12, 3, 0, 12)
+        rxn.ts_species = ARCSpecies(label='TS1', is_ts=True, xyz=other_face, multiplicity=2)
+        rxn.ts_species.populate_ts_checks()
+        ts.check_ts(reaction=rxn, checks=['channel'])
+        self.assertIs(rxn.ts_species.ts_checks['channel'], False)
+        self.assertIn('Wrong channel', rxn.ts_species.ts_checks['warnings'])
+        self.assertFalse(ts.ts_passed_checks(species=rxn.ts_species, exemptions=['E0', 'e_elect', 'freq', 'warnings']))
+        for order in (list(range(5, 16)) + list(range(5)), [4, 3, 2, 1, 0] + list(range(5, 16))):
+            reordered = {key: tuple(ts_h12[key][i] for i in order) for key in ('symbols', 'isotopes', 'coords')}
+            rxn.ts_species = ARCSpecies(label='TS1', is_ts=True, xyz=reordered, multiplicity=2)
+            rxn.ts_species.populate_ts_checks()
+            ts.check_ts(reaction=rxn, checks=['channel'])
+            self.assertIsNone(rxn.ts_species.ts_checks['channel'])
+            self.assertTrue(ts.ts_passed_checks(species=rxn.ts_species,
+                                                exemptions=['E0', 'e_elect', 'freq', 'warnings']))
+        rxn.channel = None
+        rxn.ts_species.populate_ts_checks()
+        ts.check_ts(reaction=rxn, checks=['channel'])
+        self.assertNotIn('channel', rxn.ts_species.ts_checks)
+        self.assertTrue(ts.ts_passed_checks(species=rxn.ts_species, exemptions=['E0', 'e_elect', 'freq', 'warnings']))
+
+    def test_check_ts_channel_reads_the_imaginary_mode_of_the_job(self):
+        """Test that the channel check of a frequency job uses its geometry and its imaginary mode: the TS fails when
+        an atom outside the path moves the most."""
+        r_xyz = str_to_xyz(R_XYZ)
+        rxn = ARCReaction(r_species=[ARCSpecies(label='R', smiles='[CH2]C(C)CC', xyz=r_xyz)],
+                          p_species=[ARCSpecies(label='P', smiles='CC(C)[CH]C', xyz=str_to_xyz(P_XYZ))])
+        rxn.channel = channel_records(rxn)[12]
+        ts_h12 = bridged(r_xyz, hydrogen=12)
+        rxn.ts_species = ARCSpecies(label='TS1', is_ts=True, xyz=ts_h12, multiplicity=2)
+        job = SimpleNamespace(local_path_to_output_file='freq.out')
+        for moving_atom, expected in ((12, True), (4, False)):
+            mode = np.zeros((16, 3))
+            mode[moving_atom] = (1.0, 0.0, 0.0)
+            rxn.ts_species.populate_ts_checks()
+            with patch('arc.checks.ts.get_ts_xyz_in_normal_mode_frame', return_value=ts_h12), \
+                    patch('arc.checks.ts.parser.get_normal_mode_displacement',
+                          return_value=(np.array([-1500.0, 300.0]), np.array([mode, np.zeros((16, 3))]))):
+                ts.check_ts_channel(reaction=rxn, job=job)
+            self.assertIs(rxn.ts_species.ts_checks['channel'], expected)
+
+    def test_check_ts_channel_with_a_map_that_does_not_fit(self):
+        """Test that a channel record whose map does not fit the reactants leaves the TS unchecked."""
+        r_xyz = str_to_xyz(R_XYZ)
+        rxn = ARCReaction(r_species=[ARCSpecies(label='R', smiles='[CH2]C(C)CC', xyz=r_xyz)],
+                          p_species=[ARCSpecies(label='P', smiles='CC(C)[CH]C', xyz=str_to_xyz(P_XYZ))])
+        rxn.channel = {**channel_records(rxn)[12], 'atom_map': MAP_H12[:-1]}
+        rxn.ts_species = ARCSpecies(label='TS1', is_ts=True, xyz=bridged(r_xyz, hydrogen=12), multiplicity=2)
+        rxn.ts_species.populate_ts_checks()
+        ts.check_ts(reaction=rxn, checks=['channel'])
+        self.assertIsNone(rxn.ts_species.ts_checks['channel'])
 
     def test_ts_passed_checks_nmd(self):
         """Test that ts_passed_checks() treats the three-valued NMD check correctly."""

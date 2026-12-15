@@ -292,6 +292,21 @@ class ReactionSpecies(Species):
         return self
 
 
+class ReactionChannel(BaseModel):
+    """
+    A class for validating the channel record of a reaction searched per channel, as
+    :func:`arc.mapping.channel_geometry.channel_record` writes it.
+    """
+    index: Annotated[int, Field(ge=0, strict=True)]
+    n_channels: Annotated[int, Field(ge=1, strict=True)]
+    degeneracy: Annotated[StrictInt | StrictFloat, Field(gt=0)]
+    stereo_split: StrictBool
+    label: str | None
+    atom_map: list[Annotated[int, Field(ge=0, strict=True)]]
+
+    model_config = ConfigDict(extra='forbid')
+
+
 class Reaction(BaseModel):
     """
     A class for validating a reaction entry of an ARC input.
@@ -300,6 +315,7 @@ class Reaction(BaseModel):
     """
     label: str = ''
     atom_map: list | None = None
+    channel: ReactionChannel | None = None
     charge: StrictInt | None = None
     done_opt_r_n_p: Flag | None = None
     extensions: dict[str, dict] | None = None
@@ -320,6 +336,7 @@ class Reaction(BaseModel):
     reactants: list[str] | None = None
     ts_label: str | None = None
     ts_methods: list | None = None
+    ts_per_channel: Flag | None = None
     ts_species: Species | None = None
     ts_xyz_guess: list | dict | str | None = None
     xyz: list | dict | str | None = None

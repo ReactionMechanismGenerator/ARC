@@ -124,7 +124,7 @@ class TestSaveKineticsLibRotorNote(unittest.TestCase):
         self.tmpdir = tempfile.mkdtemp(prefix='test_kinetics_lib_rotors_')
         self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
 
-    def save_and_read(self, rotors_dict, long_thermo_description='', saves=1):
+    def save_and_read(self, rotors_dict, long_thermo_description='', saves=1, channel=None):
         """Save a one-reaction library whose TS carries ``rotors_dict`` and return its reactions.py text.
 
         ``saves`` repeats the export on the SAME reaction object, which is what an ARC run does across
@@ -139,10 +139,18 @@ class TestSaveKineticsLibRotorNote(unittest.TestCase):
         rxn.ts_species.rotors_dict = rotors_dict
         rxn.ts_species.long_thermo_description = long_thermo_description
         rxn.kinetics = {'A': (5.0, 's^-1'), 'n': 1.0, 'Ea': (20.0, 'kJ/mol')}
+        rxn.channel = channel
         for _ in range(saves):
             plotter.save_kinetics_lib(rxn_list=[rxn], path=self.tmpdir, name='test', lib_long_desc='')
         with open(os.path.join(self.tmpdir, 'kinetics', 'reactions.py'), 'r') as f:
             return f.read()
+
+    def test_the_reaction_of_a_channel_is_marked_duplicate(self):
+        """The reactions of the channels of one reaction share their species, so each entry is marked a duplicate."""
+        self.assertNotIn('duplicate', self.save_and_read(rotors_dict=None))
+        content = self.save_and_read(rotors_dict=None, channel={'index': 0, 'n_channels': 2, 'degeneracy': 1,
+                                                                'stereo_split': True, 'label': 'C', 'atom_map': []})
+        self.assertIn('    duplicate = True,\n    kinetics = Arrhenius(', content)
 
     def test_treated_rotor_is_not_reported_as_absent(self):
         """A TS with a successfully treated rotor must not be described as having none."""

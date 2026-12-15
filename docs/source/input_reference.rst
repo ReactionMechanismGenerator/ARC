@@ -179,6 +179,18 @@ Each entry under ``reactions`` may use the following keys:
 * ``p_species`` - product ``ARCSpecies`` objects when using the Python API.
 * ``ts_label`` - associated TS species label.
 * ``ts_xyz_guess`` - TS guess or list of guesses.
+* ``ts_per_channel`` - search one TS per reaction channel instead of one per reaction (default ``False``).
+  Once the reactants and products are optimized, ARC groups the reaction's atom maps into channels, the sets of
+  reaction paths that pass through the same transition state, including channels that differ only in their
+  stereochemistry (for example, the two diastereotopic hydrogens of a CH2 group next to a stereocenter). Each
+  channel gets its own reaction, TS, and rate, labeled with its TS in the Arkane input and marked as a duplicate in
+  the kinetics library, so the reaction's rate is the sum of its channels' rates. Each TS guess from
+  ``ts_xyz_guess`` is tried for every channel, and a converged TS that belongs to another channel of the reaction
+  is rejected in favor of the next guess. Only reactions in which every channel moves a single hydrogen between
+  two heavy atoms are split; other reactions are searched with one TS. Channels are separated by their
+  stereochemistry only when the reactants have a geometry and every reactant with more than one potential
+  stereocenter is given with its configuration (``consider_all_diastereomers: False``); otherwise ARC warns and
+  keeps such channels together.
 * ``xyz`` - alias for ``ts_xyz_guess``.
 * ``family`` - RMG reaction family.
 * ``multiplicity`` - reaction PES multiplicity.

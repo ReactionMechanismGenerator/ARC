@@ -36,11 +36,13 @@ from arc.job.adapters.ts.linear_utils.geom_utils import (
     two_sphere_intersection,
     xyz_with_coords,
 )
+from arc.mapping.channel_geometry import channel_paths, repair_face, structure_on_channel
 from arc.species.species import colliding_atoms
 from arc.species.zmat import xyz_to_zmat
 
 if TYPE_CHECKING:
     from arc.molecule import Molecule
+    from arc.reaction import ARCReaction
 
 
 logger = get_logger()
@@ -2154,3 +2156,39 @@ def validate_ts_guess(xyz: dict,
         return True, ''
     logger.debug(f'Linear ({label}): discarded — {reason}.')
     return False, reason
+
+
+def keep_channel_face(rxn: 'ARCReaction', xyzs: list[dict]) -> list[dict]:
+    """
+    Keep each TS guess of a channel with a label on the channel's face: repair a guess of a single hydrogen
+    migration that is on another channel's face by reflecting one end of the migration
+    (:func:`arc.mapping.channel_geometry.repair_face`), and drop a guess that cannot be repaired.
+
+    Args:
+        rxn (ARCReaction): The reaction, with ``channel`` set.
+        xyzs (list[dict]): The guesses, in reactant atom order.
+
+    Returns:
+        list[dict]: The guesses kept, repaired where needed, in their original order. All of them when the channel has
+                    no label.
+    """
+    channel = getattr(rxn, 'channel', None)
+    if not channel or not xyzs:
+        return xyzs
+    paths = channel_paths(rxn, channel)
+    if paths is None or paths.label is None:
+        return xyzs
+    kept = list()
+    for i, xyz in enumerate(xyzs):
+        if structure_on_channel(paths, xyz)[0] is not False:
+            kept.append(xyz)
+            continue
+        repaired = [candidate for candidate in repair_face(paths, xyz) if not colliding_atoms(candidate)]
+        if repaired:
+            logger.info(f'Linear (rxn={rxn.label}): guess {i} was on the face of another channel; reflected one end '
+                        f'of the migration onto the channel\'s face.')
+            kept.append(repaired[0])
+        else:
+            logger.info(f'Linear (rxn={rxn.label}): guess {i} was on the face of another channel and could not be '
+                        f'repaired; dropped.')
+    return kept

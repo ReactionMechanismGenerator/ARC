@@ -308,6 +308,9 @@ orca_neb_settings = {'keyword': {
                         'interpolation': 'IDPP',
                         'nnodes': 15,
                         'preopt': 'true',
+                        'neb_type': 'NEB-TS',
+                        'maxiter': None,
+                        'reactive_endpoints': False,
                     },
                     'level': 'wb97xd/def2tzvp',
                     }

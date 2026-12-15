@@ -41,6 +41,7 @@ from arc.family.family import REACTION_FAMILY_CACHE
 from arc.imports import settings
 from arc.job.adapters.ts.linear import (GuessRecord,
                                         LinearAdapter,
+                                        _keep_channel_records,
                                         build_ring_scission_ts,
                                         cached_map_rxn,
                                         cleanup_after_existing_h_migration,
@@ -69,11 +70,14 @@ from arc.job.adapters.ts.linear_utils.math_zmat import (BASE_WEIGHT_GRID,
 from arc.job.adapters.ts.linear_utils.postprocess import (FAMILY_POSTPROCESSORS,
                                                            FAMILY_VALIDATORS,
                                                            has_inward_migrating_group_h,
+                                                           keep_channel_face,
                                                            postprocess_generic,
                                                            postprocess_ts_guess,
                                                            validate_h_migration,
                                                            validate_ts_guess,
                                                            )
+import arc.mapping.channel_geometry as cg
+from arc.mapping.channel_geometry_test import MAP_H12, P_XYZ, R_XYZ, bridged, channel_records, mirrored
 from arc.mapping.driver import map_rxn
 from arc.molecule import Molecule
 from arc.reaction import ARCReaction
@@ -6370,6 +6374,75 @@ class TestPostprocessIsomerizationRecords(unittest.TestCase):
         )
         self.assertEqual(len(out), 1)
         self.assertIs(out[0], rec)
+
+
+
+class TestLinearPerChannel(unittest.TestCase):
+    """
+    Contains unit tests for the Linear adapter on a reaction searched per channel.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        """A method that is run before all unit tests in this class."""
+        cls.r_xyz = str_to_xyz(R_XYZ)
+        cls.rxn = ARCReaction(r_species=[ARCSpecies(label='R', smiles='[CH2]C(C)CC', xyz=cls.r_xyz)],
+                              p_species=[ARCSpecies(label='P', smiles='CC(C)[CH]C', xyz=str_to_xyz(P_XYZ))])
+        cls.records = channel_records(cls.rxn)
+
+    def setUp(self):
+        """Give each test the channel of H12, the hydrogen of C3 that migrates to C0."""
+        self.rxn.atom_map = list(MAP_H12)
+        self.rxn.channel = dict(self.records[12])
+
+    def test_keep_channel_records(self):
+        """Test that guesses built for another channel's bonds are dropped, and those without bonds kept."""
+        own = GuessRecord(xyz=self.r_xyz, bb=[(12, 3)], fb=[(0, 12)], strategy='own')
+        other = GuessRecord(xyz=self.r_xyz, bb=[(3, 11)], fb=[(0, 11)], strategy='other')
+        unknown = GuessRecord(xyz=self.r_xyz, strategy='unknown')
+        kept = _keep_channel_records([own, other, unknown, self.r_xyz], {(((3, 12),), ((0, 12),))})
+        self.assertEqual(kept, [own, unknown, self.r_xyz])
+
+    def test_keep_channel_face(self):
+        """Test that a guess on the sibling channel's face is reflected back, and the others are kept."""
+        ts_h12 = bridged(self.r_xyz, hydrogen=12)
+        graph = cg.build_complex_graph(self.rxn.r_species)
+        other_face = cg.reflect_substituents(graph, ts_h12, atom=3, partner=0, hydrogen=12)
+        kept = keep_channel_face(self.rxn, [ts_h12, other_face, mirrored(ts_h12)])
+        self.assertEqual(len(kept), 3)
+        self.assertIs(kept[0], ts_h12)
+        self.assertTrue(np.allclose(np.array(kept[1]['coords']), np.array(ts_h12['coords'])))
+        paths = cg.channel_paths(self.rxn, self.rxn.channel)
+        self.assertTrue(all(cg.structure_on_channel(paths, xyz)[0] for xyz in kept))
+        self.rxn.channel = None
+        self.assertEqual(keep_channel_face(self.rxn, [other_face]), [other_face])
+
+    def test_interpolate_isomerization_uses_the_channel(self):
+        """Test that every guess of each channel of 2-methylbutyl moves the channel's own hydrogen, on its face."""
+        for hydrogen, sibling in ((12, 11), (11, 12)):
+            self.rxn.channel = dict(self.records[hydrogen])
+            self.rxn.atom_map = list(self.records[hydrogen]['atom_map'])
+            xyzs = interpolate(self.rxn, weight=0.5)
+            self.assertTrue(xyzs)
+            paths = cg.channel_paths(self.rxn, self.rxn.channel)
+            for xyz in xyzs:
+                coords = np.array(xyz['coords'])
+                self.assertLess(np.linalg.norm(coords[hydrogen] - coords[0]),
+                                np.linalg.norm(coords[sibling] - coords[0]))
+                self.assertTrue(cg.structure_on_channel(paths, xyz)[0])
+
+    def test_a_channel_keeps_the_paths_of_its_equivalent_hydrogens(self):
+        """Test that the single channel of isobutyl's 1,4 shift, degeneracy 6, keeps guesses from the paths of all six
+        hydrogens of its two methyl groups, not only from the representative's."""
+        xyz = ARCSpecies(label='R', smiles='[CH2]CC(C)C').get_xyz()
+        rxn = ARCReaction(r_species=[ARCSpecies(label='R', smiles='[CH2]CC(C)C', xyz=xyz)],
+                          p_species=[ARCSpecies(label='P', smiles='CCC(C)[CH2]')])
+        clusters = rxn.atom_map_clusters
+        self.assertEqual([cluster.degeneracy for cluster in clusters], [6])
+        rxn.channel = cg.channel_record(clusters[0], index=0, n_channels=1)
+        rxn.atom_map = list(rxn.channel['atom_map'])
+        self.assertEqual(len(cg.channel_paths(rxn, rxn.channel).centers), 6)
+        self.assertTrue(interpolate_isomerization(rxn, weight=0.5))
 
 
 if __name__ == '__main__':
