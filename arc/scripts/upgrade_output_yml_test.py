@@ -26,6 +26,7 @@ from arc.scripts.upgrade_output_yml import (COMPOSITE_STEP_ROUTES,
                                             _add_ess_program_keys,
                                             _add_rotor_keys,
                                             _detect_writer_shape,
+                                            complete_document,
                                             main,
                                             upgrade_output_yml,
                                             )
@@ -59,6 +60,8 @@ RECORDED_COST_METRICS = {'wall_time_hrs': 5.5, 'total_job_count': 3, 'total_exec
                                                   'jobs_missing_time': 0}}}
 WB97XD3_ORCA = {'method': 'wb97xd3', 'basis': 'def2tzvp', 'software': 'orca'}
 WB97XD3 = {'method': 'wb97xd3', 'basis': 'def2tzvp'}
+EARLIER_1_4_DOCUMENT = os.path.join(ARC_TESTING_PATH, 'output_yml', 'schema_1.4_before_native_logs_ch3.yml')
+NATIVE_LOG_KEYS = ('ess_native_logs', 'conformer_ess_native_log')
 
 
 def fixture_path(shape: int) -> str:
@@ -618,8 +621,8 @@ class TestUpgradeOutputYml(unittest.TestCase):
         self.assertNotIn('ts_validation_caution', upgraded['reactions'][0])
 
     def test_only_a_1_3_document_is_upgraded(self):
-        """1.0, 1.1, 1.2 and 1.4 documents are refused."""
-        for version in ('1.0', '1.1', '1.2', '1.4'):
+        """1.0, 1.1, 1.2 and 1.5 documents are refused."""
+        for version in ('1.0', '1.1', '1.2', '1.5'):
             with self.subTest(version=version):
                 document = load_document(ESS_INPUT_OPTIONS)
                 document['schema_version'] = version
@@ -926,6 +929,161 @@ class TestUpgradeOutputYml(unittest.TestCase):
             main([project_directory, output_path])
         self.assertIn('Not upgraded', str(cm.exception.code))
 
+
+
+class TestCompleteAnEarlier14Document(unittest.TestCase):
+    """
+    Contains unit tests for completing a schema 1.4 output.yml that a writer before ess_native_logs and
+    conformer_ess_native_log wrote.
+    """
+
+    def make_project(self, document: dict) -> str:
+        """A project directory holding ``document`` as its output.yml, and no restart.yml or calculation files."""
+        project_directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        os.makedirs(os.path.join(project_directory, 'output'))
+        save_yaml_file(path=os.path.join(project_directory, 'output', 'output.yml'), content=document)
+        return project_directory
+
+    def test_the_fixture_lacks_only_the_native_log_keys(self):
+        """Test that the fixture is a 1.4 document holding neither native log key, with conformers"""
+        document = read_yaml_file(EARLIER_1_4_DOCUMENT)
+        self.assertEqual(document['schema_version'], '1.4')
+        self.assertIn('conformers', document['species'][0])
+        for key in NATIVE_LOG_KEYS:
+            self.assertNotIn(key, document['species'][0])
+
+    def test_the_native_log_keys_are_added_as_null_without_the_calculations(self):
+        """Test that without restart.yml and the calculation files the two keys are added as null, every other
+        value is kept, and the written document validates"""
+        original = read_yaml_file(EARLIER_1_4_DOCUMENT)
+        project_directory = self.make_project(original)
+        output_path = os.path.join(project_directory, 'completed.yml')
+        upgrade_output_yml(project_directory, output_path)
+        completed = read_yaml_file(output_path)
+        record = completed['species'][0]
+        self.assertIsNone(record['ess_native_logs'])
+        self.assertEqual(record['conformer_ess_native_log'], [None] * len(record['conformers']))
+        for key in NATIVE_LOG_KEYS:
+            record.pop(key)
+        self.assertEqual(completed, original)
+        self.assertEqual(read_yaml_file(os.path.join(project_directory, 'output', 'output.yml')), original)
+
+    def test_the_native_logs_and_a_yaml_program_are_read_where_the_logs_exist(self):
+        """Test that a record naming a PySCF job's output.yml gets its native log and program, and a conformer the
+        native log restart.yml's conformer log names"""
+        project_directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        job_paths = dict()
+        for job_name in ('sp_a1', 'conf_opt_a0'):
+            job_dir = os.path.join(project_directory, 'calcs', 'Species', 'CH3', job_name)
+            os.makedirs(job_dir)
+            job_paths[job_name] = os.path.join(job_dir, 'output.yml')
+            save_yaml_file(path=job_paths[job_name], content={'schema_version': 2, 'adapter': 'pyscf',
+                                                              'success': True, 'pyscf_version': '2.13.1',
+                                                              'log_file': 'pyscf.log'})
+            with open(os.path.join(job_dir, 'pyscf.log'), 'w') as f:
+                f.write('PySCF version 2.13.1\n')
+        document = read_yaml_file(EARLIER_1_4_DOCUMENT)
+        record = document['species'][0]
+        record['sp_log'] = os.path.relpath(job_paths['sp_a1'], project_directory)
+        record['ess_software']['sp'] = 'yaml'
+        record['conformer_ess_software'] = ['yaml']
+        restart = {'species': [{'label': 'CH3', 'conformer_logs': [job_paths['conf_opt_a0']]}]}
+        complete_document(document, project_directory, restart=restart)
+        self.assertEqual(record['ess_software'], {'freq': 'molpro', 'opt': 'molpro', 'sp': 'pyscf'})
+        self.assertEqual(record['ess_native_logs'],
+                         {'sp': os.path.join('calcs', 'Species', 'CH3', 'sp_a1', 'pyscf.log')})
+        self.assertEqual(record['conformer_ess_software'], ['pyscf'])
+        self.assertEqual(record['conformer_ess_native_log'],
+                         [os.path.join('calcs', 'Species', 'CH3', 'conf_opt_a0', 'pyscf.log')])
+
+    def test_completing_twice_writes_the_same_file(self):
+        """Test that completing the completed document leaves it as it is, byte for byte"""
+        project_directory = self.make_project(read_yaml_file(EARLIER_1_4_DOCUMENT))
+        first_path = os.path.join(project_directory, 'completed.yml')
+        upgrade_output_yml(project_directory, first_path)
+        second_project = self.make_project(read_yaml_file(first_path))
+        second_path = os.path.join(second_project, 'completed.yml')
+        upgrade_output_yml(second_project, second_path)
+        with open(first_path) as first, open(second_path) as second:
+            self.assertEqual(first.read(), second.read())
+
+    def test_a_document_of_the_current_writer_is_not_changed(self):
+        """Test that completing a document the current writer wrote changes nothing"""
+        written = writer_document()
+        self.assertEqual(complete_document(copy.deepcopy(written), RESTART_DIRECTORY,
+                                           restart=read_yaml_file(os.path.join(RESTART_DIRECTORY, 'restart.yml'))),
+                         written)
+
+    def assert_completion_refused(self, document: dict, expected_in_message: str, restart_text: str | None = None,
+                                  output_name: str = 'completed.yml', **kwargs) -> None:
+        """Assert that completing ``document`` is refused, naming ``expected_in_message``, and writes nothing."""
+        project_directory = self.make_project(document)
+        if restart_text is not None:
+            with open(os.path.join(project_directory, 'restart.yml'), 'w') as f:
+                f.write(restart_text)
+        output_path = os.path.join(project_directory, output_name)
+        existed = os.path.exists(output_path)
+        with self.assertRaises(OutputUpgradeError) as cm:
+            upgrade_output_yml(project_directory, output_path, **kwargs)
+        self.assertIn(expected_in_message, str(cm.exception))
+        self.assertEqual(os.path.exists(output_path), existed)
+        self.assertEqual([name for name in os.listdir(project_directory) if name.endswith('.tmp')], list())
+
+    def test_a_conformer_list_longer_than_the_conformers_is_refused(self):
+        """Test that a stated conformer list with more entries than conformers is refused, not cut"""
+        document = read_yaml_file(EARLIER_1_4_DOCUMENT)
+        document['species'][0]['conformer_ess_software'] = ['molpro', 'molpro', 'molpro']
+        self.assert_completion_refused(document, 'Record CH3 states conformer_ess_software')
+
+    def test_a_conformer_list_shorter_than_the_conformers_is_refused(self):
+        """Test that a stated empty conformer list for a record with a conformer is refused, not padded"""
+        document = read_yaml_file(EARLIER_1_4_DOCUMENT)
+        document['species'][0]['conformer_ess_version'] = list()
+        self.assert_completion_refused(document, 'Record CH3 states conformer_ess_version []')
+        document = read_yaml_file(EARLIER_1_4_DOCUMENT)
+        document['species'][0]['conformer_ess_native_log'] = list()
+        self.assert_completion_refused(document, 'Record CH3 states conformer_ess_native_log []')
+
+    def test_a_conformer_list_of_another_length_is_refused_in_a_1_3_upgrade_too(self):
+        """Test that the 1.3 upgrade refuses a stated conformer list of another length than the conformers"""
+        record = {'ess_software': None, 'label': 'H2', 'conformers': ['H 0 0 0\nH 0 0 0.74'],
+                  'conformer_ess_software': [None, None]}
+        with self.assertRaises(OutputUpgradeError) as cm:
+            _add_ess_program_keys(record, ARCSpecies(label='H2', smiles='[H][H]'), dict(), tempfile.gettempdir())
+        self.assertIn('Record H2 states conformer_ess_software [None, None]', str(cm.exception))
+
+    def test_an_output_path_that_is_a_directory_is_refused(self):
+        """Test that a directory at the output path is refused, with or without overwrite"""
+        for overwrite in (False, True):
+            with self.subTest(overwrite=overwrite):
+                project_directory = self.make_project(read_yaml_file(EARLIER_1_4_DOCUMENT))
+                output_path = os.path.join(project_directory, 'a_directory')
+                os.makedirs(output_path)
+                with self.assertRaises(OutputUpgradeError) as cm:
+                    upgrade_output_yml(project_directory, output_path, overwrite=overwrite)
+                self.assertIn('is a directory', str(cm.exception))
+                self.assertEqual(os.listdir(output_path), list())
+
+    def test_an_unreadable_restart_is_refused(self):
+        """Test that a restart.yml that cannot be read as YAML, or holds no mapping, is refused naming it"""
+        document = read_yaml_file(EARLIER_1_4_DOCUMENT)
+        self.assert_completion_refused(document, 'restart.yml cannot be read as YAML',
+                                       restart_text='species: [label: CH3\nconformer_logs: [\n')
+        self.assert_completion_refused(document, 'restart.yml does not hold a mapping but list',
+                                       restart_text='- species\n')
+
+    def test_a_malformed_1_4_document_is_refused(self):
+        """Test that a 1.4 document whose records cannot be read is refused and nothing is written"""
+        document = read_yaml_file(EARLIER_1_4_DOCUMENT)
+        document['species'] = None
+        project_directory = self.make_project(document)
+        output_path = os.path.join(project_directory, 'completed.yml')
+        with self.assertRaises(OutputUpgradeError) as cm:
+            upgrade_output_yml(project_directory, output_path)
+        self.assertIn('output.yml species is None', str(cm.exception))
+        self.assertFalse(os.path.exists(output_path))
 
 if __name__ == '__main__':
     unittest.main(testRunner=unittest.TextTestRunner(verbosity=2))

@@ -177,7 +177,7 @@ TS entries share all species fields but add IRC/NEB/method fields and always hav
 | Field | Type | Description |
 |---|---|---|
 | `schema_version` | `str` | Output contract version. `1.4` adds `is_cyclic` to species records, `ess_native_logs`, `conformer_ess_native_log` and `internal_rotors` to species and TS records, `delocalised` to every entry of `statmech.torsions`, `statmech.rejected_torsions` and `statmech.unresolved_torsions`, `upgraded_from` to the header, the optional `sp_energy_method_taken` to species and TS records, the optional `thermo_discarded_reason` to species records and the optional `reverse_rate_computed` to a reaction's `kinetics`, and the value `harmonic` to `statmech.torsions[].treatment`, for a conformer Arkane kept no rotor for. `1.4` states in `ess_software` the program an in-core job ran (`pyscf`), named by the `output.yml` the job handed its results over in, where earlier writers stated ARC's parser name `yaml`, and so do `conformer_ess_software` and a rotor scan's `ess_software`; the upgrader re-identifies each such entry from its log. Earlier `1.4` builds and the `1.3` writers wrote `null` in that case, and a document upgraded from `1.3` keeps that `null`, so a `null` `treatment` next to `statmech.arkane_rotors_applied: 0` does not say the torsion was not harmonic. The reactions' optional `ts_validation_caution` is written, where it applies, by writers whose `arc_git_commit` includes commit 2da8bd746 (main's `1.1` writer from that commit on, and `1.4` writers that include it) and by the upgrader. Documents from any other writer, including earlier `1.1` builds, the `1.2` and `1.3` writers and `1.4` builds without that commit, never carry it, so in those documents an absent `ts_validation_caution` says nothing about the TS. `1.3` adds, in every record, `levels`, `ess_input_options`, `conformer_input_options`, `conformer_energy_input_options`, `conformer_levels`, `conformer_energy_kind`, `conformer_energy_level`, `conformer_force_field`, `conformer_ess_software`, `conformer_ess_version`, `composite_log`, `composite_input`, `opt_route`, `freq_route`, `sp_route`, `composite_route`, `composite_step_routes`, `opt_blocks`, `freq_blocks`, `sp_blocks`, `composite_blocks`, `opt_dipole_moment_debye`, `opt_dipole_moment_density`, `freq_polarizability_angstrom3`, `sp_t1_diagnostic`, the isotope lists (`xyz_isotopes`, `conformers_isotopes`, `coarse_opt_input_xyz_isotopes`, `coarse_opt_output_xyz_isotopes`, `opt_input_xyz_isotopes`, a scan sample's `geometry_isotopes`) and a rotor scan's own `ess_software` and `ess_version`; in species records `irc_endpoint_of` and `irc_endpoint_direction`; in TS records `irc_log_levels`, `irc_log_input_options`, `irc_log_routes`, `irc_log_blocks`, `freq_frequencies_cm1_ess_order`, `reaction_coordinate_mode_index`, `nmd_forced`, `neb_succeeded` and `irc_participant_mapping`; in the header `adaptive_levels`, `scan_level`, `irc_level`, `conformer_opt_level`, `conformer_sp_level`, `ts_guess_level`, `gsm_level`, `rmg_database` and `arc_aec_yml_sha256`, and the `composite`, `irc` and `gsm` keys of `ess_versions` and `ess_software`; in `statmech`, `e0_atom_corrections_applied`, `e0_bond_corrections_applied`, `arkane_rotors_applied`, `arkane_treatment`, `optical_isomers_source`, `external_symmetry_source`, `rotor_scans_enabled` and `unresolved_torsions`; in `thermo`, `atom_corrections_applied`, `bond_corrections_applied` and `atom_corrections_level`; in `energy_corrections` records, the bonds a Petersson BAC applied as `components` and the unparametrized ones as `skipped_components`; and in reactions `reversible`, `reactant_species_labels`, `product_species_labels`, `atom_map`, `atom_map_reactant_labels`, `atom_map_product_labels`, `atom_map_source`, `atom_map_method`, `ts_atom_map`, `ts_atom_map_unavailable_reason`, and in `kinetics` `comment`, `ts_validation` and `atom_corrections_applied`. `1.3` changes `statmech.rigid_rotor_kind` (which now also takes `symmetric_top` and `spherical_top`, read from the point group), `statmech.torsions[].treatment` (nullable, read from Arkane's output), `energy_corrections` (a record is kept only where the run behind the exported energy is recorded as having applied it), the `conformer_energies` description (absolute energies, not relative ones), `neb_level` (exported in runs that use the default TS adapters and have a TS or a reaction), and makes the reactions' `family_source`, `family_candidates`, `n_family_candidates`, `family_tie`, `identity_reaction` and `ts_adapter_failures` required. Every new value is `null` when it was not observed, and none is reconstructed from a level of theory. `1.1` adds the optional `parser_evidence` descriptor, renames the thermo block's `cp_data` to `thermo_points` (widened from Cp-only to Cp/H/S/G per temperature; there is no `cp_data` alias), renames the AEC `parameter_table` to `reference_atom_energies`, adds `imaginary_frequencies_cm1`, the per-correction `matched_arkane_key` and `freq_scale_factor_key`, adds `ess_software` so each `ess_versions` banner can be paired with the program that actually produced it, adds `arkane_version`, read together with `arkane_git_commit` from one install so the run carries an Arkane software identity even where there is no git repository to report a commit from, adds `freq_hessian_method`, whose three tokens are TCKDB's `HessianMethod` vocabulary and record the provenance of the frequency method ARC requested, adds the optional `statmech.rejected_torsions`, adds the TS-only `ts_checks` and the reaction's optional `ts_validation_caution`, adds `kinetics.T0_k` and the constraints' `target_value_units`, adds the thermo block's `standard_state_pressure_pa`, which names the standard state its entropy, free energy and NASA fit belong to, adds the `rotor_scans` block, whose samples carry `angle_degrees` — the **absolute** dihedral measured on each sample's own geometry, never a displacement — and whose `requested_step_size` is signed, so a reversed scan records its direction instead of losing the whole requested grid, and adds the reactions' `ts_adapter_failures`. Emitted from a single constant shared with the evidence sidecar's `output_schema_version`, so the two cannot drift |
-| `upgraded_from` | `str?` | The `schema_version` of the document an upgrade started from (`"1.3"`), when the document was upgraded from a finished run's `output.yml` by `arc/scripts/upgrade_output_yml.py`; `null` in every document a run writes. See [Upgrading a 1.3 document](#upgrading-a-13-document) |
+| `upgraded_from` | `str?` | The `schema_version` of the document an upgrade started from (`"1.3"`), when the document was upgraded from a finished run's `output.yml` by `arc/scripts/upgrade_output_yml.py`; `null` in every document a run writes. Completing a `1.4` document keeps the value it holds. See [Upgrading a 1.3 document and completing a 1.4 one](#upgrading-a-13-document-and-completing-a-14-one) |
 | `project` | `str` | ARC project name |
 | `arc_version` | `str` | ARC version string |
 | `arc_git_commit` | `str?` | ARC repo HEAD commit hash |
@@ -354,18 +354,50 @@ aggregates cover both Scheduler jobs and pipe tasks.
 
 Each `per_ess` entry: `{job_count: int, execution_time_hrs: float, core_hours: float, jobs_missing_time: int}`.
 
-### Upgrading a 1.3 document
+### Upgrading a 1.3 document and completing a 1.4 one
 
 `arc/scripts/upgrade_output_yml.py` upgrades the `output.yml` of a finished run
-from `schema_version` `1.3` to `1.4`:
+from `schema_version` `1.3` to `1.4`, and completes a `1.4` `output.yml` that a
+writer before `ess_native_logs` and `conformer_ess_native_log` wrote:
 
 ```
 python -m arc.scripts.upgrade_output_yml <project_directory> <output_path> [--overwrite]
 ```
 
 It reads `<project_directory>/output/output.yml` and `<project_directory>/restart.yml`,
-and writes the upgraded document to `<output_path>`, never to either of those
-files. An existing file at `<output_path>` is replaced only with `--overwrite`.
+and writes the result to `<output_path>`, creating its missing directories, and
+never to the project's `output.yml` or `restart.yml`. An existing file at
+`<output_path>` is replaced only with `--overwrite`; a directory there is
+refused. The result is validated against the schema of the ARC checkout the
+command runs from, so a document is upgraded or completed only by a checkout
+whose schema defines every key the document's writer emitted;
+a top-level key that schema does not define, such as `cost_metrics` for a
+checkout without it, makes the document fail validation, and nothing is written.
+
+Completing a `1.4` document:
+
+- Each species and TS record that lacks `ess_native_logs` gets it, and each
+  record with conformers that lacks `conformer_ess_native_log` gets it, built as
+  for an upgraded `1.3` document from the logs the record names (`opt_log`,
+  `freq_log`, `sp_log`, `composite_log`, `neb_log`, `irc_logs`), taken against
+  `<project_directory>`, and for each conformer from the optimization log
+  `restart.yml` records (`conformer_logs`). An `ess_software`,
+  `conformer_ess_software` or rotor scan `ess_software` entry of `yaml` is
+  re-identified from its log as the program it names.
+- `restart.yml` is optional. A log that is not on disk is not read: when the
+  run's calculation files are not available, `ess_native_logs` is `null`, every
+  `conformer_ess_native_log` entry is `null`, and a `yaml` entry stays `yaml`.
+  Without `restart.yml`, every `conformer_ess_native_log` entry is `null`.
+- Every other key and every value the document holds is kept, the header and
+  `upgraded_from` included. Completing a completed document, or one the current
+  writer wrote, writes the same document.
+- Nothing is written when the document's record lists cannot be read, a
+  `restart.yml` the project holds cannot be read as a mapping, a record states
+  `conformer_ess_software`, `conformer_ess_version` or `conformer_ess_native_log`
+  as anything but a list as long as its `conformers`, or the completed document
+  does not validate.
+
+Upgrading a `1.3` document:
 
 - Species records get `is_cyclic`, species and TS records `internal_rotors`,
   every rotor entry of their `statmech` lists `delocalised`, and the header
@@ -421,18 +453,19 @@ files. An existing file at `<output_path>` is replaced only with `--overwrite`.
   `null` unless every participant has one. `internal_rotors` and the
   `delocalised` marks are built, as a run builds them, on the graph of the
   species `restart.yml` restores; a TS record states no search.
-- Nothing is written when the document is refused: it is not a `1.3` document,
-  or either file does not hold the records an upgrade reads; it holds a
-  top-level key the `1.4` schema of the running ARC does not define, which an
-  upgrade does not drop; its records point to
+- Nothing is written when the document is refused: it is neither a `1.3` nor a
+  `1.4` document, or either file does not hold the records an upgrade reads; it holds a
+  top-level key the `1.4` schema of the running ARC does not define, which an upgrade does not drop; its records point to
   different writers; a species, TS or reaction of it is not in `restart.yml`;
   a record's multiplicity, charge or `statmech.e0_kj_mol` is not the one
   `restart.yml` holds (E0 within 1e-6 kJ/mol); a record's
   `statmech.torsions`, `rejected_torsions` or `unresolved_torsions` lists another
   number of rotors than `restart.yml` holds with `success` `true`, `false` and
   `null`, or a record without `statmech` has rotors in `restart.yml`;
-  `restart.yml` states another reaction family; or the upgraded document does
-  not validate against the schema.
+  `restart.yml` states another reaction family; a record states
+  `conformer_ess_software`, `conformer_ess_version` or `conformer_ess_native_log`
+  as anything but a list as long as its `conformers`; or the upgraded document
+  does not validate against the schema.
 - The written file gets the permissions ARC gives its other outputs.
 - A `source_log` of an added `unresolved_torsions` entry is relative to the
   `<project_directory>` given, and is omitted when the scan log is not under it.

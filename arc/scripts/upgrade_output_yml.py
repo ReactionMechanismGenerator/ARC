@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """
-Upgrade the ``output.yml`` of a finished ARC run from schema 1.3 to schema 1.4.
+Upgrade the ``output.yml`` of a finished ARC run from schema 1.3 to schema 1.4, or complete a 1.4 one.
 
 The document is read from ``<project_directory>/output/output.yml`` and the values it lacks are built from the
 ``restart.yml`` of the same project directory by the writer's own helpers. A value ``restart.yml`` cannot supply is
 ``null``. Schema 1.3 was written by five successive writers, which differ in the keys they emit and, for some keys,
 in what a value means; the writer is recognised from the keys the document holds, and a value whose 1.4 meaning the
-document's writer did not state is ``null``. The result is validated against the 1.4 schema of the running ARC
-before it is written to a separate path.
+document's writer did not state is ``null``. A 1.4 document written before ``ess_native_logs`` and
+``conformer_ess_native_log`` existed gets those keys and nothing else (``complete_document``); ``restart.yml`` is
+optional for it. The result is validated against the 1.4 schema of the running ARC before it is written to a
+separate path; the project's own ``output.yml`` is never replaced.
 
 Usage::
 
@@ -23,6 +25,7 @@ import tempfile
 import types
 from typing import Callable
 
+import yaml
 from jsonschema import Draft202012Validator
 
 from arc.checks.common import get_ts_validation_caution
@@ -109,10 +112,12 @@ def upgrade_output_yml(project_directory: str,
                        overwrite: bool = False,
                        ) -> dict:
     """
-    Upgrade the 1.3 ``output.yml`` of a finished project to 1.4 and write it to ``output_path``.
+    Upgrade the 1.3 ``output.yml`` of a finished project to 1.4 (``upgrade_document``), or complete a 1.4 one
+    (``complete_document``), and write the result to ``output_path``.
 
     Args:
-        project_directory (str): The project directory, holding ``output/output.yml`` and ``restart.yml``.
+        project_directory (str): The project directory, holding ``output/output.yml`` and ``restart.yml``. A 1.4
+            document is completed without ``restart.yml`` when the project holds none.
         output_path (str): Where to write the upgraded document.
         overwrite (bool): Whether to replace an existing file at ``output_path``. The project's own
             ``output.yml`` and ``restart.yml`` are never replaced.
@@ -125,22 +130,97 @@ def upgrade_output_yml(project_directory: str,
     """
     output_yml = os.path.join(project_directory, 'output', 'output.yml')
     restart_yml = os.path.join(project_directory, 'restart.yml')
-    for path in (output_yml, restart_yml):
-        if not os.path.isfile(path):
-            raise OutputUpgradeError(f'{path} does not exist.')
+    if not os.path.isfile(output_yml):
+        raise OutputUpgradeError(f'{output_yml} does not exist.')
     target = os.path.realpath(output_path)
     if target in (os.path.realpath(output_yml), os.path.realpath(restart_yml)):
         raise OutputUpgradeError(f'The upgraded document cannot replace the project file {output_path}.')
+    if os.path.isdir(target):
+        raise OutputUpgradeError(f'{output_path} is a directory, not a file the document can be written to.')
     if os.path.exists(target) and not overwrite:
         raise OutputUpgradeError(f'{output_path} exists; pass overwrite to replace it.')
     schema = _load_schema()
-    document = upgrade_document(document=read_yaml_file(output_yml),
-                                restart=read_yaml_file(restart_yml),
-                                project_directory=project_directory,
-                                schema=schema)
+    document = _read_project_file(output_yml)
+    if isinstance(document, dict) and document.get('schema_version') == TARGET_SCHEMA_VERSION:
+        restart = None
+        if os.path.isfile(restart_yml):
+            restart = _read_project_file(restart_yml)
+            if not isinstance(restart, dict):
+                raise OutputUpgradeError(f'{restart_yml} does not hold a mapping but {type(restart).__name__}.')
+        document = complete_document(document=document, project_directory=project_directory, restart=restart)
+        action = 'completed'
+    else:
+        if not os.path.isfile(restart_yml):
+            raise OutputUpgradeError(f'{restart_yml} does not exist.')
+        document = upgrade_document(document=document,
+                                    restart=_read_project_file(restart_yml),
+                                    project_directory=project_directory,
+                                    schema=schema)
+        action = 'upgraded'
     validate_document(document, schema)
     _write_atomically(target, document)
-    logger.info(f'Wrote the schema {TARGET_SCHEMA_VERSION} document upgraded from {output_yml} to {output_path}')
+    logger.info(f'Wrote the schema {TARGET_SCHEMA_VERSION} document {action} from {output_yml} to {output_path}')
+    return document
+
+
+def _read_project_file(path: str):
+    """
+    Read a project's YAML file.
+
+    Raises:
+        OutputUpgradeError: Naming the file, if its content cannot be read as YAML.
+
+    Returns:
+        The file content.
+    """
+    try:
+        return read_yaml_file(path)
+    except yaml.YAMLError as e:
+        raise OutputUpgradeError(f'{path} cannot be read as YAML: {e}') from e
+
+
+def complete_document(document: dict,
+                      project_directory: str,
+                      restart: dict | None = None,
+                      ) -> dict:
+    """
+    Add to a 1.4 document the keys a 1.4 writer before them did not emit, ``ess_native_logs`` on each species and TS
+    record and ``conformer_ess_native_log`` on each record with conformers, as ``_add_ess_program_keys`` adds them to
+    an upgraded 1.3 document, and re-identify an ``ess_software``, ``conformer_ess_software`` or rotor scan
+    ``ess_software`` entry stated as ``yaml``. Every other value, and every key the document already holds, is kept,
+    the header included, so completing a completed document, or one the current writer wrote, changes nothing.
+
+    The logs read are those the record names (``opt_log``, ``freq_log``, ``sp_log``, ``composite_log``, ``neb_log``
+    and ``irc_logs``), taken against ``project_directory``, and for each conformer the optimization log
+    ``restart.yml`` records for the species (``conformer_logs``). A log that is not on disk is not read: when the
+    project's calculation files are not available, ``ess_native_logs`` is ``null``, every ``conformer_ess_native_log``
+    entry is ``null``, and a ``yaml`` entry stays ``yaml``. Without ``restart`` every ``conformer_ess_native_log``
+    entry is ``null``.
+
+    Args:
+        document (dict): The 1.4 ``output.yml`` content. It is changed in place.
+        project_directory (str): The project directory, which relative paths are taken against.
+        restart (dict, optional): The ``restart.yml`` content of the same run.
+
+    Raises:
+        OutputUpgradeError: If the document is not a 1.4 document with lists of labelled records, or a record states
+            a conformer list of another length than its ``conformers``.
+
+    Returns:
+        dict: The completed document.
+    """
+    _check_document_records(document, TARGET_SCHEMA_VERSION)
+    restart_species = restart.get('species') if isinstance(restart, dict) else None
+    conformer_logs = dict()
+    for entry in restart_species if isinstance(restart_species, list) else list():
+        if isinstance(entry, dict) and isinstance(entry.get('label'), str):
+            conformer_logs[entry['label']] = entry.get('conformer_logs')
+    for record in document['species'] + document['transition_states']:
+        paths = {'geo': record.get('opt_log'), 'freq': record.get('freq_log'), 'sp': record.get('sp_log'),
+                 'composite': record.get('composite_log'), 'neb': record.get('neb_log'),
+                 'irc': record.get('irc_logs') or list()}
+        spc = types.SimpleNamespace(label=record['label'], conformer_logs=conformer_logs.get(record['label']))
+        _add_ess_program_keys(record, spc, paths, project_directory)
     return document
 
 
@@ -179,8 +259,9 @@ def upgrade_document(document: dict,
         schema (dict, optional): The 1.4 ``output.yml`` JSON schema. ARC's own when not given.
 
     Raises:
-        OutputUpgradeError: If the document is not a 1.3 document this ARC can upgrade, or ``restart.yml`` does not
-            describe the run the document states.
+        OutputUpgradeError: If the document is not a 1.3 document this ARC can upgrade, ``restart.yml`` does not
+            describe the run the document states, or a record states a conformer list of another length than its
+            ``conformers``.
 
     Returns:
         dict: The upgraded document.
@@ -280,15 +361,44 @@ def _check_structure(document, restart) -> None:
     Raises:
         OutputUpgradeError: Naming what is missing or malformed.
     """
-    if not isinstance(document, dict):
-        raise OutputUpgradeError(f'output.yml does not hold a mapping but {type(document).__name__}.')
-    version = document.get('schema_version')
-    if version != SOURCE_SCHEMA_VERSION:
-        raise OutputUpgradeError(f'Only a schema_version {SOURCE_SCHEMA_VERSION} document can be upgraded, '
-                                 f'this one is {version!r}. Re-run the project to get a '
-                                 f'schema_version {TARGET_SCHEMA_VERSION} document.')
+    _check_document_version(document, SOURCE_SCHEMA_VERSION)
     if not isinstance(restart, dict):
         raise OutputUpgradeError(f'restart.yml does not hold a mapping but {type(restart).__name__}.')
+    problems = _record_list_problems(document)
+    for key in ('species', 'reactions'):
+        entries = restart.get(key) or list()
+        if not isinstance(entries, list):
+            problems.append(f'restart.yml {key} is not a list')
+            continue
+        for index, entry in enumerate(entries):
+            if not isinstance(entry, dict) or not isinstance(entry.get('label'), str):
+                problems.append(f'restart.yml {key}[{index}] has no label')
+    if problems:
+        raise OutputUpgradeError('The files cannot be read as a 1.3 run:\n'
+                                 + '\n'.join(f'  {problem}' for problem in problems))
+
+
+def _check_document_version(document, version: str) -> None:
+    """
+    Check that ``document`` is a mapping stating ``version``.
+
+    Raises:
+        OutputUpgradeError: If it is not a mapping or states another version.
+    """
+    if not isinstance(document, dict):
+        raise OutputUpgradeError(f'output.yml does not hold a mapping but {type(document).__name__}.')
+    stated = document.get('schema_version')
+    if stated != version:
+        raise OutputUpgradeError(f'Only a schema_version {SOURCE_SCHEMA_VERSION} document can be upgraded, or a '
+                                 f'schema_version {TARGET_SCHEMA_VERSION} one completed, this one is {stated!r}. '
+                                 f'Re-run the project to get a schema_version {TARGET_SCHEMA_VERSION} document.')
+
+
+def _record_list_problems(document: dict) -> list[str]:
+    """
+    The ways the record lists of ``document`` cannot be read: a list that is missing or not a list, a record that
+    is not a mapping with a label, and ``irc_logs`` that is not a list.
+    """
     problems = list()
     for key in RECORD_LISTS:
         records = document.get(key)
@@ -301,16 +411,20 @@ def _check_structure(document, restart) -> None:
                 problems.append(f'output.yml {key}[{index}] is not a record with a label')
             elif not isinstance(record.get('irc_logs') or list(), list):
                 problems.append(f'output.yml {key}[{index}] irc_logs is {record["irc_logs"]!r}, not a list')
-    for key in ('species', 'reactions'):
-        entries = restart.get(key) or list()
-        if not isinstance(entries, list):
-            problems.append(f'restart.yml {key} is not a list')
-            continue
-        for index, entry in enumerate(entries):
-            if not isinstance(entry, dict) or not isinstance(entry.get('label'), str):
-                problems.append(f'restart.yml {key}[{index}] has no label')
+    return problems
+
+
+def _check_document_records(document, version: str) -> None:
+    """
+    Check that ``document`` is a mapping stating ``version`` whose record lists can be read.
+
+    Raises:
+        OutputUpgradeError: Naming what is missing or malformed.
+    """
+    _check_document_version(document, version)
+    problems = _record_list_problems(document)
     if problems:
-        raise OutputUpgradeError('The files cannot be read as a 1.3 run:\n'
+        raise OutputUpgradeError(f'The document cannot be read as a {version} document:\n'
                                  + '\n'.join(f'  {problem}' for problem in problems))
 
 
@@ -497,12 +611,17 @@ def _add_ess_program_keys(record: dict, spc: ARCSpecies, paths: dict, project_di
     Re-identify from its log every entry a 1.3 writer stated as ``yaml``, keeping ``yaml`` where the log is missing
     or names no program: an ``ess_software`` entry from the log ``paths`` names for its job type (and, for ``neb``,
     the record's ``neb_log``, as the writer reads it), a ``conformer_ess_software`` entry from the conformer's
-    optimization log in ``spc.conformer_logs``, and a rotor scan's ``ess_software`` from its ``source_log``.
+    optimization log in ``spc.conformer_logs`` (``spc`` is the restored species, or anything with that attribute),
+    and a rotor scan's ``ess_software`` from its ``source_log``.
 
     Add ``ess_native_logs`` from the same logs, ``null`` where ``ess_software`` is ``null`` as the writer gates both
     on convergence. For a record with conformers, add ``conformer_ess_software`` and ``conformer_ess_version`` with
     null entries where a 1.3 writer did not state them, and ``conformer_ess_native_log``, whose entry is null
     wherever the matching ``conformer_ess_software`` entry is.
+
+    Raises:
+        OutputUpgradeError: If the record states ``conformer_ess_software``, ``conformer_ess_version`` or
+            ``conformer_ess_native_log`` as anything but a list as long as its ``conformers``.
     """
     paths = dict(paths)
     if record.get('neb_log') and not paths.get('neb'):
@@ -518,6 +637,11 @@ def _add_ess_program_keys(record: dict, spc: ARCSpecies, paths: dict, project_di
         record.setdefault('ess_native_logs', None)
     if 'conformers' in record:
         n_conformers = len(record['conformers'])
+        for key in ('conformer_ess_software', 'conformer_ess_version', 'conformer_ess_native_log'):
+            stated = record.get(key, [None] * n_conformers)
+            if not isinstance(stated, list) or len(stated) != n_conformers:
+                raise OutputUpgradeError(f'Record {record.get("label")} states {key} {stated!r}, not a list of its '
+                                         f'{n_conformers} conformers.')
         record.setdefault('conformer_ess_software', [None] * n_conformers)
         record.setdefault('conformer_ess_version', [None] * n_conformers)
         observed_software, _, observed_native_logs = _get_conformer_ess(spc, n_conformers, project_directory)
@@ -726,9 +850,11 @@ def _write_atomically(path: str, document: dict) -> None:
 def main(argv=None):
     """Parse the command line and upgrade the document, exiting with a message if it cannot be upgraded."""
     parser = argparse.ArgumentParser(description='Upgrade the schema 1.3 output.yml of a finished ARC run to '
-                                                 'schema 1.4, from the restart.yml of the same run.')
+                                                 'schema 1.4, from the restart.yml of the same run, or add to a '
+                                                 '1.4 one the keys an earlier 1.4 writer did not emit. The '
+                                                 "project's own output.yml is never replaced.")
     parser.add_argument('project_directory', help='The project directory, holding output/output.yml and '
-                                                  'restart.yml.')
+                                                  'restart.yml (optional for a 1.4 document).')
     parser.add_argument('output_path', help='Where to write the upgraded document.')
     parser.add_argument('--overwrite', action='store_true',
                         help="Replace an existing file at output_path (never the project's output.yml).")
