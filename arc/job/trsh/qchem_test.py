@@ -31,7 +31,7 @@ from arc.job.trsh import (REMEDIES_KEY,
                           )
 from arc.job.trsh.qchem import determine_qchem_status
 from arc.level import Level
-from arc.parser.parser_test import qchem_irc_truncations
+from arc.testing.qchem_outputs import QCHEM_CHAIN_SCAN, qchem_chain_failures, qchem_irc_truncations
 
 FIXTURES = os.path.join(ARC_TESTING_PATH, 'trsh', 'qchem')
 SCANS = os.path.join(ARC_TESTING_PATH, 'rotor_scans', 'QChem_methanol')
@@ -176,6 +176,31 @@ class TestQChemStatus(unittest.TestCase):
         self.assertEqual(determine_ess_status(output_path=os.path.join(SCANS, 'scan_nosym.out'),
                                               species_label='CH3OH', job_type='scan'),
                          ('done', list(), '', ''))
+
+    def test_a_scan_that_ran_as_a_chain_of_optimizations_is_done_only_if_every_one_converged(self):
+        """Test that a real scan that ran as a chain of constrained optimizations is done, and that a chain cut before
+        its last job ended is not done, a chain whose first optimization did not converge, which Q-Chem ran on past,
+        is a cycle limit failure, and a chain that reached a cycle limit in its first job is one too"""
+        self.assertEqual(determine_ess_status(output_path=QCHEM_CHAIN_SCAN, species_label='butane', job_type='scan'),
+                         ('done', list(), '', ''))
+        failures = qchem_chain_failures(QCHEM_CHAIN_SCAN)
+        for name, cut in failures.items():
+            with self.subTest(name=name):
+                status, keywords, error, line = determine_qchem_status(reverse_lines=tuple(cut[::-1]),
+                                                                       species_label='butane', job_type='scan')
+                if name == 'with a first job that did not converge':
+                    self.assertEqual((status, keywords, error),
+                                     ('errored', ['MaxOptCycles'], 'Maximum optimization cycles reached.'))
+                    self.assertIn('Final energy is   -158.451347097916', line)
+                else:
+                    self.assertEqual((status, keywords), ('errored', ['Unknown']))
+        unconverged = failures['with a first job that did not converge']
+        first_energy = next(i for i, line in enumerate(unconverged) if 'Final energy is' in line)
+        limited = unconverged[:first_energy] + [' MAXIMUM OPTIMIZATION CYCLES REACHED\n'] + unconverged[first_energy:]
+        status, keywords, error, line = determine_qchem_status(reverse_lines=tuple(limited[::-1]),
+                                                               species_label='butane', job_type='scan')
+        self.assertEqual((status, keywords), ('errored', ['MaxOptCycles']))
+        self.assertIn('MAXIMUM OPTIMIZATION CYCLES REACHED', line)
 
     @staticmethod
     def classify(lines: list[str], job_type: str) -> tuple[str, list[str], str, str]:

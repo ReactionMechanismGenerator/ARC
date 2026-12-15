@@ -539,6 +539,17 @@ H      0.00000000   -0.76336400   -0.47261500"""
                          'stre 3 4 1.5000\ntors 2 3 4 5 60.00\n')
         self.assertEqual(common.get_scan_trsh({'trsh': 'legacy text', 'keyword': None}), '')
 
+    def test_job_has_constraints(self):
+        """Test that a job has constraints if it has constraints of its own, or if it is a rotor scan that freezes
+        internal coordinates"""
+        frozen = {'keyword': {'scan_trsh': 'tors 2 3 4 5 60.00\n'}}
+        self.assertFalse(common.job_has_constraints('scan', None, None))
+        self.assertFalse(common.job_has_constraints('scan', [], {'keyword': {}, 'trsh': {'scan_res': 4}}))
+        self.assertTrue(common.job_has_constraints('opt', [([1, 2], 1.0)], None))
+        self.assertTrue(common.job_has_constraints('scan', None, frozen))
+        self.assertTrue(common.job_has_constraints('scan', None, {'trsh': {'scan_trsh': 'D 2 3 4 5 F'}}))
+        self.assertFalse(common.job_has_constraints('opt', None, frozen))
+
     def test_set_job_args(self):
         """Test the set_job_args() function"""
         args = common.set_job_args(args=None, level=Level(repr='CBS-QB3'), job_name='j1')

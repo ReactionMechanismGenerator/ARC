@@ -907,6 +907,25 @@ def get_scan_trsh(args: dict | None) -> str:
     return ''.join(f'{line.strip()}\n' for text in texts for line in str(text).splitlines() if line.strip())
 
 
+def job_has_constraints(job_type: str | None,
+                        constraints: list | None,
+                        args: dict | None,
+                        ) -> bool:
+    """
+    Determine whether a job has constraints: constraints of its own, or, for a rotor scan, internal coordinates that
+    the troubleshooting of the scan freezes (see ``get_scan_trsh``). A job of any other type does not freeze them.
+
+    Args:
+        job_type (str): The job type.
+        constraints (list): The constraints of the job.
+        args (dict): The job arguments.
+
+    Returns:
+        bool: Whether the job has constraints.
+    """
+    return bool(constraints) or (job_type == 'scan' and bool(get_scan_trsh(args)))
+
+
 def set_job_args(args: dict | None,
                  level: Level | None,
                  job_name: str,

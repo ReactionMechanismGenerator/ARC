@@ -21,7 +21,7 @@ import arc.species.converter as converter
 from arc.common import (ARC_PATH, ARC_TESTING_PATH, almost_equal_coords, almost_equal_coords_lists,
                         almost_equal_lists, distance_matrix)
 from arc.constants import angstrom_to_bohr, bohr_to_angstrom
-from arc.exceptions import ConverterError
+from arc.exceptions import ConverterError, InputError
 from arc.molecule.molecule import Molecule
 from arc.species.perceive import perceive_molecule_from_xyz
 from arc.species.species import ARCSpecies
@@ -5477,6 +5477,44 @@ H      -1.88123946   -2.00923795    0.23313156"""
         result = converter.order_mol_by_atom_map(mol, atom_map)
         self.assertEqual([a.element.symbol for a in result.atoms],
                          list(reversed(ref_symbols)))
+
+    def test_ics_to_scan_constraints_for_gaussian(self):
+        """Test that Gaussian freezes each internal coordinate with a ModRedundant F line"""
+        self.assertEqual(converter.ics_to_scan_constraints(ics=[[1, 2], [1, 2, 3], [1, 2, 3, 4]], software='gaussian'),
+                         'B 1 2 F\nA 1 2 3 F\nD 1 2 3 4 F\n')
+
+    def test_ics_to_scan_constraints_for_qchem(self):
+        """Test that Q-Chem holds each internal coordinate at its value in the geometry, with a constraint line of the
+        $opt section, a dihedral angle in the range from -180 to 180 degrees"""
+        phi = math.radians(270.0)
+        xyz = converter.str_to_xyz(f'C 1.0 0.0 0.0\nC 0.0 0.0 0.0\nC 0.0 0.0 1.5\n'
+                                   f'C {math.cos(phi):.6f} {math.sin(phi):.6f} 1.5')
+        constraints = converter.ics_to_scan_constraints(ics=[[1, 2], [2, 3], [1, 2, 3], [1, 2, 3, 4]],
+                                                        software='qchem', xyz=xyz)
+        self.assertEqual(constraints, 'stre 1 2 1.0000\nstre 2 3 1.5000\nbend 1 2 3 90.00\ntors 1 2 3 4 -90.00\n')
+        self.assertEqual(converter.ics_to_scan_constraints(ics=[], software='qchem', xyz=xyz), '')
+
+    def test_ics_to_scan_constraints_for_qchem_needs_the_geometry(self):
+        """Test that Q-Chem constraints are not written without the geometry that holds their values"""
+        with self.assertRaises(InputError):
+            converter.ics_to_scan_constraints(ics=[[1, 2]], software='qchem')
+
+    def test_ics_to_scan_constraints_for_qchem_rejects_an_invalid_internal_coordinate(self):
+        """Test that a Q-Chem internal coordinate that is not two, three or four distinct atom indices of the geometry,
+        or whose value is not defined in it, raises InputError"""
+        xyz = converter.str_to_xyz('C 0.0 1.0 0.0\nC 0.0 0.0 0.0\nC 1.2 0.0 0.0\nH 2.26 0.0 0.0')
+        for ic in ([1, 2, 3, 4], [1, 5], [0, 1], [1], [1, 2, 3, 4, 1], [[1, 2, 3, 4], [2, 3, 4, 1]], [1, 1],
+                   [True, 2], [1.0, 2], 12):
+            with self.subTest(ic=ic):
+                with self.assertRaises(InputError):
+                    converter.ics_to_scan_constraints(ics=[ic], software='qchem', xyz=xyz)
+        self.assertEqual(converter.ics_to_scan_constraints(ics=[[1, 2, 3], (2, 3)], software='qchem', xyz=xyz),
+                         'bend 1 2 3 90.00\nstre 2 3 1.2000\n')
+
+    def test_ics_to_scan_constraints_for_another_software_is_not_implemented(self):
+        """Test that the constraints of a software other than Gaussian and Q-Chem are not implemented"""
+        with self.assertRaises(NotImplementedError):
+            converter.ics_to_scan_constraints(ics=[[1, 2]], software='orca')
 
     @classmethod
     def tearDownClass(cls):

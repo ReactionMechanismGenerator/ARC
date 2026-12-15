@@ -5,18 +5,26 @@ https://www.q-chem.com/
 """
 
 import datetime
+import math
 import os
 import re
 from typing import TYPE_CHECKING
 
 from mako.template import Template
 
-from arc.common import get_angle_in_180_range, get_logger, is_str_int, is_xyz_linear, torsions_to_scans
+from arc.common import (get_angle_in_180_range,
+                        get_logger,
+                        is_str_float,
+                        is_str_int,
+                        is_xyz_linear,
+                        torsions_to_scans,
+                        )
 from arc.imports import incore_commands, settings
 from arc.job.adapter import JobAdapter
 from arc.job.adapters.common import (_initialize_adapter,
                                      get_scan_trsh,
                                      is_restricted,
+                                     job_has_constraints,
                                      update_input_dict_with_args,
                                      which,
                                      )
@@ -53,10 +61,10 @@ IRC_RPATH_MAX_CYCLES = '100'
 QCHEM_SYM_IGNORE_JOB_TYPES = ('conf_opt', 'freq', 'opt', 'optfreq', 'orbitals', 'scan')
 QCHEM_GEOMETRY_SECTIONS = ('$geom_opt', '$opt')
 QCHEM_GEOMETRY_VARIABLE_PREFIX = 'geom_opt'
+QCHEM_CONSTRAINED_OPT_DRIVER = 'optimize'
 
 input_template = """$molecule
-${charge} ${multiplicity}
-${xyz}
+${molecule}
 $end
 $rem
    JOBTYPE       ${job_type_1}
@@ -81,6 +89,57 @@ def format_rem_lines(text: str) -> str:
         str: Each non-empty line indented and preceded by a line break.
     """
     return ''.join(f'\n   {line.strip()}' for line in str(text).splitlines() if line.strip())
+
+
+def get_qchem_scan_grid(scan_res: float) -> list[float]:
+    """
+    Get the dihedral angles of the points of a Q-Chem torsion scan of ``tors a b c d -180 180 <scan_res>``, in the order
+    in which a ``pes_scan`` job visits them: from -180 degrees up to 180 degrees in steps of ``scan_res``, both ends
+    included if ``scan_res`` divides 360 degrees.
+
+    Args:
+        scan_res (float): The scan resolution in degrees.
+
+    Returns:
+        list[float]: The dihedral angles in degrees.
+    """
+    return [-180.0 + index * scan_res for index in range(int(math.floor(360.0 / scan_res + 1e-9)) + 1)]
+
+
+def read_qchem_frozen_coordinates(text: str,
+                                  number_of_atoms: int,
+                                  scanned: list[int],
+                                  ) -> str | None:
+    """
+    Read the internal coordinates that the troubleshooting of a rotor scan freezes as lines of a Q-Chem ``CONSTRAINT``
+    section, see ``ics_to_scan_constraints``: each a ``stre``, ``bend`` or ``tors`` line of two, three or four distinct
+    atom indices from 1 to ``number_of_atoms`` and a finite value, and no ``tors`` line a torsion about the central
+    bond of the scanned torsion, which includes the scanned torsion.
+
+    Args:
+        text (str): The lines.
+        number_of_atoms (int): The number of atoms of the species.
+        scanned (list[int]): The 1-indexed atoms of the scanned torsion.
+
+    Returns:
+        str | None: The lines, each followed by a line break, or None if there is none or one is not such a line.
+    """
+    atom_counts = {constraint_type: count for count, constraint_type in constraint_type_dict.items()}
+    lines = list()
+    for line in str(text).splitlines():
+        tokens = line.split()
+        if not tokens:
+            continue
+        count = atom_counts.get(tokens[0])
+        if count is None or len(tokens) != count + 2 or not all(is_str_int(token) for token in tokens[1:-1]) \
+                or not is_str_float(tokens[-1]) or not math.isfinite(float(tokens[-1])):
+            return None
+        atoms = [int(token) for token in tokens[1:-1]]
+        if len(set(atoms)) != count or not all(1 <= atom <= number_of_atoms for atom in atoms) \
+                or count == 4 and set(atoms[1:3]) == set(scanned[1:3]):
+            return None
+        lines.append(' '.join(tokens) + '\n')
+    return ''.join(lines) or None
 
 
 def remove_geometry_settings(text: str) -> str:
@@ -323,10 +382,7 @@ class QChemAdapter(JobAdapter):
         define the surface and the resources (the keywords and blocks of the user, the ``XC_GRID``, ``MEM_TOTAL`` and
         the SCF remedies) and not the ``JOBTYPE``, the ``GEOM_OPT_*`` variables and the ``$geom_opt`` and ``$opt``
         sections of the user, or the remedies of the geometry optimization. The constraints are written in an ``$opt``
-        section, with the values of torsions in the range from -180 to 180 degrees. The internal coordinates that the
-        troubleshooting of a rotor scan freezes, the ``scan_trsh`` of the ``keyword`` (or of the ``trsh``) argument,
-        are not written, with a warning, since a Q-Chem scan cannot hold coordinates other than the scanned ones fixed:
-        ``JOBTYPE pes_scan`` ignores the constraints of an ``$opt`` section. An ``opt``, ``conf_opt``,
+        section, with the values of torsions in the range from -180 to 180 degrees. An ``opt``, ``conf_opt``,
         ``optfreq``, ``orbitals``, ``freq`` and ``scan`` job, of a stable species or of a transition state, has
         ``SYM_IGNORE TRUE`` in every one of its jobs, with which Q-Chem neither reorients the molecule into its
         standard orientation nor symmetrizes its geometry, so the geometries and the Hessian of the output are in
@@ -336,7 +392,21 @@ class QChemAdapter(JobAdapter):
         (see ``is_species_linear``). An ``sp``, ``conf_sp`` and ``irc`` job does not have it. A ``scan`` job is a
         ``pes_scan`` job with a ``$scan`` section
         that has a ``tors`` line per torsion from -180 to 180 degrees in steps of the scan resolution; a scan of
-        more than two variables, and the scan of a transition state, are not implemented. A job of a density
+        more than two variables, and the scan of a transition state, are not implemented. A ``pes_scan`` job ignores
+        the constraints of an ``$opt`` section, so the scan of one torsion that freezes other internal coordinates
+        (the ``scan_trsh`` lines of the ``keyword``, or of the ``trsh``, argument, see ``get_scan_trsh``) is a chain
+        of ``opt`` jobs instead, one per point of the grid of the ``pes_scan`` job and in its order (see
+        ``get_qchem_scan_grid``): the ``$opt`` section of each holds the scanned torsion at the value of its point,
+        then the frozen internal coordinates, then the constraints of the job. Every job of the chain has the ``$rem``
+        section of the ``pes_scan`` job with ``JOBTYPE opt`` and ``GEOM_OPT_DRIVER optimize`` (LIBOPT3 does not optimize
+        with constraints), unless the user sets ``GEOM_OPT_DRIVER``, which is written with a warning if it is not
+        ``optimize``, and every job but the first reads the geometry of the previous job (``$molecule read``) and its
+        orbitals, with ``SCF_GUESS read`` in place of an ``SCF_GUESS`` remedy, unless the user sets ``SCF_GUESS``. A job
+        of the chain is a job with constraints, see ``job_has_constraints``. Frozen internal coordinates that are not
+        ``stre``, ``bend`` and ``tors`` constraints of the atoms of the species other than torsions about the central
+        bond of the scanned torsion (see ``read_qchem_frozen_coordinates``) are not written, with a warning, and neither
+        are frozen internal coordinates of a job that is not a scan; the scan of two torsions that freezes internal
+        coordinates is not implemented. A job of a density
         functional method has ``XC_GRID 3`` (SG-3) for every job type, unless the user sets ``XC_GRID``, and a job of
         any other method has no ``XC_GRID``; ``fine`` only adds the ``GEOM_OPT_TOL_*`` tolerances. ``args`` is not
         modified. A ``freq`` job, and the frequency job of an ``optfreq`` job, has ``VIBMAN_PRINT 4``, which makes
@@ -363,10 +433,10 @@ class QChemAdapter(JobAdapter):
                     ]:
             input_dict[key] = ''
         input_dict['basis'] = self.level.basis or ''
-        input_dict['charge'] = self.charge
         input_dict['method'] = get_ess_method_spelling(self.level.method, 'qchem')
-        input_dict['multiplicity'] = self.multiplicity
-        input_dict['xyz'] = xyz_to_str(self.xyz)
+        input_dict['molecule'] = f'{self.charge} {self.multiplicity}\n{xyz_to_str(self.xyz)}'
+        scan_trsh = get_scan_trsh(self.args)
+        chain_torsion, frozen = None, None
 
         # In QChem the attribute is called "unrestricted", so the logic is in reverse than in other adapters
         input_dict['unrestricted'] = 'True' if not is_restricted(self) else 'False'
@@ -421,37 +491,53 @@ class QChemAdapter(JobAdapter):
             if len(scans) > 2:
                 raise NotImplementedError(f'The {self.job_adapter} job adapter scans at most two variables, '
                                           f'got {len(scans)} for scan job {self.job_name}.')
-            input_dict['scan'] = '$scan\n' + ''.join(
-                f"tors {' '.join(str(atom_index) for atom_index in scan)} -180 180 {self.scan_res:g}\n"
-                for scan in scans) + '$end\n'
+            if scan_trsh:
+                if len(scans) != 1:
+                    raise NotImplementedError(f'The {self.job_adapter} job adapter freezes internal coordinates only '
+                                              f'in the scan of one torsion, got {len(scans)} for scan job '
+                                              f'{self.job_name}.')
+                frozen = read_qchem_frozen_coordinates(scan_trsh, len(self.xyz['symbols']), scans[0])
+                if frozen is None:
+                    logger.warning(f'Not writing the internal coordinates that the troubleshooting of a rotor scan '
+                                   f'freezes to job {self.job_name}, since they are not Q-Chem constraints of the '
+                                   f'atoms of the species other than torsions about the central bond of the scanned '
+                                   f'torsion:\n{scan_trsh}')
+                else:
+                    chain_torsion = scans[0]
+            if chain_torsion is None:
+                input_dict['scan'] = '$scan\n' + ''.join(
+                    f"tors {' '.join(str(atom_index) for atom_index in scan)} -180 180 {self.scan_res:g}\n"
+                    for scan in scans) + '$end\n'
+            else:
+                input_dict['job_type_1'] = 'opt'
             if self.torsions is None or not len(self.torsions):
                 self.torsions = torsions_to_scans(scans, direction=-1)
 
+        if scan_trsh and self.job_type != 'scan':
+            logger.warning(f'Not writing the internal coordinates that the troubleshooting of a rotor scan freezes to '
+                           f'job {self.job_name}, since it is not a rotor scan.')
+
+        constraint_lines = ''
+        for constraint_tuple in self.constraints or list():
+            constraint_type = constraint_type_dict[len(constraint_tuple[0])]
+            constraint_atom_indices = ' '.join([str(atom_index) for atom_index in constraint_tuple[0]])
+            value = get_angle_in_180_range(constraint_tuple[1], round_to=None) \
+                if constraint_type == 'tors' else constraint_tuple[1]
+            constraint_lines += f"{constraint_type} {constraint_atom_indices} {value:.2f}\n"
         if self.constraints:
-            input_dict['constraint'] = '$opt\nCONSTRAINT\n'
-            for constraint_tuple in self.constraints:
-                constraint_type = constraint_type_dict[len(constraint_tuple[0])]
-                constraint_atom_indices = ' '.join([str(atom_index) for atom_index in constraint_tuple[0]])
-                value = get_angle_in_180_range(constraint_tuple[1], round_to=None) \
-                    if constraint_type == 'tors' else constraint_tuple[1]
-                input_dict['constraint'] += f"{constraint_type} {constraint_atom_indices} {value:.2f}\n"
-            input_dict['constraint'] += 'ENDCONSTRAINT\n$end\n'
+            input_dict['constraint'] = '$opt\nCONSTRAINT\n' + constraint_lines + 'ENDCONSTRAINT\n$end\n'
 
         args_without_trsh = {key: value for key, value in self.args.items() if key not in ('trsh', 'keyword')}
         input_dict = update_input_dict_with_args(args=args_without_trsh, input_dict=input_dict)
         user_keywords = self.args.get('keyword') or dict()
         input_dict['keywords'] = ''.join(format_rem_lines(text) for key, text in user_keywords.items()
                                          if key != 'scan_trsh')
-        if get_scan_trsh(self.args):
-            logger.warning(f'Not writing the internal coordinates that the troubleshooting of a rotor scan freezes to '
-                           f'job {self.job_name}, since a Q-Chem scan cannot hold coordinates other than the scanned '
-                           f'ones fixed.')
 
         freq_keywords = remove_geometry_settings(input_dict['keywords'])
         freq_block = remove_geometry_settings(input_dict['block'])
         remedies = read_remedies(self.args.get('trsh'), QChemRemedies, upgrade_legacy_qchem_trsh_args)
         rem_variables, geom_opt_variables, suppressed = select_qchem_remedies(
-            remedies, user_settings, has_constraints=bool(self.constraints))
+            remedies, user_settings, has_constraints=job_has_constraints(self.job_type, self.constraints, self.args))
         for description in suppressed:
             logger.warning(f'Not applying the troubleshooting remedy {description}, to job {self.job_name}.')
         sym_ignore = ''
@@ -463,7 +549,16 @@ class QChemAdapter(JobAdapter):
                 logger.info(f'Not writing SYM_IGNORE for job {self.job_name}, since the species is linear.')
             else:
                 sym_ignore = '\n   SYM_IGNORE    TRUE'
-        input_dict['trsh'] += sym_ignore
+        driver = ''
+        if chain_torsion is not None:
+            user_driver = user_settings.get('GEOM_OPT_DRIVER')
+            if user_driver is None:
+                driver = f'\n   GEOM_OPT_DRIVER {QCHEM_CONSTRAINED_OPT_DRIVER}'
+            elif user_driver != QCHEM_CONSTRAINED_OPT_DRIVER.upper():
+                logger.warning(f'Not writing GEOM_OPT_DRIVER {QCHEM_CONSTRAINED_OPT_DRIVER} for job {self.job_name}, '
+                               f'since the user sets GEOM_OPT_DRIVER {user_driver}.')
+        trsh_prefix = input_dict['trsh']
+        input_dict['trsh'] += sym_ignore + driver
         for name, value in rem_variables:
             input_dict['trsh'] += f'\n   {name} {value}'
         if geom_opt_variables:
@@ -500,10 +595,25 @@ class QChemAdapter(JobAdapter):
                                        f"{second_job_options}{sym_ignore}{freq_variables}{freq_keywords}" \
                                        f"{freq_block}\n$end\n"
 
-        input_file = Template(input_template).render(**input_dict)
-        capture_input_options(self, input_file)
+        if chain_torsion is None:
+            content = Template(input_template).render(**input_dict)
+        else:
+            scf_guess = '' if 'SCF_GUESS' in user_settings else '\n   SCF_GUESS     read'
+            later_trsh = trsh_prefix + sym_ignore + driver + scf_guess + ''.join(
+                f'\n   {name} {value}' for name, value in rem_variables if name != 'SCF_GUESS')
+            atoms = ' '.join(str(atom_index) for atom_index in chain_torsion)
+            jobs = list()
+            for index, value in enumerate(get_qchem_scan_grid(self.scan_res)):
+                job_dict = dict(input_dict,
+                                constraint=f'$opt\nCONSTRAINT\ntors {atoms} {value:.2f}\n{frozen}{constraint_lines}'
+                                           f'ENDCONSTRAINT\n$end\n')
+                if index:
+                    job_dict.update(molecule='read', trsh=later_trsh)
+                jobs.append(Template(input_template).render(**job_dict).strip() + '\n')
+            content = '\n@@@\n\n'.join(jobs)
+        capture_input_options(self, content)
         with open(os.path.join(self.local_path, input_filenames[self.job_adapter]), 'w') as f:
-            f.write(input_file)
+            f.write(content)
 
     def is_species_linear(self) -> bool:
         """

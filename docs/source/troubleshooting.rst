@@ -542,9 +542,23 @@ the scan resolution, with the atoms numbered from one. The grid is the same what
 dihedral of the job's geometry, so that its first and last rows are the same dihedral.
 The Arkane input of a Q-Chem rotor points at a ``ScanLog`` text file, written next to
 the species file, of the scan that the Q-Chem parser returns, which starts at the
-optimized conformer. The Arkane input of a Gaussian rotor points at the scan log. The
+optimized conformer. The Arkane input of a Gaussian rotor points at the scan log.
+``pes_scan`` ignores the constraints of an ``$opt`` section, so a scan whose rotor scan
+troubleshooting freezes other internal coordinates is written as a chain of ``JOBTYPE opt``
+jobs separated by ``@@@`` instead, one per point of the same grid and in its order. The
+``$opt`` ``CONSTRAINT`` section of each job holds the scanned torsion at the value of its
+point, then the frozen internal coordinates at their values in the geometry of the scan,
+then the constraints of the job. Every job has the ``$rem`` section of the ``pes_scan`` job,
+with ``GEOM_OPT_DRIVER optimize`` (LIBOPT3 does not optimize with constraints) unless the
+user sets ``GEOM_OPT_DRIVER``, and every job but the first reads the geometry and the
+orbitals of the previous one (``$molecule read`` and ``SCF_GUESS read``). The Q-Chem parser
+reads such a chain as the same scan, from the constraint, the final energy and the
+converged geometry of each job, only if every job ran and converged its optimization, and
+the job is ``done`` only then: Q-Chem runs the next job after a job that failed, and a
+chain with an optimization that did not converge is a ``MaxOptCycles`` failure. The
 adapter refuses these jobs when it is constructed (``NotImplementedError``): a scan of
-more than two variables (``$scan`` takes at most two), and the scan of a transition state
+more than two variables (``$scan`` takes at most two), a scan of two torsions that freezes
+other internal coordinates, and the scan of a transition state
 (``pes_scan`` minimizes the energy at every point under constraints). The Scheduler marks
 the rotor of a refused ESS scan as failed,
 with the reason as its invalidation reason, and the run continues. The same refusal

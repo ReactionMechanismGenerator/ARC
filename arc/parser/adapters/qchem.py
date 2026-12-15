@@ -26,6 +26,9 @@ if TYPE_CHECKING:
 
 QCHEM_HESSIAN_COLUMNS = 6
 QCHEM_RPATH_JOBTYPE_PATTERN = re.compile(r'^\s*jobtype\s*=?\s*rpath\s*(!.*)?$', re.IGNORECASE)
+QCHEM_OPT_JOBTYPE_PATTERN = re.compile(r'^\s*jobtype\s*=?\s*opt\s*(!.*)?$', re.IGNORECASE)
+QCHEM_JOB_HEADER_PATTERN = re.compile(r'^\s*Running Job (\d+) of (\d+)\b')
+QCHEM_OPT_CONVERGED_LINE = 'OPTIMIZATION CONVERGED'
 QCHEM_ATOM_MASS_PATTERN = re.compile(r'^\s*Atom\s+(\d+)\s+Element\s+(\S+)\s+Has Mass\s+(\S+)\s*$')
 
 
@@ -59,6 +62,104 @@ def _read_last_orientation(lines: list[str], stop: int) -> dict[str, tuple] | No
         if coords and j < len(lines) and '---' in lines[j]:
             return xyz_from_data(coords=np.array(coords), symbols=symbols)
     return None
+
+
+def _read_coordinates_block(lines: list[str], start: int) -> dict[str, tuple]:
+    """
+    Read the ``Coordinates (Angstroms)`` table of an optimization whose title is on line ``start``: the rows of
+    ``index, symbol, x, y, z`` below its header, up to the first line that is not such a row.
+
+    Args:
+        lines (list[str]): The lines of the output file.
+        start (int): The index of the title line.
+
+    Returns: dict[str, tuple]
+        The geometry of the rows.
+    """
+    coords, symbols = list(), list()
+    for row in lines[start + 2:]:
+        tokens = row.split()
+        if len(tokens) != 5 or not is_str_int(tokens[0]):
+            break
+        symbols.append(tokens[1])
+        coords.append(tuple(float(value) for value in tokens[2:5]))
+    return xyz_from_data(coords=np.array(coords), symbols=symbols)
+
+
+def _split_jobs(lines: list[str]) -> tuple[list[list[str]], int]:
+    """
+    Split the output of an input of one or more jobs (``@@@``) at the ``Running Job k of n`` line that Q-Chem writes
+    before each job.
+
+    Args:
+        lines (list[str]): The lines of the output file.
+
+    Returns: tuple[list[list[str]], int]
+        The lines of every job that started, and the number of jobs of the input, which is 1 for an output without
+        such a line.
+    """
+    starts = [i for i, line in enumerate(lines) if QCHEM_JOB_HEADER_PATTERN.match(line)]
+    if not starts:
+        return [lines], 1
+    total = int(QCHEM_JOB_HEADER_PATTERN.match(lines[starts[0]]).group(2))
+    return [lines[start:end] for start, end in zip(starts, starts[1:] + [len(lines)])], total
+
+
+def _read_echoed_input(lines: list[str]) -> list[str] | None:
+    """
+    Read the input of a job as the output echoes it: the lines between the dashed line below ``User input:`` and the
+    next dashed line.
+
+    Args:
+        lines (list[str]): The lines of the output of the job.
+
+    Returns: list[str] | None
+        The lines of the input, or ``None`` if the output does not echo a complete input.
+    """
+    for i, line in enumerate(lines):
+        if line.startswith('User input:'):
+            echoed = list()
+            for row in lines[i + 2:]:
+                if row.startswith('---'):
+                    return echoed
+                echoed.append(row)
+            return None
+    return None
+
+
+def _read_input_section(echoed: list[str], name: str) -> list[str] | None:
+    """
+    Read a section of an echoed input: the lines between the line of its name and its ``$end``.
+
+    Args:
+        echoed (list[str]): The lines of the echoed input.
+        name (str): The name of the section, e.g., ``$opt``.
+
+    Returns: list[str] | None
+        The lines of the first such section, or ``None`` if the input has no complete one.
+    """
+    for i, line in enumerate(echoed):
+        if line.strip().lower() == name:
+            for j in range(i + 1, len(echoed)):
+                if echoed[j].strip().lower() == '$end':
+                    return echoed[i + 1:j]
+            return None
+    return None
+
+
+def _is_opt_chain(lines: list[str]) -> bool:
+    """
+    Determine whether an output holds a rotor scan that ran as a chain of constrained optimizations, from the
+    ``JOBTYPE opt`` that the input of its first job echoes.
+
+    Args:
+        lines (list[str]): The lines of the output file.
+
+    Returns: bool
+        Whether the first job of the output is an ``opt`` job.
+    """
+    echoed = _read_echoed_input(lines)
+    return echoed is not None and any(QCHEM_OPT_JOBTYPE_PATTERN.match(line) for line in echoed)
 
 
 def _is_rpath_output(lines: list[str]) -> bool:
@@ -540,15 +641,15 @@ class QChemParser(ESSAdapter, ABC):
 
     def _read_scan_points(self) -> dict | None:
         """
-        Read the points of a one-dimensional ``pes_scan`` job: the scanned torsion and its grid as echoed in the
-        input, the dihedral of the input geometry, and the value, energy (Hartree) and optimized geometry of every
-        scan point, in the order in which the scan visited them.
+        Read the points of a one-dimensional scan: the scanned torsion and its grid, the dihedral of the input
+        geometry, and the value, energy (Hartree) and optimized geometry of every scan point, in the order in which the
+        scan visited them. The scan is either a ``pes_scan`` job (see ``_read_pes_scan``), or a chain of constrained
+        ``opt`` jobs, one per grid point, which is how a scan that freezes other internal coordinates runs (see
+        ``_read_opt_chain_scan``).
 
-        A scan is read only if it ended normally with every point of its grid, and every point sits at the
-        dihedral that Q-Chem reports for it, to within ``QCHEM_SCAN_VALUE_TOLERANCE`` degrees. A scan that ran out
-        of optimization cycles at some point, a scan of more than one variable, and a scan whose points were labeled
-        with a dihedral that their geometry does not have (which is what a symmetric molecule gets without
-        ``SYM_IGNORE TRUE``) are not read.
+        A scan is read only if every point sits at the dihedral that is reported for it, to within
+        ``QCHEM_SCAN_VALUE_TOLERANCE`` degrees. A scan whose points were labeled with a dihedral that their geometry
+        does not have (which is what a symmetric molecule gets without ``SYM_IGNORE TRUE``) is not read.
 
         Returns: dict | None
             The ``torsion`` (1-indexed), ``start``, ``end`` and ``step`` of the grid, the ``d0`` dihedral of the
@@ -556,6 +657,41 @@ class QChemParser(ESSAdapter, ABC):
             points. None if the scan cannot be read.
         """
         lines = _get_lines_from_file(self.log_file_path)
+        scan = self._read_opt_chain_scan(lines) if _is_opt_chain(lines) else self._read_pes_scan(lines)
+        if scan is None:
+            return None
+        torsion, molecule, (start, end, step), values, energies, xyzs = scan
+        try:
+            symbols = [row[0] for row in molecule]
+            coords = tuple(tuple(float(value) for value in row[1:4]) for row in molecule)
+        except (ValueError, IndexError):
+            return None
+        for value, xyz in zip(values, xyzs):
+            actual = calculate_dihedral_angle(coords=xyz, torsion=torsion, index=1, units='degs')
+            if abs((actual - value + 180) % 360 - 180) > QCHEM_SCAN_VALUE_TOLERANCE:
+                logger.warning(f'The scan point at {value} degrees of {self.log_file_path} has a dihedral of '
+                               f'{actual:.1f} degrees. Not reading the scan.')
+                return None
+        d0 = calculate_dihedral_angle(coords={'symbols': tuple(symbols), 'isotopes': tuple(), 'coords': coords},
+                                      torsion=torsion, index=1, units='degs')
+        return {'torsion': torsion, 'start': start, 'end': end, 'step': step,
+                'd0': (d0 + 180) % 360 - 180, 'values': values, 'energies': energies, 'xyzs': xyzs}
+
+    def _read_pes_scan(self, lines: list[str]) -> tuple | None:
+        """
+        Read the points of a one-dimensional ``pes_scan`` job, whose ``$scan`` section has one ``tors`` line.
+
+        A scan is read only if it ended normally with every point of its grid. A scan that ran out of optimization
+        cycles at some point, and a scan of more than one variable, are not read.
+
+        Args:
+            lines (list[str]): The lines of the output file.
+
+        Returns: tuple | None
+            The scanned torsion (1-indexed), the rows of the echoed ``$molecule``, the start, end and step of the grid
+            of its ``$scan`` line, and the values, energies and xyzs of the points, from the start of the grid to its
+            end. None if the scan cannot be read.
+        """
         scans, molecule, in_input = list(), list(), False
         for i, line in enumerate(lines):
             if line.startswith('User input:'):
@@ -574,25 +710,16 @@ class QChemParser(ESSAdapter, ABC):
         try:
             torsion = [int(atom) for atom in scans[0][1:5]]
             start, end, step = (float(value) for value in scans[0][5:8])
-            symbols = [row[0] for row in molecule]
-            coords = tuple(tuple(float(value) for value in row[1:4]) for row in molecule)
         except (ValueError, IndexError):
             return None
-        if step <= 0 or end < start or max(torsion) > len(coords):
+        if step <= 0 or end < start or max(torsion) > len(molecule):
             return None
         expected = int(round((end - start) / step)) + 1
-        points, values, energies, xyzs = list(), list(), list(), list()
+        values, energies, xyzs = list(), list(), list()
         last_block = None
         for i, line in enumerate(lines):
             if 'Coordinates (Angstroms)' in line:
-                block, symbols_in_block = list(), list()
-                for row in lines[i + 2:]:
-                    tokens = row.split()
-                    if len(tokens) != 5 or not is_str_int(tokens[0]):
-                        break
-                    symbols_in_block.append(tokens[1])
-                    block.append(tuple(float(value) for value in tokens[2:5]))
-                last_block = xyz_from_data(coords=np.array(block), symbols=symbols_in_block)
+                last_block = _read_coordinates_block(lines, i)
             elif line.startswith('PES scan, value:') and last_block is not None:
                 tokens = line.split()
                 values.append(float(tokens[3]))
@@ -603,16 +730,65 @@ class QChemParser(ESSAdapter, ABC):
             logger.warning(f'The scan of {self.log_file_path} has {len(values)} of its {expected} points, or did '
                            f'not end normally. Not reading the scan.')
             return None
-        for value, xyz in zip(values, xyzs):
-            actual = calculate_dihedral_angle(coords=xyz, torsion=torsion, index=1, units='degs')
-            if abs((actual - value + 180) % 360 - 180) > QCHEM_SCAN_VALUE_TOLERANCE:
-                logger.warning(f'The scan point at {value} degrees of {self.log_file_path} has a dihedral of '
-                               f'{actual:.1f} degrees. Not reading the scan.')
+        return torsion, molecule, (start, end, step), values, energies, xyzs
+
+    def _read_opt_chain_scan(self, lines: list[str]) -> tuple | None:
+        """
+        Read the points of a one-dimensional scan that ran as a chain of ``opt`` jobs, one per grid point, each a
+        constrained optimization whose ``$opt`` section holds the scanned torsion at the value of its grid point as
+        its first ``tors`` constraint. The first job has the input geometry, and every job reports its point by the
+        ``Final energy is`` line and the ``Coordinates (Angstroms)`` table of its converged optimization.
+
+        A scan is read only if every job of the input ran and converged its optimization (Q-Chem runs the next job
+        after a job that failed), the jobs hold the same torsion, and their values are a grid of one positive step.
+
+        Args:
+            lines (list[str]): The lines of the output file.
+
+        Returns: tuple | None
+            The scanned torsion (1-indexed), the rows of the echoed ``$molecule`` of the first job, the start, end and
+            step of the grid of its values, and the values, energies and xyzs of the points, in the order of the jobs.
+            None if the scan cannot be read.
+        """
+        jobs, total = _split_jobs(lines)
+        torsion, molecule, values, energies, xyzs = None, list(), list(), list(), list()
+        for job in jobs:
+            echoed = _read_echoed_input(job)
+            if echoed is None:
+                break
+            constraints = _read_input_section(echoed, '$opt') or list()
+            tors = next((row.split() for row in constraints if row.split()[:1] == ['tors']), None)
+            if not any(QCHEM_OPT_JOBTYPE_PATTERN.match(row) for row in echoed) or tors is None or len(tors) != 6 \
+                    or not all(is_str_int(atom) for atom in tors[1:5]) or not is_str_float(tors[5]) \
+                    or torsion not in (None, [int(atom) for atom in tors[1:5]]):
+                logger.warning(f'The job {len(values) + 1} of {self.log_file_path} is not a constrained optimization '
+                               f'of the scanned torsion. Not reading the scan.')
                 return None
-        d0 = calculate_dihedral_angle(coords={'symbols': tuple(symbols), 'isotopes': tuple(), 'coords': coords},
-                                      torsion=torsion, index=1, units='degs')
-        return {'torsion': torsion, 'start': start, 'end': end, 'step': step,
-                'd0': (d0 + 180) % 360 - 180, 'values': values, 'energies': energies, 'xyzs': xyzs}
+            torsion = [int(atom) for atom in tors[1:5]]
+            if not molecule:
+                molecule = [row.split() for row in (_read_input_section(echoed, '$molecule') or list())[1:]]
+            converged = next((i for i, line in enumerate(job) if QCHEM_OPT_CONVERGED_LINE in line), None)
+            if converged is None:
+                break
+            energy = next((line.split()[-1] for line in reversed(job[:converged]) if 'Final energy is' in line), None)
+            table = next((i for i in range(converged, len(job)) if 'Coordinates (Angstroms)' in job[i]), None)
+            xyz = _read_coordinates_block(job, table) if table is not None else None
+            if energy is None or not is_str_float(energy) or xyz is None or len(xyz['symbols']) != len(molecule):
+                break
+            values.append(float(tors[5]))
+            energies.append(float(energy))
+            xyzs.append(xyz)
+        if len(values) != total:
+            logger.warning(f'The scan of {self.log_file_path} has {len(values)} converged points of its {total} '
+                           f'points. Not reading the scan.')
+            return None
+        steps = np.diff(values)
+        if not molecule or max(torsion) > len(molecule) or not len(steps) or steps[0] <= 0 \
+                or np.max(np.abs(steps - steps[0])) > 1e-6:
+            logger.warning(f'The points of the scan of {self.log_file_path} are not a grid of one positive step. '
+                           f'Not reading the scan.')
+            return None
+        return torsion, molecule, (values[0], values[-1], float(steps[0])), values, energies, xyzs
 
     def _order_scan_points(self) -> tuple[list[float], list[float], list[dict]] | None:
         """

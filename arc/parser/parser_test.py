@@ -29,33 +29,8 @@ from arc.species import ARCSpecies
 from arc.species.species import determine_rotor_symmetry
 from arc.species.converter import str_to_xyz, xyz_to_str
 from arc.species.vectors import calculate_dihedral_angle, calculate_distance
-
-
-def qchem_irc_truncations(path: str) -> dict[str, list[str]]:
-    """
-    Cut a real Q-Chem IRC output (two jobs, ``freq`` and ``rpath``) where a node fault, a kill or a crash could have
-    cut it.
-
-    Args:
-        path (str): The path to the complete output.
-
-    Returns:
-        dict[str, list[str]]: The lines of each truncation, by where it ends.
-    """
-    with open(path) as f:
-        lines = f.readlines()
-    second_job = next(i for i, line in enumerate(lines) if line.startswith('Running Job 2 of 2'))
-    starts = [i for i, line in enumerate(lines) if 'Starting direction for rxn path' in line]
-    forward = next(i for i, line in enumerate(lines) if 'FORWARD RXN PATH' in line)
-    backward = next(i for i, line in enumerate(lines) if 'BACKWARD RXN PATH' in line)
-    return {'after the first job': lines[:second_job],
-            'at the start of the second job': lines[:second_job + 2],
-            'in the first direction': lines[:starts[0] + 400],
-            'in the second direction': lines[:starts[1] + 400],
-            'before the final printout': lines[:forward - 1],
-            'in the first block of the final printout': lines[:forward + 20],
-            'in the second block of the final printout': lines[:backward + 20],
-            'before the closing banner': lines[:-8]}
+from arc.testing.qchem_outputs import (QCHEM_CHAIN_SCAN, qchem_chain_failures, qchem_irc_truncations,
+                                       qchem_scan_as_chain)
 
 
 def read_molpro_sp_fixture(file_name: str) -> str:
@@ -2271,6 +2246,82 @@ H      -1.69381305    0.40788834    0.90078104"""
                                                             log_file=path)
         self.assertNotIn('change conformer', actions)
         self.assertNotIn('Another conformer', reason)
+
+    def test_a_qchem_scan_that_ran_as_a_chain_of_constrained_optimizations(self):
+        """Test that the points of a real chain of two constrained optimizations of butane, which also froze the
+        torsion 7-1-2-3 and the bond 1-2, are read with their dihedrals, energies and converged geometries, at which
+        the frozen coordinates held, and that two points that are not a full rotation are not parsed as a scan"""
+        scan = QChemParser(QCHEM_CHAIN_SCAN)._read_scan_points()
+        self.assertEqual(scan['torsion'], [1, 2, 3, 4])
+        self.assertEqual(scan['values'], [-120.0, -60.0])
+        self.assertEqual((scan['start'], scan['end'], scan['step']), (-120.0, -60.0, 60.0))
+        self.assertEqual(scan['energies'], [-158.447564452255, -158.451347097916])
+        self.assertAlmostEqual(abs(scan['d0']), 180.0, places=2)
+        self.assertEqual(len(scan['xyzs']), 2)
+        for value, xyz in zip(scan['values'], scan['xyzs']):
+            self.assertEqual(len(xyz['symbols']), 14)
+            self.assertAlmostEqual(calculate_dihedral_angle(xyz, [1, 2, 3, 4], index=1), value % 360, places=3)
+            self.assertAlmostEqual(calculate_dihedral_angle(xyz, [7, 1, 2, 3], index=1), 150.0, places=3)
+            self.assertAlmostEqual(calculate_distance(xyz, [1, 2], index=1), 1.6, places=5)
+        self.assertEqual(scan['xyzs'][0]['coords'][0], (-1.4716019958, -0.1092616988, 0.5384171425))
+        self.assertEqual(parser.parse_1d_scan_energies(log_file_path=QCHEM_CHAIN_SCAN), (None, None))
+        self.assertIsNone(parser.parse_1d_scan_coords(log_file_path=QCHEM_CHAIN_SCAN))
+
+    def test_an_incomplete_qchem_chain_scan_is_not_parsed(self):
+        """Test that a chain cut before its last job converged, and a chain whose first optimization failed and that
+        Q-Chem ran on, are not read, with a warning, and not as a shorter scan"""
+        tmp = tempfile.mkdtemp(prefix='arc_test_qchem_chain_')
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        scan_path = os.path.join(tmp, 'chain.out')
+        for name, cut in qchem_chain_failures(QCHEM_CHAIN_SCAN).items():
+            with self.subTest(name=name):
+                with open(scan_path, 'w') as f:
+                    f.writelines(cut)
+                with self.assertLogs('arc', level='WARNING') as logs:
+                    self.assertIsNone(QChemParser(scan_path)._read_scan_points())
+                self.assertIn('converged points of its 2 points', '\n'.join(logs.output))
+
+    def test_a_qchem_chain_of_another_torsion_is_not_parsed(self):
+        """Test that a chain whose jobs constrain different torsions, or whose grid is not of one positive step, is not
+        read as a scan"""
+        with open(QCHEM_CHAIN_SCAN) as f:
+            lines = f.readlines()
+        second = [i for i, line in enumerate(lines) if line.startswith('tors 1 2 3 4 -60.00')]
+        self.assertEqual(len(second), 1)
+        tmp = tempfile.mkdtemp(prefix='arc_test_qchem_chain_')
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        scan_path = os.path.join(tmp, 'chain.out')
+        for name, replacement, message in (('another torsion', 'tors 4 3 2 1 -60.00\n', 'not a constrained'),
+                                           ('a decreasing grid', 'tors 1 2 3 4 -180.00\n', 'not a grid')):
+            with self.subTest(name=name):
+                with open(scan_path, 'w') as f:
+                    f.writelines(lines[:second[0]] + [replacement] + lines[second[0] + 1:])
+                with self.assertLogs('arc', level='WARNING') as logs:
+                    self.assertIsNone(QChemParser(scan_path)._read_scan_points())
+                self.assertIn(message, '\n'.join(logs.output))
+
+    def test_a_qchem_chain_scan_parses_as_the_pes_scan_of_the_same_points(self):
+        """Test that the points of a pes_scan job, written as a chain of constrained optimizations, parse to the same
+        scan: the energies, angles, geometries and end energies, rotated to start at the grid point nearest to the
+        starting geometry, and the same rotor analysis"""
+        path = os.path.join(ARC_TESTING_PATH, 'rotor_scans', 'QChem_methanol', 'scan_nosym.out')
+        tmp = tempfile.mkdtemp(prefix='arc_test_qchem_chain_')
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        pes_path, chain_path = os.path.join(tmp, 'pes_scan.out'), os.path.join(tmp, 'chain.out')
+        for start_at in (None, -90.0):
+            with self.subTest(start_at=start_at):
+                pes_lines = self.rewrite_qchem_scan(path, start_at=start_at)
+                with open(pes_path, 'w') as f:
+                    f.write('\n'.join(pes_lines) + '\n')
+                with open(chain_path, 'w') as f:
+                    f.write('\n'.join(qchem_scan_as_chain(pes_lines)) + '\n')
+                for function in (parser.parse_1d_scan_energies, parser.parse_1d_scan_energies_hartree,
+                                 parser.parse_1d_scan_coords, parser.parse_1d_scan_end_energies):
+                    expected = function(log_file_path=pes_path)
+                    self.assertIsNotNone(expected)
+                    self.assertEqual(function(log_file_path=chain_path), expected)
+                self.assertEqual(determine_rotor_symmetry(label='CH3OH', pivots=[1, 2], rotor_path=chain_path),
+                                 determine_rotor_symmetry(label='CH3OH', pivots=[1, 2], rotor_path=pes_path))
 
     def test_parse_1d_scan_energies_gaussian_scan_direction(self):
         """Test that Gaussian 1D scan angles stay monotonic and keep the scan direction"""

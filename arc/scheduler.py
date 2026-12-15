@@ -56,6 +56,7 @@ from arc.job.adapters.common import (adopted_reference_is_unrestricted,
                                       default_incore_adapters,
                                       derived_reference_is_unrestricted,
                                       get_scan_trsh,
+                                      job_has_constraints,
                                       job_scf_reference_is_restricted,
                                       level_admits_a_broken_symmetry_reference,
                                       REFERENCE_CHANGE_AVAILABLE_KEY,
@@ -1452,6 +1453,7 @@ class Scheduler(object):
                 reactions: list[ARCReaction] | None = None,
                 queue: str | None = None,
                 attempted_queues: list | None = None,
+                scan_res: float | None = None,
                 scan_trsh: str | None = '',
                 shift: str | None = '',
                 trsh: str | dict | list | None = None,
@@ -1480,6 +1482,8 @@ class Scheduler(object):
             max_job_time (int, optional): The maximal allowed job time on the server in hours.
             rotor_index (int, optional): The 0-indexed rotor number (key) in the species.rotors_dict dictionary.
             reactions (list[ARCReaction], optional): Entries are ARCReaction instances, used for TS search methods.
+            scan_res (float, optional): The scan resolution in degrees of a ``scan`` job, ahead of the resolution set
+                                        under ``trsh`` and of ``rotor_scan_resolution``.
             scan_trsh (str, optional): A troubleshooting method for rotor scans, the ``scan_trsh`` of the ``keyword``
                                        argument. The keywords and blocks of the level of theory are merged with
                                        those of the job, whose entries win.
@@ -1520,6 +1524,8 @@ class Scheduler(object):
                         args['trsh'][key] = value
             else:
                 args['trsh'] = trsh
+        if scan_res is not None and job_type == 'scan':
+            args['trsh'] = {**args.get('trsh', dict()), 'scan_res': scan_res}
         args = self.set_scan_resolution(args=args, job_type=job_type)
         if shift:
             args['shift'] = shift
@@ -6111,6 +6117,7 @@ class Scheduler(object):
                                                     scan_list=scan_list,
                                                     methods=methods,
                                                     log_file=job.local_path_to_output_file,
+                                                    xyz=job.xyz,
                                                     )
             except TrshError as e:
                 logger.error(f'Troubleshooting of the rotor scan of pivots '
@@ -6281,8 +6288,10 @@ class Scheduler(object):
                          conformer: int | None = None,
                          ):
         """
-        Troubleshoot issues related to the electronic structure software, such as conversion. A rotor scan that
-        freezes internal coordinates (``scan_trsh``, see ``get_scan_trsh``) is rerun as a scan with them frozen.
+        Troubleshoot issues related to the electronic structure software, such as conversion. A rotor scan is rerun
+        as a scan at its scan resolution, and with the internal coordinates it freezes (``scan_trsh``) frozen. The job
+        has constraints for the troubleshooting if it has constraints of its own or is a rotor scan that freezes
+        internal coordinates (see ``job_has_constraints``).
 
         When troubleshooting is exhausted, the failed job type determines the response. Only a
         ``TS_GEOMETRY_JOB_TYPES`` job may reject a TS guess and trigger ``switch_ts()``; a failed
@@ -6376,7 +6385,7 @@ class Scheduler(object):
                          cpu_cores=job.cpu_cores,
                          ess_trsh_methods=job.ess_trsh_methods,
                          job_args=job.args,
-                         has_constraints=bool(job.constraints),
+                         has_constraints=job_has_constraints(job.job_type, job.constraints, job.args),
                          )
         for output_error in output_errors:
             self.output[label]['errors'] += output_error
@@ -6407,6 +6416,7 @@ class Scheduler(object):
                          rotor_index=job.rotor_index,
                          cpu_cores=cpu_cores,
                          shift=shift,
+                         scan_res=job.scan_res if job_type == 'scan' else None,
                          scan_trsh=get_scan_trsh(job.args) if job_type == 'scan' else '',
                          )
         elif job.job_type in ('scan', 'directed_scan') and job.rotor_index is not None \

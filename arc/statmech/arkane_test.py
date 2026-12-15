@@ -26,6 +26,7 @@ from arc.exceptions import InputError
 from arc.level import Level
 from arc.parser import parser
 from arc.parser.adapters.qchem import QChemParser
+from arc.testing.qchem_outputs import qchem_scan_as_chain
 from arc.reaction import ARCReaction
 from arc.species import ARCSpecies
 from arc.statmech.adapter import StatmechEnum
@@ -2238,6 +2239,21 @@ class TestArkaneScanLog(unittest.TestCase):
             self.assertAlmostEqual(found, wanted, places=3)
         self.assertEqual(energies[0], energies[-1])
         self.assertNotAlmostEqual(energies[0], 0.0, places=1)
+
+    def test_a_qchem_rotor_scanned_as_a_chain_of_optimizations_is_given_to_arkane_as_the_same_scan_file(self):
+        """A Q-Chem scan that ran as a chain of constrained optimizations is handed to Arkane as the scan file of the
+        pes_scan job of the same points."""
+        with open(self.qchem_scan, 'r', encoding='utf-8') as f:
+            lines = f.read().splitlines()
+        chain_path = os.path.join(self.tmpdir, 'chain.out')
+        with open(chain_path, 'w', encoding='utf-8') as f:
+            f.write('\n'.join(qchem_scan_as_chain(lines)) + '\n')
+        self.render(self.qchem_scan)
+        expected = self.read_scan_file()
+        content = self.render(chain_path)
+        self.assertIn('ScanLog(', content)
+        self.assertNotIn('chain.out', content)
+        self.assertEqual(self.read_scan_file(), expected)
 
     def test_a_gaussian_rotor_is_given_to_arkane_as_its_log(self):
         """A Gaussian scan log is read by Arkane as it is, and no scan file is written."""

@@ -14,7 +14,12 @@ import tempfile
 import unittest
 
 from arc.common import read_yaml_file, save_yaml_file
-from arc.job.adapters.qchem import QChemAdapter, remove_geometry_settings, upgrade_legacy_qchem_trsh_args
+from arc.job.adapters.qchem import (QChemAdapter,
+                                    get_qchem_scan_grid,
+                                    read_qchem_frozen_coordinates,
+                                    remove_geometry_settings,
+                                    upgrade_legacy_qchem_trsh_args,
+                                    )
 from arc.job.factory import job_factory
 from arc.job.trsh import REMEDIES_KEY, QChemRemedies, QChemTroubleshooter, TrshContext, get_user_rem_settings
 from arc.level import Level
@@ -573,26 +578,158 @@ class TestQChemAdapter(unittest.TestCase):
         self.assertIn('stre 1 2 1.00\n', content)
         self.assertIn('bend 2 1 3 190.00\n', content)
 
-    def test_the_frozen_internal_coordinates_of_a_scan_are_not_written(self):
-        """Test that the internal coordinates that the troubleshooting of a rotor scan freezes, of the keyword or of the
-        legacy trsh argument, are not written anywhere, with a warning, and that they do not make the job a job with
-        constraints: the input, $geom_opt remedies included, is the input without them"""
-        remedies = QChemRemedies(geom_opt_max_cycles=200, geom_opt_initial_hessian='EXACT').as_trsh_keyword()
-        for trsh in (dict(), remedies):
-            plain = self.render(self.make_job(job_type='scan', xyz=self.gauche_xyz(60.0), multiplicity=1,
-                                              torsions=[[0, 1, 2, 3]], args={'trsh': dict(trsh)}))
-            for args in ({'keyword': {'scan_trsh': 'tors 2 3 4 1 60.00\n'}, 'trsh': dict(trsh)},
-                         {'trsh': dict(trsh, scan_trsh='D 2 3 4 1 F\n')}):
-                with self.subTest(args=args):
-                    job = self.make_job(job_type='scan', xyz=self.gauche_xyz(60.0), multiplicity=1,
-                                        torsions=[[0, 1, 2, 3]], args=args)
-                    with self.assertLogs('arc', level='WARNING') as logs:
-                        content = self.render(job)
-                    self.assertEqual(content, plain)
-                    self.assertNotIn('$opt', content)
-                    self.assertNotIn('2 3 4 1', content)
-                    self.assertIn('cannot hold coordinates other than the scanned ones fixed', '\n'.join(logs.output))
-            self.assertEqual('$geom_opt' in plain, bool(trsh))
+    @staticmethod
+    def two_rotor_xyz() -> list[str]:
+        """
+        Get the xyz of a chain of five atoms with a rotor about the 2-3 bond, scanned by the torsion 1-2-3-4, and a
+        rotor about the 3-4 bond, whose torsion 2-3-4-5 has a dihedral of 60 degrees.
+        """
+        phi = math.radians(60.0)
+        return ['C 1.5 0.0 -1.5', 'C 1.5 0.0 0.0', 'C 0.0 0.0 0.0', 'C 0.0 0.0 1.5',
+                f'C {1.5 * math.cos(phi):.6f} {1.5 * math.sin(phi):.6f} 1.5']
+
+    def make_frozen_scan(self, args: dict | None = None, **kwargs) -> QChemAdapter:
+        """
+        Make a B3LYP scan job of the torsion 1-2-3-4 of the five-atom chain at a resolution of 20 degrees.
+        """
+        args = args or dict()
+        args['trsh'] = dict(args.get('trsh') or dict(), scan_res=20)
+        return self.make_job(job_type='scan', xyz=self.two_rotor_xyz(), multiplicity=1, method='b3lyp',
+                             torsions=[[0, 1, 2, 3]], args=args, **kwargs)
+
+    @staticmethod
+    def rem_section(job_input: str) -> str:
+        """
+        Get the lines of the first $rem section of the input of a job.
+        """
+        return job_input.split('$rem\n', 1)[1].split('$end\n', 1)[0]
+
+    def test_the_grid_of_a_qchem_scan(self):
+        """Test that the grid of a scan is the one of the pes_scan job, from -180 to 180 degrees in its order"""
+        self.assertEqual(get_qchem_scan_grid(90), [-180.0, -90.0, 0.0, 90.0, 180.0])
+        grid = get_qchem_scan_grid(8)
+        self.assertEqual(len(grid), 46)
+        self.assertEqual((grid[0], grid[1], grid[-1]), (-180.0, -172.0, 180.0))
+
+    def test_a_scan_that_freezes_internal_coordinates_is_a_chain_of_constrained_optimizations(self):
+        """Test that a scan whose troubleshooting freezes internal coordinates, of the keyword or of the legacy trsh
+        argument, is a chain of opt jobs, one per point of the grid of the pes_scan job and in its order, each holding
+        the scanned torsion at the value of its point and the frozen coordinates with the original driver, every job
+        but the first reading the geometry and the orbitals of the previous one"""
+        plain = self.render(self.make_frozen_scan())
+        self.assertIn('\n$scan\ntors 1 2 3 4 -180 180 20\n$end\n', plain)
+        contents = list()
+        for args in ({'keyword': {'scan_trsh': 'tors 2 3 4 5 60.00\nstre 3 4 1.5000\n'}},
+                     {'trsh': {'scan_trsh': 'tors 2 3 4 5 60.00\nstre 3 4 1.5000\n'}}):
+            with self.subTest(args=args):
+                job = self.make_frozen_scan(args)
+                contents.append(self.render(job))
+        self.assertEqual(contents[0], contents[1])
+        jobs = contents[0].split('\n@@@\n\n')
+        self.assertEqual(len(jobs), 19)
+        memory = f'\n   MEM_TOTAL     {job.input_file_memory}'
+        rem = ('$rem\n   JOBTYPE       opt\n   METHOD        b3lyp\n   UNRESTRICTED  False\n   BASIS         def2tzvp'
+               f'\n   XC_GRID 3{memory}{SYM_IGNORE_LINE}\n   GEOM_OPT_DRIVER optimize')
+        self.assertEqual(jobs[0], '$molecule\n0 1\n' + plain.split('$molecule\n0 1\n', 1)[1].split('$end\n', 1)[0]
+                         + '$end\n' + rem + '\n$end\n$opt\nCONSTRAINT\ntors 1 2 3 4 -180.00\ntors 2 3 4 5 60.00\n'
+                         'stre 3 4 1.5000\nENDCONSTRAINT\n$end\n')
+        for index, value in enumerate(get_qchem_scan_grid(20)[1:], start=1):
+            self.assertEqual(jobs[index], '$molecule\nread\n$end\n' + rem + '\n   SCF_GUESS     read\n$end\n'
+                             f'$opt\nCONSTRAINT\ntors 1 2 3 4 {value:.2f}\ntors 2 3 4 5 60.00\nstre 3 4 1.5000\n'
+                             'ENDCONSTRAINT\n$end\n')
+        self.assertTrue(jobs[-1].endswith('tors 1 2 3 4 180.00\ntors 2 3 4 5 60.00\nstre 3 4 1.5000\n'
+                                          'ENDCONSTRAINT\n$end\n'))
+        self.assertNotIn('$scan', contents[0])
+        self.assertNotIn('pes_scan', contents[0])
+
+    def test_the_jobs_of_a_frozen_scan_have_the_rem_section_of_the_scan(self):
+        """Test that every job of the chain has the $rem section of the pes_scan job, with the variables and the
+        remedies of the user but the $geom_opt remedies, which a job with constraints does not take, and with the
+        SCF guess of the previous job instead of an SCF_GUESS remedy, unless the user sets SCF_GUESS or the driver,
+        with a warning if the driver of the user is not the original driver"""
+        remedies = QChemRemedies(geom_opt_max_cycles=200, geom_opt_initial_hessian='EXACT', scf_algorithm='DIIS_GDM',
+                                 max_scf_cycles=200, scf_guess='SAP').as_trsh_keyword()
+        for user in ('SCF_CONVERGENCE 8', 'SCF_CONVERGENCE 8\nSCF_GUESS core', 'GEOM_OPT_DRIVER libopt3',
+                     'GEOM_OPT_DRIVER optimize', 'geom_opt_driver = Optimize'):
+            with self.subTest(user=user):
+                plain = self.render(self.make_frozen_scan({'keyword': {'general': user}, 'trsh': dict(remedies)}))
+                self.assertEqual('$geom_opt' in plain, 'OPTIMIZE' not in user.upper())
+                with self.assertLogs('arc', level='WARNING') as logs:
+                    content = self.render(self.make_frozen_scan({'keyword': {'general': user,
+                                                                             'scan_trsh': 'tors 2 3 4 5 60.00'},
+                                                                 'trsh': dict(remedies)}))
+                self.assertIn('since the job has constraints', '\n'.join(logs.output))
+                self.assertEqual(any('Not writing GEOM_OPT_DRIVER' in message for message in logs.output),
+                                 'libopt3' in user)
+                self.assertNotIn('$geom_opt', content)
+                jobs = content.split('\n@@@\n\n')
+                driver = '' if 'GEOM_OPT_DRIVER' in user.upper() else '\n   GEOM_OPT_DRIVER optimize'
+                expected = self.rem_section(plain).replace('JOBTYPE       pes_scan', 'JOBTYPE       opt').replace(
+                    SYM_IGNORE_LINE, SYM_IGNORE_LINE + driver)
+                self.assertEqual(self.rem_section(jobs[0]), expected)
+                guess = '' if 'SCF_GUESS' in user else '\n   SCF_GUESS     read'
+                later = expected.replace('\n   SCF_GUESS SAP', '').replace(SYM_IGNORE_LINE + driver,
+                                                                          SYM_IGNORE_LINE + driver + guess)
+                for job_input in jobs[1:]:
+                    self.assertEqual(self.rem_section(job_input), later)
+                self.assertEqual(content.upper().count('GEOM_OPT_DRIVER'), 19)
+
+    def test_the_constraints_of_a_frozen_scan_follow_the_scanned_torsion_and_the_frozen_coordinates(self):
+        """Test that the constraints of the job are in the $opt section of every job of the chain, after the scanned
+        torsion and the frozen coordinates"""
+        content = self.render(self.make_frozen_scan({'keyword': {'scan_trsh': 'tors 2 3 4 5 60.00\n'}},
+                                                    constraints=[([3, 4], 1.5)]))
+        jobs = content.split('\n@@@\n\n')
+        self.assertEqual(len(jobs), 19)
+        for job_input, value in zip(jobs, get_qchem_scan_grid(20)):
+            self.assertEqual(job_input.split('$opt\n', 1)[1],
+                             f'CONSTRAINT\ntors 1 2 3 4 {value:.2f}\ntors 2 3 4 5 60.00\nstre 3 4 1.50\n'
+                             'ENDCONSTRAINT\n$end\n')
+
+    def test_frozen_coordinates_that_are_not_qchem_constraints_are_not_written(self):
+        """Test that frozen coordinates that are not stre, bend and tors constraints of the atoms of the species
+        other than the scanned torsion are not written, with a warning, and the job is the pes_scan job"""
+        plain = self.render(self.make_frozen_scan())
+        for scan_trsh in ('D 2 3 4 5 F\n', 'tors 2 3 4 6 60.00\n', 'tors 2 3 3 5 60.00\n', 'tors 2 3 4 5 nan\n',
+                          'tors 2 3 4 5\n', 'bend 2 3 60.00\n', 'tors 4 3 2 1 60.00\n', 'tors 1 2 3 4 60.00\n',
+                          'tors 2 3 4 5 60.00\nD 2 3 4 5 F\n'):
+            with self.subTest(scan_trsh=scan_trsh):
+                with self.assertLogs('arc', level='WARNING') as logs:
+                    content = self.render(self.make_frozen_scan({'keyword': {'scan_trsh': scan_trsh}}))
+                self.assertIn('are not Q-Chem constraints', '\n'.join(logs.output))
+                self.assertEqual(content, plain)
+
+    def test_a_frozen_torsion_about_the_bond_of_the_scanned_torsion_is_not_written(self):
+        """Test that a frozen torsion about the central bond of the scanned torsion, in either direction, is not a
+        frozen coordinate of the scan, with a warning, and that a torsion about another bond is"""
+        self.assertEqual(read_qchem_frozen_coordinates('tors 1 2 4 5 60.00\ntors 2 3 4 5 60.00\n', 5, [1, 2, 3, 4]),
+                         'tors 1 2 4 5 60.00\ntors 2 3 4 5 60.00\n')
+        plain = self.render(self.make_frozen_scan())
+        for scan_trsh in ('tors 5 2 3 4 60.00\n', 'tors 1 3 2 5 60.00\n', 'tors 5 3 2 1 60.00\n',
+                          'tors 2 3 4 5 60.00\ntors 5 2 3 1 60.00\n'):
+            with self.subTest(scan_trsh=scan_trsh):
+                self.assertIsNone(read_qchem_frozen_coordinates(scan_trsh, 5, [1, 2, 3, 4]))
+                with self.assertLogs('arc', level='WARNING') as logs:
+                    content = self.render(self.make_frozen_scan({'keyword': {'scan_trsh': scan_trsh}}))
+                self.assertIn('torsions about the central bond of the scanned torsion', '\n'.join(logs.output))
+                self.assertEqual(content, plain)
+
+    def test_a_frozen_scan_of_two_torsions_is_not_implemented(self):
+        """Test that the scan of two torsions that freezes internal coordinates is refused"""
+        with self.assertRaises(NotImplementedError):
+            self.make_job(job_type='scan', xyz=self.two_rotor_xyz(), multiplicity=1,
+                          torsions=[[0, 1, 2, 3], [1, 2, 3, 4]],
+                          args={'keyword': {'scan_trsh': 'stre 1 2 1.5000\n'}, 'trsh': {'scan_res': 20}})
+
+    def test_the_frozen_coordinates_of_a_job_that_is_not_a_scan_are_not_written(self):
+        """Test that an optimization that carries frozen coordinates is written without them, with a warning"""
+        plain = self.render(self.make_job(xyz=self.two_rotor_xyz(), multiplicity=1))
+        job = self.make_job(xyz=self.two_rotor_xyz(), multiplicity=1,
+                            args={'keyword': {'scan_trsh': 'tors 2 3 4 5 60.00\n'}})
+        with self.assertLogs('arc', level='WARNING') as logs:
+            content = self.render(job)
+        self.assertEqual(content, plain)
+        self.assertIn('since it is not a rotor scan', '\n'.join(logs.output))
 
     def test_the_frozen_internal_coordinates_of_a_scan_are_not_user_rem_settings(self):
         """Test that the scan_trsh keyword is not read as $rem variables of the user"""

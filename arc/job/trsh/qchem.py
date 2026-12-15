@@ -13,6 +13,10 @@ from arc.job.trsh.base import (ESSRemedies,
                                register_ess_troubleshooter,
                                )
 from arc.level import Level
+from arc.parser.adapters.qchem import (QCHEM_JOB_HEADER_PATTERN,
+                                       QCHEM_OPT_CONVERGED_LINE,
+                                       QCHEM_OPT_JOBTYPE_PATTERN,
+                                       )
 
 logger = get_logger()
 
@@ -50,8 +54,6 @@ QCHEM_LEGACY_OPT_CYCLES = 250
 QCHEM_GEOM_OPT_SECTION = '$GEOM_OPT'
 QCHEM_LIBOPT3_DRIVER_EXCLUSIONS = ('OPTIMIZE',)
 QCHEM_TS_JOBTYPE_PATTERN = re.compile(r'^\s*jobtype\s*=?\s*ts\s*(!.*)?$', re.IGNORECASE)
-QCHEM_JOB_HEADER_PATTERN = re.compile(r'^\s*Running Job (\d+) of (\d+)\b')
-QCHEM_OPT_CONVERGED_LINE = 'OPTIMIZATION CONVERGED'
 QCHEM_TS_CONVERGED_LINE = 'TRANSITION STATE CONVERGED'
 QCHEM_CYCLE_LIMIT_LINES = ('MAXIMUM OPTIMIZATION CYCLES REACHED',
                            'Optimization reached max iterations and did not reach convergence criteria')
@@ -151,7 +153,10 @@ def determine_qchem_status(reverse_lines: tuple[str, ...],
     An output of an input of more than one job (``@@@``, e.g., ``optfreq`` and ``irc``) has a ``Running Job k of n``
     line before each job. Such an output is ``done`` only if the closing banner is the one of the last job: an output
     that stops before the last job started, or while it runs, is not ``done`` although the banner of an earlier job
-    is in it.
+    is in it. A ``scan`` job that runs as a chain of constrained ``opt`` jobs, one per grid point (an input that
+    echoes ``JOBTYPE opt``), is ``done`` only if every one of its jobs converged its optimization: Q-Chem runs the
+    next job after a job that failed, so a chain with fewer ``OPTIMIZATION CONVERGED`` blocks than jobs, which is not
+    otherwise classified, is a ``MaxOptCycles`` failure, as is an optimization job that ends normally without one.
 
     Args:
         reverse_lines (tuple[str, ...]): The lines of the ESS output file, in reverse order.
@@ -172,6 +177,8 @@ def determine_qchem_status(reverse_lines: tuple[str, ...],
     converged = False
     optimizes = 'opt' in job_type or 'ts' in job_type
     limited = optimizes or job_type == 'scan'
+    opt_chain = job_type == 'scan' \
+        and any(QCHEM_OPT_JOBTYPE_PATTERN.match(echoed_line) for echoed_line in reverse_lines)
     ts_search = 'ts' in job_type or any(QCHEM_TS_JOBTYPE_PATTERN.match(echoed_line) for echoed_line in reverse_lines)
     converged_lines = (QCHEM_TS_CONVERGED_LINE, QCHEM_OPT_CONVERGED_LINE) if ts_search else (QCHEM_OPT_CONVERGED_LINE,)
     generic_error_line, last_energy_line = '', ''
@@ -179,10 +186,10 @@ def determine_qchem_status(reverse_lines: tuple[str, ...],
                          if QCHEM_JOB_HEADER_PATTERN.match(header_line)), None)
     if last_job_end is None:
         last_job_end = len(reverse_lines)
-        unfinished = False
+        unfinished, number_of_jobs = False, 1
     else:
         header = QCHEM_JOB_HEADER_PATTERN.match(reverse_lines[last_job_end])
-        unfinished = int(header.group(1)) < int(header.group(2))
+        unfinished, number_of_jobs = int(header.group(1)) < int(header.group(2)), int(header.group(2))
     for i, line in enumerate(reverse_lines):
         if 'Thank you very much for using Q-Chem' in line:
             if i > last_job_end or unfinished:
@@ -216,6 +223,9 @@ def determine_qchem_status(reverse_lines: tuple[str, ...],
     if keywords:
         return 'errored', keywords, error, line
     if done and optimizes and not converged:
+        return 'errored', ['MaxOptCycles'], 'Maximum optimization cycles reached.', last_energy_line or line
+    if done and opt_chain \
+            and sum(QCHEM_OPT_CONVERGED_LINE in output_line for output_line in reverse_lines) < number_of_jobs:
         return 'errored', ['MaxOptCycles'], 'Maximum optimization cycles reached.', last_energy_line or line
     if done:
         return 'done', list(), '', ''

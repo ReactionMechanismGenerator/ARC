@@ -27,7 +27,7 @@ from arc.job.pipe.pipe_state import (TaskState, TaskStateRecord, PipeRunState, T
 from arc.job.pipe.pipe_run import (PipeRun, SCHEDULER_JOB_GONE, build_rotor_scan_1d_tasks, build_species_leaf_task,
                                    is_stale_ts_task, local_cpu_budget, local_worker_limit, worker_cpu_cores)
 import arc.parser.parser as parser
-from arc.parser.parser_test import qchem_irc_truncations
+from arc.testing.qchem_outputs import qchem_irc_truncations
 from arc.common import ARC_PATH, ARC_TESTING_PATH
 from arc.level import Level
 from arc.species import ARCSpecies
