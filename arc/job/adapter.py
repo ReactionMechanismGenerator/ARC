@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, ContextManager
 import numpy as np
 
 from arc.checks.common import get_conformer_job_name
-from arc.common import ARC_PATH, get_logger, read_yaml_file, save_yaml_file, torsions_to_scans, convert_to_hours
+from arc.common import ARC_PATH, convert_to_hours, get_logger, read_yaml_file, save_yaml_file, submit_script_memory_mib
 from arc.exceptions import JobError
 from arc.imports import local_arc_path, settings, submit_scripts
 from arc.job.local import (change_mode,
@@ -52,18 +52,6 @@ default_job_settings, servers, submit_filenames, t_max_format, input_filenames, 
     settings['input_filenames'], settings['output_filenames']
 
 constraint_type_dict = {2: 'B', 3: 'A', 4: 'D'}
-
-# ARC keeps job-memory math in base-2 units internally. In other words, ARC's
-# "GB" behaves as GiB and is converted using 1 GiB = 1024 MiB. This is
-# deliberate: many chemistry codes and cluster templates ultimately consume an
-# integer "MB"-style value, and using a consistent binary convention avoids
-# mixing 1000- and 1024-based conversions in different parts of the pipeline.
-# Human-facing decimal capacities are smaller when expressed in base-2, e.g.
-# 10 GB (decimal) ~= 9.31 GiB. ARC therefore interprets job_memory_gb=10 as
-# 10 GiB, not 10 decimal GB.
-MEMORY_GB_TO_MIB = 1024
-DEFAULT_JOB_MEMORY_OVERHEAD = 1.10
-CAPPED_JOB_MEMORY_OVERHEAD = 1.05
 
 
 class JobEnum(str, Enum):
@@ -122,6 +110,7 @@ class JobEnum(str, Enum):
     user = 'user'  # user guesses
     xtb_gsm = 'xtb_gsm'   # Double ended growing string method (DE-GSM), [10.1021/ct400319w, 10.1063/1.4804162] via xTB
     orca_neb = 'orca_neb'
+    qst2 = 'qst2'  # Gaussian synchronous-transit-guided quasi-Newton TS search (opt=qst2)
 
 
 class JobTypeEnum(str, Enum):
@@ -166,10 +155,43 @@ class JobAdapter(ABC):
     this job's initial guess; the two are equal for an ESS that reads and writes one file, as
     Gaussian does with its checkfile. A subclass whose ESS names these files differently
     overrides them, as ``OrcaAdapter`` does.
+
+    ``input_options`` holds, per species label, the options the job wrote into its ESS input deck, in the
+    program's own syntax (see ``arc.job.input_options.get_input_options``). It is set when the deck is written
+    and is ``None`` for a job that wrote no deck or whose adapter does not record them.
     """
 
     check_file_name = 'check.chk'
     guess_file_name = 'check.chk'
+    input_options = None
+
+    def __repr__(self) -> str:
+        """
+        A concise single-line representation of the job, used whenever a job instance is
+        interpolated into a log message. Only attributes that are set by ``_initialize_adapter``
+        are considered, all attributes are accessed defensively so that this method never raises,
+        and attributes which were not set are omitted rather than reported as ``None``.
+
+        Returns:
+            str: The string representation of the job.
+        """
+        descriptors = list()
+        for attribute, key in [('job_name', 'name'),
+                               ('job_num', 'num'),
+                               ('job_id', 'id'),
+                               ('job_adapter', 'adapter'),
+                               ('job_type', 'type'),
+                               ('execution_type', 'execution'),
+                               ('species_label', 'label'),
+                               ('server', 'server'),
+                               ]:
+            value = getattr(self, attribute, None)
+            if value is not None:
+                descriptors.append(f'{key}={value}')
+        status = getattr(self, 'job_status', None)
+        if isinstance(status, (list, tuple)) and len(status):
+            descriptors.append(f'status={status[0]}')
+        return f'{self.__class__.__name__}({", ".join(descriptors)})'
 
     @abstractmethod
     def write_input_file(self) -> None:
@@ -223,6 +245,11 @@ class JobAdapter(ABC):
         Execute a job to the server's queue.
         """
         pass
+
+    @property
+    def ess_software(self) -> str:
+        """The electronic-structure software used to interpret this adapter's output."""
+        return self.job_adapter
 
     def execute(self) -> None:
         """
@@ -587,11 +614,7 @@ class JobAdapter(ABC):
 
     def remove_remote_files(self) -> None:
         """
-        Remove the job's remote work directory, to keep cluster quota in check.
-
-        This is the remote-cleanup entry point for a job. ARC's own job flow does not call it:
-        no job removes its remote work directory today, and the caller that will is added
-        separately, which is why a run still leaves its remote directories behind.
+        Remove the job's remote work directory after a successful run, to keep cluster quota in check.
 
         Does nothing for a local server or when no remote path has been set.
         """
@@ -779,14 +802,25 @@ class JobAdapter(ABC):
         max_mem = servers[self.server].get('memory', None) if self.server is not None else 32.0  # Max memory per node in GB.
         job_max_server_node_memory_allocation = default_job_settings.get('job_max_server_node_memory_allocation', 0.95)
         if max_mem is not None and self.job_memory_gb > max_mem * job_max_server_node_memory_allocation:
+            node_str = f' on {self.server}' if self.server is not None else ''
             logger.warning(f'The memory for job {self.job_name} using {self.job_adapter} ({self.job_memory_gb} GB) '
-                           f'exceeds {100 * job_max_server_node_memory_allocation}% of the the maximum node memory on '
-                           f'{self.server}. Setting it to {job_max_server_node_memory_allocation * max_mem:.2f} GB.')
+                           f'exceeds {100 * job_max_server_node_memory_allocation}% of the maximum node memory'
+                           f'{node_str}. Setting it to {job_max_server_node_memory_allocation * max_mem:.2f} GB.')
             self.job_memory_gb = job_max_server_node_memory_allocation * max_mem
-            total_submit_script_memory_mib = math.ceil(self.job_memory_gb * MEMORY_GB_TO_MIB * CAPPED_JOB_MEMORY_OVERHEAD)
+            total_submit_script_memory_mib = submit_script_memory_mib(self.job_memory_gb, capped=True)
             self.job_status[1]['keywords'].append('max_total_job_memory')  # Useful info when troubleshooting.
         else:
-            total_submit_script_memory_mib = math.ceil(self.job_memory_gb * MEMORY_GB_TO_MIB * DEFAULT_JOB_MEMORY_OVERHEAD)
+            total_submit_script_memory_mib = submit_script_memory_mib(self.job_memory_gb)
+        self.set_submit_script_memory(total_submit_script_memory_mib)
+        self.set_input_file_memory()
+
+    def set_submit_script_memory(self, total_submit_script_memory_mib: int) -> None:
+        """
+        Set the memory of the submit script from a total memory in MiB, in the form the cluster software requests.
+
+        Args:
+            total_submit_script_memory_mib (int): The total memory in MiB.
+        """
         self.submit_script_memory_mib = total_submit_script_memory_mib
         # Determine amount of memory in submit script based on cluster job scheduling system.
         cluster_software = servers[self.server].get('cluster_soft').lower() if self.server is not None else None
@@ -802,16 +836,16 @@ class JobAdapter(ABC):
             # In Slurm, "#SBATCH --mem-per-cpu=2000" is a per-core request, so
             # we divide ARC's total MiB budget across the requested cores.
             self.submit_script_memory = math.ceil(total_submit_script_memory_mib / self.cpu_cores)
-        self.set_input_file_memory()
 
     def as_dict(self) -> dict:
         """
         A helper function for dumping this object as a dictionary, used for saving in the restart file.
 
-        ``restricted_used``, the SCF reference this job's input declared, is included when the job
-        composed an input file. It is the one entry that cannot be recomputed on restore: rebuilding
-        the adapter re-composes the input from the species' current state, so a job queued before a
-        reference decision changed would otherwise come back describing a reference it never ran.
+        ``restricted_used``, the SCF reference this job's input declared, and ``input_options``, the options
+        it wrote into its input deck, are included when the job composed an input file. Neither can be
+        recomputed on restore: rebuilding the adapter re-composes the input from the species' current state,
+        so a job queued before a reference decision changed would otherwise come back describing a reference
+        it never ran, and a job would come back stating options from the current state, not the ones it ran with.
         """
         job_dict = dict()
         job_dict['job_adapter'] = self.job_adapter
@@ -859,6 +893,8 @@ class JobAdapter(ABC):
         restricted_used = getattr(self, 'restricted_used', None)
         if isinstance(restricted_used, (bool, list)):
             job_dict['restricted_used'] = restricted_used
+        if isinstance(self.input_options, dict):
+            job_dict['input_options'] = dict(self.input_options)
         if self.species is not None:
             job_dict['species_labels'] = [species.label for species in self.species]
         if self.torsions is not None:
@@ -997,8 +1033,7 @@ class JobAdapter(ABC):
                     content += '\n'
         else:
             raise ValueError(f'Unrecognized cluster software: {cluster_soft}')
-        if content:
-            self.additional_job_info = content.lower()
+        self.additional_job_info = content.lower() if content else None
 
     def _check_job_server_status(self) -> str:
         """
@@ -1018,6 +1053,10 @@ class JobAdapter(ABC):
         Raises:
             IOError: If the output file and any additional server information cannot be found.
         """
+        existing_keywords = list(self.job_status[1].get('keywords', list()))
+        # Refresh scheduler-side logs before ESS parsing so server-reported OOMs
+        # can be detected even when the output file is absent or incomplete.
+        self._get_additional_job_info()
         if self.server != 'local' and self.execution_type != 'incore':
             if os.path.exists(self.local_path_to_output_file):
                 os.remove(self.local_path_to_output_file)
@@ -1042,7 +1081,7 @@ class JobAdapter(ABC):
                                                                  species_label=self.species_label,
                                                                  job_type=self.job_type,
                                                                  job_log=self.additional_job_info,
-                                                                 software=self.job_adapter,
+                                                                 software=self.ess_software,
                                                                  )
             if status != 'done' and self.final_time is not None \
                     and datetime.datetime.now() - self.final_time < datetime.timedelta(seconds=30):
@@ -1052,11 +1091,26 @@ class JobAdapter(ABC):
                                                                      species_label=self.species_label,
                                                                      job_type=self.job_type,
                                                                      job_log=self.additional_job_info,
-                                                                     software=self.job_adapter,
+                                                                     software=self.ess_software,
                                                                      )
         else:
             status, keywords, error, line = '', '', '', ''
+            if self.additional_job_info:
+                try:
+                    status, keywords, error, line = determine_ess_status(
+                        output_path=self.local_path_to_output_file,
+                        species_label=self.species_label,
+                        job_type=self.job_type,
+                        job_log=self.additional_job_info,
+                        software=self.ess_software,
+                    )
+                except FileNotFoundError:
+                    status, keywords, error, line = '', '', '', ''
         self.job_status[1]['status'] = status
+        if 'max_total_job_memory' in existing_keywords and status == 'errored' \
+                and isinstance(keywords, list) and 'Memory' in keywords \
+                and 'max_total_job_memory' not in keywords:
+            keywords.append('max_total_job_memory')
         self.job_status[1]['keywords'] = keywords
         self.job_status[1]['error'] = error
         self.job_status[1]['line'] = line.rstrip()

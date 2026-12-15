@@ -664,6 +664,7 @@ class CrestAdapter(JobAdapter):
                                    family=seed.get('family'),
                                    xyz=xyz,
                                    log_path=os.path.join(crest_path, 'crest_best.xyz'),
+                                   level={'method': 'gfn2-xtb', 'software': 'crest'},
                                    ))
         save_yaml_file(path=self.local_path_to_output_file, content=[guess.as_dict() for guess in guesses])
         logger.info(f'The CREST job {self.job_name} yielded {len(guesses)} of its {len(seeds)} seeds.')
@@ -873,9 +874,10 @@ def write_crest_seed_inputs(xyz_guess: dict,
     exists, so leaving the stale file in place would let it be reported as this run's result.
 
     ``constraints`` holds zero-based ``atoms`` and ``distance_pairs``, and, for the three-center
-    H-abstraction case, ``angle_atoms``. Every pair in ``distance_pairs`` is written as a
-    ``distance`` restraint; for the H-abstraction case the A--B separation of the two outer
-    ``angle_atoms`` is written as well, and no angle restraint is emitted. These three distances do
+    H-abstraction and ``intra_NO2_ONO_conversion`` cases, ``angle_atoms``. Every pair in ``distance_pairs`` is
+    written as a ``distance`` restraint; the separation of the two outer ``angle_atoms`` is written as well
+    unless it already is one of the ``distance_pairs`` (as the forming C--O bond of
+    ``intra_NO2_ONO_conversion`` is), and no angle restraint is emitted. These three distances do
     not hold a near-linear A--H--B triad rigidly: at 180 degrees the A--B distance is stationary in
     the angle, so a small change of it allows a large bend. Within the
     ``MAX_RESTRAINED_DISTANCE_DEVIATION`` acceptance tolerance of :func:`_preserves_reactive_constraints`,
@@ -915,7 +917,9 @@ def write_crest_seed_inputs(xyz_guess: dict,
     angle_atoms = constraints.get('angle_atoms')
     heavy_heavy_pair = None
     if angle_atoms is not None:
-        heavy_heavy_pair = (angle_atoms[0] + 1, angle_atoms[2] + 1)
+        terminal_pair = (angle_atoms[0] + 1, angle_atoms[2] + 1)
+        if not any(set(pair) == set(terminal_pair) for pair in distance_pairs):
+            heavy_heavy_pair = terminal_pair
 
     list_of_atoms_numbers_not_participating_in_reaction = [
         i for i in range(1, num_atoms + 1) if i not in participating_atoms

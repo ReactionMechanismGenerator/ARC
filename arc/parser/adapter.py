@@ -148,6 +148,18 @@ class ESSAdapter(ABC):
         """
         pass
 
+    def parse_irc_start_geometry(self) -> dict[str, tuple] | None:
+        """
+        Parse the geometry an IRC job started from, as the ESS printed it for the input coordinates.
+
+        The frame is the ESS's own and may differ from that of the input by a rigid-body motion. Adapters that
+        don't implement this return ``None``.
+
+        Returns: dict[str, tuple] | None
+            The starting Cartesian coordinates, or ``None``.
+        """
+        return None
+
     @abstractmethod
     def parse_scan_conformers(self) -> 'pd.DataFrame' | None:
         """
@@ -223,6 +235,18 @@ class ESSAdapter(ABC):
             :meth:`parse_1d_scan_energies`.
         """
         return None, None
+
+    def parse_1d_scan_end_energies(self) -> tuple[float, float] | None:
+        """
+        Parse the energies of the first and of the last scan point when they are two separate computations of the
+        same dihedral, a pair that ``parse_1d_scan_energies`` does not return as its first and last energies.
+
+        Default returns ``None``: the first and last energies of ``parse_1d_scan_energies`` are the pair.
+
+        Returns: tuple[float, float] | None
+            The energy of the first and of the last point in kJ/mol, relative to the lowest scan point.
+        """
+        return None
 
     def parse_cartesian_hessian_lower_triangle(self) -> list[float] | None:
         """
@@ -327,6 +351,31 @@ class ESSAdapter(ABC):
 
         Returns: str | None
             A version string like ``'Gaussian 16, Revision C.01'`` or ``'ORCA 5.0.4'``, or ``None``.
+        """
+        return None
+
+    def parse_ess_software(self) -> str | None:
+        """
+        Parse the name of the program whose results the file holds, where the file names it.
+
+        A program's own log names no program here, since ``determine_ess`` identifies it. A file
+        ARC wrote to hand an in-core program's results over, such as the ``output.yml`` of a
+        PySCF job, names that program.
+
+        Returns: str | None
+            ARC's lowercase name of the program, e.g. ``'pyscf'``, or ``None``.
+        """
+        return None
+
+    def parse_native_log(self) -> str | None:
+        """
+        Parse the path of the program's own log that the file names, where it names one.
+
+        A program's own log names none. A file ARC wrote to hand an in-core program's results
+        over may name the log that program wrote next to it, such as ``pyscf.log``.
+
+        Returns: str | None
+            The absolute path of that log when it exists, or ``None``.
         """
         return None
 

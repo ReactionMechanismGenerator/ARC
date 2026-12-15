@@ -344,6 +344,20 @@ Use job-specific keys when you need more control:
      cabs: cc-pVTZ-F12-CABS
      software: orca
 
+A level without ``software`` is assigned one from the ``levels_ess`` dict in
+settings, which maps phrases of method or basis names to a program (e.g.,
+``m06-2x`` to Q-Chem and ``m062x`` to Gaussian), or else from the programs whose
+method lists in ``data/ess_methods.yml`` have the method as written (or, if
+none does, in that program's spelling). If the ``levels_ess`` program is not in the ``supported_ess``
+list of settings (the run's ``ess_settings`` play no part in this check), ARC
+stops at input with an error naming the phrase and the program and asking for
+``software`` to be set in that level; ``arkane_level_of_theory``, which runs no
+job, is assigned the program without this check. Once the software is known,
+ARC stores a method that Gaussian and Q-Chem spell differently in the spelling
+of that software (e.g., ``m06-2x``, ``wb97x-d`` and ``pbe0`` for Q-Chem are
+``m062x``, ``wb97xd`` and ``pbe1pbe`` for Gaussian), so the input file, the log,
+``output.yml`` and the frequency scale factor lookup all use that spelling.
+
 Do not put Arkane correction years into QC method names such as
 ``wb97xd32023``. Use ``arkane_level_of_theory.year`` when you need a specific
 Arkane correction year:
@@ -480,6 +494,14 @@ Solvation is specified on a level of theory with the top-level fields
 Support is adapter-dependent. Gaussian, ORCA, and xTB currently have solvation
 handling in their job adapters; always choose method and solvent names in the
 format expected by the selected ESS.
+
+Arkane has energy corrections (atom energies and bond additivity corrections) for
+gas-phase levels only, so a solvated ``sp_level`` has none. With the Arkane thermo
+adapter and ``compute_thermo`` on (the default), ARC therefore stops at startup for a
+solvated energy level unless ``compute_thermo`` is set to ``False``, or a gas-phase
+``arkane_level_of_theory`` is given. In the latter case Arkane subtracts gas-phase atom
+energies from solvated energies, ARC logs a warning, and the resulting H298 is not a
+formation enthalpy.
 
 Adaptive Levels
 ---------------

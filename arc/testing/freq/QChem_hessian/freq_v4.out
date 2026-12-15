@@ -1,0 +1,658 @@
+
+Running Job 1 of 1 freq_v4.in
+qchem freq_v4.in_868561.0 /scratch/qchem/ 1
+/usr/local/qchem/exe/qcprog.exe_s freq_v4.in_868561.0 /scratch/qchem/
+                  Welcome to Q-Chem
+     A Quantum Leap Into The Future Of Chemistry
+
+
+ Q-Chem 6.1, Q-Chem, Inc., Pleasanton, CA (2022)
+
+ License issued to: (removed)
+
+ E. Epifanovsky,  A. T. B. Gilbert,  Xintian Feng,  Joonho Lee,  Yuezhi Mao,  
+ N. Mardirossian,  P. Pokhilko,  A. White,  M. Wormit,  M. P. Coons,  
+ A. L. Dempwolff,  Zhengting Gan,  D. Hait,  P. R. Horn,  L. D. Jacobson,  
+ I. Kaliman,  J. Kussmann,  A. W. Lange,  Ka Un Lao,  D. S. Levine,  Jie Liu,  
+ S. C. McKenzie,  A. F. Morrison,  K. D. Nanda,  F. Plasser,  D. R. Rehn,  
+ M. L. Vidal,  Zhi-Qiang You,  Ying Zhu,  B. Alam,  B. Albrecht,  
+ A. Aldossary,  E. Alguire,  J. H. Andersen,  V. Athavale,  D. Barton,  
+ K. Begam,  A. Behn,  N. Bellonzi,  Y. A. Bernard,  E. J. Berquist,  
+ H. Burton,  A. Carreras,  K. Carter-Fenk,  Mathew Chow,  Romit Chakraborty,  
+ Chandrima Chakravarty,  Junhan Chen,  A. D. Chien,  K. D. Closser,  
+ V. Cofer-Shabica,  L. Cunha,  S. Dasgupta,  Jia Deng,  M. de Wergifosse,  
+ M. Diedenhofen,  Hainam Do,  S. Ehlert,  Po-Tung Fang,  S. Fatehi,  
+ Qingguo Feng,  T. Friedhoff,  Thomas Froitzheim,  B. Ganoe,  J. Gayvert,  
+ Qinghui Ge,  G. Gidofalvi,  M. Gimferrer,  M. Goldey,  Montgomery Gray,  
+ J. Gomes,  C. Gonzalez-Espinoza,  S. Gulania,  A. Gunina,  J. A. Gyamfi,  
+ M. W. D. Hanson-Heine,  P. H. P. Harbach,  A. W. Hauser,  M. F. Herbst,  
+ M. Hernandez Vera,  M. Hodecker,  Z. C. Holden,  S. Houck,  Xunkun Huang,  
+ Kerwin Hui,  B. C. Huynh,  K. Ikeda,  M. Ivanov,  Hyunjun Ji,  Zuxin Jin,  
+ Hanjie Jiang,  Subrata Jana,  B. Kaduk,  S. Kaehler,  R. Kang,  
+ K. Khistyaev,  Jaehoon Kim,  Yongbin Kim,  P. Klunzinger,  Z. Koczor-Benda,  
+ Joong Hoon Koh,  D. Kosenkov,  Saikiran Kotaru,  L. Koulias,  T. Kowalczyk,  
+ C. M. Krauter,  K. Kue,  A. Kunitsa,  T. Kus,  A. Landau,  K. V. Lawler,  
+ D. Lefrancois,  S. Lehtola,  Rain Li,  Shaozhi Li,  Yi-Pei Li,  
+ Jiashu Liang,  M. Liebenthal,  Hung-Hsuan Lin,  You-Sheng Lin,  Fenglai Liu,  
+ Kuan-Yu Liu,  Xiao Liu,  M. Loipersberger,  A. Luenser,  C. Malbon,  
+ A. Manjanath,  P. Manohar,  E. Mansoor,  S. F. Manzer,  Shan-Ping Mao,  
+ A. V. Marenich,  T. Markovich,  S. Mason,  F. Matz,  S. A. Maurer,  
+ P. F. McLaughlin,  M. F. S. J. Menger,  J.-M. Mewes,  S. A. Mewes,  
+ P. Morgante,  Mohammad Mostafanejad,  J. W. Mullinax,  K. J. Oosterbaan,  
+ G. Paran,  V. Parravicini,  Alexander C. Paul,  Suranjan K. Paul,  
+ F. Pavosevic,  Zheng Pei,  S. Prager,  E. I. Proynov,  E. Ramos,  B. Rana,  
+ A. E. Rask,  A. Rettig,  R. M. Richard,  F. Rob,  E. Rossomme,  T. Scheele,  
+ M. Scheurer,  M. Schneider,  P. E. Schneider,  Tim K. Schramm,  N. Sergueev,  
+ S. M. Sharada,  M. Sharma,  Hengyuan Shen,  W. Skomorowski,  D. W. Small,  
+ C. J. Stein,  Alistair J. Sterling,  Yingli Su,  Yu-Chuan Su,  
+ E. J. Sundstrom,  J. Talbot,  Zhen Tao,  J. Thirman,  Hung-Yi Tsai,  
+ T. Tsuchimochi,  N. M. Tubman,  C. Utku,  S. P. Veccham,  O. Vydrov,  
+ J. Wenzel,  Jonathan Wong,  J. Witte,  A. Yamada,  Chou-Hsun Yang,  Kun Yao,  
+ S. Yeganeh,  S. R. Yost,  A. Zech,  F. Zeller,  Igor Ying Zhang,  
+ Xing Zhang,  Yu Zhang,  D. Zuev,  A. Aspuru-Guzik,  A. T. Bell,  
+ N. A. Besley,  K. B. Bravaya,  B. R. Brooks,  D. Casanova,  Jeng-Da Chai,  
+ Hsing-Ta Chen,  S. Coriani,  C. J. Cramer,  A. E. DePrince, III,  
+ R. A. DiStasio Jr.,  A. Dreuw,  B. D. Dunietz,  T. R. Furlani,  
+ W. A. Goddard III,  S. Grimme,  S. Hammes-Schiffer,  T. Head-Gordon,  
+ W. J. Hehre,  Chao-Ping Hsu,  T.-C. Jagau,  Yousung Jung,  A. Klamt,  
+ Jing Kong,  D. S. Lambrecht,  Xiangyuan Li,  WanZhen Liang,  N. J. Mayhall,  
+ C. W. McCurdy,  J. B. Neaton,  T. Neudecker,  C. Ochsenfeld,  
+ J. A. Parkhill,  R. Peverati,  V. A. Rassolov,  Haisheng Ren,  Yihan Shao,  
+ L. V. Slipchenko,  R. P. Steele,  J. E. Subotnik,  A. J. W. Thom,  
+ A. Tkatchenko,  D. G. Truhlar,  T. Van Voorhis,  Fan Wang,  
+ T. A. Wesolowski,  K. B. Whaley,  H. L. Woodcock III,  P. M. Zimmerman,  
+ S. Faraji,  P. M. W. Gill,  M. Head-Gordon,  J. M. Herbert,  A. I. Krylov
+
+ Contributors to earlier versions of Q-Chem not listed above: 
+ R. D. Adamson,  B. Austin,  R. Baer,  J. Baker,  G. J. O. Beran,  
+ K. Brandhorst,  S. T. Brown,  E. F. C. Byrd,  Arup K. Chakraborty,  
+ G. K. L. Chan,  Chun-Min Chang,  Yunqing Chen,  C.-L. Cheng,  
+ Siu Hung Chien,  D. M. Chipman,  D. L. Crittenden,  H. Dachsel,  
+ R. J. Doerksen,  A. D. Dutoi,  R. G. Edgar,  J. Fosso-Tande,  
+ L. Fusti-Molnar,  D. Ghosh,  A. Ghysels,  A. Golubeva-Zadorozhnaya,  
+ J. Gonthier,  M. S. Gordon,  S. R. Gwaltney,  G. Hawkins,  J. E. Herr,  
+ A. Heyden,  S. Hirata,  E. G. Hohenstein,  G. Kedziora,  F. J. Keil,  
+ C. Kelley,  Jihan Kim,  R. A. King,  R. Z. Khaliullin,  P. P. Korambath,  
+ W. Kurlancheek,  A. Laurent,  A. M. Lee,  M. S. Lee,  S. V. Levchenko,  
+ Ching Yeh Lin,  D. Liotard,  E. Livshits,  R. C. Lochan,  I. Lotan,  
+ L. A. Martinez-Martinez,  P. E. Maslen,  N. Nair,  D. P. O'Neill,  
+ D. Neuhauser,  E. Neuscamman,  C. M. Oana,  R. Olivares-Amaya,  R. Olson,  
+ T. M. Perrine,  B. Peters,  P. A. Pieniazek,  A. Prociuk,  Y. M. Rhee,  
+ J. Ritchie,  M. A. Rohrdanz,  E. Rosta,  N. J. Russ,  H. F. Schaefer III,  
+ M. W. Schmidt,  N. E. Schultz,  S. Sharma,  N. Shenvi,  C. D. Sherrill,  
+ A. C. Simmonett,  A. Sodt,  T. Stein,  D. Stuck,  K. S. Thanthiriwatte,  
+ V. Vanovschi,  L. Vogt,  Tao Wang,  A. Warshel,  M. A. Watson,  
+ C. F. Williams,  Q. Wu,  X. Xu,  Jun Yang,  W. Zhang,  Yan Zhao
+
+   Please cite Q-Chem as follows:
+  "Software for the frontiers of quantum chemistry:
+   An overview of developments in the Q-Chem 5 package"
+   J. Chem. Phys. 155, 084801 (2021)
+   https://doi.org/10.1063/5.0055522 (open access)
+
+ Q-Chem 6.1.0 for Intel X86 EM64T Linux
+
+ Parts of Q-Chem use Armadillo 9.900.5 (Nocturnal Misbehaviour).
+ http://arma.sourceforge.net/
+
+ Q-Chem begins on Sat Dec 12 13:12:40 2026  
+
+ Host: 
+0
+
+     Scratch files written to /scratch/qchem/
+ Jul923 |scratch|qcdevops|jenkins|workspace|build_RNUM DZOC   
+ Processing $rem in /usr/local/qchem/config/preferences:
+ Processing $rem in ~/.qchemrc:
+
+ Checking the input file for inconsistencies... 	...done.
+
+--------------------------------------------------------------
+User input:
+--------------------------------------------------------------
+$molecule
+0 2
+C       1.1928132474     0.0082171444     0.0014968107
+H       1.3841690808     1.0885963932     0.0101493034
+H       1.5434625928    -0.4735824922    -0.9198006194
+H       1.5551541430    -0.4895133951     0.9099303941
+H      -0.0320711438    -0.1646008944     0.0111294082
+O      -1.3168105738    -0.0965236382     0.0131792886
+H      -1.4088158622     0.8733950097    -0.0260845857
+$end
+$rem
+JOBTYPE       freq
+UNRESTRICTED  true
+METHOD        b3lyp
+BASIS         def2-svp
+XC_GRID       3
+MEM_TOTAL     6000
+VIBMAN_PRINT  4
+$end
+--------------------------------------------------------------
+ ----------------------------------------------------------------
+             Standard Nuclear Orientation (Angstroms)
+    I     Atom           X                Y                Z
+ ----------------------------------------------------------------
+    1      C       1.2104637193     0.0079914374    -0.0001194827
+    2      H       1.3967716044     1.0879606367     0.0534262205
+    3      H       1.5658629242    -0.4339831594    -0.9393876387
+    4      H       1.5726323221    -0.5249688154     0.8881740848
+    5      H      -0.0136259278    -0.1706256932    -0.0011634061
+    6      O      -1.2986687076    -0.1085130597    -0.0000712807
+    7      H      -1.3950735782     0.8617728846     0.0002378816
+ ----------------------------------------------------------------
+ Molecular Point Group                 C1    NOp =  1
+ Largest Abelian Subgroup              C1    NOp =  1
+ Nuclear Repulsion Energy =          36.90520155 hartrees
+ There are       10 alpha and        9 beta electrons
+ Requested basis set is def2-SVP
+ There are 27 shells and 53 basis functions
+
+ Total QAlloc Memory Limit   6000 MB
+ Mega-Array Size       188 MB
+ MEM_STATIC part       192 MB
+
+
+                       Distance Matrix (Angstroms)
+             C (  1)   H (  2)   H (  3)   H (  4)   H (  5)   O (  6)
+   H (  2)  1.097229
+   H (  3)  1.097212  1.824989
+   H (  4)  1.097396  1.824629  1.829838
+   H (  5)  1.237053  1.891095  1.855911  1.852753
+   O (  6)  2.511836  2.949544  3.032126  3.034268  1.286543
+   H (  7)  2.741855  2.801498  3.365862  3.393930  1.724600  0.975063
+
+ 
+ A cutoff of  1.0D-12 yielded    377 shell pairs
+ There are      1477 function pairs (      1596 Cartesian)
+ Smallest overlap matrix eigenvalue = 8.70E-03
+ Guess from superposition of atomic densities
+ Warning:  Energy on first SCF cycle will be non-variational
+ SAD guess density has 19.000000 electrons
+
+ -----------------------------------------------------------------------
+  General SCF calculation program by
+  Eric Jon Sundstrom, Paul Horn, Yuezhi Mao, Dmitri Zuev, Alec White,
+  David Stuck, Shaama M.S., Shane Yost, Joonho Lee, David Small,
+  Daniel Levine, Susi Lehtola, Hugh Burton, Evgeny Epifanovsky,
+  Bang C. Huynh
+ -----------------------------------------------------------------------
+ Exchange:     0.2000 Hartree-Fock + 0.0800 Slater + 0.7200 B88
+ Correlation:  0.1900 VWN1RPA + 0.8100 LYP
+ Using SG-3 standard quadrature grid
+ using 4 threads for integral computing
+ -------------------------------------------------------
+ OpenMP Integral computing Module                
+ Release: version 1.0, May 2013, Q-Chem Inc. Pittsburgh 
+ -------------------------------------------------------
+ A unrestricted SCF calculation will be
+ performed using DIIS
+ SCF converges when DIIS error is below 1.0e-08
+ ---------------------------------------
+  Cycle       Energy         DIIS error
+ ---------------------------------------
+    1    -116.0816718760      3.71e-02  
+    2    -116.0795334028      7.31e-03  
+    3    -116.0604548927      8.95e-03  
+    4    -116.1486088962      1.45e-03  
+    5    -116.1513176412      6.37e-04  
+    6    -116.1518946688      7.59e-05  
+    7    -116.1519089506      2.35e-05  
+    8    -116.1519101501      5.44e-06  
+    9    -116.1519102151      1.36e-06  
+   10    -116.1519102206      3.01e-07  
+   11    -116.1519102209      5.95e-08  
+   12    -116.1519102210      1.73e-08  
+   13    -116.1519102210      4.53e-09  Convergence criterion met
+ ---------------------------------------
+ SCF time:   CPU 17.50s  wall 5.00s 
+<S^2> =          0.756551937
+ SCF   energy in the final basis set =     -116.1519102210
+ Total energy in the final basis set =     -116.1519102210
+ 
+ --------------------------------------------------------------
+ 
+                    Orbital Energies (a.u.)
+ --------------------------------------------------------------
+ 
+ Alpha MOs
+ -- Occupied --
+-19.1460 -10.2051  -0.9674  -0.7050  -0.4858  -0.4235  -0.4179  -0.4105
+ -0.3003  -0.2803
+ -- Virtual --
+  0.0515   0.0933   0.1296   0.1309   0.2622   0.3925   0.4081   0.4273
+  0.5544   0.6149   0.6442   0.6587   0.6610   0.7813   0.9189   0.9654
+  1.0301   1.0924   1.1191   1.3251   1.4091   1.4940   1.4949   1.5317
+  1.6081   1.7196   1.7255   1.7440   2.0045   2.0647   2.1098   2.1987
+  2.3948   2.4119   2.4419   2.7594   2.7817   2.8672   2.8692   2.9685
+  3.0235   3.4300   3.7848
+ 
+ Beta MOs
+ -- Occupied --
+-19.1284 -10.1974  -0.9237  -0.6842  -0.4534  -0.4124  -0.4120  -0.3709
+ -0.2830
+ -- Virtual --
+ -0.1298   0.0560   0.0990   0.1336   0.1348   0.2799   0.3989   0.4104
+  0.4341   0.5692   0.6272   0.6586   0.6647   0.6670   0.7884   0.9285
+  1.0052   1.0418   1.1034   1.1300   1.3397   1.4082   1.4933   1.5172
+  1.5328   1.6117   1.7222   1.7318   1.7610   2.0168   2.0740   2.1144
+  2.2065   2.4179   2.4298   2.4586   2.7996   2.8011   2.8752   2.8794
+  2.9766   3.0685   3.4518   3.8176
+ --------------------------------------------------------------
+ 
+          Ground-State Mulliken Net Atomic Charges
+
+     Atom                 Charge (a.u.)    Spin (a.u.)
+  --------------------------------------------------------
+      1 C                    -0.152762       0.451261
+      2 H                     0.044502      -0.011928
+      3 H                     0.054208      -0.007601
+      4 H                     0.054272      -0.007310
+      5 H                     0.111757      -0.047783
+      6 O                    -0.265242       0.633846
+      7 H                     0.153265      -0.010485
+  --------------------------------------------------------
+  Sum of atomic charges =    -0.000000
+  Sum of spin   charges =     1.000000
+
+ -----------------------------------------------------------------
+                    Cartesian Multipole Moments
+ -----------------------------------------------------------------
+    Charge (ESU x 10^10)
+                -0.0000
+    Dipole Moment (Debye)
+         X       1.2181      Y       1.4762      Z       0.0007
+       Tot       1.9139
+    Quadrupole Moments (Debye-Ang)
+        XX     -14.6096     XY      -2.4696     YY     -12.6782
+        XZ      -0.0014     YZ      -0.0021     ZZ     -14.3445
+    Octopole Moments (Debye-Ang^2)
+       XXX      -6.1536    XXY       3.1040    XYY      -3.0824
+       YYY       2.0208    XXZ       0.0001    XYZ      -0.0139
+       YYZ       0.0924    XZZ      -0.5220    YZZ      -0.4118
+       ZZZ      -0.0917
+    Hexadecapole Moments (Debye-Ang^3)
+      XXXX    -151.7188   XXXY      -5.9947   XXYY     -25.8570
+      XYYY      -1.3576   YYYY     -20.5780   XXXZ      -0.0087
+      XXYZ      -0.0371   XYYZ       0.1536   YYYZ       0.0124
+      XXZZ     -27.9918   XYZZ      -1.4083   YYZZ      -6.9765
+      XZZZ      -0.1585   YZZZ      -0.0123   ZZZZ     -19.3883
+ -----------------------------------------------------------------
+ Calculating MO derivatives via CPSCF
+    1     0    24    0.0859629  
+    2     0    24    0.0204897  
+    3     0    24    0.0024305  
+    4     1    23    0.0002958  
+    5    16     8    0.0000285  
+    6    23     1    0.0000013  
+    7    24     0    0.0000001  Converged
+ Polarizability Matrix (a.u.)
+            1           2           3
+    1 -36.7321480   1.2502480   0.0041970
+    2   1.2502480 -18.5808076   0.0010749
+    3   0.0041970   0.0010749 -15.3177508
+ Calculating analytic Hessian of the SCF energy
+ 
+ Direct stationary perturbation theory relativistic correction:
+ 
+ rels  =       0.038229730268
+ relv  =      -0.149617153574
+ rel2e =       0.047296838800
+ E_rel =      -0.064090584506
+ 
+
+ Mass-Weighted Hessian Matrix:
+
+
+     0.022452   -0.002592   -0.000068   -0.011054   -0.013010   -0.000657
+    -0.002592    0.047155    0.000024   -0.015262   -0.093448   -0.003951
+    -0.000068    0.000024    0.046984   -0.000787   -0.003950   -0.014030
+    -0.011054   -0.015262   -0.000787    0.039961    0.050079    0.002528
+    -0.013010   -0.093448   -0.003950    0.050079    0.339434    0.014736
+    -0.000657   -0.003951   -0.014030    0.002528    0.014736    0.043009
+    -0.017245    0.012385    0.025354    0.003089   -0.002936   -0.006138
+     0.011414   -0.027016   -0.027879    0.010788   -0.007105   -0.024143
+     0.022741   -0.028281   -0.074043    0.000031    0.002217    0.002057
+    -0.017569    0.015062   -0.024344    0.003104   -0.003559    0.005823
+     0.013847   -0.032977    0.031801    0.010918   -0.009208    0.022946
+    -0.021841    0.032212   -0.067628    0.001050   -0.003315    0.004089
+     0.000986    0.001159    0.000007   -0.011440    0.001593    0.000101
+    -0.004842   -0.010194   -0.000074   -0.017821   -0.001971    0.000032
+    -0.000048   -0.000080   -0.006389   -0.000852   -0.000064   -0.000728
+    -0.008157   -0.001312    0.000001    0.000725    0.000072    0.000000
+     0.000051    0.000058    0.000005   -0.000166    0.000233    0.000014
+     0.000009   -0.000003    0.000133    0.000002    0.000021   -0.000102
+    -0.000095    0.000827   -0.000001    0.000541   -0.000570   -0.000048
+     0.001332    0.000690   -0.000002   -0.000639    0.000375    0.000006
+     0.000004    0.000031   -0.000567   -0.000048   -0.000028    0.000393
+
+
+    -0.017245    0.011414    0.022741   -0.017569    0.013847   -0.021841
+     0.012385   -0.027016   -0.028281    0.015062   -0.032977    0.032212
+     0.025354   -0.027879   -0.074043   -0.024344    0.031801   -0.067628
+     0.003089    0.010788    0.000031    0.003104    0.010918    0.001050
+    -0.002936   -0.007105    0.002217   -0.003559   -0.009208   -0.003315
+    -0.006138   -0.024143    0.002057    0.005823    0.022946    0.004089
+     0.062283   -0.041977   -0.086161    0.005411   -0.004973   -0.010028
+    -0.041977    0.091959    0.105625   -0.005860    0.007665    0.012689
+    -0.086161    0.105625    0.267252    0.009345   -0.010507   -0.013885
+     0.005411   -0.005860    0.009345    0.063581   -0.051197    0.082864
+    -0.004973    0.007665   -0.010507   -0.051197    0.114394   -0.120289
+    -0.010028    0.012689   -0.013885    0.082864   -0.120289    0.243196
+    -0.016277   -0.003251   -0.002891   -0.016647   -0.003581    0.002656
+     0.007975    0.001036   -0.000324    0.009489    0.001184    0.000469
+     0.014899    0.001736   -0.000726   -0.014085   -0.001481   -0.000733
+     0.001275    0.000248    0.000407    0.001330    0.000307   -0.000410
+     0.000030   -0.000032    0.000188    0.000037   -0.000002   -0.000219
+    -0.000197    0.000107    0.000180    0.000189   -0.000119    0.000154
+    -0.000077   -0.000072   -0.000416   -0.000124   -0.000170    0.000457
+    -0.000945   -0.000208   -0.000173   -0.000992   -0.000237    0.000165
+     0.000725   -0.000137    0.000080   -0.000696    0.000073    0.000078
+
+
+     0.000986   -0.004842   -0.000048   -0.008157    0.000051    0.000009
+     0.001159   -0.010194   -0.000080   -0.001312    0.000058   -0.000003
+     0.000007   -0.000074   -0.006389    0.000001    0.000005    0.000133
+    -0.011440   -0.017821   -0.000852    0.000725   -0.000166    0.000002
+     0.001593   -0.001971   -0.000064    0.000072    0.000233    0.000021
+     0.000101    0.000032   -0.000728    0.000000    0.000014   -0.000102
+    -0.016277    0.007975    0.014899    0.001275    0.000030   -0.000197
+    -0.003251    0.001036    0.001736    0.000248   -0.000032    0.000107
+    -0.002891   -0.000324   -0.000726    0.000407    0.000188    0.000180
+    -0.016647    0.009489   -0.014085    0.001330    0.000037    0.000189
+    -0.003581    0.001184   -0.001481    0.000307   -0.000002   -0.000119
+     0.002656    0.000469   -0.000733   -0.000410   -0.000219    0.000154
+    -0.025003    0.001477    0.000171    0.017334    0.002358   -0.000015
+     0.001477    0.057384    0.000092   -0.000425   -0.004910    0.000002
+     0.000171    0.000092    0.027233    0.000005   -0.000004   -0.001161
+     0.017334   -0.000425    0.000005    0.003687   -0.002416   -0.000004
+     0.002358   -0.004910   -0.000004   -0.002416    0.032109    0.000011
+    -0.000015    0.000002   -0.001161   -0.000004    0.000011    0.000138
+    -0.003090    0.017282    0.000013   -0.007207    0.007191    0.000007
+    -0.009630   -0.002897    0.000008    0.013951   -0.123409   -0.000043
+    -0.000002   -0.000022    0.001625    0.000010   -0.000042   -0.000078
+
+
+    -0.000095    0.001332    0.000004
+     0.000827    0.000690    0.000031
+    -0.000001   -0.000002   -0.000567
+     0.000541   -0.000639   -0.000048
+    -0.000570    0.000375   -0.000028
+    -0.000048    0.000006    0.000393
+    -0.000077   -0.000945    0.000725
+    -0.000072   -0.000208   -0.000137
+    -0.000416   -0.000173    0.000080
+    -0.000124   -0.000992   -0.000696
+    -0.000170   -0.000237    0.000073
+     0.000457    0.000165    0.000078
+    -0.003090   -0.009630   -0.000002
+     0.017282   -0.002897   -0.000022
+     0.000013    0.000008    0.001625
+    -0.007207    0.013951    0.000010
+     0.007191   -0.123409   -0.000042
+     0.000007   -0.000043   -0.000078
+     0.031789   -0.047970   -0.000032
+    -0.047970    0.492221    0.000172
+    -0.000032    0.000172    0.000090
+
+ Translations and Rotations Projected Out of Hessian
+
+ Projected Mass-Weighted Hessian Matrix:
+
+
+     0.022452   -0.002594   -0.000069   -0.011054   -0.013011   -0.000657
+    -0.002594    0.047152    0.000024   -0.015258   -0.093449   -0.003956
+    -0.000069    0.000024    0.046981   -0.000787   -0.003950   -0.014030
+    -0.011054   -0.015258   -0.000787    0.039959    0.050080    0.002528
+    -0.013011   -0.093449   -0.003950    0.050080    0.339434    0.014735
+    -0.000657   -0.003956   -0.014030    0.002528    0.014735    0.042992
+    -0.017246    0.012388    0.025357    0.003089   -0.002935   -0.006138
+     0.011414   -0.027020   -0.027874    0.010789   -0.007108   -0.024138
+     0.022741   -0.028280   -0.074044    0.000031    0.002218    0.002050
+    -0.017569    0.015063   -0.024344    0.003104   -0.003559    0.005822
+     0.013847   -0.032973    0.031797    0.010920   -0.009207    0.022955
+    -0.021842    0.032214   -0.067629    0.001050   -0.003314    0.004090
+     0.000986    0.001154    0.000009   -0.011438    0.001591    0.000103
+    -0.004842   -0.010190   -0.000074   -0.017822   -0.001971    0.000037
+    -0.000048   -0.000079   -0.006383   -0.000852   -0.000064   -0.000709
+    -0.008157   -0.001311    0.000001    0.000725    0.000073    0.000000
+     0.000053    0.000059    0.000006   -0.000170    0.000234    0.000014
+     0.000010   -0.000002    0.000134    0.000002    0.000021   -0.000100
+    -0.000095    0.000824   -0.000001    0.000541   -0.000571   -0.000049
+     0.001333    0.000691   -0.000002   -0.000641    0.000376    0.000006
+     0.000005    0.000027   -0.000562   -0.000048   -0.000030    0.000391
+
+
+    -0.017246    0.011414    0.022741   -0.017569    0.013847   -0.021842
+     0.012388   -0.027020   -0.028280    0.015063   -0.032973    0.032214
+     0.025357   -0.027874   -0.074044   -0.024344    0.031797   -0.067629
+     0.003089    0.010789    0.000031    0.003104    0.010920    0.001050
+    -0.002935   -0.007108    0.002218   -0.003559   -0.009207   -0.003314
+    -0.006138   -0.024138    0.002050    0.005822    0.022955    0.004090
+     0.062285   -0.041976   -0.086159    0.005411   -0.004972   -0.010026
+    -0.041976    0.091979    0.105612   -0.005860    0.007659    0.012682
+    -0.086159    0.105612    0.267261    0.009345   -0.010500   -0.013878
+     0.005411   -0.005860    0.009345    0.063581   -0.051196    0.082864
+    -0.004972    0.007659   -0.010500   -0.051196    0.114390   -0.120289
+    -0.010026    0.012682   -0.013878    0.082864   -0.120289    0.243200
+    -0.016277   -0.003252   -0.002892   -0.016648   -0.003585    0.002656
+     0.007976    0.001042   -0.000326    0.009489    0.001181    0.000467
+     0.014900    0.001748   -0.000729   -0.014086   -0.001495   -0.000738
+     0.001275    0.000248    0.000407    0.001330    0.000307   -0.000410
+     0.000026   -0.000033    0.000189    0.000036   -0.000002   -0.000219
+    -0.000201    0.000101    0.000182    0.000190   -0.000116    0.000154
+    -0.000078   -0.000074   -0.000415   -0.000125   -0.000171    0.000458
+    -0.000946   -0.000207   -0.000173   -0.000992   -0.000237    0.000165
+     0.000724   -0.000125    0.000070   -0.000697    0.000072    0.000074
+
+
+     0.000986   -0.004842   -0.000048   -0.008157    0.000053    0.000010
+     0.001154   -0.010190   -0.000079   -0.001311    0.000059   -0.000002
+     0.000009   -0.000074   -0.006383    0.000001    0.000006    0.000134
+    -0.011438   -0.017822   -0.000852    0.000725   -0.000170    0.000002
+     0.001591   -0.001971   -0.000064    0.000073    0.000234    0.000021
+     0.000103    0.000037   -0.000709    0.000000    0.000014   -0.000100
+    -0.016277    0.007976    0.014900    0.001275    0.000026   -0.000201
+    -0.003252    0.001042    0.001748    0.000248   -0.000033    0.000101
+    -0.002892   -0.000326   -0.000729    0.000407    0.000189    0.000182
+    -0.016648    0.009489   -0.014086    0.001330    0.000036    0.000190
+    -0.003585    0.001181   -0.001495    0.000307   -0.000002   -0.000116
+     0.002656    0.000467   -0.000738   -0.000410   -0.000219    0.000154
+    -0.025004    0.001477    0.000171    0.017334    0.002363   -0.000017
+     0.001477    0.057384    0.000091   -0.000425   -0.004914    0.000001
+     0.000171    0.000091    0.027229    0.000005   -0.000004   -0.001170
+     0.017334   -0.000425    0.000005    0.003687   -0.002418   -0.000004
+     0.002363   -0.004914   -0.000004   -0.002418    0.032110    0.000011
+    -0.000017    0.000001   -0.001170   -0.000004    0.000011    0.000139
+    -0.003089    0.017281    0.000013   -0.007207    0.007194    0.000007
+    -0.009628   -0.002898    0.000008    0.013951   -0.123409   -0.000043
+    -0.000001   -0.000018    0.001637    0.000010   -0.000042   -0.000083
+
+
+    -0.000095    0.001333    0.000005
+     0.000824    0.000691    0.000027
+    -0.000001   -0.000002   -0.000562
+     0.000541   -0.000641   -0.000048
+    -0.000571    0.000376   -0.000030
+    -0.000049    0.000006    0.000391
+    -0.000078   -0.000946    0.000724
+    -0.000074   -0.000207   -0.000125
+    -0.000415   -0.000173    0.000070
+    -0.000125   -0.000992   -0.000697
+    -0.000171   -0.000237    0.000072
+     0.000458    0.000165    0.000074
+    -0.003089   -0.009628   -0.000001
+     0.017281   -0.002898   -0.000018
+     0.000013    0.000008    0.001637
+    -0.007207    0.013951    0.000010
+     0.007194   -0.123409   -0.000042
+     0.000007   -0.000043   -0.000083
+     0.031790   -0.047970   -0.000032
+    -0.047970    0.492221    0.000172
+    -0.000032    0.000172    0.000096
+
+ Vibrational Frequencies in atomic units
+    -0.0414290651   -0.0000123456   -0.0000000000   -0.0000000000    0.0000000000    0.0000000000
+     0.0000000000    0.0000000000    0.0029751012    0.0054549365    0.0203027530    0.0293700783
+     0.0444085674    0.0572273313    0.0723356823    0.0761112119    0.0781968192    0.3537215098
+     0.3866023663    0.3875295050    0.5285220091
+ Vibrational Electric Transition dipole:  1     -0.71097310951073    0.03695587195491   -0.00004292205663
+ Vibrational Electric Transition dipole:  2      0.00052665847480   -0.00006770008203    0.28193453846298
+ Vibrational Electric Transition dipole:  3      0.00084067385187    0.00004926506412    0.08050248800042
+ Vibrational Electric Transition dipole:  4     -0.07815000346254    0.02846788913997    0.00085532111724
+ Vibrational Electric Transition dipole:  5      0.24336843035103    0.00585563195407   -0.00045701707898
+ Vibrational Electric Transition dipole:  6      0.42863272897421   -0.03909661595806    0.00083399599228
+ Vibrational Electric Transition dipole:  7     -0.00282993016970   -0.00155075242362    0.18433474641245
+ Vibrational Electric Transition dipole:  8      0.07810545914600    0.00546901278043   -0.00059875469245
+ Vibrational Electric Transition dipole:  9      0.09497382555489    0.15112220179907    0.00028429365025
+ Vibrational Electric Transition dipole: 10     -0.00125013063452    0.00144430019630    0.04564683570072
+ Vibrational Electric Transition dipole: 11      0.09261622013332    0.03489891753724    0.00042910444313
+ Vibrational Electric Transition dipole: 12     -0.05248334136607   -0.00890517647501   -0.00052674567963
+ Vibrational Electric Transition dipole: 13     -0.00557473766430   -0.08622495545575    0.00579226229676
+ Vibrational Electric Transition dipole: 14     -0.00006950353370   -0.00933316278090   -0.07139568974900
+ Vibrational Electric Transition dipole: 15     -0.11159103494501    0.08199512178449   -0.00000081359341
+ **********************************************************************
+ **                                                                  **
+ **                       VIBRATIONAL ANALYSIS                       **
+ **                       --------------------                       **
+ **                                                                  **
+ **        VIBRATIONAL FREQUENCIES (CM**-1) AND NORMAL MODES         **
+ **     FORCE CONSTANTS (mDYN/ANGSTROM) AND REDUCED MASSES (AMU)     **
+ **                  INFRARED INTENSITIES (KM/MOL)                   **
+ **                                                                  **
+ **********************************************************************
+ 
+
+ Mode:                 1                      2                      3
+ Frequency:     -1046.30                 -18.06                 280.39
+ Force Cnst:      0.7386                 0.0002                 0.0493
+ Red. Mass:       1.1451                 1.0473                 1.0652
+ IR Active:          YES                    YES                    YES
+ IR Intens:      494.117                 77.491                  6.319
+ Raman Active:       YES                    YES                    YES
+               X      Y      Z        X      Y      Z        X      Y      Z
+ C          0.003 -0.008 -0.000   -0.000 -0.000  0.001    0.001  0.000  0.042
+ H          0.107 -0.019 -0.002   -0.004  0.014 -0.273    0.029  0.003 -0.110
+ H          0.198  0.049  0.039    0.048 -0.236  0.130   -0.530 -0.031 -0.142
+ H          0.203  0.053 -0.036   -0.045  0.225  0.153    0.503  0.028 -0.143
+ H          0.942 -0.040 -0.002   -0.000 -0.001 -0.082    0.000 -0.000  0.635
+ O         -0.095  0.001  0.000    0.000  0.000 -0.051   -0.001  0.000 -0.050
+ H          0.033  0.032  0.000    0.001 -0.000  0.875   -0.000  0.000  0.063
+ TransDip  -0.711  0.037 -0.000    0.001 -0.000  0.282    0.001  0.000  0.081
+
+ Mode:                 4                      5                      6
+ Frequency:       379.66                 732.46                 880.96
+ Force Cnst:      0.0976                 0.7454                 0.5932
+ Red. Mass:       1.1487                 2.3581                 1.2974
+ IR Active:          YES                    YES                    YES
+ IR Intens:        6.745                 57.774                180.602
+ Raman Active:       YES                    YES                    YES
+               X      Y      Z        X      Y      Z        X      Y      Z
+ C          0.085  0.035  0.000    0.274 -0.052 -0.000    0.072  0.069 -0.000
+ H          0.625 -0.058  0.000   -0.438  0.072 -0.000    0.335  0.022  0.004
+ H         -0.158 -0.170  0.005    0.382  0.146 -0.049   -0.115 -0.084  0.001
+ H         -0.206 -0.172 -0.006    0.424  0.143  0.052   -0.148 -0.084 -0.003
+ H         -0.015  0.479 -0.000   -0.433 -0.157 -0.002   -0.171 -0.125  0.003
+ O         -0.049 -0.027 -0.000   -0.180  0.026  0.000   -0.103 -0.038  0.000
+ H         -0.483 -0.068  0.002   -0.329  0.004 -0.000    0.876  0.057  0.000
+ TransDip  -0.078  0.028  0.001    0.243  0.006 -0.000    0.429 -0.039  0.001
+
+ Mode:                 7                      8                      9
+ Frequency:      1083.28                1229.72                1382.55
+ Force Cnst:      0.7618                 0.9964                 1.2548
+ Red. Mass:       1.1018                 1.1183                 1.1142
+ IR Active:          YES                    YES                    YES
+ IR Intens:       33.136                  5.977                 31.058
+ Raman Active:       YES                    YES                    YES
+               X      Y      Z        X      Y      Z        X      Y      Z
+ C         -0.001  0.000 -0.092   -0.100 -0.005  0.000   -0.013 -0.095  0.000
+ H         -0.020 -0.010  0.189    0.564 -0.104 -0.008   -0.008 -0.076 -0.038
+ H          0.415 -0.013  0.085    0.491  0.119  0.149    0.006  0.450 -0.241
+ H         -0.387  0.020  0.092    0.492  0.133 -0.141    0.008  0.391  0.272
+ H          0.001 -0.005  0.784   -0.305 -0.101 -0.004   -0.027  0.656  0.006
+ O          0.000  0.000 -0.006   -0.002  0.001  0.000   -0.005 -0.019 -0.000
+ H         -0.005 -0.000  0.048   -0.016 -0.004 -0.000    0.255  0.012 -0.001
+ TransDip  -0.003 -0.002  0.184    0.078  0.005 -0.001    0.095  0.151  0.000
+
+ Mode:                10                     11                     12
+ Frequency:      1418.18                1437.47                3057.29
+ Force Cnst:      1.2540                 1.2407                 5.6358
+ Red. Mass:       1.0582                 1.0191                 1.0234
+ IR Active:          YES                    YES                    YES
+ IR Intens:        2.035                  9.550                  2.763
+ Raman Active:       YES                    YES                    YES
+               X      Y      Z        X      Y      Z        X      Y      Z
+ C          0.001 -0.001 -0.068   -0.020  0.018 -0.002   -0.037 -0.004 -0.001
+ H          0.026 -0.045  0.746   -0.337  0.065  0.049    0.083  0.570  0.028
+ H         -0.201 -0.372  0.041    0.216 -0.369  0.270    0.174 -0.235 -0.494
+ H          0.172  0.438  0.137    0.248 -0.290 -0.296    0.179 -0.286  0.472
+ H         -0.000 -0.009 -0.121   -0.031  0.591 -0.003   -0.004  0.004 -0.000
+ O         -0.000  0.000  0.000   -0.003 -0.014  0.000    0.001 -0.000 -0.000
+ H         -0.003 -0.000  0.001    0.197  0.010  0.000    0.001  0.000 -0.000
+ TransDip  -0.001  0.001  0.046    0.093  0.035  0.000   -0.052 -0.009 -0.001
+
+ Mode:                13                     14                     15
+ Frequency:      3196.23                3200.06                3737.12
+ Force Cnst:      6.6772                 6.6957                 8.7788
+ Red. Mass:       1.1093                 1.1098                 1.0669
+ IR Active:          YES                    YES                    YES
+ IR Intens:        7.311                  5.054                 18.694
+ Raman Active:       YES                    YES                    YES
+               X      Y      Z        X      Y      Z        X      Y      Z
+ C          0.010 -0.095  0.009    0.001 -0.009 -0.096    0.001  0.000 -0.000
+ H          0.136  0.792  0.041    0.020  0.115 -0.006   -0.001  0.001  0.000
+ H         -0.096  0.110  0.261   -0.247  0.308  0.647   -0.002 -0.000  0.000
+ H         -0.166  0.236 -0.413    0.211 -0.314  0.509   -0.002 -0.000 -0.000
+ H          0.002 -0.009  0.001    0.000 -0.001 -0.012   -0.017 -0.007  0.000
+ O          0.000  0.000 -0.000    0.000  0.000  0.000    0.007 -0.062 -0.000
+ H         -0.003 -0.001 -0.000   -0.000 -0.000 -0.000   -0.100  0.993  0.000
+ TransDip  -0.006 -0.086  0.006   -0.000 -0.009 -0.071   -0.112  0.082 -0.000
+
+ STANDARD THERMODYNAMIC QUANTITIES AT   298.15 K  AND     1.00 ATM
+
+   This Molecule has  2 Imaginary Frequencies
+   Zero point vibrational energy:       31.473 kcal/mol
+
+   Atom    1 Element C  Has Mass   12.00000
+   Atom    2 Element H  Has Mass    1.00783
+   Atom    3 Element H  Has Mass    1.00783
+   Atom    4 Element H  Has Mass    1.00783
+   Atom    5 Element H  Has Mass    1.00783
+   Atom    6 Element O  Has Mass   15.99491
+   Atom    7 Element H  Has Mass    1.00783
+   Molecular Mass:    33.034060 amu
+   Principal axes and moments of inertia in amu*Bohr^2:
+                             1           2           3
+    Eigenvalues --       15.25119   195.94929   199.14980
+          X              -0.99976    -0.02173     0.00001
+          Y              -0.02173     0.99976    -0.00003
+          Z               0.00000     0.00003     1.00000
+   Rotational Symmetry Number is   1
+   The Molecule is an Asymmetric Top
+   Translational Enthalpy:        0.889 kcal/mol
+   Rotational Enthalpy:           0.889 kcal/mol
+   Vibrational Enthalpy:         32.098 kcal/mol
+   gas constant (RT):             0.592 kcal/mol
+   Translational Entropy:        36.416  cal/mol.K
+   Rotational Entropy:           21.014  cal/mol.K
+   Vibrational Entropy:           3.147  cal/mol.K
+
+   Total Enthalpy:               34.467 kcal/mol
+   Total Entropy:                60.578  cal/mol.K
+
+   Quasi-RRHO corrections using alpha = 4, and omega = 100 cm^-1
+   QRRHO-Vib. Enthalpy:          32.089 kcal/mol
+   QRRHO-Vib. Entropy:            3.154  cal/mol.K
+   QRRHO-Total Enthalpy:         34.458 kcal/mol
+   QRRHO-Total Entropy:          60.585  cal/mol.K
+ Total job time:  77.31s(wall), 287.67s(cpu) 
+ Sat Dec 12 13:13:57 2026
+
+        *************************************************************
+        *                                                           *
+        *  Thank you very much for using Q-Chem.  Have a nice day.  *
+        *                                                           *
+        *************************************************************
+
+

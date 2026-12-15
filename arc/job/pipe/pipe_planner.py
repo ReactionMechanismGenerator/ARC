@@ -80,6 +80,26 @@ class PipePlanner:
     def _level_dict(self, level) -> dict:
         return level.as_dict() if isinstance(level, Level) else Level(repr=level).as_dict()
 
+    def _runs_at_the_given_level(self, label: str, level, job_type: str) -> bool:
+        """
+        Determine whether the individual job a species would run instead of a pipe task runs at the level
+        the pipe task carries. The level of that job is the one ``Scheduler.get_job_level`` gives it: the
+        adaptive level of the job type, if one applies, with the DLPNO level of a species with a single
+        electron changed to HF. The levels are compared by content. Pipe tasks carry the scheduler's level
+        as is, so only the species whose individual job would run at that level are piped; the others run as
+        individual jobs.
+
+        Args:
+            label (str): The species label.
+            level: The level of theory the pipe task would carry.
+            job_type (str): The job type of the individual job the species would run instead.
+
+        Returns:
+            bool: Whether the individual job of the species runs at the level of the pipe task.
+        """
+        individual_level = self.sched.get_job_level(label=label, level_of_theory=level, job_type=job_type)
+        return self._level_dict(individual_level) == self._level_dict(level)
+
     # ------------------------------------------------------------------
     # Generic routing helper
     # ------------------------------------------------------------------
@@ -122,6 +142,8 @@ class PipePlanner:
             set[int]: Conformer indices that were piped (all or empty).
         """
         level = self.sched.conformer_opt_level
+        if not self._runs_at_the_given_level(label, level, 'conf_opt'):
+            return set()
         n_conformers = len(self.sched.species_dict[label].conformers)
         submitted = self._try_pipe_job(
             run_id=f'{label}_conf_opt',
@@ -154,6 +176,8 @@ class PipePlanner:
         if self.sched.conformer_sp_level == self.sched.conformer_opt_level:
             return set()
         level = self.sched.conformer_sp_level
+        if not self._runs_at_the_given_level(label, level, 'conf_sp'):
+            return set()
         candidate_set = set(conformer_indices)
         submitted = self._try_pipe_job(
             run_id=f'{label}_conf_sp',
@@ -210,6 +234,8 @@ class PipePlanner:
         Returns:
             set[int]: TS guess indices that were piped (all or empty).
         """
+        if not self._runs_at_the_given_level(label, level, 'conf_opt'):
+            return set()
         submitted = self._try_pipe_job(
             run_id=f'{label}_ts_opt',
             level=level,
@@ -229,6 +255,9 @@ class PipePlanner:
             set[str]: Species labels that were piped (all or empty).
         """
         level = self.sched.sp_level
+        labels = [lbl for lbl in labels if self._runs_at_the_given_level(lbl, level, 'sp')]
+        if not labels:
+            return set()
         submitted = self._try_pipe_job(
             run_id='species_sp_batch',
             level=level,
@@ -249,6 +278,9 @@ class PipePlanner:
             set[str]: Species labels that were piped (all or empty).
         """
         level = self.sched.freq_level
+        labels = [lbl for lbl in labels if self._runs_at_the_given_level(lbl, level, 'freq')]
+        if not labels:
+            return set()
         submitted = self._try_pipe_job(
             run_id='species_freq_batch',
             level=level,
@@ -270,6 +302,10 @@ class PipePlanner:
         """
         level = self.sched.irc_level
         if not level:
+            return set()
+        labels_and_directions = [(label, direction) for label, direction in labels_and_directions
+                                 if self._runs_at_the_given_level(label, level, 'irc')]
+        if not labels_and_directions:
             return set()
 
         def _build_irc_tasks(adapter):
@@ -309,7 +345,7 @@ class PipePlanner:
             set[int]: Rotor indices that were piped (all or empty).
         """
         level = self.sched.scan_level
-        if level is None:
+        if level is None or not self._runs_at_the_given_level(label, level, 'scan'):
             return set()
         scan_res = self.sched.rotor_scan_resolution or rotor_scan_resolution
         submitted = self._try_pipe_job(

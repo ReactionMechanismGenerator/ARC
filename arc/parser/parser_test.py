@@ -8,22 +8,98 @@ This module contains unit tests for the parser functions
 import math
 import numpy as np
 import os
+import re
 import shutil
 import tempfile
 import time
 import unittest
+import unittest.mock
 
 import arc.parser.parser as parser
 from ase.data import atomic_masses, atomic_numbers
 
-from arc.common import ARC_TESTING_PATH, almost_equal_coords, get_element_mass, read_yaml_file
+from arc.common import ARC_TESTING_PATH, almost_equal_coords, get_element_mass, read_yaml_file, save_yaml_file
 from arc.constants import E_h_kJmol
 from arc.parser.adapters.gaussian import GaussianParser, parse_ic_info, parse_ic_values
+from arc.parser.adapters.molpro import MolproParser
+from arc.parser.adapters.qchem import QChemParser
 from arc.parser.adapters.orca import OrcaParser, SPIN_SYMMETRY_BREAKING_S_SQUARED
+from arc.job.trsh.scan import scan_quality_check
 from arc.parser.factory import ess_factory
 from arc.species import ARCSpecies
+from arc.species.species import determine_rotor_symmetry
 from arc.species.converter import str_to_xyz, xyz_to_str
-from arc.species.vectors import calculate_distance
+from arc.species.vectors import calculate_dihedral_angle, calculate_distance
+from arc.testing.qchem_outputs import (QCHEM_CHAIN_SCAN, qchem_chain_failures, qchem_irc_truncations,
+                                       qchem_scan_as_chain)
+
+
+def read_molpro_sp_fixture(file_name: str) -> str:
+    """
+    Read a Molpro output file from the sp fixtures.
+
+    Args:
+        file_name (str): The fixture file name under ``ARC_TESTING_PATH/sp``.
+
+    Returns: str
+        The file content.
+    """
+    with open(os.path.join(ARC_TESTING_PATH, 'sp', file_name), 'r') as f:
+        return f.read()
+
+
+def get_molpro_block(content: str, header: str) -> str:
+    """
+    Get the part of a Molpro output that starts at the line containing a program header.
+
+    Args:
+        content (str): The output file content.
+        header (str): The program header, e.g., ``'PROGRAM * CCSD'``.
+
+    Returns: str
+        The content from the start of the first line containing ``header`` to the end.
+    """
+    return content[content.rindex('\n', 0, content.index(header)) + 1:]
+
+
+def remove_mrci_tables(content: str) -> str:
+    """
+    Remove every MRCI/MULTI/HF-SCF summary table header and the value line under it.
+
+    Args:
+        content (str): The output file content.
+
+    Returns: str
+        The content without the summary tables.
+    """
+    lines, kept = content.splitlines(keepends=True), list()
+    skip_next = False
+    for line in lines:
+        if skip_next:
+            skip_next = False
+        elif 'MRCI' in line and 'MULTI' in line and 'HF-SCF' in line:
+            skip_next = True
+        else:
+            kept.append(line)
+    return ''.join(kept)
+
+
+def write_molpro_log(directory: str, file_name: str, content: str) -> str:
+    """
+    Write a Molpro output file.
+
+    Args:
+        directory (str): The directory to write into.
+        file_name (str): The file name.
+        content (str): The content to write.
+
+    Returns: str
+        The path of the written file.
+    """
+    path = os.path.join(directory, file_name)
+    with open(path, 'w') as f:
+        f.write(content)
+    return path
 
 
 class TestParser(unittest.TestCase):
@@ -313,6 +389,154 @@ class TestParser(unittest.TestCase):
         stored_norm = np.linalg.norm(stored_normal_mode_0)
         np.testing.assert_allclose(normal_modes_disp[0], stored_normal_mode_0 / stored_norm, atol=1e-10)
 
+    def test_parse_qchem_normal_mode_displacement(self):
+        """Test parsing the frequencies and the normal mode displacements of a Q-Chem 6.1 freq job (20 atoms)"""
+        path = os.path.join(ARC_TESTING_PATH, 'normal_mode', 'QChem_freq', 'output.out')
+        freqs, normal_modes_disp = parser.parse_normal_mode_displacement(log_file_path=path)
+        self.assertEqual(freqs.shape, (54,))
+        self.assertEqual(normal_modes_disp.shape, (54, 20, 3))
+        np.testing.assert_allclose(freqs[:6], [-130.72, -98.07, 61.57, 99.45, 150.74, 170.44], atol=1e-6)
+        np.testing.assert_allclose(freqs[-3:], [3025.67, 3027.44, 3742.15], atol=1e-6)
+        self.assertEqual(int(np.sum(freqs < 0)), 2)
+        np.testing.assert_allclose(parser.parse_frequencies(log_file_path=path), freqs, atol=1e-6)
+        np.testing.assert_allclose(normal_modes_disp[0][4], [0.114, -0.526, -0.138], atol=1e-6)
+        np.testing.assert_allclose(normal_modes_disp[1][7], [-0.327, -0.121, -0.039], atol=1e-6)
+        np.testing.assert_allclose(normal_modes_disp[2][19], [0.350, 0.010, -0.495], atol=1e-6)
+        np.testing.assert_allclose(normal_modes_disp[3][0], [-0.064, 0.237, 0.177], atol=1e-6)
+        np.testing.assert_allclose(np.sum(normal_modes_disp ** 2, axis=(1, 2)), np.ones(54), atol=5e-3)
+
+        path = os.path.join(ARC_TESTING_PATH, 'freq', 'C2H6_freq_QChem.out')
+        freqs, normal_modes_disp = parser.parse_normal_mode_displacement(log_file_path=path)
+        self.assertEqual(freqs.shape, (18,))
+        self.assertEqual(normal_modes_disp.shape, (18, 8, 3))
+        np.testing.assert_allclose(freqs[:3], [352.37, 847.01, 861.68], atol=1e-6)
+        np.testing.assert_allclose(normal_modes_disp[0][2], [0.0, 0.396, 0.0], atol=1e-6)
+
+    def test_parse_geometry_of_a_qchem_output_is_the_last_orientation(self):
+        """Test that the geometry of a Q-Chem output with many orientation tables is the last one: the frequency
+        job's, in the frame of its normal modes, in an output of two jobs, and the final geometry of an
+        optimization"""
+        path = os.path.join(ARC_TESTING_PATH, 'xyz', 'qchem_output.out')
+        with open(path) as f:
+            lines = f.read().splitlines()
+        last = max(i for i, line in enumerate(lines) if 'Standard Nuclear Orientation' in line)
+        self.assertGreater(last, next(i for i, line in enumerate(lines) if line.startswith('Running Job 2 of 2')))
+        xyz = parser.parse_geometry(log_file_path=path)
+        expected = [[float(value) for value in lines[i].split()[2:5]] for i in range(last + 3, last + 9)]
+        np.testing.assert_allclose(xyz['coords'], expected, atol=1e-8)
+        ts_path = os.path.join(ARC_TESTING_PATH, 'trsh', 'qchem', 'ts_converged.out')
+        with open(ts_path) as f:
+            lines = f.read().splitlines()
+        last = max(i for i, line in enumerate(lines) if 'Standard Nuclear Orientation' in line)
+        self.assertGreater(last, next(i for i, line in enumerate(lines) if 'TRANSITION STATE CONVERGED' in line))
+        xyz = parser.parse_geometry(log_file_path=ts_path)
+        np.testing.assert_allclose(xyz['coords'][0], [float(value) for value in lines[last + 3].split()[2:5]],
+                                   atol=1e-8)
+
+    def test_a_truncated_last_qchem_orientation_table_falls_back_to_the_previous_complete_one(self):
+        """Test that an orientation table that is cut off before its closing dashed line is not parsed, and that the
+        last complete table is, as the geometry of a Gaussian output that is cut off inside its last table is"""
+        path = os.path.join(ARC_TESTING_PATH, 'N2H4_opt_QChem.out')
+        with open(path) as f:
+            lines = f.read().splitlines()
+        tables = [i for i, line in enumerate(lines) if 'Standard Nuclear Orientation' in line]
+        full = parser.parse_geometry(log_file_path=path)
+        self.assertEqual(len(full['symbols']), 6)
+        tmp = tempfile.mkdtemp(prefix='arc_test_qchem_geometry_')
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        previous = list()
+        for cut_rows in (0, 2, 5, 6):
+            truncated_path = os.path.join(tmp, f'truncated_{cut_rows}.out')
+            with open(truncated_path, 'w') as f:
+                f.write('\n'.join(lines[:tables[-1] + 3 + cut_rows]) + '\n')
+            xyz = parser.parse_geometry(log_file_path=truncated_path)
+            previous.append(xyz)
+            self.assertEqual(len(xyz['symbols']), 6)
+        with open(os.path.join(tmp, 'before_last.out'), 'w') as f:
+            f.write('\n'.join(lines[:tables[-1]]) + '\n')
+        expected = parser.parse_geometry(log_file_path=os.path.join(tmp, 'before_last.out'))
+        for xyz in previous:
+            self.assertEqual(xyz, expected)
+        self.assertNotEqual(expected, full)
+
+    def test_the_qchem_rpath_output_gives_the_path_that_q_chem_labels_with_the_direction_of_the_job(self):
+        """Test that the trajectory of a Q-Chem reaction path job is, from the transition state outward, the path
+        that the final printout labels FORWARD if the job has RPATH_DIRECTION -1 (irc_m1) and BACKWARD if it has
+        RPATH_DIRECTION 1 (irc_p1), and that the geometry is its last point"""
+        rpath = os.path.join(ARC_TESTING_PATH, 'irc', 'QChem_rpath')
+        freq = parser.parse_geometry(log_file_path=os.path.join(ARC_TESTING_PATH, 'freq', 'QChem_hessian',
+                                                                'freq_v4.out'))
+        for name, n_points in (('irc_p1.out', 7), ('irc_m1.out', 12)):
+            with self.subTest(name=name):
+                path = os.path.join(rpath, name)
+                traj = parser.parse_irc_traj(log_file_path=path)
+                self.assertEqual(len(traj), n_points)
+                self.assertEqual(traj[0]['symbols'], freq['symbols'])
+                np.testing.assert_allclose(traj[0]['coords'], freq['coords'], atol=1e-5)
+                self.assertEqual(parser.parse_geometry(log_file_path=path), traj[-1])
+        forward = parser.parse_irc_traj(log_file_path=os.path.join(rpath, 'irc_m1.out'))
+        backward = parser.parse_irc_traj(log_file_path=os.path.join(rpath, 'irc_p1.out'))
+        self.assertGreater(calculate_distance(forward[-1], [0, 4], index=0), 1.9)
+        self.assertLess(calculate_distance(forward[-1], [4, 5], index=0), 1.0)
+        self.assertLess(calculate_distance(backward[-1], [0, 4], index=0), 1.2)
+        self.assertGreater(calculate_distance(backward[-1], [4, 5], index=0), 1.6)
+
+    def test_a_qchem_rpath_output_without_its_final_printout_gives_no_trajectory_and_no_geometry(self):
+        """Test that a truncation of a real Q-Chem reaction path output that holds the echoed input of the rpath job
+        but not both complete blocks of the final printout gives no trajectory, and raises ValueError for the
+        geometry instead of returning an orientation table of the frequency job or the echoed input"""
+        tmp = tempfile.mkdtemp(prefix='arc_test_qchem_rpath_')
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        truncations = qchem_irc_truncations(os.path.join(ARC_TESTING_PATH, 'irc', 'QChem_rpath', 'irc_m1.out'))
+        for name in ('in the first direction', 'in the second direction', 'before the final printout',
+                     'in the first block of the final printout', 'in the second block of the final printout'):
+            cut = truncations[name]
+            with self.subTest(name=name):
+                path = os.path.join(tmp, 'output.out')
+                with open(path, 'w') as f:
+                    f.write(''.join(cut))
+                self.assertIsNone(parser.parse_irc_traj(log_file_path=path))
+                with self.assertRaisesRegex(ValueError, 'does not hold the complete final printout'):
+                    parser.parse_geometry(log_file_path=path)
+
+    def test_the_output_of_a_qchem_frequency_job_with_the_hessian_printout_is_parsed_as_before(self):
+        """Test that the frequencies, the normal modes and the geometry of a job with VIBMAN_PRINT 4, which also
+        prints the matrices of the Hessian, are those of the job"""
+        path = os.path.join(ARC_TESTING_PATH, 'freq', 'QChem_hessian', 'freq_v4.out')
+        freqs, modes = parser.parse_normal_mode_displacement(log_file_path=path)
+        self.assertEqual(len(freqs), 15)
+        self.assertAlmostEqual(freqs[0], -1046.30, places=2)
+        self.assertEqual(modes.shape, (15, 7, 3))
+        np.testing.assert_allclose(parser.parse_frequencies(log_file_path=path), freqs)
+        self.assertEqual(parser.parse_geometry(log_file_path=path)['symbols'], ('C', 'H', 'H', 'H', 'H', 'O', 'H'))
+
+    def test_the_qchem_normal_modes_are_in_the_frame_of_the_parsed_geometry(self):
+        """Test that the displacements of Q-Chem modes have no net translation and no net rotation in the frame of
+        the geometry that is parsed from the same output, within the three decimals that the log file prints"""
+        for path in (os.path.join(ARC_TESTING_PATH, 'freq', 'C2H6_freq_QChem.out'),
+                     os.path.join(ARC_TESTING_PATH, 'normal_mode', 'QChem_freq', 'output.out')):
+            freqs, normal_modes_disp = parser.parse_normal_mode_displacement(log_file_path=path)
+            xyz = parser.parse_geometry(log_file_path=path)
+            masses = np.array([get_element_mass(symbol)[0] for symbol in xyz['symbols']], np.float64)
+            coords = np.array(xyz['coords'], np.float64)
+            coords -= np.sum(masses[:, None] * coords, axis=0) / np.sum(masses)
+            for mode in normal_modes_disp:
+                self.assertLess(np.linalg.norm(np.sum(masses[:, None] * mode, axis=0)), 0.05)
+                angular_momentum = np.sum(masses[:, None] * np.cross(coords, mode), axis=0)
+                self.assertLess(np.linalg.norm(angular_momentum), 0.05 * np.linalg.norm(coords))
+
+    def test_parse_qchem_normal_mode_displacement_of_a_log_that_stops_inside_a_block(self):
+        """Test that a Q-Chem log file that stops before the displacements of the first block yields no modes"""
+        with open(os.path.join(ARC_TESTING_PATH, 'normal_mode', 'QChem_freq', 'output.out')) as f:
+            lines = f.read().splitlines()
+        cut = next(i for i, line in enumerate(lines) if line.strip().startswith('Frequency:'))
+        tmp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp_dir, ignore_errors=True)
+        truncated = os.path.join(tmp_dir, 'truncated.out')
+        with open(truncated, 'w') as f:
+            f.write('\n'.join(lines[:cut + 3]) + '\n')
+        self.assertEqual(parser.parse_normal_mode_displacement(log_file_path=truncated), (None, None))
+
     def test_parse_normal_mode_displacement_normalizes_yaml_modes_to_a_unit_norm(self):
         """Test that YAML normal modes are rescaled to a unit norm without being rotated."""
         path = os.path.join(ARC_TESTING_PATH, 'freq', 'output.yml')
@@ -481,6 +705,8 @@ class TestParser(unittest.TestCase):
                               os.path.join(ARC_TESTING_PATH, 'freq', 'output.yml'),
                               os.path.join(ARC_TESTING_PATH, 'freq', 'orca_neg_freq_ts.out'),
                               os.path.join(ARC_TESTING_PATH, 'freq', 'orca_example_freq.log'),
+                              os.path.join(ARC_TESTING_PATH, 'freq', 'C2H6_freq_QChem.out'),
+                              os.path.join(ARC_TESTING_PATH, 'normal_mode', 'QChem_freq', 'output.out'),
                               os.path.join(ARC_TESTING_PATH, 'normal_mode', 'TS_0', 'output.out')]:
             expected_freqs, expected_disp = parser.parse_normal_mode_displacement(log_file_path=log_file_path)
             parsed_modes = parser.get_normal_mode_displacement(log_file_path=log_file_path, label='TS')
@@ -490,7 +716,7 @@ class TestParser(unittest.TestCase):
 
     def test_get_normal_mode_displacement_returns_none_when_no_modes_are_reported(self):
         """Test that an output file yielding no normal mode displacements returns None, not the (None, None) sentinel."""
-        for file_name in ['orca6_example.out', 'CH2O_freq_molpro.out', 'C2H6_freq_QChem.out',
+        for file_name in ['orca6_example.out', 'CH2O_freq_molpro.out',
                           'CH2O_freq_terachem.dat',
                           'yml_no_freqs.yml']:
             log_file_path = os.path.join(ARC_TESTING_PATH, 'freq', file_name)
@@ -688,9 +914,9 @@ H       1.32677989   -0.80557411    0.33156013"""
         self.assertEqual(len(spc3.mol.atoms), 24)
         self.assertTrue('S      -0.42046822   -0.39099498    0.02453521' in xyz4_str)
         self.assertTrue('N      -1.99742564    0.38106573    0.09139807' in xyz5_str)
-        self.assertTrue('N       1.13406770    0.07087178   -0.11610755' in xyz6_str)
-        self.assertTrue('N      -0.17880580   -0.36436674   -0.02707612' in xyz6_str)
-        self.assertTrue('N      -1.16415052    0.33378302    0.04896778' in xyz6_str)
+        self.assertIn('N       1.10731991    0.09882718   -0.12121550', xyz6_str)
+        self.assertIn('N      -0.18056945   -0.41185713    0.06201488', xyz6_str)
+        self.assertIn('N      -1.17538406    0.34366165    0.03265021', xyz6_str)
         self.assertEqual(len(xyz7['symbols']), 34)
         self.assertEqual(len(xyz8['symbols']), 4)
         expected_xyz_9 = """N      -0.67665958    0.74524340   -0.41319355
@@ -1152,11 +1378,18 @@ H      -1.69381305    0.40788834    0.90078104"""
 
         path_4 = os.path.join(ARC_TESTING_PATH, 'rotor_scans', 'TS_scan.out')
         traj_4 = parser.parse_1d_scan_coords(path_4)
-        self.assertEqual(len(traj_4), 3)  # output file trimmed
+        self.assertEqual(len(traj_4), 10)
         self.assertEqual(traj_4[0]['symbols'], ('C', 'C', 'H', 'H', 'H', 'H', 'H', 'C', 'C', 'C', 'C', 'C', 'C', 'C',
                                                 'C', 'C', 'C', 'C', 'H', 'H', 'H', 'H', 'H', 'H', 'H', 'H', 'H', 'H',
                                                 'H', 'H', 'H', 'H', 'H', 'H', 'H', 'H', 'H', 'H', 'H', 'H', 'H', 'H'))
         
+        path_negligible_forces = os.path.join(ARC_TESTING_PATH, 'rotor_scans', 'OOC1CCOCO1.out')
+        traj_negligible_forces = parser.parse_1d_scan_coords(path_negligible_forces)
+        self.assertEqual(len(traj_negligible_forces), len(parser.parse_1d_scan_energies(path_negligible_forces)[0]))
+        for index, dihedral in {9: 19.44, 16: 99.44}.items():
+            self.assertAlmostEqual(calculate_dihedral_angle(traj_negligible_forces[index], [6, 3, 4, 16], index=1),
+                                   dihedral, places=1)
+
         path_5 = os.path.join(ARC_TESTING_PATH, 'rotor_scans', 'orca', 'cc.txt')
         traj_5 = parser.parse_1d_scan_coords(path_5)
         self.assertEqual(len(traj_5), 45)
@@ -1184,6 +1417,21 @@ H      -1.69381305    0.40788834    0.90078104"""
         path = os.path.join(ARC_TESTING_PATH, 'mockter.yml')
         t1 = parser.parse_t1(path)
         self.assertEqual(t1, 0.0002)
+
+    def test_parse_t1_molpro_open_shell_skips_the_mp2_step(self):
+        """Test that the UCCSD T1 diagnostic is parsed, not the RMP2 one printed before it"""
+        for name, expected in (('TS_x118_sp_CCSD(T).out', 0.04469461),
+                               ('ONHO(T)_sp_CCSD(T).out', 0.08392018),
+                               ('N_CCSD.out', 0.00030073),
+                               ('H_CCSD.out', 0.0)):
+            with self.subTest(fixture=name):
+                self.assertAlmostEqual(parser.parse_t1(os.path.join(ARC_TESTING_PATH, 'sp', name)), expected,
+                                       places=7)
+
+    def test_parse_t1_molpro_closed_shell(self):
+        """Test that closed-shell Molpro T1 diagnostics are unchanged"""
+        path = os.path.join(ARC_TESTING_PATH, 'freq', 'CH2O_freq_molpro.out')
+        self.assertAlmostEqual(parser.parse_t1(path), 0.01583694, places=7)
 
     def test_parse_s_squared_gaussian_doublet(self):
         """Test parsing the S**2 diagnostic of a Gaussian open-shell doublet"""
@@ -1315,7 +1563,7 @@ H      -1.69381305    0.40788834    0.90078104"""
         """Test parsing the electronic energy from a single-point job output file"""
         path = os.path.join(ARC_TESTING_PATH, 'sp', 'mehylamine_CCSD(T).out')
         e_elect = parser.parse_e_elect(path)
-        self.assertAlmostEqual(e_elect, -251360.00924747565)
+        self.assertAlmostEqual(e_elect, -95.744622041865 * E_h_kJmol, delta=1e-6)
 
         path = os.path.join(ARC_TESTING_PATH, 'composite', 'SO2OO_CBS-QB3.log')
         e_elect = parser.parse_e_elect(path)
@@ -1344,6 +1592,404 @@ H      -1.69381305    0.40788834    0.90078104"""
         path = os.path.join(ARC_TESTING_PATH, 'mockter.yml')
         e_elect = parser.parse_e_elect(path)
         self.assertAlmostEqual(e_elect, 50)
+
+    def _molpro_variant(self, source: str, change) -> str:
+        """Write a copy of the real Molpro log ``source`` whose lines ``change`` maps, and return its path."""
+        scratch = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, scratch, True)
+        path = os.path.join(scratch, 'output.out')
+        with open(source, 'r') as f:
+            lines = f.readlines()
+        with open(path, 'w') as f:
+            f.writelines(change(lines))
+        return path
+
+    def _assert_molpro_energy_and_method(self, path: str, energy_hartree: float, method: str | None) -> None:
+        """Assert the Molpro parser takes ``energy_hartree`` from ``path`` with ``method``, as parse_e_elect does."""
+        energy, taken = MolproParser(log_file_path=path).parse_e_elect_and_method()
+        self.assertEqual(taken, method)
+        self.assertAlmostEqual(energy, energy_hartree * E_h_kJmol, places=6)
+        self.assertEqual(MolproParser(log_file_path=path).parse_e_elect(), energy)
+
+    def test_parse_e_elect_and_method_names_the_molpro_energy_taken(self):
+        """Real logs: the Davidson relaxed-reference MRCI energy of a log whose summary is headed MRCI, CASSCF,
+        RHF-SCF, and of one headed MRCI, MULTI, HF-SCF; the plain MRCI energy of a log without a Davidson line; the
+        F12a and F12b total energy lines of logs without a closing energy line; the CCSD(T)-F12a or
+        RHF-UCCSD(T)-F12a line of a VTZ-F12 log, not its closing line, which holds the F12b value; the unlettered
+        RHF-UCCSD(T)-F12 line of the F12a section of a Molpro 2026 VTZ-F12 log; and the RS2C energy without a
+        method."""
+        cases = (('hydrazine_MRCI+Q_molpro_2022.out', -111.69430030, 'mrci+q'),
+                 ('hydrazine_MRCI+Q_molpro_2015.out', -111.70597342, 'mrci+q'),
+                 ('hydrazine_MRCI_molpro_2015.out', -111.68048252, 'mrci'),
+                 ('ethylene_CCSD(T)-F12b_molpro.out', -78.472682755635, 'ccsd(t)-f12b'),
+                 ('ethylene_CCSD(T)-F12a_molpro.out', -78.474353559604, 'ccsd(t)-f12a'),
+                 ('mehylamine_CCSD(T).out', -95.744622041865, 'ccsd(t)-f12a'),
+                 ('ONHO(T)_sp_CCSD(T).out', -205.400551635345, 'ccsd(t)-f12a'),
+                 ('TS_x118_sp_CCSD(T).out', -280.532074216284, 'ccsd(t)-f12a'),
+                 ('CH3_UCCSD(T)-F12_molpro_2026.out', -39.778648884742, 'ccsd(t)-f12a'),
+                 ('HO2_RS2C_molpro.out', -150.700151809954, None))
+        for file_name, energy_hartree, method in cases:
+            with self.subTest(file_name=file_name):
+                path = os.path.join(ARC_TESTING_PATH, 'sp', file_name)
+                self._assert_molpro_energy_and_method(path, energy_hartree, method)
+                self.assertEqual(parser.parse_e_elect(path), MolproParser(log_file_path=path).parse_e_elect())
+
+    def test_the_closing_f12_line_is_named_by_the_variant_its_value_equals(self):
+        """Synthetic copies of the real methylamine log given a geometry optimization header, so the energy is read
+        from the last line up and the closing line is taken. With its basis lines renamed to VQZ-F12 the closing
+        line is the F12b energy. With the closing line given the F12a value it is the F12a energy. An F12a line of
+        an earlier calculation that holds the closing value is not compared, only the last F12a and F12b lines are.
+        With the F12a and F12b lines removed, or with the F12a line given the F12b value, the closing line's variant
+        is not stated; so it is not in a hand-edited real log whose closing value matches neither line. Without the
+        optimization header, a log whose F12a section has no lettered or unlettered energy line gives no energy and
+        no method, since the closing line holds the F12b value."""
+        source = os.path.join(ARC_TESTING_PATH, 'sp', 'mehylamine_CCSD(T).out')
+        closing = -95.737963362222
+        optimization = ' PROGRAM * OPT (Geometry optimization)     Authors: F. Eckert and H.-J. Werner\n'
+        vqz = self._molpro_variant(source, lambda lines: [optimization] + [
+            re.sub('vtz', 'vqz', line, flags=re.IGNORECASE) if 'basis' in line.lower() else line for line in lines])
+        self._assert_molpro_energy_and_method(vqz, closing, 'ccsd(t)-f12b')
+        as_f12a = self._molpro_variant(source, lambda lines: [optimization] + [
+            line.replace('-95.737963362222', '-95.744622041865') if 'CCSD(T)-F12/' in line else line
+            for line in lines])
+        self._assert_molpro_energy_and_method(as_f12a, -95.744622041865, 'ccsd(t)-f12a')
+        earlier = self._molpro_variant(source, lambda lines: [
+            optimization, ' !CCSD(T)-F12a total energy           -95.737963362222\n'] + lines)
+        self._assert_molpro_energy_and_method(earlier, closing, 'ccsd(t)-f12b')
+        without_variants = self._molpro_variant(source, lambda lines: [optimization] + [
+            line for line in lines if 'CCSD(T)-F12a' not in line and 'CCSD(T)-F12b' not in line])
+        self._assert_molpro_energy_and_method(without_variants, closing, None)
+        both = self._molpro_variant(source, lambda lines: [optimization] + [
+            ' !CCSD(T)-F12a total energy           -95.737963362222\n' if '!CCSD(T)-F12a total energy' in line
+            else line for line in lines])
+        self._assert_molpro_energy_and_method(both, closing, None)
+        neither = self._molpro_variant(os.path.join(ARC_TESTING_PATH, 'restart', '5_TS1', 'sp_a7003', 'output.out'),
+                                       lambda lines: [optimization] + lines)
+        self._assert_molpro_energy_and_method(neither, -310.579780947651, None)
+        block_closing = self._molpro_variant(source, lambda lines: [
+            line for line in lines if 'CCSD(T)-F12a' not in line and 'CCSD(T)-F12b' not in line])
+        self.assertEqual(MolproParser(log_file_path=block_closing).parse_e_elect_and_method(), (None, None))
+        self.assertIsNone(MolproParser(log_file_path=block_closing).parse_e_elect())
+
+    def test_the_last_block_wins_over_the_closing_line_of_a_hand_edited_log(self):
+        """The real restart log whose closing value was hand-edited to match neither variant line is read on the
+        RHF-UCCSD(T)-F12a line of its F12a section."""
+        path = os.path.join(ARC_TESTING_PATH, 'restart', '5_TS1', 'sp_a7003', 'output.out')
+        self._assert_molpro_energy_and_method(path, -316.496194967601, 'ccsd(t)-f12a')
+
+    def test_an_open_shell_f12a_line_is_named_f12a(self):
+        """A synthetic copy of the real ONHO(T) log cut before its closing energy line: the VTZ-F12 log is read on
+        its RHF-UCCSD(T)-F12a line."""
+        source = os.path.join(ARC_TESTING_PATH, 'sp', 'ONHO(T)_sp_CCSD(T).out')
+
+        def cut(lines):
+            return lines[:next(index for index, line in enumerate(lines) if 'UCCSD(T)-F12/' in line)]
+
+        self._assert_molpro_energy_and_method(self._molpro_variant(source, cut), -205.400551635345, 'ccsd(t)-f12a')
+
+    def test_an_mrci_f12_log_states_no_method(self):
+        """A synthetic copy of the real 2022 MRCI log whose input line requests MRCI-F12 keeps its energy and states
+        no method."""
+        source = os.path.join(ARC_TESTING_PATH, 'sp', 'hydrazine_MRCI+Q_molpro_2022.out')
+        path = self._molpro_variant(source, lambda lines: [
+            line.replace('{mrci;', '{mrci-f12;') for line in lines])
+        self._assert_molpro_energy_and_method(path, -111.69430030, None)
+
+    def test_parse_e_elect_and_method_states_no_method_the_line_does_not_name(self):
+        """A closing energy line of a CCSD method other than CCSD(T)-F12 (real log), and synthetic logs holding only a
+        two-space !RHF STATE line or only a Total energy line, give the energy without a method; a log without an
+        energy gives neither."""
+        self._assert_molpro_energy_and_method(os.path.join(ARC_TESTING_PATH, 'freq', 'CH2O_freq_molpro.out'),
+                                              -114.342933637879, None)
+        scratch = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, scratch, True)
+        banner = ' ***  PROGRAM SYSTEM MOLPRO  ***\n'
+        for name, text in (('rhf.out', ' !RHF STATE  1.1 Energy             -78.068929700630\n'),
+                           ('total.out', ' Total energy:   -78.068929700630\n')):
+            with self.subTest(name=name):
+                path = os.path.join(scratch, name)
+                with open(path, 'w') as f:
+                    f.write(banner + text)
+                self._assert_molpro_energy_and_method(path, -78.068929700630, None)
+        empty = os.path.join(scratch, 'empty.out')
+        with open(empty, 'w') as f:
+            f.write(banner)
+        self.assertEqual(MolproParser(log_file_path=empty).parse_e_elect_and_method(), (None, None))
+
+
+    def test_parse_e_elect_molpro_ccsd_t_f12(self):
+        """Test that the CCSD(T)-F12a energy is parsed for a vdz/vtz basis and the CCSD(T)-F12b energy for vqz"""
+        path = os.path.join(ARC_TESTING_PATH, 'sp', 'CH3_UCCSD(T)-F12_molpro_2026.out')
+        e_elect = parser.parse_e_elect(path)
+        self.assertAlmostEqual(e_elect, -39.778648884742 * E_h_kJmol, delta=1e-6)
+
+        path = os.path.join(ARC_TESTING_PATH, 'sp', 'ethylene_CCSD(T)-F12b_molpro.out')
+        e_elect = parser.parse_e_elect(path)
+        self.assertAlmostEqual(e_elect, -78.472682755635 * E_h_kJmol, delta=1e-6)
+
+    def test_parse_e_elect_molpro_mrci(self):
+        """Test that the Davidson-corrected MRCI energy is parsed when present, and the MRCI energy otherwise"""
+        path = os.path.join(ARC_TESTING_PATH, 'sp', 'hydrazine_MRCI+Q_molpro_2015.out')
+        e_elect = parser.parse_e_elect(path)
+        self.assertAlmostEqual(e_elect, -111.70597342 * E_h_kJmol, delta=1e-6)
+
+        path = os.path.join(ARC_TESTING_PATH, 'sp', 'hydrazine_MRCI_molpro_2015.out')
+        e_elect = parser.parse_e_elect(path)
+        self.assertAlmostEqual(e_elect, -111.68048252 * E_h_kJmol, delta=1e-6)
+
+    def test_parse_e_elect_molpro_first_block(self):
+        """Test that the energy of the first CCSD(T)-F12 or MRCI block of a Molpro output file is parsed"""
+        tmp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp_dir, ignore_errors=True)
+
+        content = read_molpro_sp_fixture('mehylamine_CCSD(T).out')
+        second_block = get_molpro_block(content, 'PROGRAM * CCSD')
+        second_block = second_block.replace('-95.744622041865', '-95.844622041865')
+        second_block = second_block.replace('-95.737963362222', '-95.837963362222')
+        path = write_molpro_log(tmp_dir, 'mehylamine_two_blocks.out', content + second_block)
+        self.assertAlmostEqual(parser.parse_e_elect(path), -95.744622041865 * E_h_kJmol, delta=1e-6)
+
+        content = read_molpro_sp_fixture('CH3_UCCSD(T)-F12_molpro_2026.out')
+        second_block = get_molpro_block(content, 'PROGRAM * CCSD')
+        second_block = second_block.replace('-39.778648884742', '-39.878648884742')
+        second_block = second_block.replace('-39.775626640916', '-39.875626640916')
+        path = write_molpro_log(tmp_dir, 'CH3_two_blocks.out', content + second_block)
+        self.assertAlmostEqual(parser.parse_e_elect(path), -39.778648884742 * E_h_kJmol, delta=1e-6)
+
+        content = read_molpro_sp_fixture('hydrazine_MRCI+Q_molpro_2015.out')
+        second_block = get_molpro_block(content, 'PROGRAM * CI')
+        second_block = second_block.replace('-111.70597342 (Davidson, relaxed reference)',
+                                            '-111.80597342 (Davidson, relaxed reference)')
+        path = write_molpro_log(tmp_dir, 'hydrazine_two_blocks.out', content + second_block)
+        self.assertAlmostEqual(parser.parse_e_elect(path), -111.70597342 * E_h_kJmol, delta=1e-6)
+
+    def test_parse_e_elect_molpro_basis_read_from_top_of_log(self):
+        """Test that an unlettered CCSD(T)-F12 log is read as F12a or F12b by the basis named at its top"""
+        tmp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp_dir, ignore_errors=True)
+
+        content = read_molpro_sp_fixture('mehylamine_CCSD(T).out')
+        second_block = get_molpro_block(content, 'PROGRAM * CCSD')
+        second_block = second_block.replace('-95.744622041865', '-95.844622041865')
+        second_block = second_block.replace('-95.737963362222', '-95.837963362222')
+        second_block = ' SETTING BASIS          =    CC-PVQZ-F12\n\n' + second_block
+        path = write_molpro_log(tmp_dir, 'mehylamine_vtz_then_vqz.out', content + second_block)
+        self.assertAlmostEqual(parser.parse_e_elect(path), -95.744622041865 * E_h_kJmol, delta=1e-6)
+        echo = content.replace(' ccsd(t)-f12;\n', ' ccsd(t)-f12;\n basis=cc-pvqz-f12\n ccsd(t)-f12;\n', 1)
+        path = write_molpro_log(tmp_dir, 'mehylamine_vtz_then_vqz_echo.out', echo + second_block)
+        self.assertAlmostEqual(parser.parse_e_elect(path), -95.744622041865 * E_h_kJmol, delta=1e-6)
+
+        content = read_molpro_sp_fixture('ethylene_CCSD(T)-F12b_molpro.out')
+        second_block = get_molpro_block(content, 'PROGRAM * CCSD')
+        second_block = second_block.replace('-78.476059457958', '-78.576059457958')
+        second_block = second_block.replace('-78.472682755635', '-78.572682755635')
+        second_block = ' SETTING BASIS          =    CC-PVTZ-F12\n\n' + second_block
+        path = write_molpro_log(tmp_dir, 'ethylene_vqz_then_vtz.out', content + second_block)
+        self.assertAlmostEqual(parser.parse_e_elect(path), -78.472682755635 * E_h_kJmol, delta=1e-6)
+        ccsd_command = next(line for line in content.splitlines(keepends=True)
+                            if 'ccsd' in line.lower() and 'f12' in line.lower())
+        echo = content.replace(ccsd_command, ccsd_command + ' basis=cc-pvtz-f12\n' + ccsd_command, 1)
+        path = write_molpro_log(tmp_dir, 'ethylene_vqz_then_vtz_echo.out', echo + second_block)
+        self.assertAlmostEqual(parser.parse_e_elect(path), -78.476059457958 * E_h_kJmol, delta=1e-6)
+
+    def test_parse_e_elect_molpro_mrci_first_davidson(self):
+        """Test that the first Davidson-corrected MRCI energy is parsed, and else the first MRCI table value"""
+        tmp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp_dir, ignore_errors=True)
+
+        davidson = read_molpro_sp_fixture('hydrazine_MRCI+Q_molpro_2015.out')
+        plain = read_molpro_sp_fixture('hydrazine_MRCI_molpro_2015.out')
+        plain_block = get_molpro_block(plain, 'PROGRAM * CI')
+        plain_block = plain_block.replace('-111.680482516555', '-111.780482516555')
+        plain_block = plain_block.replace('-111.68048252', '-111.78048252')
+        davidson_block = get_molpro_block(davidson, 'PROGRAM * CI')
+        davidson_block = davidson_block.replace('-111.70597342 (Davidson, relaxed reference)',
+                                                '-111.80597342 (Davidson, relaxed reference)')
+        davidson_block = davidson_block.replace('-111.680482516555', '-111.780482516555')
+        davidson_block = davidson_block.replace('-111.68048252', '-111.78048252')
+
+        for name, content in [('davidson_then_plain.out', davidson + plain_block),
+                              ('davidson_then_plain_no_tables.out', remove_mrci_tables(davidson + plain_block)),
+                              ('davidson_then_plain_first_table.out', davidson + remove_mrci_tables(plain_block))]:
+            path = write_molpro_log(tmp_dir, name, content)
+            self.assertAlmostEqual(parser.parse_e_elect(path), -111.70597342 * E_h_kJmol, delta=1e-6, msg=name)
+
+        for name, content in [('plain_then_davidson.out', plain + davidson_block),
+                              ('plain_then_davidson_no_tables.out', remove_mrci_tables(plain + davidson_block))]:
+            path = write_molpro_log(tmp_dir, name, content)
+            self.assertAlmostEqual(parser.parse_e_elect(path), -111.80597342 * E_h_kJmol, delta=1e-6, msg=name)
+
+        path = write_molpro_log(tmp_dir, 'plain_then_plain.out', plain + plain_block)
+        self.assertAlmostEqual(parser.parse_e_elect(path), -111.68048252 * E_h_kJmol, delta=1e-6)
+
+        path = write_molpro_log(tmp_dir, 'plain_no_table.out', remove_mrci_tables(plain))
+        self.assertIsNone(parser.parse_e_elect(path))
+
+    def test_parse_e_elect_molpro_unparsable_energy(self):
+        """Test that no energy is parsed when the selected F12 or MRCI energy is not a number or is missing"""
+        tmp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp_dir, ignore_errors=True)
+
+        for fixture, energy in [('CH3_UCCSD(T)-F12_molpro_2026.out', '-39.778648884742'),
+                                ('mehylamine_CCSD(T).out', '-95.744622041865'),
+                                ('ethylene_CCSD(T)-F12b_molpro.out', '-78.472682755635'),
+                                ('hydrazine_MRCI+Q_molpro_2015.out', '-111.70597342 (Davidson, relaxed')]:
+            content = read_molpro_sp_fixture(fixture)
+            self.assertEqual(content.count(energy), 1)
+            value = energy.split()[0]
+            content = content.replace(energy, energy.replace(value, '*' * len(value)))
+            path = write_molpro_log(tmp_dir, f'stars_{fixture}', content)
+            self.assertIsNone(parser.parse_e_elect(path), msg=fixture)
+
+        content = read_molpro_sp_fixture('CH3_UCCSD(T)-F12_molpro_2026.out')
+        f12a_line = ' !RHF-UCCSD(T)-F12 energy             -39.778648884742\n'
+        self.assertEqual(content.count(f12a_line), 1)
+        path = write_molpro_log(tmp_dir, 'CH3_without_f12a.out', content.replace(f12a_line, ''))
+        self.assertIsNone(parser.parse_e_elect(path))
+
+    def test_parse_e_elect_molpro_explicit_variant(self):
+        """Test that a CCSD(T)-F12 command naming its variant selects that variant whatever the basis"""
+        tmp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp_dir, ignore_errors=True)
+
+        lines = read_molpro_sp_fixture('CH3_UCCSD(T)-F12_molpro_2026.out').splitlines(keepends=True)
+        self.assertIn('F12 corrections', lines[452])
+        self.assertIn('F12 corrections', lines[465])
+        f12b_only = ''.join(lines[:452] + lines[465:]).replace(' uccsd(t)-f12;\n', ' uccsd(t)-f12b;\n', 1)
+        path = write_molpro_log(tmp_dir, 'CH3_f12b_vtz.out', f12b_only)
+        self.assertAlmostEqual(parser.parse_e_elect(path), -39.775626640916 * E_h_kJmol, delta=1e-6)
+
+        f12a_only = ''.join(lines[:465] + lines[478:]).replace(' uccsd(t)-f12;\n', ' uccsd(t)-f12a;\n', 1)
+        f12a_only = f12a_only.replace('basis=cc-pvtz-f12', 'basis=cc-pvqz-f12', 1)
+        f12a_only = f12a_only.replace('CC-PVTZ-F12\n', 'CC-PVQZ-F12\n', 1)
+        path = write_molpro_log(tmp_dir, 'CH3_f12a_vqz.out', f12a_only)
+        self.assertAlmostEqual(parser.parse_e_elect(path), -39.778648884742 * E_h_kJmol, delta=1e-6)
+
+        content = read_molpro_sp_fixture('CH3_UCCSD(T)-F12_molpro_2026.out')
+        for command in [' uccsd(t)-f12b;\n', ' hf;uccsd(t)-f12b\n', ' {hf};{uccsd(t)-f12b}\n',
+                        ' uccsd(t)-f12b ! F12b only\n']:
+            path = write_molpro_log(tmp_dir, 'CH3_both_sections_f12b.out',
+                                    content.replace(' uccsd(t)-f12;\n', command, 1))
+            self.assertAlmostEqual(parser.parse_e_elect(path), -39.775626640916 * E_h_kJmol, delta=1e-6, msg=command)
+
+        content = read_molpro_sp_fixture('ethylene_CCSD(T)-F12b_molpro.out')
+        self.assertEqual(content.count(' ccsd(t)-f12,scale_trip=1\n'), 1)
+        path = write_molpro_log(tmp_dir, 'ethylene_both_sections_f12a.out',
+                                content.replace(' ccsd(t)-f12,scale_trip=1\n', ' ccsd(t)-f12a,scale_trip=1\n'))
+        self.assertAlmostEqual(parser.parse_e_elect(path), -78.476059457958 * E_h_kJmol, delta=1e-6)
+
+        lines = read_molpro_sp_fixture('mehylamine_CCSD(T).out').splitlines(keepends=True)
+        self.assertIn('F12a singlet correction', lines[415])
+        self.assertIn('Timing summary', lines[447])
+        f12c_section = [' F12c corrections for ansatz F12/3C(FIX) added to CCSD energy\n', '\n',
+                        '  CCSD-F12c total energy              -95.731776615707\n',
+                        ' !CCSD(T)-F12c total energy           -95.747537601621\n', '\n']
+        for name, section in [('lettered', f12c_section), ('closing_line_only', list())]:
+            content = ''.join(lines[:414] + section + lines[447:])
+            content = content.replace(' ccsd(t)-f12;\n', ' ccsd(t)-f12c;\n', 1)
+            content = content.replace('CCSD(T)-F12/cc-pVTZ-F12 energy=    -95.737963362222',
+                                      'CCSD(T)-F12C/cc-pVTZ-F12 energy=    -95.747537601621')
+            path = write_molpro_log(tmp_dir, f'mehylamine_f12c_{name}.out', content)
+            self.assertAlmostEqual(parser.parse_e_elect(path), -95.747537601621 * E_h_kJmol, delta=1e-6, msg=name)
+
+    def test_parse_e_elect_molpro_basis_from_later_lines(self):
+        """Test that the F12 variant follows the first basis line of the log when the top names none"""
+        tmp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp_dir, ignore_errors=True)
+
+        lines = read_molpro_sp_fixture('mehylamine_CCSD(T).out').splitlines(keepends=True)
+        self.assertEqual(lines[31], ' basis=cc-pvtz-f12\n')
+        self.assertIn('SETTING BASIS', lines[70])
+        block = lines[:31] + [' basis={\n', ' default,cc-pvtz-f12\n', ' }\n'] + lines[32:70] + lines[71:]
+        path = write_molpro_log(tmp_dir, 'mehylamine_basis_block.out', ''.join(block))
+        self.assertAlmostEqual(parser.parse_e_elect(path), -95.744622041865 * E_h_kJmol, delta=1e-6)
+
+        no_basis = [line for line in block if 'basis' not in line.lower() and 'pvtz' not in line.lower()]
+        path = write_molpro_log(tmp_dir, 'mehylamine_no_basis.out', ''.join(no_basis))
+        self.assertIsNone(parser.parse_e_elect(path))
+
+    def test_parse_e_elect_molpro_lettered_line_after_other_marker(self):
+        """Test that a CCSD(T)-F12 energy line carrying the selected letter counts outside its section"""
+        tmp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp_dir, ignore_errors=True)
+
+        lines = read_molpro_sp_fixture('mehylamine_CCSD(T).out').splitlines(keepends=True)
+        self.assertTrue(lines[431].startswith(' !CCSD(T)-F12a total energy'))
+        self.assertIn('added to CCSD(T)-F12a energy', lines[433])
+        self.assertTrue(lines[443].startswith('  CCSD[T]-F12b energy'))
+        reordered = lines[:431] + lines[432:433] + lines[434:444] + [lines[431]] + lines[444:]
+        path = write_molpro_log(tmp_dir, 'mehylamine_f12a_after_f12b_marker.out', ''.join(reordered))
+        self.assertAlmostEqual(parser.parse_e_elect(path), -95.744622041865 * E_h_kJmol, delta=1e-6)
+
+    def test_parse_e_elect_molpro_non_finite_energy(self):
+        """Test that no energy is parsed when the selected F12 or MRCI energy is NaN or infinite"""
+        tmp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp_dir, ignore_errors=True)
+
+        f12 = read_molpro_sp_fixture('CH3_UCCSD(T)-F12_molpro_2026.out')
+        davidson = read_molpro_sp_fixture('hydrazine_MRCI+Q_molpro_2015.out')
+        plain = read_molpro_sp_fixture('hydrazine_MRCI_molpro_2015.out')
+        for token in ['NaN', '-inf', 'Infinity']:
+            for name, content in [('f12', f12.replace('-39.778648884742', token)),
+                                  ('davidson', davidson.replace('-111.70597342 (Davidson, relaxed',
+                                                                f'{token} (Davidson, relaxed')),
+                                  ('table', plain.replace('   -111.68048252   -111.36172907',
+                                                          f'   {token}   -111.36172907'))]:
+                path = write_molpro_log(tmp_dir, f'{name}_{token}.out', content)
+                self.assertIsNone(parser.parse_e_elect(path), msg=f'{name} {token}')
+
+    def test_parse_e_elect_molpro_ccsd_with_f12_basis(self):
+        """Test that a CCSD job with an F12 basis is not read as a CCSD(T)-F12 job"""
+        tmp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp_dir, ignore_errors=True)
+
+        content = read_molpro_sp_fixture('N_CCSD.out')
+        content = re.sub('cc-pvdz', 'cc-pVTZ-F12', content, flags=re.IGNORECASE)
+        self.assertIn('UCCSD/cc-pVTZ-F12 energy=', content)
+        path = write_molpro_log(tmp_dir, 'N_CCSD_f12_basis.out', content)
+        self.assertAlmostEqual(parser.parse_e_elect(path), -54.477748721781 * E_h_kJmol, delta=1e-6)
+
+        self.assertEqual(content.count(' uccsd;\n'), 1)
+        path = write_molpro_log(tmp_dir, 'N_MP2-F12_then_CCSD_f12_basis.out',
+                                content.replace(' uccsd;\n', ' mp2-f12;\n uccsd;\n'))
+        self.assertAlmostEqual(parser.parse_e_elect(path), -54.477748721781 * E_h_kJmol, delta=1e-6)
+
+    def test_parse_e_elect_molpro_first_counted_line_decides(self):
+        """Test that no energy is parsed when the first counted F12 energy line does not end with a number"""
+        tmp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp_dir, ignore_errors=True)
+
+        content = read_molpro_sp_fixture('mehylamine_CCSD(T).out')
+        second_block = get_molpro_block(content, 'PROGRAM * CCSD')
+        second_block = second_block.replace('-95.744622041865', '-95.844622041865')
+        first_block = content.replace('-95.744622041865\n', '-95.744622041865 Hartree\n', 1)
+        path = write_molpro_log(tmp_dir, 'mehylamine_unit_then_second_block.out', first_block + second_block)
+        self.assertIsNone(parser.parse_e_elect(path))
+
+    def test_parse_e_elect_molpro_optimization(self):
+        """Test that the final-geometry energy of a Molpro CCSD(T)-F12 geometry optimization is parsed"""
+        tmp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp_dir, ignore_errors=True)
+
+        with open(os.path.join(ARC_TESTING_PATH, 'sp', 'mehylamine_CCSD(T).out'), 'r') as f:
+            content = f.read()
+        opt_section = (' PROGRAM * OPT (Geometry optimization)     Authors: F. Eckert and H.-J. Werner\n\n'
+                       ' ITER.   ENERGY(OLD)    ENERGY(NEW)      DE          GRADMAX\n'
+                       '   1   -95.73796336   -95.73796336     0.00000000  0.00010213\n\n'
+                       ' END OF GEOMETRY OPTIMIZATION.\n\n')
+        closing_line = ' CCSD(T)-F12/cc-pVTZ-F12 energy='
+        index = content.index(closing_line)
+        path = os.path.join(tmp_dir, 'mehylamine_optg.out')
+        with open(path, 'w') as f:
+            f.write(content[:index] + opt_section + content[index:])
+        e_elect = parser.parse_e_elect(path)
+        self.assertAlmostEqual(e_elect, -95.737963362222 * E_h_kJmol, delta=1e-6)
+
+    def test_parse_e_elect_molpro_rs2c(self):
+        """Test parsing the RS2C energy from a Molpro output file"""
+        path = os.path.join(ARC_TESTING_PATH, 'sp', 'HO2_RS2C_molpro.out')
+        e_elect = parser.parse_e_elect(path)
+        self.assertAlmostEqual(e_elect, -150.700151809954 * E_h_kJmol, delta=1e-6)
 
     def test_parse_zpe(self):
         """Test the parse_zpe() function for parsing zero point energies"""
@@ -1445,6 +2091,238 @@ H      -1.69381305    0.40788834    0.90078104"""
         self.assertAlmostEqual(max(energies_5), 204.8064, places=3)
         self.assertAlmostEqual(angles_5[0], 0.0, places=10)
         self.assertAlmostEqual(angles_5[-1], 360.0, places=6)
+
+    @staticmethod
+    def rewrite_qchem_scan(path: str, drop_values: tuple = (), grid: str | None = None,
+                           start_at: float | None = None, relabel: dict | None = None,
+                           shift_energy: dict | None = None) -> list[str]:
+        """
+        Rewrite the lines of a Q-Chem scan output: drop the scan points with the given values, replace the grid of
+        the echoed ``$scan`` line, start from the geometry of the scan point at ``start_at`` degrees by replacing the
+        echoed ``$molecule`` with it, and relabel scan point values.
+        """
+        with open(path) as f:
+            lines = f.read().splitlines()
+        ends = [i for i, line in enumerate(lines) if line.startswith('PES scan, value:')]
+        chunks, previous = list(), min(i for i, line in enumerate(lines) if line.startswith('Z-matrix') or
+                                       'OPTIMIZATION CONVERGED' in line) - 2
+        head = lines[:previous]
+        for end in ends:
+            chunks.append(lines[previous:end + 1])
+            previous = end + 1
+        tail = lines[previous:]
+        kept = list()
+        for chunk in chunks:
+            value = float(chunk[-1].split()[3])
+            if value in drop_values:
+                continue
+            if relabel and value in relabel:
+                chunk = chunk[:-1] + [chunk[-1].replace(f'{value:.4f}', f'{relabel[value]:.4f}')]
+            if shift_energy and value in shift_energy:
+                tokens = chunk[-1].split()
+                energy = float(tokens[5]) + shift_energy[value]
+                chunk = chunk[:-1] + [f'PES scan, value: {value:9.4f} energy: {energy:.10f}']
+            kept.append(chunk)
+        if grid is not None:
+            head = [f'tors 4 1 2 3 {grid}' if line.startswith('tors ') else line for line in head]
+        if start_at is not None:
+            chunk = next(chunk for chunk in chunks if float(chunk[-1].split()[3]) == start_at)
+            block = next(i for i, line in enumerate(chunk) if 'Coordinates (Angstroms)' in line)
+            rows = [line.split() for line in chunk[block + 2:block + 8]]
+            first = next(i for i, line in enumerate(head) if line.strip() == '$molecule')
+            head[first + 2:first + 8] = [f'{row[1]} {row[2]} {row[3]} {row[4]}' for row in rows]
+        return head + [line for chunk in kept for line in chunk] + tail
+
+    def test_parse_1d_scan_energies_qchem(self):
+        """Test the contract of a Q-Chem 1D scan: kJ/mol relative to the minimum, angles as the displacement from the
+        first point, and the full rotation that is closed by its last point"""
+        path = os.path.join(ARC_TESTING_PATH, 'rotor_scans', 'QChem_methanol', 'scan_nosym.out')
+        energies, angles = parser.parse_1d_scan_energies(log_file_path=path)
+        self.assertEqual(angles, [30.0 * i for i in range(13)])
+        self.assertEqual(len(energies), 13)
+        self.assertAlmostEqual(min(energies), 0.0, places=10)
+        self.assertAlmostEqual(energies[0], 0.0, places=10)
+        self.assertAlmostEqual(energies[6], (-115.6290350045 + 115.6311991954) * E_h_kJmol, places=6)
+        self.assertEqual(energies[-1], energies[0])
+        absolute, absolute_angles = parser.parse_1d_scan_energies_hartree(log_file_path=path)
+        self.assertEqual(absolute_angles, angles)
+        self.assertAlmostEqual(absolute[0], -115.6311991954, places=10)
+        self.assertEqual(absolute[-1], absolute[0])
+        coords = parser.parse_1d_scan_coords(log_file_path=path)
+        self.assertEqual(len(coords), 13)
+        self.assertEqual(coords[0]['symbols'], ('C', 'O', 'H', 'H', 'H', 'H'))
+
+    def test_the_qchem_scan_starts_at_the_grid_point_nearest_to_its_starting_geometry(self):
+        """Test that the scan is rotated to start at the grid point nearest to the dihedral of the starting
+        geometry, and that the first point is repeated at the end"""
+        path = os.path.join(ARC_TESTING_PATH, 'rotor_scans', 'QChem_methanol', 'scan_nosym.out')
+        reference, _ = parser.parse_1d_scan_energies_hartree(log_file_path=path)
+        by_value = {30.0 * i - 180.0: reference[i] for i in range(13)}
+        tmp = tempfile.mkdtemp(prefix='arc_test_qchem_scan_')
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        scan_path = os.path.join(tmp, 'scan.out')
+        with open(scan_path, 'w') as f:
+            f.write('\n'.join(self.rewrite_qchem_scan(path, start_at=-90.0)) + '\n')
+        absolute, angles = parser.parse_1d_scan_energies_hartree(log_file_path=scan_path)
+        self.assertEqual(angles, [30.0 * i for i in range(13)])
+        expected_values = [-90.0 + 30.0 * i for i in range(12)]
+        expected_values = [value - 360.0 if value > 150.0 else value for value in expected_values]
+        self.assertEqual(absolute, [by_value[value] for value in expected_values] + [by_value[-90.0]])
+        energies, _ = parser.parse_1d_scan_energies(log_file_path=scan_path)
+        self.assertAlmostEqual(energies[0], (by_value[-90.0] - min(reference)) * E_h_kJmol, places=6)
+        coords = parser.parse_1d_scan_coords(log_file_path=scan_path)
+        self.assertEqual(len(coords), len(energies))
+        self.assertEqual(coords[0], coords[-1])
+        scan = QChemParser(scan_path)._read_scan_points()
+        for dihedral, nearest in ((-80.0, -90.0), (-76.0, -90.0), (-74.0, -60.0), (179.0, 180.0 - 360.0),
+                                  (-179.0, -180.0), (175.0, -180.0)):
+            with self.subTest(dihedral=dihedral):
+                with unittest.mock.patch.object(QChemParser, '_read_scan_points',
+                                                return_value={**scan, 'd0': dihedral}):
+                    absolute, _ = parser.parse_1d_scan_energies_hartree(log_file_path=scan_path)
+                self.assertEqual(absolute[0], by_value[nearest if nearest >= -180.0 else nearest + 360.0])
+                self.assertEqual(absolute[0], absolute[-1])
+
+    def test_the_energies_of_the_qchem_scan_ends_are_a_computed_pair(self):
+        """Test that the energies of the two ends of the grid, which are separate computations of one dihedral, are
+        returned as they are and are what the start and end consistency check of a scan reads, so that a pair that
+        disagrees invalidates the rotor, as the first and last point of a Gaussian scan do"""
+        path = os.path.join(ARC_TESTING_PATH, 'rotor_scans', 'QChem_methanol', 'scan_nosym.out')
+        first, last = parser.parse_1d_scan_end_energies(log_file_path=path)
+        self.assertAlmostEqual(first, 0.0, places=10)
+        self.assertAlmostEqual(last, (-115.6311952164 + 115.6311991954) * E_h_kJmol, places=6)
+        energies, _ = parser.parse_1d_scan_energies(log_file_path=path)
+        reason = scan_quality_check(label='CH3OH', pivots=[1, 2], energies=energies, log_file=path)[1]
+        self.assertNotIn('initial and final', reason)
+        tmp = tempfile.mkdtemp(prefix='arc_test_qchem_scan_')
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        scan_path = os.path.join(tmp, 'scan.out')
+        for start_at in (-180.0, -90.0, 60.0):
+            with self.subTest(start_at=start_at):
+                with open(scan_path, 'w') as f:
+                    f.write('\n'.join(self.rewrite_qchem_scan(path, start_at=start_at, shift_energy={180.0: 0.003}))
+                            + '\n')
+                first, last = parser.parse_1d_scan_end_energies(log_file_path=scan_path)
+                self.assertAlmostEqual(last - first, 0.003 * E_h_kJmol + (-115.6311952164 + 115.6311991954) * E_h_kJmol,
+                                       places=6)
+                energies, _ = parser.parse_1d_scan_energies(log_file_path=scan_path)
+                self.assertEqual(energies[0], energies[-1])
+                invalidate, reason, _, actions = scan_quality_check(label='CH3OH', pivots=[1, 2], energies=energies,
+                                                                    log_file=scan_path)
+                self.assertTrue(invalidate)
+                self.assertIn('initial and final points are inconsistent', reason)
+                self.assertEqual(actions, {'inc_res': None, 'freeze': 'all'})
+
+    def test_an_incomplete_or_mislabeled_qchem_scan_is_not_parsed(self):
+        """Test that a scan that stopped at its second point (the symmetric molecule without SYM_IGNORE), a scan
+        that lacks a point, and a scan whose point is not at the value it reports, return None and not a short list"""
+        scans = os.path.join(ARC_TESTING_PATH, 'rotor_scans', 'QChem_methanol')
+        path = os.path.join(scans, 'scan_sym.out')
+        self.assertEqual(parser.parse_1d_scan_energies(log_file_path=path), (None, None))
+        self.assertEqual(parser.parse_1d_scan_energies_hartree(log_file_path=path), (None, None))
+        self.assertIsNone(parser.parse_1d_scan_coords(log_file_path=path))
+        tmp = tempfile.mkdtemp(prefix='arc_test_qchem_scan_')
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        scan_path = os.path.join(tmp, 'scan.out')
+        path = os.path.join(scans, 'scan_nosym.out')
+        for name, kwargs in (('a lacking point', {'drop_values': (60.0,)}),
+                             ('a mislabeled point', {'relabel': {-150.0: -120.0}}),
+                             ('a mislabeled point of the wrong turn', {'relabel': {60.0: -60.0}})):
+            with self.subTest(name=name):
+                with open(scan_path, 'w') as f:
+                    f.write('\n'.join(self.rewrite_qchem_scan(path, **kwargs)) + '\n')
+                self.assertEqual(parser.parse_1d_scan_energies(log_file_path=scan_path), (None, None))
+                self.assertIsNone(parser.parse_1d_scan_coords(log_file_path=scan_path))
+
+    def test_the_qchem_scan_of_the_symmetric_methyl_rotor(self):
+        """Test that the rotor analysis of the scan is the one of a three-fold symmetric methyl rotor with a barrier
+        of 1.36 kcal/mol, whose first point is the lowest one, so that it does not ask for another conformer"""
+        path = os.path.join(ARC_TESTING_PATH, 'rotor_scans', 'QChem_methanol', 'scan_nosym.out')
+        energies, _ = parser.parse_1d_scan_energies(log_file_path=path)
+        symmetry, barrier = determine_rotor_symmetry(label='CH3OH', pivots=[1, 2], rotor_path=path)[:2]
+        self.assertEqual(symmetry, 3)
+        self.assertAlmostEqual(barrier / 4.184, 1.36, places=2)
+        self.assertEqual(energies.index(min(energies)), 0)
+        invalidate, reason, _, actions = scan_quality_check(label='CH3OH', pivots=[1, 2], energies=energies,
+                                                            log_file=path)
+        self.assertNotIn('change conformer', actions)
+        self.assertNotIn('Another conformer', reason)
+
+    def test_a_qchem_scan_that_ran_as_a_chain_of_constrained_optimizations(self):
+        """Test that the points of a real chain of two constrained optimizations of butane, which also froze the
+        torsion 7-1-2-3 and the bond 1-2, are read with their dihedrals, energies and converged geometries, at which
+        the frozen coordinates held, and that two points that are not a full rotation are not parsed as a scan"""
+        scan = QChemParser(QCHEM_CHAIN_SCAN)._read_scan_points()
+        self.assertEqual(scan['torsion'], [1, 2, 3, 4])
+        self.assertEqual(scan['values'], [-120.0, -60.0])
+        self.assertEqual((scan['start'], scan['end'], scan['step']), (-120.0, -60.0, 60.0))
+        self.assertEqual(scan['energies'], [-158.447564452255, -158.451347097916])
+        self.assertAlmostEqual(abs(scan['d0']), 180.0, places=2)
+        self.assertEqual(len(scan['xyzs']), 2)
+        for value, xyz in zip(scan['values'], scan['xyzs']):
+            self.assertEqual(len(xyz['symbols']), 14)
+            self.assertAlmostEqual(calculate_dihedral_angle(xyz, [1, 2, 3, 4], index=1), value % 360, places=3)
+            self.assertAlmostEqual(calculate_dihedral_angle(xyz, [7, 1, 2, 3], index=1), 150.0, places=3)
+            self.assertAlmostEqual(calculate_distance(xyz, [1, 2], index=1), 1.6, places=5)
+        self.assertEqual(scan['xyzs'][0]['coords'][0], (-1.4716019958, -0.1092616988, 0.5384171425))
+        self.assertEqual(parser.parse_1d_scan_energies(log_file_path=QCHEM_CHAIN_SCAN), (None, None))
+        self.assertIsNone(parser.parse_1d_scan_coords(log_file_path=QCHEM_CHAIN_SCAN))
+
+    def test_an_incomplete_qchem_chain_scan_is_not_parsed(self):
+        """Test that a chain cut before its last job converged, and a chain whose first optimization failed and that
+        Q-Chem ran on, are not read, with a warning, and not as a shorter scan"""
+        tmp = tempfile.mkdtemp(prefix='arc_test_qchem_chain_')
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        scan_path = os.path.join(tmp, 'chain.out')
+        for name, cut in qchem_chain_failures(QCHEM_CHAIN_SCAN).items():
+            with self.subTest(name=name):
+                with open(scan_path, 'w') as f:
+                    f.writelines(cut)
+                with self.assertLogs('arc', level='WARNING') as logs:
+                    self.assertIsNone(QChemParser(scan_path)._read_scan_points())
+                self.assertIn('converged points of its 2 points', '\n'.join(logs.output))
+
+    def test_a_qchem_chain_of_another_torsion_is_not_parsed(self):
+        """Test that a chain whose jobs constrain different torsions, or whose grid is not of one positive step, is not
+        read as a scan"""
+        with open(QCHEM_CHAIN_SCAN) as f:
+            lines = f.readlines()
+        second = [i for i, line in enumerate(lines) if line.startswith('tors 1 2 3 4 -60.00')]
+        self.assertEqual(len(second), 1)
+        tmp = tempfile.mkdtemp(prefix='arc_test_qchem_chain_')
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        scan_path = os.path.join(tmp, 'chain.out')
+        for name, replacement, message in (('another torsion', 'tors 4 3 2 1 -60.00\n', 'not a constrained'),
+                                           ('a decreasing grid', 'tors 1 2 3 4 -180.00\n', 'not a grid')):
+            with self.subTest(name=name):
+                with open(scan_path, 'w') as f:
+                    f.writelines(lines[:second[0]] + [replacement] + lines[second[0] + 1:])
+                with self.assertLogs('arc', level='WARNING') as logs:
+                    self.assertIsNone(QChemParser(scan_path)._read_scan_points())
+                self.assertIn(message, '\n'.join(logs.output))
+
+    def test_a_qchem_chain_scan_parses_as_the_pes_scan_of_the_same_points(self):
+        """Test that the points of a pes_scan job, written as a chain of constrained optimizations, parse to the same
+        scan: the energies, angles, geometries and end energies, rotated to start at the grid point nearest to the
+        starting geometry, and the same rotor analysis"""
+        path = os.path.join(ARC_TESTING_PATH, 'rotor_scans', 'QChem_methanol', 'scan_nosym.out')
+        tmp = tempfile.mkdtemp(prefix='arc_test_qchem_chain_')
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        pes_path, chain_path = os.path.join(tmp, 'pes_scan.out'), os.path.join(tmp, 'chain.out')
+        for start_at in (None, -90.0):
+            with self.subTest(start_at=start_at):
+                pes_lines = self.rewrite_qchem_scan(path, start_at=start_at)
+                with open(pes_path, 'w') as f:
+                    f.write('\n'.join(pes_lines) + '\n')
+                with open(chain_path, 'w') as f:
+                    f.write('\n'.join(qchem_scan_as_chain(pes_lines)) + '\n')
+                for function in (parser.parse_1d_scan_energies, parser.parse_1d_scan_energies_hartree,
+                                 parser.parse_1d_scan_coords, parser.parse_1d_scan_end_energies):
+                    expected = function(log_file_path=pes_path)
+                    self.assertIsNotNone(expected)
+                    self.assertEqual(function(log_file_path=chain_path), expected)
+                self.assertEqual(determine_rotor_symmetry(label='CH3OH', pivots=[1, 2], rotor_path=chain_path),
+                                 determine_rotor_symmetry(label='CH3OH', pivots=[1, 2], rotor_path=pes_path))
 
     def test_parse_1d_scan_energies_gaussian_scan_direction(self):
         """Test that Gaussian 1D scan angles stay monotonic and keep the scan direction"""
@@ -1844,6 +2722,61 @@ H      -1.69381305    0.40788834    0.90078104"""
                     '\n'
                     ' Variable memory set to 100.0 MB\n')
         self.assertIsNone(parser.parse_ess_version(path))
+
+    def test_determine_ess_software(self):
+        """Test that a program's own log gives its ESS and an in-core handoff file the program it names."""
+        self.assertEqual(parser.determine_ess_software(os.path.join(ARC_TESTING_PATH, 'opt', 'iC3H7.out')),
+                         'gaussian')
+        self.assertEqual(parser.determine_ess_software(os.path.join(ARC_TESTING_PATH, 'orca_example_opt.log')),
+                         'orca')
+        scratch_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, scratch_dir, ignore_errors=True)
+        named_path = os.path.join(scratch_dir, 'named.yml')
+        save_yaml_file(path=named_path, content={'adapter': 'PySCF', 'sp': -3081.0})
+        self.assertEqual(parser.determine_ess_software(named_path), 'pyscf')
+        unnamed_path = os.path.join(scratch_dir, 'unnamed.yml')
+        save_yaml_file(path=unnamed_path, content={'sp': -3081.0})
+        self.assertEqual(parser.determine_ess_software(unnamed_path), 'yaml')
+        unknown_path = os.path.join(scratch_dir, 'unknown.out')
+        with open(unknown_path, 'w') as f:
+            f.write('no program banner\n')
+        self.assertIsNone(parser.determine_ess_software(unknown_path))
+
+    def test_determine_ess_software_falls_back_where_determine_ess_did(self):
+        """Test that a missing handoff file is yaml without being opened, and that one holding malformed YAML or a
+        list is yaml with a logged warning."""
+        scratch_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, scratch_dir, ignore_errors=True)
+        with unittest.mock.patch('arc.parser.parser.ess_factory') as factory:
+            self.assertEqual(parser.determine_ess_software(os.path.join(scratch_dir, 'missing.yml')), 'yaml')
+        factory.assert_not_called()
+        malformed_path = os.path.join(scratch_dir, 'malformed.yml')
+        with open(malformed_path, 'w') as f:
+            f.write('adapter: [pyscf\nsp: -3081.0\n')
+        with self.assertLogs('arc', level='WARNING') as logs:
+            self.assertEqual(parser.determine_ess_software(malformed_path), 'yaml')
+        self.assertIn(malformed_path, logs.output[0])
+        list_path = os.path.join(scratch_dir, 'list.yml')
+        save_yaml_file(path=list_path, content=['pyscf', -3081.0])
+        with self.assertLogs('arc', level='WARNING') as logs:
+            self.assertEqual(parser.determine_ess_software(list_path), 'yaml')
+        self.assertIn('mapping', logs.output[0])
+        with self.assertLogs('arc', level='WARNING'):
+            self.assertIsNone(parser.parse_ess_version(list_path))
+
+    def test_parse_native_log(self):
+        """Test that only a handoff file naming an existing log beside it gives a native log."""
+        self.assertIsNone(parser.parse_native_log(os.path.join(ARC_TESTING_PATH, 'opt', 'iC3H7.out')))
+        scratch_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, scratch_dir, ignore_errors=True)
+        path = os.path.join(scratch_dir, 'output.yml')
+        save_yaml_file(path=path, content={'adapter': 'pyscf', 'log_file': 'pyscf.log'})
+        self.assertIsNone(parser.parse_native_log(path))
+        with open(os.path.join(scratch_dir, 'pyscf.log'), 'w') as f:
+            f.write('PySCF version 2.13.1\n')
+        self.assertEqual(parser.parse_native_log(path), os.path.join(scratch_dir, 'pyscf.log'))
+        save_yaml_file(path=path, content={'adapter': 'pyscf', 'log_file': os.path.join(scratch_dir, 'pyscf.log')})
+        self.assertIsNone(parser.parse_native_log(path))
 
     def test_yaml_parser(self):
         """Test the YAMLParser adapter for all its parse methods."""

@@ -1,0 +1,722 @@
+adaptive_levels: null
+arc_aec_yml_sha256: null
+arc_git_commit: null
+arc_version: null
+arkane_git_commit: 6b1368de6c19204c7ce4fda6fbecb05da4a0fe0e
+arkane_level_of_theory: null
+arkane_version: 3.3.0
+atom_energy_corrections:
+  C: -37.8
+  H: -0.5
+  O: -74.9
+bac_type: null
+bond_additivity_corrections:
+  C-C: -0.2
+  C-H: -0.17
+  C-O: -0.3
+composite_method: null
+conformer_opt_level: null
+conformer_sp_level: null
+datetime_completed: null
+datetime_started: null
+freq_level: null
+freq_scale_factor: null
+freq_scale_factor_key: null
+freq_scale_factor_source: null
+gsm_level: null
+irc_level: null
+opt_level: null
+parser_evidence:
+  document_id: null
+  path: parser_evidence.json
+  schema_name: arc-parser-evidence
+  schema_version: '1.0'
+project: schema_test
+reactions: []
+rmg_database:
+  git_commit: null
+  path_kind: package
+  quantum_corrections_sha256: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  version: 4.0.0
+scan_level: null
+schema_version: '1.3'
+sp_level: null
+species:
+- charge: 0
+  coarse_opt_final_energy_hartree: null
+  coarse_opt_final_settings: null
+  coarse_opt_input_xyz: null
+  coarse_opt_input_xyz_isotopes: null
+  coarse_opt_log: null
+  coarse_opt_n_steps: null
+  coarse_opt_output_xyz: null
+  coarse_opt_output_xyz_isotopes: null
+  composite_blocks: null
+  composite_input: null
+  composite_log: null
+  composite_route: null
+  composite_step_routes: null
+  conformer_energy_input_options: null
+  conformer_energy_kind: null
+  conformer_energy_level: null
+  conformer_force_field: null
+  conformer_input_options: null
+  conformer_levels: null
+  converged: true
+  energy_corrections: []
+  ess_input_options:
+    composite: null
+    freq: null
+    opt: null
+    sp: null
+  ess_software: null
+  ess_versions: null
+  formula: C3H8O
+  freq_blocks: null
+  freq_constraints: []
+  freq_final_settings: null
+  freq_hessian_method: null
+  freq_input: null
+  freq_log: null
+  freq_n_imag: 0
+  freq_polarizability_angstrom3: null
+  freq_route: null
+  imag_freq_cm1: null
+  imaginary_frequencies_cm1: null
+  inchi: InChI=1S/C3H8O/c1-2-3-4/h4H,2-3H2,1H3
+  inchi_key: BDERNNFJNOPAEC-UHFFFAOYSA-N
+  irc_endpoint_direction: null
+  irc_endpoint_of: null
+  is_ts: false
+  label: threeStates
+  levels:
+    composite: null
+    freq: null
+    irc: null
+    opt: null
+    sp: null
+  multiplicity: 1
+  opt_blocks: null
+  opt_constraints: []
+  opt_converged: true
+  opt_dipole_moment_debye: null
+  opt_dipole_moment_density: null
+  opt_final_energy_hartree: null
+  opt_final_settings: null
+  opt_input: null
+  opt_input_xyz: 'C      -1.55812045    0.04813585    0.14715154
+
+    C      -0.23110342   -0.54068076   -0.29633424
+
+    C       0.94283328    0.33201727    0.12070181
+
+    O       2.14769504   -0.27554182   -0.32432513
+
+    H      -1.71559760    1.03720449   -0.29473592
+
+    H      -1.59845684    0.14788987    1.23652924
+
+    H      -2.38374445   -0.59879157   -0.16540758
+
+    H      -0.22595496   -0.66855758   -1.38546114
+
+    H      -0.11039682   -1.54586124    0.12511378
+
+    H       0.86840407    1.32768400   -0.32811899
+
+    H       0.98604647    0.43454650    1.20971651
+
+    H       2.87839567    0.30195498   -0.04482988'
+  opt_input_xyz_isotopes: null
+  opt_log: null
+  opt_n_steps: null
+  opt_route: null
+  original_label: null
+  rotor_scans: []
+  scf_reference:
+    declared_number_of_radicals: null
+    freq_reference: null
+    log: null
+    measured_on_ts_guess: null
+    reference_mismatch: null
+    source: null
+    sp_reference: null
+    verdict: null
+    verdict_restricted: null
+  smiles: CCCO
+  sp_blocks: null
+  sp_constraints: []
+  sp_energy_hartree: -40.082500734018396
+  sp_final_settings: null
+  sp_input: null
+  sp_log: null
+  sp_route: null
+  sp_spin_diagnostic: null
+  sp_t1_diagnostic: null
+  statmech:
+    arkane_rotors_applied: null
+    arkane_treatment: null
+    e0_atom_corrections_applied: null
+    e0_bond_corrections_applied: null
+    e0_kj_mol: -105136.6
+    external_symmetry: 1
+    external_symmetry_source: user
+    harmonic_frequencies_cm1:
+    - 1300.0
+    - 1500.0
+    is_linear: false
+    optical_isomers: 1
+    optical_isomers_source: user
+    point_group: C1
+    rejected_torsions:
+    - atom_indices:
+      - 2
+      - 3
+      - 4
+      - 5
+      dimension: 1
+      invalidation_reason: rotor set too many (5) times
+      pivot_atoms:
+      - 3
+      - 4
+      rotor_index: 1
+    rigid_rotor_kind: asymmetric_top
+    rotor_scans_enabled: true
+    spin_multiplicity: 1
+    torsions:
+    - atom_indices:
+      - 1
+      - 2
+      - 3
+      - 4
+      barrier_kj_mol: null
+      dimension: 1
+      pivot_atoms:
+      - 2
+      - 3
+      source_scan_key: null
+      symmetry_number: 3
+      treatment: null
+    unresolved_torsions:
+    - atom_indices:
+      - 3
+      - 4
+      - 5
+      - 6
+      dimension: 1
+      invalidation_reason: 'Rotor scan is not smooth. '
+      pivot_atoms:
+      - 4
+      - 5
+      rotor_index: 2
+  thermo: null
+  wavefunction_stability: null
+  xyz: 'C      -1.55812045    0.04813585    0.14715154
+
+    C      -0.23110342   -0.54068076   -0.29633424
+
+    C       0.94283328    0.33201727    0.12070181
+
+    O       2.14769504   -0.27554182   -0.32432513
+
+    H      -1.71559760    1.03720449   -0.29473592
+
+    H      -1.59845684    0.14788987    1.23652924
+
+    H      -2.38374445   -0.59879157   -0.16540758
+
+    H      -0.22595496   -0.66855758   -1.38546114
+
+    H      -0.11039682   -1.54586124    0.12511378
+
+    H       0.86840407    1.32768400   -0.32811899
+
+    H       0.98604647    0.43454650    1.20971651
+
+    H       2.87839567    0.30195498   -0.04482988'
+  xyz_isotopes: null
+  zpe_hartree: null
+- charge: 0
+  coarse_opt_final_energy_hartree: null
+  coarse_opt_final_settings: null
+  coarse_opt_input_xyz: null
+  coarse_opt_input_xyz_isotopes: null
+  coarse_opt_log: null
+  coarse_opt_n_steps: null
+  coarse_opt_output_xyz: null
+  coarse_opt_output_xyz_isotopes: null
+  composite_blocks: null
+  composite_input: null
+  composite_log: null
+  composite_route: null
+  composite_step_routes: null
+  conformer_energy_input_options: null
+  conformer_energy_kind: null
+  conformer_energy_level: null
+  conformer_force_field: null
+  conformer_input_options: null
+  conformer_levels: null
+  converged: true
+  energy_corrections: []
+  ess_input_options:
+    composite: null
+    freq: null
+    opt: null
+    sp: null
+  ess_software: null
+  ess_versions: null
+  formula: C2H6O
+  freq_blocks: null
+  freq_constraints: []
+  freq_final_settings: null
+  freq_hessian_method: null
+  freq_input: null
+  freq_log: null
+  freq_n_imag: 0
+  freq_polarizability_angstrom3: null
+  freq_route: null
+  imag_freq_cm1: null
+  imaginary_frequencies_cm1: null
+  inchi: InChI=1S/C2H6O/c1-2-3/h3H,2H2,1H3
+  inchi_key: LFQSCWFLJHTTHZ-UHFFFAOYSA-N
+  irc_endpoint_direction: null
+  irc_endpoint_of: TS0
+  is_ts: false
+  label: IRC_TS0_1
+  levels:
+    composite: null
+    freq: null
+    irc: null
+    opt: null
+    sp: null
+  multiplicity: 1
+  opt_blocks: null
+  opt_constraints: []
+  opt_converged: true
+  opt_dipole_moment_debye: null
+  opt_dipole_moment_density: null
+  opt_final_energy_hartree: null
+  opt_final_settings: null
+  opt_input: null
+  opt_input_xyz: 'C      -0.96845149   -0.33371502    0.03350240
+
+    C       0.52721260   -0.10829478   -0.02604897
+
+    O       0.78601582    1.28740828    0.00019223
+
+    H      -1.20347849   -1.40156057    0.01505084
+
+    H      -1.38883338    0.10506628    0.94446333
+
+    H      -1.46591137    0.15238573   -0.81227516
+
+    H       1.02021845   -0.57433833    0.83232695
+
+    H       0.94210166   -0.52637911   -0.94807560
+
+    H       1.75112620    1.39942753   -0.03913601'
+  opt_input_xyz_isotopes: null
+  opt_log: null
+  opt_n_steps: null
+  opt_route: null
+  original_label: null
+  rotor_scans: []
+  scf_reference:
+    declared_number_of_radicals: null
+    freq_reference: null
+    log: null
+    measured_on_ts_guess: null
+    reference_mismatch: null
+    source: null
+    sp_reference: null
+    verdict: null
+    verdict_restricted: null
+  smiles: CCO
+  sp_blocks: null
+  sp_constraints: []
+  sp_energy_hartree: -40.082500734018396
+  sp_final_settings: null
+  sp_input: null
+  sp_log: null
+  sp_route: null
+  sp_spin_diagnostic: null
+  sp_t1_diagnostic: null
+  statmech:
+    arkane_rotors_applied: null
+    arkane_treatment: null
+    e0_atom_corrections_applied: null
+    e0_bond_corrections_applied: null
+    e0_kj_mol: -105136.6
+    external_symmetry: 1
+    external_symmetry_source: user
+    harmonic_frequencies_cm1:
+    - 1300.0
+    - 1500.0
+    is_linear: false
+    optical_isomers: 1
+    optical_isomers_source: user
+    point_group: C1
+    rejected_torsions: []
+    rigid_rotor_kind: asymmetric_top
+    rotor_scans_enabled: false
+    spin_multiplicity: 1
+    torsions: []
+    unresolved_torsions: []
+  thermo: null
+  wavefunction_stability: null
+  xyz: 'C      -0.96845149   -0.33371502    0.03350240
+
+    C       0.52721260   -0.10829478   -0.02604897
+
+    O       0.78601582    1.28740828    0.00019223
+
+    H      -1.20347849   -1.40156057    0.01505084
+
+    H      -1.38883338    0.10506628    0.94446333
+
+    H      -1.46591137    0.15238573   -0.81227516
+
+    H       1.02021845   -0.57433833    0.83232695
+
+    H       0.94210166   -0.52637911   -0.94807560
+
+    H       1.75112620    1.39942753   -0.03913601'
+  xyz_isotopes: null
+  zpe_hartree: null
+- charge: 0
+  coarse_opt_final_energy_hartree: null
+  coarse_opt_final_settings: null
+  coarse_opt_input_xyz: null
+  coarse_opt_input_xyz_isotopes: null
+  coarse_opt_log: null
+  coarse_opt_n_steps: null
+  coarse_opt_output_xyz: null
+  coarse_opt_output_xyz_isotopes: null
+  composite_blocks: null
+  composite_input: null
+  composite_log: null
+  composite_route: null
+  composite_step_routes: null
+  conformer_energy_input_options: null
+  conformer_energy_kind: null
+  conformer_energy_level: null
+  conformer_force_field: null
+  conformer_input_options: null
+  conformer_levels: null
+  converged: true
+  energy_corrections: []
+  ess_input_options:
+    composite: null
+    freq: null
+    opt: null
+    sp: null
+  ess_software: null
+  ess_versions: null
+  formula: C2H6O
+  freq_blocks: null
+  freq_constraints: []
+  freq_final_settings: null
+  freq_hessian_method: null
+  freq_input: null
+  freq_log: null
+  freq_n_imag: 0
+  freq_polarizability_angstrom3: null
+  freq_route: null
+  imag_freq_cm1: null
+  imaginary_frequencies_cm1: null
+  inchi: InChI=1S/C2H6O/c1-2-3/h3H,2H2,1H3
+  inchi_key: LFQSCWFLJHTTHZ-UHFFFAOYSA-N
+  irc_endpoint_direction: null
+  irc_endpoint_of: null
+  is_ts: false
+  label: fragment
+  levels:
+    composite: null
+    freq: null
+    irc: null
+    opt: null
+    sp: null
+  multiplicity: 1
+  opt_blocks: null
+  opt_constraints: []
+  opt_converged: true
+  opt_dipole_moment_debye: null
+  opt_dipole_moment_density: null
+  opt_final_energy_hartree: null
+  opt_final_settings: null
+  opt_input: null
+  opt_input_xyz: 'C      -0.96845149   -0.33371502    0.03350240
+
+    C       0.52721260   -0.10829478   -0.02604897
+
+    O       0.78601582    1.28740828    0.00019223
+
+    H      -1.20347849   -1.40156057    0.01505084
+
+    H      -1.38883338    0.10506628    0.94446333
+
+    H      -1.46591137    0.15238573   -0.81227516
+
+    H       1.02021845   -0.57433833    0.83232695
+
+    H       0.94210166   -0.52637911   -0.94807560
+
+    H       1.75112620    1.39942753   -0.03913601'
+  opt_input_xyz_isotopes: null
+  opt_log: null
+  opt_n_steps: null
+  opt_route: null
+  original_label: null
+  rotor_scans: []
+  scf_reference:
+    declared_number_of_radicals: null
+    freq_reference: null
+    log: null
+    measured_on_ts_guess: null
+    reference_mismatch: null
+    source: null
+    sp_reference: null
+    verdict: null
+    verdict_restricted: null
+  smiles: CCO
+  sp_blocks: null
+  sp_constraints: []
+  sp_energy_hartree: -40.082500734018396
+  sp_final_settings: null
+  sp_input: null
+  sp_log: null
+  sp_route: null
+  sp_spin_diagnostic: null
+  sp_t1_diagnostic: null
+  statmech:
+    arkane_rotors_applied: null
+    arkane_treatment: null
+    e0_atom_corrections_applied: null
+    e0_bond_corrections_applied: null
+    e0_kj_mol: -105136.6
+    external_symmetry: 1
+    external_symmetry_source: user
+    harmonic_frequencies_cm1:
+    - 1300.0
+    - 1500.0
+    is_linear: false
+    optical_isomers: 1
+    optical_isomers_source: user
+    point_group: C1
+    rejected_torsions: []
+    rigid_rotor_kind: asymmetric_top
+    rotor_scans_enabled: false
+    spin_multiplicity: 1
+    torsions: []
+    unresolved_torsions: []
+  thermo: null
+  wavefunction_stability: null
+  xyz: 'C      -0.96845149   -0.33371502    0.03350240
+
+    C       0.52721260   -0.10829478   -0.02604897
+
+    O       0.78601582    1.28740828    0.00019223
+
+    H      -1.20347849   -1.40156057    0.01505084
+
+    H      -1.38883338    0.10506628    0.94446333
+
+    H      -1.46591137    0.15238573   -0.81227516
+
+    H       1.02021845   -0.57433833    0.83232695
+
+    H       0.94210166   -0.52637911   -0.94807560
+
+    H       1.75112620    1.39942753   -0.03913601'
+  xyz_isotopes: null
+  zpe_hartree: null
+transition_states:
+- charge: 0
+  chosen_ts_method: xtb_gsm
+  coarse_opt_final_energy_hartree: null
+  coarse_opt_final_settings: null
+  coarse_opt_input_xyz: null
+  coarse_opt_input_xyz_isotopes: null
+  coarse_opt_log: null
+  coarse_opt_n_steps: null
+  coarse_opt_output_xyz: null
+  coarse_opt_output_xyz_isotopes: null
+  composite_blocks: null
+  composite_input: null
+  composite_log: null
+  composite_route: null
+  composite_step_routes: null
+  conformer_energy_input_options: null
+  conformer_energy_kind: null
+  conformer_energy_level: null
+  conformer_force_field: null
+  conformer_input_options: null
+  conformer_levels: null
+  converged: true
+  energy_corrections: []
+  ess_input_options:
+    composite: null
+    freq: null
+    opt: null
+    sp: null
+  ess_software: null
+  ess_versions: null
+  formula: C4H10O
+  freq_blocks: null
+  freq_constraints: []
+  freq_final_settings: null
+  freq_frequencies_cm1_ess_order:
+  - -1235.4
+  - -18.2
+  - 1300.0
+  - 1500.0
+  freq_hessian_method: null
+  freq_input: null
+  freq_log: null
+  freq_n_imag: 2
+  freq_polarizability_angstrom3: null
+  freq_route: null
+  gsm_log: null
+  imag_freq_cm1: -1235.4
+  imaginary_frequencies_cm1:
+  - -1235.4
+  - -18.2
+  inchi: null
+  inchi_key: null
+  irc_converged: false
+  irc_log_blocks: []
+  irc_log_directions: []
+  irc_log_input_options: []
+  irc_log_levels: []
+  irc_log_routes: []
+  irc_logs: []
+  irc_participant_mapping: null
+  is_ts: true
+  label: TS0
+  levels:
+    composite: null
+    freq: null
+    irc: null
+    opt: null
+    sp: null
+  multiplicity: 1
+  neb_log: null
+  neb_succeeded: null
+  nmd_forced: null
+  opt_blocks: null
+  opt_constraints: []
+  opt_converged: true
+  opt_dipole_moment_debye: null
+  opt_dipole_moment_density: null
+  opt_final_energy_hartree: null
+  opt_final_settings: null
+  opt_input: null
+  opt_input_xyz: null
+  opt_input_xyz_isotopes: null
+  opt_log: null
+  opt_n_steps: null
+  opt_route: null
+  original_label: null
+  reaction_coordinate_mode_index: null
+  rotor_scans: []
+  rxn_label: CH4 + OH <=> CH3 + H2O
+  scf_reference:
+    declared_number_of_radicals: null
+    freq_reference: null
+    log: null
+    measured_on_ts_guess: null
+    reference_mismatch: null
+    source: null
+    sp_reference: null
+    verdict: null
+    verdict_restricted: null
+  smiles: null
+  sp_blocks: null
+  sp_constraints: []
+  sp_energy_hartree: -39.992384560808034
+  sp_final_settings: null
+  sp_input: null
+  sp_log: null
+  sp_route: null
+  sp_spin_diagnostic: null
+  sp_t1_diagnostic: null
+  statmech:
+    arkane_rotors_applied: 0
+    arkane_treatment: rrho
+    e0_atom_corrections_applied: true
+    e0_bond_corrections_applied: false
+    e0_kj_mol: -104900.0
+    external_symmetry: 1
+    external_symmetry_source: user
+    harmonic_frequencies_cm1:
+    - 1300.0
+    - 1500.0
+    is_linear: false
+    optical_isomers: 1
+    optical_isomers_source: user
+    point_group: C1
+    rejected_torsions: []
+    rigid_rotor_kind: asymmetric_top
+    rotor_scans_enabled: true
+    spin_multiplicity: 1
+    torsions: []
+    unresolved_torsions:
+    - atom_indices:
+      - 1
+      - 2
+      - 3
+      - 4
+      dimension: 1
+      pivot_atoms:
+      - 2
+      - 3
+      rotor_index: 0
+  successful_ts_methods:
+  - xtb_gsm
+  thermo: null
+  ts_checks:
+    E0: null
+    IRC: null
+    NMD: null
+    e_elect: null
+    freq: null
+    warnings: ''
+  ts_guesses:
+  - chosen: true
+    index: 0
+    method: xtb_gsm
+    method_sources:
+    - xtb_gsm
+  wavefunction_stability: null
+  xyz: 'C       2.00226498   -0.22377561    0.00848681
+
+    C       0.57473043   -0.70591561   -0.21417541
+
+    C      -0.45701020    0.39065912    0.05903166
+
+    C      -1.87678521   -0.13600190   -0.10133120
+
+    O      -0.25637493    1.46045727   -0.86048517
+
+    H       2.14120629    0.12580019    1.03646883
+
+    H       2.25760387    0.59492655   -0.67146211
+
+    H       2.70810512   -1.04121021   -0.16996718
+
+    H       0.48806848   -1.04917674   -1.25233275
+
+    H       0.38477650   -1.56713716    0.43679588
+
+    H      -0.32299102    0.78557584    1.07246433
+
+    H      -2.60453432    0.66041310    0.08821834
+
+    H      -2.07616844   -0.96003161    0.59039229
+
+    H      -2.05236851   -0.48475232   -1.12498525
+
+    H      -0.91052303    2.15016911   -0.65560196'
+  xyz_isotopes: null
+  zpe_hartree: null
+ts_guess_level: null

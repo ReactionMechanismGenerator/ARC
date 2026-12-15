@@ -5,7 +5,8 @@ A module for performing various species-related format conversions.
 import math
 import numpy as np
 import os
-from typing import TYPE_CHECKING
+import warnings
+from typing import TYPE_CHECKING, Optional
 from collections.abc import Iterable
 
 from ase import Atoms
@@ -22,6 +23,7 @@ from arc.common import (NUMBER_BY_SYMBOL, MASS_BY_SYMBOL, SYMBOL_BY_NUMBER,
                         almost_equal_lists,
                         calc_rmsd,
                         distance_matrix,
+                        get_angle_in_180_range,
                         get_atom_radius,
                         get_logger,
                         is_str_float,
@@ -31,6 +33,7 @@ from arc.exceptions import AtomTypeError, ConverterError, InputError, Sanitizati
 from arc.molecule.molecule import Atom, Bond, Molecule
 from arc.molecule.resonance import generate_resonance_structures_safely
 from arc.species.perceive import perceive_molecule_from_xyz
+from arc.species.vectors import calculate_param
 from arc.species.zmat import (KEY_FROM_LEN,
                               _compare_zmats,
                               get_all_neighbors,
@@ -51,6 +54,103 @@ ANGL_PRECISION = 0.1  # rad (for both bond angle and dihedral)
 COLLINEAR_SIN_TOLERANCE = math.sin(math.radians(1.0))  # Three dihedral reference atoms within 1 degree of a line
 OFF_AXIS_MIN_DISTANCE = 0.1  # Angstrom, the least distance from the axis for an atom to define a dihedral plane
 NEAREST_ATOM_TIE_TOLERANCE = 1e-4  # Angstrom
+
+def reorder_xyz_string(xyz_str: str,
+                       reverse_atoms: bool = False,
+                       units: str = 'angstrom',
+                       convert_to: str = 'angstrom',
+                       project_directory: Optional[str] = None
+                       ) -> str:
+    """
+    Reorder an XYZ string between ``ATOM X Y Z`` and ``X Y Z ATOM`` with optional unit conversion.
+
+    Args:
+        xyz_str (str): The string xyz format to be converted.
+        reverse_atoms (bool, optional): Whether to reverse the atoms and coordinates.
+        units (str, optional): Units of the input coordinates ('angstrom' or 'bohr').
+        convert_to (str, optional): The units to convert to (either 'angstrom' or 'bohr').
+        project_directory (str, optional): The path to the project directory.
+    
+    Raises:
+        ConverterError: If xyz_str is not a string or does not have four space-separated entries per non-empty line.
+
+    Returns: str
+        The converted string xyz format.
+    """
+    if isinstance(xyz_str, tuple):
+        xyz_str = '\n'.join(xyz_str)
+    if isinstance(xyz_str, list):
+        xyz_str = '\n'.join(xyz_str)
+    if not isinstance(xyz_str, str):
+        raise ConverterError(f'Expected a string input, got {type(xyz_str)}')
+    if project_directory is not None:
+        file_path = os.path.join(project_directory, xyz_str)
+        if os.path.isfile(file_path):
+            with open(file_path, 'r') as f:
+                xyz_str = f.read()
+    
+
+    if units.lower() == 'angstrom' and convert_to.lower() == 'angstrom':
+        conversion_factor = 1
+    elif units.lower() == 'bohr' and convert_to.lower() == 'bohr':
+        conversion_factor = 1
+    elif units.lower() == 'angstrom' and convert_to.lower() == 'bohr':
+        conversion_factor = constants.angstrom_to_bohr
+    elif units.lower() == 'bohr' and convert_to.lower() == 'angstrom':
+        conversion_factor = constants.bohr_to_angstrom
+    else:
+        raise ConverterError("Invalid target unit. Choose 'angstrom' or 'bohr'.")
+
+    processed_lines = list()
+    # Split the string into lines
+    lxyz = xyz_str.strip().splitlines()
+    # Determine whether the atom label appears first or last in each line
+    first_line_tokens = lxyz[0].strip().split()
+    atom_first = not is_str_float(first_line_tokens[0])
+
+    for item in lxyz:
+        parts = item.strip().split()
+
+        if len(parts) != 4:
+            raise ConverterError(f'xyz_str has an incorrect format, expected 4 elements in each line, '
+                                    f'got "{item}" in:\n{xyz_str}')
+        if atom_first:
+            atom, x_str, y_str, z_str = parts
+        else:
+            x_str, y_str, z_str, atom = parts
+        
+        try:
+            x = float(x_str) * conversion_factor
+            y = float(y_str) * conversion_factor
+            z = float(z_str) * conversion_factor
+        
+        except ValueError as e:
+            raise ConverterError(f'Could not convert {x_str}, {y_str}, or {z_str} to floats.') from e
+        
+        if reverse_atoms and atom_first:
+            formatted_line = f'{x} {y} {z} {atom}'
+        elif reverse_atoms and not atom_first:
+            formatted_line = f'{atom} {x} {y} {z}'
+        elif not reverse_atoms and atom_first:
+            formatted_line = f'{atom} {x} {y} {z}'
+        elif not reverse_atoms and not atom_first:
+            formatted_line = f'{x} {y} {z} {atom}'
+        
+        processed_lines.append(formatted_line)
+    
+    return '\n'.join(processed_lines)
+
+
+def str_to_str(*args, **kwargs) -> str:
+    """
+    Backwards compatible wrapper for reorder_xyz_string.
+    """
+    warnings.warn(
+        "str_to_str was renamed to reorder_xyz_string and will be removed in a future ARC release",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return reorder_xyz_string(*args, **kwargs)
 
 
 def str_to_xyz(xyz_str: str,
@@ -1626,6 +1726,7 @@ def to_rdkit_mol(mol, remove_h=False, sanitize=True):
 
     Returns:
         RDMol: An RDKit molecule object corresponding to the input RMG Molecule object.
+        If sanitization was requested but failed, an unsanitized molecule is returned and a warning is logged.
     """
     atom_id_map = dict()
 
@@ -1666,9 +1767,10 @@ def to_rdkit_mol(mol, remove_h=False, sanitize=True):
     if sanitize:
         try:
             Chem.SanitizeMol(rd_mol)
-        except AtomValenceException:
-            # [C-]#[O+] raises this
-            pass
+        except AtomValenceException as e:
+            logger.warning(f'Could not sanitize the RDKit molecule of {mol_copy.get_formula()} '
+                           f'(multiplicity {mol_copy.multiplicity}), returning an unsanitized RDKit molecule. '
+                           f'Got {e.__class__.__name__}: {e}')
     if remove_h:
         rd_mol = Chem.RemoveHs(rd_mol, sanitize=sanitize)
     return rd_mol
@@ -2044,14 +2146,28 @@ def cluster_confs_by_rmsd(xyzs: Iterable[dict[str, tuple]],
 
 def ics_to_scan_constraints(ics: list,
                             software: str | None = 'gaussian',
+                            xyz: dict | None = None,
                             ) -> str:
     """
     A helper function for converting internal coordinate (ic) info
     into a str block which can be read as scan constraints by ESS.
 
+    For Gaussian, each internal coordinate is a ``B``, ``A`` or ``D`` line of the ModRedundant input that ends with
+    ``F``, which freezes it at its value in the input geometry. For Q-Chem, each internal coordinate is a ``stre``,
+    ``bend`` or ``tors`` line of the ``CONSTRAINT`` section of ``$opt``, which holds it at its value in ``xyz``:
+    a distance in Angstroms to four decimals, an angle and a dihedral angle in degrees to two decimals, a dihedral
+    angle in the range from -180 to 180 degrees. The atom indices are 1-indexed, as given. A Q-Chem internal
+    coordinate must be a flat list of two, three or four distinct atom indices of ``xyz``, whose value in ``xyz`` is
+    finite (a dihedral angle about three collinear atoms is not).
+
     Args:
-        ics (list): A list of internal coordinates (ic, stored as lists of atom indices).
+        ics (list): A list of internal coordinates (ic, stored as lists of 1-indexed atom indices).
         software (str, optional): The electronic structure software.
+        xyz (dict, optional): The geometry whose values the internal coordinates are held at, required for Q-Chem.
+
+    Raises:
+        NotImplementedError: If the software is neither Gaussian nor Q-Chem.
+        InputError: If the software is Q-Chem, and ``xyz`` is not given or an internal coordinate is invalid.
 
     Returns:
         str: A str block can be read as scan constraints by ESS.
@@ -2066,6 +2182,28 @@ def ics_to_scan_constraints(ics: list,
             elif len(ic) == 4:
                 scan_trsh += 'D '
             scan_trsh += ''.join([str(num) + ' ' for num in ic]) + 'F\n'
+    elif software == 'qchem':
+        if xyz is None:
+            raise InputError('The geometry is required to hold internal coordinates at their values in Q-Chem.')
+        number_of_atoms = len(xyz['coords'])
+        for ic in ics:
+            if not isinstance(ic, (list, tuple)) or len(ic) not in (2, 3, 4) \
+                    or any(isinstance(num, bool) or not isinstance(num, (int, np.integer))
+                           or not 1 <= num <= number_of_atoms for num in ic) \
+                    or len(set(ic)) != len(ic):
+                raise InputError(f'Cannot hold the internal coordinate {ic} in Q-Chem: it must be two, three or four '
+                                 f'distinct atom indices from 1 to {number_of_atoms}.')
+            value = calculate_param(coords=xyz, atoms=list(ic), index=1)
+            if not math.isfinite(value):
+                raise InputError(f'Cannot hold the internal coordinate {ic} in Q-Chem: its value is not defined '
+                                 f'in the geometry.')
+            atoms = ' '.join(str(num) for num in ic)
+            if len(ic) == 2:
+                scan_trsh += f'stre {atoms} {value:.4f}\n'
+            elif len(ic) == 3:
+                scan_trsh += f'bend {atoms} {value:.2f}\n'
+            else:
+                scan_trsh += f'tors {atoms} {get_angle_in_180_range(value, round_to=None):.2f}\n'
     else:
         raise NotImplementedError(f'Given software {software} is not implemented '
                                   f'for ics_to_scan_constraints().')
@@ -2746,6 +2884,45 @@ def kabsch(xyz1: dict, xyz2: dict) -> float:
     coords1, coords2 = np.array(xyz1['coords']), np.array(xyz2['coords'])
     _, score = Rotation.align_vectors(coords1, coords2)
     return score
+
+
+def align_xyz_to_ref_coords(xyz_dict: dict,
+                            ref_coords: list | tuple | np.ndarray,
+                            ) -> dict:
+    """
+    Rigid-body superimpose (Kabsch) Cartesian coordinates onto reference coordinates.
+
+    The atoms in ``xyz_dict`` and the rows of ``ref_coords`` must correspond one-to-one
+    (i.e., be in the same atom order). The returned coordinates are the input coordinates
+    rotated and translated as a rigid body (the internal geometry is not distorted)
+    such that the RMSD to ``ref_coords`` is minimized.
+
+    Args:
+        xyz_dict (dict): The Cartesian coordinates to align (ARC xyz dict format).
+        ref_coords (list | tuple | np.ndarray): The reference Cartesian coordinates,
+                                                an N x 3 array-like in the same atom order as ``xyz_dict``.
+
+    Raises:
+        ValueError: If the number of reference coordinates does not match the number of atoms.
+
+    Returns:
+        dict: The aligned Cartesian coordinates (ARC xyz dict format).
+    """
+    coords = np.array(xyz_dict['coords'], dtype=float)
+    ref = np.array(ref_coords, dtype=float)
+    if coords.shape != ref.shape:
+        raise ValueError(f'Cannot align coordinates of shape {coords.shape} '
+                         f'onto reference coordinates of shape {ref.shape}.')
+    if len(coords) == 1:
+        new_coords = ref.copy()
+    else:
+        centroid, ref_centroid = coords.mean(axis=0), ref.mean(axis=0)
+        rotation, _ = Rotation.align_vectors(ref - ref_centroid, coords - centroid)
+        new_coords = rotation.apply(coords - centroid) + ref_centroid
+    return xyz_from_data(coords=[tuple(coord) for coord in new_coords],
+                         symbols=xyz_dict['symbols'],
+                         isotopes=xyz_dict.get('isotopes'),
+                         )
 
 
 def order_xyz_by_atom_map(xyz: dict,

@@ -20,8 +20,8 @@ from rdkit.Chem import rdMolTransforms as rdMT, rdchem
 import arc.species.converter as converter
 from arc.common import (ARC_PATH, ARC_TESTING_PATH, almost_equal_coords, almost_equal_coords_lists,
                         almost_equal_lists, distance_matrix)
-from arc.constants import angstrom_to_bohr
-from arc.exceptions import ConverterError
+from arc.constants import angstrom_to_bohr, bohr_to_angstrom
+from arc.exceptions import ConverterError, InputError
 from arc.molecule.molecule import Molecule
 from arc.species.perceive import perceive_molecule_from_xyz
 from arc.species.species import ARCSpecies
@@ -702,6 +702,48 @@ H      3.654100    0.340300    0.057100"""
                                    (3.6541, 0.3403, 0.0571))}
         xyz = converter.str_to_xyz(xyz_format)
         self.assertEqual(xyz, expected_xyz)
+
+    def test_reorder_xyz_string_atom_first(self):
+        """Test reordering atom-first XYZ strings with unit conversion"""
+        xyz_format = "C 0.0 1.0 2.0\nH -1.0 0.5 0.0"
+        converted = converter.reorder_xyz_string(xyz_str=xyz_format, reverse_atoms=True, convert_to="bohr")
+        converted_lines = converted.splitlines()
+        self.assertEqual(len(converted_lines), 2)
+
+        x1, y1, z1, s1 = converted_lines[0].split()
+        self.assertEqual(s1, "C")
+        self.assertAlmostEqual(float(x1), 0.0)
+        self.assertAlmostEqual(float(y1), 1.0 * angstrom_to_bohr)
+        self.assertAlmostEqual(float(z1), 2.0 * angstrom_to_bohr)
+
+        x2, y2, z2, s2 = converted_lines[1].split()
+        self.assertEqual(s2, "H")
+        self.assertAlmostEqual(float(x2), -1.0 * angstrom_to_bohr)
+        self.assertAlmostEqual(float(y2), 0.5 * angstrom_to_bohr)
+        self.assertAlmostEqual(float(z2), 0.0)
+
+    def test_reorder_xyz_string_coordinate_first(self):
+        """
+        Test reordering coordinate-first XYZ strings back to atom-last order with conversion.
+
+        The converted coordinate is compared numerically rather than as a byte-exact string, to the full
+        precision of ``bohr_to_angstrom``.
+        """
+        xyz_format = "0.0 0.0 0.0 N\n1.0 0.0 0.0 H"
+        converted = converter.reorder_xyz_string(
+            xyz_str=xyz_format,
+            reverse_atoms=False,
+            units="bohr",
+            convert_to="angstrom",
+        )
+        lines = converted.splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(lines[0], "0.0 0.0 0.0 N")
+        x, y, z, symbol = lines[1].split()
+        self.assertEqual(symbol, 'H')
+        self.assertAlmostEqual(float(x), bohr_to_angstrom, places=8)
+        self.assertAlmostEqual(float(y), 0.0, places=8)
+        self.assertAlmostEqual(float(z), 0.0, places=8)
 
     def test_xyz_to_str(self):
         """Test converting an ARC xyz format to a string xyz format"""
@@ -3453,6 +3495,17 @@ R1=1.0912"""
         rd_mol_block = Chem.MolToMolBlock(rd_mol).splitlines()
         self._check_atom_connectivity_in_rd_mol_block(spc3.mol, rd_mol_block)
 
+    def test_to_rdkit_mol_reports_a_sanitization_failure(self):
+        """Test that a molecule RDKit refuses to sanitize is reported and still returned"""
+        spc = ARCSpecies(label='CO', smiles='[C-]#[O+]')
+        with self.assertLogs('arc', level='WARNING') as captured:
+            rd_mol = converter.to_rdkit_mol(spc.mol)
+        self.assertIsInstance(rd_mol, rdchem.Mol)
+        log = '\n'.join(captured.output)
+        self.assertIn('AtomValenceException', log)
+        self.assertIn('Explicit valence', log)
+        self.assertIn('unsanitized', log)
+
     def test_xyz_to_ase(self):
         """Test the xyz_to_ase function"""
         atoms_1 = converter.xyz_to_ase(self.xyz1['dict'])
@@ -5301,6 +5354,35 @@ H      -1.88123946   -2.00923795    0.23313156"""
         score = converter.kabsch(aspirin_xyz, aspirin_perturbed_xyz)
         self.assertGreater(score, 0.01)
 
+    def test_align_xyz_to_ref_coords(self):
+        """Test rigid-body superimposing coordinates onto reference coordinates"""
+        xyz = {'symbols': ('O', 'H', 'H'), 'isotopes': (16, 1, 1),
+               'coords': ((0.0, 0.0, 0.0),
+                          (0.0, 0.757, 0.586),
+                          (0.0, -0.757, 0.586))}
+        # Rotate and translate the coordinates, then align back onto the originals.
+        r = Rotation.from_euler('zyx', [73, -25, 112], degrees=True)
+        moved_coords = r.apply(np.array(xyz['coords'])) + np.array([3.5, -2.0, 7.1])
+        moved_xyz = converter.xyz_from_data(coords=moved_coords, symbols=xyz['symbols'], isotopes=xyz['isotopes'])
+        aligned_xyz = converter.align_xyz_to_ref_coords(xyz_dict=moved_xyz, ref_coords=xyz['coords'])
+        self.assertEqual(aligned_xyz['symbols'], xyz['symbols'])
+        self.assertEqual(aligned_xyz['isotopes'], xyz['isotopes'])
+        self.assertTrue(almost_equal_coords(aligned_xyz, xyz))
+        # The internal geometry must not be distorted.
+        d_orig = np.linalg.norm(np.array(moved_xyz['coords'][1]) - np.array(moved_xyz['coords'][2]))
+        d_aligned = np.linalg.norm(np.array(aligned_xyz['coords'][1]) - np.array(aligned_xyz['coords'][2]))
+        self.assertAlmostEqual(d_orig, d_aligned, places=8)
+
+        # A single atom is placed exactly at the reference position.
+        h_xyz = {'symbols': ('H',), 'isotopes': (1,), 'coords': ((5.0, 5.0, 5.0),)}
+        aligned_h = converter.align_xyz_to_ref_coords(xyz_dict=h_xyz, ref_coords=[(1.0, 2.0, 3.0)])
+        self.assertTrue(almost_equal_coords(aligned_h, {'symbols': ('H',), 'isotopes': (1,),
+                                                        'coords': ((1.0, 2.0, 3.0),)}))
+
+        # A shape mismatch raises a ValueError.
+        with self.assertRaises(ValueError):
+            converter.align_xyz_to_ref_coords(xyz_dict=xyz, ref_coords=[(0.0, 0.0, 0.0), (1.0, 1.0, 1.0)])
+
     def test_order_mol_by_atom_map_identity(self):
         """Identity map: result matches the element ordering of a plain deep copy."""
         mol = ARCSpecies(label='ethanol', smiles='CCO').mol
@@ -5395,6 +5477,44 @@ H      -1.88123946   -2.00923795    0.23313156"""
         result = converter.order_mol_by_atom_map(mol, atom_map)
         self.assertEqual([a.element.symbol for a in result.atoms],
                          list(reversed(ref_symbols)))
+
+    def test_ics_to_scan_constraints_for_gaussian(self):
+        """Test that Gaussian freezes each internal coordinate with a ModRedundant F line"""
+        self.assertEqual(converter.ics_to_scan_constraints(ics=[[1, 2], [1, 2, 3], [1, 2, 3, 4]], software='gaussian'),
+                         'B 1 2 F\nA 1 2 3 F\nD 1 2 3 4 F\n')
+
+    def test_ics_to_scan_constraints_for_qchem(self):
+        """Test that Q-Chem holds each internal coordinate at its value in the geometry, with a constraint line of the
+        $opt section, a dihedral angle in the range from -180 to 180 degrees"""
+        phi = math.radians(270.0)
+        xyz = converter.str_to_xyz(f'C 1.0 0.0 0.0\nC 0.0 0.0 0.0\nC 0.0 0.0 1.5\n'
+                                   f'C {math.cos(phi):.6f} {math.sin(phi):.6f} 1.5')
+        constraints = converter.ics_to_scan_constraints(ics=[[1, 2], [2, 3], [1, 2, 3], [1, 2, 3, 4]],
+                                                        software='qchem', xyz=xyz)
+        self.assertEqual(constraints, 'stre 1 2 1.0000\nstre 2 3 1.5000\nbend 1 2 3 90.00\ntors 1 2 3 4 -90.00\n')
+        self.assertEqual(converter.ics_to_scan_constraints(ics=[], software='qchem', xyz=xyz), '')
+
+    def test_ics_to_scan_constraints_for_qchem_needs_the_geometry(self):
+        """Test that Q-Chem constraints are not written without the geometry that holds their values"""
+        with self.assertRaises(InputError):
+            converter.ics_to_scan_constraints(ics=[[1, 2]], software='qchem')
+
+    def test_ics_to_scan_constraints_for_qchem_rejects_an_invalid_internal_coordinate(self):
+        """Test that a Q-Chem internal coordinate that is not two, three or four distinct atom indices of the geometry,
+        or whose value is not defined in it, raises InputError"""
+        xyz = converter.str_to_xyz('C 0.0 1.0 0.0\nC 0.0 0.0 0.0\nC 1.2 0.0 0.0\nH 2.26 0.0 0.0')
+        for ic in ([1, 2, 3, 4], [1, 5], [0, 1], [1], [1, 2, 3, 4, 1], [[1, 2, 3, 4], [2, 3, 4, 1]], [1, 1],
+                   [True, 2], [1.0, 2], 12):
+            with self.subTest(ic=ic):
+                with self.assertRaises(InputError):
+                    converter.ics_to_scan_constraints(ics=[ic], software='qchem', xyz=xyz)
+        self.assertEqual(converter.ics_to_scan_constraints(ics=[[1, 2, 3], (2, 3)], software='qchem', xyz=xyz),
+                         'bend 1 2 3 90.00\nstre 2 3 1.2000\n')
+
+    def test_ics_to_scan_constraints_for_another_software_is_not_implemented(self):
+        """Test that the constraints of a software other than Gaussian and Q-Chem are not implemented"""
+        with self.assertRaises(NotImplementedError):
+            converter.ics_to_scan_constraints(ics=[[1, 2]], software='orca')
 
     @classmethod
     def tearDownClass(cls):
