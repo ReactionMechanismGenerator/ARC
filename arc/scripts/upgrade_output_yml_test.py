@@ -23,6 +23,7 @@ from arc.scripts.upgrade_output_yml import (COMPOSITE_STEP_ROUTES,
                                             OPT_BLOCKS,
                                             WRITER_SHAPES,
                                             OutputUpgradeError,
+                                            _add_ess_program_keys,
                                             _add_rotor_keys,
                                             _detect_writer_shape,
                                             main,
@@ -461,6 +462,8 @@ class TestUpgradeOutputYml(unittest.TestCase):
             record.pop('is_cyclic', None)
             record.pop('internal_rotors', None)
             record.pop('sp_energy_method_taken', None)
+            record.pop('ess_native_logs', None)
+            record.pop('conformer_ess_native_log', None)
             for key in ('torsions', 'rejected_torsions', 'unresolved_torsions'):
                 for torsion in (record.get('statmech') or dict()).get(key) or list():
                     torsion.pop('delocalised', None)
@@ -486,6 +489,87 @@ class TestUpgradeOutputYml(unittest.TestCase):
         expected['upgraded_from'] = '1.3'
         expected['reactions'][0]['kinetics']['reverse_rate_computed'] = None
         self.assertEqual(upgraded, expected)
+
+    @staticmethod
+    def write_pyscf_job(project_directory: str, job_name: str) -> str:
+        """Write a PySCF job's output.yml and pyscf.log under ``project_directory`` and return the output.yml path."""
+        job_dir = os.path.join(project_directory, 'calcs', 'Species', 'H2', job_name)
+        os.makedirs(job_dir)
+        output_path = os.path.join(job_dir, 'output.yml')
+        save_yaml_file(path=output_path, content={'schema_version': 2, 'adapter': 'pyscf', 'success': True,
+                                                  'pyscf_version': '2.13.1', 'log_file': 'pyscf.log',
+                                                  'sp': -3081.0})
+        with open(os.path.join(job_dir, 'pyscf.log'), 'w') as f:
+            f.write('PySCF version 2.13.1\n')
+        return output_path
+
+    def test_a_yaml_program_is_reidentified_and_the_native_logs_are_added(self):
+        """Test that an ess_software entry a 1.3 writer stated as yaml names the program its output.yml names, and
+        that ess_native_logs is read from the same logs and is null where ess_software is"""
+        project_directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        sp_path = self.write_pyscf_job(project_directory, 'sp_a1')
+        spc = ARCSpecies(label='H2', smiles='[H][H]')
+        paths = {'geo': os.path.join(ARC_TESTING_PATH, 'opt', 'iC3H7.out'), 'sp': sp_path}
+        record = {'ess_software': {'opt': 'gaussian', 'sp': 'yaml'}}
+        _add_ess_program_keys(record, spc, paths, project_directory)
+        self.assertEqual(record['ess_software'], {'opt': 'gaussian', 'sp': 'pyscf'})
+        self.assertEqual(record['ess_native_logs'],
+                         {'sp': os.path.join('calcs', 'Species', 'H2', 'sp_a1', 'pyscf.log')})
+        record = {'ess_software': {'sp': 'yaml'}}
+        _add_ess_program_keys(record, spc, {'sp': os.path.join(project_directory, 'missing.yml')}, project_directory)
+        self.assertEqual(record['ess_software'], {'sp': 'yaml'})
+        self.assertIsNone(record['ess_native_logs'])
+        record = {'ess_software': None}
+        _add_ess_program_keys(record, spc, paths, project_directory)
+        self.assertIsNone(record['ess_software'])
+        self.assertIsNone(record['ess_native_logs'])
+
+    def test_a_yaml_neb_log_is_reidentified_from_the_record(self):
+        """Test that the neb entry is read from the record's neb_log when paths names no NEB log, as the writer
+        reads a neb_log taken from the chosen TS guess"""
+        project_directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        neb_path = self.write_pyscf_job(project_directory, 'neb_a1')
+        record = {'ess_software': {'neb': 'yaml'},
+                  'neb_log': os.path.relpath(neb_path, project_directory)}
+        _add_ess_program_keys(record, ARCSpecies(label='H2', smiles='[H][H]'), dict(), project_directory)
+        self.assertEqual(record['ess_software'], {'neb': 'pyscf'})
+        self.assertEqual(record['ess_native_logs'],
+                         {'neb': os.path.join('calcs', 'Species', 'H2', 'neb_a1', 'pyscf.log')})
+
+    def test_a_yaml_conformer_and_rotor_scan_program_is_reidentified(self):
+        """Test that a conformer_ess_software entry and a rotor scan ess_software stated as yaml name the program
+        their output.yml names, that conformer_ess_native_log is read from the conformer logs, and that a conformer
+        with no log keeps a null entry"""
+        project_directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        conformer_path = self.write_pyscf_job(project_directory, 'conf_opt_0')
+        scan_path = self.write_pyscf_job(project_directory, 'scan_a1')
+        spc = ARCSpecies(label='H2', smiles='[H][H]')
+        spc.conformer_logs = [conformer_path, None]
+        record = {'ess_software': None,
+                  'conformers': ['H 0 0 0\nH 0 0 0.74', 'H 0 0 0\nH 0 0 0.75'],
+                  'conformer_ess_software': ['yaml', None],
+                  'conformer_ess_version': ['PySCF 2.13.1', None],
+                  'rotor_scans': [{'key': 'scan_rotor_0', 'ess_software': 'yaml',
+                                   'source_log': os.path.relpath(scan_path, project_directory)},
+                                  {'key': 'scan_rotor_1', 'ess_software': 'gaussian', 'source_log': None}]}
+        _add_ess_program_keys(record, spc, dict(), project_directory)
+        self.assertEqual(record['conformer_ess_software'], ['pyscf', None])
+        self.assertEqual(record['conformer_ess_version'], ['PySCF 2.13.1', None])
+        self.assertEqual(record['conformer_ess_native_log'],
+                         [os.path.join('calcs', 'Species', 'H2', 'conf_opt_0', 'pyscf.log'), None])
+        self.assertEqual([scan['ess_software'] for scan in record['rotor_scans']], ['pyscf', 'gaussian'])
+
+    def test_a_1_3_record_without_conformer_programs_gets_null_entries(self):
+        """Test that a record a 1.3 writer gave conformers but no conformer programs gets null entries in all three
+        conformer program keys"""
+        record = {'ess_software': None, 'conformers': ['H 0 0 0\nH 0 0 0.74']}
+        _add_ess_program_keys(record, ARCSpecies(label='H2', smiles='[H][H]'), dict(), tempfile.gettempdir())
+        self.assertEqual(record['conformer_ess_software'], [None])
+        self.assertEqual(record['conformer_ess_version'], [None])
+        self.assertEqual(record['conformer_ess_native_log'], [None])
 
     def test_an_unconfirmed_ts_gets_the_ts_validation_caution_the_writer_states(self):
         """Test that a kept rate whose TS has no IRC verdict gets the caution, as in the writer's document"""

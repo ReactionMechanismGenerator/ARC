@@ -19,7 +19,7 @@ import numpy as np
 import yaml
 
 from arc.checks.common import IRC_CAUSE_NOT_COMPLETED, TS_IRC_NOT_CONFIRMED_MARKER
-from arc.common import ARC_PATH, read_yaml_file
+from arc.common import ARC_PATH, read_yaml_file, save_yaml_file
 from arc.constants import E_h_kJmol, bohr_to_angstrom
 from arc.exceptions import InputError, RecipeError
 from arc.level import Level, adaptive_levels_as_list, set_recorded_irc_log_level, set_recorded_level
@@ -47,6 +47,8 @@ from arc.output import (
     _get_gaussian_dipole_moment,
     _get_gaussian_polarizability,
     _get_log_stated_isotopes,
+    _get_conformer_ess,
+    _get_ess_native_logs,
     _get_ess_software,
     _get_reversible,
     _get_sp_energy_method_taken,
@@ -73,6 +75,7 @@ from arc.output import (
     _requested_level_to_dict,
     _recorded_level_to_dict,
     _make_rel_path,
+    _observe_log_ess,
     _freq_job_level,
     _orca_input_lines,
     _orca_log_evidence,
@@ -1277,6 +1280,113 @@ class TestGetEssSoftware(unittest.TestCase):
     def test_missing_files(self):
         paths = {'sp': '/nonexistent.log', 'geo': '/also_missing.log'}
         self.assertIsNone(_get_ess_software(paths, '/dummy'))
+
+
+class TestPySCFProvenanceExport(unittest.TestCase):
+    """The ESS provenance a PySCF job's output.yml gives the export: the program, its version and its own log."""
+
+    xyz = {'symbols': ('H', 'H'), 'isotopes': (1, 1), 'coords': ((0.0, 0.0, 0.0), (0.0, 0.0, 0.74))}
+
+    def setUp(self):
+        self.project_directory = tempfile.mkdtemp(prefix='test_pyscf_provenance_')
+        self.addCleanup(shutil.rmtree, self.project_directory, ignore_errors=True)
+
+    def write_job(self, job_name: str, content: dict, native_log: bool = True) -> str:
+        """Write a PySCF job directory with ``content`` as its output.yml and, if asked, a pyscf.log; return the
+        output.yml path."""
+        job_dir = os.path.join(self.project_directory, 'calcs', 'Species', 'H2', job_name)
+        os.makedirs(job_dir)
+        path = os.path.join(job_dir, 'output.yml')
+        with open(path, 'w') as f:
+            yaml.safe_dump(content, f)
+        if native_log:
+            with open(os.path.join(job_dir, 'pyscf.log'), 'w') as f:
+                f.write('PySCF version 2.13.1\n')
+        return path
+
+    def current_output(self, **extra) -> dict:
+        """A schema 2 output.yml with the provenance fields pyscf_script writes."""
+        return {'schema_version': 2, 'adapter': 'pyscf', 'success': True, 'error': None,
+                'pyscf_version': '2.13.1', 'log_file': 'pyscf.log', 'device': 'cpu',
+                'e_tot_hartree': -1.1734967936863163, 'scf_converged': True, 'scf_cycles': 5,
+                'xc': 'b3lyp', 'basis': 'def2-svp', 'grids_level': 3, 'nlcgrids_level': None,
+                'xyz': {'symbols': ['H', 'H'], 'isotopes': [1, 1], 'coords': [[0.0, 0.0, 0.0], [0.0, 0.0, 0.74]]},
+                'sp': -3081.0154087541546, 'dipole': 0.0, **extra}
+
+    def test_a_pyscf_job_is_recorded_as_pyscf_with_its_version_and_log(self):
+        """ess_software names pyscf rather than the YAML parser, ess_versions the PySCF version, and
+        ess_native_logs the run-relative pyscf.log."""
+        opt_path = self.write_job('opt_a1', self.current_output())
+        sp_path = self.write_job('sp_a2', self.current_output())
+        paths = {'geo': opt_path, 'sp': sp_path}
+        self.assertEqual(_get_ess_software(paths, self.project_directory), {'opt': 'pyscf', 'sp': 'pyscf'})
+        self.assertEqual(_get_ess_versions(paths, self.project_directory),
+                         {'opt': 'PySCF 2.13.1', 'sp': 'PySCF 2.13.1'})
+        self.assertEqual(_get_ess_native_logs(paths, self.project_directory),
+                         {'opt': os.path.join('calcs', 'Species', 'H2', 'opt_a1', 'pyscf.log'),
+                          'sp': os.path.join('calcs', 'Species', 'H2', 'sp_a2', 'pyscf.log')})
+        self.assertEqual(_observe_log_ess(sp_path, self.project_directory), ('pyscf', 'PySCF 2.13.1'))
+
+    def test_a_gpu_job_states_the_pyscf_version_alone(self):
+        """A job that ran on the GPU states the PySCF version alone, also from a file that states a gpu4pyscf
+        version."""
+        sp_path = self.write_job('sp_a1', self.current_output(device='gpu', gpu4pyscf_version='1.7.1'))
+        self.assertEqual(_get_ess_versions({'sp': sp_path}, self.project_directory), {'sp': 'PySCF 2.13.1'})
+
+    def test_each_conformer_states_the_native_log_of_its_optimization(self):
+        """A PySCF conformer optimization names its pyscf.log, a Gaussian one and a conformer without a log none."""
+        conf_path = self.write_job('conf_opt_0', self.current_output())
+        spc = ARCSpecies(label='H2', smiles='[H][H]', xyz=self.xyz)
+        spc.conformer_logs = [conf_path, os.path.join(ARC_TESTING_PATH, 'opt', 'iC3H7.out'), None]
+        software, version, native_log = _get_conformer_ess(spc, 3, self.project_directory)
+        self.assertEqual(software, ['pyscf', 'gaussian', None])
+        self.assertEqual(version, ['PySCF 2.13.1', 'Gaussian 09, Revision D.01', None])
+        self.assertEqual(native_log, [os.path.join('calcs', 'Species', 'H2', 'conf_opt_0', 'pyscf.log'), None, None])
+
+    def test_an_output_written_before_the_provenance_fields_names_only_the_program(self):
+        """A schema 2 file from before the version and log fields still names pyscf, and states no version or log."""
+        sp_path = self.write_job('sp_a1', {'schema_version': 2, 'adapter': 'pyscf', 'success': True, 'error': None,
+                                           'sp': -3081.0154087541546}, native_log=False)
+        paths = {'sp': sp_path}
+        self.assertEqual(_get_ess_software(paths, self.project_directory), {'sp': 'pyscf'})
+        self.assertIsNone(_get_ess_versions(paths, self.project_directory))
+        self.assertIsNone(_get_ess_native_logs(paths, self.project_directory))
+
+    def test_a_missing_native_log_is_not_named(self):
+        """A log_file that is not on disk, or is not a bare file name, gives no native log."""
+        missing = self.write_job('sp_a1', self.current_output(), native_log=False)
+        escaping = self.write_job('sp_a2', self.current_output(log_file='../sp_a1/pyscf.log'))
+        self.assertIsNone(_get_ess_native_logs({'sp': missing, 'geo': escaping}, self.project_directory))
+
+    def test_a_handoff_file_naming_no_program_stays_yaml(self):
+        """An output.yml without an adapter key (ASE, TorchANI) is still identified as yaml."""
+        sp_path = self.write_job('sp_a1', {'sp': -3081.0}, native_log=False)
+        self.assertEqual(_get_ess_software({'sp': sp_path}, self.project_directory), {'sp': 'yaml'})
+
+    def test_a_native_log_of_a_program_names_none(self):
+        """A Gaussian log names no native log."""
+        paths = {'geo': os.path.join(ARC_TESTING_PATH, 'opt', 'iC3H7.out')}
+        self.assertIsNone(_get_ess_native_logs(paths, '/dummy'))
+
+    def test_the_species_record_states_the_pyscf_provenance(self):
+        """A converged species whose jobs ran in PySCF exports pyscf, its version and its logs; a species that did
+        not converge exports none of them."""
+        spc = ARCSpecies(label='H2', smiles='[H][H]', xyz=self.xyz)
+        opt_path = self.write_job('opt_a1', self.current_output())
+        sp_path = self.write_job('sp_a2', self.current_output())
+        output_dict = {'H2': {'convergence': True, 'paths': {'geo': opt_path, 'sp': sp_path, 'freq': ''},
+                              'job_types': {'opt': True, 'sp': True}}}
+        record = _spc_to_dict(spc, output_dict, self.project_directory)
+        self.assertEqual(record['ess_software'], {'opt': 'pyscf', 'sp': 'pyscf'})
+        self.assertEqual(record['ess_versions'], {'opt': 'PySCF 2.13.1', 'sp': 'PySCF 2.13.1'})
+        self.assertEqual(record['ess_native_logs'],
+                         {'opt': os.path.join('calcs', 'Species', 'H2', 'opt_a1', 'pyscf.log'),
+                          'sp': os.path.join('calcs', 'Species', 'H2', 'sp_a2', 'pyscf.log')})
+        self.assertEqual(record['sp_log'], os.path.join('calcs', 'Species', 'H2', 'sp_a2', 'output.yml'))
+        output_dict['H2']['convergence'] = False
+        record = _spc_to_dict(spc, output_dict, self.project_directory)
+        self.assertIsNone(record['ess_software'])
+        self.assertIsNone(record['ess_native_logs'])
 
 
 class TestGetFreqHessianMethod(unittest.TestCase):
@@ -8126,6 +8236,7 @@ class TestLatentExports(unittest.TestCase):
         self.assertEqual(result['conformer_ess_software'], ['gaussian', 'orca', None, None, None])
         self.assertEqual(result['conformer_ess_version'],
                          ['Gaussian 09, Revision D.01', 'ORCA 5.0.4', None, None, None])
+        self.assertEqual(result['conformer_ess_native_log'], [None] * 5)
         self.assertEqual(len(result['conformer_ess_software']), len(result['conformers']))
 
     def test_a_relative_conformer_log_resolves_against_the_project_directory(self):
@@ -8155,12 +8266,13 @@ class TestLatentExports(unittest.TestCase):
         self.assertEqual(self._species_dict(spc)['conformer_ess_software'], [None, None])
 
     def test_a_record_without_conformers_has_neither_conformer_program_key(self):
-        """Test that both keys are omitted with the conformers"""
+        """Test that the three keys are omitted with the conformers"""
         spc = TestSpcToDict._make_spc_mock(self)
         spc.conformers = []
         result = self._species_dict(spc)
         self.assertNotIn('conformer_ess_software', result)
         self.assertNotIn('conformer_ess_version', result)
+        self.assertNotIn('conformer_ess_native_log', result)
 
     def test_a_coarse_stage_states_the_isotopes_its_log_and_the_fine_log_state(self):
         """Test the coarse input and output isotopes from the coarse log, and the fine input from the fine log."""
@@ -8733,6 +8845,27 @@ class TestOrcaMethodSpelling(unittest.TestCase):
         self.assertEqual(result['neb_log'], os.path.join('calcs', 'TS_guesses', 'TS0', 'tsg4', 'input.log'))
         self.assertEqual(result['ess_software'], {'neb': 'orca'})
         self.assertTrue(result['ess_versions']['neb'].startswith('ORCA'))
+
+    def test_a_neb_log_recorded_only_on_the_guess_states_its_native_log(self):
+        """Test that ess_native_logs names the native log of a NEB log the record takes from the chosen guess when
+        that log is an in-core job's output.yml"""
+        scratch = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, scratch, True)
+        job_dir = os.path.join(scratch, 'calcs', 'TS_guesses', 'TS0', 'tsg4')
+        os.makedirs(job_dir)
+        log = os.path.join(job_dir, 'output.yml')
+        save_yaml_file(path=log, content={'schema_version': 2, 'adapter': 'pyscf', 'success': True,
+                                          'pyscf_version': '2.13.1', 'log_file': 'pyscf.log'})
+        with open(os.path.join(job_dir, 'pyscf.log'), 'w') as f:
+            f.write('PySCF version 2.13.1\n')
+        spc, output_dict = self._record('TS0', is_ts=True, neb='')
+        spc.ts_guesses = [TSGuess(index=4, method='orca_neb', success=True, xyz='C 0 0 0', log_path=log)]
+        spc.chosen_ts = 4
+        result = _spc_to_dict(spc, output_dict, scratch)
+        self.assertEqual(result['ess_software'], {'neb': 'pyscf'})
+        self.assertEqual(result['ess_versions'], {'neb': 'PySCF 2.13.1'})
+        self.assertEqual(result['ess_native_logs'],
+                         {'neb': os.path.join('calcs', 'TS_guesses', 'TS0', 'tsg4', 'pyscf.log')})
 
     def test_a_ts_without_a_neb_log_states_no_neb_program(self):
         """Test that a guess of another method adds no neb entry"""

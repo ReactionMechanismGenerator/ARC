@@ -13,11 +13,12 @@ import shutil
 import tempfile
 import time
 import unittest
+import unittest.mock
 
 import arc.parser.parser as parser
 from ase.data import atomic_masses, atomic_numbers
 
-from arc.common import ARC_TESTING_PATH, almost_equal_coords, get_element_mass, read_yaml_file
+from arc.common import ARC_TESTING_PATH, almost_equal_coords, get_element_mass, read_yaml_file, save_yaml_file
 from arc.constants import E_h_kJmol
 from arc.parser.adapters.gaussian import GaussianParser, parse_ic_info, parse_ic_values
 from arc.parser.adapters.molpro import MolproParser
@@ -2721,6 +2722,61 @@ H      -1.69381305    0.40788834    0.90078104"""
                     '\n'
                     ' Variable memory set to 100.0 MB\n')
         self.assertIsNone(parser.parse_ess_version(path))
+
+    def test_determine_ess_software(self):
+        """Test that a program's own log gives its ESS and an in-core handoff file the program it names."""
+        self.assertEqual(parser.determine_ess_software(os.path.join(ARC_TESTING_PATH, 'opt', 'iC3H7.out')),
+                         'gaussian')
+        self.assertEqual(parser.determine_ess_software(os.path.join(ARC_TESTING_PATH, 'orca_example_opt.log')),
+                         'orca')
+        scratch_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, scratch_dir, ignore_errors=True)
+        named_path = os.path.join(scratch_dir, 'named.yml')
+        save_yaml_file(path=named_path, content={'adapter': 'PySCF', 'sp': -3081.0})
+        self.assertEqual(parser.determine_ess_software(named_path), 'pyscf')
+        unnamed_path = os.path.join(scratch_dir, 'unnamed.yml')
+        save_yaml_file(path=unnamed_path, content={'sp': -3081.0})
+        self.assertEqual(parser.determine_ess_software(unnamed_path), 'yaml')
+        unknown_path = os.path.join(scratch_dir, 'unknown.out')
+        with open(unknown_path, 'w') as f:
+            f.write('no program banner\n')
+        self.assertIsNone(parser.determine_ess_software(unknown_path))
+
+    def test_determine_ess_software_falls_back_where_determine_ess_did(self):
+        """Test that a missing handoff file is yaml without being opened, and that one holding malformed YAML or a
+        list is yaml with a logged warning."""
+        scratch_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, scratch_dir, ignore_errors=True)
+        with unittest.mock.patch('arc.parser.parser.ess_factory') as factory:
+            self.assertEqual(parser.determine_ess_software(os.path.join(scratch_dir, 'missing.yml')), 'yaml')
+        factory.assert_not_called()
+        malformed_path = os.path.join(scratch_dir, 'malformed.yml')
+        with open(malformed_path, 'w') as f:
+            f.write('adapter: [pyscf\nsp: -3081.0\n')
+        with self.assertLogs('arc', level='WARNING') as logs:
+            self.assertEqual(parser.determine_ess_software(malformed_path), 'yaml')
+        self.assertIn(malformed_path, logs.output[0])
+        list_path = os.path.join(scratch_dir, 'list.yml')
+        save_yaml_file(path=list_path, content=['pyscf', -3081.0])
+        with self.assertLogs('arc', level='WARNING') as logs:
+            self.assertEqual(parser.determine_ess_software(list_path), 'yaml')
+        self.assertIn('mapping', logs.output[0])
+        with self.assertLogs('arc', level='WARNING'):
+            self.assertIsNone(parser.parse_ess_version(list_path))
+
+    def test_parse_native_log(self):
+        """Test that only a handoff file naming an existing log beside it gives a native log."""
+        self.assertIsNone(parser.parse_native_log(os.path.join(ARC_TESTING_PATH, 'opt', 'iC3H7.out')))
+        scratch_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, scratch_dir, ignore_errors=True)
+        path = os.path.join(scratch_dir, 'output.yml')
+        save_yaml_file(path=path, content={'adapter': 'pyscf', 'log_file': 'pyscf.log'})
+        self.assertIsNone(parser.parse_native_log(path))
+        with open(os.path.join(scratch_dir, 'pyscf.log'), 'w') as f:
+            f.write('PySCF version 2.13.1\n')
+        self.assertEqual(parser.parse_native_log(path), os.path.join(scratch_dir, 'pyscf.log'))
+        save_yaml_file(path=path, content={'adapter': 'pyscf', 'log_file': os.path.join(scratch_dir, 'pyscf.log')})
+        self.assertIsNone(parser.parse_native_log(path))
 
     def test_yaml_parser(self):
         """Test the YAMLParser adapter for all its parse methods."""

@@ -825,6 +825,31 @@
       },
       "additionalProperties": false
     },
+    "ess_native_logs": {
+      "description": "The program's own log of each log that is the output.yml an in-core job handed its results over in, keyed by the same job types as 'ess_software' and read from the same files. Each value is the run-relative path of that log, which the output.yml names next to itself (e.g. the pyscf.log of a PySCF job, whose 'ess_software' entry is 'pyscf'). A job type is absent when its log is the program's own log, names no native log, or names one that is missing or lies outside the project directory. 'irc' is present only when every IRC log of the record names the same native log. 'neb' is read from the record's neb_log, including a neb_log taken from the chosen TS guess, as for 'ess_software'.",
+      "type": "object",
+      "properties": {
+        "opt": {
+          "type": "string"
+        },
+        "freq": {
+          "type": "string"
+        },
+        "sp": {
+          "type": "string"
+        },
+        "composite": {
+          "type": "string"
+        },
+        "neb": {
+          "type": "string"
+        },
+        "irc": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
     "constraint": {
       "description": "One held-fixed coordinate parsed from an ESS input deck or log. index_base is the source convention: 1 for Gaussian, 0 for Orca. target_value is reported exactly as the source deck states it and is never converted; target_value_units names the unit it is in.",
       "type": "object",
@@ -2387,6 +2412,7 @@
         "sp_final_settings",
         "ess_versions",
         "ess_software",
+        "ess_native_logs",
         "ess_input_options",
         "levels",
         "conformer_levels",
@@ -2928,6 +2954,16 @@
             }
           ]
         },
+        "ess_native_logs": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/ess_native_logs"
+            }
+          ]
+        },
         "ess_input_options": {
           "description": "The options each job wrote into its ESS input deck, keyed like 'levels' without 'irc': the job that wrote opt_log ('opt'), freq_log ('freq'), sp_log ('sp') and the composite job's log ('composite'). The options of a TS's IRC jobs are stated per log in irc_log_input_options. Captured from the input deck as ARC rendered it when the job wrote it, never rebuilt from a level or from the job's args, so it includes the options ARC added by default and a troubleshooting job's remedies. The text is in the program's own syntax: for Gaussian the route section on one line, then every input section after the molecule specification (ModRedundant lines, a gen or genecp basis set and its ECP, scrf=read parameters, ...), each preceded by an empty line; for ORCA the '!' keyword lines, '$' lines and '%' blocks one per line, without the coordinate input; for Q-Chem every section but $molecule; for Molpro every command but the title, geometry block and end line; for CFour the *CFOUR(...) keyword list and what follows; for TeraChem every directive but comments, 'end' and the file directives; for xTB the command-line arguments after the geometry file, then the detailed input. Memory and parallelism settings are left out for every program (Gaussian Link 0 lines, ORCA %maxcore, %pal and PALn, Q-Chem MEM_TOTAL, MEM_STATIC, CC_MEMORY, THREADS and NTHREADS, Molpro memory, CFour MEMORY_SIZE and MEM_UNIT, TeraChem gpumem and gpus, xTB --parallel and -P). Lines are stripped and blank lines dropped, except the empty line between Gaussian sections. Every key is always present; a value is null where no such job ran, where the job wrote no input deck or its adapter records no options (Psi4, PySCF, ASE, TorchANI, OpenBabel, the mock adapter, an xTB TS optimization, a job array), and where the options were not recorded (an older run, or a job restored from a restart file written before they were recorded). When sp_energy_hartree is read from the optimization log, 'sp' repeats 'opt', and from the composite log, 'composite'. A freq_log that is the composite log states the composite job's options.",
           "type": "object",
@@ -3045,7 +3081,7 @@
           }
         },
         "conformer_ess_software": {
-          "description": "Index-aligned with conformers: the ESS that ran the conformer optimization that produced each conformer geometry, identified from that optimization log as for ess_software. A conformer single point does not change it: the single point's geometry, which the scheduler may write into conformers, is not what this names. An entry is null for a conformer whose geometry came from no ESS optimization (a force-field geometry, a conformer whose optimization failed, or a user-supplied one), whose log was not recorded (a restart written before this key existed), or whose log is missing or states no program. Emitted and omitted together with 'conformers' and conformer_ess_version.",
+          "description": "Index-aligned with conformers: the ESS that ran the conformer optimization that produced each conformer geometry, identified from that optimization log as for ess_software. A conformer single point does not change it: the single point's geometry, which the scheduler may write into conformers, is not what this names. An entry is null for a conformer whose geometry came from no ESS optimization (a force-field geometry, a conformer whose optimization failed, or a user-supplied one), whose log was not recorded (a restart written before this key existed), or whose log is missing or states no program. Emitted and omitted together with 'conformers', conformer_ess_version and conformer_ess_native_log.",
           "type": "array",
           "items": {
             "type": [
@@ -3055,7 +3091,17 @@
           }
         },
         "conformer_ess_version": {
-          "description": "Index-aligned with conformers: the full version banner the program printed in the conformer optimization log named by the matching conformer_ess_software entry, as for ess_versions. An entry is null whenever that entry is null, and when the log states no banner. Emitted and omitted together with 'conformers' and conformer_ess_software.",
+          "description": "Index-aligned with conformers: the full version banner the program printed in the conformer optimization log named by the matching conformer_ess_software entry, as for ess_versions. An entry is null whenever that entry is null, and when the log states no banner. Emitted and omitted together with 'conformers', conformer_ess_software and conformer_ess_native_log.",
+          "type": "array",
+          "items": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "conformer_ess_native_log": {
+          "description": "Index-aligned with conformers: the run-relative path of the program's own log that the conformer optimization log named by the matching conformer_ess_software entry names beside itself, as for ess_native_logs (e.g. the pyscf.log of a PySCF conformer optimization). An entry is null whenever that entry is null, and when the log is the program's own log, names no native log, or names one that is missing or lies outside the project directory. Emitted and omitted together with 'conformers', conformer_ess_software and conformer_ess_version.",
           "type": "array",
           "items": {
             "type": [
@@ -3073,7 +3119,8 @@
           "conformer_energies",
           "conformers_isotopes",
           "conformer_ess_software",
-          "conformer_ess_version"
+          "conformer_ess_version",
+          "conformer_ess_native_log"
         ],
         "conformer_energies": [
           "conformers"
@@ -3083,11 +3130,18 @@
         ],
         "conformer_ess_software": [
           "conformers",
-          "conformer_ess_version"
+          "conformer_ess_version",
+          "conformer_ess_native_log"
         ],
         "conformer_ess_version": [
           "conformers",
-          "conformer_ess_software"
+          "conformer_ess_software",
+          "conformer_ess_native_log"
+        ],
+        "conformer_ess_native_log": [
+          "conformers",
+          "conformer_ess_software",
+          "conformer_ess_version"
         ]
       },
       "allOf": [

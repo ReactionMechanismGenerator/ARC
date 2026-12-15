@@ -48,11 +48,12 @@ from arc.parser.adapters.gaussian import parse_gaussian_constraints
 from arc.parser.adapters.molpro import MolproParser
 from arc.parser.adapters.orca import parse_orca_constraints
 from arc.parser.parser import (
-    determine_ess,
+    determine_ess_software,
     parse_1d_scan_energies,
     parse_dipole_moment,
     parse_e_elect,
     parse_ess_version,
+    parse_native_log,
     parse_opt_steps,
     parse_s_squared,
     parse_t1,
@@ -1004,14 +1005,18 @@ def _conformer_input_options_to_fields(spc, n_conformers: int) -> tuple[list | N
     return geometry_options, energy_options
 
 
-def _get_conformer_ess(spc, n_conformers: int, project_directory: str) -> tuple[list[str | None], list[str | None]]:
+def _get_conformer_ess(spc,
+                       n_conformers: int,
+                       project_directory: str,
+                       ) -> tuple[list[str | None], list[str | None], list[str | None]]:
     """
-    Build ``conformer_ess_software`` and ``conformer_ess_version``: the program, and the version banner, stated by the
-    optimization log each exported conformer geometry was parsed from (``conformer_logs``).
+    Build ``conformer_ess_software``, ``conformer_ess_version`` and ``conformer_ess_native_log``: the program, the
+    version banner, and the program's own log (``_get_native_log``), stated by the optimization log each exported
+    conformer geometry was parsed from (``conformer_logs``).
 
     An entry is ``None`` for a conformer with no recorded log (a force-field geometry, a user-supplied one, an older
-    restart), for a log that is missing or states no program, and, for the version, wherever the program is ``None``
-    or the log states no banner.
+    restart), for a log that is missing or states no program, and, for the version and the native log, wherever the
+    program is ``None``, the log states no banner, or it names no native log.
 
     Args:
         spc: The species (an ``ARCSpecies`` or anything with the same conformer attributes).
@@ -1019,24 +1024,28 @@ def _get_conformer_ess(spc, n_conformers: int, project_directory: str) -> tuple[
         project_directory (str): The directory relative log paths resolve against.
 
     Returns:
-        tuple: ``(conformer_ess_software, conformer_ess_version)``, each with ``n_conformers`` entries.
+        tuple: ``(conformer_ess_software, conformer_ess_version, conformer_ess_native_log)``, each with
+        ``n_conformers`` entries.
     """
     logs = getattr(spc, 'conformer_logs', None)
     logs = list(logs) if isinstance(logs, (list, tuple)) else list()
     logs = (logs + [None] * n_conformers)[:n_conformers]
-    observed: dict[str, tuple[str | None, str | None]] = dict()
-    software, version = list(), list()
+    observed: dict[str, tuple[str | None, str | None, str | None]] = dict()
+    software, version, native_log = list(), list(), list()
     for log_path in logs:
         if not isinstance(log_path, str) or not log_path:
             software.append(None)
             version.append(None)
+            native_log.append(None)
             continue
         if log_path not in observed:
-            observed[log_path] = _observe_log_ess(log_path, project_directory)
-        program, banner = observed[log_path]
+            observed[log_path] = _observe_log_ess(log_path, project_directory) \
+                + (_get_native_log(log_path, project_directory),)
+        program, banner, native = observed[log_path]
         software.append(program)
         version.append(banner if program is not None else None)
-    return software, version
+        native_log.append(native if program is not None else None)
+    return software, version, native_log
 
 
 def _get_conformers_isotopes(spc, conformers: list, project_directory: str) -> list[list[int] | None]:
@@ -2498,7 +2507,9 @@ def _get_ess_software(paths: dict, project_directory: str) -> dict[str, str] | N
 
     The key set is a superset of ``_get_ess_versions``' key set: a log whose ESS is
     identified but whose version banner cannot be parsed appears here and not there, while
-    a parsed version always implies an identified ESS. Caches identifications to avoid
+    a parsed version always implies an identified ESS. The program is that of
+    ``determine_ess_software``, so the ``output.yml`` an in-core job hands its results over in
+    gives the program it names (``'pyscf'``) rather than ``'yaml'``. Caches identifications to avoid
     re-reading shared log files. Returns ``None`` if no ESS could be identified.
     """
     observed: dict[str, list[str]] = {}
@@ -2506,7 +2517,7 @@ def _get_ess_software(paths: dict, project_directory: str) -> dict[str, str] | N
     for label, log_path in _iter_ess_logs(paths, project_directory):
         if log_path not in identified_cache:
             try:
-                ess_name = determine_ess(log_file_path=log_path, raise_error=False)
+                ess_name = determine_ess_software(log_file_path=log_path)
             except Exception:
                 logger.debug(f"Failed to identify the ESS of log file '{log_path}'", exc_info=True)
                 continue
@@ -2517,13 +2528,50 @@ def _get_ess_software(paths: dict, project_directory: str) -> dict[str, str] | N
     return _collapse_ess_observations(observed, paths) or None
 
 
-def _identify_log_ess(log_path: str | None, project_directory: str) -> str | None:
-    """The ESS name a single log states, ``None`` where the log is missing or states none. Never raises."""
+def _get_ess_native_logs(paths: dict, project_directory: str) -> dict[str, str] | None:
+    """
+    The program's own log of each available log file that is an in-core job's ``output.yml``
+    (sp, opt, freq, composite, neb, irc), such as the ``pyscf.log`` of a PySCF job.
+
+    Keyed by the same job types as ``_get_ess_software``, each value the run-relative path of a
+    log that exists inside the project directory (``parse_native_log``). A program's own log names
+    none and contributes no key. The ``'irc'`` entry is present only when every IRC log names
+    the same native log. Returns ``None`` if no log names one.
+    """
+    observed: dict[str, list[str]] = {}
+    native_cache: dict[str, str | None] = {}
+    for label, log_path in _iter_ess_logs(paths, project_directory):
+        if log_path not in native_cache:
+            native_cache[log_path] = _get_native_log(log_path, project_directory)
+        if native_cache[log_path] is not None:
+            observed.setdefault(label, list()).append(native_cache[log_path])
+    return _collapse_ess_observations(observed, paths) or None
+
+
+def _get_native_log(log_path: str | None, project_directory: str) -> str | None:
+    """
+    The run-relative path of the program's own log a single log names (``parse_native_log``), such as the
+    ``pyscf.log`` beside a PySCF job's ``output.yml``. ``None`` where the log is missing, names none, or names one
+    that is missing or lies outside ``project_directory``. Never raises.
+    """
     abs_path = _abs_existing_path(log_path, project_directory)
     if abs_path is None:
         return None
     try:
-        return determine_ess(log_file_path=abs_path, raise_error=False) or None
+        return _make_rel_path(parse_native_log(abs_path), project_directory)
+    except Exception:
+        logger.debug(f"Failed to parse a native log from log file '{abs_path}'", exc_info=True)
+        return None
+
+
+def _identify_log_ess(log_path: str | None, project_directory: str) -> str | None:
+    """The program a single log states (``determine_ess_software``), ``None`` where the log is missing or states
+    none. Never raises."""
+    abs_path = _abs_existing_path(log_path, project_directory)
+    if abs_path is None:
+        return None
+    try:
+        return determine_ess_software(log_file_path=abs_path) or None
     except Exception:
         logger.debug(f"Failed to identify the ESS of log file '{abs_path}'", exc_info=True)
         return None
@@ -3038,7 +3086,7 @@ def _spc_to_dict(spc, output_dict: dict, project_directory: str,
         raw_energies = getattr(spc, 'conformer_energies', None) or []
         d['conformer_energies'] = list(raw_energies)
         d['conformers_isotopes'] = _get_conformers_isotopes(spc, raw_conformers, project_directory)
-        d['conformer_ess_software'], d['conformer_ess_version'] = \
+        d['conformer_ess_software'], d['conformer_ess_version'], d['conformer_ess_native_log'] = \
             _get_conformer_ess(spc, len(raw_conformers), project_directory)
     d['conformer_levels'], d['conformer_energy_kind'], d['conformer_energy_level'], d['conformer_force_field'] = \
         _conformer_provenance_to_fields(spc, len(raw_conformers), d.get('conformer_ess_software'))
@@ -3246,6 +3294,7 @@ def _spc_to_dict(spc, output_dict: dict, project_directory: str,
     d['ess_versions'] = _get_ess_versions(paths, project_directory) if converged else None
     d['ess_software'] = _get_ess_software(paths, project_directory) if converged else None
     d['ess_input_options'] = _species_input_options_to_dict(entry)
+    d['ess_native_logs'] = _get_ess_native_logs(paths, project_directory) if converged else None
     d['levels'] = _species_levels_to_dict(entry, spc.is_ts)
     for job_key, job_level in d['levels'].items():
         d['levels'][job_key] = _level_as_written_for(job_level, (d['ess_software'] or dict()).get(job_key))
@@ -3317,10 +3366,13 @@ def _spc_to_dict(spc, output_dict: dict, project_directory: str,
             neb_only = {'neb': d['neb_log']}
             neb_versions = _get_ess_versions(neb_only, project_directory)
             neb_software = _get_ess_software(neb_only, project_directory)
+            neb_native_logs = _get_ess_native_logs(neb_only, project_directory)
             if neb_versions:
                 d['ess_versions'] = {**(d['ess_versions'] or dict()), **neb_versions}
             if neb_software:
                 d['ess_software'] = {**(d['ess_software'] or dict()), **neb_software}
+            if neb_native_logs:
+                d['ess_native_logs'] = {**(d['ess_native_logs'] or dict()), **neb_native_logs}
 
         irc_paths = list(paths.get('irc') or [])
         d['irc_logs'] = [_make_rel_path(path, project_directory) for path in irc_paths]

@@ -354,6 +354,31 @@ class ESSAdapter(ABC):
         """
         return None
 
+    def parse_ess_software(self) -> str | None:
+        """
+        Parse the name of the program whose results the file holds, where the file names it.
+
+        A program's own log names no program here, since ``determine_ess`` identifies it. A file
+        ARC wrote to hand an in-core program's results over, such as the ``output.yml`` of a
+        PySCF job, names that program.
+
+        Returns: str | None
+            ARC's lowercase name of the program, e.g. ``'pyscf'``, or ``None``.
+        """
+        return None
+
+    def parse_native_log(self) -> str | None:
+        """
+        Parse the path of the program's own log that the file names, where it names one.
+
+        A program's own log names none. A file ARC wrote to hand an in-core program's results
+        over may name the log that program wrote next to it, such as ``pyscf.log``.
+
+        Returns: str | None
+            The absolute path of that log when it exists, or ``None``.
+        """
+        return None
+
     def check_logfile_exists(self,
                              counter: int = 5,
                              sleep_time: int = 5,

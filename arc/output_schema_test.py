@@ -1192,8 +1192,9 @@ class TestIonsValidate(SchemaAssertionMixin, unittest.TestCase):
 
 class TestSchema14AddsOnlyTheRingAndRotorKeys(unittest.TestCase):
     """A fixed run's 1.4 document is the document the writer wrote for it before ``is_cyclic``, ``internal_rotors``,
-    ``delocalised`` and ``sp_energy_method_taken`` existed, plus ``is_cyclic`` on species records,
-    ``internal_rotors`` and ``sp_energy_method_taken`` on species and TS records, ``delocalised`` on each statmech
+    ``delocalised``, ``sp_energy_method_taken``, ``ess_native_logs`` and ``conformer_ess_native_log`` existed, plus
+    ``is_cyclic`` on species records, ``internal_rotors``, ``sp_energy_method_taken`` and ``ess_native_logs`` on
+    species and TS records, ``conformer_ess_native_log`` on those with conformers, ``delocalised`` on each statmech
     rotor, a null ``upgraded_from`` and the new ``schema_version``.
 
     The earlier documents were written from the same fixtures. The run-time header values (``arc_git_commit``,
@@ -1242,8 +1243,10 @@ class TestSchema14AddsOnlyTheRingAndRotorKeys(unittest.TestCase):
         self.assertIsNone(document.pop('upgraded_from'))
         added = list()
         for record in document['species'] + document['transition_states']:
-            keys = ('internal_rotors', 'sp_energy_method_taken') if record['is_ts'] \
-                else ('is_cyclic', 'internal_rotors', 'sp_energy_method_taken')
+            keys = ('internal_rotors', 'sp_energy_method_taken', 'ess_native_logs') if record['is_ts'] \
+                else ('is_cyclic', 'internal_rotors', 'sp_energy_method_taken', 'ess_native_logs')
+            if 'conformers' in record:
+                keys += ('conformer_ess_native_log',)
             stripped = {key: record.pop(key) for key in keys}
             statmech = record.get('statmech') or dict()
             stripped['delocalised_marks'] = [entry.pop('delocalised')
@@ -1270,14 +1273,15 @@ class TestSchema14AddsOnlyTheRingAndRotorKeys(unittest.TestCase):
                                 'failed': None, 'not_run': None}
         self.assertEqual(added, [
             {'is_cyclic': False, 'internal_rotors': no_rotor, 'sp_energy_method_taken': None,
-             'delocalised_marks': []},
+             'ess_native_logs': None, 'conformer_ess_native_log': [None], 'delocalised_marks': []},
             {'is_cyclic': False, 'internal_rotors': one_unrecorded_rotor, 'sp_energy_method_taken': None,
-             'delocalised_marks': []},
+             'ess_native_logs': None, 'conformer_ess_native_log': [None], 'delocalised_marks': []},
             {'is_cyclic': False, 'internal_rotors': no_rotor, 'sp_energy_method_taken': None,
-             'delocalised_marks': []},
+             'ess_native_logs': None, 'conformer_ess_native_log': [None], 'delocalised_marks': []},
             {'is_cyclic': False, 'internal_rotors': one_unrecorded_rotor, 'sp_energy_method_taken': None,
+             'ess_native_logs': None, 'conformer_ess_native_log': [None], 'delocalised_marks': []},
+            {'internal_rotors': not_searched, 'sp_energy_method_taken': None, 'ess_native_logs': None,
              'delocalised_marks': []},
-            {'internal_rotors': not_searched, 'sp_energy_method_taken': None, 'delocalised_marks': []},
         ])
 
     def test_the_rotor_reporting_fixture_differs_only_by_the_new_keys(self):
@@ -1298,15 +1302,15 @@ class TestSchema14AddsOnlyTheRingAndRotorKeys(unittest.TestCase):
              'internal_rotors': {'searched': True, 'identified': 3, 'delocalised': 0, 'succeeded': 1, 'failed': 1,
                                  'not_run': 1},
              'sp_energy_method_taken': None,
-             'delocalised_marks': [False, False, False]},
+             'ess_native_logs': None, 'delocalised_marks': [False, False, False]},
             {'is_cyclic': False, 'internal_rotors': unrecorded, 'sp_energy_method_taken': None,
-             'delocalised_marks': []},
+             'ess_native_logs': None, 'delocalised_marks': []},
             {'is_cyclic': False, 'internal_rotors': unrecorded, 'sp_energy_method_taken': None,
-             'delocalised_marks': []},
+             'ess_native_logs': None, 'delocalised_marks': []},
             {'internal_rotors': {'searched': False, 'identified': None, 'delocalised': None, 'succeeded': None,
                                  'failed': None, 'not_run': None},
              'sp_energy_method_taken': None,
-             'delocalised_marks': [None]},
+             'ess_native_logs': None, 'delocalised_marks': [None]},
         ])
 
 
@@ -1959,11 +1963,11 @@ class TestSchemaRejectsInvalidDocuments(SchemaAssertionMixin, unittest.TestCase)
         self.assert_invalid(document, 'nmd_forced')
 
     def test_the_conformer_program_lists_are_emitted_with_the_conformers(self):
-        """The two lists are emitted and omitted with conformers, hold strings or null, and need each other"""
+        """The three lists are emitted and omitted with conformers, hold strings or null, and need each other"""
         self.assertIn('conformers', self.species)
-        self.assertEqual(len(self.species['conformer_ess_software']), len(self.species['conformers']))
-        self.assertEqual(len(self.species['conformer_ess_version']), len(self.species['conformers']))
-        for key in ('conformer_ess_software', 'conformer_ess_version'):
+        for key in ('conformer_ess_software', 'conformer_ess_version', 'conformer_ess_native_log'):
+            self.assertEqual(len(self.species[key]), len(self.species['conformers']))
+        for key in ('conformer_ess_software', 'conformer_ess_version', 'conformer_ess_native_log'):
             with self.subTest(key=key):
                 document = copy.deepcopy(self.document)
                 del document['species'][0][key]
@@ -1974,6 +1978,11 @@ class TestSchemaRejectsInvalidDocuments(SchemaAssertionMixin, unittest.TestCase)
         document = copy.deepcopy(self.document)
         document['species'][0]['conformer_ess_software'] = ['gaussian'] + [None] * (len(self.species['conformers']) - 1)
         document['species'][0]['conformer_ess_version'] = ['Gaussian 16, Revision C.01'] \
+            + [None] * (len(self.species['conformers']) - 1)
+        self.assert_valid(document)
+        document['species'][0]['conformer_ess_software'][0] = 'pyscf'
+        document['species'][0]['conformer_ess_version'][0] = 'PySCF 2.13.1'
+        document['species'][0]['conformer_ess_native_log'] = ['calcs/Species/H2/conf_opt_0/pyscf.log'] \
             + [None] * (len(self.species['conformers']) - 1)
         self.assert_valid(document)
         document = copy.deepcopy(self.document)
@@ -2077,6 +2086,21 @@ class TestSchemaRejectsInvalidDocuments(SchemaAssertionMixin, unittest.TestCase)
         self.assert_invalid(document, 'scan')
         document['species'][0]['ess_software'] = {'irc': 'gaussian', 'composite': 'gaussian'}
         self.assert_valid(document)
+
+    def test_ess_native_logs_is_required_nullable_and_closed(self):
+        """ess_native_logs maps the job types of ess_software to run-relative paths, and takes no other key"""
+        document = copy.deepcopy(self.valid_document)
+        del document['species'][0]['ess_native_logs']
+        self.assert_invalid(document, 'ess_native_logs')
+        document['species'][0]['ess_native_logs'] = None
+        self.assert_valid(document)
+        document['species'][0]['ess_native_logs'] = {'opt': 'calcs/Species/H2/opt_a1/pyscf.log',
+                                                      'sp': 'calcs/Species/H2/sp_a2/pyscf.log'}
+        self.assert_valid(document)
+        document['species'][0]['ess_native_logs'] = {'scan': 'calcs/Species/H2/scan_a3/pyscf.log'}
+        self.assert_invalid(document, 'scan')
+        document['species'][0]['ess_native_logs'] = {'sp': None}
+        self.assert_invalid(document, 'sp')
 
     def test_an_unknown_constraint_unit_is_rejected(self):
         """``target_value_units`` is a closed vocabulary, not free text."""
@@ -2577,6 +2601,7 @@ class TestSchemaRejectsInvalidDocuments(SchemaAssertionMixin, unittest.TestCase)
         del self.species['conformers_isotopes']
         del self.species['conformer_ess_software']
         del self.species['conformer_ess_version']
+        del self.species['conformer_ess_native_log']
         self.assert_invalid(self.document, 'conformer_levels')
         self.species['conformer_levels'] = None
         self.assert_invalid(self.document, 'conformer_energy_kind')

@@ -39,6 +39,9 @@ from arc.molecule.molecule import Molecule
 from arc.output import (_adaptive_levels_as_written,
                         _conformer_input_options_to_fields,
                         _conformer_provenance_to_fields,
+                        _get_conformer_ess,
+                        _get_ess_native_logs,
+                        _get_ess_software,
                         _get_internal_rotors,
                         _get_irc_log_input_options,
                         _get_is_cyclic,
@@ -164,7 +167,10 @@ def upgrade_document(document: dict,
     ``reverse_rate_computed``), and value sources and TS adapter failures ``restart.yml`` does not record, are
     ``null``.
     A reaction that holds a rate gets the ``ts_validation_caution`` the current writer states for its TS, which no 1.3
-    writer stated.
+    writer stated. An entry of ``ess_software``, ``conformer_ess_software`` or a rotor scan's ``ess_software`` that a
+    1.3 writer stated as ``yaml``, ARC's parser name for the ``output.yml`` an in-core job hands its results over in,
+    is re-identified from that log as the program it names (``pyscf``), and ``ess_native_logs`` and
+    ``conformer_ess_native_log`` are read from the same logs.
 
     Args:
         document (dict): The 1.3 ``output.yml`` content. It is changed in place.
@@ -470,10 +476,8 @@ def _add_common_keys(record: dict,
         _respell_record_levels(record, spc)
     for key in LOG_ONLY_SPECIES_KEYS:
         record.setdefault(key, None)
+    _add_ess_program_keys(record, spc, entry.get('paths') or dict(), project_directory)
     record.setdefault('ess_input_options', _species_input_options_to_dict(entry))
-    if 'conformers' in record:
-        record.setdefault('conformer_ess_software', [None] * len(record['conformers']))
-        record.setdefault('conformer_ess_version', [None] * len(record['conformers']))
     conformer_input_options, conformer_energy_input_options = \
         _conformer_input_options_to_fields(spc, len(record.get('conformers') or list()))
     record.setdefault('conformer_input_options', conformer_input_options)
@@ -486,6 +490,46 @@ def _add_common_keys(record: dict,
         if 'unresolved_torsions' not in statmech:
             statmech['unresolved_torsions'] = _get_unresolved_torsions(spc, project_directory,
                                                                        multiple_bonds=multiple_bonds)
+
+
+def _add_ess_program_keys(record: dict, spc: ARCSpecies, paths: dict, project_directory: str) -> None:
+    """
+    Re-identify from its log every entry a 1.3 writer stated as ``yaml``, keeping ``yaml`` where the log is missing
+    or names no program: an ``ess_software`` entry from the log ``paths`` names for its job type (and, for ``neb``,
+    the record's ``neb_log``, as the writer reads it), a ``conformer_ess_software`` entry from the conformer's
+    optimization log in ``spc.conformer_logs``, and a rotor scan's ``ess_software`` from its ``source_log``.
+
+    Add ``ess_native_logs`` from the same logs, ``null`` where ``ess_software`` is ``null`` as the writer gates both
+    on convergence. For a record with conformers, add ``conformer_ess_software`` and ``conformer_ess_version`` with
+    null entries where a 1.3 writer did not state them, and ``conformer_ess_native_log``, whose entry is null
+    wherever the matching ``conformer_ess_software`` entry is.
+    """
+    paths = dict(paths)
+    if record.get('neb_log') and not paths.get('neb'):
+        paths['neb'] = record['neb_log']
+    software = record.get('ess_software')
+    if isinstance(software, dict):
+        if 'yaml' in software.values():
+            observed = _get_ess_software(paths, project_directory) or dict()
+            record['ess_software'] = {key: (observed.get(key) or value) if value == 'yaml' else value
+                                      for key, value in software.items()}
+        record.setdefault('ess_native_logs', _get_ess_native_logs(paths, project_directory))
+    else:
+        record.setdefault('ess_native_logs', None)
+    if 'conformers' in record:
+        n_conformers = len(record['conformers'])
+        record.setdefault('conformer_ess_software', [None] * n_conformers)
+        record.setdefault('conformer_ess_version', [None] * n_conformers)
+        observed_software, _, observed_native_logs = _get_conformer_ess(spc, n_conformers, project_directory)
+        record['conformer_ess_software'] = [(observed or stated) if stated == 'yaml' else stated
+                                            for stated, observed in zip(record['conformer_ess_software'],
+                                                                        observed_software)]
+        record.setdefault('conformer_ess_native_log',
+                          [native_log if program is not None else None
+                           for program, native_log in zip(record['conformer_ess_software'], observed_native_logs)])
+    for scan in record.get('rotor_scans') or list():
+        if isinstance(scan, dict) and scan.get('ess_software') == 'yaml':
+            scan['ess_software'] = _identify_log_ess(scan.get('source_log'), project_directory) or 'yaml'
 
 
 def _add_rotor_keys(record: dict,
