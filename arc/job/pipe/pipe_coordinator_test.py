@@ -14,6 +14,7 @@ import time
 import unittest
 from unittest.mock import MagicMock, PropertyMock, patch
 
+from arc.common import ARC_TESTING_PATH
 from arc.job.pipe.pipe_coordinator import SUBMIT_FALLBACK_DELAY, PipeCoordinator
 from arc.job.pipe.pipe_run import PipeRun, get_task_attempt_dir
 from arc.job.pipe.pipe_state import (
@@ -694,6 +695,50 @@ class TestFinalizeSpeciesLeafTask(unittest.TestCase):
         _complete_task(pipe.pipe_root, 't_no_out')
         self.coord.ingest_pipe_results(pipe)
         self.sched.post_sp_actions.assert_not_called()
+
+
+class TestFinalizeQChemLeafTask(unittest.TestCase):
+    """
+    Tests that piped Q-Chem species_sp / species_freq tasks reach the Scheduler's post-job checks, with the
+    convergence check of the pipe run itself, which judges the output of Q-Chem by the job type of the task.
+    """
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix='pipe_coord_finalize_qchem_')
+        self.sched = _make_mock_sched(self.tmpdir, ess_settings={'qchem': ['local']})
+        self.coord = PipeCoordinator(self.sched)
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+
+    def _stage_completed(self, task_id, task_family, output_file):
+        """Stage a single-task Q-Chem pipe run, complete it, and name the real output as its canonical output."""
+        task = _make_spec(task_id, task_family=task_family, engine='qchem')
+        pipe = self.coord.submit_pipe_run(f'run_{task_id}', [task])
+        _complete_task(pipe.pipe_root, task_id)
+        attempt_dir = get_task_attempt_dir(pipe.pipe_root, task_id, 0)
+        os.makedirs(attempt_dir, exist_ok=True)
+        with open(os.path.join(attempt_dir, 'result.json'), 'w') as f:
+            json.dump({'canonical_output_path': output_file}, f)
+        return pipe
+
+    def test_a_qchem_species_freq_output_is_finalized(self):
+        """A completed Q-Chem species_freq task, whose output has no converged optimization, runs post_freq_actions."""
+        output_file = os.path.join(ARC_TESTING_PATH, 'freq', 'QChem_hessian', 'freq_v4.out')
+        pipe = self._stage_completed('t_qchem_freq', 'species_freq', output_file)
+        self.coord.ingest_pipe_results(pipe)
+        self.sched.post_freq_actions.assert_called_once()
+        kwargs = self.sched.post_freq_actions.call_args.kwargs
+        self.assertEqual(kwargs['label'], 'H2O')
+        self.assertEqual(kwargs['job'].local_path_to_output_file, output_file)
+
+    def test_a_qchem_species_sp_output_is_finalized(self):
+        """A completed Q-Chem species_sp task, whose output has no converged optimization, runs post_sp_actions."""
+        output_file = os.path.join(ARC_TESTING_PATH, 'trsh', 'qchem', 'completed_with_normal_error_lines.out')
+        pipe = self._stage_completed('t_qchem_sp', 'species_sp', output_file)
+        self.coord.ingest_pipe_results(pipe)
+        self.sched.post_sp_actions.assert_called_once()
+        kwargs = self.sched.post_sp_actions.call_args.kwargs
+        self.assertEqual(kwargs['label'], 'H2O')
+        self.assertEqual(kwargs['sp_path'], output_file)
 
 
 class _RealMethodSchedulerStub:
