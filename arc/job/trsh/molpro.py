@@ -14,6 +14,7 @@ from arc.job.trsh.base import (ESSRemedies,
                                get_declared_max_job_memory_gb,
                                register_ess_troubleshooter,
                                )
+from arc.level import Level
 
 logger = get_logger()
 

@@ -829,7 +829,6 @@ class TestTrsh(unittest.TestCase):
         self.assertEqual(memory, 32.0)
         self.assertLessEqual(trsh.molpro_job_memory_gb(400, 6), memory)
 
-        # Molpro: Insufficient Memory 3 Test
         path = os.path.join(self.base_path['molpro'], 'insufficient_memory_3.out')
         status, keywords, error, line = trsh.determine_ess_status(output_path=path,
                                                                   species_label='TS',

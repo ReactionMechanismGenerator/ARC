@@ -2,6 +2,12 @@
 An adapter for executing QChem jobs
 
 https://www.q-chem.com/
+
+Placeholders of the input template:
+    job_type_1: 'opt', 'ts', 'sp', 'freq', 'pes_scan'.
+    job_type_2: the frequency job of 'optfreq' and the rpath job of 'irc', written after the first job.
+    fine: the GEOM_OPT_TOL_* lines of a fine geometry optimization, then XC_GRID 3 for a density functional.
+    unrestricted: 'False' or 'True' for restricted / unrestricted.
 """
 
 import datetime
@@ -51,10 +57,6 @@ default_job_settings, global_ess_settings, input_filenames, output_filenames, se
     settings['output_filenames'], settings['servers'], settings['submit_filenames']
 
 
-# job_type_1: 'opt', 'ts', 'sp', 'freq', 'pes_scan'.
-# job_type_2: the frequency job of 'optfreq' and the rpath job of 'irc', written after the first job.
-# fine: the GEOM_OPT_TOL_* lines of a fine geometry optimization, then XC_GRID 3 for a density functional
-# unrestricted: 'False' or 'True' for restricted / unrestricted
 IRC_RPATH_COORDS = '0'
 IRC_RPATH_DIRECTION = {'forward': '-1', 'reverse': '1'}
 IRC_RPATH_MAX_CYCLES = '100'

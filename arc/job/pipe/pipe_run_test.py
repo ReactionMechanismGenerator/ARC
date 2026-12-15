@@ -22,12 +22,12 @@ import arc.job.local as local_module
 from arc.job.ssh import SUBMISSION_CAP_WAIT_SECONDS
 from arc.job.adapters.mockter import MockAdapter
 from arc.job.pipe import pipe_run as pipe_run_module
-from arc.job.pipe.pipe_state import (TaskState, TaskStateRecord, PipeRunState, TaskSpec, get_task_attempt_dir,
-                                     read_task_state, update_task_state)
+from arc.job.pipe.pipe_state import (TASK_FAMILY_TO_JOB_TYPE, TaskState, TaskStateRecord, PipeRunState, TaskSpec,
+                                     get_task_attempt_dir, read_task_state, update_task_state)
 from arc.job.pipe.pipe_run import (PipeRun, SCHEDULER_JOB_GONE, build_rotor_scan_1d_tasks, build_species_leaf_task,
                                    is_stale_ts_task, local_cpu_budget, local_worker_limit, worker_cpu_cores)
 import arc.parser.parser as parser
-from arc.testing.qchem_outputs import qchem_irc_truncations
+from arc.testing.qchem_outputs import qchem_chain_failures, qchem_irc_truncations
 from arc.common import ARC_PATH, ARC_TESTING_PATH
 from arc.level import Level
 from arc.species import ARCSpecies
@@ -1348,6 +1348,119 @@ class TestIngestIrc(unittest.TestCase):
                 with open(path, 'w') as f:
                     f.write(''.join(cut))
                 self.assertEqual(self.ingest(path, f't_irc_{name.replace(" ", "_")}'), dict())
+
+
+class TestCheckEssConvergenceJobType(unittest.TestCase):
+    """Test that the status of a pipe task is determined for the job type of its task family."""
+
+    expected_job_types = {'conf_opt': 'conf_opt',
+                          'conf_sp': 'conf_sp',
+                          'ts_opt': 'opt',
+                          'species_sp': 'sp',
+                          'species_freq': 'freq',
+                          'irc': 'irc',
+                          'rotor_scan_1d': 'scan'}
+
+    def test_job_type_follows_the_task_family(self):
+        """Test that determine_ess_status() is called with the job type of each task family."""
+        for family, job_type in self.expected_job_types.items():
+            with self.subTest(family=family):
+                spec = _make_spec(f't_{family}', task_family=family, engine='qchem')
+                with unittest.mock.patch('arc.job.trsh.determine_ess_status',
+                                         return_value=('done', [], '', '')) as status:
+                    converged = pipe_run_module.check_ess_convergence('run_0', spec, '/nonexistent.out', 'H2O')
+                self.assertTrue(converged)
+                self.assertEqual(status.call_args.kwargs['job_type'], job_type)
+
+    def test_a_family_without_a_job_type_is_not_converged(self):
+        """Test that a task family with no job type is reported as not converged, without a status check."""
+        spec = _make_spec('t_no_job_type', task_family='species_freq', engine='qchem')
+        with unittest.mock.patch.dict(TASK_FAMILY_TO_JOB_TYPE):
+            del TASK_FAMILY_TO_JOB_TYPE['species_freq']
+            with unittest.mock.patch('arc.job.trsh.determine_ess_status',
+                                     return_value=('done', [], '', '')) as status, \
+                    self.assertLogs('arc', level='WARNING') as context_manager:
+                converged = pipe_run_module.check_ess_convergence('run_0', spec, '/nonexistent.out', 'H2O')
+        self.assertFalse(converged)
+        status.assert_not_called()
+        self.assertIn('species_freq', '\n'.join(context_manager.output))
+
+
+class TestIngestQChemOutputs(unittest.TestCase):
+    """Test the ingestion of Q-Chem outputs of the pipe task families that do not optimize a geometry."""
+
+    def setUp(self):
+        self.pipe_root = tempfile.mkdtemp(prefix='pipe_ingest_qchem_')
+        self.addCleanup(shutil.rmtree, self.pipe_root, ignore_errors=True)
+        self.freq = os.path.join(ARC_TESTING_PATH, 'freq', 'QChem_hessian', 'freq_v4.out')
+        self.sp = os.path.join(ARC_TESTING_PATH, 'trsh', 'qchem', 'completed_with_normal_error_lines.out')
+        self.chain = os.path.join(ARC_TESTING_PATH, 'rotor_scans', 'QChem_butane_chain', 'opt_chain.out')
+
+    def stage(self, task_family: str, log_path: str, task_id: str, metadata: dict = None):
+        """Make a spec and a completed state whose result.json names ``log_path``."""
+        spec = _make_spec(task_id, task_family=task_family, engine='qchem')
+        if metadata is not None:
+            spec.ingestion_metadata = metadata
+        state = TaskStateRecord(status=TaskState.COMPLETED.value, attempt_index=0)
+        attempt_dir = get_task_attempt_dir(self.pipe_root, task_id, state.attempt_index)
+        os.makedirs(attempt_dir, exist_ok=True)
+        with open(os.path.join(attempt_dir, 'result.json'), 'w') as f:
+            json.dump({'canonical_output_path': log_path}, f)
+        return spec, state
+
+    def test_a_qchem_species_freq_output_is_ingested(self):
+        """Test that a Q-Chem frequency output, which has no OPTIMIZATION CONVERGED line, is ingested."""
+        spec, state = self.stage('species_freq', self.freq, 't_freq')
+        output = dict()
+        pipe_run_module._ingest_species_freq('run_0', self.pipe_root, spec, state, {'H2O': None}, 'H2O', output)
+        self.assertEqual(output['H2O']['paths']['freq'], self.freq)
+
+    def test_a_qchem_species_sp_output_is_ingested(self):
+        """Test that a Q-Chem single point output, which has no OPTIMIZATION CONVERGED line, is ingested."""
+        spec, state = self.stage('species_sp', self.sp, 't_sp')
+        species = ARCSpecies(label='H2O', smiles='O')
+        pipe_run_module._ingest_species_sp('run_0', self.pipe_root, spec, state, {'H2O': species}, 'H2O')
+        self.assertIsNotNone(species.e_elect)
+        self.assertAlmostEqual(species.e_elect, parser.parse_e_elect(log_file_path=self.sp), 5)
+
+    def test_a_qchem_conf_sp_output_is_ingested(self):
+        """Test that a Q-Chem conformer single point output is ingested."""
+        spec, state = self.stage('conf_sp', self.sp, 't_conf_sp')
+        species = ARCSpecies(label='H2O', smiles='O')
+        species.conformer_energies = [None]
+        pipe_run_module._ingest_conf_sp('run_0', self.pipe_root, spec, state, {'H2O': species}, 'H2O', 0)
+        self.assertIsNotNone(species.conformer_energies[0])
+        self.assertAlmostEqual(species.conformer_energies[0], parser.parse_e_elect(log_file_path=self.sp), 5)
+
+    def test_a_qchem_freq_output_is_not_ingested_as_a_conf_opt(self):
+        """Test that an output without a converged optimization is not ingested as a conformer optimization."""
+        spec, state = self.stage('conf_opt', self.freq, 't_conf_opt')
+        species = ARCSpecies(label='H2O', smiles='O')
+        species.conformers = [None]
+        species.conformer_energies = [None]
+        pipe_run_module._ingest_conf_opt('run_0', self.pipe_root, spec, state, {'H2O': species}, 'H2O', 0)
+        self.assertIsNone(species.conformers[0])
+        self.assertIsNone(species.conformer_energies[0])
+
+    def scan(self, lines: list, task_id: str) -> dict:
+        """Ingest the Q-Chem rotor scan output made of ``lines`` and return the rotors_dict."""
+        log_path = os.path.join(self.pipe_root, f'{task_id}.out')
+        with open(log_path, 'w') as f:
+            f.write(''.join(lines))
+        spec, state = self.stage('rotor_scan_1d', log_path, task_id, metadata={'rotor_index': 0})
+        species = ARCSpecies(label='H2O', smiles='O')
+        species.rotors_dict = {0: dict()}
+        pipe_run_module._ingest_rotor_scan_1d('run_0', self.pipe_root, spec, state, {'H2O': species}, 'H2O')
+        return species.rotors_dict
+
+    def test_a_qchem_rotor_scan_chain_is_checked_as_a_scan(self):
+        """Test that a chain of constrained optimizations is ingested as a rotor scan only if every job converged."""
+        with open(self.chain) as f:
+            complete = f.readlines()
+        self.assertEqual(self.scan(complete, 't_scan_complete')[0]['scan_path'],
+                         os.path.join(self.pipe_root, 't_scan_complete.out'))
+        failed = qchem_chain_failures(self.chain)['with a first job that did not converge']
+        self.assertNotIn('scan_path', self.scan(failed, 't_scan_failed')[0])
 
 
 class TestBuildRotorScan1dTasks(unittest.TestCase):
