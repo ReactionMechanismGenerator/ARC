@@ -63,8 +63,8 @@ QCHEM_DFT_WITHOUT_ANALYTIC_HESSIAN_PATTERN = re.compile(r'(^|[-_])nl$|b2plyp|b2g
 def get_user_rem_settings(args: dict) -> dict[str, str]:
     """
     Get the ``$rem`` variables that the user sets in the ``keyword`` and ``block`` arguments, with their values. The
-    ``scan_trsh`` entry of the ``keyword`` argument holds constraints of the ``$opt`` section, not ``$rem`` variables,
-    and is not read.
+    ``scan_trsh`` entry of the ``keyword`` argument holds the internal coordinates that the troubleshooting of a rotor
+    scan freezes, not ``$rem`` variables, and is not read.
 
     Args:
         args (dict): The job arguments.

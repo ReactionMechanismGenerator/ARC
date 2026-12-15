@@ -20,7 +20,6 @@ from arc.job.trsh import REMEDIES_KEY, QChemRemedies, QChemTroubleshooter, TrshC
 from arc.level import Level
 from arc.settings.settings import input_filenames
 from arc.species import ARCSpecies
-from arc.species.converter import ics_to_scan_constraints
 
 MEMORY_ONLY_LINE = '\n   MEM_TOTAL     12902'
 MEMORY_LINE = '\n   XC_GRID 3' + MEMORY_ONLY_LINE
@@ -574,62 +573,26 @@ class TestQChemAdapter(unittest.TestCase):
         self.assertIn('stre 1 2 1.00\n', content)
         self.assertIn('bend 2 1 3 190.00\n', content)
 
-    @staticmethod
-    def two_rotor_xyz() -> list[str]:
-        """
-        Get the xyz of a chain of five atoms with a rotor about the 2-3 bond, scanned by the torsion 1-2-3-4, and a
-        rotor about the 3-4 bond, whose torsion 2-3-4-5 has a dihedral of 60 degrees.
-        """
-        phi = math.radians(60.0)
-        return ['C 1.5 0.0 -1.5', 'C 1.5 0.0 0.0', 'C 0.0 0.0 0.0', 'C 0.0 0.0 1.5',
-                f'C {1.5 * math.cos(phi):.6f} {1.5 * math.sin(phi):.6f} 1.5']
-
-    def test_the_frozen_internal_coordinates_of_a_scan_are_constraints_of_the_opt_section(self):
-        """Test that the internal coordinates that the troubleshooting of a rotor scan freezes are held at their
-        values in the initial geometry by a CONSTRAINT section of $opt, next to the $scan section, and not in $rem"""
-        job = self.make_job(job_type='scan', xyz=self.two_rotor_xyz(), multiplicity=1, torsions=[[0, 1, 2, 3]])
-        scan_trsh = ics_to_scan_constraints(ics=[[2, 3, 4, 5], [3, 4]], software='qchem', xyz=job.xyz)
-        job = self.make_job(job_type='scan', xyz=self.two_rotor_xyz(), multiplicity=1, torsions=[[0, 1, 2, 3]],
-                            args={'keyword': {'scan_trsh': scan_trsh}})
-        content = self.render(job)
-        rem = content.split('$rem\n', 1)[1].split('$end\n', 1)[0]
-        self.assertIn('   JOBTYPE       pes_scan\n', rem)
-        self.assertNotIn('tors', rem)
-        self.assertNotIn('stre', rem)
-        self.assertIn('\n$opt\nCONSTRAINT\ntors 2 3 4 5 60.00\nstre 3 4 1.5000\nENDCONSTRAINT\n$end\n', content)
-        self.assertIn(f'\n$scan\ntors 1 2 3 4 -180 180 {job.scan_res:g}\n$end\n', content)
-        self.assertEqual(content.count('$opt'), 1)
-        self.assertEqual(content.count('$scan'), 1)
-
-    def test_the_frozen_internal_coordinates_of_a_scan_join_the_constraints_of_the_job(self):
-        """Test that the constraints of the job and the frozen internal coordinates of a scan, of the keyword or of the
-        legacy trsh argument, share one $opt section, and that the job has constraints for the $geom_opt remedies"""
+    def test_the_frozen_internal_coordinates_of_a_scan_are_not_written(self):
+        """Test that the internal coordinates that the troubleshooting of a rotor scan freezes, of the keyword or of the
+        legacy trsh argument, are not written anywhere, with a warning, and that they do not make the job a job with
+        constraints: the input, $geom_opt remedies included, is the input without them"""
         remedies = QChemRemedies(geom_opt_max_cycles=200, geom_opt_initial_hessian='EXACT').as_trsh_keyword()
-        for args in ({'keyword': {'scan_trsh': 'tors 2 3 4 5 60.00\n'}, 'trsh': remedies},
-                     {'trsh': dict(remedies, scan_trsh='tors 2 3 4 5 60.00\n')}):
-            with self.subTest(args=args):
-                job = self.make_job(job_type='scan', xyz=self.two_rotor_xyz(), multiplicity=1,
-                                    torsions=[[0, 1, 2, 3]], constraints=[([3, 4], 1.5)], args=args)
-                with self.assertLogs('arc', level='WARNING'):
-                    content = self.render(job)
-                self.assertIn('\n$opt\nCONSTRAINT\nstre 3 4 1.50\ntors 2 3 4 5 60.00\nENDCONSTRAINT\n$end\n',
-                              content)
-                self.assertEqual(content.count('$opt'), 1)
-                self.assertNotIn('$geom_opt', content)
-
-    def test_frozen_internal_coordinates_alone_make_a_job_with_constraints(self):
-        """Test that a scan that freezes internal coordinates, and has no constraints of its own, skips the $geom_opt
-        remedies with a warning, as a job with constraints does"""
-        remedies = QChemRemedies(geom_opt_max_cycles=200, geom_opt_initial_hessian='EXACT').as_trsh_keyword()
-        job = self.make_job(job_type='scan', xyz=self.two_rotor_xyz(), multiplicity=1, torsions=[[0, 1, 2, 3]],
-                            args={'keyword': {'scan_trsh': 'tors 2 3 4 5 60.00\n'}, 'trsh': remedies})
-        self.assertFalse(job.constraints)
-        with self.assertLogs('arc', level='WARNING') as logs:
-            content = self.render(job)
-        self.assertIn('\n$opt\nCONSTRAINT\ntors 2 3 4 5 60.00\nENDCONSTRAINT\n$end\n', content)
-        self.assertNotIn('$geom_opt', content)
-        self.assertIn('\n   GEOM_OPT_MAX_CYCLES 200\n', content)
-        self.assertIn('since the job has constraints', '\n'.join(logs.output))
+        for trsh in (dict(), remedies):
+            plain = self.render(self.make_job(job_type='scan', xyz=self.gauche_xyz(60.0), multiplicity=1,
+                                              torsions=[[0, 1, 2, 3]], args={'trsh': dict(trsh)}))
+            for args in ({'keyword': {'scan_trsh': 'tors 2 3 4 1 60.00\n'}, 'trsh': dict(trsh)},
+                         {'trsh': dict(trsh, scan_trsh='D 2 3 4 1 F\n')}):
+                with self.subTest(args=args):
+                    job = self.make_job(job_type='scan', xyz=self.gauche_xyz(60.0), multiplicity=1,
+                                        torsions=[[0, 1, 2, 3]], args=args)
+                    with self.assertLogs('arc', level='WARNING') as logs:
+                        content = self.render(job)
+                    self.assertEqual(content, plain)
+                    self.assertNotIn('$opt', content)
+                    self.assertNotIn('2 3 4 1', content)
+                    self.assertIn('cannot hold coordinates other than the scanned ones fixed', '\n'.join(logs.output))
+            self.assertEqual('$geom_opt' in plain, bool(trsh))
 
     def test_the_frozen_internal_coordinates_of_a_scan_are_not_user_rem_settings(self):
         """Test that the scan_trsh keyword is not read as $rem variables of the user"""

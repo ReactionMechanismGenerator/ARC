@@ -5,7 +5,6 @@
 This module contains unit tests of the arc.job.trsh.scan module
 """
 
-import math
 import os
 import unittest
 import unittest.mock
@@ -14,7 +13,6 @@ from types import SimpleNamespace
 import arc.job.trsh as trsh
 from arc.common import ARC_TESTING_PATH
 from arc.parser.parser import parse_1d_scan_energies
-from arc.species.converter import str_to_xyz
 from arc.species.vectors import calculate_dihedral_angle
 
 QCHEM_SCAN_LOG = os.path.join(ARC_TESTING_PATH, 'rotor_scans', 'QChem_methanol', 'scan_nosym.out')
@@ -120,45 +118,24 @@ class TestTrsh(unittest.TestCase):
         self.assertEqual(scan_trsh, "D 5 4 1 2 F\nD 1 2 3 6 F\nB 2 3 F\n")
         self.assertEqual(scan_res, 4.0)
 
-    @staticmethod
-    def two_rotor_xyz() -> dict:
-        """
-        Get the xyz of a chain of five atoms with a rotor about the 2-3 bond, scanned by the torsion 1-2-3-4, and a
-        rotor about the 3-4 bond, whose torsion 2-3-4-5 has a dihedral of 60 degrees.
-        """
-        phi = math.radians(60.0)
-        return str_to_xyz(f'C 1.5 0.0 -1.5\nC 1.5 0.0 0.0\nC 0.0 0.0 0.0\nC 0.0 0.0 1.5\n'
-                          f'C {1.5 * math.cos(phi):.6f} {1.5 * math.sin(phi):.6f} 1.5')
-
-    def test_trsh_scan_job_freezes_the_other_torsions_of_a_qchem_scan(self):
-        """Test that freezing all other torsions of a Q-Chem scan holds them at their values in the initial geometry
-        of the scan, and that the scan resolution is still increased"""
-        scan_trsh, scan_res = trsh.trsh_scan_job(label='spc', scan_res=8.0, scan=[1, 2, 3, 4],
-                                                 scan_list=[[1, 2, 3, 4], [2, 3, 4, 5]],
-                                                 methods={'inc_res': None, 'freeze': 'all'},
-                                                 log_file=QCHEM_SCAN_LOG, xyz=self.two_rotor_xyz())
-        self.assertEqual(scan_trsh, 'tors 2 3 4 5 60.00\n')
-        self.assertEqual(scan_res, 4)
-
     def test_trsh_scan_job_does_not_freeze_what_the_ess_cannot_write(self):
-        """Test that the freeze method of a scan whose constraints cannot be written, an ORCA scan, a Q-Chem scan
-        without its geometry, and a Q-Chem scan whose other rotor is a multidimensional scan or has an atom index out of
-        the geometry, is logged and not applied, does not raise, and leaves the resolution method"""
-        cases = [(ORCA_SCAN_LOG, self.two_rotor_xyz(), [2, 3, 4, 5]),
-                 (QCHEM_SCAN_LOG, None, [2, 3, 4, 5]),
-                 (QCHEM_SCAN_LOG, self.two_rotor_xyz(), [[2, 3, 4, 5], [1, 2, 3, 4]]),
-                 (QCHEM_SCAN_LOG, self.two_rotor_xyz(), [2, 3, 4, 9]),
-                 ]
-        for log_file, xyz, other_rotor in cases:
+        """Test that the freeze method of a scan whose constraints cannot be written, a Q-Chem scan, which cannot hold
+        coordinates other than the scanned ones fixed, and an ORCA scan, is logged and not applied, does not raise,
+        and leaves the resolution method"""
+        cases = ((QCHEM_SCAN_LOG, 'since a Q-Chem scan cannot hold internal coordinates other than the scanned ones '
+                                  'fixed'),
+                 (ORCA_SCAN_LOG, 'since they cannot be written for its ESS'))
+        for log_file, reason in cases:
             for methods, expected_scan_res in (({'inc_res': None, 'freeze': 'all'}, 4), ({'freeze': 'all'}, 8.0)):
-                with self.subTest(log_file=log_file, xyz=xyz, other_rotor=other_rotor, methods=methods):
+                with self.subTest(log_file=log_file, methods=methods):
                     with self.assertLogs('arc', level='WARNING') as logs:
                         scan_trsh, scan_res = trsh.trsh_scan_job(label='spc', scan_res=8.0, scan=[1, 2, 3, 4],
-                                                                 scan_list=[[1, 2, 3, 4], other_rotor],
-                                                                 methods=methods, log_file=log_file, xyz=xyz)
+                                                                 scan_list=[[1, 2, 3, 4], [2, 3, 4, 5]],
+                                                                 methods=methods, log_file=log_file)
                     self.assertEqual(scan_trsh, '')
                     self.assertEqual(scan_res, expected_scan_res)
-                    self.assertIn('Not freezing internal coordinates', '\n'.join(logs.output))
+                    self.assertIn(reason, '\n'.join(logs.output))
+
 
 if __name__ == "__main__":
     unittest.main(testRunner=unittest.TextTestRunner(verbosity=2))

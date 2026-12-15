@@ -56,7 +56,6 @@ from arc.job.adapters.common import (adopted_reference_is_unrestricted,
                                       default_incore_adapters,
                                       derived_reference_is_unrestricted,
                                       get_scan_trsh,
-                                      job_has_constraints,
                                       job_scf_reference_is_restricted,
                                       level_admits_a_broken_symmetry_reference,
                                       REFERENCE_CHANGE_AVAILABLE_KEY,
@@ -6112,7 +6111,6 @@ class Scheduler(object):
                                                     scan_list=scan_list,
                                                     methods=methods,
                                                     log_file=job.local_path_to_output_file,
-                                                    xyz=job.xyz,
                                                     )
             except TrshError as e:
                 logger.error(f'Troubleshooting of the rotor scan of pivots '
@@ -6284,9 +6282,7 @@ class Scheduler(object):
                          ):
         """
         Troubleshoot issues related to the electronic structure software, such as conversion. A rotor scan that
-        freezes internal coordinates (``scan_trsh``) is rerun as a scan with them frozen, and the job has constraints
-        for the troubleshooting if it has constraints of its own or freezes internal coordinates (see
-        ``job_has_constraints``).
+        freezes internal coordinates (``scan_trsh``, see ``get_scan_trsh``) is rerun as a scan with them frozen.
 
         When troubleshooting is exhausted, the failed job type determines the response. Only a
         ``TS_GEOMETRY_JOB_TYPES`` job may reject a TS guess and trigger ``switch_ts()``; a failed
@@ -6380,7 +6376,7 @@ class Scheduler(object):
                          cpu_cores=job.cpu_cores,
                          ess_trsh_methods=job.ess_trsh_methods,
                          job_args=job.args,
-                         has_constraints=job_has_constraints(job.constraints, job.args),
+                         has_constraints=bool(job.constraints),
                          )
         for output_error in output_errors:
             self.output[label]['errors'] += output_error
