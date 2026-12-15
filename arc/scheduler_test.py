@@ -8214,6 +8214,7 @@ H      -0.38158795    1.01273118   -0.02607927""")),
             scan_list=[[3, 1, 2, 4]],
             methods={'inc_res': None},
             log_file='/fake/path.log',
+            xyz=ts_xyz,
         )
 
         mock_run_job.assert_called_once()
@@ -8226,6 +8227,141 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         self.assertEqual(kwargs['scan_trsh'], [])
         self.assertEqual(kwargs['trsh'], {'scan_res': 4.0})
         self.assertEqual(kwargs['rotor_index'], 0)
+
+    def make_isopropyl_scheduler(self, name: str) -> Scheduler:
+        """
+        Make a Scheduler of the isopropyl radical, which has a methyl rotor about each C-C bond: rotor 0 about the 1-2
+        bond, scanned by the torsion 4-1-2-3, and rotor 1 about the 2-3 bond, scanned by the torsion 1-2-3-8.
+        """
+        xyz = str_to_xyz("""C      -1.28800242    0.03749738    0.12762365
+C       0.05284201    0.52501829   -0.29296572
+C       1.25567179   -0.31328958   -0.04221388
+H      -1.39957871    0.11640526    1.21269778
+H      -1.43795343   -1.00404682   -0.17106375
+H      -2.07021343    0.64001469   -0.34360026
+H       0.18028766    1.57194761   -0.54655357
+H       1.52496825   -0.28690579    1.01742988
+H       2.10288542    0.06452091   -0.62223226
+H       1.07909286   -1.35116195   -0.33912189""")
+        spc = ARCSpecies(label='isopropyl', smiles='C[CH]C', xyz=xyz, multiplicity=2, compute_thermo=False)
+        spc.final_xyz = xyz
+        spc.rotors_dict = {index: {'pivots': pivots, 'scan': scan, 'torsion': [atom - 1 for atom in scan],
+                                   'directed_scan_type': 'ess', 'scan_path': '', 'invalidation_reason': '',
+                                   'success': None, 'symmetry': None, 'times_dihedral_set': 0, 'trsh_methods': [],
+                                   'trsh_counter': 0}
+                           for index, (pivots, scan) in enumerate((([1, 2], [4, 1, 2, 3]), ([2, 3], [1, 2, 3, 8])))}
+        sched = Scheduler(project=name, ess_settings=self.ess_settings, species_list=[spc],
+                          opt_level=Level(repr=default_levels_of_theory['opt']),
+                          freq_level=Level(repr=default_levels_of_theory['freq']),
+                          sp_level=Level(repr=default_levels_of_theory['sp']),
+                          ts_guess_level=Level(repr=default_levels_of_theory['ts_guesses']),
+                          project_directory=self.make_project_directory(name),
+                          testing=True,
+                          job_types=self.job_types1,
+                          )
+        sched.trsh_ess_jobs = True
+        sched.trsh_rotors = True
+        return sched
+
+    @patch('arc.scheduler.Scheduler.warn_on_collapsible_unrestricted_reference')
+    @patch('arc.scheduler.Scheduler.check_max_simultaneous_jobs_limit')
+    @patch('arc.scheduler.job_factory')
+    def test_troubleshoot_scan_job_hands_the_frozen_internal_coordinates_to_the_adapter(self, mock_job_factory, *_):
+        """Test that the freeze method of a rotor scan reaches the input of the rerun scan, with the keywords of the
+        level of theory, for Q-Chem as $opt constraints at the values of the scan geometry and for Gaussian as
+        ModRedundant F lines"""
+        cases = (('qchem', os.path.join(ARC_TESTING_PATH, 'rotor_scans', 'QChem_methanol', 'scan_nosym.out'),
+                  'scf_convergence 8', 'scf_convergence 8', 'tors 1 2 3 8 -74.50\n',
+                  '\n$opt\nCONSTRAINT\ntors 1 2 3 8 -74.50\nENDCONSTRAINT\n$end\n'),
+                 ('gaussian', os.path.join(ARC_TESTING_PATH, 'rotor_scans', 'CH2OOH.out'),
+                  'scf=xqc', 'xqc', 'D 1 2 3 8 F\n', 'D 1 2 3 8 F\n'))
+        for software, log_file, user_keyword, rendered_keyword, scan_trsh, rendered in cases:
+            with self.subTest(software=software):
+                sched = self.make_isopropyl_scheduler(f'test_scan_freeze_{software}')
+                level = Level(method='b3lyp', basis='def2tzvp', software=software,
+                              args={'keyword': {'general': user_keyword}})
+                job_mock = MagicMock()
+                job_mock.species_label = 'isopropyl'
+                job_mock.rotor_index = 0
+                job_mock.torsions = [[3, 0, 1, 2]]
+                job_mock.job_name = 'scan_a300'
+                job_mock.scan_res = 8.0
+                job_mock.xyz = sched.species_dict['isopropyl'].final_xyz
+                job_mock.level = level
+                job_mock.local_path_to_output_file = log_file
+                mock_job_factory.reset_mock()
+                mock_job_factory.return_value = MagicMock(server=None, job_name='scan_a301')
+
+                trsh_success, actions = sched.troubleshoot_scan_job(job=job_mock, methods={'freeze': 'all'})
+
+                self.assertTrue(trsh_success)
+                self.assertEqual(actions, {'scan_trsh': scan_trsh, 'scan_res': 8.0})
+                kwargs = mock_job_factory.call_args.kwargs
+                self.assertEqual(kwargs['job_adapter'], software)
+                self.assertEqual(kwargs['args']['keyword'], {'general': user_keyword, 'scan_trsh': scan_trsh})
+                job = job_factory(job_adapter=software, project='test_scan_freeze', job_type='scan',
+                                  level=kwargs['level'], args=kwargs['args'], species=kwargs['species'],
+                                  xyz=kwargs['xyz'], torsions=kwargs['torsions'], rotor_index=kwargs['rotor_index'],
+                                  ess_settings=self.ess_settings, testing=True,
+                                  project_directory=self.make_project_directory(f'test_scan_freeze_{software}_job'))
+                job.write_input_file()
+                with open(os.path.join(job.local_path, input_filenames[software]), 'r') as f:
+                    content = f.read()
+                self.assertIn(rendered, content)
+                self.assertIn(rendered_keyword, content.lower())
+
+    @patch('arc.scheduler.Scheduler.get_restart_xyz', return_value=None)
+    @patch('arc.scheduler.Scheduler.run_job')
+    @patch('arc.scheduler.trsh_ess_job')
+    def test_troubleshoot_ess_reruns_a_frozen_scan_frozen(self, mock_trsh_ess_job, mock_run_job, _):
+        """Test that the ESS troubleshooting of a job that freezes internal coordinates troubleshoots a job with
+        constraints, and reruns a scan with them frozen and a job of another type without them"""
+        level = Level(method='b3lyp', basis='def2tzvp', software='qchem')
+        scan_trsh = 'tors 1 2 3 8 -74.50\n'
+        for job_type, expected_scan_trsh in (('scan', scan_trsh), ('opt', '')):
+            with self.subTest(job_type=job_type):
+                sched = self.make_isopropyl_scheduler(f'test_trsh_ess_frozen_{job_type}')
+                mock_trsh_ess_job.reset_mock()
+                mock_run_job.reset_mock()
+                job_mock = MagicMock()
+                job_mock.job_type = job_type
+                job_mock.job_name = f'{job_type}_a302'
+                job_mock.job_adapter = 'qchem'
+                job_mock.job_status = ['done', {'status': 'errored', 'keywords': ['MaxOptCycles'], 'error': 'cycles',
+                                                'line': 'MAXIMUM OPTIMIZATION CYCLES REACHED'}]
+                job_mock.ess_trsh_methods = list()
+                job_mock.constraints = None
+                job_mock.args = {'keyword': {'scan_trsh': scan_trsh}, 'block': {}, 'trsh': {'scan_res': 8.0}}
+                job_mock.torsions = [[3, 0, 1, 2]] if job_type == 'scan' else None
+                job_mock.rotor_index = 0 if job_type == 'scan' else None
+                job_mock.fine = False
+                remedies = {'remedies': {'geom_opt_max_cycles': 250, 'software': 'qchem'}}
+                mock_trsh_ess_job.return_value = ([], ['trsh_attempt', 'max_cycles'], False, level, 'qchem', job_type,
+                                                  False, remedies, 14.0, '', 8, False)
+
+                sched.troubleshoot_ess(label='isopropyl', job=job_mock, level_of_theory=level)
+
+                self.assertTrue(mock_trsh_ess_job.call_args.kwargs['has_constraints'])
+                mock_run_job.assert_called_once()
+                self.assertEqual(mock_run_job.call_args.kwargs['scan_trsh'], expected_scan_trsh)
+                self.assertEqual(mock_run_job.call_args.kwargs['job_type'], job_type)
+
+    @patch('arc.scheduler.Scheduler.warn_on_collapsible_unrestricted_reference')
+    @patch('arc.scheduler.Scheduler.check_max_simultaneous_jobs_limit')
+    @patch('arc.scheduler.job_factory')
+    def test_run_job_merges_the_level_args_with_the_job_args(self, mock_job_factory, *_):
+        """Test that run_job keeps the keywords and blocks of the level of theory next to those of the job, and that
+        an entry of the job wins over the entry of the level of theory with the same key"""
+        sched = self.make_isopropyl_scheduler('test_run_job_level_args')
+        mock_job_factory.return_value = MagicMock(server=None, job_name='scan_a303')
+        level = Level(method='b3lyp', basis='def2tzvp', software='qchem',
+                      args={'keyword': {'general': 'scf_convergence 8', 'scan_trsh': 'tors 4 1 2 3 60.00'},
+                            'block': {'general': 'block of the level'}})
+        sched.run_job(label='isopropyl', xyz=sched.species_dict['isopropyl'].final_xyz, level_of_theory=level,
+                      job_type='scan', torsions=[[3, 0, 1, 2]], rotor_index=0, scan_trsh='tors 1 2 3 8 -74.50\n')
+        args = mock_job_factory.call_args.kwargs['args']
+        self.assertEqual(args['keyword'], {'general': 'scf_convergence 8', 'scan_trsh': 'tors 1 2 3 8 -74.50\n'})
+        self.assertEqual(args['block'], {'general': 'block of the level'})
 
     def test_report_running_jobs_snapshot(self):
         """The snapshot file is overwritten on change and left untouched (heartbeat only) on no change."""

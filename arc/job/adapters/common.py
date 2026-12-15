@@ -887,6 +887,43 @@ def get_dropped_level_args(args: dict,
     return dropped_args
 
 
+def get_scan_trsh(args: dict | None) -> str:
+    """
+    Get the internal coordinates that the troubleshooting of a rotor scan freezes in a job: the ``scan_trsh`` of the
+    ``trsh`` argument, as an earlier version of ARC stored it, followed by the ``scan_trsh`` of the ``keyword``
+    argument, see ``ics_to_scan_constraints``.
+
+    Args:
+        args (dict): The job arguments.
+
+    Returns:
+        str: Each non-empty line, stripped, followed by a line break. Empty if the job freezes nothing.
+    """
+    texts = list()
+    for key in ('trsh', 'keyword'):
+        section = (args or dict()).get(key)
+        if isinstance(section, dict):
+            texts.append(section.get('scan_trsh') or '')
+    return ''.join(f'{line.strip()}\n' for text in texts for line in str(text).splitlines() if line.strip())
+
+
+def job_has_constraints(constraints: list | None,
+                        args: dict | None,
+                        ) -> bool:
+    """
+    Determine whether a job has constraints: constraints of its own, or internal coordinates that the troubleshooting
+    of a rotor scan freezes (see ``get_scan_trsh``).
+
+    Args:
+        constraints (list): The constraints of the job.
+        args (dict): The job arguments.
+
+    Returns:
+        bool: Whether the job has constraints.
+    """
+    return bool(constraints) or bool(get_scan_trsh(args))
+
+
 def set_job_args(args: dict | None,
                  level: Level | None,
                  job_name: str,

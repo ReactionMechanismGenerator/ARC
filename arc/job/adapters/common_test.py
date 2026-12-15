@@ -528,6 +528,24 @@ H      0.00000000   -0.76336400   -0.47261500"""
         result_dict = common.update_input_dict_with_args(args=args, input_dict=input_dict)
         self.assertEqual(result_dict, expected_dict)
 
+    def test_get_scan_trsh(self):
+        """Test that the frozen internal coordinates of a job are read from the legacy trsh and the keyword arguments"""
+        self.assertEqual(common.get_scan_trsh(None), '')
+        self.assertEqual(common.get_scan_trsh({'keyword': {}, 'block': {}, 'trsh': {'scan_res': 4}}), '')
+        self.assertEqual(common.get_scan_trsh({'keyword': {'scan_trsh': 'D 2 3 4 5 F\n', 'general': 'scf=xqc'}}),
+                         'D 2 3 4 5 F\n')
+        self.assertEqual(common.get_scan_trsh({'trsh': {'scan_trsh': '  stre 3 4 1.5000'},
+                                               'keyword': {'scan_trsh': '\ntors 2 3 4 5 60.00\n\n'}}),
+                         'stre 3 4 1.5000\ntors 2 3 4 5 60.00\n')
+        self.assertEqual(common.get_scan_trsh({'trsh': 'legacy text', 'keyword': None}), '')
+
+    def test_job_has_constraints(self):
+        """Test that a job has constraints if it has constraints of its own or freezes internal coordinates"""
+        self.assertFalse(common.job_has_constraints(None, None))
+        self.assertFalse(common.job_has_constraints([], {'keyword': {}, 'trsh': {'scan_res': 4}}))
+        self.assertTrue(common.job_has_constraints([([1, 2], 1.0)], None))
+        self.assertTrue(common.job_has_constraints(None, {'keyword': {'scan_trsh': 'tors 2 3 4 5 60.00\n'}}))
+
     def test_set_job_args(self):
         """Test the set_job_args() function"""
         args = common.set_job_args(args=None, level=Level(repr='CBS-QB3'), job_name='j1')

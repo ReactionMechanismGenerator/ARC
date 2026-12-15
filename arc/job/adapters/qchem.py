@@ -15,7 +15,9 @@ from arc.common import get_angle_in_180_range, get_logger, is_str_int, is_xyz_li
 from arc.imports import incore_commands, settings
 from arc.job.adapter import JobAdapter
 from arc.job.adapters.common import (_initialize_adapter,
+                                     get_scan_trsh,
                                      is_restricted,
+                                     job_has_constraints,
                                      update_input_dict_with_args,
                                      which,
                                      )
@@ -61,7 +63,7 @@ $rem
    JOBTYPE       ${job_type_1}
    METHOD        ${method}
    UNRESTRICTED  ${unrestricted}
-   BASIS         ${basis}${fine}${memory}${vibman}${trsh}${keywords}${scan_trsh}${block}
+   BASIS         ${basis}${fine}${memory}${vibman}${trsh}${keywords}${block}
 $end
 ${geom_opt}${constraint}${job_type_2}
 ${scan}
@@ -322,11 +324,14 @@ class QChemAdapter(JobAdapter):
         define the surface and the resources (the keywords and blocks of the user, the ``XC_GRID``, ``MEM_TOTAL`` and
         the SCF remedies) and not the ``JOBTYPE``, the ``GEOM_OPT_*`` variables and the ``$geom_opt`` and ``$opt``
         sections of the user, or the remedies of the geometry optimization. The constraints are written in an ``$opt``
-        section, with the values of torsions in the range from -180 to 180 degrees. An ``opt``, ``conf_opt``,
-        ``optfreq``, ``orbitals``, ``freq`` and ``scan`` job, of a stable species or of a transition state, has
-        ``SYM_IGNORE TRUE`` in every one of its jobs, with which Q-Chem neither reorients the molecule into its
-        standard orientation nor symmetrizes its geometry, so the geometries and the Hessian of the output are in
-        the frame of the input geometry, and the constrained optimization of a symmetric molecule reaches the
+        section, with the values of torsions in the range from -180 to 180 degrees, followed by the internal
+        coordinates that the troubleshooting of a rotor scan holds at their values, the ``scan_trsh`` lines of the
+        ``keyword`` (or of the ``trsh``) argument, see ``get_scan_trsh``; a job with either has constraints (see
+        ``job_has_constraints``).
+        An ``opt``, ``conf_opt``, ``optfreq``, ``orbitals``, ``freq`` and ``scan`` job, of a stable species or of a
+        transition state, has ``SYM_IGNORE TRUE`` in every one of its jobs, with which Q-Chem neither reorients the
+        molecule into its standard orientation nor symmetrizes its geometry, so the geometries and the Hessian of the
+        output are in the frame of the input geometry, and the constrained optimization of a symmetric molecule reaches the
         scanned dihedral. It is not written if the user sets ``SYM_IGNORE`` or ``POINT_GROUP_SYMMETRY``, if a
         remedy sets ``POINT_GROUP_SYMMETRY``, or, for any of these job types but ``scan``, if the species is linear
         (see ``is_species_linear``). An ``sp``, ``conf_sp`` and ``irc`` job does not have it. A ``scan`` job is a
@@ -362,7 +367,6 @@ class QChemAdapter(JobAdapter):
         input_dict['charge'] = self.charge
         input_dict['method'] = get_ess_method_spelling(self.level.method, 'qchem')
         input_dict['multiplicity'] = self.multiplicity
-        input_dict['scan_trsh'] = self.args['trsh']['scan_trsh'] if 'scan_trsh' in self.args['trsh'].keys() else ''
         input_dict['xyz'] = xyz_to_str(self.xyz)
 
         # In QChem the attribute is called "unrestricted", so the logic is in reverse than in other adapters
@@ -424,29 +428,28 @@ class QChemAdapter(JobAdapter):
             if self.torsions is None or not len(self.torsions):
                 self.torsions = torsions_to_scans(scans, direction=-1)
 
-        if self.constraints:
+        user_keywords = self.args.get('keyword') or dict()
+        scan_constraints = get_scan_trsh(self.args)
+        if self.constraints or scan_constraints:
             input_dict['constraint'] = '$opt\nCONSTRAINT\n'
-            for constraint_tuple in self.constraints:
+            for constraint_tuple in self.constraints or list():
                 constraint_type = constraint_type_dict[len(constraint_tuple[0])]
                 constraint_atom_indices = ' '.join([str(atom_index) for atom_index in constraint_tuple[0]])
                 value = get_angle_in_180_range(constraint_tuple[1], round_to=None) \
                     if constraint_type == 'tors' else constraint_tuple[1]
                 input_dict['constraint'] += f"{constraint_type} {constraint_atom_indices} {value:.2f}\n"
-            input_dict['constraint'] += 'ENDCONSTRAINT\n$end\n'
+            input_dict['constraint'] += scan_constraints + 'ENDCONSTRAINT\n$end\n'
 
         args_without_trsh = {key: value for key, value in self.args.items() if key not in ('trsh', 'keyword')}
         input_dict = update_input_dict_with_args(args=args_without_trsh, input_dict=input_dict)
-        user_keywords = self.args.get('keyword') or dict()
         input_dict['keywords'] = ''.join(format_rem_lines(text) for key, text in user_keywords.items()
                                          if key != 'scan_trsh')
-        input_dict['scan_trsh'] = format_rem_lines(input_dict['scan_trsh']) + ''.join(
-            format_rem_lines(text) for key, text in user_keywords.items() if key == 'scan_trsh')
 
         freq_keywords = remove_geometry_settings(input_dict['keywords'])
         freq_block = remove_geometry_settings(input_dict['block'])
         remedies = read_remedies(self.args.get('trsh'), QChemRemedies, upgrade_legacy_qchem_trsh_args)
         rem_variables, geom_opt_variables, suppressed = select_qchem_remedies(
-            remedies, user_settings, has_constraints=bool(self.constraints))
+            remedies, user_settings, has_constraints=job_has_constraints(self.constraints, self.args))
         for description in suppressed:
             logger.warning(f'Not applying the troubleshooting remedy {description}, to job {self.job_name}.')
         sym_ignore = ''

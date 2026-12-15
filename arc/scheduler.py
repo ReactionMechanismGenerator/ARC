@@ -55,6 +55,8 @@ from arc.job.adapters.common import (adopted_reference_is_unrestricted,
                                       all_families_ts_adapters,
                                       default_incore_adapters,
                                       derived_reference_is_unrestricted,
+                                      get_scan_trsh,
+                                      job_has_constraints,
                                       job_scf_reference_is_restricted,
                                       level_admits_a_broken_symmetry_reference,
                                       REFERENCE_CHANGE_AVAILABLE_KEY,
@@ -1479,7 +1481,9 @@ class Scheduler(object):
             max_job_time (int, optional): The maximal allowed job time on the server in hours.
             rotor_index (int, optional): The 0-indexed rotor number (key) in the species.rotors_dict dictionary.
             reactions (list[ARCReaction], optional): Entries are ARCReaction instances, used for TS search methods.
-            scan_trsh (str, optional): A troubleshooting method for rotor scans.
+            scan_trsh (str, optional): A troubleshooting method for rotor scans, the ``scan_trsh`` of the ``keyword``
+                                       argument. The keywords and blocks of the level of theory are merged with
+                                       those of the job, whose entries win.
             shift (str, optional): A string representation alpha- and beta-spin orbitals shifts (molpro only).
             times_rerun (int, optional): Number of times this job was re-run with the same arguments (no trsh methods).
             torsions (list[list[int]], optional): The 0-indexed atom indices of the torsion(s).
@@ -1522,6 +1526,12 @@ class Scheduler(object):
             args['shift'] = shift
         if scan_trsh:
             args['keyword']['scan_trsh'] = scan_trsh
+        if isinstance(level_of_theory, Level) and level_of_theory.args is not None:
+            for key, value in level_of_theory.get_args().items():
+                if isinstance(value, dict) and isinstance(args.get(key), dict):
+                    args[key] = {**value, **args[key]}
+                else:
+                    args[key] = value
 
         job = job_factory(job_adapter=job_adapter,
                           project=self.project,
@@ -6102,6 +6112,7 @@ class Scheduler(object):
                                                     scan_list=scan_list,
                                                     methods=methods,
                                                     log_file=job.local_path_to_output_file,
+                                                    xyz=job.xyz,
                                                     )
             except TrshError as e:
                 logger.error(f'Troubleshooting of the rotor scan of pivots '
@@ -6272,7 +6283,10 @@ class Scheduler(object):
                          conformer: int | None = None,
                          ):
         """
-        Troubleshoot issues related to the electronic structure software, such as conversion.
+        Troubleshoot issues related to the electronic structure software, such as conversion. A rotor scan that
+        freezes internal coordinates (``scan_trsh``) is rerun as a scan with them frozen, and the job has constraints
+        for the troubleshooting if it has constraints of its own or freezes internal coordinates (see
+        ``job_has_constraints``).
 
         When troubleshooting is exhausted, the failed job type determines the response. Only a
         ``TS_GEOMETRY_JOB_TYPES`` job may reject a TS guess and trigger ``switch_ts()``; a failed
@@ -6366,7 +6380,7 @@ class Scheduler(object):
                          cpu_cores=job.cpu_cores,
                          ess_trsh_methods=job.ess_trsh_methods,
                          job_args=job.args,
-                         has_constraints=bool(job.constraints),
+                         has_constraints=job_has_constraints(job.constraints, job.args),
                          )
         for output_error in output_errors:
             self.output[label]['errors'] += output_error
@@ -6397,6 +6411,7 @@ class Scheduler(object):
                          rotor_index=job.rotor_index,
                          cpu_cores=cpu_cores,
                          shift=shift,
+                         scan_trsh=get_scan_trsh(job.args) if job_type == 'scan' else '',
                          )
         elif job.job_type in ('scan', 'directed_scan') and job.rotor_index is not None \
                 and job.rotor_index in self.species_dict[label].rotors_dict.keys():

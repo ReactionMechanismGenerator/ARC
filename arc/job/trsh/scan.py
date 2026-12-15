@@ -35,6 +35,7 @@ def trsh_scan_job(label: str,
                   scan_list: list,
                   methods: dict,
                   log_file: str | None = None,
+                  xyz: dict | None = None,
                   ) -> tuple[str, int]:
     """
     Troubleshooting rotor scans.
@@ -56,6 +57,8 @@ def trsh_scan_job(label: str,
                              'freeze': 'all' or [[1, 2, 3, 4], ...]}
 
         log_file (str, optional): The related output file path.
+        xyz (dict, optional): The initial geometry of the scan, at whose values Q-Chem holds the frozen internal
+                              coordinates.
 
     Raises:
         TrshError:
@@ -67,7 +70,9 @@ def trsh_scan_job(label: str,
         InputError: Invalid `methods` input.
 
     Returns: tuple[str, int]
-        - The scan troubleshooting keywords to be appended to the Gaussian input file.
+        - The scan troubleshooting keywords of the frozen internal coordinates, see ``ics_to_scan_constraints``.
+          Empty if the freeze method is not used, or if it cannot be written for the ESS of the scan, which is logged
+          and leaves the other methods to troubleshoot the scan.
         - The new scan resolution in degrees.
     """
     if scan not in scan_list:
@@ -149,8 +154,13 @@ def trsh_scan_job(label: str,
 
         # Convert to_freeze into an input block str
         to_freeze += already_frozen
-        software = determine_ess(log_file_path=log_file)
-        scan_trsh = ics_to_scan_constraints(ics=to_freeze, software=software)
+        try:
+            software = determine_ess(log_file_path=log_file)
+            scan_trsh = ics_to_scan_constraints(ics=to_freeze, software=software, xyz=xyz)
+        except (NotImplementedError, InputError) as e:
+            logger.warning(f'Not freezing internal coordinates to troubleshoot the rotor scan on {scan} of {label}, '
+                           f'since they cannot be written for its ESS. Got:\n{e}')
+            scan_trsh = ''
 
     else:
         # If 'freeze' is not included in the method
