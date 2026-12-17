@@ -606,6 +606,14 @@ class TestCommon(unittest.TestCase):
         self.assertFalse(common.is_str_float('D_3_5_7_4'))
         self.assertFalse(common.is_str_float('--'))
 
+    def test_get_finite_float(self):
+        """Test the get_finite_float() function"""
+        self.assertEqual(common.get_finite_float('125.84'), 125.84)
+        self.assertEqual(common.get_finite_float('-6e02'), -600.0)
+        self.assertEqual(common.get_finite_float(' -39.778648884742 '), -39.778648884742)
+        for value in ['NaN', 'nan', 'inf', '-inf', 'Infinity', '********', 'energy', ' ', '', None]:
+            self.assertIsNone(common.get_finite_float(value), msg=repr(value))
+
     def test_is_str_int(self):
         """Test the is_str_int() function"""
         self.assertTrue(common.is_str_int('0'))
