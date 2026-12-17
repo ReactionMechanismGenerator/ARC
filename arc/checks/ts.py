@@ -9,8 +9,9 @@ import numpy as np
 from typing import TYPE_CHECKING
 
 from arc.parser import parser
-from arc.checks.common import (NMD_NEAR_MISS_KEY, get_index_of_abs_largest_neg_freq, is_ts_check_exempt,
-                               record_ts_check_warning, remove_nmd_accepted_on_irc_warning)
+from arc.checks.common import (NMD_ACCEPTED_ON_SKIP_NMD_KEY, NMD_ACCEPTED_ON_SKIP_NMD_WARNING, NMD_NEAR_MISS_KEY,
+                               get_index_of_abs_largest_neg_freq, is_ts_check_exempt, record_ts_check_warning,
+                               remove_nmd_accepted_on_irc_warning, remove_nmd_accepted_on_skip_nmd_warning)
 from arc.checks.nmd import DEFAULT_AMPLITUDE, evaluate_ts_normal_mode_displacement
 from arc.common import (ARC_PATH,
                         convert_list_index_0_to_1,
@@ -69,7 +70,10 @@ def check_ts(reaction: ARCReaction,
         output (dict, optional): The Scheduler output dictionary.
         sp_level (Level, optional): The single-point energy level of theory.
         freq_scale_factor (float, optional): The frequency scaling factor.
-        skip_nmd (bool, optional): Whether to skip the normal mode displacement check.
+        skip_nmd (bool, optional): Whether to accept a TS that fails the normal mode displacement check.
+                                   The failed verdict stays ``False`` in ``ts_checks['NMD']``; the acceptance is
+                                   recorded under ``ts_checks['NMD_accepted_on_skip_nmd']`` and in the
+                                   ``ts_checks`` warnings published in output.yml.
         verbose (bool, optional): Whether to print logging messages.
     """
     checks = checks or list()
@@ -110,14 +114,35 @@ def check_ts(reaction: ARCReaction,
 
     if 'NMD' in checks and not reaction.ts_species.ts_checks['NMD']:
         check_normal_mode_displacement(reaction, job=job)
-        if skip_nmd and reaction.ts_species.ts_checks['NMD'] is False:
-            logger.warning(f'Skipping failed normal mode displacement check for TS {reaction.ts_species.label}')
-            reaction.ts_species.ts_checks['NMD'] = True
+        if skip_nmd:
+            record_nmd_accepted_on_skip_nmd(species=reaction.ts_species)
 
-    if 'rotors' in checks or (ts_passed_checks(species=reaction.ts_species, exemptions=['E0', 'warnings'])
+    exemptions = ['E0', 'warnings'] + (['NMD'] if skip_nmd else [])
+    if 'rotors' in checks or (ts_passed_checks(species=reaction.ts_species, exemptions=exemptions)
                               and job is not None):
         invalidate_rotors_with_both_pivots_in_a_reactive_zone(reaction, job,
                                                               rxn_zone_atom_indices=rxn_zone_atom_indices)
+
+
+def record_nmd_accepted_on_skip_nmd(species: ARCSpecies) -> None:
+    """
+    Record that a TS which failed the NMD check is accepted because ``skip_nmd`` is set.
+
+    ``ts_checks['NMD']`` is not changed. A ``False`` verdict gets ``ts_checks[NMD_ACCEPTED_ON_SKIP_NMD_KEY] = True``
+    and ``NMD_ACCEPTED_ON_SKIP_NMD_WARNING`` in ``ts_checks['warnings']``, which output.yml publishes.
+    Any other verdict removes both, since they described a previous failed check.
+
+    Args:
+        species (ARCSpecies): The TS species.
+    """
+    if species.ts_checks.get('NMD') is False:
+        logger.warning(f'TS {species.label} failed the normal mode displacement check. Accepting it because '
+                       f'skip_nmd is set; the check is recorded as failed.')
+        species.ts_checks[NMD_ACCEPTED_ON_SKIP_NMD_KEY] = True
+        record_ts_check_warning(species=species, warning=NMD_ACCEPTED_ON_SKIP_NMD_WARNING)
+    else:
+        species.ts_checks.pop(NMD_ACCEPTED_ON_SKIP_NMD_KEY, None)
+        species.ts_checks['warnings'] = remove_nmd_accepted_on_skip_nmd_warning(species.ts_checks.get('warnings') or '')
 
 
 def ts_passed_checks(species: ARCSpecies,
@@ -134,7 +159,8 @@ def ts_passed_checks(species: ARCSpecies,
     that a check which could not run does not silently withhold the actions a passing TS receives.
 
     A failed 'e_elect' check is excused once 'E0' passed, as determined by
-    ``checks.common.is_ts_check_exempt()``.
+    ``checks.common.is_ts_check_exempt()``. The near-miss and ``skip_nmd`` records stored beside the NMD
+    verdict are not checks, and are never counted as passed or failed.
 
     Args:
         species (ARCSpecies): The TS species.
@@ -146,7 +172,8 @@ def ts_passed_checks(species: ARCSpecies,
     """
     exemptions = exemptions or list()
     for check, value in species.ts_checks.items():
-        if check in exemptions or check == NMD_NEAR_MISS_KEY or (check in ['IRC', 'NMD'] and value is None):
+        if check in exemptions or check in [NMD_NEAR_MISS_KEY, NMD_ACCEPTED_ON_SKIP_NMD_KEY] \
+                or (check in ['IRC', 'NMD'] and value is None):
             continue
         if not value and not is_ts_check_exempt(check, species.ts_checks):
             if verbose:

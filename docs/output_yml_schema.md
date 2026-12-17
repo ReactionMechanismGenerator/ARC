@@ -871,7 +871,7 @@ all `null` has not been shown to be wrong, only left unvalidated.
 | `e_elect` | `bool?` | The electronic energy of the TS lies above both reaction wells |
 | `IRC` | `bool?` | The intrinsic reaction coordinate connects this TS to the reaction's own reactants and products. This — not `irc_converged` — is the IRC verdict |
 | `freq` | `bool?` | The frequency calculation yielded exactly one imaginary mode, of a magnitude consistent with the reaction |
-| `NMD` | `bool?` | The imaginary mode's normal mode displacement moves the atoms whose bonds the reaction forms and breaks |
+| `NMD` | `bool?` | The imaginary mode's normal mode displacement moves the atoms whose bonds the reaction forms and breaks. A `false` TS that ARC still used, because the run set `skip_nmd`, has `NMD failed, accepted because skip_nmd is set; ` in `warnings` |
 | `warnings` | `str` | Free text accumulated by the checks above; `""` when none raised anything |
 
 ---

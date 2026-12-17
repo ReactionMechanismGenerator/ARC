@@ -22,7 +22,8 @@ from arc.parser.parser import parse_normal_mode_displacement, parse_geometry
 from arc.reaction import ARCReaction
 from arc.species.converter import xyz_from_data
 from arc.species.species import ARCSpecies, TSGuess
-from arc.checks.common import NMD_ACCEPTED_ON_IRC_WARNING, NMD_NEAR_MISS_KEY
+from arc.checks.common import (NMD_ACCEPTED_ON_IRC_WARNING, NMD_ACCEPTED_ON_SKIP_NMD_KEY,
+                               NMD_ACCEPTED_ON_SKIP_NMD_WARNING, NMD_NEAR_MISS_KEY)
 from arc.checks.nmd_test import make_c2h5cl_rxn
 
 
@@ -767,7 +768,8 @@ class TestTSChecks(unittest.TestCase):
             self.assertIs(rxn.ts_species.ts_checks['NMD'], False, msg=f'amplitude {amplitude}')
 
     def test_check_ts_does_not_promote_an_unknown_nmd_verdict_when_skipping(self):
-        """Test that skip_nmd promotes a failed NMD check and leaves an unperformed one unknown."""
+        """Test that skip_nmd records a failed NMD check as accepted, keeps it False, and leaves an unperformed
+        one unknown."""
         self.job1.local_path_to_output_file = os.path.join(ARC_TESTING_PATH, 'freq', 'orca_neg_freq_ts.out')
         rxn = self.make_c3h7_intra_h_rxn()
         rxn.ts_species.populate_ts_checks()
@@ -781,7 +783,58 @@ class TestTSChecks(unittest.TestCase):
         rxn.ts_species.populate_ts_checks()
         with patch('arc.checks.ts.evaluate_ts_normal_mode_displacement', side_effect=fail_the_check):
             ts.check_ts(reaction=rxn, job=self.job1, checks=['NMD'], skip_nmd=True)
-        self.assertIs(rxn.ts_species.ts_checks['NMD'], True)
+        self.assertIs(rxn.ts_species.ts_checks['NMD'], False)
+        self.assertIs(rxn.ts_species.ts_checks[NMD_ACCEPTED_ON_SKIP_NMD_KEY], True)
+        self.assertEqual(rxn.ts_species.ts_checks['warnings'].count(NMD_ACCEPTED_ON_SKIP_NMD_WARNING), 1)
+        with patch('arc.checks.ts.evaluate_ts_normal_mode_displacement', side_effect=fail_the_check):
+            ts.check_ts(reaction=rxn, job=self.job1, checks=['NMD'], skip_nmd=True)
+        self.assertEqual(rxn.ts_species.ts_checks['warnings'].count(NMD_ACCEPTED_ON_SKIP_NMD_WARNING), 1)
+
+    def test_check_ts_opens_the_rotor_gate_for_a_failed_nmd_only_under_skip_nmd(self):
+        """Test that a failed NMD check reaches the reaction-zone rotor invalidation only under skip_nmd."""
+        def fail_the_check(reaction, job, amplitude):
+            return False, None
+
+        for skip_nmd in [True, False]:
+            rxn = self.make_c3h7_intra_h_rxn()
+            rxn.ts_species.populate_ts_checks()
+            for check in ['E0', 'e_elect', 'freq']:
+                rxn.ts_species.ts_checks[check] = True
+            with patch('arc.checks.ts.evaluate_ts_normal_mode_displacement', side_effect=fail_the_check), \
+                    patch('arc.checks.ts.invalidate_rotors_with_both_pivots_in_a_reactive_zone') as mock_invalidate:
+                ts.check_ts(reaction=rxn, job=self.job1, checks=['NMD'], skip_nmd=skip_nmd)
+            self.assertIs(rxn.ts_species.ts_checks['NMD'], False, msg=f'skip_nmd={skip_nmd}')
+            self.assertEqual(mock_invalidate.call_count, int(skip_nmd), msg=f'skip_nmd={skip_nmd}')
+            self.assertIs(NMD_ACCEPTED_ON_SKIP_NMD_KEY in rxn.ts_species.ts_checks, skip_nmd)
+            self.assertIs(NMD_ACCEPTED_ON_SKIP_NMD_WARNING in rxn.ts_species.ts_checks['warnings'], skip_nmd)
+
+    def test_check_ts_clears_the_skip_nmd_record_when_a_rerun_passes(self):
+        """Test that a rerun of the NMD check that does not fail removes the skip_nmd record and its warning."""
+        rxn = self.make_c3h7_intra_h_rxn()
+        rxn.ts_species.populate_ts_checks()
+        rxn.ts_species.ts_checks['NMD'] = False
+        rxn.ts_species.ts_checks[NMD_ACCEPTED_ON_SKIP_NMD_KEY] = True
+        rxn.ts_species.ts_checks['warnings'] = f'Other; {NMD_ACCEPTED_ON_SKIP_NMD_WARNING}'
+        for verdict in [True, None]:
+            with patch('arc.checks.ts.evaluate_ts_normal_mode_displacement', return_value=(verdict, None)):
+                ts.check_ts(reaction=rxn, job=self.job1, checks=['NMD'], skip_nmd=True)
+            self.assertIs(rxn.ts_species.ts_checks['NMD'], verdict)
+            self.assertNotIn(NMD_ACCEPTED_ON_SKIP_NMD_KEY, rxn.ts_species.ts_checks)
+            self.assertEqual(rxn.ts_species.ts_checks['warnings'], 'Other; ')
+            rxn.ts_species.ts_checks['NMD'] = None
+
+    def test_ts_passed_checks_does_not_count_the_skip_nmd_record_as_a_check(self):
+        """Test that the skip_nmd record neither passes nor fails a TS by itself."""
+        spc = ARCSpecies(label='TS', is_ts=True)
+        spc.populate_ts_checks()
+        for check in ['E0', 'e_elect', 'freq', 'IRC']:
+            spc.ts_checks[check] = True
+        spc.ts_checks['NMD'] = False
+        spc.ts_checks[NMD_ACCEPTED_ON_SKIP_NMD_KEY] = True
+        self.assertFalse(ts.ts_passed_checks(species=spc, exemptions=['warnings']))
+        self.assertTrue(ts.ts_passed_checks(species=spc, exemptions=['NMD', 'warnings']))
+        spc.ts_checks[NMD_ACCEPTED_ON_SKIP_NMD_KEY] = False
+        self.assertTrue(ts.ts_passed_checks(species=spc, exemptions=['NMD', 'warnings']))
 
     def test_check_ts_reaches_the_rotor_block_for_an_ess_reporting_no_normal_modes(self):
         """Test that a TS whose ESS reports no normal mode displacements does not end the run."""

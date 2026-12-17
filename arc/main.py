@@ -149,7 +149,11 @@ class ARC(object):
         running_jobs (dict, optional): A dictionary of jobs submitted in a precious ARC instance, used for restarting.
         ts_adapters (list, optional): Entries represent different TS adapters.
         report_e_elect (bool, optional): Whether to report electronic energy. Default is ``False``.
-        skip_nmd (bool, optional): Whether to skip normal mode displacement check. Default is ``False``.
+        skip_nmd (bool, optional): Whether to accept a TS that fails the normal mode displacement check.
+                                   The failed verdict stays ``False`` in ``ts_checks['NMD']``; the acceptance is
+                                   recorded under ``ts_checks['NMD_accepted_on_skip_nmd']`` and in the ``ts_checks``
+                                   warnings published in output.yml.
+                                   Default is ``False``.
         allow_not_verified_in_libraries (bool, optional): Whether to write not verified species and reactions
                                                           (e.g., ``conformer_verified`` is ``False``) to the RMG
                                                           libraries, with the cause in their comment.
@@ -225,7 +229,10 @@ class ARC(object):
         trsh_rotors (bool): Whether to attempt troubleshooting failed rotor scan jobs. Default is ``True``.
         ts_adapters (list): Entries represent different TS adapters.
         report_e_elect (bool): Whether to report electronic energy.
-        skip_nmd (bool): Whether to skip normal mode displacement check.
+        skip_nmd (bool): Whether to accept a TS that fails the normal mode displacement check.
+                         The failed verdict stays ``False`` in ``ts_checks['NMD']``; the acceptance is
+                         recorded under ``ts_checks['NMD_accepted_on_skip_nmd']`` and in the ``ts_checks``
+                         warnings published in output.yml.
         allow_not_verified_in_libraries (bool): Whether to write not verified entries to the RMG libraries.
 
     """

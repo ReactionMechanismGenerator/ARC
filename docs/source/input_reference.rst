@@ -76,7 +76,8 @@ Job selection and resources:
 * ``trsh_rotors`` - troubleshoot failed rotor scans. Default: ``true``. With either one ``false``, a lower conformer
   that a rotor scan finds is not re-optimized: the species is marked ``conformer_verified: false`` and left out of
   the RMG libraries unless ``allow_not_verified_in_libraries`` is set.
-* ``skip_nmd`` - skip normal-mode-displacement checks.
+* ``skip_nmd`` - accept a TS that fails the normal-mode-displacement check. The check stays ``NMD: false`` in
+  ``output.yml``, and the TS's ``ts_checks.warnings`` say it was accepted because ``skip_nmd`` is set.
 * ``allow_not_verified_in_libraries`` - write not verified species and reactions (``conformer_verified: false``
   in ``output.yml``) to the RMG libraries, with the cause in their comment. Default ``False``: they are left out.
 * ``report_e_elect`` - report electronic energy.
