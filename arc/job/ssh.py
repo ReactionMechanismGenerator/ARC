@@ -22,6 +22,7 @@ import paramiko
 from arc.common import get_logger
 from arc.exceptions import InputError, ServerError
 from arc.imports import settings
+from arc.job.ssh_gate import ConnectGateDeferred, ConnectGateError, acquire, get_gate_commands, report
 
 
 logger = get_logger()
@@ -568,8 +569,14 @@ class SSHClient(object):
         interval = 60  # wait 60 sec between trials
         while times_tried < self.connection_attempts:
             times_tried += 1
+            wait = interval
             try:
                 self._sftp, self._ssh = self._connect()
+            except ConnectGateError:
+                raise
+            except ConnectGateDeferred as e:
+                self._report_a_failed_connection_attempt(e, times_tried)
+                wait = max(interval, e.retry_after or 0)
             except paramiko.BadHostKeyException as e:
                 raise self._host_key_mismatch_error(e) from e
             except PERMANENT_CONNECTION_ERRORS as e:
@@ -590,7 +597,7 @@ class SSHClient(object):
                 logger.debug(f'Successfully connected to {self.server} at the {times_tried} trial.')
                 return
             if times_tried < self.connection_attempts:
-                time.sleep(interval)
+                time.sleep(wait)
         raise ServerError(f'Could not connect to server {self.server} even after {times_tried} trials.')
 
     def _apply_keepalive(self) -> bool:
@@ -733,10 +740,17 @@ class SSHClient(object):
         discarded the first exception so that a bad key or username surfaced as the retry's error
         instead of its own.
 
+        A server that sets ``connect_gate`` has it run before the connection, see
+        :mod:`arc.job.ssh_gate`. Each connection then takes one gate call, so a transport failure
+        is not retried here but left to the once-a-minute loop of :meth:`connect`.
+
         Returns: tuple[paramiko.sftp_client.SFTPClient, paramiko.SSHClient]
             - An SFTP client used to perform remote file operations.
             - A high-level representation of a session with an SSH server.
         """
+        gate, gate_success, gate_failure = get_gate_commands(servers[self.server])
+        if gate is not None:
+            acquire(self.server, gate)
         ssh = paramiko.SSHClient()
         ssh.load_system_host_keys()
         if servers[self.server].get('strict_host_key_checking', False):
@@ -750,9 +764,14 @@ class SSHClient(object):
         except (paramiko.SSHException, OSError) as e:
             if isinstance(e, OSError) and self._is_a_missing_key_file(e):
                 raise
+            if gate is not None:
+                report(self.server, gate_failure, 'failure')
+                raise
             logger.debug(f'First SSH connection attempt to {self.server} failed with '
                          f'{type(e).__name__}: {e}. Retrying once.')
             ssh.connect(hostname=self.address, username=self.un, banner_timeout=200, key_filename=self.key)
+        if gate is not None:
+            report(self.server, gate_success, 'success')
         sftp = ssh.open_sftp()
         return sftp, ssh
 
