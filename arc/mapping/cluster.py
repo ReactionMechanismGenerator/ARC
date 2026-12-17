@@ -696,7 +696,9 @@ def enumerate_atom_maps(rxn,
         # flipped copy re-derives its product dictionaries with the default family set and comes back
         # empty. That is the whole enumeration for a reaction whose template was only discovered in
         # reverse, since every forward product dictionary then fails at get_template_product_order.
-        sweep(prepare_flipped_reaction(rxn), flip=True)
+        flipped = prepare_flipped_reaction(rxn)
+        if flipped is not None:
+            sweep(flipped, flip=True)
 
     if len(maps) >= max_maps:
         logger.warning(f'enumerate_atom_maps hit the cap of {max_maps} maps for {rxn}; '

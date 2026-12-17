@@ -699,6 +699,14 @@ class TestClusteringIntegration(unittest.TestCase):
         """Test that the enumeration does not report the same map twice."""
         self.assertEqual(len({tuple(atom_map) for atom_map in self.atom_maps}), len(self.atom_maps))
 
+    def test_enumerate_atom_maps_with_a_named_family_that_matches_in_neither_direction(self):
+        """Test that the sweep returns no maps, without raising, when the flipped copy of a reaction whose named
+        family matches it in neither direction is not made."""
+        rxn = ARCReaction(r_species=[ARCSpecies(label='C2H5Cl', smiles='CCCl')],
+                          p_species=[ARCSpecies(label='C2H4', smiles='C=C'), ARCSpecies(label='HCl', smiles='Cl')])
+        rxn.family = 'H_Abstraction'
+        self.assertEqual(cluster.enumerate_atom_maps(rxn), list())
+
     def test_enumerate_atom_maps_honors_the_cap(self):
         """Test that the cap on the number of enumerated maps is respected."""
         self.assertLessEqual(len(cluster.enumerate_atom_maps(self.rxn, max_maps=2)), 2)
