@@ -11,7 +11,7 @@ import numpy as np
 import pandas as pd
 
 from arc.common import get_angle_in_180_range, get_logger
-from arc.exceptions import InputError, ParserError
+from arc.exceptions import ConverterError, InputError, ParserError
 from arc.parser.factory import ess_factory
 from arc.species.converter import str_to_xyz
 
@@ -761,6 +761,120 @@ def parse_gsm_stringfile_energies(path: str) -> list[float] | None:
         else:
             i += 1
     return energies or None
+
+
+def parse_neb_ts_geometry(log_file_path: str) -> dict[str, tuple] | None:
+    """
+    Parse the latest complete post-convergence geometry of the last ORCA NEB run.
+
+    The climbing image is printed as a ``SADDLE POINT (ANGSTROEM)`` block; later TS
+    optimization geometries use ``CARTESIAN COORDINATES (ANGSTROEM)`` blocks.
+    Endpoint coordinates before NEB convergence are never returned. Incomplete or
+    malformed blocks do not replace an earlier usable geometry from the same run.
+
+    Args:
+        log_file_path (str): The path to the ORCA NEB-TS output file.
+
+    Raises:
+        InputError: If the file could not be found.
+
+    Returns: dict[str, tuple] | None
+        The last complete eligible geometry, or ``None`` if no such block exists.
+    """
+    lines = _get_lines_from_file(log_file_path)
+    converged, xyz, atom_count = False, None, None
+    for i, line in enumerate(lines):
+        if '* O   R   C   A *' in line:
+            converged, xyz, atom_count = False, None, None
+        elif 'Number of atoms' in line:
+            match = re.search(r'Number of atoms\s+\.+\s+(\d+)', line)
+            if match:
+                atom_count = int(match.group(1))
+        elif 'THE NEB OPTIMIZATION HAS CONVERGED' in line:
+            converged = True
+        elif ('SADDLE POINT (ANGSTROEM)' in line
+              or 'CARTESIAN COORDINATES (ANGSTROEM)' in line):
+            j = i + 2
+            start = j
+            while j < len(lines) and lines[j].strip() and not lines[j].strip().startswith('---'):
+                j += 1
+            if j == len(lines) or j == start or (atom_count is not None and j - start != atom_count):
+                continue
+            if any(len(row.split()) != 4 for row in lines[start:j]):
+                continue
+            try:
+                candidate = str_to_xyz(''.join(lines[start:j]))
+            except (ConverterError, ValueError, KeyError):
+                continue
+            if not np.isfinite(candidate['coords']).all():
+                continue
+            atom_count = len(candidate['symbols'])
+            if converged:
+                xyz = candidate
+    return xyz
+
+
+def parse_neb_ts_failure(log_file_path: str, require_finished: bool = True) -> str | None:
+    """
+    Determine whether an ORCA NEB-TS run finished, from the markers ORCA prints in its log.
+
+    A run finished only if the log reports that the NEB converged, that the TS optimization after
+    the NEB converged, and that ORCA terminated normally. The geometry in the log is not used.
+    Otherwise the returned cause names the furthest phase the log reached:
+    before the NEB calculation started, the endpoint pre-optimization (before the NEB iterations),
+    the NEB iterations, the TS optimization, or the steps after the TS optimization.
+    With ``require_finished=False``, only NEB convergence is checked; subsequent TS optimization
+    and normal termination are not required. Callers must independently obtain a usable
+    post-convergence geometry with ``parse_neb_ts_geometry`` before accepting a TS guess.
+    An ORCA error-termination line, if present, is appended to the cause.
+    If the file holds several ORCA runs, only the last one is judged.
+
+    Args:
+        log_file_path (str): The path to the ORCA NEB-TS output file.
+        require_finished (bool): Whether TS convergence and normal termination are also required.
+
+    Raises:
+        InputError: If the file could not be found.
+
+    Returns: str | None
+        ``None`` if the required convergence markers are present, otherwise a cause starting with
+        ``'orca_neb did not finish:'``.
+    """
+    neb_setup = neb_started = neb_converged = ts_converged = terminated_normally = False
+    error_line = None
+    for line in _get_lines_from_file(log_file_path):
+        if '* O   R   C   A *' in line:
+            neb_setup = neb_started = neb_converged = ts_converged = terminated_normally = False
+            error_line = None
+        elif 'Nudged Elastic Band Calculation' in line:
+            neb_setup = True
+        elif line.strip() == 'NEB OPTIMIZATION':
+            neb_started = True
+        elif 'THE NEB OPTIMIZATION HAS CONVERGED' in line:
+            neb_started = neb_converged = True
+        elif 'THE TS OPTIMIZATION HAS CONVERGED' in line:
+            ts_converged = True
+        elif 'ORCA TERMINATED NORMALLY' in line:
+            terminated_normally = True
+        elif 'ORCA finished by error termination' in line:
+            error_line = line.strip()
+    if neb_converged and (not require_finished or (ts_converged and terminated_normally)):
+        return None
+    if not neb_setup and not neb_started:
+        cause = 'it stopped before the NEB iterations, before the NEB calculation started'
+    elif not neb_started:
+        cause = 'it stopped before the NEB iterations, during the endpoint pre-optimization'
+    elif not neb_converged:
+        cause = 'it stopped during the NEB iterations; the NEB did not converge'
+    elif not ts_converged:
+        cause = 'it stopped during the TS optimization after the NEB; the TS did not converge'
+    else:
+        cause = 'it stopped after the TS optimization, before ORCA terminated normally'
+    if terminated_normally:
+        cause = f'ORCA terminated normally, but {cause}'
+    if error_line is not None:
+        cause += f' ({error_line})'
+    return f'orca_neb did not finish: {cause}'
 
 
 def _get_lines_from_file(path: str) -> list[str]:
