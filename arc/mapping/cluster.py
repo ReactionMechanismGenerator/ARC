@@ -46,11 +46,31 @@ hydrogen-transfer reactions - where the migrating atom *is* a hydrogen - fully r
 Reaction path degeneracy is not counted from the enumeration, which only ever sees the maps RMG's templates
 happened to produce. It is the orbit size of the reaction center under the *full* automorphism group - the
 core group extended by permutations of the hydrogens on each core atom - see :func:`center_degeneracy`.
+
+Stereochemistry
+---------------
+Everything above works on the molecular graph, where the hydrogens of one parent are interchangeable and so are
+the faces of an atom that gains a bond. In three dimensions they need not be. Next to a stereocenter the two
+hydrogens of a CH2 group are diastereotopic, and moving one or the other goes through different transition states
+(2-methylbutyl), as it does without any stereocenter when substitution would create two at once (3-pentanol). In
+the reverse of 2-methylbutyl's hydrogen shift the hydrogen reaches a radical carbon from either face, again
+through two transition states. :func:`split_stereochemical_channels` labels every path by its transition-state
+graph with its configurations, both faces of each receiving atom included, and splits each graph-level channel
+by those labels, see there. Paths that a rotation or a reflection of the whole transition state relates share a
+label. Bond orders, radicals and charges are left out of the labels, so resonance structures do not separate
+paths, and only tetrahedral configurations are considered, so a vinyl group's cis and trans hydrogens stay
+together. The configuration of the reactants must be given when it matters, see :func:`stereo_complex`.
 """
 
 import itertools
 import operator
 from dataclasses import dataclass, field
+from fractions import Fraction
+
+import numpy as np
+
+from rdkit import Chem
+from rdkit.Geometry import Point3D
 
 from arc.common import logger
 from arc.mapping.driver import MAX_PDI, map_rxn_all, prepare_flipped_reaction
@@ -65,9 +85,18 @@ MAX_AUTOMORPHISMS = 100_000
 # An upper bound on the number of maps enumerated for one reaction.
 MAX_ENUMERATED_MAPS = 5_000
 
+# An upper bound on the work of listing one channel's reaction centers for the stereochemical split: the core
+# group order times the ordered choices of named hydrogens. A channel above it is left unsplit, with a warning.
+MAX_ORBIT_WORK = 200_000
+
+
 # Endpoint descriptor tags used in a changed-bond set.
 CORE = 'A'
 HYDROGEN = 'H'
+
+# Isotopes of the dummy atoms that stand for the bonds a path forms and breaks in its transition-state graph.
+FORMED_SITE = 1
+BROKEN_SITE = 2
 
 
 @dataclass
@@ -103,6 +132,9 @@ class MapCluster:
         representative (list[int]): A representative atom map for this channel.
         members (list[list[int]]): All enumerated atom maps belonging to this channel.
         centers (set): The distinct changed-bond sets seen in this channel, one per distinct reaction path.
+        degeneracy (int | Fraction): The reaction path degeneracy. A ``Fraction`` only for a channel that
+                                     :func:`split_stereochemical_channels` separated by the face of a receiving
+                                     atom of a chiral reactant, see there.
         key (tuple): The canonical ``Aut(R)``-invariant form of the changed-bond set.
         signature (tuple): A human-readable orbit-level signature of the reaction center.
         truncated (bool): Whether the automorphism group used to build ``key`` was truncated.
@@ -113,15 +145,20 @@ class MapCluster:
                                  behind it. ``False`` alongside an implausibly large center - 13 changed
                                  bonds for a recombination that forms one - marks a scrambled enumeration
                                  rather than a real reaction channel.
+        stereo_split (bool): Whether this channel was separated from others of the same graph-level channel
+                             because the hydrogens they name are diastereotopic, see
+                             :func:`split_stereochemical_channels`. Such a channel differs from its siblings
+                             only in three dimensions.
     """
     representative: list[int]
     members: list[list[int]] = field(default_factory=list)
     centers: set = field(default_factory=set)
-    degeneracy: int = 0
+    degeneracy: int | Fraction = 0
     key: tuple = ()
     signature: tuple = ()
     truncated: bool = False
     recipe_validated: bool = True
+    stereo_split: bool = False
 
     @property
     def enumerated_degeneracy(self) -> int:
@@ -733,10 +770,24 @@ def is_permutation_map(atom_map, n_reactant_atoms: int, n_product_atoms: int) ->
     return len(set(indices)) == n_product_atoms and all(0 <= index < n_product_atoms for index in indices)
 
 
+def channel_order(cluster: MapCluster) -> tuple:
+    """
+    The sort key that orders channels by descending degeneracy, ties broken by their keys.
+
+    Args:
+        cluster (MapCluster): A channel.
+
+    Returns:
+        tuple: The key.
+    """
+    return -cluster.degeneracy, cluster.key
+
+
 def cluster_atom_maps(atom_maps: list[list[int]],
                       rxn,
                       ignore_bond_orders: bool = True,
                       validate_centers: bool = True,
+                      split_stereo: bool = True,
                       ) -> list[MapCluster]:
     """
     Group atom maps into equivalence classes, one per distinct reaction channel.
@@ -753,6 +804,9 @@ def cluster_atom_maps(atom_maps: list[list[int]],
                                            family recipe is used as an absolute reference where available
                                            (:func:`expected_reaction_centers`), otherwise the relative
                                            minimal-center heuristic (:func:`filter_minimal_centers`).
+        split_stereo (bool, optional): Whether to split channels whose centers name diastereotopic hydrogens,
+                                       see :func:`split_stereochemical_channels`. ``False`` returns the
+                                       graph-level channels.
 
     Returns:
         list[MapCluster]: The clusters, ordered by descending degeneracy.
@@ -785,7 +839,7 @@ def cluster_atom_maps(atom_maps: list[list[int]],
         logger.debug(f'Every enumerated atom map for {rxn} changes only bond orders; re-clustering with '
                      f'bond orders honored.')
         return cluster_atom_maps(atom_maps, rxn, ignore_bond_orders=False,
-                                 validate_centers=validate_centers)
+                                 validate_centers=validate_centers, split_stereo=split_stereo)
 
     recipe_validated = False
     if validate_centers and scored:
@@ -817,7 +871,572 @@ def cluster_atom_maps(atom_maps: list[list[int]],
                                        recipe_validated=recipe_validated)
         clusters[key].members.append(list(atom_map))
         clusters[key].centers.add(center)
-    return sorted(clusters.values(), key=lambda cluster: (-cluster.degeneracy, cluster.key))
+    result = sorted(clusters.values(), key=channel_order)
+    if split_stereo:
+        result = split_stereochemical_channels(result, reactants, r_graph, p_graph, automorphisms,
+                                               ignore_bond_orders=ignore_bond_orders)
+    return result
+
+
+@dataclass
+class StereoComplex:
+    """
+    The reactant complex as one RDKit molecule for labeling transition-state graphs: every bond single, no
+    radical or charge, so that resonance structures give the same molecule, with the species' coordinates.
+
+    Attributes:
+        mol (Chem.Mol): The molecule, its atoms in the running order of the complex graph.
+        positions (np.ndarray): The coordinates of its atoms.
+    """
+    mol: Chem.Mol
+    positions: np.ndarray
+
+
+def stereo_complex(species_list: list[ARCSpecies], graph: ComplexGraph) -> StereoComplex | None:
+    """
+    Build the molecule of a reactant complex for labeling transition-state graphs, or report why it cannot be
+    built.
+
+    When the complex has two or more potential tetrahedral stereocenters, its diastereomers differ in which paths
+    are equivalent, so every species carrying one must have its configuration fixed by its coordinates
+    (``consider_all_diastereomers`` ``False``); otherwise no label is made.
+
+    Args:
+        species_list (list[ARCSpecies]): The species of the complex, in the order of ``graph``.
+        graph (ComplexGraph): The complex graph.
+
+    Returns:
+        StereoComplex | None: The molecule, or ``None`` if a species has no geometry or its configuration is not
+                              given where it matters.
+    """
+    rd_mol = Chem.RWMol()
+    for symbol in graph.symbols:
+        atom = Chem.Atom(symbol)
+        atom.SetNoImplicit(True)
+        rd_mol.AddAtom(atom)
+    for pair in graph.bonds:
+        i, j = sorted(pair)
+        rd_mol.AddBond(i, j, Chem.BondType.SINGLE)
+    positions = np.zeros((graph.n_atoms, 3))
+    offset, carriers = 0, list()
+    for spc in species_list:
+        n_atoms = len(spc.mol.atoms)
+        xyz = spc.get_xyz(generate=False)
+        if xyz is None:
+            logger.warning(f'{spc.label} has no geometry, so its stereochemical pathways, if any, are not '
+                           f'separated.')
+            return None
+        positions[offset:offset + n_atoms] = np.array(xyz['coords'], dtype=float)
+        carriers.append((spc, range(offset, offset + n_atoms)))
+        offset += n_atoms
+    rd_mol = rd_mol.GetMol()
+    rd_mol.UpdatePropertyCache(strict=False)
+    Chem.GetSymmSSSR(rd_mol)
+    potential = {info.centeredOn for info in Chem.FindPotentialStereo(rd_mol)
+                 if info.type == Chem.StereoType.Atom_Tetrahedral}
+    if len(potential) > 1:
+        undefined = [spc.label for spc, indices in carriers
+                     if potential.intersection(indices) and spc.consider_all_diastereomers]
+        if undefined:
+            logger.warning(f'The configuration of {", ".join(undefined)} is not given, and the reactants have '
+                           f'{len(potential)} potential stereocenters, so their stereochemical pathways are not '
+                           f'separated. Give coordinates and set consider_all_diastereomers to False to separate '
+                           f'them.')
+            return None
+    return StereoComplex(mol=rd_mol, positions=positions)
+
+
+def _tetrahedral_tag(atom: int,
+                     neighbors: list[int],
+                     positions: np.ndarray,
+                     omit: int | None = None,
+                     ) -> Chem.ChiralType:
+    """
+    The RDKit tag of a four-coordinate atom from the positions of its neighbors, listed in RDKit's bond order.
+
+    With ``omit``, the configuration is read from the other three neighbors around the atom, so that a neighbor at a
+    distorted position, such as a hydrogen bridging two atoms, does not decide it.
+
+    Args:
+        atom (int): The atom.
+        neighbors (list[int]): The four neighbors, in the order of the atom's bonds.
+        positions (np.ndarray): The atom coordinates.
+        omit (int, optional): A neighbor whose position is not used.
+
+    Returns:
+        Chem.ChiralType: Clockwise or counterclockwise.
+    """
+    if omit is None:
+        p = positions[neighbors]
+        volume = float(np.dot(np.cross(p[1] - p[0], p[2] - p[0]), p[3] - p[0]))
+    else:
+        k = neighbors.index(omit)
+        p = positions[[n for n in neighbors if n != omit]] - positions[atom]
+        volume = (-1) ** k * float(np.dot(np.cross(p[0], p[1]), p[2]))
+    return Chem.ChiralType.CHI_TETRAHEDRAL_CW if volume > 0 else Chem.ChiralType.CHI_TETRAHEDRAL_CCW
+
+
+def _breaking_partners(center: frozenset) -> dict[int, int]:
+    """
+    The atoms of a reaction center that lose exactly one bond and gain none, each with the atom at the other end of
+    the bond it loses.
+
+    Args:
+        center (frozenset): The changed-bond set.
+
+    Returns:
+        dict[int, int]: The partner of each such atom.
+    """
+    lost: dict[int, list[int]] = dict()
+    gaining = set()
+    for i, j, before, after in center:
+        if before and not after:
+            lost.setdefault(i, list()).append(j)
+            lost.setdefault(j, list()).append(i)
+        elif after and not before:
+            gaining.update((i, j))
+    return {atom: others[0] for atom, others in lost.items() if len(others) == 1 and atom not in gaining}
+
+
+def _ring_fixed_faces(reference: StereoComplex, center: frozenset, receiving: list[int]) -> dict[int, np.ndarray]:
+    """
+    The receiving atoms whose face a ring of the reactant fixes, with where the moving atom arrives at each.
+
+    A receiving atom that takes an atom from a donor in the same ring, joined to it only through ring bonds, cannot
+    be reached from the other face by any rotation: the moving atom arrives on the face of the ring it leaves from,
+    the side of the ring's mean plane it is on in the reactant. The arrival point is that side of the mean plane at
+    the receiving atom.
+
+    Args:
+        reference (StereoComplex): The reactant complex.
+        center (frozenset): The changed-bond set.
+        receiving (list[int]): The receiving atoms, see :func:`_receiving_atoms`.
+
+    Returns:
+        dict[int, np.ndarray]: The arrival point of the moving atom at each such receiving atom.
+    """
+    reactant, positions = reference.mol, reference.positions
+    rings = sorted(reactant.GetRingInfo().AtomRings(), key=len)
+    donors: dict[int, list[int]] = dict()
+    for i, j, before, after in center:
+        if before and not after:
+            donors.setdefault(i, list()).append(j)
+            donors.setdefault(j, list()).append(i)
+    fixed = dict()
+    for i, j, before, after in center:
+        if before or not after:
+            continue
+        for atom, moving in ((i, j), (j, i)):
+            if atom not in receiving:
+                continue
+            for donor in donors.get(moving, list()):
+                path = Chem.GetShortestPath(reactant, donor, atom) if donor != atom else ()
+                if not path or not all(reactant.GetBondBetweenAtoms(a, b).IsInRing()
+                                       for a, b in zip(path, path[1:])):
+                    continue
+                ring = next((ring for ring in rings if donor in ring and atom in ring), None)
+                if ring is None:
+                    continue
+                points = positions[list(ring)]
+                centroid = points.mean(axis=0)
+                normal = np.linalg.svd(points - centroid)[2][-1]
+                side = 1.0 if float(np.dot(positions[moving] - centroid, normal)) >= 0 else -1.0
+                fixed[atom] = positions[atom] + side * normal
+    return fixed
+
+
+def _canonical_smiles(rd_mol: Chem.Mol) -> str:
+    """
+    The canonical isomeric SMILES of a tagged transition-state graph, with its hydrogens explicit and a tag kept
+    only on a stereocenter, pseudoasymmetric and ring centers included.
+
+    Args:
+        rd_mol (Chem.Mol): The graph.
+
+    Returns:
+        str: The SMILES.
+    """
+    rd_mol = Chem.Mol(rd_mol)
+    rd_mol.UpdatePropertyCache(strict=False)
+    Chem.AssignStereochemistry(rd_mol, cleanIt=True, force=True)
+    return Chem.MolToSmiles(rd_mol, isomericSmiles=True)
+
+
+def face_count(center: frozenset, graph: ComplexGraph) -> int:
+    """
+    The most ways the atoms of a reaction center can be arranged around its receiving atoms: two for each atom that
+    gains a bond, loses none, and has four neighbors in the transition state, one face of it for each arrangement.
+    :func:`transition_state_labels` gives fewer when a ring fixes a receiving atom's face.
+
+    Args:
+        center (frozenset): The changed-bond set, in reactant indices.
+        graph (ComplexGraph): The reactant complex.
+
+    Returns:
+        int: ``2`` to the number of receiving atoms.
+    """
+    return 2 ** len(_receiving_atoms(center, graph))
+
+
+def _receiving_atoms(center: frozenset, graph: ComplexGraph) -> list[int]:
+    """
+    The atoms of a reaction center that gain a bond, lose none, and have four neighbors in the transition state.
+
+    Args:
+        center (frozenset): The changed-bond set, in reactant indices.
+        graph (ComplexGraph): The reactant complex.
+
+    Returns:
+        list[int]: The atoms, in index order.
+    """
+    formed = [(i, j) for i, j, before, after in center if not before and after]
+    broken = {index for i, j, before, after in center if before and not after for index in (i, j)}
+    gained: dict[int, int] = dict()
+    for i, j in formed:
+        gained[i] = gained.get(i, 0) + 1
+        gained[j] = gained.get(j, 0) + 1
+    return sorted(index for index, n_formed in gained.items()
+                  if index not in broken and n_formed + sum(1 for pair in graph.bonds if index in pair) == 4)
+
+
+def transition_state_labels(reference: StereoComplex, center: frozenset, graph: ComplexGraph) -> list[str]:
+    """
+    Label the paths of a reaction center in three dimensions, one label for each arrangement around those of its
+    receiving atoms whose face is free.
+
+    A path is labeled by its transition-state graph (:func:`transition_state_graph`), with a configuration at every
+    four-coordinate atom. Atoms that gain no bond keep the configuration of the reactant
+    geometry, read, for an atom that loses one bond, from its other three neighbors. Each receiving atom takes either
+    configuration, one per face it can be approached from, unless a ring fixes its face (:func:`_ring_fixed_faces`). The label
+    is the smaller of the canonical isomeric SMILES of the graph and of its mirror image, so two paths share a
+    label exactly when a rotation or a reflection of the transition state carries one onto the other.
+
+    Args:
+        reference (StereoComplex): The reactant complex.
+        center (frozenset): The changed-bond set, in reactant indices.
+        graph (ComplexGraph): The reactant complex graph.
+
+    Returns:
+        list[str]: The labels, one per arrangement, in a fixed order of the receiving atoms' configurations.
+    """
+    ts = transition_state_graph(reference.mol, center)
+    receiving = _receiving_atoms(center, graph)
+    fixed = _ring_fixed_faces(reference, center, receiving)
+    free = [atom for atom in receiving if atom not in fixed]
+    positions = site_positions(ts, reference.positions)
+    tag_configurations(ts, positions, skip=receiving, omit=_breaking_sites(ts, center))
+    for atom, arrival in fixed.items():
+        neighbors = [bond.GetOtherAtomIdx(atom) for bond in ts.GetAtomWithIdx(atom).GetBonds()]
+        site = next(n for n in neighbors if ts.GetAtomWithIdx(n).GetAtomicNum() == 0
+                    and ts.GetAtomWithIdx(n).GetIsotope() == FORMED_SITE)
+        arranged = positions.copy()
+        arranged[site] = arrival
+        ts.GetAtomWithIdx(atom).SetChiralTag(_tetrahedral_tag(atom, neighbors, arranged))
+    labels = list()
+    for configuration in itertools.product((Chem.ChiralType.CHI_TETRAHEDRAL_CW,
+                                            Chem.ChiralType.CHI_TETRAHEDRAL_CCW), repeat=len(free)):
+        for index, tag in zip(free, configuration):
+            ts.GetAtomWithIdx(index).SetChiralTag(tag)
+        labels.append(stereo_label(ts))
+    return labels
+
+
+def saddle_point_label(reference: StereoComplex, center: frozenset, positions: np.ndarray) -> str:
+    """
+    Label a saddle point the way :func:`transition_state_labels` labels a path, with every configuration, the
+    receiving atoms' included, taken from the saddle point's geometry. An atom that loses one bond takes its
+    configuration from its other three neighbors.
+
+    Args:
+        reference (StereoComplex): The reactant complex.
+        center (frozenset): The changed-bond set of the path the saddle point realizes, in reactant indices.
+        positions (np.ndarray): The saddle point's coordinates, in reactant atom order.
+
+    Returns:
+        str: The label.
+    """
+    ts = transition_state_graph(reference.mol, center)
+    tag_configurations(ts, site_positions(ts, positions), omit=_breaking_sites(ts, center))
+    return stereo_label(ts)
+
+
+def transition_state_graph(reactant: Chem.Mol, center: frozenset) -> Chem.RWMol:
+    """
+    The transition-state graph of a path: the reactant bonds, all single, with every bond the center forms or breaks
+    drawn through a site, a dummy atom whose isotope tells which (``FORMED_SITE`` or ``BROKEN_SITE``).
+
+    The sites keep the role of each bond in the graph. Without them, an atom that arrives or leaves through a single
+    bond, such as a hydrogen atom adding to an alkene or leaving a radical, looks like the atom's other substituents,
+    and the paths that differ only in which of two diastereotopic atoms leaves, or in the face an atom arrives at,
+    would share a label. A site replaces the bond at both of its atoms, so it changes no atom's number of neighbors;
+    its new indices follow the reactant's atoms (see :func:`site_positions`).
+
+    Args:
+        reactant (Chem.Mol): The reactant complex.
+        center (frozenset): The changed-bond set, in reactant indices.
+
+    Returns:
+        Chem.RWMol: The graph, untagged.
+    """
+    ts = Chem.RWMol(reactant)
+    for i, j, before, after in sorted(center):
+        if bool(before) == bool(after):
+            continue
+        if before:
+            ts.RemoveBond(i, j)
+        site = Chem.Atom(0)
+        site.SetIsotope(FORMED_SITE if after else BROKEN_SITE)
+        site.SetNoImplicit(True)
+        k = ts.AddAtom(site)
+        ts.AddBond(i, k, Chem.BondType.SINGLE)
+        ts.AddBond(k, j, Chem.BondType.SINGLE)
+    return ts
+
+
+def site_positions(ts: Chem.Mol, positions: np.ndarray) -> np.ndarray:
+    """
+    The coordinates of a transition-state graph's atoms, each site at the midpoint of the two atoms it joins, so that
+    from either atom it points along the bond it stands for.
+
+    Args:
+        ts (Chem.Mol): The graph, see :func:`transition_state_graph`.
+        positions (np.ndarray): The coordinates of the reactant's atoms.
+
+    Returns:
+        np.ndarray: The coordinates of the graph's atoms.
+    """
+    positions = np.asarray(positions, dtype=float)
+    sites = [[neighbor.GetIdx() for neighbor in ts.GetAtomWithIdx(k).GetNeighbors()]
+             for k in range(len(positions), ts.GetNumAtoms())]
+    return np.vstack([positions] + [positions[ends].mean(axis=0) for ends in sites])
+
+
+def _breaking_sites(ts: Chem.Mol, center: frozenset) -> dict[int, int]:
+    """
+    For each atom that loses exactly one bond and gains none (:func:`_breaking_partners`), the site of that bond in a
+    transition-state graph.
+
+    Args:
+        ts (Chem.Mol): The graph, see :func:`transition_state_graph`.
+        center (frozenset): The changed-bond set.
+
+    Returns:
+        dict[int, int]: The site of each such atom.
+    """
+    sites = dict()
+    for atom, partner in _breaking_partners(center).items():
+        for neighbor in ts.GetAtomWithIdx(atom).GetNeighbors():
+            if neighbor.GetAtomicNum() == 0 and neighbor.GetIsotope() == BROKEN_SITE \
+                    and partner in [n.GetIdx() for n in neighbor.GetNeighbors()]:
+                sites[atom] = neighbor.GetIdx()
+    return sites
+
+
+def tag_configurations(rd_mol: Chem.RWMol,
+                       positions: np.ndarray,
+                       skip: list[int] | None = None,
+                       omit: dict[int, int] | None = None,
+                       ) -> None:
+    """
+    Tag every four-coordinate atom of a graph with its configuration in a geometry.
+
+    Args:
+        rd_mol (Chem.RWMol): The graph, tagged in place.
+        positions (np.ndarray): The coordinates of its atoms.
+        skip (list[int], optional): Atoms to leave untagged.
+        omit (dict[int, int], optional): For some atoms, a neighbor whose position is not used, see
+                                         :func:`_tetrahedral_tag`.
+    """
+    skip, omit = skip or list(), omit or dict()
+    for atom in rd_mol.GetAtoms():
+        index = atom.GetIdx()
+        if atom.GetDegree() == 4 and index not in skip:
+            neighbors = [bond.GetOtherAtomIdx(index) for bond in atom.GetBonds()]
+            atom.SetChiralTag(_tetrahedral_tag(index, neighbors, positions, omit=omit.get(index)))
+
+
+def stereo_label(rd_mol: Chem.Mol) -> str:
+    """
+    The smaller of the canonical isomeric SMILES of a tagged graph and of its mirror image, which is the same for
+    two tagged graphs exactly when a relabeling of atoms, possibly with a reflection, carries one onto the other.
+
+    Args:
+        rd_mol (Chem.Mol): The tagged graph.
+
+    Returns:
+        str: The label.
+    """
+    mirrored = Chem.RWMol(rd_mol)
+    for atom in mirrored.GetAtoms():
+        if atom.GetChiralTag() == Chem.ChiralType.CHI_TETRAHEDRAL_CW:
+            atom.SetChiralTag(Chem.ChiralType.CHI_TETRAHEDRAL_CCW)
+        elif atom.GetChiralTag() == Chem.ChiralType.CHI_TETRAHEDRAL_CCW:
+            atom.SetChiralTag(Chem.ChiralType.CHI_TETRAHEDRAL_CW)
+    return min(_canonical_smiles(Chem.Mol(rd_mol)), _canonical_smiles(mirrored.GetMol()))
+
+
+def center_orbit(center: frozenset,
+                 graph: ComplexGraph,
+                 automorphisms: list[dict[int, int]],
+                 ) -> dict[frozenset, dict[int, int]] | None:
+    """
+    List the orbit of a reaction center under the full automorphism group of the reactant complex, each member
+    with an automorphism that carries ``center`` to it.
+
+    The full group is the core group extended by every permutation of the hydrogens of each core atom, so a
+    member is made by mapping the core atoms by a core automorphism and the hydrogens the center names to any
+    distinct hydrogens of the image parent; the hydrogens it does not name follow in index order. The number of
+    members can be smaller than :func:`center_degeneracy`, for a center that names hydrogens of two parents an
+    automorphism exchanges, or both atoms of H2.
+
+    Args:
+        center (frozenset): The changed-bond set, in reactant indices and not hydrogen-collapsed.
+        graph (ComplexGraph): The reactant complex.
+        automorphisms (list[dict[int, int]]): The core-skeleton automorphism group.
+
+    Returns:
+        dict[frozenset, dict[int, int]] | None: Each center of the orbit, with an automorphism of the full
+                                                complex (atom index to atom index) carrying ``center`` to it.
+                                                ``None`` if listing them would exceed ``MAX_ORBIT_WORK``.
+    """
+    hydrogens_of: dict[int, list[int]] = dict()
+    for hydrogen, parent in sorted(graph.parent.items()):
+        hydrogens_of.setdefault(parent, list()).append(hydrogen)
+    named: dict[int, list[int]] = dict()
+    for i, j, _, _ in center:
+        for index in (i, j):
+            if index in graph.parent and index not in named.get(graph.parent[index], list()):
+                named.setdefault(graph.parent[index], list()).append(index)
+    parents = sorted(named)
+    automorphisms = automorphisms or [{v: v for v in graph.core}]
+    work = len(automorphisms)
+    for parent in parents:
+        n, k = len(hydrogens_of[parent]), len(named[parent])
+        for offset in range(k):
+            work *= n - offset
+    if work > MAX_ORBIT_WORK:
+        return None
+
+    orbit: dict[frozenset, dict[int, int]] = dict()
+    for alpha in automorphisms:
+        choices = [itertools.permutations(hydrogens_of[alpha.get(parent, parent)], len(named[parent]))
+                   for parent in parents]
+        for assignment in itertools.product(*choices):
+            permutation = {v: alpha.get(v, v) for v in graph.core}
+            for parent, targets in zip(parents, assignment):
+                permutation.update(zip(named[parent], targets))
+            for parent, hydrogens in hydrogens_of.items():
+                image_parent = alpha.get(parent, parent)
+                mapped = [h for h in hydrogens if h in permutation]
+                free = [h for h in hydrogens_of[image_parent] if h not in {permutation[m] for m in mapped}]
+                permutation.update(zip([h for h in hydrogens if h not in permutation], free))
+            image = frozenset(tuple(sorted((permutation[i], permutation[j]))) + (before, after)
+                              for i, j, before, after in center)
+            orbit.setdefault(image, permutation)
+    return orbit
+
+
+def split_stereochemical_channels(clusters: list[MapCluster],
+                                  reactants: list[ARCSpecies],
+                                  r_graph: ComplexGraph,
+                                  p_graph: ComplexGraph,
+                                  automorphisms: list[dict[int, int]],
+                                  ignore_bond_orders: bool = True,
+                                  ) -> list[MapCluster]:
+    """
+    Split graph-level channels into the pathways that only the three-dimensional structure separates.
+
+    On the molecular graph the hydrogens of one parent are interchangeable, and so are the faces of an atom that
+    gains a bond. In space they need not be: 2-methylbutyl's two CH2 hydrogens next to its stereocenter migrate
+    through two transition states, and in the reverse reaction the hydrogen reaches the radical carbon of
+    3-methylbutan-2-yl from either face, again through two transition states. Every center in a channel's orbit
+    (:func:`center_orbit`) is labeled once for each arrangement around its receiving atoms
+    (:func:`transition_state_labels`), and the channel is split into one channel per label. A channel's
+    degeneracy is the number of (center, arrangement) pairs carrying its label divided by the number of
+    arrangements per center, so the degeneracies sum to the graph-level one. It is an
+    integer unless a face of a chiral reactant separates the paths of a single center, when it is a
+    ``Fraction``.
+
+    A channel is left whole when the reactant complex cannot be labeled (:func:`stereo_complex`), when listing
+    its orbit would exceed ``MAX_ORBIT_WORK`` steps, when the orbit's size differs from the degeneracy, or when a
+    map built for a new channel does not reproduce its center.
+
+    Args:
+        clusters (list[MapCluster]): The graph-level channels.
+        reactants (list[ARCSpecies]): The reactant species, in the order of ``r_graph``.
+        r_graph (ComplexGraph): The reactant complex.
+        p_graph (ComplexGraph): The product complex.
+        automorphisms (list[dict[int, int]]): The core-skeleton automorphism group.
+        ignore_bond_orders (bool, optional): The setting the clusters were built with.
+
+    Returns:
+        list[MapCluster]: The channels, ordered by descending degeneracy.
+    """
+    if not clusters:
+        return clusters
+    reference = None
+    result: list[MapCluster] = list()
+    for cluster in clusters:
+        members = [(atom_map, changed_bonds(r_graph, p_graph, atom_map, ignore_bond_orders=ignore_bond_orders))
+                   for atom_map in cluster.members]
+        reference_map, reference_center = members[0]
+        if cluster.degeneracy < 2 and face_count(reference_center, r_graph) < 2:
+            result.append(cluster)
+            continue
+        if reference is None:
+            reference = stereo_complex(reactants, r_graph)
+            if reference is None:
+                return clusters
+        orbit = center_orbit(reference_center, r_graph, automorphisms)
+        if orbit is None:
+            logger.warning(f'Not testing a channel of degeneracy {cluster.degeneracy} for stereochemical '
+                           f'pathways: listing its reaction centers exceeds {MAX_ORBIT_WORK} steps.')
+            result.append(cluster)
+            continue
+        if len(orbit) != cluster.degeneracy:
+            logger.warning(f'The orbit of a reaction center lists {len(orbit)} centers against a degeneracy of '
+                           f'{cluster.degeneracy}; the channel is not tested for stereochemical pathways.')
+            result.append(cluster)
+            continue
+        groups: dict[str, dict[frozenset, int]] = dict()
+        n_arrangements = 1
+        for center in orbit:
+            labels = transition_state_labels(reference, center, r_graph)
+            n_arrangements = len(labels)
+            for label in labels:
+                groups.setdefault(label, dict())
+                groups[label][center] = groups[label].get(center, 0) + 1
+        if len(groups) == 1:
+            result.append(cluster)
+            continue
+        split: list[MapCluster] = list()
+        for label, counts in sorted(groups.items()):
+            found = [(atom_map, center) for atom_map, center in members if center in counts]
+            if not found:
+                center = sorted(counts, key=sorted)[0]
+                permutation = orbit[center]
+                inverse = {image: index for index, image in permutation.items()}
+                atom_map = [reference_map[inverse[index]] for index in range(r_graph.n_atoms)]
+                if changed_bonds(r_graph, p_graph, atom_map, ignore_bond_orders=ignore_bond_orders) != center:
+                    break
+                found = [(atom_map, center)]
+            degeneracy = Fraction(sum(counts.values()), n_arrangements)
+            split.append(MapCluster(representative=list(found[0][0]),
+                                    members=[list(atom_map) for atom_map, _ in found],
+                                    centers={center for _, center in found},
+                                    degeneracy=int(degeneracy) if degeneracy.denominator == 1 else degeneracy,
+                                    key=cluster.key + (('stereo', label),),
+                                    signature=cluster.signature,
+                                    truncated=cluster.truncated,
+                                    recipe_validated=cluster.recipe_validated,
+                                    stereo_split=True))
+        else:
+            result.extend(split)
+            continue
+        logger.warning(f'Could not build an atom map for a stereochemical pathway of a channel of degeneracy '
+                       f'{cluster.degeneracy}; the channel is not split.')
+        result.append(cluster)
+    return sorted(result, key=channel_order)
 
 
 def resolve_duplicate_label(index: int, r_label_map: dict) -> int | None:
