@@ -227,6 +227,10 @@ Accepted level dictionary keys are:
 
 Use ``year`` only for Arkane correction matching, not inside QC method names.
 
+``solvation_scheme_level`` is still read and kept in saved files, but ARC does
+not apply the solvation-scheme correction, so a run whose job level sets it
+stops at start with an ``InputError``.
+
 Job Types
 ---------
 
