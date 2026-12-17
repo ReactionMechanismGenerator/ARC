@@ -131,6 +131,8 @@
 <span class="kn">from</span><span class="w"> </span><span class="nn">arc.parser.parser</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span><span class="n">parse_1d_scan_energies</span><span class="p">,</span>
                                <span class="n">parse_dipole_moment</span><span class="p">,</span>
                                <span class="n">parse_geometry</span><span class="p">,</span>
+                               <span class="n">parse_neb_ts_failure</span><span class="p">,</span>
+                               <span class="n">parse_neb_ts_geometry</span><span class="p">,</span>
                                <span class="n">parse_polarizability</span><span class="p">,</span>
                                <span class="n">process_conformers_file</span><span class="p">,</span>
                                <span class="p">)</span>
@@ -2074,7 +2076,15 @@
 <a class="viewcode-back" href="../../../api/species.html#arc.species.species.ARCSpecies.process_completed_tsg_queue_jobs">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="nf">process_completed_tsg_queue_jobs</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">path</span><span class="p">:</span> <span class="nb">str</span><span class="p">):</span>
 <span class="w">        </span><span class="sd">"""</span>
-<span class="sd">        Process YAML files which are the output of running a TS guess job in the queue.</span>
+<span class="sd">        Process the output of a TS guess job that ran in the queue, and add the resulting TS guesses.</span>
+
+<span class="sd">        A ``.yml``/``.yaml`` file holds a list of TSGuess dictionaries; each guess with a usable</span>
+<span class="sd">        geometry is added. A ``.log`` file is an ORCA NEB-TS (orca_neb) output. If the NEB did not</span>
+<span class="sd">        converge, a failed, coordinate-less ``orca_neb`` guess is added with the cause in ``errors``.</span>
+<span class="sd">        After NEB convergence the last complete climbing-image or TS optimization geometry is</span>
+<span class="sd">        retained as a successful guess, including an interrupted TS optimization. If no usable</span>
+<span class="sd">        post-convergence geometry exists, a failed, coordinate-less guess is added with the cause</span>
+<span class="sd">        in ``errors``. The guesses are then clustered.</span>
 
 <span class="sd">        Args:</span>
 <span class="sd">            path (str): The path to the output file.</span>
@@ -2082,21 +2092,27 @@
         <span class="k">if</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">path</span><span class="p">,</span> <span class="nb">str</span><span class="p">)</span> <span class="ow">or</span> <span class="ow">not</span> <span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">isfile</span><span class="p">(</span><span class="n">path</span><span class="p">):</span>
             <span class="k">return</span> <span class="kc">None</span>
         <span class="k">if</span> <span class="n">path</span><span class="o">.</span><span class="n">endswith</span><span class="p">(</span><span class="s1">'.log'</span><span class="p">):</span>
-            <span class="n">xyz</span> <span class="o">=</span> <span class="n">parse_geometry</span><span class="p">(</span><span class="n">path</span><span class="p">)</span>
+            <span class="n">failure</span> <span class="o">=</span> <span class="n">parse_neb_ts_failure</span><span class="p">(</span><span class="n">path</span><span class="p">)</span>
+            <span class="k">if</span> <span class="n">parse_neb_ts_failure</span><span class="p">(</span><span class="n">path</span><span class="p">,</span> <span class="n">require_finished</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+                <span class="n">tsg</span> <span class="o">=</span> <span class="n">TSGuess</span><span class="p">(</span><span class="n">method</span><span class="o">=</span><span class="s1">'orca_neb'</span><span class="p">,</span> <span class="n">success</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span> <span class="n">log_path</span><span class="o">=</span><span class="n">path</span><span class="p">)</span>
+                <span class="n">tsg</span><span class="o">.</span><span class="n">errors</span> <span class="o">=</span> <span class="n">failure</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">append_ts_guess</span><span class="p">(</span><span class="n">tsg</span><span class="p">)</span>
+                <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span><span class="sa">f</span><span class="s1">'The orca_neb TS-guess job at </span><span class="si">{</span><span class="n">path</span><span class="si">}</span><span class="s1"> is a failed guess: </span><span class="si">{</span><span class="n">failure</span><span class="si">}</span><span class="s1">'</span><span class="p">)</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">cluster_tsgs</span><span class="p">()</span>
+                <span class="k">return</span> <span class="kc">None</span>
+            <span class="n">xyz</span> <span class="o">=</span> <span class="n">parse_neb_ts_geometry</span><span class="p">(</span><span class="n">path</span><span class="p">)</span>
+            <span class="n">usable</span> <span class="o">=</span> <span class="n">xyz</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">colliding_atoms</span><span class="p">(</span><span class="n">xyz</span><span class="p">)</span>
             <span class="n">tsg</span> <span class="o">=</span> <span class="n">TSGuess</span><span class="p">(</span><span class="n">method</span><span class="o">=</span><span class="s1">'orca_neb'</span><span class="p">,</span>
-                          <span class="n">success</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
-                          <span class="n">xyz</span><span class="o">=</span><span class="n">xyz</span><span class="p">,</span>
+                          <span class="n">success</span><span class="o">=</span><span class="n">usable</span><span class="p">,</span>
+                          <span class="n">xyz</span><span class="o">=</span><span class="n">xyz</span> <span class="k">if</span> <span class="n">usable</span> <span class="k">else</span> <span class="kc">None</span><span class="p">,</span>
                           <span class="n">log_path</span><span class="o">=</span><span class="n">path</span><span class="p">,</span>
                           <span class="p">)</span>
-            <span class="k">if</span> <span class="n">tsg</span><span class="o">.</span><span class="n">initial_xyz</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">colliding_atoms</span><span class="p">(</span><span class="n">tsg</span><span class="o">.</span><span class="n">initial_xyz</span><span class="p">):</span>
-                <span class="bp">self</span><span class="o">.</span><span class="n">append_ts_guess</span><span class="p">(</span><span class="n">tsg</span><span class="p">)</span>
-            <span class="k">else</span><span class="p">:</span>
-                <span class="c1"># The queue TS-search job produced no usable geometry (nothing parseable, or</span>
-                <span class="c1"># colliding atoms). Mark it failed and do NOT add it as a clusterable guess: a</span>
-                <span class="c1"># coordinate-less "successful" guess would break equivalent-guess clustering.</span>
-                <span class="n">tsg</span><span class="o">.</span><span class="n">success</span> <span class="o">=</span> <span class="kc">False</span>
+            <span class="n">tsg</span><span class="o">.</span><span class="n">errors</span> <span class="o">=</span> <span class="n">failure</span> <span class="ow">or</span> <span class="s1">''</span>
+            <span class="k">if</span> <span class="ow">not</span> <span class="n">usable</span><span class="p">:</span>
+                <span class="n">tsg</span><span class="o">.</span><span class="n">errors</span> <span class="o">+=</span> <span class="p">(</span><span class="s1">'; '</span> <span class="k">if</span> <span class="n">tsg</span><span class="o">.</span><span class="n">errors</span> <span class="k">else</span> <span class="s1">''</span><span class="p">)</span> <span class="o">+</span> <span class="s1">'no usable post-convergence geometry'</span>
                 <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span><span class="sa">f</span><span class="s2">"The queue TS-guess job at </span><span class="si">{</span><span class="n">path</span><span class="si">}</span><span class="s2"> produced no usable geometry; "</span>
-                               <span class="sa">f</span><span class="s2">"marking this '</span><span class="si">{</span><span class="n">tsg</span><span class="o">.</span><span class="n">method</span><span class="si">}</span><span class="s2">' guess as failed and not clustering it."</span><span class="p">)</span>
+                               <span class="sa">f</span><span class="s2">"marking this '</span><span class="si">{</span><span class="n">tsg</span><span class="o">.</span><span class="n">method</span><span class="si">}</span><span class="s2">' guess as failed."</span><span class="p">)</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">append_ts_guess</span><span class="p">(</span><span class="n">tsg</span><span class="p">)</span>
         <span class="k">elif</span> <span class="n">path</span><span class="o">.</span><span class="n">endswith</span><span class="p">(</span><span class="s1">'.yml'</span><span class="p">)</span> <span class="ow">or</span> <span class="n">path</span><span class="o">.</span><span class="n">endswith</span><span class="p">(</span><span class="s1">'.yaml'</span><span class="p">):</span>
             <span class="n">yml_path</span> <span class="o">=</span> <span class="n">path</span>
             <span class="n">tsg_list</span> <span class="o">=</span> <span class="n">read_yaml_file</span><span class="p">(</span><span class="n">yml_path</span><span class="p">)</span>

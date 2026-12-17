@@ -1871,7 +1871,14 @@ TS guess replaces the previous one.</p>
 <dl class="py method">
 <dt class="sig sig-object py" id="arc.species.species.ARCSpecies.process_completed_tsg_queue_jobs">
 <span class="sig-name descname"><span class="pre">process_completed_tsg_queue_jobs</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">path</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/species/species.html#ARCSpecies.process_completed_tsg_queue_jobs"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.species.species.ARCSpecies.process_completed_tsg_queue_jobs" title="Link to this definition"></a></dt>
-<dd><p>Process YAML files which are the output of running a TS guess job in the queue.</p>
+<dd><p>Process the output of a TS guess job that ran in the queue, and add the resulting TS guesses.</p>
+<p>A <code class="docutils literal notranslate"><span class="pre">.yml</span></code>/<code class="docutils literal notranslate"><span class="pre">.yaml</span></code> file holds a list of TSGuess dictionaries; each guess with a usable
+geometry is added. A <code class="docutils literal notranslate"><span class="pre">.log</span></code> file is an ORCA NEB-TS (orca_neb) output. If the NEB did not
+converge, a failed, coordinate-less <code class="docutils literal notranslate"><span class="pre">orca_neb</span></code> guess is added with the cause in <code class="docutils literal notranslate"><span class="pre">errors</span></code>.
+After NEB convergence the last complete climbing-image or TS optimization geometry is
+retained as a successful guess, including an interrupted TS optimization. If no usable
+post-convergence geometry exists, a failed, coordinate-less guess is added with the cause
+in <code class="docutils literal notranslate"><span class="pre">errors</span></code>. The guesses are then clustered.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><p><strong>path</strong> (<em>str</em>) – The path to the output file.</p>
