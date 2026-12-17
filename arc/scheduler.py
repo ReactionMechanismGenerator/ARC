@@ -38,6 +38,7 @@ from arc.common import (extremum_list,
 from arc.constants import E_h_kJmol
 from arc.exceptions import (DependencyError,
                             InputError,
+                            ReactionError,
                             SchedulerError,
                             SpeciesError,
                             TrshError,
@@ -77,7 +78,7 @@ from arc.species.converter import (check_isomorphism,
                                    xyz_to_dmat,
                                    xyz_to_str,
                                    )
-from arc.species.perceive import perceive_molecule_from_xyz
+from arc.species.perceive import get_graph_geometry_bond_mismatches, perceive_molecule_from_xyz
 from arc.species.vectors import get_angle, calculate_dihedral_angle
 
 if TYPE_CHECKING:
@@ -775,7 +776,9 @@ class Scheduler(object):
                 restored_rotor_scans_owed = self.rotor_scans_pending_on_restart(species, include_failed=False)
                 if self.job_types['rotors'] and not species.number_of_rotors and species.rotors_dict is not None:
                     # if species.rotors_dict is None, it means the species is marked to not spawn rotor scans
-                    species.determine_rotors()
+                    if not (species.is_ts and species.rotors_dict == dict()) \
+                            or self.reperceive_ts_graph(species.label):
+                        species.determine_rotors()
                 if not self.job_types['opt'] and species.final_xyz is not None:
                     # opt wasn't asked for, and it's not needed, declare it as converged
                     self.output[species.label]['job_types']['opt'] = True
@@ -3234,13 +3237,18 @@ class Scheduler(object):
             self._pending_pipe_sp.add(label)
 
         # Perceive the Molecule from xyz.
-        # Useful for TS species where xyz might not be given at the outset to perceive a .mol attribute.
-        if label in self.output.keys() and self.species_dict[label].mol is None:
-            self.species_dict[label].mol_from_xyz()
+        # A TS has no xyz at the outset, and a TS whose rotors are not yet determined may have switched guesses.
+        spawn_scans = self.job_types['rotors'] and self.species_dict[label].irc_label is None
+        ts_graph_agrees = True
+        if label in self.output.keys():
+            if spawn_scans and self.species_dict[label].is_ts and self.species_dict[label].rotors_dict == dict():
+                ts_graph_agrees = self.reperceive_ts_graph(label)
+            elif self.species_dict[label].mol is None:
+                self.species_dict[label].mol_from_xyz()
 
         # Spawn scan jobs.
-        if self.job_types['rotors'] and self.species_dict[label].irc_label is None:
-            if not self.species_dict[label].rotors_dict:
+        if spawn_scans:
+            if not self.species_dict[label].rotors_dict and ts_graph_agrees:
                 self.species_dict[label].determine_rotors()
             self.run_scan_jobs(label)
 
@@ -4692,6 +4700,56 @@ class Scheduler(object):
         logger.info(f'Carrying the external instability found for {label} over to its next TS guess, without the '
                     f'stability-matrix detail of the abandoned geometry: the next guess runs unrestricted from '
                     f'its first job.')
+
+    def reperceive_ts_graph(self, label: str) -> bool:
+        """
+        Perceive the 2D graph of a TS again from its current geometry, the chosen TS guess or its optimized
+        geometry, keeping the bonds its reaction forms or breaks, and check the graph against that geometry.
+        This runs before the rotors of a TS are determined, since a graph perceived from an earlier TS guess
+        may put an H atom on another heavy atom, and the rotor tops are taken from the graph.
+        A graph that still contradicts the geometry on a bond the reaction neither forms nor breaks,
+        e.g., a graph that was kept, is recorded in the TS's ``ts_checks['warnings']``.
+
+        Args:
+            label (str): The TS species label.
+
+        Returns:
+            bool: Whether rotors may be determined from the TS graph.
+        """
+        species = self.species_dict[label]
+        xyz = species.get_xyz(generate=False)
+        if xyz is None:
+            return False
+        reactive_bonds = None
+        if species.rxn_index in self.rxn_dict:
+            try:
+                formed_bonds, broken_bonds = self.rxn_dict[species.rxn_index].get_formed_and_broken_bonds()
+            except ReactionError as e:
+                logger.warning(f'Could not get the bonds the reaction of TS {label} forms or breaks, '
+                               f'they are not kept in its 2D graph. Got:\n{e}')
+            else:
+                reactive_bonds = list(formed_bonds) + list(broken_bonds)
+        species.reperceive_ts_mol(xyz=xyz, reactive_bonds=reactive_bonds)
+        if species.mol is None:
+            return False
+        try:
+            mismatches = get_graph_geometry_bond_mismatches(species.mol, xyz, reactive_bonds=reactive_bonds)
+        except ValueError as e:
+            mismatches = {'missing': list(), 'contradicted': list(), 'error': str(e)}
+        if not any(mismatches.values()):
+            return True
+        warning = f'The 2D graph of TS {label} contradicts its geometry'
+        if 'error' in mismatches:
+            warning += f" ({mismatches['error']})"
+        else:
+            missing = [[i + 1, j + 1] for i, j in mismatches['missing']]
+            contradicted = [[i + 1, j + 1] for i, j in mismatches['contradicted']]
+            warning += f' (geometric bonds the graph lacks: {missing}; ' \
+                       f'graph bonds the geometry does not hold: {contradicted}; 1-indexed)'
+        warning += ', so no rotors were determined from it; '
+        logger.warning(warning)
+        record_ts_check_warning(species=species, warning=warning)
+        return False
 
     def switch_ts(self, label: str):
         """

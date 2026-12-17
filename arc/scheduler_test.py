@@ -24,8 +24,8 @@ from arc.checks.common import (IRC_CAUSE_COMPARISON_INCONCLUSIVE, IRC_CAUSE_ENDP
                                IRC_CAUSE_JOB_FAILED, IRC_JOB_FAILED_WARNING, TS_IRC_NOT_CONFIRMED_MARKER,
                                get_ts_validation_comment)
 from arc.checks.ts import check_ts
-from arc.common import (ARC_PATH, ARC_TESTING_PATH, almost_equal_coords_lists, initialize_job_types, read_yaml_file,
-                        save_yaml_file)
+from arc.common import (ARC_PATH, ARC_TESTING_PATH, almost_equal_coords_lists, get_single_bond_length,
+                        initialize_job_types, read_yaml_file, save_yaml_file)
 from arc.constants import E_h_kJmol
 from arc.exceptions import DependencyError, ReactionError
 from arc.job.adapter import JobAdapter
@@ -8731,6 +8731,169 @@ class TestSpawnTsJobsCrestQueueJob(unittest.TestCase):
         self.assertEqual(rxn.ts_species.unsuccessful_methods, ['crest'])
         self.assertEqual(sched.running_jobs.get(rxn.ts_label, list()), list())
         self.assertEqual(sched.job_dict[rxn.ts_label].get('tsg', dict()), dict())
+
+
+def swap_atom_coords(xyz: dict, index_1: int, index_2: int) -> dict:
+    """
+    Number two atoms of the same element the other way around.
+
+    Args:
+        xyz (dict): The coordinates.
+        index_1 (int): The 0-indexed first atom.
+        index_2 (int): The 0-indexed second atom.
+
+    Returns:
+        dict: The coordinates with the positions of the two atoms exchanged.
+    """
+    coords = list(xyz['coords'])
+    coords[index_1], coords[index_2] = coords[index_2], coords[index_1]
+    return dict(xyz, coords=tuple(coords))
+
+
+def geometric_rotor_side(xyz: dict, pivots: list, top_pivot: int) -> list:
+    """
+    Get the atoms on the ``top_pivot`` side of a rotor as the geometry bonds them.
+
+    Two heavy atoms are bonded if they are within 1.2 times their single bond length, and an H atom is
+    bonded to its nearest atom. The side is everything reached from ``top_pivot`` without crossing the
+    other pivot.
+
+    Args:
+        xyz (dict): The coordinates.
+        pivots (list): The 1-indexed rotor pivots.
+        top_pivot (int): The 1-indexed pivot whose side is wanted.
+
+    Returns:
+        list: The sorted 1-indexed atoms on that side.
+    """
+    symbols, coords = xyz['symbols'], np.array(xyz['coords'])
+    neighbors = {i: set() for i in range(len(symbols))}
+    for i in range(len(symbols)):
+        for j in range(i + 1, len(symbols)):
+            if symbols[i] != 'H' and symbols[j] != 'H' and np.linalg.norm(coords[i] - coords[j]) \
+                    <= 1.2 * get_single_bond_length(symbols[i], symbols[j]):
+                neighbors[i].add(j)
+                neighbors[j].add(i)
+    for i, symbol in enumerate(symbols):
+        if symbol == 'H':
+            j = min((k for k in range(len(symbols)) if k != i), key=lambda k: np.linalg.norm(coords[i] - coords[k]))
+            neighbors[i].add(j)
+            neighbors[j].add(i)
+    other_pivot = (pivots[1] if top_pivot == pivots[0] else pivots[0]) - 1
+    side, stack = {top_pivot - 1}, [top_pivot - 1]
+    while stack:
+        for neighbor in neighbors[stack.pop()]:
+            if neighbor != other_pivot and neighbor not in side:
+                side.add(neighbor)
+                stack.append(neighbor)
+    return sorted(i + 1 for i in side)
+
+
+class TestTsGraphReperception(unittest.TestCase):
+    """
+    Contains unit tests for the perception of a TS 2D graph from the TS guess the Scheduler chose.
+    """
+    @classmethod
+    def setUpClass(cls):
+        """
+        A method that is run before all unit tests in this class. The TS is the optimized TS of a hexyl
+        1,5-H shift in reactant atom order, whose migrating H is atom 15.
+        """
+        with open(os.path.join(ARC_TESTING_PATH, 'xyz', 'hexyl_1_5_H_shift_TS.xyz')) as f:
+            cls.chosen_xyz = str_to_xyz(f.read())
+
+    def setUp(self):
+        """
+        A method that is run before each unit test. The TS graph is perceived from a first guess that
+        numbers H 8 (on C 1) and H 19 (on C 6) the other way around than the guess chosen later.
+        """
+        self.project_directory = tempfile.mkdtemp(prefix='arc_ts_graph_')
+        self.addCleanup(shutil.rmtree, self.project_directory, ignore_errors=True)
+        self.first_guess_xyz = swap_atom_coords(self.chosen_xyz, 7, 18)
+        self.ts = ARCSpecies(label='TS0', is_ts=True, xyz=self.first_guess_xyz, multiplicity=2, charge=0)
+        job_types = initialize_job_types({'conf_opt': False, 'opt': True, 'freq': True, 'sp': True,
+                                          'rotors': True, 'irc': False, 'orbitals': False})
+        self.sched = Scheduler(project='project_test_ts_graph', ess_settings={'gaussian': ['server1']},
+                               species_list=[self.ts], composite_method=None,
+                               conformer_opt_level=Level(repr=default_levels_of_theory['conformer']),
+                               opt_level=Level(repr=default_levels_of_theory['opt']),
+                               freq_level=Level(repr=default_levels_of_theory['freq']),
+                               sp_level=Level(repr=default_levels_of_theory['sp']),
+                               scan_level=Level(repr=default_levels_of_theory['scan']),
+                               ts_guess_level=Level(repr=default_levels_of_theory['ts_guesses']),
+                               project_directory=self.project_directory, testing=True, job_types=job_types,
+                               orbitals_level=default_levels_of_theory['orbitals'], adaptive_levels=None)
+
+    def choose_guess(self, xyz: dict) -> None:
+        """
+        Make ``xyz`` the optimized geometry of a newly chosen TS guess, as ``switch_ts`` and the opt job leave it,
+        and run the post-opt steps that determine the rotors.
+
+        Args:
+            xyz (dict): The optimized geometry of the chosen guess.
+        """
+        self.ts.initial_xyz, self.ts.final_xyz = xyz, xyz
+        self.ts.rotors_dict, self.ts.number_of_rotors = dict(), 0
+        self.sched.job_dict[self.ts.label] = {'opt': {'opt_a1': MagicMock()}}
+        self.sched.output[self.ts.label]['paths']['geo'] = ''
+        with patch.object(self.sched, 'run_stability_job', return_value=False), \
+                patch.object(self.sched, 'run_scan_jobs'), \
+                patch.object(self.sched, 'run_job'):
+            self.sched.spawn_post_opt_jobs(label=self.ts.label, job_name='opt_a1')
+
+    def test_rotor_tops_follow_the_chosen_guess(self):
+        """Test that each rotor top holds only atoms that the chosen geometry bonds to its pivot side"""
+        self.choose_guess(self.chosen_xyz)
+        self.assertGreater(self.ts.number_of_rotors, 0)
+        for rotor in self.ts.rotors_dict.values():
+            side = geometric_rotor_side(self.chosen_xyz, rotor['pivots'], top_pivot=rotor['top'][0])
+            self.assertTrue(set(rotor['top']).issubset(side),
+                            msg=f"Rotor {rotor['pivots']} has top {rotor['top']}, "
+                                f"but the chosen geometry bonds only {side} to that side.")
+
+
+    def test_reactive_bonds_are_kept_in_the_graph(self):
+        """Test that the bonds the reaction forms or breaks join the TS graph, so the reactive ring holds no rotor"""
+        reaction = MagicMock()
+        reaction.get_formed_and_broken_bonds.return_value = ([(0, 14)], [(4, 14)])
+        self.sched.rxn_dict[7] = reaction
+        self.ts.rxn_index = 7
+        self.choose_guess(self.chosen_xyz)
+        self.assertTrue(self.ts.mol.get_bond(self.ts.mol.atoms[0], self.ts.mol.atoms[14]).is_reaction_bond())
+        self.assertEqual([rotor['pivots'] for rotor in self.ts.rotors_dict.values()], [[5, 6]])
+
+    def test_a_graph_that_contradicts_its_geometry_gives_no_rotors(self):
+        """Test that no rotor is taken from a TS graph that contradicts the TS geometry, and that this is recorded"""
+        self.ts.keep_mol = True
+        with self.assertLogs('arc', level='WARNING'):
+            self.choose_guess(self.chosen_xyz)
+        self.assertEqual(self.ts.rotors_dict, dict())
+        self.assertEqual(self.ts.number_of_rotors, 0)
+        self.assertIn('contradicts its geometry', self.ts.ts_checks['warnings'])
+        self.assertIn('[1, 8]', self.ts.ts_checks['warnings'])
+
+    def test_a_restart_takes_the_rotors_from_the_chosen_guess(self):
+        """Test that rotors determined when the Scheduler is set up follow the chosen guess, not the first one"""
+        self.ts.rotors_dict, self.ts.number_of_rotors = dict(), 0
+        self.ts.initial_xyz = self.chosen_xyz
+        job_types = initialize_job_types({'conf_opt': False, 'opt': True, 'freq': True, 'sp': True,
+                                          'rotors': True, 'irc': False, 'orbitals': False})
+        Scheduler(project='project_test_ts_graph_restart', ess_settings={'gaussian': ['server1']},
+                  species_list=[self.ts], composite_method=None,
+                  conformer_opt_level=Level(repr=default_levels_of_theory['conformer']),
+                  opt_level=Level(repr=default_levels_of_theory['opt']),
+                  freq_level=Level(repr=default_levels_of_theory['freq']),
+                  sp_level=Level(repr=default_levels_of_theory['sp']),
+                  scan_level=Level(repr=default_levels_of_theory['scan']),
+                  ts_guess_level=Level(repr=default_levels_of_theory['ts_guesses']),
+                  project_directory=self.project_directory, testing=True, job_types=job_types,
+                  orbitals_level=default_levels_of_theory['orbitals'], adaptive_levels=None)
+        self.assertGreater(self.ts.number_of_rotors, 0)
+        for rotor in self.ts.rotors_dict.values():
+            side = geometric_rotor_side(self.chosen_xyz, rotor['pivots'], top_pivot=rotor['top'][0])
+            self.assertTrue(set(rotor['top']).issubset(side),
+                            msg=f"Rotor {rotor['pivots']} has top {rotor['top']}, "
+                                f"but the chosen geometry bonds only {side} to that side.")
 
 
 if __name__ == '__main__':
