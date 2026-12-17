@@ -165,6 +165,8 @@ def trsh_ess_job(label: str,
                  is_h: bool = False,
                  is_monoatomic: bool = False,
                  is_ts: bool = False,
+                 job_args: dict | None = None,
+                 has_constraints: bool = False,
                  ) -> tuple:
     """
     Troubleshoot issues related to the electronic structure software, such as convergence.
@@ -186,6 +188,8 @@ def trsh_ess_job(label: str,
         is_monoatomic (bool): Whether the species is monoatomic (single atom).
         is_ts (bool): Whether the species is a transition state. A fine transition-state optimization has the
                       cartesian rung in its opt-cycle remedy ladder.
+        job_args (dict, optional): The ``args`` of the failed job, which holds the keywords and blocks of the user.
+        has_constraints (bool, optional): Whether the failed job had constraints.
 
     Todo:
         - Change server to one that has the same ESS if running out of disk space.
@@ -198,9 +202,10 @@ def trsh_ess_job(label: str,
         - software (str, optional): The new ESS software to use.
         - job_type (str): The new job type to use.
         - fine (bool): whether the new job should use a fine grid, `True` if it should.
-        - trsh_keyword (str): The troubleshooting keyword to use.
+        - trsh_keyword (str | dict): The troubleshooting remedies to use: a dictionary under ``REMEDIES_KEY``,
+                                     or an empty string if the pass has no remedies that change the input.
         - memory (float): The new memory in GB to use for the job.
-        - shift (str): The shift to use (only in Molpro).
+        - shift (str): Always an empty string. The Molpro level shift is part of its remedies.
         - cpus (int): The total number of cpu cores requested for a job.
         - couldnt_trsh (bool): Whether a troubleshooting solution was found. `True` if it was not found.
     """
@@ -217,7 +222,9 @@ def trsh_ess_job(label: str,
                           ess_trsh_methods=ess_trsh_methods,
                           is_h=is_h,
                           is_monoatomic=is_monoatomic,
-                          is_ts=is_ts)
+                          is_ts=is_ts,
+                          job_args=job_args,
+                          has_constraints=has_constraints)
     return tuple(troubleshoot_ess_job(context))
 
 

@@ -1454,6 +1454,7 @@ def time_lapse(t0) -> str:
 def estimate_orca_mem_cpu_requirement(num_heavy_atoms: int,
                                       server: str = '',
                                       consider_server_limits: bool = False,
+                                      node_memory_gb: float | None = None,
                                       ) -> tuple[int, float]:
     """
     Estimates memory and cpu requirements for an Orca job.
@@ -1462,6 +1463,10 @@ def estimate_orca_mem_cpu_requirement(num_heavy_atoms: int,
         num_heavy_atoms (int): The number of heavy atoms in the species.
         server (str): The name of the server where Orca runs.
         consider_server_limits (bool):  Try to give realistic estimations.
+        node_memory_gb (float, optional): The memory of the node of the server in GB, which replaces the ``memory`` of
+                                          the server in the ``servers`` dictionary when the server limits are
+                                          considered, e.g., the memory that troubleshooting assumes for a server that
+                                          does not define it.
 
     Returns: tuple[int, float]:
         - The amount of total memory (MB)
@@ -1480,6 +1485,8 @@ def estimate_orca_mem_cpu_requirement(num_heavy_atoms: int,
 
         max_server_mem_gb = max_server_mem_gb if is_str_int(max_server_mem_gb) else None
         max_server_cpus = max_server_cpus if is_str_int(max_server_cpus) else None
+        if node_memory_gb is not None:
+            max_server_mem_gb = node_memory_gb
 
     est_cpu = 2 + num_heavy_atoms * 4
     if consider_server_limits and max_server_cpus and est_cpu > max_server_cpus:

@@ -207,6 +207,7 @@ def make_transition_state() -> ARCSpecies:
     ts.chosen_ts = 0
     ts.chosen_ts_method = 'xtb_gsm'
     ts.successful_methods = ['xtb_gsm']
+    ts.long_thermo_description = 'Thermo discarded: unphysical vibrational frequencies (TS0: [-18.2] cm^-1).'
     guess = TSGuess(method='xtb_gsm', xyz=ts.get_xyz())
     guess.index = 0
     guess.method_sources = ['xtb_gsm']
@@ -554,6 +555,7 @@ class TestRichDocumentValidates(SchemaAssertionMixin, unittest.TestCase):
         self.assertTrue(ts['ts_guesses'])
         self.assertEqual(len(ts['irc_logs']), 2)
         self.assertEqual(ts['irc_log_directions'], ['forward', 'reverse'])
+        self.assertNotIn('thermo_discarded_reason', ts)
 
     def test_the_arkane_provenance_comes_from_the_resolver_not_the_environment(self):
         """The header pair is whatever ``_get_arkane_provenance`` returned, so it is deterministic."""
@@ -712,12 +714,16 @@ class TestSparseDocumentValidates(SchemaAssertionMixin, unittest.TestCase):
 
         failed = ARCSpecies(label='failed', smiles='CC')
         argon = ARCSpecies(label='Ar', smiles='[Ar]')
+        discarded = ARCSpecies(label='CH4', smiles='C')
+        discarded.long_thermo_description = "Bond corrections: {'C-H': 4}\n" \
+                                            'Thermo discarded: unphysical vibrational frequencies (CH4: [-35.2] cm^-1).'
         cls.document = build_output_document(
             project_directory=cls.tmp_dir,
-            species_dict={'failed': failed, 'Ar': argon},
+            species_dict={'failed': failed, 'Ar': argon, 'CH4': discarded},
             output_dict={
                 'failed': {'convergence': False, 'paths': {}, 'job_types': {}},
                 'Ar': {'convergence': True, 'paths': {}, 'job_types': {'opt': True}},
+                'CH4': {'convergence': True, 'paths': {}, 'job_types': {'opt': True}},
             },
         )
 
@@ -737,6 +743,13 @@ class TestSparseDocumentValidates(SchemaAssertionMixin, unittest.TestCase):
         self.assertIsNone(by_label['Ar']['statmech'])
         self.assertIsNone(by_label['Ar']['zpe_hartree'])
         self.assertIsNone(by_label['Ar']['freq_n_imag'])
+        self.assertNotIn('thermo_discarded_reason', by_label['failed'])
+
+    def test_a_discarded_thermo_carries_its_reason(self):
+        """A converged species whose thermo was discarded has null thermo and the reason in its description."""
+        ch4 = {entry['label']: entry for entry in self.document['species']}['CH4']
+        self.assertIsNone(ch4['thermo'])
+        self.assertEqual(ch4['thermo_discarded_reason'], 'unphysical vibrational frequencies (CH4: [-35.2] cm^-1).')
 
 
 class TestDirectedRotorAndTwoStageOptValidate(SchemaAssertionMixin, unittest.TestCase):
