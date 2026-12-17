@@ -392,12 +392,16 @@ def map_rxn(rxn: ARCReaction,
         logger.debug(f'map_rxn (rxn={rxn}, pdi={pdi}): one or more fragment maps failed; returning None.')
         return None
     total_atoms = sum(len(sp.mol.atoms) for sp in reactants)
-    atom_map = glue_maps(maps=fragment_maps,
-                         pairs=pairs,
-                         r_label_map=r_label_map,
-                         p_label_map=updated_p_label_map,
-                         total_atoms=total_atoms,
-                         )
+    try:
+        atom_map = glue_maps(maps=fragment_maps,
+                             pairs=pairs,
+                             r_label_map=r_label_map,
+                             p_label_map=updated_p_label_map,
+                             total_atoms=total_atoms,
+                             )
+    except (ValueError, IndexError, KeyError) as e:
+        logger.debug(f'map_rxn (rxn={rxn}, pdi={pdi}): gluing the fragment maps failed with {e!r}.')
+        atom_map = None
     if atom_map is None and rxn.product_dicts is not None and len(rxn.product_dicts) - 1 > pdi < MAX_PDI:
         return map_rxn(rxn, backend=backend, product_dict_index_to_try=pdi + 1)
     return atom_map

@@ -14,6 +14,7 @@ import unittest.mock
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
+from rdkit import Chem
 from rdkit.Chem import AllChem
 from rdkit.Chem import rdMolTransforms as rdMT
 
@@ -3091,6 +3092,94 @@ Cl      2.38846685    0.24054066    0.55443324
         mol = Molecule(smiles=smiles)
         confs = conformers.generate_conformers(mol_list=[mol], label='spc_1')
         self.assertGreater(len(confs), 0)
+
+    def test_filter_stereo_conformers(self):
+        """Test keeping the conformers with the stereochemistry of a SMILES, mirroring enantiomers into it"""
+        smiles, other = 'C[C@H](O)CC', 'C[C@@H](O)CC'
+        mol = Molecule(smiles=smiles)
+
+        def conformer(rd_smiles: str) -> dict:
+            rd_mol = Chem.AddHs(Chem.MolFromSmiles(rd_smiles))
+            AllChem.EmbedMolecule(rd_mol, randomSeed=1)
+            match = conformers.get_topological_match(rd_mol, mol)
+            positions = rd_mol.GetConformer().GetPositions()
+            coords = [None] * len(match)
+            for rd_index, index in enumerate(match):
+                coords[index] = tuple(float(v) for v in positions[rd_index])
+            xyz = {'symbols': tuple(atom.element.symbol for atom in mol.atoms),
+                   'isotopes': tuple(atom.element.isotope for atom in mol.atoms), 'coords': tuple(coords)}
+            return {'xyz': xyz, 'FF energy': 0.0}
+
+        kept = conformers.filter_stereo_conformers([conformer(smiles), conformer(other)], smiles, mol)
+        self.assertEqual(len(kept), 2)
+        for conf in kept:
+            self.assertTrue(conformers.is_stereo_consistent(smiles, mol, conf['xyz']))
+        self.assertEqual(len(conformers.filter_stereo_conformers([conformer(other)], 'CC(O)CC', mol)), 1)
+
+        smiles, mol = 'C/C=C\\CO', Molecule(smiles='C/C=C\\CO')
+        kept = conformers.filter_stereo_conformers([conformer(smiles), conformer('C/C=C/CO')], smiles, mol)
+        self.assertEqual(len(kept), 1)
+        with self.assertLogs('arc', level='WARNING'):
+            kept = conformers.filter_stereo_conformers([conformer('C/C=C/CO')], smiles, mol)
+        self.assertEqual(len(kept), 1)
+
+    def test_embed_and_optimize_conformers(self):
+        """Test embedding conformers that keep the configuration of chiral-tagged atoms, and optimizing them"""
+        rd_mol = Chem.AddHs(Chem.MolFromSmiles('C[C@@H](O)CC'))
+        conf_ids, results = conformers.embed_and_optimize_conformers(rd_mol, num_conformers=5, seed=1)
+        self.assertEqual(len(conf_ids), 5)
+        self.assertEqual(rd_mol.GetNumConformers(), 5)
+        self.assertEqual(len(results), 5)
+        for conf_id in conf_ids:
+            stereo_mol = Chem.Mol(rd_mol, confId=conf_id)
+            Chem.AssignStereochemistryFrom3D(stereo_mol)
+            self.assertEqual(Chem.MolToSmiles(Chem.RemoveHs(stereo_mol)),
+                             Chem.MolToSmiles(Chem.MolFromSmiles('C[C@@H](O)CC')))
+
+    def test_get_stereo_consistent_xyz(self):
+        """
+        Test checking coordinates against the stereochemistry of a SMILES, and re-embedding them if they differ.
+        For a double bond, only the specified E/Z configuration is compared.
+        """
+        trans_smiles, cis_smiles = 'C[C@@H]1CCCC[C@H]1O', 'C[C@H]1CCCC[C@H]1O'
+        mol = Molecule(smiles=trans_smiles)
+
+        def stereo(xyz: dict) -> str:
+            _, rd_mol = converter.rdkit_conf_from_mol(mol, xyz)
+            Chem.AssignStereochemistryFrom3D(rd_mol)
+            return conformers.get_rdkit_stereo_smiles(rd_mol)
+
+        def embed(smiles: str) -> dict:
+            rd_mol = Chem.AddHs(Chem.MolFromSmiles(smiles))
+            AllChem.EmbedMolecule(rd_mol, randomSeed=1)
+            match = conformers.get_topological_match(rd_mol, mol)
+            positions = rd_mol.GetConformer().GetPositions()
+            coords = [None] * len(match)
+            for rd_index, index in enumerate(match):
+                coords[index] = tuple(float(v) for v in positions[rd_index])
+            return {'symbols': tuple(atom.element.symbol for atom in mol.atoms),
+                    'isotopes': tuple(atom.element.isotope for atom in mol.atoms), 'coords': tuple(coords)}
+
+        trans_xyz, cis_xyz = embed(trans_smiles), embed(cis_smiles)
+        self.assertTrue(conformers.is_stereo_consistent(trans_smiles, mol, trans_xyz))
+        self.assertFalse(conformers.is_stereo_consistent(trans_smiles, mol, cis_xyz))
+        self.assertIsNone(conformers.is_stereo_consistent('CC1CCCCC1O', mol, cis_xyz))
+        self.assertIsNone(conformers.is_stereo_consistent(None, mol, cis_xyz))
+        self.assertIs(conformers.get_stereo_consistent_xyz(trans_smiles, mol, trans_xyz), trans_xyz)
+        self.assertIs(conformers.get_stereo_consistent_xyz('CC1CCCCC1O', mol, cis_xyz), cis_xyz)
+        with self.assertLogs('arc', level='WARNING') as logs:
+            new_xyz = conformers.get_stereo_consistent_xyz(trans_smiles, mol, cis_xyz, label='trans')
+        self.assertTrue(any('do not have the stereochemistry' in message for message in logs.output))
+        self.assertEqual(stereo(new_xyz), Chem.MolToSmiles(Chem.MolFromSmiles(trans_smiles)))
+        self.assertEqual(new_xyz['symbols'], cis_xyz['symbols'])
+        with unittest.mock.patch('arc.species.conformers.logger.warning') as warning:
+            conformers.get_stereo_consistent_xyz(trans_smiles, mol, cis_xyz, warn=False)
+        warning.assert_not_called()
+
+        z_smiles, mol = 'C/C=C\\CO', Molecule(smiles='C/C=C\\CO')
+        z_xyz, e_xyz = embed(z_smiles), embed('C/C=C/CO')
+        self.assertTrue(conformers.is_stereo_consistent(z_smiles, mol, z_xyz))
+        self.assertFalse(conformers.is_stereo_consistent(z_smiles, mol, e_xyz))
 
 
 if __name__ == '__main__':

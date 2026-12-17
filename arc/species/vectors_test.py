@@ -433,6 +433,13 @@ H      -0.56460509    0.87663914    1.25780346""")
         self.assertAlmostEqual((sum([vi ** 2 for vi in vector])) ** 0.5, 1)
         # puts the following dummy atom in xyz1: 'Cl     -1.1132 1.666732 -0.09329'
 
+    def test_get_signed_volume(self):
+        """Test calculating the signed volume spanned by three vectors"""
+        self.assertAlmostEqual(vectors.get_signed_volume([1, 0, 0], [0, 1, 0], [0, 0, 1]), 1.0)
+        self.assertAlmostEqual(vectors.get_signed_volume([1, 0, 0], [0, 0, 1], [0, 1, 0]), -1.0)
+        self.assertAlmostEqual(vectors.get_signed_volume([2, 0, 0], [0, 3, 0], [1, 1, 4]), 24.0)
+        self.assertAlmostEqual(vectors.get_signed_volume([1, 0, 0], [0, 1, 0], [1, 1, 0]), 0.0)
+
     def test_get_vector_length(self):
         """Test getting a vector's length"""
 

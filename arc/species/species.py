@@ -44,6 +44,7 @@ from arc.species.converter import (check_isomorphism,
                                    check_xyz_dict,
                                    check_zmat_dict,
                                    compare_confs,
+                                   get_stereo_smiles,
                                    get_xyz_radius,
                                    modify_coords,
                                    order_atoms,
@@ -194,7 +195,11 @@ class ARCSpecies(object):
                                                      generating conformers. ``True`` to consider all. If no 3D
                                                      coordinates are given for the species, all diastereomers will be
                                                      considered, otherwise the chirality specified by the given
-                                                     coordinates will be preserved.
+                                                     coordinates will be preserved. The stereocentres and
+                                                     double bonds specified in the SMILES are kept where possible:
+                                                     coordinates given by the user, or conformers when none with
+                                                     that stereochemistry could be generated, are used as they are,
+                                                     with a warning.
         preserve_param_in_scan (list, optional): Entries are length two iterables of atom indices (1-indexed)
                                                  between which distances and dihedrals of these pivots must be
                                                  preserved. Used for identification of rotors which break a TS.
@@ -271,6 +276,9 @@ class ARCSpecies(object):
         mol (Molecule): An ``RMG Molecule`` object used for BAC determination.
                         Atom order corresponds to the order in .initial_xyz
         mol_list (list): A list of localized structures generated from 'mol', if possible.
+        stereo_smiles (str): The input SMILES if it specifies stereochemistry (``@``, ``/`` or ``\\`` marks),
+                             otherwise ``None``. Conformers generated from the SMILES keep
+                             the stereocentres and double bonds it specifies.
         bond_corrections (dict): The bond additivity corrections (BAC) to be used. Determined from the structure
                                  if not directly given.
         run_time (timedelta): Overall species execution time.
@@ -344,7 +352,11 @@ class ARCSpecies(object):
                                 Data is in 3 levels of nested lists, converted from pivots to four-atom torsion indices.
         consider_all_diastereomers (bool, optional): Whether to consider all different chiralities (tetrahydral carbon
                                                      centers, nitrogen inversions, and cis/trans double bonds) when
-                                                     generating conformers. ``True`` to consider all.
+                                                     generating conformers. ``True`` to consider all. The stereocentres
+                                                     and double bonds specified in the SMILES are kept where possible:
+                                                     coordinates given by the user, or conformers when none with that
+                                                     stereochemistry could be generated, are used as they are, with a
+                                                     warning.
         zmat (dict): The species internal coordinates (Z Matrix).
         preserve_param_in_scan (list): Entries are length two iterables of atom indices (1-indexed) between which
                                        distances and dihedrals of these pivots must be preserved.
@@ -452,6 +464,7 @@ class ARCSpecies(object):
         self.symmetry_number = None
         self.index = None
         check_smiles(smiles=smiles, label=label)
+        self.stereo_smiles = get_stereo_smiles(smiles)
 
         if species_dict is not None:
             # Reading from a dictionary (it's possible that the dict contains only a 'yml_path' argument, check first)
@@ -549,6 +562,11 @@ class ARCSpecies(object):
                 # It overrides self.mol generated from adjlist or smiles so xyz and mol will have the same atom order.
                 if self.final_xyz or self.initial_xyz or self.most_stable_conformer or self.conformers or self.ts_guesses:
                     self.mol_from_xyz(get_cheap=False)
+            if self.stereo_smiles is not None and self.mol is not None \
+                    and any(conformers.is_stereo_consistent(self.stereo_smiles, self.mol, conformer, label=self.label)
+                            is False for conformer in self.conformers):
+                logger.warning(f'The coordinates given for species {self.label} do not have the stereochemistry of '
+                               f'its SMILES {self.stereo_smiles}; the coordinates are used as given.')
             if not self.is_ts:
                 # We don't care about BACs in TSs
                 if self.mol is None:
@@ -883,12 +901,14 @@ class ARCSpecies(object):
             species_dict['bond_corrections'] = self.bond_corrections
         if self.mol is not None:
             species_dict['mol'] = rmg_mol_to_dict_repr(self.mol, reset_atom_ids=reset_atom_ids)
+        if self.stereo_smiles is not None:
+            species_dict['smiles'] = self.stereo_smiles
         if self.mol_list is not None and len(self.mol_list) > 1:
             species_dict['mol_list'] = [m.copy(deep=True).to_smiles() for m in self.mol_list]
         if self.initial_xyz is not None:
-            species_dict['initial_xyz'] = xyz_to_str(self.initial_xyz)
+            species_dict['initial_xyz'] = xyz_to_str(self.initial_xyz, isotope_format='gaussian')
         if self.final_xyz is not None:
-            species_dict['final_xyz'] = xyz_to_str(self.final_xyz)
+            species_dict['final_xyz'] = xyz_to_str(self.final_xyz, isotope_format='gaussian')
         if self.zmat is not None:
             species_dict['zmat'] = self.zmat
         if self.checkfile is not None:
@@ -898,16 +918,17 @@ class ARCSpecies(object):
         if self.most_stable_conformer is not None:
             species_dict['most_stable_conformer'] = self.most_stable_conformer
         if self.cheap_conformer is not None:
-            species_dict['cheap_conformer'] = xyz_to_str(self.cheap_conformer)
+            species_dict['cheap_conformer'] = xyz_to_str(self.cheap_conformer, isotope_format='gaussian')
         if self.recent_md_conformer is not None:
-            species_dict['recent_md_conformer'] = xyz_to_str(self.recent_md_conformer)
+            species_dict['recent_md_conformer'] = xyz_to_str(self.recent_md_conformer, isotope_format='gaussian')
         if self._radius is not None:
             species_dict['radius'] = self._radius
         if self.conformers:
-            species_dict['conformers'] = [xyz_to_str(conf) for conf in self.conformers]
+            species_dict['conformers'] = [xyz_to_str(conf, isotope_format='gaussian') for conf in self.conformers]
             species_dict['conformer_energies'] = self.conformer_energies
         if self.conformers_before_opt is not None:
-            species_dict['conformers_before_opt'] = [xyz_to_str(conf) for conf in self.conformers_before_opt]
+            species_dict['conformers_before_opt'] = [xyz_to_str(conf, isotope_format='gaussian')
+                                                     for conf in self.conformers_before_opt]
         if self.bdes is not None:
             species_dict['bdes'] = self.bdes
         if self.preserve_param_in_scan is not None:
@@ -925,7 +946,8 @@ class ARCSpecies(object):
                                 if result_key == 'energy':
                                     rotors_dict[index][key][dihedrals][result_key] = str(result_val)
                                 elif result_key == 'xyz':
-                                    rotors_dict[index][key][dihedrals][result_key] = xyz_to_str(result_val) \
+                                    rotors_dict[index][key][dihedrals][result_key] = \
+                                        xyz_to_str(result_val, isotope_format='gaussian') \
                                         if isinstance(result_val, dict) else result_val
                                 else:
                                     rotors_dict[index][key][dihedrals][result_key] = result_val
@@ -1042,6 +1064,7 @@ class ARCSpecies(object):
             self.mol = None
         smiles = species_dict['smiles'] if 'smiles' in species_dict else None
         check_smiles(smiles=smiles, label=self.label)
+        self.stereo_smiles = get_stereo_smiles(smiles)
         inchi = species_dict['inchi'] if 'inchi' in species_dict else None
         adjlist = species_dict['adjlist'] if 'adjlist' in species_dict else None
         if self.mol is None:
@@ -1286,8 +1309,16 @@ class ARCSpecies(object):
         else:
             xyz = self.get_xyz(generate=False)
             diastereomers = [xyz] if xyz is not None else None
+        xyzs = None
+        if self.stereo_smiles is not None:
+            xyz = self.get_xyz(generate=False)
+            if xyz is None:
+                self.get_cheap_conformer()
+                xyz = self.cheap_conformer
+            xyzs = [xyz] if xyz is not None else None
         lowest_confs = conformers.generate_conformers(mol_list=self.mol_list,
                                                       label=self.label,
+                                                      xyzs=xyzs,
                                                       charge=self.charge,
                                                       multiplicity=self.multiplicity,
                                                       force_field=self.force_field,
@@ -1298,6 +1329,7 @@ class ARCSpecies(object):
                                                       plot_path=plot_path,
                                                       diastereomers=diastereomers,
                                                       economic_generation=economic_generation,
+                                                      stereo_smiles=self.stereo_smiles,
                                                       )
         if len(lowest_confs):
             self.conformers.extend([conf['xyz'] for conf in lowest_confs])
@@ -1339,6 +1371,10 @@ class ARCSpecies(object):
             else:
                 logger.warning(f'Could not generate a cheap conformer for {self.label}')
                 self.cheap_conformer = None
+            if self.cheap_conformer is not None and self.stereo_smiles is not None:
+                self.cheap_conformer = conformers.get_stereo_consistent_xyz(self.stereo_smiles, self.mol,
+                                                                            self.cheap_conformer, label=self.label,
+                                                                            warn=False)
 
     def get_xyz(self,
                 generate: bool = True,
@@ -2766,9 +2802,9 @@ class TSGuess(object):
         if self.successful_normal_mode is not None:
             ts_dict['successful_normal_mode'] = self.successful_normal_mode
         if self.initial_xyz or for_report:
-            ts_dict['initial_xyz'] = xyz_to_str(self.initial_xyz)
+            ts_dict['initial_xyz'] = xyz_to_str(self.initial_xyz, isotope_format='gaussian')
         if self.opt_xyz or for_report:
-            ts_dict['opt_xyz'] = xyz_to_str(self.opt_xyz)
+            ts_dict['opt_xyz'] = xyz_to_str(self.opt_xyz, isotope_format='gaussian')
         if not for_report:
             ts_dict['t0'] = str(self.t0.isoformat()) if isinstance(self.t0, datetime.datetime) else self.t0
             if self.cluster is not None:
@@ -3438,6 +3474,8 @@ def are_coords_compliant_with_graph(xyz: dict,
 def colliding_atoms(xyz: dict,
                     mol: Molecule | None = None,
                     threshold: float = 0.60,
+                    multiple_bond_pairs: set[tuple[int, int]] | None = None,
+                    multiple_bond_threshold: float = 0.60,
                     ) -> bool:
     """
     Check whether atoms are too close to each other.
@@ -3453,6 +3491,10 @@ def colliding_atoms(xyz: dict,
         xyz (dict): The Cartesian coordinates.
         mol (Molecule, optional): The corresponding Molecule object instance with formal charge information.
         threshold (float, optional): The collision threshold to use.
+        multiple_bond_pairs (set[tuple[int, int]], optional): Sorted (i, j) atom index pairs bonded with an order
+                                                              above single (e.g., C#C).
+        multiple_bond_threshold (float, optional): The collision threshold for ``multiple_bond_pairs``,
+                                                   never stricter than ``threshold``.
 
     Returns:
         bool: ``True`` if they are colliding, ``False`` otherwise.
@@ -3466,7 +3508,9 @@ def colliding_atoms(xyz: dict,
             charge_1 = mol.atoms[i].charge if mol is not None else 0
             charge_2 = mol.atoms[j].charge if mol is not None else 0
             single_bond_r = get_single_bond_length(xyz['symbols'][i], xyz['symbols'][j], charge_1, charge_2)
-            if actual_r < single_bond_r * threshold:
+            pair_threshold = min(threshold, multiple_bond_threshold) \
+                if multiple_bond_pairs and (i, j) in multiple_bond_pairs else threshold
+            if actual_r < single_bond_r * pair_threshold:
                 return True
     return False
 
