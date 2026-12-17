@@ -168,8 +168,9 @@ class ARCSpecies(object):
                                            symmetries). When given it is passed to Arkane, otherwise Arkane derives it
                                            from the point group of the optimized conformer.
         optical_isomers (int, optional): The number of optical isomers (1 or 2) Arkane multiplies the partition
-                                         function by. When given it is passed to Arkane, otherwise Arkane derives it
-                                         from the point group of the optimized conformer (2 for a chiral point group).
+                                         function by. When given it is passed to Arkane, otherwise ARC decides it
+                                         from the treated rotors (see ``arc.species.optical_isomers``), or, if it
+                                         cannot, Arkane estimates it from the point group of the optimized conformer.
                                          A mirror-image conformer reached by a scanned hindered rotor is already
                                          counted by that rotor's full-period potential.
         run_time (timedelta | int | float, optional): Overall species execution time,
@@ -347,8 +348,8 @@ class ARCSpecies(object):
                                  optimized conformer.
         optical_isomers (int): The number of optical isomers (1 or 2) Arkane multiplies the partition function by.
                                When given it is passed to Arkane, otherwise ARC decides it from the treated rotors
-                               (see ``arc.species.optical_isomers``), or, if it cannot, Arkane derives it from the
-                               point group of the optimized conformer.
+                               (see ``arc.species.optical_isomers``), or, if it cannot, Arkane estimates it from
+                               the point group of the optimized conformer.
         optical_isomers_cause (str): Why ARC wrote its number of optical isomers into the Arkane file, if it did.
                                      An explanatory string only; ``statmech_derived`` records whether the value
                                      was given by the user.
