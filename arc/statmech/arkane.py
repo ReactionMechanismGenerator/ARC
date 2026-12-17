@@ -26,7 +26,8 @@ from arc.statmech.factory import register_statmech_adapter
 
 from arc.species.conformers import find_internal_rotors
 from arc.species.optical_isomers import determine_optical_isomers, get_rotor_torsions
-from arc.species.species import TS_GRAPH_INVALIDATION_REASON, ThermoData, is_reactive_ring_rejection
+from arc.species.species import (TS_GRAPH_INVALIDATION_REASON, ThermoData, adopt_arkane_statmech_value,
+                                 is_reactive_ring_rejection)
 
 if TYPE_CHECKING:
     from arc.level import Level
@@ -133,7 +134,13 @@ species_input_template = """#!/usr/bin/env python
 # -*- coding: utf-8 -*-
 
 linear = ${linear}
+%if spin_multiplicity is not None:
 spinMultiplicity = ${spin_multiplicity}
+spin_multiplicity = ${spin_multiplicity}
+%endif
+%if external_symmetry is not None:
+externalSymmetry = ${external_symmetry}
+%endif
 % if optical_isomers is not None:
 # opticalIsomers: ${optical_isomers_cause}
 opticalIsomers = ${optical_isomers}
@@ -502,6 +509,10 @@ class ArkaneAdapter(StatmechAdapter, ABC):
         """
         Generate input file for a single species.
 
+        The species' multiplicity is written under both ``spinMultiplicity`` and ``spin_multiplicity``,
+        and is omitted when it is ``None``. ``externalSymmetry`` and ``opticalIsomers`` are written only
+        for values the user gave.
+
         Args:
             species (ARCSpecies): The species object to generate the file for.
             species_dir (str): The directory to save the species file in.
@@ -529,6 +540,7 @@ class ArkaneAdapter(StatmechAdapter, ABC):
             use_hindered_rotors=use_rotors,
             rotors=rotors,
             fallback_lines=[describe_harmonic_fallback_torsion(entry, with_scan=True) for entry in fallback],
+            external_symmetry=None if 'external_symmetry' in species.statmech_derived else species.external_symmetry,
         )
         with open(file_path, 'w', encoding='utf-8') as f:
             f.write(content)
@@ -973,7 +985,8 @@ def get_optical_isomers(species: 'ARCSpecies',
                         ) -> int | None:
     """
     Get the number of optical isomers to write into an Arkane species or TS file, and record its cause in
-    ``species.optical_isomers_cause``. A valid user-given ``species.optical_isomers`` wins. Otherwise, the number is
+    ``species.optical_isomers_cause``. A valid user-given ``species.optical_isomers`` wins; a value listed in
+    ``species.statmech_derived`` is not user-given. A number ARC decides is listed there. Otherwise, the number is
     2 for a chiral structure, unless the treated rotors reach its mirror image (1). When it cannot be determined,
     a warning is logged and ``None`` is returned, so the key is omitted and Arkane estimates it from the point group.
 
@@ -992,6 +1005,10 @@ def get_optical_isomers(species: 'ARCSpecies',
     species.optical_isomers_cause = result.cause
     if result.kind != 'user':
         species.optical_isomers = result.value
+        if result.value is None:
+            species.statmech_derived.discard('optical_isomers')
+        else:
+            species.statmech_derived.add('optical_isomers')
     if result.value is None:
         logger.warning(f'Could not determine the number of optical isomers of {species.label} ({result.cause}). '
                        f'Arkane will estimate it from the point group of the geometry, which ignores the rotors.')
@@ -1850,14 +1867,12 @@ def _parse_conformer_statmech(species, content: str) -> None:
     block = _extract_conformer_block(species.label, content)
     if block is None:
         return
-    # optical_isomers
     oi_match = re.search(r'optical_isomers\s*=\s*(\d+)', block)
-    if oi_match and species.optical_isomers is None:
-        species.optical_isomers = int(oi_match.group(1))
-    # external_symmetry from NonlinearRotor or LinearRotor
+    if oi_match:
+        adopt_arkane_statmech_value(species, 'optical_isomers', int(oi_match.group(1)), source="Arkane's output")
     sym_match = re.search(r'(?:NonlinearRotor|LinearRotor)\s*\(.*?symmetry\s*=\s*(\d+)', block, re.DOTALL)
-    if sym_match and species.external_symmetry is None:
-        species.external_symmetry = int(sym_match.group(1))
+    if sym_match:
+        adopt_arkane_statmech_value(species, 'external_symmetry', int(sym_match.group(1)), source="Arkane's output")
 
 
 def _extract_conformer_block(label: str, content: str) -> str | None:
