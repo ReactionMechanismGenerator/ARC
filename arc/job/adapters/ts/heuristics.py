@@ -287,7 +287,8 @@ class HeuristicsAdapter(JobAdapter):
                     continue
                 unique = True
                 for other_tsg in rxn.ts_species.ts_guesses:
-                    if almost_equal_coords(xyz, other_tsg.initial_xyz):
+                    if other_tsg.success and other_tsg.initial_xyz is not None \
+                            and almost_equal_coords(xyz, other_tsg.initial_xyz):
                         existing_sources = getattr(other_tsg, 'method_sources', None)
                         if existing_sources is not None:
                             combined_sources = list(existing_sources) + [method_label]
