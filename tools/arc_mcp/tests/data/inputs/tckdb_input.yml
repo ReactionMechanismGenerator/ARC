@@ -1,0 +1,6 @@
+project: mcp_tckdb
+species:
+  - label: H2O
+    smiles: O
+tckdb:
+  enabled: false
