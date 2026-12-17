@@ -334,7 +334,7 @@ class TestJobAdapter(unittest.TestCase):
         self.assertEqual(self.job_5.job_status[1]['keywords'], ['ServerTimeLimit'])
 
     @patch(
-        "arc.job.trsh.servers",
+        "arc.job.trsh.server.servers",
         {
             "local": {
                 "cluster_soft": "PBS",

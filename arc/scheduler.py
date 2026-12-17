@@ -59,7 +59,9 @@ from arc.job.pipe.pipe_planner import PipePlanner
 from arc.job.pipe.pipe_run import rotor_scan_1d_task_id
 from arc.job.pipe.pipe_state import ROTOR_SCAN_1D_TASK_FAMILY, TaskState, read_task_state
 from arc.job.ssh_pool import borrow_ssh_client
-from arc.job.trsh import (scan_quality_check,
+from arc.job.trsh import (GAUSSIAN_CARTESIAN_JOB_TYPES,
+                          get_gaussian_restart_xyz,
+                          scan_quality_check,
                           trsh_conformer_isomorphism,
                           trsh_ess_job,
                           trsh_negative_freq,
@@ -69,6 +71,7 @@ from arc.level import Level
 from arc.species.species import (ARCSpecies,
                                  are_coords_compliant_with_graph,
                                  check_label,
+                                 colliding_atoms,
                                  determine_rotor_symmetry,
                                  TSGuess)
 from arc.species.converter import (check_isomorphism,
@@ -406,6 +409,11 @@ def is_conformer_isomorphism_trsh_exhausted(conformers_note: str | None) -> bool
     if not isinstance(conformers_note, str):
         return False
     return CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED in conformers_note.rsplit(CONFORMER_SET_REPLACED_NOTE, 1)[-1]
+
+
+RESTARTABLE_GAUSSIAN_OPT_KEYWORDS = ('MaxOptCycles', 'InternalCoordinateError', 'ZMat', 'OptOrientation', 'SCF',
+                                     'no_xqc', 'Unconverged')
+TS_GEOMETRY_JOB_TYPES = ('opt', 'optfreq', 'freq', 'composite')
 
 
 class Scheduler(object):
@@ -5765,6 +5773,12 @@ class Scheduler(object):
             logger.info(f'Could not troubleshoot {job.job_type} for {label}. '
                         f'Reached max troubleshooting attempts ({max_ess_trsh}).')
             self.output[label]['errors'] += f'Error: ESS troubleshooting attempts exhausted for {label} {job.job_type}; '
+            if self.species_dict[label].is_ts and not self.species_dict[label].ts_guesses_exhausted \
+                    and conformer is None and self.ts_geometry_failure_discards_guess(label=label, job=job):
+                logger.info(f'TS {label} did not converge. '
+                            f'Status is:\n{self.species_dict[label].ts_checks}\n'
+                            f'Searching for a better TS conformer...')
+                self.switch_ts(label=label)
             return
         logger.warning(f'Troubleshooting {label} job {job.job_name} '
                            f'(attempt number {next_attempt}).')
@@ -5782,6 +5796,7 @@ class Scheduler(object):
                          job_status=job.job_status[1],
                          is_h=is_h,
                          is_monoatomic=self.species_dict[label].is_monoatomic(),
+                         is_ts=self.species_dict[label].is_ts,
                          job_type=job.job_type,
                          num_heavy_atoms=self.species_dict[label].number_of_heavy_atoms,
                          software=job.job_adapter,
@@ -5799,6 +5814,10 @@ class Scheduler(object):
         job.ess_trsh_methods = ess_trsh_methods
 
         if not couldnt_trsh:
+            restart_xyz = self.get_restart_xyz(label=label, job=job)
+            if restart_xyz is not None:
+                logger.info(f'Restarting {label} job {job.job_name} from a geometry of the failed job.')
+                xyz = restart_xyz
             self.run_job(label=label,
                          xyz=xyz,
                          level_of_theory=level_of_theory,
@@ -5817,7 +5836,7 @@ class Scheduler(object):
                          shift=shift,
                          )
         elif self.species_dict[label].is_ts and not self.species_dict[label].ts_guesses_exhausted \
-                and conformer is None:
+                and conformer is None and self.ts_geometry_failure_discards_guess(label=label, job=job):
             # Only switch TS guess when a full optimization fails, not when a single
             # conformer search job fails. Other conformers may still be running.
             logger.info(f'TS {label} did not converge. '
@@ -5829,6 +5848,74 @@ class Scheduler(object):
                            f'Abandoning this conformer; waiting for others to finish.')
 
         self.save_restart_dict()
+
+    def ts_geometry_failure_discards_guess(self, label: str, job: JobAdapter) -> bool:
+        """
+        Check whether an unrecoverable ESS failure of a job should discard the current TS guess.
+
+        Only a failure of a job that determines the TS geometry (``TS_GEOMETRY_JOB_TYPES``) discards the guess,
+        and only while the TS has not passed its frequency validation. A rotor scan, single point or IRC job
+        that fails for a TS that was already validated leaves the TS in place.
+
+        Args:
+            label (str): The TS species label.
+            job (JobAdapter): The failed job.
+
+        Returns:
+            bool: Whether to switch to another TS guess.
+        """
+        if job.job_type not in TS_GEOMETRY_JOB_TYPES:
+            logger.warning(f'Could not troubleshoot {job.job_type} job {job.job_name} of TS {label}. '
+                           f'Keeping the current TS guess, since this job does not determine its geometry.')
+            return False
+        if self.species_dict[label].ts_checks.get('freq'):
+            logger.warning(f'Could not troubleshoot {job.job_type} job {job.job_name} of TS {label}. '
+                           f'Keeping the current TS guess, since it already passed the frequency validation.')
+            return False
+        return True
+
+    def get_restart_xyz(self, label: str, job: JobAdapter) -> dict | None:
+        """
+        Get the geometry of a Gaussian optimization that failed part way, to restart the job from.
+
+        The geometry is chosen by the kind of failure (see ``arc.job.trsh.select_gaussian_restart_step``). It is
+        used when the job optimizes, failed with an error that is not a failure of its input, and completed at
+        least one optimization step. It is not used if its atom count differs from the species', if it has
+        colliding atoms or, for a species that is not a TS, if it is not isomorphic with the species' 2D structure.
+        The lowest-energy step after an Unconverged failure is chosen only for a level whose SCF energy is the
+        energy being optimized (see ``level_admits_a_broken_symmetry_reference``).
+
+        Args:
+            label (str): The species label.
+            job (JobAdapter): The failed job.
+
+        Returns:
+            dict | None: The geometry to restart from, or ``None`` if the job should restart from its input.
+        """
+        if job.job_adapter != 'gaussian' or job.job_type not in GAUSSIAN_CARTESIAN_JOB_TYPES \
+                or job.run_multi_species \
+                or not any(keyword in job.job_status[1]['keywords'] for keyword in RESTARTABLE_GAUSSIAN_OPT_KEYWORDS):
+            return None
+        path = job.local_path_to_output_file
+        if not os.path.isfile(path):
+            return None
+        steps = parser.parse_opt_steps(log_file_path=path)
+        if steps is None or steps < 2:
+            return None
+        spc = self.species_dict[label]
+        xyz = get_gaussian_restart_xyz(path, keywords=job.job_status[1]['keywords'], is_ts=spc.is_ts,
+                                       energy_is_scf_energy=level_admits_a_broken_symmetry_reference(job.level))
+        if xyz is None or len(xyz['symbols']) != spc.number_of_atoms:
+            return None
+        if colliding_atoms(xyz, mol=None if spc.is_ts else spc.mol):
+            logger.info(f'The restart geometry of the failed job {job.job_name} of {label} has colliding atoms. '
+                        f'Not restarting from it.')
+            return None
+        if not spc.is_ts and spc.mol is not None and not spc.check_xyz_isomorphism(xyz=xyz, verbose=False):
+            logger.info(f'The restart geometry of the failed job {job.job_name} of {label} is not isomorphic with '
+                        f'the 2D structure of the species. Not restarting from it.')
+            return None
+        return xyz
 
     def troubleshoot_conformer_isomorphism(self, label: str):
         """

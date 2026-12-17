@@ -5,6 +5,7 @@
 This module contains unit tests of the arc.job.adapters.gaussian module
 """
 
+import logging
 import math
 import os
 import re
@@ -12,7 +13,12 @@ import shutil
 import tempfile
 import unittest
 
-from arc.job.adapters.gaussian import STABILITY_KEYWORD, GaussianAdapter, get_memory_headroom_fraction
+from arc.job.adapters.gaussian import (STABILITY_KEYWORD,
+                                       GaussianAdapter,
+                                       get_memory_headroom_fraction,
+                                       needs_broken_symmetry_guess,
+                                       replace_quadratic_scf_with_use_l506,
+                                       set_cc_maxcyc)
 from arc.level import Level
 from arc.settings.settings import input_filenames, output_filenames, servers, submit_filenames
 from arc.species import ARCSpecies
@@ -222,7 +228,7 @@ class TestGaussianAdapter(unittest.TestCase):
                             )
         
         # Gaussian: Checkfile error and SCF error
-        # First SCF error - maxcycle=128,nosymm
+        # First SCF error - xqc,nosymm
         job_status = {'keywords': ['SCF', 'NoSymm']}
         output_errors, ess_trsh_methods, remove_checkfile, level_of_theory, software, job_type, fine, trsh_keyword, \
             memory, shift, cpu_cores, couldnt_trsh = trsh.trsh_ess_job(label, level_of_theory, server, job_status,
@@ -244,7 +250,7 @@ class TestGaussianAdapter(unittest.TestCase):
                                             )
         
         # Gaussian: Additional SCF error
-        # Second SCF error - Includes previous SCF error and xqc
+        # Second SCF error - Includes previous SCF error and NDamp=30
         job_status = {'keywords': ['SCF']}
         output_errors, ess_trsh_methods, remove_checkfile, level_of_theory, software, job_type, fine, trsh_keyword, \
             memory, shift, cpu_cores, couldnt_trsh = trsh.trsh_ess_job(label, level_of_theory, server, job_status,
@@ -266,7 +272,7 @@ class TestGaussianAdapter(unittest.TestCase):
                                             )
         
         # Gaussian: Additional SCF error
-        # Third SCF error - Includes previous SCF errors and NDamp=30
+        # Third SCF error - Includes previous SCF errors and NoDIIS
         job_status = {'keywords': ['SCF']}
         output_errors, ess_trsh_methods, remove_checkfile, level_of_theory, software, job_type, fine, trsh_keyword, \
             memory, shift, cpu_cores, couldnt_trsh = trsh.trsh_ess_job(label, level_of_theory, server, job_status,
@@ -311,7 +317,7 @@ class TestGaussianAdapter(unittest.TestCase):
                                             )
 
         # Gaussian: Checkfile error and SCF error
-        # First SCF error - qc,nosymm
+        # Fourth SCF error - Includes previous SCF errors and guess=INDO
         job_status = {'keywords': ['SCF', 'NoSymm', 'GL301']}
         output_errors, ess_trsh_methods, remove_checkfile, level_of_theory, software, job_type, fine, trsh_keyword, \
             memory, shift, cpu_cores, couldnt_trsh = trsh.trsh_ess_job(label, level_of_theory, server, job_status,
@@ -321,7 +327,7 @@ class TestGaussianAdapter(unittest.TestCase):
         if trsh_keyword:
             args['trsh'] = {'trsh': trsh_keyword}
         cls.job_16 = GaussianAdapter(execution_type='local',
-                                          job_type='sp',
+                                          job_type='opt',
                                           level=Level(method='wb97xd'),
                                             fine=True,
                                             ess_trsh_methods=ess_trsh_methods,
@@ -379,7 +385,7 @@ class TestGaussianAdapter(unittest.TestCase):
 
         # Gaussian L502 Error (already troubleshooted with L502 error), excluding InaccurateQuadrature
         job_status = {'keywords': ['SCF', 'GL502', 'NoSymm']}
-        ess_trsh_methods = ['scf=(qc)', 'scf=(NDamp=30)', 'scf=(NoDIIS)', 'guess=INDO', 'nosymm']
+        ess_trsh_methods = ['scf=(qc)', 'scf=(CDIIS,NDamp=30)', 'scf=(NoDIIS)', 'guess=INDO', 'nosymm']
         output_errors, ess_trsh_methods, remove_checkfile, level_of_theory, software, job_type, fine, trsh_keyword, \
             memory, shift, cpu_cores, couldnt_trsh = trsh.trsh_ess_job(label, level_of_theory, server, job_status,
                                                                             job_type, software, fine, memory_gb,
@@ -401,7 +407,7 @@ class TestGaussianAdapter(unittest.TestCase):
 
         # Gaussian L502 Error (already troubleshooted with L502 error), including InaccurateQuadrature
         job_status = {'keywords': ['GL502', 'InaccurateQuadrature']}
-        ess_trsh_methods = ['scf=(qc)', 'scf=(NDamp=30)', 'scf=(NoDIIS)', 'guess=INDO', 'nosymm', 'int=grid=300590']
+        ess_trsh_methods = ['scf=(qc)', 'scf=(CDIIS,NDamp=30)', 'scf=(NoDIIS)', 'guess=INDO', 'nosymm', 'int=grid=300590']
         output_errors, ess_trsh_methods, remove_checkfile, level_of_theory, software, job_type, fine, trsh_keyword, \
             memory, shift, cpu_cores, couldnt_trsh = trsh.trsh_ess_job(label, level_of_theory, server, job_status,
                                                                             job_type, software, fine, memory_gb,
@@ -423,7 +429,7 @@ class TestGaussianAdapter(unittest.TestCase):
         
         # Gaussian L502 Error (already troubleshooted with L502 error), including InaccurateQuadrature
         job_status = {'keywords': ['GL502', 'InaccurateQuadrature']}
-        ess_trsh_methods = ['scf=(qc)', 'scf=(NDamp=30)', 'scf=(NoDIIS)', 'guess=INDO', 'nosymm', 'int=grid=300590', 'scf=(NoVarAcc)']
+        ess_trsh_methods = ['scf=(qc)', 'scf=(CDIIS,NDamp=30)', 'scf=(NoDIIS)', 'guess=INDO', 'nosymm', 'int=grid=300590', 'scf=(NoVarAcc)']
         output_errors, ess_trsh_methods, remove_checkfile, level_of_theory, software, job_type, fine, trsh_keyword, \
             memory, shift, cpu_cores, couldnt_trsh = trsh.trsh_ess_job(label, level_of_theory, server, job_status,
                                                                             job_type, software, fine, memory_gb,
@@ -467,7 +473,6 @@ class TestGaussianAdapter(unittest.TestCase):
                                             )
         
         # Gaussian MaxOptCycles error - Part 2
-        # Intend to troubleshoot a MaxOptCycles error by adding opt=(RFO) to the input file
         job_status = {'keywords': ['MaxOptCycles']}
         ess_trsh_methods = ['opt=(maxcycle=200)']
         output_errors, ess_trsh_methods, remove_checkfile, level_of_theory, software, job_type, fine, trsh_keyword, \
@@ -490,9 +495,8 @@ class TestGaussianAdapter(unittest.TestCase):
                                             )
         
         # Gaussian MaxOptCycles error - Part 3
-        # Intend to troubleshoot a MaxOptCycles error by adding opt=(GDIIS) and removing opt=(RFO) to the input file
         job_status = {'keywords': ['MaxOptCycles']}
-        ess_trsh_methods = ['opt=(maxcycle=200)', 'opt=(RFO)']
+        ess_trsh_methods = ['opt=(maxcycle=200)', 'opt=(recalcfc=5)']
         output_errors, ess_trsh_methods, remove_checkfile, level_of_theory, software, job_type, fine, trsh_keyword, \
             memory, shift, cpu_cores, couldnt_trsh = trsh.trsh_ess_job(label, level_of_theory, server, job_status,
                                                                             job_type, software, fine, memory_gb,
@@ -669,7 +673,7 @@ O       0.00000000    0.00000000    1.00000000
 %mem=14193mb
 %NProcShared=8
 
-#P opt=(calcfc,maxStep=5,modredundant,noeigentest) integral=(grid=ultrafine, Acc2E=12) guess=mix wb97xd/def2tzvp   IOp(2/9=2000)    scf=(direct,tight)
+#P opt=(calcfc,maxStep=5,modredundant,noeigentest) integral=(grid=ultrafine, Acc2E=12) wb97xd/def2tzvp   IOp(2/9=2000)    scf=(direct,tight)
 
 ethanol
 
@@ -799,7 +803,7 @@ O       0.00000000    0.00000000    1.00000000
     def test_trsh_write_input_file(self):
         """Test writing a trsh input file
         10. Create an input file for a job with int=(Acc2E=14) included
-        11. Create an input file for a job with guess=mix included (removal of Checkfile via ess_trsh_methods)
+        11. Create an input file for a job after checkfile removal via ess_trsh_methods (no guess keyword: closed-shell)
         12. Create an input file for a job with nosymm included, and also the first pass of SCF error troubleshooting
         13. Create an input file for a job with NDamp=30 included, and also the previous pass of SCF error troubleshooting
         14. Create an input file for a job with NoDIIS included, and also previous passes of SCF error troubleshooting
@@ -811,8 +815,8 @@ O       0.00000000    0.00000000    1.00000000
         20. Create an input file for a job with L502 error but had already been troubleshooted with L502 error and InaccurateQuadrature
         21. Create an input file for a job with L502 error but had already been troubleshooted with L502 error and InaccurateQuadrature
         22. Create an input file for a job with MaxOptCycles error - changes maxcycle to 200 from 100
-        23. Create an input file for a job with MaxOptCycles error - Add RFO to the input file
-        24. Create an input file for a job with MaxOptCycles error - Add GDIIS and remove RFO from the input file
+        23. Create an input file for a job with MaxOptCycles error - recompute the Hessian (recalcfc=5), superseding calcfc
+        24. Create an input file for a job with MaxOptCycles error - calcall, superseding recalcfc
         """
         self.job_10.write_input_file()
         with open(os.path.join(self.job_10.local_path, input_filenames[self.job_10.job_adapter]), 'r') as f:
@@ -839,7 +843,7 @@ O       0.00000000    0.00000000    1.00000000
 %mem=14193mb
 %NProcShared=8
 
-#P opt=(calcfc,maxcycle=100,maxstep=5,tight)  guess=mix wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)    scf=(direct,tight)
+#P opt=(calcfc,maxcycle=100,maxstep=5,tight)  wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)    scf=(direct,tight)
 
 ethanol
 
@@ -865,7 +869,7 @@ H       0.04768200    1.19305700   -0.88359100
 %mem=14193mb
 %NProcShared=8
 
-#P opt=(calcfc,maxcycle=100,maxstep=5,tight)  guess=mix wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)      nosymm scf=(direct,tight,xqc)
+#P opt=(calcfc,maxcycle=100,maxstep=5,tight)  wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)      nosymm scf=(direct,tight,xqc)
 
 ethanol
 
@@ -891,7 +895,7 @@ H       0.04768200    1.19305700   -0.88359100
 %mem=14193mb
 %NProcShared=8
 
-#P opt=(calcfc,maxcycle=100,maxstep=5,tight)  guess=mix wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)      nosymm scf=(NDamp=30,direct,tight,xqc)
+#P opt=(calcfc,maxcycle=100,maxstep=5,tight)  wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)      nosymm scf=(CDIIS,NDamp=30,direct,tight,xqc)
 
 ethanol
 
@@ -917,7 +921,7 @@ H       0.04768200    1.19305700   -0.88359100
 %mem=14193mb
 %NProcShared=8
 
-#P opt=(calcfc,maxcycle=100,maxstep=5,tight)  guess=mix wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)      nosymm scf=(NDamp=30,NoDIIS,direct,tight,xqc)
+#P opt=(calcfc,maxcycle=100,maxstep=5,tight)  wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)      nosymm scf=(Damp,NDamp=30,NoDIIS,direct,tight,xqc)
 
 ethanol
 
@@ -943,7 +947,7 @@ H       0.04768200    1.19305700   -0.88359100
 %mem=14193mb
 %NProcShared=8
 
-#P opt=(calcfc,cartesian,maxcycle=100,maxstep=5,tight)  guess=mix wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)       nosymm scf=(NDamp=30,NoDIIS,direct,tight,xqc)
+#P opt=(calcfc,cartesian,maxcycle=100,maxstep=5,tight)  wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)       nosymm scf=(Damp,NDamp=30,NoDIIS,direct,tight,xqc)
 
 ethanol
 
@@ -970,7 +974,7 @@ H       0.04768200    1.19305700   -0.88359100
 %mem=14193mb
 %NProcShared=8
 
-#P opt=(cartesian) integral=(grid=ultrafine, Acc2E=14) guess=INDO wb97xd   IOp(2/9=2000)        nosymm  scf=(Fermi,NDamp=30,NoDIIS,NoVarAcc,Noincfock,direct,tight,xqc)
+#P opt=(calcfc,cartesian,maxcycle=100,maxstep=5,tight) guess=INDO wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)        nosymm scf=(Damp,NDamp=30,NoDIIS,direct,tight,xqc)
 
 ethanol
 
@@ -997,7 +1001,7 @@ H       0.04768200    1.19305700   -0.88359100
 %mem=14193mb
 %NProcShared=8
 
-#P opt=(calcfc,maxcycle=200,maxstep=5,tight)  guess=mix wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)       scf=(direct,tight,xqc)
+#P opt=(calcfc,maxcycle=200,maxstep=5,tight)  wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)       scf=(direct,tight,xqc)
 
 ethanol
 
@@ -1023,7 +1027,7 @@ H       0.04768200    1.19305700   -0.88359100
 %mem=14193mb
 %NProcShared=8
 
-#P opt=(calcfc,maxcycle=100,maxstep=5,tight)  guess=mix wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)    int=grid=300590  scf=(direct,tight)
+#P opt=(calcfc,maxcycle=100,maxstep=5,tight)  wb97xd  integral=(grid=300590, Acc2E=14) IOp(2/9=2000)    scf=(direct,tight)
 
 ethanol
 
@@ -1049,7 +1053,7 @@ H       0.04768200    1.19305700   -0.88359100
 %mem=14193mb
 %NProcShared=8
 
-#P opt=(calcfc,maxcycle=100,maxstep=5,tight)  guess=mix wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)      nosymm scf=(Fermi,NDamp=30,NoDIIS,NoVarAcc,Noincfock,direct,tight,xqc)
+#P opt=(calcfc,maxcycle=100,maxstep=5,tight) guess=INDO wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)       nosymm scf=(CDIIS,Fermi,NDamp=30,NoVarAcc,Noincfock,direct,tight,xqc)
 
 ethanol
 
@@ -1075,7 +1079,7 @@ H       0.04768200    1.19305700   -0.88359100
 %mem=14193mb
 %NProcShared=8
 
-#P opt=(calcfc,maxcycle=100,maxstep=5,tight)  guess=mix wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)      scf=(NDamp=30,NoDIIS,NoVarAcc,direct,tight,xqc)
+#P opt=(calcfc,maxcycle=100,maxstep=5,tight) guess=INDO wb97xd  integral=(grid=300590, Acc2E=14) IOp(2/9=2000)       scf=(Damp,NDamp=30,NoDIIS,NoVarAcc,direct,tight,xqc)
 
 ethanol
 
@@ -1102,7 +1106,7 @@ H       0.04768200    1.19305700   -0.88359100
 %mem=14193mb
 %NProcShared=8
 
-#P opt=(calcfc,maxcycle=100,maxstep=5,tight) guess=INDO wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)     int=grid=300590   scf=(NDamp=30,NoDIIS,NoVarAcc,direct,tight,xqc)
+#P opt=(calcfc,maxcycle=100,maxstep=5,tight) guess=INDO wb97xd  integral=(grid=300590, Acc2E=14) IOp(2/9=2000)       scf=(Damp,NDamp=30,NoDIIS,NoVarAcc,direct,tight,xqc)
 
 ethanol
 
@@ -1129,7 +1133,7 @@ H       0.04768200    1.19305700   -0.88359100
 %mem=14193mb
 %NProcShared=8
 
-#P opt=(calcfc,maxcycle=200,maxstep=5,tight)  guess=mix wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)      scf=(direct,tight)
+#P opt=(calcfc,maxcycle=200,maxstep=5,tight)  wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)      scf=(direct,tight)
 
 ethanol
 
@@ -1156,7 +1160,7 @@ H       0.04768200    1.19305700   -0.88359100
 %mem=14193mb
 %NProcShared=8
 
-#P opt=(RFO,calcfc,maxcycle=200,maxstep=5,tight)  guess=mix wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)      scf=(direct,tight)
+#P opt=(maxcycle=200,maxstep=5,recalcfc=5,tight)  wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)      scf=(direct,tight)
 
 ethanol
 
@@ -1183,7 +1187,7 @@ H       0.04768200    1.19305700   -0.88359100
 %mem=14193mb
 %NProcShared=8
 
-#P opt=(GDIIS,calcfc,maxcycle=200,maxstep=5,tight)  guess=mix wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)      scf=(direct,tight)
+#P opt=(calcall,maxcycle=200,maxstep=5,tight)  wb97xd  integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000)      scf=(direct,tight)
 
 ethanol
 
@@ -1434,6 +1438,838 @@ class TestGetMemoryHeadroomFraction(unittest.TestCase):
         """Test that a malformed marker is ignored rather than raising."""
         self.assertEqual(get_memory_headroom_fraction(['memory_headroom_notanumber']), 0.9)
         self.assertEqual(get_memory_headroom_fraction(['memory_headroom_notanumber', 'memory_headroom_0.75']), 0.75)
+
+
+class TestGaussianAdapterNoXqc(unittest.TestCase):
+    """
+    Contains unit tests for the GaussianAdapter qc -> xqc upgrade and its 'no_xqc' opt-out.
+
+    Self-contained (does not depend on the server settings used by TestGaussianAdapter's fixtures).
+    """
+
+    def write_input(self, ess_trsh_methods: list) -> str:
+        """Render a Gaussian input with scf=(qc) requested via trsh args and return its content."""
+        project_directory = tempfile.mkdtemp(prefix='test_GaussianAdapterNoXqc_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        job = GaussianAdapter(execution_type='incore',
+                              job_type='opt',
+                              level=Level(method='wb97xd', basis='def2tzvp'),
+                              project='test',
+                              project_directory=project_directory,
+                              species=[ARCSpecies(label='spc1', xyz=['O 0 0 1'], multiplicity=3)],
+                              testing=True,
+                              ess_trsh_methods=ess_trsh_methods,
+                              args={'trsh': {'trsh': ['scf=(qc)']}},
+                              )
+        job.write_input_file()
+        with open(os.path.join(job.local_path, input_filenames[job.job_adapter]), 'r') as f:
+            return f.read()
+
+    def test_write_input_file_upgrades_qc_to_xqc_by_default(self):
+        """By default, a requested scf=(qc) is upgraded to scf=(xqc)."""
+        content = self.write_input(ess_trsh_methods=['scf=(qc)'])
+        self.assertIn('scf=(xqc)', content)
+        self.assertNotIn('scf=(qc)', content)
+
+    def test_write_input_file_no_xqc_blocks_qc_upgrade(self):
+        """Once 'no_xqc' is recorded (Gaussian l508 failed), qc must not be upgraded to xqc."""
+        content = self.write_input(ess_trsh_methods=['no_xqc'])
+        self.assertIn('scf=(qc)', content)
+        self.assertNotIn('xqc', content)
+
+
+class TestGaussianAdapterAcc2E(unittest.TestCase):
+    """
+    P2: int=(Acc2E=14) must take effect on non-fine opt/IRC jobs (self-contained).
+    """
+
+    def render(self, fine, trsh_list, job_type='opt'):
+        project_directory = tempfile.mkdtemp(prefix='test_GaussianAdapterAcc2E_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        kwargs = dict(execution_type='incore', job_type=job_type,
+                      level=Level(method='wb97xd', basis='def2tzvp'), project='test',
+                      project_directory=project_directory,
+                      species=[ARCSpecies(label='spc1', xyz=['O 0 0 1'], multiplicity=3)],
+                      testing=True, fine=fine, args={'trsh': {'trsh': trsh_list}})
+        if job_type == 'irc':
+            kwargs['irc_direction'] = 'forward'
+        job = GaussianAdapter(**kwargs)
+        job.write_input_file()
+        with open(os.path.join(job.local_path, input_filenames[job.job_adapter]), 'r') as f:
+            return next(line for line in f if line.startswith('#'))
+
+    def test_non_fine_opt_emits_acc2e(self):
+        """A non-fine opt with int=(Acc2E=14) in trsh must actually emit the integral setting."""
+        route = self.render(fine=False, trsh_list=['int=(Acc2E=14)'])
+        self.assertIn('integral=(Acc2E=14)', route)
+        self.assertIn('Acc2E=14', route)
+
+    def test_non_fine_opt_without_acc2e_unchanged(self):
+        """A normal non-fine opt (no Acc2E trsh) must not gain any integral= setting."""
+        route = self.render(fine=False, trsh_list=[])
+        self.assertNotIn('integral=', route)
+        self.assertNotIn('Acc2E', route)
+
+    def test_fine_opt_still_folds_acc2e_into_ultrafine(self):
+        """A fine opt keeps folding Acc2E=14 into the ultrafine integral grid (unchanged)."""
+        route = self.render(fine=True, trsh_list=['int=(Acc2E=14)'])
+        self.assertIn('integral=(grid=ultrafine, Acc2E=14)', route)
+
+    def test_non_fine_irc_emits_acc2e(self):
+        """A non-fine IRC with int=(Acc2E=14) in trsh must emit the integral setting too."""
+        route = self.render(fine=False, trsh_list=['int=(Acc2E=14)'], job_type='irc')
+        self.assertIn('integral=(Acc2E=14)', route)
+
+    def test_fine_hartree_fock_opt_emits_acc2e(self):
+        """A fine optimization at a method type that has no ultrafine grid still emits the requested Acc2E=14."""
+        project_directory = tempfile.mkdtemp(prefix='test_GaussianAdapterAcc2E_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        routes = list()
+        for trsh_list in ([], ['int=(Acc2E=14)']):
+            job = GaussianAdapter(execution_type='incore', job_type='opt',
+                                  level=Level(method='hf', basis='def2tzvp'), project='test',
+                                  project_directory=project_directory,
+                                  species=[ARCSpecies(label='spc1', xyz=['O 0 0 1'], multiplicity=3)],
+                                  testing=True, fine=True, args={'trsh': {'trsh': trsh_list}})
+            job.write_input_file()
+            with open(os.path.join(job.local_path, input_filenames[job.job_adapter]), 'r') as f:
+                routes.append(next(line for line in f if line.startswith('#')))
+        self.assertNotIn('Acc2E', routes[0])
+        self.assertIn('integral=(Acc2E=14)', routes[1])
+        self.assertNotIn('ultrafine', routes[1])
+
+
+class TestGaussianAdapterOptLadder(unittest.TestCase):
+    """
+    P3: the opt=() clause the adapter renders from the MaxOptCycles remedy ladder must carry a
+    single, non-conflicting force-constant directive, and a TS route must never receive GDIIS.
+    """
+
+    def render(self, trsh_list, is_ts):
+        project_directory = tempfile.mkdtemp(prefix='test_GaussianAdapterOptLadder_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        if is_ts:
+            spc = ARCSpecies(label='TS0', is_ts=True,
+                             xyz=['O 0.0 0.0 0.0', 'H 0.0 0.0 0.97', 'H 0.94 0.0 -0.24'])
+        else:
+            spc = ARCSpecies(label='spc1', xyz=['O 0 0 1'], multiplicity=3)
+        job = GaussianAdapter(execution_type='incore', job_type='opt',
+                              level=Level(method='wb97xd', basis='def2tzvp'), project='test',
+                              project_directory=project_directory, species=[spc], testing=True,
+                              fine=False, args={'trsh': {'trsh': trsh_list}})
+        job.write_input_file()
+        with open(os.path.join(job.local_path, input_filenames[job.job_adapter]), 'r') as f:
+            return next(line for line in f if line.startswith('#'))
+
+    def test_recalcfc_supersedes_base_calcfc(self):
+        """When the ladder adds recalcfc, the base calcfc must be dropped (no conflicting FC opts)."""
+        route = self.render(['opt=(maxcycle=200)', 'opt=(recalcfc=5)'], is_ts=False)
+        self.assertIn('recalcfc=5', route)
+        self.assertNotIn('calcfc,', route.replace('recalcfc', ''))
+
+    def test_calcall_supersedes_recalcfc_and_calcfc(self):
+        """calcall is most aggressive: it must drop both recalcfc and calcfc."""
+        route = self.render(['opt=(recalcfc=5)', 'opt=(calcall)'], is_ts=False)
+        self.assertIn('calcall', route)
+        self.assertNotIn('recalcfc', route)
+        self.assertNotIn('calcfc', route)
+
+    def test_ts_route_renders_hessian_ladder(self):
+        """
+        A TS opt route built from the TS ladder renders ts, the maxcycle of the base route and the recomputed
+        Hessian, with the base calcfc superseded by recalcfc and no GDIIS.
+        """
+        route = self.render(['opt=(maxcycle=200)', 'opt=(recalcfc=5)'], is_ts=True)
+        opt_keywords = re.search(r'opt=\((.*?)\)', route).group(1).split(',')
+        self.assertIn('ts', opt_keywords)
+        self.assertIn('recalcfc=5', opt_keywords)
+        self.assertIn('noeigentest', opt_keywords)
+        self.assertIn('maxcycle=200', route)
+        self.assertNotIn('calcfc,', route.replace('recalcfc', ''))
+        self.assertNotIn('GDIIS', route)
+
+    def test_method_without_analytic_hessian_gets_no_force_constants(self):
+        """A method with no analytic second derivatives never renders calcfc, recalcfc or calcall."""
+        project_directory = tempfile.mkdtemp(prefix='test_GaussianAdapterOptLadder_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        job = GaussianAdapter(execution_type='incore', job_type='composite',
+                              level=Level(method='rocbs-qb3'), project='test',
+                              project_directory=project_directory,
+                              species=[ARCSpecies(label='spc1', xyz=['O 0 0 1'], multiplicity=3)], testing=True,
+                              fine=False, args={'trsh': {'trsh': ['opt=(maxcycle=200)']}})
+        job.write_input_file()
+        with open(os.path.join(job.local_path, input_filenames[job.job_adapter]), 'r') as f:
+            route = next(line for line in f if line.startswith('#'))
+        self.assertIn('maxcycle=200', route)
+        self.assertNotIn('calcfc', route)
+        self.assertNotIn('calcall', route)
+
+    def render_ro_route(self, method, species, remedies, ess_trsh_methods=None):
+        """Render the route of a composite job of one species with the given troubleshooting remedies."""
+        project_directory = tempfile.mkdtemp(prefix='test_GaussianAdapterROMethod_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        job = GaussianAdapter(execution_type='incore', job_type='composite', level=Level(method=method),
+                              project='test', project_directory=project_directory, species=[species],
+                              testing=True, args={'trsh': {'trsh': remedies}}, ess_trsh_methods=ess_trsh_methods)
+        job.write_input_file()
+        with open(os.path.join(job.local_path, input_filenames[job.job_adapter]), 'r') as f:
+            return next(line for line in f if line.startswith('#')).lower()
+
+    def test_a_route_without_opt_options_renders_a_bare_opt(self):
+        """A non-TS job of a method without an analytic Hessian renders a bare opt, never an empty opt=()."""
+        water = ARCSpecies(label='H2O', xyz=['O 0.0 0.0 0.12\nH 0.0 0.76 -0.48\nH 0.0 -0.76 -0.48'])
+        route = self.render_ro_route('rocbs-qb3', water, [])
+        self.assertEqual(len(re.findall(r'\bopt\b', route)), 1)
+        self.assertNotIn('opt=', route)
+        self.assertIn('#p opt rocbs-qb3', route)
+
+    def test_an_opt_remedy_replaces_the_bare_opt_instead_of_adding_a_second_keyword(self):
+        """An opt remedy merged into a route without opt options leaves exactly one opt keyword."""
+        water = ARCSpecies(label='H2O', xyz=['O 0.0 0.0 0.12\nH 0.0 0.76 -0.48\nH 0.0 -0.76 -0.48'])
+        route = self.render_ro_route('rocbs-qb3', water, ['opt=(maxcycle=200)'])
+        self.assertEqual(len(re.findall(r'\bopt\b', route)), 1)
+        self.assertIn('opt=(maxcycle=200)', route)
+        self.assertNotIn('opt=()', route)
+
+    def test_a_quadratic_scf_remedy_of_an_ro_method(self):
+        """
+        An RO method is never given ``use=L506`` by default. Gaussian has no SCF=QC for a restricted open-shell
+        wavefunction, so for an open-shell species a ``qc`` remedy is rendered as ``use=L506`` with no ``qc`` or
+        ``xqc`` left in the route. For a closed-shell species, whose SCF is restricted closed-shell and for which
+        ``use=L506`` fails in link 506, the ``qc`` is kept as is. A method without the RO prefix upgrades ``qc``
+        to ``xqc``.
+        """
+        water = ARCSpecies(label='H2O', xyz=['O 0.0 0.0 0.12\nH 0.0 0.76 -0.48\nH 0.0 -0.76 -0.48'])
+        hydroxyl = ARCSpecies(label='OH', xyz=['O 0.0 0.0 0.0\nH 0.0 0.0 0.97'], multiplicity=2)
+        route = self.render_ro_route('rocbs-qb3', hydroxyl, ['scf=(qc)'])
+        self.assertIn('use=l506', route)
+        self.assertNotIn('qc', route)
+        self.assertNotIn('scf=()', route)
+        route = self.render_ro_route('rocbs-qb3', hydroxyl, ['scf=(MaxCycle=512,qc)'])
+        self.assertIn('use=l506', route)
+        self.assertNotIn('qc', route)
+        self.assertIn('scf=(maxcycle=512)', route)
+        route = self.render_ro_route('rocbs-qb3', water, ['scf=(qc)'])
+        self.assertNotIn('l506', route)
+        self.assertNotIn('xqc', route)
+        self.assertIn('scf=(qc)', route)
+        for spc in (water, hydroxyl):
+            route = self.render_ro_route('cbs-qb3', spc, ['scf=(qc)'])
+            self.assertNotIn('l506', route)
+            self.assertIn('scf=(xqc)', route)
+        for remedies in ([], ['scf=(MaxCycle=512)']):
+            for spc in (water, hydroxyl):
+                self.assertNotIn('l506', self.render_ro_route('rocbs-qb3', spc, remedies))
+
+    def test_a_quadratic_scf_remedy_is_decided_per_species_in_a_multi_species_ro_input(self):
+        """
+        In a multi-species input of an RO method, a ``qc`` remedy is rendered as ``use=L506`` for the open-shell
+        species only, and the closed-shell species keeps ``qc``.
+        """
+        project_directory = tempfile.mkdtemp(prefix='test_GaussianAdapterROMultiSpecies_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        species = [ARCSpecies(label='OH', xyz=['O 0.0 0.0 0.0\nH 0.0 0.0 0.97'], multiplicity=2),
+                   ARCSpecies(label='H2O', xyz=['O 0.0 0.0 0.12\nH 0.0 0.76 -0.48\nH 0.0 -0.76 -0.48'])]
+        for spc in species:
+            spc.multi_species = 'pair'
+        job = GaussianAdapter(execution_type='incore', job_type='composite', level=Level(method='rocbs-qb3'),
+                              project='test', project_directory=project_directory, species=species,
+                              testing=True, run_multi_species=True, args={'trsh': {'trsh': ['scf=(qc)']}})
+        job.write_input_file()
+        with open(os.path.join(job.local_path, input_filenames[job.job_adapter]), 'r') as f:
+            routes = [line.lower() for line in f if line.startswith('#')]
+        self.assertEqual(len(routes), 2)
+        self.assertIn('use=l506', routes[0])
+        self.assertNotIn('qc', routes[0])
+        self.assertNotIn('l506', routes[1])
+        self.assertIn('scf=(qc)', routes[1])
+        self.assertNotIn('xqc', routes[1])
+
+    def test_an_l506_failure_advances_the_scf_ladder_of_an_open_shell_ro_job(self):
+        """
+        After the use=L506 rung of an open-shell RO job fails in link 506, the next rung is rendered with its own
+        options and with neither use=L506 nor qc or xqc, and so are the rungs after it.
+        """
+        hydroxyl = ARCSpecies(label='OH', xyz=['O 0.0 0.0 0.0\nH 0.0 0.0 0.97'], multiplicity=2)
+        level = {'method': 'rocbs-qb3', 'basis': ''}
+        scf_status = {'keywords': ['SCF', 'GL502', 'NoSymm'], 'error': 'Unconverged SCF'}
+        l506_status = {'keywords': ['no_xqc', 'GL506'], 'error': 'The restricted open-shell SCF (link 506) failed.'}
+        methods, routes = list(), list()
+        for status in (scf_status, l506_status, scf_status, scf_status):
+            out = trsh.trsh_ess_job('OH', level, None, status, 'composite', 'gaussian', False, 16, 2, 8, methods)
+            methods = out[1]
+            self.assertFalse(out[11], str(status))
+            routes.append(self.render_ro_route('rocbs-qb3', hydroxyl, out[7], ess_trsh_methods=methods))
+        self.assertIn('use=l506', routes[0])
+        self.assertNotIn('qc', routes[0])
+        self.assertNotIn('maxcycle', routes[0])
+        self.assertNotIn('scf=(qc)', methods)
+        self.assertIn('no_xqc', methods)
+        for route, option in zip(routes[1:], ('cdiis', 'nodiis', 'guess=indo')):
+            self.assertNotIn('l506', route)
+            self.assertNotIn('qc', route)
+            self.assertIn('ndamp=30', route)
+            self.assertIn(option, route)
+
+    def test_replace_quadratic_scf_with_use_l506(self):
+        """The quadratic SCF options are removed from every scf group, the other options stay, and no group is empty."""
+        self.assertEqual(replace_quadratic_scf_with_use_l506('scf=(qc)'), 'use=L506')
+        self.assertEqual(replace_quadratic_scf_with_use_l506('scf=(xqc,NDamp=30) int=grid=300590'),
+                         'scf=(NDamp=30) int=grid=300590 use=L506')
+        self.assertEqual(replace_quadratic_scf_with_use_l506('scf=qc'), 'use=L506')
+        self.assertEqual(replace_quadratic_scf_with_use_l506('scf=(NDamp=30)'), 'scf=(NDamp=30)')
+        self.assertEqual(replace_quadratic_scf_with_use_l506('scf=(qc) use=L506'), 'use=L506')
+        self.assertEqual(replace_quadratic_scf_with_use_l506(''), '')
+        self.assertEqual(replace_quadratic_scf_with_use_l506('SCF=QC'), 'use=L506')
+        self.assertEqual(replace_quadratic_scf_with_use_l506('SCF=(XQC,NDamp=30)'), 'scf=(NDamp=30) use=L506')
+        self.assertEqual(replace_quadratic_scf_with_use_l506('scf=(qc,)'), 'use=L506')
+        self.assertEqual(replace_quadratic_scf_with_use_l506('scf=(qc, NDamp=30) scf=(tight)'),
+                         'scf=(NDamp=30) scf=(tight) use=L506')
+
+    def test_no_tight_drops_the_tight_criterion_from_a_fine_opt(self):
+        """A recorded no_tight removes tight from the opt keywords of a fine optimization and keeps the rest."""
+        project_directory = tempfile.mkdtemp(prefix='test_GaussianAdapterOptLadder_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        routes = dict()
+        for methods in ([], ['no_tight']):
+            job = GaussianAdapter(execution_type='incore', job_type='opt',
+                                  level=Level(method='wb97xd', basis='def2tzvp'), project='test',
+                                  project_directory=project_directory,
+                                  species=[ARCSpecies(label='spc1', xyz=['O 0 0 1'], multiplicity=3)], testing=True,
+                                  fine=True, ess_trsh_methods=methods, args={'trsh': {'trsh': ['opt=(maxcycle=200)']}})
+            job.write_input_file()
+            with open(os.path.join(job.local_path, input_filenames[job.job_adapter]), 'r') as f:
+                routes[bool(methods)] = next(line for line in f if line.startswith('#'))
+        self.assertRegex(routes[False], r'opt=\([^)]*\btight\b[^)]*\)')
+        self.assertNotRegex(routes[True], r'opt=\([^)]*\btight\b[^)]*\)')
+        self.assertIn('maxstep=5', routes[True])
+        self.assertIn('scf=(direct,tight)', routes[True])
+
+
+class TestSetCCMaxcyc(unittest.TestCase):
+    """
+    Contains unit tests for the coupled-cluster iteration limit written into a Gaussian method.
+    """
+
+    def test_methods_gain_the_limit(self):
+        """Iterative coupled-cluster, QCI and Brueckner methods carry the limit among their options."""
+        self.assertEqual(set_cc_maxcyc('ccsd(t)', 100), 'ccsd(t,maxcyc=100)')
+        self.assertEqual(set_cc_maxcyc('ccsd', 200), 'ccsd(maxcyc=200)')
+        self.assertEqual(set_cc_maxcyc('uccsd(t)', 100), 'uccsd(t,maxcyc=100)')
+        self.assertEqual(set_cc_maxcyc('roccsd(t)', 100), 'roccsd(t,maxcyc=100)')
+        self.assertEqual(set_cc_maxcyc('QCISD(T)', 100), 'QCISD(T,maxcyc=100)')
+
+    def test_other_methods_are_unchanged(self):
+        """A method without an amplitude iteration is returned as it came."""
+        for method in ('wb97xd', 'cbs-qb3', 'mp2', 'hf', 'b3lyp'):
+            self.assertEqual(set_cc_maxcyc(method, 100), method)
+
+    def test_cisd_gains_the_limit(self):
+        """A CISD or CID method carries the limit among its options."""
+        self.assertEqual(set_cc_maxcyc('cisd', 100), 'cisd(maxcyc=100)')
+        self.assertEqual(set_cc_maxcyc('cid', 100), 'cid(maxcyc=100)')
+
+    def test_an_existing_limit_is_replaced_by_one_option(self):
+        """A method that already has a MaxCyc option ends with a single one, the larger of the two limits."""
+        self.assertEqual(set_cc_maxcyc('ccsd(t,maxcyc=30)', 100), 'ccsd(t,maxcyc=100)')
+        self.assertEqual(set_cc_maxcyc('ccsd(t,maxcyc=300)', 100), 'ccsd(t,maxcyc=300)')
+        self.assertEqual(set_cc_maxcyc('ccsd(t,maxcyc=100)', 100), 'ccsd(t,maxcyc=100)')
+        self.assertEqual(set_cc_maxcyc('ccsd(maxcyc=300)', 200), 'ccsd(maxcyc=300)')
+
+    def test_an_existing_limit_is_found_in_any_letter_case(self):
+        """The option name is matched without regard to case, and the method name keeps its case."""
+        self.assertEqual(set_cc_maxcyc('CCSD(T,MaxCyc=300)', 100), 'CCSD(T,maxcyc=300)')
+        self.assertEqual(set_cc_maxcyc('uccsd(t,MAXCYC=20)', 100), 'uccsd(t,maxcyc=100)')
+        self.assertEqual(set_cc_maxcyc('QCISD(MaxCyc=150,T)', 100), 'QCISD(T,maxcyc=150)')
+
+    def test_other_options_are_kept_in_order(self):
+        """The options other than MaxCyc keep their order when the limit is replaced."""
+        self.assertEqual(set_cc_maxcyc('ccsd(full,maxcyc=300,t,conver=8)', 100), 'ccsd(full,t,conver=8,maxcyc=300)')
+        self.assertEqual(set_cc_maxcyc('ccsd(full,t,conver=8)', 100), 'ccsd(full,t,conver=8,maxcyc=100)')
+
+    def test_a_malformed_existing_limit_is_replaced(self):
+        """A MaxCyc option without a numeric value is dropped, and the requested limit is written."""
+        self.assertEqual(set_cc_maxcyc('ccsd(t,maxcyc=abc)', 100), 'ccsd(t,maxcyc=100)')
+        self.assertEqual(set_cc_maxcyc('ccsd(t,maxcyc)', 100), 'ccsd(t,maxcyc=100)')
+
+    def test_the_spellings_of_the_limit_are_one_option(self):
+        """The option names maxcyc, maxcycle and maxcycles are the same option, so a second one is never written."""
+        self.assertEqual(set_cc_maxcyc('uccsd(t,maxcycle=300)', 100), 'uccsd(t,maxcyc=300)')
+        self.assertEqual(set_cc_maxcyc('ccsd(t,MaxCycles=30)', 100), 'ccsd(t,maxcyc=100)')
+        self.assertEqual(set_cc_maxcyc('ccsd(maxcyc=20,t,maxcycle=250)', 100), 'ccsd(t,maxcyc=250)')
+
+    def test_only_ascii_digits_are_read_as_a_limit(self):
+        """A limit of ASCII digits is read, with a leading plus or zeros; any other value is dropped, not raised."""
+        self.assertEqual(set_cc_maxcyc('ccsd(t,maxcyc=+300)', 100), 'ccsd(t,maxcyc=300)')
+        self.assertEqual(set_cc_maxcyc('ccsd(t,maxcyc=0300)', 100), 'ccsd(t,maxcyc=300)')
+        self.assertEqual(set_cc_maxcyc('ccsd(t,maxcyc=+030)', 100), 'ccsd(t,maxcyc=100)')
+        self.assertEqual(set_cc_maxcyc('ccsd(t,maxcyc=0)', 100), 'ccsd(t,maxcyc=100)')
+        self.assertEqual(set_cc_maxcyc('ccsd(t,maxcyc=abc)', 100), 'ccsd(t,maxcyc=100)')
+        self.assertEqual(set_cc_maxcyc('ccsd(t,maxcyc=\u00b2)', 100), 'ccsd(t,maxcyc=100)')
+        self.assertEqual(set_cc_maxcyc('ccsd(t,maxcyc=\u0663\u0660\u0660)', 100), 'ccsd(t,maxcyc=100)')
+        self.assertEqual(set_cc_maxcyc('ccsd(t,maxcyc=-5)', 100), 'ccsd(t,maxcyc=100)')
+
+    def test_a_user_limit_renders_once_in_the_route(self):
+        """A job whose level carries a MaxCyc option renders one MaxCyc, never lower than the user's."""
+        project_directory = tempfile.mkdtemp(prefix='test_GaussianAdapterUserMaxcyc_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        for user_limit, expected in ((300, 300), (30, 100)):
+            job = GaussianAdapter(execution_type='incore', job_type='sp',
+                                  level=Level(method=f'CCSD(T,MaxCyc={user_limit})', basis='cc-pvdz'),
+                                  project='test', project_directory=project_directory,
+                                  species=[ARCSpecies(label='spc1', xyz=['O 0 0 1'], multiplicity=3)],
+                                  testing=True, ess_trsh_methods=['cc_maxcyc=100'])
+            job.write_input_file()
+            with open(os.path.join(job.local_path, input_filenames[job.job_adapter]), 'r') as f:
+                route = next(line for line in f if line.startswith('#'))
+            self.assertEqual(route.lower().count('maxcyc'), 1, route)
+            self.assertIn(f'maxcyc={expected}', route.lower())
+
+    def test_a_composite_job_renders_the_limit_as_a_route_keyword(self):
+        """A composite method takes the limit as a separate keyword of its coupled-cluster or QCI step."""
+        project_directory = tempfile.mkdtemp(prefix='test_GaussianAdapterCCMaxcyc_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        expected = {'cbs-qb3': 'ccsd=(maxcyc=200)', 'g4': 'ccsd=(maxcyc=200)', 'cbs-apno': 'qcisd=(maxcyc=200)',
+                    'g2': 'qcisd=(maxcyc=200)'}
+        for method, keyword in expected.items():
+            routes = list()
+            for methods in ([], ['cc_maxcyc=100', 'cc_maxcyc=200']):
+                job = GaussianAdapter(execution_type='incore', job_type='composite',
+                                      level=Level(method=method), project='test',
+                                      project_directory=project_directory,
+                                      species=[ARCSpecies(label='spc1', xyz=['O 0 0 1'], multiplicity=3)],
+                                      testing=True, ess_trsh_methods=methods)
+                job.write_input_file()
+                with open(os.path.join(job.local_path, input_filenames[job.job_adapter]), 'r') as f:
+                    routes.append(next(line for line in f if line.startswith('#')))
+            self.assertNotIn('maxcyc', routes[0], method)
+            self.assertIn(keyword, routes[1], method)
+            self.assertNotIn('xqcisd', routes[1], method)
+
+    def test_a_g2_job_renders_the_limit_of_its_qcisd_step(self):
+        """G2 takes the iteration limit as ``qcisd=(maxcyc=N)``, which follows the attempted limits 100 then 200."""
+        project_directory = tempfile.mkdtemp(prefix='test_GaussianAdapterG2Maxcyc_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        for methods, limit in ((['cc_maxcyc=100'], 100), (['cc_maxcyc=100', 'cc_maxcyc=200'], 200)):
+            job = GaussianAdapter(execution_type='incore', job_type='composite', level=Level(method='g2'),
+                                  project='test', project_directory=project_directory,
+                                  species=[ARCSpecies(label='spc1', xyz=['O 0 0 1'], multiplicity=3)],
+                                  testing=True, ess_trsh_methods=methods)
+            job.write_input_file()
+            with open(os.path.join(job.local_path, input_filenames[job.job_adapter]), 'r') as f:
+                route = next(line for line in f if line.startswith('#'))
+            self.assertIn(f'qcisd=(maxcyc={limit})', route)
+            self.assertEqual(route.count('maxcyc'), 1)
+
+    def test_a_cc_job_renders_the_limit(self):
+        """A single point with the cc_maxcyc marker writes the limit into its method."""
+        project_directory = tempfile.mkdtemp(prefix='test_GaussianAdapterCCMaxcyc_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        routes = list()
+        for methods in ([], ['cc_maxcyc=100', 'cc_maxcyc=200']):
+            job = GaussianAdapter(execution_type='incore', job_type='sp',
+                                  level=Level(method='ccsd(t)', basis='cc-pvdz'), project='test',
+                                  project_directory=project_directory,
+                                  species=[ARCSpecies(label='spc1', xyz=['O 0 0 1'], multiplicity=3)], testing=True,
+                                  ess_trsh_methods=methods)
+            job.write_input_file()
+            with open(os.path.join(job.local_path, input_filenames[job.job_adapter]), 'r') as f:
+                routes.append(next(line for line in f if line.startswith('#')))
+        self.assertNotIn('maxcyc', routes[0])
+        self.assertIn('ccsd(t,maxcyc=200)', routes[1])
+        self.assertNotIn('opt=', routes[1])
+
+
+class TestGaussianAdapterGuessMixGating(unittest.TestCase):
+    """
+    Contains unit tests for the guess keyword rendered into the Gaussian route.
+
+    guess=mix is rendered only for a species with multiplicity 1 and more than one radical.
+    guess=read (checkfile present) and guess=INDO (troubleshooting) take precedence over it.
+    """
+
+    OH_XYZ = ['O 0.0 0.0 0.0\nH 0.0 0.0 0.97']
+    C2H4_XYZ = ["""C -0.6 0.0 0.0
+                   C 0.6 0.0 0.0
+                   H -1.2 0.9 0.0
+                   H -1.2 -0.9 0.0
+                   H 1.2 0.9 0.0
+                   H 1.2 -0.9 0.0"""]
+    O2_XYZ = ['O 0.0 0.0 0.0\nO 0.0 0.0 1.2']
+    TS_XYZ = ['O 0.0 0.0 0.0\nH 0.0 0.0 0.97\nH 0.94 0.0 -0.24']
+    TS_DOUBLET_XYZ = ['H 0.0 0.0 0.0\nH 0.0 0.0 0.93\nH 0.0 0.0 1.86']
+
+    def render(self, species, checkfile=None, args=None, level=None):
+        """Render the Gaussian route line for ``species`` and return it."""
+        project_directory = tempfile.mkdtemp(prefix='test_GaussianAdapterGuessMixGating_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        level = level if level is not None else Level(method='wb97xd', basis='def2tzvp')
+        job = GaussianAdapter(execution_type='incore', job_type='opt',
+                              level=level, project='test',
+                              project_directory=project_directory, species=[species], testing=True,
+                              checkfile=checkfile, args=args)
+        job.write_input_file()
+        with open(os.path.join(job.local_path, input_filenames[job.job_adapter]), 'r') as f:
+            return next(line for line in f if line.startswith('#'))
+
+    def test_singlet_biradical_gets_guess_mix(self):
+        """A multiplicity 1 species with two radicals gets guess=mix."""
+        route = self.render(ARCSpecies(label='O2_singlet', xyz=self.O2_XYZ,
+                                       multiplicity=1, number_of_radicals=2))
+        self.assertIn('guess=mix', route)
+        self.assertIn('uwb97xd', route)
+
+    def test_closed_shell_singlet_has_no_guess_mix(self):
+        """A multiplicity 1 species with no declared radicals gets no guess keyword."""
+        route = self.render(ARCSpecies(label='C2H4', xyz=self.C2H4_XYZ, multiplicity=1))
+        self.assertNotIn('guess=', route)
+        self.assertIn(' wb97xd', route)
+
+    def test_doublet_radical_has_no_guess_mix(self):
+        """A multiplicity 2 species gets no guess keyword."""
+        route = self.render(ARCSpecies(label='OH', xyz=self.OH_XYZ, multiplicity=2))
+        self.assertNotIn('guess=', route)
+        self.assertIn('uwb97xd', route)
+
+    def test_triplet_has_no_guess_mix(self):
+        """A multiplicity 3 species gets no guess keyword."""
+        route = self.render(ARCSpecies(label='O2', xyz=self.O2_XYZ, multiplicity=3))
+        self.assertNotIn('guess=', route)
+        self.assertIn('uwb97xd', route)
+
+    def test_singlet_ts_without_number_of_radicals_has_no_guess_mix(self):
+        """A multiplicity 1 TS with an undeclared number_of_radicals gets no guess keyword."""
+        ts = ARCSpecies(label='TS0', is_ts=True, multiplicity=1, xyz=self.TS_XYZ)
+        self.assertIsNone(ts.number_of_radicals)
+        route = self.render(ts)
+        self.assertNotIn('guess=', route)
+        self.assertIn('ts', route)
+
+    def test_doublet_ts_has_no_guess_mix(self):
+        """A multiplicity 2 TS gets no guess keyword.
+
+        Uses the H + H2 abstraction TS (three electrons), since a doublet requires
+        an odd electron count.
+        """
+        route = self.render(ARCSpecies(label='TS0', is_ts=True, multiplicity=2, xyz=self.TS_DOUBLET_XYZ))
+        self.assertNotIn('guess=', route)
+        self.assertIn('ts', route)
+
+    def test_singlet_biradical_ts_gets_guess_mix(self):
+        """A multiplicity 1 TS with two declared radicals gets guess=mix."""
+        route = self.render(ARCSpecies(label='TS0', is_ts=True, multiplicity=1,
+                                       number_of_radicals=2, xyz=self.TS_XYZ))
+        self.assertIn('guess=mix', route)
+
+    def test_composite_route_of_a_doublet_has_no_prefix_and_no_guess(self):
+        """The route written for a doublet at a composite method has no ``u`` prefix and no guess keyword."""
+        route = self.render(ARCSpecies(label='OH', xyz=self.OH_XYZ, multiplicity=2), level=Level(method='cbs-qb3'))
+        self.assertNotIn('guess=', route)
+        self.assertIn('cbs-qb3', route)
+        self.assertNotIn('ucbs-qb3', route)
+
+    def test_a_restricted_route_never_carries_guess_mix(self):
+        """A species that would take guess=mix on an unrestricted route takes none on a restricted one."""
+        biradical = ARCSpecies(label='O2_singlet', xyz=self.O2_XYZ, multiplicity=1, number_of_radicals=2)
+        self.assertTrue(needs_broken_symmetry_guess(biradical, restricted=False))
+        self.assertFalse(needs_broken_symmetry_guess(biradical, restricted=True))
+
+    def test_guess_mix_is_decided_per_species_in_a_multi_species_input(self):
+        """Each species of a multi-species input carries guess=mix only if its own route is unrestricted."""
+        project_directory = tempfile.mkdtemp(prefix='test_GaussianAdapterGuessMixGating_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        species = [ARCSpecies(label='O2_singlet', xyz=self.O2_XYZ, multiplicity=1, number_of_radicals=2),
+                   ARCSpecies(label='C2H4', xyz=self.C2H4_XYZ, multiplicity=1)]
+        for spc in species:
+            spc.multi_species = 'pair'
+        job = GaussianAdapter(execution_type='incore', job_type='opt',
+                              level=Level(method='wb97xd', basis='def2tzvp'), project='test',
+                              project_directory=project_directory, testing=True, run_multi_species=True,
+                              species=species)
+        job.write_input_file()
+        with open(os.path.join(job.local_path, input_filenames[job.job_adapter]), 'r') as f:
+            routes = [line for line in f if line.startswith('#')]
+        self.assertEqual(len(routes), 2)
+        self.assertIn('guess=mix', routes[0])
+        self.assertIn('uwb97xd', routes[0])
+        self.assertNotIn('guess=', routes[1])
+        self.assertNotIn('uwb97xd', routes[1])
+
+    def test_several_species_without_run_multi_species_write_the_input_of_the_first(self):
+        """
+        A job with several species and ``run_multi_species=False`` writes the input of its first species, with a
+        route and a geometry that equal those of the same job holding only that species.
+        """
+        inputs = list()
+        for count in (3, 1):
+            project_directory = tempfile.mkdtemp(prefix='test_GaussianAdapterSeveralSpecies_')
+            self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+            species = [ARCSpecies(label='O2_singlet', xyz=self.O2_XYZ, multiplicity=1, number_of_radicals=2),
+                       ARCSpecies(label='C2H4', xyz=self.C2H4_XYZ, multiplicity=1),
+                       ARCSpecies(label='OH', xyz=self.OH_XYZ, multiplicity=2)][:count]
+            job = GaussianAdapter(execution_type='incore', job_type='opt',
+                                  level=Level(method='wb97xd', basis='def2tzvp'), project='test',
+                                  project_directory=project_directory, testing=True, run_multi_species=False,
+                                  species=species)
+            job.write_input_file()
+            with open(os.path.join(job.local_path, input_filenames[job.job_adapter]), 'r') as f:
+                inputs.append(f.read())
+        routes = [next(line for line in text.splitlines() if line.startswith('#')) for text in inputs]
+        self.assertIn('guess=mix', routes[1])
+        self.assertEqual(routes[0], routes[1])
+        self.assertEqual(inputs[0].split('\n\n', 3)[3], inputs[1].split('\n\n', 3)[3])
+
+    def test_checkfile_guess_read_takes_precedence(self):
+        """With a checkfile present, guess=read is rendered instead of guess=mix."""
+        checkfile_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, checkfile_dir, ignore_errors=True)
+        checkfile = os.path.join(checkfile_dir, 'check.chk')
+        with open(checkfile, 'w') as f:
+            f.write('dummy')
+        for spc in [ARCSpecies(label='O2_singlet', xyz=self.O2_XYZ, multiplicity=1, number_of_radicals=2),
+                    ARCSpecies(label='OH', xyz=self.OH_XYZ, multiplicity=2)]:
+            route = self.render(spc, checkfile=checkfile)
+            self.assertIn('guess=read', route)
+            self.assertNotIn('guess=mix', route)
+
+    def test_trsh_guess_indo_takes_precedence(self):
+        """guess=INDO requested via troubleshooting is rendered instead of guess=mix."""
+        route = self.render(ARCSpecies(label='O2_singlet', xyz=self.O2_XYZ,
+                                       multiplicity=1, number_of_radicals=2),
+                            args={'trsh': {'trsh': ['guess=INDO']}})
+        self.assertIn('guess=INDO', route)
+        self.assertNotIn('guess=mix', route)
+        self.assertNotIn('guess=read', route)
+
+    def test_adopted_verdict_naming_no_relaxation_gets_guess_mix(self):
+        """A singlet TS whose adopted stability verdict names no relaxation gets guess=mix."""
+        ts = ARCSpecies(label='TS0', is_ts=True, multiplicity=1, xyz=self.TS_XYZ)
+        ts.derived_stability_verdict = {'verdict': 'external_instability', 'restricted': True}
+        route = self.render(ts)
+        self.assertIn('guess=mix', route)
+        self.assertIn('uwb97xd', route)
+
+    def test_complex_relaxation_verdict_has_no_guess_mix(self):
+        """A singlet TS whose verdict relaxes only the reality of the orbitals (RHF -> CRHF) gets no guess=mix."""
+        ts = ARCSpecies(label='TS0', is_ts=True, multiplicity=1, xyz=self.TS_XYZ)
+        ts.derived_stability_verdict = {'verdict': 'external_instability', 'restricted': True,
+                                        'relaxations': ['RHF -> CRHF']}
+        route = self.render(ts)
+        self.assertNotIn('guess=mix', route)
+
+    def test_adopted_verdict_on_a_well_has_no_guess_mix(self):
+        """A singlet well carrying an RHF -> UHF verdict, which ARC reports and does not act on, gets no guess=mix."""
+        spc = ARCSpecies(label='C2H4', xyz=self.C2H4_XYZ, multiplicity=1)
+        spc.derived_stability_verdict = {'verdict': 'external_instability', 'restricted': True,
+                                         'relaxations': ['RHF -> UHF']}
+        route = self.render(spc)
+        self.assertNotIn('guess=mix', route)
+
+
+class TestGaussianAdapterAnalyticHessianGate(unittest.TestCase):
+    """
+    Contains unit tests of the Hessian options the Gaussian adapter renders for methods with and without an
+    analytic Hessian.
+    """
+
+    water = 'O 0.0 0.0 0.12\nH 0.0 0.76 -0.48\nH 0.0 -0.76 -0.48'
+    ethanol = """C 1.1658210 -0.4043550 0.0000000
+                 C 0.0000000 0.5518050 0.0000000
+                 O -1.1894600 -0.2141940 0.0000000
+                 H -1.9412580 0.3751850 0.0000000
+                 H 2.1054020 0.1451160 0.0000000
+                 H 1.1306240 -1.0387850 0.8830320
+                 H 1.1306240 -1.0387850 -0.8830320
+                 H 0.0476820 1.1930570 0.8835910
+                 H 0.0476820 1.1930570 -0.8835910"""
+
+    def render(self, method, job_type='opt', is_ts=False, fine=False, trsh=None, keyword=None, basis=None,
+               multiplicity=1, irc_direction='forward', species=None, rewrite=True):
+        """Render the route of one job, whose input file is written on construction and again if ``rewrite``."""
+        project_directory = tempfile.mkdtemp(prefix='test_GaussianAdapterAnalyticHessian_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        scan = job_type == 'scan'
+        if species is None:
+            if scan:
+                species = ARCSpecies(label='ethanol', xyz=[self.ethanol],
+                                     directed_rotors={'brute_force_sp': [[1, 2], [2, 3]]})
+                species.determine_rotors()
+            elif is_ts:
+                species = ARCSpecies(label='TS0', is_ts=True, xyz=[self.water])
+            elif multiplicity > 1:
+                species = ARCSpecies(label='OH', xyz=['O 0.0 0.0 0.0\nH 0.0 0.0 0.97'], multiplicity=multiplicity)
+            else:
+                species = ARCSpecies(label='H2O', xyz=[self.water])
+        args = dict()
+        if trsh is not None:
+            args['trsh'] = {'trsh': trsh}
+        if keyword is not None:
+            args['keyword'] = keyword
+        kwargs = {'irc_direction': irc_direction} if job_type == 'irc' else dict()
+        job = GaussianAdapter(execution_type='incore', job_type=job_type, level=Level(method=method, basis=basis),
+                              project='test', project_directory=project_directory, species=[species], testing=True,
+                              fine=fine, args=args, rotor_index=0 if scan else None, **kwargs)
+        if rewrite:
+            job.write_input_file()
+        with open(os.path.join(job.local_path, input_filenames[job.job_adapter]), 'r') as f:
+            return next(line for line in f if line.startswith('#')).strip()
+
+    def opt_options(self, route):
+        """The comma-separated options of the opt keyword of a route."""
+        match = re.search(r'opt=\((.*?)\)', route)
+        return match.group(1).split(',') if match else []
+
+    def test_a_minimum_without_an_analytic_hessian_requests_no_force_constants(self):
+        """A minimum of a gradient-only method is optimized from the estimated Hessian."""
+        route = self.render('ccsd(t)', basis='cc-pvdz')
+        self.assertTrue(route.startswith('#P opt ccsd(t)/cc-pvdz'), route)
+        self.assertEqual(len(re.findall(r'\bopt\b', route)), 1)
+        route = self.render('ccsd(t)', basis='cc-pvdz', fine=True)
+        self.assertEqual(self.opt_options(route), ['maxcycle=100', 'maxstep=5', 'tight'])
+
+    def test_a_ts_without_an_analytic_hessian_requests_no_force_constants(self):
+        """A TS of a gradient-only method keeps ts and noeigentest, and takes the cycle limit of the remedies."""
+        route = self.render('ccsd(t)', basis='cc-pvdz', is_ts=True)
+        self.assertEqual(self.opt_options(route), ['maxcycle=100', 'noeigentest', 'ts'])
+        route = self.render('ccsd(t)', basis='cc-pvdz', is_ts=True, fine=True)
+        self.assertEqual(self.opt_options(route), ['maxcycle=100', 'maxstep=5', 'noeigentest', 'tight', 'ts'])
+        route = self.render('ccsd(t)', basis='cc-pvdz', is_ts=True, trsh=['opt=(maxcycle=200)'])
+        self.assertEqual(self.opt_options(route), ['maxcycle=200', 'noeigentest', 'ts'])
+
+    def test_a_ts_optimization_without_an_analytic_hessian_logs_one_warning(self):
+        """The estimated starting Hessian of a TS optimization is reported once per written input."""
+        with self.assertLogs(level='WARNING') as logs:
+            self.render('ccsd(t)', basis='cc-pvdz', is_ts=True, rewrite=False)
+        warnings = [record for record in logs.records if 'no analytic Hessian' in record.getMessage()]
+        self.assertEqual(len(warnings), 1)
+        self.assertIn('estimated Hessian', warnings[0].getMessage())
+        with self.assertNoLogs(level='WARNING'):
+            self.render('ccsd(t)', basis='cc-pvdz')
+            self.render('wb97xd', basis='def2tzvp', is_ts=True)
+
+    def test_stale_hessian_remedies_are_not_rendered_for_a_method_without_an_analytic_hessian(self):
+        """Hessian remedies of an earlier run, restored from the saved args, are dropped from the route."""
+        route = self.render('ccsd(t)', basis='cc-pvdz', trsh=['opt=(maxcycle=200,recalcfc=5)'])
+        self.assertEqual(self.opt_options(route), ['maxcycle=200'])
+        route = self.render('ccsd(t)', basis='cc-pvdz', trsh=['opt=(maxcycle=200)', 'opt=(calcall)'])
+        self.assertEqual(self.opt_options(route), ['maxcycle=200'])
+        route = self.render('pm7', trsh=['opt=(maxcycle=200,recalcfc=5)'])
+        self.assertEqual(self.opt_options(route), ['maxcycle=200'])
+
+    def test_dropping_every_opt_option_renders_one_bare_opt(self):
+        """When the filter leaves no opt option, the route has exactly one opt keyword and never opt=()."""
+        route = self.render('ccsd(t)', basis='cc-pvdz', trsh=['opt=(recalcfc=5)'])
+        self.assertEqual(len(re.findall(r'\bopt\b', route)), 1)
+        self.assertNotIn('opt=', route)
+        self.assertTrue(route.startswith('#P opt ccsd(t)/cc-pvdz'), route)
+        route = self.render('ccsd(t)', basis='cc-pvdz', trsh=['opt=(calcfc)', 'opt=(calcall)'])
+        self.assertEqual(len(re.findall(r'\bopt\b', route)), 1)
+        self.assertNotIn('opt=', route)
+
+    def test_an_optfreq_job_without_an_analytic_hessian_requests_no_force_constants(self):
+        """The optimization of an optfreq job of a method without an analytic Hessian has no calcfc."""
+        route = self.render('ccsd(t)', basis='cc-pvdz', job_type='optfreq')
+        self.assertTrue(route.startswith('#P opt ccsd(t)/cc-pvdz'), route)
+        self.assertNotIn('calcfc', route)
+
+    def test_a_scan_without_an_analytic_hessian_requests_no_force_constants(self):
+        """A relaxed scan keeps its modredundant coordinates and drops calcfc, for an analytic method it keeps it."""
+        route = self.render('ccsd(t)', basis='cc-pvdz', job_type='scan')
+        self.assertEqual(self.opt_options(route), ['maxStep=5', 'modredundant', 'noeigentest'])
+        self.assertIn('integral=(grid=ultrafine', route)
+        route = self.render('wb97xd', basis='def2tzvp', job_type='scan')
+        self.assertEqual(self.opt_options(route), ['calcfc', 'maxStep=5', 'modredundant', 'noeigentest'])
+
+    def test_an_irc_without_an_analytic_hessian_uses_calcfc_and_gradientonly(self):
+        """An IRC of a method without analytic second derivatives asks for a first-point Hessian and GradientOnly."""
+        route = self.render('ccsd', basis='cc-pvdz', job_type='irc', is_ts=True, irc_direction='reverse')
+        self.assertIn('irc=(CalcFC,GradientOnly,maxpoints=50,reverse,stepsize=7)', route)
+        self.assertNotIn('CalcAll', route)
+        route = self.render('wb97xd', basis='def2tzvp', job_type='irc', is_ts=True, irc_direction='reverse')
+        self.assertIn('irc=(CalcAll,maxpoints=50,reverse,stepsize=7)', route)
+        self.assertNotIn('GradientOnly', route)
+
+    def test_methods_with_an_analytic_hessian_are_unchanged(self):
+        """The routes of DFT, composite and semi-empirical methods with an analytic Hessian keep their options."""
+        self.assertEqual(self.opt_options(self.render('wb97xd', basis='def2tzvp')), ['calcfc'])
+        self.assertEqual(self.opt_options(self.render('wb97xd', basis='def2tzvp', is_ts=True)),
+                         ['calcfc', 'maxcycle=100', 'noeigentest', 'ts'])
+        self.assertEqual(self.opt_options(self.render('cbs-qb3', job_type='composite')), ['calcfc'])
+        self.assertEqual(self.opt_options(self.render('cbs-qb3', job_type='composite',
+                                                      trsh=['opt=(maxcycle=200,calcall)'])),
+                         ['calcall', 'maxcycle=200'])
+        self.assertEqual(self.opt_options(self.render('wb97xd', basis='def2tzvp',
+                                                      trsh=['opt=(maxcycle=200,recalcfc=5)'])),
+                         ['maxcycle=200', 'recalcfc=5'])
+        self.assertTrue(self.render('am1').startswith('#P opt am1'))
+        self.assertEqual(self.opt_options(self.render('am1', trsh=['opt=(maxcycle=200,recalcfc=5)'])),
+                         ['maxcycle=200', 'recalcfc=5'])
+
+    def test_a_composite_method_without_an_analytic_hessian_renders_a_bare_opt(self):
+        """The composite methods whose optimization step has no analytic Hessian get no calcfc."""
+        route = self.render('cbs-apno', job_type='composite')
+        self.assertTrue(route.startswith('#P opt cbs-apno'), route)
+        self.assertEqual(len(re.findall(r'\bopt\b', route)), 1)
+
+    def test_a_restricted_open_shell_method_requests_no_force_constants(self):
+        """An RO method has only numerical frequencies, so its optimization requests no calcfc."""
+        route = self.render('rob3lyp', basis='def2tzvp', multiplicity=2)
+        self.assertTrue(route.startswith('#P opt '), route)
+        self.assertNotIn('calcfc', route)
+        route = self.render('rohf', basis='def2tzvp')
+        self.assertTrue(route.startswith('#P opt rohf/def2tzvp'), route)
+
+    def test_user_keywords_are_never_filtered(self):
+        """An opt keyword the user supplies is rendered, while the same keyword among the remedies is dropped."""
+        route = self.render('ccsd', basis='cc-pvdz', keyword={'opt': 'opt=(calcfc)'})
+        self.assertEqual(self.opt_options(route), ['calcfc'])
+        route = self.render('ccsd', basis='cc-pvdz', trsh=['opt=(calcfc)'])
+        self.assertEqual(self.opt_options(route), [])
+        route = self.render('ccsd', basis='cc-pvdz', keyword={'opt': 'opt=(calcfc)'},
+                            trsh=['opt=(maxcycle=200,recalcfc=5)'])
+        self.assertEqual(self.opt_options(route), ['calcfc', 'maxcycle=200'])
+        route = self.render('ccsd(t)', basis='cc-pvdz', is_ts=True, keyword={'opt': 'opt=(readfc)'})
+        self.assertEqual(self.opt_options(route), ['maxcycle=100', 'noeigentest', 'readfc', 'ts'])
+
+    def test_a_stale_hessian_remedy_of_a_method_without_an_analytic_hessian_adds_no_opt_to_a_non_opt_job(self):
+        """
+        An sp or irc job of a method without an analytic Hessian, whose remedies hold only a Hessian option, renders
+        no opt keyword.
+        """
+        route = self.render('ccsd(t)', basis='cc-pvdz', job_type='sp', trsh=['opt=(recalcfc=5)'])
+        self.assertNotRegex(route, r'\bopt\b')
+        route = self.render('ccsd', basis='cc-pvdz', job_type='irc', is_ts=True, trsh=['opt=(recalcfc=5)'])
+        self.assertNotRegex(route, r'\bopt\b')
+        self.assertIn('irc=(CalcFC,GradientOnly', route)
+
+    def test_a_stale_lqa_is_dropped_from_the_irc_options_of_a_method_without_an_analytic_hessian(self):
+        """The LQA remedy is not combined with GradientOnly, while the other IRC remedies and user keywords stay."""
+        route = self.render('ccsd', basis='cc-pvdz', job_type='irc', is_ts=True, irc_direction='reverse',
+                            trsh=['irc=(maxcycle=200,LQA)'])
+        self.assertIn('irc=(CalcFC,GradientOnly,maxcycle=200,maxpoints=50,reverse,stepsize=7)', route)
+        self.assertNotIn('LQA', route)
+        route = self.render('ccsd', basis='cc-pvdz', job_type='irc', is_ts=True, irc_direction='reverse',
+                            trsh=['irc=(maxcycle=200)'], keyword={'irc': 'irc=(LQA)'})
+        self.assertIn('LQA', route)
+        route = self.render('wb97xd', basis='def2tzvp', job_type='irc', is_ts=True, irc_direction='reverse',
+                            trsh=['irc=(maxcycle=200,LQA)'])
+        self.assertIn('irc=(CalcAll,LQA,maxcycle=200,maxpoints=50,reverse,stepsize=7)', route)
+
+    def test_the_dropped_hessian_options_are_logged_only_for_a_method_without_an_analytic_hessian(self):
+        """
+        A superseded Hessian option of a method with an analytic Hessian is not reported as dropped for lack of an
+        analytic Hessian.
+        """
+        with self.assertLogs('arc', level='DEBUG') as logs:
+            self.render('ccsd(t)', basis='cc-pvdz', trsh=['opt=(maxcycle=200,recalcfc=5)'])
+        self.assertTrue(any('Dropped the Hessian options' in message and 'no analytic Hessian' in message
+                            for message in logs.output))
+        with self.assertLogs('arc', level='DEBUG') as logs:
+            logging.getLogger('arc').debug('render start')
+            route = self.render('wb97xd', basis='def2tzvp', trsh=['opt=(calcfc)', 'opt=(recalcfc=5)'])
+        self.assertEqual(self.opt_options(route), ['recalcfc=5'])
+        self.assertFalse(any('Dropped the Hessian options' in message or 'no analytic Hessian' in message
+                             for message in logs.output))
 
 
 if __name__ == '__main__':
