@@ -115,14 +115,12 @@ global_ess_settings = {
 # Electronic structure software ARC may access (use lowercase):
 supported_ess = ['cfour', 'gaussian', 'mockter', 'molpro', 'orca', 'qchem', 'terachem', 'onedmin', 'xtb', 'torchani', 'openbabel', 'ase', 'pyscf']
 
-# TS methods to try when appropriate for a reaction (other than user guesses which are always allowed):
-# An adapter runs only if it is both registered for the reaction's family in
-# ts_adapters_by_rmg_family (arc/job/adapters/common.py) and listed here.
-# 'heuristics' is in this default list, and it is registered for H_Abstraction,
-# carbonyl_based_hydrolysis, ether_hydrolysis and nitrile_hydrolysis, so it runs by default for
-# those families. The XY_Addition_MultipleBond seed builder is reached only through 'crest',
-# so it never runs unless CREST is requested.
-ts_adapters = ['heuristics', 'linear', 'AutoTST', 'GCN', 'xtb_gsm', 'orca_neb']
+# TS methods to try when appropriate for a reaction (other than user guesses which are always allowed).
+# Every registered adapter in ts_adapters_by_rmg_family (arc/job/adapters/common.py) except common.opt_in_ts_adapters.
+# An adapter runs only if it is both registered for the reaction's family and listed here.
+# The XY_Addition_MultipleBond seed builder is reached only through 'crest', so it never runs
+# unless CREST is requested.
+ts_adapters = ['heuristics', 'linear', 'autotst', 'gcn', 'xtb_gsm', 'orca_neb', 'kinbot', 'goflow']
 
 # List here job types to execute by default
 default_job_types = {'conf_opt': True,        # defaults to True if not specified
