@@ -6,11 +6,14 @@ This module contains unit tests of the arc.species.species module
 """
 
 import datetime
+import math
 import os
 import shutil
 import tempfile
 import unittest
+import unittest.mock
 from unittest import mock
+from unittest.mock import patch
 
 import numpy as np
 
@@ -19,6 +22,7 @@ from arc.common import (ARC_PATH,
                         almost_equal_coords,
                         almost_equal_coords_lists,
                         check_that_all_entries_are_in_list,
+                        read_yaml_file,
                         save_yaml_file,
                         )
 from arc.species.conformers import find_internal_rotors
@@ -26,12 +30,13 @@ from arc.species.converter import check_xyz_dict
 from arc.exceptions import InputError, SpeciesError
 from arc.level import Level
 from arc.molecule.molecule import Molecule
-from arc.parser.parser import parse_e_elect
+from arc.parser.parser import parse_e_elect, parse_geometry
 from arc.plotter import save_conformers_file
 from arc.reaction import ARCReaction
 from arc.species.conformers_test import (C2H5_XYZ, C2H6_XYZ, CH3_XYZ, CH4_XYZ, NC3H7OO_XYZ, QOOH_XYZ, TS0_XYZ,
                                          TS1_XYZ, load_ts_graph_case)
 from arc.species.converter import (check_isomorphism,
+                                   sort_xyz_using_indices,
                                    str_to_xyz,
                                    xyz_from_data,
                                    xyz_to_str,
@@ -60,6 +65,7 @@ from arc.species.species import (REACTIVE_RING_INVALIDATION_REASON,
                                  rmg_mol_to_dict_repr,
                                  split_mol,
                                  )
+from arc.species.vectors import set_vector_length
 
 BIRAD_SINGLET_DOUBLY_CATIONIC_ADJLIST = """1  C u0 p0 c0 {2,D} {9,S} {10,S}
 2  C u0 p0 c0 {1,D} {3,S} {11,S}
@@ -2055,6 +2061,56 @@ H      -1.67091600   -1.35164600   -0.93286400"""
         for index, atom in enumerate(spc_copy.mol.atoms):
             self.assertEqual(str(index), atom.label)
 
+    def test_as_dict_saves_only_user_statmech_values(self):
+        """A user-given external symmetry or optical isomer count is saved, one adopted from Arkane is not."""
+        spc = ARCSpecies(label='NH3', smiles='N', external_symmetry=3)
+        spc.optical_isomers = 1
+        spc.statmech_derived.add('optical_isomers')
+        species_dict = spc.as_dict()
+        self.assertEqual(species_dict['external_symmetry'], 3)
+        self.assertNotIn('optical_isomers', species_dict)
+        self.assertNotIn('statmech_derived', species_dict)
+        restarted = ARCSpecies(species_dict=species_dict)
+        self.assertEqual(restarted.external_symmetry, 3)
+        self.assertIsNone(restarted.optical_isomers)
+        self.assertEqual(restarted.statmech_derived, set())
+        spc_copy = spc.copy()
+        self.assertEqual(spc_copy.external_symmetry, 3)
+        self.assertIsNone(spc_copy.optical_isomers)
+
+    def test_yml_statmech_values_are_derived(self):
+        """Values read from an Arkane YAML file are recorded as derived and are not saved by as_dict()."""
+        n4h6 = ARCSpecies(yml_path=os.path.join(ARC_TESTING_PATH, 'yml_testing', 'N4H6.yml'))
+        self.assertEqual(n4h6.external_symmetry, 2)
+        self.assertEqual(n4h6.optical_isomers, 2)
+        self.assertEqual(n4h6.statmech_derived, {'external_symmetry', 'optical_isomers'})
+        species_dict = n4h6.as_dict()
+        self.assertNotIn('external_symmetry', species_dict)
+        self.assertNotIn('optical_isomers', species_dict)
+
+    def test_yml_keeps_a_user_statmech_value(self):
+        """A value the user gives together with a yml_path is kept, and a differing YAML value is warned about."""
+        with self.assertLogs('arc', level='WARNING') as cm:
+            n4h6 = ARCSpecies(yml_path=os.path.join(ARC_TESTING_PATH, 'yml_testing', 'N4H6.yml'), external_symmetry=1)
+        self.assertEqual(len([line for line in cm.output if 'external_symmetry of 1' in line]), 1)
+        self.assertEqual(n4h6.external_symmetry, 1)
+        self.assertEqual(n4h6.optical_isomers, 2)
+        self.assertEqual(n4h6.statmech_derived, {'optical_isomers'})
+
+    def test_yml_external_symmetry_is_read_from_the_external_rotor_only(self):
+        """A hindered rotor's symmetry in an Arkane YAML file is never taken as the external symmetry."""
+        yml_dir = tempfile.mkdtemp(prefix='test_yml_symmetry_')
+        self.addCleanup(shutil.rmtree, yml_dir, ignore_errors=True)
+        content = read_yaml_file(os.path.join(ARC_TESTING_PATH, 'yml_testing', 'HNNO+NH3O=H2NO+NH2NO', 'HNNO.yml'))
+        content['conformer']['modes'] = [mode for mode in content['conformer']['modes']
+                                         if mode['class'] != 'NonlinearRotor']
+        self.assertIn('HinderedRotor', [mode['class'] for mode in content['conformer']['modes']])
+        yml_path = os.path.join(yml_dir, 'HNNO.yml')
+        save_yaml_file(path=yml_path, content=content)
+        hnno = ARCSpecies(yml_path=yml_path)
+        self.assertIsNone(hnno.external_symmetry)
+        self.assertEqual(hnno.statmech_derived, {'optical_isomers'})
+
     def test_copy(self):
         """Test the copy() method."""
         spc_copy = self.spc6.copy()
@@ -2108,10 +2164,10 @@ H      -1.67091600   -1.35164600   -0.93286400"""
         spc = ARCSpecies(label='isoxazole', smiles='c1ccno1')
         spc.final_xyz = str_to_xyz(isoxazole_xyz)
         self.assertEqual(spc.mol.copy(deep=True).to_smiles(), 'c1ccno1')
-        with mock.patch('arc.species.species.perceive_molecule_from_xyz',
-                        side_effect=lambda *args, **kwargs: Molecule().from_adjacency_list(
-                            zwitterion_adjlist, raise_atomtype_exception=False,
-                            raise_charge_exception=False)) as perceive:
+        with unittest.mock.patch('arc.species.species.perceive_molecule_from_xyz',
+                                 side_effect=lambda *args, **kwargs: Molecule().from_adjacency_list(
+                                     zwitterion_adjlist, raise_atomtype_exception=False,
+                                     raise_charge_exception=False)) as perceive:
             spc_copy = spc.copy()
         perceive.assert_not_called()
         self.assertEqual(spc_copy.mol.copy(deep=True).to_smiles(), 'c1ccno1')
@@ -2149,10 +2205,10 @@ H      -1.67091600   -1.35164600   -0.93286400"""
         spc = ARCSpecies(label='butadiene', smiles='C=CC=C')
         spc.final_xyz = str_to_xyz(butadiene_xyz)
         self.assertEqual(len(spc.mol.get_all_edges()), 9)
-        with mock.patch('arc.species.species.perceive_molecule_from_xyz',
-                        side_effect=lambda *args, **kwargs: Molecule().from_adjacency_list(
-                            cyclobutene_adjlist, raise_atomtype_exception=False,
-                            raise_charge_exception=False)) as perceive:
+        with unittest.mock.patch('arc.species.species.perceive_molecule_from_xyz',
+                                 side_effect=lambda *args, **kwargs: Molecule().from_adjacency_list(
+                                     cyclobutene_adjlist, raise_atomtype_exception=False,
+                                     raise_charge_exception=False)) as perceive:
             spc_copy = spc.copy()
         perceive.assert_not_called()
         self.assertEqual(len(spc_copy.mol.get_all_edges()), 9)
@@ -3452,7 +3508,7 @@ H       1.11582953    0.94384729   -0.10134685"""
         self.assertFalse(any(tsg.success and tsg.get_xyz() is None for tsg in spc.ts_guesses))
 
     def test_process_completed_tsg_queue_jobs_killed_orca_neb(self):
-        """An orca_neb log cut in any phase gives one failed, coordinate-less guess with its cause."""
+        """Pre-NEB kills fail; post-NEB kills retain a usable guess and the interruption cause."""
         cases = {'neb_killed_preopt_reactant.log': 'before the NEB iterations',
                  'neb_killed_preopt_product.log': 'before the NEB iterations',
                  'neb_killed_neb_iterations.log': 'during the NEB iterations',
@@ -3467,15 +3523,99 @@ H       1.11582953    0.94384729   -0.10134685"""
                 self.assertEqual(len(spc.ts_guesses), 1)
                 tsg = spc.ts_guesses[0]
                 self.assertEqual(tsg.method, 'orca_neb')
-                self.assertIs(tsg.success, False)
-                self.assertIsNone(tsg.initial_xyz)
-                self.assertIsNone(tsg.get_xyz())
+                usable = file_name in ('neb_killed_ts_opt.log', 'neb_killed_after_ts_opt.log')
+                self.assertIs(tsg.success, usable)
+                if usable:
+                    self.assertIsNotNone(tsg.initial_xyz)
+                    expected_first_atom = ((0.834661, 1.084279, 0.041290)
+                                           if file_name == 'neb_killed_ts_opt.log'
+                                           else (0.827642, 1.091217, 0.088192))
+                    self.assertEqual(tsg.initial_xyz['coords'][0], expected_first_atom)
+                    self.assertEqual(len(tsg.initial_xyz['symbols']), 14)
+                else:
+                    self.assertIsNone(tsg.initial_xyz)
+                    self.assertIsNone(tsg.get_xyz())
                 self.assertEqual(tsg.log_path, path)
                 self.assertIn(phase, tsg.errors)
-                self.assertIsNone(spc.get_xyz(generate=False))
+                if not usable:
+                    self.assertIsNone(spc.get_xyz(generate=False))
                 restored = TSGuess(ts_dict=tsg.as_dict())
-                self.assertIs(restored.success, False)
+                self.assertIs(restored.success, usable)
                 self.assertEqual(restored.errors, tsg.errors)
+
+    def test_neb_queue_interruption_before_first_ts_cycle(self):
+        """The neb_res.out line-2140 cut retains the climbing image instead of the product."""
+        path = os.path.join(ARC_TESTING_PATH, 'neb', 'killed', 'neb_killed_before_ts_cycle.log')
+        spc = ARCSpecies(label='TS_neb_before_cycle', is_ts=True)
+        spc.process_completed_tsg_queue_jobs(path)
+        tsg, = spc.ts_guesses
+        expected = str_to_xyz("""C -1.418476 -0.060465 0.002272
+                                 C -0.021913 0.550356 -0.045914
+                                 C 1.243473 -0.318881 -0.019816
+                                 H -0.842487 0.646685 0.981788
+                                 H -1.502985 -1.119285 0.256347
+                                 H -2.222036 0.406717 -0.573499
+                                 H 0.041176 1.524310 -0.543710
+                                 H 1.439351 -0.747827 0.977821
+                                 H 2.122621 0.278796 -0.304938
+                                 H 1.161276 -1.160406 -0.730350""")
+        self.assertTrue(tsg.success)
+        self.assertTrue(almost_equal_coords(tsg.initial_xyz, expected))
+        coords = tsg.initial_xyz['coords']
+        self.assertAlmostEqual(math.dist(coords[0], coords[3]), 1.338, places=2)
+        self.assertAlmostEqual(math.dist(coords[1], coords[3]), 1.319, places=2)
+        self.assertGreater(abs(math.dist(coords[0], coords[3]) - 2.16), 0.5)
+        self.assertNotEqual(tsg.initial_xyz, parse_geometry(path))
+        self.assertIn('during the TS optimization', tsg.errors)
+        restored = TSGuess(ts_dict=tsg.as_dict())
+        self.assertTrue(restored.success)
+        self.assertTrue(almost_equal_coords(restored.initial_xyz, expected))
+        self.assertEqual(restored.errors, tsg.errors)
+
+    def test_neb_queue_without_post_convergence_geometry(self):
+        """Missing, truncated and previous-run geometries yield a recorded failed guess."""
+        path = os.path.join(ARC_TESTING_PATH, 'neb', 'killed', 'neb_killed_before_ts_cycle.log')
+        with open(path) as f:
+            log = f.read()
+        before_saddle = log.split('  SADDLE POINT (ANGSTROEM)')[0]
+        partial_saddle = before_saddle + '  SADDLE POINT (ANGSTROEM)\n-----\nC -1.418476 -0.060465 0.002272\n'
+        no_coordinates = '* O   R   C   A *\nTHE NEB OPTIMIZATION HAS CONVERGED\n'
+        for content in (before_saddle, partial_saddle, partial_saddle + '\n', log + before_saddle, no_coordinates):
+            with self.subTest(tail=content[-80:]), tempfile.TemporaryDirectory() as directory:
+                truncated = os.path.join(directory, 'input.log')
+                with open(truncated, 'w') as f:
+                    f.write(content)
+                spc = ARCSpecies(label='TS_neb_missing_geometry', is_ts=True)
+                spc.process_completed_tsg_queue_jobs(truncated)
+                tsg, = spc.ts_guesses
+                self.assertFalse(tsg.success)
+                self.assertIsNone(tsg.initial_xyz)
+                self.assertIsNone(spc.get_xyz(generate=False))
+                self.assertIn('geometry', tsg.errors)
+                self.assertIn('during the TS optimization', tsg.errors)
+
+    def test_killed_neb_guess_stays_apart_from_successful_guess(self):
+        """A killed pre-NEB guess cannot replace a successful guess in either insertion order."""
+        path = os.path.join(ARC_TESTING_PATH, 'neb', 'killed', 'neb_killed_neb_iterations.log')
+        for failed_first in (False, True):
+            with self.subTest(failed_first=failed_first):
+                spc = ARCSpecies(label='TS_mixed_neb', is_ts=True)
+                good = TSGuess(method='heuristics', success=True, xyz=parse_geometry(path))
+                if not failed_first:
+                    spc.append_ts_guess(good)
+                spc.process_completed_tsg_queue_jobs(path)
+                failed = next(tsg for tsg in spc.ts_guesses if not tsg.success)
+                if failed_first:
+                    spc.append_ts_guess(good)
+                spc.cluster_tsgs()
+                self.assertEqual(len(spc.ts_guesses), 2)
+                self.assertIn(good, spc.ts_guesses)
+                self.assertIn(failed, spc.ts_guesses)
+                self.assertEqual(good.initial_xyz, parse_geometry(path))
+                self.assertIsNone(failed.initial_xyz)
+                failed.initial_xyz = good.initial_xyz
+                self.assertFalse(good.almost_equal_tsgs(failed))
+                self.assertFalse(failed.almost_equal_tsgs(good))
 
     def test_process_completed_tsg_queue_jobs_finished_orca_neb(self):
         """A finished orca_neb log still gives one successful guess at the converged TS geometry."""
@@ -4412,6 +4552,7 @@ class TestTSGuess(unittest.TestCase):
         ts_dict = self.tsg1.as_dict()
         tsg = TSGuess(ts_dict=ts_dict)
         self.assertEqual(tsg.method, 'autotst')
+        self.assertEqual(tsg.method_sources, ['autotst'])
         ts_dict_for_report = self.tsg1.as_dict(for_report=True)
         self.assertEqual(list(ts_dict_for_report.keys()), ['method', 'method_sources', 'method_index', 'success', 'index',
                                                            'conformer_index', 'initial_xyz', 'opt_xyz'])
@@ -4467,6 +4608,17 @@ class TestTSGuess(unittest.TestCase):
         tsg.add_method_source('goflow')
         tsg.add_method_source('Linear (w=0.35, 1)')
         self.assertEqual(tsg.method_sources, ['kinbot', 'goflow', 'linear (w=0.35, 1)'])
+
+    def test_other_method_sources(self):
+        """The sources a renamed guess reports besides its method name each method once, case-insensitively"""
+        tsg = TSGuess(method='Heuristics', success=True)
+        tsg.method += ' and GCN'
+        tsg.add_method_source('GCN')
+        self.assertEqual(tsg.method_sources, ['heuristics', 'gcn'])
+        self.assertEqual(tsg.other_method_sources(), [])
+        tsg.add_method_source('GoFlow')
+        self.assertEqual(tsg.other_method_sources(), ['goflow'])
+        self.assertEqual(TSGuess(method='Linear (w=0.35, 1)', success=True).other_method_sources(), [])
 
 TS0_CONF_0 = """O       1.29503100   -0.10783400    0.00000100
 H       1.38087500    0.85868300   -0.00000100
@@ -4533,22 +4685,6 @@ O     3.04343650    1.77748249    2.38745555
 H     3.20385700    2.11569679    1.49259447"""
 
 
-def reorder_xyz(xyz: str, order: list[int]) -> dict:
-    """
-    Return an xyz dict whose atom ``i`` is atom ``order[i]`` of ``xyz``.
-
-    Args:
-        xyz (str): The geometry as a string.
-        order (list[int]): The new atom order, as indices into ``xyz``.
-
-    Returns:
-        dict: The re-ordered geometry.
-    """
-    xyz_dict = str_to_xyz(xyz)
-    return xyz_from_data(coords=[xyz_dict['coords'][i] for i in order],
-                         symbols=[xyz_dict['symbols'][i] for i in order])
-
-
 def reflect_xyz(xyz: dict) -> dict:
     """
     Return the mirror image of a geometry through the xy plane.
@@ -4577,8 +4713,7 @@ def move_atom_along_bond(xyz: str, anchor: int, atom: int, distance: float) -> d
     """
     xyz_dict = str_to_xyz(xyz)
     coords = np.array(xyz_dict['coords'])
-    direction = (coords[atom] - coords[anchor]) / np.linalg.norm(coords[atom] - coords[anchor])
-    coords[atom] = coords[anchor] + direction * distance
+    coords[atom] = coords[anchor] + set_vector_length(coords[atom] - coords[anchor], distance)
     return xyz_from_data(coords=coords, symbols=xyz_dict['symbols'])
 
 
@@ -4622,14 +4757,14 @@ class TestTSGuessPermutedFold(unittest.TestCase):
 
     def test_cluster_tsgs_keeps_swapped_methyl_h_apart(self):
         """Two guesses that differ only by swapping two methyl H atoms do not fold."""
-        swapped = reorder_xyz(TS0_CONF_0, [0, 1, 2, 3, 5, 4, 6])
+        swapped = sort_xyz_using_indices(str_to_xyz(TS0_CONF_0), [0, 1, 2, 3, 5, 4, 6])
         ts = self.cluster([make_opt_tsg(0, 'goflow', TS0_CONF_0, 0.0),
                            make_opt_tsg(1, 'linear', swapped, 0.0)])
         self.assertEqual([tsg.method_sources for tsg in ts.ts_guesses], [['goflow'], ['linear']])
 
     def test_cluster_tsgs_keeps_heavy_atoms_first_apart(self):
         """The same geometry listed with heavy atoms first does not fold."""
-        heavy_first = reorder_xyz(TS0_CONF_0, [0, 2, 1, 3, 4, 5, 6])
+        heavy_first = sort_xyz_using_indices(str_to_xyz(TS0_CONF_0), [0, 2, 1, 3, 4, 5, 6])
         ts = self.cluster([make_opt_tsg(0, 'goflow', TS0_CONF_0, 0.0),
                            make_opt_tsg(1, 'linear', heavy_first, 0.0)])
         self.assertEqual([tsg.method_sources for tsg in ts.ts_guesses], [['goflow'], ['linear']])
@@ -4655,15 +4790,14 @@ class TestTSGuessPermutedFold(unittest.TestCase):
     def test_almost_equal_tsgs_migrating_h_vs_spectator_h(self):
         """A migrating H put back in a spectator position on its carbon is a different structure."""
         spectator_like = move_atom_along_bond(TS0_CONF_0, anchor=2, atom=3, distance=1.09)
-        relabeled_spectator_like = xyz_from_data(coords=[spectator_like['coords'][i] for i in [0, 1, 2, 4, 3, 5, 6]],
-                                                 symbols=[spectator_like['symbols'][i] for i in [0, 1, 2, 4, 3, 5, 6]])
+        relabeled_spectator_like = sort_xyz_using_indices(spectator_like, [0, 1, 2, 4, 3, 5, 6])
         ts_a = make_opt_tsg(0, 'goflow', TS0_CONF_0, 0.0)
         self.assertFalse(ts_a.almost_equal_tsgs(make_opt_tsg(2, 'linear', spectator_like, 0.0)))
         self.assertFalse(ts_a.almost_equal_tsgs(make_opt_tsg(3, 'linear', relabeled_spectator_like, 0.0)))
 
     def test_almost_equal_tsgs_keeps_migrating_h_listed_as_spectator_apart(self):
         """The same geometry listed with the migrating H in a spectator H's slot does not fold."""
-        relabeled = reorder_xyz(TS0_CONF_0, [0, 1, 2, 4, 3, 5, 6])
+        relabeled = sort_xyz_using_indices(str_to_xyz(TS0_CONF_0), [0, 1, 2, 4, 3, 5, 6])
         ts_a = make_opt_tsg(0, 'goflow', TS0_CONF_0, 0.0)
         ts_b = make_opt_tsg(1, 'linear', relabeled, 0.0)
         self.assertFalse(ts_a.almost_equal_tsgs(ts_b))
@@ -4676,16 +4810,16 @@ class TestTSGuessPermutedFold(unittest.TestCase):
         self.assertTrue(ts_a.almost_equal_tsgs(ts_b))
 
     def test_almost_equal_tsgs_keeps_renumbered_mirror_image_apart(self):
-        """A TS conformer and its renumbered mirror image do not fold."""
+        """A TS conformer and its renumbered mirror image do not fold, since they differ in atom order."""
         xyz = str_to_xyz(TS3_CONF_6)
-        mirror = reflect_xyz(reorder_xyz(TS3_CONF_6, [0, 4, 5, 2, 1, 3]))
+        mirror = reflect_xyz(sort_xyz_using_indices(str_to_xyz(TS3_CONF_6), [0, 4, 5, 2, 1, 3]))
         ts_a = make_opt_tsg(0, 'goflow', xyz, 0.0)
         ts_b = make_opt_tsg(1, 'rits', mirror, 0.0)
         self.assertFalse(ts_a.almost_equal_tsgs(ts_b))
 
     def test_cluster_tsgs_never_folds_a_converged_guess_into_an_unconverged_renumbered_copy(self):
-        """A renumbered copy folds only when both guesses carry an optimized geometry, in either order."""
-        swapped = reorder_xyz(TS0_CONF_0, [0, 1, 2, 3, 5, 4, 6])
+        """A converged guess and an unconverged renumbered copy remain separate in either insertion order."""
+        swapped = sort_xyz_using_indices(str_to_xyz(TS0_CONF_0), [0, 1, 2, 3, 5, 4, 6])
         for unconverged_first in (True, False):
             unconverged = TSGuess(index=0, method='goflow', success=True, xyz=TS0_CONF_0)
             converged = make_opt_tsg(1, 'linear', swapped, -5.0)
@@ -4698,10 +4832,10 @@ class TestTSGuessPermutedFold(unittest.TestCase):
 
     def test_cluster_tsgs_keeps_the_map_order_guess_when_an_earlier_guess_swaps_the_migrating_h(self):
         """An earlier iC3H7 <=> nC3H7 guess with the migrating H (6) and a spectator H (3) swapped does not absorb
-        the later guess in the reaction's atom order (swapping them in the normal modes too fails the NMD check)."""
+        the later guess in the reaction's atom order."""
         xyz = check_xyz_dict(os.path.join(ARC_TESTING_PATH, 'composite', 'C3H7', 'TS3.log'))
         order = [0, 1, 2, 6, 4, 5, 3, 7, 8, 9]
-        swapped = xyz_from_data(coords=[xyz['coords'][i] for i in order], symbols=[xyz['symbols'][i] for i in order])
+        swapped = sort_xyz_using_indices(xyz, order)
         ts = self.cluster([make_opt_tsg(0, 'goflow', swapped, 0.0),
                            make_opt_tsg(1, 'heuristics', xyz, 0.0)])
         map_order = [tsg for tsg in ts.ts_guesses if tsg.index == 1]
@@ -4709,15 +4843,21 @@ class TestTSGuessPermutedFold(unittest.TestCase):
         self.assertEqual(map_order[0].opt_xyz, xyz)
         self.assertEqual(map_order[0].method_sources, ['heuristics'])
 
-    def test_cluster_tsgs_keeps_a_renumbered_mirror_image_apart(self):
-        """The C3 H abstraction TS of (S)-2-butanol + HO2 does not fold into its renumbered mirror listed first."""
+    def test_cluster_tsgs_folds_by_atom_order_not_by_handedness(self):
+        """Clustering compares the C3 H abstraction TS of (S)-2-butanol + HO2 in atom order, not by handedness.
+
+        A renumbered copy listed first stays apart whether or not it is also mirrored, because no atom map is
+        searched. The mirror image in the same atom order folds, because its distance matrix is the same.
+        """
         xyz = str_to_xyz(BUTANOL_C3_HO2_TS)
-        order = [0, 1, 2, 3, 4, 7, 6, 5, 8, 9, 11, 10, 14, 13, 12, 15, 16, 17]
-        mirror = reflect_xyz(reorder_xyz(BUTANOL_C3_HO2_TS, order))
-        ts = self.cluster([make_opt_tsg(0, 'rits', mirror, 0.0),
+        renumbered = sort_xyz_using_indices(xyz, [0, 1, 2, 3, 4, 7, 6, 5, 8, 9, 11, 10, 14, 13, 12, 15, 16, 17])
+        for first in (renumbered, reflect_xyz(renumbered)):
+            ts = self.cluster([make_opt_tsg(0, 'rits', first, 0.0),
+                               make_opt_tsg(1, 'heuristics', xyz, 0.0)])
+            self.assertEqual([tsg.method_sources for tsg in ts.ts_guesses], [['rits'], ['heuristics']])
+        ts = self.cluster([make_opt_tsg(0, 'rits', reflect_xyz(xyz), 0.0),
                            make_opt_tsg(1, 'heuristics', xyz, 0.0)])
-        self.assertEqual([tsg.index for tsg in ts.ts_guesses], [0, 1])
-        self.assertEqual([tsg.method_sources for tsg in ts.ts_guesses], [['rits'], ['heuristics']])
+        self.assertEqual([tsg.method_sources for tsg in ts.ts_guesses], [['rits', 'heuristics']])
 
 
 class TestSkippedMethods(unittest.TestCase):

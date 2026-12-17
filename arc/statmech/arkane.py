@@ -18,6 +18,7 @@ from arc.exceptions import AtomTypeError, InputError
 from arc.imports import incore_commands, settings
 from arc.molecule.converter import to_rdkit_mol
 from arc.molecule.molecule import Molecule
+from arc.molecule.resonance import generate_resonance_structures_safely
 from arc.job.env_run import rmg_env_command
 from arc.job.local import execute_command
 from arc.statmech.adapter import StatmechAdapter
@@ -25,7 +26,8 @@ from arc.statmech.factory import register_statmech_adapter
 
 from arc.species.conformers import find_internal_rotors
 from arc.species.optical_isomers import determine_optical_isomers, get_rotor_torsions
-from arc.species.species import TS_GRAPH_INVALIDATION_REASON, ThermoData, is_reactive_ring_rejection
+from arc.species.species import (TS_GRAPH_INVALIDATION_REASON, ThermoData, adopt_arkane_statmech_value,
+                                 is_reactive_ring_rejection)
 
 if TYPE_CHECKING:
     from arc.level import Level
@@ -132,7 +134,13 @@ species_input_template = """#!/usr/bin/env python
 # -*- coding: utf-8 -*-
 
 linear = ${linear}
+%if spin_multiplicity is not None:
 spinMultiplicity = ${spin_multiplicity}
+spin_multiplicity = ${spin_multiplicity}
+%endif
+%if external_symmetry is not None:
+externalSymmetry = ${external_symmetry}
+%endif
 % if optical_isomers is not None:
 # opticalIsomers: ${optical_isomers_cause}
 opticalIsomers = ${optical_isomers}
@@ -501,6 +509,10 @@ class ArkaneAdapter(StatmechAdapter, ABC):
         """
         Generate input file for a single species.
 
+        The species' multiplicity is written under both ``spinMultiplicity`` and ``spin_multiplicity``,
+        and is omitted when it is ``None``. ``externalSymmetry`` and ``opticalIsomers`` are written only
+        for values the user gave.
+
         Args:
             species (ARCSpecies): The species object to generate the file for.
             species_dir (str): The directory to save the species file in.
@@ -528,6 +540,7 @@ class ArkaneAdapter(StatmechAdapter, ABC):
             use_hindered_rotors=use_rotors,
             rotors=rotors,
             fallback_lines=[describe_harmonic_fallback_torsion(entry, with_scan=True) for entry in fallback],
+            external_symmetry=None if 'external_symmetry' in species.statmech_derived else species.external_symmetry,
         )
         with open(file_path, 'w', encoding='utf-8') as f:
             f.write(content)
@@ -739,10 +752,44 @@ def _get_aromatic_bonds(mol: Molecule) -> set[frozenset[int]]:
             if bond.GetIsAromatic()}
 
 
+def _get_rigid_bonds(mol: Molecule) -> set[frozenset[int]]:
+    """
+    Get non-single or aromatic bonds across the least charge-separated, non-expanded-octet resonance forms.
+
+    Select forms independently of the stored form, including it in the generated set. Discard forms with
+    expanded octets if any non-expanded-octet forms exist, then minimize the sum of absolute atomic charges.
+    This includes delocalized pi radicals without adding rigid bonds from charge-separated lone-pair donation
+    or hypervalent resonance forms of saturated heterocycles. If generation fails, use the stored form alone.
+
+    Args:
+        mol (Molecule): The molecule.
+
+    Returns:
+        set[frozenset[int]]: The 0-indexed atom pairs of the bonds.
+    """
+    structures = [mol] + (generate_resonance_structures_safely(mol, keep_isomorphic=True,
+                                                              filter_structures=False) or [])
+    octet_structures = [structure for structure in structures
+                        if all(2 * (int(atom.get_total_bond_order()) + atom.lone_pairs)
+                               + atom.radical_electrons <= 8 for atom in structure.atoms)]
+    structures = octet_structures or structures
+    minimum_charge = min(sum(abs(atom.charge) for atom in structure.atoms) for structure in structures)
+    rigid_bonds = set()
+    for structure in structures:
+        if sum(abs(atom.charge) for atom in structure.atoms) != minimum_charge:
+            continue
+        rigid_bonds |= _get_aromatic_bonds(structure)
+        rigid_bonds |= {frozenset((structure.atoms.index(bond.atom1), structure.atoms.index(bond.atom2)))
+                        for bond in structure.get_all_edges() if not bond.is_single()}
+    return rigid_bonds
+
+
 def _ring_torsions(mol: Molecule) -> list[dict]:
     """
     List the torsions of ``mol`` that ``find_internal_rotors()`` skips because their bond is in a ring.
-    Aromatic bonds are not torsions, in any Kekulé structure.
+    The set is independent of the stored resonance form: exclude bonds that are non-single or aromatic in
+    any of the least charge-separated, non-expanded-octet forms selected by ``_get_rigid_bonds()``.
+    If resonance generation fails, the stored structure alone determines the set.
 
     Args:
         mol (Molecule): The molecule.
@@ -751,13 +798,13 @@ def _ring_torsions(mol: Molecule) -> list[dict]:
         list[dict]: Entries with 1-indexed ``pivots`` and ``scan``; ``scan`` is ``None`` when no dihedral about the
                     bond has four distinct atoms.
     """
-    aromatic_bonds = _get_aromatic_bonds(mol)
+    rigid_bonds = _get_rigid_bonds(mol)
     torsions = list()
     for bond in mol.get_all_edges():
         atom1, atom2 = sorted([bond.atom1, bond.atom2], key=mol.atoms.index)
-        if atom1.is_non_hydrogen() and atom2.is_non_hydrogen() and bond.is_rotatable() \
+        if atom1.is_non_hydrogen() and atom2.is_non_hydrogen() \
                 and mol.is_bond_in_cycle(bond) and len(atom1.edges) > 1 and len(atom2.edges) > 1 \
-                and frozenset((mol.atoms.index(atom1), mol.atoms.index(atom2))) not in aromatic_bonds:
+                and frozenset((mol.atoms.index(atom1), mol.atoms.index(atom2))) not in rigid_bonds:
             end1, end2 = _pick_scan_end_atoms(mol, atom1, atom2)
             pivots = [mol.atoms.index(atom1) + 1, mol.atoms.index(atom2) + 1]
             scan = [mol.atoms.index(end1) + 1] + pivots + [mol.atoms.index(end2) + 1] if end1 is not None else None
@@ -938,7 +985,8 @@ def get_optical_isomers(species: 'ARCSpecies',
                         ) -> int | None:
     """
     Get the number of optical isomers to write into an Arkane species or TS file, and record its cause in
-    ``species.optical_isomers_cause``. A valid user-given ``species.optical_isomers`` wins. Otherwise, the number is
+    ``species.optical_isomers_cause``. A valid user-given ``species.optical_isomers`` wins; a value listed in
+    ``species.statmech_derived`` is not user-given. A number ARC decides is listed there. Otherwise, the number is
     2 for a chiral structure, unless the treated rotors reach its mirror image (1). When it cannot be determined,
     a warning is logged and ``None`` is returned, so the key is omitted and Arkane estimates it from the point group.
 
@@ -957,6 +1005,10 @@ def get_optical_isomers(species: 'ARCSpecies',
     species.optical_isomers_cause = result.cause
     if result.kind != 'user':
         species.optical_isomers = result.value
+        if result.value is None:
+            species.statmech_derived.discard('optical_isomers')
+        else:
+            species.statmech_derived.add('optical_isomers')
     if result.value is None:
         logger.warning(f'Could not determine the number of optical isomers of {species.label} ({result.cause}). '
                        f'Arkane will estimate it from the point group of the geometry, which ignores the rotors.')
@@ -1815,14 +1867,12 @@ def _parse_conformer_statmech(species, content: str) -> None:
     block = _extract_conformer_block(species.label, content)
     if block is None:
         return
-    # optical_isomers
     oi_match = re.search(r'optical_isomers\s*=\s*(\d+)', block)
-    if oi_match and species.optical_isomers is None:
-        species.optical_isomers = int(oi_match.group(1))
-    # external_symmetry from NonlinearRotor or LinearRotor
+    if oi_match:
+        adopt_arkane_statmech_value(species, 'optical_isomers', int(oi_match.group(1)), source="Arkane's output")
     sym_match = re.search(r'(?:NonlinearRotor|LinearRotor)\s*\(.*?symmetry\s*=\s*(\d+)', block, re.DOTALL)
-    if sym_match and species.external_symmetry is None:
-        species.external_symmetry = int(sym_match.group(1))
+    if sym_match:
+        adopt_arkane_statmech_value(species, 'external_symmetry', int(sym_match.group(1)), source="Arkane's output")
 
 
 def _extract_conformer_block(label: str, content: str) -> str | None:

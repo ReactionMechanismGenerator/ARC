@@ -20,6 +20,7 @@ from arc.reaction import ARCReaction
 from arc.species.conformers_test import (C2H5_XYZ, C2H6_XYZ, CH3_XYZ, CH4_XYZ, NC3H7OO_XYZ, QOOH_XYZ, TS0_XYZ, TS1_XYZ,
                                          TS_ETHANOL_OH_XYZ, ETHANOL_XYZ)
 from arc.species.species import ARCSpecies
+from arc.species.vectors import get_normal
 from arc.statmech.arkane import get_harmonic_fallback_torsions, get_untreated_torsions
 
 
@@ -766,8 +767,8 @@ H      -1.38636956    1.19178135    0.29552364""")
         bonds = {(0, 1), (1, 2), (0, 3), (0, 4), (0, 5), (1, 6), (2, 7), (2, 8), (2, 9)}
         self.assertEqual(ARCSpecies(label='iC3H7', smiles='C[CH]C', xyz=xyz).mol.atoms[6].element.symbol, 'H')
         neighbors = oi.get_neighbors(bonds, len(coords))
-        normal = np.cross(coords[0] - coords[1], coords[2] - coords[1])
-        coords[1] += 0.15 * normal / np.linalg.norm(normal) * np.sign(np.dot(coords[1] - coords[6], normal))
+        normal = np.array(get_normal(coords[0] - coords[1], coords[2] - coords[1]))
+        coords[1] += 0.15 * normal * np.sign(np.dot(coords[1] - coords[6], normal))
         angle_sum = oi.get_angle_sums(coords.tolist(), neighbors)[1]
         self.assertGreaterEqual(angle_sum, oi.PLANAR_ANGLE_SUM - oi.NEAR_PLANAR_MARGIN)
         self.assertLess(angle_sum, oi.PLANAR_ANGLE_SUM)
@@ -789,8 +790,7 @@ H      -1.38636956    1.19178135    0.29552364""")
         neighbors = oi.get_neighbors(bonds, len(xyz['symbols']))
         planar = oi.flatten_centers(np.array(xyz['coords'], dtype=float), neighbors, {1})
         p0, p1, p2 = (planar[i] for i in sorted(neighbors[1]))
-        normal = np.cross(p1 - p0, p2 - p0)
-        normal /= np.linalg.norm(normal)
+        normal = np.array(get_normal(p1 - p0, p2 - p0))
         results = dict()
         for height in [0.22, 0.27]:
             coords = planar.copy()

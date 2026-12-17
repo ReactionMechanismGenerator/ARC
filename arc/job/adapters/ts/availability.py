@@ -10,7 +10,7 @@ also calls.
 
 from arc.imports import settings
 from arc.job.adapters.common import resolve_job_server
-from arc.job.adapters.ts import autotst_ts, gcn_ts, goflow_ts, kinbot_ts, rits_ts, xtb_gsm
+from arc.job.adapters.ts import autotst_ts, crest, gcn_ts, goflow_ts, kinbot_ts, rits_ts, xtb_gsm
 from arc.job.factory import get_registered_job_adapters
 
 global_ess_settings, servers = settings['global_ess_settings'], settings['servers']
@@ -18,6 +18,7 @@ global_ess_settings, servers = settings['global_ess_settings'], settings['server
 ENGINE_FREE_TS_ADAPTERS = ('heuristics', 'linear')
 
 ENGINE_REASON_FUNCTIONS = {'autotst': autotst_ts.engine_unavailable_reason,
+                           'crest': crest.engine_unavailable_reason,
                            'gcn': gcn_ts.engine_unavailable_reason,
                            'goflow': goflow_ts.engine_unavailable_reason,
                            'kinbot': kinbot_ts.engine_unavailable_reason,

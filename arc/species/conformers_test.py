@@ -264,9 +264,9 @@ def make_ts0_both_directions() -> tuple[ARCReaction, ARCReaction, dict]:
     product = ARCSpecies(label='QOOH', smiles='[CH2]CCOO', xyz=qooh)
     ts = converter.str_to_xyz(TS0_XYZ)
     coords = np.array(ts['coords'], dtype=float)
-    axis = (coords[4] - coords[0]) / np.linalg.norm(coords[4] - coords[0])
+    axis = np.array(vectors.unit_vector(coords[4] - coords[0]))
     side = coords[5] - coords[0] - np.dot(coords[5] - coords[0], axis) * axis
-    side /= np.linalg.norm(side)
+    side = np.array(vectors.unit_vector(side))
     coords[5] = coords[0] + 1.09 * (np.cos(np.radians(80.0)) * axis + np.sin(np.radians(80.0)) * side)
     ts = converter.xyz_from_data(coords=coords.tolist(), symbols=ts['symbols'])
     return (ARCReaction(r_species=[reactant], p_species=[product]),

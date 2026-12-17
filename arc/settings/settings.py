@@ -117,6 +117,9 @@ supported_ess = ['cfour', 'gaussian', 'mockter', 'molpro', 'orca', 'qchem', 'ter
 
 # TS methods to try when appropriate for a reaction (other than user guesses which are always allowed).
 # Every registered adapter in ts_adapters_by_rmg_family (arc/job/adapters/common.py) except common.opt_in_ts_adapters.
+# An adapter runs only if it is both registered for the reaction's family and listed here.
+# The XY_Addition_MultipleBond seed builder is reached only through 'crest', so it never runs
+# unless CREST is requested.
 ts_adapters = ['heuristics', 'linear', 'autotst', 'gcn', 'xtb_gsm', 'orca_neb', 'kinbot', 'goflow']
 
 # List here job types to execute by default
@@ -215,6 +218,7 @@ input_filenames = {'ase': 'input.yml',
 
 output_filenames = {'ase': 'output.yml',
                     'cfour': 'output.out',
+                    'crest': 'output.yml',
                     'gaussian': 'input.log',
                     'gcn': 'output.yml',
                     'goflow': 'output.yml',
@@ -608,3 +612,14 @@ for path in rmg_db_candidates:
     if path and os.path.isdir(path):
         RMG_DB_PATH = path
         break
+
+# CREST (an opt-in TS-search wrapper, see docs/source/TS_search.rst).
+# CREST_PATH is the crest executable, CREST_ENV_PATH a shell line that activates the environment
+# providing it (either one is sufficient). Leave both as None to have ARC locate CREST when it is
+# first used: it then looks for versioned standalone builds under CREST_STANDALONE_DIR (or the
+# ARC_CREST_STANDALONE_DIR environment variable), then in the common conda/mamba 'crest_env'
+# locations under the home directory, and finally on PATH.
+CREST_PATH = None
+CREST_ENV_PATH = None
+CREST_STANDALONE_DIR = None
+

@@ -35,6 +35,7 @@ from arc.parser.parser import (parse_1d_scan_energies,
                                parse_dipole_moment,
                                parse_geometry,
                                parse_neb_ts_failure,
+                               parse_neb_ts_geometry,
                                parse_polarizability,
                                process_conformers_file,
                                )
@@ -163,8 +164,15 @@ class ARCSpecies(object):
                                    :ref:`ARCReaction <reaction>` object.
         rxn_label (str, optional): The reaction string (relevant for TSs).
         rxn_index (int, optional): The reaction index which is the respective key to the Scheduler rxn_dict.
-        external_symmetry (int, optional): The external symmetry of the species (not including rotor symmetries).
-        optical_isomers (int, optional): Whether (=2) or not (=1) the species has chiral center/s.
+        external_symmetry (int, optional): The external symmetry number of the species (not including rotor
+                                           symmetries). When given it is passed to Arkane, otherwise Arkane derives it
+                                           from the point group of the optimized conformer.
+        optical_isomers (int, optional): The number of optical isomers (1 or 2) Arkane multiplies the partition
+                                         function by. When given it is passed to Arkane, otherwise ARC decides it
+                                         from the treated rotors (see ``arc.species.optical_isomers``), or, if it
+                                         cannot, Arkane estimates it from the point group of the optimized conformer.
+                                         A mirror-image conformer reached by a scanned hindered rotor is already
+                                         counted by that rotor's full-period potential.
         run_time (timedelta | int | float, optional): Overall species execution time,
                                                      an ``int``/``float`` is interpreted as seconds.
         checkfile (str, optional): The local path to the latest checkfile by Gaussian for the species.
@@ -337,9 +345,22 @@ class ARCSpecies(object):
         yml_path (str): Path to an Arkane YAML file representing a species (for loading the object).
         keep_mol (bool): Label to prevent the generation of a new Molecule object.
         checkfile (str): The local path to the latest checkfile by Gaussian for the species.
-        external_symmetry (int): The external symmetry of the species (not including rotor symmetries).
-        optical_isomers (int): Whether (=2) or not (=1) the species has chiral center/s.
+        external_symmetry (int): The external symmetry number of the species (not including rotor symmetries). When
+                                 given it is passed to Arkane, otherwise Arkane derives it from the point group of the
+                                 optimized conformer.
+        optical_isomers (int): The number of optical isomers (1 or 2) Arkane multiplies the partition function by.
+                               When given it is passed to Arkane, otherwise ARC decides it from the treated rotors
+                               (see ``arc.species.optical_isomers``), or, if it cannot, Arkane estimates it from
+                               the point group of the optimized conformer.
         optical_isomers_cause (str): Why ARC wrote its number of optical isomers into the Arkane file, if it did.
+                                     An explanatory string only; ``statmech_derived`` records whether the value
+                                     was given by the user.
+        statmech_derived (set[str]): The names of the attributes among ``external_symmetry`` and
+                                     ``optical_isomers`` whose current values were not given by the user: adopted
+                                     from Arkane (its output, or the Arkane YAML file at ``yml_path``), or, for
+                                     ``optical_isomers``, decided by ARC for the Arkane input. Such a value is
+                                     replaced by every later Arkane run, is not treated as user-given, and is not
+                                     saved by ``as_dict()``.
         transport_data (TransportData): A placeholder for updating transport properties after Lennard-Jones
                                         calculation (using OneDMin).
         force_field (str): The force field to be used for conformer screening. The default is MMFF94s.
@@ -459,6 +480,7 @@ class ARCSpecies(object):
         self.rxn_zone_atom_indices = None
         self.ts_checks = dict()
         self.derived_stability_verdict = None
+        self.statmech_derived = set()
         self.scf_references = dict()
         self.stability_analysis_ran = False
         self.stability_pending_opt_job = None
@@ -747,13 +769,12 @@ class ARCSpecies(object):
 
     def has_user_optical_isomers(self) -> bool:
         """
-        Check whether the stored optical_isomers value came from the user rather than from an ARC decision.
+        Check whether the stored optical_isomers value came from the user rather than from ARC or Arkane.
 
         Returns:
-            bool: Whether the value is set and has no ARC cause other than ``USER_OPTICAL_ISOMERS_CAUSE``.
+            bool: Whether the value is set and is not listed in ``statmech_derived``.
         """
-        return self.optical_isomers is not None \
-            and self.optical_isomers_cause in (None, USER_OPTICAL_ISOMERS_CAUSE)
+        return self.optical_isomers is not None and 'optical_isomers' not in self.statmech_derived
 
     def copy(self):
         """
@@ -793,7 +814,8 @@ class ARCSpecies(object):
                                              different object instances.
 
         Returns:
-            dict: The dictionary representation of the object instance.
+            dict: The dictionary representation of the object instance. An ``external_symmetry`` or
+                  ``optical_isomers`` value adopted from Arkane (listed in ``statmech_derived``) is omitted.
         """
         species_dict = dict()
         if self.force_field != 'MMFF94s':
@@ -818,7 +840,7 @@ class ARCSpecies(object):
         if not self.include_in_thermo_lib:
             species_dict['include_in_thermo_lib'] = self.include_in_thermo_lib
         species_dict['number_of_rotors'] = self.number_of_rotors
-        if self.external_symmetry is not None:
+        if self.external_symmetry is not None and 'external_symmetry' not in self.statmech_derived:
             species_dict['external_symmetry'] = self.external_symmetry
         if self.adjlist:
             species_dict['adjlist'] = '\n'.join(line.strip() for line in self.adjlist.splitlines() if line.strip())
@@ -1202,15 +1224,13 @@ class ARCSpecies(object):
             self.charge = self.mol.get_net_charge()
         if self.multiplicity is None:
             self.multiplicity = yml_content['conformer']['spin_multiplicity']
-        if self.external_symmetry is None and 'conformer' in yml_content and 'modes' in yml_content['conformer']:
-            for mode in yml_content['conformer']['modes']:
-                if mode['class'] == 'NonlinearRotor' or mode['class'] == 'LinearRotor':
-                    self.external_symmetry = mode.get('symmetry', None)
-        if self.optical_isomers is None:
-            self.optical_isomers = yml_content['conformer']['optical_isomers']
-        if self.external_symmetry is None and 'modes' in yml_content['conformer']:
-            for mode in yml_content['conformer']['modes']:
-                self.external_symmetry = mode.get('symmetry', None)
+        source = f'the Arkane YAML file {self.yml_path}'
+        for mode in yml_content['conformer'].get('modes', list()):
+            if mode['class'] in ['NonlinearRotor', 'LinearRotor'] and mode.get('symmetry') is not None:
+                adopt_arkane_statmech_value(self, 'external_symmetry', mode['symmetry'], source=source)
+        if yml_content['conformer'].get('optical_isomers') is not None:
+            adopt_arkane_statmech_value(self, 'optical_isomers', yml_content['conformer']['optical_isomers'],
+                                        source=source)
         if self.initial_xyz is not None:
             self.mol_from_xyz()
         if self.e0 is None:
@@ -2071,11 +2091,12 @@ class ARCSpecies(object):
         Process the output of a TS guess job that ran in the queue, and add the resulting TS guesses.
 
         A ``.yml``/``.yaml`` file holds a list of TSGuess dictionaries; each guess with a usable
-        geometry is added. A ``.log`` file is an ORCA NEB-TS (orca_neb) output. If the run did not
-        finish (see ``parse_neb_ts_failure``), a failed, coordinate-less ``orca_neb`` guess is added,
-        with the cause in its ``errors`` attribute. Otherwise the last geometry in the log is added
-        as a successful guess, or the guess is marked failed and not added if that geometry is
-        missing or has colliding atoms. The guesses are then clustered.
+        geometry is added. A ``.log`` file is an ORCA NEB-TS (orca_neb) output. If the NEB did not
+        converge, a failed, coordinate-less ``orca_neb`` guess is added with the cause in ``errors``.
+        After NEB convergence the last complete climbing-image or TS optimization geometry is
+        retained as a successful guess, including an interrupted TS optimization. If no usable
+        post-convergence geometry exists, a failed, coordinate-less guess is added with the cause
+        in ``errors``. The guesses are then clustered.
 
         Args:
             path (str): The path to the output file.
@@ -2084,28 +2105,26 @@ class ARCSpecies(object):
             return None
         if path.endswith('.log'):
             failure = parse_neb_ts_failure(path)
-            if failure is not None:
+            if parse_neb_ts_failure(path, require_finished=False) is not None:
                 tsg = TSGuess(method='orca_neb', success=False, log_path=path)
                 tsg.errors = failure
                 self.append_ts_guess(tsg)
                 logger.warning(f'The orca_neb TS-guess job at {path} is a failed guess: {failure}')
                 self.cluster_tsgs()
                 return None
-            xyz = parse_geometry(path)
+            xyz = parse_neb_ts_geometry(path)
+            usable = xyz is not None and not colliding_atoms(xyz)
             tsg = TSGuess(method='orca_neb',
-                          success=True,
-                          xyz=xyz,
+                          success=usable,
+                          xyz=xyz if usable else None,
                           log_path=path,
                           )
-            if tsg.initial_xyz is not None and not colliding_atoms(tsg.initial_xyz):
-                self.append_ts_guess(tsg)
-            else:
-                # The queue TS-search job produced no usable geometry (nothing parseable, or
-                # colliding atoms). Mark it failed and do NOT add it as a clusterable guess: a
-                # coordinate-less "successful" guess would break equivalent-guess clustering.
-                tsg.success = False
+            tsg.errors = failure or ''
+            if not usable:
+                tsg.errors += ('; ' if tsg.errors else '') + 'no usable post-convergence geometry'
                 logger.warning(f"The queue TS-guess job at {path} produced no usable geometry; "
-                               f"marking this '{tsg.method}' guess as failed and not clustering it.")
+                               f"marking this '{tsg.method}' guess as failed.")
+            self.append_ts_guess(tsg)
         elif path.endswith('.yml') or path.endswith('.yaml'):
             yml_path = path
             tsg_list = read_yaml_file(yml_path)
@@ -2917,6 +2936,19 @@ class TSGuess(object):
         """
         self.method_sources = self._normalize_method_sources((self.method_sources or []) + [method])
 
+    def other_method_sources(self) -> list[str]:
+        """
+        List the sources of this guess that its ``method`` name does not already name.
+
+        A guess may carry other sources in its ``method`` name as ``'<method> and <Adapter>'``, so each part of
+        ``method`` split on ``' and '`` counts as named. The comparison is case-insensitive.
+
+        Returns:
+            list[str]: The other sources, in ``method_sources`` order.
+        """
+        named = {part.strip().lower() for part in (self.method or '').split(' and ')}
+        return [source for source in self.method_sources or [] if source.lower() not in named]
+
     def as_dict(self, for_report: bool = False) -> dict:
         """
         A helper function for dumping this object as a dictionary.
@@ -3260,6 +3292,36 @@ class TransportData(object):
         """
         return (TransportData, (self.shapeIndex, self.epsilon, self.sigma, self.dipoleMoment,
                                 self.polarizability, self.rotrelaxcollnum, self.comment))
+
+
+def adopt_arkane_statmech_value(species: ARCSpecies,
+                                attribute: str,
+                                value: int,
+                                source: str,
+                                ) -> None:
+    """
+    Set a statmech attribute of a species to a value Arkane determined, unless the user gave it.
+
+    A value the user gave is left unchanged, and a warning is logged if ``source`` reports a
+    different one. Otherwise the attribute takes the value and is recorded in
+    ``species.statmech_derived``, so it is not passed to a later Arkane run and is replaced by the
+    next value adopted from Arkane.
+
+    Args:
+        species (ARCSpecies): The species to update.
+        attribute (str): Either ``'external_symmetry'`` or ``'optical_isomers'``.
+        value (int): The value Arkane determined.
+        source (str): Where the value was read, used in the warning (e.g., ``"Arkane's output"``).
+    """
+    user_value = getattr(species, attribute)
+    if user_value is not None and attribute not in species.statmech_derived:
+        if user_value != value:
+            logger.warning(f'Species {species.label} has a user-given {attribute} of {user_value}, but {source} '
+                           f'reports {value}, so Arkane computed its statmech with {value}. '
+                           f'The reported {attribute} remains the user-given {user_value}.')
+        return
+    setattr(species, attribute, value)
+    species.statmech_derived.add(attribute)
 
 
 def check_extensions(extensions: dict | None) -> dict | None:

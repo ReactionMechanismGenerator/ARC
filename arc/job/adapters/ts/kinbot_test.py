@@ -337,6 +337,25 @@ class TestKinBotAdapter(unittest.TestCase):
         self.assertEqual(len(self.rxn_1.ts_species.ts_guesses), 1)
         self.assertEqual(self.rxn_1.ts_species.ts_guesses[0].method_sources, ['goflow', 'kinbot'])
 
+    def test_duplicate_kinbot_variants_are_named_once(self):
+        """Raw and UMA-refined duplicate results each appear once in the surviving method label."""
+        adapter = self.get_adapter(dir_name='variant_duplicates')
+        xyz = self.rxn_1.r_species[0].get_xyz()
+        for seed, refined, label in [('heuristics', True, 'heuristics and KinBot-UMA'),
+                                     ('KinBot', True, 'kinbot and KinBot-UMA'),
+                                     ('KinBot-UMA', False, 'kinbot-uma and KinBot')]:
+            with self.subTest(seed=seed, refined=refined):
+                self.rxn_1.ts_species = ARCSpecies(label='TS', is_ts=True, charge=0, multiplicity=2)
+                existing = TSGuess(method=seed, index=0, success=True, xyz=xyz)
+                self.rxn_1.ts_species.ts_guesses.append(existing)
+                result = {'direction': 'F', 'success': True, 'coords': xyz['coords'],
+                          'uma_refined': refined, 'execution_time': '0:00:00.05'}
+                adapter.parse_kinbot_results(self.rxn_1, [result, result], {'F': self.rxn_1.r_species[0]})
+                self.assertEqual(len(self.rxn_1.ts_species.ts_guesses), 1)
+                self.assertEqual(existing.method, label)
+                self.assertEqual(existing.method_sources, [seed.lower(), 'kinbot-uma' if refined else 'kinbot'])
+                self.assertEqual(existing.other_method_sources(), [])
+
     def test_parse_kinbot_results_skips_earlier_guess_without_coordinates(self):
         """An earlier successful guess with no coordinates does not stop KinBot from adding its guess."""
         adapter = self.get_adapter(dir_name='tst6')

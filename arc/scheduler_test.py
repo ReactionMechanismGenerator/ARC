@@ -44,6 +44,7 @@ from arc.job.adapters.common import (adopted_reference_is_unrestricted, default_
                                       derived_instability_breaks_spin_symmetry, is_restricted,
                                       REFERENCE_AGNOSTIC_METHOD_TYPES, REFERENCE_CHANGE_AVAILABLE_KEY,
                                       ts_adapters_by_rmg_family, ts_adapters_for_unknown_unimolecular)
+from arc.job.adapters.ts.crest import engine_unavailable_reason as crest_engine_unavailable_reason
 from arc.job.factory import job_factory
 from arc.job.pipe.pipe_coordinator import PipeCoordinator
 from arc.job.pipe.pipe_run import build_rotor_scan_1d_tasks
@@ -62,18 +63,42 @@ from arc.scheduler import (COLLAPSED_REFERENCE_MESSAGE, CONFORMER_ISOMORPHISM_TR
                            SYMMETRY_BREAKING_ADAPTERS, UNREACHABLE_REFERENCE_MESSAGE,
                            UNREADABLE_CONFORMER_TRSH_LEVEL_MESSAGE, Scheduler, SchedulerError,
                            exception_summary_line, get_conformer_isomorphism_trsh_history, get_conformer_trsh_levels,
-                           get_respawned_conformer_trsh_methods, irc_ended_usably, outage_record, species_has_freq,
-                           species_has_geo, species_has_sp, species_has_sp_and_freq, tsg_method_matches_adapter)
+                           get_respawned_conformer_trsh_methods, irc_ended_usably,
+                           is_conformer_isomorphism_trsh_exhausted, outage_record, species_has_freq, species_has_geo,
+                           species_has_sp, species_has_sp_and_freq, tsg_method_matches_adapter)
 from arc.imports import settings
 from arc.reaction import ARCReaction
 from arc.species.conformers_test import (C2H5_XYZ, C2H6_XYZ, CH3_XYZ, CH4_XYZ, NC3H7OO_XYZ, QOOH_XYZ, TS0_XYZ,
                                          TS1_XYZ)
 from arc.species.conformers import find_internal_rotors
-from arc.species.converter import str_to_xyz
+from arc.species.converter import str_to_xyz, xyz_to_str
 from arc.species.species import REACTIVE_RING_INVALIDATION_REASON, ARCSpecies, TSGuess
 
 
 default_levels_of_theory = settings['default_levels_of_theory']
+
+CREST_TEST_SEED_XYZ = str_to_xyz("""C  0.00000000  0.00000000  0.00000000
+                                   H  0.00000000  0.00000000  1.30000000
+                                   H  1.03000000  0.00000000 -0.36000000
+                                   H -0.51000000 -0.89000000 -0.36000000
+                                   H -0.51000000  0.89000000 -0.36000000
+                                   O  0.00000000  0.00000000  2.58000000
+                                   H  0.90000000  0.00000000  2.90000000""")
+
+CREST_TEST_RESULT_XYZ = str_to_xyz("""C  0.01000000  0.00000000  0.00000000
+                                      H  0.00000000  0.01000000  1.31000000
+                                      H  1.04000000  0.00000000 -0.36000000
+                                      H -0.51000000 -0.90000000 -0.36000000
+                                      H -0.51000000  0.90000000 -0.35000000
+                                      O  0.00000000  0.01000000  2.59000000
+                                      H  0.91000000  0.00000000  2.90000000""")
+
+CREST_TEST_SEED = {'xyz': CREST_TEST_SEED_XYZ,
+                   'family': 'H_Abstraction',
+                   'method': 'Heuristics',
+                   'source_adapter': 'heuristics',
+                   'metadata': {'reactive_atoms': {'A': 0, 'H': 1, 'B': 5}},
+                   }
 
 
 class TestHasPendingPipeWork(unittest.TestCase):
@@ -727,13 +752,15 @@ H       4.27889520   -0.81548721   -0.22940984"""
         sched.running_jobs = dict()
         return sched
 
-    def _run_schedule_jobs_with_spawning_mocked(self, sched):
+    def _run_schedule_jobs_with_spawning_mocked(self, sched, reaches_main_loop=True):
         """
         Run ``schedule_jobs`` up to its first main-loop poll, with job spawning and restart saving mocked: each
         submitted conformer job is listed as running, as the real ``run_job`` does.
 
         Args:
             sched (Scheduler): The scheduler.
+            reaches_main_loop (bool, optional): Whether the run must reach the main loop. If ``False``, it must
+                                                return with no job to poll.
 
         Returns:
             MagicMock: The ``run_job`` mock.
@@ -750,10 +777,11 @@ H       4.27889520   -0.81548721   -0.22940984"""
         with patch.object(Scheduler, 'spawn_ts_jobs'), patch.object(Scheduler, 'run_job', side_effect=run_job) as rj, \
                 patch.object(Scheduler, 'save_restart_dict'), \
                 patch.object(Scheduler, 'get_server_job_ids', side_effect=_ReachedMainLoop):
-            try:
+            if reaches_main_loop:
+                with self.assertRaises(_ReachedMainLoop):
+                    sched.schedule_jobs()
+            else:
                 sched.schedule_jobs()
-            except _ReachedMainLoop:
-                pass
         return rj
 
     def test_restart_troubleshoots_non_isomorphic_conformers_with_no_conf_opt_jobs(self):
@@ -798,7 +826,7 @@ H       4.27889520   -0.81548721   -0.22940984"""
         second_note = sched.output[label]['conformers']
 
         sched = self._restarted_scheduler_with_non_isomorphic_conformers(conformers_note=second_note)
-        run_job = self._run_schedule_jobs_with_spawning_mocked(sched)
+        run_job = self._run_schedule_jobs_with_spawning_mocked(sched, reaches_main_loop=False)
         run_job.assert_not_called()
         self.assertIn('Error: No conformer was found to be isomorphic with the 2D graph representation!',
                       sched.output[label]['conformers'])
@@ -1264,7 +1292,7 @@ H       1.27889520   -0.81548721   -0.12940984"""
             energies=[10.0, -250000.0, 12.0, -250001.0, 14.0],
             running=[('conf_opt', 0), ('conf_sp', 1), ('conf_opt', 2)])
 
-    def _fresh_conf_sp_round(self, conformer_sp_level=None, try_pipe_conf_sp=None):
+    def _fresh_conf_sp_round(self, conformer_sp_level=None, try_pipe_conf_sp=None, initial_xyz=None, events=None):
         """
         Run a fresh (not restarted) first conformer round with conf_sp jobs on through ``schedule_jobs`` until no
         job is left. Conformer 0's conf_opt and conf_sp ended earlier; its conf_sp and conformer 1's conf_opt are
@@ -1274,6 +1302,10 @@ H       1.27889520   -0.81548721   -0.12940984"""
         Args:
             conformer_sp_level (Level, optional): The conformer sp level. Defaults to the sp level.
             try_pipe_conf_sp (MagicMock, optional): Replaces the pipe planner's ``try_pipe_conf_sp``.
+            initial_xyz (dict, optional): The species' ``initial_xyz`` when the round starts, as a later round leaves
+                                          it after ``troubleshoot_negative_freq`` replaced the conformers.
+            events (list, optional): Receives ``('decide', energies)`` at each decision, which sets ``initial_xyz``
+                                     to the lowest-energy conformer, and ``('opt', initial_xyz)`` at each opt job.
 
         Returns:
             tuple: The scheduler, the conformer energies at each decision, and the ``run_job`` calls' kwargs.
@@ -1283,6 +1315,8 @@ H       1.27889520   -0.81548721   -0.12940984"""
         spc.conformers = [str_to_xyz(self._METHYLAMINE_XYZ), str_to_xyz(self._METHYLAMINE_OPTIMIZED_XYZ)]
         spc.conformers_before_opt = [str_to_xyz(self._METHYLAMINE_XYZ)] * 2
         spc.conformer_energies = [None, None]
+        spc.initial_xyz = initial_xyz
+        events = events if events is not None else list()
         kwargs = self._conformer_test_kwargs([spc])
         kwargs['job_types'] = dict(self.job_types1, conf_sp=True)
         kwargs['conformer_sp_level'] = conformer_sp_level or Level(repr=default_levels_of_theory['sp'])
@@ -1319,6 +1353,11 @@ H       1.27889520   -0.81548721   -0.12940984"""
 
         def determine(label, sp_flag=False):
             energies_at_decision.append(list(spc.conformer_energies))
+            events.append(('decide', list(spc.conformer_energies)))
+            spc.initial_xyz = spc.conformers[spc.conformer_energies.index(min(spc.conformer_energies))]
+
+        def run_opt_job(label, fine=False):
+            events.append(('opt', spc.initial_xyz))
 
         def server_job_ids():
             sched.server_job_ids = list()
@@ -1327,7 +1366,7 @@ H       1.27889520   -0.81548721   -0.12940984"""
                    patch.object(Scheduler, 'run_job', side_effect=run_job),
                    patch.object(Scheduler, 'end_job', side_effect=end_job),
                    patch.object(Scheduler, 'parse_conformer', side_effect=parse_conformer),
-                   patch.object(Scheduler, 'run_opt_job'),
+                   patch.object(Scheduler, 'run_opt_job', side_effect=run_opt_job),
                    patch.object(Scheduler, 'spawn_ts_jobs'),
                    patch.object(Scheduler, 'get_server_job_ids', side_effect=server_job_ids),
                    patch('arc.scheduler.time.sleep')]
@@ -1352,15 +1391,55 @@ H       1.27889520   -0.81548721   -0.12940984"""
         self.assertNotIn(label, sched._pending_pipe_conf_sp)
         self.assertNotIn(label, sched.running_jobs)
 
+    def test_a_later_round_with_a_stale_initial_xyz_opts_only_the_chosen_conformer(self):
+        """
+        A conformer round after ``troubleshoot_negative_freq`` starts with the previous conformer in ``initial_xyz``.
+        When its last conf_opt ends with a conf_sp owed, no opt job is spawned from that stale geometry: the one opt
+        follows the decision on conf_sp energies, and it optimizes the chosen conformer.
+        """
+        stale_xyz = str_to_xyz(self._METHYLAMINE_NON_ISOMORPHIC_XYZ)
+        events = list()
+        sched, energies_at_decision, run_job_calls = self._fresh_conf_sp_round(initial_xyz=stale_xyz, events=events)
+        chosen_xyz = sched.species_dict['methylamine'].conformers[1]
+        self.assertEqual([(c['job_type'], c['conformer']) for c in run_job_calls], [('conf_sp', 1)])
+        self.assertEqual(events, [('decide', [-300000.0, -300001.0]), ('opt', chosen_xyz)])
+        self.assertNotEqual(chosen_xyz, stale_xyz)
+
+    def test_a_later_round_with_a_stale_initial_xyz_leaves_the_opt_to_a_piped_conf_sp(self):
+        """
+        When the owed conf_sp of a round that starts with a stale ``initial_xyz`` is routed to a pipe, the main loop
+        spawns no opt job. The pipe's conf_sp ingestion then decides and spawns the one opt, of the chosen conformer.
+        """
+        label = 'methylamine'
+        stale_xyz = str_to_xyz(self._METHYLAMINE_NON_ISOMORPHIC_XYZ)
+        events = list()
+        sched, energies_at_decision, run_job_calls = self._fresh_conf_sp_round(
+            try_pipe_conf_sp=MagicMock(return_value={1}), initial_xyz=stale_xyz, events=events)
+        self.assertEqual(run_job_calls, [])
+        self.assertEqual(events, [])
+        spc = sched.species_dict[label]
+        spc.conformer_energies = [-300000.0, -300001.0]
+
+        def determine(label, sp_flag=False):
+            events.append(('decide', sp_flag))
+            spc.initial_xyz = spc.conformers[1]
+
+        with patch.object(Scheduler, 'determine_most_stable_conformer', side_effect=determine), \
+                patch.object(Scheduler, 'run_opt_job',
+                             side_effect=lambda label, fine=False: events.append(('opt', spc.initial_xyz))):
+            sched.pipe_coordinator._post_ingest_conf_sp(label)
+        self.assertEqual(events, [('decide', True), ('opt', spc.conformers[1])])
+
     def test_fresh_round_falls_back_to_a_conf_sp_job_when_the_pipe_planner_raises(self):
         """
         A conf_sp pipe planner that raises does not abort the run: a warning names the species and the error, the
-        owed conf_sp is submitted as its own job, and the single decision sees conf_sp energies only.
+        owed conf_sp is submitted as its own job, and the single decision sees conf_sp energies only. The warning
+        names the first non-empty line of the error, as ``exception_summary_line`` does.
         """
         label = 'methylamine'
         with self.assertLogs('arc', level='WARNING') as logs:
             sched, energies_at_decision, run_job_calls = self._fresh_conf_sp_round(
-                try_pipe_conf_sp=MagicMock(side_effect=RuntimeError('pipe down\nsecond line')))
+                try_pipe_conf_sp=MagicMock(side_effect=RuntimeError('\npipe down\nsecond line')))
         warnings = [record.getMessage() for record in logs.records
                     if record.levelno == logging.WARNING and 'pipe mode' in record.getMessage()]
         self.assertEqual(len(warnings), 1)
@@ -1506,6 +1585,32 @@ H       1.27889520   -0.81548721   -0.12940984"""
         with patch.object(Scheduler, 'run_job') as run_job:
             sched.troubleshoot_conformer_isomorphism(label=label)
         self.assertEqual(run_job.call_count, 2)
+
+    def test_restart_of_an_exhausted_species_spawns_no_opt(self):
+        """A restart of an exhausted species with no geometry submits nothing and logs the exhaustion once."""
+        label = 'methylamine'
+        for composite in (None, 'cbs-qb3'):
+            with self.subTest(composite=composite):
+                sched = self._restarted_scheduler_with_non_isomorphic_conformers(
+                    conformers_note=CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED)
+                sched.composite_method = composite
+                self.assertIsNone(sched.species_dict[label].initial_xyz)
+                with patch.object(Scheduler, 'determine_most_stable_conformer',
+                                  wraps=sched.determine_most_stable_conformer) as determine, \
+                        patch.object(Scheduler, 'spawn_ts_jobs'), \
+                        patch.object(Scheduler, 'run_job') as submitted, \
+                        patch.object(Scheduler, 'run_opt_job') as opt, \
+                        patch.object(Scheduler, 'run_composite_job') as composite_job, \
+                        self.assertLogs('arc', level='ERROR') as logs:
+                    sched.schedule_jobs()
+                determine.assert_called_once_with(label)
+                submitted.assert_not_called()
+                opt.assert_not_called()
+                composite_job.assert_not_called()
+                self.assertIsNone(sched.species_dict[label].initial_xyz)
+                self.assertEqual(sum('already attempted all built-in conformer isomorphism troubleshoot methods'
+                                     in line for line in logs.output), 1)
+                self.assertEqual(sched.output[label]['conformers'].count(CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED), 1)
 
     def test_restored_conformer_finishing_triggers_one_decision(self):
         """
@@ -2465,6 +2570,155 @@ H       1.27889520   -0.81548721   -0.12940984"""
         self.assertEqual(len(warnings), 1)
         self.assertIn(label, warnings[0])
 
+    def test_conformer_trsh_restart_leaves_no_opt_energy_on_a_running_conf_sp_that_fails(self):
+        """
+        A restart that finds conformer 0's conf_sp running after a noted troubleshooting round clears that
+        conformer's stored energy, which is its conf_opt energy. When the conf_sp then fails, ``parse_conformer``
+        sets no energy, so the decision does not rank a conf_opt energy against conf_sp energies.
+        """
+        label = 'methylamine'
+        restarted = self._conformer_trsh_conf_sp_restart(trsh_ess_jobs=False)
+        with patch.object(Scheduler, 'run_job'):
+            restarted.run_conformer_jobs(labels=[label])
+        job = restarted.job_dict[label]['conf_sp'][0]
+        job.job_status[1]['status'] = 'errored'
+        job.times_rerun = 1
+        with patch('arc.scheduler.logger'):
+            self.assertFalse(restarted.parse_conformer(job=job, label=label, i=0))
+        self.assertIsNone(restarted.species_dict[label].conformer_energies[0])
+
+    def test_conformer_trsh_restart_with_trsh_off_clears_the_energy_of_an_owed_conf_sp(self):
+        """
+        With ESS troubleshooting off, a restart that finds only a conf_sp job running after a noted troubleshooting
+        round submits nothing and clears conformer 2's stored energy. Conformer 0's energy under its running
+        conf_sp is cleared too.
+        """
+        label = 'methylamine'
+        restarted = self._conformer_trsh_conf_sp_restart(trsh_ess_jobs=False)
+        with patch.object(Scheduler, 'run_job') as run_job:
+            restarted.run_conformer_jobs(labels=[label])
+        run_job.assert_not_called()
+        self.assertEqual(restarted.species_dict[label].conformer_energies, [None, None, None])
+
+    def test_conformer_trsh_restart_submits_a_conf_sp_owed_after_a_kill(self):
+        """
+        Two troubleshooting-round conf_opt jobs end in one poll and the run is killed after the first one's conf_sp
+        is submitted. The restart file then holds conformer 2's conf_opt energy, which is not at the conformer sp
+        level. The restart submits conformer 2's conf_sp at the conformer sp level and clears that energy, so the
+        decision ranks conf_sp energies only.
+        """
+        label = 'methylamine'
+        overrides = dict(conformer_sp_level=Level(repr=default_levels_of_theory['sp']),
+                         job_types=dict(self.job_types1, conf_sp=True))
+        sched = self._conformer_trsh_live_scheduler(**overrides)
+        self._conformer_trsh_end_conformer_jobs(sched, [0.0, 10.0, 20.0])
+        with patch.object(Scheduler, 'check_max_simultaneous_jobs_limit'), patch.object(JobAdapter, 'execute'):
+            sched.determine_most_stable_conformer(label)
+        self.assertEqual(get_conformer_isomorphism_trsh_history(sched.output[label]['conformers']),
+                         ['conformer wb97xd/def2TZVP'])
+        self._conformer_trsh_end_conformer_jobs(sched, [None, -250100.0, -250200.0])
+        with patch.object(Scheduler, 'check_max_simultaneous_jobs_limit'), patch.object(JobAdapter, 'execute'):
+            sched.run_sp_job(label=label, conformer=1)
+        sched.save_restart_dict()
+        restarted = self._conformer_trsh_restart(sched, **overrides)
+        restarted.trsh_ess_jobs = True
+        self.assertEqual(restarted.running_jobs[label], ['conf_sp_1'])
+        self.assertEqual(restarted.species_dict[label].conformer_energies, [None, -250100.0, -250200.0])
+        with patch.object(Scheduler, 'check_max_simultaneous_jobs_limit'), patch.object(JobAdapter, 'execute'):
+            restarted.run_conformer_jobs(labels=[label])
+        conf_sp_jobs = restarted.job_dict[label]['conf_sp']
+        self.assertEqual(sorted(conf_sp_jobs), [1, 2])
+        self.assertEqual(conf_sp_jobs[2].level, restarted.conformer_sp_level)
+        self.assertIsNone(restarted.species_dict[label].conformer_energies[2])
+        self.assertEqual([(i, self._conformer_trsh_level(job.level))
+                          for i, job in sorted(restarted.job_dict[label].get('conf_opt', dict()).items())],
+                         [(0, 'wb97xd/def2tzvp')])
+
+    def _idle_conf_sp_restart(self, troubleshooting=False):
+        """Restore an unfinished conformer SP round with no running job and a final conf_opt energy."""
+        label = 'methylamine'
+        overrides = dict(conformer_sp_level=Level(repr=default_levels_of_theory['sp']),
+                         job_types=dict(self.job_types1, conf_sp=True))
+        sched = self._conformer_trsh_live_scheduler(**overrides)
+        if troubleshooting:
+            self._conformer_trsh_end_conformer_jobs(sched, [0.0, 10.0, 20.0])
+            with patch.object(Scheduler, 'check_max_simultaneous_jobs_limit'), patch.object(JobAdapter, 'execute'):
+                sched.determine_most_stable_conformer(label)
+        self._conformer_trsh_end_conformer_jobs(sched, [-250000.0, -250100.0, -320.0])
+        sched._pending_pipe_conf_sp[label] = {2}
+        sched.save_restart_dict()
+        restarted = self._conformer_trsh_restart(sched, **overrides)
+        self.assertFalse(restarted.running_jobs.get(label))
+        self.assertFalse(restarted._pending_pipe_conf_sp)
+        self.assertEqual(restarted.species_dict[label].conformer_energies, [-250000.0, -250100.0, -320.0])
+        return restarted
+
+    def test_idle_conf_sp_restart_decides_only_after_single_points(self):
+        """Idle first and troubleshooting rounds resubmit SPs before selecting a conformer on restart."""
+        label = 'methylamine'
+        for troubleshooting in (False, True):
+            with self.subTest(troubleshooting=troubleshooting):
+                sched = self._idle_conf_sp_restart(troubleshooting)
+                submitted, decisions = list(), list()
+                real_run_job = sched.run_job
+
+                def run_job(**kwargs):
+                    submitted.append((kwargs['job_type'], kwargs['conformer'], kwargs['level_of_theory']))
+                    real_run_job(**kwargs)
+
+                def end_job(job, label, job_name):
+                    sched.running_jobs[label].remove(job_name)
+                    return True
+
+                def parse_conformer(job, label, i):
+                    self.assertEqual(job.job_type, 'conf_sp')
+                    sched.species_dict[label].conformer_energies[i] = -250000.0 - 100 * i
+                    return False
+
+                class _Decided(Exception):
+                    pass
+
+                def determine(label, sp_flag=False):
+                    decisions.append((list(sched.species_dict[label].conformer_energies), sp_flag))
+                    raise _Decided
+
+                def poll():
+                    sched.server_job_ids = list()
+
+                with patch.object(Scheduler, 'check_max_simultaneous_jobs_limit'), \
+                        patch.object(JobAdapter, 'execute'), \
+                        patch.object(sched, 'run_job', side_effect=run_job), \
+                        patch.object(Scheduler, 'end_job', side_effect=end_job), \
+                        patch.object(Scheduler, 'parse_conformer', side_effect=parse_conformer), \
+                        patch.object(Scheduler, 'determine_most_stable_conformer', side_effect=determine), \
+                        patch.object(Scheduler, 'spawn_ts_jobs'), \
+                        patch.object(Scheduler, 'get_server_job_ids', side_effect=poll):
+                    with self.assertRaises(_Decided):
+                        sched.schedule_jobs()
+                self.assertEqual(submitted, [('conf_sp', i, sched.conformer_sp_level) for i in range(3)])
+                self.assertEqual(decisions, [([-250000.0, -250100.0, -250200.0], True)])
+
+    def test_idle_conf_sp_restart_with_troubleshooting_disabled_clears_energies(self):
+        """An idle troubleshooting round with recovery disabled clears ambiguous energies and submits nothing."""
+        label = 'methylamine'
+        sched = self._idle_conf_sp_restart(troubleshooting=True)
+        sched.trsh_ess_jobs = False
+        with patch.object(Scheduler, 'run_job') as run_job:
+            handled = sched.resume_idle_conformer_isomorphism_trsh(label)
+        self.assertTrue(handled)
+        self.assertEqual(sched.species_dict[label].conformer_energies, [None, None, None])
+        run_job.assert_not_called()
+
+    def test_idle_conf_sp_restart_does_not_reopen_a_completed_selection(self):
+        """An idle species whose conformer SP selection completed is not resubmitted."""
+        label = 'methylamine'
+        sched = self._idle_conf_sp_restart(troubleshooting=True)
+        sched.output[label]['job_types']['conf_sp'] = True
+        with patch.object(Scheduler, 'run_job') as run_job:
+            handled = sched.resume_idle_conformer_isomorphism_trsh(label)
+        self.assertFalse(handled)
+        run_job.assert_not_called()
+
     def _conformer_trsh_negative_freq_replacement(self, sched):
         """
         Replace the species' conformers with the real ``troubleshoot_negative_freq``, which submits the new set at
@@ -2532,6 +2786,72 @@ H       1.27889520   -0.81548721   -0.12940984"""
         self.assertEqual([(c['conformer'], self._conformer_trsh_level(c['level_of_theory'])) for c in submitted],
                          [(1, 'wb97xd/def2tzvp'), (2, 'wb97xd/def2tzvp')])
 
+    def test_joined_restart_mid_respawn_uses_one_recovery_path(self):
+        """A tagged partial respawn uses the shared recovery helper and submits the missing conformer once."""
+        label = 'methylamine'
+        level = 'wb97xd/def2TZVP'
+        restored_job = MagicMock(job_adapter='gaussian', ess_trsh_methods=[f'conf_opt: {level}'])
+        sched = self._scheduler_with_running_conformers(
+            energies=[-250000.0, 5.0], running=['conf_opt_0'], job_dict={'conf_opt': {0: restored_job}})
+
+        def submit(**kwargs):
+            i = kwargs['conformer']
+            sched.job_dict[label]['conf_opt'][i] = MagicMock(
+                job_adapter=kwargs['job_adapter'], ess_trsh_methods=list(kwargs['ess_trsh_methods']))
+            sched.running_jobs[label].append(f'conf_opt_{i}')
+
+        with patch.object(sched, 'resume_idle_conformer_isomorphism_trsh',
+                          wraps=sched.resume_idle_conformer_isomorphism_trsh) as recover, \
+                patch.object(Scheduler, 'run_job', side_effect=submit) as run_job, \
+                patch.object(Scheduler, 'save_restart_dict') as save:
+            sched.run_conformer_jobs(labels=[label])
+            sched.run_conformer_jobs(labels=[label])
+        self.assertEqual(recover.call_count, 2)
+        run_job.assert_called_once()
+        call = run_job.call_args.kwargs
+        self.assertEqual((call['job_type'], call['conformer'], call['level_of_theory']), ('conf_opt', 1, level))
+        self.assertEqual(call['xyz'], sched.species_dict[label].conformers_before_opt[1])
+        self.assertIsNone(sched.species_dict[label].conformer_energies[1])
+        self.assertIs(sched.job_dict[label]['conf_opt'][0], restored_job)
+        self.assertEqual(sched.running_jobs[label], ['conf_opt_0', 'conf_opt_1'])
+        self.assertEqual(get_conformer_isomorphism_trsh_history(sched.output[label]['conformers']),
+                         [f'conformer {level}'])
+        save.assert_called_once()
+
+    def test_restart_later_round_resubmits_missing_conformer_at_its_level(self):
+        """A missing later-round conformer is resubmitted from its original geometry at the noted level."""
+        label = 'methylamine'
+        for level in ('wb97xd/def2TZVP', 'apfd/def2TZVP'):
+            with self.subTest(level=level):
+                job = MagicMock(job_adapter='gaussian', ess_trsh_methods=[f'conf_opt: {level}'])
+                sched = self._scheduler_with_running_conformers(
+                    energies=[None, None], running=['conf_opt_1'], job_dict={'conf_opt': {1: job}})
+                sched.output[label]['conformers'] += f'Troubleshooting conformer isomorphism at {level}; '
+                with patch.object(Scheduler, 'run_job') as run_job:
+                    sched.run_conformer_jobs(labels=[label])
+                self.assertEqual(run_job.call_count, 1)
+                call = run_job.call_args.kwargs
+                self.assertEqual((call['conformer'], call['level_of_theory']), (0, level))
+                self.assertEqual(call['xyz'], sched.species_dict[label].conformers_before_opt[0])
+                self.assertIn(f'conf_opt: {level}', call['ess_trsh_methods'])
+
+    def test_restart_later_round_submits_owed_conf_sp_and_clears_opt_energies(self):
+        """A later-round restart submits the idle conformer's SP and clears energies under both SP jobs."""
+        label = 'methylamine'
+        sched = self._scheduler_with_running_conformers(
+            energies=[-250000.0, -250100.0], running=['conf_sp_1'],
+            job_dict={'conf_opt': dict(), 'conf_sp': {1: MagicMock()}})
+        sched.output[label]['conformers'] += 'Troubleshooting conformer isomorphism at wb97xd/def2TZVP; '
+        sched.job_types['conf_sp'] = True
+        sched.conformer_sp_level = Level(repr=default_levels_of_theory['sp'])
+        with patch.object(Scheduler, 'run_job') as run_job:
+            sched.run_conformer_jobs(labels=[label])
+        self.assertEqual(run_job.call_count, 1)
+        call = run_job.call_args.kwargs
+        self.assertEqual((call['job_type'], call['conformer'], call['level_of_theory']),
+                         ('conf_sp', 0, sched.conformer_sp_level))
+        self.assertEqual(sched.species_dict[label].conformer_energies, [None, None])
+
     def _scheduler_after_negative_freq_trsh(self):
         """
         Build a Scheduler whose species went through one conformer isomorphism troubleshooting round, then had
@@ -2558,10 +2878,319 @@ H       1.27889520   -0.81548721   -0.12940984"""
         sched.species_dict[label].conformer_energies = [0.0, 5.0]
         return sched, perturbed
 
+    def test_negative_freq_restart_resubmits_missing_conformer_at_base_level(self):
+        """A perturbed set resumes an untagged missing conformer at the base level despite old ladder notes."""
+        label = 'methylamine'
+        sched, perturbed = self._scheduler_after_negative_freq_trsh()
+        sched.species_dict[label].conformer_energies = [None, None]
+        sched.job_dict[label]['conf_opt'].pop(0)
+        sched.running_jobs[label] = ['conf_opt_1']
+        with patch.object(Scheduler, 'run_job') as run_job:
+            sched.run_conformer_jobs(labels=[label])
+        run_job.assert_called_once()
+        call = run_job.call_args.kwargs
+        self.assertEqual((call['job_type'], call['conformer'], call['level_of_theory']),
+                         ('conf_opt', 0, sched.conformer_opt_level))
+        self.assertEqual(call['xyz'], perturbed[0])
+        self.assertFalse(call.get('ess_trsh_methods'))
+        self.assertEqual(sched.species_dict[label].conformer_energies, [None, None])
+
+    def test_negative_freq_restart_mid_repeated_level_respawns_old_energy(self):
+        """An interrupted repeated ladder level resubmits the idle perturbed conformer and clears its old energy."""
+        label = 'methylamine'
+        sched, perturbed = self._scheduler_after_negative_freq_trsh()
+        sched.species_dict[label].conformer_energies = [-250000.0, -250010.0]
+
+        class _Interrupted(Exception):
+            pass
+
+        def submit_first(**kwargs):
+            if kwargs['conformer'] == 1:
+                raise _Interrupted
+            sched.job_dict[label]['conf_opt'][0] = MagicMock(
+                job_adapter=kwargs['job_adapter'], ess_trsh_methods=list(kwargs['ess_trsh_methods']))
+            sched.running_jobs[label] = ['conf_opt_0']
+
+        with patch.object(Scheduler, 'run_job', side_effect=submit_first):
+            with self.assertRaises(_Interrupted):
+                sched.troubleshoot_conformer_isomorphism(label=label)
+        sched.job_dict[label]['conf_opt'].pop(1)
+        with patch.object(Scheduler, 'run_job') as run_job, patch.object(Scheduler, 'save_restart_dict') as save:
+            sched.run_conformer_jobs(labels=[label])
+        run_job.assert_called_once()
+        call = run_job.call_args.kwargs
+        self.assertEqual((call['conformer'], call['level_of_theory']), (1, 'wb97xd/def2TZVP'))
+        self.assertEqual(call['xyz'], perturbed[1])
+        self.assertIn('conf_opt: wb97xd/def2TZVP', call['ess_trsh_methods'])
+        self.assertIsNone(sched.species_dict[label].conformer_energies[1])
+        self.assertEqual(get_conformer_isomorphism_trsh_history(sched.output[label]['conformers']),
+                         ['conformer wb97xd/def2TZVP'])
+        save.assert_called_once()
+
+    def test_negative_freq_replacement_logs_and_marks_the_set_replaced_before_submission(self):
+        """Replacement logs the old ladder notes and marks the set replaced before any new job can save a restart."""
+        label = 'methylamine'
+        sched = self._fresh_scheduler_with_non_isomorphic_conformers()
+        diagnostic = 'most stable conformer (0) did not pass isomorphism check; '
+        ladder = ('Troubleshooting conformer isomorphism at wb97xd/def2TZVP; '
+                  'Troubleshooting conformer isomorphism at apfd/def2TZVP; ')
+        sched.output[label]['conformers'] = diagnostic + ladder + CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED
+        perturbed = [str_to_xyz(self._METHYLAMINE_XYZ)] * 2
+        notes_at_submission = list()
+
+        def run_job(**kwargs):
+            notes_at_submission.append(sched.output[label]['conformers'])
+            self.assertTrue(any(ladder + CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED in str(call.args[0])
+                                for call in info.call_args_list))
+
+        with patch('arc.scheduler.trsh_negative_freq', return_value=([], perturbed, [], [])), \
+                patch.object(Scheduler, 'delete_all_species_jobs'), \
+                patch.object(Scheduler, 'run_job', side_effect=run_job) as submitted, \
+                patch('arc.scheduler.logger.info') as info:
+            sched.troubleshoot_negative_freq(label=label, job=MagicMock())
+        self.assertEqual(submitted.call_count, 2)
+        replaced = diagnostic + ladder + CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED + CONFORMER_SET_REPLACED_NOTE
+        self.assertEqual(notes_at_submission, [replaced, replaced])
+        self.assertEqual(sched.output[label]['conformers'], replaced)
+
+    def test_negative_freq_replacement_keeps_the_history_and_ends_with_the_marker_in_the_restart_file(self):
+        """The restart file keeps the replaced set's notes as an audit trail and ends them with the marker."""
+        label = 'methylamine'
+        sched = self._fresh_scheduler_with_non_isomorphic_conformers()
+        old_note = 'most stable conformer (0) did not pass isomorphism check; ' \
+                   'Troubleshooting conformer isomorphism at wb97xd/def2TZVP; ' \
+                   'Troubleshooting conformer isomorphism at apfd/def2TZVP; ' + CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED
+        sched.output[label]['conformers'] = old_note
+        perturbed = [str_to_xyz(self._METHYLAMINE_XYZ)] * 2
+        with patch('arc.scheduler.trsh_negative_freq', return_value=([], perturbed, [], [])), \
+                patch.object(Scheduler, 'delete_all_species_jobs'), \
+                patch.object(Scheduler, 'run_job'):
+            sched.troubleshoot_negative_freq(label=label, job=MagicMock())
+        sched.save_restart, sched.restart_dict = True, dict()
+        sched.save_restart_dict()
+        note = read_yaml_file(sched.restart_path)['output'][label]['conformers']
+        self.assertEqual(note, old_note + CONFORMER_SET_REPLACED_NOTE)
+        self.assertEqual(get_conformer_isomorphism_trsh_history(note), list())
+
+    def test_replaced_conformer_set_restarts_the_ladder_from_its_note(self):
+        """With no conf_opt job tracked, a replaced set's ladder starts at the first level after the marker."""
+        label = 'methylamine'
+        wb97xd_note = 'Troubleshooting conformer isomorphism at wb97xd/def2TZVP; '
+        apfd_note = 'Troubleshooting conformer isomorphism at apfd/def2TZVP; '
+        self.assertEqual(get_conformer_isomorphism_trsh_history(
+            wb97xd_note + apfd_note + CONFORMER_SET_REPLACED_NOTE), list())
+        self.assertEqual(get_conformer_isomorphism_trsh_history(
+            wb97xd_note + apfd_note + CONFORMER_SET_REPLACED_NOTE + apfd_note), ['conformer apfd/def2TZVP'])
+        sched = self._restarted_scheduler_with_non_isomorphic_conformers(
+            conformers_note=wb97xd_note + CONFORMER_SET_REPLACED_NOTE)
+        with patch.object(Scheduler, 'run_job') as run_job:
+            sched.troubleshoot_conformer_isomorphism(label=label)
+        self.assertEqual(run_job.call_count, 2)
+        self.assertEqual({c.kwargs['level_of_theory'] for c in run_job.call_args_list}, {'wb97xd/def2TZVP'})
+
+    def _drive_conformer_exhausted_site(self, site, conformers_note, energies):
+        """
+        Drive one of the three conformer isomorphism exhausted checks on a set that replaced an earlier one.
+
+        Args:
+            site (str): ``'A_first_round'`` and ``'B_recovery_refusal'`` restart in ``run_conformer_jobs`` with
+                conformer 0 running (untagged for A, tagged with the first troubleshooting level for B) and
+                conformer 1 idle; ``'C_troubleshoot_conformer_isomorphism'`` calls that method directly.
+            conformers_note (str): The species' conformers note.
+            energies (list): The conformer energies.
+
+        Returns:
+            tuple: The scheduler, the ``run_job`` mock, and the perturbed geometries.
+        """
+        label = 'methylamine'
+        sched, perturbed = self._scheduler_after_negative_freq_trsh()
+        sched.output[label]['conformers'] = conformers_note
+        sched.species_dict[label].conformer_energies = list(energies)
+        if site == 'C_troubleshoot_conformer_isomorphism':
+            with patch.object(Scheduler, 'run_job') as run_job:
+                self.assertIsNone(sched.troubleshoot_conformer_isomorphism(label=label))
+            return sched, run_job, perturbed
+        sched.job_dict[label]['conf_opt'].pop(1)
+        if site == 'B_recovery_refusal':
+            sched.job_dict[label]['conf_opt'][0].ess_trsh_methods = ['conformer wb97xd/def2TZVP',
+                                                                     'conf_opt: wb97xd/def2TZVP']
+        sched.running_jobs[label] = ['conf_opt_0']
+        with patch.object(Scheduler, 'run_job') as run_job, patch.object(Scheduler, 'run_sp_job'), \
+                patch.object(Scheduler, 'save_restart_dict'):
+            sched.run_conformer_jobs(labels=[label])
+        return sched, run_job, perturbed
+
+    def test_old_set_exhausted_marker_does_not_block_the_new_set(self):
+        """An exhausted marker before the replacement marker blocks none of the three exhausted checks."""
+        label = 'methylamine'
+        old_note = 'Troubleshooting conformer isomorphism at wb97xd/def2TZVP; ' \
+                   'Troubleshooting conformer isomorphism at apfd/def2TZVP; ' \
+                   + CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED + CONFORMER_SET_REPLACED_NOTE
+        for site in ('A_first_round', 'B_recovery_refusal', 'C_troubleshoot_conformer_isomorphism'):
+            with self.subTest(site=site):
+                sched, run_job, perturbed = self._drive_conformer_exhausted_site(site, old_note, [0.0, 5.0])
+                calls = [(c.kwargs['job_type'], c.kwargs['conformer'], c.kwargs['level_of_theory'])
+                         for c in run_job.call_args_list]
+                if site == 'A_first_round':
+                    self.assertEqual(calls, [('conf_opt', 1, sched.conformer_opt_level)])
+                    self.assertEqual(run_job.call_args.kwargs['xyz'], perturbed[1])
+                    self.assertEqual(sched.species_dict[label].conformer_energies, [None, None])
+                elif site == 'B_recovery_refusal':
+                    self.assertEqual(calls, [('conf_opt', 1, 'wb97xd/def2TZVP')])
+                    self.assertEqual(get_conformer_isomorphism_trsh_history(sched.output[label]['conformers']),
+                                     ['conformer wb97xd/def2TZVP'])
+                else:
+                    self.assertEqual(calls, [('conf_opt', 0, 'wb97xd/def2TZVP'), ('conf_opt', 1, 'wb97xd/def2TZVP')])
+
+    def test_exhausted_set_after_a_replacement_is_still_stopped(self):
+        """An exhausted marker after the replacement marker still stops the set at each exhausted check."""
+        old_note = 'Troubleshooting conformer isomorphism at wb97xd/def2TZVP; ' \
+                   'Troubleshooting conformer isomorphism at apfd/def2TZVP; ' + CONFORMER_SET_REPLACED_NOTE
+        notes = {'A_first_round': old_note + CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED,
+                 'B_recovery_refusal': old_note + 'Troubleshooting conformer isomorphism at wb97xd/def2TZVP; '
+                                       + CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED,
+                 'C_troubleshoot_conformer_isomorphism': old_note + CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED}
+        for site, note in notes.items():
+            with self.subTest(site=site):
+                energies = [0.0, None] if site == 'B_recovery_refusal' else [0.0, 5.0]
+                _, run_job, _ = self._drive_conformer_exhausted_site(site, note, energies)
+                run_job.assert_not_called()
+        self.assertFalse(is_conformer_isomorphism_trsh_exhausted(
+            CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED + CONFORMER_SET_REPLACED_NOTE))
+        self.assertTrue(is_conformer_isomorphism_trsh_exhausted(
+            CONFORMER_SET_REPLACED_NOTE + CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED))
+        self.assertTrue(is_conformer_isomorphism_trsh_exhausted(CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED))
+        self.assertFalse(is_conformer_isomorphism_trsh_exhausted(None))
+
+    def test_negative_freq_nonisomorphic_round_does_not_optimize_stale_xyz(self):
+        """Non-isomorphic perturbed conformers start another round without optimizing the stale geometry."""
+        label = 'methylamine'
+
+        class _NextPoll(Exception):
+            pass
+
+        for composite in (None, 'cbs-qb3'):
+            with self.subTest(composite=composite):
+                sched, _ = self._scheduler_after_negative_freq_trsh()
+                sched.species_dict[label].initial_xyz = str_to_xyz(self._METHYLAMINE_XYZ)
+                sched.composite_method = composite
+                sched.running_jobs[label] = ['conf_opt_0', 'conf_opt_1']
+                polls = list()
+
+                def poll():
+                    polls.append(True)
+                    if len(polls) == 3:
+                        raise _NextPoll
+                    sched.server_job_ids = list()
+
+                def end_job(job, label, job_name):
+                    sched.running_jobs[label].remove(job_name)
+                    return True
+
+                def run_job(**kwargs):
+                    sched.running_jobs[label].append(f"conf_opt_{kwargs['conformer']}")
+
+                with patch.object(Scheduler, 'run_conformer_jobs'), \
+                        patch.object(Scheduler, 'spawn_ts_jobs'), \
+                        patch.object(Scheduler, 'get_server_job_ids', side_effect=poll), \
+                        patch.object(Scheduler, 'get_completed_incore_jobs'), \
+                        patch.object(Scheduler, 'end_job', side_effect=end_job), \
+                        patch.object(Scheduler, 'parse_conformer', return_value=False), \
+                        patch.object(Scheduler, 'run_job', side_effect=run_job) as submitted, \
+                        patch.object(Scheduler, 'run_opt_job') as opt, \
+                        patch.object(Scheduler, 'run_composite_job') as composite_job:
+                    with self.assertRaises(_NextPoll):
+                        sched.schedule_jobs()
+                self.assertEqual(submitted.call_count, 2)
+                self.assertEqual({c.kwargs['level_of_theory'] for c in submitted.call_args_list},
+                                 {'wb97xd/def2TZVP'})
+                opt.assert_not_called()
+                composite_job.assert_not_called()
+
+    def test_negative_freq_exhausted_ladder_drops_stale_xyz(self):
+        """Exhausted perturbed sets end like ordinary exhausted sets, without optimizing their old geometry."""
+        label = 'methylamine'
+        levels = ['wb97xd/def2TZVP', 'apfd/def2TZVP']
+        for perturbed in (False, True):
+            for exhausted_note in (False, True):
+                for composite in (None, 'cbs-qb3'):
+                    with self.subTest(perturbed=perturbed, exhausted_note=exhausted_note, composite=composite):
+                        if perturbed:
+                            sched, _ = self._scheduler_after_negative_freq_trsh()
+                            sched.species_dict[label].initial_xyz = str_to_xyz(self._METHYLAMINE_XYZ)
+                        else:
+                            sched = self._fresh_scheduler_with_non_isomorphic_conformers()
+                        sched.composite_method = composite
+                        sched.output[label]['conformers'] = ''.join(
+                            f'Troubleshooting conformer isomorphism at {level}; ' for level in levels)
+                        if exhausted_note:
+                            sched.output[label]['conformers'] += CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED
+                        sched.job_dict[label]['conf_opt'] = {
+                            i: MagicMock(job_adapter='gaussian', job_id=i,
+                                         ess_trsh_methods=[f'conformer {level}' for level in levels])
+                            for i in range(2)}
+                        sched.running_jobs[label] = ['conf_opt_0', 'conf_opt_1']
+
+                        def end_job(job, label, job_name):
+                            sched.running_jobs[label].remove(job_name)
+                            return True
+
+                        def parse_conformer(job, label, i):
+                            sched.species_dict[label].conformer_energies[i] = float(i)
+                            return False
+
+                        with patch.object(Scheduler, 'spawn_ts_jobs'), \
+                                patch.object(Scheduler, 'get_server_job_ids',
+                                             side_effect=lambda: setattr(sched, 'server_job_ids', [])), \
+                                patch.object(Scheduler, 'get_completed_incore_jobs'), \
+                                patch.object(Scheduler, 'end_job', side_effect=end_job) as ended, \
+                                patch.object(Scheduler, 'parse_conformer', side_effect=parse_conformer), \
+                                patch.object(Scheduler, 'run_job') as submitted, \
+                                patch.object(Scheduler, 'run_opt_job') as opt, \
+                                patch.object(Scheduler, 'run_composite_job') as composite_job, \
+                                patch('arc.scheduler.logger.info') as info:
+                            sched.schedule_jobs()
+                        self.assertEqual(ended.call_count, 2)
+                        opt.assert_not_called()
+                        composite_job.assert_not_called()
+                        submitted.assert_not_called()
+                        self.assertIsNone(sched.species_dict[label].initial_xyz)
+                        self.assertFalse(sched.species_dict[label].conf_is_isomorphic)
+                        self.assertEqual(sched.output[label]['conformers'].count(
+                            CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED), 1)
+                        self.assertNotIn(label, sched.running_jobs)
+                        self.assertIsNone(sched.output[label]['convergence'])
+                        self.assertFalse(sched.output[label]['job_types']['opt'])
+                        if perturbed:
+                            self.assertTrue(any('Dropping stale initial geometry' in str(call.args[0])
+                                                for call in info.call_args_list))
+
+    def test_user_xyz_without_pending_conformers_is_preserved(self):
+        """Scheduling preserves user geometry when conformer optimization is disabled or already done."""
+        label = 'methylamine'
+        xyz = str_to_xyz(self._METHYLAMINE_XYZ)
+        for conformers_done in (False, True):
+            with self.subTest(conformers_done=conformers_done):
+                species = ARCSpecies(label=label, smiles='CN', xyz=xyz)
+                kwargs = self._conformer_test_kwargs([species])
+                kwargs['job_types'] = dict(kwargs['job_types'], conf_opt=conformers_done)
+                sched = Scheduler(testing=True, **kwargs)
+                sched.output[label]['job_types']['conf_opt'] = conformers_done
+                sched.output[label]['job_types']['opt'] = conformers_done
+                if conformers_done:
+                    species.initial_xyz = xyz
+                sched.running_jobs = dict()
+                self.assertEqual(species.initial_xyz, xyz)
+                with patch.object(Scheduler, 'spawn_ts_jobs'), \
+                        patch.object(Scheduler, 'run_job') as submitted:
+                    sched.schedule_jobs()
+                self.assertEqual(species.initial_xyz, xyz)
+                submitted.assert_not_called()
+
     def test_negative_freq_trsh_restarts_the_conformer_isomorphism_ladder(self):
         """
         A perturbed conformer set from troubleshoot_negative_freq that optimizes non-isomorphic is troubleshot
-        from the first level, although the notes name that level as tried on the previous set.
+        from the first level, although the notes before the replacement marker name that level as tried.
         """
         label = 'methylamine'
         sched, _ = self._scheduler_after_negative_freq_trsh()
@@ -5988,6 +6617,105 @@ H      -0.38158795    1.01273118   -0.02607927""")),
                 self.assertFalse(any(job in superseded.values()
                                      for job in sched.job_dict[label].get('conf_opt', dict()).values()))
 
+    def _make_ts_scheduler(self, label: str, project: str, folder: str, ts_guesses: list) -> Scheduler:
+        """
+        Create a Scheduler holding a single TS species with the given TS guesses.
+
+        Args:
+            label (str): The TS species label.
+            project (str): The project name.
+            folder (str): The prefix of the unique project folder created under ARC's Projects directory.
+            ts_guesses (list): The TSGuess object instances to assign to the TS species.
+
+        Returns:
+            Scheduler: The scheduler instance.
+        """
+        ts_spc = ARCSpecies(label=label, is_ts=True, multiplicity=1, charge=0, compute_thermo=False)
+        ts_spc.ts_guesses = ts_guesses
+        project_directory = self.make_project_directory(folder)
+        return Scheduler(project=project, ess_settings=self.ess_settings,
+                         species_list=[ts_spc],
+                         opt_level=Level(repr=default_levels_of_theory['opt']),
+                         freq_level=Level(repr=default_levels_of_theory['freq']),
+                         sp_level=Level(repr=default_levels_of_theory['sp']),
+                         ts_guess_level=Level(repr=default_levels_of_theory['ts_guesses']),
+                         project_directory=project_directory,
+                         testing=True,
+                         job_types=self.job_types1,
+                         )
+
+    def test_determine_most_likely_ts_conformer_credits_all_method_sources(self):
+        """Test that every method source of a successful TS guess is reported as a successful method."""
+        xyz_1 = str_to_xyz("""N       0.91779059    0.51946178    0.00000000
+        H       1.81402049    1.03819414    0.00000000
+        H       0.00000000    0.00000000    0.00000000
+        H       0.91779059    1.22790192    0.72426890""")
+        xyz_2 = str_to_xyz("""N       0.92779059    0.52946178    0.00000000
+        H       1.84402049    1.05819414    0.00000000
+        H       0.00000000    0.00000000    0.00000000
+        H       0.93779059    1.25790192    0.75426890""")
+        xyz_3 = str_to_xyz("""N       0.95779059    0.55946178    0.00000000
+        H       1.88402049    1.09819414    0.00000000
+        H       0.00000000    0.00000000    0.00000000
+        H       0.96779059    1.28790192    0.78426890""")
+        merged = TSGuess(index=0, method='heuristics', success=True, energy=100.0, xyz=xyz_1,
+                         execution_time='0:00:01')
+        merged.method_sources = ['heuristics', 'crest']
+        merged.opt_xyz = xyz_1
+        merged.imaginary_freqs = [-500.0]
+        sourceless = TSGuess(index=1, method='xtb_gsm', success=True, energy=120.0, xyz=xyz_2,
+                             execution_time='0:00:01')
+        sourceless.method_sources = None
+        sourceless.opt_xyz = xyz_2
+        sourceless.imaginary_freqs = [-400.0]
+        failed = TSGuess(index=2, method='AutoTST', success=False, xyz=xyz_3, execution_time='0:00:01')
+
+        label = 'TS_method_sources'
+        sched = self._make_ts_scheduler(label=label, project='test_ts_method_sources',
+                                        folder='arc_project_for_testing_delete_after_usage_method_sources',
+                                        ts_guesses=[merged, sourceless, failed])
+        sched.determine_most_likely_ts_conformer(label=label)
+
+        successful_methods = sched.species_dict[label].successful_methods
+        unsuccessful_methods = sched.species_dict[label].unsuccessful_methods
+        self.assertEqual(successful_methods, ['heuristics', 'crest', 'xtb_gsm'])
+        self.assertEqual(unsuccessful_methods, ['autotst'])
+        self.assertNotIn('crest', unsuccessful_methods)
+        self.assertNotIn('heuristics', unsuccessful_methods)
+        self.assertNotIn('xtb_gsm', unsuccessful_methods)
+
+    def test_determine_most_likely_ts_conformer_dedups_methods_case_insensitively(self):
+        """Test that a method credited under different letter cases is reported once and never as unsuccessful."""
+        xyz_1 = str_to_xyz("""N       0.91779059    0.51946178    0.00000000
+        H       1.81402049    1.03819414    0.00000000
+        H       0.00000000    0.00000000    0.00000000
+        H       0.91779059    1.22790192    0.72426890""")
+        xyz_2 = str_to_xyz("""N       0.92779059    0.52946178    0.00000000
+        H       1.84402049    1.05819414    0.00000000
+        H       0.00000000    0.00000000    0.00000000
+        H       0.93779059    1.25790192    0.75426890""")
+        upper = TSGuess(index=0, method='crest', success=True, energy=100.0, xyz=xyz_1,
+                        execution_time='0:00:01')
+        upper.method = 'CREST'
+        upper.opt_xyz = xyz_1
+        upper.imaginary_freqs = [-500.0]
+        lower = TSGuess(index=1, method='crest', success=True, energy=120.0, xyz=xyz_2,
+                        execution_time='0:00:01')
+        lower.opt_xyz = xyz_2
+        lower.imaginary_freqs = [-400.0]
+
+        label = 'TS_case_dedup'
+        sched = self._make_ts_scheduler(label=label, project='test_ts_case_dedup',
+                                        folder='arc_project_for_testing_delete_after_usage_case_dedup',
+                                        ts_guesses=[upper, lower])
+        sched.determine_most_likely_ts_conformer(label=label)
+
+        successful_methods = sched.species_dict[label].successful_methods
+        unsuccessful_methods = sched.species_dict[label].unsuccessful_methods
+        self.assertEqual(len(successful_methods), 1)
+        self.assertEqual(successful_methods[0].lower(), 'crest')
+        self.assertEqual(unsuccessful_methods, list())
+
     @patch('arc.scheduler.Scheduler.run_opt_job')
     def test_switch_ts_cleanup(self, mock_run_opt):
         """Test that switch_ts resets job_types, convergence, cleans up IRC species, and clears pending pipes."""
@@ -7040,6 +7768,33 @@ class StubJob(object):
             raise self.raises
 
 
+class SimulatedKill(BaseException):
+    """Stands for ARC being killed while it waits on a synchronous TS-search adapter."""
+
+
+class RestartableStubJob(StubJob):
+    """
+    A StubJob that saves as a TS-search job, so it can be restored from a restart file, and that
+    simulates ARC being killed while it executes when its adapter is named in ``killed_adapters``.
+    """
+
+    def __init__(self, job_type: str, job_adapter: str | None, tsg: int | None = None,
+                 killed_adapters: tuple = (), **kwargs):
+        super().__init__(job_type=job_type, job_adapter=job_adapter)
+        self.tsg = tsg
+        self.killed = job_adapter in killed_adapters
+
+    def as_dict(self) -> dict:
+        """Return a dictionary representation of the job, used when saving the restart file."""
+        return {'job_type': self.job_type, 'job_adapter': self.job_adapter, 'job_name': f'tsg{self.tsg}',
+                'tsg': self.tsg}
+
+    def execute(self) -> None:
+        """Execute the job, raising SimulatedKill if ARC is to be killed while it runs."""
+        if self.killed:
+            raise SimulatedKill(f'ARC was killed while the {self.job_adapter} adapter ran.')
+
+
 class TestSpawnTsJobsAdmission(unittest.TestCase):
     """
     Contains unit tests for the TS adapter admission logic of Scheduler.spawn_ts_jobs().
@@ -7251,6 +8006,74 @@ class TestSpawnTsJobsAdmission(unittest.TestCase):
         self.assertEqual(sched.running_jobs[rxn.ts_label], ['tsg0'])
         self.assertEqual(list(sched.job_dict[rxn.ts_label]['tsg'].keys()), [0])
         self.assertEqual(sched.job_dict[rxn.ts_label]['tsg'][0].job_adapter, 'linear')
+
+    def test_a_restart_runs_the_ts_adapters_a_killed_session_never_delivered(self):
+        """Killing ARC while it waits on an incore TS adapter must not cost that adapter or the ones after it.
+
+        The first session launches 'linear', then is killed while 'kinbot' executes. The restart file it
+        left behind is read into a second session, which must launch 'kinbot' and 'rits' but not 'linear',
+        whose job it restored, and must number the new jobs after the restored one.
+        """
+        project_directory = tempfile.mkdtemp(prefix='arc_tsg_restart_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        ts_adapters = ['linear', 'kinbot', 'rits']
+        spawned = list()
+
+        def make_session(restart_dict, ts_species, killed_adapters):
+            """Build a scheduler over HOCHO <=> H2O + CO whose job factory hands back RestartableStubJob."""
+            r_species = [ARCSpecies(label='HOCHO', smiles='OC=O')]
+            p_species = [ARCSpecies(label='H2O', smiles='O'), ARCSpecies(label='CO', smiles='[C-]#[O+]')]
+            for spc in r_species + p_species:
+                spc.final_xyz = spc.get_xyz()
+            rxn = ARCReaction(r_species=r_species, p_species=p_species)
+            rxn.ts_label = 'TS_restart'
+
+            def stub_job_factory(job_type, job_adapter=None, tsg=None, **kwargs):
+                """Record the job being created and hand back a RestartableStubJob."""
+                spawned.append((job_adapter, tsg))
+                return RestartableStubJob(job_type=job_type, job_adapter=job_adapter, tsg=tsg,
+                                          killed_adapters=killed_adapters)
+
+            patcher = patch('arc.scheduler.job_factory', new=stub_job_factory)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+            sched = Scheduler(project='tsg_restart',
+                              ess_settings=self.ess_settings,
+                              species_list=r_species + p_species + ([ts_species] if ts_species else []),
+                              rxn_list=[rxn],
+                              restart_dict=restart_dict,
+                              project_directory=project_directory,
+                              ts_adapters=ts_adapters,
+                              job_types=initialize_job_types(),
+                              conformer_opt_level=Level(repr=default_levels_of_theory['conformer']),
+                              opt_level=Level(repr=default_levels_of_theory['opt']),
+                              testing=True,
+                              )
+            return sched, rxn
+
+        sched_1, rxn_1 = make_session(restart_dict=dict(), ts_species=None, killed_adapters=('kinbot',))
+        with self.assertRaises(SimulatedKill):
+            sched_1.spawn_ts_jobs()
+        self.assertEqual(spawned, [('linear', 0), ('kinbot', 1)])
+
+        restart_dict = read_yaml_file(os.path.join(project_directory, 'restart.yml'))
+        ts_dict = [spc for spc in restart_dict['species'] if spc['label'] == 'TS_restart'][0]
+        self.assertFalse(ts_dict.get('tsg_spawned', False))
+        self.assertEqual([job['job_adapter'] for job in restart_dict['running_jobs']['TS_restart']], ['linear'])
+
+        spawned.clear()
+        sched_2, rxn_2 = make_session(restart_dict=restart_dict, ts_species=ARCSpecies(species_dict=ts_dict),
+                                      killed_adapters=())
+        self.assertEqual(spawned, [('linear', 0)])
+        sched_2.spawn_ts_jobs()
+        self.assertEqual(spawned, [('linear', 0), ('kinbot', 1), ('rits', 2)])
+        self.assertTrue(rxn_2.ts_species.tsg_spawned)
+        self.assertEqual(sorted(sched_2.running_jobs['TS_restart']), ['tsg0', 'tsg1', 'tsg2'])
+        self.assertEqual({index: job.job_adapter for index, job in sched_2.job_dict['TS_restart']['tsg'].items()},
+                         {0: 'linear', 1: 'kinbot', 2: 'rits'})
+        restart_dict = read_yaml_file(os.path.join(project_directory, 'restart.yml'))
+        ts_dict = [spc for spc in restart_dict['species'] if spc['label'] == 'TS_restart'][0]
+        self.assertTrue(ts_dict['tsg_spawned'])
 
     def test_spawn_ts_jobs_warns_when_every_eligible_adapter_is_unavailable(self):
         """Test that a reaction whose every eligible adapter is uninstalled is reported, and leaves no state."""
@@ -8549,8 +9372,10 @@ H       1.27889520   -0.81548721   -0.22940984"""
 
     def test_a_semicolon_list_that_ends_with_the_queue_command_is_not_warned_about(self):
         """
-        A ``;`` list whose last command is the queue command is not warned about, whatever runs before it. A ``|`` or ``;`` inside quotes is part of an argument, not a pipe or a
-        list. A list that ends with another command, a pipe, and an OR-list are still warned about.
+        A ``;`` list whose last command is the queue command, also run through ``timeout``, ``env`` or ``ssh``, is not
+        warned about, whatever runs before it. A ``|`` or ``;`` inside quotes is part of an argument, not a pipe or a
+        list. A list that ends with another command, a pipe, and an OR-list are still warned about, also after a
+        ``#`` inside a word.
         """
         for command, warns in ((settings['check_status_command']['OGE'], False),
                                ('export SGE_ROOT=/opt/sge; /opt/sge/bin/lx24-amd64/qstat -u $USER', False),
@@ -8567,7 +9392,18 @@ H       1.27889520   -0.81548721   -0.22940984"""
                                ('module load slurm; squeue -u $USER; true', True),
                                ('squeue -u $USER || true', True),
                                ('squeue -u $USER || echo', True),
-                               ("squeue -u $USER -o '%i|%t' | tail -n +2", True)):
+                               ("squeue -u $USER -o '%i|%t' | tail -n +2", True),
+                               ("squeue -h -u $USER -o %i#%t | awk -F# '{print $1}'", True),
+                               ('squeue -u $USER -o %i#%t || true', True),
+                               ('squeue -u $USER -o %i#%t; true', True),
+                               ('module load slurm; timeout 60 squeue -u $USER', False),
+                               ('module load slurm; timeout -s KILL 60 squeue -u $USER', False),
+                               ('module load slurm; env SLURM_CONF=/x squeue -u $USER', False),
+                               ('module load slurm; ssh login1 squeue -u $USER', False),
+                               ('module load slurm; ssh -p 2222 login1 squeue -u $USER', False),
+                               ("module load slurm; ssh login1 'squeue -u $USER'", False),
+                               ('module load slurm; timeout 60 true', True),
+                               ('module load slurm; ssh login1 true', True)):
             with self.subTest(command=command), \
                     patch.dict(settings['check_status_command'], {'OGE': command}), \
                     self.assertLogs('arc', level='WARNING') as logs:
@@ -8575,6 +9411,29 @@ H       1.27889520   -0.81548721   -0.22940984"""
                 logging.getLogger('arc').warning('sentinel')
             warned = [line for line in logs.output if 'check_status_command' in line]
             self.assertEqual(len(warned), int(warns), warned)
+
+    def test_ssh_remote_queue_lists_preserve_or_hide_status(self):
+        """Queue warnings inspect the shell command executed remotely by SSH."""
+        cases = [("ssh login1 'squeue -u $USER; true'", True),
+                 ("ssh login1 'squeue -u $USER || true'", True),
+                 ("ssh login1 'squeue -u $USER && echo ok'", False),
+                 ("ssh login1 'module load slurm && squeue -u $USER'", False),
+                 ("ssh login1 'module load slurm; squeue -u $USER'", False),
+                 ("ssh login1 'module load slurm; squeue -u $USER && true'", False),
+                 ("ssh login1 'module load slurm; timeout 60 squeue -u $USER;'", False),
+                 ("ssh login1 'squeue -u $USER | tail -n +2'", True),
+                 ('ssh login1 "squeue -o \'%i;%t\'"', False),
+                 ('ssh login1 "squeue -o \'%i|%t\'"', False)]
+        for prefix in ('', 'module load slurm; '):
+            for remote, warns in cases:
+                command = prefix + remote
+                with self.subTest(command=command):
+                    with patch.dict(settings['check_status_command'], {'OGE': command}), \
+                            self.assertLogs('arc', level='WARNING') as logs:
+                        self._scheduler()
+                        logging.getLogger('arc').warning('sentinel')
+                    warned = [line for line in logs.output if 'check_status_command' in line]
+                    self.assertEqual(len(warned), int(warns), warned)
 
     def test_before_the_bound_the_jobs_are_held(self):
         sched = self._scheduler()
@@ -10017,6 +10876,281 @@ class TestSchedulerReactionChargeBalance(unittest.TestCase):
         self.assertEqual(rxn.family, 'H_Abstraction')
         for adapter in ['heuristics', 'autotst']:
             self.assertIsNotNone(Scheduler.ts_adapter_admission(adapter, rxn), adapter)
+
+
+class TestSpawnTsJobsCrestQueueJob(unittest.TestCase):
+    """
+    Contains unit tests for CREST as a Scheduler-tracked queue TS-search job.
+
+    The real job factory builds the CREST adapter, with the seed builder, the engine check and the
+    queue submission replaced, so that the Scheduler's bookkeeping is the real one.
+    """
+
+    def setUp(self):
+        """Give each test its own project root, a local PBS server and a CH4 + OH reaction ready for a TS search."""
+        self.projects_root = tempfile.mkdtemp(prefix='arc_tsg_crest_')
+        self.addCleanup(shutil.rmtree, self.projects_root, ignore_errors=True)
+        local_server = {'cluster_soft': 'PBS', 'un': 'tester', 'cpus': 8, 'memory': 64, 'queues': {'testq': '24:00:00'}}
+        servers = {'local': local_server}
+        submit_filenames = {'PBS': 'submit.sh', 'HTCondor': 'submit.sub'}
+        for target, value in (('arc.job.adapters.ts.crest.SERVERS', servers),
+                              ('arc.job.adapters.ts.crest.CREST_PATH', '/usr/bin/crest'),
+                              ('arc.job.adapters.ts.crest.CREST_ENV_PATH', ''),
+                              ('arc.job.adapters.ts.crest.settings', {'submit_filenames': submit_filenames}),
+                              ('arc.job.adapters.ts.crest.submit_scripts', {'local': dict()}),
+                              ('arc.job.adapter.servers', servers),
+                              ('arc.job.adapter.submit_filenames', submit_filenames),
+                              ('arc.job.adapters.ts.crest.engine_unavailable_reason', lambda: None),
+                              ('arc.job.adapters.ts.crest.get_ts_seeds', lambda **kwargs: [CREST_TEST_SEED]),
+                              ('arc.job.adapters.ts.crest.get_backup_ts_seeds', lambda *args, **kwargs: []),
+                              ):
+            patcher = patch(target, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        patcher = patch.dict('arc.job.adapters.ts.availability.ENGINE_REASON_FUNCTIONS', {'crest': lambda: None})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.submit_job_patcher = patch('arc.job.adapter.submit_job', return_value=('running', '4242'))
+        self.submit_job = self.submit_job_patcher.start()
+        self.addCleanup(self.submit_job_patcher.stop)
+        real_job_factory = job_factory
+        patcher = patch('arc.scheduler.job_factory', new=lambda **kwargs: real_job_factory(testing=True, **kwargs))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def make_session(self, restart_dict=None, ts_species=None, autotst_guess=False):
+        """
+        Build a Scheduler over CH4 + OH <=> CH3 + H2O whose only TS adapter is CREST.
+
+        Args:
+            restart_dict (dict, optional): The restart dictionary of an earlier session.
+            ts_species (ARCSpecies, optional): The TS species of the earlier session.
+            autotst_guess (bool, optional): Whether the TS species already holds a successful guess of another
+                                            adapter, which would let its conformer jobs start.
+
+        Returns:
+            tuple: The Scheduler and its ARCReaction.
+        """
+        r_species = [ARCSpecies(label='CH4', smiles='C'), ARCSpecies(label='OH', smiles='[OH]')]
+        p_species = [ARCSpecies(label='CH3', smiles='[CH3]'), ARCSpecies(label='H2O', smiles='O')]
+        for spc in r_species + p_species:
+            spc.final_xyz = spc.get_xyz()
+        rxn = ARCReaction(r_species=r_species, p_species=p_species)
+        rxn.ts_label = 'TS_crest'
+        rxn.ts_species = ts_species
+        sched = Scheduler(project='crest_queue',
+                          ess_settings={'gaussian': ['server1']},
+                          species_list=r_species + p_species + ([ts_species] if ts_species else []),
+                          rxn_list=[rxn],
+                          restart_dict=restart_dict if restart_dict is not None else dict(),
+                          project_directory=os.path.join(self.projects_root, 'crest_queue'),
+                          ts_adapters=['crest'],
+                          job_types=initialize_job_types(),
+                          conformer_opt_level=Level(repr=default_levels_of_theory['conformer']),
+                          opt_level=Level(repr=default_levels_of_theory['opt']),
+                          testing=True,
+                          )
+        if autotst_guess:
+            rxn.ts_species.append_ts_guess(TSGuess(method='autotst', success=True, family='H_Abstraction',
+                                                   xyz=CREST_TEST_SEED['xyz']))
+        return sched, rxn
+
+    def spawn(self, sched):
+        """Run spawn_ts_jobs() asserting that nothing waits for the queue or polls it."""
+        with patch('time.sleep', side_effect=AssertionError('The Scheduler slept while spawning.')), \
+                patch('arc.job.adapter.check_job_status', side_effect=AssertionError('The queue was polled.')), \
+                patch('arc.job.local.check_job_status', side_effect=AssertionError('The queue was polled.')):
+            sched.spawn_ts_jobs()
+
+    def test_spawn_ts_jobs_registers_crest_as_a_running_queue_tsg_job(self):
+        """CREST is one tracked queue job per reaction, saved in the restart file, and nothing waits for it."""
+        sched, rxn = self.make_session()
+        self.spawn(sched)
+
+        self.submit_job.assert_called_once()
+        self.assertEqual(sched.running_jobs[rxn.ts_label], ['tsg0'])
+        job = sched.job_dict[rxn.ts_label]['tsg'][0]
+        self.assertEqual(job.job_adapter, 'crest')
+        self.assertEqual(job.execution_type, 'queue')
+        self.assertEqual(job.job_id, '4242')
+        self.assertTrue(rxn.ts_species.tsg_spawned)
+        self.assertEqual(rxn.ts_species.ts_guesses, list())
+
+        restart_dict = read_yaml_file(os.path.join(sched.project_directory, 'restart.yml'))
+        saved_jobs = restart_dict['running_jobs'][rxn.ts_label]
+        self.assertEqual([(saved['job_adapter'], saved['execution_type'], saved['job_id'], saved['tsg'])
+                          for saved in saved_jobs], [('crest', 'queue', '4242', 0)])
+        saved_ts = [spc for spc in restart_dict['species'] if spc['label'] == rxn.ts_label][0]
+        self.assertTrue(saved_ts['tsg_spawned'])
+
+    def test_a_completed_crest_job_is_ingested_then_ts_conformers_spawn(self):
+        """When the queue reports the job done, its guesses are saved to the restart file and conformers start."""
+        sched, rxn = self.make_session(autotst_guess=True)
+        self.spawn(sched)
+        job = sched.job_dict[rxn.ts_label]['tsg'][0]
+        crest_best_path = os.path.join(job.local_path, 'crest_0', 'crest_best.xyz')
+        with open(crest_best_path, 'w') as f:
+            f.write(f"7\nCREST geometry\n{xyz_to_str(CREST_TEST_RESULT_XYZ)}\n")
+
+        with patch.object(Scheduler, 'run_ts_conformer_jobs') as mock_run_ts_conformer_jobs, \
+                patch.object(Scheduler, 'spawn_ts_jobs'), \
+                patch.object(Scheduler, 'generate_final_ts_guess_report'), \
+                patch.object(Scheduler, 'check_all_done',
+                             side_effect=lambda label: sched.running_jobs.pop(label, None)), \
+                patch('arc.scheduler.check_running_jobs_ids', return_value=list()), \
+                patch.object(type(job), '_check_job_server_status', return_value='done'):
+            sched.schedule_jobs()
+
+        mock_run_ts_conformer_jobs.assert_called_once_with(label=rxn.ts_label)
+        self.assertEqual([tsg.method for tsg in rxn.ts_species.ts_guesses], ['autotst'])
+        merged = rxn.ts_species.ts_guesses[0]
+        self.assertIn('crest', merged.method_sources)
+        self.assertEqual(merged.method_source_paths['crest'], crest_best_path)
+        restart_dict = read_yaml_file(os.path.join(sched.project_directory, 'restart.yml'))
+        saved_ts = [spc for spc in restart_dict['species'] if spc['label'] == rxn.ts_label][0]
+        self.assertEqual(saved_ts['ts_guesses'][0]['method_sources'], ['autotst', 'crest'])
+
+    def test_ts_conformers_wait_for_a_running_crest_job(self):
+        """A TS whose CREST job is still queued does not start conformer jobs for the guesses it already has."""
+        sched, rxn = self.make_session(autotst_guess=True)
+        self.spawn(sched)
+        with patch.object(Scheduler, 'run_ts_conformer_jobs') as mock_run_ts_conformer_jobs:
+            sched.run_conformer_jobs(labels=[rxn.ts_label])
+        mock_run_ts_conformer_jobs.assert_not_called()
+        self.assertFalse(rxn.ts_species.ts_conf_spawned)
+
+    def restart_with_a_running_crest_job(self):
+        """
+        Submit a CREST job in one session and restart from the restart file it saved.
+
+        Returns:
+            tuple: The job of the first session, the restarted Scheduler, its reaction, and the modification times
+                   of the files of the job directory as they were before the restart.
+        """
+        sched_1, rxn_1 = self.make_session(autotst_guess=True)
+        self.spawn(sched_1)
+        job_1 = sched_1.job_dict[rxn_1.ts_label]['tsg'][0]
+        crest_best_path = os.path.join(job_1.local_path, 'crest_0', 'crest_best.xyz')
+        with open(crest_best_path, 'w') as f:
+            f.write('sentinel\n')
+        before = {os.path.join(root, name): os.stat(os.path.join(root, name)).st_mtime_ns
+                  for root, _, names in os.walk(job_1.local_path) for name in names}
+
+        restart_dict = read_yaml_file(os.path.join(sched_1.project_directory, 'restart.yml'))
+        ts_dict = [spc for spc in restart_dict['species'] if spc['label'] == rxn_1.ts_label][0]
+        self.submit_job.reset_mock()
+        sched_2, rxn_2 = self.make_session(restart_dict=restart_dict, ts_species=ARCSpecies(species_dict=ts_dict))
+        return job_1, sched_2, rxn_2, before
+
+    def test_restart_restores_a_running_crest_job_and_defers_ts_conformers(self):
+        """A restart tracks the saved CREST job instead of relaunching it, and waits for it before conformers."""
+        job_1, sched_2, rxn_2, before = self.restart_with_a_running_crest_job()
+
+        job_2 = sched_2.job_dict[rxn_2.ts_label]['tsg'][0]
+        self.assertEqual(type(job_2).__name__, 'CrestAdapter')
+        self.assertEqual(job_2.job_id, '4242')
+        self.assertEqual(job_2.local_path, job_1.local_path)
+        self.assertEqual(sched_2.running_jobs[rxn_2.ts_label], ['tsg0'])
+        self.spawn(sched_2)
+        with patch.object(Scheduler, 'run_ts_conformer_jobs') as mock_run_ts_conformer_jobs:
+            sched_2.run_conformer_jobs(labels=[rxn_2.ts_label])
+        mock_run_ts_conformer_jobs.assert_not_called()
+        self.submit_job.assert_not_called()
+        self.assertEqual(list(sched_2.job_dict[rxn_2.ts_label]['tsg'].keys()), [0])
+        after = {os.path.join(root, name): os.stat(os.path.join(root, name)).st_mtime_ns
+                 for root, _, names in os.walk(job_1.local_path) for name in names}
+        self.assertEqual(after, before)
+
+    def test_a_restored_crest_job_is_polled_on_the_first_pass_and_left_alone_while_queued(self):
+        """The server of a restored job is polled, so a job still in the queue is neither ended nor resubmitted."""
+        job_1, sched, rxn, before = self.restart_with_a_running_crest_job()
+        self.assertEqual(sched.servers, ['local'])
+
+        class StopPolling(Exception):
+            """Raised in place of the Scheduler's wait between two passes."""
+
+        with patch.object(Scheduler, 'end_job', side_effect=AssertionError('The running CREST job was ended.')), \
+                patch.object(Scheduler, 'run_ts_conformer_jobs') as mock_run_ts_conformer_jobs, \
+                patch('arc.scheduler.check_running_jobs_ids', return_value=['4242']), \
+                patch('time.sleep', side_effect=StopPolling):
+            with self.assertRaises(StopPolling):
+                sched.schedule_jobs()
+            self.assertEqual(sched.server_job_ids, ['4242'])
+        mock_run_ts_conformer_jobs.assert_not_called()
+        self.submit_job.assert_not_called()
+        self.assertEqual(sched.running_jobs[rxn.ts_label], ['tsg0'])
+        self.assertEqual(list(sched.job_dict[rxn.ts_label]['tsg'].keys()), [0])
+        after = {os.path.join(root, name): os.stat(os.path.join(root, name)).st_mtime_ns
+                 for root, _, names in os.walk(job_1.local_path) for name in names}
+        self.assertEqual(after, before)
+
+    def test_a_restored_crest_job_that_left_the_queue_is_ingested_without_resubmission(self):
+        """A restored job the queue no longer lists is ingested, and its guesses are merged."""
+        job_1, sched, rxn, _ = self.restart_with_a_running_crest_job()
+        crest_best_path = os.path.join(job_1.local_path, 'crest_0', 'crest_best.xyz')
+        with open(crest_best_path, 'w') as f:
+            f.write(f"7\nCREST geometry\n{xyz_to_str(CREST_TEST_RESULT_XYZ)}\n")
+
+        with patch.object(Scheduler, 'run_ts_conformer_jobs') as mock_run_ts_conformer_jobs, \
+                patch.object(Scheduler, 'generate_final_ts_guess_report'), \
+                patch.object(Scheduler, 'check_all_done',
+                             side_effect=lambda label: sched.running_jobs.pop(label, None)), \
+                patch('arc.scheduler.check_running_jobs_ids', return_value=list()), \
+                patch.object(type(sched.job_dict[rxn.ts_label]['tsg'][0]), '_check_job_server_status',
+                             return_value='done'):
+            sched.schedule_jobs()
+
+        self.submit_job.assert_not_called()
+        mock_run_ts_conformer_jobs.assert_called_once_with(label=rxn.ts_label)
+        self.assertIn('crest', rxn.ts_species.ts_guesses[0].method_sources)
+
+    def test_an_unavailable_crest_is_rolled_back(self):
+        """A CREST that cannot run costs that adapter for the reaction and leaves no tracked job."""
+        sched, rxn = self.make_session()
+        with patch('arc.job.adapters.ts.crest.engine_unavailable_reason', lambda: 'no crest was found'), \
+                self.assertLogs('arc', level='ERROR') as captured:
+            self.spawn(sched)
+        self.submit_job.assert_not_called()
+        self.assertEqual(rxn.ts_species.unsuccessful_methods, list())
+        self.assertEqual(list(rxn.ts_species.skipped_methods), ['crest'])
+        self.assertEqual(sched.running_jobs.get(rxn.ts_label, list()), list())
+        self.assertEqual(sched.job_dict[rxn.ts_label].get('tsg', dict()), dict())
+        self.assertTrue(any('no crest was found' in record.getMessage() for record in captured.records))
+
+    def test_a_crest_without_a_local_server_is_reported_as_a_dependency_error(self):
+        """With no local server the adapter fails on its engine check, not on an upload to a server named None."""
+        sched, rxn = self.make_session()
+        patcher = patch('arc.scheduler.job_factory', new=job_factory)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        for target, value in (('arc.job.adapters.ts.crest.SERVERS', dict()),
+                              ('arc.job.adapters.ts.crest.engine_unavailable_reason', crest_engine_unavailable_reason),
+                              ):
+            patcher = patch(target, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        with patch('arc.job.adapter.borrow_ssh_client', side_effect=AssertionError('An SSH client was borrowed.')), \
+                self.assertLogs('arc', level='ERROR') as captured:
+            self.spawn(sched)
+        self.submit_job.assert_not_called()
+        self.assertEqual(rxn.ts_species.unsuccessful_methods, list())
+        self.assertEqual(list(rxn.ts_species.skipped_methods), ['crest'])
+        self.assertEqual(rxn.ts_species.ts_adapter_failures, list())
+        self.assertTrue(any('is not available' in message and "no 'local' server" in message
+                            for message in captured.output), msg=captured.output)
+        self.assertEqual(sched.job_dict[rxn.ts_label].get('tsg', dict()), dict())
+
+    def test_a_submission_that_returns_no_job_id_is_rolled_back(self):
+        """A qsub that reports an error and no job id leaves no tracked job, so the job is never submitted twice."""
+        self.submit_job.return_value = ('errored', '')
+        sched, rxn = self.make_session()
+        with self.assertLogs('arc', level='ERROR'):
+            self.spawn(sched)
+        self.submit_job.assert_called_once()
+        self.assertEqual(rxn.ts_species.unsuccessful_methods, ['crest'])
+        self.assertEqual(sched.running_jobs.get(rxn.ts_label, list()), list())
+        self.assertEqual(sched.job_dict[rxn.ts_label].get('tsg', dict()), dict())
+
 
 if __name__ == '__main__':
     unittest.main(testRunner=unittest.TextTestRunner(verbosity=2))
