@@ -13,13 +13,15 @@ from mako.template import Template
 
 import arc.plotter as plotter
 from arc.checks.common import get_ts_validation_comment
-from arc.common import ARC_PATH, get_logger, is_str_float, read_yaml_file
+from arc.common import ARC_PATH, EA_UNIT_CONVERSION, get_logger, is_str_float, read_yaml_file
 from arc.exceptions import AtomTypeError, InputError
 from arc.imports import incore_commands, settings
 from arc.molecule.molecule import Molecule
 from arc.job.env_run import rmg_env_command
 from arc.job.local import execute_command
-from arc.statmech.adapter import StatmechAdapter
+from arc.parser.factory import ess_factory
+from arc.parser.parser import determine_ess
+from arc.statmech.adapter import StatmechAdapter, clear_thermo_not_computed, record_thermo_not_computed
 from arc.statmech.factory import register_statmech_adapter
 
 from arc.species.species import ThermoData, adopt_arkane_statmech_value
@@ -126,7 +128,7 @@ opticalIsomers = ${optical_isomers}
 %endif
 
 energy = Log('${sp_path}')
-geometry = Log('${freq_path}')
+geometry = Log('${geo_path}')
 frequencies = Log('${freq_path}')
 
 %if use_hindered_rotors:
@@ -231,6 +233,13 @@ class ArkaneAdapter(StatmechAdapter, ABC):
         """
         Generate thermodynamic data for a species. Populates the species.thermo attribute.
 
+        Thermo is requested for every species with ``compute_thermo`` set, unless ``e0_only`` is set or the
+        adapter holds reactions. A requested species that was assigned no thermo from this run is logged as an
+        error and recorded in its ``output_dict`` entry, together with the salient error line of Arkane's
+        stderr when there is one, and its ``thermo`` is replaced by an empty ``ThermoData``, so no thermo
+        from an earlier run remains on it. A requested species that was assigned thermo has any earlier such
+        record removed.
+
         Args:
             e0_only (bool, optional): Whether to only run statmech (w/o thermo) to compute E0.
             skip_rotors (bool, optional): Whether to skip internal rotor consideration. Default: ``False``.
@@ -240,8 +249,21 @@ class ArkaneAdapter(StatmechAdapter, ABC):
                                            delete_existing_subdir=True)
         self.generate_arkane_input(statmech_dir=statmech_dir, skip_rotors=skip_rotors, e0_only=e0_only)
         self.generate_species_files(statmech_dir, skip_rotors, check_compute_thermo=not e0_only)
-        run_arkane(statmech_dir)
-        self.parse_arkane_thermo_output(statmech_dir)
+        _, stderr_line = _run_arkane(statmech_dir)
+        labels_with_thermo = self.parse_arkane_thermo_output(statmech_dir)
+        if e0_only or self.reactions:
+            return
+        reported = f'; Arkane reported: {stderr_line}' if stderr_line else ''
+        for species in self.species:
+            if not species.compute_thermo:
+                continue
+            if species.label in labels_with_thermo:
+                clear_thermo_not_computed(output_dict=self.output_dict, label=species.label)
+                continue
+            logger.error(f'No thermo was read for species {species.label}{reported}')
+            species.thermo = ThermoData()
+            record_thermo_not_computed(output_dict=self.output_dict, label=species.label,
+                                       reported_by='Arkane', reported_line=stderr_line)
 
     def compute_high_p_rate_coefficient(self,
                                         skip_rotors: bool = False,
@@ -491,11 +513,14 @@ class ArkaneAdapter(StatmechAdapter, ABC):
             os.remove(file_path)
         rotors = [rotor for rotor in species.rotors_dict.values() if rotor['success']] if species.rotors_dict else list()
         use_rotors = not skip_rotors and bool(rotors)
+        paths = self.output_dict[species.label]['paths']
+        freq_path = paths['freq'] or paths['sp']
         content = Template(species_input_template).render(
             linear=species.is_linear,
             spin_multiplicity=species.multiplicity,
-            sp_path=self.output_dict[species.label]['paths']['composite'] or self.output_dict[species.label]['paths']['sp'],
-            freq_path=self.output_dict[species.label]['paths']['freq'] or self.output_dict[species.label]['paths']['sp'],
+            sp_path=paths['composite'] or paths['sp'],
+            geo_path=get_geometry_log_path(freq_path=freq_path, geo_path=paths.get('geo')),
+            freq_path=freq_path,
             use_hindered_rotors=use_rotors,
             rotors=rotors,
             external_symmetry=None if 'external_symmetry' in species.statmech_derived else species.external_symmetry,
@@ -504,16 +529,26 @@ class ArkaneAdapter(StatmechAdapter, ABC):
         with open(file_path, 'w', encoding='utf-8') as f:
             f.write(content)
 
-    def parse_arkane_thermo_output(self, statmech_dir: str) -> None:
-        """Parse Arkane thermodynamic output and assign results to species."""
+    def parse_arkane_thermo_output(self, statmech_dir: str) -> set[str]:
+        """
+        Parse Arkane thermodynamic output and assign results to species.
+
+        Args:
+            statmech_dir (str): The path to the statmech directory holding Arkane's ``output.py``.
+
+        Returns:
+            set[str]: The labels of the species that were assigned thermo from this output.
+        """
+        labels_with_thermo = set()
         output_path = os.path.join(statmech_dir, 'output.py')
         if not os.path.isfile(output_path):
             logger.error(f'Missing Arkane output: {output_path}')
-            return
+            return labels_with_thermo
         with open(output_path, 'r', encoding='utf-8') as f:
             output_content = f.read()
         for species in self.species:
-            parse_species_thermo(species, output_content)
+            if parse_species_thermo(species, output_content):
+                labels_with_thermo.add(species.label)
             clean_output_directory(os.path.join(self.output_directory, 'Species', species.label))
 
         script_path = os.path.join(ARC_PATH, 'arc', 'scripts', 'save_arkane_thermo.py')
@@ -566,6 +601,7 @@ class ArkaneAdapter(StatmechAdapter, ABC):
                     spc.thermo.nasa_low = content[lbl].get('nasa_low')
                     spc.thermo.nasa_high = content[lbl].get('nasa_high')
                     spc.thermo.thermo_points = content[lbl].get('thermo_points')
+                    labels_with_thermo.add(lbl)
 
                     line = (
                         f"   {lbl:<{label_width}}  "
@@ -578,6 +614,7 @@ class ArkaneAdapter(StatmechAdapter, ABC):
         for species in self.species:
             if species.thermo is not None and species.thermo.H298 is not None:
                 species.thermo.standard_state_pressure_pa = pressure_pa
+        return labels_with_thermo
 
     def parse_arkane_kinetics_output(self, statmech_dir: str) -> None:
         """Parse Arkane kinetic output and assign results to reactions."""
@@ -640,14 +677,37 @@ def run_arkane(statmech_dir: str) -> bool:
 
     Args:
         statmech_dir (str): The path to the statmech directory containing the 'input.py' file.
+
+    Returns:
+        bool: Whether Arkane wrote a non-empty ``output.py``. See :func:`_run_arkane`.
+    """
+    return _run_arkane(statmech_dir)[0]
+
+
+def _run_arkane(statmech_dir: str) -> tuple[bool, str]:
+    """
+    Execute an Arkane calculation within statmech_dir that contains an 'input.py' file.
+
+    The run succeeds when Arkane wrote a non-empty ``output.py``, whatever its stderr holds; a missing or
+    empty ``output.py`` is a failed run. Stderr lines that are not known cosmetic noise
+    (see :func:`_classify_arkane_stderr`) are condensed by :func:`_summarize_arkane_stderr`, which is logged
+    as an error when the run failed and as a warning otherwise; the full stderr is kept in the run
+    directory's ``stderr.log``.
+
+    Args:
+        statmech_dir (str): The path to the statmech directory containing the 'input.py' file.
+
+    Returns:
+        tuple[bool, str]: Whether the run succeeded, and the salient error line of Arkane's stderr
+                          (see :func:`_salient_arkane_stderr_line`), empty when stderr holds only cosmetic noise.
     """
     if not os.path.isdir(statmech_dir):
         logger.error(f'Cannot run Arkane in {statmech_dir} because it does not exist.')
-        return False
+        return False, ''
     input_file = os.path.join(statmech_dir, 'input.py')
     if not os.path.isfile(input_file):
         logger.error(f'Cannot run Arkane in {statmech_dir} because it does not contain an input.py file.')
-        return False
+        return False, ''
     rmg_db_path = RMG_DB_PATH or ""
     arkane_suffix = ' 2> >(tee -a stderr.log >&2) | tee -a stdout.log'
     shell_script = rmg_env_command(py_args=['-m', 'arkane', 'input.py'],
@@ -660,38 +720,30 @@ def run_arkane(statmech_dir: str) -> bool:
                                        no_fail=True,
                                        executable='/bin/bash')
 
-    # The authoritative success signal is whether Arkane wrote
-    # ``output.py``. Stderr content alone is unreliable — upstream tools
-    # (OpenBabel, Arkane's ``git rev-parse`` provenance stamp, JAX/XLA's
-    # TPU probe) emit lines that look like errors but don't represent
-    # failure, and using stderr-non-empty as a gate caused us to discard
-    # complete Arkane runs (see the kinetics caller, which bails on a
-    # False return). The classification below is now advisory: if stderr
-    # has lines that don't match a known-cosmetic pattern, we log them
-    # at WARNING so they're visible without making them load-bearing.
     real_errors = _classify_arkane_stderr(std_err)
+    stderr_summary = _summarize_arkane_stderr(real_errors)
+    stderr_line = _salient_arkane_stderr_line(real_errors)
     output_file = os.path.join(statmech_dir, 'output.py')
     output_present = os.path.isfile(output_file)
+    output_written = output_present and os.path.getsize(output_file) > 0
 
-    if real_errors and output_present:
-        logger.warning(
-            "Arkane emitted errors but still produced output.py (proceeding): %s",
-            _summarize_arkane_stderr(real_errors),
-        )
-    elif real_errors and not output_present:
-        # Genuine failure: stderr has real errors AND no output. Log the salient error (the full
-        # traceback is preserved in the run directory's stderr.log if a deeper look is needed).
-        logger.error("Arkane run failed: %s", _summarize_arkane_stderr(real_errors))
+    if real_errors and output_written:
+        logger.warning("Arkane emitted errors but still produced output.py (proceeding): %s", stderr_summary)
+    elif real_errors:
+        logger.error("Arkane run failed: %s", stderr_summary)
 
     if not output_present:
         logger.error(
             f'Arkane run finished but {output_file} was not created. '
             'Check stdout/stderr.'
         )
-        return False
+        return False, stderr_line
+    if not output_written:
+        logger.error(f'Arkane run finished but {output_file} is empty. Check stdout/stderr.')
+        return False, stderr_line
 
     logger.debug(f'Arkane run completed:\n{std_out}')
-    return True
+    return True, stderr_line
 
 
 # Cosmetic stderr lines from upstream tools that Arkane shells out to.
@@ -715,7 +767,7 @@ def _classify_arkane_stderr(std_err: list[str] | None) -> list[str]:
     """Return the subset of ``std_err`` lines that aren't known cosmetic noise.
 
     Used by :func:`run_arkane` for advisory logging only — the boolean
-    success signal is whether Arkane produced ``output.py``, not whether
+    success signal is whether Arkane produced a non-empty ``output.py``, not whether
     this list is empty.
     """
     if not std_err:
@@ -740,13 +792,29 @@ def _summarize_arkane_stderr(real_errors: list[str]) -> str:
     """
     if not real_errors:
         return ''
-    # Prefer the Python exception line, e.g. "ValueError: ...". Skip the conda wrapper's own
-    # "ERROR conda.cli..." line, which only reports that the child process exited non-zero.
-    exception_lines = [ln for ln in real_errors
-                       if re.match(r'^[A-Za-z_][A-Za-z0-9_.]*(Error|Exception):', ln)]
-    salient = exception_lines[-1] if exception_lines else real_errors[-1]
+    salient = _salient_arkane_stderr_line(real_errors)
     extra = len(real_errors) - 1
     return salient + (f' [+{extra} more stderr line(s)]' if extra > 0 else '')
+
+
+def _salient_arkane_stderr_line(real_errors: list[str]) -> str:
+    """
+    Return the salient line of classified Arkane stderr.
+
+    This is the last Python exception line (e.g. ``ValueError: ...``), and the last line when there is none.
+    The conda wrapper's own ``ERROR conda.cli...`` line does not count as an exception line.
+
+    Args:
+        real_errors (list[str]): The stderr lines that are not known cosmetic noise.
+
+    Returns:
+        str: The salient line, empty when ``real_errors`` is empty.
+    """
+    if not real_errors:
+        return ''
+    exception_lines = [ln for ln in real_errors
+                       if re.match(r'^[A-Za-z_][A-Za-z0-9_.]*(Error|Exception):', ln)]
+    return exception_lines[-1] if exception_lines else real_errors[-1]
 
 
 def clean_output_directory(species_path: str,  # todo
@@ -831,6 +899,32 @@ def create_statmech_dir(calcs_directory: str,
     if not os.path.isdir(statmech_dir):
         os.makedirs(statmech_dir, exist_ok=True)
     return statmech_dir
+
+
+def get_geometry_log_path(freq_path: str, geo_path: str | None) -> str:
+    """
+    Get the log an Arkane species file reads the species geometry from.
+
+    This is ``geo_path`` when both logs are xTB outputs, the frequency log carries no geometry block
+    (an ``xtb --hess`` output), a geometry parses from ``geo_path`` and no frequencies parse from it.
+    In every other case it is the frequency log.
+
+    Args:
+        freq_path (str): The path to the log Arkane reads the frequencies from.
+        geo_path (str | None): The path to the geometry optimization log.
+
+    Returns:
+        str: The path to the log Arkane reads the geometry from.
+    """
+    if not all(path and os.path.isfile(path) and determine_ess(log_file_path=path, raise_error=False) == 'xtb'
+               for path in (freq_path, geo_path)):
+        return freq_path
+    if ess_factory(log_file_path=freq_path, ess_adapter='xtb').parse_geometry() is not None:
+        return freq_path
+    geo_log = ess_factory(log_file_path=geo_path, ess_adapter='xtb')
+    if geo_log.parse_geometry() is None or geo_log.parse_frequencies() is not None:
+        return freq_path
+    return geo_path
 
 
 def _extract_section(file_path: str, section_start: str, section_end: str | None = None) -> str | None:
@@ -1339,8 +1433,23 @@ def get_standard_state_pressure(content: dict) -> float | None:
     return None
 
 
-def parse_species_thermo(species, output_content: str) -> None:
-    """Parse thermodynamic data for a single species."""
+def parse_species_thermo(species, output_content: str) -> bool:
+    """
+    Parse thermodynamic data for a single species.
+
+    The thermo is read only from the species' own ``thermo(...)`` block, so a block of another species is
+    never assigned to it. A ``ThermoData`` found there replaces the species' ``thermo`` with a new ``ThermoData``
+    holding only the values read from it (see :func:`parse_thermo_block`). A ``ThermoData`` that
+    :func:`parse_thermo_data_block` refuses leaves the species' ``thermo`` unchanged.
+
+    Args:
+        species (ARCSpecies): The species to assign E0, statmech properties and thermo to.
+        output_content (str): The contents of Arkane's ``output.py``.
+
+    Returns:
+        bool: Whether the species' ``thermo(...)`` block holds a readable ``ThermoData`` that was assigned to the
+              species.
+    """
     # Parse E0
     e0 = parse_e0(species.label, output_content)
     if e0 is not None:
@@ -1348,14 +1457,15 @@ def parse_species_thermo(species, output_content: str) -> None:
     # Parse statmech properties from the conformer block
     _parse_conformer_statmech(species, output_content)
     # Parse thermo data
-    thermo_match = re.search(
-        rf"thermo\(\s*label\s*=\s*['\"]{re.escape(species.label)}['\"].*?thermo\s*=\s*ThermoData\((.*?)\)\s*\)",
-        output_content,
-        re.DOTALL
-    )
-    if thermo_match:
-        thermo_block = thermo_match.group(1)
-        species.thermo.update(parse_thermo_block(thermo_block))
+    label_match = re.search(rf"thermo\(\s*label\s*=\s*['\"]{re.escape(species.label)}['\"]", output_content)
+    thermo_call = _extract_parenthesized(output_content, label_match.start()) if label_match else None
+    data_match = re.search(r"thermo\s*=\s*ThermoData\(", thermo_call) if thermo_call else None
+    data_call = _extract_parenthesized(thermo_call, data_match.start()) if data_match else None
+    fields = parse_thermo_block(data_call[data_call.index('(') + 1:-1]) if data_call is not None else None
+    if fields is None:
+        return False
+    species.thermo = ThermoData(**fields)
+    return True
 
 
 def parse_reaction_kinetics(reaction, output_content: str) -> None:
@@ -1382,22 +1492,12 @@ def parse_reaction_kinetics(reaction, output_content: str) -> None:
     if arr_start == -1:
         logger.warning(f"'Arrhenius(' not found after label for reaction: {reaction.label}")
         return
-    idx = arr_start + len("Arrhenius(")
-    depth = 1
-
-    while idx < len(output_content) and depth > 0:
-        c = output_content[idx]
-        if c == "(":
-            depth += 1
-        elif c == ")":
-            depth -= 1
-        idx += 1
-
-    if depth != 0:
+    arr_call = _extract_parenthesized(output_content, arr_start)
+    if arr_call is None:
         logger.warning(f"Unbalanced parentheses in Arrhenius block for {reaction.label}")
         return
 
-    arr_block = output_content[arr_start + len("Arrhenius(") : idx - 1]  # Extract the interior of Arrhenius( … )
+    arr_block = arr_call[len("Arrhenius("):-1]
 
     kinetics = dict()
     def find_tuple(key):
@@ -1503,17 +1603,36 @@ def _extract_conformer_block(label: str, content: str) -> str | None:
     m_start = re.search(start_pattern, content, re.DOTALL)
     if not m_start:
         return None
-    idx = m_start.start() + len('conformer(')
-    depth = 1
-    while idx < len(content) and depth > 0:
+    return _extract_parenthesized(content, m_start.start())
+
+
+def _extract_parenthesized(content: str, start: int) -> str | None:
+    """
+    Return the text of ``content`` from ``start`` through the parenthesis that closes the first ``(`` at or after
+    ``start``.
+
+    Parentheses are matched by depth counting, so the returned text holds every nested parenthesis of the call,
+    e.g. the whole ``thermo(...)`` block when ``start`` is the index of its ``thermo(``.
+
+    Args:
+        content (str): The text to read, e.g. the contents of Arkane's ``output.py``.
+        start (int): The index in ``content`` the returned text starts at.
+
+    Returns:
+        str | None: The text, or ``None`` when no ``(`` follows ``start`` or it is never closed.
+    """
+    open_idx = content.find('(', start)
+    if open_idx == -1:
+        return None
+    depth = 0
+    for idx in range(open_idx, len(content)):
         if content[idx] == '(':
             depth += 1
         elif content[idx] == ')':
             depth -= 1
-        idx += 1
-    if depth != 0:
-        return None
-    return content[m_start.start():idx]
+            if depth == 0:
+                return content[start:idx + 1]
+    return None
 
 
 # A harmonic oscillator's partition function, 1/(1 - exp(-h*nu/kT)), diverges as nu -> 0.
@@ -1566,60 +1685,112 @@ def parse_e0(label: str, content: str) -> float | None:
     return float(value_match.group(1)) if value_match else None
 
 
-def parse_thermo_block(block: str) -> dict:
-    """Parse thermo data block into dictionary, including full ThermoData."""
-    thermo_data = {}
-
-    # Parse H298 and S298
-    h298_match = re.search(r"H298\s*=\s*\(\s*([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?).*?['\"]kJ/mol['\"]", block,
-                           re.DOTALL)
-    s298_match = re.search(r"S298\s*=\s*\(\s*([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?).*?['\"]J/\(mol\*K\)['\"]", block,
-                           re.DOTALL)
-
-    if h298_match:
-        thermo_data['H298'] = float(h298_match.group(1))
-    if s298_match:
-        thermo_data['S298'] = float(s298_match.group(1))
-
-    # Parse full thermo data
-    thermo_data['thermo_data'] = parse_thermo_data_block(block)
-    return thermo_data
+THERMO_DATA_UNITS = {'Tdata': 'K',
+                     'Cpdata': 'J/(mol*K)',
+                     'H298': 'kJ/mol',
+                     'S298': 'J/(mol*K)',
+                     'Tmin': 'K',
+                     'Tmax': 'K',
+                     'Cp0': 'J/(mol*K)',
+                     'CpInf': 'J/(mol*K)',
+                     }
+THERMO_DATA_LIST_KEYS = ('Tdata', 'Cpdata')
+THERMO_NUMBER_PATTERN = r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?"
 
 
-def parse_thermo_data_block(block: str) -> dict:
+def parse_thermo_block(block: str) -> dict | None:
     """
-    Parse a ThermoData block from Arkane output.
+    Parse the arguments of an Arkane ``ThermoData(...)`` into the keyword arguments of ARC's ``ThermoData``.
+
+    ``H298`` (kJ/mol) and ``S298`` (J/(mol*K)) are floats. ``Tdata``, ``Cpdata``, ``Cp0``, ``CpInf``, ``Tmin``
+    and ``Tmax`` are ``(value, unit)`` tuples in K and J/(mol*K). A quantity missing from ``block`` is left out.
 
     Args:
-        block (str): The ThermoData block content of the species.
+        block (str): The text between the parentheses of a ``ThermoData(...)`` in Arkane's ``output.py``.
 
     Returns:
-        dict: Parsed ThermoData parameters.
+        dict | None: The keyword arguments, or ``None`` when :func:`parse_thermo_data_block` refuses the block.
     """
-    thermo_data = {}
-    patterns = {'Tdata': r"Tdata\s*=\s*\((\[.*?\]),\s*['\"]([^'\"]+)['\"]\)",
-                'Cpdata': r"Cpdata\s*=\s*\((\[.*?\]),\s*['\"]([^'\"]+)['\"]\)",
-                'H298': r"H298\s*=\s*\(([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?),\s*['\"]([^'\"]+)['\"]\)",
-                'S298': r"S298\s*=\s*\(([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?),\s*['\"]([^'\"]+)['\"]\)",
-                'Tmin': r"Tmin\s*=\s*\(([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?),\s*['\"]([^'\"]+)['\"]\)",
-                'Tmax': r"Tmax\s*=\s*\(([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?),\s*['\"]([^'\"]+)['\"]\)",
-                'Cp0': r"Cp0\s*=\s*\(([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?),\s*['\"]([^'\"]+)['\"]\)",
-                'CpInf': r"CpInf\s*=\s*\(([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?),\s*['\"]([^'\"]+)['\"]\)"}
-    for key, pattern in patterns.items():
-        match = re.search(pattern, block, re.DOTALL)
-        if match:
-            value_str, unit = match.groups()
-            if key in ['Tdata', 'Cpdata']:  # Handle list values
-                try:
-                    value = eval(value_str, {'__builtins__': None}, {})
-                except (ValueError, SyntaxError, TypeError, NameError):
-                    value = value_str
-            else:  # Handle scalar values
-                try:
-                    value = float(value_str)
-                except (ValueError, TypeError):
-                    value = value_str
-            thermo_data[key] = value
+    thermo_data = parse_thermo_data_block(block)
+    if thermo_data is None:
+        return None
+    fields = {key: thermo_data[key] for key in ('H298', 'S298') if key in thermo_data}
+    for key in ('Tdata', 'Cpdata', 'Cp0', 'CpInf', 'Tmin', 'Tmax'):
+        if key in thermo_data:
+            fields[key] = (thermo_data[key], THERMO_DATA_UNITS[key])
+    return fields
+
+
+def thermo_data_unit_factor(key: str, unit: str) -> float | None:
+    """
+    Get the factor that converts a ``ThermoData`` quantity from the unit Arkane wrote to its unit in
+    ``THERMO_DATA_UNITS``.
+
+    ``H298`` is read in any energy unit of ``EA_UNIT_CONVERSION`` (J/mol, kJ/mol, cal/mol, kcal/mol).
+    ``S298``, ``Cpdata``, ``Cp0`` and ``CpInf`` are read in the same energy units per kelvin, written as
+    ``'<energy>/(mol*K)'``, e.g. ``'cal/(mol*K)'``. ``Tdata``, ``Tmin`` and ``Tmax`` are read in K only.
+
+    Args:
+        key (str): The ``ThermoData`` quantity, a key of ``THERMO_DATA_UNITS``.
+        unit (str): The unit Arkane wrote the quantity in.
+
+    Returns:
+        float | None: The factor, or ``None`` when ``unit`` is not a unit ``key`` is read in.
+    """
+    target = THERMO_DATA_UNITS[key]
+    if target == 'K':
+        return 1.0 if unit == 'K' else None
+    per_kelvin = '/(mol*K)'
+    if target == 'kJ/mol':
+        energy_unit = unit
+    elif unit.endswith(per_kelvin):
+        energy_unit = unit[:-len(per_kelvin)] + '/mol'
+    else:
+        return None
+    factor = EA_UNIT_CONVERSION.get(energy_unit)
+    if factor is None:
+        return None
+    return factor / EA_UNIT_CONVERSION[target] if target == 'kJ/mol' else factor
+
+
+def parse_thermo_data_block(block: str) -> dict | None:
+    """
+    Parse the quantities of an Arkane ``ThermoData(...)`` and convert each to its unit in ``THERMO_DATA_UNITS``.
+
+    Each quantity is read only from its own ``<key> = (<value>, '<unit>'...)`` tuple, and is converted from the
+    unit written in that tuple (see :func:`thermo_data_unit_factor`). An uncertainty that follows the unit is
+    ignored. ``Tdata`` and ``Cpdata`` are lists of floats, the other quantities floats. A quantity missing from
+    ``block`` is left out. The whole block is refused, with an error logged, when a quantity is written in a unit
+    it is not read in or a list holds a value that is not a number.
+
+    Args:
+        block (str): The text between the parentheses of a ``ThermoData(...)`` in Arkane's ``output.py``.
+
+    Returns:
+        dict | None: Keys are the quantities found, values are their converted values. ``None`` when the block is
+                     refused.
+    """
+    thermo_data = dict()
+    for key in THERMO_DATA_UNITS:
+        value_pattern = r"\[([^\]]*)\]" if key in THERMO_DATA_LIST_KEYS else f"({THERMO_NUMBER_PATTERN})"
+        match = re.search(rf"\b{key}\s*=\s*\(\s*{value_pattern}\s*,\s*['\"]([^'\"]+)['\"]", block)
+        if match is None:
+            continue
+        value_str, unit = match.groups()
+        factor = thermo_data_unit_factor(key, unit)
+        if factor is None:
+            logger.error(f"Refusing an Arkane ThermoData block: its {key} is given in '{unit}', which ARC does not "
+                         f"convert to {THERMO_DATA_UNITS[key]}.")
+            return None
+        if key not in THERMO_DATA_LIST_KEYS:
+            thermo_data[key] = float(value_str) * factor
+            continue
+        tokens = [token.strip() for token in value_str.split(',') if token.strip()]
+        if not all(is_str_float(token) for token in tokens):
+            logger.error(f"Refusing an Arkane ThermoData block: its {key} list [{value_str}] holds a value that "
+                         f"is not a number.")
+            return None
+        thermo_data[key] = [float(token) * factor for token in tokens]
     return thermo_data
 
 
