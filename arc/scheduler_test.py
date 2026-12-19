@@ -7216,6 +7216,12 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         mock_run_job.assert_not_called()
         self.assertEqual(self.sched1.output[label]['errors'], errors)
 
+    def test_lacks_active_space_with_no_level(self):
+        """With no level there is no multireference sp, so a species with no active space does not lack one."""
+        label = 'methylamine'
+        self.assertIsNone(self.sched1.species_dict[label].active)
+        self.assertFalse(self.sched1.lacks_active_space(label, None))
+
     @patch('arc.scheduler.Scheduler.run_job')
     def test_flush_pending_pipe_conf_sp_keeps_the_no_active_space_gate(self, mock_run_job):
         """Pipe mode does not plan an MRCI conformer sp with no active space; one with an active space is still piped."""

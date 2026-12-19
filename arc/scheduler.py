@@ -2240,17 +2240,19 @@ class Scheduler(object):
                     and 'paths' in self.output[label] and 'geo' in self.output[label]['paths']
                     and self.output[label]['paths']['geo'])
 
-    def lacks_active_space(self, label: str, level: Level) -> bool:
+    def lacks_active_space(self, label: str, level: Level | None) -> bool:
         """
         Check whether a multireference (MRCI or RS2) sp of a species cannot run since no active space is known.
 
         Args:
             label (str): The species label.
-            level (Level): The sp level of theory.
+            level (Level, optional): The sp level of theory. ``None`` means no sp level is set.
 
         Returns:
             bool: ``True`` if the level is MRCI or RS2 and the species has no active space.
         """
+        if level is None:
+            return False
         return ('mrci' in level.method or 'rs2' in level.method) and self.species_dict[label].active is None
 
     def get_conformer_sp_level(self, label: str) -> Level:
