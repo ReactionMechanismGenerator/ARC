@@ -7246,6 +7246,48 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         self.assertFalse(self.sched1._pending_pipe_conf_sp)
 
     @patch('arc.scheduler.Scheduler.run_job')
+    def test_run_sp_job_conformer_gate_follows_adaptive_level(self, mock_run_job):
+        """A conformer sp that adaptive levels run at DFT needs no active space, even if conformer_sp_level is MRCI."""
+        label = 'methylamine'
+        species = self.sched1.species_dict[label]
+        mrci_level = Level(method='mp2_casscf_mrci', basis='aug-cc-pvtz', software='orca')
+        self.sched1.job_types['conf_sp'] = True
+        self.sched1.conformer_sp_level = mrci_level
+        self.sched1.adaptive_levels = {(1, 'inf'): {('conf_sp',): Level(repr='b3lyp/6-31g(d)')}}
+        species.conformers = [species.get_xyz(generate=False)]
+        species.conformer_energies = [-250000.0]
+        self.assertIsNone(species.active)
+
+        with self.assertNoLogs('arc', level='ERROR'):
+            self.sched1.run_sp_job(label=label, level=mrci_level, conformer=0)
+        mock_run_job.assert_called_once()
+        self.assertEqual(mock_run_job.call_args.kwargs['job_type'], 'conf_sp')
+        self.assertNotIn('active space', self.sched1.output[label]['errors'])
+        self.assertEqual(species.conformer_energies, [-250000.0])
+
+    @patch('arc.scheduler.Scheduler.run_job')
+    def test_flush_pending_pipe_conf_sp_gate_follows_adaptive_level(self, mock_run_job):
+        """Pipe mode plans a conformer sp that adaptive levels run at DFT, even if conformer_sp_level is MRCI."""
+        label = 'methylamine'
+        species = self.sched1.species_dict[label]
+        self.sched1.job_types['conf_sp'] = True
+        self.sched1.conformer_sp_level = Level(method='mp2_casscf_mrci', basis='aug-cc-pvtz', software='orca')
+        self.sched1.adaptive_levels = {(1, 'inf'): {('conf_sp',): Level(repr='b3lyp/6-31g(d)')}}
+        species.conformers = [species.get_xyz(generate=True)] * 2
+        species.conformer_energies = [-250000.0, -250001.0]
+        self.assertIsNone(species.active)
+        self.sched1._pending_pipe_conf_sp = {label: {0, 1}}
+        try_pipe = MagicMock(side_effect=lambda label, indices: set(indices))
+
+        with patch.object(self.sched1.pipe_planner, 'try_pipe_conf_sp', try_pipe), \
+                self.assertNoLogs('arc', level='ERROR'):
+            self.sched1._flush_pending_pipe_conf_sp()
+        try_pipe.assert_called_once_with(label, [0, 1])
+        mock_run_job.assert_not_called()
+        self.assertNotIn('active space', self.sched1.output[label]['errors'])
+        self.assertEqual(species.conformer_energies, [-250000.0, -250001.0])
+
+    @patch('arc.scheduler.Scheduler.run_job')
     def test_run_sp_job_mrci_ts_conformer_sp_without_active_space_clears_its_energy(self, mock_run_job):
         """An MRCI conformer sp of a TS with no active space spawns no job and clears that TS guess energy only."""
         label = 'methylamine'
