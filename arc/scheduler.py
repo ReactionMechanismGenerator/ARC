@@ -1016,7 +1016,8 @@ class Scheduler(object):
         self._pending_pipe_conf_sp.clear()
         for label in sorted(pending):
             conformer_indices = pending[label]
-            if self.lacks_active_space(label, self.get_conformer_sp_level(label)):
+            conformer_sp_level = self.get_conformer_sp_level(label)
+            if conformer_sp_level != self.conformer_sp_level or self.lacks_active_space(label, conformer_sp_level):
                 piped = set()
             else:
                 try:
@@ -2346,22 +2347,24 @@ class Scheduler(object):
             self.job_dict[label]['sp'] = dict()
         if self.composite_method:
             raise SchedulerError(f'run_sp_job() was called for {label} which has a composite method level of theory')
-        if 'mrci' in level.method or 'rs2' in level.method:
-            if self.job_dict[label]['sp']:
-                prelim_path = self.output[label]['paths']['sp']
+        sp_level = self.get_job_level(label, level, 'sp')
+        if 'mrci' in sp_level.method or 'rs2' in sp_level.method:
+            prelim_level = 'ccsd/cc-pvdz'
+            if self.job_dict[label]['sp'] or self.get_job_level(label, prelim_level, 'sp') != prelim_level:
+                prelim_path = self.output[label]['paths']['sp'] if self.job_dict[label]['sp'] else ''
                 if self.species_dict[label].active is None and prelim_path:
                     self.species_dict[label].active = parser.parse_active_space(
                         sp_path=prelim_path,
                         species=self.species_dict[label])
-                if self.lacks_active_space(label, level):
-                    self.fail_sp_with_no_active_space(label=label, level=level, prelim_path=prelim_path)
+                if self.lacks_active_space(label, sp_level):
+                    self.fail_sp_with_no_active_space(label=label, level=sp_level, prelim_path=prelim_path)
                     self.output[label]['paths']['sp'] = ''
                     return
             else:
                 logger.info(f'Running a CCSD/cc-pVDZ job for {label} before the multireference job')
                 self.run_job(label=label,
                              xyz=self.species_dict[label].get_xyz(generate=False),
-                             level_of_theory='ccsd/cc-pvdz',
+                             level_of_theory=prelim_level,
                              job_type='sp')
                 return
         if self.species_dict[label].is_monoatomic() and 'dlpno' in level.method \
@@ -4796,7 +4799,8 @@ class Scheduler(object):
             label (str): The species label.
             job (JobAdapter): The single point job object.
         """
-        if ('mrci' in self.sp_level.method or 'rs2' in self.sp_level.method) and job.level is not None \
+        sp_level = self.get_job_level(label, self.sp_level, 'sp')
+        if ('mrci' in sp_level.method or 'rs2' in sp_level.method) and job.level is not None \
                 and 'mrci' not in job.level.method and 'rs2' not in job.level.method:
             self.output[label]['paths']['sp'] = job.local_path_to_output_file
             self.run_sp_job(label)
