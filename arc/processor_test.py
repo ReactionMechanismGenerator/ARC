@@ -9,6 +9,7 @@ import os
 import shutil
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import arc.processor as processor
 from arc.checks.common import TS_IRC_FAILED_MARKER
@@ -135,6 +136,30 @@ class TestProcessor(unittest.TestCase):
                                           reactions=[rxn], output_dict=output_dict, compute_thermo=False,
                                           compare_to_rmg=False)
         self.assertTrue(any('Could not remove the stale kinetics library' in line for line in logs.output))
+
+    def test_process_arc_project_passes_keep_failed_irc_rates_to_the_kinetics_library(self):
+        """The keep_failed_irc_rates choice reaches save_kinetics_lib, and defaults to False"""
+        ch3, h2 = ARCSpecies(label='CH3', smiles='[CH3]'), ARCSpecies(label='H2', smiles='[H][H]')
+        rxn = ARCReaction(r_species=[self.ch4, self.h], p_species=[ch3, h2])
+        rxn.ts_label = 'TS0'
+        output_dict = {label: {'convergence': True} for label in ['CH4', 'H', 'CH3', 'H2', 'TS0']}
+
+        def compute_rate():
+            rxn.kinetics = {'A': (5.0, 's^-1'), 'n': 1.0, 'Ea': (20.0, 'kJ/mol')}
+
+        for kwargs, expected in [({}, False), ({'keep_failed_irc_rates': True}, True)]:
+            project_directory = tempfile.mkdtemp(prefix='arc_test_keep_failed_irc_')
+            self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+            with patch('arc.processor.statmech_factory') as factory, \
+                    patch('arc.processor.plotter.save_kinetics_lib') as save_kinetics_lib:
+                factory.return_value.compute_high_p_rate_coefficient.side_effect = compute_rate
+                processor.process_arc_project(thermo_adapter='arkane', kinetics_adapter='arkane', project='keep',
+                                              project_directory=project_directory,
+                                              species_dict={spc.label: spc for spc in [self.ch4, self.h, ch3, h2]},
+                                              reactions=[rxn], output_dict=output_dict, compute_thermo=False,
+                                              compare_to_rmg=False, **kwargs)
+            save_kinetics_lib.assert_called_once()
+            self.assertIs(save_kinetics_lib.call_args.kwargs['keep_failed_irc_rates'], expected)
 
 if __name__ == '__main__':
     unittest.main(testRunner=unittest.TextTestRunner(verbosity=2))

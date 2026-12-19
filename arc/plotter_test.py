@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import patch
 
 import arc.plotter as plotter
+from arc.checks.common import TS_IRC_FAILED_MARKER
 from arc.common import ARC_TESTING_PATH, read_yaml_file, safe_copy_file
 from arc.reaction import ARCReaction
 from arc.species.converter import str_to_xyz
@@ -181,6 +182,109 @@ class TestSaveKineticsLibRotorNote(unittest.TestCase):
         content = self.save_and_read(rotors_dict={0: {'pivots': [1, 2], 'success': True}},
                                      long_thermo_description='\nNo rotors considered for this TS.')
         self.assertNotIn('No rotors considered for this TS.', content)
+
+
+class TestSaveKineticsLibFailedIRC(unittest.TestCase):
+    """A rate whose TS failed its IRC check stays out of the kinetics library unless the user keeps it."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix='test_kinetics_lib_irc_')
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+
+    @staticmethod
+    def make_rxn(r_label, r_smiles, p_label, p_smiles, ts_label, irc):
+        """
+        Make a reaction with kinetics whose TS has ``ts_checks['IRC']`` set to ``irc``.
+
+        Args:
+            r_label (str): The reactant label.
+            r_smiles (str): The reactant SMILES.
+            p_label (str): The product label.
+            p_smiles (str): The product SMILES.
+            ts_label (str): The TS label.
+            irc (bool | None): The IRC check result of the TS.
+
+        Returns:
+            ARCReaction: The reaction.
+        """
+        rxn = ARCReaction(r_species=[ARCSpecies(label=r_label, smiles=r_smiles)],
+                          p_species=[ARCSpecies(label=p_label, smiles=p_smiles)])
+        rxn.ts_species = ARCSpecies(label=ts_label, is_ts=True, xyz=str_to_xyz("""C 0.0 0.0 0.0
+                                                                                   H 0.0 0.0 1.09"""))
+        rxn.ts_species.final_xyz = rxn.ts_species.get_xyz()
+        rxn.ts_species.ts_checks['IRC'] = irc
+        rxn.kinetics = {'A': (5.0, 's^-1'), 'n': 1.0, 'Ea': (20.0, 'kJ/mol')}
+        return rxn
+
+    def passing_rxn(self):
+        """
+        Returns:
+            ARCReaction: A reaction whose TS passed its IRC check.
+        """
+        return self.make_rxn('nitroethane', 'CC[N+](=O)[O-]', 'ethyl_nitrite', 'CCON=O', 'TS0', True)
+
+    def failed_rxn(self):
+        """
+        Returns:
+            ARCReaction: A reaction whose TS failed its IRC check.
+        """
+        return self.make_rxn('propanal', 'CCC=O', 'propenol', 'CC=CO', 'TS1', False)
+
+    def save_and_read(self, rxn_list, sub_dir, **kwargs):
+        """
+        Save ``rxn_list`` as a kinetics library in ``sub_dir`` and read it back.
+
+        Args:
+            rxn_list (list): The reactions to save.
+            sub_dir (str): The directory under the test's temporary directory to save in.
+            **kwargs: Passed on to ``save_kinetics_lib``.
+
+        Returns:
+            list[str]: The reactions.py and dictionary.txt texts.
+        """
+        path = os.path.join(self.tmpdir, sub_dir)
+        plotter.save_kinetics_lib(rxn_list=rxn_list, path=path, name='test', lib_long_desc='', **kwargs)
+        texts = list()
+        for file_name in ('reactions.py', 'dictionary.txt'):
+            with open(os.path.join(path, 'kinetics', file_name), 'r') as f:
+                texts.append(f.read())
+        return texts
+
+    def test_failed_irc_rate_is_left_out_by_default(self):
+        """The failed-IRC rate is not written, and the passing rate next to it is written as before."""
+        failed = self.failed_rxn()
+        with self.assertLogs('arc', level='ERROR') as logs:
+            reactions, dictionary = self.save_and_read([self.passing_rxn(), failed], 'mixed')
+        self.assertNotIn(failed.label, reactions)
+        self.assertNotIn(TS_IRC_FAILED_MARKER, reactions)
+        self.assertNotIn('propanal', dictionary)
+        self.assertNotIn('propenol', dictionary)
+        self.assertIn('label = "nitroethane <=> ethyl_nitrite"', reactions)
+        passing_only = self.save_and_read([self.passing_rxn()], 'passing_only')
+        self.assertEqual([reactions, dictionary], passing_only)
+        messages = [line for line in logs.output if failed.label in line]
+        self.assertEqual(len(messages), 1)
+        self.assertIn('left out', messages[0])
+        self.assertIn('keep_failed_irc_rates', messages[0])
+
+    def test_failed_irc_rate_is_kept_with_its_marker_when_opted_in(self):
+        """With keep_failed_irc_rates, the failed-IRC rate is written and carries the marker."""
+        failed = self.failed_rxn()
+        with self.assertLogs('arc', level='ERROR'):
+            reactions, dictionary = self.save_and_read([self.passing_rxn(), failed], 'kept',
+                                                       keep_failed_irc_rates=True)
+        self.assertIn(f'label = "{failed.label}"', reactions)
+        self.assertIn(f'comment="{TS_IRC_FAILED_MARKER}', reactions)
+        self.assertEqual(reactions.count(TS_IRC_FAILED_MARKER), 2)
+        self.assertIn('propanal', dictionary)
+
+    def test_unconfirmed_irc_rate_is_written(self):
+        """A TS whose IRC was not run or not confirmed (None) is written, without the marker."""
+        unconfirmed = self.make_rxn('propanal', 'CCC=O', 'propenol', 'CC=CO', 'TS1', None)
+        reactions, dictionary = self.save_and_read([unconfirmed], 'unconfirmed')
+        self.assertIn(f'label = "{unconfirmed.label}"', reactions)
+        self.assertNotIn(TS_IRC_FAILED_MARKER, reactions)
+        self.assertIn('propanal', dictionary)
 
 
 class TestPlotter(unittest.TestCase):
