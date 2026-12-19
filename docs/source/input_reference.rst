@@ -76,6 +76,9 @@ Job selection and resources:
 * ``trsh_rotors`` - troubleshoot failed rotor scans. Default: ``true``.
 * ``skip_nmd`` - skip normal-mode-displacement checks.
 * ``report_e_elect`` - report electronic energy.
+* ``keep_failed_irc_rates`` - write a rate whose TS failed its IRC check to the RMG kinetics library,
+  marked as invalid. Default: ``false``: such a rate is left out of the library and stays in
+  ``output.yml``.
 
 Software and statmech:
 

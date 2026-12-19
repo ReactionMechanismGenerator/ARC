@@ -923,9 +923,11 @@ def save_kinetics_lib(rxn_list: list,
                       lib_long_desc: str,
                       T_min: float = 300,
                       T_max: float = 3000,
+                      keep_failed_irc_rates: bool = False,
                       ) -> None:
     """
     Save a valid RMG kinetics library of all reactions in `rxn_list` in the supplied `path`.
+    A reaction whose TS failed its IRC check is left out unless ``keep_failed_irc_rates`` is ``True``.
 
     Args:
         rxn_list (list): Entries are ARCReaction objects to be saved in the library.
@@ -934,6 +936,8 @@ def save_kinetics_lib(rxn_list: list,
         lib_long_desc (str): A multiline string with level of theory description.
         T_min (float, optional): The minimum temperature for the kinetics fit.
         T_max (float, optional): The maximum temperature for the kinetics fit.
+        keep_failed_irc_rates (bool, optional): Whether to write a rate whose TS failed its IRC check,
+                                                marked as invalid. Default: ``False``, leave it out.
     """
     reactions_txt = f"""
 #!/usr/bin/env python
@@ -947,14 +951,20 @@ longDesc = \"\"\"\n{lib_long_desc}\n\"\"\"\n
     if not len(rxn_list) or not any(rxn.kinetics for rxn in rxn_list):
         logger.warning('No reactions to save in the kinetics library.')
     for i, rxn in enumerate(rxn_list):
-        if rxn.kinetics is not None:
-            for spc in rxn.r_species + rxn.p_species:
-                if spc.label not in species_dict:
-                    species_dict[spc.label] = spc.mol.to_adjacency_list()
-        else:
+        if rxn.kinetics is None:
             logger.warning(f'Reaction {rxn.label} did not contain any kinetic data and was omitted from the '
                            f'kinetics library.')
             continue
+        ts_validation = get_ts_validation_comment(rxn.ts_species)
+        if ts_validation is not None and not keep_failed_irc_rates:
+            logger.error(f'The rate coefficient of reaction {rxn.label} was left out of the kinetics library '
+                         f'because its TS failed the IRC check. {ts_validation} It is still reported in '
+                         f'output.yml. To write it to the library anyway, marked as invalid, set '
+                         f'keep_failed_irc_rates to True in the ARC input.')
+            continue
+        for spc in rxn.r_species + rxn.p_species:
+            if spc.label not in species_dict:
+                species_dict[spc.label] = spc.mol.to_adjacency_list()
         rxn.ts_species.make_ts_report()
         # Decide this from the rotor data, not from whether the word "rotors" happens to occur in a
         # free-text description. That substring test reported "No rotors considered for this TS"
@@ -973,7 +983,6 @@ longDesc = \"\"\"\n{lib_long_desc}\n\"\"\"\n
                     f'TS optical isomers: {rxn.ts_species.optical_isomers}\n\n' \
                     f'Optimized TS geometry:\n{xyz_to_str(rxn.ts_species.final_xyz)}\n\n' \
                     f'{rxn.ts_species.long_thermo_description}'
-        ts_validation = get_ts_validation_comment(rxn.ts_species)
         arrhenius_comment = ''
         if ts_validation is not None:
             long_desc = f'{ts_validation}\n\n{long_desc}'

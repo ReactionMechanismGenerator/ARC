@@ -76,6 +76,7 @@ def process_arc_project(thermo_adapter: str,
                         lib_long_desc: str = '',
                         compare_to_rmg: bool = True,
                         skip_nmd: bool = False,
+                        keep_failed_irc_rates: bool = False,
                         ) -> None:
     """
     Process an ARC project, generate thermo and rate coefficients using statistical mechanics (statmech).
@@ -104,6 +105,8 @@ def process_arc_project(thermo_adapter: str,
         compare_to_rmg (bool, optional): If ``True``, ARC's calculations will be compared against estimations
                                          from RMG's database.
         skip_nmd (bool, optional): Whether to skip the normal mode displacement check analysis. Defaults to ``False``.
+        keep_failed_irc_rates (bool, optional): Whether to write a rate whose TS failed its IRC check to the
+                                                kinetics library, marked as invalid. Defaults to ``False``.
     """
     T_min = T_min or (300, 'K')
     T_max = T_max or (3000, 'K')
@@ -175,6 +178,7 @@ def process_arc_project(thermo_adapter: str,
                                       lib_long_desc=lib_long_desc,
                                       T_min=T_min[0],
                                       T_max=T_max[0],
+                                      keep_failed_irc_rates=keep_failed_irc_rates,
                                       )
         elif os.path.isdir(os.path.join(libraries_path, 'kinetics')):
             # A previous session's library may hold rates this session discarded.
