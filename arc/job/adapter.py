@@ -486,15 +486,15 @@ class JobAdapter(ABC):
         Refuse a solvation model this adapter cannot apply, before any input file is written.
 
         Every adapter declares ``solvation_support``, see :class:`SolvationSupport`. An adapter that
-        declares nothing refuses any solvated level. A level with a ``solvation_scheme_level`` is the
-        first sp of a solvation scheme and is not checked; the scheme's correction levels carry no
+        declares nothing refuses any solvated level. An sp job at a level with a ``solvation_scheme_level``
+        is the first sp of a solvation scheme and is not checked; the scheme's correction levels carry no
         ``solvation_scheme_level`` and are.
 
         Raises:
             InputError: If the level has a solvation model the adapter cannot apply.
         """
         method = getattr(getattr(self, 'level', None), 'solvation_method', None)
-        if method is None or self.level.solvation_scheme_level is not None:
+        if method is None or (getattr(self, 'job_type', None) == 'sp' and self.level.solvation_scheme_level is not None):
             return
         support = self.solvation_support
         if support in (SolvationSupport.pass_through, SolvationSupport.exempt):

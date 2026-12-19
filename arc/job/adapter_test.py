@@ -480,6 +480,21 @@ class TestSolvationSupport(unittest.TestCase):
         self.assertEqual(self._molpro_sp_input(name='first', level=sp_level),
                          self._molpro_sp_input(name='gas', level=gas_level))
 
+    def test_only_an_sp_job_at_a_scheme_level_skips_the_check(self):
+        """A non-sp job at a level that carries a solvation scheme is still refused."""
+        level = Level(method='ccsd(t)-f12', basis='cc-pvtz-f12', solvation_method='smd', solvent='water',
+                      solvation_scheme_level=Level(method='wb97xd', basis='def2-tzvp'))
+        with self.assertRaises(InputError) as raised:
+            MolproAdapter(execution_type='queue',
+                          job_type='opt',
+                          level=level,
+                          project='test_scheme',
+                          project_directory=os.path.join(self.scratch_dir, 'scheme_opt'),
+                          species=[ARCSpecies(label='OH', smiles='[OH]')],
+                          testing=True,
+                          )
+        self.assertIn('MolproAdapter', str(raised.exception))
+
     def test_the_solvated_correction_sp_of_a_scheme_is_still_checked(self):
         """The solvated correction level, built as Scheduler.post_sp_actions() builds it, is refused by Molpro."""
         sp_level = Level(method='ccsd(t)-f12', basis='cc-pvtz-f12', solvation_method='smd', solvent='water',
