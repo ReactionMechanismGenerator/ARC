@@ -1016,7 +1016,7 @@ class Scheduler(object):
         self._pending_pipe_conf_sp.clear()
         for label in sorted(pending):
             conformer_indices = pending[label]
-            if self.lacks_active_space(label, self.conformer_sp_level):
+            if self.lacks_active_space(label, self.get_conformer_sp_level(label)):
                 piped = set()
             else:
                 try:
@@ -2252,6 +2252,18 @@ class Scheduler(object):
         """
         return ('mrci' in level.method or 'rs2' in level.method) and self.species_dict[label].active is None
 
+    def get_conformer_sp_level(self, label: str) -> Level:
+        """
+        Get the level of theory the conformer sp jobs of a species run at, including adaptive levels.
+
+        Args:
+            label (str): The species label.
+
+        Returns:
+            Level: The conformer sp level of theory.
+        """
+        return self.get_job_level(label, self.conformer_sp_level, 'conf_sp')
+
     def fail_sp_with_no_active_space(self,
                                      label: str,
                                      level: Level,
@@ -2289,8 +2301,9 @@ class Scheduler(object):
         """
         level = level or self.sp_level
         if self.job_types['conf_sp'] and conformer is not None and self.conformer_sp_level != self.conformer_opt_level:
-            if self.lacks_active_space(label, self.conformer_sp_level):
-                self.fail_sp_with_no_active_space(label=label, level=self.conformer_sp_level)
+            conformer_sp_level = self.get_conformer_sp_level(label)
+            if self.lacks_active_space(label, conformer_sp_level):
+                self.fail_sp_with_no_active_space(label=label, level=conformer_sp_level)
                 if self.species_dict[label].is_ts:
                     for tsg in self.species_dict[label].ts_guesses:
                         if tsg.conformer_index == conformer:
