@@ -1141,6 +1141,25 @@ class TestTrsh(unittest.TestCase):
         self.assertEqual(actions, dict())
         self.assertIn('dihedral', reason)
 
+    def test_scan_quality_check_preserved_bond_drift(self):
+        """A scan that stretches the preserved bond by 4% per frame is invalid once it is 10% from the original"""
+        trajectory = [self._hooh_xyz(oo=1.45 * 1.04 ** i) for i in range(5)]
+        invalidate, reason, message, actions = self._run_preserved_scan_check(trajectory)
+        self.assertTrue(invalidate)
+        self.assertEqual(actions, dict())
+        self.assertIn('bond', reason)
+        self.assertIn('[[1, 2]]', message)
+        self.assertIn('In trajectory 3,', message)
+
+    def test_scan_quality_check_preserved_dihedral_drift(self):
+        """A scan that turns the preserved dihedral by 11 degrees per frame is invalid once it is 30 degrees away"""
+        trajectory = [self._hooh_xyz(phi=115.0 + 11.0 * i) for i in range(5)]
+        invalidate, reason, message, actions = self._run_preserved_scan_check(trajectory)
+        self.assertTrue(invalidate)
+        self.assertEqual(actions, dict())
+        self.assertIn('dihedral', reason)
+        self.assertIn('In trajectory 3,', message)
+
     def test_scan_quality_check_preserved_no_trajectory(self):
         """Without a trajectory (a non-TS species) the preserved-parameter check is skipped, not crashed"""
         invalidate, reason, _, _ = self._run_preserved_scan_check(None)
