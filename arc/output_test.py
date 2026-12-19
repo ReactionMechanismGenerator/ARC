@@ -2066,6 +2066,24 @@ class TestSpcToDict(unittest.TestCase):
         spc.scf_references = dict()
         return spc
 
+    def test_aec_applied_is_reported_per_species(self):
+        """``aec_applied`` states whether the Arkane run applied atom energy corrections to this species."""
+        output_dict = {'CH4': {'convergence': True, 'paths': {}, 'job_types': {'opt': True}}}
+        for flag, expected in ((False, False), (True, True)):
+            spc = self._make_spc_mock()
+            spc.aec_applied = flag
+            result = _spc_to_dict(spc, output_dict, '/abs')
+            self.assertIs(result['aec_applied'], expected)
+
+    def test_aec_applied_is_null_when_no_arkane_run_covered_the_species(self):
+        """An unset or non-boolean flag is reported as null, never as a guess."""
+        output_dict = {'CH4': {'convergence': True, 'paths': {}, 'job_types': {'opt': True}}}
+        spc = self._make_spc_mock()  # a MagicMock attribute, not a bool
+        self.assertIn('aec_applied', _spc_to_dict(spc, output_dict, '/abs'))
+        self.assertIsNone(_spc_to_dict(spc, output_dict, '/abs')['aec_applied'])
+        spc.aec_applied = None
+        self.assertIsNone(_spc_to_dict(spc, output_dict, '/abs')['aec_applied'])
+
     def test_converged_species(self):
         spc = self._make_spc_mock()
         output_dict = {'CH4': {'convergence': True, 'paths': {'freq': '/abs/freq.log', 'sp': '/abs/sp.log'},

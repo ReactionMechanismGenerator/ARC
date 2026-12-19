@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 import arc.plotter as plotter
 from arc.common import ARC_TESTING_PATH, read_yaml_file, safe_copy_file
+from arc.level import Level
 from arc.reaction import ARCReaction
 from arc.species.converter import str_to_xyz
 from arc.species.species import ARCSpecies
@@ -115,6 +116,51 @@ class TestSaveThermoLibDuplicates(unittest.TestCase):
         self.assertEqual(result.returncode, 0,
                          f'RMG could not load the generated thermo library:\n{result.stdout}\n{result.stderr}')
         self.assertIn('LOADED 1', result.stdout)
+
+
+class TestSaveThermoLibAECLabel(unittest.TestCase):
+    """A species whose thermo was computed without atom energy corrections says so in its library entry."""
+
+    def setUp(self):
+        self.tmp_dir = tempfile.mkdtemp(prefix='test_thermo_lib_aec_')
+        self.addCleanup(shutil.rmtree, self.tmp_dir, ignore_errors=True)
+
+    def save_and_read(self, aec_applied=None, name='aec_project'):
+        """Save a one-species library whose species carries ``aec_applied`` and return the library text."""
+        spc = _make_oh_species('OH')
+        if aec_applied is not None:
+            spc.aec_applied = aec_applied
+        plotter.save_thermo_lib([spc], path=self.tmp_dir, name=name, lib_long_desc='test',
+                                sp_level=Level(method='hf', basis='sto-3g'))
+        with open(os.path.join(self.tmp_dir, 'thermo', f'{name}.py'), 'r') as f:
+            return f.read()
+
+    def test_no_aec_species_entry_carries_the_marker(self):
+        """The entry's longDesc names the missing AEC and the sp level."""
+        content = self.save_and_read(aec_applied=False)
+        long_desc = content.split('longDesc = u"""', 1)[1].split('"""', 1)[0]
+        self.assertIn('No atom energy corrections (AEC) were applied', long_desc)
+        self.assertIn('hf/sto-3g', long_desc)
+        self.assertEqual(content.count('No atom energy corrections (AEC) were applied'), 1)
+
+    def test_aec_species_entry_is_unchanged(self):
+        """A species whose AEC was applied gets the very same library text as one never flagged."""
+        flagged = self.save_and_read(aec_applied=True, name='flagged')
+        unflagged = self.save_and_read(aec_applied=None, name='flagged')
+        self.assertNotIn('No atom energy corrections', flagged)
+        self.assertEqual(flagged, unflagged)
+
+    def test_marker_does_not_accumulate_on_repeated_saves(self):
+        """``long_thermo_description`` is persisted; the marker must not be appended to it."""
+        spc = _make_oh_species('OH')
+        spc.aec_applied = False
+        for _ in range(2):
+            plotter.save_thermo_lib([spc], path=self.tmp_dir, name='twice', lib_long_desc='test',
+                                    sp_level=Level(method='hf', basis='sto-3g'))
+        with open(os.path.join(self.tmp_dir, 'thermo', 'twice.py'), 'r') as f:
+            content = f.read()
+        self.assertEqual(content.count('No atom energy corrections (AEC) were applied'), 1)
+        self.assertNotIn('No atom energy corrections', spc.long_thermo_description)
 
 
 class TestSaveKineticsLibRotorNote(unittest.TestCase):
