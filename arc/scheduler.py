@@ -4827,8 +4827,10 @@ class Scheduler(object):
         if self.report_e_elect:
             self.save_e_elect(label)
 
-        # set *at the end* to differentiate between sp jobs when using complex solvation corrections
-        self.output[label]['job_types']['sp'] = True
+        # set *at the end* to differentiate between sp jobs when using complex solvation corrections,
+        # and only while this sp is still in force: a TS switch above clears it for the next guess
+        if self.output[label]['paths']['sp'] == sp_path:
+            self.output[label]['job_types']['sp'] = True
 
     def is_solvation_scheme_sp(self, label: str) -> bool:
         """
