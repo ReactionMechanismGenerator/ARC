@@ -1347,6 +1347,20 @@ class TestFlushPendingPipeSp(unittest.TestCase):
         mock_planner.assert_called_once_with(['spc_B'])
         mock_sp.assert_called_once_with('spc_A')
 
+    def test_flush_keeps_species_with_adaptive_sp_level_out_of_pipe(self):
+        """A species whose adaptive sp level differs from the configured sp level runs as its own sp job."""
+        self.sched.species_dict['H2'] = ARCSpecies(label='H2', smiles='[H][H]')
+        self.sched.output['H2'] = {'paths': {'geo': ''}}
+        self.sched.output['H2O'] = {'paths': {'geo': ''}}
+        self.sched.adaptive_levels = {(0, 0): {('opt', 'freq'): self.sched.opt_level},
+                                      (1, 'inf'): {('sp',): Level(repr='ccsd(t)-f12/cc-pvtz-f12')}}
+        self.sched._pending_pipe_sp = {'H2O', 'H2'}
+        with patch.object(self.sched.pipe_planner, 'try_pipe_species_sp', return_value={'H2'}) as mock_planner, \
+             patch.object(self.sched, 'run_sp_job') as mock_sp:
+            self.sched._flush_pending_pipe_sp()
+        mock_planner.assert_called_once_with(['H2'])
+        mock_sp.assert_called_once_with('H2O')
+
     def test_sp_reuses_opt_output(self):
         """The sp job is skipped only for an identical, non-composite level with a known opt geometry path."""
         self.sched.output['spc_A'] = {'paths': {'geo': '/path/to/spc_A_opt.log'}}
