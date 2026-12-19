@@ -197,8 +197,8 @@ $end"""
         job_9_expected_input_file = 'mol.sdf --opt tight --gfn2 --alpb water --parallel --uhf 1 --chrg 0 > output.out\n'
         self.assertEqual(content_9.split('xtb ')[1], job_9_expected_input_file)
 
-    def test_gbsa_renders_as_before(self):
-        """A gbsa level renders the same command line it rendered before the solvation guard."""
+    def test_gbsa_level_writes_gbsa_flag(self):
+        """A gbsa level writes the --gbsa flag and no --alpb."""
         job = xTBAdapter(execution_type='queue',
                          job_type='opt',
                          project='test_gbsa',
@@ -209,6 +209,23 @@ $end"""
         job.write_input_file()
         with open(os.path.join(job.local_path, input_filenames[job.job_adapter]), 'r') as f:
             content = f.read()
+        self.assertNotIn('--alpb', content)
+        self.assertEqual(content.split('xtb ')[1],
+                         'mol.sdf --opt tight --gfn2 --gbsa water --parallel --uhf 1 --chrg 0 > output.out\n')
+
+    def test_alpb_level_writes_alpb_flag(self):
+        """An alpb level writes the --alpb flag, as before."""
+        job = xTBAdapter(execution_type='queue',
+                         job_type='opt',
+                         project='test_alpb',
+                         level=Level(method='xtb', solvent='water', solvation_method='alpb'),
+                         project_directory=os.path.join(self.scratch_dir, 'test_xTBAdapter_alpb'),
+                         species=[ARCSpecies(label='spc2', smiles='CC[O]')],
+                         )
+        job.write_input_file()
+        with open(os.path.join(job.local_path, input_filenames[job.job_adapter]), 'r') as f:
+            content = f.read()
+        self.assertNotIn('--gbsa', content)
         self.assertEqual(content.split('xtb ')[1],
                          'mol.sdf --opt tight --gfn2 --alpb water --parallel --uhf 1 --chrg 0 > output.out\n')
 
