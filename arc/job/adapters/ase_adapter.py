@@ -42,13 +42,18 @@ UMA_METHODS = ('uma', 'uma-s-1', 'uma-s-1p1', 'uma-s-1p2', 'uma-m-1p1')
 # name a file that the submission then fails to invoke.
 QUEUE_CLUSTER_SOFT = ('PBS', 'Slurm')
 
+# Calculators of ase_script.get_calculator() that are machine-learned potentials, exempt from solvation.
+ML_CALCULATORS = ('uma', 'fairchem', 'torchani')
+
 class ASEAdapter(JobAdapter):
     """
     A generic adapter for ASE (Atomic Simulation Environment) jobs.
     Supports multiple calculators and environments.
     """
 
-    solvation_support = SolvationSupport.exempt
+    solvation_support = SolvationSupport.models
+    solvation_models = ()
+
     def __init__(self,
                  project: str,
                  project_directory: str,
@@ -145,6 +150,18 @@ class ASEAdapter(JobAdapter):
                             tsg=tsg,
                             xyz=xyz,
                             )
+
+    def check_solvation_support(self) -> None:
+        """
+        Refuse a solvated level, see :meth:`JobAdapter.check_solvation_support`, unless the calculator is
+        a machine-learned potential: ase_script.py forwards no solvent to any calculator.
+
+        Raises:
+            InputError: If the level has a solvation model and the calculator is not in ``ML_CALCULATORS``.
+        """
+        if self.determine_calculator_name() in ML_CALCULATORS:
+            return
+        super().check_solvation_support()
 
     def determine_calculator_name(self) -> str:
         """

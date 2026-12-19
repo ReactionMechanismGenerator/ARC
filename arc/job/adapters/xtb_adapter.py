@@ -288,6 +288,22 @@ class xTBAdapter(JobAdapter):
             with open(os.path.join(self.local_path, input_filenames[self.job_adapter]), 'w') as f:
                 f.write(self.long_command)
 
+    def check_solvation_support(self) -> None:
+        """
+        Refuse a solvation model xTB cannot apply, see :meth:`JobAdapter.check_solvation_support`.
+
+        A TS optimization runs through Sella with a gas-phase xTB calculator, so it refuses any solvated level.
+
+        Raises:
+            InputError: If the level has a solvation model this job cannot apply.
+        """
+        super().check_solvation_support()
+        if self.is_opt_ts_job() and self.level is not None and self.level.solvation_method is not None:
+            raise InputError(f'The xTBAdapter job adapter cannot apply the solvation method '
+                             f'"{self.level.solvation_method}" (solvent "{self.level.solvent}") to a TS '
+                             f'optimization: it runs through Sella in the gas phase. Choose a gas-phase level for the '
+                             f'TS optimization, or an adapter that applies "{self.level.solvation_method}".')
+
     def is_opt_ts_job(self) -> bool:
         """
         Determine whether this is a transition state geometry optimization job.
