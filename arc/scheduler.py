@@ -2236,6 +2236,40 @@ class Scheduler(object):
                     and 'paths' in self.output[label] and 'geo' in self.output[label]['paths']
                     and self.output[label]['paths']['geo'])
 
+    def lacks_active_space(self, label: str, level: Level) -> bool:
+        """
+        Check whether a multireference (MRCI or RS2) sp of a species cannot run since no active space is known.
+
+        Args:
+            label (str): The species label.
+            level (Level): The sp level of theory.
+
+        Returns:
+            bool: ``True`` if the level is MRCI or RS2 and the species has no active space.
+        """
+        return ('mrci' in level.method or 'rs2' in level.method) and self.species_dict[label].active is None
+
+    def fail_sp_with_no_active_space(self,
+                                     label: str,
+                                     level: Level,
+                                     prelim_path: str | None = None,
+                                     ):
+        """
+        Record that the multireference sp of a species cannot run since no active space is known.
+        Logs one ERROR and adds one error entry per species, however often it is called.
+
+        Args:
+            label (str): The species label.
+            level (Level): The multireference sp level of theory.
+            prelim_path (str, optional): The CCSD prelim output no active space could be parsed from.
+        """
+        reason = f'Cannot run the {level.method} sp job of {label}: no active space is known'
+        if reason in self.output[label]['errors']:
+            return
+        source = f' (none could be parsed from the CCSD output {prelim_path})' if prelim_path else ''
+        logger.error(f'{reason}{source}. Not running the sp job of {label}.')
+        self.output[label]['errors'] += f'Error: {reason}; '
+
     def run_sp_job(self,
                    label: str,
                    level: Level | None = None,
@@ -2252,6 +2286,15 @@ class Scheduler(object):
         """
         level = level or self.sp_level
         if self.job_types['conf_sp'] and conformer is not None and self.conformer_sp_level != self.conformer_opt_level:
+            if self.lacks_active_space(label, self.conformer_sp_level):
+                self.fail_sp_with_no_active_space(label=label, level=self.conformer_sp_level)
+                if self.species_dict[label].is_ts:
+                    for tsg in self.species_dict[label].ts_guesses:
+                        if tsg.conformer_index == conformer:
+                            tsg.energy = None
+                elif conformer < len(self.species_dict[label].conformer_energies):
+                    self.species_dict[label].conformer_energies[conformer] = None
+                return
             self.run_job(label=label,
                          xyz=self.species_dict[label].conformers[conformer],
                          level_of_theory=self.conformer_sp_level,
@@ -2289,16 +2332,14 @@ class Scheduler(object):
             raise SchedulerError(f'run_sp_job() was called for {label} which has a composite method level of theory')
         if 'mrci' in level.method or 'rs2' in level.method:
             if self.job_dict[label]['sp']:
-                if self.species_dict[label].active is None:
+                prelim_path = self.output[label]['paths']['sp']
+                if self.species_dict[label].active is None and prelim_path:
                     self.species_dict[label].active = parser.parse_active_space(
-                        sp_path=self.output[label]['paths']['sp'],
+                        sp_path=prelim_path,
                         species=self.species_dict[label])
-                if self.species_dict[label].active is None:
-                    reason = (f'Cannot run the {level.method} sp job of {label}: no active space is known, '
-                              f'since none could be parsed from the CCSD output {self.output[label]["paths"]["sp"]}')
-                    if reason not in self.output[label]['errors']:
-                        logger.error(f'{reason}. Not running the sp job of {label}.')
-                        self.output[label]['errors'] += f'Error: {reason}; '
+                if self.lacks_active_space(label, level):
+                    self.fail_sp_with_no_active_space(label=label, level=level, prelim_path=prelim_path)
+                    self.output[label]['paths']['sp'] = ''
                     return
             else:
                 logger.info(f'Running a CCSD/cc-pVDZ job for {label} before the multireference job')

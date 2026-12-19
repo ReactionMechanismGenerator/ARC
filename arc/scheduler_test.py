@@ -7216,6 +7216,26 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         mock_run_job.assert_not_called()
         self.assertEqual(self.sched1.output[label]['errors'], errors)
 
+    @patch('arc.scheduler.Scheduler.run_job')
+    def test_run_sp_job_mrci_ts_conformer_sp_without_active_space_clears_its_energy(self, mock_run_job):
+        """An MRCI conformer sp of a TS with no active space spawns no job and clears that TS guess energy only."""
+        label = 'methylamine'
+        species = self.sched1.species_dict[label]
+        mrci_level = Level(method='mp2_casscf_mrci', basis='aug-cc-pvtz', software='orca')
+        self.sched1.job_types['conf_sp'] = True
+        self.sched1.conformer_sp_level = mrci_level
+        species.is_ts = True
+        species.conformers = [species.get_xyz(generate=False)] * 2
+        species.ts_guesses = [TSGuess(index=i, method='heuristics', success=True, energy=-1.0 - i) for i in range(2)]
+        for i, tsg in enumerate(species.ts_guesses):
+            tsg.conformer_index = i
+
+        with self.assertLogs('arc', level='ERROR'):
+            self.sched1.run_sp_job(label=label, level=mrci_level, conformer=1)
+        mock_run_job.assert_not_called()
+        self.assertEqual(species.ts_guesses[0].energy, -1.0)
+        self.assertIsNone(species.ts_guesses[1].energy)
+
     @patch('arc.scheduler.check_ts')
     @patch('arc.scheduler.Scheduler.run_job')
     def test_mrci_sp_gate_keeps_ccsd_prelim_out_of_the_sp_path(self, mock_run_job, mock_check_ts):
