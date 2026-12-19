@@ -91,7 +91,7 @@ class TestOrcaAdapter(unittest.TestCase):
                                 project='test4',
                                 project_directory=os.path.join(cls.scratch_dir, 'test_OrcaAdapter'),
                                 species=[ARCSpecies(label='CH3O',
-                                                    active=(14, 7),
+                                                    active={'e_o': (14, 7), 'occ': [7, 2], 'closed': [5, 2]},
                                                     xyz="""C       0.03807240    0.00035621   -0.00484242
                                                            O       1.35198769    0.01264937   -0.17195885
                                                            H      -0.33965241   -0.14992727    1.02079480
@@ -324,6 +324,25 @@ end
         with open(os.path.join(job.local_path, input_filenames[job.job_adapter]), 'r') as f:
             content = f.read()
         self.assertIn('%casscf\n    nel 14\n    norb 7\n', content)
+
+    def test_write_input_file_mrci_without_active_logs_error(self):
+        """Test that an ORCA MRCI input without an active space logs an error and still writes the input"""
+        spc = ARCSpecies(label='mehylamine', smiles='CN')
+        self.assertIsNone(spc.active)
+        with self.assertLogs('arc', level='ERROR') as cm:
+            job = OrcaAdapter(execution_type='queue',
+                              job_type='sp',
+                              level=Level(method='MP2_CASSCF_MRCI', basis='aug-cc-pVTZ'),
+                              project='test_mrci_no_active',
+                              project_directory=os.path.join(self.scratch_dir, 'test_OrcaAdapter'),
+                              species=[spc],
+                              testing=True,
+                              )
+        self.assertTrue(any('mehylamine' in line and 'mp2_casscf_mrci' in line
+                            and 'active space is required' in line for line in cm.output))
+        with open(os.path.join(job.local_path, input_filenames[job.job_adapter]), 'r') as f:
+            content = f.read()
+        self.assertNotIn('%casscf', content)
 
     def test_set_files(self):
         """Test setting files"""
