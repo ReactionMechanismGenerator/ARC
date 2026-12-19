@@ -1013,11 +1013,11 @@ def parse_active_space(sp_path: str, species: 'ARCSpecies') -> dict[str, list[in
                  'core' (list[int]): The core orbitals.
                  'e_o' (tuple[int, int]): The number of active electrons, determined by the total number
                  of electrons minus twice the number of core orbitals Molpro printed (or, if it printed
-                 none, the frozen-core electrons of each atom, see ``get_core_electrons``, less the
-                 electrons an ECP removed), and the number of active orbitals, determined by the number
-                 of closed-shell orbitals and active orbitals (w/o core orbitals).
-            ``None`` if the file is not a Molpro output, or no core count in [0, number of electrons]
-            can be determined.
+                 none, the frozen-core electrons of each atom, see ``get_core_electrons``), and the number
+                 of active orbitals, determined by the number of closed-shell orbitals and active orbitals
+                 (w/o core orbitals).
+            ``None`` if the file is not a Molpro output, if an ECP is used and Molpro printed no core
+            orbitals, or if no core count in [0, number of electrons] can be determined.
     """
     if not os.path.isfile(sp_path):
         raise InputError(f'Could not find file {sp_path}')
@@ -1060,14 +1060,15 @@ def parse_active_space(sp_path: str, species: 'ARCSpecies') -> dict[str, list[in
     atomic_number_sum = sum(get_atomic_number(symbol) for symbol in symbols)
     has_ecp = has_library_ecp or nuclear_charge < atomic_number_sum
     if total_core_orbitals is None:
-        table_core_electrons = sum_core_electrons(symbols)
-        if table_core_electrons is None:
+        if has_ecp:
+            logger.warning(f'Molpro printed no core orbitals for {species.label}, which has an ECP. '
+                           f'The ECP core cannot be split per atom. Not setting an active space.')
+            return None
+        num_core_electrons = sum_core_electrons(symbols)
+        if num_core_electrons is None:
             logger.warning(f'Molpro printed no core orbitals for {species.label}, and the element table '
                            f'has no core count for one of its elements. Not setting an active space.')
             return None
-        num_core_electrons = table_core_electrons
-        if has_ecp:
-            num_core_electrons = max(0, table_core_electrons - (atomic_number_sum - nuclear_charge))
     else:
         num_core_electrons = 2 * total_core_orbitals
         table_core_electrons = None if has_ecp else sum_core_electrons(symbols)

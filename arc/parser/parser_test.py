@@ -1848,12 +1848,30 @@ H      -1.69381305    0.40788834    0.90078104"""
         self.assertEqual(active, {'e_o': (2, 1), 'occ': [44], 'closed': [1]})
 
     def test_parse_active_space_ecp_no_core_line(self):
-        """Test that an ECP with no core line does not subtract the core electrons the ECP removed"""
+        """Test that an ECP with no core line gives no active space and a warning"""
         sp_lines = [' Library entry BR     ECP ECP28MDF             selected for group  1\n',
                     ' NUCLEAR CHARGE:                    8\n',
                     ' Number of closed-shell orbitals:   4 (   4 )\n']
-        active = self._parse_synthetic_molpro(sp_lines, ARCSpecies(label='HBr', smiles='Br'))
-        self.assertEqual(active, {'e_o': (8, 4)})
+        with self.assertLogs('arc', level='WARNING') as cm:
+            active = self._parse_synthetic_molpro(sp_lines, ARCSpecies(label='HBr', smiles='Br'))
+        self.assertIsNone(active)
+        self.assertEqual(len(cm.output), 1)
+        self.assertIn('HBr', cm.output[0])
+        self.assertIn('ECP', cm.output[0])
+
+    def test_parse_active_space_large_core_ecp_no_core_line(self):
+        """Test that an ECP larger than its element's table core, with no core line, gives no active space"""
+        sp_lines = [' Library entry CU     ECP ECP28MDF             selected for group  1\n',
+                    ' NUCLEAR CHARGE:                   10\n',
+                    ' Number of closed-shell orbitals:   5 (   5 )\n']
+        species = Mock(label='CuF', charge=0)
+        species.get_xyz.return_value = {'symbols': ('Cu', 'F')}
+        with self.assertLogs('arc', level='WARNING') as cm:
+            active = self._parse_synthetic_molpro(sp_lines, species)
+        self.assertIsNone(active)
+        self.assertEqual(len(cm.output), 1)
+        self.assertIn('CuF', cm.output[0])
+        self.assertIn('ECP', cm.output[0])
 
     def test_parse_active_space_core_exceeds_electrons(self):
         """Test that a core count above the electron count is refused with a warning"""
