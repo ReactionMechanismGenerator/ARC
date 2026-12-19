@@ -6254,6 +6254,62 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         self.assertIn(str(sp_level.solvation_scheme_level), warnings[0])
         self.assertIn('does not apply them to thermo or kinetics', warnings[0])
 
+    def test_a_ts_switch_does_not_turn_the_next_main_sp_into_a_scheme_sp(self):
+        """Test that the main sp of the guess a TS switch picks is not mistaken for a solvation-scheme sp"""
+        ts_xyz = str_to_xyz("""N       0.91779059    0.51946178    0.00000000
+        H       1.81402049    1.03819414    0.00000000
+        H       0.00000000    0.00000000    0.00000000
+        H       0.91779059    1.22790192    0.72426890""")
+        ts_spc = ARCSpecies(label='TS_scheme', is_ts=True, xyz=ts_xyz, multiplicity=1, charge=0,
+                            compute_thermo=False)
+        ts_spc.ts_guesses = [TSGuess(index=i, method='heuristics', success=True, energy=100.0 + i, xyz=ts_xyz,
+                                     execution_time='0:00:01') for i in range(2)]
+        for tsg, freq in zip(ts_spc.ts_guesses, [-500.0, -400.0]):
+            tsg.opt_xyz = ts_xyz
+            tsg.imaginary_freqs = [freq]
+        ts_spc.chosen_ts = 0
+        ts_spc.chosen_ts_list = [0]
+        ts_spc.ts_guesses_exhausted = False
+        project_directory = self.make_project_directory('scheme_sp_ts_switch')
+        scheme_level = Level(method='CCSD(T)', basis='cc-pVDZ', software='molpro')
+        sp_level = Level(method='CCSD(T)', basis='cc-pVTZ', software='molpro', solvation_method='SMD',
+                         solvent='water', solvation_scheme_level=scheme_level)
+        label = 'TS_scheme'
+        sched = Scheduler(project='test_scheme_sp_ts_switch',
+                          ess_settings=self.ess_settings,
+                          project_directory=project_directory,
+                          species_list=[ts_spc],
+                          freq_scale_factor=1.0,
+                          opt_level=Level(method='B3LYP', basis='6-31G(d,p)', software='gaussian'),
+                          sp_level=sp_level,
+                          job_types={'opt': True, 'fine_grid': False, 'freq': True, 'sp': True, 'rotors': False,
+                                     'conf_opt': False, 'conf_sp': False, 'irc': False},
+                          testing=True,
+                          )
+        sched.job_dict[label] = {}
+        sched.running_jobs[label] = []
+        sched.output[label]['paths']['freq'] = os.path.join(ARC_TESTING_PATH, 'freq', 'C2H6_freq_QChem.out')
+        first_path = os.path.join(ARC_TESTING_PATH, 'sp', 'mehylamine_CCSD(T).out')
+        second_path = os.path.join(ARC_TESTING_PATH, 'sp', 'TS_x118_sp_CCSD(T).out')
+
+        with patch.object(sched, 'run_sp_job') as run_sp_job, \
+                patch.object(sched, 'run_opt_job'), \
+                patch.object(sched, 'check_spin_contamination'), \
+                patch.object(sched, 'check_rxn_e0_by_spc', side_effect=sched.switch_ts) as e0_check, \
+                patch('arc.scheduler.parser.parse_active_space', return_value={}):
+            sched.post_sp_actions(label=label, sp_path=first_path, level=sp_level)
+            self.assertEqual(e0_check.call_count, 1)
+            self.assertEqual(sched.species_dict[label].chosen_ts, 1)
+            self.assertEqual(run_sp_job.call_count, 2)
+            sched.post_sp_actions(label=label, sp_path=second_path, level=sp_level)
+
+        self.assertEqual(e0_check.call_count, 1)
+        self.assertEqual(sched.output[label]['paths']['sp'], second_path)
+        self.assertEqual(sched.species_dict[label].e_elect, parser.parse_e_elect(second_path))
+        self.assertNotEqual(sched.species_dict[label].e_elect, parser.parse_e_elect(first_path))
+        self.assertEqual(run_sp_job.call_count, 4)
+        self.assertTrue(sched.output[label]['job_types']['sp'])
+
     def test_species_has_geo_sp_freq(self):
         """Test the species_has_geo() / species_has_sp() / species_has_freq() functions."""
         for property_, species_has_property in zip(['geo', 'sp', 'freq'], [species_has_geo, species_has_sp, species_has_freq]):
