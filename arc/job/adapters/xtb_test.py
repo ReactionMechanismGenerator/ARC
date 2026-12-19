@@ -245,6 +245,36 @@ $end"""
                 self.assertIn(model, message)
                 self.assertIn('xtb', message.lower())
 
+    def test_a_solvated_ts_optimization_is_refused(self):
+        """The Sella TS path builds a gas-phase xTB calculator, so a solvated TS opt raises."""
+        for job_type in ['opt', 'conf_opt']:
+            for model in ['alpb', 'gbsa']:
+                with self.subTest(job_type=job_type, model=model):
+                    with self.assertRaises(InputError) as raised:
+                        xTBAdapter(execution_type='incore',
+                                   job_type=job_type,
+                                   project='test_ts_solv',
+                                   level=Level(method='gfn2', solvent='water', solvation_method=model),
+                                   project_directory=os.path.join(self.scratch_dir,
+                                                                  f'test_xTBAdapter_ts_solv_{job_type}_{model}'),
+                                   species=[ARCSpecies(label='TS', is_ts=True, xyz=self.ts_xyz)],
+                                   )
+                    message = str(raised.exception)
+                    self.assertIn(model, message)
+                    self.assertIn('xTBAdapter', message)
+                    self.assertIn('TS', message)
+
+    def test_a_solvated_ts_freq_is_still_allowed(self):
+        """Only the Sella TS optimization drops the solvent; a solvated TS freq runs the xtb CLI."""
+        job = xTBAdapter(execution_type='queue',
+                         job_type='freq',
+                         project='test_ts_freq_solv',
+                         level=Level(method='gfn2', solvent='water', solvation_method='alpb'),
+                         project_directory=os.path.join(self.scratch_dir, 'test_xTBAdapter_ts_freq_solv'),
+                         species=[ARCSpecies(label='TS', is_ts=True, xyz=self.ts_xyz)],
+                         )
+        self.assertFalse(job.is_opt_ts_job())
+
     def test_add_constraints_to_block(self):
         """Test the add_constraints_to_block() method."""
         block = self.job_4.add_constraints_to_block()
