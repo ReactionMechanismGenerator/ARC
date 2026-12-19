@@ -1153,7 +1153,9 @@ H      -1.30000    0.94000    0.00000"""
     def test_no_directive_for_a_multireference_level(self):
         """Test that a level whose reference space is optimized is handed no directive"""
         for token in MULTIREFERENCE_METHOD_TOKENS:
-            job = self._job(level=Level(method=token, basis='def2tzvp'))
+            species = self._species()
+            species.active = {'e_o': (2, 2)}
+            job = self._job(species=species, level=Level(method=token, basis='def2tzvp'))
             self.assertIsNone(job.spin_symmetry_breaking_operands(),
                               msg=f'a {token} job was handed operands')
             self.assertNotIn('BrokenSym', self._input_file(job),
