@@ -12,6 +12,7 @@ import shutil
 import tempfile
 import unittest
 
+from arc.common import ARC_TESTING_PATH
 from arc.job.adapter import JobTypeEnum
 from arc.job.adapters.gaussian import GaussianAdapter
 from arc.job.adapters.orca import (MULTIREFERENCE_METHOD_TOKENS,
@@ -24,6 +25,7 @@ from arc.job.adapters.orca import (MULTIREFERENCE_METHOD_TOKENS,
                                    _format_orca_method,
                                    )
 from arc.level import Level
+from arc.parser.parser import parse_active_space
 from arc.settings.settings import input_filenames, output_filenames
 from arc.species import ARCSpecies
 from arc.species.converter import str_to_xyz
@@ -303,6 +305,25 @@ end
 
 """
         self.assertEqual(content_4, job_4_expected_input_file)
+
+    def test_write_input_file_mrci_parsed_active(self):
+        """Test the ORCA MRCI input with the active space dict that ARC parses and stores"""
+        spc = ARCSpecies(label='mehylamine', smiles='CN')
+        spc.active = parse_active_space(sp_path=os.path.join(ARC_TESTING_PATH, 'sp', 'mehylamine_CCSD(T).out'),
+                                        species=spc)
+        self.assertIsInstance(spc.active, dict)
+        job = OrcaAdapter(execution_type='queue',
+                          job_type='sp',
+                          level=Level(method='MP2_CASSCF_MRCI', basis='aug-cc-pVTZ'),
+                          project='test_mrci_parsed_active',
+                          project_directory=os.path.join(self.scratch_dir, 'test_OrcaAdapter'),
+                          species=[spc],
+                          testing=True,
+                          )
+        job.write_input_file()
+        with open(os.path.join(job.local_path, input_filenames[job.job_adapter]), 'r') as f:
+            content = f.read()
+        self.assertIn('%casscf\n    nel 14\n    norb 7\n', content)
 
     def test_set_files(self):
         """Test setting files"""
