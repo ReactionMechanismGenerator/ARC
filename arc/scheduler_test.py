@@ -8233,6 +8233,56 @@ class TestSchedulerAdaptiveReactionLevels(unittest.TestCase):
         with self.assertRaises(SchedulerError):
             self.build_scheduler(rxn, r + p + [collider], 'adaptive_collision')
 
+    def build_sp_reuse_scheduler(self, adaptive_levels, name):
+        """
+        Build a testing Scheduler for CH4 whose configured sp level equals its opt level, with a known opt geometry.
+
+        Args:
+            adaptive_levels (dict): The adaptive levels of theory.
+            name (str): A unique project name.
+
+        Returns:
+            Scheduler: The constructed (testing) scheduler.
+        """
+        project_directory = os.path.join(ARC_PATH, 'Projects', f'{name}_delete')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        level = Level(repr='b3lyp/6-31g(d,p)')
+        sched = Scheduler(project=name,
+                          ess_settings=self.ess_settings,
+                          species_list=[ARCSpecies(label='CH4', smiles='C')],
+                          opt_level=level,
+                          sp_level=level,
+                          freq_level=level,
+                          adaptive_levels=adaptive_levels,
+                          project_directory=project_directory,
+                          job_types=initialize_job_types(),
+                          testing=True)
+        sched.output['CH4']['paths']['geo'] = os.path.join(ARC_TESTING_PATH, 'freq', 'CHO_neg_freq.out')
+        return sched
+
+    def test_sp_not_reused_when_adaptive_sp_level_differs(self):
+        """Test that the opt output is not reused as the sp when adaptive levels give the sp its own level"""
+        sp_level = Level(repr='ccsd(t)-f12/cc-pvtz-f12')
+        sched = self.build_sp_reuse_scheduler({(1, 'inf'): {('sp',): sp_level}}, 'adaptive_sp_differs')
+        self.assertFalse(sched.sp_reuses_opt_output('CH4'))
+        with patch.object(sched, 'run_job') as run_job, patch.object(sched, 'post_sp_actions') as post_sp_actions:
+            sched.run_sp_job(label='CH4')
+        post_sp_actions.assert_not_called()
+        run_job.assert_called_once()
+        self.assertEqual(run_job.call_args.kwargs['job_type'], 'sp')
+        # run_job applies the adaptive level itself, so the job runs at the level get_job_level resolves to.
+        self.assertEqual(sched.get_job_level('CH4', run_job.call_args.kwargs['level_of_theory'], 'sp'), sp_level)
+
+    def test_sp_reused_when_adaptive_levels_keep_sp_and_opt_equal(self):
+        """Test that the opt output is still reused as the sp when adaptive levels keep the sp and opt levels equal"""
+        level = Level(repr='wb97xd/def2tzvp')
+        sched = self.build_sp_reuse_scheduler({(1, 'inf'): {('opt', 'freq', 'sp'): level}}, 'adaptive_sp_equal')
+        self.assertTrue(sched.sp_reuses_opt_output('CH4'))
+        with patch.object(sched, 'run_job') as run_job, patch.object(sched, 'post_sp_actions') as post_sp_actions:
+            sched.run_sp_job(label='CH4')
+        run_job.assert_not_called()
+        post_sp_actions.assert_called_once()
+
 
 class TestGetServerJobIds(unittest.TestCase):
     """The status poll runs every cycle for every job, so it is the hottest SSH caller there is."""
