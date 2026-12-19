@@ -12,6 +12,7 @@ import pandas as pd
 
 from arc.common import get_angle_in_180_range, get_logger
 from arc.exceptions import ConverterError, InputError, ParserError
+from arc.molecule.element import get_element
 from arc.parser.factory import ess_factory
 from arc.species.converter import str_to_xyz
 
@@ -940,6 +941,29 @@ def process_conformers_file(conformers_path: str) -> tuple[list[dict[str, tuple]
     return xyzs, energies
 
 
+# (last atomic number of the range, frozen-core electrons): the noble-gas core, plus the filled
+# (n-1)d shell for p-block elements from Ga on and the filled 4f shell from Lu on.
+NOBLE_GAS_CORE_RANGES = ((2, 0), (10, 2), (18, 10), (30, 18), (36, 28), (48, 36), (54, 46),
+                         (70, 54), (80, 68), (86, 78))
+
+
+def get_core_electrons(symbol: str) -> int:
+    """
+    Get the number of frozen-core electrons of an element.
+
+    Args:
+        symbol (str): The element symbol, e.g., 'S'. 'D' and 'T' are treated as hydrogen.
+
+    Returns:
+        int: The number of core electrons.
+    """
+    number = get_element('H' if symbol in ('D', 'T') else symbol).number
+    for last_number, core_electrons in NOBLE_GAS_CORE_RANGES:
+        if number <= last_number:
+            return core_electrons
+    raise ValueError(f'No frozen-core electron count is defined for element {symbol} (Z = {number}).')
+
+
 def parse_active_space(sp_path: str, species: 'ARCSpecies') -> dict[str, list[int] | tuple[int, int]] | None:
     """
     Parse the active space (electrons and orbitals) from a Molpro CCSD output file.
@@ -956,16 +980,16 @@ def parse_active_space(sp_path: str, species: 'ARCSpecies') -> dict[str, list[in
                  'frozen' (list[int]): The frozen orbitals.
                  'core' (list[int]): The core orbitals.
                  'e_o' (tuple[int, int]): The number of active electrons, determined by the total number
-                 of electrons minus the core electrons (2 e's per heavy atom), and the number of active
-                 orbitals, determined by the number of closed-shell orbitals and active orbitals
-                 (w/o core orbitals).
+                 of electrons minus the frozen-core electrons of each atom (see ``get_core_electrons``),
+                 and the number of active orbitals, determined by the number of closed-shell orbitals
+                 and active orbitals (w/o core orbitals).
     """
     if not os.path.isfile(sp_path):
         raise InputError(f'Could not find file {sp_path}')
     if not determine_ess(sp_path) == 'molpro':
         return None
     active = dict()
-    num_heavy_atoms = sum([1 for symbol in species.get_xyz()['symbols'] if symbol not in ['H', 'D', 'T']])
+    num_core_electrons = sum(get_core_electrons(symbol) for symbol in species.get_xyz()['symbols'])
     nuclear_charge, total_closed_shell_orbitals, total_active_orbitals = None, None, None
     core_orbitals, closed_shell_orbitals, active_orbitals = None, None, None
     with open(sp_path, 'r') as f:
@@ -993,7 +1017,7 @@ def parse_active_space(sp_path: str, species: 'ARCSpecies') -> dict[str, list[in
             break
     if nuclear_charge is None:
         return None
-    active_space_electrons = nuclear_charge - species.charge - 2 * num_heavy_atoms
+    active_space_electrons = nuclear_charge - species.charge - num_core_electrons
     if (total_closed_shell_orbitals is None) ^ (total_active_orbitals is None):
         num_active_space_orbitals = total_closed_shell_orbitals or total_active_orbitals
     else:

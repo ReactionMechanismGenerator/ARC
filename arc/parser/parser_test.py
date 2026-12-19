@@ -1755,6 +1755,16 @@ H      -1.69381305    0.40788834    0.90078104"""
                                                               xyz="""N      0.0   0.0    0.0"""))
         self.assertEqual(active, {'e_o': (5, 4), 'occ': [3, 1, 1, 0, 1, 0, 0, 0], 'closed': [1, 0, 0, 0, 0, 0, 0, 0]})
 
+    def test_get_core_electrons(self):
+        """Test the frozen-core electron count of each element"""
+        expected = {'H': 0, 'D': 0, 'T': 0, 'He': 0, 'Li': 2, 'C': 2, 'Ne': 2, 'Na': 10, 'S': 10, 'Cl': 10,
+                    'Ar': 10, 'K': 18, 'Zn': 18, 'Ga': 28, 'Br': 28, 'Kr': 28, 'Rb': 36, 'Cd': 36, 'In': 46,
+                    'I': 46, 'Xe': 46, 'Cs': 54, 'Yb': 54, 'Lu': 68, 'Hg': 68, 'Tl': 78, 'Rn': 78}
+        for symbol, core_electrons in expected.items():
+            self.assertEqual(parser.get_core_electrons(symbol), core_electrons, symbol)
+        with self.assertRaises(ValueError):
+            parser.get_core_electrons('Fr')
+
     def test_parse_active_space_third_row(self):
         """Test that a third-row atom contributes 10 core electrons to the active space count"""
         sp_lines = ['                                         ***  PROGRAM SYSTEM MOLPRO  ***\n',
