@@ -1353,7 +1353,7 @@ class TestFlushPendingPipeSp(unittest.TestCase):
         self.sched.output['H2'] = {'paths': {'geo': ''}}
         self.sched.output['H2O'] = {'paths': {'geo': ''}}
         self.sched.adaptive_levels = {(0, 0): {('opt', 'freq'): self.sched.opt_level},
-                                      (1, 'inf'): {('sp',): Level(repr='ccsd(t)-f12/cc-pvtz-f12')}}
+                                      (1, 'inf'): {('sp',): Level(repr='ccsd(t)/cc-pvtz')}}
         self.sched._pending_pipe_sp = {'H2O', 'H2'}
         with patch.object(self.sched.pipe_planner, 'try_pipe_species_sp', return_value={'H2'}) as mock_planner, \
              patch.object(self.sched, 'run_sp_job') as mock_sp:
