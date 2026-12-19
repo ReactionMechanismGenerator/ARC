@@ -103,7 +103,7 @@ class TestGoFlowSchedulerRegistration(unittest.TestCase):
 
 class TestWithinGoFlowSupportedDomain(unittest.TestCase):
     """
-    GoFlow was trained on RDB7 (small organic, H/C/N/O/F). Reactions outside
+    GoFlow was trained on RDB7 (small organic, H/C/N/O). Reactions outside
     the validated domain must be skipped cleanly with a clear warning, not
     sent to the model where they would either crash or produce silently bad
     geometries.
@@ -119,7 +119,7 @@ class TestWithinGoFlowSupportedDomain(unittest.TestCase):
         self.assertEqual(reason, '')
 
     def test_rejects_unsupported_element(self):
-        """Sulfur (or any element not in H/C/N/O/F) → reject."""
+        """Sulfur (or any element not in H/C/N/O) → reject."""
         rxn = ARCReaction(r_species=[ARCSpecies(label='H2S', smiles='S')],
                           p_species=[ARCSpecies(label='HS', smiles='[SH]'),
                                      ARCSpecies(label='H', smiles='[H]')])
