@@ -519,6 +519,28 @@ class TestArkaneAdapter(unittest.TestCase):
         self.assertIn('useAtomCorrections = True', content)
         self.assertIs(spc.aec_applied, True)
 
+    def test_render_marks_aec_unknown_for_species_and_ts_loaded_from_yaml(self):
+        """A species or TS given through ``yml_path`` reuses a saved E0 whose corrections this run does
+        not set, so its ``aec_applied`` is ``None``, while a computed sibling gets the run's switch."""
+        for sp_level, model_chemistry, expected in [(Level('gfn2'), 'gfn2', True),
+                                                    (Level(method='hf', basis='sto-3g'), None, False)]:
+            rxn = ARCReaction(r_species=[ARCSpecies(label='R', smiles='C[NH]')],
+                              p_species=[ARCSpecies(label='P', smiles='[CH2]N')])
+            rxn.ts_species = ARCSpecies(label='TS', is_ts=True)
+            rxn.r_species[0].yml_path = os.path.join(self.tmpdir, 'R.yml')
+            rxn.ts_species.yml_path = os.path.join(self.tmpdir, 'TS.yml')
+            for spc in rxn.r_species + [rxn.ts_species]:
+                spc.aec_applied = expected
+            adapter = ArkaneAdapter(output_directory=self.tmpdir, calcs_directory=self.tmpdir,
+                                    output_dict=dict(), sp_level=sp_level,
+                                    species=rxn.r_species + rxn.p_species, reactions=[rxn])
+            with unittest.mock.patch('arc.statmech.arkane.get_arkane_model_chemistry',
+                                     return_value=model_chemistry):
+                adapter.render_arkane_input_template(statmech_dir=self.tmpdir)
+            self.assertIsNone(rxn.r_species[0].aec_applied, sp_level)
+            self.assertIsNone(rxn.ts_species.aec_applied, sp_level)
+            self.assertIs(rxn.p_species[0].aec_applied, expected, sp_level)
+
 
 class TestArkaneOutputParsing(unittest.TestCase):
     """Tests for parsing functions that read Arkane output.py content."""
