@@ -14,6 +14,7 @@ from mako.template import Template
 from arc.common import get_logger
 from arc.exceptions import SettingsError
 from arc.imports import incore_commands, settings
+from arc.job.adapter import SolvationSupport
 from arc.job.adapters.common import is_restricted, which
 from arc.job.adapters.orca import OrcaAdapter, _format_orca_method, _format_orca_basis
 from arc.job.factory import register_job_adapter
@@ -101,6 +102,9 @@ class OrcaNEBAdapter(OrcaAdapter):
         tsg (int, optional): TSGuess number if optimizing TS guesses.
         xyz (dict, optional): The 3D coordinates to use. If not give, species.get_xyz() will be used.
     """
+
+    solvation_support = SolvationSupport.warn
+    solvation_models = ()
 
     def __init__(self,
                  project: str,

@@ -14,7 +14,7 @@ from mako.template import Template
 
 from arc.common import get_logger, read_yaml_file, save_yaml_file, torsions_to_scans
 from arc.imports import incore_commands, settings
-from arc.job.adapter import JobAdapter
+from arc.job.adapter import JobAdapter, SolvationSupport
 from arc.job.adapters.common import _initialize_adapter
 from arc.job.factory import register_job_adapter
 from arc.job.local import execute_command
@@ -116,6 +116,9 @@ class xTBAdapter(JobAdapter):
         tsg (int, optional): TSGuess number if optimizing TS guesses.
         xyz (dict, optional): The 3D coordinates to use. If not give, species.get_xyz() will be used.
     """
+
+    solvation_support = SolvationSupport.models
+    solvation_models = ('alpb', 'gbsa')
 
     def __init__(self,
                  project: str,

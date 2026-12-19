@@ -55,7 +55,7 @@ from rdkit import Chem
 
 from arc.common import ARC_PATH, get_logger, save_yaml_file, read_yaml_file
 from arc.imports import settings
-from arc.job.adapter import JobAdapter
+from arc.job.adapter import JobAdapter, SolvationSupport
 from arc.job.adapters.common import _initialize_adapter
 from arc.job.factory import register_job_adapter
 from arc.plotter import save_geo
@@ -132,6 +132,8 @@ class GoFlowAdapter(JobAdapter):
         tsg (int, optional): TSGuess number if optimizing TS guesses.
         xyz (dict, optional): The 3D coordinates to use.
     """
+
+    solvation_support = SolvationSupport.exempt
 
     def __init__(self,
                  project: str,

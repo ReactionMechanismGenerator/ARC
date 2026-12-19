@@ -13,7 +13,7 @@ from mako.template import Template
 
 from arc.common import count_electrons, get_logger, is_multiplicity_parity_valid, torsions_to_scans
 from arc.imports import incore_commands, settings
-from arc.job.adapter import JobAdapter
+from arc.job.adapter import JobAdapter, SolvationSupport
 from arc.job.adapters.common import (_initialize_adapter,
                                      adopted_reference_is_unrestricted,
                                      derived_instability_breaks_spin_symmetry,
@@ -168,6 +168,9 @@ class OrcaAdapter(JobAdapter):
         tsg (int, optional): TSGuess number if optimizing TS guesses.
         xyz (dict, optional): The 3D coordinates to use. If not give, species.get_xyz() will be used.
     """
+
+    solvation_support = SolvationSupport.models
+    solvation_models = ('smd', 'pcm', 'cpcm')
 
     check_file_name = 'input.gbw'
     guess_file_name = 'guess.gbw'

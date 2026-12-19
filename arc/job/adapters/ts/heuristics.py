@@ -32,7 +32,7 @@ from typing import TYPE_CHECKING, Any
 from arc.common import (ARC_PATH, almost_equal_coords, get_angle_in_180_range, get_logger, is_angle_linear,
                         is_xyz_linear, key_by_val, read_yaml_file)
 from arc.family import get_reaction_family_products
-from arc.job.adapter import JobAdapter
+from arc.job.adapter import JobAdapter, SolvationSupport
 from arc.job.adapters.common import _initialize_adapter, ts_adapters_by_rmg_family
 from arc.job.adapters.ts.xy_addition import xy_addition
 from arc.job.factory import register_job_adapter
@@ -112,6 +112,8 @@ class HeuristicsAdapter(JobAdapter):
         tsg (int, optional): TSGuess number if optimizing TS guesses.
         xyz (dict, optional): The 3D coordinates to use. If not give, species.get_xyz() will be used.
     """
+
+    solvation_support = SolvationSupport.exempt
 
     def __init__(self,
                  project: str,
