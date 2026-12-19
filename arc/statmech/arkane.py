@@ -357,6 +357,8 @@ class ArkaneAdapter(StatmechAdapter, ABC):
 
         Also records on each declared species and each TS whether atom energy corrections (AEC) are
         applied in this run (``aec_applied``), so the thermo library and output.yml can report it.
+        A species or TS given through ``yml_path`` reuses a saved E0 whose corrections this run does
+        not set, so it is marked ``None`` (unknown).
 
         Args:
             statmech_dir (str): The path to the statmech directory.
@@ -412,7 +414,7 @@ class ArkaneAdapter(StatmechAdapter, ABC):
 
         use_aec = bool(model_chemistry or atom_energies)
         for spc in declared_species + [rxn.ts_species for rxn in self.reactions or list()]:
-            spc.aec_applied = use_aec
+            spc.aec_applied = None if spc.yml_path else use_aec
         if not use_aec:
             logger.warning(f'SP level {self.sp_level} is not recognized by Arkane and has no AEC entry in ARC. '
                            f'Atom and bond energy corrections will be DISABLED for this Arkane run. '

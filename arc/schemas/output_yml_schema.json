@@ -1668,7 +1668,7 @@
           ]
         },
         "aec_applied": {
-          "description": "Whether the Arkane run that covered this record applied atom energy corrections (AEC). false: the sp level is not an Arkane model chemistry and has no entry in ARC's AEC.yml, so the enthalpy of formation is uncorrected. null: no Arkane run covered this record.",
+          "description": "Whether the Arkane run that covered this record applied atom energy corrections (AEC). false: the sp level is not an Arkane model chemistry and has no entry in ARC's AEC.yml, so the enthalpy of formation is uncorrected. null: no Arkane run of this project established it (no Arkane run covered the record, or the record was loaded from a YAML file).",
           "type": [
             "boolean",
             "null"

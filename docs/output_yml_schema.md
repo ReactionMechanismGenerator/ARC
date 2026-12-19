@@ -701,9 +701,11 @@ One entry per parsed scan point, in the order the ESS reported them.
 that covered this record applied atom energy corrections (AEC). It is `false` when the sp level is
 neither an Arkane model chemistry nor an entry in ARC's `data/AEC.yml`: ARC then still computes the
 thermo, but the enthalpy of formation is uncorrected, and the thermo library entry's `longDesc`
-opens with `No atom energy corrections (AEC) were applied`. It is `null` when no Arkane run covered
-the record (e.g. a non-converged species). It can be `true` while `energy_corrections` is empty,
-because an ARC `AEC.yml` entry is applied without an Arkane database record.
+opens with `No atom energy corrections (AEC) were applied`. It is `null` when no Arkane run of this
+project established it: no Arkane run covered the record (e.g. a non-converged species), or the
+record was loaded from a YAML file (`yml_path`), whose saved E0 may carry other corrections. It
+can be `true` while `energy_corrections` is empty, because an ARC `AEC.yml` entry is applied
+without an Arkane database record.
 
 | Field | Type | Description |
 |---|---|---|
