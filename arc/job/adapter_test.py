@@ -22,10 +22,12 @@ from arc.job.adapter import JobAdapter, JobEnum, JobTypeEnum, JobExecutionTypeEn
 from arc.job.adapters.cfour import CFourAdapter
 from arc.job.adapters.gaussian import GaussianAdapter
 from arc.job.adapters.molpro import MolproAdapter
+from arc.job.adapters.orca import OrcaAdapter
 from arc.job.adapters.psi_4 import Psi4Adapter
 from arc.job.adapters.pyscf_adapter import PySCFAdapter
 from arc.job.adapters.qchem import QChemAdapter
 from arc.job.adapters.terachem import TeraChemAdapter
+from arc.job.adapters.xtb_adapter import xTBAdapter
 from arc.job.factory import get_registered_job_adapters
 from arc.job.ssh_pool import (
     SSHConnectionPool,
@@ -448,6 +450,30 @@ class TestSolvationSupport(unittest.TestCase):
         adapter.level = None
         adapter.check_solvation_support()
 
+    def _scheme_sp_input(self, adapter_class: type, name: str, level: Level) -> str:
+        """
+        Write an sp input at a level and return its text.
+
+        Args:
+            adapter_class (type): The job adapter class.
+            name (str): A unique name for the job's project directory.
+            level (Level): The level of theory.
+
+        Returns:
+            str: The rendered input file.
+        """
+        job = adapter_class(execution_type='queue',
+                            job_type='sp',
+                            level=level,
+                            project='test_scheme',
+                            project_directory=os.path.join(self.scratch_dir, f'scheme_{name}'),
+                            species=[ARCSpecies(label='OH', smiles='[OH]')],
+                            testing=True,
+                            )
+        job.write_input_file()
+        with open(os.path.join(job.local_path, settings['input_filenames'][job.job_adapter]), 'r') as f:
+            return f.read()
+
     def _molpro_sp_input(self, name: str, level: Level) -> str:
         """
         Write a Molpro sp input at a level and return its text.
@@ -459,41 +485,31 @@ class TestSolvationSupport(unittest.TestCase):
         Returns:
             str: The rendered input file.
         """
-        job = MolproAdapter(execution_type='queue',
-                            job_type='sp',
-                            level=level,
-                            project='test_scheme',
-                            project_directory=os.path.join(self.scratch_dir, f'scheme_{name}'),
-                            species=[ARCSpecies(label='OH', smiles='[OH]')],
-                            testing=True,
-                            )
-        job.write_input_file()
-        with open(os.path.join(job.local_path, settings['input_filenames']['molpro']), 'r') as f:
-            return f.read()
+        return self._scheme_sp_input(adapter_class=MolproAdapter, name=name, level=level)
 
-    def test_the_first_sp_of_a_solvation_scheme_is_written_as_before(self):
-        """The scheme's first sp carries the model but is not refused; Molpro writes it gas-phase, as at the base."""
-        scheme_level = Level(method='wb97xd', basis='def2-tzvp')
-        sp_level = Level(method='ccsd(t)-f12', basis='cc-pvtz-f12', solvation_method='smd', solvent='water',
-                         solvation_scheme_level=scheme_level)
-        gas_level = Level(method='ccsd(t)-f12', basis='cc-pvtz-f12')
-        self.assertEqual(self._molpro_sp_input(name='first', level=sp_level),
-                         self._molpro_sp_input(name='gas', level=gas_level))
+    def test_the_first_sp_of_a_solvation_scheme_is_refused_without_smd(self):
+        """ARC reads the scheme's first sp as the species' energy, so an adapter without SMD refuses it."""
+        scheme_level = Level(method='wb97xd', basis='def2-tzvp', software='gaussian')
+        levels = {MolproAdapter: Level(method='ccsd(t)-f12', basis='cc-pvtz-f12', solvation_method='smd',
+                                       solvent='water', solvation_scheme_level=scheme_level),
+                  xTBAdapter: Level(method='gfn2', software='xtb', solvation_method='smd', solvent='water',
+                                    solvation_scheme_level=scheme_level)}
+        for adapter_class, level in levels.items():
+            with self.subTest(adapter=adapter_class.__name__):
+                with self.assertRaises(InputError) as raised:
+                    self._scheme_sp_input(adapter_class=adapter_class, name=f'first_{adapter_class.__name__}',
+                                          level=level)
+                self.assertIn('smd', str(raised.exception))
+                self.assertIn(adapter_class.__name__, str(raised.exception))
 
-    def test_only_an_sp_job_at_a_scheme_level_skips_the_check(self):
-        """A non-sp job at a level that carries a solvation scheme is still refused."""
-        level = Level(method='ccsd(t)-f12', basis='cc-pvtz-f12', solvation_method='smd', solvent='water',
-                      solvation_scheme_level=Level(method='wb97xd', basis='def2-tzvp'))
-        with self.assertRaises(InputError) as raised:
-            MolproAdapter(execution_type='queue',
-                          job_type='opt',
-                          level=level,
-                          project='test_scheme',
-                          project_directory=os.path.join(self.scratch_dir, 'scheme_opt'),
-                          species=[ARCSpecies(label='OH', smiles='[OH]')],
-                          testing=True,
-                          )
-        self.assertIn('MolproAdapter', str(raised.exception))
+    def test_the_first_sp_of_a_solvation_scheme_is_written_solvated_with_smd(self):
+        """ORCA applies SMD, so it accepts the scheme's first sp and writes the model into the input."""
+        level = Level(method='wb97x-d3', basis='def2-tzvp', software='orca', solvation_method='smd',
+                      solvent='water', solvation_scheme_level=Level(method='wb97xd', basis='def2-tzvp',
+                                                                    software='gaussian'))
+        input_text = self._scheme_sp_input(adapter_class=OrcaAdapter, name='first_orca', level=level)
+        self.assertIn('SMD true', input_text)
+        self.assertIn('water', input_text)
 
     def test_the_solvated_correction_sp_of_a_scheme_is_still_checked(self):
         """The solvated correction level, built as Scheduler.post_sp_actions() builds it, is refused by Molpro."""
