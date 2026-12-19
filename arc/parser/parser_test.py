@@ -1755,6 +1755,23 @@ H      -1.69381305    0.40788834    0.90078104"""
                                                               xyz="""N      0.0   0.0    0.0"""))
         self.assertEqual(active, {'e_o': (5, 4), 'occ': [3, 1, 1, 0, 1, 0, 0, 0], 'closed': [1, 0, 0, 0, 0, 0, 0, 0]})
 
+    def test_parse_active_space_third_row(self):
+        """Test that a third-row atom contributes 10 core electrons to the active space count"""
+        sp_lines = ['                                         ***  PROGRAM SYSTEM MOLPRO  ***\n',
+                    ' NUCLEAR CHARGE:                   18\n',
+                    ' Number of core orbitals:           5 (   3   1   1   0 )\n',
+                    ' Number of closed-shell orbitals:   4 (   2   1   1   0 )\n',
+                    ' Molpro calculation terminated\n']
+        tmp_dir = tempfile.mkdtemp()
+        try:
+            path = os.path.join(tmp_dir, 'H2S_CCSD.out')
+            with open(path, 'w') as f:
+                f.writelines(sp_lines)
+            active = parser.parse_active_space(sp_path=path, species=ARCSpecies(label='H2S', smiles='S'))
+        finally:
+            shutil.rmtree(tmp_dir)
+        self.assertEqual(active, {'e_o': (8, 4), 'occ': [5, 2, 2, 0], 'closed': [2, 1, 1, 0]})
+
     # ----- xTB-specific improvements -----
 
     def test_xtb_logfile_contains_errors(self):
