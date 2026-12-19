@@ -1096,13 +1096,13 @@ class TestTrsh(unittest.TestCase):
         Run scan_quality_check on a smooth HOOH scan, preserving the O-O bond.
 
         Args:
-            trajectory (list): The xyz dicts along the scan, or ``None``.
+            trajectory (list): The xyz dicts along the scan, or ``None``. Its first frame is the original geometry.
 
         Returns:
             tuple: The output of scan_quality_check.
         """
         energies = [5.0 * (1.0 - np.cos(np.radians(3 * 8.0 * i))) for i in range(46)]
-        original_xyz = self._hooh_xyz()
+        original_xyz = trajectory[0] if trajectory else self._hooh_xyz()
         species = ARCSpecies(label='HOOH', xyz=original_xyz)
         return trsh.scan_quality_check(label='HOOH',
                                        pivots=[1, 2],

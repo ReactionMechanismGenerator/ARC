@@ -18,7 +18,8 @@ from arc.common import (check_torsion_change,
                         is_same_pivot,
                         is_same_sequence_sublist,
                         is_str_float,
-                        read_yaml_file
+                        read_yaml_file,
+                        signed_angular_diff,
                         )
 from arc.exceptions import InputError, SpeciesError, TrshError
 from arc.imports import settings
@@ -1795,56 +1796,61 @@ def scan_quality_check(label: str,
                            f'this species at the higher wells will not be taken into account. NOT invalidating this '
                            f'torsional mode.')
 
-    if preserve_params is not None:
+    if preserve_params is not None and trajectory is None:
+        logger.debug(f'No scan trajectory for {label} between pivots {pivots}, '
+                     f'not checking the preserved parameters {preserve_params}.')
+    elif preserve_params is not None:
         success = True
-        pivots = list()
+        broken_pivots = list()
+        bond_tol, dihedral_tol = preserve_params_in_scan['bond'], preserve_params_in_scan['dihedral']
+        mol = species.mol if species is not None else None
+        if mol is None:
+            logger.warning(f'Cannot check that the dihedral angle of {label} is consistent throughout rotor '
+                           f'scans without a .mol attribute')
         for atoms in preserve_params:
+            torsion = None
+            if mol is not None:
+                atom_1, atom_2 = mol.atoms[atoms[0] - 1], mol.atoms[atoms[1] - 1]
+                torsion = [determine_smallest_atom_index_in_scan(atom1=atom_1, atom2=atom_2, mol=mol),
+                           atoms[0],
+                           atoms[1],
+                           determine_smallest_atom_index_in_scan(atom1=atom_2, atom2=atom_1, mol=mol)]
+                if len(set(torsion)) < 4 or max(torsion) > len(mol.atoms):
+                    logger.warning(f'Cannot define a dihedral angle around the preserved atoms {atoms} of {label}, '
+                                   f'checking only their distance.')
+                    torsion = None
+            original_distance = calculate_distance(coords=original_xyz, atoms=atoms, index=1)
+            original_dihedral = calculate_dihedral_angle(coords=original_xyz, torsion=torsion, index=1) \
+                if torsion is not None else None
             for i, xyz in enumerate(trajectory):
-                if i != 0:
-                    current_distance = calculate_distance(coords=xyz, atoms=atoms, index=1)
-                    previous_distance = calculate_distance(coords=trajectory[i - 1], atoms=atoms, index=1)
-                    original_distance = calculate_distance(coords=original_xyz, atoms=atoms, index=1)
-                    if previous_distance * (1.0 - preserve_params_in_scan['bond']) < \
-                            current_distance < \
-                            previous_distance * (1.0 + preserve_params_in_scan['bond']) \
-                            or original_distance * (1.0 - preserve_params_in_scan['bond']) < \
-                            current_distance < \
-                            original_distance * (1.0 + preserve_params_in_scan['bond']):
+                if i == 0:
+                    continue
+                current_distance = calculate_distance(coords=xyz, atoms=atoms, index=1)
+                previous_distance = calculate_distance(coords=trajectory[i - 1], atoms=atoms, index=1)
+                if abs(current_distance / previous_distance - 1.0) > bond_tol \
+                        or abs(current_distance / original_distance - 1.0) > bond_tol:
+                    success = False
+                    broken_pivots.append(atoms)
+                    message = (f"The rotor breaks the preserved bond between atoms {atoms}: In trajectory {i}, "
+                               f"the distance between them is {current_distance:.3f} Angstroms, which is "
+                               f"{current_distance / previous_distance:.2f} of the previous frame, and "
+                               f"{current_distance / original_distance:.2f} of the original geometry "
+                               f"(tolerance: {bond_tol:.0%}). Preserved parameters violated: {broken_pivots}.")
+                    break
+                if torsion is not None:
+                    current_dihedral = calculate_dihedral_angle(coords=xyz, torsion=torsion, index=1)
+                    previous_dihedral = calculate_dihedral_angle(coords=trajectory[i - 1], torsion=torsion, index=1)
+                    previous_change = abs(signed_angular_diff(current_dihedral, previous_dihedral))
+                    original_change = abs(signed_angular_diff(current_dihedral, original_dihedral))
+                    if previous_change > dihedral_tol or original_change > dihedral_tol:
                         success = False
-                        pivots.append(atoms)
-                        message = (f"The rotor breaks the TS around pivots {pivots}: In trajectory {i}, the distance "
-                                   f"between pivots is {current_distance} Angstroms, which is "
-                                   f"{current_distance / previous_distance:.2f} of the previous frame, and "
-                                   f"{current_distance / original_distance:.2f} of the original geometry.")
+                        broken_pivots.append(atoms)
+                        message = (f"The rotor changes the preserved dihedral angle {torsion}: In trajectory {i}, "
+                                   f"the dihedral angle is {current_dihedral:.1f} degrees, a {previous_change:.1f} "
+                                   f"degrees change relative to the previous frame, and a {original_change:.1f} "
+                                   f"degrees change relative to the original geometry (tolerance: {dihedral_tol} "
+                                   f"degrees). Preserved parameters violated: {broken_pivots}.")
                         break
-
-                    if species.mol is not None:
-                        scan = [determine_smallest_atom_index_in_scan(atom1=species.mol.atoms.index(atoms[0]),
-                                                                      atom2=species.mol.atoms.index(atoms[1]),
-                                                                      mol=species.mol)]
-                        scan.extend(atoms)
-                        scan.append(
-                            determine_smallest_atom_index_in_scan(atom1=species.mol.atoms.index(atoms[1]),
-                                                                  atom2=species.mol.atoms.index(atoms[0]),
-                                                                  mol=species.mol))
-                        current_dihedral = calculate_dihedral_angle(coords=xyz, torsion=scan, index=1)
-                        previous_dihedral = calculate_dihedral_angle(coords=trajectory[i - 1], torsion=scan, index=1)
-                        original_dihedral = calculate_dihedral_angle(coords=original_xyz, torsion=scan, index=1)
-                        if abs(current_dihedral - previous_dihedral) < preserve_params_in_scan['dihedral'] \
-                                or abs(current_dihedral - original_dihedral) < preserve_params_in_scan['dihedral']:
-                            success = False
-                            pivots.append(atoms)
-                            message = (f"The rotor breaks the TS around pivots {pivots}: In trajectory {i}, the "
-                                       f"dihedral angle is {current_dihedral} degrees, a "
-                                       f"{abs(current_dihedral - previous_dihedral)} change relative to the previous "
-                                       f"frame, and a {abs(current_dihedral - original_dihedral)} change relative to "
-                                       f"the original geometry.")
-                            break
-
-        if species.mol is None:
-            logger.warning(
-                f'Cannot check that the dihedral angle of {species.label} is consistent throughout rotor '
-                f'scans without a .mol attribute')
         if not success:
             invalidate = True
             invalidation_reason = message
