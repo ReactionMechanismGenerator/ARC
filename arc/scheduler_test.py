@@ -7158,6 +7158,37 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         self.assertEqual(o_level.method, 'dlpno-ccsd(t)-f12')
         self.assertEqual(o_level.cabs, 'cc-pvtz-f12-cabs')
 
+    @patch('arc.scheduler.Scheduler.run_job')
+    def test_run_sp_job_mrci_without_active_space_fails_cleanly(self, mock_run_job):
+        """An MRCI sp whose CCSD prelim is not from Molpro (so no active space) spawns no MRCI job and fails the sp."""
+        label = 'methylamine'
+        mrci_level = Level(method='mp2_casscf_mrci', basis='aug-cc-pvtz', software='orca')
+        self.sched1.sp_level = mrci_level
+        self.sched1.job_dict[label]['sp'] = {'sp_a1': MagicMock()}
+        self.sched1.output[label]['paths']['sp'] = os.path.join(ARC_TESTING_PATH, 'trsh', 'orca',
+                                                                'orca_successful_sp.log')
+        self.assertIsNone(self.sched1.species_dict[label].active)
+
+        with self.assertLogs('arc', level='ERROR') as cm:
+            self.sched1.run_sp_job(label=label)
+        mock_run_job.assert_not_called()
+        self.assertIsNone(self.sched1.species_dict[label].active)
+        self.assertEqual(len(cm.output), 1)
+        self.assertIn(label, cm.output[0])
+        self.assertIn('active space', cm.output[0])
+        self.assertIn('active space', self.sched1.output[label]['errors'])
+        self.assertFalse(self.sched1.output[label]['job_types']['sp'])
+        self.assertIsNone(self.sched1.species_dict[label].e_elect)
+        errors = self.sched1.output[label]['errors']
+
+        with self.assertNoLogs('arc', level='ERROR'):
+            self.sched1.run_sp_job(label=label)
+        mock_run_job.assert_not_called()
+        self.assertEqual(self.sched1.output[label]['errors'], errors)
+
+        self.sched1.check_all_done(label)
+        self.assertFalse(self.sched1.output[label]['convergence'])
+
     def test_check_directed_scan_job_skips_isomorphism_for_ts(self):
         """check_directed_scan_job must not call check_xyz_isomorphism for a TS; is_isomorphic is recorded as True."""
         ts_xyz = str_to_xyz("""N       0.91779059    0.51946178    0.00000000

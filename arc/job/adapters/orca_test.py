@@ -13,6 +13,7 @@ import tempfile
 import unittest
 
 from arc.common import ARC_TESTING_PATH
+from arc.exceptions import InputError
 from arc.job.adapter import JobTypeEnum
 from arc.job.adapters.gaussian import GaussianAdapter
 from arc.job.adapters.orca import (MULTIREFERENCE_METHOD_TOKENS,
@@ -325,24 +326,24 @@ end
             content = f.read()
         self.assertIn('%casscf\n    nel 14\n    norb 7\n', content)
 
-    def test_write_input_file_mrci_without_active_logs_error(self):
-        """Test that an ORCA MRCI input without an active space logs an error and still writes the input"""
+    def test_write_input_file_mrci_without_active_raises(self):
+        """Test that an ORCA MRCI job without an active space raises and writes no input file"""
         spc = ARCSpecies(label='mehylamine', smiles='CN')
         self.assertIsNone(spc.active)
-        with self.assertLogs('arc', level='ERROR') as cm:
-            job = OrcaAdapter(execution_type='queue',
-                              job_type='sp',
-                              level=Level(method='MP2_CASSCF_MRCI', basis='aug-cc-pVTZ'),
-                              project='test_mrci_no_active',
-                              project_directory=os.path.join(self.scratch_dir, 'test_OrcaAdapter'),
-                              species=[spc],
-                              testing=True,
-                              )
-        self.assertTrue(any('mehylamine' in line and 'mp2_casscf_mrci' in line
-                            and 'active space is required' in line for line in cm.output))
-        with open(os.path.join(job.local_path, input_filenames[job.job_adapter]), 'r') as f:
-            content = f.read()
-        self.assertNotIn('%casscf', content)
+        project_directory = tempfile.mkdtemp(prefix='test_mrci_no_active_', dir=self.scratch_dir)
+        with self.assertRaises(InputError) as cm:
+            OrcaAdapter(execution_type='queue',
+                        job_type='sp',
+                        level=Level(method='MP2_CASSCF_MRCI', basis='aug-cc-pVTZ'),
+                        project='test_mrci_no_active',
+                        project_directory=project_directory,
+                        species=[spc],
+                        testing=True,
+                        )
+        self.assertIn('mehylamine', str(cm.exception))
+        self.assertIn('active space is required', str(cm.exception))
+        written = [name for _, _, names in os.walk(project_directory) for name in names]
+        self.assertNotIn(input_filenames['orca'], written)
 
     def test_set_files(self):
         """Test setting files"""
