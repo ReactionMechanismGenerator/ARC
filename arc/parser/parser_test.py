@@ -1782,6 +1782,59 @@ H      -1.69381305    0.40788834    0.90078104"""
             shutil.rmtree(tmp_dir)
         self.assertEqual(active, {'e_o': (8, 4), 'occ': [5, 2, 2, 0], 'closed': [2, 1, 1, 0]})
 
+    def _parse_synthetic_molpro(self, sp_lines, species):
+        """
+        Write a synthetic Molpro output and parse its active space.
+
+        Args:
+            sp_lines (list[str]): The output lines.
+            species (ARCSpecies): The species to consider.
+
+        Returns:
+            dict: The parsed active space.
+        """
+        tmp_dir = tempfile.mkdtemp()
+        try:
+            path = os.path.join(tmp_dir, 'sp_CCSD.out')
+            with open(path, 'w') as f:
+                f.writelines(['                                         ***  PROGRAM SYSTEM MOLPRO  ***\n']
+                             + sp_lines + [' Molpro calculation terminated\n'])
+            return parser.parse_active_space(sp_path=path, species=species)
+        finally:
+            shutil.rmtree(tmp_dir)
+
+    def test_parse_active_space_ecp(self):
+        """Test that the printed core is used when an ECP removes electrons from the nuclear charge"""
+        sp_lines = [' Library entry BR     ECP ECP10MDF             selected for group  1\n',
+                    ' Library entry BR     S cc-pVTZ-PP           selected for orbital group  1\n',
+                    ' NUCLEAR CHARGE:                   26\n',
+                    ' Number of core orbitals:           9 (   4   2   2   1 )\n',
+                    ' Number of closed-shell orbitals:   4 (   2   1   1   0 )\n']
+        species = ARCSpecies(label='HBr', smiles='Br')
+        with self.assertNoLogs('arc', level='WARNING'):
+            active = self._parse_synthetic_molpro(sp_lines, species)
+        self.assertEqual(active, {'e_o': (8, 4), 'occ': [6, 3, 3, 1], 'closed': [2, 1, 1, 0]})
+
+    def test_parse_active_space_no_core_line(self):
+        """Test that the element table gives the core electrons when no core line is printed"""
+        sp_lines = [' NUCLEAR CHARGE:                   18\n',
+                    ' Number of closed-shell orbitals:   9 (   9 )\n']
+        active = self._parse_synthetic_molpro(sp_lines, ARCSpecies(label='H2S', smiles='S'))
+        self.assertEqual(active, {'e_o': (8, 9)})
+
+    def test_parse_active_space_core_mismatch_warns(self):
+        """Test that a printed core which disagrees with the table, with no ECP, is used and warned about"""
+        sp_lines = [' NUCLEAR CHARGE:                   18\n',
+                    ' Number of core orbitals:           1 (   1   0   0   0 )\n',
+                    ' Number of closed-shell orbitals:   8 (   4   2   2   0 )\n']
+        with self.assertLogs('arc', level='WARNING') as cm:
+            active = self._parse_synthetic_molpro(sp_lines, ARCSpecies(label='H2S', smiles='S'))
+        self.assertEqual(active, {'e_o': (16, 8), 'occ': [5, 2, 2, 0], 'closed': [4, 2, 2, 0]})
+        self.assertEqual(len(cm.output), 1)
+        self.assertIn('H2S', cm.output[0])
+        self.assertIn('2', cm.output[0])
+        self.assertIn('10', cm.output[0])
+
     # ----- xTB-specific improvements -----
 
     def test_xtb_logfile_contains_errors(self):
