@@ -12,6 +12,7 @@ import shutil
 import tempfile
 import time
 import unittest
+from unittest.mock import Mock
 
 import arc.parser.parser as parser
 from ase.data import atomic_masses, atomic_numbers
@@ -1834,6 +1835,37 @@ H      -1.69381305    0.40788834    0.90078104"""
         self.assertIn('H2S', cm.output[0])
         self.assertIn('2', cm.output[0])
         self.assertIn('10', cm.output[0])
+
+    def test_parse_active_space_past_rn_printed_core(self):
+        """Test that a printed core line is used for an element the core table does not cover"""
+        sp_lines = [' NUCLEAR CHARGE:                   88\n',
+                    ' Number of core orbitals:          43 (  43 )\n',
+                    ' Number of closed-shell orbitals:   1 (   1 )\n']
+        species = Mock(label='FrH', charge=0)
+        species.get_xyz.return_value = {'symbols': ('Fr', 'H')}
+        with self.assertNoLogs('arc', level='WARNING'):
+            active = self._parse_synthetic_molpro(sp_lines, species)
+        self.assertEqual(active, {'e_o': (2, 1), 'occ': [44], 'closed': [1]})
+
+    def test_parse_active_space_ecp_no_core_line(self):
+        """Test that an ECP with no core line does not subtract the core electrons the ECP removed"""
+        sp_lines = [' Library entry BR     ECP ECP28MDF             selected for group  1\n',
+                    ' NUCLEAR CHARGE:                    8\n',
+                    ' Number of closed-shell orbitals:   4 (   4 )\n']
+        active = self._parse_synthetic_molpro(sp_lines, ARCSpecies(label='HBr', smiles='Br'))
+        self.assertEqual(active, {'e_o': (8, 4)})
+
+    def test_parse_active_space_core_exceeds_electrons(self):
+        """Test that a core count above the electron count is refused with a warning"""
+        sp_lines = [' NUCLEAR CHARGE:                   18\n',
+                    ' Number of core orbitals:          10 (  10 )\n',
+                    ' Number of closed-shell orbitals:   1 (   1 )\n']
+        with self.assertLogs('arc', level='WARNING') as cm:
+            active = self._parse_synthetic_molpro(sp_lines, ARCSpecies(label='H2S', smiles='S'))
+        self.assertIsNone(active)
+        self.assertIn('H2S', cm.output[-1])
+        self.assertIn('20', cm.output[-1])
+        self.assertIn('18', cm.output[-1])
 
     # ----- xTB-specific improvements -----
 
