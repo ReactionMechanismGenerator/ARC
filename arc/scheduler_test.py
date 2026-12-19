@@ -7265,9 +7265,10 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         self.assertNotIn('active space', self.sched1.output[label]['errors'])
         self.assertEqual(species.conformer_energies, [-250000.0])
 
-    @patch('arc.scheduler.Scheduler.run_job')
-    def test_flush_pending_pipe_conf_sp_gate_follows_adaptive_level(self, mock_run_job):
-        """Pipe mode plans a conformer sp that adaptive levels run at DFT, even if conformer_sp_level is MRCI."""
+    @patch('arc.scheduler.Scheduler.run_sp_job')
+    def test_flush_pending_pipe_conf_sp_gate_follows_adaptive_level(self, mock_run_sp_job):
+        """A conformer sp that adaptive levels move off conformer_sp_level is not piped, since the pipe runs the
+        configured MRCI level; each conformer goes to run_sp_job, which runs it at the adaptive level."""
         label = 'methylamine'
         species = self.sched1.species_dict[label]
         self.sched1.job_types['conf_sp'] = True
@@ -7282,10 +7283,66 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         with patch.object(self.sched1.pipe_planner, 'try_pipe_conf_sp', try_pipe), \
                 self.assertNoLogs('arc', level='ERROR'):
             self.sched1._flush_pending_pipe_conf_sp()
-        try_pipe.assert_called_once_with(label, [0, 1])
-        mock_run_job.assert_not_called()
+        try_pipe.assert_not_called()
+        self.assertEqual([c.kwargs['conformer'] for c in mock_run_sp_job.call_args_list], [0, 1])
         self.assertNotIn('active space', self.sched1.output[label]['errors'])
-        self.assertEqual(species.conformer_energies, [-250000.0, -250001.0])
+        self.assertFalse(self.sched1._pending_pipe_conf_sp)
+
+    @patch('arc.scheduler.Scheduler.run_job')
+    def test_run_sp_job_adaptive_mrci_sp_without_active_space_fails_cleanly(self, mock_run_job):
+        """An sp that adaptive levels run at MRCI, with no active space, spawns no job (not even the CCSD prelim,
+        which adaptive levels would also run at MRCI) and fails the sp of that species only."""
+        label = 'methylamine'
+        self.sched1.sp_level = Level(repr='b3lyp/6-31g(d)')
+        self.sched1.adaptive_levels = {(1, 'inf'): {('sp',): Level(method='mp2_casscf_mrci', basis='aug-cc-pvtz',
+                                                                    software='orca')}}
+        self.assertIsNone(self.sched1.species_dict[label].active)
+
+        with self.assertLogs('arc', level='ERROR') as cm:
+            self.sched1.run_sp_job(label=label)
+        mock_run_job.assert_not_called()
+        self.assertEqual(len(cm.output), 1)
+        self.assertIn('active space', cm.output[0])
+        self.assertIn('active space', self.sched1.output[label]['errors'])
+        self.assertFalse(species_has_sp(self.sched1.output[label]))
+        errors = self.sched1.output[label]['errors']
+
+        with self.assertNoLogs('arc', level='ERROR'):
+            self.sched1.run_sp_job(label=label)
+        mock_run_job.assert_not_called()
+        self.assertEqual(self.sched1.output[label]['errors'], errors)
+        for other in ['C2H6', 'CtripCO']:
+            self.assertNotIn('active space', self.sched1.output[other]['errors'])
+
+    @patch('arc.scheduler.Scheduler.run_job')
+    def test_run_sp_job_adaptive_dft_sp_skips_the_mrci_branch(self, mock_run_job):
+        """An sp that adaptive levels run at DFT needs no active space and no CCSD prelim, even if sp_level is MRCI."""
+        label = 'methylamine'
+        self.sched1.sp_level = Level(method='mp2_casscf_mrci', basis='aug-cc-pvtz', software='orca')
+        self.sched1.adaptive_levels = {(1, 'inf'): {('sp',): Level(repr='b3lyp/6-31g(d)')}}
+        self.assertIsNone(self.sched1.species_dict[label].active)
+
+        with self.assertNoLogs('arc', level='ERROR'):
+            self.sched1.run_sp_job(label=label)
+        mock_run_job.assert_called_once()
+        self.assertIs(mock_run_job.call_args.kwargs['level_of_theory'], self.sched1.sp_level)
+        self.assertNotIn('active space', self.sched1.output[label]['errors'])
+
+    @patch('arc.scheduler.Scheduler.post_sp_actions')
+    @patch('arc.scheduler.Scheduler.run_sp_job')
+    def test_check_sp_job_adaptive_dft_sp_is_the_sp_not_a_prelim(self, mock_run_sp_job, mock_post_sp):
+        """A done sp that adaptive levels ran at DFT is the species' sp, not a CCSD prelim of the configured MRCI."""
+        label = 'methylamine'
+        self.sched1.sp_level = Level(method='mp2_casscf_mrci', basis='aug-cc-pvtz', software='orca')
+        self.sched1.adaptive_levels = {(1, 'inf'): {('sp',): Level(repr='b3lyp/6-31g(d)')}}
+        job = MagicMock()
+        job.level = Level(repr='b3lyp/6-31g(d)')
+        job.job_status = ['done', {'status': 'done'}]
+        job.local_path_to_output_file = os.path.join(ARC_TESTING_PATH, 'trsh', 'orca', 'orca_successful_sp.log')
+
+        self.sched1.check_sp_job(label=label, job=job)
+        mock_run_sp_job.assert_not_called()
+        mock_post_sp.assert_called_once()
 
     @patch('arc.scheduler.Scheduler.run_job')
     def test_run_sp_job_mrci_ts_conformer_sp_without_active_space_clears_its_energy(self, mock_run_job):
