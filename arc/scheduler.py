@@ -984,7 +984,10 @@ class Scheduler(object):
         pending = set(self._pending_pipe_sp)
         self._pending_pipe_sp.clear()
         reusing_opt = {label for label in pending if self.sp_reuses_opt_output(label)}
-        piped = self.pipe_planner.try_pipe_species_sp(sorted(pending - reusing_opt))
+        # The planner builds every task at self.sp_level, so a species with an adaptive sp level runs on its own.
+        adaptive_sp = {label for label in pending - reusing_opt
+                       if self.get_job_level(label, self.sp_level, 'sp') != self.sp_level}
+        piped = self.pipe_planner.try_pipe_species_sp(sorted(pending - reusing_opt - adaptive_sp))
         for label in sorted(pending - piped):
             self.run_sp_job(label)
 
