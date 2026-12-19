@@ -245,7 +245,7 @@ class xTBAdapter(JobAdapter):
         directives += f' --{self.level.method}' if self.level is not None and self.level.method != 'xtb' else ' --gfn2'
 
         if self.level is not None and self.level.solvent is not None:
-            directives += f' --alpb {self.level.solvent.lower()}'
+            directives += f' --{self.level.solvation_method.lower()} {self.level.solvent.lower()}'
 
         if self.job_type in ['scan']:
             scans = list()
