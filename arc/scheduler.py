@@ -673,6 +673,10 @@ class Scheduler(object):
         self.scan_level = scan_level
         self.irc_level = irc_level
         self.orbitals_level = orbitals_level
+        if getattr(self.sp_level, 'solvation_scheme_level', None) is not None:
+            logger.warning(f'The sp level carries the solvation scheme level {self.sp_level.solvation_scheme_level}. '
+                           f'ARC computes its solvated and gas-phase single-point energies, but does not apply '
+                           f'them to thermo or kinetics.')
         self.unique_species_labels = list()
         self.stability_unimplemented_ess = set()
         self.unbreakable_reference_ess = set()
@@ -4782,9 +4786,15 @@ class Scheduler(object):
             level (Level, optional): The level of theory used for the sp job.
             job (JobAdapter, optional): The job whose log the electronic energy is read from.
         """
+        if self.is_solvation_scheme_sp(label):
+            # A scheme-level sp only stores its path; the species keeps its main-level sp results.
+            if level is not None and level.solvation_method is not None:
+                self.output[label]['paths']['sp_sol'] = sp_path
+            else:
+                self.output[label]['paths']['sp_no_sol'] = sp_path
+            return
         if job is not None:
             self.record_scf_reference(label=label, job=job, reference_key='sp')
-        original_sp_path = self.output[label]['paths']['sp'] if 'sp' in self.output[label]['paths'] else None
         self.output[label]['paths']['sp'] = sp_path
         if self.sp_level is not None and 'ccsd' in self.sp_level.method:
             self.species_dict[label].t1 = parser.parse_t1(self.output[label]['paths']['sp'])
@@ -4803,21 +4813,13 @@ class Scheduler(object):
             self.output[label]['info'] += f'T1 = {self.species_dict[label].t1}; '
 
         if self.sp_level is not None and self.sp_level.solvation_scheme_level is not None:
-            # a complex solvation correction behavior was requested for the single-point energy value
-            if not self.output[label]['job_types']['sp']:
-                # this is the first "original" sp job, spawn two more at the sp_level.solvation_scheme_level level,
-                # with and without solvation corrections
-                solvation_sp_level = self.sp_level.solvation_scheme_level.copy()
-                solvation_sp_level.solvation_method = self.sp_level.solvation_method
-                solvation_sp_level.solvent = self.sp_level.solvent
-                self.run_sp_job(label=label, level=solvation_sp_level)
-                self.run_sp_job(label=label, level=self.sp_level.solvation_scheme_level)
-            else:
-                if level is not None and level.solvation_method is not None:
-                    self.output[label]['paths']['sp_sol'] = sp_path
-                else:
-                    self.output[label]['paths']['sp_no_sol'] = sp_path
-                self.output[label]['paths']['sp'] = original_sp_path  # restore the original path
+            # this is the main sp job, spawn two more at the sp_level.solvation_scheme_level level,
+            # with and without solvation corrections
+            solvation_sp_level = self.sp_level.solvation_scheme_level.copy()
+            solvation_sp_level.solvation_method = self.sp_level.solvation_method
+            solvation_sp_level.solvent = self.sp_level.solvent
+            self.run_sp_job(label=label, level=solvation_sp_level)
+            self.run_sp_job(label=label, level=self.sp_level.solvation_scheme_level)
 
         if species_has_freq(self.output[label], self.species_dict[label].yml_path):
             self.check_rxn_e0_by_spc(label)
@@ -4827,6 +4829,23 @@ class Scheduler(object):
 
         # set *at the end* to differentiate between sp jobs when using complex solvation corrections
         self.output[label]['job_types']['sp'] = True
+
+    def is_solvation_scheme_sp(self, label: str) -> bool:
+        """
+        Whether an sp job that returned for a species is one of its two solvation-scheme sps.
+
+        With ``sp_level.solvation_scheme_level`` set, the main sp spawns two more sps at the scheme
+        level, one with and one without solvation. The main sp is the one that returns before
+        ``output[label]['job_types']['sp']`` is set, which ``post_sp_actions`` does at its end.
+
+        Args:
+            label (str): The species label.
+
+        Returns:
+            bool: Whether the sp is a solvation-scheme sp.
+        """
+        return getattr(self.sp_level, 'solvation_scheme_level', None) is not None \
+            and bool(self.output[label]['job_types']['sp'])
 
     def spawn_post_irc_jobs(self,
                             label: str,

@@ -6231,6 +6231,29 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         """Test that the gas-phase then the solvated scheme sp leave the main-level sp results in place"""
         self._assert_main_sp_results_kept(sol_first=False)
 
+    def test_a_solvation_scheme_level_warns_its_energies_are_not_applied(self):
+        """Test that a scheduler whose sp level carries a solvation scheme level warns its energies are unused"""
+        project_directory = self.make_project_directory('scheme_sp_warning')
+        sp_level = Level(method='CCSD(T)', basis='cc-pVTZ', software='molpro', solvation_method='SMD',
+                         solvent='water', solvation_scheme_level=Level(method='CCSD(T)', basis='cc-pVDZ'))
+        with self.assertLogs('arc', level='WARNING') as captured:
+            Scheduler(project='test_scheme_sp_warning',
+                      ess_settings=self.ess_settings,
+                      project_directory=project_directory,
+                      species_list=[ARCSpecies(label='methylamine', smiles='CN')],
+                      freq_scale_factor=1.0,
+                      opt_level=Level(method='B3LYP', basis='6-31G(d,p)', software='gaussian'),
+                      sp_level=sp_level,
+                      job_types={'opt': True, 'fine_grid': False, 'freq': False, 'sp': True, 'rotors': False,
+                                 'conf_opt': False, 'conf_sp': False, 'irc': False},
+                      testing=True,
+                      )
+        warnings = [r.getMessage() for r in captured.records
+                    if r.levelname == 'WARNING' and 'solvation scheme level' in r.getMessage()]
+        self.assertEqual(len(warnings), 1)
+        self.assertIn(str(sp_level.solvation_scheme_level), warnings[0])
+        self.assertIn('does not apply them to thermo or kinetics', warnings[0])
+
     def test_species_has_geo_sp_freq(self):
         """Test the species_has_geo() / species_has_sp() / species_has_freq() functions."""
         for property_, species_has_property in zip(['geo', 'sp', 'freq'], [species_has_geo, species_has_sp, species_has_freq]):
