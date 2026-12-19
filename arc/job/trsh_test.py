@@ -17,6 +17,7 @@ from arc.common import ARC_TESTING_PATH, save_yaml_file
 from arc.exceptions import TrshError
 from arc.imports import settings
 from arc.parser.parser import parse_1d_scan_energies, parse_geometry, parse_normal_mode_displacement
+from arc.species.species import ARCSpecies
 
 supported_ess = settings["supported_ess"]
 
@@ -1069,6 +1070,81 @@ class TestTrsh(unittest.TestCase):
                           (-3.635246, -0.06902, -0.477369), (-2.971297, 0.353777, 1.121854),
                           (-2.692729, 1.430409, -0.273456), (3.12969, 0.581231, -0.659714))}
         self.assertEqual(actions, {'change conformer': xyz})
+
+    @staticmethod
+    def _hooh_xyz(oo: float = 1.45, phi: float = 115.0) -> dict:
+        """
+        Build an HOOH xyz with a given O-O distance and H-O-O-H dihedral angle.
+
+        Args:
+            oo (float, optional): The O-O distance in Angstroms.
+            phi (float, optional): The H-O-O-H dihedral angle in degrees.
+
+        Returns:
+            dict: The xyz dict.
+        """
+        rad = np.radians(phi)
+        return {'symbols': ('O', 'O', 'H', 'H'),
+                'isotopes': (16, 16, 1, 1),
+                'coords': ((0.0, 0.0, 0.0),
+                           (oo, 0.0, 0.0),
+                           (-0.3, 0.92, 0.0),
+                           (oo + 0.3, 0.92 * np.cos(rad), 0.92 * np.sin(rad)))}
+
+    def _run_preserved_scan_check(self, trajectory: list | None) -> tuple:
+        """
+        Run scan_quality_check on a smooth HOOH scan, preserving the O-O bond.
+
+        Args:
+            trajectory (list): The xyz dicts along the scan, or ``None``.
+
+        Returns:
+            tuple: The output of scan_quality_check.
+        """
+        energies = [5.0 * (1.0 - np.cos(np.radians(3 * 8.0 * i))) for i in range(46)]
+        original_xyz = self._hooh_xyz()
+        species = ARCSpecies(label='HOOH', xyz=original_xyz)
+        return trsh.scan_quality_check(label='HOOH',
+                                       pivots=[1, 2],
+                                       energies=energies,
+                                       species=species,
+                                       preserve_params=[[1, 2]],
+                                       trajectory=trajectory,
+                                       original_xyz=original_xyz)
+
+    def test_scan_quality_check_preserved_bond_kept(self):
+        """A scan that keeps the preserved bond and dihedral is valid"""
+        trajectory = [self._hooh_xyz(oo=oo) for oo in (1.45, 1.47, 1.50, 1.46)]
+        invalidate, reason, _, _ = self._run_preserved_scan_check(trajectory)
+        self.assertFalse(invalidate, reason)
+
+    def test_scan_quality_check_preserved_bond_broken(self):
+        """A scan that stretches the preserved bond by 20% per frame is invalid"""
+        trajectory = [self._hooh_xyz(oo=1.45 * 1.2 ** i) for i in range(4)]
+        invalidate, reason, message, actions = self._run_preserved_scan_check(trajectory)
+        self.assertTrue(invalidate)
+        self.assertEqual(actions, dict())
+        self.assertIn('bond', reason)
+        self.assertIn('[[1, 2]]', message)
+
+    def test_scan_quality_check_preserved_dihedral_kept(self):
+        """A scan that moves the preserved dihedral by less than 30 degrees is valid, including across 0/360"""
+        trajectory = [self._hooh_xyz(phi=phi) for phi in (355.0, 5.0, 15.0, 0.0)]
+        invalidate, reason, _, _ = self._run_preserved_scan_check(trajectory)
+        self.assertFalse(invalidate, reason)
+
+    def test_scan_quality_check_preserved_dihedral_rotated(self):
+        """A scan that rotates the preserved dihedral past 30 degrees is invalid"""
+        trajectory = [self._hooh_xyz(phi=phi) for phi in (115.0, 125.0, 175.0)]
+        invalidate, reason, _, actions = self._run_preserved_scan_check(trajectory)
+        self.assertTrue(invalidate)
+        self.assertEqual(actions, dict())
+        self.assertIn('dihedral', reason)
+
+    def test_scan_quality_check_preserved_no_trajectory(self):
+        """Without a trajectory (a non-TS species) the preserved-parameter check is skipped, not crashed"""
+        invalidate, reason, _, _ = self._run_preserved_scan_check(None)
+        self.assertFalse(invalidate, reason)
 
     def test_trsh_scan_job(self):
         """Test troubleshooting problematic 1D rotor scan"""
