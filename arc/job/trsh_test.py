@@ -17,6 +17,7 @@ from arc.common import ARC_TESTING_PATH, save_yaml_file
 from arc.exceptions import TrshError
 from arc.imports import settings
 from arc.parser.parser import parse_1d_scan_energies, parse_geometry, parse_normal_mode_displacement
+from arc.species.conformers import determine_smallest_atom_index_in_scan
 from arc.species.species import ARCSpecies
 
 supported_ess = settings["supported_ess"]
@@ -1159,6 +1160,63 @@ class TestTrsh(unittest.TestCase):
         self.assertEqual(actions, dict())
         self.assertIn('dihedral', reason)
         self.assertIn('In trajectory 3,', message)
+
+    def test_scan_quality_check_preserved_ring_torsion(self):
+        """A preserved ring bond whose smallest-index neighbours coincide still gets its dihedral checked"""
+        xyz = {'symbols': ('C', 'C', 'C', 'C', 'H', 'H', 'H', 'H', 'H', 'H', 'H', 'H'),
+               'isotopes': (12, 12, 12, 12, 1, 1, 1, 1, 1, 1, 1, 1),
+               'coords': ((1.00041121, 0.78421290, -0.10991244), (1.05162639, -0.71911817, -0.06960664),
+                          (-0.12379823, 0.00983605, 0.52418368), (-1.45887307, -0.05332953, -0.13536640),
+                          (0.82994953, 1.26011571, -1.06894125), (1.66981279, 1.33269910, 0.54320108),
+                          (1.75558768, -1.18506621, 0.61070491), (0.91567385, -1.25615666, -1.00147765),
+                          (-0.20890457, 0.03591062, 1.60486391), (-1.37874094, -0.07986939, -1.22710596),
+                          (-2.05653786, 0.82084399, 0.14098884), (-1.99620679, -0.95007839, 0.18846793))}
+        species = ARCSpecies(label='methylcyclopropane', xyz=xyz)
+        mol = species.mol
+        self.assertEqual(determine_smallest_atom_index_in_scan(atom1=mol.atoms[0], atom2=mol.atoms[2], mol=mol), 2)
+        self.assertEqual(determine_smallest_atom_index_in_scan(atom1=mol.atoms[2], atom2=mol.atoms[0], mol=mol), 2)
+        coords = np.array(xyz['coords'])
+        axis = (coords[0] - coords[2]) / np.linalg.norm(coords[0] - coords[2])
+        trajectory = list()
+        for angle in (0.0, 20.0, 40.0):
+            rad = np.radians(angle)
+            new_coords = coords.copy()
+            for i in (3, 9, 10, 11):
+                v = coords[i] - coords[2]
+                v = v * np.cos(rad) + np.cross(axis, v) * np.sin(rad) + axis * np.dot(axis, v) * (1 - np.cos(rad))
+                new_coords[i] = coords[2] + v
+            trajectory.append({'symbols': xyz['symbols'], 'isotopes': xyz['isotopes'],
+                               'coords': tuple(tuple(c) for c in new_coords)})
+        energies = [5.0 * (1.0 - np.cos(np.radians(3 * 8.0 * i))) for i in range(46)]
+        invalidate, reason, message, actions = trsh.scan_quality_check(label='methylcyclopropane',
+                                                                       pivots=[3, 4],
+                                                                       energies=energies,
+                                                                       species=species,
+                                                                       preserve_params=[[1, 3]],
+                                                                       trajectory=trajectory,
+                                                                       original_xyz=xyz)
+        self.assertTrue(invalidate)
+        self.assertEqual(actions, dict())
+        self.assertIn('dihedral angle [2, 1, 3, 4]', reason)
+        self.assertIn('In trajectory 2,', message)
+
+    def test_scan_quality_check_preserved_ring_no_torsion(self):
+        """A preserved pair with no four distinct atoms around it falls back to checking only its distance"""
+        xyz = {'symbols': ('O', 'O', 'O'), 'isotopes': (16, 16, 16),
+               'coords': ((-0.514478, -0.655800, 0.0), (-0.310701, 0.773451, 0.0), (0.825179, -0.117651, 0.0))}
+        species = ARCSpecies(label='cyclic_O3', smiles='O1OO1', xyz=xyz)
+        energies = [5.0 * (1.0 - np.cos(np.radians(3 * 8.0 * i))) for i in range(46)]
+        with self.assertLogs('arc', level='WARNING') as logs:
+            invalidate, reason, _, _ = trsh.scan_quality_check(label='cyclic_O3',
+                                                               pivots=[1, 2],
+                                                               energies=energies,
+                                                               species=species,
+                                                               preserve_params=[[1, 2]],
+                                                               trajectory=[xyz, xyz],
+                                                               original_xyz=xyz)
+        self.assertFalse(invalidate, reason)
+        self.assertTrue(any('Cannot define a dihedral angle around the preserved atoms [1, 2]' in line
+                            for line in logs.output))
 
     def test_scan_quality_check_preserved_no_trajectory(self):
         """Without a trajectory (a non-TS species) the preserved-parameter check is skipped, not crashed"""

@@ -26,6 +26,7 @@ from arc.imports import settings
 from arc.level import Level
 from arc.job.local import execute_command
 from arc.job.ssh_pool import borrow_ssh_client
+from arc.molecule.molecule import Atom, Molecule
 from arc.species import ARCSpecies
 from arc.species.conformers import determine_smallest_atom_index_in_scan
 from arc.species.converter import (displace_xyz, ics_to_scan_constraints)
@@ -1810,12 +1811,8 @@ def scan_quality_check(label: str,
         for atoms in preserve_params:
             torsion = None
             if mol is not None:
-                atom_1, atom_2 = mol.atoms[atoms[0] - 1], mol.atoms[atoms[1] - 1]
-                torsion = [determine_smallest_atom_index_in_scan(atom1=atom_1, atom2=atom_2, mol=mol),
-                           atoms[0],
-                           atoms[1],
-                           determine_smallest_atom_index_in_scan(atom1=atom_2, atom2=atom_1, mol=mol)]
-                if len(set(torsion)) < 4 or max(torsion) > len(mol.atoms):
+                torsion = _get_preserved_pair_torsion(mol=mol, atoms=atoms)
+                if torsion is None:
                     logger.warning(f'Cannot define a dihedral angle around the preserved atoms {atoms} of {label}, '
                                    f'checking only their distance.')
                     torsion = None
@@ -1859,6 +1856,54 @@ def scan_quality_check(label: str,
             return invalidate, invalidation_reason, message, actions
 
     return invalidate, invalidation_reason, message, actions
+
+
+def _get_preserved_pair_torsion(mol: Molecule,
+                               atoms: list[int],
+                               ) -> list[int] | None:
+    """
+    Get a torsion around a preserved pair of atoms, made of four distinct atoms.
+    For each end, the smallest-index neighbour is tried first, then heavy atoms before hydrogens,
+    then the lowest index.
+
+    Args:
+        mol (Molecule): The molecule to process.
+        atoms (list[int]): The 1-indexed preserved pair.
+
+    Returns:
+        list[int] | None: The 1-indexed torsion, or ``None`` if no four distinct atoms define one.
+    """
+    atom_a, atom_b = mol.atoms[atoms[0] - 1], mol.atoms[atoms[1] - 1]
+    for c in _get_ordered_neighbor_indices(mol=mol, atom=atom_a, exclude=atom_b):
+        for d in _get_ordered_neighbor_indices(mol=mol, atom=atom_b, exclude=atom_a):
+            if len({c, atoms[0], atoms[1], d}) == 4:
+                return [c, atoms[0], atoms[1], d]
+    return None
+
+
+def _get_ordered_neighbor_indices(mol: Molecule,
+                                 atom: Atom,
+                                 exclude: Atom,
+                                 ) -> list[int]:
+    """
+    Get the 1-indexed neighbours of an atom other than ``exclude``, ordered with the pick of
+    ``determine_smallest_atom_index_in_scan`` first, then heavy atoms before hydrogens, then by index.
+
+    Args:
+        mol (Molecule): The molecule to process.
+        atom (Atom): The atom whose neighbours are returned.
+        exclude (Atom): A neighbour to leave out.
+
+    Returns:
+        list[int]: The ordered 1-indexed neighbour indices.
+    """
+    neighbors = sorted((mol.vertices.index(neighbor) + 1 for neighbor in atom.edges.keys() if neighbor is not exclude),
+                       key=lambda index: (mol.vertices[index - 1].is_hydrogen(), index))
+    first = determine_smallest_atom_index_in_scan(atom1=atom, atom2=exclude, mol=mol)
+    if first in neighbors:
+        neighbors.remove(first)
+        neighbors.insert(0, first)
+    return neighbors
 
 
 def trsh_keyword_checkfile(job_status, ess_trsh_methods, couldnt_trsh) -> tuple[bool, list, bool]:
