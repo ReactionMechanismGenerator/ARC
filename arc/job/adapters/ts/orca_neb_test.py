@@ -152,6 +152,22 @@ class TestOrcaNEB(unittest.TestCase):
             self.assertIn('reactant.xyz', content)
             self.assertIn('product.xyz', content)
 
+    def test_task_1g_a_solvated_level_warns_and_names_the_dropped_model(self):
+        """NEB gives a guess refined later at the user's level, so a dropped solvation model warns, not raises."""
+        level = Level(method='b3lyp', basis='sto-3g', solvation_method='smd', solvent='water')
+        with self.assertLogs('arc', level='WARNING') as cm:
+            job = OrcaNEBAdapter(project='test_orca_neb',
+                                 job_type='tsg',
+                                 project_directory=self.project_directory,
+                                 reactions=[self.reaction],
+                                 level=level,
+                                 server='local')
+        messages = [m for m in cm.output if 'smd' in m]
+        self.assertEqual(len(messages), 1)
+        self.assertIn('OrcaNEBAdapter', messages[0])
+        self.assertIn('water', messages[0])
+        self.assertEqual(job.job_adapter, 'orca_neb')
+
     def test_task_1b_a_remote_server_resolves_the_endpoint_files_on_the_server(self):
         """Orca reads reactant.xyz and product.xyz on the machine the job runs on."""
         job = OrcaNEBAdapter(project='test_orca_neb',
