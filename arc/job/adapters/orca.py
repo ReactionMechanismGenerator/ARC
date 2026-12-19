@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 from mako.template import Template
 
 from arc.common import count_electrons, get_logger, is_multiplicity_parity_valid, torsions_to_scans
+from arc.exceptions import InputError
 from arc.imports import incore_commands, settings
 from arc.job.adapter import JobAdapter
 from arc.job.adapters.common import (_initialize_adapter,
@@ -536,8 +537,8 @@ end
         elif self.job_type in ['sp', 'conf_sp']:
             input_dict['job_type_1'] = 'sp'
             if 'mrci' in self.level.method and self.species[0].active is None:
-                logger.error(f'Cannot write the %casscf block of an Orca {self.level.method} input for species '
-                             f'{self.species[0].label}: an active space is required, but species.active is None.')
+                raise InputError(f'Cannot write the %casscf block of an Orca {self.level.method} input for species '
+                                 f'{self.species[0].label}: an active space is required, but species.active is None.')
             if 'mrci' in self.level.method and self.species[0].active is not None:
                 if '_' in self.level.method:
                     methods = self.level.method.split('_')

@@ -2293,6 +2293,13 @@ class Scheduler(object):
                     self.species_dict[label].active = parser.parse_active_space(
                         sp_path=self.output[label]['paths']['sp'],
                         species=self.species_dict[label])
+                if self.species_dict[label].active is None:
+                    reason = (f'Cannot run the {level.method} sp job of {label}: no active space is known, '
+                              f'since none could be parsed from the CCSD output {self.output[label]["paths"]["sp"]}')
+                    if reason not in self.output[label]['errors']:
+                        logger.error(f'{reason}. Not running the sp job of {label}.')
+                        self.output[label]['errors'] += f'Error: {reason}; '
+                    return
             else:
                 logger.info(f'Running a CCSD/cc-pVDZ job for {label} before the multireference job')
                 self.run_job(label=label,
