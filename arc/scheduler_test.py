@@ -6149,6 +6149,88 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         content = read_yaml_file(e_elect_summary_path)
         self.assertEqual(content, {'formaldehyde': -300621.95378630824, 'mehylamine': -251360.00924747565})
 
+    def _run_main_and_scheme_sps(self, name, sol_first):
+        """
+        Replay the main sp of a species and then the two solvation-scheme sps it spawns.
+
+        Args:
+            name (str): The project directory name prefix.
+            sol_first (bool): Whether the solvated scheme sp returns before the gas-phase one.
+
+        Returns:
+            tuple: The scheduler, the species label, the three sp paths, the spin-check spy,
+                   and the main sp's e_elect, t1 and active.
+        """
+        project_directory = self.make_project_directory(name)
+        scheme_level = Level(method='CCSD(T)', basis='cc-pVDZ', software='molpro')
+        sp_level = Level(method='CCSD(T)', basis='cc-pVTZ', software='molpro', solvation_method='SMD',
+                         solvent='water', solvation_scheme_level=scheme_level)
+        label = 'methylamine'
+        sched = Scheduler(project=f'test_{name}',
+                          ess_settings=self.ess_settings,
+                          project_directory=project_directory,
+                          species_list=[ARCSpecies(label=label, smiles='CN')],
+                          freq_scale_factor=1.0,
+                          opt_level=Level(method='B3LYP', basis='6-31G(d,p)', software='gaussian'),
+                          sp_level=sp_level,
+                          job_types={'opt': True, 'fine_grid': False, 'freq': False, 'sp': True, 'rotors': False,
+                                     'conf_opt': False, 'conf_sp': False, 'irc': False},
+                          report_e_elect=True,
+                          testing=True,
+                          )
+        main_path = os.path.join(ARC_TESTING_PATH, 'sp', 'mehylamine_CCSD(T).out')
+        sol_path = os.path.join(ARC_TESTING_PATH, 'sp', 'TS_x118_sp_CCSD(T).out')
+        no_sol_path = os.path.join(ARC_TESTING_PATH, 'sp', 'ONHO(T)_sp_CCSD(T).out')
+        active_by_path = {main_path: {'e_o': (14, 9)}, sol_path: {'e_o': (2, 2)}, no_sol_path: {'e_o': (4, 4)}}
+        solvated_scheme_level = scheme_level.copy()
+        solvated_scheme_level.solvation_method = sp_level.solvation_method
+        solvated_scheme_level.solvent = sp_level.solvent
+        with patch.object(sched, 'run_sp_job') as run_sp_job, \
+                patch.object(sched, 'check_spin_contamination') as spin_check, \
+                patch('arc.scheduler.parser.parse_active_space',
+                      side_effect=lambda sp_path, species: active_by_path[sp_path]):
+            sched.post_sp_actions(label=label, sp_path=main_path, level=sp_level)
+            self.assertEqual(run_sp_job.call_count, 2)
+            main = (sched.species_dict[label].e_elect, sched.species_dict[label].t1,
+                    sched.species_dict[label].active)
+            scheme_sps = [(sol_path, solvated_scheme_level), (no_sol_path, scheme_level)]
+            for sp_path, level in (scheme_sps if sol_first else scheme_sps[::-1]):
+                sched.post_sp_actions(label=label, sp_path=sp_path, level=level)
+        return sched, label, (main_path, sol_path, no_sol_path), spin_check, main
+
+    def _assert_main_sp_results_kept(self, sol_first):
+        """
+        Assert that the species keeps its main-level sp results after both scheme sps return.
+
+        Args:
+            sol_first (bool): Whether the solvated scheme sp returns before the gas-phase one.
+        """
+        sched, label, paths, spin_check, main = self._run_main_and_scheme_sps(
+            name=f'scheme_sp_{"sol" if sol_first else "no_sol"}_first', sol_first=sol_first)
+        main_path, sol_path, no_sol_path = paths
+        main_e_elect, main_t1, main_active = main
+        species = sched.species_dict[label]
+        self.assertAlmostEqual(main_e_elect, -251360.00924747565)
+        self.assertIsNotNone(main_t1)
+        self.assertEqual(species.e_elect, main_e_elect)
+        self.assertEqual(species.t1, main_t1)
+        self.assertEqual(species.active, main_active)
+        self.assertEqual(sched.output[label]['paths']['sp'], main_path)
+        self.assertEqual(sched.output[label]['paths']['sp_sol'], sol_path)
+        self.assertEqual(sched.output[label]['paths']['sp_no_sol'], no_sol_path)
+        self.assertEqual([c.kwargs['sp_path'] for c in spin_check.call_args_list], [main_path])
+        self.assertEqual(sched.output[label]['info'].count('T1 = '), 1)
+        content = read_yaml_file(os.path.join(sched.project_directory, 'output', 'e_elect_summary.yml'))
+        self.assertEqual(content, {label: main_e_elect})
+
+    def test_scheme_sps_keep_the_main_sp_results_sol_first(self):
+        """Test that the solvated then the gas-phase scheme sp leave the main-level sp results in place"""
+        self._assert_main_sp_results_kept(sol_first=True)
+
+    def test_scheme_sps_keep_the_main_sp_results_no_sol_first(self):
+        """Test that the gas-phase then the solvated scheme sp leave the main-level sp results in place"""
+        self._assert_main_sp_results_kept(sol_first=False)
+
     def test_species_has_geo_sp_freq(self):
         """Test the species_has_geo() / species_has_sp() / species_has_freq() functions."""
         for property_, species_has_property in zip(['geo', 'sp', 'freq'], [species_has_geo, species_has_sp, species_has_freq]):
