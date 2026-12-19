@@ -19,6 +19,7 @@ from arc.imports import settings
 from arc.parser.parser import parse_1d_scan_energies, parse_geometry, parse_normal_mode_displacement
 from arc.species.conformers import determine_smallest_atom_index_in_scan
 from arc.species.species import ARCSpecies
+from arc.species.vectors import calculate_dihedral_angle
 
 supported_ess = settings["supported_ess"]
 
@@ -1217,6 +1218,100 @@ class TestTrsh(unittest.TestCase):
         self.assertFalse(invalidate, reason)
         self.assertTrue(any('Cannot define a dihedral angle around the preserved atoms [1, 2]' in line
                             for line in logs.output))
+
+    @staticmethod
+    def _abstraction_ts_xyz(phi: float = 0.0) -> dict:
+        """
+        Build a CH3-H...OH H-abstraction TS xyz with a linear C-H-O, the OH turned by ``phi`` about the C-O axis.
+
+        Args:
+            phi (float, optional): The rotation of the O-H bond about the C-O axis in degrees.
+
+        Returns:
+            dict: The xyz dict.
+        """
+        rad = np.radians(phi)
+        return {'symbols': ('C', 'O', 'H', 'H', 'H', 'H', 'H'),
+                'isotopes': (12, 16, 1, 1, 1, 1, 1),
+                'coords': ((0.0, 0.0, 0.0),
+                           (2.6, 0.0, 0.0),
+                           (1.3, 0.0, 0.0),
+                           (-0.36, 1.03, 0.0),
+                           (-0.36, -0.51, 0.89),
+                           (-0.36, -0.51, -0.89),
+                           (2.9, 0.92 * np.cos(rad), 0.92 * np.sin(rad)))}
+
+    def test_scan_quality_check_preserved_linear_c_h_o(self):
+        """A preserved C...O pair across a linear C-H-O is checked with a torsion that is finite in the original"""
+        adj = """multiplicity 2
+1 C u0 p0 c0 {3,S} {4,S} {5,S} {6,S}
+2 O u1 p2 c0 {7,S}
+3 H u0 p0 c0 {1,S}
+4 H u0 p0 c0 {1,S}
+5 H u0 p0 c0 {1,S}
+6 H u0 p0 c0 {1,S}
+7 H u0 p0 c0 {2,S}
+"""
+        original_xyz = self._abstraction_ts_xyz()
+        species = ARCSpecies(label='TS_CH4_OH', adjlist=adj, xyz=original_xyz, multiplicity=2)
+        mol = species.mol
+        self.assertEqual(determine_smallest_atom_index_in_scan(atom1=mol.atoms[0], atom2=mol.atoms[1], mol=mol), 3)
+        self.assertTrue(np.isnan(calculate_dihedral_angle(coords=original_xyz, torsion=[3, 1, 2, 7], index=1)))
+        self.assertFalse(np.isnan(calculate_dihedral_angle(coords=original_xyz, torsion=[4, 1, 2, 7], index=1)))
+        trajectory = [self._abstraction_ts_xyz(phi=phi) for phi in (0.0, 20.0, 40.0)]
+        energies = [5.0 * (1.0 - np.cos(np.radians(3 * 8.0 * i))) for i in range(46)]
+        invalidate, reason, message, actions = trsh.scan_quality_check(label='TS_CH4_OH',
+                                                                       pivots=[1, 2],
+                                                                       energies=energies,
+                                                                       species=species,
+                                                                       preserve_params=[[1, 2]],
+                                                                       trajectory=trajectory,
+                                                                       original_xyz=original_xyz)
+        self.assertTrue(invalidate)
+        self.assertEqual(actions, dict())
+        self.assertIn('dihedral angle [4, 1, 2, 7]', reason)
+        self.assertIn('In trajectory 2,', message)
+
+    def test_scan_quality_check_preserved_dihedral_becomes_undefined(self):
+        """A frame whose preserved dihedral turns collinear against a finite reference is invalid"""
+        collinear = self._hooh_xyz()
+        collinear['coords'] = collinear['coords'][:3] + ((1.45 + 0.92, 0.0, 0.0),)
+        self.assertTrue(np.isnan(calculate_dihedral_angle(coords=collinear, torsion=[3, 1, 2, 4], index=1)))
+        trajectory = [self._hooh_xyz(), self._hooh_xyz(phi=120.0), collinear]
+        invalidate, reason, message, actions = self._run_preserved_scan_check(trajectory)
+        self.assertTrue(invalidate)
+        self.assertEqual(actions, dict())
+        self.assertIn('became undefined', reason)
+        self.assertIn('In trajectory 2,', message)
+
+    def test_scan_quality_check_preserved_no_finite_reference(self):
+        """A preserved pair whose every torsion is collinear in the original geometry checks only the distance"""
+        linear = {'symbols': ('O', 'O', 'H', 'H'), 'isotopes': (16, 16, 1, 1),
+                  'coords': ((0.0, 0.0, 0.0), (1.45, 0.0, 0.0), (-0.92, 0.0, 0.0), (2.37, 0.0, 0.0))}
+        species = ARCSpecies(label='HOOH', smiles='OO', xyz=linear)
+        energies = [5.0 * (1.0 - np.cos(np.radians(3 * 8.0 * i))) for i in range(46)]
+        with self.assertLogs('arc', level='WARNING') as logs:
+            invalidate, reason, _, _ = trsh.scan_quality_check(label='HOOH',
+                                                               pivots=[1, 2],
+                                                               energies=energies,
+                                                               species=species,
+                                                               preserve_params=[[1, 2]],
+                                                               trajectory=[linear, self._hooh_xyz(phi=90.0)],
+                                                               original_xyz=linear)
+        self.assertFalse(invalidate, reason)
+        self.assertTrue(any('Cannot define a dihedral angle around the preserved atoms [1, 2]' in line
+                            and 'in the original geometry' in line for line in logs.output))
+        trajectory = [linear, {'symbols': linear['symbols'], 'isotopes': linear['isotopes'],
+                               'coords': ((0.0, 0.0, 0.0), (1.8, 0.0, 0.0), (-0.92, 0.0, 0.0), (2.72, 0.0, 0.0))}]
+        invalidate, reason, _, _ = trsh.scan_quality_check(label='HOOH',
+                                                           pivots=[1, 2],
+                                                           energies=energies,
+                                                           species=species,
+                                                           preserve_params=[[1, 2]],
+                                                           trajectory=trajectory,
+                                                           original_xyz=linear)
+        self.assertTrue(invalidate)
+        self.assertIn('bond', reason)
 
     def test_scan_quality_check_preserved_no_trajectory(self):
         """Without a trajectory (a non-TS species) the preserved-parameter check is skipped, not crashed"""

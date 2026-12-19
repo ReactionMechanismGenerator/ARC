@@ -1811,11 +1811,10 @@ def scan_quality_check(label: str,
         for atoms in preserve_params:
             torsion = None
             if mol is not None:
-                torsion = _get_preserved_pair_torsion(mol=mol, atoms=atoms)
+                torsion = _get_preserved_pair_torsion(mol=mol, atoms=atoms, xyz=original_xyz)
                 if torsion is None:
-                    logger.warning(f'Cannot define a dihedral angle around the preserved atoms {atoms} of {label}, '
-                                   f'checking only their distance.')
-                    torsion = None
+                    logger.warning(f'Cannot define a dihedral angle around the preserved atoms {atoms} of {label} '
+                                   f'in the original geometry, checking only their distance.')
             original_distance = calculate_distance(coords=original_xyz, atoms=atoms, index=1)
             original_dihedral = calculate_dihedral_angle(coords=original_xyz, torsion=torsion, index=1) \
                 if torsion is not None else None
@@ -1837,6 +1836,13 @@ def scan_quality_check(label: str,
                 if torsion is not None:
                     current_dihedral = calculate_dihedral_angle(coords=xyz, torsion=torsion, index=1)
                     previous_dihedral = calculate_dihedral_angle(coords=trajectory[i - 1], torsion=torsion, index=1)
+                    if math.isnan(current_dihedral) or math.isnan(previous_dihedral):
+                        success = False
+                        broken_pivots.append(atoms)
+                        message = (f"The rotor changes the preserved dihedral angle {torsion}: In trajectory {i}, "
+                                   f"the dihedral angle became undefined (three of its atoms are collinear). "
+                                   f"Preserved parameters violated: {broken_pivots}.")
+                        break
                     previous_change = abs(signed_angular_diff(current_dihedral, previous_dihedral))
                     original_change = abs(signed_angular_diff(current_dihedral, original_dihedral))
                     if previous_change > dihedral_tol or original_change > dihedral_tol:
@@ -1860,24 +1866,29 @@ def scan_quality_check(label: str,
 
 def _get_preserved_pair_torsion(mol: Molecule,
                                atoms: list[int],
+                               xyz: dict,
                                ) -> list[int] | None:
     """
-    Get a torsion around a preserved pair of atoms, made of four distinct atoms.
+    Get a torsion around a preserved pair of atoms, made of four distinct atoms, whose dihedral angle
+    is defined (finite) in ``xyz``.
     For each end, the smallest-index neighbour is tried first, then heavy atoms before hydrogens,
     then the lowest index.
 
     Args:
         mol (Molecule): The molecule to process.
         atoms (list[int]): The 1-indexed preserved pair.
+        xyz (dict): The reference geometry in which the dihedral angle must be defined.
 
     Returns:
-        list[int] | None: The 1-indexed torsion, or ``None`` if no four distinct atoms define one.
+        list[int] | None: The 1-indexed torsion, or ``None`` if no four distinct atoms define a finite one.
     """
     atom_a, atom_b = mol.atoms[atoms[0] - 1], mol.atoms[atoms[1] - 1]
     for c in _get_ordered_neighbor_indices(mol=mol, atom=atom_a, exclude=atom_b):
         for d in _get_ordered_neighbor_indices(mol=mol, atom=atom_b, exclude=atom_a):
-            if len({c, atoms[0], atoms[1], d}) == 4:
-                return [c, atoms[0], atoms[1], d]
+            torsion = [c, atoms[0], atoms[1], d]
+            if len(set(torsion)) == 4 \
+                    and not math.isnan(calculate_dihedral_angle(coords=xyz, torsion=torsion, index=1)):
+                return torsion
     return None
 
 
