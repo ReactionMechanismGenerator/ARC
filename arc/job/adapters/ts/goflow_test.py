@@ -127,6 +127,14 @@ class TestWithinGoFlowSupportedDomain(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn('S', reason)
 
+    def test_rejects_fluorine(self):
+        """RDB7 holds no fluorine, so an F reaction is outside GoFlow's domain."""
+        rxn = ARCReaction(r_species=[ARCSpecies(label='CH2CH2F', smiles='FC[CH2]')],
+                          p_species=[ARCSpecies(label='CH3CHF', smiles='F[CH]C')])
+        ok, reason = _within_goflow_supported_domain(rxn)
+        self.assertFalse(ok)
+        self.assertIn("'F'", reason)
+
     def test_rejects_reaction_above_max_atom_threshold(self):
         """
         Build a lightweight rxn-shaped stand-in. The function only iterates
