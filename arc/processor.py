@@ -236,7 +236,8 @@ def process_arc_project(thermo_adapter: str,
         plotter.save_thermo_lib(species_list=species_for_thermo_lib,
                                 path=libraries_path,
                                 name=project,
-                                lib_long_desc=lib_long_desc)
+                                lib_long_desc=lib_long_desc,
+                                sp_level=sp_level)
 
     # 3. Transport
     if compute_transport:

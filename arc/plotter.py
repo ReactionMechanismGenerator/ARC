@@ -801,10 +801,30 @@ def _get_thermo_lib_duplicate(adjlist: str,
     return None
 
 
+#: Opens the longDesc of a thermo library entry whose species was computed without atom energy corrections.
+NO_AEC_MARKER = 'No atom energy corrections (AEC) were applied'
+
+
+def no_aec_note(sp_level: Level | None = None) -> str:
+    """
+    The sentence that marks a thermo library entry computed without atom energy corrections (AEC).
+
+    Args:
+        sp_level (Level, optional): The level of theory of the energies Arkane used.
+
+    Returns:
+        str: The marker sentence.
+    """
+    level = f'the sp level {sp_level.simple()}' if sp_level is not None else 'the sp level'
+    return (f'{NO_AEC_MARKER}: {level} is not an Arkane model chemistry and has no entry in ARC\'s AEC.yml, '
+            f'so the enthalpy of formation is not corrected.')
+
+
 def save_thermo_lib(species_list: list,
                     path: str,
                     name: str,
                     lib_long_desc: str,
+                    sp_level: Level | None = None,
                     ) -> None:
     """
     Save an RMG thermo library of all species.
@@ -822,6 +842,8 @@ def save_thermo_lib(species_list: list,
         path (str): The file path where the library should be created.
         name (str): The library's name (or project's name).
         lib_long_desc (str): A multiline string with level of theory description.
+        sp_level (Level, optional): The level of theory of the energies Arkane used, named in the marker
+                                    of an entry whose species has ``aec_applied`` set to ``False``.
     """
     thermo_txt = f"""#!/usr/bin/env python
 # encoding: utf-8
@@ -854,13 +876,16 @@ longDesc = \"\"\"\n{lib_long_desc}\n\"\"\"\n
                 f'\nGeometry:\n{xyz_to_str(spc.final_xyz)}'
             )
             comment = spc.thermo.comment or ''
+            long_desc = spc.long_thermo_description
+            if getattr(spc, 'aec_applied', None) is False:
+                long_desc = f'{no_aec_note(sp_level)}\n{long_desc}'
             thermo_txt += f"""entry(
     index = {i + 1},
     label = "{spc.label}",
     molecule = \"\"\"\n{species_dict[spc.label]}\n\"\"\",
     thermo = {spc.thermo.data},
     shortDesc = u\"\"\"{comment}\"\"\",
-    longDesc = u\"\"\"\n{spc.long_thermo_description}\n\"\"\",
+    longDesc = u\"\"\"\n{long_desc}\n\"\"\",
 )
 
 """

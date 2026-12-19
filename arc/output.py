@@ -1989,6 +1989,9 @@ def _spc_to_dict(spc, output_dict: dict, project_directory: str,
         d['ts_checks'] = _ts_checks_to_dict(spc)
         d['rxn_label'] = spc.rxn_label
 
+    aec_applied = getattr(spc, 'aec_applied', None)
+    d['aec_applied'] = aec_applied if isinstance(aec_applied, bool) else None
+
     # ── thermochemistry (non-TS converged species only) ──────────────────────
     if not spc.is_ts and converged and spc.thermo is not None and spc.thermo.H298 is not None:
         d['thermo'] = _thermo_to_dict(spc.thermo)

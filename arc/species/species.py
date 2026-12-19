@@ -288,6 +288,8 @@ class ARCSpecies(object):
         thermo (ThermoData): The thermo data calculated by ARC with 'H298' in kJ/mol and 'S298' in J/mol*K.
         rmg_thermo (ThermoData): The thermo data estimated by RMG with 'H298' in kJ/mol and 'S298' in J/mol*K for comparison.
         long_thermo_description (str): A description for the species entry in the thermo library outputted.
+        aec_applied (bool): Whether the last Arkane run that covered this species applied atom energy
+                            corrections. ``None`` until such a run is rendered. Not saved to the restart file.
         ts_guesses (list): A list of TSGuess objects for each of the specified methods.
         successful_methods (list): Methods used to generate a TS guess that successfully generated an XYZ guess.
         unsuccessful_methods (list): Methods used to generate a TS guess that were unsuccessfully.
@@ -414,6 +416,7 @@ class ARCSpecies(object):
         self.initial_xyz = None
         self.thermo = ThermoData()
         self.rmg_thermo = ThermoData()
+        self.aec_applied = None
         self.rmg_kinetics = None
         self._number_of_atoms = None
         self._number_of_heavy_atoms = None

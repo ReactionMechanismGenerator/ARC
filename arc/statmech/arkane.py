@@ -355,6 +355,9 @@ class ArkaneAdapter(StatmechAdapter, ABC):
         """
         Render the Arkane main input template.
 
+        Also records on each declared species and each TS whether atom energy corrections (AEC) are
+        applied in this run (``aec_applied``), so the thermo library and output.yml can report it.
+
         Args:
             statmech_dir (str): The path to the statmech directory.
             skip_rotors (bool, optional): Whether to skip internal rotor consideration. Default: ``False``.
@@ -366,7 +369,7 @@ class ArkaneAdapter(StatmechAdapter, ABC):
             rxn.reactants = [spc.label for spc in reactants]
             rxn.products = [spc.label for spc in products]
             reaction_species_labels.update(rxn.reactants + rxn.products)
-        species_list = list()
+        species_list, declared_species = list(), list()
         for spc in self.species:
             # A species named by a reaction must be declared even when its thermo is not being
             # computed: Arkane's reaction() references species by label from the declared-species
@@ -387,6 +390,7 @@ class ArkaneAdapter(StatmechAdapter, ABC):
                     if perceived_mult != spc.mol.multiplicity:
                         adjlist = spc.mol.copy(deep=True).to_adjacency_list()
                         smiles = ''
+                declared_species.append(spc)
                 species_list.append({'label': spc.label,
                                      'path': spc.yml_path or os.path.join(statmech_dir, 'species', f'{spc.label}.py'),
                                      'smiles': smiles,
@@ -406,7 +410,10 @@ class ArkaneAdapter(StatmechAdapter, ABC):
         atom_energies = f'\natomEnergies = {aec_dict[self.sp_level.simple()]}' \
             if self.sp_level.simple() in aec_dict else ''
 
-        if not model_chemistry and not atom_energies:
+        use_aec = bool(model_chemistry or atom_energies)
+        for spc in declared_species + [rxn.ts_species for rxn in self.reactions or list()]:
+            spc.aec_applied = use_aec
+        if not use_aec:
             logger.warning(f'SP level {self.sp_level} is not recognized by Arkane and has no AEC entry in ARC. '
                            f'Atom and bond energy corrections will be DISABLED for this Arkane run. '
                            f'Thermo and kinetics results will lack these corrections.')
@@ -421,8 +428,8 @@ class ArkaneAdapter(StatmechAdapter, ABC):
             atom_energies=atom_energies,
             freq_scale_factor=freq_scale_factor,
             use_hindered_rotors=True if not skip_rotors else False,
-            use_aec=bool(model_chemistry or atom_energies),
-            use_bac=True if self.bac_type is not None and bool(model_chemistry or atom_energies) else False,
+            use_aec=use_aec,
+            use_bac=True if self.bac_type is not None and use_aec else False,
             bac_type=self.bac_type,
             species_list=species_list,
             ts_list=ts_list,
