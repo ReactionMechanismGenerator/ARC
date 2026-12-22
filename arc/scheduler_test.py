@@ -6249,7 +6249,7 @@ H      -0.38158795    1.01273118   -0.02607927""")),
                       testing=True,
                       )
         warnings = [r.getMessage() for r in captured.records
-                    if r.levelname == 'WARNING' and 'solvation scheme level' in r.getMessage()]
+                    if r.levelno == logging.WARNING and 'solvation scheme level' in r.getMessage()]
         self.assertEqual(len(warnings), 1)
         self.assertIn(str(sp_level.solvation_scheme_level), warnings[0])
         self.assertIn('does not apply them to thermo or kinetics', warnings[0])
