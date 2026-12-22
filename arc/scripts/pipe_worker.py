@@ -24,6 +24,7 @@ from arc.job.factory import job_factory
 from arc.job.pipe.pipe_run import worker_cpu_cores
 from arc.job.pipe.pipe_state import (
     TASK_FAMILY_TO_JOB_TYPE,
+    TaskOwnershipError,
     TaskState,
     TaskSpec,
     TaskStateRecord,
@@ -142,8 +143,9 @@ def run_task(pipe_root: str, task_id: str, state: TaskStateRecord,
     setup_logging(os.path.join(attempt_dir, 'worker.log'))
 
     started_at = time.time()
+    owner = {'expected_claimed_by': worker_id, 'expected_claim_token': claim_token}
     try:
-        update_task_state(pipe_root, task_id, new_status=TaskState.RUNNING, started_at=started_at)
+        update_task_state(pipe_root, task_id, new_status=TaskState.RUNNING, started_at=started_at, **owner)
     except (ValueError, TimeoutError) as e:
         logger.warning(f'Task {task_id}: could not transition to RUNNING ({e}), skipping.')
         return
@@ -170,8 +172,6 @@ def run_task(pipe_root: str, task_id: str, state: TaskStateRecord,
             logger.warning(f'Task {task_id}: ESS did not converge '
                            f'(keywords={ess_info["keywords"]}, '
                            f'{"deterministic" if is_deterministic else "transient"})')
-            if not _verify_ownership(pipe_root, task_id, worker_id, claim_token):
-                return
             try:
                 if is_deterministic:
                     target = TaskState.FAILED_ESS
@@ -181,17 +181,20 @@ def run_task(pipe_root: str, task_id: str, state: TaskStateRecord,
                         if current_state.attempt_index + 1 < current_state.max_attempts \
                         else TaskState.FAILED_TERMINAL
                 update_task_state(pipe_root, task_id, new_status=target,
-                                  ended_at=ended_at, failure_class=result['failure_class'])
+                                  ended_at=ended_at, failure_class=result['failure_class'], **owner)
+            except TaskOwnershipError as exc:
+                _log_lost_ownership(task_id, exc)
             except (ValueError, TimeoutError) as exc:
                 logger.warning(f'Task {task_id}: could not mark failed ({exc}).')
             return
 
         result['status'] = 'COMPLETED'
         write_result_json(attempt_dir, result)
-        if not _verify_ownership(pipe_root, task_id, worker_id, claim_token):
-            return
         try:
-            update_task_state(pipe_root, task_id, new_status=TaskState.COMPLETED, ended_at=ended_at)
+            update_task_state(pipe_root, task_id, new_status=TaskState.COMPLETED, ended_at=ended_at, **owner)
+        except TaskOwnershipError as e:
+            _log_lost_ownership(task_id, e)
+            return
         except (ValueError, TimeoutError) as e:
             logger.warning(f'Task {task_id}: could not mark COMPLETED ({e}). '
                            f'Task may have been orphaned concurrently.')
@@ -217,8 +220,6 @@ def run_task(pipe_root: str, task_id: str, state: TaskStateRecord,
                     result['failure_class'] = 'ess_error'
                     is_deterministic_ess = True
         write_result_json(attempt_dir, result)
-        if not _verify_ownership(pipe_root, task_id, worker_id, claim_token):
-            return
         try:
             if is_deterministic_ess:
                 target = TaskState.FAILED_ESS
@@ -227,7 +228,9 @@ def run_task(pipe_root: str, task_id: str, state: TaskStateRecord,
                 target = TaskState.FAILED_RETRYABLE if current_state.attempt_index + 1 < current_state.max_attempts \
                     else TaskState.FAILED_TERMINAL
             update_task_state(pipe_root, task_id, new_status=target,
-                              ended_at=ended_at, failure_class=failure_class)
+                              ended_at=ended_at, failure_class=failure_class, **owner)
+        except TaskOwnershipError as e:
+            _log_lost_ownership(task_id, e)
         except (ValueError, TimeoutError) as e:
             logger.warning(f'Task {task_id}: could not mark failed ({e}). '
                            f'Task may have been orphaned concurrently.')
@@ -364,30 +367,15 @@ def _run_adapter(spec: TaskSpec, scratch_dir: str, job_type: str, **extra_kwargs
 # Helpers
 # ---------------------------------------------------------------------------
 
-def _verify_ownership(pipe_root: str, task_id: str,
-                      worker_id: str, claim_token: str) -> bool:
+def _log_lost_ownership(task_id: str, error: TaskOwnershipError) -> None:
     """
-    Verify this worker still owns the task.
+    Log that a worker kept its hands off a task it no longer owns.
 
-    Checks claimed_by, claim_token, AND that the current status is still
-    RUNNING or CLAIMED (not ORPHANED by the coordinator due to lease expiry).
+    Args:
+        task_id (str): The task identifier.
+        error (TaskOwnershipError): The ownership error raised under the task's lock.
     """
-    try:
-        current = read_task_state(pipe_root, task_id)
-    except (FileNotFoundError, ValueError, KeyError):
-        logger.warning(f'Task {task_id}: could not read state for ownership check')
-        return False
-    if current.claimed_by != worker_id or current.claim_token != claim_token:
-        logger.warning(f'Task {task_id}: ownership lost '
-                       f'(claimed_by={current.claimed_by}, token={current.claim_token}, '
-                       f'expected={worker_id}/{claim_token}). Not writing terminal state.')
-        return False
-    current_status = TaskState(current.status)
-    if current_status not in (TaskState.RUNNING, TaskState.CLAIMED):
-        logger.warning(f'Task {task_id}: status is {current_status.value} (expected RUNNING/CLAIMED). '
-                       f'Task may have been orphaned. Not writing terminal state.')
-        return False
-    return True
+    logger.warning(f'Task {task_id}: ownership lost ({error}). Not writing terminal state.')
 
 
 def _find_canonical_output(attempt_dir: str, engine: str) -> str | None:

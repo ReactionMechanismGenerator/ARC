@@ -14,6 +14,7 @@ import unittest
 from unittest.mock import patch
 
 from arc.job.pipe.pipe_state import (
+    TaskOwnershipError,
     TaskState,
     TaskSpec,
     generate_claim_token,
@@ -192,9 +193,37 @@ class TestRunTask(unittest.TestCase):
         update_task_state(self.tmpdir, 'sp_stolen', new_status=TaskState.CLAIMED,
                           claimed_by='worker-B', claim_token=token_b,
                           claimed_at=now + 1, lease_expires_at=now + 86401)
-        from arc.scripts.pipe_worker import _verify_ownership
-        self.assertFalse(_verify_ownership(self.tmpdir, 'sp_stolen', 'worker-A', token_a))
-        self.assertTrue(_verify_ownership(self.tmpdir, 'sp_stolen', 'worker-B', token_b))
+        with self.assertRaises(TaskOwnershipError):
+            update_task_state(self.tmpdir, 'sp_stolen', new_status=TaskState.RUNNING, started_at=now + 2,
+                              expected_claimed_by='worker-A', expected_claim_token=token_a)
+        update_task_state(self.tmpdir, 'sp_stolen', new_status=TaskState.RUNNING, started_at=now + 2,
+                          expected_claimed_by='worker-B', expected_claim_token=token_b)
+        self.assertEqual(read_task_state(self.tmpdir, 'sp_stolen').claimed_by, 'worker-B')
+
+    def test_reassignment_just_before_the_terminal_write_is_not_overwritten(self):
+        """A task reassigned between the worker's ownership check and its terminal write keeps the new attempt."""
+        spec = _make_h2o_spec('sp_race')
+        initialize_task(self.tmpdir, spec)
+        state, token = self._claim('sp_race', worker_id='worker-A')
+        token_b = generate_claim_token()
+
+        def reassign_then_write(pipe_root, task_id, new_status=None, **kwargs):
+            if new_status == TaskState.COMPLETED:
+                now = time.time()
+                update_task_state(pipe_root, task_id, new_status=TaskState.ORPHANED, claimed_by=None,
+                                  claim_token=None, claimed_at=None, lease_expires_at=None)
+                update_task_state(pipe_root, task_id, new_status=TaskState.PENDING, attempt_index=1,
+                                  started_at=None)
+                update_task_state(pipe_root, task_id, new_status=TaskState.CLAIMED, claimed_by='worker-B',
+                                  claim_token=token_b, claimed_at=now, lease_expires_at=now + 86400)
+                update_task_state(pipe_root, task_id, new_status=TaskState.RUNNING, started_at=now)
+            return update_task_state(pipe_root, task_id, new_status=new_status, **kwargs)
+
+        with patch('arc.scripts.pipe_worker.update_task_state', side_effect=reassign_then_write):
+            run_task(self.tmpdir, 'sp_race', state, 'worker-A', token)
+        final = read_task_state(self.tmpdir, 'sp_race')
+        self.assertEqual((final.status, final.claimed_by, final.claim_token, final.attempt_index),
+                         ('RUNNING', 'worker-B', token_b, 1))
 
     def test_scratch_cleanup(self):
         spec = _make_h2o_spec('sp_clean')

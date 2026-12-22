@@ -21,6 +21,7 @@ from arc.job.pipe.pipe_state import (
     TASK_FAMILY_TO_JOB_TYPE,
     check_valid_transition,
     TaskSpec,
+    TaskOwnershipError,
     TaskStateRecord,
     generate_claim_token,
     initialize_task,
@@ -284,6 +285,58 @@ class TestUpdateTaskState(unittest.TestCase):
             t.join()
         self.assertEqual(len(results), 1)
         self.assertEqual(len(errors), 4)
+
+
+class TestOwnerCheckedUpdate(unittest.TestCase):
+    """The owner check and the state write happen under one lock."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix='pipe_test_')
+        initialize_task(self.tmpdir, _make_spec(task_id='t'))
+        self.now = time.time()
+        update_task_state(self.tmpdir, 't', new_status=TaskState.CLAIMED, claimed_by='w-A', claim_token='tok-A',
+                          claimed_at=self.now, lease_expires_at=self.now + 300)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _reassign_to_b(self):
+        update_task_state(self.tmpdir, 't', new_status=TaskState.ORPHANED, claimed_by=None, claim_token=None,
+                          claimed_at=None, lease_expires_at=None)
+        update_task_state(self.tmpdir, 't', new_status=TaskState.PENDING, attempt_index=1, started_at=None)
+        update_task_state(self.tmpdir, 't', new_status=TaskState.CLAIMED, claimed_by='w-B', claim_token='tok-B',
+                          claimed_at=self.now + 1, lease_expires_at=self.now + 301)
+        update_task_state(self.tmpdir, 't', new_status=TaskState.RUNNING, started_at=self.now + 2,
+                          expected_claimed_by='w-B', expected_claim_token='tok-B')
+
+    def test_owner_writes_its_terminal_state(self):
+        update_task_state(self.tmpdir, 't', new_status=TaskState.RUNNING, started_at=self.now,
+                          expected_claimed_by='w-A', expected_claim_token='tok-A')
+        state = update_task_state(self.tmpdir, 't', new_status=TaskState.COMPLETED, ended_at=self.now + 5,
+                                  expected_claimed_by='w-A', expected_claim_token='tok-A')
+        self.assertEqual(state.status, 'COMPLETED')
+
+    def test_stale_worker_cannot_overwrite_the_new_attempt(self):
+        update_task_state(self.tmpdir, 't', new_status=TaskState.RUNNING, started_at=self.now)
+        self._reassign_to_b()
+        for status, fields in [(TaskState.COMPLETED, {'ended_at': self.now + 5}),
+                               (TaskState.FAILED_ESS, {'ended_at': self.now + 5, 'failure_class': 'ess_error'}),
+                               (None, {'lease_expires_at': self.now + 900})]:
+            with self.assertRaises(TaskOwnershipError):
+                update_task_state(self.tmpdir, 't', new_status=status, expected_claimed_by='w-A',
+                                  expected_claim_token='tok-A', **fields)
+        state = read_task_state(self.tmpdir, 't')
+        self.assertEqual((state.status, state.claimed_by, state.claim_token, state.attempt_index),
+                         ('RUNNING', 'w-B', 'tok-B', 1))
+        self.assertEqual(state.lease_expires_at, self.now + 301)
+
+    def test_orphaned_or_finished_task_is_not_owned(self):
+        update_task_state(self.tmpdir, 't', new_status=TaskState.ORPHANED, claimed_by=None, claim_token=None,
+                          claimed_at=None, lease_expires_at=None)
+        with self.assertRaises(TaskOwnershipError):
+            update_task_state(self.tmpdir, 't', lease_expires_at=self.now + 900,
+                              expected_claimed_by='w-A', expected_claim_token='tok-A')
+        self.assertIsInstance(TaskOwnershipError('x'), ValueError)
 
 
 class TestFailedEssState(unittest.TestCase):
