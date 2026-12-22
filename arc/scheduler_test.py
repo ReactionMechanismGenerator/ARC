@@ -6300,14 +6300,14 @@ H      -0.38158795    1.01273118   -0.02607927""")),
             sched.post_sp_actions(label=label, sp_path=first_path, level=sp_level)
             self.assertEqual(e0_check.call_count, 1)
             self.assertEqual(sched.species_dict[label].chosen_ts, 1)
-            self.assertEqual(run_sp_job.call_count, 2)
+            self.assertEqual(run_sp_job.call_count, 0)
             sched.post_sp_actions(label=label, sp_path=second_path, level=sp_level)
 
         self.assertEqual(e0_check.call_count, 1)
         self.assertEqual(sched.output[label]['paths']['sp'], second_path)
         self.assertEqual(sched.species_dict[label].e_elect, parser.parse_e_elect(second_path))
         self.assertNotEqual(sched.species_dict[label].e_elect, parser.parse_e_elect(first_path))
-        self.assertEqual(run_sp_job.call_count, 4)
+        self.assertEqual(run_sp_job.call_count, 2)
         self.assertTrue(sched.output[label]['job_types']['sp'])
 
     _SCHEME_SP_MAIN_E_ELECT = -251360.00924747565
@@ -6351,14 +6351,15 @@ H      -0.38158795    1.01273118   -0.02607927""")),
 
     def _restart_in_the_scheme_sp_window(self, label, e_elects, killed_at, opt=True):
         """
-        Run the main sp of a species, kill ARC once a job that follows it was spawned and saved, and restart ARC.
+        Run the main sp of a species, kill ARC once what follows it was saved, and restart ARC.
         Only the main sp of ``label`` is missing at first: the frequencies and the other sps are done.
         Only the servers and statmech are faked: a job ends when it is first polled, and E0 equals e_elect.
 
         Args:
             label (str): The label of the species whose sp is missing: ``'HCN'``, ``'TS0'``, or ``'H'``.
             e_elects (dict): The electronic energies of the other species.
-            killed_at (tuple[str, ...]): The jobs, of ``'sol'``, ``'no_sol'``, and ``'opt'``, that ARC does not outlive.
+            killed_at (tuple[str, ...]): What ARC does not outlive: the spawn of a job, ``'sol'``, ``'no_sol'``,
+                                         or ``'opt'``, or the end of a scheme sp, ``'sp_sol'`` or ``'sp_no_sol'``.
             opt (bool): Whether optimizations were requested.
 
         Returns:
@@ -6413,11 +6414,12 @@ H      -0.38158795    1.01273118   -0.02607927""")),
             job._write_initiated_job_to_csv_file()  # numbers the next job
 
         def save_and_kill(sched):
-            """Save the restart file, then kill ARC if the job it was just saved for is one ARC does not outlive"""
+            """Save the restart file, then kill ARC if it was just saved for something ARC does not outlive"""
             save_restart_dict(sched)
-            if not killed and run_jobs and run_jobs[-1][1] in killed_at:
+            if not killed and run_jobs and (run_jobs[-1][1] in killed_at
+                                            or any(sched.output[label]['paths'].get(key) for key in killed_at)):
                 killed.append(True)
-                raise SimulatedKill('ARC was killed after a job was spawned and saved.')
+                raise SimulatedKill('ARC was killed after it saved the restart file.')
 
         def end_job(sched, job, label, job_name):
             """End a job. Only sp jobs are followed any further."""
@@ -6476,7 +6478,7 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         Assert that a TS that passes its E0 check is checked once, at the main level, when ARC is restarted.
 
         Args:
-            killed_at (str): The scheme sp, ``'sol'`` or ``'no_sol'``, whose spawn ARC does not outlive.
+            killed_at (str): What ARC does not outlive, see ``_restart_in_the_scheme_sp_window()``.
             opt (bool): Whether optimizations were requested.
         """
         sched, run_jobs, e0_checks = self._restart_in_the_scheme_sp_window(
@@ -6496,6 +6498,10 @@ H      -0.38158795    1.01273118   -0.02607927""")),
     def test_a_restart_in_the_second_scheme_sp_spawn_keeps_the_e0_check(self):
         """Test that a restart after the second scheme sp was spawned loses no E0 check, energy, or scheme sp"""
         self._assert_a_restart_keeps_a_passing_e0_check(killed_at='no_sol')
+
+    def test_a_restart_after_a_scheme_sp_ended_does_not_rerun_it(self):
+        """Test that a restart with one scheme sp done and the other one running spawns neither"""
+        self._assert_a_restart_keeps_a_passing_e0_check(killed_at='sp_sol')
 
     def test_a_restart_in_the_scheme_sp_window_without_opt_jobs_does_not_rerun_the_main_sp(self):
         """Test that a restart of a project without opt jobs does not take a second main sp for a scheme sp"""
@@ -6535,6 +6541,16 @@ H      -0.38158795    1.01273118   -0.02607927""")),
     def test_a_restart_in_the_second_scheme_sp_spawn_keeps_the_ts_switch(self):
         """Test that a TS that fails its E0 check is switched if ARC is restarted once two more jobs are spawned"""
         self._assert_a_restart_keeps_a_ts_switch(killed_at='no_sol')
+
+    def test_a_restart_in_a_ts_switch_keeps_the_scheme_sps_of_the_well(self):
+        """Test that a well whose sp leads to a TS switch gets its scheme sps if ARC is restarted in the switch"""
+        sched, run_jobs, e0_checks = self._restart_in_the_scheme_sp_window(
+            label='HCN', e_elects={'HNC': -251450.0, 'TS0': -251400.0}, killed_at=('opt',))
+        with self.subTest('the TS is switched once'):
+            self.assertEqual(e0_checks, [-251400.0])
+            self.assertEqual(sched.species_dict['TS0'].chosen_ts, 1)
+            self.assertEqual(run_jobs.count(('TS0', 'opt')), 1)
+        self._assert_scheme_sps_ended(sched, run_jobs, label='HCN')
 
     def _make_scheme_sp_scheduler(self, name, sp_level, opt_level):
         """

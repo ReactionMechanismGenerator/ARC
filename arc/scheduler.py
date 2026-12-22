@@ -809,7 +809,7 @@ class Scheduler(object):
                         and species.irc_label is None:
                     if self.job_types['freq']:
                         self.run_freq_job(species.label)
-                    if self.job_types['sp']:
+                    if self.job_types['sp'] and not self.is_solvation_scheme_sp(species.label):
                         self.run_sp_job(species.label)
                     if self.job_types['rotors']:
                         self.run_sp_job(species.label, level=self.scan_level)
@@ -858,6 +858,9 @@ class Scheduler(object):
                         if self.rotor_scans_pending_on_restart(species):
                             # Additional restart-related checks are performed within run_scan_jobs().
                             self.run_scan_jobs(species.label)
+                if self.is_solvation_scheme_sp(species.label):
+                    # ARC may have stopped after the main sp was done and before both scheme sps were spawned
+                    self.spawn_solvation_scheme_sps(species.label)
             else:
                 # Species is loaded from an Arkane YAML file (no need to execute any job)
                 self.output[species.label]['convergence'] = True
@@ -4813,16 +4816,12 @@ class Scheduler(object):
             logger.info(f'Species {label} has a T1 diagnostic parameter of {self.species_dict[label].t1}{txt}')
             self.output[label]['info'] += f'T1 = {self.species_dict[label].t1}; '
 
-        if self.sp_level is not None and self.sp_level.solvation_scheme_level is not None:
-            # this is the main sp job, spawn two more at the sp_level.solvation_scheme_level level,
-            # with and without solvation corrections. Mark the main sp done first: a scheme sp that reuses
-            # the opt output returns within run_sp_job(), and must already be recognized as a scheme sp
+        has_scheme_level = getattr(self.sp_level, 'solvation_scheme_level', None) is not None
+        if has_scheme_level:
+            # Mark the main sp done before the E0 check: a TS switch there saves the restart file, and a restart
+            # spawns the missing scheme sps only of a species whose main sp is marked done. It must also precede
+            # the scheme sps: one that reuses the opt output returns within run_sp_job()
             self.output[label]['job_types']['sp'] = True
-            solvation_sp_level = self.sp_level.solvation_scheme_level.copy()
-            solvation_sp_level.solvation_method = self.sp_level.solvation_method
-            solvation_sp_level.solvent = self.sp_level.solvent
-            self.run_sp_job(label=label, level=solvation_sp_level)
-            self.run_sp_job(label=label, level=self.sp_level.solvation_scheme_level)
 
         if species_has_freq(self.output[label], self.species_dict[label].yml_path):
             self.check_rxn_e0_by_spc(label)
@@ -4830,10 +4829,30 @@ class Scheduler(object):
         if self.report_e_elect:
             self.save_e_elect(label)
 
-        # set only while this sp is still in force: a TS switch above clears it for the next guess
-        # (a main sp that spawns scheme sps was already marked before it spawned them)
+        # only while this sp is still in force: a TS switch above clears it for the next guess
         if self.output[label]['paths']['sp'] == sp_path:
             self.output[label]['job_types']['sp'] = True
+            if has_scheme_level:
+                # last, since run_job() saves the restart file, and the E0 check is not repeated after a restart
+                self.spawn_solvation_scheme_sps(label)
+
+    def spawn_solvation_scheme_sps(self, label: str):
+        """
+        Spawn the two solvation-scheme sps of a species whose main sp is done: at the scheme level, with and
+        without solvation. A scheme sp that is done or running, as may be the case after a restart, is not spawned.
+
+        Args:
+            label (str): The species label.
+        """
+        scheme_level = self.sp_level.solvation_scheme_level
+        solvated_scheme_level = scheme_level.copy()
+        solvated_scheme_level.solvation_method = self.sp_level.solvation_method
+        solvated_scheme_level.solvent = self.sp_level.solvent
+        running = [job.level.solvation_method for job_name, job in self.job_dict[label].get('sp', dict()).items()
+                   if job_name in self.running_jobs.get(label, list())]
+        for path_key, level in [('sp_sol', solvated_scheme_level), ('sp_no_sol', scheme_level)]:
+            if not self.output[label]['paths'].get(path_key) and level.solvation_method not in running:
+                self.run_sp_job(label=label, level=level)
 
     def is_solvation_scheme_sp(self, label: str) -> bool:
         """
@@ -4841,8 +4860,8 @@ class Scheduler(object):
 
         With ``sp_level.solvation_scheme_level`` set, the main sp spawns two more sps at the scheme
         level, one with and one without solvation. The main sp is the one that returns before
-        ``output[label]['job_types']['sp']`` is set, which ``post_sp_actions`` does just before it
-        spawns the scheme sps.
+        ``output[label]['job_types']['sp']`` is set, which ``post_sp_actions`` does before it spawns
+        the scheme sps.
 
         Args:
             label (str): The species label.
