@@ -1044,6 +1044,101 @@ class TestCommon(unittest.TestCase):
         globalized_string = common.globalize_path(string=string, project_directory='~/Code/runs/run_1/')
         self.assertEqual(globalized_string, '    project_directory: ~/Code/runs/run_1/')
 
+    def test_globalize_paths_rebases_every_path_inside_the_old_project(self):
+        """Test that a moved project gets output/ and calcs/TS_guesses/ paths rebased too, and nothing outside it"""
+        tmp_dir = tempfile.mkdtemp(prefix='arc_test_globalize_')
+        self.addCleanup(shutil.rmtree, tmp_dir, ignore_errors=True)
+        new_dir = os.path.join(tmp_dir, 'moved', 'proj')
+        old = '/old/home/runs/proj'
+        restart = {'project': 'proj',
+                   'output': {'H2O': {'paths': {'freq': f'{old}/calcs/Species/H2O/freq_a1/output.out',
+                                                'geo': f'{old}/output/Species/H2O/geometry/H2O.xyz'}}},
+                   'species': [{'label': 'H2O',
+                                'rotors_dict': {0: {'scan_path': f'{old}/output/Species/H2O/rotors/scan_a2.out'}},
+                                'yml_path': '/elsewhere/other_proj/output/Species/OH/OH.yml'},
+                               {'label': 'TS0', 'checkfile': f'{old}/calcs/TS_guesses/TS0/tsg_a3/check.chk'}],
+                   'reactions': [{'label': 'rxn', 'ts_xyz_guess': f'{old}/output/rxns/rxn/ts.xyz'}],
+                   'running_jobs': {'H2O': [{'job_name': 'sp_a4', 'project_directory': old}]},
+                   'notes': f'{old}_backup/calcs is a sibling folder, and so is {old}2/output',
+                   }
+        os.makedirs(new_dir)
+        restart_path = os.path.join(new_dir, 'restart.yml')
+        common.save_yaml_file(path=restart_path, content=restart)
+        globalized_path = common.globalize_paths(file_path=restart_path, project_directory=new_dir)
+        self.assertNotEqual(globalized_path, restart_path)
+        content = common.read_yaml_file(globalized_path)
+        self.assertEqual(content['output']['H2O']['paths']['freq'], f'{new_dir}/calcs/Species/H2O/freq_a1/output.out')
+        self.assertEqual(content['output']['H2O']['paths']['geo'], f'{new_dir}/output/Species/H2O/geometry/H2O.xyz')
+        self.assertEqual(content['species'][0]['rotors_dict'][0]['scan_path'],
+                         f'{new_dir}/output/Species/H2O/rotors/scan_a2.out')
+        self.assertEqual(content['species'][0]['yml_path'], '/elsewhere/other_proj/output/Species/OH/OH.yml')
+        self.assertEqual(content['species'][1]['checkfile'], f'{new_dir}/calcs/TS_guesses/TS0/tsg_a3/check.chk')
+        self.assertEqual(content['reactions'][0]['ts_xyz_guess'], f'{new_dir}/output/rxns/rxn/ts.xyz')
+        self.assertEqual(content['running_jobs']['H2O'][0]['project_directory'], new_dir)
+        self.assertEqual(content['notes'], restart['notes'])
+
+    def test_find_old_project_directory(self):
+        """Test inferring the project directory a restart file was written in"""
+        self.assertIsNone(common.find_old_project_directory([]))
+        self.assertIsNone(common.find_old_project_directory(['project: proj\n', 'freq: /tmp/x/output.out\n']))
+        lines = ['      freq: /a/b/proj/calcs/Species/H2O/freq_a1/output.out\n',
+                 '      geo: /a/b/proj/output/Species/H2O/geometry/H2O.xyz\n',
+                 '  yml_path: /x/other/output/Species/OH/OH.yml\n']
+        self.assertEqual(common.find_old_project_directory(lines), '/a/b/proj')
+        lines.append('    project_directory: /stated/proj/\n')
+        self.assertEqual(common.find_old_project_directory(lines), '/stated/proj')
+
+    def test_globalize_paths_with_spaces_in_the_old_and_new_project_directories(self):
+        """Test that a move between two project folders whose paths hold a space rebases whole path values"""
+        tmp_dir = tempfile.mkdtemp(prefix='arc_test_globalize_')
+        self.addCleanup(shutil.rmtree, tmp_dir, ignore_errors=True)
+        new_dir = os.path.join(tmp_dir, 'my moved', 'proj')
+        os.makedirs(new_dir)
+        old = '/old/my runs/proj'
+        restart_path = os.path.join(new_dir, 'restart.yml')
+        with open(restart_path, 'w') as f:
+            f.write(f"""project: proj
+output:
+  H2O:
+    paths:
+      freq: {old}/calcs/Species/H2O/freq_a1/output.out
+      geo: '{old}/output/Species/H2O/geometry/H2O.xyz'
+      sp: "{old}/calcs/Species/H2O/sp_a2/output.out"
+species:
+- label: H2O
+  rotors_dict:
+    0:
+      scan_path: {old}/output/Species/H2O/rotors/scan_a3.out
+  yml_path: /old/my runs/projB/output/Species/OH/OH.yml
+reactions:
+- label: rxn
+  ts_xyz_guess: '{old}/output/rxns/rxn/ts.xyz'
+running_jobs:
+  H2O:
+  - job_name: sp_a4
+    project_directory: {old}
+  - project_directory: '{old}/'
+    job_name: sp_a5
+notes: {old} is where it ran
+""")
+        globalized_path = common.globalize_paths(file_path=restart_path, project_directory=new_dir)
+        content = common.read_yaml_file(globalized_path)
+        paths = content['output']['H2O']['paths']
+        self.assertEqual(paths['freq'], f'{new_dir}/calcs/Species/H2O/freq_a1/output.out')
+        self.assertEqual(paths['geo'], f'{new_dir}/output/Species/H2O/geometry/H2O.xyz')
+        self.assertEqual(paths['sp'], f'{new_dir}/calcs/Species/H2O/sp_a2/output.out')
+        self.assertEqual(content['species'][0]['rotors_dict'][0]['scan_path'],
+                         f'{new_dir}/output/Species/H2O/rotors/scan_a3.out')
+        self.assertEqual(content['species'][0]['yml_path'], '/old/my runs/projB/output/Species/OH/OH.yml')
+        self.assertEqual(content['reactions'][0]['ts_xyz_guess'], f'{new_dir}/output/rxns/rxn/ts.xyz')
+        self.assertEqual([job['project_directory'] for job in content['running_jobs']['H2O']], [new_dir, new_dir])
+        self.assertEqual(content['notes'], f'{old} is where it ran')
+
+        self.assertEqual(common.find_old_project_directory([f'      freq: {old}/calcs/Species/H2O/freq_a1/output.out\n',
+                                                            f"      geo: '{old}/output/Species/H2O/H2O.xyz'\n"]),
+                         old)
+        self.assertEqual(common.find_old_project_directory([f"    project_directory: '{old}/'\n"]), old)
+
     def test_estimate_orca_mem_cpu_requirement(self):
         """Test estimating memory and cpu requirements for an Orca job."""
         num_heavy_atoms_0 = 0

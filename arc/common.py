@@ -21,7 +21,7 @@ import time
 import uuid
 import warnings
 import yaml
-from collections import deque
+from collections import Counter, deque
 from typing import TYPE_CHECKING, Any
 from collections.abc import Sequence
 
@@ -523,6 +523,10 @@ def globalize_paths(file_path: str,
     Rebase all file paths in the contents of the given file on the current project path.
     Useful when restarting an ARC project in a different folder or on a different machine.
 
+    The folder the file was written in is read from the file itself (see ``find_old_project_directory``).
+    When it is found, every absolute path inside it is rebased, and paths outside it are left untouched.
+    Otherwise, only paths under the project's ``calcs/`` species, TS and TS-guess folders are rebased.
+
     Args:
         file_path (str): A path to the file to check.
                          The contents of this file will be changed and saved as a different file.
@@ -537,8 +541,9 @@ def globalize_paths(file_path: str,
         project_directory += '/'
     with open(file_path, 'r') as f:
         lines = f.readlines()
+    old_project_directory = find_old_project_directory(lines)
     for line in lines:
-        new_line = globalize_path(line, project_directory)
+        new_line = globalize_path(line, project_directory, old_project_directory=old_project_directory)
         modified = modified or new_line != line
         new_lines.append(new_line)
     if modified:
@@ -553,8 +558,91 @@ def globalize_paths(file_path: str,
         return file_path
 
 
+YAML_PATH_LINE = re.compile(r"""^\s*(?:-\s+)?(?:(?P<key>[^\s'"#][^'"#]*?):\s+)?(?P<quote>['"]?)(?P<value>/.*?)(?P=quote)\s*$""")
+PROJECT_SUBFOLDER_PATH = re.compile(r"""(/.+?)/(?:calcs/(?:Species|TSs|TS_guesses)|output/(?:Species|rxns))/""")
+
+
+def parse_yaml_path_line(line: str) -> tuple[re.Match, str] | None:
+    """
+    Read the absolute path a YAML line holds as its whole scalar value, e.g. ``  freq: /a b/output.out``.
+
+    Args:
+        line (str): A line of a YAML file.
+
+    Returns:
+        tuple[re.Match, str] | None: The ``YAML_PATH_LINE`` match and the path with its YAML quoting removed,
+                                     or ``None`` if the line's value is not an absolute path.
+    """
+    match = YAML_PATH_LINE.match(line)
+    if match is None:
+        return None
+    quote, value = match.group('quote'), match.group('value')
+    if quote == "'":
+        return match, value.replace("''", "'")
+    if quote == '"':
+        try:
+            value = yaml.safe_load(f'"{value}"')
+        except yaml.YAMLError:
+            return None
+    return match, value
+
+
+def format_yaml_path_scalar(path: str, quote: str) -> str:
+    """
+    Write a path as a YAML scalar in the given quote style, quoting a plain path that would not read back as itself.
+
+    Args:
+        path (str): The path.
+        quote (str): The quote style of the scalar it replaces: ``"'"``, ``'"'``, or ``''`` for a plain scalar.
+
+    Returns:
+        str: The YAML scalar.
+    """
+    if quote == '"':
+        return '"' + path.replace('\\', '\\\\').replace('"', '\\"') + '"'
+    if quote == '':
+        try:
+            if yaml.safe_load(path) == path:
+                return path
+        except yaml.YAMLError:
+            pass  # Not a valid plain scalar; fall through to the single-quoted form.
+    return "'" + path.replace("'", "''") + "'"
+
+
+def find_old_project_directory(lines: list[str]) -> str | None:
+    """
+    Find the project directory a restart (or input) file was written in.
+
+    A ``project_directory:`` entry (each running job records one) is authoritative. Without one, the
+    directory is the most common prefix of paths into the ARC project subfolders ``calcs/Species``,
+    ``calcs/TSs``, ``calcs/TS_guesses``, ``output/Species`` and ``output/rxns``. Only whole YAML scalar
+    values are read, so a path may hold spaces.
+
+    Args:
+        lines (list[str]): The lines of the file.
+
+    Returns:
+        str | None: The old project directory without a trailing slash, or ``None`` if none is found.
+    """
+    stated, inferred = Counter(), Counter()
+    for line in lines:
+        parsed = parse_yaml_path_line(line)
+        if parsed is None:
+            continue
+        match, path = parsed
+        if match.group('key') == 'project_directory':
+            stated[path.rstrip('/')] += 1
+        elif (subfolder := PROJECT_SUBFOLDER_PATH.match(path)) is not None:
+            inferred[subfolder.group(1)] += 1
+    for counter in (stated, inferred):
+        if counter:
+            return counter.most_common(1)[0][0]
+    return None
+
+
 def globalize_path(string: str,
                    project_directory: str,
+                   old_project_directory: str | None = None,
                    ) -> str:
     """
     Rebase an absolute file path on the current project path.
@@ -563,11 +651,35 @@ def globalize_path(string: str,
     Args:
         string (str): A string containing a path to rebase.
         project_directory (str): The current project directory to rebase upon.
+        old_project_directory (str, optional): The project directory the string was written in. If given, the
+                                               string is read as a YAML line: a whole scalar value that is a path
+                                               inside it, or a ``project_directory`` value, is rebased, and no other
+                                               value is changed. If not, only paths under ``calcs/Species``,
+                                               ``calcs/TSs`` and ``calcs/TS_guesses`` are rebased.
 
     Returns: str
         A string with the rebased path.
     """
-    if '/calcs/Species/' in string or '/calcs/TSs/' in string and project_directory not in string:
+    new_directory = project_directory.rstrip('/') or project_directory
+    if old_project_directory is not None:
+        parsed = parse_yaml_path_line(string)
+        if parsed is None:
+            return string
+        match, path = parsed
+        old_directory = old_project_directory.rstrip('/')
+        if match.group('key') == 'project_directory':
+            new_path = new_directory
+        elif old_directory and (path == old_directory or path.startswith(old_directory + '/')):
+            new_path = new_directory + path[len(old_directory):]
+        else:
+            return string
+        if new_path == path:
+            return string
+        quote = match.group('quote')
+        return string[:match.start('quote')] + format_yaml_path_scalar(new_path, quote) \
+            + string[match.end('value') + len(quote):]
+    if any(f'/calcs/{folder}/' in string for folder in ('Species', 'TSs', 'TS_guesses')) \
+            and new_directory + '/' not in string:
         splits = string.split('/calcs/')
         prefix = splits[0].split('/')[0]
         new_string = prefix + project_directory
