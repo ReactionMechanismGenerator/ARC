@@ -121,6 +121,7 @@ class GaussianAdapter(JobAdapter):
         torsions (list[list[int]], optional): The 0-indexed atom indices of the torsion(s).
         tsg (int, optional): TSGuess number if optimizing TS guesses.
         xyz (dict | list[dict], optional): The 3D coordinates to use. If not give, species.get_xyz() will be used.
+                                           With ``run_multi_species``, a list gives one geometry per species.
     """
 
     def __init__(self,
