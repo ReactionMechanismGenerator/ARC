@@ -5,6 +5,7 @@
 This module contains unit tests of the arc.job.adapters.ts.xtb_gsm module
 """
 
+import datetime
 import os
 import shutil
 import tarfile
@@ -12,6 +13,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from arc.common import ARC_TESTING_PATH
 from arc.job.adapter import JobAdapter
 from arc.job.adapters.ts.xtb_gsm import xTBGSMAdapter
 from arc.level import Level
@@ -214,6 +216,36 @@ H      -1.24880926   -0.46263779    0.00000000
         self.assertEqual(keywords['int_thresh'], '2.0')
         self.assertEqual(keywords['final_opt'], '10')
         self.assertEqual(keywords['nnodes'], '9')
+
+    def test_process_run_rejects_a_colliding_guess(self):
+        """A middle image with colliding atoms is kept as an unsuccessful TS guess"""
+        def make_job(name: str) -> xTBGSMAdapter:
+            job = xTBGSMAdapter(project=name, job_type='tsg', server='local',
+                                project_directory=os.path.join(self.scratch_dir, name),
+                                reactions=[ARCReaction(r_species=[ARCSpecies(label='HNO', smiles='N=O')],
+                                                       p_species=[ARCSpecies(label='HON', smiles='[N-]=[OH+]')])])
+            job.reactions[0].ts_species = ARCSpecies(label='TS', is_ts=True)
+            job.initial_time = datetime.datetime(2026, 1, 1, 0, 0, 0)
+            job.final_time = datetime.datetime(2026, 1, 1, 0, 1, 0)
+            os.makedirs(os.path.dirname(job.stringfile_path), exist_ok=True)
+            return job
+
+        clean = make_job('test_gsm_clean')
+        shutil.copyfile(os.path.join(ARC_TESTING_PATH, 'stringfile.xyz0000'), clean.stringfile_path)
+        clean.process_run()
+        self.assertEqual(len(clean.reactions[0].ts_species.ts_guesses), 1)
+        self.assertTrue(clean.reactions[0].ts_species.ts_guesses[0].success)
+
+        colliding = make_job('test_gsm_colliding')
+        frame = ' 3\n 0.000000\n  N 0.000000 0.000000 0.000000\n  O 0.100000 0.000000 0.000000\n' \
+                '  H -1.000000 0.000000 0.000000\n'
+        with open(colliding.stringfile_path, 'w') as f:
+            f.write(frame * 3)
+        colliding.process_run()
+        self.assertEqual(len(colliding.reactions[0].ts_species.ts_guesses), 1)
+        tsg = colliding.reactions[0].ts_species.ts_guesses[0]
+        self.assertFalse(tsg.success)
+        self.assertEqual(tsg.method.lower(), 'xtb-gsm')
 
     def test_execute_incore(self):
         """Test executing DE-GSM via xTB"""
