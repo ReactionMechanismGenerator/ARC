@@ -165,7 +165,7 @@ class TestGnuGetoptDir(unittest.TestCase):
                 stub = os.path.join(tmp, name, 'getopt')
                 with open(stub, 'w') as f:
                     f.write(f'#!/bin/bash\n{body}\n')
-                os.chmod(stub, 0o755)
+                os.chmod(stub, 0o700)
             refuses, ignores, parses = (os.path.join(tmp, name) for name in bodies)
             for candidates, expected in [((refuses, parses), parses), ((ignores, parses), parses),
                                          ((refuses, ignores), None)]:
