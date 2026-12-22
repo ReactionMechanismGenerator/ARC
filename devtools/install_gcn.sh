@@ -5,6 +5,15 @@ set -euo pipefail
 MODE="path"           # or "conda"
 TSGCN_CUDA_REQ=""
 FORCE_CPU=false
+SUPPORTED_CUDA="9.2 10.1 10.2 11.0"  # the CUDA versions offered for PyTorch 1.7.1
+
+is_supported_cuda() {  # version
+  local v
+  for v in $SUPPORTED_CUDA; do
+    [[ "$1" == "$v" ]] && return 0
+  done
+  return 1
+}
 
 # ── parse flags ────────────────────────────────────────────────────────────
 TEMP=$(getopt -o h --long cuda:,cpu,conda,path,help -- "$@")
@@ -29,7 +38,7 @@ while true; do
       ;;
     -h|--help)
       cat <<EOF
-Usage: $0 [--cuda <9.2|10.1|10.2|11.0>] [--cpu] [--conda|--path] [--help]
+Usage: $0 [--cuda <${SUPPORTED_CUDA// /|}>] [--cpu] [--conda|--path] [--help]
 
   --cuda   request a specific CUDA version (overrides auto-detect)
   --cpu    force a CPU-only install
@@ -45,33 +54,33 @@ EOF
 done
 
 # ── determine CUDA vs CPU ───────────────────────────────────────────────────
+CUDA="cpuonly"
+CUDA_VERSION="cpu"
+VER=""
 if [[ -n "$TSGCN_CUDA_REQ" ]]; then
-  case "$TSGCN_CUDA_REQ" in
-    9.2|10.1|10.2|11.0)
-      CUDA="cudatoolkit=${TSGCN_CUDA_REQ}"
-      CUDA_VERSION="cu${TSGCN_CUDA_REQ/./}"
-      ;;
-    *)
-      echo "Error: unsupported --cuda version: $TSGCN_CUDA_REQ" >&2
-      exit 1
-      ;;
-  esac
-elif $FORCE_CPU; then
-  CUDA="cpuonly"
-  CUDA_VERSION="cpu"
-else
-  if command -v nvcc &>/dev/null; then
-    VER=$(nvcc --version | grep -oP "release \K[0-9]+\.[0-9]+")
-    CUDA="cudatoolkit=$VER"
-    CUDA_VERSION="cu${VER/./}"
-  elif command -v nvidia-smi &>/dev/null; then
-    VER=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader | head -n1 | cut -d. -f1-2)
-    CUDA="cudatoolkit=$VER"
-    CUDA_VERSION="cu${VER/./}"
-  else
-    CUDA="cpuonly"
-    CUDA_VERSION="cpu"
+  if ! is_supported_cuda "$TSGCN_CUDA_REQ"; then
+    echo "Error: unsupported --cuda version: $TSGCN_CUDA_REQ" >&2
+    exit 1
   fi
+  VER="$TSGCN_CUDA_REQ"
+elif ! $FORCE_CPU; then
+  if command -v nvcc &>/dev/null; then
+    FOUND=$(nvcc --version 2>/dev/null | grep -oP "release \K[0-9]+\.[0-9]+") || FOUND=""
+    if is_supported_cuda "$FOUND"; then
+      VER="$FOUND"
+    else
+      echo "⚠️  nvcc reports CUDA ${FOUND:-(unreadable version)}, but TS-GCN supports only" \
+           "${SUPPORTED_CUDA// /, }. Installing the CPU build; use --cuda <version> to ask for a GPU build." >&2
+    fi
+  elif command -v nvidia-smi &>/dev/null; then
+    # nvidia-smi gives the driver version, which is not a CUDA toolkit version.
+    echo "⚠️  Found an NVIDIA GPU but no CUDA toolkit (nvcc). Installing the CPU build;" \
+         "use --cuda <version> to ask for a GPU build (${SUPPORTED_CUDA// /, })." >&2
+  fi
+fi
+if [[ -n "$VER" ]]; then
+  CUDA="cudatoolkit=$VER"
+  CUDA_VERSION="cu${VER/./}"
 fi
 
 echo "→ Installing with $CUDA on platform $CUDA_VERSION"
