@@ -29,6 +29,7 @@ from arc.common import get_logger
 from arc.imports import pipe_submit, settings
 
 from arc.job.local import SUBMISSION_CAP_REACHED
+from arc.job.lost_submission import SUBMISSION_UNKNOWN
 from arc.job.pipe.queue_limit import discover_job_allowance, next_array_size
 from arc.job.ssh import SUBMISSION_CAP_WAIT_SECONDS
 from arc.job.pipe.pipe_state import (
@@ -45,6 +46,7 @@ from arc.job.pipe.pipe_state import (
 logger = get_logger()
 
 RESUBMIT_GRACE = 120  # seconds – grace period after resubmission before flagging again
+UNCONFIRMED_JOB_ID = 'unconfirmed'  # stands for the ID of an array that may be in the queue
 
 pipe_settings = settings['pipe_settings']
 default_job_settings = settings['default_job_settings']
@@ -92,6 +94,7 @@ class PipeRun:
         self.submitted_at = None
         self.completed_at = None
         self.scheduler_job_id = None
+        self.earlier_job_ids = list()
 
     def _save_run_metadata(self) -> None:
         """Write run-level metadata to ``run.json`` under ``self.pipe_root``."""
@@ -318,9 +321,13 @@ class PipeRun:
         Uses ``arc.job.local.submit_job`` with the cluster software mapped
         to the canonical casing expected by ``submit_command`` in settings.
 
+        If the last submission is unconfirmed (it gave no job ID, and the queue gave no usable answer), the array is
+        looked for in the queue first, and is submitted only if it is not there.
+
         Returns:
             Tuple[str, str]: ``(job_status, job_id)`` — ``'submitted'`` on
-                success, ``'errored'`` on failure.
+                success, ``'errored'`` on failure, ``('running', UNCONFIRMED_JOB_ID)`` if the array may be in the
+                queue.
         """
         if self.cluster_software == 'local':
             return self.submit_locally()
@@ -337,8 +344,16 @@ class PipeRun:
         if not os.path.isfile(cmd_path) and _shutil.which(os.path.basename(cmd_path)) is None:
             logger.warning(f'Submit command {cmd_path} not found. Cannot submit pipe run.')
             return 'errored', None
-        from arc.job.local import submit_job as local_submit_job
+        from arc.job.local import recover_submission, submit_job as local_submit_job
         filename = 'submit.sub' if self.cluster_software == 'htcondor' else 'submit.sh'
+        if self.scheduler_job_id is not None and not self.submission_unconfirmed:
+            self.earlier_job_ids.append(self.scheduler_job_id)
+        if self.submission_unconfirmed:
+            recovered = recover_submission(path=self.pipe_root, submit_filename=filename,
+                                           ignored_job_ids=tuple(self.earlier_job_ids))
+            if recovered is not None:
+                return self._check_confirmed(*recovered)
+            self.scheduler_job_id = self.earlier_job_ids[-1] if self.earlier_job_ids else None
         size = self._initial_array_size(canonical_cs)
         while True:
             self.array_size = size
@@ -348,9 +363,10 @@ class PipeRun:
                 cluster_soft=canonical_cs,
                 submit_filename=filename,
                 wait_on_cap=False,
+                ignored_job_ids=tuple(self.earlier_job_ids),
             )
             if job_status != SUBMISSION_CAP_REACHED:
-                return job_status, job_id
+                return self._check_confirmed(job_status, job_id)
             if size > 1:
                 size = next_array_size(size)
                 logger.warning(f'Pipe run {self.run_id}: the queue refused the job array, '
@@ -360,6 +376,34 @@ class PipeRun:
                            f'job cap. Waiting {SUBMISSION_CAP_WAIT_SECONDS} s for the queue to free up.')
             time.sleep(SUBMISSION_CAP_WAIT_SECONDS)
             size = self._initial_array_size(canonical_cs)
+
+    @property
+    def submission_unconfirmed(self) -> bool:
+        """Whether the array may be in the queue without ARC knowing its job ID."""
+        return self.scheduler_job_id == UNCONFIRMED_JOB_ID
+
+    def _check_confirmed(self, job_status: str | None, job_id: str | None) -> tuple[str | None, str | None]:
+        """
+        Report an array that may be in the queue, and stand in for its job ID.
+
+        Such an array is treated as submitted, so its tasks are not handed over as individual jobs and their results
+        are read if it does run. ``reconcile()`` asks to look for it again while none of its workers started.
+
+        Args:
+            job_status (str | None): The status the submission or the look in the queue gave.
+            job_id (str | None): The job ID it gave.
+
+        Returns:
+            tuple[str | None, str | None]: The status and the job ID.
+        """
+        if job_status != SUBMISSION_UNKNOWN:
+            return job_status, job_id
+        if not self.submission_unconfirmed:
+            logger.error(f'Pipe run {self.run_id}: the submission of its job array gave no job ID, and the queue gave '
+                         f'no usable answer, so the array may be in the queue. ARC does not submit it again, and looks '
+                         f'for it until the queue answers. Look in the queue for an array named pipe_{self.run_id} '
+                         f'that was submitted from {self.pipe_root}.')
+        return 'running', UNCONFIRMED_JOB_ID
 
     def _initial_array_size(self, canonical_cs: str) -> int:
         """
@@ -515,6 +559,9 @@ class PipeRun:
             self._needs_resubmission = True
             logger.info(f'Pipe run {self.run_id}: {retried_pending} retried tasks '
                         f'need workers. Resubmission needed.')
+        elif self.submission_unconfirmed and fresh_pending == total > 0 and time_since_submit > RESUBMIT_GRACE:
+            self._needs_resubmission = True
+            logger.info(f'Pipe run {self.run_id}: no worker of its unconfirmed job array started. Looking for it.')
         else:
             if retried_pending > 0 and fresh_pending > 0:
                 logger.debug(f'Pipe run {self.run_id}: {retried_pending} retried tasks '
@@ -542,7 +589,7 @@ class PipeRun:
 
     @property
     def needs_resubmission(self) -> bool:
-        """Whether the run has PENDING retried tasks but no active workers."""
+        """Whether the run has PENDING retried tasks but no active workers, or its array has to be looked for."""
         return getattr(self, '_needs_resubmission', False)
 
     def _count_task_states(self) -> dict[str, int]:
