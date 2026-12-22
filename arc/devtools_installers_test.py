@@ -261,3 +261,118 @@ def test_shell_init_fails_when_hook_defines_no_function(stub_dir: str, command_p
     assert result.returncode != 0
     assert 'reached' not in result.stdout
     assert 'Could not initialise' in result.stderr
+
+
+GCN_SYSTEM_TOOLS = ['awk', 'bash', 'cat', 'cut', 'dirname', 'getopt', 'grep', 'head', 'mkdir']
+NVCC_OUTPUT = """\
+    cat <<'OUT'
+    nvcc: NVIDIA (R) Cuda compiler driver
+    Cuda compilation tools, release {release}, V{release}.194
+    OUT
+    """
+NVIDIA_SMI = 'echo 620.73.04\n'
+
+
+def run_install_gcn(root: str, *flags: str, nvcc: str | None = None,
+                    nvidia_smi: str | None = None) -> tuple[subprocess.CompletedProcess, list[str]]:
+    """
+    Run a copy of ``install_gcn.sh`` that can reach only stub commands and a few system tools.
+
+    Args:
+        root (str): A temporary directory for the copied checkout, the clone, HOME and the stubs.
+        flags (str): The flags to give the installer.
+        nvcc (str, optional): The body of an ``nvcc`` stub. Defaults to no ``nvcc`` on PATH.
+        nvidia_smi (str, optional): The body of an ``nvidia-smi`` stub. Defaults to no ``nvidia-smi`` on PATH.
+
+    Returns:
+        tuple[subprocess.CompletedProcess, list[str]]: The finished process, and the arguments of each pip call.
+    """
+    devtools, home, bin_dir = (os.path.join(root, *p) for p in [('code', 'ARC', 'devtools'), ('home',), ('bin',)])
+    pip_log = os.path.join(root, 'pip.log')
+    for directory in (devtools, home, bin_dir):
+        os.makedirs(directory)
+    for name in ('install_gcn.sh', 'shell_init.sh'):
+        shutil.copy(os.path.join(DEVTOOLS, name), devtools)
+    for path in (pip_log, os.path.join(home, '.bashrc')):
+        with open(path, 'w'):
+            pass
+    for tool in GCN_SYSTEM_TOOLS:
+        os.symlink(shutil.which(tool), os.path.join(bin_dir, tool))
+    write_stub(bin_dir, 'git', """\
+        case "$1" in
+            -C) exit 1 ;;
+            clone) mkdir TS-GCN ;;
+        esac
+        """)
+    write_stub(bin_dir, 'pip', f'echo "$*" >> "{pip_log}"\n')
+    write_stub(bin_dir, 'micromamba', """\
+        case "$1 $2" in
+            "shell hook") echo 'micromamba () { command micromamba "$@"; }' ;;
+            "env list") echo ts_gcn ;;
+        esac
+        """)
+    for name, body in (('nvcc', nvcc), ('nvidia-smi', nvidia_smi)):
+        if body is not None:
+            write_stub(bin_dir, name, body)
+    result = subprocess.run([os.path.join(bin_dir, 'bash'), os.path.join(devtools, 'install_gcn.sh'), *flags],
+                            env={'PATH': bin_dir, 'HOME': home}, cwd=root, capture_output=True, text=True, timeout=120)
+    with open(pip_log) as f:
+        return result, f.read().splitlines()
+
+
+def assert_gcn_build(result: subprocess.CompletedProcess, pip_calls: list[str], build: str) -> None:
+    """
+    Assert that the installer finished and asked pip for one PyTorch build throughout.
+
+    Args:
+        result (subprocess.CompletedProcess): The finished installer.
+        pip_calls (list[str]): The arguments of each pip call.
+        build (str): The expected build tag, such as ``cpu`` or ``cu110``.
+    """
+    assert result.returncode == 0, result.stderr
+    words = ' '.join(pip_calls).split()
+    assert [w for w in words if w.startswith('torch==')] == [f'torch==1.7.1+{build}']
+    pyg_urls = [w for w in words if w.startswith('https://pytorch-geometric.com/')]
+    assert pyg_urls == [f'https://pytorch-geometric.com/whl/torch-1.7.1+{build}.html'] * 4
+
+
+@pytest.mark.parametrize('flags, nvcc, nvidia_smi, build', [
+    pytest.param([], NVCC_OUTPUT.format(release='9.2'), NVIDIA_SMI, 'cu92', id='nvcc-9.2'),
+    pytest.param([], NVCC_OUTPUT.format(release='10.1'), NVIDIA_SMI, 'cu101', id='nvcc-10.1'),
+    pytest.param([], NVCC_OUTPUT.format(release='10.2'), NVIDIA_SMI, 'cu102', id='nvcc-10.2'),
+    pytest.param([], NVCC_OUTPUT.format(release='11.0'), NVIDIA_SMI, 'cu110', id='nvcc-11.0'),
+    pytest.param([], None, None, 'cpu', id='no-gpu-tools'),
+    pytest.param(['--cpu'], NVCC_OUTPUT.format(release='11.0'), NVIDIA_SMI, 'cpu', id='cpu-flag'),
+    pytest.param(['--cuda', '11.0'], None, NVIDIA_SMI, 'cu110', id='cuda-flag'),
+])
+def test_install_gcn_selects_build(stub_dir: str, flags: list[str], nvcc: str | None, nvidia_smi: str | None, build: str):
+    """A flag, a supported nvcc release or the absence of GPU tools selects the build without a warning."""
+    result, pip_calls = run_install_gcn(stub_dir, *flags, nvcc=nvcc, nvidia_smi=nvidia_smi)
+    assert_gcn_build(result, pip_calls, build)
+    assert result.stderr == ''
+
+
+@pytest.mark.parametrize('nvcc, nvidia_smi, named', [
+    pytest.param(None, NVIDIA_SMI, ['GPU', 'no CUDA toolkit', '--cuda <version>'], id='driver-only'),
+    pytest.param(NVCC_OUTPUT.format(release='12.4'), NVIDIA_SMI,
+                 ['12.4', '9.2, 10.1, 10.2, 11.0', '--cuda'], id='nvcc-12.4'),
+    pytest.param('echo gibberish\n', NVIDIA_SMI, ['nvcc', '9.2, 10.1, 10.2, 11.0', '--cuda'], id='nvcc-unreadable'),
+    pytest.param('echo broken >&2\nexit 1\n', None, ['nvcc', '9.2, 10.1, 10.2, 11.0', '--cuda'], id='nvcc-fails'),
+])
+def test_install_gcn_falls_back_to_cpu_with_one_line(stub_dir: str, nvcc: str | None, nvidia_smi: str | None,
+                                                     named: list[str]):
+    """GPU tools that give no supported CUDA version lead to the CPU build and one line on stderr."""
+    result, pip_calls = run_install_gcn(stub_dir, nvcc=nvcc, nvidia_smi=nvidia_smi)
+    assert_gcn_build(result, pip_calls, 'cpu')
+    assert len(result.stderr.splitlines()) == 1, result.stderr
+    for text in named:
+        assert text in result.stderr
+    assert '620.73' not in result.stdout + result.stderr
+
+
+def test_install_gcn_rejects_unsupported_cuda_flag(stub_dir: str):
+    """An unsupported --cuda version stops the installer before it calls pip."""
+    result, pip_calls = run_install_gcn(stub_dir, '--cuda', '12.4')
+    assert result.returncode == 1
+    assert 'unsupported --cuda version: 12.4' in result.stderr
+    assert pip_calls == []
