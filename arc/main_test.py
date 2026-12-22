@@ -904,6 +904,7 @@ class SchedulerStub(object):
         self.remote_project_paths = remote_project_paths
         self.unreadable_queue_servers = unreadable_queue_servers or dict()
         self.stranded_jobs = stranded_jobs or dict()
+        self.job_dict = dict()
         self.output = dict()
         self.species_dict = dict()
         self.rxn_list = list()

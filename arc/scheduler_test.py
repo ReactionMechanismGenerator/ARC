@@ -47,6 +47,7 @@ from arc.job.adapters.common import (adopted_reference_is_unrestricted, default_
                                       ts_adapters_by_rmg_family, ts_adapters_for_unknown_unimolecular)
 from arc.job.adapters.ts.crest import engine_unavailable_reason as crest_engine_unavailable_reason
 from arc.job.factory import job_factory
+from arc.job.local import execute_command
 from arc.job.pipe.pipe_coordinator import PipeCoordinator
 from arc.job.pipe.pipe_run import build_rotor_scan_1d_tasks
 from arc.job.pipe.pipe_state import TaskState, initialize_task, update_task_state
@@ -82,6 +83,8 @@ from arc.statmech.arkane import ROTOR_FALLBACK_SCAN_FAILED
 
 
 default_levels_of_theory = settings['default_levels_of_theory']
+
+REAL_EXECUTE_COMMAND, REAL_SLEEP = execute_command, time.sleep
 
 CREST_TEST_SEED_XYZ = str_to_xyz("""C  0.00000000  0.00000000  0.00000000
                                    H  0.00000000  0.00000000  1.30000000
@@ -8935,6 +8938,7 @@ class StubJob(object):
         self.raises = raises
         self.job_name = f'{job_type}_{job_adapter}'
         self.job_id = None
+        self.job_status = ['initializing', {'status': 'initializing', 'keywords': list(), 'error': '', 'line': ''}]
         self.submitted_job_id = submitted_job_id
         self.partial_guess = partial_guess
         self.execution_type = 'incore' if submitted_job_id is None else 'queue'
@@ -11414,7 +11418,7 @@ H       1.27889520   -0.81548721   -0.22940984"""
             server2.answer = [str(job.job_id)]
             for i in range(put_off):
                 deferred = SimpleNamespace(job_name=f'opt_put_off_{i}', server='server1', remote_project_path=None,
-                                           restarted=True)
+                                           restarted=True, job_id=None, job_status=['initializing', dict()])
                 sched.deferred_jobs.setdefault('methylamine', list()).append(deferred.job_name)
                 sched.unsubmitted_jobs.append(('methylamine', deferred))
             capped = dict(settings['servers']['server1'], max_simultaneous_jobs=10)
@@ -11866,30 +11870,44 @@ class TestTrackedWorkInTheMainLoop(unittest.TestCase):
 
 class _FakeCluster(object):
     """
-    A Slurm queue held in memory, behind the shell commands ARC runs on the local machine.
+    A queue held in memory, behind the shell commands ARC sends: Slurm on the local machine, OGE on ``'server2'``.
 
     ``answers`` holds what happens to each submission, in turn: ``'accepted'`` (the default once it is used up),
     ``'lost'`` (the job is in the queue, but ARC gets no answer), or ``'dropped'`` (no job and no answer).
+    ``failing_listings`` is the number of coming queue listings that fail.
     """
 
     def __init__(self, answers=()):
         self.answers = list(answers)
+        self.failing_listings = 0
         self.jobs = dict()
         self.submitted = list()
         self.commands = list()
+        self.most_copies = 0
 
-    def execute_command(self, command, return_exit_status=False, **kwargs):
-        """Stand in for ``arc.job.local.execute_command()``."""
+    def execute_command(self, command, return_exit_status=False, folder=None, **kwargs):
+        """Stand in for ``arc.job.local.execute_command()``, and for the SSH client's commands with a ``folder``."""
         self.commands.append(command)
-        stdout, stderr, exit_status = self.answer(command)
+        stdout, stderr, exit_status = self.answer(command, folder)
         return (stdout, stderr, exit_status) if return_exit_status else (stdout, stderr)
 
-    def answer(self, command):
+    def answer(self, command, folder):
         """Answer one shell command as the cluster does."""
+        if command.startswith('cd -- '):
+            return REAL_EXECUTE_COMMAND(command, return_exit_status=True)
         if 'sbatch' in command:
             return self.submit(folder=re.search(r'cd "(.+)";', command).group(1), script='submit.sl')
-        if 'squeue' in command:
-            return self.list_jobs()
+        if 'qsub' in command:
+            return self.submit(folder=folder, script='submit.sh')
+        if 'squeue' in command or 'qstat -u' in command:
+            if self.failing_listings:
+                self.failing_listings -= 1
+                return list(), ['Socket timed out'], 1
+            return self.list_jobs(slurm='squeue' in command)
+        if 'scontrol show job' in command or 'qstat -j' in command:
+            job = self.jobs[command.split()[-1]]
+            return [f'JobId=1 JobName={job["name"]}', f'   WorkDir={job["folder"]}'] if 'scontrol' in command else \
+                [f'sge_o_workdir:    {job["folder"]}', f'job_name:         {job["name"]}'], list(), 0
         raise AssertionError(f'unexpected command: {command}')
 
     def submit(self, folder, script):
@@ -11902,22 +11920,33 @@ class _FakeCluster(object):
         job_id = str(101 + len(self.submitted))
         self.submitted.append((os.path.basename(folder), name))
         self.jobs[job_id] = {'name': name, 'folder': folder}
-        return ([f'Submitted batch job {job_id}'] if answer == 'accepted' else list()), list(), 0
+        self.most_copies = max(self.most_copies, sum(job['folder'] == folder for job in self.jobs.values()))
+        stdout = [f'Your job {job_id} ("{name}") has been submitted' if script == 'submit.sh' else
+                  f'Submitted batch job {job_id}']
+        return stdout if answer == 'accepted' else list(), list(), 0
 
-    def list_jobs(self):
-        """List the queue as squeue does."""
-        lines = ['             JOBID PARTITION     NAME     USER ST       TIME  NODES NODELIST(REASON)']
-        lines += [f'{job_id:>18}    normal {job["name"][:8]:>8}   tester  R       0:05      1 node01'
-                  for job_id, job in self.jobs.items()]
+    def list_jobs(self, slurm):
+        """List the queue as squeue or qstat does."""
+        lines = ['             JOBID PARTITION     NAME     USER ST       TIME  NODES NODELIST(REASON)'] if slurm else \
+            ['job-ID  prior   name       user         state submit/start at     queue', '-' * 70]
+        for job_id, job in self.jobs.items():
+            lines.append(f'{job_id:>18}    normal {job["name"][:8]:>8}   tester  R       0:05      1 node01' if slurm
+                         else f'{job_id:>7} 0.45326 {job["name"][:10]:<10} tester       r     10/26/2018 11:08:30 long')
         return lines, list(), 0
 
+    def finish(self):
+        """End every queued job, each with its output file."""
+        for job in self.jobs.values():
+            if not os.path.isdir(job['folder']):
+                continue
+            with open(os.path.join(job['folder'], 'input.log'), 'w') as f:
+                f.write('output\n')
+        self.jobs.clear()
+
     def sleep(self, seconds):
-        """Stand in for ``time.sleep()``: every queued job finishes while the main loop waits between two passes."""
+        """Stand in for ``time.sleep()``: every queued job ends while the main loop waits between two passes."""
         if seconds == 30:
-            for job in self.jobs.values():
-                with open(os.path.join(job['folder'], 'input.log'), 'w') as f:
-                    f.write('output\n')
-            self.jobs.clear()
+            self.finish()
 
 
 class _FakeClusterTestCase(unittest.TestCase):
@@ -11926,6 +11955,7 @@ class _FakeClusterTestCase(unittest.TestCase):
     JOB_TYPES = {'conf_opt': False, 'conf_sp': False, 'opt': True, 'fine': False, 'freq': True, 'sp': True,
                  'rotors': False, 'orbitals': False, 'lennard_jones': False, 'irc': False, 'bde': False}
     LABEL = 'methylamine'
+    TORSION = [[2, 0, 1, 5]]
     MAX_PASSES = 40
 
     def setUp(self):
@@ -11933,8 +11963,23 @@ class _FakeClusterTestCase(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.project_directory, ignore_errors=True)
         self.cluster = _FakeCluster()
         self.passes = 0
+        self.remote_root = os.path.join(self.project_directory, 'server2_home')
         local_server = {'cluster_soft': 'Slurm', 'un': 'tester', 'cpus': 8, 'memory': 64}
-        for patcher in (patch.dict(settings['servers'], {'local': local_server}),
+        remote_server = dict(local_server, cluster_soft='OGE', address='host.example.edu', path=self.remote_root)
+        client = SSHClient('server2')
+        for name, stand_in in (('_send_command_to_server', self.send_command), ('upload_file', self.upload_file),
+                               ('download_file', MagicMock()), ('change_mode', MagicMock())):
+            setattr(client, name, stand_in)
+        self.client = client
+
+        @contextlib.contextmanager
+        def borrow(server):
+            self.assertEqual(server, 'server2')
+            yield client
+        for patcher in (patch.dict(settings['servers'], {'local': local_server, 'server2': remote_server}),
+                        patch('arc.job.adapter.get_default_pool', return_value=SimpleNamespace(borrow=borrow)),
+                        patch('arc.job.adapter.borrow_ssh_client', side_effect=borrow),
+                        patch('arc.scheduler.borrow_ssh_client', side_effect=borrow),
                         patch('arc.job.adapter.local_arc_path', self.project_directory),
                         patch('arc.job.local.execute_command', side_effect=self.run_command),
                         patch('time.sleep', side_effect=self.sleep),
@@ -11946,7 +11991,24 @@ class _FakeClusterTestCase(unittest.TestCase):
     def run_command(self, command, **kwargs):
         return self.cluster.execute_command(command, **kwargs)
 
+    def send_command(self, command, remote_path='', **kwargs):
+        """Stand in for the SSH client's commands."""
+        return self.cluster.execute_command(command, folder=remote_path, **kwargs)
+
+    @staticmethod
+    def upload_file(remote_file_path, local_file_path='', file_string=''):
+        """Stand in for an upload: the server's files are in a local folder."""
+        os.makedirs(os.path.dirname(remote_file_path), exist_ok=True)
+        if local_file_path:
+            shutil.copyfile(local_file_path, remote_file_path)
+        else:
+            with open(remote_file_path, 'w') as f:
+                f.write(file_string)
+
     def sleep(self, seconds):
+        if seconds < 1:
+            REAL_SLEEP(seconds)  # The standard library polls a child process.
+            return
         self.passes += seconds == 30
         if self.passes > self.MAX_PASSES:
             raise _StopLoop
@@ -11954,7 +12016,10 @@ class _FakeClusterTestCase(unittest.TestCase):
 
     @staticmethod
     def _read_output(job):
-        """Stand in for the ESS status check: a job with an output file is done."""
+        """Stand in for the output download and the ESS status check: a job with an output file is done."""
+        remote_output = os.path.join(job.remote_path, os.path.basename(job.local_path_to_output_file))
+        if job.server != 'local' and os.path.isfile(remote_output):
+            shutil.copyfile(remote_output, job.local_path_to_output_file)
         if os.path.isfile(job.local_path_to_output_file):
             job.job_status[1].update(status='done', keywords=list(), error='', line='')
 
@@ -11981,12 +12046,6 @@ class _FakeClusterTestCase(unittest.TestCase):
             self.addCleanup(patcher.stop)
         return sched
 
-
-class TestBruteForceScanCount(_FakeClusterTestCase):
-    """A brute-force directed scan is processed once, after every one of its points ended."""
-
-    TORSION = [[2, 0, 1, 5]]
-
     def spawn_scan(self, sched, points=(0.0, 120.0, 240.0)):
         """Submit one directed scan job per point, as ``spawn_directed_scan_jobs()`` does, and record its results."""
         rotor = {'pivots': [[1, 2]], 'torsion': self.TORSION, 'scan': [[3, 1, 2, 6]],
@@ -12009,6 +12068,10 @@ class TestBruteForceScanCount(_FakeClusterTestCase):
                           directed_scan_type='brute_force_sp', torsions=self.TORSION, dihedrals=[point],
                           rotor_index=0)
         return rotor
+
+
+class TestBruteForceScanCount(_FakeClusterTestCase):
+    """A brute-force directed scan is processed once, after every one of its points ended."""
 
     def test_a_point_that_is_run_again_is_waited_for(self):
         """The second point never ran and is rerun: the scan is processed once, with all three points."""
@@ -12035,6 +12098,237 @@ class TestBruteForceScanCount(_FakeClusterTestCase):
         sched.schedule_jobs()
         self.assertEqual(self.processed, [[0.0, 120.0, 240.0]])
         self.assertEqual(rotor['number_of_running_jobs'], 0)
+
+
+class TestLostSubmissionInTheMainLoop(_FakeClusterTestCase):
+    """A job the queue accepted without ARC getting its ID is found there, and never stands there twice."""
+
+    UNKNOWN = 'submission_unknown'
+
+    def run_kind(self, sched, kind):
+        """Submit one job of a kind: an opt job, or a conformer or TS guess job, whose rerun uses the same folder."""
+        kwargs = {'opt': dict(job_type='opt'),
+                  'conf_opt': dict(job_type='conf_opt', conformer=0),
+                  'tsg': dict(job_type='opt', tsg=0)}[kind]
+        if kind == 'tsg':
+            rxn = ARCReaction(r_species=[ARCSpecies(label='CH4', smiles='C'), ARCSpecies(label='OH', smiles='[OH]')],
+                              p_species=[ARCSpecies(label='CH3', smiles='[CH3]'), ARCSpecies(label='H2O', smiles='O')])
+            rxn.index, rxn.ts_species = 0, MagicMock()
+            kwargs['reactions'] = [rxn]
+        sched.run_job(label=self.LABEL, xyz=sched.species_dict[self.LABEL].get_xyz(), level_of_theory=sched.opt_level,
+                      job_adapter='gaussian', **kwargs)
+        return next(iter(sched.job_dict[self.LABEL][kind].values()))
+
+    def restarted(self, server='local'):
+        """A second session, from the restart file the first one left."""
+        restart_dict = read_yaml_file(os.path.join(self.project_directory, 'restart.yml'))
+        self.passes = 0
+        return self.scheduler(server=server, restart_dict=restart_dict)
+
+    def new_cluster(self, answers=()):
+        """Start over with an empty queue and no job folders."""
+        for folder in (os.path.join(self.project_directory, 'calcs'), self.remote_root):
+            shutil.rmtree(folder, ignore_errors=True)
+        self.cluster, self.passes = _FakeCluster(answers=answers), 0
+
+    def listings(self):
+        return sum('squeue' in command or 'qstat -u' in command for command in self.cluster.commands)
+
+    def test_a_job_whose_answer_was_lost_is_tracked_and_not_submitted_again(self):
+        for server in ('local', 'server2'):
+            for kind in ('opt', 'conf_opt', 'tsg'):
+                with self.subTest(server=server, kind=kind):
+                    self.new_cluster(['lost'])
+                    sched = self.scheduler(server=server)
+                    job = self.run_kind(sched, kind)
+                    self.assertEqual((job.job_status[0], job.job_id), ('running', '101'))
+                    sched.schedule_jobs()
+                    self.assertEqual(len(self.cluster.submitted), 1, self.cluster.submitted)
+                    self.assertEqual(self.cluster.most_copies, 1)
+                    self.assertEqual(sched.unfinished_job_names(self.LABEL), list())
+
+    def test_a_scan_point_whose_answer_was_lost_is_tracked_and_the_scan_is_whole(self):
+        for server in ('local', 'server2'):
+            with self.subTest(server=server):
+                self.new_cluster(['accepted', 'lost'])
+                sched = self.scheduler(server=server)
+                self.spawn_scan(sched)
+                sched.schedule_jobs()
+                self.assertEqual(self.processed, [[0.0, 120.0, 240.0]])
+                self.assertEqual(len(self.cluster.submitted), 3, self.cluster.submitted)
+
+    def test_a_job_that_is_not_in_the_queue_is_submitted_again_once(self):
+        """Another run's job of the same name, and an older job of the same folder, are not taken for it."""
+        for server in ('local', 'server2'):
+            with self.subTest(server=server):
+                self.new_cluster()
+                sched = self.scheduler(server=server)
+                first = self.run_kind(sched, 'conf_opt')
+                folder = first.local_path if server == 'local' else first.remote_path
+                self.cluster.finish()
+                self.cluster.answers = ['dropped']
+                self.cluster.jobs = {'90': {'name': first.job_server_name, 'folder': folder}}
+                self.cluster.jobs.update({str(10 + i): {'name': f'a{i}', 'folder': '/another/run/conf_opt_0'}
+                                          for i in range(1, 30)})
+                sched.running_jobs[self.LABEL] = list()
+                os.remove(os.path.join(folder, 'input.log'))
+                job = self.run_kind(sched, 'conf_opt')
+                sched.schedule_jobs()
+                self.assertEqual(len(self.cluster.submitted), 2, self.cluster.submitted)
+                self.assertNotIn(job.job_id, self.cluster.jobs)
+
+    def test_an_answered_submission_sends_the_commands_it_always_sent(self):
+        for server, submit in (('local', 'sbatch'), ('server2', 'qsub')):
+            with self.subTest(server=server):
+                self.new_cluster()
+                sched = self.scheduler(server=server)
+                self.run_kind(sched, 'opt')
+                self.assertEqual(len(self.cluster.commands), 1, self.cluster.commands)
+                self.assertIn(submit, self.cluster.commands[0])
+
+    def _park(self, server, kind):
+        """Submit a job whose answer is lost, to a queue that does not answer either."""
+        self.new_cluster(['lost'])
+        self.cluster.failing_listings = 3
+        sched = self.scheduler(server=server)
+        with self.assertLogs('arc', level='ERROR') as logged:
+            job = self.run_kind(sched, kind)
+        return sched, job, [record.getMessage() for record in logged.records if record.levelno == logging.ERROR]
+
+    def test_a_queue_that_does_not_answer_parks_the_job(self):
+        for server in ('local', 'server2'):
+            for kind in ('opt', 'conf_opt', 'tsg'):
+                with self.subTest(server=server, kind=kind):
+                    sched, job, errors = self._park(server, kind)
+                    self.assertEqual(sched.running_jobs[self.LABEL], list())
+                    self.assertEqual(sched.stranded_jobs[self.LABEL], [job.job_name])
+                    self.assertEqual(len(errors), 1, errors)
+                    folder = job.local_path if server == 'local' else job.remote_path
+                    for expected in (job.job_name, job.job_server_name, folder, server, 'Look in the queue'):
+                        self.assertIn(expected, errors[0])
+                    self.assertIn(folder, sched.output[self.LABEL]['errors'])
+                    sched.schedule_jobs()
+                    self.assertEqual(len(self.cluster.submitted), 1)
+                    self.assertTrue(sched.keeps_local_check_files())
+                    self.assertNotIn(server, sched.cleanable_remote_project_paths())
+                    saved = read_yaml_file(sched.restart_path)['running_jobs'][self.LABEL]
+                    self.assertEqual([(entry['job_id'], entry['job_status'][0]) for entry in saved],
+                                     [(None, self.UNKNOWN)])
+
+    def test_a_restart_looks_for_a_parked_job_first(self):
+        for server in ('local', 'server2'):
+            for kind in ('opt', 'conf_opt'):
+                with self.subTest(server=server, kind=kind):
+                    self._park(server, kind)
+                    sched = self.restarted(server=server)
+                    self.assertEqual(sched.output[self.LABEL]['errors'], '')
+                    sched.submit_unsubmitted_jobs()
+                    job = next(iter(sched.job_dict[self.LABEL][kind].values()))
+                    self.assertEqual((job.job_status[0], job.job_id), ('running', '101'))
+                    self.assertEqual(sched.running_jobs[self.LABEL], [job.job_name])
+                    sched.schedule_jobs()
+                    self.assertEqual(len(self.cluster.submitted), 1, self.cluster.submitted)
+                    self.assertEqual(sched.unfinished_job_names(self.LABEL), list())
+
+    def test_a_restart_parks_the_job_again_while_the_queue_does_not_answer(self):
+        self._park('local', 'conf_opt')
+        sched = self.restarted()
+        self.cluster.failing_listings = 3
+        with self.assertLogs('arc', level='ERROR'):
+            sched.schedule_jobs()
+        self.assertEqual(sched.stranded_jobs[self.LABEL], ['conf_opt_0'])
+        self.assertEqual(len(self.cluster.submitted), 1)
+        saved = read_yaml_file(sched.restart_path)['running_jobs'][self.LABEL]
+        self.assertEqual([entry['job_status'][0] for entry in saved], [self.UNKNOWN])
+
+    def test_a_restart_submits_a_parked_job_that_is_not_in_the_queue(self):
+        self._park('local', 'conf_opt')
+        self.cluster.jobs.clear()
+        sched = self.restarted()
+        before = self.listings()
+        sched.submit_unsubmitted_jobs()
+        self.assertEqual(self.listings() - before, 2)
+        self.assertEqual(len(self.cluster.submitted), 2)
+        self.assertEqual(sched.job_dict[self.LABEL]['conf_opt'][0].job_id, '102')
+
+    def test_a_scan_with_a_parked_point_is_neither_processed_nor_reported_as_done(self):
+        self.cluster.answers = ['accepted', 'lost']
+        self.cluster.failing_listings = 3
+        sched = self.scheduler()
+        rotor = self.spawn_scan(sched)
+        with self.assertLogs('arc', level='INFO') as logged:
+            sched.schedule_jobs()
+        self.assertEqual(sorted(self.recorded), [0.0, 240.0])
+        self.assertEqual(self.processed, list())
+        self.assertEqual(rotor['number_of_running_jobs'], 1)
+        self.assertFalse(any('successfully terminated' in line for line in logged.output))
+        self.assertEqual(len(self.cluster.submitted), 3)
+
+    def test_a_rerun_that_is_parked_leaves_its_irc_open(self):
+        """An IRC job whose rerun may be in the queue is not recorded as failed."""
+        sched = self.scheduler()
+        job = self.run_kind(sched, 'opt')
+
+        def end_job(job, label, job_name):
+            sched.running_jobs[label].remove(job_name)
+            sched.stranded_jobs[label] = ['irc_a9']
+            job.job_status[0] = 'errored'
+            return False
+        with patch.object(sched, 'end_job', side_effect=end_job), \
+                patch.object(sched, 'spawn_post_irc_jobs') as spawn_post_irc_jobs:
+            sched.end_irc_job(label=self.LABEL, job=job)
+        spawn_post_irc_jobs.assert_not_called()
+
+    def test_a_job_resubmitted_to_another_node_without_an_answer_is_parked(self):
+        """``troubleshoot_server()`` submits the same job again, which can lose its answer too."""
+        sched = self.scheduler()
+        job = self.run_kind(sched, 'conf_opt')
+        job.job_status = ['done', {'status': 'errored', 'keywords': ['Unknown'], 'error': 'x', 'line': ''}]
+        sched.running_jobs[self.LABEL].clear()
+
+        def troubleshoot_server():
+            job.job_status[0], job.job_id = self.UNKNOWN, None
+        with patch.object(job, 'troubleshoot_server', side_effect=troubleshoot_server), \
+                patch.object(sched, 'run_job') as run_job:
+            sched.troubleshoot_ess(label=self.LABEL, job=job, level_of_theory=job.level, conformer=0)
+        run_job.assert_not_called()
+        self.assertEqual(sched.stranded_jobs[self.LABEL], ['conf_opt_0'])
+        self.assertEqual(sched.running_jobs[self.LABEL], list())
+
+    def test_a_resubmitted_job_is_not_taken_for_its_deleted_copy(self):
+        """The copy ``troubleshoot_server()`` deleted can still be listed, with the same name and folder."""
+        for server, answer, expected in (('local', 'lost', ('running', '102')), ('server2', 'lost', ('running', '102')),
+                                         ('local', 'dropped', ('running', '102')),
+                                         ('server2', 'dropped', ('errored', 0))):
+            with self.subTest(server=server, answer=answer):
+                self.new_cluster(['accepted', answer])
+                job = self.run_kind(self.scheduler(server=server), 'conf_opt')
+                self.assertEqual(job.job_id, '101')
+                with patch('arc.job.adapter.trsh_job_on_server', return_value=(None, True)):
+                    job.troubleshoot_server()
+                self.assertEqual((job.job_status[0], job.job_id), expected)
+
+    def test_cancelling_a_species_finds_and_deletes_its_parked_job(self):
+        for in_queue in (True, False):
+            with self.subTest(in_queue=in_queue):
+                sched, job, _ = self._park('local', 'opt')
+                if not in_queue:
+                    self.cluster.jobs.clear()
+                with patch('arc.job.adapter.delete_job') as delete_job:
+                    sched.delete_all_species_jobs(self.LABEL)
+                if in_queue:
+                    delete_job.assert_called_once_with(job_id='101')
+                else:
+                    delete_job.assert_not_called()
+                self.assertEqual(sched.unfinished_job_names(self.LABEL), list())
+
+    def test_cancelling_a_parked_job_that_cannot_be_found_is_warned_about(self):
+        sched, job, _ = self._park('local', 'opt')
+        self.cluster.failing_listings = 3
+        with patch('arc.job.adapter.delete_job') as delete_job, self.assertLogs('arc', level='WARNING') as logged:
+            sched.delete_all_species_jobs(self.LABEL)
+        delete_job.assert_not_called()
+        self.assertTrue(any(job.job_server_name in line and 'may still be running' in line for line in logged.output))
 
 
 class TestTsGuessPathProvenance(unittest.TestCase):
@@ -13876,6 +14170,22 @@ class TestSpawnTsJobsCrestQueueJob(unittest.TestCase):
         self.assertEqual(rxn.ts_species.unsuccessful_methods, ['crest'])
         self.assertEqual(sched.running_jobs.get(rxn.ts_label, list()), list())
         self.assertEqual(sched.job_dict[rxn.ts_label].get('tsg', dict()), dict())
+
+    def test_a_submission_that_may_be_in_the_queue_is_parked_and_not_rolled_back(self):
+        """A CREST job whose submission has no usable answer stays in the restart file, and conformers wait."""
+        self.submit_job.return_value = ('submission_unknown', None)
+        sched, rxn = self.make_session(autotst_guess=True)
+        with self.assertLogs('arc', level='ERROR'):
+            self.spawn(sched)
+        self.assertEqual(sched.stranded_jobs[rxn.ts_label], ['tsg0'])
+        self.assertEqual(sched.running_jobs[rxn.ts_label], list())
+        self.assertEqual(rxn.ts_species.unsuccessful_methods, list())
+        restart_dict = read_yaml_file(os.path.join(sched.project_directory, 'restart.yml'))
+        self.assertEqual([saved['job_status'][0] for saved in restart_dict['running_jobs'][rxn.ts_label]],
+                         ['submission_unknown'])
+        with patch.object(Scheduler, 'run_ts_conformer_jobs') as mock_run_ts_conformer_jobs:
+            sched.run_conformer_jobs(labels=[rxn.ts_label])
+        mock_run_ts_conformer_jobs.assert_not_called()
 
 
 if __name__ == '__main__':

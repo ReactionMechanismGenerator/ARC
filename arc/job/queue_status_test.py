@@ -8,6 +8,7 @@ This module contains unit tests of the arc.job.queue_status module
 import unittest
 from unittest.mock import patch
 
+import arc.job.queue_status as queue_status
 from arc.exceptions import QueueQueryError, ServerError
 from arc.job.queue_status import (QUEUE_OUTAGE_LIMIT_HRS, QUEUE_QUERY_RETRY_DELAYS, QUEUE_QUERY_TIMEOUT,
                                   configured_queue_query_timeout, queue_outage_limit, queue_query_failed,
@@ -127,6 +128,40 @@ class TestQueueQueryTimeout(unittest.TestCase):
             with self.assertLogs('arc', level='WARNING') as logged:
                 for _ in range(3):
                     self.assertEqual(configured_queue_query_timeout(), QUEUE_QUERY_TIMEOUT)
+        self.assertEqual(len(logged.output), 1)
+
+
+class TestLostSubmissionWait(unittest.TestCase):
+    """
+    Contains unit tests for lost_submission_wait() and configured_lost_submission_wait()
+    """
+
+    def setUp(self):
+        resolved = patch.dict('arc.job.queue_status._resolved_query_timeout', clear=True)
+        resolved.start()
+        self.addCleanup(resolved.stop)
+
+    def test_an_absent_setting_waits_ten_seconds_silently(self):
+        with self.assertNoLogs('arc', level='WARNING'):
+            self.assertEqual(queue_status.lost_submission_wait(None), 10)
+
+    def test_a_malformed_setting_warns_and_uses_the_default(self):
+        for value in ('10', True, 0, -1, float('nan'), [10]):
+            with self.assertLogs('arc', level='WARNING') as logged:
+                self.assertEqual(queue_status.lost_submission_wait(value), 10, value)
+            self.assertIn('lost_submission_wait', logged.output[0])
+
+    def test_the_configured_wait_is_read_from_the_settings_apart_from_the_timeout(self):
+        with patch.dict('arc.job.queue_status.settings', {'lost_submission_wait': 45, 'queue_query_timeout': 30}):
+            for _ in range(2):
+                self.assertEqual(queue_status.configured_lost_submission_wait(), 45)
+                self.assertEqual(configured_queue_query_timeout(), 30)
+
+    def test_a_malformed_configured_wait_warns_once(self):
+        with patch.dict('arc.job.queue_status.settings', {'lost_submission_wait': 'soon'}):
+            with self.assertLogs('arc', level='WARNING') as logged:
+                for _ in range(3):
+                    self.assertEqual(queue_status.configured_lost_submission_wait(), 10)
         self.assertEqual(len(logged.output), 1)
 
 

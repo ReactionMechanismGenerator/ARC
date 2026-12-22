@@ -188,15 +188,28 @@ class TestLocal(unittest.TestCase):
                 local.submit_job(path='.', cluster_soft='pbs', submit_cmd='qsub', submit_filename='submit.sh')
         self.assertIn('check your submit script', str(cm.exception))
 
+    @staticmethod
+    def _cluster_without_jobs(submission: tuple[list[str], list[str]], commands: list[str]):
+        """An execute_command() for a queue that lists no jobs, and answers every submission with ``submission``."""
+        def execute(command, return_exit_status=False, **kwargs):
+            commands.append(command)
+            if 'submit.sh' in command and not command.startswith('cd -- '):
+                return submission
+            return (['ARC_JOB_FOLDER', '/job', '/job'] if command.startswith('cd -- ') else list()), list(), 0
+        return execute
+
     def test_submit_job_empty_stdout_without_cap_returns_nothing(self):
-        """Test that an empty stdout without a cap error retries once after 10 s and then gives up"""
-        with patch('arc.job.local.execute_command', return_value=([], [])) as mock_execute:
-            with patch('time.sleep', return_value=None) as mock_sleep:
-                result = local.submit_job(path='.', cluster_soft='pbs', submit_cmd='qsub',
-                                          submit_filename='submit.sh')
+        """An empty stdout without a cap error retries once, if the job is not in the queue, and then gives up"""
+        commands = list()
+        execute = self._cluster_without_jobs((list(), list()), commands)
+        with patch.dict(local.servers, {'local': {'cluster_soft': 'PBS'}}), \
+                patch('arc.job.local.execute_command', side_effect=execute), \
+                patch('time.sleep', return_value=None) as mock_sleep:
+            result = local.submit_job(path='/job', cluster_soft='PBS', submit_cmd='qsub', submit_filename='submit.sh')
         self.assertEqual(result, (None, None))
-        self.assertEqual(mock_execute.call_count, 2)
-        mock_sleep.assert_called_once_with(10)
+        self.assertEqual(sum('qsub' in command for command in commands), 2)
+        self.assertEqual(sum('qstat' in command for command in commands), 4)
+        self.assertEqual([call.args for call in mock_sleep.call_args_list], [(10,), (10,)])
 
     def test_submit_job_reads_the_printed_id_beside_a_warning(self):
         """A printed job ID is the job's ID whatever stderr says, and the stderr text is logged as a warning"""
@@ -230,7 +243,8 @@ class TestLocal(unittest.TestCase):
     def test_submit_job_does_not_read_a_banner_beside_an_error_as_an_id(self):
         for cluster_soft in ('slurm', 'pbs', 'oge', 'htcondor'):
             with self.subTest(cluster_soft=cluster_soft), \
-                    patch('arc.job.local.execute_command', return_value=(['Welcome.'], ['submission failed'])):
+                    patch('arc.job.local.execute_command', side_effect=self._cluster_without_jobs(
+                        (['Welcome.'], ['submission failed']), list())), patch('time.sleep'):
                 status, job_id = local.submit_job(path='.', cluster_soft=cluster_soft, submit_cmd='sub',
                                                   submit_filename='submit.sh')
                 self.assertEqual(status, 'errored')

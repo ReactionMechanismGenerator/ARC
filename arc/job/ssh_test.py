@@ -1425,13 +1425,73 @@ class TestSubmitJob(unittest.TestCase):
             result = client.submit_job(remote_path='/remote/job')
         return result, send, sleep
 
+    FOLDER = (['ARC_JOB_FOLDER\n', '/remote/job\n', '/remote/job\n', '#PBS -N a7\n'], [], 0)
+    LISTING = (['Job ID  Username Queue Jobname SessID NDS TSK Memory Time S Time\n',
+                '4242.pbs-server user main_q a7 1 1 1 1gb 01:00 R 00:01\n'], [], 0)
+    DETAILS = (['Job Id: 4242.pbs-server\n', '    Job_Name = a7\n',
+                '    Variable_List = PBS_O_HOME=/home/user,PBS_O_WORKDIR=/rem\n', '\tote/job,PBS_O_LANG=C\n'], [], 0)
+    EMPTY = ([], [], 0)
+
     def test_unparsable_pbs_reply_is_an_errored_job(self):
-        """An empty stdout from a known scheduler is a failed submission, not an unknown cluster."""
+        """An empty stdout, with no such job in the queue, is a failed submission, not an unknown cluster."""
         client = self.make_client('PBS')
-        (status, job_id), send, _ = self.submit(client, [([], ['qsub: Job rejected by all possible destinations'])])
+        (status, job_id), send, sleep = self.submit(
+            client, [([], ['qsub: Job rejected by all possible destinations']), self.FOLDER, self.EMPTY, self.EMPTY])
         self.assertEqual(status, 'errored')
         self.assertFalse(job_id)
+        self.assertEqual(sum('qsub' in call.args[0] for call in send.call_args_list), 1)
+        sleep.assert_called_once_with(10)
+
+    def test_a_job_whose_answer_was_lost_is_found(self):
+        """No answer, an answer cut in the middle, or an error beside an accepted job: the queue gives the ID."""
+        for reply in (([], []), ([''], ['ssh timed-out after two trials']), ([], ['qsub: cannot connect to server'])):
+            with self.subTest(reply=reply):
+                client = self.make_client('PBS')
+                result, send, sleep = self.submit(client, [reply, self.FOLDER, self.LISTING, self.DETAILS])
+                self.assertEqual(result, ('running', '4242'))
+                self.assertEqual(sum('qsub' in call.args[0] for call in send.call_args_list), 1)
+                self.assertEqual(send.call_count, 4)
+                sleep.assert_not_called()
+
+    def test_a_condor_answer_that_was_cut_is_looked_up(self):
+        folder = (['ARC_JOB_FOLDER\n', '/remote/job\n', '/remote/job\n', '+JobName = "a7"\n'], [], 0)
+        for answer in (['Submitting job(s).\n'], ['Submitting job(s).\n', '1 job(s) submitted to cluster']):
+            with self.subTest(answer=answer):
+                client = self.make_client('HTCondor')
+                result, _, _ = self.submit(client, [(answer, []), folder, (['4242.0 R 8 100 a7 5\n'], [], 0),
+                                                    (['/remote/job\n'], [], 0)])
+                self.assertEqual(result, ('running', '4242'))
+
+    def test_a_server_that_cannot_be_reached_stops_the_job(self):
+        """A connection that is lost for good, or a queue that does not answer, leaves the submission unknown."""
+        failed = ([], ['qstat: cannot connect to server'], 1)
+        for case, replies in (('no connection', [ServerError('Could not connect')]),
+                              ('lost connection', [paramiko.SSHException('not active')]),
+                              ('failed queue queries', [self.FOLDER, failed, failed, failed])):
+            with self.subTest(case=case):
+                client = self.make_client('PBS')
+                with self.assertLogs('arc', level='WARNING'):
+                    result, send, _ = self.submit(client, [([], [])] + replies)
+                self.assertEqual(result, ('submission_unknown', None))
+                self.assertEqual(sum('qsub' in call.args[0] for call in send.call_args_list), 1)
+
+    def test_an_answered_submission_sends_one_command(self):
+        client = self.make_client('PBS')
+        result, send, sleep = self.submit(client, [(['4242.pbs-server\n'], [])])
+        self.assertEqual(result, ('running', '4242'))
         send.assert_called_once()
+        self.assertEqual(send.call_args.args, (f'{ssh.submit_command["PBS"]} submit.sh', '/remote/job'))
+        sleep.assert_not_called()
+
+    def test_a_submit_command_is_not_sent_twice_over_a_failing_channel(self):
+        """Other commands are tried again when a channel fails, but a submission may have been accepted."""
+        client = self.make_client('PBS')
+        client._ssh = fake = _FakeParamikoClient([], [], 0, raises=True)
+        with patch.object(client, '_check_dir_exists', return_value=True), patch('time.sleep'), \
+                self.assertLogs('arc', level='WARNING'):
+            result = client.submit_job(remote_path='/remote/job')
+        self.assertEqual(result, ('submission_unknown', None))
+        self.assertEqual(sum('qsub' in command for command in fake.commands), 1)
 
     def test_unknown_cluster_software_still_raises(self):
         """A cluster software ARC cannot parse at all is still reported as unrecognized."""

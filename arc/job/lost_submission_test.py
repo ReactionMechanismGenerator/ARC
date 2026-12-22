@@ -1,0 +1,412 @@
+#!/usr/bin/env python3
+# encoding: utf-8
+
+"""
+This module contains unit tests of the arc.job.lost_submission module
+
+The scheduler programs and their output are synthetic: small shell scripts that ARC's local submission runs through
+the real ``execute_command()``.
+"""
+
+import logging
+import os
+import shutil
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+import arc.job.local as local
+from arc.imports import settings
+from arc.job.lost_submission import DIALECTS, SUBMISSION_UNKNOWN, details_command, is_shown_name
+
+
+REAL_SLEEP = time.sleep
+
+HTCONDOR_STATUS = settings['check_status_command']['HTCondor']
+
+SUBMIT = """#!/bin/sh
+echo "$(basename "$0")" >> {state}/commands
+answer=$(head -n 1 {state}/answers)
+sed -i 1d {state}/answers
+[ "$answer" = dropped ] && exit 0
+name=$(sed -n 's/^#SBATCH -J //p; s/^#PBS -N //p; s/^#[$] -N //p; s/^+JobName *= *"\\(.*\\)"$/\\1/p' "$1")
+id=$((101 + $(wc -l < {state}/submitted)))
+echo "$id ${{name:-none}} $(pwd)" >> {state}/submitted
+[ "$answer" = late ] && {{ echo "$id ${{name:-none}} $(pwd)" >> {state}/late; exit 0; }}
+echo "$id ${{name:-none}} $(pwd)" >> {state}/queue
+[ "$answer" = lost ] && exit 0
+"""
+
+STATUS = """#!/bin/sh
+echo "$(basename "$0") $1" >> {state}/commands
+[ -e {state}/dead ] && {{ echo 'Socket timed out' >&2; exit 1; }}
+"""
+
+FAMILIES = {
+    'Slurm': {
+        'submit': ('sbatch', 'echo "Submitted batch job $id"\n'),
+        'status': {'squeue': """
+echo '             JOBID PARTITION     NAME     USER ST       TIME  NODES NODELIST(REASON)'
+awk '{{printf "%18s    normal %8.8s   tester  R       0:05      1 node01\\n", $1, $2}}' {state}/queue
+""",
+                   'scontrol': """
+awk -v id="$3" 'BEGIN {{e = 1}} $1 ~ "^" id "(_|$)" {{e = 0
+  print "JobId=" id " JobName=" $2 "\\n   UserId=tester(1) GroupId=users(1)\\n   JobState=RUNNING Reason=None"
+  if ($3 != "-") print "   Command=" $3 "/submit.sl\\n   WorkDir=" $3
+  print "   StdOut=/dev/null\\n"}} END {{exit e}}' {state}/queue
+"""},
+        'command': '{bin}/squeue -u $USER',
+        'script': '#!/bin/bash -l\n#SBATCH -p normal\n#SBATCH -J {name}\n#SBATCH -N 1\n\tcd x\n',
+        'array_row': '{id}_[2-5]',
+    },
+    'PBS': {
+        'submit': ('qsub', 'echo "$id.pbs-server"\n'),
+        'status': {'qstat': """
+if [ "$1" = -f ]; then
+  awk -v id="$2" 'BEGIN {{e = 1}} index($1, id) == 1 {{e = 0
+    print "Job Id: " $1 ".pbs-server\\n    Job_Name = " $2 "\\n    job_state = R"
+    v = "    Variable_List = PBS_O_HOME=/home/tester,PBS_O_LANG=C,PBS_O_SHELL=/bin/bash,"
+    if ($3 != "-") v = v "PBS_O_WORKDIR=" $3 ","
+    v = v "PBS_O_SYSTEM=Linux,PBS_O_QUEUE=main_q"
+    while (length(v) > 78) {{print substr(v, 1, 78); v = "\\t" substr(v, 79)}}
+    print v "\\n    comment = Job run on node01\\n"}} END {{exit e}}' {state}/queue
+  exit
+fi
+[ -s {state}/queue ] || exit 0
+printf '\\npbs-server: \\n%60s\\n' "Req'd  Req'd   Elap"
+echo 'Job ID          Username Queue    Jobname    SessID NDS TSK Memory Time  S Time'
+echo '--------------- -------- -------- ---------- ------ --- --- ------ ----- - -----'
+awk '{{printf "%s.pbs-ser* tester   main_q   %-10.10s  12345   1   8   14gb 24:00 R 00:05\\n", $1, $2}}' {state}/queue
+"""},
+        'command': '. /dev/null; {bin}/qstat -u $USER',
+        'script': '#!/bin/bash -l\n#PBS -N {name}\n#PBS -q main_q\n\tcd x\n',
+        'array_row': '{id}[]',
+    },
+    'OGE': {
+        'submit': ('qsub', 'echo "Your job $id (\\"$name\\") has been submitted"\n'),
+        'status': {'qstat': """
+[ "$SGE_ROOT" = /opt/sge ] || exit 1
+if [ "$1" = -j ]; then
+  awk -v id="$2" 'BEGIN {{e = 1}} $1 == id {{e = 0
+    print "==============================\\njob_number:                 " $1
+    if ($3 != "-") print "sge_o_workdir:              " $3
+    print "job_name:                   " $2 "\\n"}} END {{exit e}}' {state}/queue
+  exit
+fi
+[ -s {state}/queue ] || exit 0
+echo 'job-ID  prior   name       user         state submit/start at     queue           slots ja-task-ID'
+echo '------------------------------------------------------------------------------------------------'
+awk '{{printf "%7s 0.45326 %-10.10s tester       r     10/26/2018 11:08:30 long@node18 8\\n", $1, $2}}' {state}/queue
+"""},
+        'command': 'export SGE_ROOT=/opt/sge; {bin}/qstat -u $USER',
+        'script': '#!/bin/bash -l\n#$ -N {name}\n#$ -l long\n',
+        'array_row': '{id}',
+    },
+    'HTCondor': {
+        'submit': ('condor_submit', 'echo "Submitting job(s)."; echo "1 job(s) submitted to cluster $id."\n'),
+        'status': {'condor_q': """
+if [ "$1" != -cons ]; then
+  awk -v id="$1" '$1 == id && $3 != "-" {{print $3}}' {state}/queue
+  exit
+fi
+awk '{{n[$1]++; print $1 "." n[$1] - 1 " R 8 14000 " ($2 == "none" ? "undefined" : $2) " 5"}}' {state}/queue
+"""},
+        'command': '{bin}/' + HTCONDOR_STATUS,
+        'script': 'Universe      = vanilla\n+JobName      = "{name}"\nqueue\n',
+        'array_row': '{id}',
+    },
+}
+
+
+class FakeScheduler(object):
+    """
+    The programs of one scheduler family in a temporary folder.
+
+    The queue is a file with a ``<job ID> <name> <folder>`` line per job; the folder ``-`` is one the scheduler does
+    not show. ``answers`` gives what happens to each submission, in turn: ``accepted`` (also once it is used up),
+    ``lost`` (queued, no answer), ``late`` (queued only when ``show_late_jobs()`` is called, no answer), or
+    ``dropped`` (not queued, no answer).
+
+    Args:
+        root (str): The temporary folder.
+        cluster_soft (str): The cluster software.
+        answers (tuple[str, ...], optional): What happens to each submission.
+    """
+
+    def __init__(self, root: str, cluster_soft: str, answers: tuple[str, ...] = ()):
+        family = FAMILIES[cluster_soft]
+        self.root, self.cluster_soft, self.family = root, cluster_soft, family
+        bin_path = os.path.join(root, 'bin')
+        os.makedirs(bin_path)
+        for name in ('commands', 'submitted', 'queue', 'late'):
+            self.write(name, '')
+        self.write('answers', ''.join(f'{answer}\n' for answer in answers))
+        submit_name, answer = family['submit']
+        programs = {submit_name: SUBMIT.format(state=root) + answer}
+        programs.update({name: STATUS.format(state=root) + body.format(state=root)
+                         for name, body in family['status'].items()})
+        for name, content in programs.items():
+            self.write(os.path.join('bin', name), content)
+            os.chmod(os.path.join(bin_path, name), 0o700)
+        self.status_command = family['command'].replace('{bin}', bin_path)
+        self.submit_command = os.path.join(bin_path, submit_name)
+
+    def write(self, name: str, content: str):
+        with open(os.path.join(self.root, name), 'w') as f:
+            f.write(content)
+
+    def lines(self, name: str) -> list[str]:
+        with open(os.path.join(self.root, name)) as f:
+            return f.read().splitlines()
+
+    def add_job(self, job_id: str, name: str, folder: str):
+        """Put a job in the queue that this test did not submit."""
+        with open(os.path.join(self.root, 'queue'), 'a') as f:
+            f.write(f'{job_id} {name} {folder}\n')
+
+    def show_late_jobs(self):
+        for line in self.lines('late'):
+            self.add_job(*line.split())
+        self.write('late', '')
+
+
+class TestLostSubmission(unittest.TestCase):
+    """A job whose submission gave no ID is looked for in the queue before it is submitted again."""
+
+    def setUp(self):
+        self.root = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        self.sleeps, self.on_sleep = list(), None
+        patcher = patch('time.sleep', side_effect=self.sleep)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def sleep(self, seconds: float):
+        """Record a wait of ARC's. The standard library polls a child process with waits below a second."""
+        if seconds < 1:
+            REAL_SLEEP(seconds)
+            return
+        self.sleeps.append(seconds)
+        if self.on_sleep is not None:
+            self.on_sleep()
+
+    def scheduler(self, cluster_soft: str, answers: tuple[str, ...] = (), name: str | None = 'a12') -> FakeScheduler:
+        """Install the programs of a scheduler, and write the submit script of one job in a new folder."""
+        self.sleeps.clear()
+        root = tempfile.mkdtemp(dir=self.root)
+        scheduler = FakeScheduler(root=root, cluster_soft=cluster_soft, answers=answers)
+        self.folder = os.path.join(root, 'conf_opt_0')
+        os.makedirs(self.folder)
+        script = ''.join(line for line in scheduler.family['script'].format(name=name).splitlines(keepends=True)
+                         if name is not None or 'None' not in line)
+        with open(os.path.join(self.folder, settings['submit_filenames'][cluster_soft]), 'w') as f:
+            f.write(script)
+        return scheduler
+
+    def submit(self, scheduler: FakeScheduler, path: str | None = None, **kwargs) -> tuple[str | None, str | None]:
+        """Submit the job through ARC's local submission."""
+        cluster_soft = scheduler.cluster_soft
+        with patch.dict(settings['servers'], {'local': {'cluster_soft': cluster_soft, 'un': 'tester'}}), \
+                patch.dict(settings['check_status_command'], {cluster_soft: scheduler.status_command}), \
+                patch.dict(settings['submit_command'], {cluster_soft: scheduler.submit_command}):
+            return local.submit_job(path=path or self.folder, **kwargs)
+
+    def test_a_job_whose_answer_was_lost_is_found_and_not_submitted_again(self):
+        for cluster_soft in FAMILIES:
+            with self.subTest(cluster_soft=cluster_soft):
+                scheduler = self.scheduler(cluster_soft, answers=('lost',))
+                with self.assertLogs('arc', level='INFO') as logged:
+                    self.assertEqual(self.submit(scheduler), ('running', '101'))
+                self.assertEqual(scheduler.lines('submitted'), [f'101 a12 {self.folder}'])
+                self.assertEqual(self.sleeps, list())
+                self.assertEqual(len(scheduler.lines('commands')), 3)
+                self.assertEqual(len(logged.records), 1, logged.output)
+                self.assertIn('101', logged.records[0].getMessage())
+
+    def test_a_job_that_shows_only_at_the_second_look_is_found(self):
+        for cluster_soft in FAMILIES:
+            with self.subTest(cluster_soft=cluster_soft):
+                scheduler = self.scheduler(cluster_soft, answers=('late',))
+                self.on_sleep = scheduler.show_late_jobs
+                self.assertEqual(self.submit(scheduler), ('running', '101'))
+                self.assertEqual(self.sleeps, [10])
+                self.assertEqual(len(scheduler.lines('submitted')), 1)
+
+    def test_a_job_that_is_not_found_twice_is_submitted_again_once(self):
+        """Neither the same name in another folder nor an older number in the same folder is the job."""
+        for cluster_soft in FAMILIES:
+            with self.subTest(cluster_soft=cluster_soft):
+                scheduler = self.scheduler(cluster_soft, answers=('dropped',))
+                scheduler.add_job('90', 'a12', '/home/tester/another/conf_opt_0')
+                scheduler.add_job('91', 'a12', self.folder + '1')
+                scheduler.add_job('92', 'a12', os.path.dirname(self.folder))
+                scheduler.add_job('93', 'a11', self.folder)
+                scheduler.add_job('94', 'a1', self.folder)
+                self.assertEqual(self.submit(scheduler), ('running', '101'))
+                self.assertEqual(scheduler.lines('submitted'), [f'101 a12 {self.folder}'])
+                self.assertEqual(self.sleeps, [10])
+
+    def test_the_wait_between_the_two_looks_is_a_setting(self):
+        scheduler = self.scheduler('Slurm', answers=('dropped',))
+        with patch.dict(settings, {'lost_submission_wait': 45}):
+            self.assertEqual(self.submit(scheduler), ('running', '101'))
+        self.assertEqual(self.sleeps, [45])
+
+    def test_a_job_whose_answer_is_lost_at_the_second_submission_is_found(self):
+        for cluster_soft in FAMILIES:
+            with self.subTest(cluster_soft=cluster_soft):
+                scheduler = self.scheduler(cluster_soft, answers=('dropped', 'lost'))
+                self.assertEqual(self.submit(scheduler), ('running', '101'))
+                self.assertEqual(len(scheduler.lines('submitted')), 1)
+
+    def test_a_queue_that_does_not_answer_stops_the_job(self):
+        for cluster_soft in FAMILIES:
+            with self.subTest(cluster_soft=cluster_soft):
+                scheduler = self.scheduler(cluster_soft, answers=('lost',))
+                scheduler.write('dead', '')
+                with self.assertLogs('arc', level='WARNING') as logged:
+                    self.assertEqual(self.submit(scheduler), (SUBMISSION_UNKNOWN, None))
+                self.assertEqual(len(scheduler.lines('submitted')), 1)
+                messages = [record.getMessage() for record in logged.records if record.levelno == logging.WARNING]
+                self.assertEqual(len(messages), 1, messages)
+                self.assertIn(self.folder, messages[0])
+                self.assertIn('Socket timed out', messages[0])
+
+    def test_a_job_of_that_name_without_a_folder_stops_the_job(self):
+        for cluster_soft in FAMILIES:
+            with self.subTest(cluster_soft=cluster_soft):
+                scheduler = self.scheduler(cluster_soft, answers=('dropped',))
+                scheduler.add_job('90', 'a12', '-')
+                self.assertEqual(self.submit(scheduler), (SUBMISSION_UNKNOWN, None))
+                self.assertEqual(scheduler.lines('submitted'), list())
+
+    def test_two_matching_jobs_stop_the_job(self):
+        for cluster_soft in FAMILIES:
+            with self.subTest(cluster_soft=cluster_soft):
+                scheduler = self.scheduler(cluster_soft, answers=('lost',))
+                scheduler.add_job('90', 'a12', self.folder)
+                self.assertEqual(self.submit(scheduler), (SUBMISSION_UNKNOWN, None))
+                self.assertEqual(len(scheduler.lines('submitted')), 1)
+
+    def test_a_script_without_a_name_is_looked_for_by_its_folder(self):
+        for cluster_soft in FAMILIES:
+            with self.subTest(cluster_soft=cluster_soft):
+                scheduler = self.scheduler(cluster_soft, answers=('lost',), name=None)
+                scheduler.add_job('90', 'none', '/home/tester/another/conf_opt_0')
+                self.assertEqual(self.submit(scheduler), ('running', '101'))
+                self.assertEqual(len(scheduler.lines('submitted')), 1)
+
+    def test_a_listing_without_names_is_looked_through_by_folder_and_full_name(self):
+        """An older number in the same folder is told apart by the full name the scheduler gives."""
+        for cluster_soft in ('Slurm', 'PBS', 'OGE'):
+            with self.subTest(cluster_soft=cluster_soft):
+                scheduler = self.scheduler(cluster_soft, answers=('lost',))
+                scheduler.add_job('90', 'a11', self.folder)
+                scheduler.status_command = f"{scheduler.status_command} | awk '$1 ~ /^[0-9]/ {{print $1, \"R\"}}'"
+                self.assertEqual(self.submit(scheduler), ('running', '101'))
+                self.assertEqual(len(scheduler.lines('submitted')), 1)
+
+    def test_another_job_that_ends_during_a_look_by_folder_does_not_matter(self):
+        """A job that was listed and has left the queue when its folder is asked for is skipped."""
+        scheduler = self.scheduler('Slurm', answers=('lost',), name=None)
+        listing = os.path.join(scheduler.root, 'bin', 'squeue')
+        with open(listing) as f:
+            content = f.read()
+        ended = '[ $(grep -c squeue {0}/commands) = 1 ] && echo "90 normal none tester R 0:05 1 node01"\nexit 0\n'
+        with open(listing, 'w') as f:
+            f.write(content + ended.format(scheduler.root))
+        self.assertEqual(self.submit(scheduler), ('running', '101'))
+        self.assertEqual(len(scheduler.lines('submitted')), 1)
+
+    def test_a_folder_reached_through_a_link_is_the_same_folder(self):
+        """The scheduler may give the folder as ARC used it, or with its links resolved."""
+        for cluster_soft in FAMILIES:
+            for resolved in (True, False):
+                with self.subTest(cluster_soft=cluster_soft, resolved=resolved):
+                    scheduler = self.scheduler(cluster_soft, answers=('dropped',))
+                    link = os.path.join(scheduler.root, 'link')
+                    os.symlink(self.folder, link)
+                    scheduler.add_job('90', 'a12', self.folder if resolved else link)
+                    self.assertEqual(self.submit(scheduler, path=link), ('running', '90'))
+                    self.assertEqual(scheduler.lines('submitted'), list())
+
+    def test_a_long_pbs_folder_that_qstat_breaks_over_lines_is_read_whole(self):
+        for length in range(100, 260, 7):
+            scheduler = self.scheduler('PBS', answers=('lost',))
+            folder = os.path.join(self.folder, 'x' * length)
+            shutil.copytree(self.folder, folder)
+            self.assertEqual(self.submit(scheduler, path=folder), ('running', '101'), length)
+            self.assertEqual(len(scheduler.lines('submitted')), 1)
+
+    def test_a_job_array_is_taken_by_its_id(self):
+        """An array has one ID, also where the queue shows a line per task and cuts the array's name."""
+        for cluster_soft, family in FAMILIES.items():
+            with self.subTest(cluster_soft=cluster_soft):
+                scheduler = self.scheduler(cluster_soft, answers=('dropped',), name='pipe_conf_opt_batch_0')
+                row_id = family['array_row'].format(id='4242')
+                for job_id in (row_id, '4242_1') if cluster_soft == 'Slurm' else (row_id, row_id):
+                    scheduler.add_job(job_id, 'pipe_conf_opt_batch_0', self.folder)
+                scheduler.add_job('90', 'pipe_conf_opt_batch_1', self.folder)
+                self.assertEqual(self.submit(scheduler), ('running', '4242[]' if cluster_soft == 'PBS' else '4242'))
+                self.assertEqual(scheduler.lines('submitted'), list())
+
+    def test_an_earlier_job_that_arc_knows_is_not_taken(self):
+        for cluster_soft, family in FAMILIES.items():
+            with self.subTest(cluster_soft=cluster_soft):
+                scheduler = self.scheduler(cluster_soft, answers=('dropped',))
+                scheduler.add_job(family['array_row'].format(id='90'), 'a12', self.folder)
+                known = {'PBS': '90[]', 'OGE': '90.1-10:1'}.get(cluster_soft, '90')
+                self.assertEqual(self.submit(scheduler, ignored_job_ids=(known, )), ('running', '101'))
+
+    def test_an_answered_submission_sends_one_command(self):
+        for cluster_soft in FAMILIES:
+            with self.subTest(cluster_soft=cluster_soft):
+                scheduler = self.scheduler(cluster_soft)
+                execute = local.execute_command
+                with patch('arc.job.local.execute_command', side_effect=execute) as mock_execute:
+                    self.assertEqual(self.submit(scheduler), ('running', '101'))
+                filename = settings['submit_filenames'][cluster_soft]
+                mock_execute.assert_called_once_with(f'cd "{self.folder}"; {scheduler.submit_command} {filename}')
+
+    def test_a_status_command_that_arc_cannot_use_stops_the_job(self):
+        """A wrapper of the user's gives no way to ask for a folder, and a missing command gives no answer."""
+        for command in ('echo "JOBID NAME"; echo "90 a12"', '/no/such/program/squeue', None):
+            with self.subTest(command=command):
+                scheduler = self.scheduler('Slurm', answers=('lost',))
+                scheduler.status_command = command
+                self.assertEqual(self.submit(scheduler), (SUBMISSION_UNKNOWN, None))
+                self.assertEqual(len(scheduler.lines('submitted')), 1)
+
+
+class TestDetailsCommand(unittest.TestCase):
+    """The command that shows one job is made out of the user's own status command."""
+
+    def test_the_path_and_the_prefix_are_kept(self):
+        for cluster_soft, status_command, expected in (
+                ('slurm', '/usr/bin/squeue -u $USER', '/usr/bin/scontrol show job 7'),
+                ('slurm', 'squeue', 'scontrol show job 7'),
+                ('slurm', 'module load slurm && squeue -u $USER', 'module load slurm && scontrol show job 7'),
+                ('slurm', '/opt/squeue/bin/squeue -u $USER', '/opt/squeue/bin/scontrol show job 7'),
+                ('slurm', 'ssh login "/usr/bin/squeue -u $USER"', 'ssh login "/usr/bin/scontrol show job 7"'),
+                ('slurm', "bash -lc 'squeue -u tester'", "bash -lc 'scontrol show job 7'"),
+                ('oge', settings['check_status_command']['OGE'],
+                 'export SGE_ROOT=/opt/sge; /opt/sge/bin/lx24-amd64/qstat -j 7'),
+                ('pbs', '/usr/local/bin/qstat -u $USER', '/usr/local/bin/qstat -f 7'),
+                ('htcondor', HTCONDOR_STATUS, 'condor_q 7 -af Iwd'),
+                ('slurm', '/home/tester/bin/my_squeue', None)):
+            with self.subTest(status_command=status_command):
+                self.assertEqual(details_command(status_command, DIALECTS[cluster_soft], '7'), expected)
+
+    def test_the_brackets_of_an_array_id_are_escaped(self):
+        self.assertEqual(details_command('qstat -u $USER', DIALECTS['pbs'], '7[]'), 'qstat -f 7\\[\\]')
+
+    def test_a_cut_name_matches_by_its_start(self):
+        for shown, matches in (('pipe_conf_opt', True), ('pipe_con', True), ('pipe_conf*', True), ('pipe', False),
+                               ('pipe_conf_sp', False), ('pipe_conf_opt_1', False)):
+            self.assertEqual(is_shown_name(shown, 'pipe_conf_opt'), matches, shown)
+        self.assertFalse(is_shown_name('a1', 'a12'))
+
+
+if __name__ == '__main__':
+    unittest.main(testRunner=unittest.TextTestRunner(verbosity=2))
