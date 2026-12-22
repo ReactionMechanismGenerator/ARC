@@ -271,10 +271,20 @@ NVCC_OUTPUT = """\
     OUT
     """
 NVIDIA_SMI = 'echo 620.73.04\n'
+GREP_WITHOUT_P = f"""\
+    for arg in "$@"; do
+        [[ "$arg" == -- ]] && break
+        if [[ "$arg" == --perl-regexp || "$arg" =~ ^-[a-zA-Z]*P ]]; then
+            echo "grep: invalid option -- P" >&2
+            exit 2
+        fi
+    done
+    exec "{shutil.which('grep')}" "$@"
+    """
 
 
-def run_install_gcn(root: str, *flags: str, nvcc: str | None = None,
-                    nvidia_smi: str | None = None) -> tuple[subprocess.CompletedProcess, list[str]]:
+def run_install_gcn(root: str, *flags: str, nvcc: str | None = None, nvidia_smi: str | None = None,
+                    grep: str | None = None) -> tuple[subprocess.CompletedProcess, list[str]]:
     """
     Run a copy of ``install_gcn.sh`` that can reach only stub commands and a few system tools.
 
@@ -283,6 +293,7 @@ def run_install_gcn(root: str, *flags: str, nvcc: str | None = None,
         flags (str): The flags to give the installer.
         nvcc (str, optional): The body of an ``nvcc`` stub. Defaults to no ``nvcc`` on PATH.
         nvidia_smi (str, optional): The body of an ``nvidia-smi`` stub. Defaults to no ``nvidia-smi`` on PATH.
+        grep (str, optional): The body of a ``grep`` stub. Defaults to the system ``grep``.
 
     Returns:
         tuple[subprocess.CompletedProcess, list[str]]: The finished process, and the arguments of each pip call.
@@ -296,7 +307,11 @@ def run_install_gcn(root: str, *flags: str, nvcc: str | None = None,
     for path in (pip_log, os.path.join(home, '.bashrc')):
         with open(path, 'w'):
             pass
+    stubs = {name: body for name, body in [('nvcc', nvcc), ('nvidia-smi', nvidia_smi), ('grep', grep)]
+             if body is not None}
     for tool in GCN_SYSTEM_TOOLS:
+        if tool in stubs:
+            continue  # a stub written over the link would go to the system tool
         os.symlink(shutil.which(tool), os.path.join(bin_dir, tool))
     write_stub(bin_dir, 'git', """\
         case "$1" in
@@ -311,9 +326,8 @@ def run_install_gcn(root: str, *flags: str, nvcc: str | None = None,
             "env list") echo ts_gcn ;;
         esac
         """)
-    for name, body in (('nvcc', nvcc), ('nvidia-smi', nvidia_smi)):
-        if body is not None:
-            write_stub(bin_dir, name, body)
+    for name, body in stubs.items():
+        write_stub(bin_dir, name, body)
     result = subprocess.run([os.path.join(bin_dir, 'bash'), os.path.join(devtools, 'install_gcn.sh'), *flags],
                             env={'PATH': bin_dir, 'HOME': home}, cwd=root, capture_output=True, text=True, timeout=120)
     with open(pip_log) as f:
@@ -349,6 +363,13 @@ def test_install_gcn_selects_build(stub_dir: str, flags: list[str], nvcc: str | 
     """A flag, a supported nvcc release or the absence of GPU tools selects the build without a warning."""
     result, pip_calls = run_install_gcn(stub_dir, *flags, nvcc=nvcc, nvidia_smi=nvidia_smi)
     assert_gcn_build(result, pip_calls, build)
+    assert result.stderr == ''
+
+
+def test_install_gcn_reads_nvcc_without_grep_p(stub_dir: str):
+    """A grep that has no -P, as on macOS, does not hide a supported nvcc release."""
+    result, pip_calls = run_install_gcn(stub_dir, nvcc=NVCC_OUTPUT.format(release='11.0'), grep=GREP_WITHOUT_P)
+    assert_gcn_build(result, pip_calls, 'cu110')
     assert result.stderr == ''
 
 
