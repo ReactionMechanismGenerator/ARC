@@ -6310,6 +6310,182 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         self.assertEqual(run_sp_job.call_count, 4)
         self.assertTrue(sched.output[label]['job_types']['sp'])
 
+    def _make_scheme_sp_scheduler(self, name, sp_level, opt_level):
+        """
+        Create a scheduler of one species whose sp jobs are recorded instead of submitted.
+
+        Args:
+            name (str): The project directory name prefix.
+            sp_level (Level): The sp level.
+            opt_level (Level): The opt level.
+
+        Returns:
+            tuple: The scheduler, the species label, and the list of levels at which sp jobs were run.
+        """
+        label = 'methylamine'
+        sched = Scheduler(project=f'test_{name}',
+                          ess_settings=self.ess_settings,
+                          project_directory=self.make_project_directory(name),
+                          species_list=[ARCSpecies(label=label, smiles='CN')],
+                          freq_scale_factor=1.0,
+                          opt_level=opt_level,
+                          sp_level=sp_level,
+                          job_types={'opt': True, 'fine_grid': False, 'freq': False, 'sp': True, 'rotors': False,
+                                     'conf_opt': False, 'conf_sp': False, 'irc': False},
+                          testing=True,
+                          )
+        sched.job_dict[label] = dict()
+        run_levels = list()
+
+        def record_job(label, xyz, level_of_theory, job_type):
+            """Register the job as ``run_job()`` does, without submitting it"""
+            run_levels.append(Level(repr=level_of_theory))
+            sched.job_dict[label].setdefault(job_type, dict())[f'{job_type}_a{len(run_levels)}'] = None
+
+        patcher = patch.object(sched, 'run_job', side_effect=record_job)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return sched, label, run_levels
+
+    @staticmethod
+    def _return_sp_job(sched, label, level, path):
+        """
+        Return a converged sp job through ``check_sp_job()``.
+
+        Args:
+            sched (Scheduler): The scheduler.
+            label (str): The species label.
+            level (Level): The level of the job.
+            path (str): The path of the job's output file.
+        """
+        sched.check_sp_job(label=label, job=SimpleNamespace(job_type='sp',
+                                                            level=level,
+                                                            job_status=['done', {'status': 'done'}],
+                                                            local_path_to_output_file=path))
+
+    def _assert_scheme_sp_reuses_the_opt_output(self, solvated):
+        """
+        Assert that a scheme sp at the opt level stores the opt output as its own path and does nothing else.
+
+        Args:
+            solvated (bool): Whether the opt level equals the solvated scheme level, or the gas-phase one.
+        """
+        scheme_level = Level(method='B3LYP', basis='6-31G(d,p)', software='gaussian')
+        solvated_scheme_level = Level(method='B3LYP', basis='6-31G(d,p)', software='gaussian',
+                                      solvation_method='SMD', solvent='water')
+        sp_level = Level(method='CCSD(T)', basis='cc-pVTZ', software='molpro', solvation_method='SMD',
+                         solvent='water', solvation_scheme_level=scheme_level)
+        opt_level, other_level = (solvated_scheme_level, scheme_level) if solvated \
+            else (scheme_level, solvated_scheme_level)
+        opt_key, other_key = ('sp_sol', 'sp_no_sol') if solvated else ('sp_no_sol', 'sp_sol')
+        sched, label, run_levels = self._make_scheme_sp_scheduler(
+            name=f'scheme_sp_at_opt_level_{opt_key}', sp_level=sp_level, opt_level=opt_level)
+        main_path = os.path.join(ARC_TESTING_PATH, 'sp', 'mehylamine_CCSD(T).out')
+        opt_path = os.path.join(ARC_TESTING_PATH, 'sp', 'TS_x118_sp_CCSD(T).out')
+        other_path = os.path.join(ARC_TESTING_PATH, 'sp', 'ONHO(T)_sp_CCSD(T).out')
+        sched.job_dict[label]['opt'] = {'opt_a1': SimpleNamespace(job_type='opt',
+                                                                  level=opt_level,
+                                                                  local_path_to_output_file=opt_path,
+                                                                  rename_output_file=lambda: None)}
+        sched.output[label]['paths']['geo'] = opt_path
+
+        self._return_sp_job(sched, label, level=sp_level, path=main_path)
+        self.assertEqual(run_levels, [other_level])
+        self.assertEqual(sched.output[label]['paths'][opt_key], opt_path)
+        self.assertTrue(sched.output[label]['job_types']['sp'])
+        self._return_sp_job(sched, label, level=other_level, path=other_path)
+
+        self.assertEqual(run_levels, [other_level])
+        self.assertEqual(sched.output[label]['paths']['sp'], main_path)
+        self.assertEqual(sched.output[label]['paths'][opt_key], opt_path)
+        self.assertEqual(sched.output[label]['paths'][other_key], other_path)
+        self.assertAlmostEqual(sched.species_dict[label].e_elect, -251360.00924747565)
+
+    def test_a_gas_phase_scheme_sp_at_the_opt_level_reuses_the_opt_output(self):
+        """Test that a gas-phase scheme level that equals the opt level stores the opt output as sp_no_sol"""
+        self._assert_scheme_sp_reuses_the_opt_output(solvated=False)
+
+    def test_a_solvated_scheme_sp_at_the_opt_level_reuses_the_opt_output(self):
+        """Test that a solvated scheme level that equals the opt level stores the opt output as sp_sol"""
+        self._assert_scheme_sp_reuses_the_opt_output(solvated=True)
+
+    def _run_mrci_precursor(self, name, scheme_level):
+        """
+        Run an MRCI sp up to the return of its CCSD precursor, and assert that only the MRCI job follows it.
+
+        Args:
+            name (str): The project directory name prefix.
+            scheme_level (Level | None): The solvation scheme level.
+
+        Returns:
+            tuple: The scheduler, the species label, the sp level, and the list of levels at which sp jobs were run.
+        """
+        solvation = dict() if scheme_level is None \
+            else {'solvation_method': 'SMD', 'solvent': 'water', 'solvation_scheme_level': scheme_level}
+        sp_level = Level(method='MRCI', basis='cc-pVTZ', software='molpro', **solvation)
+        sched, label, run_levels = self._make_scheme_sp_scheduler(
+            name=name, sp_level=sp_level, opt_level=Level(method='B3LYP', basis='6-31G(d,p)', software='gaussian'))
+        precursor_path = os.path.join(ARC_TESTING_PATH, 'sp', 'mehylamine_CCSD(T).out')
+
+        sched.run_sp_job(label=label)
+        self.assertEqual([level.method for level in run_levels], ['ccsd'])
+        self._return_sp_job(sched, label, level=run_levels[0], path=precursor_path)
+
+        self.assertEqual([level.method for level in run_levels], ['ccsd', 'mrci'])
+        self.assertEqual(sched.output[label]['paths']['sp'], precursor_path)
+        self.assertFalse(sched.output[label]['job_types']['sp'])
+        self.assertIsNone(sched.species_dict[label].e_elect)
+        return sched, label, sp_level, run_levels
+
+    def _assert_scheme_sps_do_not_rerun_mrci(self, sol_first):
+        """
+        Assert that the scheme sps of an MRCI sp are not taken for its CCSD precursor.
+
+        Args:
+            sol_first (bool): Whether the solvated scheme sp returns before the gas-phase one.
+        """
+        scheme_level = Level(method='wb97xd', basis='def2-TZVP', software='gaussian')
+        sched, label, sp_level, run_levels = self._run_mrci_precursor(
+            name=f'mrci_scheme_sp_{"sol" if sol_first else "no_sol"}_first', scheme_level=scheme_level)
+        mrci_path = os.path.join(ARC_TESTING_PATH, 'sp', 'N_CCSD.out')  # stands in for an MRCI output
+        sol_path = os.path.join(ARC_TESTING_PATH, 'sp', 'TS_x118_sp_CCSD(T).out')
+        no_sol_path = os.path.join(ARC_TESTING_PATH, 'sp', 'ONHO(T)_sp_CCSD(T).out')
+
+        self._return_sp_job(sched, label, level=sp_level, path=mrci_path)
+        self.assertEqual([level.method for level in run_levels], ['ccsd', 'mrci', 'wb97xd', 'wb97xd'])
+        scheme_sps = [(run_levels[2], sol_path), (run_levels[3], no_sol_path)]
+        self.assertEqual([level.solvation_method for level, _ in scheme_sps], ['smd', None])
+        for level, path in (scheme_sps if sol_first else scheme_sps[::-1]):
+            self._return_sp_job(sched, label, level=level, path=path)
+
+        self.assertEqual(sched.output[label]['paths']['sp'], mrci_path)
+        self.assertEqual(sched.output[label]['paths']['sp_sol'], sol_path)
+        self.assertEqual(sched.output[label]['paths']['sp_no_sol'], no_sol_path)
+        self.assertEqual(sched.species_dict[label].e_elect, parser.parse_e_elect(mrci_path))
+        self.assertEqual([level.method for level in run_levels], ['ccsd', 'mrci', 'wb97xd', 'wb97xd'])
+
+    def test_scheme_sps_do_not_rerun_an_mrci_sp_sol_first(self):
+        """Test that the solvated then the gas-phase scheme sp are not taken for the precursor of an MRCI sp"""
+        self._assert_scheme_sps_do_not_rerun_mrci(sol_first=True)
+
+    def test_scheme_sps_do_not_rerun_an_mrci_sp_no_sol_first(self):
+        """Test that the gas-phase then the solvated scheme sp are not taken for the precursor of an MRCI sp"""
+        self._assert_scheme_sps_do_not_rerun_mrci(sol_first=False)
+
+    def test_the_ccsd_precursor_of_an_mrci_sp_with_a_scheme_level_is_followed_by_the_mrci_job(self):
+        """Test that a solvation scheme level leaves the CCSD precursor of an MRCI sp recognized"""
+        self._run_mrci_precursor(name='mrci_precursor_scheme',
+                                 scheme_level=Level(method='wb97xd', basis='def2-TZVP', software='gaussian'))
+
+    def test_the_ccsd_precursor_of_an_mrci_sp_without_a_scheme_level_is_followed_by_the_mrci_job(self):
+        """Test that an MRCI sp without a solvation scheme level runs its precursor, then the MRCI job, and no more"""
+        sched, label, sp_level, run_levels = self._run_mrci_precursor(name='mrci_precursor', scheme_level=None)
+        mrci_path = os.path.join(ARC_TESTING_PATH, 'sp', 'N_CCSD.out')  # stands in for an MRCI output
+        self._return_sp_job(sched, label, level=sp_level, path=mrci_path)
+        self.assertEqual([level.method for level in run_levels], ['ccsd', 'mrci'])
+        self.assertEqual(sched.output[label]['paths']['sp'], mrci_path)
+        self.assertEqual(sched.species_dict[label].e_elect, parser.parse_e_elect(mrci_path))
+
     def test_species_has_geo_sp_freq(self):
         """Test the species_has_geo() / species_has_sp() / species_has_freq() functions."""
         for property_, species_has_property in zip(['geo', 'sp', 'freq'], [species_has_geo, species_has_sp, species_has_freq]):
