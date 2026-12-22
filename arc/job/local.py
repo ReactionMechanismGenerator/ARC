@@ -303,6 +303,7 @@ def submit_job(path: str,
     the submission is retried every ``SUBMISSION_CAP_WAIT_SECONDS`` until it is accepted,
     unless ``wait_on_cap`` is ``False``, in which case the refusal is returned immediately
     so that the caller can resize the submission (e.g., a smaller job array).
+    A printed job ID is read first: the job is in the queue, whatever stderr says.
 
     Args:
         path (str): The job's folder path, where the submit script is located (just the folder path, w/o the filename).
@@ -325,18 +326,24 @@ def submit_job(path: str,
     if not len(stdout) and not submission_cap_reached(cluster_soft, stderr):
         time.sleep(10)
         stdout, stderr = execute_command(cmd)
-    if not wait_on_cap and stderr and submission_cap_reached(cluster_soft, stderr):
+    job_id = _read_printed_job_id(stdout, cluster_soft)
+    if not job_id and not wait_on_cap and stderr and submission_cap_reached(cluster_soft, stderr):
         logger.warning(f'The scheduler refused the submission because of the per-user job cap:\n{stderr}')
         return SUBMISSION_CAP_REACHED, None
     waited = False
-    while stderr and submission_cap_reached(cluster_soft, stderr):
+    while not job_id and stderr and submission_cap_reached(cluster_soft, stderr):
         logger.warning(f'Max number of submitted jobs was reached, sleeping {SUBMISSION_CAP_WAIT_SECONDS} s '
                        f'before retrying the submission...')
         time.sleep(SUBMISSION_CAP_WAIT_SECONDS)
         waited = True
         stdout, stderr = execute_command(cmd)
+        job_id = _read_printed_job_id(stdout, cluster_soft)
     if waited and len(stdout):
         logger.info('The job was submitted after waiting for the per-user job cap to clear.')
+    if job_id:
+        if stderr:
+            logger.warning(f'Job {job_id} was submitted, and the submit command also printed:\n{stderr}')
+        return 'running', job_id
     if stderr:
         if cluster_soft.lower() == 'pbs' and any('qsub: Illegal attribute or resource value' in err_line for err_line in stderr):
             raise ValueError(f'Got the following error when trying to submit job:\n{stderr}. Please check your submit script')
@@ -354,6 +361,27 @@ def submit_job(path: str,
         job_id = _determine_job_id(stdout=stdout, cluster_soft=cluster_soft)
     job_status = 'running' if job_id else job_status
     return job_status, job_id
+
+
+def _read_printed_job_id(stdout: list[str], cluster_soft: str) -> str:
+    """
+    Read the job ID a submission printed, if it printed one.
+
+    Args:
+        stdout (list[str]): The stdout got from submitting a job.
+        cluster_soft (str): The server cluster software.
+
+    Returns:
+        str: The job ID, empty if stdout holds none. A site banner is not an ID, and may stand before one.
+    """
+    for i in range(len(stdout)):
+        try:
+            job_id = _determine_job_id(stdout=stdout[i:], cluster_soft=cluster_soft)
+        except (IndexError, ValueError):
+            continue
+        if re.fullmatch(r'\d+(?:\[\d*\]|\.\d+-\d+:\d+)?', job_id):
+            return job_id
+    return ''
 
 
 def _determine_job_id(stdout: list[str],
