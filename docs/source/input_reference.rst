@@ -145,7 +145,7 @@ Thermo and output behavior:
 * ``include_in_thermo_lib`` - include species in output thermo library.
 * ``e0_only`` - compute/store only E0 where applicable.
 * ``bond_corrections`` - custom bond correction data.
-* ``bdes`` - bond dissociation energy atom-pair list.
+* ``bdes`` - bond dissociation energy atom-pair list; ``all_h`` (alone or as a list entry) adds every X-H bond.
 * ``checkfile`` - ESS checkfile path.
 * ``run_time`` - restart/runtime metadata.
 

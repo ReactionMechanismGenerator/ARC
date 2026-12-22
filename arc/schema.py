@@ -17,7 +17,7 @@ from arc.exceptions import InputError
 from arc.imports import settings
 from arc.job.factory import get_registered_job_adapters
 from arc.main import check_rotor_scan_resolution
-from arc.species.species import lift_legacy_extension_keys
+from arc.species.species import lift_legacy_extension_keys, normalize_bdes
 from arc.statmech.adapter import StatmechEnum
 
 
@@ -241,6 +241,20 @@ class Species(BaseModel):
             return lift_legacy_extension_keys(data)
         except InputError as e:
             raise ValueError(str(e)) from e
+
+    @field_validator('bdes', mode='before')
+    @classmethod
+    def normalize_bdes(cls, value):
+        """
+        Accept the bare string ``'all_h'`` for ``bdes`` and normalize it to ``['all_h']``.
+
+        Args:
+            value: The raw ``bdes`` value.
+
+        Returns:
+            The list form for ``'all_h'``, or the original value for anything else.
+        """
+        return normalize_bdes(value)
 
     @model_validator(mode='after')
     def check_label_specified(self) -> 'Species':

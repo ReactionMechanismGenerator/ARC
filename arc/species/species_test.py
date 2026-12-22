@@ -2628,6 +2628,16 @@ H       1.11582953    0.94384729   -0.10134685"""
         with self.assertRaises(SpeciesError):
             ARCSpecies(label='c1ccccc1OO', smiles='c1ccccc1OO', xyz=xyz5)
 
+    def test_bdes_accepts_the_bare_all_h_string(self):
+        """Test that bdes='all_h' is normalized to ['all_h'] and survives a dict round trip"""
+        spc = ARCSpecies(label='ethane', smiles='CC', bdes='all_h')
+        self.assertEqual(spc.bdes, ['all_h'])
+        restored = ARCSpecies(species_dict=spc.as_dict())
+        self.assertEqual(restored.bdes, ['all_h'])
+        self.assertEqual(ARCSpecies(label='ethane', smiles='CC', bdes=[(1, 2)]).bdes, [(1, 2)])
+        with self.assertRaises(SpeciesError):
+            ARCSpecies(label='ethane', smiles='CC', bdes='all')
+
     def test_scissors(self):
         """Test the scissors method in Species"""
         ch3oc2h5_xyz = """C  1.3324310  1.2375310  0.0000000

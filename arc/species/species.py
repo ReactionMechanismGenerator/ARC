@@ -156,9 +156,10 @@ class ARCSpecies(object):
                                      conformers will be re-run with the fitted force field (recommended for drug-like
                                      species and species with many heteroatoms). Another option is specifying 'cheap',
                                      and the "old" RDKit embedding method will be used.
-        bdes (list, optional): Specifying for which bonds should bond dissociation energies be calculated.
+        bdes (list | str, optional): Specifying for which bonds should bond dissociation energies be calculated.
                                Entries are bonded atom indices tuples (1-indexed). An 'all_h' string entry is also
                                allowed, triggering BDE calculations for all hydrogen atoms in the molecule.
+                               The bare string 'all_h' is read as ['all_h'].
         directed_rotors (dict): Execute a directed internal rotation scan (i.e., a series of sp or constrained opt jobs)
                                 for the pivots of interest. The optional primary keys are:
                                 - 'brute_force_sp'
@@ -366,7 +367,7 @@ class ARCSpecies(object):
     def __init__(self,
                  active: dict | None = None,
                  adjlist: str = '',
-                 bdes: list | None = None,
+                 bdes: list | str | None = None,
                  bond_corrections: dict | None = None,
                  charge: int | None = None,
                  checkfile: str | None = None,
@@ -472,7 +473,7 @@ class ARCSpecies(object):
             self.e0 = None
             self.arkane_file = None
             self.conf_is_isomorphic = None
-            self.bdes = bdes
+            self.bdes = normalize_bdes(bdes)
             self.directed_rotors = directed_rotors if directed_rotors is not None else dict()
             self.consider_all_diastereomers = consider_all_diastereomers
             self.zmat = None
@@ -1083,7 +1084,7 @@ class ARCSpecies(object):
         self.directed_rotors = species_dict['directed_rotors'] if 'directed_rotors' in species_dict else dict()
         self.consider_all_diastereomers = species_dict['consider_all_diastereomers'] \
             if 'consider_all_diastereomers' in species_dict else True
-        self.bdes = species_dict['bdes'] if 'bdes' in species_dict else None
+        self.bdes = normalize_bdes(species_dict.get('bdes'))
         if self.bdes is not None and not isinstance(self.bdes, list):
             raise SpeciesError(f'The .bdes argument must be a list, got {self.bdes} which is a {type(self.bdes)}')
         self.rotors_dict = dict()
@@ -3127,6 +3128,19 @@ def check_extensions(extensions: dict | None) -> dict | None:
             or not all(isinstance(tool, str) and isinstance(block, dict) for tool, block in extensions.items()):
         raise InputError(f'extensions must map tool names to dictionaries, got: {extensions!r}')
     return extensions
+
+
+def normalize_bdes(bdes: list | str | None) -> list | str | None:
+    """
+    Normalize the ``bdes`` shorthand ``'all_h'`` to its list form ``['all_h']``.
+
+    Args:
+        bdes (list | str | None): The ``bdes`` value as given.
+
+    Returns:
+        list | str | None: ``['all_h']`` for the bare string ``'all_h'``, otherwise ``bdes`` unchanged.
+    """
+    return ['all_h'] if bdes == 'all_h' else bdes
 
 
 def lift_legacy_extension_keys(species_dict: dict) -> dict:
