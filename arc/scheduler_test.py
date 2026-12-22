@@ -11864,6 +11864,179 @@ class TestTrackedWorkInTheMainLoop(unittest.TestCase):
         self.assertEqual(run_job.call_count, 0)
 
 
+class _FakeCluster(object):
+    """
+    A Slurm queue held in memory, behind the shell commands ARC runs on the local machine.
+
+    ``answers`` holds what happens to each submission, in turn: ``'accepted'`` (the default once it is used up),
+    ``'lost'`` (the job is in the queue, but ARC gets no answer), or ``'dropped'`` (no job and no answer).
+    """
+
+    def __init__(self, answers=()):
+        self.answers = list(answers)
+        self.jobs = dict()
+        self.submitted = list()
+        self.commands = list()
+
+    def execute_command(self, command, return_exit_status=False, **kwargs):
+        """Stand in for ``arc.job.local.execute_command()``."""
+        self.commands.append(command)
+        stdout, stderr, exit_status = self.answer(command)
+        return (stdout, stderr, exit_status) if return_exit_status else (stdout, stderr)
+
+    def answer(self, command):
+        """Answer one shell command as the cluster does."""
+        if 'sbatch' in command:
+            return self.submit(folder=re.search(r'cd "(.+)";', command).group(1), script='submit.sl')
+        if 'squeue' in command:
+            return self.list_jobs()
+        raise AssertionError(f'unexpected command: {command}')
+
+    def submit(self, folder, script):
+        """Take a submission, and answer it unless its answer is lost."""
+        with open(os.path.join(folder, script)) as f:
+            name = re.search(r'^#(?:SBATCH -J|\$ -N) (\S+)', f.read(), re.MULTILINE).group(1)
+        answer = self.answers.pop(0) if self.answers else 'accepted'
+        if answer == 'dropped':
+            return list(), list(), 0
+        job_id = str(101 + len(self.submitted))
+        self.submitted.append((os.path.basename(folder), name))
+        self.jobs[job_id] = {'name': name, 'folder': folder}
+        return ([f'Submitted batch job {job_id}'] if answer == 'accepted' else list()), list(), 0
+
+    def list_jobs(self):
+        """List the queue as squeue does."""
+        lines = ['             JOBID PARTITION     NAME     USER ST       TIME  NODES NODELIST(REASON)']
+        lines += [f'{job_id:>18}    normal {job["name"][:8]:>8}   tester  R       0:05      1 node01'
+                  for job_id, job in self.jobs.items()]
+        return lines, list(), 0
+
+    def sleep(self, seconds):
+        """Stand in for ``time.sleep()``: every queued job finishes while the main loop waits between two passes."""
+        if seconds == 30:
+            for job in self.jobs.values():
+                with open(os.path.join(job['folder'], 'input.log'), 'w') as f:
+                    f.write('output\n')
+            self.jobs.clear()
+
+
+class _FakeClusterTestCase(unittest.TestCase):
+    """The real main loop, ``run_job()``, ``end_job()`` and submission code over a ``_FakeCluster``."""
+
+    JOB_TYPES = {'conf_opt': False, 'conf_sp': False, 'opt': True, 'fine': False, 'freq': True, 'sp': True,
+                 'rotors': False, 'orbitals': False, 'lennard_jones': False, 'irc': False, 'bde': False}
+    LABEL = 'methylamine'
+    MAX_PASSES = 40
+
+    def setUp(self):
+        self.project_directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.project_directory, ignore_errors=True)
+        self.cluster = _FakeCluster()
+        self.passes = 0
+        local_server = {'cluster_soft': 'Slurm', 'un': 'tester', 'cpus': 8, 'memory': 64}
+        for patcher in (patch.dict(settings['servers'], {'local': local_server}),
+                        patch('arc.job.adapter.local_arc_path', self.project_directory),
+                        patch('arc.job.local.execute_command', side_effect=self.run_command),
+                        patch('time.sleep', side_effect=self.sleep),
+                        patch.object(JobAdapter, '_check_job_ess_status', self._read_output),
+                        patch.object(JobAdapter, '_get_additional_job_info')):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def run_command(self, command, **kwargs):
+        return self.cluster.execute_command(command, **kwargs)
+
+    def sleep(self, seconds):
+        self.passes += seconds == 30
+        if self.passes > self.MAX_PASSES:
+            raise _StopLoop
+        self.cluster.sleep(seconds)
+
+    @staticmethod
+    def _read_output(job):
+        """Stand in for the ESS status check: a job with an output file is done."""
+        if os.path.isfile(job.local_path_to_output_file):
+            job.job_status[1].update(status='done', keywords=list(), error='', line='')
+
+    def scheduler(self, server='local', restart_dict=None) -> Scheduler:
+        """A Scheduler with the science of its main loop replaced, so that only its bookkeeping of jobs is left."""
+        sched = Scheduler(project='fake_cluster', ess_settings={'gaussian': [server]},
+                          species_list=[ARCSpecies(label=self.LABEL, smiles='CN', xyz=TestQueueOutageBound.XYZ)],
+                          composite_method=None,
+                          conformer_opt_level=Level(repr=default_levels_of_theory['conformer']),
+                          opt_level=Level(repr=default_levels_of_theory['opt']),
+                          freq_level=Level(repr=default_levels_of_theory['freq']),
+                          sp_level=Level(repr=default_levels_of_theory['sp']),
+                          scan_level=Level(repr=default_levels_of_theory['scan']),
+                          ts_guess_level=Level(repr=default_levels_of_theory['ts_guesses']),
+                          project_directory=self.project_directory, testing=True,
+                          job_types=dict(self.JOB_TYPES), dont_gen_confs=[self.LABEL],
+                          restart_dict=restart_dict if restart_dict is not None else dict(),
+                          orbitals_level=default_levels_of_theory['orbitals'], adaptive_levels=None)
+        for name in ('run_conformer_jobs', 'spawn_ts_jobs', 'generate_final_ts_guess_report', 'run_opt_job',
+                     'determine_most_stable_conformer', 'check_all_done', 'parse_opt_geo', 'parse_conformer',
+                     'process_directed_scans'):
+            patcher = patch.object(sched, name, return_value=False)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return sched
+
+
+class TestBruteForceScanCount(_FakeClusterTestCase):
+    """A brute-force directed scan is processed once, after every one of its points ended."""
+
+    TORSION = [[2, 0, 1, 5]]
+
+    def spawn_scan(self, sched, points=(0.0, 120.0, 240.0)):
+        """Submit one directed scan job per point, as ``spawn_directed_scan_jobs()`` does, and record its results."""
+        rotor = {'pivots': [[1, 2]], 'torsion': self.TORSION, 'scan': [[3, 1, 2, 6]],
+                 'directed_scan_type': 'brute_force_sp', 'directed_scan': dict(), 'number_of_running_jobs': 0,
+                 'original_dihedrals': list(), 'cont_indices': list(), 'invalidation_reason': '', 'success': None,
+                 'scan_path': '', 'trsh_methods': list(), 'trsh_counter': 0, 'dimensions': 1, 'top': [[1, 3]],
+                 'symmetry': None, 'max_e': None}
+        sched.species_dict[self.LABEL].rotors_dict = {0: rotor}
+        self.recorded, self.processed = list(), list()
+        for name, effect in (
+                ('check_directed_scan_job', lambda label, job: self.recorded.append(job.dihedrals[0])),
+                ('process_directed_scans', lambda label, pivots: self.processed.append(sorted(self.recorded)))):
+            patcher = patch.object(sched, name, side_effect=effect)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        for point in points:
+            rotor['number_of_running_jobs'] += 1
+            sched.run_job(label=self.LABEL, xyz=sched.species_dict[self.LABEL].get_xyz(),
+                          level_of_theory=sched.scan_level, job_type='directed_scan', job_adapter='gaussian',
+                          directed_scan_type='brute_force_sp', torsions=self.TORSION, dihedrals=[point],
+                          rotor_index=0)
+        return rotor
+
+    def test_a_point_that_is_run_again_is_waited_for(self):
+        """The second point never ran and is rerun: the scan is processed once, with all three points."""
+        self.cluster.answers = ['accepted', 'dropped', 'dropped']
+        sched = self.scheduler()
+        rotor = self.spawn_scan(sched)
+        sched.schedule_jobs()
+        self.assertEqual(self.processed, [[0.0, 120.0, 240.0]])
+        self.assertEqual(rotor['number_of_running_jobs'], 0)
+
+    def test_a_point_left_on_an_unreadable_queue_is_waited_for(self):
+        """A point that was left for a restart keeps the scan open."""
+        sched = self.scheduler()
+        rotor = self.spawn_scan(sched)
+        held = sched.running_jobs[self.LABEL].pop()
+        sched.stranded_jobs[self.LABEL] = [held]
+        sched.schedule_jobs()
+        self.assertEqual(self.processed, list())
+        self.assertEqual(rotor['number_of_running_jobs'], 1)
+
+    def test_an_undisturbed_scan_is_processed_once(self):
+        sched = self.scheduler()
+        rotor = self.spawn_scan(sched)
+        sched.schedule_jobs()
+        self.assertEqual(self.processed, [[0.0, 120.0, 240.0]])
+        self.assertEqual(rotor['number_of_running_jobs'], 0)
+
+
 class TestTsGuessPathProvenance(unittest.TestCase):
     """Tests method-specific routing of TS path-search artifacts."""
 
