@@ -17,6 +17,8 @@ import textwrap
 
 import pytest
 
+from arc.install_rmg_test import GETOPT_DIR, requires_gnu_getopt
+
 
 DEVTOOLS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'devtools')
 SHELL_INIT = os.path.join(DEVTOOLS, 'shell_init.sh')
@@ -263,7 +265,7 @@ def test_shell_init_fails_when_hook_defines_no_function(stub_dir: str, command_p
     assert 'Could not initialise' in result.stderr
 
 
-GCN_SYSTEM_TOOLS = ['awk', 'bash', 'cat', 'cut', 'dirname', 'getopt', 'grep', 'head', 'mkdir']
+GCN_SYSTEM_TOOLS = ['awk', 'bash', 'cat', 'cut', 'dirname', 'grep', 'head', 'mkdir', 'sed']
 NVCC_OUTPUT = """\
     cat <<'OUT'
     nvcc: NVIDIA (R) Cuda compiler driver
@@ -313,6 +315,7 @@ def run_install_gcn(root: str, *flags: str, nvcc: str | None = None, nvidia_smi:
         if tool in stubs:
             continue  # a stub written over the link would go to the system tool
         os.symlink(shutil.which(tool), os.path.join(bin_dir, tool))
+    os.symlink(os.path.join(GETOPT_DIR, 'getopt'), os.path.join(bin_dir, 'getopt'))
     write_stub(bin_dir, 'git', """\
         case "$1" in
             -C) exit 1 ;;
@@ -350,6 +353,7 @@ def assert_gcn_build(result: subprocess.CompletedProcess, pip_calls: list[str], 
     assert pyg_urls == [f'https://pytorch-geometric.com/whl/torch-1.7.1+{build}.html'] * 4
 
 
+@requires_gnu_getopt
 @pytest.mark.parametrize('flags, nvcc, nvidia_smi, build', [
     pytest.param([], NVCC_OUTPUT.format(release='9.2'), NVIDIA_SMI, 'cu92', id='nvcc-9.2'),
     pytest.param([], NVCC_OUTPUT.format(release='10.1'), NVIDIA_SMI, 'cu101', id='nvcc-10.1'),
@@ -366,6 +370,7 @@ def test_install_gcn_selects_build(stub_dir: str, flags: list[str], nvcc: str | 
     assert result.stderr == ''
 
 
+@requires_gnu_getopt
 def test_install_gcn_reads_nvcc_without_grep_p(stub_dir: str):
     """A grep that has no -P, as on macOS, does not hide a supported nvcc release."""
     result, pip_calls = run_install_gcn(stub_dir, nvcc=NVCC_OUTPUT.format(release='11.0'), grep=GREP_WITHOUT_P)
@@ -373,6 +378,7 @@ def test_install_gcn_reads_nvcc_without_grep_p(stub_dir: str):
     assert result.stderr == ''
 
 
+@requires_gnu_getopt
 @pytest.mark.parametrize('nvcc, nvidia_smi, named', [
     pytest.param(None, NVIDIA_SMI, ['GPU', 'no CUDA toolkit', '--cuda <version>'], id='driver-only'),
     pytest.param(NVCC_OUTPUT.format(release='12.4'), NVIDIA_SMI,
@@ -391,6 +397,7 @@ def test_install_gcn_falls_back_to_cpu_with_one_line(stub_dir: str, nvcc: str | 
     assert '620.73' not in result.stdout + result.stderr
 
 
+@requires_gnu_getopt
 def test_install_gcn_rejects_unsupported_cuda_flag(stub_dir: str):
     """An unsupported --cuda version stops the installer before it calls pip."""
     result, pip_calls = run_install_gcn(stub_dir, '--cuda', '12.4')

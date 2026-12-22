@@ -16,6 +16,7 @@ import subprocess
 import tempfile
 import textwrap
 import unittest
+from unittest import mock
 
 from arc.common import ARC_PATH
 
@@ -32,6 +33,8 @@ def gnu_getopt_dir() -> str | None:
     """
     Find a directory whose ``getopt`` accepts the long options the installer uses.
 
+    The output is checked too, since a BSD getopt can ignore ``--long`` and still exit 0.
+
     Returns:
         str | None: The first candidate directory whose ``getopt`` parses ``--long``, or ``None``
                     if none of them does.
@@ -40,8 +43,9 @@ def gnu_getopt_dir() -> str | None:
         binary = os.path.join(directory, 'getopt')
         if not os.access(binary, os.X_OK):
             continue
-        if subprocess.run([binary, '-o', 'a', '--long', 'alpha', '--', '--alpha'],
-                          capture_output=True, text=True).returncode == 0:
+        result = subprocess.run([binary, '-o', 'a', '--long', 'alpha', '--', '--alpha'],
+                                capture_output=True, text=True)
+        if result.returncode == 0 and result.stdout.split() == ['--alpha', '--']:
             return directory
     return None
 
@@ -143,6 +147,30 @@ def write_stub_conda(stub_dir: str, python_version: str, rmg_version: str | None
     for alias in ('micromamba', 'mamba'):
         os.symlink(stub, os.path.join(stub_dir, alias))
     return log
+
+
+class TestGnuGetoptDir(unittest.TestCase):
+    """
+    Contains unit tests for the choice of a ``getopt`` that accepts ``--long``.
+    """
+
+    def test_passes_over_getopt_without_long_options(self):
+        """Test that a getopt that refuses or ignores ``--long`` is passed over for one that parses it."""
+        bodies = {'refuses': 'echo "getopt: illegal option -- -" >&2; exit 1',
+                  'ignores': 'shift; echo " -- $*"',
+                  'parses': 'echo " --alpha --"'}
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, body in bodies.items():
+                os.makedirs(os.path.join(tmp, name))
+                stub = os.path.join(tmp, name, 'getopt')
+                with open(stub, 'w') as f:
+                    f.write(f'#!/bin/bash\n{body}\n')
+                os.chmod(stub, 0o755)
+            refuses, ignores, parses = (os.path.join(tmp, name) for name in bodies)
+            for candidates, expected in [((refuses, parses), parses), ((ignores, parses), parses),
+                                         ((refuses, ignores), None)]:
+                with self.subTest(candidates=candidates), mock.patch(f'{__name__}.GETOPT_CANDIDATES', candidates):
+                    self.assertEqual(gnu_getopt_dir(), expected)
 
 
 @requires_gnu_getopt

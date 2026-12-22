@@ -65,7 +65,8 @@ if [[ -n "$TSGCN_CUDA_REQ" ]]; then
   VER="$TSGCN_CUDA_REQ"
 elif ! $FORCE_CPU; then
   if command -v nvcc &>/dev/null; then
-    FOUND=$(nvcc --version 2>/dev/null | grep -oP "release \K[0-9]+\.[0-9]+") || FOUND=""
+    # Works with both GNU and BSD tools (grep -P is GNU-only).
+    FOUND=$(nvcc --version 2>/dev/null | sed -nE 's/.*release ([0-9]+\.[0-9]+).*/\1/p' | head -n1) || FOUND=""
     if is_supported_cuda "$FOUND"; then
       VER="$FOUND"
     else
