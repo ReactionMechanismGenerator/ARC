@@ -6,6 +6,7 @@ This module contains unit tests of the arc.job.local module
 """
 
 import datetime
+import logging
 import os
 import shutil
 import sys
@@ -196,6 +197,44 @@ class TestLocal(unittest.TestCase):
         self.assertEqual(result, (None, None))
         self.assertEqual(mock_execute.call_count, 2)
         mock_sleep.assert_called_once_with(10)
+
+    def test_submit_job_reads_the_printed_id_beside_a_warning(self):
+        """A printed job ID is the job's ID whatever stderr says, and the stderr text is logged as a warning"""
+        warning = 'the default wall time was used'
+        for cluster_soft, stdout, job_id in (
+                ('Slurm', ['Submitted batch job 4242'], '4242'),
+                ('PBS', ['4242.pbs-server'], '4242'),
+                ('PBS', ['2026 maintenance on Monday.', '4242.pbs-server'], '4242'),
+                ('PBS', ['4242[].pbs-server'], '4242[]'),
+                ('OGE', ['Your job 4242 ("a7") has been submitted'], '4242'),
+                ('SGE', ['Your job-array 4242.1-10:1 ("pipe_x") has been submitted'], '4242.1-10:1'),
+                ('HTCondor', ['Submitting job(s).', '1 job(s) submitted to cluster 4242.'], '4242')):
+            with self.subTest(cluster_soft=cluster_soft, job_id=job_id), \
+                    patch('arc.job.local.execute_command', return_value=(stdout, [warning])) as mock_execute, \
+                    self.assertLogs('arc', level='WARNING') as logged:
+                result = local.submit_job(path='.', cluster_soft=cluster_soft, submit_cmd='sub',
+                                          submit_filename='submit.sh')
+                self.assertEqual(result, ('running', job_id))
+                self.assertEqual(mock_execute.call_count, 1)
+                messages = [record.getMessage() for record in logged.records if record.levelno == logging.WARNING]
+                self.assertEqual(len(messages), 1, messages)
+                self.assertIn(warning, messages[0])
+
+    def test_submit_job_does_not_submit_again_when_an_id_stands_beside_a_cap_message(self):
+        answers = [(['Submitted batch job 4242'], ['AssocMaxSubmitJobLimit']), (['Submitted batch job 4243'], [])]
+        with patch('arc.job.local.execute_command', side_effect=answers) as mock_execute, patch('time.sleep'):
+            result = local.submit_job(path='.', cluster_soft='slurm', submit_cmd='sub', submit_filename='submit.sh')
+        self.assertEqual(result, ('running', '4242'))
+        self.assertEqual(mock_execute.call_count, 1)
+
+    def test_submit_job_does_not_read_a_banner_beside_an_error_as_an_id(self):
+        for cluster_soft in ('slurm', 'pbs', 'oge', 'htcondor'):
+            with self.subTest(cluster_soft=cluster_soft), \
+                    patch('arc.job.local.execute_command', return_value=(['Welcome.'], ['submission failed'])):
+                status, job_id = local.submit_job(path='.', cluster_soft=cluster_soft, submit_cmd='sub',
+                                                  submit_filename='submit.sh')
+                self.assertEqual(status, 'errored')
+                self.assertFalse(job_id)
 
     def test_check_running_jobs_ids_without_a_queueing_system(self):
         """Test that a machine with no queueing system reports no queue job IDs"""
