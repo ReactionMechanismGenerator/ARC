@@ -454,17 +454,16 @@ def _parse_rmg_py_version(rmg_path: str | None) -> str | None:
 def _level_to_dict(level) -> dict | None:
     """Convert a Level object to a dict with all non-None fields, or None.
 
-    ``solvation_scheme_level`` is converted recursively, so the returned dict holds
-    only plain types that ``yaml.safe_load`` accepts.
+    A nested ``solvation_scheme_level`` is a dict of the same shape, so the returned
+    dict holds only plain types that ``yaml.safe_load`` accepts.
     """
     if level is None:
         return None
     if hasattr(level, 'as_dict'):
         d = level.as_dict()
-        d.pop('repr', None)
-        d.pop('compatible_ess', None)
-        if d.get('solvation_scheme_level') is not None:
-            d['solvation_scheme_level'] = _level_to_dict(d['solvation_scheme_level'])
+        for level_dict in (d, d.get('solvation_scheme_level', dict())):
+            level_dict.pop('repr', None)
+            level_dict.pop('compatible_ess', None)
         return d
     return {
         'method': getattr(level, 'method', None),
