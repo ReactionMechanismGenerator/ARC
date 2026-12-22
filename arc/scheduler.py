@@ -1599,7 +1599,8 @@ class Scheduler(object):
                             if 'brute_force' in job.directed_scan_type:
                                 # Just terminated a brute_force directed scan job.
                                 # Are there additional jobs of the same type currently running for this species?
-                                self.species_dict[label].rotors_dict[job.rotor_index]['number_of_running_jobs'] -= 1
+                                self.species_dict[label].rotors_dict[job.rotor_index]['number_of_running_jobs'] = \
+                                    self.count_unfinished_scan_points(label=label, rotor_index=job.rotor_index)
                                 if not self.species_dict[label].rotors_dict[job.rotor_index]['number_of_running_jobs']:
                                     # All brute force scan jobs for these pivots terminated.
                                     logger.info(f'\nAll brute force directed scan jobs for species {label} between '
@@ -6609,6 +6610,25 @@ class Scheduler(object):
         """
         return list(self.running_jobs.get(label, list())) + list(self.stranded_jobs.get(label, list())) \
             + list(self.deferred_jobs.get(label, list()))
+
+    def count_unfinished_scan_points(self, label: str, rotor_index: int) -> int:
+        """
+        Count the jobs of a brute-force directed scan that have not finished.
+
+        A point that was run again counts until its rerun ends, and so does one held back or left on an unreadable
+        queue (see ``unfinished_job_names()``).
+
+        Args:
+            label (str): The species label.
+            rotor_index (int): The rotor's index in ``species.rotors_dict``.
+
+        Returns:
+            int: The number of unfinished points.
+        """
+        unfinished = self.unfinished_job_names(label)
+        return sum(job.job_name in unfinished and job.rotor_index == rotor_index
+                   and 'brute_force' in job.directed_scan_type
+                   for job in self.job_dict[label]['directed_scan'].values())
 
     def keeps_local_check_files(self) -> bool:
         """
