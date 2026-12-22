@@ -23,7 +23,7 @@ from arc.job.pipe.pipe_state import (
     read_task_state,
     update_task_state,
 )
-from arc.scripts.pipe_worker import (claim_task, run_task, main, logger as worker_logger,
+from arc.scripts.pipe_worker import (LeaseHeartbeat, claim_task, run_task, main, logger as worker_logger,
                                      _get_family_extra_kwargs)
 from arc.species import ARCSpecies
 
@@ -350,6 +350,67 @@ class TestRunTask(unittest.TestCase):
             run_task(self.tmpdir, 'io_fail', state, 'test-worker', token)
         final = read_task_state(self.tmpdir, 'io_fail')
         self.assertIn(final.status, ('FAILED_RETRYABLE', 'FAILED_TERMINAL'))
+
+
+class TestLeaseHeartbeat(unittest.TestCase):
+    """The worker keeps renewing its lease while its task runs."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix='pipe_heartbeat_test_')
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        patcher = patch('arc.scripts.pipe_worker._parse_ess_error', return_value=None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _claim(self, task_id, lease_seconds):
+        initialize_task(self.tmpdir, _make_h2o_spec(task_id))
+        now = time.time()
+        token = generate_claim_token()
+        state = update_task_state(self.tmpdir, task_id, new_status=TaskState.CLAIMED, claimed_by='worker-A',
+                                  claim_token=token, claimed_at=now, lease_expires_at=now + lease_seconds)
+        return state, token
+
+    def test_heartbeat_renews_until_stopped(self):
+        _, token = self._claim('hb_renew', lease_seconds=1)
+        first = read_task_state(self.tmpdir, 'hb_renew').lease_expires_at
+        with LeaseHeartbeat(self.tmpdir, 'hb_renew', 'worker-A', token, lease_seconds=60, interval=0.05) as beat:
+            time.sleep(0.3)
+            renewed = read_task_state(self.tmpdir, 'hb_renew').lease_expires_at
+            self.assertGreater(renewed, first + 50)
+            self.assertFalse(beat.lost)
+        self.assertFalse(beat.is_alive())
+        stopped_at = read_task_state(self.tmpdir, 'hb_renew').lease_expires_at
+        time.sleep(0.2)
+        self.assertEqual(read_task_state(self.tmpdir, 'hb_renew').lease_expires_at, stopped_at)
+
+    def test_heartbeat_stops_when_ownership_is_lost(self):
+        _, token = self._claim('hb_lost', lease_seconds=60)
+        with LeaseHeartbeat(self.tmpdir, 'hb_lost', 'worker-A', token, lease_seconds=60, interval=0.05) as beat:
+            update_task_state(self.tmpdir, 'hb_lost', new_status=TaskState.ORPHANED, claimed_by=None,
+                              claim_token=None, claimed_at=None, lease_expires_at=None)
+            beat.join(timeout=2)
+            self.assertFalse(beat.is_alive())
+            self.assertTrue(beat.lost)
+        state = read_task_state(self.tmpdir, 'hb_lost')
+        self.assertEqual((state.status, state.lease_expires_at), ('ORPHANED', None))
+
+    def test_a_task_longer_than_its_lease_keeps_an_unexpired_lease(self):
+        """run_task() renews the lease, so a task outliving the claim-time lease is not orphaned mid-run."""
+        state, token = self._claim('hb_long', lease_seconds=0.6)
+        seen = list()
+
+        def slow_dispatch(spec, scratch_dir):
+            for _ in range(6):
+                time.sleep(0.25)
+                current = read_task_state(self.tmpdir, 'hb_long')
+                seen.append(current.lease_expires_at - time.time())
+
+        with patch('arc.scripts.pipe_worker._dispatch_execution', side_effect=slow_dispatch), \
+                patch.dict('arc.scripts.pipe_worker.pipe_settings', {'lease_duration_hrs': 0.6 / 3600}):
+            run_task(self.tmpdir, 'hb_long', state, 'worker-A', token)
+        self.assertEqual(len(seen), 6)
+        self.assertTrue(all(remaining > 0 for remaining in seen), seen)
+        self.assertEqual(read_task_state(self.tmpdir, 'hb_long').status, 'COMPLETED')
 
 
 class TestWorkerLoop(unittest.TestCase):

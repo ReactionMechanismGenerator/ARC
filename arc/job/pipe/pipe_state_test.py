@@ -26,6 +26,7 @@ from arc.job.pipe.pipe_state import (
     generate_claim_token,
     initialize_task,
     read_task_state,
+    renew_lease,
     update_task_state,
     write_result_json,
 )
@@ -337,6 +338,38 @@ class TestOwnerCheckedUpdate(unittest.TestCase):
             update_task_state(self.tmpdir, 't', lease_expires_at=self.now + 900,
                               expected_claimed_by='w-A', expected_claim_token='tok-A')
         self.assertIsInstance(TaskOwnershipError('x'), ValueError)
+
+
+class TestRenewLease(unittest.TestCase):
+    """renew_lease() extends the lease of a task its caller still owns."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix='pipe_test_')
+        initialize_task(self.tmpdir, _make_spec(task_id='t'))
+        self.now = time.time()
+        update_task_state(self.tmpdir, 't', new_status=TaskState.CLAIMED, claimed_by='w-A', claim_token='tok-A',
+                          claimed_at=self.now, lease_expires_at=self.now + 10)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_renew_lease(self):
+        expires = renew_lease(self.tmpdir, 't', worker_id='w-A', claim_token='tok-A', lease_seconds=3600)
+        self.assertGreaterEqual(expires, self.now + 3600)
+        self.assertEqual(read_task_state(self.tmpdir, 't').lease_expires_at, expires)
+        update_task_state(self.tmpdir, 't', new_status=TaskState.RUNNING, started_at=self.now)
+        later = renew_lease(self.tmpdir, 't', worker_id='w-A', claim_token='tok-A', lease_seconds=7200)
+        self.assertGreater(later, expires)
+        self.assertEqual(read_task_state(self.tmpdir, 't').status, 'RUNNING')
+
+    def test_renew_lease_refuses_a_lost_task(self):
+        with self.assertRaises(TaskOwnershipError):
+            renew_lease(self.tmpdir, 't', worker_id='w-B', claim_token='tok-A', lease_seconds=3600)
+        update_task_state(self.tmpdir, 't', new_status=TaskState.RUNNING, started_at=self.now)
+        update_task_state(self.tmpdir, 't', new_status=TaskState.COMPLETED, ended_at=self.now + 1)
+        with self.assertRaises(TaskOwnershipError):
+            renew_lease(self.tmpdir, 't', worker_id='w-A', claim_token='tok-A', lease_seconds=3600)
+        self.assertEqual(read_task_state(self.tmpdir, 't').lease_expires_at, self.now + 10)
 
 
 class TestFailedEssState(unittest.TestCase):

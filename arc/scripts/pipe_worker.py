@@ -17,6 +17,7 @@ import logging
 import os
 import shutil
 import tempfile
+import threading
 import time
 
 from arc.imports import settings
@@ -32,6 +33,7 @@ from arc.job.pipe.pipe_state import (
     get_task_attempt_dir,
     read_task_spec,
     read_task_state,
+    renew_lease,
     update_task_state,
     write_result_json,
 )
@@ -58,6 +60,78 @@ def setup_logging(log_path: str) -> None:
     stderr_handler.setFormatter(logging.Formatter('%(asctime)s %(levelname)s %(message)s'))
     logger.addHandler(stderr_handler)
     logger.setLevel(logging.INFO)
+
+
+def lease_duration_seconds() -> float:
+    """
+    The lease a worker holds on a task, in seconds, from ``pipe_settings['lease_duration_hrs']``.
+
+    Returns:
+        float: The lease duration in seconds.
+    """
+    return pipe_settings.get('lease_duration_hrs', 24) * 3600
+
+
+class LeaseHeartbeat(threading.Thread):
+    """
+    A background thread that keeps renewing a worker's lease on a task while the task runs.
+
+    Without it the lease set at claim time expires under a task that runs longer than the lease,
+    and the coordinator orphans and re-runs a task whose worker is still running it. The thread
+    renews every ``interval`` seconds (a third of the lease by default) under the task's lock, and
+    stops when it is stopped or when the worker no longer owns the task.
+    Use it as a context manager around the task's execution.
+    """
+
+    def __init__(self,
+                 pipe_root: str,
+                 task_id: str,
+                 worker_id: str,
+                 claim_token: str,
+                 lease_seconds: float | None = None,
+                 interval: float | None = None,
+                 ):
+        """
+        Args:
+            pipe_root (str): Root directory of the pipe run.
+            task_id (str): The task identifier.
+            worker_id (str): The worker that holds the claim.
+            claim_token (str): The claim token the worker received at claim time.
+            lease_seconds (float, optional): The lease length each renewal sets. Default: the pipe settings lease.
+            interval (float, optional): Seconds between renewals. Default: a third of ``lease_seconds``.
+        """
+        super().__init__(name=f'lease-heartbeat-{task_id}', daemon=True)
+        self.pipe_root, self.task_id = pipe_root, task_id
+        self.worker_id, self.claim_token = worker_id, claim_token
+        self.lease_seconds = lease_seconds if lease_seconds is not None else lease_duration_seconds()
+        self.interval = interval if interval is not None else self.lease_seconds / 3
+        self.lost = False
+        self._stop_event = threading.Event()
+
+    def run(self) -> None:
+        """Renew the lease every ``interval`` seconds until stopped or until ownership is lost."""
+        while not self._stop_event.wait(self.interval):
+            try:
+                renew_lease(self.pipe_root, self.task_id, self.worker_id, self.claim_token, self.lease_seconds)
+            except TaskOwnershipError as e:
+                self.lost = True
+                logger.warning(f'Task {self.task_id}: stopped renewing the lease, ownership lost ({e}).')
+                return
+            except (ValueError, TimeoutError, OSError) as e:
+                logger.warning(f'Task {self.task_id}: could not renew the lease ({e}); will retry.')
+
+    def stop(self) -> None:
+        """Stop renewing and wait for the thread to end."""
+        self._stop_event.set()
+        if self.is_alive():
+            self.join()
+
+    def __enter__(self) -> 'LeaseHeartbeat':
+        self.start()
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback) -> None:
+        self.stop()
 
 
 def claim_task(pipe_root: str, worker_id: str):
@@ -87,7 +161,7 @@ def claim_task(pipe_root: str, worker_id: str):
                                         claimed_by=worker_id,
                                         claim_token=token,
                                         claimed_at=now,
-                                        lease_expires_at=now + pipe_settings.get('lease_duration_hrs', 24) * 3600)
+                                        lease_expires_at=now + lease_duration_seconds())
             logger.info(f'Claimed task {task_id}')
             return task_id, updated, token
         except (ValueError, TimeoutError):
@@ -136,7 +210,9 @@ def run_task(pipe_root: str, task_id: str, state: TaskStateRecord,
 
     Detects ESS-level errors (non-convergence) even when the adapter returns
     without exception. Saves ESS error diagnostics into result.json for
-    downstream troubleshooting decisions.
+    downstream troubleshooting decisions. The lease is renewed in the background
+    while the task executes, and every state write checks this worker's claim
+    under the task's lock.
     """
     attempt_dir = get_task_attempt_dir(pipe_root, task_id, state.attempt_index)
     os.makedirs(attempt_dir, exist_ok=True)
@@ -155,8 +231,9 @@ def run_task(pipe_root: str, task_id: str, state: TaskStateRecord,
         spec = read_task_spec(pipe_root, task_id)
         scratch_dir = tempfile.mkdtemp(prefix=f'pipe_{task_id}_')
         result = _make_result_template(task_id, state.attempt_index, started_at)
-        _dispatch_execution(spec, scratch_dir)
-        _copy_outputs(scratch_dir, attempt_dir)
+        with LeaseHeartbeat(pipe_root, task_id, worker_id, claim_token):
+            _dispatch_execution(spec, scratch_dir)
+            _copy_outputs(scratch_dir, attempt_dir)
         ended_at = time.time()
         result['ended_at'] = ended_at
         result['canonical_output_path'] = _find_canonical_output(attempt_dir, spec.engine)

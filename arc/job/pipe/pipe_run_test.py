@@ -541,6 +541,25 @@ class TestPipeRunReconcile(unittest.TestCase):
         self.assertEqual(state.status, 'FAILED_TERMINAL')
         self.assertEqual(run.status, PipeRunState.COMPLETED_PARTIAL)
 
+    def test_a_lease_renewed_after_the_coordinator_read_is_not_orphaned(self):
+        """The expiry is checked again under the lock, so a renewal that lands after the read is kept."""
+        run = PipeRun(project_directory=self.tmpdir, run_id='renewed',
+                      tasks=[_make_spec('t0')], cluster_software='pbs', max_attempts=1)
+        run.stage()
+        now = time.time()
+        update_task_state(run.pipe_root, 't0', new_status=TaskState.CLAIMED,
+                          claimed_by='w', claim_token='tok', claimed_at=now - 7200,
+                          lease_expires_at=now - 10)
+        update_task_state(run.pipe_root, 't0', new_status=TaskState.RUNNING, started_at=now - 7200)
+        stale = read_task_state(run.pipe_root, 't0')
+        update_task_state(run.pipe_root, 't0', lease_expires_at=now + 3600)  # the worker's heartbeat
+        with mock.patch.object(pipe_run_module, 'read_task_state', return_value=stale):
+            counts = run.reconcile()
+        state = read_task_state(run.pipe_root, 't0')
+        self.assertEqual(state.status, 'RUNNING')
+        self.assertEqual(state.claim_token, 'tok')
+        self.assertEqual(counts['RUNNING'], 1)
+
 
 class TestPipeRunResubmission(unittest.TestCase):
     """Tests for the resubmission guard against PBS Q-state workers."""

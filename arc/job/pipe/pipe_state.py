@@ -512,6 +512,7 @@ def update_task_state(pipe_root: str,
                       lock_timeout: float = 30.0,
                       expected_claimed_by: str | None = None,
                       expected_claim_token: str | None = None,
+                      lease_expired_before: float | None = None,
                       **fields,
                       ) -> TaskStateRecord:
     """
@@ -533,6 +534,9 @@ def update_task_state(pipe_root: str,
         expected_claim_token (str, optional): If provided, the task must carry this claim token.
                                               Giving either expectation also requires the task to be
                                               CLAIMED or RUNNING.
+        lease_expired_before (float, optional): If provided (a Unix time), the task's lease must have expired
+                                                before it. Used to orphan a task: a lease that its worker
+                                                renewed after the caller read the state is left alone.
         **fields: Additional fields to update on the TaskStateRecord
                   (e.g., ``claimed_by='worker-3'``, ``lease_expires_at=1234567890.0``).
 
@@ -540,7 +544,8 @@ def update_task_state(pipe_root: str,
         TaskStateRecord: The updated state record.
 
     Raises:
-        TaskOwnershipError: If an ownership expectation is given and the task no longer meets it.
+        TaskOwnershipError: If an ownership expectation is given and the task no longer meets it,
+                            or if ``lease_expired_before`` is given and the lease has not expired.
         ValueError: If the state transition or field invariants are invalid.
         TimeoutError: If the lock cannot be acquired within ``lock_timeout``.
     """
@@ -554,6 +559,10 @@ def update_task_state(pipe_root: str,
             state = TaskStateRecord.from_dict(json.load(f))
         if expected_claimed_by is not None or expected_claim_token is not None:
             _check_ownership(state, task_id, expected_claimed_by, expected_claim_token)
+        if lease_expired_before is not None \
+                and (state.lease_expires_at is None or state.lease_expires_at >= lease_expired_before):
+            raise TaskOwnershipError(f'The lease of task {task_id} has not expired '
+                                     f'(lease_expires_at={state.lease_expires_at}).')
         if new_status is not None:
             current = TaskState(state.status)
             check_valid_transition(current, new_status)
@@ -572,6 +581,40 @@ def update_task_state(pipe_root: str,
     finally:
         fcntl.flock(lock_fd, fcntl.LOCK_UN)
         lock_fd.close()
+
+
+def renew_lease(pipe_root: str,
+                task_id: str,
+                worker_id: str,
+                claim_token: str,
+                lease_seconds: float,
+                lock_timeout: float = 30.0,
+                ) -> float:
+    """
+    Extend the lease of a task the caller still owns to ``lease_seconds`` from now.
+
+    The ownership check and the write happen under the task's lock (see ``update_task_state``),
+    so a lease is never renewed on a task that was orphaned, reassigned or finished.
+
+    Args:
+        pipe_root (str): Root directory of the pipe run.
+        task_id (str): The task identifier.
+        worker_id (str): The worker that holds the claim.
+        claim_token (str): The claim token the worker received at claim time.
+        lease_seconds (float): The new lease length, counted from now.
+        lock_timeout (float): Maximum seconds to wait for the lock.
+
+    Raises:
+        TaskOwnershipError: If the caller no longer owns the task.
+        TimeoutError: If the lock cannot be acquired within ``lock_timeout``.
+
+    Returns:
+        float: The new ``lease_expires_at`` timestamp.
+    """
+    state = update_task_state(pipe_root, task_id, lock_timeout=lock_timeout,
+                              expected_claimed_by=worker_id, expected_claim_token=claim_token,
+                              lease_expires_at=time.time() + lease_seconds)
+    return state.lease_expires_at
 
 
 def _check_ownership(state: TaskStateRecord,
