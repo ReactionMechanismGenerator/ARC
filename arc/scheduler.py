@@ -4814,7 +4814,9 @@ class Scheduler(object):
 
         if self.sp_level is not None and self.sp_level.solvation_scheme_level is not None:
             # this is the main sp job, spawn two more at the sp_level.solvation_scheme_level level,
-            # with and without solvation corrections
+            # with and without solvation corrections. Mark the main sp done first: a scheme sp that reuses
+            # the opt output returns within run_sp_job(), and must already be recognized as a scheme sp
+            self.output[label]['job_types']['sp'] = True
             solvation_sp_level = self.sp_level.solvation_scheme_level.copy()
             solvation_sp_level.solvation_method = self.sp_level.solvation_method
             solvation_sp_level.solvent = self.sp_level.solvent
@@ -4827,8 +4829,8 @@ class Scheduler(object):
         if self.report_e_elect:
             self.save_e_elect(label)
 
-        # set *at the end* to differentiate between sp jobs when using complex solvation corrections,
-        # and only while this sp is still in force: a TS switch above clears it for the next guess
+        # set only while this sp is still in force: a TS switch above clears it for the next guess
+        # (a main sp that spawns scheme sps was already marked before it spawned them)
         if self.output[label]['paths']['sp'] == sp_path:
             self.output[label]['job_types']['sp'] = True
 
@@ -4838,7 +4840,8 @@ class Scheduler(object):
 
         With ``sp_level.solvation_scheme_level`` set, the main sp spawns two more sps at the scheme
         level, one with and one without solvation. The main sp is the one that returns before
-        ``output[label]['job_types']['sp']`` is set, which ``post_sp_actions`` does at its end.
+        ``output[label]['job_types']['sp']`` is set, which ``post_sp_actions`` does just before it
+        spawns the scheme sps.
 
         Args:
             label (str): The species label.
