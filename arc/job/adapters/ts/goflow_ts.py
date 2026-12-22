@@ -27,7 +27,7 @@ Implementation notes
   be an explicit, mapped atom). ARC builds them in :func:`build_atom_mapped_smiles`
   from each ARCSpecies' RDKit Mol, using ``rxn.atom_map`` to keep
   reactant→product correspondences consistent.
-* GoFlow was trained on RDB7 (small organic; H/C/N/O/F). Reactions outside
+* GoFlow was trained on RDB7 (small organic; H/C/N/O). Reactions outside
   this domain are skipped cleanly with a one-line warning by
   :func:`_within_goflow_supported_domain`.
 * Like the Linear adapter, GoFlow is scoped to unimolecular reactions — one
@@ -76,8 +76,8 @@ GOFLOW_SCRIPT_PATH = os.path.join(ARC_PATH, 'arc', 'job', 'adapters', 'scripts',
 DEFAULT_N_SAMPLES = 10
 DEFAULT_NUM_STEPS = 25
 
-# Domain guard — GoFlow was trained on RDB7 (small organic).
-SUPPORTED_GOFLOW_ELEMENTS = frozenset({'H', 'C', 'N', 'O', 'F'})
+# Domain guard — GoFlow was trained on RDB7 (small organic; H/C/N/O only).
+SUPPORTED_GOFLOW_ELEMENTS = frozenset({'H', 'C', 'N', 'O'})
 MAX_GOFLOW_ATOMS = 100
 GOFLOW_DEDUP_DMAT_RMSD = 0.15
 
@@ -639,7 +639,7 @@ def process_goflow_tsg(tsg_dict: dict,
 def _within_goflow_supported_domain(rxn: 'ARCReaction') -> Tuple[bool, str]:
     """
     Check that ``rxn`` falls within GoFlow's validated training domain
-    (RDB7-like: H/C/N/O/F, modest atom count).
+    (RDB7-like: H/C/N/O, modest atom count).
 
     Returns:
         (True, '') if the reaction is supported; (False, reason) otherwise.
