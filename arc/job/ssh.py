@@ -24,6 +24,7 @@ import paramiko
 from arc.common import get_logger
 from arc.exceptions import InputError, QueueQueryError, ServerError
 from arc.imports import settings
+from arc.job.lost_submission import SubmissionLookup, is_job_id
 from arc.job.queue_status import configured_queue_query_timeout, run_queue_query
 
 
@@ -258,6 +259,7 @@ class SSHClient(object):
                                 remote_path: str = '',
                                 return_exit_status: bool = False,
                                 timeout: float | None = None,
+                                retry: bool = True,
                                 ) -> tuple[list, list] | tuple[list, list, int | None]:
         """
         A wrapper for exec_command in paramiko.SSHClient. Send commands to the server.
@@ -268,6 +270,8 @@ class SSHClient(object):
             return_exit_status (bool, optional): Whether to also return the command's exit status.
             timeout (float, optional): Seconds to wait for the channel to open, for each read, and for the exit
                                        status. ``None`` waits for them.
+            retry (bool, optional): Whether to send the command again if its channel failed. Pass ``False`` for a
+                                    command that must not run twice.
 
         Raises:
             TimeoutError: If the command did not answer within ``timeout`` seconds. Its channel is closed first.
@@ -294,6 +298,9 @@ class SSHClient(object):
             _, stdout, stderr = self._ssh.exec_command(command, timeout=timeout)
         except Exception as e:  # SSHException: Timeout opening channel.
             logger.debug(f'ssh timed-out in the first trial. Got: {e}')
+            if not retry:
+                error = f'the SSH channel failed: {type(e).__name__}: {e}'
+                return (['', ], [error, ], None) if return_exit_status else (['', ], [error, ])
             try:  # try again
                 _, stdout, stderr = self._ssh.exec_command(command, timeout=timeout)
             except Exception as e:
@@ -503,38 +510,42 @@ class SSHClient(object):
                 running_job_ids.append(job_id)
         return running_job_ids
 
-    def submit_job(self, remote_path: str) -> tuple[str | None, str | None]:
+    def submit_job(self,
+                   remote_path: str,
+                   ignored_job_ids: tuple[str, ...] = (),
+                   ) -> tuple[str | None, str | None]:
         """
         Submit a job to the server.
         If the scheduler refuses the submission because the per-user job cap is reached
         (see ``submission_cap_reached()``), the submission is retried every ``SUBMISSION_CAP_WAIT_SECONDS``
         until it is accepted.
+        A submission that gave no job ID is looked for in the queue, see :meth:`recover_submission`.
 
         Args:
             remote_path (str): The remote path contains the input file and the submission script.
+            ignored_job_ids (tuple[str, ...], optional): The IDs of earlier jobs with the same name and folder.
 
         Returns: tuple[str, int]
             - A string indicate the status of job submission.
-              Either `errored` or `submitted`.
+              Either `errored`, `running`, or ``SUBMISSION_UNKNOWN`` if the job may be in the queue but ARC could
+              not tell, so the job must not be submitted again.
             - The job ID of the submitted job.
         """
-        job_status = ''
         job_id = 0
         cluster_soft = servers[self.server]['cluster_soft']
         cmd = f'{submit_command[cluster_soft]} {submit_filenames[cluster_soft]}'
-        stdout, stderr = self._send_command_to_server(cmd, remote_path)
+        stdout, stderr = self._send_command_to_server(cmd, remote_path, retry=False)
         waited = False
         while submission_cap_reached(cluster_soft, stderr):
             logger.warning(f'Max number of submitted jobs was reached, sleeping {SUBMISSION_CAP_WAIT_SECONDS} s '
                            f'before retrying the submission...')
             time.sleep(SUBMISSION_CAP_WAIT_SECONDS)
             waited = True
-            stdout, stderr = self._send_command_to_server(cmd, remote_path)
+            stdout, stderr = self._send_command_to_server(cmd, remote_path, retry=False)
         if waited and len(stdout):
             logger.info('The job was submitted after waiting for the per-user job cap to clear.')
         if len(stderr) > 0 or len(stdout) == 0:
             logger.warning(f'Got stderr when submitting job:\n{stderr}')
-            job_status = 'errored'
             for line in stderr:
                 if 'Requested node configuration is not available' in line:
                     logger.warning('User may be requesting more resources than are available. Please check server '
@@ -551,21 +562,47 @@ class SSHClient(object):
         elif cluster_soft.lower() == 'htcondor' and stdout and 'submitting' in stdout[0].lower():
             # Submitting job(s).
             # 1 job(s) submitted to cluster 443069.
-            if len(stdout) and len(stdout[1].split()) and len(stdout[1].split()[-1].split('.')):
+            if len(stdout) > 1 and len(stdout[1].split()) and len(stdout[1].split()[-1].split('.')):
                 job_id = stdout[1].split()[-1][:-1]
         elif cluster_soft.lower() not in ['oge', 'sge', 'slurm', 'pbs', 'htcondor']:
             raise ValueError(f'Unrecognized cluster software: {cluster_soft}')
-        else:
-            # A recognized scheduler that returned nothing parsable on stdout. This is a failed
-            # submission (a full queue, a rejected resource request), not an unsupported cluster:
-            # raising here would kill the whole ARC process over one job, under a message that
-            # blames the scheduler name. Report it as an errored job instead, and let the
-            # scheduler's own troubleshooting decide whether to resubmit.
-            logger.error(f'Could not parse a job ID from the {cluster_soft} submission in {remote_path}. '
-                         f'stdout was:\n{stdout}\nstderr was:\n{stderr}')
-            job_status = 'errored'
-        job_status = 'running' if job_id else job_status
-        return job_status, job_id
+        if job_id and is_job_id(job_id):
+            return 'running', job_id
+        recovered = self.recover_submission(remote_path, ignored_job_ids=ignored_job_ids)
+        if recovered is not None:
+            return recovered
+        # A recognized scheduler that returned nothing parsable on stdout, and does not hold the job. This is
+        # a failed submission (a full queue, a rejected resource request), not an unsupported cluster:
+        # raising here would kill the whole ARC process over one job, under a message that
+        # blames the scheduler name. Report it as an errored job instead, and let the
+        # scheduler's own troubleshooting decide whether to resubmit.
+        logger.error(f'Could not parse a job ID from the {cluster_soft} submission in {remote_path}. '
+                     f'stdout was:\n{stdout}\nstderr was:\n{stderr}')
+        return 'errored', 0
+
+    def recover_submission(self,
+                           remote_path: str,
+                           ignored_job_ids: tuple[str, ...] = (),
+                           ) -> tuple[str, str | None] | None:
+        """
+        Look in the server's queue for a job whose submission gave no job ID.
+
+        Args:
+            remote_path (str): The job's folder path on the server.
+            ignored_job_ids (tuple[str, ...], optional): The IDs of earlier jobs with the same name and folder.
+
+        Returns:
+            tuple[str, str | None] | None: See :meth:`arc.job.lost_submission.SubmissionLookup.recover`.
+        """
+        cluster_soft = servers[self.server]['cluster_soft']
+        return SubmissionLookup(run=lambda command: self._send_command_to_server(
+                                    command, return_exit_status=True, timeout=configured_queue_query_timeout()),
+                                server=self.server,
+                                cluster_soft=cluster_soft,
+                                status_command=check_status_command.get(cluster_soft),
+                                path=remote_path,
+                                submit_filename=submit_filenames.get(cluster_soft, ''),
+                                ignored_job_ids=ignored_job_ids).recover()
 
     def connect(self) -> None:
         """

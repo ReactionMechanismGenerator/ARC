@@ -24,6 +24,7 @@ logger = get_logger()
 QUEUE_QUERY_RETRY_DELAYS = (5, 15)
 QUEUE_OUTAGE_LIMIT_HRS = 4
 QUEUE_QUERY_TIMEOUT = 120
+LOST_SUBMISSION_WAIT = 10
 MISSING_COMMAND_EXIT_STATUS = 127
 
 
@@ -158,6 +159,19 @@ def queue_query_timeout(seconds: object) -> float:
     return float(positive_setting(seconds, 'queue_query_timeout', QUEUE_QUERY_TIMEOUT, 'seconds'))
 
 
+def lost_submission_wait(seconds: object) -> float:
+    """
+    Get the time between the two looks in the queue for a job whose submission gave no job ID.
+
+    Args:
+        seconds (object): The ``lost_submission_wait`` setting; ``None`` where it is not set.
+
+    Returns:
+        float: The wait in seconds. An absent or malformed setting gives ``LOST_SUBMISSION_WAIT``.
+    """
+    return float(positive_setting(seconds, 'lost_submission_wait', LOST_SUBMISSION_WAIT, 'seconds'))
+
+
 _resolved_query_timeout = dict()
 
 
@@ -168,8 +182,32 @@ def configured_queue_query_timeout() -> float:
     Returns:
         float: The timeout in seconds.
     """
-    value = settings.get('queue_query_timeout')
-    resolved = _resolved_query_timeout.get('last')
+    return _resolve_once('queue_query_timeout', queue_query_timeout)
+
+
+def configured_lost_submission_wait() -> float:
+    """
+    Get the ``lost_submission_wait`` setting as ARC runs with it, warning about a malformed value only once.
+
+    Returns:
+        float: The wait in seconds.
+    """
+    return _resolve_once('lost_submission_wait', lost_submission_wait)
+
+
+def _resolve_once(name: str, resolve: Callable[[object], float]) -> float:
+    """
+    Resolve a setting, and keep the result for as long as the setting holds the same value.
+
+    Args:
+        name (str): The setting's name.
+        resolve (Callable[[object], float]): Checks the setting's value.
+
+    Returns:
+        float: The resolved setting.
+    """
+    value = settings.get(name)
+    resolved = _resolved_query_timeout.get(name)
     if resolved is None or resolved[0] is not value:
-        resolved = _resolved_query_timeout['last'] = (value, queue_query_timeout(value))
+        resolved = _resolved_query_timeout[name] = (value, resolve(value))
     return resolved[1]

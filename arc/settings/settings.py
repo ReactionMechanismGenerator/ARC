@@ -166,6 +166,11 @@ levels_ess = {
 # polling that server and leaves its jobs in restart.yml for a restart.
 # A status command attempt that does not answer within `queue_query_timeout` seconds (default 120) is stopped and
 # counts as a failed attempt.
+# After a submission that gave no job ID, ARC looks for the job with this status command, by its name and its folder,
+# before it submits the job again. It asks for the folder with the program of the same path and prefix (`scontrol show
+# job`, `qstat -f`, `qstat -j`, or `condor_q -af Iwd`). A job that is not in the queue is looked for a second time after
+# `lost_submission_wait` seconds (default 10, e.g. `lost_submission_wait = 60` in ~/.arc/settings.py). Set a longer wait
+# where a new job takes longer to show in the queue: a job that shows only after the second look is submitted twice.
 check_status_command = {'OGE': 'export SGE_ROOT=/opt/sge; /opt/sge/bin/lx24-amd64/qstat -u $USER',
                         'Slurm': '/usr/bin/squeue -u $USER',
                         'PBS': '/usr/local/bin/qstat -u $USER',

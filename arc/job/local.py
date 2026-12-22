@@ -16,6 +16,7 @@ from collections.abc import Callable
 from arc.common import get_logger
 from arc.exceptions import QueueQueryError, SettingsError
 from arc.imports import settings
+from arc.job.lost_submission import SubmissionLookup, is_job_id
 from arc.job.queue_status import configured_queue_query_timeout, run_queue_query
 from arc.job.ssh import SUBMISSION_CAP_WAIT_SECONDS, check_job_status_in_stdout, submission_cap_reached
 
@@ -23,6 +24,9 @@ from arc.job.ssh import SUBMISSION_CAP_WAIT_SECONDS, check_job_status_in_stdout,
 logger = get_logger()
 
 SUBMISSION_CAP_REACHED = 'cap_reached'
+PBS_REFUSALS = ('qsub: Illegal attribute or resource value',
+                'Please do NOT submit jobs on compute nodes',
+                'Jobs should be submitted on login server')
 
 servers, check_status_command, submit_command, submit_filenames, delete_command, output_filenames = \
     settings['servers'], settings['check_status_command'], settings['submit_command'], settings['submit_filenames'],\
@@ -296,6 +300,7 @@ def submit_job(path: str,
                submit_cmd: str | None = None,
                submit_filename: str | None = None,
                wait_on_cap: bool = True,
+               ignored_job_ids: tuple[str, ...] = (),
                ) -> tuple[str | None, str | None]:
     """
     Submit a job.
@@ -304,6 +309,8 @@ def submit_job(path: str,
     unless ``wait_on_cap`` is ``False``, in which case the refusal is returned immediately
     so that the caller can resize the submission (e.g., a smaller job array).
     A printed job ID is read first: the job is in the queue, whatever stderr says.
+    A submission that gave no job ID is looked for in the queue (see ``recover_submission()``) before the job is
+    submitted again. A submission that the scheduler refused in words ARC knows is not.
 
     Args:
         path (str): The job's folder path, where the submit script is located (just the folder path, w/o the filename).
@@ -311,11 +318,14 @@ def submit_job(path: str,
         submit_cmd (str, optional): The submit command.
         submit_filename (str, optional): The submit script file name.
         wait_on_cap (bool, optional): Whether to wait and retry when the per-user job cap is reached.
+        ignored_job_ids (tuple[str, ...], optional): The IDs of earlier jobs with the same name and folder.
 
     Returns:
         tuple[str | None, str | None]: job_status, job_id
             ``job_status`` is ``SUBMISSION_CAP_REACHED`` and ``job_id`` is ``None``
             if the cap was reached and ``wait_on_cap`` is ``False``.
+            ``job_status`` is ``SUBMISSION_UNKNOWN`` and ``job_id`` is ``None`` if the job may be in the queue but
+            ARC could not tell, so the job must not be submitted again.
     """
     cluster_soft = cluster_soft or servers['local']['cluster_soft']
     job_status, job_id = '', ''
@@ -324,7 +334,12 @@ def submit_job(path: str,
     cmd = f'cd "{path}"; {submit_cmd} {submit_filename}'
     stdout, stderr = execute_command(cmd)
     if not len(stdout) and not submission_cap_reached(cluster_soft, stderr):
-        time.sleep(10)
+        if _is_pbs_refusal(cluster_soft, stderr):
+            time.sleep(10)
+        else:
+            recovered = recover_submission(path, submit_filename=submit_filename, ignored_job_ids=ignored_job_ids)
+            if recovered is not None:
+                return recovered
         stdout, stderr = execute_command(cmd)
     job_id = _read_printed_job_id(stdout, cluster_soft)
     if not job_id and not wait_on_cap and stderr and submission_cap_reached(cluster_soft, stderr):
@@ -344,14 +359,13 @@ def submit_job(path: str,
         if stderr:
             logger.warning(f'Job {job_id} was submitted, and the submit command also printed:\n{stderr}')
         return 'running', job_id
-    if stderr:
-        if cluster_soft.lower() == 'pbs' and any('qsub: Illegal attribute or resource value' in err_line for err_line in stderr):
+    if _is_pbs_refusal(cluster_soft, stderr):
+        if any(PBS_REFUSALS[0] in err_line for err_line in stderr):
             raise ValueError(f'Got the following error when trying to submit job:\n{stderr}. Please check your submit script')
-        elif cluster_soft.lower() == 'pbs' and (
-                any('Please do NOT submit jobs on compute nodes' in err_line for err_line in stderr)
-                or any('Jobs should be submitted on login server' in err_line for err_line in stderr)
-        ):
-            raise ValueError('PBS job submission attempted from a compute node. Submit jobs from the login server.')
+        raise ValueError('PBS job submission attempted from a compute node. Submit jobs from the login server.')
+    recovered = recover_submission(path, submit_filename=submit_filename, ignored_job_ids=ignored_job_ids)
+    if recovered is not None:
+        return recovered
     if not len(stdout):
         return None, None
     if len(stderr) > 0 or len(stdout) == 0:
@@ -361,6 +375,46 @@ def submit_job(path: str,
         job_id = _determine_job_id(stdout=stdout, cluster_soft=cluster_soft)
     job_status = 'running' if job_id else job_status
     return job_status, job_id
+
+
+def recover_submission(path: str,
+                       submit_filename: str | None = None,
+                       ignored_job_ids: tuple[str, ...] = (),
+                       ) -> tuple[str, str | None] | None:
+    """
+    Look in the local queue for a job whose submission gave no job ID.
+
+    Args:
+        path (str): The job's folder path.
+        submit_filename (str, optional): The submit script file name.
+        ignored_job_ids (tuple[str, ...], optional): The IDs of earlier jobs with the same name and folder.
+
+    Returns:
+        tuple[str, str | None] | None: See :meth:`arc.job.lost_submission.SubmissionLookup.recover`.
+    """
+    cluster_soft = servers['local']['cluster_soft']
+    return SubmissionLookup(run=lambda command: execute_command(command, return_exit_status=True,
+                                                                timeout=configured_queue_query_timeout()),
+                            server='local',
+                            cluster_soft=cluster_soft,
+                            status_command=check_status_command.get(cluster_soft),
+                            path=path,
+                            submit_filename=submit_filename or submit_filenames.get(cluster_soft, ''),
+                            ignored_job_ids=ignored_job_ids).recover()
+
+
+def _is_pbs_refusal(cluster_soft: str, stderr: list[str]) -> bool:
+    """
+    Whether PBS refused a submission for a reason that ``submit_job()`` raises.
+
+    Args:
+        cluster_soft (str): The server cluster software.
+        stderr (list[str]): The stderr got from submitting a job.
+
+    Returns:
+        bool: Whether the submission was refused.
+    """
+    return cluster_soft.lower() == 'pbs' and any(phrase in line for line in stderr for phrase in PBS_REFUSALS)
 
 
 def _read_printed_job_id(stdout: list[str], cluster_soft: str) -> str:
@@ -379,7 +433,7 @@ def _read_printed_job_id(stdout: list[str], cluster_soft: str) -> str:
             job_id = _determine_job_id(stdout=stdout[i:], cluster_soft=cluster_soft)
         except (IndexError, ValueError):
             continue
-        if re.fullmatch(r'\d+(?:\[\d*\]|\.\d+-\d+:\d+)?', job_id):
+        if is_job_id(job_id):
             return job_id
     return ''
 

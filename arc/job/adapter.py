@@ -31,9 +31,11 @@ from arc.job.local import (change_mode,
                            check_job_status,
                            delete_job,
                            get_last_modified_time,
+                           recover_submission,
                            rename_output,
                            submit_job,
                            )
+from arc.job.lost_submission import SUBMISSION_UNKNOWN
 from arc.job.trsh import trsh_job_on_server, trsh_job_queue
 from arc.job.ssh import SSHClient, queue_query_connection
 from arc.job.ssh_pool import borrow_ssh_client, get_default_pool
@@ -327,16 +329,36 @@ class JobAdapter(ABC):
         process-global pool, then opens fresh.
         """
         self._log_job_execution()
+        # A job that is submitted again has the ID of its deleted copy, which the queue may still list.
+        earlier = {'ignored_job_ids': (str(self.job_id),)} if self.job_id else dict()
         # Submit to queue, differentiate between local (same machine using its queue) and remote servers.
         if self.server != 'local':
             if ssh is not None:
-                self.job_status[0], self.job_id = ssh.submit_job(remote_path=self.remote_path)
+                self.job_status[0], self.job_id = ssh.submit_job(remote_path=self.remote_path, **earlier)
             else:
                 with self._open_or_borrow_ssh() as borrowed:
-                    self.job_status[0], self.job_id = borrowed.submit_job(remote_path=self.remote_path)
+                    self.job_status[0], self.job_id = borrowed.submit_job(remote_path=self.remote_path, **earlier)
         else:
             # submit to the local queue
-            self.job_status[0], self.job_id = submit_job(path=self.local_path)
+            self.job_status[0], self.job_id = submit_job(path=self.local_path, **earlier)
+
+    def recover_submission(self) -> None:
+        """
+        Look in the queue for this job, whose submission gave no job ID and no usable answer from the queue.
+
+        Sets the job's status to ``'running'`` with its job ID if it is in the queue, to ``'initializing'`` if it is
+        not, so that it may be submitted again, and leaves it as ``SUBMISSION_UNKNOWN`` if there is still no answer.
+        """
+        try:
+            if self.server != 'local':
+                with queue_query_connection(self.server), self._open_or_borrow_ssh() as ssh:
+                    recovered = ssh.recover_submission(remote_path=self.remote_path)
+            else:
+                recovered = recover_submission(path=self.local_path)
+        except QueueQueryError as e:
+            logger.warning(f'Could not look for job {self.job_name} on {self.server}. Got: {e}')
+            recovered = SUBMISSION_UNKNOWN, None
+        self.job_status[0], self.job_id = recovered or ('initializing', None)
 
     def set_job_shell_file_to_upload(self) -> dict:
         """
