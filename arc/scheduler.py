@@ -4737,7 +4737,8 @@ class Scheduler(object):
             job (JobAdapter): The single point job object.
         """
         if ('mrci' in self.sp_level.method or 'rs2' in self.sp_level.method) and job.level is not None \
-                and 'mrci' not in job.level.method and 'rs2' not in job.level.method:
+                and 'mrci' not in job.level.method and 'rs2' not in job.level.method \
+                and not self.is_solvation_scheme_sp(label):
             self.output[label]['paths']['sp'] = job.local_path_to_output_file
             self.run_sp_job(label)
         elif job.job_status[1]['status'] == 'done':
