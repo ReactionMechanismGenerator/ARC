@@ -12,6 +12,7 @@ import shutil
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
@@ -65,6 +66,36 @@ class TestCommon(unittest.TestCase):
 
         with self.assertRaises(InputError):
             common.read_yaml_file('nopath')
+
+    def test_save_yaml_file_replaces_the_target_atomically(self):
+        """Test that save_yaml_file() writes a sibling temp file and renames it onto the target"""
+        tmp_dir = tempfile.mkdtemp(prefix='arc_test_save_yaml_')
+        self.addCleanup(shutil.rmtree, tmp_dir, ignore_errors=True)
+        path = os.path.join(tmp_dir, 'restart.yml')
+        common.save_yaml_file(path=path, content={'project': 'first'})
+        self.assertEqual(common.read_yaml_file(path), {'project': 'first'})
+        os.chmod(path, 0o600)
+        inode_before = os.stat(path).st_ino
+        common.save_yaml_file(path=path, content={'project': 'second', 'species': [{'label': 'H2O'}]})
+        self.assertEqual(common.read_yaml_file(path), {'project': 'second', 'species': [{'label': 'H2O'}]})
+        self.assertNotEqual(os.stat(path).st_ino, inode_before)
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+        self.assertEqual(os.listdir(tmp_dir), ['restart.yml'])
+        nested = os.path.join(tmp_dir, 'new', 'dir', 'file.yml')
+        common.save_yaml_file(path=nested, content=['a'])
+        self.assertEqual(common.read_yaml_file(nested), ['a'])
+
+    def test_save_yaml_file_keeps_the_old_file_when_the_write_fails(self):
+        """Test that a failure before the rename leaves the previous file intact and no temp file behind"""
+        tmp_dir = tempfile.mkdtemp(prefix='arc_test_save_yaml_')
+        self.addCleanup(shutil.rmtree, tmp_dir, ignore_errors=True)
+        path = os.path.join(tmp_dir, 'restart.yml')
+        common.save_yaml_file(path=path, content={'project': 'intact'})
+        with patch('arc.common.os.fsync', side_effect=OSError('disk full')):
+            with self.assertRaises(OSError):
+                common.save_yaml_file(path=path, content={'project': 'lost'})
+        self.assertEqual(common.read_yaml_file(path), {'project': 'intact'})
+        self.assertEqual(os.listdir(tmp_dir), ['restart.yml'])
 
     def test_read_yaml_file_does_not_coerce_yaml_1_1_booleans(self):
         """Test that YAML 1.1 boolean aliases are read as strings, not as booleans.

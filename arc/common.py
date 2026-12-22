@@ -14,9 +14,11 @@ import os
 import pprint
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
+import uuid
 import warnings
 import yaml
 from collections import deque
@@ -460,6 +462,10 @@ def save_yaml_file(path: str,
     """
     Save a YAML file (usually an input / restart file, but also conformers file).
 
+    The content is written to a temporary file in the same directory, flushed and fsynced, and then
+    renamed onto ``path``, so a crash mid-write leaves either the old file or the new one, never a
+    truncated file. An existing file keeps its permission bits.
+
     Args:
         path (str): The YAML file path to save.
         content (list, dict): The content to save.
@@ -469,8 +475,19 @@ def save_yaml_file(path: str,
     yaml_str = to_yaml(py_content=content)
     if '/' in path and os.path.dirname(path) and not os.path.exists(os.path.dirname(path)):
         os.makedirs(os.path.dirname(path))
-    with open(path, 'w') as f:
-        f.write(yaml_str)
+    tmp_path = f'{path}.{uuid.uuid4().hex}.tmp'
+    try:
+        with open(tmp_path, 'x') as f:
+            f.write(yaml_str)
+            f.flush()
+            os.fsync(f.fileno())
+        if os.path.isfile(path):
+            os.chmod(tmp_path, stat.S_IMODE(os.stat(path).st_mode))
+        os.replace(tmp_path, path)
+    except BaseException:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
 
 
 def from_yaml(yaml_str: str) -> dict | list:
