@@ -478,10 +478,13 @@ def save_yaml_file(path: str,
     tmp_path = f'{path}.{uuid.uuid4().hex}.tmp'
     mode = stat.S_IMODE(os.stat(path).st_mode) if os.path.isfile(path) else None
     try:
-        # The file is opened owner-only and given the old file's mode before any content is written,
-        # so a private file is never readable by others, not even for a moment.
-        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666 if mode is None else 0o600)
-        with os.fdopen(fd, 'w') as f:
+        # A file that replaces an old one is opened owner-only and given the old file's mode before any
+        # content is written, so a private file is never readable by others, not even for a moment.
+        if mode is None:
+            f = open(tmp_path, 'x')
+        else:
+            f = os.fdopen(os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w')
+        with f:
             if mode is not None:
                 os.fchmod(f.fileno(), mode)
             f.write(yaml_str)
@@ -545,10 +548,12 @@ def globalize_paths(file_path: str,
         project_directory += '/'
     with open(file_path, 'r') as f:
         lines = f.readlines()
-    old_project_directory = find_old_project_directory(lines)
-    for line in lines:
-        new_line = globalize_path(line, project_directory, old_project_directory=old_project_directory)
-        modified = modified or new_line != line
+    joined_lines = join_wrapped_yaml_paths(lines, file_path)
+    old_project_directory = find_old_project_directory([joined for joined, _ in joined_lines if joined is not None])
+    for joined, original in joined_lines:
+        new_line = joined if joined is None else globalize_path(joined, project_directory, old_project_directory)
+        new_line = original if new_line == joined else new_line  # A path that is not rebased keeps its text.
+        modified = modified or new_line != original
         new_lines.append(new_line)
     if modified:
         base_name, file_name = os.path.split(file_path)
@@ -565,6 +570,46 @@ def globalize_paths(file_path: str,
 YAML_PATH_LINE = re.compile(r"""^\s*(?:-\s+)?(?:(?P<key>[^\s'"#][^'"#]*?):\s+)?(?P<quote>['"]?)(?P<value>/.*?)(?P=quote)"""
                             r"""(?P<comment>\s+#.*)?\s*$""")
 PROJECT_SUBFOLDER_PATH = re.compile(r"""(/.+?)/(?:calcs/(?:Species|TSs|TS_guesses)|output/(?:Species|rxns))/""")
+
+
+def join_wrapped_yaml_paths(lines: list[str], file_path: str) -> list[tuple[str | None, str]]:
+    """
+    Join each absolute path that YAML wrapped over several lines (``yaml.dump`` wraps a long value at a space)
+    into one line, so the path is read and rebased whole. PyYAML's scanner gives the start and end of each value.
+    A path in a block scalar (``|`` or ``>``) is not joined; it is left as it is (its joined line is ``None``)
+    and named in a warning.
+
+    Args:
+        lines (list[str]): The lines of the file.
+        file_path (str): The path of the file, for the warning.
+
+    Returns:
+        list[tuple[str | None, str]]: For each line, or group of lines that holds one wrapped path, the joined
+                                      line and the original text.
+    """
+    try:
+        tokens = list(yaml.scan(''.join(lines), Loader=getattr(yaml, 'CSafeLoader', yaml.SafeLoader)))
+    except yaml.YAMLError:
+        return [(line, line) for line in lines]
+    key, spans = None, list()
+    for previous, token in zip([None] + tokens, tokens):
+        if not isinstance(token, yaml.ScalarToken):
+            continue
+        if isinstance(previous, yaml.KeyToken):
+            key = token.value
+        first, last = token.start_mark.line, token.end_mark.line - (token.end_mark.column == 0)
+        if first == last or not token.value.startswith('/') or (spans and first <= spans[-1][1]):
+            continue
+        if token.style in ('|', '>'):
+            logger.warning(f'Could not rebase the path under "{key}" in {file_path}, it is left as it is.')
+            spans.append((first, last, None))
+            continue
+        spans.append((first, last, lines[first][:token.start_mark.column]
+                      + format_yaml_path_scalar(token.value, token.style or '') + lines[last][token.end_mark.column:]))
+    joined_lines = [(line, line) for line in lines]
+    for first, last, joined in reversed(spans):
+        joined_lines[first:last + 1] = [(joined, ''.join(lines[first:last + 1]))]
+    return joined_lines
 
 
 def parse_yaml_path_line(line: str) -> tuple[re.Match, str] | None:

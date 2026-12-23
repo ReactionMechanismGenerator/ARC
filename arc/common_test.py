@@ -1164,7 +1164,7 @@ notes: {old} is where it ran
                          old)
         self.assertEqual(common.find_old_project_directory([f"    project_directory: '{old}/'\n"]), old)
 
-    def _globalize_small_restart_file(self, body: str) -> tuple[dict, str, str]:
+    def _globalize_small_restart_file(self, body: str, old: str = '/old/proj') -> tuple[dict, str, str]:
         """Write a small restart file made of ``body`` (``{old}`` is the old project folder), globalize it,
         and return the globalized content, the globalized text, and the new project folder"""
         tmp_dir = tempfile.mkdtemp(prefix='arc_test_globalize_')
@@ -1173,7 +1173,7 @@ notes: {old} is where it ran
         os.makedirs(new_dir)
         restart_path = os.path.join(new_dir, 'restart.yml')
         with open(restart_path, 'w') as f:
-            f.write(body.replace('{old}', '/old/proj'))
+            f.write(body.replace('{old}', old))
         globalized_path = common.globalize_paths(file_path=restart_path, project_directory=new_dir)
         with open(globalized_path, 'r') as f:
             text = f.read()
@@ -1239,6 +1239,125 @@ output:
         self.assertIn(' # the quoted path\n', text)
         self.assertIn("   # it's the sp\n", text)
         self.assertNotIn('/old/proj', text)
+
+    LONG_OLD_PROJECT = '/home/user/My Research Projects/combustion of oxygenated fuels/ARC runs/project one'
+
+    def _restart_data_with_long_paths(self, old: str, with_project_directory: bool) -> dict:
+        """Restart data whose paths ``to_yaml`` wraps over two lines when ``old`` is long"""
+        data = {'output': {'H2O': {'paths': {'freq': f'{old}/calcs/Species/H2O/freq_a1/output.out',
+                                             'geo': f'{old}/output/Species/H2O/geometry/H2O.xyz',
+                                             'sp': f'{old}/calcs/Species/H2O/sp it: is/output.out'}}}}
+        if with_project_directory:
+            data['running_jobs'] = {'H2O': [{'job_name': 'sp_a4', 'project_directory': old}]}
+        return data
+
+    def test_globalize_paths_with_paths_that_to_yaml_wrapped(self):
+        """Test that restart data written by to_yaml with a long project folder with spaces is rebased whole"""
+        for with_project_directory in (True, False):
+            with self.subTest(with_project_directory=with_project_directory):
+                body = common.to_yaml(self._restart_data_with_long_paths('{old}', with_project_directory))
+                wrapped = common.to_yaml(self._restart_data_with_long_paths(self.LONG_OLD_PROJECT,
+                                                                            with_project_directory))
+                self.assertTrue(any(line.startswith('        ') and ':' not in line.split('/')[0]
+                                    for line in wrapped.splitlines()), 'to_yaml did not wrap a path')
+                content, text, new_dir = self._globalize_small_restart_file(wrapped)
+                self.assertEqual(content, common.from_yaml(body.replace('{old}', new_dir)))
+                self.assertNotIn('My Research Projects', text)
+                self.assertNotIn('project\n', text)
+
+    def test_globalize_paths_with_a_wrapped_quoted_path(self):
+        """Test that a single-quoted and a double-quoted path wrapped over two lines are rebased whole"""
+        content, text, new_dir = self._globalize_small_restart_file("""project: proj
+output:
+  H2O:
+    paths:
+      geo: '{old}/output/Species/H2O/geometry/it''s
+        the H2O #1.xyz' # the geometry
+      sp: "{old}/calcs/Species/H2O/sp
+        \\"a2\\"/output.out"
+""", old=self.LONG_OLD_PROJECT)
+        self.assertEqual(content['output']['H2O']['paths']['geo'],
+                         f"{new_dir}/output/Species/H2O/geometry/it's the H2O #1.xyz")
+        self.assertEqual(content['output']['H2O']['paths']['sp'], f'{new_dir}/calcs/Species/H2O/sp "a2"/output.out')
+        self.assertIn(' # the geometry\n', text)
+        self.assertNotIn('My Research Projects', text)
+
+    def test_globalize_paths_with_a_space_in_a_file_name_on_a_long_line(self):
+        """Test that a path with one space, in its file name, is rebased when the long line is wrapped there"""
+        old = '/home/user/My_Research_Projects/combustion_of_oxygenated_fuels/ARC_runs/project_one'
+        wrapped = common.to_yaml({'output': {'H2O': {'paths': {
+            'freq': f'{old}/calcs/Species/H2O/freq_a1/output.out',
+            'geo': f'{old}/output/Species/H2O/geometry/it: is.xyz'}}}})
+        self.assertEqual(len(wrapped.splitlines()), 6, 'to_yaml did not wrap the path')
+        content, text, new_dir = self._globalize_small_restart_file(wrapped)
+        self.assertEqual(content['output']['H2O']['paths'], {'freq': f'{new_dir}/calcs/Species/H2O/freq_a1/output.out',
+                                                             'geo': f'{new_dir}/output/Species/H2O/geometry/it: is.xyz'})
+        self.assertNotIn('My_Research_Projects', text)
+
+    def test_globalize_paths_leaves_a_value_it_cannot_rebase_as_it_was(self):
+        """Test that a wrapped path outside the old project keeps its text, and that a path in a block scalar
+        is left as it was and named in a warning"""
+        outside = """      yml_path: /some other place with spaces/a long folder name/another long folder name/and
+        one more/H2O.yml
+"""
+        block = """      notes: >-
+        {old}/calcs/Species/H2O/a folded
+        block/output.out
+""".replace('{old}', self.LONG_OLD_PROJECT)
+        with self.assertLogs('arc', level='WARNING') as logs:
+            content, text, new_dir = self._globalize_small_restart_file("""project: proj
+output:
+  H2O:
+    paths:
+      freq: {old}/calcs/Species/H2O/freq_a1/output.out
+""" + outside + block, old=self.LONG_OLD_PROJECT)
+        self.assertEqual(content['output']['H2O']['paths']['freq'], f'{new_dir}/calcs/Species/H2O/freq_a1/output.out')
+        self.assertIn(outside, text)
+        self.assertIn(block, text)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn('"notes"', logs.output[0])
+        self.assertIn('restart.yml', logs.output[0])
+
+    def test_globalize_paths_writes_the_same_text_when_no_line_is_wrapped(self):
+        """Test the exact text written for a file with no wrapped line and no comment"""
+        content, text, new_dir = self._globalize_small_restart_file("""project: proj
+level: 'wb97xd/def2-tzvp'
+output:
+  H2O:
+    paths:
+      freq: {old}/calcs/Species/H2O/freq_a1/output.out
+      geo: '{old}/output/Species/H2O/geometry/H2O #1.xyz'
+      sp: "{old}/calcs/Species/H2O/sp_a2/output.out"
+      other: /elsewhere/H2O.yml
+species:
+- label: H2O
+  xyz: |
+    O 0.0 0.0 0.1
+    H 0.0 0.7 -0.4
+running_jobs:
+  H2O:
+  - job_name: sp_a4
+    project_directory: {old}
+""")
+        self.assertEqual(text, f"""project: proj
+level: 'wb97xd/def2-tzvp'
+output:
+  H2O:
+    paths:
+      freq: {new_dir}/calcs/Species/H2O/freq_a1/output.out
+      geo: '{new_dir}/output/Species/H2O/geometry/H2O #1.xyz'
+      sp: "{new_dir}/calcs/Species/H2O/sp_a2/output.out"
+      other: /elsewhere/H2O.yml
+species:
+- label: H2O
+  xyz: |
+    O 0.0 0.0 0.1
+    H 0.0 0.7 -0.4
+running_jobs:
+  H2O:
+  - job_name: sp_a4
+    project_directory: {new_dir}
+""")
 
     def test_estimate_orca_mem_cpu_requirement(self):
         """Test estimating memory and cpu requirements for an Orca job."""
