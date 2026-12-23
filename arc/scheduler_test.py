@@ -8,6 +8,7 @@ This module contains unit tests for the arc.scheduler module
 import contextlib
 import copy
 import csv
+import itertools
 import logging
 import shlex
 import tempfile
@@ -14263,22 +14264,42 @@ class TestJobKilledAtALimit(unittest.TestCase):
         self.assertTrue(any(line.lower() in record.getMessage() for record in logged.records
                             if record.levelno == logging.ERROR), logged.output)
 
+    def assert_requests_fit_the_node(self):
+        """No submitted job asks for more memory than the node has."""
+        for request in self.submitted:
+            self.assertLessEqual(int(request), self.NODE_MEMORY * 1024)
+
     def test_a_memory_kill_is_sent_again_with_more_memory(self):
-        for adapter in ('gaussian', 'orca', 'molpro'):
-            for output in ('cut short\n', None):
-                with self.subTest(adapter=adapter, output=output):
-                    self.submitted.clear()
-                    sched = self.scheduler()
-                    job = self.run_sp(sched, adapter=adapter, memory=10)
-                    if output is None:  # An earlier rerun for a missing output does not use up this one.
-                        job.ess_trsh_methods.append('restart_due_to_file_not_found')
-                    with self.assertLogs('arc', level='INFO') as logged:
-                        self.end(sched, job, self.MEMORY_LINE, output=output)
-                    self.assertEqual(len(self.submitted), 2)
-                    self.assertGreater(int(self.submitted[1]), int(self.submitted[0]))
-                    self.assertEqual(sched.running_jobs[self.LABEL], [self.latest(sched).job_name])
-                    self.assertGreater(self.latest(sched).job_memory_gb, 10)
-                    self.assertTrue(any(self.MEMORY_LINE.lower() in message for message in logged.output))
+        # Twice the 40 GB is above the node memory cap, so that Gaussian job is sent again at exactly the cap.
+        for (adapter, memory), output in itertools.product((('gaussian', 10), ('gaussian', 40), ('orca', 10),
+                                                            ('molpro', 10)), ('cut short\n', None)):
+            with self.subTest(adapter=adapter, memory=memory, output=output):
+                self.submitted.clear()
+                sched = self.scheduler()
+                job = self.run_sp(sched, adapter=adapter, memory=memory)
+                if output is None:  # An earlier rerun for a missing output does not use up this one.
+                    job.ess_trsh_methods.append('restart_due_to_file_not_found')
+                with self.assertLogs('arc', level='INFO') as logged:
+                    self.end(sched, job, self.MEMORY_LINE, output=output)
+                self.assertEqual(len(self.submitted), 2)
+                self.assertGreater(int(self.submitted[1]), int(self.submitted[0]))
+                self.assert_requests_fit_the_node()
+                self.assertEqual(sched.running_jobs[self.LABEL], [self.latest(sched).job_name])
+                self.assertGreater(self.latest(sched).job_memory_gb, memory)
+                self.assertTrue(any(self.MEMORY_LINE.lower() in message for message in logged.output))
+
+    def test_a_memory_kill_just_below_the_node_memory_cap_is_not_sent_again(self):
+        """The job already asked for as much as a capped job does."""
+        for adapter in self.LEVELS:
+            with self.subTest(adapter=adapter):
+                self.submitted.clear()
+                sched = self.scheduler()
+                job = self.run_sp(sched, adapter=adapter, memory=0.94 * self.NODE_MEMORY)
+                with self.assertLogs('arc', level='INFO') as logged:
+                    self.end(sched, job, self.MEMORY_LINE)
+                self.assertEqual(len(self.submitted), 1)
+                self.assert_requests_fit_the_node()
+                self.assert_failed(sched, logged, self.MEMORY_LINE)
 
     def test_a_memory_kill_at_the_node_memory_cap_is_not_sent_again(self):
         for adapter in self.LEVELS:
@@ -14308,6 +14329,7 @@ class TestJobKilledAtALimit(unittest.TestCase):
                         job = self.latest(sched)
                 requests = [int(request) for request in self.submitted]
                 self.assertEqual(requests, sorted(set(requests)))
+                self.assert_requests_fit_the_node()
                 self.assert_failed(sched, logged, self.MEMORY_LINE)
 
     def test_a_killed_conformer_job_without_an_output_leaves_its_successor_running(self):

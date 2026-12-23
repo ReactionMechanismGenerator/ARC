@@ -259,6 +259,35 @@ class TestJobAdapter(unittest.TestCase):
         self.assertEqual(self.job_4.submit_script_memory, expected_memory)
         self.job_4.server = 'local'
 
+    def pbs_job(self, node, job_memory_gb) -> GaussianAdapter:
+        """A job on a PBS server with the given node settings."""
+        with patch.dict(servers, {'server3': {'cluster_soft': 'PBS', 'un': 'tester', 'cpus': 8, **node}}):
+            return GaussianAdapter(execution_type='queue', job_type='opt', level=Level(method='cbs-qb3'),
+                                   project='test', project_directory=self.job_4.project_directory, server='server3',
+                                   species=[ARCSpecies(label='spc1', xyz=['O 0 0 1'])], testing=True,
+                                   job_memory_gb=job_memory_gb)
+
+    def test_the_memory_request_fits_the_node(self):
+        """A job at the node memory cap or just below it asks for no more than a job that was cut to the cap."""
+        for memory, job_memory, request, cut in ((58, 58, 65332, False), (59, 59, 65373, False),
+                                                 (60.8, 60.8, 65373, False), (80, 60.8, 65373, True)):
+            with self.subTest(memory=memory):
+                job = self.pbs_job({'memory': 64}, memory)
+                self.assertLessEqual(job.submit_script_memory, 65536)
+                self.assertEqual(job.submit_script_memory, request)
+                self.assertEqual(job.submit_script_memory_mib, request)
+                self.assertAlmostEqual(job.job_memory_gb, job_memory)
+                self.assertEqual('max_total_job_memory' in job.job_status[1]['keywords'], cut)
+
+    def test_the_memory_request_without_a_configured_node_memory(self):
+        """There is no cap, so the request keeps the full overhead."""
+        for node in ({'memory': None}, dict()):
+            for memory, request in ((59, 66458), (80, 90112)):
+                with self.subTest(node=node, memory=memory):
+                    job = self.pbs_job(node, memory)
+                    self.assertAlmostEqual(job.submit_script_memory, request, delta=1)
+                    self.assertEqual(job.job_memory_gb, memory)
+
     def test_set_file_paths(self):
         """Test setting up the job's paths"""
         self.assertEqual(self.job_1.local_path, os.path.join(self.job_1.project_directory, 'calcs', 'Species',
@@ -1142,10 +1171,11 @@ class TestPbsKillLines(_EndedPbsJobTestCase):
                 self.assertTrue(any('ARC does not know this limit' in message for message in logged.output))
 
     def test_more_memory_is_judged_by_what_the_scheduler_is_asked_for(self):
-        """The cap has a smaller overhead, so a job just below it already asked for more than a capped job does."""
+        """No request is larger than a capped job's, so a job just below the cap already asks for the most there is."""
         with patch.dict(servers['server3'], {'memory': 100}):
             for memory, larger, expected in ((14, 28, True), (14, 14, False), (28, 14, False),
-                                             (50, 500, True), (94, 500, False), (500, 1000, False)):
+                                             (50, 500, True), (90, 95, True), (94, 95, False),
+                                             (94, 500, False), (500, 1000, False)):
                 with self.subTest(memory=memory, larger=larger):
                     job = self.job(job_memory_gb=memory)
                     self.assertIs(job.requests_more_memory(larger), expected)
