@@ -41,6 +41,7 @@ from arc.job.trsh import determine_ess_status
 from arc.species.vectors import calculate_dihedral_angle
 
 if TYPE_CHECKING:
+    from arc.level import Level
     from arc.species import ARCSpecies
 
 logger = get_logger()
@@ -481,36 +482,52 @@ class JobAdapter(ABC):
             return None
         return checkfile
 
-    def check_solvation_support(self) -> None:
+    @classmethod
+    def get_solvation_refusal(cls, level: Level | None) -> str | None:
         """
-        Refuse a solvation model this adapter cannot apply, before any input file is written.
+        Get the reason this adapter refuses the solvation model of a level, by the adapter's declaration.
 
         Every adapter declares ``solvation_support``, see :class:`SolvationSupport`. An adapter that
         declares nothing refuses any solvated level.
 
-        Raises:
-            InputError: If the level has a solvation model the adapter cannot apply.
+        Args:
+            level (Level): The level of theory.
+
+        Returns:
+            str | None: The error message, or ``None`` if the adapter does not refuse the level.
         """
-        method = getattr(getattr(self, 'level', None), 'solvation_method', None)
+        method = getattr(level, 'solvation_method', None)
         if method is None:
-            return
-        support = self.solvation_support
-        if support in (SolvationSupport.pass_through, SolvationSupport.exempt):
-            return
-        if support == SolvationSupport.models and method.lower() in self.solvation_models:
-            return
-        adapter_name = type(self).__name__
-        if support == SolvationSupport.warn:
-            logger.warning(f'The {adapter_name} job adapter cannot apply the solvation method "{method}" '
-                           f'(solvent "{self.level.solvent}"); this TS guess is computed in the gas phase.')
-            return
-        supported = ', '.join(self.solvation_models) if support == SolvationSupport.models else ''
+            return None
+        support = cls.solvation_support
+        if support in (SolvationSupport.pass_through, SolvationSupport.exempt, SolvationSupport.warn):
+            return None
+        if support == SolvationSupport.models and method.lower() in cls.solvation_models:
+            return None
+        supported = ', '.join(cls.solvation_models) if support == SolvationSupport.models else ''
         reason = f'it supports only: {supported}' if supported \
             else 'it supports no solvation model' if support == SolvationSupport.models \
             else 'it declares no solvation support'
-        raise InputError(f'The {adapter_name} job adapter cannot apply the solvation method "{method}" '
-                         f'(solvent "{self.level.solvent}"): {reason}. Choose a supported solvation method, '
-                         f'or a level for an adapter that supports "{method}".')
+        return f'The {cls.__name__} job adapter cannot apply the solvation method "{method}" ' \
+               f'(solvent "{level.solvent}"): {reason}. Choose a supported solvation method, ' \
+               f'or a level for an adapter that supports "{method}".'
+
+    def check_solvation_support(self) -> None:
+        """
+        Refuse a solvation model this adapter cannot apply, before any input file is written,
+        see :meth:`get_solvation_refusal`.
+
+        Raises:
+            InputError: If the level has a solvation model the adapter cannot apply.
+        """
+        level = getattr(self, 'level', None)
+        refusal = self.get_solvation_refusal(level)
+        if refusal is not None:
+            raise InputError(refusal)
+        method = getattr(level, 'solvation_method', None)
+        if method is not None and self.solvation_support == SolvationSupport.warn:
+            logger.warning(f'The {type(self).__name__} job adapter cannot apply the solvation method "{method}" '
+                           f'(solvent "{level.solvent}"); this TS guess is computed in the gas phase.')
 
     def set_file_paths(self) -> None:
         """
