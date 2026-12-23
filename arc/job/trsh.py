@@ -945,7 +945,13 @@ def trsh_ess_job(label: str,
                        f'methods which attempt to increase the job memory. This value should be specified in the '
                        f'servers dictionary in settings.py')
 
-    if 'DiskSpace' in job_status['keywords']:
+    if is_scheduler_kill(job_status, 'Unknown'):
+        message = f'Could not troubleshoot {job_type} for {label}! The scheduler killed the job again at a limit ' \
+                  f'that ARC does not know. Not sending it again. Got: {job_status["line"]}'
+        output_errors.append(f'Error: {message}; ')
+        logger.error(message)
+        couldnt_trsh = True
+    elif 'DiskSpace' in job_status['keywords']:
         output_errors.append(f'Error: Could not troubleshoot {job_type} for {label}! '
                              f'The job ran out of disc space on {server}; ')
         logger.error(f'Could not troubleshoot {job_type} for {label}! The job ran out of disc space on {server}')

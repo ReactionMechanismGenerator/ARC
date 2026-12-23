@@ -2134,7 +2134,7 @@ class Scheduler(object):
         if not os.path.isfile(job.local_path_to_output_file) and not job.execution_type == 'incore':
             job.rename_output_file()
         if not os.path.isfile(job.local_path_to_output_file) and not job.execution_type == 'incore':
-            if is_scheduler_kill(job.job_status[1], 'Memory'):
+            if any(is_scheduler_kill(job.job_status[1], keyword) for keyword in ['Memory', 'Unknown']):
                 self.troubleshoot_killed_job_without_output(label=label, job=job, job_name=job_name)
                 return False
             if 'restart_due_to_file_not_found' in job.ess_trsh_methods:
@@ -7342,7 +7342,16 @@ class Scheduler(object):
         else:
             xyz = self.species_dict[label].final_xyz or self.species_dict[label].initial_xyz
 
-        if 'Unknown' in job.job_status[1]['keywords'] and 'change_node' not in job.ess_trsh_methods:
+        unknown_limit = is_scheduler_kill(job.job_status[1], 'Unknown')
+        if unknown_limit and 'unknown_limit_resend' not in job.ess_trsh_methods:
+            job.ess_trsh_methods.append('unknown_limit_resend')
+            job.times_rerun = 0  # parse_conformer() troubleshoots only a job that was not rerun.
+            logger.warning(f'The scheduler killed job {job.job_name} of {label} at a limit that ARC does not know. '
+                           f'Sending it again once. Got: {job.job_status[1]["line"]}')
+            self._run_a_job(job=job, label=label)
+            return None
+        if 'Unknown' in job.job_status[1]['keywords'] and 'change_node' not in job.ess_trsh_methods \
+                and not unknown_limit:
             job.ess_trsh_methods.append('change_node')
             job.troubleshoot_server()
             if job.job_status[0] == SUBMISSION_UNKNOWN:

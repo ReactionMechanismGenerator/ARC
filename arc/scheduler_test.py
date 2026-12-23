@@ -14195,6 +14195,7 @@ class TestJobKilledAtALimit(unittest.TestCase):
     LEVELS = {'gaussian': 'wb97xd/def2tzvp', 'orca': 'dlpno-ccsd(t)/def2-tzvp', 'molpro': 'ccsd(t)/cc-pvtz',
               'qchem': 'wb97x-v/def2-tzvp'}
     MEMORY_LINE = '=>> PBS: job killed: mem 36045000kb exceeded limit 34406400kb'
+    UNKNOWN_LINE = '=>> PBS: job killed: ncpus 37.94 exceeded limit 36 (sum)'
     NODE_MEMORY = 64
 
     def setUp(self):
@@ -14322,6 +14323,59 @@ class TestJobKilledAtALimit(unittest.TestCase):
         self.assertEqual(len(self.submitted), 2)
         self.assertEqual(sched.running_jobs[self.LABEL], ['conf_opt_0'])
         self.assertGreater(sched.job_dict[self.LABEL]['conf_opt'][0].job_memory_gb, 10)
+
+    def test_a_job_killed_at_an_unknown_limit_is_sent_again_once_then_fails(self):
+        for adapter in self.LEVELS:
+            for outputs in (('cut short\n', 'cut short\n'), (None, None), (None, 'cut short\n'), ('cut short\n', None)):
+                with self.subTest(adapter=adapter, outputs=outputs):
+                    self.submitted.clear()
+                    sched = self.scheduler()
+                    self.run_sp(sched, adapter=adapter)
+                    self.end_until_none_is_left(sched, outputs)
+
+    def end_until_none_is_left(self, sched, outputs):
+        """End each job as killed at an unknown limit, and check that the first is sent again and the second fails."""
+        with self.assertLogs('arc', level='INFO') as logged:
+            for i in range(10):
+                if not sched.running_jobs[self.LABEL]:
+                    break
+                job = sched.job_dict[self.LABEL]['sp'][sched.running_jobs[self.LABEL][0]]
+                self.end(sched, job, self.UNKNOWN_LINE, output=outputs[i] if i < len(outputs) else 'cut short\n')
+        self.assertEqual(len(self.submitted), 2)
+        self.assertEqual(len(set(self.submitted)), 1)
+        self.assertEqual(sum('Sending it again once' in message and self.UNKNOWN_LINE.lower() in message
+                             for message in logged.output), 1, logged.output)
+        self.assert_failed(sched, logged, self.UNKNOWN_LINE)
+
+    def test_the_bound_of_an_unknown_limit_holds_over_a_restart(self):
+        """The job that was sent again is read from the restart file, and is not sent a third time."""
+        sched = self.scheduler()
+        self.end(sched, self.run_sp(sched), self.UNKNOWN_LINE)
+        self.assertEqual(len(self.submitted), 2)
+        sched = self.scheduler(restart_dict=read_yaml_file(os.path.join(self.project_directory, 'restart.yml')))
+        self.assertEqual(len(sched.running_jobs[self.LABEL]), 1)
+        with self.assertLogs('arc', level='INFO') as logged:
+            self.end(sched, self.latest(sched), self.UNKNOWN_LINE)
+        self.assertEqual(len(self.submitted), 2)
+        self.assert_failed(sched, logged, self.UNKNOWN_LINE)
+
+    def test_a_conformer_killed_at_an_unknown_limit_records_the_kill(self):
+        """parse_conformer() troubleshoots a job once, which must not hide the second kill."""
+        sched = self.scheduler()
+        xyz = sched.species_dict[self.LABEL].get_xyz()
+        sched.species_dict[self.LABEL].conformers = [xyz]
+        sched.run_job(label=self.LABEL, xyz=xyz, job_type='conf_opt', conformer=0, job_adapter='gaussian',
+                      level_of_theory=Level(repr=self.LEVELS['gaussian']))
+        with self.assertLogs('arc', level='INFO') as logged:
+            for _ in range(2):
+                job = sched.job_dict[self.LABEL]['conf_opt'][0]
+                for name, content in (('err.txt', self.UNKNOWN_LINE), ('input.log', 'cut short\n')):
+                    with open(os.path.join(job.local_path, name), 'w') as f:
+                        f.write(content)
+                self.assertTrue(sched.end_job(job=job, label=self.LABEL, job_name='conf_opt_0'))
+                sched.parse_conformer(job=job, label=self.LABEL, i=0)
+        self.assertEqual(len(self.submitted), 2)
+        self.assert_failed(sched, logged, self.UNKNOWN_LINE)
 
     def test_a_killed_ts_search_or_irc_job_without_an_output_is_not_sent_again(self):
         """These jobs have no troubleshooting that could give them more memory."""
