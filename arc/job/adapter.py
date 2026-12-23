@@ -14,6 +14,7 @@ import datetime
 import itertools
 import math
 import os
+import re
 import shutil
 import time
 from abc import ABC, abstractmethod
@@ -35,7 +36,7 @@ from arc.job.local import (change_mode,
                            rename_output,
                            submit_job,
                            )
-from arc.job.lost_submission import SUBMISSION_UNKNOWN
+from arc.job.lost_submission import DIALECTS, SUBMISSION_UNKNOWN
 from arc.job.trsh import trsh_job_on_server, trsh_job_queue
 from arc.job.ssh import SSHClient, queue_query_connection
 from arc.job.ssh_pool import borrow_ssh_client, get_default_pool
@@ -254,6 +255,12 @@ class JobAdapter(ABC):
         leverage available short of full remote-pipe support.
         """
         execution_type = JobExecutionTypeEnum(self.execution_type)
+        # These adapters' queue methods run locally instead of submitting to a queue.
+        if execution_type == JobExecutionTypeEnum.queue and self.job_adapter not in (
+                'autotst', 'heuristics', 'kinbot', 'linear', 'openbabel', 'pyscf', 'torchani'):
+            checkpoint = getattr(self, '_before_queue_submit', None)
+            if checkpoint is not None:
+                checkpoint()
         use_shared_ssh = (
             execution_type == JobExecutionTypeEnum.queue
             and self.server is not None
@@ -273,6 +280,8 @@ class JobAdapter(ABC):
                     self._shared_ssh = None
         else:
             self._dispatch_execution(execution_type)
+        if self.job_status[0] != SUBMISSION_UNKNOWN:
+            self._submission_ignored_job_ids = ()
         if not self.restarted:
             self.write_initiated_job_to_csv_file()
 
@@ -330,7 +339,8 @@ class JobAdapter(ABC):
         """
         self._log_job_execution()
         # A job that is submitted again has the ID of its deleted copy, which the queue may still list.
-        earlier = {'ignored_job_ids': (str(self.job_id),)} if self.job_id else dict()
+        ignored_ids = tuple(getattr(self, '_submission_ignored_job_ids', ())) + ((str(self.job_id),) if self.job_id else ())
+        earlier = {'ignored_job_ids': ignored_ids} if ignored_ids else dict()
         # Submit to queue, differentiate between local (same machine using its queue) and remote servers.
         if self.server != 'local':
             if ssh is not None:
@@ -349,12 +359,23 @@ class JobAdapter(ABC):
         Sets the job's status to ``'running'`` with its job ID if it is in the queue, to ``'initializing'`` if it is
         not, so that it may be submitted again, and leaves it as ``SUBMISSION_UNKNOWN`` if there is still no answer.
         """
+        cluster_soft = servers[self.server]['cluster_soft']
+        try:
+            with open(os.path.join(self.local_path, submit_filenames[cluster_soft])) as script:
+                names = set(re.findall(DIALECTS[cluster_soft.lower()].directive, script.read(), re.MULTILINE))
+            expected_name = names.pop().strip('"\'') if len(names) == 1 else None
+            if expected_name and self.job_server_name not in expected_name:
+                raise OSError('the local script does not contain the saved queue name')
+        except OSError as e:
+            expected_name = self.job_server_name
+            logger.warning(f'Using saved queue name {expected_name} for {self.job_name}: {e}')
+        earlier = {'ignored_job_ids': tuple(getattr(self, '_submission_ignored_job_ids', ()))}
         try:
             if self.server != 'local':
                 with queue_query_connection(self.server), self._open_or_borrow_ssh() as ssh:
-                    recovered = ssh.recover_submission(remote_path=self.remote_path)
+                    recovered = ssh.recover_submission(remote_path=self.remote_path, expected_name=expected_name, **earlier)
             else:
-                recovered = recover_submission(path=self.local_path)
+                recovered = recover_submission(path=self.local_path, expected_name=expected_name, **earlier)
         except QueueQueryError as e:
             logger.warning(f'Could not look for job {self.job_name} on {self.server}. Got: {e}')
             recovered = SUBMISSION_UNKNOWN, None
@@ -870,6 +891,8 @@ class JobAdapter(ABC):
         job_dict['job_num'] = self.job_num
         job_dict['job_server_name'] = self.job_server_name
         job_dict['job_status'] = self.job_status
+        if getattr(self, '_submission_ignored_job_ids', ()):
+            job_dict['submission_ignored_job_ids'] = list(self._submission_ignored_job_ids)
         job_dict['level'] = self.level.as_dict() if self.level is not None else None
         job_dict['max_job_time'] = self.max_job_time
         if self.queue is not None:

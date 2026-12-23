@@ -371,6 +371,16 @@ class TestLostSubmission(unittest.TestCase):
         with patch.object(local, 'execute_command', return_value=([], ['Permission denied'], 2)):
             self.assertEqual(self.recover_after_restart(scheduler, 'a12'), (SUBMISSION_UNKNOWN, None))
 
+    def test_restart_silent_transport_is_not_an_empty_queue(self):
+        scheduler = self.scheduler('Slurm')
+        execute = local.execute_command
+
+        def no_answer(command, **kwargs):
+            return (None, None, None) if command == scheduler.status_command else execute(command, **kwargs)
+
+        with patch.object(local, 'execute_command', side_effect=no_answer):
+            self.assertEqual(self.recover_after_restart(scheduler, 'a12'), (SUBMISSION_UNKNOWN, None))
+
     def test_a_listing_without_names_is_looked_through_by_folder_and_full_name(self):
         """An older number in the same folder is told apart by the full name the scheduler gives."""
         for cluster_soft in ('Slurm', 'PBS', 'OGE'):

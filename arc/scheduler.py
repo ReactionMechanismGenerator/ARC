@@ -1895,6 +1895,7 @@ class Scheduler(object):
                           )
         label = label or reactions[0].ts_species.label
         label = species[0].multi_species if run_multi_species else label
+        job._before_queue_submit = lambda: self.save_before_queue_submission(label, job)
         if label not in self.job_dict.keys():
             self.job_dict[label] = dict()
         if conformer is None and tsg is None:
@@ -1937,7 +1938,25 @@ class Scheduler(object):
         if not self.execute_job(label=label, job=job):
             return
         self.warn_on_collapsible_unrestricted_reference(label=label, job=job)
-        self.save_restart_dict()
+        self.save_restart_dict(force=getattr(job, '_queue_submission_checkpointed', False))
+
+    def save_before_queue_submission(self, label: str, job: JobAdapter) -> None:
+        """Save an uncertain submission before upload, restoring live state even if saving fails."""
+        status, job_id = job.job_status, job.job_id
+        if job_id:
+            job._submission_ignored_job_ids = tuple(getattr(job, '_submission_ignored_job_ids', ())) + (str(job_id),)
+        tracked = self.running_jobs.setdefault(label, [])
+        added = job.job_name not in self.unfinished_job_names(label)
+        if added:
+            tracked.append(job.job_name)
+        job.job_status, job.job_id = [SUBMISSION_UNKNOWN, status[1]], None
+        try:
+            self.save_restart_dict(force=True)
+            job._queue_submission_checkpointed = True
+        finally:
+            job.job_status, job.job_id = status, job_id
+            if added:
+                tracked.remove(job.job_name)
 
     def execute_job(self, label: str, job: JobAdapter) -> bool:
         """
@@ -7655,7 +7674,10 @@ class Scheduler(object):
                     if 'reaction_indices' in job_description:
                         del job_description['reaction_indices']
                     restricted_used = job_description.pop('restricted_used', None)
+                    ignored_ids = job_description.pop('submission_ignored_job_ids', ())
                     job = job_factory(**job_description)
+                    job._submission_ignored_job_ids = tuple(ignored_ids)
+                    job._before_queue_submit = lambda job=job, label=spc_label: self.save_before_queue_submission(label, job)
                     if isinstance(restricted_used, (bool, list)):
                         job.restricted_used = restricted_used
                     unsubmitted = job.execution_type != 'incore' and job.job_id is None \
@@ -7708,14 +7730,15 @@ class Scheduler(object):
                 content += '\n\n'
                 logger.info(content)
 
-    def save_restart_dict(self):
+    def save_restart_dict(self, force: bool = False):
         """
         Update the restart_dict and save the restart.yml file.
 
         A TS whose label is in ``tsg_spawn_in_progress`` is saved with ``tsg_spawned`` unset, so a restart
         launches the TS-search adapters that had not been launched, see :meth:`spawn_ts_jobs`.
+        ``force`` allows queue submissions during initialization to save before and after execution.
         """
-        if self.save_restart and self.restart_dict is not None:
+        if (self.save_restart or force) and self.restart_dict is not None:
             logger.debug('Creating a restart file...')
             self.restart_dict['output'] = self.output
             self.restart_dict['output_multi_spc'] = self.output_multi_spc

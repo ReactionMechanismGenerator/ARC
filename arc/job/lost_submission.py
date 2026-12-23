@@ -87,6 +87,7 @@ class SubmissionLookup(object):
         path (str): The folder on the server the job was submitted from.
         submit_filename (str): The name of the submit script in that folder.
         ignored_job_ids (tuple[str, ...], optional): The IDs of earlier jobs with the same name and folder.
+        expected_name (str | None, optional): Restart name from ARC; None means unnamed, '' uses the server script.
     """
 
     def __init__(self,
@@ -97,6 +98,7 @@ class SubmissionLookup(object):
                  path: str,
                  submit_filename: str,
                  ignored_job_ids: tuple[str, ...] = (),
+                 expected_name: str | None = '',
                  ):
         self.run = run
         self.server = server
@@ -106,6 +108,7 @@ class SubmissionLookup(object):
         self.submit_filename = submit_filename
         self.ignored_job_ids = {re.match(r'\d*(?:\[\])?', str(job_id)).group() for job_id in ignored_job_ids}
         self.job_name = None
+        self.expected_name = expected_name
 
     def recover(self) -> tuple[str, str | None] | None:
         """
@@ -117,7 +120,14 @@ class SubmissionLookup(object):
                                            must not be submitted again, and ``None`` if it was not found twice.
         """
         try:
-            folders = self.read_submission()
+            try:
+                folders = self.read_submission()
+            except QueueQueryError:
+                _, errors, status = self.run(f'LC_ALL=C ls -d -- {shlex.quote(self.path)}')
+                if status == 2 and errors and all(line.rstrip().endswith(': No such file or directory')
+                                                  for line in errors):
+                    return None
+                raise
             job_id = self.find_job(folders)
             if job_id is None:
                 time.sleep(configured_lost_submission_wait())
@@ -153,6 +163,8 @@ class SubmissionLookup(object):
         names = {match.group(1).strip('"\'') for match in (re.search(self.dialect().directive, line)
                                                            for line in script) if match}
         self.job_name = names.pop() if len(names) == 1 else None
+        if self.expected_name != '':
+            self.job_name = self.expected_name
         return folders
 
     def find_job(self, folders: set[str]) -> str | None:
@@ -161,6 +173,7 @@ class SubmissionLookup(object):
 
         Only the jobs shown under the job's name are asked for their folder. If the submit script does not set the
         name, or the status command does not show names, each of the user's jobs is asked.
+        A restart asks every job for its full name and folder, so a missing name cannot hide an ambiguous match.
 
         Args:
             folders (set[str]): The accepted spellings of the job's folder.
@@ -173,7 +186,7 @@ class SubmissionLookup(object):
             str | None: The job ID, or ``None`` if the job is not in the queue.
         """
         rows, names_shown = self.list_queue()
-        by_name = self.job_name is not None and names_shown
+        by_name = self.expected_name == '' and self.job_name is not None and names_shown
         candidates = [job_id for job_id, fields in rows.items() if job_id not in self.ignored_job_ids
                       and (not by_name or any(is_shown_name(field, self.job_name) for field in fields))]
         matches = list()
@@ -184,6 +197,8 @@ class SubmissionLookup(object):
                 if not by_name and job_id not in self.list_queue()[0]:
                     continue
                 raise
+            if folder in folders and self.expected_name != '' and None in (name, self.job_name):
+                raise self.no_answer(f'cannot compare the expected and queued names for job {job_id}')
             if folder in folders and (None in (name, self.job_name) or name == self.job_name):
                 matches.append(job_id)
         if len(matches) > 1:
@@ -236,6 +251,7 @@ class SubmissionLookup(object):
         text = '\n'.join(self.query(command)).replace('\n\t', '')  # qstat -f continues a broken line after a tab.
         folders = {folder.replace('\\,', ',').strip() for folder in re.findall(dialect.folder, text, re.MULTILINE)}
         names = {name.strip() for name in re.findall(dialect.name, text, re.MULTILINE)} if dialect.name else set()
+        names.discard('undefined')
         if len(folders) != 1:
             raise self.no_answer(f'the scheduler gave no single folder for job {job_id}')
         return folders.pop(), names.pop() if len(names) == 1 else None
@@ -253,7 +269,12 @@ class SubmissionLookup(object):
         Returns:
             list[str]: The lines it printed.
         """
-        return [line.rstrip('\r\n') for line in run_queue_query(lambda: self.run(command), server=self.server)]
+        def run():
+            answer = self.run(command)
+            if self.expected_name != '' and answer[2] is None:
+                raise self.no_answer('the command returned no exit status')
+            return answer
+        return [line.rstrip('\r\n') for line in run_queue_query(run, server=self.server)]
 
     def dialect(self) -> Dialect:
         """
@@ -267,6 +288,9 @@ class SubmissionLookup(object):
         """
         if self.cluster_soft not in DIALECTS:
             raise self.no_answer(f'ARC cannot look for a job on {self.cluster_soft}')
+        if self.cluster_soft == 'htcondor' and self.expected_name != '':
+            return DIALECTS['htcondor']._replace(details='condor_q {job_id} -af Iwd JobName',
+                                                folder=r'^(.+) \S+$', name=r' (\S+)$')
         return DIALECTS[self.cluster_soft]
 
     def no_answer(self, reason: str) -> QueueQueryError:

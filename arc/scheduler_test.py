@@ -12029,7 +12029,7 @@ class _FakeCluster(object):
 
     def answer(self, command, folder):
         """Answer one shell command as the cluster does."""
-        if command.startswith('cd -- '):
+        if command.startswith(('cd -- ', 'LC_ALL=C ls -d -- ')):
             return REAL_EXECUTE_COMMAND(command, return_exit_status=True)
         if 'sbatch' in command:
             return self.submit(folder=re.search(r'cd "(.+)";', command).group(1), script='submit.sl')
@@ -12159,7 +12159,7 @@ class _FakeClusterTestCase(unittest.TestCase):
         if os.path.isfile(job.local_path_to_output_file):
             job.job_status[1].update(status='done', keywords=list(), error='', line='')
 
-    def scheduler(self, server='local', restart_dict=None, rxn_list=None) -> Scheduler:
+    def scheduler(self, server='local', restart_dict=None, rxn_list=None, testing=True) -> Scheduler:
         """A Scheduler with the science of its main loop replaced, so that only its bookkeeping of jobs is left."""
         species = [ARCSpecies(label=self.LABEL, smiles='CN', xyz=TestQueueOutageBound.XYZ)]
         for rxn in rxn_list or []:
@@ -12175,7 +12175,7 @@ class _FakeClusterTestCase(unittest.TestCase):
                           sp_level=Level(repr=default_levels_of_theory['sp']),
                           scan_level=Level(repr=default_levels_of_theory['scan']),
                           ts_guess_level=Level(repr=default_levels_of_theory['ts_guesses']),
-                          project_directory=self.project_directory, testing=True,
+                          project_directory=self.project_directory, testing=testing,
                           job_types=dict(self.JOB_TYPES), dont_gen_confs=[self.LABEL],
                           restart_dict=restart_dict if restart_dict is not None else dict(),
                           orbitals_level=default_levels_of_theory['orbitals'], adaptive_levels=None)
@@ -12260,7 +12260,9 @@ class TestLostSubmissionInTheMainLoop(_FakeClusterTestCase):
                 if spc.label not in sched.species_dict:
                     sched.species_list.append(spc)
                     sched.species_dict[spc.label] = spc
+                    sched.unique_species_labels.append(spc.label)
                     sched.initialize_output_dict(spc.label)
+                    sched.output[spc.label]['convergence'] = True  # Chemistry is outside this queue fixture.
                     sched.running_jobs[spc.label] = []
                     sched.job_dict[spc.label] = {}
             kwargs['reactions'] = [rxn]
@@ -12603,6 +12605,29 @@ class TestSaveBeforeSubmit(_FakeClusterTestCase):
         self.assertEqual(len(jobs), 1)
         return jobs[0]
 
+    def test_constructor_submission_is_saved_before_the_main_loop_starts(self):
+        submit = self.cluster.submit
+
+        def killed_submit(*args, **kwargs):
+            submit(*args, **kwargs)
+            raise _KilledDuringSubmission
+
+        with patch.object(self.cluster, 'submit', side_effect=killed_submit), \
+                self.assertRaises(_KilledDuringSubmission):
+            self.scheduler(testing=False)
+        restart = read_yaml_file(os.path.join(self.project_directory, 'restart.yml'))
+        saved = restart['running_jobs'][self.LABEL][0]
+        self.assertEqual((saved['job_status'][0], saved['job_id']), (self.UNKNOWN, None))
+        restarted = self.scheduler(restart_dict=restart)
+        restarted.submit_unsubmitted_jobs()
+        self.assertEqual(len(self.cluster.submitted), 1)
+
+    def test_constructor_normal_submission_saves_the_known_id(self):
+        with patch.object(Scheduler, 'schedule_jobs'):
+            sched = self.scheduler(testing=False)
+        saved = self.saved_job(sched)
+        self.assertEqual((saved['job_status'][0], saved['job_id']), ('running', '101'))
+
     def kill(self, server, kind, when):
         self.new_cluster()
         sched = self.scheduler(server)
@@ -12688,8 +12713,8 @@ class TestSaveBeforeSubmit(_FakeClusterTestCase):
                 snapshots = []
                 save = sched.save_restart_dict
 
-                def record():
-                    save()
+                def record(**kwargs):
+                    save(**kwargs)
                     snapshots.append(read_yaml_file(sched.restart_path))
 
                 with patch.object(sched, 'save_restart_dict', side_effect=record):
@@ -12799,7 +12824,6 @@ class TestSaveBeforeSubmit(_FakeClusterTestCase):
                 restarted = self.restart(sched, job)
                 restored = restarted.job_dict[self.LABEL]['conf_opt'][0]
                 restarted.running_jobs[self.LABEL].clear()  # end_job removes it before troubleshooting.
-                self.cluster.jobs.clear()
                 submit = self.cluster.submit
 
                 def killed_submit(*args, **kwargs):
@@ -12815,6 +12839,23 @@ class TestSaveBeforeSubmit(_FakeClusterTestCase):
                 second = self.restart(restarted, restored)
                 second.submit_unsubmitted_jobs()
                 self.assertEqual(second.job_dict[self.LABEL]['conf_opt'][0].job_id, '102')
+                self.assertEqual(len(self.cluster.submitted), 2)
+
+    def test_retry_killed_before_acceptance_does_not_adopt_its_deleted_copy(self):
+        for server in ('local', 'server2'):
+            with self.subTest(server=server):
+                self.new_cluster()
+                sched = self.scheduler(server)
+                job = self.run_kind(sched, 'conf_opt')
+                # Deletion has been requested, but the scheduler still lists the old copy.
+                with patch('arc.job.adapter.trsh_job_on_server', return_value=(None, True)), \
+                        patch.object(self.cluster, 'submit', side_effect=_KilledDuringSubmission), \
+                        self.assertRaises(_KilledDuringSubmission):
+                    job.troubleshoot_server()
+                self.assertEqual(self.saved_job(sched)['submission_ignored_job_ids'], ['101'])
+                restarted = self.restart(sched, job)
+                restarted.submit_unsubmitted_jobs()
+                self.assertEqual(restarted.job_dict[self.LABEL]['conf_opt'][0].job_id, '102')
                 self.assertEqual(len(self.cluster.submitted), 2)
 
 
@@ -13976,7 +14017,7 @@ class TestChangeConformerReopt(unittest.TestCase):
         """The restart file the re-opt saves holds the pending record."""
         sched = self.make_sched('cc_ckpt')
         saved = list()
-        sched.save_restart_dict = lambda: saved.append(
+        sched.save_restart_dict = lambda **kwargs: saved.append(
             [dict(method) for method in sched.species_dict['cc_ckpt'].rotors_dict[0]['trsh_methods']])
         self.change_conformer(sched, 'cc_ckpt', self.new_xyz(sched, 'cc_ckpt'))
         self.assertTrue(saved)
