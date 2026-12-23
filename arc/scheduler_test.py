@@ -1719,6 +1719,127 @@ H       1.27889520   -0.81548721   -0.12940984"""
         sched.species_dict[label].conformer_energies = [None, None]
         self.assertEqual(sched.get_exhausted_conformers_restart(label), 'refuse')
 
+    def _exhausted_species_restart(self, geometry, energies, note=CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED, **overrides):
+        """
+        Restart, from a real restart file, an exhausted species with two different non-isomorphic conformers and no
+        running jobs. Conformer single points are on, at their own level, and not marked as done, unless overridden.
+
+        Args:
+            geometry (str): 'none' for a species with no geometry, or 'initial_xyz' or 'final_xyz' for one that holds
+                            a stale geometry, which differs from both conformers, in that attribute.
+            energies (list): The stored conformer energies.
+            note (str, optional): The species' output 'conformers' entry.
+            **overrides: Scheduler kwargs that replace the shared ones.
+
+        Returns:
+            Scheduler: The restarted scheduler, with ``schedule_jobs`` not yet called.
+        """
+        label = 'methylamine'
+        shifted_xyz = str_to_xyz(self._METHYLAMINE_NON_ISOMORPHIC_XYZ.replace('3.82084044', '3.83084044'))
+        spc = ARCSpecies(label=label, smiles='CN')
+        spc.conformers = [str_to_xyz(self._METHYLAMINE_NON_ISOMORPHIC_XYZ), shifted_xyz]
+        spc.conformers_before_opt = [str_to_xyz(self._METHYLAMINE_XYZ)] * 2
+        spc.conformer_energies = list(energies)
+        self.assertNotEqual(spc.conformers[0], spc.conformers[1])
+        if geometry != 'none':
+            setattr(spc, geometry, str_to_xyz(self._METHYLAMINE_XYZ))
+        overrides = dict(conformer_sp_level=Level(repr='ccsd(t)/cc-pvtz'),
+                         job_types=dict(self.job_types1, conf_sp=True)) | overrides
+        with patch.object(Scheduler, 'run_job'):
+            sched = Scheduler(testing=True, restart_dict=dict(), **self._conformer_test_kwargs([spc], **overrides))
+        sched.output[label]['conformers'] += note
+        self.assertFalse(sched.output[label]['job_types']['conf_sp'])
+        sched.save_restart_dict()
+        return self._conformer_trsh_restart(sched, **overrides)
+
+    def _run_exhausted_species_restart(self, sched):
+        """
+        Run ``schedule_jobs`` to its end with only the job submission and the conformer generation replaced.
+
+        Args:
+            sched (Scheduler): The restarted scheduler.
+
+        Returns:
+            list: The submitted jobs as (job type, xyz), and 'conformer generation' if conformers were generated.
+        """
+        started = list()
+        with patch.object(Scheduler, 'run_job',
+                          side_effect=lambda **kwargs: started.append((kwargs['job_type'], kwargs.get('xyz')))), \
+                patch.object(ARCSpecies, 'generate_conformers',
+                             side_effect=lambda **kwargs: started.append('conformer generation')), \
+                patch.object(Scheduler, 'get_server_job_ids'):
+            sched.schedule_jobs()
+        return started
+
+    def test_restart_of_an_exhausted_species_with_unfinished_conf_sp_keeps_its_energies(self):
+        """
+        With conformer single points on and not marked as done, a restart of an exhausted species keeps the stored
+        conformer energies. With allow_nonisomorphic_2d it starts exactly one job, an opt from the most stable
+        conformer. Without it, it starts no job and records the refusal once in the species' output warnings.
+        A converged species records no refusal.
+        """
+        label = 'methylamine'
+        noted = 'Troubleshooting conformer isomorphism at wb97xd/def2TZVP; ' + CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED
+        for note in (noted, CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED):
+            for energies, most_stable in (([0.0, 5.0], 0), ([5.0, 0.0], 1)):
+                for geometry in ('none', 'initial_xyz', 'final_xyz'):
+                    for allow in (True, False):
+                        with self.subTest(note=note, energies=energies, geometry=geometry, allow=allow):
+                            sched = self._exhausted_species_restart(geometry, energies, note=note,
+                                                                    allow_nonisomorphic_2d=allow)
+                            spc = sched.species_dict[label]
+                            conformer = spc.conformers[most_stable]
+                            started = self._run_exhausted_species_restart(sched)
+                            self.assertEqual(started, [('opt', conformer)] if allow else list())
+                            self.assertEqual(spc.conformer_energies, energies)
+                            self.assertEqual(
+                                sched.output[label]['warnings'].count(REFUSED_CONFORMER_TRSH_RECOVERY_MESSAGE),
+                                0 if allow else 1)
+        with self.subTest('converged'):
+            sched = self._exhausted_species_restart('final_xyz', [0.0, 5.0], allow_nonisomorphic_2d=False)
+            sched.output[label]['convergence'] = True
+            self.assertEqual(self._run_exhausted_species_restart(sched), list())
+            self.assertNotIn(REFUSED_CONFORMER_TRSH_RECOVERY_MESSAGE, sched.output[label]['warnings'])
+
+    def test_second_restart_of_an_exhausted_species_with_allow_nonisomorphic_2d_starts_the_opt(self):
+        """
+        An exhausted species refused by a restart without allow_nonisomorphic_2d is optimized from its most stable
+        conformer by a second restart, from the restart file the first one wrote, with allow_nonisomorphic_2d.
+        """
+        label = 'methylamine'
+        note = 'Troubleshooting conformer isomorphism at wb97xd/def2TZVP; ' + CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED
+        for geometry in ('none', 'initial_xyz', 'final_xyz'):
+            with self.subTest(geometry=geometry):
+                first = self._exhausted_species_restart(geometry, [5.0, 0.0], note=note, allow_nonisomorphic_2d=False)
+                self.assertEqual(self._run_exhausted_species_restart(first), list())
+                second = self._conformer_trsh_restart(first, allow_nonisomorphic_2d=True, job_types=first.job_types,
+                                                      conformer_sp_level=first.conformer_sp_level)
+                spc = second.species_dict[label]
+                self.assertEqual(spc.conformer_energies, [5.0, 0.0])
+                conformer_1 = spc.conformers[1]
+                self.assertEqual(self._run_exhausted_species_restart(second), [('opt', conformer_1)])
+                self.assertEqual(second.output[label]['warnings'].count(REFUSED_CONFORMER_TRSH_RECOVERY_MESSAGE), 1)
+
+    def test_refused_restart_of_an_exhausted_species_generates_and_submits_no_conformers(self):
+        """
+        A refused restart of an exhausted species neither generates new conformers when no conformer has an energy,
+        nor resubmits the conformers of a species that is listed in dont_gen_confs.
+        """
+        label = 'methylamine'
+        noted = 'Troubleshooting conformer isomorphism at wb97xd/def2TZVP; ' + CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED
+        for note in (noted, CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED):
+            for geometry in ('none', 'initial_xyz', 'final_xyz'):
+                for allow in (True, False):
+                    with self.subTest(note=note, geometry=geometry, allow=allow):
+                        sched = self._exhausted_species_restart(geometry, [None, None], note=note,
+                                                                allow_nonisomorphic_2d=allow)
+                        self.assertEqual(self._run_exhausted_species_restart(sched), list())
+        with self.subTest('dont_gen_confs'):
+            sched = self._exhausted_species_restart('none', [0.0, 5.0], note=noted, allow_nonisomorphic_2d=False,
+                                                    job_types=self.job_types1, dont_gen_confs=[label])
+            self.assertEqual(self._run_exhausted_species_restart(sched), list())
+            self.assertEqual(sched.species_dict[label].conformer_energies, [0.0, 5.0])
+
     def test_restart_with_a_stale_geometry_of_an_exhausted_species_submits_no_opt(self):
         """
         Constructing the restarted Scheduler of an exhausted species that holds a stale geometry, with no geometry
