@@ -548,6 +548,51 @@ class TestPipeRunLostSubmission(unittest.TestCase):
         self.poll(200)
         self.assertEqual(self.recover.call_args.kwargs['ignored_job_ids'], ('4242[]',))
 
+    def warnings_of_a_look(self, clock, minutes_later):
+        """Poll the active pipes with the clock moved forward, and return the warnings this logs."""
+        clock.return_value += minutes_later * 60
+        looks = self.recover.call_count
+        with self.assertLogs('arc', level='DEBUG') as logged:
+            self.coordinator.poll_pipes()
+        self.assertEqual(self.recover.call_count, looks + 1)
+        return [record.getMessage() for record in logged.records if record.levelno >= logging.WARNING]
+
+    def assert_one_warning(self, warnings, duration):
+        self.assertEqual(len(warnings), 1, warnings)
+        self.assertIn('pipe_lost ', warnings[0])
+        self.assertIn(f' for {duration}.', warnings[0])
+
+    def test_each_look_reports_the_array_and_how_long_the_queue_is_silent(self):
+        with mock.patch('time.time', return_value=self.pipe.submitted_at) as clock:
+            self.assert_one_warning(self.warnings_of_a_look(clock, 3), '3 min')
+            self.assert_one_warning(self.warnings_of_a_look(clock, 62), '1 h 5 min')
+            self.recover.return_value = ('running', '4242[]')
+            self.assert_one_warning(self.warnings_of_a_look(clock, 3), '1 h 8 min')
+            self.recover.return_value = self.UNKNOWN
+            self.coordinator._submit(self.pipe)
+            self.assert_one_warning(self.warnings_of_a_look(clock, 4), '4 min')
+
+    def test_the_silence_is_counted_across_a_restart(self):
+        """A run.json that does not hold the time of the first loss is counted from its last submission or look."""
+        run_path = os.path.join(self.pipe.pipe_root, 'run.json')
+        with mock.patch('time.time', return_value=self.pipe.submitted_at) as clock:
+            self.warnings_of_a_look(clock, 10)
+            self.coordinator.active_pipes[self.pipe.pipe_root] = PipeRun.from_dir(self.pipe.pipe_root)
+            self.assert_one_warning(self.warnings_of_a_look(clock, 5), '15 min')
+            with open(run_path) as f:
+                data = json.load(f)
+            data.pop('unconfirmed_since')
+            with open(run_path, 'w') as f:
+                json.dump(data, f)
+            self.coordinator.active_pipes[self.pipe.pipe_root] = PipeRun.from_dir(self.pipe.pipe_root)
+            self.assert_one_warning(self.warnings_of_a_look(clock, 3), '3 min')
+
+    def test_a_look_for_the_workers_of_retried_tasks_reports_the_silence(self):
+        for i in range(3):
+            update_task_state(self.pipe.pipe_root, f't_{i}', attempt_index=1)
+        with mock.patch('time.time', return_value=self.pipe.submitted_at) as clock:
+            self.assert_one_warning(self.warnings_of_a_look(clock, 60), '60 min')
+
 
 class TestPipeRunReconcile(unittest.TestCase):
 
