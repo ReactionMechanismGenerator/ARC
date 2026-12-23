@@ -1417,6 +1417,9 @@ class Scheduler(object):
         would reach ``spawn_post_stability_jobs`` for it and the species would hold that work for
         the rest of the run. A verdict recorded before the interruption still decides what the
         release does, and one that never arrived releases the held jobs unchanged.
+
+        A species whose conformer isomorphism troubleshooting is exhausted restarts, if it does, from its most
+        stable conformer: a geometry left from the exhausted run is dropped.
         """
         self.release_held_stability_work()
         self.submit_unsubmitted_jobs()
@@ -1428,7 +1431,6 @@ class Scheduler(object):
             if exhausted_restart == 'refuse':
                 continue
             if exhausted_restart == 'conformer':
-                # A geometry left from the exhausted run is not where the restart starts.
                 species.initial_xyz = species.final_xyz = None
             if species.initial_xyz is None and species.final_xyz is None and species.conformers \
                     and any([e is not None for e in species.conformer_energies]) \

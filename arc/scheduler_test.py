@@ -1626,8 +1626,9 @@ H       1.27889520   -0.81548721   -0.12940984"""
         Restart an exhausted species and run ``schedule_jobs`` to its end, with job spawning mocked.
 
         Args:
-            geometry (str): 'none' for a species with no geometry, 'stale' for one holding a stale initial_xyz.
-                            Every conformer is the non-isomorphic geometry; the stale initial_xyz differs from it.
+            geometry (str): 'none' for a species with no geometry, or 'initial_xyz' or 'final_xyz' for one that holds
+                            a stale geometry in that attribute. Every conformer is the non-isomorphic geometry; the
+                            stale geometry differs from it.
             allow_nonisomorphic_2d (bool): The Scheduler's ``allow_nonisomorphic_2d`` argument.
             composite (str, optional): The composite method.
 
@@ -1659,7 +1660,7 @@ H       1.27889520   -0.81548721   -0.12940984"""
                 sched.composite_method = composite
             else:
                 kwargs, restart_dict = self._exhausted_restart_with_stale_geometry(
-                    label, str_to_xyz(self._METHYLAMINE_XYZ), 'initial_xyz', composite,
+                    label, str_to_xyz(self._METHYLAMINE_XYZ), geometry, composite,
                     conformer_xyz=str_to_xyz(self._METHYLAMINE_NON_ISOMORPHIC_XYZ))
                 kwargs['allow_nonisomorphic_2d'] = allow_nonisomorphic_2d
                 with patch.object(Scheduler, 'schedule_jobs'):
@@ -1671,9 +1672,9 @@ H       1.27889520   -0.81548721   -0.12940984"""
     def test_restart_of_an_exhausted_species_without_allow_nonisomorphic_2d_starts_no_opt(self):
         """
         Without allow_nonisomorphic_2d, a restart of an exhausted species, with no geometry or with a stale
-        initial_xyz, warns once that it is not restarted and starts no opt or composite job.
+        initial_xyz or final_xyz, warns once that it is not restarted and starts no opt or composite job.
         """
-        for geometry in ('none', 'stale'):
+        for geometry in ('none', 'initial_xyz', 'final_xyz'):
             for composite in (None, 'cbs-qb3'):
                 with self.subTest(geometry=geometry, composite=composite):
                     starts, logs = self._restart_exhausted_species(geometry, False, composite)
@@ -1683,17 +1684,31 @@ H       1.27889520   -0.81548721   -0.12940984"""
     def test_restart_of_an_exhausted_species_with_allow_nonisomorphic_2d_optimizes_conformer_0(self):
         """
         With allow_nonisomorphic_2d, a restart of an exhausted species, with no geometry or with a stale
-        initial_xyz, starts one opt (or composite) job from its most stable conformer, not from the stale
-        geometry, and does not warn that it is not restarted.
+        initial_xyz or final_xyz, starts one opt (or composite) job from its most stable conformer, not from the
+        stale geometry, and does not warn that it is not restarted.
         """
         conformer_0 = str_to_xyz(self._METHYLAMINE_NON_ISOMORPHIC_XYZ)
         self.assertNotEqual(conformer_0, str_to_xyz(self._METHYLAMINE_XYZ))
-        for geometry in ('none', 'stale'):
+        for geometry in ('none', 'initial_xyz', 'final_xyz'):
             for composite in (None, 'cbs-qb3'):
                 with self.subTest(geometry=geometry, composite=composite):
                     starts, logs = self._restart_exhausted_species(geometry, True, composite)
                     self.assertEqual(starts, [('composite' if composite else 'opt', conformer_0, None)])
                     self.assertFalse(any('Not restarting jobs for' in line for line in logs))
+
+    def test_restart_of_an_exhausted_species_with_no_conformer_energy_warns_why_it_is_refused(self):
+        """
+        With allow_nonisomorphic_2d, a restart of an exhausted species none of whose conformers has an energy starts
+        no job. It warns once that this is the reason, and does not advise to set allow_nonisomorphic_2d.
+        """
+        expected = 'Not restarting jobs for methylamine: its conformer isomorphism troubleshooting is exhausted and ' \
+                   'none of its conformers has an energy. The species is reported as failed.'
+        with self.assertLogs('arc', level='WARNING') as logs:
+            sched = self._exhausted_species_restart('none', [None, None], allow_nonisomorphic_2d=True)
+            started = self._run_exhausted_species_restart(sched)
+        self.assertEqual(started, list())
+        self.assertEqual([record.getMessage() for record in logs.records
+                          if record.getMessage().startswith('Not restarting jobs for')], [expected])
 
     def test_get_exhausted_conformers_restart(self):
         """
