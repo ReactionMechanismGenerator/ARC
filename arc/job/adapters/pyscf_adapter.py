@@ -14,7 +14,7 @@ import os
 from typing import TYPE_CHECKING, List, Optional, Tuple, Union
 
 from arc.common import ARC_PATH, get_logger, read_yaml_file, save_yaml_file
-from arc.job.adapter import JobAdapter
+from arc.job.adapter import JobAdapter, SolvationSupport
 from arc.job.adapters.common import _initialize_adapter
 from arc.job.env_run import run_in_conda_env
 from arc.job.factory import register_job_adapter
@@ -74,6 +74,8 @@ class PySCFAdapter(JobAdapter):
         tsg (int, optional): TSGuess number if optimizing TS guesses.
         xyz (dict, optional): The 3D coordinates to use in the job.
     """
+
+    solvation_support = SolvationSupport.models
 
     def __init__(self,
                  project: str,

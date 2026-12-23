@@ -418,6 +418,7 @@ class ARC(object):
             self.job_types['opt'] = True  # Run the optimizations, self.fine_only will make sure that they are fine.
 
         self.set_levels_of_theory()  # All level of theories should be Level types after this call.
+        self.check_solvation_of_levels()
         self._warn_year_on_non_arkane_levels()
         if self.thermo_adapter == 'arkane':
             self.check_arkane_level_of_theory()
@@ -1259,6 +1260,50 @@ class ARC(object):
                     self.scan_level = opt
 
         self.level_of_theory = ''  # Reset the level_of_theory argument to avoid conflicts upon restarting ARC.
+
+    def check_solvation_of_levels(self):
+        """
+        Refuse a configured level with a solvation model that its job adapter cannot apply, before any job is made.
+
+        Every job is also checked when it is made, see :meth:`JobAdapter.check_solvation_support`. These are left
+        to that check: a level with no known software, an ASE level (its calculator decides), and a level that
+        the adaptive levels replace for some species.
+
+        Raises:
+            InputError: If the job adapter of a level cannot apply the solvation model of the level.
+        """
+        composite = self.composite_method is not None
+        has_ts = bool(self.reactions) or any(spc.is_ts for spc in self.species)
+        # Entries are the level's role, the job type the scheduler runs it with, and whether such jobs are requested.
+        roles = [('conformer_opt_level', 'conf_opt', self.job_types['conf_opt']),
+                 ('conformer_sp_level', 'conf_sp', self.job_types['conf_sp']),
+                 ('ts_guess_level', 'conf_opt', self.job_types['conf_opt'] and has_ts),
+                 ('composite_method', 'composite', composite),
+                 ('opt_level', 'opt', self.job_types['opt'] and not composite),
+                 ('freq_level', 'freq', self.job_types['freq']),
+                 ('sp_level', 'sp', self.job_types['sp'] and not composite),
+                 ('scan_level', 'scan', self.job_types['rotors']),
+                 ('irc_level', 'irc', self.job_types['irc'] and has_ts),
+                 ('orbitals_level', 'orbitals', self.job_types['orbitals'])]
+        # process_adaptive_levels() makes each key of the levels a tuple of job types, e.g., ('opt', 'freq').
+        # A string key would be split here into characters, and no level would be skipped.
+        adaptive_job_types = {job_type for levels in (self.adaptive_levels or dict()).values()
+                              for job_types in levels for job_type in job_types}
+        for role, job_type, requested in roles:
+            level = getattr(self, role)
+            if not requested or job_type in adaptive_job_types or level is None or level.solvation_method is None:
+                continue
+            level = level.copy()  # deduce_software() changes the level.
+            try:
+                level.deduce_software(job_type=job_type)
+            except ValueError:
+                continue
+            adapter_class = get_registered_job_adapters().get(level.software)
+            if adapter_class is None or level.software == 'ase':
+                continue
+            refusal = adapter_class.get_solvation_refusal(level)
+            if refusal is not None:
+                raise InputError(f'Cannot use the given {role}. {refusal}')
 
     def _warn_year_on_non_arkane_levels(self):
         """

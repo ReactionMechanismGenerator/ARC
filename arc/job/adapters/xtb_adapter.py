@@ -14,7 +14,7 @@ from mako.template import Template
 
 from arc.common import get_logger, read_yaml_file, save_yaml_file, torsions_to_scans
 from arc.imports import incore_commands, settings
-from arc.job.adapter import JobAdapter
+from arc.job.adapter import JobAdapter, SolvationSupport
 from arc.job.adapters.common import _initialize_adapter
 from arc.job.factory import register_job_adapter
 from arc.job.local import execute_command
@@ -116,6 +116,9 @@ class xTBAdapter(JobAdapter):
         tsg (int, optional): TSGuess number if optimizing TS guesses.
         xyz (dict, optional): The 3D coordinates to use. If not give, species.get_xyz() will be used.
     """
+
+    solvation_support = SolvationSupport.models
+    solvation_models = ('alpb', 'gbsa')
 
     def __init__(self,
                  project: str,
@@ -242,7 +245,7 @@ class xTBAdapter(JobAdapter):
         directives += f' --{self.level.method}' if self.level is not None and self.level.method != 'xtb' else ' --gfn2'
 
         if self.level is not None and self.level.solvent is not None:
-            directives += f' --alpb {self.level.solvent.lower()}'
+            directives += f' --{self.level.solvation_method.lower()} {self.level.solvent.lower()}'
 
         if self.job_type in ['scan']:
             scans = list()
@@ -284,6 +287,22 @@ class xTBAdapter(JobAdapter):
             species_to_sdf_file(species=self.species[0], path=self.sdf_path)
             with open(os.path.join(self.local_path, input_filenames[self.job_adapter]), 'w') as f:
                 f.write(self.long_command)
+
+    def check_solvation_support(self) -> None:
+        """
+        Refuse a solvation model xTB cannot apply, see :meth:`JobAdapter.check_solvation_support`.
+
+        A TS optimization runs through Sella with a gas-phase xTB calculator, so it refuses any solvated level.
+
+        Raises:
+            InputError: If the level has a solvation model this job cannot apply.
+        """
+        super().check_solvation_support()
+        if self.is_opt_ts_job() and self.level is not None and self.level.solvation_method is not None:
+            raise InputError(f'The xTBAdapter job adapter cannot apply the solvation method '
+                             f'"{self.level.solvation_method}" (solvent "{self.level.solvent}") to a TS '
+                             f'optimization: it runs through Sella in the gas phase. Choose a gas-phase level for the '
+                             f'TS optimization, or an adapter that applies "{self.level.solvation_method}".')
 
     def is_opt_ts_job(self) -> bool:
         """

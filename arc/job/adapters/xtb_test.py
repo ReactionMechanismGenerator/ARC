@@ -11,6 +11,7 @@ import tempfile
 import unittest
 
 from arc.common import almost_equal_coords
+from arc.exceptions import InputError
 from arc.job.adapters.xtb_adapter import xTBAdapter
 from arc.level import Level
 from arc.parser.parser import parse_e_elect, parse_frequencies, parse_geometry
@@ -195,6 +196,84 @@ $end"""
             content_9 = f.read()
         job_9_expected_input_file = 'mol.sdf --opt tight --gfn2 --alpb water --parallel --uhf 1 --chrg 0 > output.out\n'
         self.assertEqual(content_9.split('xtb ')[1], job_9_expected_input_file)
+
+    def test_gbsa_level_writes_gbsa_flag(self):
+        """A gbsa level writes the --gbsa flag and no --alpb."""
+        job = xTBAdapter(execution_type='queue',
+                         job_type='opt',
+                         project='test_gbsa',
+                         level=Level(method='xtb', solvent='water', solvation_method='gbsa'),
+                         project_directory=os.path.join(self.scratch_dir, 'test_xTBAdapter_gbsa'),
+                         species=[ARCSpecies(label='spc2', smiles='CC[O]')],
+                         )
+        job.write_input_file()
+        with open(os.path.join(job.local_path, input_filenames[job.job_adapter]), 'r') as f:
+            content = f.read()
+        self.assertNotIn('--alpb', content)
+        self.assertEqual(content.split('xtb ')[1],
+                         'mol.sdf --opt tight --gfn2 --gbsa water --parallel --uhf 1 --chrg 0 > output.out\n')
+
+    def test_alpb_level_writes_alpb_flag(self):
+        """An alpb level writes the --alpb flag, as before."""
+        job = xTBAdapter(execution_type='queue',
+                         job_type='opt',
+                         project='test_alpb',
+                         level=Level(method='xtb', solvent='water', solvation_method='alpb'),
+                         project_directory=os.path.join(self.scratch_dir, 'test_xTBAdapter_alpb'),
+                         species=[ARCSpecies(label='spc2', smiles='CC[O]')],
+                         )
+        job.write_input_file()
+        with open(os.path.join(job.local_path, input_filenames[job.job_adapter]), 'r') as f:
+            content = f.read()
+        self.assertNotIn('--gbsa', content)
+        self.assertEqual(content.split('xtb ')[1],
+                         'mol.sdf --opt tight --gfn2 --alpb water --parallel --uhf 1 --chrg 0 > output.out\n')
+
+    def test_an_unsupported_solvation_model_is_refused(self):
+        """xTB refuses a model other than alpb or gbsa instead of running ALPB under its name."""
+        for model in ['smd', 'cpcm', 'made_up_model']:
+            with self.subTest(model=model):
+                with self.assertRaises(InputError) as raised:
+                    xTBAdapter(execution_type='queue',
+                               job_type='opt',
+                               project='test_solv',
+                               level=Level(method='xtb', solvent='water', solvation_method=model),
+                               project_directory=os.path.join(self.scratch_dir, f'test_xTBAdapter_solv_{model}'),
+                               species=[ARCSpecies(label='spc2', smiles='CC[O]')],
+                               )
+                message = str(raised.exception)
+                self.assertIn(model, message)
+                self.assertIn('xtb', message.lower())
+
+    def test_a_solvated_ts_optimization_is_refused(self):
+        """The Sella TS path builds a gas-phase xTB calculator, so a solvated TS opt raises."""
+        for job_type in ['opt', 'conf_opt']:
+            for model in ['alpb', 'gbsa']:
+                with self.subTest(job_type=job_type, model=model):
+                    with self.assertRaises(InputError) as raised:
+                        xTBAdapter(execution_type='incore',
+                                   job_type=job_type,
+                                   project='test_ts_solv',
+                                   level=Level(method='gfn2', solvent='water', solvation_method=model),
+                                   project_directory=os.path.join(self.scratch_dir,
+                                                                  f'test_xTBAdapter_ts_solv_{job_type}_{model}'),
+                                   species=[ARCSpecies(label='TS', is_ts=True, xyz=self.ts_xyz)],
+                                   )
+                    message = str(raised.exception)
+                    self.assertIn(model, message)
+                    self.assertIn('xTBAdapter', message)
+                    self.assertIn('TS', message)
+
+    def test_a_solvated_ts_freq_is_still_allowed(self):
+        """Only the Sella TS optimization drops the solvent; a solvated TS freq runs the xtb CLI."""
+        job = xTBAdapter(execution_type='queue',
+                         job_type='freq',
+                         project='test_ts_freq_solv',
+                         level=Level(method='gfn2', solvent='water', solvation_method='alpb'),
+                         project_directory=os.path.join(self.scratch_dir, 'test_xTBAdapter_ts_freq_solv'),
+                         species=[ARCSpecies(label='TS', is_ts=True, xyz=self.ts_xyz)],
+                         )
+        self.assertFalse(job.is_opt_ts_job())
 
     def test_add_constraints_to_block(self):
         """Test the add_constraints_to_block() method."""

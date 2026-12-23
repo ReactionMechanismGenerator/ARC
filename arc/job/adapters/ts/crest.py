@@ -48,7 +48,7 @@ import yaml
 from arc.common import calc_rmsd, get_logger, read_yaml_file, save_yaml_file
 from arc.exceptions import ConverterError, DependencyError, InputError, JobError, VectorsError
 from arc.imports import settings, submit_scripts
-from arc.job.adapter import JobAdapter
+from arc.job.adapter import JobAdapter, SolvationSupport
 from arc.job.adapters.common import _initialize_adapter, ts_adapters_by_rmg_family
 from arc.job.adapters.ts.heuristics import DIHEDRAL_INCREMENT
 from arc.job.adapters.ts.seed_hub import get_backup_ts_seeds, get_ts_seeds, get_wrapper_constraints
@@ -177,6 +177,8 @@ class CrestAdapter(JobAdapter):
     """
     A class for executing CREST TS conformer searches based on heuristics-generated guesses.
     """
+
+    solvation_support = SolvationSupport.warn
 
     def __init__(self,
                  project: str,

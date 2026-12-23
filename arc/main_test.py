@@ -18,9 +18,11 @@ from arc.common import ARC_INPUT_SCHEMA_VERSION, VERSION, get_logger
 from arc.exceptions import InputError
 from arc.imports import settings
 from arc.job.adapters.gaussian import GaussianAdapter
+from arc.job.factory import job_factory
 from arc.job.ssh import SSHClient
 from arc.level import Level
 from arc.main import ARC, process_adaptive_levels, ts_adapter_failure_lines
+from arc.scheduler import Scheduler
 from arc.settings.settings import default_levels_of_theory as repo_default_levels_of_theory
 from arc.species.species import ARCSpecies
 
@@ -725,6 +727,95 @@ class TestARC(unittest.TestCase):
         self.assertTrue(status_dict['spc1'])
         self.assertTrue(any('different SCF references' in record for record in captured.output))
         self.assertTrue(any('external_instability' in record for record in captured.output))
+
+
+class TestSolvationOfLevels(unittest.TestCase):
+    """The configured levels are checked for an impossible solvation model when the input is read."""
+
+    SMD = {'solvation_method': 'smd', 'solvent': 'water'}
+    MOLPRO_SMD = {'method': 'ccsd(t)-f12', 'basis': 'cc-pvtz-f12', **SMD}
+    QCHEM_SMD = {'method': 'wb97x-d3', 'basis': 'def2-tzvp', 'software': 'qchem', **SMD}
+    GAUSSIAN_SMD = {'method': 'wb97xd', 'basis': 'def2tzvp', 'software': 'gaussian', **SMD}
+    ORCA_SMD = {'method': 'wb97x-d3', 'basis': 'def2-tzvp', 'software': 'orca', **SMD}
+
+    @classmethod
+    def setUpClass(cls):
+        """Make a scratch project directory."""
+        cls.scratch_dir = tempfile.mkdtemp(prefix='arc_test_solvation_of_levels_')
+        cls.addClassCleanup(shutil.rmtree, cls.scratch_dir, ignore_errors=True)
+
+    def _arc(self, **kwargs) -> ARC:
+        """
+        Build an ARC object, with gas-phase levels wherever none is given.
+
+        Returns:
+            ARC: The ARC object.
+        """
+        kwargs = {'species': [ARCSpecies(label='OH', smiles='[OH]')], 'opt_level': 'wb97xd/def2tzvp',
+                  'sp_level': 'wb97xd/def2tzvp', **kwargs}
+        return ARC(project='test_solvation', project_directory=os.path.join(self.scratch_dir, 'test_solvation'),
+                   freq_scale_factor=1, compute_thermo=False, compute_rates=False, **kwargs)
+
+    def _assert_refused(self, role: str, adapter: str, **kwargs):
+        """Assert that an input is refused with an error that names the level's role, the adapter and the model."""
+        with self.assertRaises(InputError) as raised:
+            self._arc(**kwargs)
+        for text in (role, adapter, '"smd"'):
+            self.assertIn(text, str(raised.exception))
+
+    def test_a_solvated_molpro_sp_level_is_refused(self):
+        """Molpro applies no solvation model."""
+        self._assert_refused('sp_level', 'MolproAdapter', sp_level=self.MOLPRO_SMD)
+
+    def test_a_solvated_qchem_opt_level_is_refused(self):
+        """The Q-Chem adapter applies no solvation model."""
+        self._assert_refused('opt_level', 'QChemAdapter', opt_level=self.QCHEM_SMD, freq_level='wb97xd/def2tzvp',
+                             scan_level='wb97xd/def2tzvp')
+
+    def test_the_adapter_follows_from_the_job_type(self):
+        """An orbitals job always runs in Q-Chem, whatever software its level names."""
+        self._assert_refused('orbitals_level', 'QChemAdapter', orbitals_level=self.GAUSSIAN_SMD,
+                             job_types={'orbitals': True})
+
+    def test_the_check_does_not_change_the_level(self):
+        """An IRC job always runs in Gaussian, and the level keeps the software it was given."""
+        arc0 = self._arc(irc_level=self.QCHEM_SMD, species=[ARCSpecies(label='TS', is_ts=True, xyz='O 0 0 0\nH 0 0 1')])
+        self.assertEqual(arc0.irc_level.software, 'qchem')
+
+    def test_a_level_with_no_known_software_is_left_to_the_check_at_the_job(self):
+        """The input is accepted, and the job of the same level is refused."""
+        ess_settings = {'qchem': ['local']}
+        arc0 = self._arc(sp_level={'method': 'newdft', 'basis': 'def2tzvp', **self.SMD}, ess_settings=ess_settings)
+        self.assertIsNone(arc0.sp_level.software)
+        level = arc0.sp_level.copy()
+        job_adapter = Scheduler.deduce_job_adapter(SimpleNamespace(ess_settings=ess_settings), level=level,
+                                                   job_type='sp')
+        with self.assertRaises(InputError) as raised:
+            job_factory(job_adapter=job_adapter, project='test_solvation', project_directory=self.scratch_dir,
+                        job_type='sp', level=level, species=arc0.species, ess_settings=ess_settings, testing=True)
+        self.assertIn('The QChemAdapter job adapter cannot apply the solvation method "smd"', str(raised.exception))
+
+    def test_levels_that_are_accepted(self):
+        """A supported model, no model, a level no job uses, and an adapter that decides per job do not raise."""
+        for name, kwargs in {'gaussian': {'opt_level': self.GAUSSIAN_SMD, 'sp_level': self.GAUSSIAN_SMD},
+                             'orca': {'opt_level': self.ORCA_SMD, 'sp_level': self.ORCA_SMD},
+                             'gas phase': {'sp_level': 'ccsd(t)-f12/cc-pvtz-f12'},
+                             'sp is off': {'sp_level': self.MOLPRO_SMD, 'job_types': {'sp': False}},
+                             'ase': {'sp_level': {'method': 'uma', **self.SMD}},
+                             }.items():
+            with self.subTest(name=name):
+                self.assertIsInstance(self._arc(**kwargs).opt_level, Level)
+
+    def test_a_configured_level_with_adaptive_levels(self):
+        """A configured level is refused only if the adaptive levels do not replace it."""
+        def adaptive_levels(job_type: str) -> list:
+            return [{'atom_range': [1, 5], 'levels': {job_type: 'wb97xd/def2tzvp'}},
+                    {'atom_range': [6, 'inf'], 'levels': {job_type: 'b3lyp/6-31g(d,p)'}}]
+        arc0 = self._arc(sp_level=self.MOLPRO_SMD, adaptive_levels=adaptive_levels('sp'))
+        self.assertEqual(arc0.sp_level.software, 'molpro')
+        self._assert_refused('sp_level', 'MolproAdapter', sp_level=self.MOLPRO_SMD,
+                             adaptive_levels=adaptive_levels('opt freq'))
+
 
 class TestExecuteReleasesPooledConnections(unittest.TestCase):
     """The SSH connections a run holds open must be released by the run, not by interpreter exit."""

@@ -17,7 +17,9 @@ from ase import Atoms
 from ase.calculators.emt import EMT
 
 from arc.common import read_yaml_file, save_yaml_file
+from arc.exceptions import InputError
 from arc.job.adapters.ase_adapter import ASEAdapter, servers, submit_filenames
+from arc.level import Level
 from arc.parser.parser import parse_1d_scan_coords, parse_1d_scan_energies
 from arc.species.species import ARCSpecies
 from arc.job.adapters.scripts.ase_script import (apply_constraints,
@@ -89,6 +91,43 @@ class TestASEAdapter(unittest.TestCase):
         cls.job_2.remote_path = '/path/to/remote'
         os.makedirs(cls.job_1.local_path, exist_ok=True)
         os.makedirs(cls.job_2.local_path, exist_ok=True)
+
+    def _solvated_ase_job(self, name: str, args: dict | None = None, method: str = 'gfn2') -> ASEAdapter:
+        """
+        Construct an ASE job at a solvated level.
+
+        Args:
+            name (str): A unique name for the job's project directory.
+            args (dict, optional): The job's args, naming the calculator.
+            method (str, optional): The level's method.
+
+        Returns:
+            ASEAdapter: The constructed job.
+        """
+        return ASEAdapter(execution_type='incore',
+                          job_type='sp',
+                          project='test_solv',
+                          project_directory=os.path.join(self.project_directory, f'test_solv_{name}'),
+                          species=[ARCSpecies(label='H2O', smiles='O')],
+                          level=Level(method=method, solvation_method='smd', solvent='water'),
+                          args=args,
+                          testing=True)
+
+    def test_an_electronic_calculator_refuses_a_solvated_level(self):
+        """ase_script.py forwards no solvent, so xtb, mopac, a generic or an unnamed calculator raises."""
+        for calculator in ['xtb', 'mopac', 'emt', None]:
+            with self.subTest(calculator=calculator):
+                args = {'keyword': {'calculator': calculator}} if calculator else None
+                with self.assertRaises(InputError) as raised:
+                    self._solvated_ase_job(name=str(calculator), args=args)
+                self.assertIn('smd', str(raised.exception))
+                self.assertIn('ASEAdapter', str(raised.exception))
+
+    def test_an_ml_calculator_stays_exempt_from_solvation(self):
+        """UMA and TorchANI are machine-learned potentials, exempt as in the scope ruling."""
+        self._solvated_ase_job(name='uma', method='uma')
+        self._solvated_ase_job(name='torchani', args={'keyword': {'calculator': 'torchani'}})
+        self._solvated_ase_job(name='fairchem', args={'keyword': {'calculator': 'fairchem'}})
 
     def test_get_python_executable(self):
         """Test resolving the python executable environment"""

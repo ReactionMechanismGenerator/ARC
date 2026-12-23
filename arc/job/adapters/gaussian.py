@@ -14,7 +14,7 @@ from mako.template import Template
 
 from arc.common import get_logger, get_memory_headroom_fraction, torsions_to_scans
 from arc.imports import incore_commands, settings
-from arc.job.adapter import JobAdapter, constraint_type_dict
+from arc.job.adapter import JobAdapter, constraint_type_dict, SolvationSupport
 from arc.job.adapters.common import (_initialize_adapter,
                                      is_restricted,
                                      species_may_read_previous_orbitals,
@@ -122,6 +122,8 @@ class GaussianAdapter(JobAdapter):
         tsg (int, optional): TSGuess number if optimizing TS guesses.
         xyz (dict | list[dict], optional): The 3D coordinates to use. If not give, species.get_xyz() will be used.
     """
+
+    solvation_support = SolvationSupport.pass_through
 
     def __init__(self,
                  project: str,

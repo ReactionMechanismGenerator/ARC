@@ -55,6 +55,22 @@ class TestxTBGSMAdapter(unittest.TestCase):
                                   )
         cls.job_2.reactions[0].ts_species = ARCSpecies(label='TS2', is_ts=True)
 
+    def test_a_solvated_level_warns_and_names_the_dropped_model(self):
+        """GSM gives a guess refined later at the user's level, so a dropped solvation model warns, not raises."""
+        with self.assertLogs('arc', level='WARNING') as cm:
+            xTBGSMAdapter(project='test_solv',
+                          job_type='tsg',
+                          server='local',
+                          level=Level(method='xtb', solvation_method='alpb', solvent='water'),
+                          project_directory=os.path.join(self.scratch_dir, 'test_xTBGSMAdapter_solv'),
+                          reactions=[ARCReaction(r_species=[ARCSpecies(label='HNO', smiles='N=O')],
+                                                 p_species=[ARCSpecies(label='HON', smiles='[N-]=[OH+]')])],
+                          )
+        messages = [m for m in cm.output if 'alpb' in m]
+        self.assertEqual(len(messages), 1)
+        self.assertIn('xTBGSMAdapter', messages[0])
+        self.assertIn('water', messages[0])
+
     def test_set_files(self):
         """Test setting files"""
         job_1_files_to_upload = [{'file_name': 'submit.sub',

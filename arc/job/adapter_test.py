@@ -16,10 +16,19 @@ import unittest
 from unittest.mock import patch
 
 from arc.common import ARC_TESTING_PATH
-from arc.exceptions import ServerError
+from arc.exceptions import InputError, ServerError
 from arc.imports import settings
 from arc.job.adapter import JobAdapter, JobEnum, JobTypeEnum, JobExecutionTypeEnum
+from arc.job.adapters.cfour import CFourAdapter
 from arc.job.adapters.gaussian import GaussianAdapter
+from arc.job.adapters.molpro import MolproAdapter
+from arc.job.adapters.orca import OrcaAdapter
+from arc.job.adapters.psi_4 import Psi4Adapter
+from arc.job.adapters.pyscf_adapter import PySCFAdapter
+from arc.job.adapters.qchem import QChemAdapter
+from arc.job.adapters.terachem import TeraChemAdapter
+from arc.job.adapters.xtb_adapter import xTBAdapter
+from arc.job.factory import get_registered_job_adapters
 from arc.job.ssh_pool import (
     SSHConnectionPool,
     get_default_pool,
@@ -351,6 +360,168 @@ class TestJobAdapter(unittest.TestCase):
         # We do not do assert equal because a user may have different queues from the settings.py originally during cls
         self.assertIn('short_queue', self.job_6.attempted_queues)
         self.assertIn('middle_queue', self.job_6.attempted_queues)
+
+
+EXPECTED_SOLVATION_SUPPORT = {
+    'orca': ('models', ('smd', 'pcm', 'cpcm')),
+    'xtb': ('models', ('alpb', 'gbsa')),
+    'cfour': ('models', ()),
+    'molpro': ('models', ()),
+    'psi4': ('models', ()),
+    'pyscf': ('models', ()),
+    'qchem': ('models', ()),
+    'terachem': ('models', ()),
+    'gaussian': ('pass_through', ()),
+    'orca_neb': ('warn', ()),
+    'xtb_gsm': ('warn', ()),
+    'crest': ('warn', ()),
+    'ase': ('models', ()),
+    'autotst': ('exempt', ()),
+    'gcn': ('exempt', ()),
+    'goflow': ('exempt', ()),
+    'heuristics': ('exempt', ()),
+    'kinbot': ('exempt', ()),
+    'linear': ('exempt', ()),
+    'mockter': ('exempt', ()),
+    'openbabel': ('exempt', ()),
+    'rits': ('exempt', ()),
+    'torchani': ('exempt', ()),
+}
+
+
+class TestSolvationSupport(unittest.TestCase):
+    """
+    Every job adapter declares which solvation models it applies, and refuses a solvated level it cannot apply.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        """Make a scratch project directory."""
+        cls.scratch_dir = tempfile.mkdtemp(prefix='arc_test_solvation_support_')
+        cls.addClassCleanup(shutil.rmtree, cls.scratch_dir, ignore_errors=True)
+
+    def test_every_registered_adapter_declares_its_solvation_support(self):
+        """An adapter added without a declaration fails here rather than dropping solvation at run time."""
+        for label, adapter_class in get_registered_job_adapters().items():
+            with self.subTest(adapter=label.value):
+                self.assertIsNotNone(getattr(adapter_class, 'solvation_support', None))
+
+    def test_the_declared_solvation_support_of_each_adapter(self):
+        """Pin each adapter's declaration, so a change to one is a deliberate edit of this table."""
+        registered = {label.value: adapter_class for label, adapter_class in get_registered_job_adapters().items()}
+        self.assertEqual(set(registered), set(EXPECTED_SOLVATION_SUPPORT))
+        for label, (support, models) in EXPECTED_SOLVATION_SUPPORT.items():
+            with self.subTest(adapter=label):
+                self.assertEqual(getattr(registered[label], 'solvation_support', None), support)
+                self.assertEqual(tuple(getattr(registered[label], 'solvation_models', ())), models)
+
+    def test_a_qm_adapter_without_solvation_refuses_a_solvated_level(self):
+        """Q-Chem, Molpro, Psi4, PySCF, TeraChem and CFOUR raise instead of writing a gas-phase input."""
+        for adapter_class in [CFourAdapter, MolproAdapter, Psi4Adapter, PySCFAdapter, QChemAdapter,
+                              TeraChemAdapter]:
+            with self.subTest(adapter=adapter_class.__name__):
+                with self.assertRaises(InputError) as raised:
+                    adapter_class(execution_type='queue',
+                                  job_type='sp',
+                                  level=Level(method='hf', basis='sto-3g', solvation_method='smd', solvent='water'),
+                                  project='test_solv',
+                                  project_directory=os.path.join(self.scratch_dir, adapter_class.__name__),
+                                  species=[ARCSpecies(label='OH', smiles='[OH]')],
+                                  ess_settings={'psi4': ['local']} if adapter_class is Psi4Adapter else None,
+                                  testing=True,
+                                  )
+                self.assertIn('smd', str(raised.exception))
+                self.assertIn(adapter_class.__name__, str(raised.exception))
+
+    def test_an_adapter_with_no_declaration_refuses_a_solvated_level(self):
+        """The base class default is undeclared, and undeclared refuses."""
+        adapter = _MinimalAdapter(server='local')
+        adapter.level = Level(method='hf', basis='sto-3g', solvation_method='smd', solvent='water')
+        with self.assertRaises(InputError) as raised:
+            adapter.check_solvation_support()
+        self.assertIn('smd', str(raised.exception))
+        self.assertIn('_MinimalAdapter', str(raised.exception))
+
+    def test_a_gas_phase_level_passes_every_declaration(self):
+        """A level with no solvation model is never checked, whatever the adapter declares."""
+        adapter = _MinimalAdapter(server='local')
+        adapter.level = Level(method='hf', basis='sto-3g')
+        adapter.check_solvation_support()
+        adapter.level = None
+        adapter.check_solvation_support()
+
+    def _scheme_sp_input(self, adapter_class: type, name: str, level: Level) -> str:
+        """
+        Write an sp input at a level and return its text.
+
+        Args:
+            adapter_class (type): The job adapter class.
+            name (str): A unique name for the job's project directory.
+            level (Level): The level of theory.
+
+        Returns:
+            str: The rendered input file.
+        """
+        job = adapter_class(execution_type='queue',
+                            job_type='sp',
+                            level=level,
+                            project='test_scheme',
+                            project_directory=os.path.join(self.scratch_dir, f'scheme_{name}'),
+                            species=[ARCSpecies(label='OH', smiles='[OH]')],
+                            testing=True,
+                            )
+        job.write_input_file()
+        with open(os.path.join(job.local_path, settings['input_filenames'][job.job_adapter]), 'r') as f:
+            return f.read()
+
+    def _molpro_sp_input(self, name: str, level: Level) -> str:
+        """
+        Write a Molpro sp input at a level and return its text.
+
+        Args:
+            name (str): A unique name for the job's project directory.
+            level (Level): The level of theory.
+
+        Returns:
+            str: The rendered input file.
+        """
+        return self._scheme_sp_input(adapter_class=MolproAdapter, name=name, level=level)
+
+    def test_the_first_sp_of_a_solvation_scheme_is_refused_without_smd(self):
+        """ARC reads the scheme's first sp as the species' energy, so an adapter without SMD refuses it."""
+        scheme_level = Level(method='wb97xd', basis='def2-tzvp', software='gaussian')
+        levels = {MolproAdapter: Level(method='ccsd(t)-f12', basis='cc-pvtz-f12', solvation_method='smd',
+                                       solvent='water', solvation_scheme_level=scheme_level),
+                  xTBAdapter: Level(method='gfn2', software='xtb', solvation_method='smd', solvent='water',
+                                    solvation_scheme_level=scheme_level)}
+        for adapter_class, level in levels.items():
+            with self.subTest(adapter=adapter_class.__name__):
+                with self.assertRaises(InputError) as raised:
+                    self._scheme_sp_input(adapter_class=adapter_class, name=f'first_{adapter_class.__name__}',
+                                          level=level)
+                self.assertIn('smd', str(raised.exception))
+                self.assertIn(adapter_class.__name__, str(raised.exception))
+
+    def test_the_first_sp_of_a_solvation_scheme_is_written_solvated_with_smd(self):
+        """ORCA applies SMD, so it accepts the scheme's first sp and writes the model into the input."""
+        level = Level(method='wb97x-d3', basis='def2-tzvp', software='orca', solvation_method='smd',
+                      solvent='water', solvation_scheme_level=Level(method='wb97xd', basis='def2-tzvp',
+                                                                    software='gaussian'))
+        input_text = self._scheme_sp_input(adapter_class=OrcaAdapter, name='first_orca', level=level)
+        self.assertIn('SMD true', input_text)
+        self.assertIn('water', input_text)
+
+    def test_the_solvated_correction_sp_of_a_scheme_is_still_checked(self):
+        """The solvated correction level, built as Scheduler.post_sp_actions() builds it, is refused by Molpro."""
+        sp_level = Level(method='ccsd(t)-f12', basis='cc-pvtz-f12', solvation_method='smd', solvent='water',
+                         solvation_scheme_level=Level(method='wb97xd', basis='def2-tzvp'))
+        correction_level = sp_level.solvation_scheme_level.copy()
+        correction_level.solvation_method = sp_level.solvation_method
+        correction_level.solvent = sp_level.solvent
+        with self.assertRaises(InputError) as raised:
+            self._molpro_sp_input(name='correction', level=correction_level)
+        self.assertIn('smd', str(raised.exception))
+        self.assertIn('MolproAdapter', str(raised.exception))
 
 
 class TestRotateCSV(unittest.TestCase):

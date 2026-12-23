@@ -12,6 +12,7 @@ import shutil
 import tempfile
 import unittest
 
+from arc.exceptions import InputError
 from arc.job.adapter import JobTypeEnum
 from arc.job.adapters.gaussian import GaussianAdapter
 from arc.job.adapters.orca import (MULTIREFERENCE_METHOD_TOKENS,
@@ -197,6 +198,50 @@ end
 
 """
         self.assertEqual(content_3, job_3_expected_input_file)
+
+    def test_write_input_file_with_PCM_solvation(self):
+        """ORCA renders pcm with the same CPCM block as cpcm."""
+        job = OrcaAdapter(execution_type='queue',
+                          job_type='sp',
+                          level=Level(method='DLPNO-CCSD(T)', basis='def2-tzvp', auxiliary_basis='def2-tzvp/c',
+                                      solvation_method='pcm', solvent='water'),
+                          project='test_pcm',
+                          project_directory=os.path.join(self.scratch_dir, 'test_OrcaAdapter_pcm'),
+                          species=[ARCSpecies(label='CH3O',
+                                              xyz="""C       0.03807240    0.00035621   -0.00484242
+                                                     O       1.35198769    0.01264937   -0.17195885
+                                                     H      -0.33965241   -0.14992727    1.02079480
+                                                     H      -0.51702680    0.90828035   -0.29592912
+                                                     H      -0.53338088   -0.77135867   -0.54806440""")],
+                          testing=True,
+                          )
+        job.write_input_file()
+        with open(os.path.join(job.local_path, input_filenames[job.job_adapter]), 'r') as f:
+            content = f.read()
+        self.assertIn('\n!CPCM(water)\n', content)
+        self.assertEqual(content.count('CPCM'), 1)
+
+    def test_an_unsupported_solvation_model_is_refused(self):
+        """A solvation model ORCA cannot apply raises instead of writing a gas-phase input."""
+        for model in ['cosmo', 'alpb', 'iefpcm', 'made_up_model']:
+            with self.subTest(model=model):
+                project_directory = os.path.join(self.scratch_dir, f'test_OrcaAdapter_solv_{model}')
+                with self.assertRaises(InputError) as raised:
+                    OrcaAdapter(execution_type='queue',
+                                job_type='sp',
+                                level=Level(method='wb97x-d3', basis='def2-tzvp',
+                                            solvation_method=model, solvent='water'),
+                                project='test_solv',
+                                project_directory=project_directory,
+                                species=[ARCSpecies(label='OH', smiles='[OH]')],
+                                testing=True,
+                                )
+                message = str(raised.exception)
+                self.assertIn(model, message)
+                self.assertIn('orca', message.lower())
+                written = [name for _, _, names in os.walk(project_directory) for name in names
+                           if name == input_filenames['orca']]
+                self.assertEqual(written, [])
 
     def test_write_input_file_f12_with_cabs(self):
         """F12 sp_level with a cabs basis emits the CABS token on the ! line."""
