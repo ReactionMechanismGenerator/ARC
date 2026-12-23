@@ -153,6 +153,7 @@
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.has_pending_pipe_work"><code class="docutils literal notranslate"><span class="pre">Scheduler.has_pending_pipe_work()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.has_running_conformer_jobs"><code class="docutils literal notranslate"><span class="pre">Scheduler.has_running_conformer_jobs()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.initialize_output_dict"><code class="docutils literal notranslate"><span class="pre">Scheduler.initialize_output_dict()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.is_solvation_scheme_sp"><code class="docutils literal notranslate"><span class="pre">Scheduler.is_solvation_scheme_sp()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.log_open_shell_character_sources"><code class="docutils literal notranslate"><span class="pre">Scheduler.log_open_shell_character_sources()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.make_reaction_labels_info_file"><code class="docutils literal notranslate"><span class="pre">Scheduler.make_reaction_labels_info_file()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.parse_composite_geo"><code class="docutils literal notranslate"><span class="pre">Scheduler.parse_composite_geo()</span></code></a></li>
@@ -198,6 +199,7 @@
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.spawn_post_irc_jobs"><code class="docutils literal notranslate"><span class="pre">Scheduler.spawn_post_irc_jobs()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.spawn_post_opt_jobs"><code class="docutils literal notranslate"><span class="pre">Scheduler.spawn_post_opt_jobs()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.spawn_post_stability_jobs"><code class="docutils literal notranslate"><span class="pre">Scheduler.spawn_post_stability_jobs()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.spawn_solvation_scheme_sps"><code class="docutils literal notranslate"><span class="pre">Scheduler.spawn_solvation_scheme_sps()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.spawn_ts_jobs"><code class="docutils literal notranslate"><span class="pre">Scheduler.spawn_ts_jobs()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.stability_verdict_can_be_honoured"><code class="docutils literal notranslate"><span class="pre">Scheduler.stability_verdict_can_be_honoured()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.switch_ts"><code class="docutils literal notranslate"><span class="pre">Scheduler.switch_ts()</span></code></a></li>
@@ -1624,6 +1626,27 @@ If <code class="docutils literal notranslate"><span class="pre">label</span></co
 </dd></dl>
 
 <dl class="py method">
+<dt class="sig sig-object py" id="arc.scheduler.Scheduler.is_solvation_scheme_sp">
+<span class="sig-name descname"><span class="pre">is_solvation_scheme_sp</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">label</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#Scheduler.is_solvation_scheme_sp"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.Scheduler.is_solvation_scheme_sp" title="Link to this definition"></a></dt>
+<dd><p>Whether an sp job that returned for a species is one of its two solvation-scheme sps.</p>
+<p>With <code class="docutils literal notranslate"><span class="pre">sp_level.solvation_scheme_level</span></code> set, the main sp spawns two more sps at the scheme
+level, one with and one without solvation. The main sp is the one that returns before
+<code class="docutils literal notranslate"><span class="pre">output[label]['job_types']['sp']</span></code> is set, which <code class="docutils literal notranslate"><span class="pre">post_sp_actions</span></code> does before it spawns
+the scheme sps.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><p><strong>label</strong> (<em>str</em>) – The species label.</p>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>Whether the sp is a solvation-scheme sp.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>bool</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py method">
 <dt class="sig sig-object py" id="arc.scheduler.Scheduler.log_open_shell_character_sources">
 <span class="sig-name descname"><span class="pre">log_open_shell_character_sources</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">label</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">verdict</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">restricted</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#Scheduler.log_open_shell_character_sources"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.Scheduler.log_open_shell_character_sources" title="Link to this definition"></a></dt>
 <dd><p>Log how a species’ declared open-shell character and its measured stability verdict stand to each other.</p>
@@ -2494,6 +2517,18 @@ unrestricted SCF returns it to the very solution the analysis rejected, since a 
 solution is a stationary point of the unrestricted equations too. Dropping the checkfile
 sends the job to <code class="docutils literal notranslate"><span class="pre">guess=mix</span></code>, whose deliberately symmetry-broken guess is what finds the
 lower solution.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><p><strong>label</strong> (<em>str</em>) – The species label.</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py method">
+<dt class="sig sig-object py" id="arc.scheduler.Scheduler.spawn_solvation_scheme_sps">
+<span class="sig-name descname"><span class="pre">spawn_solvation_scheme_sps</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">label</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#Scheduler.spawn_solvation_scheme_sps"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.Scheduler.spawn_solvation_scheme_sps" title="Link to this definition"></a></dt>
+<dd><p>Spawn the two solvation-scheme sps of a species whose main sp is done: at the scheme level, with and
+without solvation. A scheme sp that is done or running, as may be the case after a restart, is not spawned.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><p><strong>label</strong> (<em>str</em>) – The species label.</p>
