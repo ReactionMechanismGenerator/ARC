@@ -1240,6 +1240,10 @@ class JobAdapter(ABC):
         """
         Troubleshoot server errors and return whether a submission is confirmed running.
         """
+        if self.execution_type == 'incore':
+            self.execute()
+            self.determine_job_status()
+            return self.job_status[1]['status'] == 'done'
         node, run_job = trsh_job_on_server(server=self.server,
                                            job_name=self.job_name,
                                            job_id=self.job_id,

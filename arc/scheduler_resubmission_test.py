@@ -7,7 +7,8 @@ Regression tests for one submission per retry, with healthy and parked jobs left
 The real
 ``Scheduler`` runs from its constructor through its main loop. Only the queue programs, the SSH transport, the submit
 script templates and ``time.sleep()`` are stand-ins. The outputs are Gaussian logs from ``arc/testing``; a crashed job
-leaves the first part of one, as a node failure does.
+leaves the first part of one, as a node failure does. For PySCF, which ARC runs in its own process, the stand-in is the
+call that starts the PySCF process.
 """
 
 import contextlib
@@ -23,7 +24,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from arc.common import ARC_TESTING_PATH, read_yaml_file
+from arc.common import ARC_TESTING_PATH, almost_equal_coords, read_yaml_file, save_yaml_file
 from arc.imports import settings, submit_scripts
 from arc.job.ssh import SSHClient
 from arc.job.ssh_pool import reset_default_pool, set_default_pool
@@ -273,7 +274,7 @@ class _ProbeTestCase(unittest.TestCase):
             self.on_pass()
         self.queue.advance()
 
-    def run_arc(self, server, labels=('N2H4',), restart=False, expect=None, kind='opt'):
+    def run_arc(self, server, labels=('N2H4',), restart=False, expect=None, kind='opt', software='gaussian'):
         """
         Construct a Scheduler, which runs the main loop to its end, as an ARC run or a restart does.
 
@@ -283,6 +284,7 @@ class _ProbeTestCase(unittest.TestCase):
             restart (bool, optional): Whether to start from the restart.yml on disk.
             expect (type, optional): The exception that ends the run.
             kind (str, optional): The one job type enabled for this run.
+            software (str, optional): The electronic structure software of every job.
 
         Returns:
             Scheduler: The scheduler, in the state the run left it.
@@ -294,19 +296,20 @@ class _ProbeTestCase(unittest.TestCase):
         else:
             species = [ARCSpecies(label=label, smiles=SMILES[label],
                                   xyz=parse_geometry(os.path.join(LOGS, f'{label}_opt.out'))) for label in labels]
-        level = Level(method='wb97xd', basis='def2tzvp')
+        level = Level(method='wb97xd', basis='def2tzvp', software=software)
         job_types = {job_type: job_type == kind for job_type in
                      ('conf_opt', 'conf_sp', 'opt', 'fine', 'freq', 'sp', 'rotors', 'orbitals', 'onedmin', 'irc',
                       'bde')}
         self.scheduler = Scheduler.__new__(Scheduler)
         with self.assertLogs('arc', level='INFO') as logged, \
                 self.assertRaises(expect) if expect is not None else contextlib.nullcontext():
-            self.scheduler.__init__(project='probe', ess_settings={'gaussian': [server]}, species_list=species,
+            self.scheduler.__init__(project='probe', ess_settings={software: [server]}, species_list=species,
                                     composite_method=None, conformer_opt_level=level, opt_level=level,
                                     freq_level=level, sp_level=level, scan_level=level, ts_guess_level=level,
                                     orbitals_level=level, project_directory=self.project_directory,
                                     job_types=job_types, restart_dict=restart_dict)
         self.log = [record.getMessage() for record in logged.records]
+        self.errors = [record.getMessage() for record in logged.records if record.levelname == 'ERROR']
         return self.scheduler
 
     def kill_after(self, accepted, when):
@@ -551,6 +554,21 @@ class TestOneRetry(_ProbeTestCase):
                 self.assertIs(job.troubleshoot_server(), expected)
                 self.assertEqual(len(self.queue.copies()), int(expected))
 
+    def test_a_queue_job_that_still_runs_is_replaced_by_one_copy(self):
+        """The old copy is cancelled in the queue, and exactly one new copy is sent if there is a node for it."""
+        for server, nodes, submitted in (('local', ('node01',), True), ('server2', ('node01',), True),
+                                         ('server2', (), False)):
+            with self.subTest(server=server, nodes=nodes):
+                self.new_run(plan={'N2H4': [('good', 4), ('good', 4)]}, nodes=nodes)
+                self.kill_after(accepted=1, when='at the next sleep')
+                self.run_arc(server, expect=_Killed)
+                job = next(iter(self.scheduler.job_dict['N2H4']['opt'].values()))
+                self.assertEqual(self.queue.copies(), [('101', job.job_name)])
+                self.assertIs(job.troubleshoot_server(), submitted)
+                self.assertEqual(self.queue.cancelled, [('101', True)])
+                self.assertEqual(self.queue.history(), [('101', 1), ('102', 1)] if submitted else [('101', 1)])
+                self.assertEqual(self.queue.copies(), [('102', job.job_name)] if submitted else [])
+
     def test_refused_change_node_continues_to_the_next_method(self):
         """A refused resubmission is not tracked as a running copy of the old crash."""
         self.new_run(plan={'N2H4': [('crash', 1), ('refused', 0), ('good', 3)]})
@@ -646,6 +664,88 @@ class TestOneRetry(_ProbeTestCase):
                 self.assertEqual(rotor['number_of_running_jobs'], 0)
                 self.assertTrue(os.path.isfile(rotor['scan_path']))
                 self.assertEqual(self.queue.jobs, {})
+
+
+class TestInProcessRetry(_ProbeTestCase):
+    """A PySCF job runs in ARC's own process. One that fails runs once more, and the second result is the one read."""
+
+    def run_pyscf(self, cluster_soft, fates):
+        """
+        Optimize one species with PySCF on the local machine, and check that each planned run was used.
+
+        Args:
+            cluster_soft (str): The queue software of the local machine, ``'local'`` if it has none.
+            fates (tuple): Whether each run of PySCF ends well, in turn. A run past the end fails the test.
+        """
+        start = parse_geometry(os.path.join(LOGS, 'N2H4_opt.out'))
+        # Not the geometry the job starts from, so that one read from the output can be told apart.
+        self.optimized = dict(start, coords=tuple(tuple(1.01 * x for x in atom) for atom in start['coords']))
+        folders = list()
+
+        def run_in_conda_env(python, script, flag, folder):
+            self.assertEqual((os.path.basename(script), flag), ('pyscf_script.py', '--yml_path'))
+            self.assertTrue(os.path.isfile(os.path.join(folder, 'input.yml')))
+            self.assertLess(len(folders), len(fates), 'PySCF ran more times than planned')
+            good = fates[len(folders)]
+            folders.append(folder)
+            output = {'schema_version': 1, 'adapter': 'pyscf', 'success': good,
+                      'error': None if good else f'RuntimeError: run {len(folders)} died'}
+            if good:
+                output.update(opt_xyz=self.optimized, sp=-293000.0)
+            save_yaml_file(os.path.join(folder, 'output.yml'), output)
+            return SimpleNamespace(returncode=0, stdout='', stderr='')
+
+        local = dict(settings['servers']['local'], cluster_soft=cluster_soft)
+        with patch.dict(settings['servers'], {'local': local}), \
+                patch('arc.job.adapters.pyscf_adapter.run_in_conda_env', new=run_in_conda_env):
+            self.run_arc('local', software='pyscf')
+        self.assertEqual(len(folders), len(fates))
+        self.assertEqual(len(set(folders)), 1)
+        self.assertEqual((self.queue.accepted, self.scheduler.running_jobs), ([], {}))
+
+    def assert_read(self):
+        """The species converged at the geometry of the good run, with no error, and nothing was asked of the queue."""
+        self.assert_converged()
+        self.assertEqual(self.queue.cancelled, [])
+        self.assertTrue(almost_equal_coords(self.scheduler.species_dict['N2H4'].final_xyz, self.optimized))
+        self.assertEqual(self.scheduler.output['N2H4']['errors'], '')
+
+    def assert_ended(self):
+        """The species ended as not converged, with an ERROR in the log."""
+        self.assert_failed()
+        self.assertTrue([error for error in self.errors if 'Could not troubleshoot opt for N2H4' in error])
+
+    def test_a_good_run_beside_a_queue(self):
+        """The control: PySCF runs once."""
+        self.run_pyscf('Slurm', (True,))
+        self.assert_read()
+
+    def test_a_failure_then_a_good_run_beside_a_queue(self):
+        """The good second run is read."""
+        self.run_pyscf('Slurm', (False, True))
+        self.assert_read()
+
+    def test_two_failures_beside_a_queue(self):
+        """There is no third run."""
+        self.run_pyscf('Slurm', (False, False))
+        self.assert_ended()
+
+    def test_a_good_run_without_a_queue(self):
+        """The control: PySCF runs once."""
+        self.run_pyscf('local', (True,))
+        self.assert_read()
+
+    def test_a_failure_then_a_good_run_without_a_queue(self):
+        """The failure does not stop ARC, and the good second run is read."""
+        self.run_pyscf('local', (False, True))
+        self.assert_read()
+
+    def test_two_failures_without_a_queue(self):
+        """The failures end the species, not ARC, and the job has the error of the second run."""
+        self.run_pyscf('local', (False, False))
+        self.assert_ended()
+        job, = self.scheduler.job_dict['N2H4']['opt'].values()
+        self.assertEqual(job.job_status[1]['error'], 'RuntimeError: run 2 died')
 
 
 if __name__ == '__main__':
