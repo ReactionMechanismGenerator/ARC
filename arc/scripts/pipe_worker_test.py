@@ -11,6 +11,7 @@ import shutil
 import tempfile
 import time
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from arc.job.pipe.pipe_state import (
@@ -440,6 +441,36 @@ class TestWorkerLoop(unittest.TestCase):
             initialize_task(self.tmpdir, _make_h2o_spec(f'task_log_{i}'))
         main(['--pipe_root', self.tmpdir, '--worker_id', 'worker-log'])
         self.assertLessEqual(len(worker_logger.handlers), 2)
+
+    def test_main_with_a_relative_root_renews_the_lease_while_the_task_runs(self):
+        """The lease renewal finds the task although the task's execution changes the working directory."""
+        lease_seconds, renewals_to_see, limit = 0.3, 3, 10
+        initialize_task(self.tmpdir, _make_h2o_spec('task_rel'))
+        start_dir = os.path.dirname(self.tmpdir)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(start_dir)
+        leases, run_dirs = list(), list()
+
+        def execute():
+            run_dirs.append(os.getcwd())
+            deadline = time.monotonic() + limit
+            while len(leases) <= renewals_to_see and time.monotonic() < deadline:
+                lease = read_task_state(self.tmpdir, 'task_rel').lease_expires_at
+                if lease not in leases:
+                    leases.append(lease)
+                time.sleep(0.01)
+
+        def make_job(**kwargs):
+            return SimpleNamespace(local_path=kwargs['project_directory'], execute=execute)
+
+        with patch('arc.scripts.pipe_worker.job_factory', side_effect=make_job), \
+                patch.dict('arc.scripts.pipe_worker.pipe_settings', {'lease_duration_hrs': lease_seconds / 3600}):
+            main(['--pipe_root', os.path.relpath(self.tmpdir), '--worker_id', 'worker-rel'])
+        self.assertEqual(len(run_dirs), 1)
+        self.assertNotEqual(os.path.realpath(run_dirs[0]), os.path.realpath(start_dir))
+        self.assertGreater(len(leases), renewals_to_see, 'the lease on disk was not renewed while the task ran')
+        self.assertEqual(leases, sorted(leases))
+        self.assertEqual(read_task_state(self.tmpdir, 'task_rel').status, 'COMPLETED')
 
 
 class TestFamilyExtraKwargs(unittest.TestCase):

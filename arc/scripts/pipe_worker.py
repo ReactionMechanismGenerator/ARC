@@ -495,6 +495,7 @@ def main(argv=None):
     parser.add_argument('--pipe_root', required=True, help='Root directory of the pipe run.')
     parser.add_argument('--worker_id', required=True, help='Worker identifier.')
     args = parser.parse_args(argv)
+    args.pipe_root = os.path.abspath(args.pipe_root)
 
     tasks_completed = 0
     while True:
