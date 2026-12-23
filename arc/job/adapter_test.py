@@ -13,7 +13,7 @@ import tempfile
 import time
 import shutil
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import paramiko
 
@@ -725,6 +725,31 @@ class TestSSHConnectionSharing(unittest.TestCase):
         # One SSHClient created (the pool's first borrow), one borrow.
         self.assertEqual(self._stub_pool.opens, 1)
         self.assertEqual(self._stub_pool.borrows, 1)
+
+    def test_queue_checkpoint_precedes_upload_and_submission(self):
+        adapter = _MinimalAdapter(server='server2')
+        events = []
+        adapter._before_queue_submit = lambda: events.append('save')
+        with patch.object(adapter, 'upload_files', side_effect=lambda: events.append('upload')), \
+                patch.object(adapter, 'execute_queue', side_effect=lambda: events.append('submit')):
+            adapter.execute()
+        self.assertEqual(events, ['save', 'upload', 'submit'])
+
+    def test_local_execution_does_not_checkpoint_a_queue_submission(self):
+        for name in ('autotst', 'heuristics', 'kinbot', 'linear', 'openbabel', 'pyscf', 'torchani'):
+            with self.subTest(adapter=name):
+                adapter = _MinimalAdapter(server='local')
+                adapter.job_adapter = name
+                adapter._before_queue_submit = MagicMock()
+                with patch.object(adapter, 'upload_files'), patch.object(adapter, 'execute_queue'):
+                    adapter.execute()
+                adapter._before_queue_submit.assert_not_called()
+
+    def test_incore_execution_does_not_checkpoint_a_queue_submission(self):
+        adapter = _MinimalAdapter(server='local', execution_type='incore')
+        adapter._before_queue_submit = MagicMock()
+        adapter.execute()
+        adapter._before_queue_submit.assert_not_called()
 
     def test_remote_queue_clears_shared_ssh_after_dispatch(self):
         """``self._shared_ssh`` is None after execute() returns."""
