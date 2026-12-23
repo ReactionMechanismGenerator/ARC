@@ -1421,6 +1421,9 @@ class Scheduler(object):
         would reach ``spawn_post_stability_jobs`` for it and the species would hold that work for
         the rest of the run. A verdict recorded before the interruption still decides what the
         release does, and one that never arrived releases the held jobs unchanged.
+
+        A species whose conformer isomorphism troubleshooting is exhausted restarts, if it does, from its most
+        stable conformer: a geometry left from the exhausted run is dropped.
         """
         self.release_held_stability_work()
         self.submit_unsubmitted_jobs()
@@ -1432,7 +1435,6 @@ class Scheduler(object):
             if exhausted_restart == 'refuse':
                 continue
             if exhausted_restart == 'conformer':
-                # A geometry left from the exhausted run is not where the restart starts.
                 species.initial_xyz = species.final_xyz = None
             if species.initial_xyz is None and species.final_xyz is None and species.conformers \
                     and any([e is not None for e in species.conformer_energies]) \
@@ -2399,8 +2401,11 @@ class Scheduler(object):
         For a round with no running jobs, at a noted troubleshooting level,
         conformers without energies are resubmitted for optimization at that level. With conf_sp jobs on, stored
         energies in an unfinished first or troubleshooting round are cleared and their single points repeated.
-        If troubleshooting is disabled or exhausted, a troubleshooting round clears its energies and submits
-        nothing. Species with completed conformer SP selection or optimization are left unchanged.
+        If troubleshooting is disabled, a troubleshooting round clears its energies and submits nothing.
+        Species with completed conformer SP selection or optimization are left unchanged.
+        If troubleshooting is exhausted, a species with no running conformer jobs keeps its energies and submits
+        nothing here: ``get_exhausted_conformers_restart`` decides what happens to it, and it counts as handled if
+        that decision is to refuse it. A converged species is not refused.
 
         Args:
             label (str): The species label (not a TS).
@@ -2411,17 +2416,21 @@ class Scheduler(object):
         if self.has_running_conformer_jobs(label):
             return self.resume_conformer_isomorphism_trsh(label)
         species = self.species_dict[label]
+        if not species.conformers or self.output[label]['convergence']:
+            return False
+        if is_conformer_isomorphism_trsh_exhausted(self.output[label].get('conformers')):
+            return self.get_exhausted_conformers_restart(label) == 'refuse' \
+                and self.refuse_conformer_isomorphism_trsh_recovery(label)
         history = get_conformer_isomorphism_trsh_history(self.output[label].get('conformers'))
         conf_sp_on = self.job_types['conf_sp'] and self.conformer_sp_level != self.conformer_opt_level
         energies = species.conformer_energies
         has_energy = any(e is not None for e in energies)
-        if not species.conformers or (not history and not (conf_sp_on and has_energy)) \
+        if (not history and not (conf_sp_on and has_energy)) \
                 or species.initial_xyz is not None or species.final_xyz is not None \
                 or (has_energy and not conf_sp_on) \
                 or self.output[label]['job_types']['opt'] \
                 or (conf_sp_on and self.output[label]['job_types']['conf_sp']) \
-                or 'opt' in self.job_dict[label] or 'composite' in self.job_dict[label] \
-                or self.output[label]['convergence']:
+                or 'opt' in self.job_dict[label] or 'composite' in self.job_dict[label]:
             return False
         xyzs = species.conformers_before_opt if species.conformers_before_opt is not None else species.conformers
         indices = range(min(len(species.conformers), len(xyzs)))
