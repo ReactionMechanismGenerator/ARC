@@ -177,6 +177,7 @@ class JobAdapter(ABC):
 
     check_file_name = 'check.chk'
     guess_file_name = 'check.chk'
+    warned_about_odd_bytes = False
 
     @abstractmethod
     def write_input_file(self) -> None:
@@ -1067,12 +1068,21 @@ class JobAdapter(ABC):
                                            f'flags with stdout and stderr of out.txt and err.txt, respectively '
                                            f'(e.g., "#SBATCH -o out.txt"). Error message:')
                             logger.warning(e)
+            odd_bytes = list()
             for local_file_path in filter(None, [local_file_path_1, local_file_path_2, local_file_path_3]):
                 if os.path.isfile(local_file_path):
-                    with open(local_file_path, 'r') as f:
-                        lines = f.readlines()
-                    content += ''.join([line for line in lines])
-                    content += '\n'
+                    with open(local_file_path, 'rb') as f:
+                        raw = f.read()
+                    try:
+                        text = raw.decode('utf-8')
+                    except UnicodeDecodeError as e:
+                        text = raw.decode('utf-8', errors='replace')
+                        odd_bytes.append(f'0x{raw[e.start]:02x} at position {e.start} of {local_file_path}')
+                    content += text.replace('\r\n', '\n').replace('\r', '\n') + '\n'
+            if odd_bytes and not self.warned_about_odd_bytes:
+                self.warned_about_odd_bytes = True
+                logger.warning(f'The scheduler text of job {self.job_name} has bytes that are not UTF-8, which ARC '
+                               f'replaces. The first in each file: {", ".join(odd_bytes)}.')
         else:
             raise ValueError(f'Unrecognized cluster software: {cluster_soft}')
         if content:

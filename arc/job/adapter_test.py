@@ -17,7 +17,7 @@ from unittest.mock import patch
 
 import paramiko
 
-from arc.common import ARC_TESTING_PATH
+from arc.common import ARC_TESTING_PATH, get_logger
 from arc.exceptions import QueueQueryError, ServerError
 from arc.imports import settings
 from arc.job.adapter import JobAdapter, JobEnum, JobTypeEnum, JobExecutionTypeEnum
@@ -1045,14 +1045,8 @@ class TestRemoteJobPaths(unittest.TestCase):
             self._remote_path({'cluster_soft': 'local', 'un': 'user'}, server='local')
 
 
-class TestPbsKillLines(unittest.TestCase):
-    """What ARC reads from the line PBS writes when it kills a job at a limit."""
-
-    MEMORY_LINE = '=>> PBS: job killed: mem 36045000kb exceeded limit 34406400kb'
-    UNKNOWN_LINES = ('=>> PBS: job killed: ncpus 37.94 exceeded limit 36 (sum)',
-                     '=>> PBS: job killed: walltime 24:00:10 exceeded limit 24:00:00',
-                     '=>> PBS: job killed: walltime 86415 exceeded limit',
-                     '=>> PBS: job killed: exceeded limit 10800')
+class _EndedPbsJobTestCase(unittest.TestCase):
+    """Helpers for a job that is no longer in the queue of a PBS server."""
 
     def setUp(self):
         self.project_directory = tempfile.mkdtemp(prefix='arc_test_pbs_kill_')
@@ -1078,6 +1072,16 @@ class TestPbsKillLines(unittest.TestCase):
         self.assertIs(job.determine_job_status(), True)
         self.assertEqual(job.job_status[0], 'done')
         return dict(job.job_status[1])
+
+
+class TestPbsKillLines(_EndedPbsJobTestCase):
+    """What ARC reads from the line PBS writes when it kills a job at a limit."""
+
+    MEMORY_LINE = '=>> PBS: job killed: mem 36045000kb exceeded limit 34406400kb'
+    UNKNOWN_LINES = ('=>> PBS: job killed: ncpus 37.94 exceeded limit 36 (sum)',
+                     '=>> PBS: job killed: walltime 24:00:10 exceeded limit 24:00:00',
+                     '=>> PBS: job killed: walltime 86415 exceeded limit',
+                     '=>> PBS: job killed: exceeded limit 10800')
 
     def test_a_memory_kill_asks_for_troubleshooting_the_memory(self):
         for resource in ('mem', 'vmem', 'pmem', 'pvmem'):
@@ -1148,6 +1152,50 @@ class TestPbsKillLines(unittest.TestCase):
                     if expected:
                         self.assertGreater(self.job(job_memory_gb=larger).submit_script_memory,
                                            job.submit_script_memory)
+
+
+class TestSchedulerTextThatIsNotUtf8(_EndedPbsJobTestCase):
+    """A byte in out.txt or err.txt that is not UTF-8 is reported once, and the rest of the text is read."""
+
+    WALLTIME_LINE = b'=>> PBS: job killed: walltime 86415 exceeded limit 86400\n'
+
+    def looks(self, out_txt: bytes, err_txt: bytes = b''):
+        """Look twice at a job with these files, and return it with the warnings about undecodable bytes."""
+        job = self.job()
+        os.makedirs(job.local_path, exist_ok=True)
+        for name, content in (('out.txt', out_txt), ('err.txt', err_txt)):
+            with open(os.path.join(job.local_path, name), 'wb') as f:
+                f.write(content)
+        with self.assertLogs('arc', level='WARNING') as logged:
+            get_logger().warning('assertLogs needs one message')
+            self.look(job)
+            self.look(job)
+        return job, [message for message in logged.output if 'UTF-8' in message]
+
+    def test_an_odd_byte_is_replaced_and_reported_once(self):
+        job, warnings = self.looks(b'job \xe9 ok\n')
+        self.assertEqual(len(warnings), 1, warnings)
+        for part in (os.path.join(job.local_path, 'out.txt'), '0xe9', 'position 4'):
+            self.assertIn(part, warnings[0])
+        self.assertNotIn('ok', warnings[0].replace(job.local_path, ''))
+        self.assertIn('job � ok', job.additional_job_info)
+
+    def test_a_kill_line_after_an_odd_byte_is_found(self):
+        job, warnings = self.looks(b'job \xe9 ok\n' + self.WALLTIME_LINE)
+        self.assertEqual(job.job_status[1]['keywords'], ['ServerTimeLimit'])
+        self.assertEqual(len(warnings), 1, warnings)
+
+    def test_odd_bytes_in_both_files_give_one_warning_that_names_both(self):
+        job, warnings = self.looks(b'\xff', b'ab\xfe' + self.WALLTIME_LINE)
+        self.assertEqual(job.job_status[1]['keywords'], ['ServerTimeLimit'])
+        self.assertEqual(len(warnings), 1, warnings)
+        for part in ('out.txt', '0xff', 'position 0', 'err.txt', '0xfe', 'position 2'):
+            self.assertIn(part, warnings[0])
+
+    def test_plain_text_gives_no_warning(self):
+        job, warnings = self.looks('job é ok\r\nend\n'.encode())
+        self.assertEqual(warnings, list())
+        self.assertEqual(job.additional_job_info, 'job é ok\nend\n\n\n')
 
 
 if __name__ == '__main__':
