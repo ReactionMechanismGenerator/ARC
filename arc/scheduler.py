@@ -985,13 +985,24 @@ class Scheduler(object):
         self._flush_pending_pipe_conf_sp()
 
     def _flush_pending_pipe_sp(self) -> None:
-        """Flush pending species SP jobs through planner or fallback."""
+        """
+        Flush pending species SP jobs through planner or fallback.
+
+        A batch runs at ``self.sp_level``, so a species with another adaptive sp level is submitted individually.
+        So is an MRCI or RS2 sp, since only ``run_sp_job()`` spawns the CCSD job that precedes it.
+        """
         if not self._pending_pipe_sp:
             return
         pending = set(self._pending_pipe_sp)
         self._pending_pipe_sp.clear()
-        reusing_opt = {label for label in pending if self.sp_reuses_opt_output(label)}
-        piped = self.pipe_planner.try_pipe_species_sp(sorted(pending - reusing_opt))
+        individual = set()
+        for label in pending:
+            level = self.get_job_level(label, self.sp_level, 'sp')
+            if self.sp_reuses_opt_output(label) or level != self.sp_level \
+                    or level is not None and ('mrci' in level.method or 'rs2' in level.method):
+                individual.add(label)
+        batch = sorted(pending - individual)
+        piped = self.pipe_planner.try_pipe_species_sp(batch) if batch else set()
         for label in sorted(pending - piped):
             self.run_sp_job(label)
 

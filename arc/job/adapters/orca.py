@@ -536,10 +536,13 @@ end
 
         elif self.job_type in ['sp', 'conf_sp']:
             input_dict['job_type_1'] = 'sp'
-            if 'mrci' in self.level.method and self.species[0].active is None:
-                raise InputError(f'Cannot write the %casscf block of an Orca {self.level.method} input for species '
-                                 f'{self.species[0].label}: an active space is required, but species.active is None.')
-            if 'mrci' in self.level.method and self.species[0].active is not None:
+            if 'mrci' in self.level.method:
+                active = self.species[0].active
+                if active is None or active.get('e_o') is None:
+                    missing = 'is None' if active is None else "has no 'e_o' (active electrons and orbitals)"
+                    raise InputError(f'Cannot write the %casscf block of an Orca {self.level.method} input for species '
+                                     f'{self.species[0].label}: an active space is required, '
+                                     f'but species.active {missing}.')
                 if '_' in self.level.method:
                     methods = self.level.method.split('_')
                     block = ''
@@ -547,7 +550,7 @@ end
                         if method == 'mp2':
                             block += '\n\n%mp2\n    RI true\nend'
                         elif method == 'casscf':
-                            nel, norb = self.species[0].active['e_o']
+                            nel, norb = active['e_o']
                             block += (f'\n\n%casscf\n    nel {nel}'
                                       f'\n    norb {norb}\n    nroots 1\n    maxiter 999\nend')
                         elif method == 'mrci':

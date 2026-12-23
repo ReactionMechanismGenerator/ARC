@@ -345,6 +345,26 @@ end
         written = [name for _, _, names in os.walk(project_directory) for name in names]
         self.assertNotIn(input_filenames['orca'], written)
 
+    def test_write_input_file_mrci_active_without_e_o_raises(self):
+        """Test that an ORCA MRCI job with an active space that has no 'e_o' raises and writes no input file"""
+        spc = ARCSpecies(label='mehylamine', smiles='CN')
+        spc.active = {'occ': [7, 2]}
+        project_directory = tempfile.mkdtemp(prefix='test_mrci_no_e_o_', dir=self.scratch_dir)
+        with self.assertRaises(InputError) as cm:
+            OrcaAdapter(execution_type='queue',
+                        job_type='sp',
+                        level=Level(method='MP2_CASSCF_MRCI', basis='aug-cc-pVTZ'),
+                        project='test_mrci_no_e_o',
+                        project_directory=project_directory,
+                        species=[spc],
+                        testing=True,
+                        )
+        self.assertIn('mehylamine', str(cm.exception))
+        self.assertIn('active space is required', str(cm.exception))
+        self.assertIn("species.active has no 'e_o'", str(cm.exception))
+        written = [name for _, _, names in os.walk(project_directory) for name in names]
+        self.assertNotIn(input_filenames['orca'], written)
+
     def test_set_files(self):
         """Test setting files"""
         job_1_files_to_upload = [{'file_name': 'submit.sub',
