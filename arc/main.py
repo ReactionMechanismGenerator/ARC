@@ -1285,6 +1285,8 @@ class ARC(object):
                  ('scan_level', 'scan', self.job_types['rotors']),
                  ('irc_level', 'irc', self.job_types['irc'] and has_ts),
                  ('orbitals_level', 'orbitals', self.job_types['orbitals'])]
+        # process_adaptive_levels() makes each key of the levels a tuple of job types, e.g., ('opt', 'freq').
+        # A string key would be split here into characters, and no level would be skipped.
         adaptive_job_types = {job_type for levels in (self.adaptive_levels or dict()).values()
                               for job_types in levels for job_type in job_types}
         for role, job_type, requested in roles:
