@@ -12049,7 +12049,8 @@ class _FakeCluster(object):
     def submit(self, folder, script):
         """Take a submission, and answer it unless its answer is lost."""
         with open(os.path.join(folder, script)) as f:
-            name = re.search(r'^#(?:SBATCH -J|\$ -N) (\S+)', f.read(), re.MULTILINE).group(1)
+            match = re.search(r'^#(?:SBATCH -J|\$ -N) (\S+)', f.read(), re.MULTILINE)
+            name = match.group(1) if match else 'unnamed'
         answer = self.answers.pop(0) if self.answers else 'accepted'
         if answer == 'dropped':
             return list(), list(), 0
@@ -12159,9 +12160,10 @@ class _FakeClusterTestCase(unittest.TestCase):
         if os.path.isfile(job.local_path_to_output_file):
             job.job_status[1].update(status='done', keywords=list(), error='', line='')
 
-    def scheduler(self, server='local', restart_dict=None, rxn_list=None, testing=True) -> Scheduler:
+    def scheduler(self, server='local', restart_dict=None, rxn_list=None, testing=True, extra_species=()) -> Scheduler:
         """A Scheduler with the science of its main loop replaced, so that only its bookkeeping of jobs is left."""
         species = [ARCSpecies(label=self.LABEL, smiles='CN', xyz=TestQueueOutageBound.XYZ)]
+        species.extend(extra_species)
         for rxn in rxn_list or []:
             species.extend(spc for spc in rxn.r_species + rxn.p_species
                            if spc.label not in {existing.label for existing in species})
@@ -12599,6 +12601,88 @@ class TestSaveBeforeSubmit(_FakeClusterTestCase):
     UNKNOWN = 'submission_unknown'
     run_kind = TestLostSubmissionInTheMainLoop.run_kind
     new_cluster = TestLostSubmissionInTheMainLoop.new_cluster
+
+    def test_unknown_job_is_parked_after_two_looks_and_the_run_finishes(self):
+        from arc.job.lost_submission import SubmissionLookup
+
+        self.MAX_PASSES = 4  # A hang fails; successful completion must return from the real main loop.
+        finished = ARCSpecies(label='finished', smiles='CN', xyz=TestQueueOutageBound.XYZ)
+        expected_xyz = copy.deepcopy(finished.get_xyz())
+        write_script = JobAdapter.write_submit_script
+
+        def unnamed_script(job):
+            write_script(job)
+            if job.species_label == self.LABEL:
+                path = os.path.join(job.local_path, 'submit.sh')
+                with open(path) as source:
+                    lines = source.readlines()
+                with open(path, 'w') as target:
+                    target.writelines(line for line in lines if not line.startswith('#$ -N '))
+
+        def finish_only_answered_job(seconds):
+            if seconds == 10:
+                # A queued job becomes visible only on the second lookup.
+                self.cluster.jobs['90'] = {'name': 'unnamed', 'folder': unknown.remote_path}
+            elif seconds == 30:
+                ambiguous = self.cluster.jobs.pop('90')
+                self.cluster.finish()
+                self.cluster.jobs['90'] = ambiguous
+
+        with patch.object(JobAdapter, 'write_submit_script', unnamed_script):
+            sched = self.scheduler('server2', extra_species=[finished])
+            sched.run_job(label=finished.label, xyz=finished.get_xyz(), level_of_theory=sched.opt_level,
+                          job_type='opt', job_adapter='gaussian')
+            with patch.object(self.cluster, 'submit', side_effect=_KilledDuringSubmission), \
+                    self.assertRaises(_KilledDuringSubmission):
+                self.run_kind(sched, 'opt')
+            unknown = next(iter(sched.job_dict[self.LABEL]['opt'].values()))
+            restarted = self.scheduler('server2', read_yaml_file(sched.restart_path), extra_species=[finished])
+            results, waits = {}, []
+
+            def collect_result(label, job):
+                with open(job.local_path_to_output_file) as output:
+                    results[label] = output.read()
+                restarted.species_dict[label].final_xyz = job.xyz
+
+            def sleep(seconds):
+                waits.append(seconds)
+                self.sleep(seconds)
+
+            with patch.object(SubmissionLookup, 'find_job', autospec=True,
+                              side_effect=SubmissionLookup.find_job) as look, \
+                    patch.object(self.cluster, 'sleep', side_effect=finish_only_answered_job), \
+                    patch.object(restarted, 'parse_opt_geo', side_effect=collect_result), \
+                    patch('time.sleep', side_effect=sleep), \
+                    patch('arc.job.lost_submission.configured_lost_submission_wait', return_value=10), \
+                    self.assertLogs('arc', level='ERROR') as logged:
+                restarted.schedule_jobs()
+            self.assertEqual(look.call_count, 2)
+            self.assertEqual(waits.count(10), 1)
+            self.assertLessEqual(self.passes, self.MAX_PASSES)
+            self.assertEqual(results, {'finished': 'output\n'})
+            self.assertEqual(restarted.species_dict['finished'].final_xyz, expected_xyz)
+            self.assertEqual(restarted.running_jobs, {})
+            self.assertEqual(restarted.unsubmitted_jobs, [])
+            self.assertEqual(restarted.stranded_jobs[self.LABEL], [unknown.job_name])
+            self.assertEqual(len(self.cluster.submitted), 1)  # Only the second species was submitted.
+            saved = read_yaml_file(restarted.restart_path)['running_jobs'][self.LABEL][0]
+            self.assertEqual((saved['job_status'][0], saved['job_id']), (self.UNKNOWN, None))
+            message = '\n'.join(logged.output)
+            for token in (unknown.job_name, 'server2', unknown.remote_path):
+                self.assertIn(token, message)
+                self.assertIn(token, restarted.output[self.LABEL]['errors'])
+            for phrase in ('ARC has no job ID for it', 'ARC does not submit it again',
+                           'A restart looks for it first', restarted.restart_command()):
+                self.assertIn(phrase, message)
+            self.assertNotIn('gave no job ID', restarted.output[self.LABEL]['errors'])
+
+            del self.cluster.jobs['90']
+            second = self.scheduler('server2', read_yaml_file(restarted.restart_path), extra_species=[finished])
+            second.submit_unsubmitted_jobs()
+            self.assertEqual(len(self.cluster.submitted), 2)
+            restored = next(iter(second.job_dict[self.LABEL]['opt'].values()))
+            self.assertEqual((restored.job_status[0], restored.job_id), ('running', '102'))
+            self.assertNotIn('may be in the queue', second.output[self.LABEL]['errors'])
 
     def saved_job(self, sched):
         jobs = read_yaml_file(sched.restart_path)['running_jobs'][self.LABEL]

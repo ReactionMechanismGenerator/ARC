@@ -214,7 +214,7 @@ UNREADABLE_QUEUE_ERROR = 'The queue on {server} was unreadable past the outage l
                          'jobs {job_names} were left running for a restart; '
 HELD_BACK_JOB_ERROR = 'Job {job_name} was not submitted to {server}, whose queue was unreadable; '
 UNKNOWN_SUBMISSION_ERROR = 'Job {job_name} may be in the queue on {server} as {server_name}, submitted from ' \
-                           '{folder}: its submission gave no job ID and the queue gave no usable answer; '
+                           '{folder}: ARC has no job ID for it and could not tell from the queue whether it is there; '
 SUBMIT, DEFER, REFUSE = 'submit', 'defer', 'refuse'
 QUEUE_COMMANDS = ('squeue', 'qstat', 'condor_q')
 SHELL_OPERATOR_CHARS = ';|&'
@@ -6748,7 +6748,7 @@ class Scheduler(object):
 
     def park_unknown_submission(self, label: str, job: JobAdapter):
         """
-        Stop a job that may be in the queue: its submission gave no job ID, and the queue gave no usable answer.
+        Stop a job that may be in the queue: ARC has no job ID for it, and the queue gave no usable answer.
 
         The job is not submitted again, since a second copy may write the same files. It moves to ``stranded_jobs``
         and stays in restart.yml with the status ``SUBMISSION_UNKNOWN``, and a restart looks for it in the queue
@@ -6760,8 +6760,8 @@ class Scheduler(object):
         """
         self.strand_job(label=label, job=job)
         folder = job.local_path if job.server == 'local' else job.remote_path
-        logger.error(f'Stopped job {job.job_name} of {label}: its submission to {job.server} gave no job ID, and the '
-                     f'queue gave no usable answer, so the job may be running there. ARC does not submit it again. '
+        logger.error(f'Stopped job {job.job_name} of {label}: ARC has no job ID for it on {job.server} and cannot '
+                     f'tell from the queue whether it is there. ARC does not submit it again. '
                      f'Look in the queue on {job.server} for a job named {job.job_server_name} that was submitted '
                      f'from {folder}. A restart looks for it first, and submits it only if it is not in the queue: '
                      f'{self.restart_command()}')

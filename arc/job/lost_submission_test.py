@@ -227,6 +227,8 @@ class TestLostSubmission(unittest.TestCase):
                 self.assertEqual(len(scheduler.lines('commands')), 3)
                 self.assertEqual(len(logged.records), 1, logged.output)
                 self.assertIn('101', logged.records[0].getMessage())
+                self.assertIn('ARC had no job ID', logged.records[0].getMessage())
+                self.assertNotIn('gave no job ID', logged.records[0].getMessage())
 
     def test_a_job_that_shows_only_at_the_second_look_is_found(self):
         for cluster_soft in FAMILIES:
@@ -276,6 +278,8 @@ class TestLostSubmission(unittest.TestCase):
                 self.assertEqual(len(messages), 1, messages)
                 self.assertIn(self.folder, messages[0])
                 self.assertIn('Socket timed out', messages[0])
+                self.assertIn('ARC has no job ID', messages[0])
+                self.assertNotIn('gave no job ID', messages[0])
 
     def test_a_job_of_that_name_without_a_folder_stops_the_job(self):
         for cluster_soft in FAMILIES:

@@ -133,12 +133,12 @@ class SubmissionLookup(object):
                 time.sleep(configured_lost_submission_wait())
                 job_id = self.find_job(folders)
         except (ServerError, OSError, paramiko.SSHException) as e:
-            logger.warning(f'A submission on {self.server} from {self.path} gave no job ID, and ARC could not tell '
+            logger.warning(f'ARC has no job ID for a job on {self.server} from {self.path}, and could not tell '
                            f'whether the job is in the queue. It is not submitted again. Got: {e}')
             return SUBMISSION_UNKNOWN, None
         if job_id is None:
             return None
-        logger.info(f'A submission on {self.server} gave no job ID, but the job is in the queue: '
+        logger.info(f'ARC had no job ID for a job on {self.server}, but the job is in the queue: '
                     f'ARC tracks it as job {job_id} (from {self.path}).')
         return 'running', job_id
 
