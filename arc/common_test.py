@@ -85,6 +85,31 @@ class TestCommon(unittest.TestCase):
         common.save_yaml_file(path=nested, content=['a'])
         self.assertEqual(common.read_yaml_file(nested), ['a'])
 
+    def test_save_yaml_file_sets_the_mode_before_it_writes_the_content(self):
+        """Test that the temporary file of a private target is never readable by others"""
+        tmp_dir = tempfile.mkdtemp(prefix='arc_test_save_yaml_')
+        self.addCleanup(shutil.rmtree, tmp_dir, ignore_errors=True)
+        path = os.path.join(tmp_dir, 'restart.yml')
+        common.save_yaml_file(path=path, content={'project': 'first'})
+        os.chmod(path, 0o600)
+        real_fdopen, real_fsync, modes = os.fdopen, os.fsync, list()
+
+        def recording_fdopen(fd, *args, **kwargs):
+            modes.append((os.fstat(fd).st_mode & 0o777, os.fstat(fd).st_size))
+            return real_fdopen(fd, *args, **kwargs)
+
+        def recording_fsync(fd):
+            modes.append((os.fstat(fd).st_mode & 0o777, os.fstat(fd).st_size))
+            return real_fsync(fd)
+
+        with patch('arc.common.os.fdopen', side_effect=recording_fdopen), \
+                patch('arc.common.os.fsync', side_effect=recording_fsync):
+            common.save_yaml_file(path=path, content={'project': 'second'})
+        self.assertEqual(modes[0], (0o600, 0))  # owner-only while still empty
+        self.assertEqual(modes[1][0], 0o600)
+        self.assertGreater(modes[1][1], 0)
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+
     def test_save_yaml_file_keeps_the_old_file_when_the_write_fails(self):
         """Test that a failure before the rename leaves the previous file intact and no temp file behind"""
         tmp_dir = tempfile.mkdtemp(prefix='arc_test_save_yaml_')
@@ -1138,6 +1163,82 @@ notes: {old} is where it ran
                                                             f"      geo: '{old}/output/Species/H2O/H2O.xyz'\n"]),
                          old)
         self.assertEqual(common.find_old_project_directory([f"    project_directory: '{old}/'\n"]), old)
+
+    def _globalize_small_restart_file(self, body: str) -> tuple[dict, str, str]:
+        """Write a small restart file made of ``body`` (``{old}`` is the old project folder), globalize it,
+        and return the globalized content, the globalized text, and the new project folder"""
+        tmp_dir = tempfile.mkdtemp(prefix='arc_test_globalize_')
+        self.addCleanup(shutil.rmtree, tmp_dir, ignore_errors=True)
+        new_dir = os.path.join(tmp_dir, 'proj')
+        os.makedirs(new_dir)
+        restart_path = os.path.join(new_dir, 'restart.yml')
+        with open(restart_path, 'w') as f:
+            f.write(body.replace('{old}', '/old/proj'))
+        globalized_path = common.globalize_paths(file_path=restart_path, project_directory=new_dir)
+        with open(globalized_path, 'r') as f:
+            text = f.read()
+        return common.read_yaml_file(globalized_path), text, new_dir
+
+    def test_globalize_paths_with_no_yaml_comment(self):
+        """Test that a plain path, a quoted path and the project directory are rebased when no line has a comment"""
+        content, text, new_dir = self._globalize_small_restart_file("""project: proj
+output:
+  H2O:
+    paths:
+      freq: {old}/calcs/Species/H2O/freq_a1/output.out
+      geo: '{old}/output/Species/H2O/geometry/H2O #1.xyz'
+running_jobs:
+  H2O:
+  - job_name: sp_a4
+    project_directory: {old}
+""")
+        self.assertEqual(content['output']['H2O']['paths']['freq'], f'{new_dir}/calcs/Species/H2O/freq_a1/output.out')
+        self.assertEqual(content['output']['H2O']['paths']['geo'], f'{new_dir}/output/Species/H2O/geometry/H2O #1.xyz')
+        self.assertEqual(content['running_jobs']['H2O'][0]['project_directory'], new_dir)
+        self.assertNotIn('/old/proj', text)
+
+    def test_globalize_paths_with_a_yaml_comment_after_the_project_directory(self):
+        """Test that the project directory is rebased when a YAML comment follows it, and the comment is kept"""
+        content, text, new_dir = self._globalize_small_restart_file("""project: proj
+output:
+  H2O:
+    paths:
+      freq: {old}/calcs/Species/H2O/freq_a1/output.out
+running_jobs:
+  H2O:
+  - job_name: sp_a4
+    project_directory: {old} # where it ran
+""")
+        self.assertEqual(content['running_jobs']['H2O'][0]['project_directory'], new_dir)
+        self.assertEqual(content['output']['H2O']['paths']['freq'], f'{new_dir}/calcs/Species/H2O/freq_a1/output.out')
+        self.assertIn(f'    project_directory: {new_dir} # where it ran\n', text)
+
+    def test_globalize_paths_with_a_yaml_comment_after_a_plain_path(self):
+        """Test that a plain path is rebased when a YAML comment follows it, and the comment is kept"""
+        content, text, new_dir = self._globalize_small_restart_file("""project: proj
+output:
+  H2O:
+    paths:
+      freq: {old}/calcs/Species/H2O/freq_a1/output.out  # the plain path
+""")
+        self.assertEqual(content['output']['H2O']['paths']['freq'], f'{new_dir}/calcs/Species/H2O/freq_a1/output.out')
+        self.assertIn('  # the plain path\n', text)
+        self.assertNotIn('/old/proj', text)
+
+    def test_globalize_paths_with_a_yaml_comment_after_a_quoted_path(self):
+        """Test that a quoted path is rebased when a YAML comment follows it, and the comment is kept"""
+        content, text, new_dir = self._globalize_small_restart_file("""project: proj
+output:
+  H2O:
+    paths:
+      geo: '{old}/output/Species/H2O/geometry/H2O #1.xyz' # the quoted path
+      sp: "{old}/calcs/Species/H2O/sp_a2/output.out"   # it's the sp
+""")
+        self.assertEqual(content['output']['H2O']['paths']['geo'], f'{new_dir}/output/Species/H2O/geometry/H2O #1.xyz')
+        self.assertEqual(content['output']['H2O']['paths']['sp'], f'{new_dir}/calcs/Species/H2O/sp_a2/output.out')
+        self.assertIn(' # the quoted path\n', text)
+        self.assertIn("   # it's the sp\n", text)
+        self.assertNotIn('/old/proj', text)
 
     def test_estimate_orca_mem_cpu_requirement(self):
         """Test estimating memory and cpu requirements for an Orca job."""

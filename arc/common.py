@@ -476,13 +476,17 @@ def save_yaml_file(path: str,
     if '/' in path and os.path.dirname(path) and not os.path.exists(os.path.dirname(path)):
         os.makedirs(os.path.dirname(path))
     tmp_path = f'{path}.{uuid.uuid4().hex}.tmp'
+    mode = stat.S_IMODE(os.stat(path).st_mode) if os.path.isfile(path) else None
     try:
-        with open(tmp_path, 'x') as f:
+        # The file is opened owner-only and given the old file's mode before any content is written,
+        # so a private file is never readable by others, not even for a moment.
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666 if mode is None else 0o600)
+        with os.fdopen(fd, 'w') as f:
+            if mode is not None:
+                os.fchmod(f.fileno(), mode)
             f.write(yaml_str)
             f.flush()
             os.fsync(f.fileno())
-        if os.path.isfile(path):
-            os.chmod(tmp_path, stat.S_IMODE(os.stat(path).st_mode))
         os.replace(tmp_path, path)
     except BaseException:
         if os.path.exists(tmp_path):
@@ -558,13 +562,15 @@ def globalize_paths(file_path: str,
         return file_path
 
 
-YAML_PATH_LINE = re.compile(r"""^\s*(?:-\s+)?(?:(?P<key>[^\s'"#][^'"#]*?):\s+)?(?P<quote>['"]?)(?P<value>/.*?)(?P=quote)\s*$""")
+YAML_PATH_LINE = re.compile(r"""^\s*(?:-\s+)?(?:(?P<key>[^\s'"#][^'"#]*?):\s+)?(?P<quote>['"]?)(?P<value>/.*?)(?P=quote)"""
+                            r"""(?P<comment>\s+#.*)?\s*$""")
 PROJECT_SUBFOLDER_PATH = re.compile(r"""(/.+?)/(?:calcs/(?:Species|TSs|TS_guesses)|output/(?:Species|rxns))/""")
 
 
 def parse_yaml_path_line(line: str) -> tuple[re.Match, str] | None:
     """
     Read the absolute path a YAML line holds as its whole scalar value, e.g. ``  freq: /a b/output.out``.
+    A YAML comment after the value (whitespace and ``#``) is not part of the path.
 
     Args:
         line (str): A line of a YAML file.
