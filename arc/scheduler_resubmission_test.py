@@ -1,0 +1,652 @@
+#!/usr/bin/env python3
+# encoding: utf-8
+
+"""
+Regression tests for one submission per retry, with healthy and parked jobs left alone.
+
+The real
+``Scheduler`` runs from its constructor through its main loop. Only the queue programs, the SSH transport, the submit
+script templates and ``time.sleep()`` are stand-ins. The outputs are Gaussian logs from ``arc/testing``; a crashed job
+leaves the first part of one, as a node failure does.
+"""
+
+import contextlib
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from arc.common import ARC_TESTING_PATH, read_yaml_file
+from arc.imports import settings, submit_scripts
+from arc.job.ssh import SSHClient
+from arc.job.ssh_pool import reset_default_pool, set_default_pool
+from arc.level import Level
+from arc.parser.parser import parse_e_elect, parse_geometry
+from arc.scheduler import Scheduler
+from arc.species.species import ARCSpecies
+
+
+REAL_SLEEP = time.sleep
+LOGS = os.path.join(ARC_TESTING_PATH, 'restart', '2_restart_rate', 'calcs', 'Species')
+SMILES = {'N2H4': 'NN', 'NH2': '[NH2]'}
+
+SCRIPTS = {'Slurm': '#!/bin/bash -l\n#SBATCH -J {name}\n#SBATCH -N 1\n#SBATCH -n {cpus}\n#SBATCH -t {t_max}\n'
+                    '#SBATCH --mem-per-cpu={memory}\n\ng16 input.gjf\n',
+           'PBS': '#!/bin/bash -l\n#PBS -N {name}\n#PBS -l ncpus={cpus}\n#PBS -l walltime={t_max}\n'
+                  '#PBS -l mem={memory}\n\ng16 input.gjf\n'}
+
+
+class _Killed(BaseException):
+    """ARC is killed: no ARC handler catches this."""
+
+
+class _PassLimit(BaseException):
+    """The main loop ran for more passes than any run here needs."""
+
+
+class _Queue(object):
+    """
+    The queue of one server, behind the shell commands ARC sends.
+
+    Args:
+        plan (dict, optional): Per species label, the fate of each job sent to the queue, in turn, as
+                               ``(result, passes)``. The job ends after ``passes`` sleeps of the main loop. ``result``
+                               is ``'good'``, ``'crash'`` (a log that stops midway), ``'none'`` (no log),
+                               ``'failed'`` (a good log, and the queue then lists the job as failed), or
+                               ``'refused'`` (the queue does not accept the job). A job past the end of the plan is
+                               ``('good', 1)``.
+        nodes (tuple, optional): The nodes that ``sinfo`` lists as idle.
+        lose_answer_of (int, optional): The number of the accepted job whose submission gets no answer, while the
+                                        queue listing fails too.
+    """
+
+    def __init__(self, plan=None, nodes=('node01', 'node02', 'node03'), lose_answer_of=None):
+        self.plan = {label: list(fates) for label, fates in (plan or dict()).items()}
+        self.nodes, self.lose_answer_of = nodes, lose_answer_of
+        self.jobs, self.accepted, self.cancelled = dict(), list(), list()
+        self.failing_listings, self.hidden, self.after_accept = 0, set(), None
+        self.most_copies, self.most_copies_in_a_folder = 0, 0
+
+    def run(self, command, folder=None):
+        """Answer one shell command: the queue programs from memory, and any other command from the real shell."""
+        match = re.match(r'cd (?:-- )?("[^"]+"|\S+); (.*?)(?:; cd )?$', command, re.DOTALL)
+        if match:
+            folder, command = shlex.split(match.group(1))[0], match.group(2)
+        program = os.path.basename(command.split()[0])
+        if program in ('sbatch', 'qsub'):
+            return self.submit(folder, command.split()[-1])
+        if program in ('squeue', 'qstat') and '-f' not in command.split():
+            return self.listing(slurm=program == 'squeue')
+        if program in ('scancel', 'qdel'):
+            self.cancel(command.split()[1])
+            return list(), list(), 0
+        if program == 'sinfo':
+            return ['HOSTNAMES STATE CPU_LOAD REASON'] + [f'{node} idle 0.01 none' for node in self.nodes], list(), 0
+        if program == 'pbsnodes':
+            return list(self.nodes), list(), 0
+        if program == 'scontrol':
+            job = self.jobs[command.split()[-1]]
+            return [f'JobId=1 JobName={job.server_name}', f'   WorkDir={job.folder}'], list(), 0
+        if program not in ('[', 'mkdir', 'chmod', 'ls', 'LC_ALL=C', 'cd'):
+            raise AssertionError(f'unexpected command: {command}')
+        done = subprocess.run(command, shell=True, capture_output=True, text=True)
+        return done.stdout.splitlines(), done.stderr.splitlines(), done.returncode
+
+    def submit(self, folder, script_name):
+        """Accept a job, unless the plan says that the queue refuses it."""
+        with open(os.path.join(folder, script_name)) as f:
+            script = f.read()
+        label = os.path.basename(os.path.dirname(folder))
+        fates = self.plan.get(label, list())
+        result, passes = fates.pop(0) if fates else ('good', 1)
+        if result == 'refused':
+            return list(), ['error: Batch job submission failed: Unspecified error'], 1
+        job = SimpleNamespace(job_id=str(101 + len(self.accepted)), label=label, name=os.path.basename(folder),
+                              folder=folder, script=script, result=result, passes=passes, age=0, state='R',
+                              server_name=re.search(r'^#(?:SBATCH -J|PBS -N) (\S+)', script, re.MULTILINE).group(1))
+        self.accepted.append(job)
+        self.jobs[job.job_id] = job
+        folders = [queued.folder for queued in self.jobs.values() if queued.label == label]
+        self.most_copies = max(self.most_copies, len(folders))
+        self.most_copies_in_a_folder = max(self.most_copies_in_a_folder, folders.count(folder))
+        if self.after_accept is not None:
+            self.after_accept(job)
+        if len(self.accepted) == self.lose_answer_of:
+            self.failing_listings = 3
+            return list(), list(), 0
+        return [f'Submitted batch job {job.job_id}' if script_name == 'submit.sl' else f'{job.job_id}.pbs'], list(), 0
+
+    def listing(self, slurm):
+        """List the queue as squeue or qstat does."""
+        if self.failing_listings:
+            self.failing_listings -= 1
+            return list(), ['Socket timed out'], 1
+        jobs = [job for job in self.jobs.values() if job.job_id not in self.hidden]
+        self.hidden.clear()
+        if slurm:
+            return ['  JOBID PARTITION NAME USER ST TIME NODES NODELIST(REASON)'] \
+                + [f'  {job.job_id} normal {job.server_name[:8]} tester {job.state} 0:05 1 node01' for job in jobs], \
+                list(), 0
+        return ['', 'pbs:', "Req'd Req'd Elap", 'Job ID Username Queue Jobname SessID NDS TSK Memory Time S Time',
+                '-' * 60] + [f'{job.job_id}.pbs tester main_q {job.server_name[:10]} 1 1 8 14gb 24:00 R 00:05'
+                             for job in jobs], list(), 0
+
+    def cancel(self, job_id):
+        """Delete a job. One that ran leaves the part of the log it wrote, and one that did not run leaves none."""
+        job = self.jobs.pop(job_id, None)
+        self.cancelled.append((job_id, job is not None))
+        if job is not None and job.age:
+            self.write_log(job, 'crash')
+
+    def advance(self):
+        """Let the jobs run while the main loop sleeps."""
+        for job in list(self.jobs.values()):
+            job.age += 1
+            if job.state == 'R' and job.age >= job.passes:
+                self.write_log(job, job.result)
+                if job.result == 'failed':
+                    job.state = 'F'
+                    self.hidden.add(job.job_id)
+                else:
+                    del self.jobs[job.job_id]
+
+    @staticmethod
+    def write_log(job, result):
+        """Write the Gaussian log that a job leaves in its folder."""
+        if result == 'none':
+            return
+        kind = 'freq' if job.name.startswith('freq') else 'opt'
+        with open(os.path.join(LOGS, f'{job.label}_{kind}.out')) as f:
+            lines = f.readlines()
+        with open(os.path.join(job.folder, 'input.log'), 'w') as f:
+            f.writelines(lines[:600] if result == 'crash' else lines)
+
+    def copies(self, label='N2H4'):
+        """The jobs of a species that stand in the queue, as (queue ID, ARC job name)."""
+        return [(job.job_id, job.name) for job in self.jobs.values() if job.label == label]
+
+    def history(self, label='N2H4'):
+        """The jobs of a species that the queue ever accepted, as (queue ID, number of the ARC job it belongs to)."""
+        jobs = [job for job in self.accepted if job.label == label]
+        names = list(dict.fromkeys(job.name for job in jobs))
+        return [(job.job_id, names.index(job.name) + 1) for job in jobs]
+
+
+class _Lines(list):
+    """The stdout or stderr of one command that was sent over SSH."""
+
+    def __init__(self, lines, exit_status):
+        super().__init__(f'{line}\n' for line in lines)
+        self.channel = SimpleNamespace(status_event=SimpleNamespace(wait=lambda timeout: True),
+                                       recv_exit_status=lambda: exit_status, close=lambda: None)
+
+    def readlines(self):
+        return list(self)
+
+
+class _Transport(object):
+    """The paramiko session and SFTP client of an ``SSHClient``: the files of the server are in a local folder."""
+
+    def __init__(self, queue):
+        self.queue = queue
+
+    def exec_command(self, command, timeout=None):
+        stdout, stderr, exit_status = (list(), list(), 0) if command == 'ls' else self.queue.run(command)
+        return None, _Lines(stdout, exit_status), _Lines(stderr, exit_status)
+
+    @staticmethod
+    def get(remotepath, localpath):
+        shutil.copyfile(remotepath, localpath)
+
+    @staticmethod
+    def put(localpath, remotepath):
+        shutil.copyfile(localpath, remotepath)
+
+    open = staticmethod(open)
+    stat = staticmethod(os.stat)
+
+
+class _ProbeTestCase(unittest.TestCase):
+    """A real Scheduler, one requested job type per species, on the fake queue."""
+
+    MAX_PASSES = 60
+
+    def setUp(self):
+        self.root = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        base = {'un': 'tester', 'cpus': 8, 'memory': 64}
+        servers = {'local': dict(base, cluster_soft='Slurm')}
+        for name, cluster_soft in (('server2', 'Slurm'), ('server3', 'PBS')):
+            servers[name] = dict(base, cluster_soft=cluster_soft, address='host.example.edu', key='',
+                                 path=os.path.join(self.root, f'{name}_home'))
+        scripts = {name: {'gaussian': SCRIPTS[server['cluster_soft']]} for name, server in servers.items()}
+        for patcher in (patch.dict(settings['servers'], servers), patch.dict(submit_scripts, scripts),
+                        patch('arc.job.adapter.local_arc_path', self.root),
+                        patch('arc.job.local.execute_command', new=self.execute_command),
+                        patch('arc.job.trsh.execute_command', new=self.execute_command),
+                        patch('time.sleep', new=self.sleep)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+        @contextlib.contextmanager
+        def borrow(server):
+            client = SSHClient(server)
+            client._ssh = client._sftp = _Transport(self.queue)
+            yield client
+        set_default_pool(SimpleNamespace(borrow=borrow, close_all=lambda: None))
+        self.addCleanup(reset_default_pool)
+        self.new_run()
+
+    def new_run(self, **kwargs):
+        """Start over with an empty queue, project folder and job ledger."""
+        self.project_directory = tempfile.mkdtemp(dir=self.root)
+        self.ledger = os.path.join(self.root, 'initiated_jobs.csv')
+        if os.path.isfile(self.ledger):
+            os.remove(self.ledger)
+        for name in ('server2_home', 'server3_home'):
+            shutil.rmtree(os.path.join(self.root, name), ignore_errors=True)
+        self.queue, self.passes, self.on_pass, self.log = _Queue(**kwargs), 0, None, list()
+
+    def execute_command(self, command, return_exit_status=False, **kwargs):
+        """Stand in for the shell on the local machine."""
+        answer = self.queue.run(command)
+        return answer if return_exit_status else answer[:2]
+
+    def sleep(self, seconds):
+        """The queue moves on only when the main loop itself sleeps."""
+        if seconds < 1:
+            REAL_SLEEP(seconds)  # The standard library polls a child process.
+            return
+        if sys._getframe(1).f_code.co_name != 'schedule_jobs':
+            return
+        self.passes += 1
+        if self.passes > self.MAX_PASSES:
+            raise _PassLimit
+        if self.on_pass is not None:
+            self.on_pass()
+        self.queue.advance()
+
+    def run_arc(self, server, labels=('N2H4',), restart=False, expect=None, kind='opt'):
+        """
+        Construct a Scheduler, which runs the main loop to its end, as an ARC run or a restart does.
+
+        Args:
+            server (str): The server.
+            labels (tuple, optional): The species.
+            restart (bool, optional): Whether to start from the restart.yml on disk.
+            expect (type, optional): The exception that ends the run.
+            kind (str, optional): The one job type enabled for this run.
+
+        Returns:
+            Scheduler: The scheduler, in the state the run left it.
+        """
+        restart_dict = dict()
+        if restart:
+            restart_dict = read_yaml_file(os.path.join(self.project_directory, 'restart.yml'))
+            species = [ARCSpecies(species_dict=species_dict) for species_dict in restart_dict['species']]
+        else:
+            species = [ARCSpecies(label=label, smiles=SMILES[label],
+                                  xyz=parse_geometry(os.path.join(LOGS, f'{label}_opt.out'))) for label in labels]
+        level = Level(method='wb97xd', basis='def2tzvp')
+        job_types = {job_type: job_type == kind for job_type in
+                     ('conf_opt', 'conf_sp', 'opt', 'fine', 'freq', 'sp', 'rotors', 'orbitals', 'onedmin', 'irc',
+                      'bde')}
+        self.scheduler = Scheduler.__new__(Scheduler)
+        with self.assertLogs('arc', level='INFO') as logged, \
+                self.assertRaises(expect) if expect is not None else contextlib.nullcontext():
+            self.scheduler.__init__(project='probe', ess_settings={'gaussian': [server]}, species_list=species,
+                                    composite_method=None, conformer_opt_level=level, opt_level=level,
+                                    freq_level=level, sp_level=level, scan_level=level, ts_guess_level=level,
+                                    orbitals_level=level, project_directory=self.project_directory,
+                                    job_types=job_types, restart_dict=restart_dict)
+        self.log = [record.getMessage() for record in logged.records]
+        return self.scheduler
+
+    def kill_after(self, accepted, when):
+        """Kill ARC right after the queue accepts its n-th job, or at the next sleep of the main loop."""
+        def kill(*_):
+            if len(self.queue.accepted) == accepted:
+                raise _Killed
+        if when == 'at once':
+            self.queue.after_accept = kill
+        else:
+            self.on_pass = kill
+
+    def restart_arc(self, server):
+        """Start a new Scheduler from restart.yml, on the queue as the earlier run left it."""
+        self.queue.after_accept = self.on_pass = None
+        return self.run_arc(server, restart=True)
+
+    def logged(self, text):
+        """The log messages that hold a text."""
+        return [message for message in self.log if text in message]
+
+    def resent_from(self):
+        """The server statuses with which ``troubleshoot_server()`` was called on a job that was not done."""
+        return re.findall(r'has server status "([^"]*)"', '\n'.join(self.log))
+
+    def saved_jobs(self, label='N2H4'):
+        """The jobs restart.yml lists for a species, as (queue ID, server status)."""
+        restart = read_yaml_file(os.path.join(self.project_directory, 'restart.yml'))
+        return [(job['job_id'], job['job_status'][0]) for job in restart['running_jobs'].get(label, list())]
+
+    def assert_converged(self, label='N2H4'):
+        """ARC read a good output of the species."""
+        output = self.scheduler.output[label]
+        self.assertIs(output['convergence'], True)
+        self.assertTrue(output['job_types']['opt'])
+        self.assertTrue(os.path.isfile(output['paths']['geo']))
+        self.assertTrue(self.logged(f'All jobs for species {label} successfully converged.'))
+
+    def assert_failed(self, label='N2H4'):
+        """ARC ended the species as not converged: an ERROR line, and an entry with no geometry."""
+        output = self.scheduler.output[label]
+        self.assertIsNone(output['convergence'])
+        self.assertFalse(output['job_types']['opt'])
+        self.assertEqual(output['paths']['geo'], '')
+        self.assertTrue(self.logged(f'Species {label} did not converge. Job type status is: '))
+
+
+class TestControl(_ProbeTestCase):
+    """The setup reads a job that ends well."""
+
+    def test_an_optimization_that_ends_well_is_read(self):
+        """Right: the control. One job per species, which the loop reads, and the species converges."""
+        for server in ('local', 'server2', 'server3'):
+            for labels in (('N2H4',), ('N2H4', 'NH2')):
+                with self.subTest(server=server, labels=labels):
+                    self.new_run(plan={'NH2': [('good', 5)]})
+                    sched = self.run_arc(server, labels)
+                    for label in labels:
+                        self.assert_converged(label)
+                        self.assertEqual(len(self.queue.history(label)), 1)
+                    self.assertEqual(self.passes, 5 if 'NH2' in labels else 1)
+                    self.assertEqual((sched.running_jobs, self.queue.jobs, self.queue.cancelled), ({}, {}, []))
+
+
+class TestWhatReachesTheLastBranch(_ProbeTestCase):
+    """
+    The last branch needs the latest opt job of the species to have a server status that is not ``done``.
+
+    ``end_job()`` returns ``True`` only for a job that is ``done``, so the job that ended never gets there itself.
+    """
+
+    def test_an_output_that_is_missing_twice_does_not_reach_it(self):
+        """Right: ARC runs the job once more, then ends the species as not converged. Nothing stays in the queue."""
+        self.new_run(plan={'N2H4': [('none', 1), ('none', 1)]})
+        self.run_arc('local')
+        self.assertTrue(self.logged('for the second time ARC did not find the output'))
+        self.assertEqual(self.queue.history(), [('101', 1), ('102', 2)])
+        self.assertEqual((self.resent_from(), self.queue.jobs), ([], {}))
+        self.assert_failed()
+
+    def test_a_job_the_queue_lists_as_failed_does_not_reach_it(self):
+        """Questionable: ARC does not send the job again, but it also does not read the good output it has."""
+        self.new_run(plan={'N2H4': [('failed', 1)]})
+        self.run_arc('local')
+        self.assertEqual(self.queue.history(), [('101', 1)])
+        self.assertEqual(self.resent_from(), [])
+        self.assertEqual(list(self.scheduler.job_dict['N2H4']['opt'].values())[0].job_status[0], 'errored')
+        self.assert_failed()
+
+
+class TestOneRetry(_ProbeTestCase):
+    """A crash either resubmits this job or starts the next method, never both."""
+
+    PLAN = {'N2H4': [('crash', 1), ('crash', 2), ('good', 6)], 'NH2': [('good', 12)]}
+
+    def test_fault1_a_healthy_next_job_runs_untouched(self):
+        """PBS and Slurm without a node must forget the old crash and read the next job."""
+        for server, nodes in (('server2', ()), ('server3', ('node01',))):
+            for labels in (('N2H4',), ('N2H4', 'NH2')):
+                with self.subTest(server=server, labels=labels):
+                    self.new_run(plan={'N2H4': [('crash', 1), ('good', 3)], 'NH2': [('good', 6)]}, nodes=nodes)
+                    self.run_arc(server, labels)
+                    history = self.queue.history()
+                    self.assertEqual([number for _, number in history], [1, 2])
+                    self.assertEqual(self.queue.cancelled, [(history[0][0], False)])
+                    self.assertEqual(self.resent_from(), [])
+                    self.assertEqual((self.scheduler.running_jobs, self.queue.jobs), ({}, {}))
+                    for label in labels:
+                        self.assert_converged(label)
+
+    def test_fault3_one_retry_then_the_next_method(self):
+        """The first crash sends one copy; the second crash advances beyond change_node."""
+        for server in ('local', 'server2'):
+            for labels in (('N2H4',), ('N2H4', 'NH2')):
+                with self.subTest(server=server, labels=labels):
+                    self.new_run(plan=self.PLAN)
+                    self.run_arc(server, labels)
+                    history = self.queue.history()
+                    self.assertEqual([number for _, number in history], [1, 1, 2])
+                    self.assertEqual(self.queue.most_copies, 1)
+                    self.assertEqual(self.queue.cancelled, [(history[0][0], False)])
+                    jobs = list(self.scheduler.job_dict['N2H4']['opt'].values())
+                    self.assertIn('change_node', jobs[0].ess_trsh_methods)
+                    self.assertIn('trsh_attempt', jobs[1].ess_trsh_methods)
+                    self.assertEqual((self.scheduler.running_jobs, self.queue.jobs), ({}, {}))
+                    for label in labels:
+                        self.assert_converged(label)
+
+    def test_restart_between_crashes_keeps_change_node(self):
+        """A kill during submission or at the next sleep preserves the method already tried."""
+        for server in ('local', 'server2'):
+            for when in ('at once', 'at the next sleep'):
+                with self.subTest(server=server, when=when):
+                    self.new_run(plan=self.PLAN)
+                    self.kill_after(accepted=2, when=when)
+                    self.run_arc(server, expect=_Killed)
+                    saved = read_yaml_file(os.path.join(self.project_directory, 'restart.yml'))
+                    self.assertEqual(len(saved['running_jobs']['N2H4']), 1)
+                    self.assertIn('change_node', saved['running_jobs']['N2H4'][0]['ess_trsh_methods'])
+                    self.assertEqual(self.queue.copies(), [('102', self.queue.accepted[0].name)])
+                    self.restart_arc(server)
+                    self.assertEqual(self.queue.history(), [('101', 1), ('102', 1), ('103', 2)])
+                    self.assertEqual(self.queue.cancelled, [('101', False)])
+                    self.assertEqual(self.queue.most_copies, 1)
+                    self.assert_converged()
+
+    def test_restart_with_the_next_method_in_the_queue(self):
+        """The probe's kill/restart of the healthy next job still recovers exactly one copy."""
+        for server in ('local', 'server2'):
+            for when in ('at once', 'at the next sleep'):
+                with self.subTest(server=server, when=when):
+                    self.new_run(plan=self.PLAN)
+                    self.kill_after(accepted=3, when=when)
+                    self.run_arc(server, expect=_Killed)
+                    self.assertEqual(self.queue.copies(), [('103', self.queue.accepted[-1].name)])
+                    self.assertEqual(len(self.saved_jobs()), 1)
+                    self.restart_arc(server)
+                    self.assertEqual(len(self.queue.accepted), 3)
+                    self.assertEqual(self.queue.copies(), [])
+                    self.assert_converged()
+
+    def test_running_job_is_left_alone_by_opt_troubleshooting(self):
+        """The fallback cannot cancel a tracked job or one with a running server status."""
+        for tracked, status in ((True, 'running'), (True, 'done'), (False, 'running')):
+            with self.subTest(tracked=tracked, status=status):
+                self.new_run(plan={'N2H4': [('good', 4)]})
+                self.kill_after(accepted=1, when='at the next sleep')
+                self.run_arc('local', expect=_Killed)
+                job = next(iter(self.scheduler.job_dict['N2H4']['opt'].values()))
+                job.job_status[0] = status
+                if not tracked:
+                    self.scheduler.running_jobs['N2H4'].clear()
+                with self.assertLogs('arc', level='INFO') as logged:
+                    self.scheduler.troubleshoot_opt_jobs('N2H4')
+                self.assertEqual(len(logged.records), 1)
+                self.assertIn('Leaving running or parked opt job', logged.records[0].getMessage())
+                self.assertEqual(len(self.queue.accepted), 1)
+                self.assertEqual(self.queue.cancelled, [])
+                self.assertEqual(self.queue.copies(), [('101', job.job_name)])
+
+    def test_fault2_parked_job_is_not_sent_again_and_restart_reads_it(self):
+        """A lost answer leaves one queued copy, preserved through the optimization fallback."""
+        for server in ('local', 'server2'):
+            for lost in (2, 3):
+                with self.subTest(server=server, lost=lost):
+                    self.new_run(plan=self.PLAN, lose_answer_of=lost)
+                    self.run_arc(server)
+                    self.assertTrue(self.logged('ARC does not submit it again'))
+                    name = self.queue.accepted[lost - 1].name
+                    self.assertEqual(self.queue.copies(), [(str(100 + lost), name)])
+                    self.assertEqual(self.queue.most_copies_in_a_folder, 1)
+                    self.assertEqual(self.queue.cancelled, [('101', False)])
+                    self.assertEqual(self.scheduler.stranded_jobs['N2H4'], [name])
+                    self.assertEqual(self.saved_jobs(), [(None, 'submission_unknown')])
+                    with self.assertLogs('arc', level='INFO') as logged:
+                        self.scheduler.troubleshoot_opt_jobs('N2H4')
+                    self.assertEqual(len(logged.records), 1)
+                    self.assertIn('Leaving running or parked opt job', logged.records[0].getMessage())
+                    self.assertEqual(len(self.queue.accepted), lost)
+                    self.assertEqual(self.queue.cancelled, [('101', False)])
+                    self.restart_arc(server)
+                    self.assertEqual(len(self.queue.accepted), 3)
+                    self.assertEqual(self.queue.most_copies_in_a_folder, 1)
+                    self.assert_converged()
+
+    def test_faults1_and3_frequency_retry(self):
+        """The same choice works through the real frequency completion caller."""
+        for server, nodes, expected in (('server3', ('node01',), [1, 2]),
+                                        ('server2', (), [1, 2]),
+                                        ('local', ('node01',), [1, 1, 2]),
+                                        ('server2', ('node01',), [1, 1, 2])):
+            with self.subTest(server=server, nodes=nodes):
+                fates = [('crash', 1)] * (len(expected) - 1) + [('good', 3)]
+                self.new_run(plan={'N2H4': fates}, nodes=nodes)
+                snapshots = []
+                self.on_pass = lambda: snapshots.append((
+                    list(self.scheduler.running_jobs.get('N2H4', [])),
+                    [job.name for job in self.queue.jobs.values()]))
+                self.run_arc(server, kind='freq')
+                self.assertTrue(snapshots)
+                for running, queued in snapshots:
+                    self.assertEqual(running, queued)
+                    self.assertEqual(len(running), 1)
+                self.assertEqual([number for _, number in self.queue.history()], expected)
+                self.assertEqual(self.queue.cancelled, [('101', False)])
+                self.assertEqual(self.queue.most_copies, 1)
+                self.assertTrue(self.scheduler.output['N2H4']['job_types']['freq'])
+                self.assertIs(self.scheduler.output['N2H4']['convergence'], True)
+                self.assertEqual(self.queue.jobs, {})
+
+    def test_submission_result_distinguishes_no_node_and_refusal(self):
+        """Use the real adapter and queue: permission to retry is not a confirmed submission."""
+        for server, nodes, fate, expected in (('local', ('node01',), 'good', True),
+                                              ('server2', ('node01',), 'good', True),
+                                              ('server2', (), 'good', False),
+                                              ('server3', ('node01',), 'good', False),
+                                              ('server2', ('node01',), 'refused', False)):
+            with self.subTest(server=server, nodes=nodes, fate=fate):
+                self.new_run(plan={'N2H4': [('good', 1), (fate, 3)]}, nodes=nodes)
+                self.run_arc(server)
+                job = next(iter(self.scheduler.job_dict['N2H4']['opt'].values()))
+                self.assertIs(job.troubleshoot_server(), expected)
+                self.assertEqual(len(self.queue.copies()), int(expected))
+
+    def test_refused_change_node_continues_to_the_next_method(self):
+        """A refused resubmission is not tracked as a running copy of the old crash."""
+        self.new_run(plan={'N2H4': [('crash', 1), ('refused', 0), ('good', 3)]})
+        self.run_arc('server2')
+        self.assertEqual([number for _, number in self.queue.history()], [1, 2])
+        self.assertEqual(self.queue.cancelled, [('101', False)])
+        self.assert_converged()
+
+    def test_the_old_errored_overlap_plans_no_longer_orphan_a_job(self):
+        """Without overlapping retries, the old probe's fifth, orphaned submission is never sent."""
+        for server, failures in (('local', [('none', 1), ('none', 1)]),
+                                  ('server2', [('refused', 0), ('refused', 0)])):
+            for labels in (('N2H4',), ('N2H4', 'NH2')):
+                with self.subTest(server=server, labels=labels):
+                    self.new_run(plan={'N2H4': [('crash', 1), ('crash', 8)] + failures + [('good', 2)],
+                                       'NH2': [('good', 14)]})
+                    self.run_arc(server, labels)
+                    self.assertEqual(len(self.queue.history()), 4 if server == 'local' else 2)
+                    self.assertEqual(self.queue.copies(), [])
+                    self.assertEqual(self.saved_jobs(), [])
+                    self.assert_failed()
+                    if 'NH2' in labels:
+                        self.assert_converged('NH2')
+
+    def test_untracked_errored_fallback_remains_out_of_scope(self):
+        """Characterize the remaining input: an already untracked error can still be sent without tracking."""
+        for server in ('local', 'server2'):
+            with self.subTest(server=server):
+                self.new_run()
+                self.run_arc(server)
+                job = next(iter(self.scheduler.job_dict['N2H4']['opt'].values()))
+                job.job_status[0] = 'errored'
+                self.scheduler.troubleshoot_opt_jobs('N2H4')
+                self.assertEqual(self.queue.copies(), [('102', job.job_name)])
+                self.assertEqual(self.scheduler.running_jobs.get('N2H4'), [])
+                self.assertEqual(self.saved_jobs(), [(None, 'submission_unknown')])
+
+
+    def test_directed_scan_retry_keeps_its_folder_until_the_point_finishes(self):
+        """A retried point stays unfinished, keeps its files, and is processed once after its energy arrives."""
+        for server in ('local', 'server2'):
+            with self.subTest(server=server):
+                self.new_run()
+                sched = self.run_arc(server)
+                self.queue.plan['N2H4'] = [('crash', 1), ('good', 3)]
+                torsions = [[2, 0, 1, 4]]
+                rotor = {'pivots': [[1, 2]], 'torsion': torsions, 'scan': [[3, 1, 2, 5]],
+                         'directed_scan_type': 'brute_force_sp', 'directed_scan': {}, 'number_of_running_jobs': 1,
+                         'original_dihedrals': [], 'cont_indices': [], 'invalidation_reason': '', 'success': None,
+                         'scan_path': '', 'trsh_methods': [], 'trsh_counter': 0, 'dimensions': 1, 'top': [[1, 3]],
+                         'symmetry': None, 'max_e': None}
+                sched.species_dict['N2H4'].rotors_dict = {0: rotor}
+                sched.run_job(label='N2H4', xyz=sched.species_dict['N2H4'].get_xyz(),
+                              level_of_theory=sched.scan_level, job_type='directed_scan', job_adapter='gaussian',
+                              directed_scan_type='brute_force_sp', torsions=torsions, dihedrals=[0.0], rotor_index=0)
+                point = next(iter(sched.job_dict['N2H4']['directed_scan'].values()))
+                processed, retry_observations = [], []
+
+                def check_queued_point():
+                    self.assertEqual(sched.count_unfinished_scan_points('N2H4', 0), 1)
+                    self.assertEqual(rotor['number_of_running_jobs'], 1)
+                    self.assertEqual(processed, [])
+                    self.assertEqual(rotor['directed_scan'], {})
+                    self.assertTrue(os.path.isdir(point.local_path), 'running directed-scan point lost its folder')
+                    if len(self.queue.accepted) == 3:
+                        self.assertEqual(self.queue.copies(), [('103', point.job_name)])
+                        retry_observations.append(point.job_id)
+
+                def observe_processing(frame, event, arg):
+                    # Observe the real call without replacing any Scheduler or job method.
+                    if event == 'call' and frame.f_code is Scheduler.process_directed_scans.__code__:
+                        processed.append((sched.count_unfinished_scan_points('N2H4', 0),
+                                          rotor['directed_scan'][('0.00',)]['energy']))
+
+                self.on_pass = check_queued_point
+                previous_profile = sys.getprofile()
+                try:
+                    sys.setprofile(observe_processing)
+                    with self.assertLogs('arc', level='INFO'):
+                        sched.schedule_jobs()
+                finally:
+                    sys.setprofile(previous_profile)
+                self.assertEqual(retry_observations, ['103'] * 3)
+                self.assertEqual(self.queue.history(), [('101', 1), ('102', 2), ('103', 2)])
+                self.assertEqual(self.queue.cancelled, [('102', False)])
+                self.assertEqual(point.job_status[1]['status'], 'done')
+                self.assertFalse(os.path.exists(point.local_path))
+                expected_energy = parse_e_elect(os.path.join(LOGS, 'N2H4_opt.out'))
+                self.assertIsNotNone(expected_energy)
+                self.assertEqual(processed, [(0, expected_energy)])
+                self.assertEqual(float(rotor['directed_scan'][('0.00',)]['energy']), 0.0)  # normalized by processing
+                self.assertEqual(sched.count_unfinished_scan_points('N2H4', 0), 0)
+                self.assertEqual(rotor['number_of_running_jobs'], 0)
+                self.assertTrue(os.path.isfile(rotor['scan_path']))
+                self.assertEqual(self.queue.jobs, {})
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -1236,9 +1236,9 @@ class JobAdapter(ABC):
                 'make_x': make_x,
                 }
 
-    def troubleshoot_server(self):
+    def troubleshoot_server(self) -> bool:
         """
-        Troubleshoot server errors.
+        Troubleshoot server errors and return whether a submission is confirmed running.
         """
         node, run_job = trsh_job_on_server(server=self.server,
                                            job_name=self.job_name,
@@ -1252,6 +1252,8 @@ class JobAdapter(ABC):
         if run_job:
             # resubmit job
             self.execute()
+            return self.job_status[0] == 'running'
+        return False
 
     def troubleshoot_queue(self) -> bool:
         """Troubleshoot queue errors.
