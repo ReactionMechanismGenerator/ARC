@@ -594,6 +594,7 @@ class SSHClient(object):
     def recover_submission(self,
                            remote_path: str,
                            ignored_job_ids: tuple[str, ...] = (),
+                           expected_name: str | None = '',
                            ) -> tuple[str, str | None] | None:
         """
         Look in the server's queue for a job whose submission gave no job ID.
@@ -601,6 +602,7 @@ class SSHClient(object):
         Args:
             remote_path (str): The job's folder path on the server.
             ignored_job_ids (tuple[str, ...], optional): The IDs of earlier jobs with the same name and folder.
+            expected_name (str | None, optional): Restart name from ARC; None means unnamed, '' uses the server script.
 
         Returns:
             tuple[str, str | None] | None: See :meth:`arc.job.lost_submission.SubmissionLookup.recover`.
@@ -613,7 +615,7 @@ class SSHClient(object):
                                 status_command=check_status_command.get(cluster_soft),
                                 path=remote_path,
                                 submit_filename=submit_filenames.get(cluster_soft, ''),
-                                ignored_job_ids=ignored_job_ids).recover()
+                                ignored_job_ids=ignored_job_ids, expected_name=expected_name).recover()
 
     def connect(self) -> None:
         """

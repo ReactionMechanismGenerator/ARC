@@ -191,6 +191,21 @@ class TestCFourQueueSubmissionSharesAConnection(unittest.TestCase):
         adapter._open_or_borrow_ssh.assert_not_called()
         submitted.assert_called_once_with(path='/local/job')
 
+    def test_a_restarted_retry_ignores_its_deleted_copy(self):
+        for server in ('local', 'server2'):
+            with self.subTest(server=server):
+                adapter = self._adapter(server)
+                adapter._submission_ignored_job_ids = ('90',)
+                if server == 'local':
+                    with patch('arc.job.adapters.cfour.submit_job', return_value=('running', '101')) as submit:
+                        CFourAdapter.execute_queue(adapter)
+                    submit.assert_called_once_with(path='/local/job', ignored_job_ids=('90',))
+                else:
+                    submit = adapter._open_or_borrow_ssh.return_value.__enter__.return_value.submit_job
+                    submit.return_value = ('running', '101')
+                    CFourAdapter.execute_queue(adapter)
+                    submit.assert_called_once_with(remote_path='/remote/job', ignored_job_ids=('90',))
+
 
 if __name__ == '__main__':
     unittest.main(testRunner=unittest.TextTestRunner(verbosity=2))

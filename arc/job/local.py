@@ -387,6 +387,7 @@ def submit_job(path: str,
 def recover_submission(path: str,
                        submit_filename: str | None = None,
                        ignored_job_ids: tuple[str, ...] = (),
+                       expected_name: str | None = '',
                        ) -> tuple[str, str | None] | None:
     """
     Look in the local queue for a job whose submission gave no job ID.
@@ -395,6 +396,7 @@ def recover_submission(path: str,
         path (str): The job's folder path.
         submit_filename (str, optional): The submit script file name.
         ignored_job_ids (tuple[str, ...], optional): The IDs of earlier jobs with the same name and folder.
+        expected_name (str | None, optional): Restart name from ARC; None means unnamed, '' uses the server script.
 
     Returns:
         tuple[str, str | None] | None: See :meth:`arc.job.lost_submission.SubmissionLookup.recover`.
@@ -407,7 +409,7 @@ def recover_submission(path: str,
                             status_command=check_status_command.get(cluster_soft),
                             path=path,
                             submit_filename=submit_filename or submit_filenames.get(cluster_soft, ''),
-                            ignored_job_ids=ignored_job_ids).recover()
+                            ignored_job_ids=ignored_job_ids, expected_name=expected_name).recover()
 
 
 def _is_pbs_refusal(cluster_soft: str, stderr: list[str]) -> bool:

@@ -107,6 +107,10 @@ awk '{{printf "%7s 0.45326 %-10.10s tester       r     10/26/2018 11:08:30 long@
         'submit': ('condor_submit', 'echo "Submitting job(s)."; echo "1 job(s) submitted to cluster $id."\n'),
         'status': {'condor_q': """
 if [ "$1" != -cons ]; then
+  if [ "$4" = JobName ]; then
+    awk -v id="$1" '$1 == id && $3 != "-" {{print $3, ($2 == "none" ? "undefined" : $2)}}' {state}/queue
+    exit
+  fi
   awk -v id="$1" '$1 == id && $3 != "-" {{print $3}}' {state}/queue
   exit
 fi
@@ -223,6 +227,8 @@ class TestLostSubmission(unittest.TestCase):
                 self.assertEqual(len(scheduler.lines('commands')), 3)
                 self.assertEqual(len(logged.records), 1, logged.output)
                 self.assertIn('101', logged.records[0].getMessage())
+                self.assertIn('ARC had no job ID', logged.records[0].getMessage())
+                self.assertNotIn('gave no job ID', logged.records[0].getMessage())
 
     def test_a_job_that_shows_only_at_the_second_look_is_found(self):
         for cluster_soft in FAMILIES:
@@ -272,6 +278,8 @@ class TestLostSubmission(unittest.TestCase):
                 self.assertEqual(len(messages), 1, messages)
                 self.assertIn(self.folder, messages[0])
                 self.assertIn('Socket timed out', messages[0])
+                self.assertIn('ARC has no job ID', messages[0])
+                self.assertNotIn('gave no job ID', messages[0])
 
     def test_a_job_of_that_name_without_a_folder_stops_the_job(self):
         for cluster_soft in FAMILIES:
@@ -296,6 +304,86 @@ class TestLostSubmission(unittest.TestCase):
                 scheduler.add_job('90', 'none', '/home/tester/another/conf_opt_0')
                 self.assertEqual(self.submit(scheduler), ('running', '101'))
                 self.assertEqual(len(scheduler.lines('submitted')), 1)
+
+    def recover_after_restart(self, scheduler, expected_name):
+        """Use the real command runner, with ARC's expected name independent of the remote script."""
+        family = scheduler.cluster_soft
+        with patch.dict(settings['servers'], {'local': {'cluster_soft': family, 'un': 'tester'}}), \
+                patch.dict(settings['check_status_command'], {family: scheduler.status_command}):
+            return local.recover_submission(self.folder, expected_name=expected_name)
+
+    def test_restart_name_ignores_missing_or_stale_script(self):
+        for family in FAMILIES:
+            for script in ('missing', 'old'):
+                for present in (False, True):
+                    with self.subTest(family=family, script=script, present=present):
+                        scheduler = self.scheduler(family, name='old_name')
+                        if script == 'missing':
+                            os.remove(os.path.join(self.folder, settings['submit_filenames'][family]))
+                        scheduler.add_job('90', 'old_name', self.folder)
+                        scheduler.add_job('91', 'expected', self.folder + '_other')
+                        if present:
+                            scheduler.add_job('101', 'expected', self.folder)
+                        result = self.recover_after_restart(scheduler, 'expected')
+                        self.assertEqual(result, ('running', '101') if present else None)
+                        self.assertEqual(scheduler.lines('submitted'), [])
+
+    def test_restart_without_a_template_name_is_unknown_only_if_folder_matches(self):
+        for family in FAMILIES:
+            for matching_folder in (False, True):
+                with self.subTest(family=family, matching_folder=matching_folder):
+                    scheduler = self.scheduler(family, name=None)
+                    scheduler.add_job('90', 'other_name', self.folder if matching_folder else self.folder + '_other')
+                    self.assertEqual(self.recover_after_restart(scheduler, None),
+                                     (SUBMISSION_UNKNOWN, None) if matching_folder else None)
+
+    def test_restart_without_a_scheduler_name_is_unknown(self):
+        for family in FAMILIES:
+            with self.subTest(family=family):
+                scheduler = self.scheduler(family)
+                scheduler.add_job('90', 'none', self.folder)
+                if family != 'HTCondor':
+                    program = 'scontrol' if family == 'Slurm' else 'qstat'
+                    path = os.path.join(scheduler.root, 'bin', program)
+                    with open(path) as source:
+                        script = source.read()
+                    # Preserve the folder while omitting only the detail's full name.
+                    if family == 'Slurm':
+                        script = script.replace(' JobName=', ' OmittedName=')
+                    elif family == 'PBS':
+                        script = script.replace('Job_Name = ', 'OmittedName = ')
+                    else:
+                        script = script.replace('job_name:', 'omitted_name:')
+                    with open(path, 'w') as target:
+                        target.write(script)
+                with self.assertLogs('arc', level='WARNING') as logged:
+                    self.assertEqual(self.recover_after_restart(scheduler, 'a12'), (SUBMISSION_UNKNOWN, None))
+                self.assertTrue(any('name' in line.lower() for line in logged.output))
+
+    def test_restart_missing_folder_is_absent_but_unanswered_folder_is_unknown(self):
+        for family in FAMILIES:
+            with self.subTest(family=family):
+                scheduler = self.scheduler(family)
+                shutil.rmtree(self.folder)
+                self.assertIsNone(self.recover_after_restart(scheduler, 'a12'))
+                with patch.object(local, 'execute_command', return_value=([], ['Socket timed out'], None)):
+                    self.assertEqual(self.recover_after_restart(scheduler, 'a12'), (SUBMISSION_UNKNOWN, None))
+
+    def test_restart_permission_failure_does_not_mean_missing_folder(self):
+        scheduler = self.scheduler('Slurm')
+        # Inject the host read: chmod-based permission tests depend on the runner's uid.
+        with patch.object(local, 'execute_command', return_value=([], ['Permission denied'], 2)):
+            self.assertEqual(self.recover_after_restart(scheduler, 'a12'), (SUBMISSION_UNKNOWN, None))
+
+    def test_restart_silent_transport_is_not_an_empty_queue(self):
+        scheduler = self.scheduler('Slurm')
+        execute = local.execute_command
+
+        def no_answer(command, **kwargs):
+            return (None, None, None) if command == scheduler.status_command else execute(command, **kwargs)
+
+        with patch.object(local, 'execute_command', side_effect=no_answer):
+            self.assertEqual(self.recover_after_restart(scheduler, 'a12'), (SUBMISSION_UNKNOWN, None))
 
     def test_a_listing_without_names_is_looked_through_by_folder_and_full_name(self):
         """An older number in the same folder is told apart by the full name the scheduler gives."""
