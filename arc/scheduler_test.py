@@ -6329,8 +6329,9 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         Returns:
             Scheduler: The scheduler, once all jobs ended.
         """
-        sp_level = Level(method='CCSD(T)', basis='cc-pVTZ', software='molpro', solvation_method='SMD', solvent='water',
-                         solvation_scheme_level=Level(method='CCSD(T)', basis='cc-pVDZ', software='molpro'))
+        sp_level = Level(method='CCSD(T)', basis='cc-pVTZ', software='gaussian', solvation_method='SMD',
+                         solvent='water',
+                         solvation_scheme_level=Level(method='CCSD(T)', basis='cc-pVDZ', software='gaussian'))
         rxn = ARCReaction(r_species=[species[0]], p_species=[species[1]])
         rxn.index, rxn.ts_label = 0, species[2].label
         return Scheduler(project='test_scheme_sp_restart',
