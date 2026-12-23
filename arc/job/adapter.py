@@ -9,11 +9,13 @@ A multiprocess job could be executed "incore" (taking no advantage of potential 
 or be submitted to the queue, in which case a powerful "pipe" (similar to job arrays) will be created.
 """
 
+import copy
 import csv
 import datetime
 import itertools
 import math
 import os
+import re
 import shutil
 import time
 from abc import ABC, abstractmethod
@@ -66,6 +68,9 @@ constraint_type_dict = {2: 'B', 3: 'A', 4: 'D'}
 MEMORY_GB_TO_MIB = 1024
 DEFAULT_JOB_MEMORY_OVERHEAD = 1.10
 CAPPED_JOB_MEMORY_OVERHEAD = 1.05
+
+# E.g., "=>> pbs: job killed: walltime 10837 exceeded limit 10800"
+PBS_KILL_PATTERN = re.compile(r'job killed:\s+(\w+)\s+\S+\s+exceeded limit\s+(\S+)')
 
 
 class JobEnum(str, Enum):
@@ -826,6 +831,22 @@ class JobAdapter(ABC):
             self.submit_script_memory = math.ceil(total_submit_script_memory_mib / self.cpu_cores)
         self.set_input_file_memory()
 
+    def requests_more_memory(self, memory_gb: float) -> bool:
+        """
+        Check whether this job, sent again with another job memory, would ask its server for more memory.
+
+        Args:
+            memory_gb (float): The job memory in GB to send the job with.
+
+        Returns:
+            bool: ``True`` if both the job memory, after the node memory cap, and the submitted request would grow.
+        """
+        trial = copy.copy(self)
+        trial.job_memory_gb, trial.job_status = memory_gb, ['initializing', {'keywords': list()}]
+        trial.set_cpu_and_mem()
+        return trial.job_memory_gb > self.job_memory_gb \
+            and trial.submit_script_memory_mib > self.submit_script_memory_mib
+
     def as_dict(self) -> dict:
         """
         A helper function for dumping this object as a dictionary, used for saving in the restart file.
@@ -978,10 +999,26 @@ class JobAdapter(ABC):
                         self.job_status[1]['line'] = line
                         break
                     elif 'job killed' in line and 'exceeded limit' in line and cluster_soft == 'pbs':
-                        # =>> PBS: job killed: walltime 10837 exceeded limit 10800
+                        kill = PBS_KILL_PATTERN.search(line)
+                        resource, limit = kill.groups() if kill is not None else ('', '')
+                        if resource in ['mem', 'vmem', 'pmem', 'pvmem']:
+                            logger.warning(f'Looks like the job was killed on {self.server} due to its memory limit. '
+                                           f'Got: {line}')
+                            self.job_status[1].update({'status': 'errored', 'keywords': ['Memory'],
+                                                       'error': 'Insufficient job memory.', 'line': line})
+                            break
+                        if resource not in ['walltime', 'cput'] or re.fullmatch('[0-9]+', limit) is None:
+                            logger.warning(f'Looks like job {self.job_name} was killed on {self.server} at a limit. '
+                                           f'ARC does not know this limit. Got: {line}')
+                            if self.job_status[1]['status'] != 'errored' \
+                                    or not set(self.job_status[1]['keywords']) - {'Unknown', 'NoOutput'}:
+                                self.job_status[1].update({
+                                    'status': 'errored', 'keywords': ['Unknown'], 'line': line,
+                                    'error': 'Job killed by the server at a limit that ARC does not know.'})
+                            break
                         logger.warning(f'Looks like the job was killed on {self.server} due to time limit. '
                                        f'Got: {line}')
-                        time_limit = int(line.split('limit')[1].split()[0])/3600
+                        time_limit = int(limit)/3600
                         new_max_job_time = self.max_job_time - time_limit if self.max_job_time > time_limit else 1
                         logger.warning(f'Setting max job time to {new_max_job_time} (was {time_limit})')
                         self.max_job_time = new_max_job_time

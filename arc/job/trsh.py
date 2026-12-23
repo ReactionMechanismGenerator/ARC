@@ -49,6 +49,20 @@ delete_command, gaussian_memory_headroom_fractions, inconsistency_ab, inconsiste
     settings['default_job_settings']
 
 
+def is_scheduler_kill(job_status: dict, keyword: str) -> bool:
+    """
+    Check whether the scheduler, and not the ESS, ended a job at a limit.
+
+    Args:
+        job_status (dict): The ESS job status dictionary.
+        keyword (str): The keyword of the limit, ``'Memory'``, or ``'Unknown'`` for a limit ARC does not know.
+
+    Returns:
+        bool: Whether the scheduler killed the job at this limit.
+    """
+    return job_status.get('keywords') == [keyword] and 'job killed' in job_status.get('line', '')
+
+
 def determine_ess_status(output_path: str,
                          species_label: str,
                          job_type: str,

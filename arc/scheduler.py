@@ -75,7 +75,8 @@ from arc.job.pipe.pipe_state import ROTOR_SCAN_1D_TASK_FAMILY, TaskState, read_t
 from arc.job.queue_status import MISSING_COMMAND_EXIT_STATUS, queue_outage_limit
 from arc.job.ssh import queue_query_connection
 from arc.job.ssh_pool import borrow_ssh_client
-from arc.job.trsh import (scan_quality_check,
+from arc.job.trsh import (is_scheduler_kill,
+                          scan_quality_check,
                           trsh_conformer_isomorphism,
                           trsh_ess_job,
                           trsh_negative_freq,
@@ -2133,6 +2134,9 @@ class Scheduler(object):
         if not os.path.isfile(job.local_path_to_output_file) and not job.execution_type == 'incore':
             job.rename_output_file()
         if not os.path.isfile(job.local_path_to_output_file) and not job.execution_type == 'incore':
+            if is_scheduler_kill(job.job_status[1], 'Memory'):
+                self.troubleshoot_killed_job_without_output(label=label, job=job, job_name=job_name)
+                return False
             if 'restart_due_to_file_not_found' in job.ess_trsh_methods:
                 job.job_status[0] = 'errored'
                 job.job_status[1]['status'] = 'errored'
@@ -2179,6 +2183,28 @@ class Scheduler(object):
                         rotors_dict['scan_software'] = job.job_adapter
             self.save_restart_dict()
             return True
+
+    def troubleshoot_killed_job_without_output(self, label: str, job: JobAdapter, job_name: str):
+        """
+        Troubleshoot a job the scheduler killed before its output file was written. It did run, so it is not rerun as
+        a job that never ran. A job of a type that has no ESS troubleshooting fails.
+
+        Args:
+            label (str): The species label.
+            job (JobAdapter): The job.
+            job_name (str): The job name from the running_jobs dict.
+        """
+        if job_name in self.running_jobs[label]:
+            self.running_jobs[label].remove(job_name)
+        if job.tsg is None and job.job_type in ['conf_opt', 'conf_sp', 'opt', 'optfreq', 'freq', 'sp', 'composite',
+                                                'scan', 'directed_scan']:
+            self.troubleshoot_ess(label=label, job=job, level_of_theory=job.level, conformer=job.conformer)
+            return
+        job.job_status[0] = 'errored'
+        message = f'The scheduler killed job {job.job_name} of {label}, which left no output file. It is not ' \
+                  f'sent again. Got: {job.job_status[1]["line"]}'
+        logger.error(message)
+        self.output[label]['errors'] += f'Error: {message}; '
 
     def _run_a_job(self,
                    job: JobAdapter,
@@ -7359,6 +7385,13 @@ class Scheduler(object):
                          cpu_cores=job.cpu_cores,
                          ess_trsh_methods=job.ess_trsh_methods,
                          )
+        if is_scheduler_kill(job.job_status[1], 'Memory') and (couldnt_trsh or not job.requests_more_memory(memory)):
+            couldnt_trsh = True
+            message = f'Could not troubleshoot {job.job_type} for {label}! The scheduler killed {job.job_name} at ' \
+                      f'its memory limit, and ARC has no larger memory request to send it with than the ' \
+                      f'{job.job_memory_gb:.2f} GB it had. Not sending it again. Got: {job.job_status[1]["line"]}'
+            logger.error(message)
+            output_errors.append(f'Error: {message}; ')
         for output_error in output_errors:
             self.output[label]['errors'] += output_error
             if 'Could not troubleshoot' in output_error and 'tsg' in job.job_name:

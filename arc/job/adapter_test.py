@@ -1045,5 +1045,110 @@ class TestRemoteJobPaths(unittest.TestCase):
             self._remote_path({'cluster_soft': 'local', 'un': 'user'}, server='local')
 
 
+class TestPbsKillLines(unittest.TestCase):
+    """What ARC reads from the line PBS writes when it kills a job at a limit."""
+
+    MEMORY_LINE = '=>> PBS: job killed: mem 36045000kb exceeded limit 34406400kb'
+    UNKNOWN_LINES = ('=>> PBS: job killed: ncpus 37.94 exceeded limit 36 (sum)',
+                     '=>> PBS: job killed: walltime 24:00:10 exceeded limit 24:00:00',
+                     '=>> PBS: job killed: walltime 86415 exceeded limit',
+                     '=>> PBS: job killed: exceeded limit 10800')
+
+    def setUp(self):
+        self.project_directory = tempfile.mkdtemp(prefix='arc_test_pbs_kill_')
+        self.addCleanup(shutil.rmtree, self.project_directory, ignore_errors=True)
+        for patcher in (patch('arc.job.local.execute_command', return_value=([], [], 0)), patch('time.sleep')):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def job(self, err_txt=None, **kwargs) -> GaussianAdapter:
+        """A job that is no longer in the queue, with the given text in its err.txt."""
+        job = GaussianAdapter(execution_type='queue', job_name='opt_101', job_type='opt', job_id='123456', job_num=101,
+                              job_server_name='server3', level=Level(method='cbs-qb3'), project='test',
+                              project_directory=self.project_directory, server='server3', testing=True,
+                              species=[ARCSpecies(label='spc1', xyz=['O 0 0 1'])], **kwargs)
+        if err_txt is not None:
+            os.makedirs(job.local_path, exist_ok=True)
+            with open(os.path.join(job.local_path, 'err.txt'), 'w') as f:
+                f.write(err_txt)
+        return job
+
+    def look(self, job) -> dict:
+        """Determine the status of the job, and return a copy of its ESS status."""
+        self.assertIs(job.determine_job_status(), True)
+        self.assertEqual(job.job_status[0], 'done')
+        return dict(job.job_status[1])
+
+    def test_a_memory_kill_asks_for_troubleshooting_the_memory(self):
+        for resource in ('mem', 'vmem', 'pmem', 'pvmem'):
+            with self.subTest(resource=resource):
+                line = self.MEMORY_LINE.replace('mem', resource)
+                job = self.job(err_txt=f'{line}\n')
+                max_job_time = job.max_job_time
+                with self.assertLogs('arc', level='WARNING') as logged:
+                    first = self.look(job)
+                self.assertEqual(first, {'status': 'errored', 'keywords': ['Memory'],
+                                         'error': 'Insufficient job memory.', 'line': line.lower()})
+                self.assertTrue(any(line.lower() in message for message in logged.output), logged.output)
+                self.assertEqual(self.look(job), first)
+                self.assertEqual(job.max_job_time, max_job_time)
+
+    def test_a_time_kill_in_whole_seconds_is_a_time_limit(self):
+        with open(os.path.join(ARC_TESTING_PATH, 'server', 'pbs', 'timelimit', 'err.txt')) as f:
+            walltime = f.read()
+        for text in (walltime, walltime.replace('walltime', 'cput')):
+            job = self.job(err_txt=text, max_job_time=120)
+            first = self.look(job)
+            self.assertEqual(first['status'], 'errored')
+            self.assertEqual(first['keywords'], ['ServerTimeLimit'])
+            self.assertEqual(first['error'], 'Job killed by the server since it reached the maximal time limit.')
+            self.assertEqual(first['line'], text.splitlines()[0].lower())
+            self.assertEqual(job.max_job_time, 96)
+            self.assertEqual(self.look(job), first)
+
+    def test_any_other_limit_is_unknown_and_never_a_time_limit(self):
+        for line in self.UNKNOWN_LINES:
+            with self.subTest(line=line):
+                job = self.job(err_txt=f'{line}\n')
+                max_job_time = job.max_job_time
+                with self.assertLogs('arc', level='WARNING') as logged:
+                    first = self.look(job)
+                self.assertEqual((first['status'], first['keywords'], first['line']),
+                                 ('errored', ['Unknown'], line.lower()))
+                self.assertIn('ARC does not know', first['error'])
+                self.assertTrue(any('ARC does not know this limit' in message and line.lower() in message
+                                    for message in logged.output), logged.output)
+                self.assertEqual(self.look(job), first)
+                self.assertEqual(job.max_job_time, max_job_time)
+
+    def test_an_unknown_limit_keeps_only_a_specific_ess_error(self):
+        for ess_status, kept in ((('errored', ['SCF', 'GL502'], 'Unconverged SCF', 'l502.exe'), True),
+                                 (('errored', ['Unknown'], 'Unknown', 'x'), False),
+                                 (('errored', ['NoOutput'], 'Log file could not be read', ''), False),
+                                 (('done', list(), '', ''), False)):
+            with self.subTest(ess_status=ess_status):
+                job = self.job(err_txt=self.UNKNOWN_LINES[0])
+                status = dict(zip(('status', 'keywords', 'error', 'line'), ess_status))
+                with patch.object(job, '_check_job_ess_status', lambda: job.job_status[1].update(status)), \
+                        self.assertLogs('arc', level='WARNING') as logged:
+                    first, second = self.look(job), self.look(job)
+                self.assertEqual(first, second)
+                self.assertEqual(first['keywords'], ess_status[1] if kept else ['Unknown'])
+                self.assertEqual(first['status'], 'errored')
+                self.assertTrue(any('ARC does not know this limit' in message for message in logged.output))
+
+    def test_more_memory_is_judged_by_what_the_scheduler_is_asked_for(self):
+        """The cap has a smaller overhead, so a job just below it already asked for more than a capped job does."""
+        with patch.dict(servers['server3'], {'memory': 100}):
+            for memory, larger, expected in ((14, 28, True), (14, 14, False), (28, 14, False),
+                                             (50, 500, True), (94, 500, False), (500, 1000, False)):
+                with self.subTest(memory=memory, larger=larger):
+                    job = self.job(job_memory_gb=memory)
+                    self.assertIs(job.requests_more_memory(larger), expected)
+                    if expected:
+                        self.assertGreater(self.job(job_memory_gb=larger).submit_script_memory,
+                                           job.submit_script_memory)
+
+
 if __name__ == '__main__':
     unittest.main(testRunner=unittest.TextTestRunner(verbosity=2))

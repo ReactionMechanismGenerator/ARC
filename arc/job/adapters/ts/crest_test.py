@@ -1180,6 +1180,26 @@ class TestCrestQueueJob(CrestQueueTestCase):
         self.assertEqual(self.adapter.max_job_time, max_job_time)
         self.assertEqual(len(self.read_output()), 1)
 
+    def test_a_kill_at_any_limit_keeps_the_geometries_and_is_not_rerun(self):
+        """The geometries are ingested before the kill line is read, whatever the limit was."""
+        self.execute()
+        self.write_crest_best(CH4_OH_RESULT_XYZ)
+        for line in ('=>> PBS: job killed: mem 36045000kb exceeded limit 34406400kb',
+                     '=>> PBS: job killed: ncpus 9.5 exceeded limit 8 (sum)'):
+            with self.subTest(line=line):
+                with open(os.path.join(self.adapter.local_path, 'out.txt'), 'w') as f:
+                    f.write(f'{line}\n')
+                max_job_time = self.adapter.max_job_time
+                for _ in range(2):
+                    with self.assertLogs('arc', level='WARNING') as logged:
+                        self.determine_status()
+                    self.assertEqual(self.adapter.job_status,
+                                     ['done', {'status': 'done', 'keywords': list(), 'error': '', 'line': ''}])
+                    self.assertTrue(any('is not rerun' in message and line.lower() in message
+                                        for message in logged.output), logged.output)
+                self.assertEqual(self.adapter.max_job_time, max_job_time)
+                self.assertEqual(len(self.read_output()), 1)
+
     def test_a_restored_adapter_rewrites_nothing_and_ingests_from_the_manifest(self):
         """Rebuilding the adapter from its saved description neither relaunches the job nor touches its directory."""
         self.execute()
