@@ -29,6 +29,20 @@ SLURM_LISTING = ['             JOBID PARTITION     NAME     USER ST       TIME  
 REAL_SLEEP = time.sleep
 
 
+def scheduler_answers(*answers):
+    """
+    Stand in for ``execute_command()``: give each (stdout, stderr[, exit status]) in turn, and repeat the last one.
+
+    The exit status is 0 where an answer has none, and is returned only if the caller asks for it.
+    """
+    remaining = list(answers)
+
+    def execute(command, return_exit_status=False, **kwargs):
+        stdout, stderr, *status = remaining.pop(0) if len(remaining) > 1 else remaining[0]
+        return (stdout, stderr, status[0] if status else 0) if return_exit_status else (stdout, stderr)
+    return execute
+
+
 class TestLocal(unittest.TestCase):
     """
     Contains unit tests for the local module
@@ -115,7 +129,7 @@ class TestLocal(unittest.TestCase):
         """Test submit_job() error handling for PBS compute node submissions."""
         stderr = ['qsub: Unauthorized Request: Please do NOT submit jobs on compute nodes!',
                   'Jobs should be submitted on login server, i.e. ZEUS.']
-        with patch('arc.job.local.execute_command', side_effect=[([], stderr), ([], stderr)]):
+        with patch('arc.job.local.execute_command', side_effect=scheduler_answers(([], stderr))):
             with patch('time.sleep', return_value=None):
                 with self.assertRaises(ValueError) as cm:
                     local.submit_job(path='.', cluster_soft='pbs', submit_cmd='qsub', submit_filename='submit.sh')
@@ -124,7 +138,7 @@ class TestLocal(unittest.TestCase):
     def _submit_with_cap(self, cluster_soft, cap_stderr, success_stdout, n_refusals):
         """Submit through a scheduler that refuses ``n_refusals`` times, then accepts."""
         responses = [([], list(cap_stderr))] * n_refusals + [(success_stdout, [])]
-        with patch('arc.job.local.execute_command', side_effect=responses) as mock_execute:
+        with patch('arc.job.local.execute_command', side_effect=scheduler_answers(*responses)) as mock_execute:
             with patch('time.sleep', return_value=None) as mock_sleep:
                 result = local.submit_job(path='.', cluster_soft=cluster_soft, submit_cmd='sub',
                                           submit_filename='submit.sh')
@@ -158,7 +172,8 @@ class TestLocal(unittest.TestCase):
         for cluster_soft, cap_line in (('pbs', "qsub: would exceed queue generic's per-user limit"),
                                        ('slurm', 'sbatch: error: AssocMaxSubmitJobLimit')):
             with self.subTest(cluster_soft=cluster_soft):
-                with patch('arc.job.local.execute_command', return_value=([], [cap_line])) as mock_execute, \
+                with patch('arc.job.local.execute_command',
+                           side_effect=scheduler_answers(([], [cap_line]))) as mock_execute, \
                         patch('arc.job.local.time.sleep') as mock_sleep:
                     result = local.submit_job(path='.', cluster_soft=cluster_soft, submit_cmd='sub',
                                               submit_filename='submit.sh', wait_on_cap=False)
@@ -168,7 +183,7 @@ class TestLocal(unittest.TestCase):
 
     def test_submit_job_wait_on_cap_false_still_accepts_a_submission(self):
         """Test that wait_on_cap=False does not change an accepted submission"""
-        with patch('arc.job.local.execute_command', return_value=(['999.zeus'], [])):
+        with patch('arc.job.local.execute_command', side_effect=scheduler_answers((['999.zeus'], []))):
             result = local.submit_job(path='.', cluster_soft='pbs', submit_cmd='qsub',
                                       submit_filename='submit.sh', wait_on_cap=False)
         self.assertEqual(result, ('running', '999'))
@@ -183,18 +198,18 @@ class TestLocal(unittest.TestCase):
     def test_submit_job_pbs_illegal_attribute_error(self):
         """Test that an illegal PBS attribute is still reported as an error"""
         stderr = ['qsub: Illegal attribute or resource value']
-        with patch('arc.job.local.execute_command', return_value=(['x'], stderr)):
+        with patch('arc.job.local.execute_command', side_effect=scheduler_answers((['x'], stderr))):
             with self.assertRaises(ValueError) as cm:
                 local.submit_job(path='.', cluster_soft='pbs', submit_cmd='qsub', submit_filename='submit.sh')
         self.assertIn('check your submit script', str(cm.exception))
 
     @staticmethod
-    def _cluster_without_jobs(submission: tuple[list[str], list[str]], commands: list[str]):
+    def _cluster_without_jobs(submission: tuple, commands: list[str]):
         """An execute_command() for a queue that lists no jobs, and answers every submission with ``submission``."""
         def execute(command, return_exit_status=False, **kwargs):
             commands.append(command)
             if 'submit.sh' in command and not command.startswith('cd -- '):
-                return submission
+                return scheduler_answers(submission)(command, return_exit_status=return_exit_status)
             return (['ARC_JOB_FOLDER', '/job', '/job'] if command.startswith('cd -- ') else list()), list(), 0
         return execute
 
@@ -223,7 +238,8 @@ class TestLocal(unittest.TestCase):
                 ('SGE', ['Your job-array 4242.1-10:1 ("pipe_x") has been submitted'], '4242.1-10:1'),
                 ('HTCondor', ['Submitting job(s).', '1 job(s) submitted to cluster 4242.'], '4242')):
             with self.subTest(cluster_soft=cluster_soft, job_id=job_id), \
-                    patch('arc.job.local.execute_command', return_value=(stdout, [warning])) as mock_execute, \
+                    patch('arc.job.local.execute_command',
+                          side_effect=scheduler_answers((stdout, [warning]))) as mock_execute, \
                     self.assertLogs('arc', level='WARNING') as logged:
                 result = local.submit_job(path='.', cluster_soft=cluster_soft, submit_cmd='sub',
                                           submit_filename='submit.sh')
@@ -235,7 +251,8 @@ class TestLocal(unittest.TestCase):
 
     def test_submit_job_does_not_submit_again_when_an_id_stands_beside_a_cap_message(self):
         answers = [(['Submitted batch job 4242'], ['AssocMaxSubmitJobLimit']), (['Submitted batch job 4243'], [])]
-        with patch('arc.job.local.execute_command', side_effect=answers) as mock_execute, patch('time.sleep'):
+        with patch('arc.job.local.execute_command', side_effect=scheduler_answers(*answers)) as mock_execute, \
+                patch('time.sleep'):
             result = local.submit_job(path='.', cluster_soft='slurm', submit_cmd='sub', submit_filename='submit.sh')
         self.assertEqual(result, ('running', '4242'))
         self.assertEqual(mock_execute.call_count, 1)
@@ -249,6 +266,31 @@ class TestLocal(unittest.TestCase):
                                                   submit_filename='submit.sh')
                 self.assertEqual(status, 'errored')
                 self.assertFalse(job_id)
+
+    def test_submit_job_without_an_id_asks_the_queue_unless_the_command_could_not_run(self):
+        """The exit status decides, not the message; ``None`` is a command that gave no status."""
+        for exit_status, asks in ((127, False), (126, False), (0, True), (1, True), (255, True), (-9, True),
+                                  (None, True)):
+            commands = list()
+            execute = self._cluster_without_jobs((list(), ['Befehl nicht gefunden'], exit_status), commands)
+            with self.subTest(exit_status=exit_status), \
+                    patch.dict(local.servers, {'local': {'cluster_soft': 'PBS'}}), \
+                    patch('arc.job.local.execute_command', side_effect=execute), patch('time.sleep'):
+                result = local.submit_job(path='/job', cluster_soft='PBS', submit_cmd='qsub',
+                                          submit_filename='submit.sh')
+                self.assertEqual(result, (None, None))
+                self.assertEqual(sum('qsub' in command for command in commands), 2)
+                self.assertEqual(any('qstat' in command for command in commands), asks)
+
+    def test_submit_job_does_not_read_a_banner_as_an_id_if_the_command_could_not_run(self):
+        for cluster_soft in ('slurm', 'pbs', 'oge', 'htcondor'):
+            with self.subTest(cluster_soft=cluster_soft), \
+                    patch('arc.job.local.execute_command',
+                          side_effect=scheduler_answers((['Welcome.'], [], 127))) as mock_execute:
+                result = local.submit_job(path='.', cluster_soft=cluster_soft, submit_cmd='sub',
+                                          submit_filename='submit.sh')
+                self.assertEqual(result, ('errored', ''))
+                mock_execute.assert_called_once()
 
     def test_check_running_jobs_ids_without_a_queueing_system(self):
         """Test that a machine with no queueing system reports no queue job IDs"""

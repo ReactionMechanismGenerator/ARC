@@ -367,7 +367,9 @@ class TestLostSubmission(unittest.TestCase):
                 with patch('arc.job.local.execute_command', side_effect=execute) as mock_execute:
                     self.assertEqual(self.submit(scheduler), ('running', '101'))
                 filename = settings['submit_filenames'][cluster_soft]
-                mock_execute.assert_called_once_with(f'cd "{self.folder}"; {scheduler.submit_command} {filename}')
+                mock_execute.assert_called_once()
+                self.assertEqual(mock_execute.call_args.args,
+                                 (f'cd "{self.folder}"; {scheduler.submit_command} {filename}', ))
 
     def test_a_status_command_that_arc_cannot_use_stops_the_job(self):
         """A wrapper of the user's gives no way to ask for a folder, and a missing command gives no answer."""
@@ -376,6 +378,58 @@ class TestLostSubmission(unittest.TestCase):
                 scheduler = self.scheduler('Slurm', answers=('lost',))
                 scheduler.status_command = command
                 self.assertEqual(self.submit(scheduler), (SUBMISSION_UNKNOWN, None))
+                self.assertEqual(len(scheduler.lines('submitted')), 1)
+
+    def break_submit_program(self, scheduler: FakeScheduler, exit_status: int):
+        """Make the shell give this status for the submit program: 127 for no such file, 126 for no permission."""
+        if exit_status == 127:
+            os.rename(scheduler.submit_command, scheduler.submit_command + '.away')
+        else:
+            os.chmod(scheduler.submit_command, 0o600)
+
+    def test_a_submit_program_that_could_not_run_is_a_failed_submission(self):
+        """The queue is not asked, and the job is not held back, also where the queue would not answer."""
+        for cluster_soft in FAMILIES:
+            for exit_status in (127, 126):
+                with self.subTest(cluster_soft=cluster_soft, exit_status=exit_status):
+                    scheduler = self.scheduler(cluster_soft)
+                    scheduler.write('dead', '')
+                    self.break_submit_program(scheduler, exit_status)
+                    with self.assertLogs('arc', level='INFO') as logged:
+                        self.assertEqual(self.submit(scheduler), (None, None))
+                    self.assertEqual(scheduler.lines('commands'), list())
+                    self.assertEqual(self.sleeps, [10])
+                    self.assertEqual(len(logged.records), 1, logged.output)
+                    self.assertIn(f'"{scheduler.submit_command}"', logged.records[0].getMessage())
+                    self.assertIn(str(exit_status), logged.records[0].getMessage())
+
+    def test_a_submit_program_that_is_back_at_the_second_submission_is_used(self):
+        """The second submission is judged by its own exit status: its lost answer is looked for in the queue."""
+        for answer in ('accepted', 'lost'):
+            with self.subTest(answer=answer):
+                scheduler = self.scheduler('Slurm', answers=(answer, ))
+                self.break_submit_program(scheduler, 127)
+                self.on_sleep = lambda: os.rename(scheduler.submit_command + '.away', scheduler.submit_command)
+                self.assertEqual(self.submit(scheduler), ('running', '101'))
+                self.assertEqual(len(scheduler.lines('submitted')), 1)
+
+    def test_a_submit_program_that_ran_and_failed_is_looked_for(self):
+        for exit_status in (1, 255):
+            with self.subTest(exit_status=exit_status):
+                scheduler = self.scheduler('Slurm', answers=('lost', ))
+                with open(scheduler.submit_command) as f:
+                    program = f.read()
+                scheduler.write(os.path.join('bin', 'sbatch'), program.replace('exit 0', f'exit {exit_status}'))
+                self.assertEqual(self.submit(scheduler), ('running', '101'))
+                self.assertEqual(len(scheduler.lines('submitted')), 1)
+
+    def test_a_printed_job_id_counts_whatever_the_exit_status(self):
+        for cluster_soft in FAMILIES:
+            with self.subTest(cluster_soft=cluster_soft):
+                scheduler = self.scheduler(cluster_soft)
+                with open(scheduler.submit_command, 'a') as f:
+                    f.write('exit 127\n')
+                self.assertEqual(self.submit(scheduler), ('running', '101'))
                 self.assertEqual(len(scheduler.lines('submitted')), 1)
 
 

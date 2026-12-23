@@ -278,6 +278,37 @@ class _FakeParamikoClient(object):
         return None, _FakeStream(stdout, channel), _FakeStream(stderr, channel)
 
 
+class _ShellParamikoClient(object):
+    """A connected paramiko client that runs every command in a shell on this machine, as sshd does on a server."""
+
+    def __init__(self):
+        self.commands = list()
+
+    def exec_command(self, command: str, timeout: float | None = None):
+        self.commands.append(command)
+        done = subprocess.run(['/bin/sh', '-c', command], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        channel = _FakeChannel(done.returncode)
+        return None, _FakeStream(done.stdout.splitlines(keepends=True), channel), \
+            _FakeStream(done.stderr.splitlines(keepends=True), channel)
+
+
+def server_answers(replies: list):
+    """
+    Stand in for ``_send_command_to_server()``: give each (stdout, stderr[, exit status]) in turn, or raise it.
+
+    The exit status is 0 where a reply has none, and is returned only if the caller asks for it.
+    """
+    remaining = iter(replies)
+
+    def send(command, remote_path='', return_exit_status=False, **kwargs):
+        reply = next(remaining)
+        if isinstance(reply, Exception):
+            raise reply
+        stdout, stderr, *status = reply
+        return (stdout, stderr, status[0] if status else 0) if return_exit_status else (stdout, stderr)
+    return send
+
+
 class TestQueueQueryExitStatusOverSSH(unittest.TestCase):
     """The SSH path returns the remote exit status, and the queue rule is judged by it."""
 
@@ -1372,7 +1403,7 @@ class TestSubmitJobCap(unittest.TestCase):
         with patch.object(ssh, 'servers', {'srv': server}), \
                 patch.object(ssh, 'submit_command', {cluster_soft: 'sub'}), \
                 patch.object(ssh, 'submit_filenames', {cluster_soft: 'submit.sh'}), \
-                patch.object(client, '_send_command_to_server', side_effect=responses) as mock_send, \
+                patch.object(client, '_send_command_to_server', side_effect=server_answers(responses)) as mock_send, \
                 patch('time.sleep', return_value=None) as mock_sleep:
             result = client.submit_job(remote_path='/remote/path')
         return result, mock_send, mock_sleep
@@ -1419,7 +1450,7 @@ class TestSubmitJob(unittest.TestCase):
 
     def submit(self, client: ssh.SSHClient, replies: list):
         """Submit through ``client``, answering each command with the next (stdout, stderr) reply."""
-        send = MagicMock(side_effect=replies)
+        send = MagicMock(side_effect=server_answers(replies))
         with patch.object(client, '_send_command_to_server', send), \
                 patch.object(ssh.time, 'sleep') as sleep:
             result = client.submit_job(remote_path='/remote/job')
@@ -1492,6 +1523,47 @@ class TestSubmitJob(unittest.TestCase):
             result = client.submit_job(remote_path='/remote/job')
         self.assertEqual(result, ('submission_unknown', None))
         self.assertEqual(sum('qsub' in command for command in fake.commands), 1)
+
+    def test_a_submit_program_that_could_not_run_is_an_errored_job(self):
+        """The server's shell gives the status, through the whole command line ARC sends; the queue is not asked."""
+        folder = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+        not_executable = os.path.join(folder, 'qsub')
+        with open(not_executable, 'w') as f:
+            f.write('#!/bin/sh\n')
+        os.chmod(not_executable, 0o600)
+        for program, exit_status in ((os.path.join(folder, 'missing', 'qsub'), 127), (not_executable, 126)):
+            with self.subTest(exit_status=exit_status):
+                client = self.make_client('PBS')
+                client._ssh = shell = _ShellParamikoClient()
+                with patch.dict(ssh.submit_command, {'PBS': program}), patch('time.sleep') as sleep, \
+                        patch.object(client, 'recover_submission') as recover, \
+                        self.assertLogs('arc', level='ERROR') as logged:
+                    result = client.submit_job(remote_path=folder)
+                self.assertEqual(result, ('errored', 0))
+                recover.assert_not_called()
+                sleep.assert_not_called()
+                self.assertEqual(sum(program in command for command in shell.commands), 1)
+                self.assertEqual(len(logged.records), 1, logged.output)
+                self.assertIn(f'"{program}"', logged.records[0].getMessage())
+                self.assertIn(str(exit_status), logged.records[0].getMessage())
+
+    def test_only_the_exit_status_says_that_the_submit_program_could_not_run(self):
+        """255 is a failure of ssh, -1 a closed channel and ``None`` one that did not open: the answer is lost."""
+        for exit_status, asks in ((127, False), (126, False), (0, True), (1, True), (255, True), (-1, True),
+                                  (None, True)):
+            with self.subTest(exit_status=exit_status):
+                client = self.make_client('PBS')
+                result, send, _ = self.submit(client, [([], ['Befehl nicht gefunden'], exit_status), self.FOLDER,
+                                                       self.LISTING, self.DETAILS])
+                self.assertEqual(result, ('running', '4242') if asks else ('errored', 0))
+                self.assertEqual(send.call_count, 4 if asks else 1)
+
+    def test_a_printed_job_id_counts_whatever_the_exit_status(self):
+        client = self.make_client('PBS')
+        result, send, _ = self.submit(client, [(['4242.pbs-server\n'], [], 127)])
+        self.assertEqual(result, ('running', '4242'))
+        send.assert_called_once()
 
     def test_unknown_cluster_software_still_raises(self):
         """A cluster software ARC cannot parse at all is still reported as unrecognized."""

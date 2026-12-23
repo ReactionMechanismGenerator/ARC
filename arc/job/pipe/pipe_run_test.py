@@ -457,6 +457,36 @@ class TestPipeRunQueueLimit(unittest.TestCase):
         self.assertEqual(run._count_task_states().get('PENDING', 0), 10)
 
 
+class TestPipeRunSubmitProgramThatCannotRun(unittest.TestCase):
+    """A job array is not kept as unconfirmed if the shell could not run the submit program."""
+
+    def test_the_array_counts_as_a_failed_submission(self):
+        """The program is looked for by its base name before the submission, so the shell may still not find it."""
+        for case in ('not found', 'not executable'):
+            with self.subTest(case=case):
+                tmpdir = tempfile.mkdtemp(prefix='pipe_run_missing_submit_')
+                self.addCleanup(shutil.rmtree, tmpdir, ignore_errors=True)
+                program = os.path.join(tmpdir, 'qsub')
+                if case == 'not executable':
+                    with open(program, 'w') as f:
+                        f.write('#!/bin/sh\n')
+                    os.chmod(program, 0o600)
+                sched = SimpleNamespace(server_job_ids=list(), project_directory=tmpdir, species_dict=dict())
+                coordinator = PipeCoordinator(sched)
+                with mock.patch.dict(pipe_run_module.settings['submit_command'], {'PBS': program}), \
+                        mock.patch.dict(local_module.check_status_command, {'PBS': os.path.join(tmpdir, 'qstat')}), \
+                        mock.patch.dict(local_module.servers, {'local': {'cluster_soft': 'PBS', 'un': 'tester'}}), \
+                        mock.patch.object(pipe_run_module, 'discover_job_allowance', return_value=None), \
+                        mock.patch('shutil.which', return_value='/usr/bin/qsub'), \
+                        mock.patch('time.sleep'):
+                    pipe = coordinator.submit_pipe_run(run_id='missing', cluster_software='pbs',
+                                                       tasks=[_make_spec(f't_{i}') for i in range(3)])
+                self.assertFalse(pipe.submission_unconfirmed)
+                self.assertIsNone(pipe.scheduler_job_id)
+                self.assertEqual(sched.server_job_ids, list())
+                self.assertEqual(coordinator._submit_failures[pipe.pipe_root][0], 1)
+
+
 class TestPipeRunLostSubmission(unittest.TestCase):
     """A job array whose submission gave no job ID is looked for, and never submitted while it may be in the queue."""
 
