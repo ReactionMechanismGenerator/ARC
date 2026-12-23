@@ -94,6 +94,7 @@ class PipeRun:
         self.submitted_at = None
         self.completed_at = None
         self.scheduler_job_id = None
+        self.unconfirmed_since = None  # when the queue first gave no answer about the last unconfirmed array
         self.earlier_job_ids = list()
 
     def _save_run_metadata(self) -> None:
@@ -130,6 +131,7 @@ class PipeRun:
             'submitted_at': self.submitted_at,
             'completed_at': self.completed_at,
             'scheduler_job_id': self.scheduler_job_id,
+            'unconfirmed_since': self.unconfirmed_since,
         }
         tmp_path = run_path + '.tmp'
         with open(tmp_path, 'w') as f:
@@ -174,6 +176,7 @@ class PipeRun:
         run.submitted_at = data.get('submitted_at')
         run.completed_at = data.get('completed_at')
         run.scheduler_job_id = data.get('scheduler_job_id')
+        run.unconfirmed_since = data.get('unconfirmed_since')
         return run
 
     def stage(self) -> None:
@@ -399,6 +402,7 @@ class PipeRun:
         if job_status != SUBMISSION_UNKNOWN:
             return job_status, job_id
         if not self.submission_unconfirmed:
+            self.unconfirmed_since = time.time()
             logger.error(f'Pipe run {self.run_id}: the submission of its job array gave no job ID, and the queue gave '
                          f'no usable answer, so the array may be in the queue. ARC does not submit it again, and looks '
                          f'for it until the queue answers. Look in the queue for an array named pipe_{self.run_id} '
@@ -557,17 +561,22 @@ class PipeRun:
         if retried_pending > 0 and active_workers == 0 \
                 and fresh_pending == 0 and time_since_submit > RESUBMIT_GRACE:
             self._needs_resubmission = True
-            logger.info(f'Pipe run {self.run_id}: {retried_pending} retried tasks '
-                        f'need workers. Resubmission needed.')
+            if not self.submission_unconfirmed:
+                logger.info(f'Pipe run {self.run_id}: {retried_pending} retried tasks '
+                            f'need workers. Resubmission needed.')
         elif self.submission_unconfirmed and fresh_pending == total > 0 and time_since_submit > RESUBMIT_GRACE:
             self._needs_resubmission = True
-            logger.info(f'Pipe run {self.run_id}: no worker of its unconfirmed job array started. Looking for it.')
         else:
             if retried_pending > 0 and fresh_pending > 0:
                 logger.debug(f'Pipe run {self.run_id}: {retried_pending} retried tasks '
                              f'waiting, but {fresh_pending} fresh tasks still pending — '
                              f'scheduler workers still starting, skipping resubmission.')
             self._needs_resubmission = False
+        if self._needs_resubmission and self.submission_unconfirmed:
+            minutes = int(now - (self.unconfirmed_since or self.submitted_at or now)) // 60
+            silence = f'{minutes // 60} h {minutes % 60} min' if minutes > 60 else f'{minutes} min'
+            logger.warning(f'Pipe run {self.run_id}: the queue has given no usable answer about its job array '
+                           f'pipe_{self.run_id} for {silence}. Looking for the array again.')
 
         terminal = (counts[TaskState.COMPLETED.value]
                     + counts[TaskState.FAILED_ESS.value]
