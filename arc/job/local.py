@@ -18,7 +18,8 @@ from arc.exceptions import QueueQueryError, SettingsError
 from arc.imports import settings
 from arc.job.lost_submission import SubmissionLookup, is_job_id
 from arc.job.queue_status import configured_queue_query_timeout, run_queue_query
-from arc.job.ssh import SUBMISSION_CAP_WAIT_SECONDS, check_job_status_in_stdout, submission_cap_reached
+from arc.job.ssh import (NEVER_SUBMITTED_EXIT_STATUSES, SUBMISSION_CAP_WAIT_SECONDS, check_job_status_in_stdout,
+                         submission_cap_reached)
 
 
 logger = get_logger()
@@ -310,7 +311,9 @@ def submit_job(path: str,
     so that the caller can resize the submission (e.g., a smaller job array).
     A printed job ID is read first: the job is in the queue, whatever stderr says.
     A submission that gave no job ID is looked for in the queue (see ``recover_submission()``) before the job is
-    submitted again. A submission that the scheduler refused in words ARC knows is not.
+    submitted again. A submission that the scheduler refused in words ARC knows is not, and neither is one whose exit
+    status is 127 (the shell did not find the submit command) or 126 (it could not execute it): then nothing was
+    submitted. Any other status, or none, does not tell whether the job is in the queue.
 
     Args:
         path (str): The job's folder path, where the submit script is located (just the folder path, w/o the filename).
@@ -332,15 +335,15 @@ def submit_job(path: str,
     submit_cmd = submit_cmd or submit_command[cluster_soft]
     submit_filename = submit_filename or submit_filenames[cluster_soft]
     cmd = f'cd "{path}"; {submit_cmd} {submit_filename}'
-    stdout, stderr = execute_command(cmd)
+    stdout, stderr, exit_status = execute_command(cmd, return_exit_status=True)
     if not len(stdout) and not submission_cap_reached(cluster_soft, stderr):
-        if _is_pbs_refusal(cluster_soft, stderr):
+        if exit_status in NEVER_SUBMITTED_EXIT_STATUSES or _is_pbs_refusal(cluster_soft, stderr):
             time.sleep(10)
         else:
             recovered = recover_submission(path, submit_filename=submit_filename, ignored_job_ids=ignored_job_ids)
             if recovered is not None:
                 return recovered
-        stdout, stderr = execute_command(cmd)
+        stdout, stderr, exit_status = execute_command(cmd, return_exit_status=True)
     job_id = _read_printed_job_id(stdout, cluster_soft)
     if not job_id and not wait_on_cap and stderr and submission_cap_reached(cluster_soft, stderr):
         logger.warning(f'The scheduler refused the submission because of the per-user job cap:\n{stderr}')
@@ -351,7 +354,7 @@ def submit_job(path: str,
                        f'before retrying the submission...')
         time.sleep(SUBMISSION_CAP_WAIT_SECONDS)
         waited = True
-        stdout, stderr = execute_command(cmd)
+        stdout, stderr, exit_status = execute_command(cmd, return_exit_status=True)
         job_id = _read_printed_job_id(stdout, cluster_soft)
     if waited and len(stdout):
         logger.info('The job was submitted after waiting for the per-user job cap to clear.')
@@ -363,6 +366,10 @@ def submit_job(path: str,
         if any(PBS_REFUSALS[0] in err_line for err_line in stderr):
             raise ValueError(f'Got the following error when trying to submit job:\n{stderr}. Please check your submit script')
         raise ValueError('PBS job submission attempted from a compute node. Submit jobs from the login server.')
+    if exit_status in NEVER_SUBMITTED_EXIT_STATUSES:
+        logger.error(f'The submit command "{submit_cmd}" could not be run (exit status {exit_status}), so the job in '
+                     f'{path} was not submitted. stderr was:\n{stderr}')
+        return ('errored', '') if stdout else (None, None)
     recovered = recover_submission(path, submit_filename=submit_filename, ignored_job_ids=ignored_job_ids)
     if recovered is not None:
         return recovered

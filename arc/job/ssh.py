@@ -25,7 +25,7 @@ from arc.common import get_logger
 from arc.exceptions import InputError, QueueQueryError, ServerError
 from arc.imports import settings
 from arc.job.lost_submission import SubmissionLookup, is_job_id
-from arc.job.queue_status import configured_queue_query_timeout, run_queue_query
+from arc.job.queue_status import MISSING_COMMAND_EXIT_STATUS, configured_queue_query_timeout, run_queue_query
 
 
 logger = get_logger()
@@ -38,6 +38,7 @@ KNOWN_HOSTS_PATH = '~/.ssh/known_hosts'
 PLACEHOLDER_ADDRESS_SUFFIX = '.host.edu'
 PLACEHOLDER_USERNAME = '<username>'
 SUBMISSION_CAP_WAIT_SECONDS = 5 * 60
+NEVER_SUBMITTED_EXIT_STATUSES = (126, MISSING_COMMAND_EXIT_STATUS)  # The shell's: cannot be executed, not found.
 
 
 def submission_cap_reached(cluster_soft: str, stderr: list[str]) -> bool:
@@ -290,7 +291,9 @@ class SSHClient(object):
             # and even yield different behaviors.
             # Make sure to change directory back after the command is executed
             if self._check_dir_exists(remote_path):
-                command = f'cd -- {shlex.quote(remote_path)}; {command}; cd '
+                command = f'cd -- {shlex.quote(remote_path)}; {command}'
+                if not return_exit_status:  # The last command gives the exit status.
+                    command += '; cd '
             else:
                 raise InputError(
                     f'Cannot execute command at given remote_path({remote_path})')
@@ -519,7 +522,9 @@ class SSHClient(object):
         If the scheduler refuses the submission because the per-user job cap is reached
         (see ``submission_cap_reached()``), the submission is retried every ``SUBMISSION_CAP_WAIT_SECONDS``
         until it is accepted.
-        A submission that gave no job ID is looked for in the queue, see :meth:`recover_submission`.
+        A submission that gave no job ID is looked for in the queue, see :meth:`recover_submission`, unless its exit
+        status is 127 (the shell did not find the submit command) or 126 (it could not execute it): then nothing was
+        submitted. Any other status, or none, does not tell whether the job is in the queue.
 
         Args:
             remote_path (str): The remote path contains the input file and the submission script.
@@ -534,14 +539,16 @@ class SSHClient(object):
         job_id = 0
         cluster_soft = servers[self.server]['cluster_soft']
         cmd = f'{submit_command[cluster_soft]} {submit_filenames[cluster_soft]}'
-        stdout, stderr = self._send_command_to_server(cmd, remote_path, retry=False)
+        stdout, stderr, exit_status = self._send_command_to_server(cmd, remote_path, return_exit_status=True,
+                                                                   retry=False)
         waited = False
         while submission_cap_reached(cluster_soft, stderr):
             logger.warning(f'Max number of submitted jobs was reached, sleeping {SUBMISSION_CAP_WAIT_SECONDS} s '
                            f'before retrying the submission...')
             time.sleep(SUBMISSION_CAP_WAIT_SECONDS)
             waited = True
-            stdout, stderr = self._send_command_to_server(cmd, remote_path, retry=False)
+            stdout, stderr, exit_status = self._send_command_to_server(cmd, remote_path, return_exit_status=True,
+                                                                       retry=False)
         if waited and len(stdout):
             logger.info('The job was submitted after waiting for the per-user job cap to clear.')
         if len(stderr) > 0 or len(stdout) == 0:
@@ -568,6 +575,10 @@ class SSHClient(object):
             raise ValueError(f'Unrecognized cluster software: {cluster_soft}')
         if job_id and is_job_id(job_id):
             return 'running', job_id
+        if exit_status in NEVER_SUBMITTED_EXIT_STATUSES:
+            logger.error(f'The submit command "{submit_command[cluster_soft]}" could not be run on {self.server} '
+                         f'(exit status {exit_status}), so the job in {remote_path} was not submitted.')
+            return 'errored', 0
         recovered = self.recover_submission(remote_path, ignored_job_ids=ignored_job_ids)
         if recovered is not None:
             return recovered
