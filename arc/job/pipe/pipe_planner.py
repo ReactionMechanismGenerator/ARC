@@ -149,7 +149,7 @@ class PipePlanner:
         """
         if not conformer_indices:
             return set()
-        if not self.sched.conformer_sp_stage_is_on():
+        if not self.sched.conformer_sp_stage_is_on(label):
             return set()
         level = self.sched.conformer_level(label, 'conf_sp')
         candidate_set = set(conformer_indices)

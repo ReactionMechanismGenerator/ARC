@@ -15472,6 +15472,40 @@ class TestConformerEnergyRecord(queue_probe._ProbeTestCase):
                 self.assertEqual((self.started(), self.selections()), (list(), list()))
                 self.assertIsNot(self.output['convergence'], True)
 
+    def run_with_adaptive_levels(self, conformer_sp_level, adaptive_sp_level):
+        """
+        Run single and piped conformer jobs with the conf_opt jobs at one level, configured and adaptive.
+
+        Args:
+            conformer_sp_level (Level): The configured level of the conf_sp jobs.
+            adaptive_sp_level (Level): The adaptive level of the conf_sp jobs.
+
+        Returns:
+            list: The kind and level of the records, and whether conf_sp jobs ran, of the single and the piped run.
+        """
+        results = list()
+        for submit_pipe in (None, self.complete_pipe):
+            self.new_run(plan=copy.deepcopy(self.COMPUTED_PREFERS_1))
+            self.run_scheduler(ARCSpecies(label='N2H4', smiles='NN'), ('conf_opt', 'conf_sp', 'opt'),
+                               submit_pipe=submit_pipe, conformer_sp_level=conformer_sp_level,
+                               adaptive_levels={(1, 'inf'): {('conf_opt',): self.opt_level,
+                                                             ('conf_sp',): adaptive_sp_level}})
+            self.assertIs(self.output['convergence'], True)
+            ran = [run.tasks[0].task_family for run in self.pipe_runs] if submit_pipe else self.started()
+            results.append(({(record['kind'], record['level']) for record in self.species.conformer_records},
+                            any(name.startswith('conf_sp') for name in ran)))
+        return results
+
+    def test_sp_stage_is_on_if_only_the_adaptive_levels_differ(self):
+        """The configured conformer levels are equal and the adaptive ones are not: the conf_sp jobs run."""
+        self.assertEqual(self.run_with_adaptive_levels(self.opt_level, self.sp_level),
+                         [({('sp', self.sp_level.energy_key())}, True)] * 2)
+
+    def test_sp_stage_is_off_if_only_the_configured_levels_differ(self):
+        """The configured conformer levels are different and the adaptive ones are equal: no conf_sp job runs."""
+        self.assertEqual(self.run_with_adaptive_levels(self.sp_level, self.opt_level),
+                         [({('opt', self.opt_level.energy_key())}, False)] * 2)
+
 
 if __name__ == '__main__':
     unittest.main(testRunner=unittest.TextTestRunner(verbosity=2))

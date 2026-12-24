@@ -65,7 +65,7 @@ def _make_mock_sched(project_directory):
                        for i in range(12)}
     sched.species_dict = {'H2O': spc}
     sched.output = {'H2O': {'paths': {}, 'job_types': {}}}
-    sched.conformer_sp_stage_is_on = lambda: Scheduler.conformer_sp_stage_is_on(sched)
+    sched.conformer_sp_stage_is_on = lambda label: Scheduler.conformer_sp_stage_is_on(sched, label)
     sched.conformer_level = lambda label, job_type: \
         sched.conformer_opt_level if job_type == 'conf_opt' else sched.conformer_sp_level
     sched.deduce_job_adapter = MagicMock(return_value='gaussian')
