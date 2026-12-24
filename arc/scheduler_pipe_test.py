@@ -13,14 +13,16 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from arc.imports import settings
+from arc.job.adapter import JobAdapter
 from arc.job.pipe.pipe_state import (
     PipeRunState,
     TaskState,
     TaskSpec,
+    TaskStateRecord,
     get_task_attempt_dir,
     update_task_state,
 )
-from arc.job.pipe.pipe_run import PipeRun
+from arc.job.pipe.pipe_run import PipeRun, ingest_completed_task
 from arc.level import Level
 from arc.scheduler import Scheduler
 from arc.species.species import ARCSpecies
@@ -1460,6 +1462,103 @@ class TestFlushPendingPipeConfSp(unittest.TestCase):
             with patch.object(self.sched, 'run_sp_job') as mock_sp:
                 self.sched._flush_pending_pipe_conf_sp()
         mock_sp.assert_not_called()  # {3,4} - {3,4,99} = empty
+
+
+class TestConformerJobLevel(unittest.TestCase):
+    """A conformer job runs at the same level whether it is a pipe task or a job of its own."""
+
+    LABEL, N_CONFORMERS = 'H2O', 10
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix='pipe_conf_level_')
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        _patch_successful_submission(self)
+        for target, name in ((JobAdapter, 'execute'), (Scheduler, 'check_max_simultaneous_jobs_limit')):
+            patcher = patch.object(target, name)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.adaptive = {'conf_opt': Level(method='b3lyp', basis='def2svp', software='gaussian'),
+                         'conf_sp': Level(method='b3lyp', basis='def2tzvp', software='gaussian')}
+
+    def make_scheduler(self, name):
+        """
+        A Scheduler of one species with user geometries, whose adaptive levels name both conformer job types.
+
+        Args:
+            name (str): The project folder name.
+
+        Returns:
+            Scheduler: The scheduler, before any job.
+        """
+        xyzs = [{'symbols': ('O', 'H', 'H'), 'isotopes': (16, 1, 1),
+                 'coords': ((0.0, 0.0, 0.0), (0.76 + 0.001 * i, 0.59, 0.0), (-0.76 - 0.001 * i, 0.59, 0.0))}
+                for i in range(self.N_CONFORMERS)]
+        level = Level(method='wb97xd', basis='def2svp', software='gaussian')
+        sched = Scheduler(project='pipe_test', ess_settings={'gaussian': ['local']},
+                          species_list=[ARCSpecies(label=self.LABEL, smiles='O', xyz=xyzs)],
+                          project_directory=os.path.join(self.tmpdir, name),
+                          conformer_opt_level=level,
+                          conformer_sp_level=Level(method='wb97xd', basis='def2tzvp', software='gaussian'),
+                          opt_level=level, freq_level=level, sp_level=level, scan_level=level, ts_guess_level=level,
+                          orbitals_level=level, testing=True,
+                          job_types={job_type: job_type in ('conf_opt', 'conf_sp', 'opt') for job_type in
+                                     ('conf_opt', 'conf_sp', 'opt', 'fine', 'freq', 'sp', 'rotors', 'orbitals',
+                                      'onedmin', 'irc', 'bde')},
+                          adaptive_levels={(1, 'inf'): {(job_type,): adaptive_level
+                                                        for job_type, adaptive_level in self.adaptive.items()}})
+        sched.testing = False  # Construct without the main loop, then submit as a real run does.
+        return sched
+
+    def levels_that_run(self, pipe):
+        """
+        Submit the conf_opt jobs, store their results, and submit the conf_sp jobs, all through the product code.
+
+        Args:
+            pipe (bool): Whether pipe mode is enabled.
+
+        Returns:
+            dict: Keys are job types, values are the sets of levels the jobs run at.
+        """
+        sched = self.make_scheduler('pipe' if pipe else 'single')
+        xyz, levels = sched.species_dict[self.LABEL].conformers[0], dict()
+        with patch.dict('arc.job.pipe.pipe_coordinator.pipe_settings', {'enabled': pipe}), \
+                patch('arc.parser.parser.parse_geometry', return_value=xyz), \
+                patch('arc.parser.parser.parse_e_elect', return_value=-200000.0), \
+                patch('arc.job.pipe.pipe_run.find_output_file', return_value='input.log'), \
+                patch('arc.job.pipe.pipe_run.check_ess_convergence', return_value=True):
+            sched.process_conformers(self.LABEL)
+            for job_type in ('conf_opt', 'conf_sp'):
+                if job_type == 'conf_sp':
+                    sched._pending_pipe_conf_sp[self.LABEL] = set(range(self.N_CONFORMERS))
+                    sched._flush_pending_pipe_conf_sp()
+                runs = list(sched.active_pipes.items())
+                self.assertEqual(len(runs), 1 if pipe else 0)
+                if pipe:
+                    run_key, run = runs[0]
+                    self.assertEqual(len(run.tasks), self.N_CONFORMERS)
+                    levels[job_type] = {Level(repr=spec.level).simple() for spec in run.tasks}
+                    for spec in run.tasks:
+                        ingest_completed_task(run.run_id, run.pipe_root, spec,
+                                              TaskStateRecord(status=TaskState.COMPLETED.value, attempt_index=0),
+                                              sched.species_dict, sched.output)
+                    sched.pipe_coordinator._forget_pipe(run_key)
+                else:
+                    jobs = sched.job_dict[self.LABEL][job_type]
+                    self.assertEqual(len(jobs), self.N_CONFORMERS)
+                    levels[job_type] = {job.level.simple() for job in jobs.values()}
+                    sched.running_jobs[self.LABEL].clear()
+                    for i, job in jobs.items():
+                        job.job_status = ['done', {'status': 'done', 'keywords': list(), 'error': '', 'line': ''}]
+                        sched.parse_conformer(job=job, label=self.LABEL, i=i)
+        return levels
+
+    def test_piped_and_single_conformer_jobs_get_one_level(self):
+        """With adaptive levels for both conformer job types, piped and single jobs run at the adaptive level."""
+        single, piped = self.levels_that_run(pipe=False), self.levels_that_run(pipe=True)
+        for job_type, level in self.adaptive.items():
+            with self.subTest(job_type=job_type):
+                self.assertEqual(single[job_type], {level.simple()})
+                self.assertEqual(piped[job_type], single[job_type])
 
 
 class TestDeterministicEssError(unittest.TestCase):
