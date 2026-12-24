@@ -1,0 +1,85 @@
+name: Install
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '23 4 * * 1'
+  pull_request:
+    branches: [main]
+    paths:
+      - environment.yml
+      - Makefile
+      - devtools/**
+      - pyproject.toml
+      - setup.py
+      - utilities.py
+      - arc/**/*.pyx
+      - arc/**/*.pxd
+      - arc/**/*.c
+      - arc/constants.py
+      - arc/molecule/*.py
+      - '!arc/molecule/*_test.py'
+      - docs/source/installation.rst
+      - .github/workflows/install.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  documented-install:
+    name: Documented install
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+
+    # The steps type the commands of docs/source/installation.rst word for word, so a red step is a
+    # break that a user meets too. Do not repair the install here.
+    steps:
+      - name: Check out ARC
+        uses: actions/checkout@v6
+
+      - name: Install Miniforge
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/miniforge.sh" \
+            https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-Linux-x86_64.sh
+          bash "$RUNNER_TEMP/miniforge.sh" -b -p "$RUNNER_TEMP/miniforge"
+
+      # Each step is a new shell that reads no start file, so each one sources conda.sh first.
+      - name: conda env create
+        run: |
+          source "$RUNNER_TEMP/miniforge/etc/profile.d/conda.sh"
+          conda env create -f environment.yml
+
+      - name: make compile
+        run: |
+          source "$RUNNER_TEMP/miniforge/etc/profile.d/conda.sh"
+          conda activate arc_env
+          make compile
+
+      - name: make install-rmg
+        run: |
+          source "$RUNNER_TEMP/miniforge/etc/profile.d/conda.sh"
+          conda activate arc_env
+          make install-rmg
+
+      # These tests restart finished projects from stored files, so they need no ESS.
+      - name: Prove the install (thermo and rates)
+        run: |
+          source "$RUNNER_TEMP/miniforge/etc/profile.d/conda.sh"
+          conda activate arc_env
+          python -m pytest functional/restart_test.py -q -k "thermo or rate"
+
+      # Runs after a red step too, because its output helps to read that failure.
+      - name: Show the result
+        if: ${{ !cancelled() }}
+        run: |
+          source "$RUNNER_TEMP/miniforge/etc/profile.d/conda.sh"
+          conda env list
+          conda activate arc_env
+          python -c "import arc; print(arc.__file__)"
