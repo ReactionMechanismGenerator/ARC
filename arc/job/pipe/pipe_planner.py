@@ -149,9 +149,7 @@ class PipePlanner:
         """
         if not conformer_indices:
             return set()
-        if not self.sched.job_types.get('conf_sp') or self.sched.conformer_sp_level is None:
-            return set()
-        if self.sched.conformer_sp_level == self.sched.conformer_opt_level:
+        if not self.sched.conformer_sp_stage_is_on():
             return set()
         level = self.sched.conformer_sp_level
         candidate_set = set(conformer_indices)

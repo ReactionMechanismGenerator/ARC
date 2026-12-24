@@ -1419,6 +1419,14 @@ class TestFlushPendingPipeConfSp(unittest.TestCase):
     def setUp(self):
         self.tmpdir = tempfile.mkdtemp(prefix='pipe_flush_csp_')
         self.sched = _make_scheduler(self.tmpdir)
+        self.sched.job_types['conf_sp'] = True
+        self.sched.conformer_sp_level = Level(repr=default_levels_of_theory['sp'])
+        spc = self.sched.species_dict['H2O']
+        while len(spc.conformers) < 8:
+            spc.append_conformer(None)
+        for i in range(8):
+            spc.set_conformer_energy(i, 'opt', energy=float(i), level=self.sched.conformer_opt_level,
+                                     xyz=spc.get_xyz())
 
     def tearDown(self):
         shutil.rmtree(self.tmpdir, ignore_errors=True)

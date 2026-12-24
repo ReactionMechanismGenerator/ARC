@@ -71,7 +71,7 @@ from arc.job.lost_submission import SUBMISSION_UNKNOWN
 from arc.job.pipe.pipe_coordinator import PipeCoordinator
 from arc.job.pipe.pipe_planner import PipePlanner
 from arc.job.pipe.pipe_run import rotor_scan_1d_task_id
-from arc.job.pipe.pipe_state import ROTOR_SCAN_1D_TASK_FAMILY, TaskState, read_task_state
+from arc.job.pipe.pipe_state import ROTOR_SCAN_1D_TASK_FAMILY, PipeRunState, TaskState, read_task_state
 from arc.job.queue_status import MISSING_COMMAND_EXIT_STATUS, queue_outage_limit
 from arc.job.ssh import queue_query_connection
 from arc.job.ssh_pool import borrow_ssh_client
@@ -1345,6 +1345,148 @@ class Scheduler(object):
                 or any(label in {t.owner_key for t in p.tasks}
                        for p in self.active_pipes.values()))
 
+    def conformer_sp_stage_is_on(self) -> bool:
+        """
+        Check whether conformers get a conf_sp job after their conf_opt job, at a level of its own.
+
+        Returns:
+            bool: Whether the conformer SP stage is on.
+        """
+        return bool(self.job_types.get('conf_sp') and self.conformer_sp_level is not None
+                    and self.conformer_sp_level != self.conformer_opt_level)
+
+    def sp_stage_applies(self, label: str) -> bool:
+        """
+        Check whether a species goes through the conformer SP stage. A TS, an atom, and a species with one conformer
+        do not.
+
+        Args:
+            label (str): The species label.
+
+        Returns:
+            bool: Whether the stage is on and applies to the species.
+        """
+        species = self.species_dict[label]
+        return not species.is_ts and species.number_of_atoms > 1 and len(species.conformers) > 1 \
+            and self.conformer_sp_stage_is_on()
+
+    def conformer_level(self, label: str, job_type: str) -> Level:
+        """
+        Get the level that a conformer job of a species runs at, in a pipe or not. For a conf_opt it is the last
+        conformer isomorphism troubleshooting level that a job is tagged with or that is noted, if there is one.
+
+        Args:
+            label (str): The species label.
+            job_type (str): 'conf_opt' or 'conf_sp'.
+
+        Returns:
+            Level: The level of theory.
+        """
+        history = get_conformer_isomorphism_trsh_history(self.output[label].get('conformers'))
+        tagged = get_conformer_trsh_levels(self.job_dict.get(label, dict()).get('conf_opt', dict()).values())
+        if job_type == 'conf_opt' and (tagged or history):
+            return Level(repr=tagged[-1] if tagged else history[-1].split(' ', 1)[1])
+        level = self.conformer_opt_level if job_type == 'conf_opt' else self.conformer_sp_level
+        return Level(repr=self.get_job_level(label=label, level_of_theory=level, job_type=job_type))
+
+    def expected_energy(self, label: str) -> dict:
+        """
+        Get the record that every conformer energy of a species has once its conformers can be ranked. The energies of
+        a user's file are ranked only if conf_opt jobs are off.
+
+        Args:
+            label (str): The species label (not a TS).
+
+        Returns:
+            dict: The record, see ``ARCSpecies.conformer_records``.
+        """
+        kinds = {record['kind'] for record in self.species_dict[label].conformer_records} - {None}
+        sp_stage_applies = self.sp_stage_applies(label)
+        if kinds == {'user'} and not self.job_types['conf_opt'] and not sp_stage_applies:
+            return {'kind': 'user', 'level': None, 'opt_level': None}
+        opt_key = self.conformer_level(label, 'conf_opt').energy_key()
+        if sp_stage_applies:
+            return {'kind': 'sp', 'level': self.conformer_level(label, 'conf_sp').energy_key(), 'opt_level': opt_key}
+        return {'kind': 'opt', 'level': opt_key, 'opt_level': opt_key}
+
+    def conformer_is_busy(self, label: str, i: int | None = None) -> bool:
+        """
+        Check whether a conformer has a job that has not finished, a conf_sp that waits for a pipe, or a task in a
+        pipe run that has not ended.
+
+        Args:
+            label (str): The species label.
+            i (int, optional): The conformer index. ``None`` for any conformer of the species.
+
+        Returns:
+            bool: Whether the conformer is busy.
+        """
+        busy = {get_i_from_job_name(name) for name in self.unfinished_job_names(label) if is_conformer_job(name)}
+        busy.update(self._pending_pipe_conf_sp.get(label, set()))
+        for pipe in self.active_pipes.values():
+            if pipe.status not in (PipeRunState.COMPLETED, PipeRunState.COMPLETED_PARTIAL, PipeRunState.FAILED):
+                busy.update(task.ingestion_metadata.get('conformer_index') for task in pipe.tasks
+                            if task.owner_key == label and task.task_family in ('conf_opt', 'conf_sp'))
+        return bool(busy) if i is None else i in busy
+
+    def may_run_conformer_sp(self, label: str, i: int, check_busy: bool = True) -> bool:
+        """
+        Check whether a conformer may get a conf_sp job: it was optimized in this project at the expected level, and
+        its single point energy is neither known nor on its way.
+
+        Args:
+            label (str): The species label.
+            i (int): The conformer index.
+            check_busy (bool, optional): Whether a busy conformer may get none. ``False`` to replace its pipe task.
+
+        Returns:
+            bool: Whether to run the job.
+        """
+        if not self.sp_stage_applies(label) or i >= len(self.species_dict[label].conformer_records):
+            return False
+        record, expected = self.species_dict[label].conformer_records[i], self.expected_energy(label)
+        return record['opt_level'] == expected['opt_level'] and record != expected \
+            and not (check_busy and self.conformer_is_busy(label, i))
+
+    def may_run_conformer_opt(self, label: str, i: int) -> bool:
+        """
+        Check whether a conformer may get a conf_opt job: it has neither the optimized geometry nor, with no conf_sp
+        to follow, the energy that the selection needs.
+
+        Args:
+            label (str): The species label.
+            i (int): The conformer index.
+
+        Returns:
+            bool: Whether to run the job.
+        """
+        species = self.species_dict[label]
+        if species.is_ts or len(species.conformers) < 2 or self.conformer_is_busy(label, i):
+            return False
+        expected, records = self.expected_energy(label), species.conformer_records
+        if expected['kind'] == 'user' or i < len(records) and records[i] == expected:
+            return False
+        return expected['kind'] == 'opt' or i >= len(records) or records[i]['opt_level'] != expected['opt_level']
+
+    def may_select_conformer(self, label: str) -> bool:
+        """
+        Check whether a conformer of a species may be selected: no conformer is busy, and the energies are all of the
+        expected kind and level. A single conformer has nothing to be ranked against.
+
+        Args:
+            label (str): The species label.
+
+        Returns:
+            bool: Whether to select a conformer.
+        """
+        species = self.species_dict[label]
+        if species.is_ts or self.conformer_is_busy(label):
+            return False
+        expected = self.expected_energy(label)
+        return len(species.conformers) < 2 or all(
+            energy is None or record == expected
+            for energy, record in itertools.zip_longest(species.conformer_energies, species.conformer_records))
+
     def flush_pending_pipe_batches(self) -> None:
         """
         Attempt to submit accumulated deferred pipe batches for SP, freq, IRC, and conf_sp.
@@ -1400,7 +1542,7 @@ class Scheduler(object):
         pending = dict(self._pending_pipe_conf_sp)
         self._pending_pipe_conf_sp.clear()
         for label in sorted(pending):
-            conformer_indices = pending[label]
+            conformer_indices = {i for i in pending[label] if self.may_run_conformer_sp(label, i)}
             try:
                 piped = self.pipe_planner.try_pipe_conf_sp(label, sorted(conformer_indices))
             except Exception as e:
@@ -1438,7 +1580,7 @@ class Scheduler(object):
                 species.initial_xyz = species.final_xyz = None
             if species.initial_xyz is None and species.final_xyz is None and species.conformers \
                     and any([e is not None for e in species.conformer_energies]) \
-                    and not self.has_running_conformer_jobs(species.label):
+                    and self.may_select_conformer(species.label):
                 # The species has no xyz, but has conformers and at least one of the conformers has energy.
                 self.determine_most_stable_conformer(species.label)
                 if species.initial_xyz is not None:
@@ -1479,9 +1621,8 @@ class Scheduler(object):
                             successful_server_termination = self.end_job(job=job, label=label, job_name=job_name)
                             if successful_server_termination:
                                 troubleshooting_conformer = self.parse_conformer(job=job, label=label, i=i)
-                                if 'conf_opt' in job_name and self.job_types['conf_sp'] \
-                                        and self.conformer_sp_level != self.conformer_opt_level \
-                                        and not troubleshooting_conformer:
+                                if 'conf_opt' in job_name and not troubleshooting_conformer \
+                                        and self.may_run_conformer_sp(label, i):
                                     # Accumulate for deferred pipe batching of conf_sp.
                                     self._pending_pipe_conf_sp.setdefault(label, set()).add(i)
                                 if troubleshooting_conformer:
@@ -1511,11 +1652,11 @@ class Scheduler(object):
                                 logger.info(f'\nConformer jobs for {label} successfully terminated.\n')
                                 if self.species_dict[label].is_ts:
                                     self.determine_most_likely_ts_conformer(label)
-                                elif label not in self._pending_pipe_conf_sp:
+                                elif not self.conformer_is_busy(label):
                                     self.determine_most_stable_conformer(label, sp_flag=True if self.job_types['conf_sp'] else False)  # also checks isomorphism
                                 if self.species_dict[label].initial_xyz is not None \
-                                        and not self.has_running_conformer_jobs(label) \
-                                        and (self.species_dict[label].is_ts or label not in self._pending_pipe_conf_sp):
+                                        and (self.may_select_conformer(label) or self.species_dict[label].is_ts
+                                             and not self.has_running_conformer_jobs(label)):
                                     # if initial_xyz is None, then we're probably troubleshooting conformers, don't opt
                                     if not self.composite_method:
                                         self.run_opt_job(label, fine=self.fine_only)
@@ -2355,11 +2496,9 @@ class Scheduler(object):
         with a level that the species' troubleshooting note does not record yet, the respawn was caught midway:
         every conformer without a running job is resubmitted at that level and the note for the level is written.
         If the running conf_opt jobs are at the last noted level, or a conf_sp job is running after a noted level,
-        conformers with no energy and no running job are resubmitted at that level. With conf_sp jobs on, a
-        conformer with an energy and no running job gets its conf_sp again with that energy cleared. The energy
-        of a conformer whose conf_sp is running is cleared too.
+        ``run_owed_conformer_jobs`` handles the conformers with no running job.
         If troubleshooting is disabled or exhausted, nothing is submitted, and a respawn caught midway clears the
-        energies of the conformers without a running job; with conf_sp jobs on, so does a restart at a noted level.
+        energies of the conformers without a running job.
 
         Args:
             label (str): The species label.
@@ -2380,21 +2519,7 @@ class Scheduler(object):
         if not pending_levels:
             noted_level = history[-1].split(' ', 1)[1] if history else None
             if noted_level is not None and (noted_level in tagged_levels or running_conf_sp):
-                energies = species.conformer_energies
-                idle = [i for i in range(num_of_conformers) if i not in conf_opt_jobs and i not in running_conf_sp]
-                conformers = [i for i in idle if i >= len(energies) or energies[i] is None]
-                conf_sp_on = self.job_types['conf_sp'] and self.conformer_sp_level != self.conformer_opt_level
-                owed_conf_sp = [i for i in idle if i not in conformers] if conf_sp_on else list()
-                for i in running_conf_sp if conf_sp_on else list():
-                    species.set_conformer_energy(i, None)
-                if conformers or owed_conf_sp:
-                    refused = self.refuse_conformer_isomorphism_trsh_recovery(label)
-                    if not refused:
-                        self.respawn_conformers(label=label, level_of_theory=noted_level, conformers=conformers)
-                    for i in owed_conf_sp:
-                        species.set_conformer_energy(i, None)
-                        if not refused:
-                            self.run_sp_job(label=label, level=self.conformer_sp_level, conformer=i)
+                self.run_owed_conformer_jobs(label)
                 return True
             if conf_opt_jobs and not tagged_levels and not history:
                 logger.warning(f'No conformer isomorphism troubleshooting level is recorded for species {label}; '
@@ -2421,10 +2546,7 @@ class Scheduler(object):
     def resume_idle_conformer_isomorphism_trsh(self, label: str) -> bool:
         """
         Resume unfinished conformers, delegating rounds with running jobs to ``resume_conformer_isomorphism_trsh``.
-        For a round with no running jobs, at a noted troubleshooting level,
-        conformers without energies are resubmitted for optimization at that level. With conf_sp jobs on, stored
-        energies in an unfinished first or troubleshooting round are cleared and their single points repeated.
-        If troubleshooting is disabled, a troubleshooting round clears its energies and submits nothing.
+        For a round with no running jobs, ``run_owed_conformer_jobs`` handles the conformers.
         Species with completed conformer SP selection or optimization are left unchanged.
         If troubleshooting is exhausted, a species with no running conformer jobs keeps its energies and submits
         nothing here: ``get_exhausted_conformers_restart`` decides what happens to it, and it counts as handled if
@@ -2444,38 +2566,48 @@ class Scheduler(object):
         if is_conformer_isomorphism_trsh_exhausted(self.output[label].get('conformers')):
             return self.get_exhausted_conformers_restart(label) == 'refuse' \
                 and self.refuse_conformer_isomorphism_trsh_recovery(label)
-        history = get_conformer_isomorphism_trsh_history(self.output[label].get('conformers'))
-        conf_sp_on = self.job_types['conf_sp'] and self.conformer_sp_level != self.conformer_opt_level
-        energies = species.conformer_energies
-        has_energy = any(e is not None for e in energies)
-        if (not history and not (conf_sp_on and has_energy)) \
+        # A species with neither a history nor conformers_before_opt has not started its conformer jobs.
+        if species.conformers_before_opt is None \
+                and not get_conformer_isomorphism_trsh_history(self.output[label].get('conformers')) \
                 or species.initial_xyz is not None or species.final_xyz is not None \
-                or (has_energy and not conf_sp_on) \
                 or self.output[label]['job_types']['opt'] \
-                or (conf_sp_on and self.output[label]['job_types']['conf_sp']) \
+                or self.sp_stage_applies(label) and self.output[label]['job_types']['conf_sp'] \
                 or 'opt' in self.job_dict[label] or 'composite' in self.job_dict[label]:
             return False
+        return self.run_owed_conformer_jobs(label)
+
+    def run_owed_conformer_jobs(self, label: str) -> bool:
+        """
+        Clear the conformer energies of a species that cannot be ranked, and run the conf_sp or the conf_opt job that
+        each idle conformer is owed. If a conformer isomorphism troubleshooting round may not be recovered, run nothing.
+
+        Args:
+            label (str): The species label (not a TS).
+
+        Returns:
+            bool: Whether jobs were run, or were owed and refused with no energy left to select a conformer by.
+        """
+        species, expected = self.species_dict[label], self.expected_energy(label)
         xyzs = species.conformers_before_opt if species.conformers_before_opt is not None else species.conformers
         indices = range(min(len(species.conformers), len(xyzs)))
-        owed_sp = [i for i in indices if i < len(energies) and energies[i] is not None] if conf_sp_on else list()
-        conformers = [i for i in indices if i not in owed_sp]
-        for i in range(len(species.conformers)):
-            species.set_conformer_energy(i, None)
+        owed_sp = [i for i in indices if self.may_run_conformer_sp(label, i)]
+        owed_opt = [i for i in indices if self.may_run_conformer_opt(label, i)]
+        for i, record in enumerate(species.conformer_records if len(species.conformers) > 1 else list()):
+            if record != expected:
+                species.set_conformer_energy(i, None)
+        if not owed_sp and not owed_opt:
+            return False
+        history = get_conformer_isomorphism_trsh_history(self.output[label].get('conformers'))
         if history and self.refuse_conformer_isomorphism_trsh_recovery(label):
-            return True
-        if history:
-            level_of_theory = history[-1].split(' ', 1)[1]
-            self.respawn_conformers(label=label, level_of_theory=level_of_theory, conformers=conformers)
-        else:
-            for i in conformers:
-                self.run_job(label=label,
-                             xyz=xyzs[i],
-                             job_type='conf_opt',
-                             level_of_theory=self.conformer_opt_level,
-                             conformer=i,
-                             )
+            return all(energy is None for energy in species.conformer_energies)
         for i in owed_sp:
             self.run_sp_job(label=label, level=self.conformer_sp_level, conformer=i)
+        if history:
+            self.respawn_conformers(label=label, level_of_theory=history[-1].split(' ', 1)[1], conformers=owed_opt)
+        else:
+            for i in owed_opt:
+                self.run_job(label=label, xyz=xyzs[i], job_type='conf_opt', conformer=i,
+                             level_of_theory=self.conformer_level(label, 'conf_opt'))
         return True
 
     def run_conformer_jobs(self, labels: list[str] | None = None):
@@ -2492,36 +2624,13 @@ class Scheduler(object):
         log_info_printed = False
         for label in labels_to_consider:
             if not self.species_dict[label].is_ts and self.has_running_conformer_jobs(label):
-                species = self.species_dict[label]
                 conf_opt_jobs = self.job_dict[label].get('conf_opt', dict())
-                conf_sp_jobs = self.job_dict[label].get('conf_sp', dict())
                 conformers_note = self.output[label]['conformers']
                 first_round = not get_conformer_isomorphism_trsh_history(conformers_note) \
                     and not is_conformer_isomorphism_trsh_exhausted(conformers_note) \
                     and not get_conformer_trsh_levels(conf_opt_jobs.values())
-                if first_round:
-                    for i in range(len(species.conformers)):
-                        species.set_conformer_energy(i, None)
-                    xyzs = species.conformers_before_opt if species.conformers_before_opt is not None \
-                        else species.conformers
-                elif self.resume_idle_conformer_isomorphism_trsh(label):
-                    continue
-                else:
-                    xyzs = species.conformers
-                energies = species.conformer_energies
-                conf_sp_on = self.job_types['conf_sp'] and self.conformer_sp_level != self.conformer_opt_level
-                for i, xyz in enumerate(xyzs):
-                    if i in conf_opt_jobs or i in conf_sp_jobs or (i < len(energies) and energies[i] is not None):
-                        continue
-                    if first_round and conf_sp_on and i < len(species.conformers) and species.conformers[i] != xyz:
-                        self.run_sp_job(label=label, level=self.conformer_sp_level, conformer=i)
-                    else:
-                        self.run_job(label=label,
-                                     xyz=xyz,
-                                     job_type='conf_opt',
-                                     level_of_theory=self.conformer_opt_level,
-                                     conformer=i,
-                                     )
+                if first_round or not self.resume_idle_conformer_isomorphism_trsh(label):
+                    self.run_owed_conformer_jobs(label)
                 continue
             if not self.species_dict[label].is_ts and self.resume_idle_conformer_isomorphism_trsh(label):
                 continue
@@ -2564,12 +2673,13 @@ class Scheduler(object):
                 # We're ready to spawn conformer jobs for this TS Species
                 self.run_ts_conformer_jobs(label=label)
                 self.species_dict[label].ts_conf_spawned = True
-            if label in self.dont_gen_confs \
-                    and (self.species_dict[label].initial_xyz is not None
-                         or self.species_dict[label].final_xyz is not None
-                         or len(self.species_dict[label].conformers)) \
-                    and not self.species_dict[label].is_ts:
-                # The species was defined with xyzs.
+            species = self.species_dict[label]
+            has_xyz = species.initial_xyz is not None or species.final_xyz is not None
+            if not species.is_ts and (label in self.dont_gen_confs and (has_xyz or len(species.conformers))
+                                      or not has_xyz and species.conformers_before_opt is None
+                                      and any(energy is not None and self.may_run_conformer_opt(label, i)
+                                              for i, energy in enumerate(species.conformer_energies))):
+                # The species was defined with xyzs, or with a conformers file whose energies cannot be ranked.
                 self.process_conformers(label)
 
     def run_ts_conformer_jobs(self, label: str):
@@ -2771,12 +2881,15 @@ class Scheduler(object):
             conformer (int): The conformer number.
         """
         level = level or self.sp_level
-        if self.job_types['conf_sp'] and conformer is not None and self.conformer_sp_level != self.conformer_opt_level:
-            self.run_job(label=label,
-                         xyz=self.species_dict[label].conformers[conformer],
-                         level_of_theory=self.conformer_sp_level,
-                         job_type='conf_sp',
-                         conformer=conformer)
+        if conformer is not None:
+            if self.may_run_conformer_sp(label, conformer):
+                self.run_job(label=label,
+                             xyz=self.species_dict[label].conformers[conformer],
+                             level_of_theory=self.conformer_level(label, 'conf_sp'),
+                             job_type='conf_sp',
+                             conformer=conformer)
+            else:
+                logger.debug(f'Not running a conf_sp job for conformer {conformer} of {label}: it is not owed one.')
             return
         if self.sp_reuses_opt_output(label, level):
             logger.info(f'Not running an sp job for {label} at {level} since the optimization was done at the '
@@ -4307,11 +4420,13 @@ class Scheduler(object):
         if self.species_dict[label].initial_xyz is None and self.species_dict[label].final_xyz is None \
                 and not self.testing:
             if len(self.species_dict[label].conformers) > 1:
-                piped_conformers = self.pipe_planner.try_pipe_conformers(label)
+                xyzs = self.species_dict[label].conformers
+                owed = {i for i in range(len(xyzs)) if self.may_run_conformer_opt(label, i)}
+                piped_conformers = self.pipe_planner.try_pipe_conformers(label) if len(owed) == len(xyzs) else set()
                 if not piped_conformers:
                     self.job_dict[label]['conf_opt'] = dict()
-                for i, xyz in enumerate(self.species_dict[label].conformers):
-                    if i in piped_conformers:
+                for i, xyz in enumerate(xyzs):
+                    if i in piped_conformers or i not in owed:
                         continue
                     if 'conf_opt' not in self.job_dict[label]:
                         self.job_dict[label]['conf_opt'] = dict()

@@ -13,6 +13,7 @@ from unittest.mock import MagicMock, patch
 from arc.job.pipe.pipe_coordinator import PipeCoordinator
 from arc.job.pipe.pipe_planner import PipePlanner, rotor_scan_resolution
 from arc.level import Level
+from arc.scheduler import Scheduler
 from arc.species import ARCSpecies
 
 
@@ -64,6 +65,7 @@ def _make_mock_sched(project_directory):
                        for i in range(12)}
     sched.species_dict = {'H2O': spc}
     sched.output = {'H2O': {'paths': {}, 'job_types': {}}}
+    sched.conformer_sp_stage_is_on = lambda: Scheduler.conformer_sp_stage_is_on(sched)
     sched.deduce_job_adapter = MagicMock(return_value='gaussian')
     # A real Scheduler defaults this to None (the rotor_scan_resolution input key was not given);
     # spell it out, since a bare MagicMock attribute is truthy and would pose as a run-level value.

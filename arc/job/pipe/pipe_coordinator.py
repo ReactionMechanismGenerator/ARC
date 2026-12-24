@@ -584,15 +584,17 @@ class PipeCoordinator:
     def _post_ingest_conf_opt(self, label: str) -> None:
         """After all conformer opt tasks, pick the best conformer and run opt."""
         logger.info(f'\nConformer opt jobs for {label} successfully terminated (pipe mode).\n')
+        is_ts = self.sched.species_dict[label].is_ts
         try:
-            if self.sched.species_dict[label].is_ts:
+            if is_ts:
                 self.sched.determine_most_likely_ts_conformer(label)
-            else:
+            elif not self.sched.conformer_is_busy(label):
                 self.sched.determine_most_stable_conformer(label, sp_flag=False)
         except Exception:
             logger.error(f'Failed to determine most stable conformer for {label}.', exc_info=True)
             return
-        if self.sched.species_dict[label].initial_xyz is not None:
+        if self.sched.species_dict[label].initial_xyz is not None \
+                and (is_ts or self.sched.may_select_conformer(label)):
             if not self.sched.composite_method:
                 self.sched.run_opt_job(label, fine=self.sched.fine_only)
             else:
@@ -601,12 +603,14 @@ class PipeCoordinator:
     def _post_ingest_conf_sp(self, label: str) -> None:
         """After all conformer SP tasks, pick the best conformer and run opt."""
         logger.info(f'\nConformer SP jobs for {label} successfully terminated (pipe mode).\n')
+        if self.sched.conformer_is_busy(label):
+            return
         try:
             self.sched.determine_most_stable_conformer(label, sp_flag=True)
         except Exception:
             logger.error(f'Failed to determine most stable conformer for {label}.', exc_info=True)
             return
-        if self.sched.species_dict[label].initial_xyz is not None:
+        if self.sched.species_dict[label].initial_xyz is not None and self.sched.may_select_conformer(label):
             if not self.sched.composite_method:
                 self.sched.run_opt_job(label, fine=self.sched.fine_only)
             else:
@@ -622,7 +626,7 @@ class PipeCoordinator:
 
         Returns:
             bool: Whether the Scheduler owns the task, i.e. ``run_job()`` returned or the job
-                  was registered in ``running_jobs`` before it raised.
+                  was registered in ``running_jobs`` before it raised, or no job is needed.
         """
         label = spec.owner_key
         if label not in self.sched.species_dict:
@@ -648,6 +652,11 @@ class PipeCoordinator:
             return False
         payload = spec.input_payload or {}
         meta = spec.ingestion_metadata or {}
+        if job_type == 'conf_sp' \
+                and not self.sched.may_run_conformer_sp(label, meta.get('conformer_index'), check_busy=False):
+            logger.warning(f'Pipe run {pipe.run_id}, task {spec.task_id}: not running it as an individual job, '
+                           f'the conformer is not owed a single point.')
+            return True
         kwargs = {
             'job_type': job_type,
             'label': label,

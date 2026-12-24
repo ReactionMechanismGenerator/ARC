@@ -152,6 +152,20 @@ class TestHasPendingPipeWork(unittest.TestCase):
         self.assertFalse(Scheduler.has_pending_pipe_work(sched, 'a_label_no_pipe_holds'))
 
 
+class TestConformerSPStageIsOn(unittest.TestCase):
+    """Tests for Scheduler.conformer_sp_stage_is_on()."""
+
+    def test_conformer_sp_stage_is_on(self):
+        """The stage needs the conf_sp job type, a level for it, and a level other than that of the conf_opt jobs."""
+        opt, sp = Level(repr='wb97xd/def2svp'), Level(repr='wb97xd/def2tzvp')
+        for conf_sp, sp_level, is_on in ((True, sp, True), (False, sp, False), (True, Level(repr='wb97xd/def2svp'), False),
+                                         (True, None, False)):
+            with self.subTest(conf_sp=conf_sp, sp_level=str(sp_level)):
+                sched = SimpleNamespace(job_types={'conf_sp': conf_sp}, conformer_opt_level=opt,
+                                        conformer_sp_level=sp_level)
+                self.assertIs(Scheduler.conformer_sp_stage_is_on(sched), is_on)
+
+
 class TestScheduler(unittest.TestCase):
     """
     Contains unit tests for the Scheduler class
@@ -967,9 +981,9 @@ H       4.27889520   -0.81548721   -0.22940984"""
         for running, decided in ((list(), True), (['conf_opt_1'], False)):
             with self.subTest(running=running):
                 spc = ARCSpecies(label=label, smiles='CN')
-                spc.conformers = [str_to_xyz(self._METHYLAMINE_XYZ), str_to_xyz(self._METHYLAMINE_NON_ISOMORPHIC_XYZ)]
+                self._write_conformers(spc, [str_to_xyz(self._METHYLAMINE_XYZ),
+                                             str_to_xyz(self._METHYLAMINE_NON_ISOMORPHIC_XYZ)], [0.0, 5.0])
                 spc.conformers_before_opt = [str_to_xyz(self._METHYLAMINE_XYZ), str_to_xyz(self._METHYLAMINE_XYZ)]
-                spc.conformer_energies = [0.0, 5.0]
                 sched = Scheduler(testing=True, **self._conformer_test_kwargs([spc]))
                 sched.testing = False
                 if running:
@@ -996,11 +1010,24 @@ H       4.27889520   -0.81548721   -0.22940984"""
         """
         label = 'methylamine'
         job_1 = MagicMock(job_adapter='gaussian', ess_trsh_methods=list())
+        # The state of an old restart file: an energy with no record of its kind.
         sched = self._scheduler_with_running_conformers(
-            energies=[0.0, None], running=['conf_opt_1'], job_dict={'conf_opt': {1: job_1}})
+            energies=[0.0, None], running=['conf_opt_1'], job_dict={'conf_opt': {1: job_1}}, kinds='unknown')
         self._assert_top_block_does_not_decide(sched, resubmitted=(0,))
         self.assertIs(sched.job_dict[label]['conf_opt'][1], job_1)
         self.assertEqual(sched.running_jobs[label], ['conf_opt_1'])
+
+    def test_restart_does_not_resubmit_a_finished_conformer_with_an_opt_record(self):
+        """
+        A restart with conformer 0 finished and conformer 1 still running submits nothing and keeps the energy of
+        conformer 0 if its record says that it is from a conf_opt at the conformer level.
+        """
+        label = 'methylamine'
+        sched = self._scheduler_with_running_conformers(
+            energies=[0.0, None], running=['conf_opt_1'], job_dict={'conf_opt': {1: MagicMock()}}, kinds='opt')
+        self._assert_top_block_does_not_decide(sched, resubmitted=())
+        self.assertEqual(sched.species_dict[label].conformer_energies, [0.0, None])
+        self.assertEqual(sched.species_dict[label].conformer_records[0]['kind'], 'opt')
 
     def test_restart_before_any_conformer_finished_does_not_resubmit(self):
         """
@@ -1023,8 +1050,9 @@ H       4.27889520   -0.81548721   -0.22940984"""
         """
         label = 'methylamine'
         job_1 = MagicMock(job_adapter='qchem', ess_trsh_methods=['memory'])
+        # The state of an old restart file: an energy with no record of its kind.
         sched = self._scheduler_with_running_conformers(
-            energies=[0.0, None], running=['conf_opt_1'], job_dict={'conf_opt': {1: job_1}})
+            energies=[0.0, None], running=['conf_opt_1'], job_dict={'conf_opt': {1: job_1}}, kinds='unknown')
         self._assert_top_block_does_not_decide(sched, resubmitted=(0,))
 
         with patch.object(Scheduler, 'run_job') as run_job:
@@ -1056,8 +1084,10 @@ H       4.27889520   -0.81548721   -0.22940984"""
         makes no decision while they run, and troubleshooting uses the conformer level's adapter.
         """
         label = 'methylamine'
+        # The state of an old restart file: energies with no record of their kind.
         sched = self._scheduler_with_running_conformers(
-            energies=[0.0, 5.0], running=['conf_sp_0'], job_dict={'conf_opt': dict(), 'conf_sp': {0: MagicMock()}})
+            energies=[0.0, 5.0], running=['conf_sp_0'], job_dict={'conf_opt': dict(), 'conf_sp': {0: MagicMock()}},
+            kinds='unknown')
         self._assert_top_block_does_not_decide(sched, resubmitted=(1,))
 
         with patch.object(Scheduler, 'run_job') as run_job:
@@ -1072,8 +1102,10 @@ H       4.27889520   -0.81548721   -0.22940984"""
         still running: the restart picks no conformer and spawns no opt before the running one ends.
         """
         label = 'methylamine'
+        # The state of an old restart file: energies with no record of their kind.
         sched = self._scheduler_with_running_conformers(
-            energies=[0.0, 3.0, None], running=['conf_opt_2'], job_dict={'conf_opt': {2: MagicMock()}})
+            energies=[0.0, 3.0, None], running=['conf_opt_2'], job_dict={'conf_opt': {2: MagicMock()}},
+            kinds='unknown')
         spc = sched.species_dict[label]
         spc.conformers = [str_to_xyz(self._METHYLAMINE_NON_ISOMORPHIC_XYZ), str_to_xyz(self._METHYLAMINE_XYZ),
                           str_to_xyz(self._METHYLAMINE_XYZ)]
@@ -1092,8 +1124,9 @@ H       4.27889520   -0.81548721   -0.22940984"""
             tuple[Scheduler, MagicMock]: The scheduler and the held conformer 1 job.
         """
         job_1 = MagicMock(job_adapter='gaussian', ess_trsh_methods=list())
+        # The state of an old restart file: an energy with no record of its kind.
         sched = self._scheduler_with_running_conformers(
-            energies=[0.0, None], running=list(), job_dict={'conf_opt': {1: job_1}})
+            energies=[0.0, None], running=list(), job_dict={'conf_opt': {1: job_1}}, kinds='unknown')
         getattr(sched, held_in)['methylamine'] = ['conf_opt_1']
         return sched, job_1
 
@@ -1282,7 +1315,10 @@ H       1.27889520   -0.81548721   -0.12940984"""
             return True
 
         def parse_conformer(job, label, i):
-            spc.conformer_energies[i] = (-200000.0 if job.job_type == 'conf_opt' else -300000.0) - i
+            is_opt = job.job_type == 'conf_opt'
+            spc.set_conformer_energy(i, 'opt' if is_opt else 'sp', energy=(-200000.0 if is_opt else -300000.0) - i,
+                                     level=sched.conformer_opt_level if is_opt else sched.conformer_sp_level,
+                                     xyz=spc.conformers[i])
             return False
 
         class _Decided(Exception):
@@ -1350,9 +1386,10 @@ H       1.27889520   -0.81548721   -0.12940984"""
         """
         label = 'methylamine'
         spc = ARCSpecies(label=label, smiles='CN')
-        spc.conformers = [str_to_xyz(self._METHYLAMINE_XYZ), str_to_xyz(self._METHYLAMINE_OPTIMIZED_XYZ)]
+        self._write_conformers(spc, [str_to_xyz(self._METHYLAMINE_XYZ), str_to_xyz(self._METHYLAMINE_OPTIMIZED_XYZ)],
+                               [-200000.0, None])
+        spc.set_conformer_energy(0, None)  # A restart clears the conf_opt energy of a conformer whose conf_sp runs.
         spc.conformers_before_opt = [str_to_xyz(self._METHYLAMINE_XYZ)] * 2
-        spc.conformer_energies = [None, None]
         spc.initial_xyz = initial_xyz
         events = events if events is not None else list()
         kwargs = self._conformer_test_kwargs([spc])
@@ -1386,7 +1423,10 @@ H       1.27889520   -0.81548721   -0.12940984"""
             return True
 
         def parse_conformer(job, label, i):
-            spc.conformer_energies[i] = (-200000.0 if job.job_type == 'conf_opt' else -300000.0) - i
+            is_opt = job.job_type == 'conf_opt'
+            spc.set_conformer_energy(i, 'opt' if is_opt else 'sp', energy=(-200000.0 if is_opt else -300000.0) - i,
+                                     level=sched.conformer_opt_level if is_opt else sched.conformer_sp_level,
+                                     xyz=spc.conformers[i])
             return False
 
         def determine(label, sp_flag=False):
@@ -1456,7 +1496,7 @@ H       1.27889520   -0.81548721   -0.12940984"""
         self.assertEqual(run_job_calls, [])
         self.assertEqual(events, [])
         spc = sched.species_dict[label]
-        spc.conformer_energies = [-300000.0, -300001.0]
+        self._write_conformers(spc, spc.conformers, [-300000.0, -300001.0], kinds='sp')
 
         def determine(label, sp_flag=False):
             events.append(('decide', sp_flag))
@@ -2017,7 +2057,8 @@ H       1.27889520   -0.81548721   -0.12940984"""
         job_1 = MagicMock(job_adapter='gaussian', job_id=1,
                           ess_trsh_methods=['conformer wb97xd/def2TZVP', 'conf_opt: wb97xd/def2TZVP'])
         sched = self._scheduler_with_running_conformers(
-            energies=[0.0, None], running=['conf_opt_1'], job_dict={'conf_opt': {1: job_1}})
+            energies=[0.0, None], running=['conf_opt_1'], job_dict={'conf_opt': {1: job_1}},
+            opt_level='wb97xd/def2TZVP')
         sched.output[label]['conformers'] += 'Troubleshooting conformer isomorphism at wb97xd/def2TZVP; '
         spc = sched.species_dict[label]
         spc.conformers = [str_to_xyz(self._METHYLAMINE_XYZ), str_to_xyz(self._METHYLAMINE_XYZ)]
@@ -2027,7 +2068,7 @@ H       1.27889520   -0.81548721   -0.12940984"""
             return True
 
         def parse_conformer(job, label, i):
-            spc.conformer_energies[i] = 2.0
+            spc.set_conformer_energy(i, 'opt', energy=2.0, level='wb97xd/def2TZVP', xyz=spc.conformers[i])
             return False
 
         class _OptSpawned(Exception):
@@ -2145,8 +2186,10 @@ H       1.27889520   -0.81548721   -0.12940984"""
                      CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED):
             with self.subTest(note=note):
                 job_1 = MagicMock(job_adapter='gaussian', ess_trsh_methods=list())
+                history = get_conformer_isomorphism_trsh_history(note)
                 sched = self._scheduler_with_running_conformers(
-                    energies=[0.0, None], running=['conf_opt_1'], job_dict={'conf_opt': {1: job_1}})
+                    energies=[0.0, None], running=['conf_opt_1'], job_dict={'conf_opt': {1: job_1}},
+                    opt_level='wb97xd/def2TZVP' if history else None)
                 sched.output[label]['conformers'] += note
                 self._assert_top_block_does_not_decide(sched)
                 self.assertEqual(sched.species_dict[label].conformer_energies, [0.0, None])
@@ -3378,7 +3421,7 @@ H       1.27889520   -0.81548721   -0.12940984"""
         label = 'methylamine'
         sched = self._scheduler_with_running_conformers(
             energies=[-250000.0, -250100.0], running=['conf_sp_1'],
-            job_dict={'conf_opt': dict(), 'conf_sp': {1: MagicMock()}})
+            job_dict={'conf_opt': dict(), 'conf_sp': {1: MagicMock()}}, opt_level='wb97xd/def2TZVP')
         sched.output[label]['conformers'] += 'Troubleshooting conformer isomorphism at wb97xd/def2TZVP; '
         sched.job_types['conf_sp'] = True
         sched.conformer_sp_level = Level(repr=default_levels_of_theory['sp'])
@@ -3544,6 +3587,8 @@ H       1.27889520   -0.81548721   -0.12940984"""
         sched, perturbed = self._scheduler_after_negative_freq_trsh()
         sched.output[label]['conformers'] = conformers_note
         sched.species_dict[label].conformer_energies = list(energies)
+        if is_conformer_isomorphism_trsh_exhausted(conformers_note):
+            self._write_conformers(sched.species_dict[label], sched.species_dict[label].conformers, energies)
         if site == 'C_troubleshoot_conformer_isomorphism':
             with patch.object(Scheduler, 'run_job') as run_job:
                 self.assertIsNone(sched.troubleshoot_conformer_isomorphism(label=label))
