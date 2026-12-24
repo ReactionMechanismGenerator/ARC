@@ -698,7 +698,7 @@ def check_argument_consistency(obj: JobAdapter):
     Args:
         obj (JobAdapter): The specific (not abstract) job adapter object instance.
     """
-    if obj.job_type == 'irc' and obj.job_adapter in ['molpro']:
+    if obj.job_type == 'irc' and obj.job_adapter == 'molpro':
         raise NotImplementedError(f'IRC is not implemented for the {obj.job_adapter} job adapter.')
     if obj.job_type == 'irc' and (obj.irc_direction is None or obj.irc_direction not in ['forward', 'reverse']):
         raise ValueError(f'Missing the irc_direction argument for job type irc. '
@@ -707,6 +707,9 @@ def check_argument_consistency(obj: JobAdapter):
         for species in obj.species:
             if any(rotor_dict['directed_scan_type'] == 'ess' for rotor_dict in species.rotors_dict.values()):
                 raise NotImplementedError(f'The {obj.job_adapter} job adapter does not support ESS scans.')
+    if obj.job_type == 'scan' and obj.job_adapter == 'qchem' and any(species.is_ts for species in obj.species):
+        raise NotImplementedError(f'The {obj.job_adapter} job adapter does not scan a transition state: its '
+                                  f'pes_scan job minimizes the energy at every scan point under constraints.')
     if obj.job_type == 'scan' and (obj.scan_res <= 0 or obj.scan_res > 20 or divmod(360, obj.scan_res)[1]):
         raise ValueError(f'Got an illegal rotor scan resolution of {obj.scan_res} degrees. It must be a '
                          f'positive value no coarser than 20 degrees that divides 360 evenly '
@@ -876,6 +879,45 @@ def get_dropped_level_args(args: dict,
         if dropped:
             dropped_args[key] = dropped
     return dropped_args
+
+
+def get_scan_trsh(args: dict | None) -> str:
+    """
+    Get the internal coordinates that the troubleshooting of a rotor scan freezes in a job: the ``scan_trsh`` of the
+    ``trsh`` argument, as an earlier version of ARC stored it, followed by the ``scan_trsh`` of the ``keyword``
+    argument, see ``ics_to_scan_constraints``.
+
+    Args:
+        args (dict): The job arguments.
+
+    Returns:
+        str: Each non-empty line, stripped, followed by a line break. Empty if the job freezes nothing.
+    """
+    texts = list()
+    for key in ('trsh', 'keyword'):
+        section = (args or dict()).get(key)
+        if isinstance(section, dict):
+            texts.append(section.get('scan_trsh') or '')
+    return ''.join(f'{line.strip()}\n' for text in texts for line in str(text).splitlines() if line.strip())
+
+
+def job_has_constraints(job_type: str | None,
+                        constraints: list | None,
+                        args: dict | None,
+                        ) -> bool:
+    """
+    Determine whether a job has constraints: constraints of its own, or, for a rotor scan, internal coordinates that
+    the troubleshooting of the scan freezes (see ``get_scan_trsh``). A job of any other type does not freeze them.
+
+    Args:
+        job_type (str): The job type.
+        constraints (list): The constraints of the job.
+        args (dict): The job arguments.
+
+    Returns:
+        bool: Whether the job has constraints.
+    """
+    return bool(constraints) or (job_type == 'scan' and bool(get_scan_trsh(args)))
 
 
 def set_job_args(args: dict | None,

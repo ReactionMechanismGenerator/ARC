@@ -1,0 +1,10 @@
+
+ Working directory              : /scratch/molpro/job/
+ Global scratch directory       : /scratch/molpro/job/
+ Wavefunction directory         : /home/user/wfu/
+
+ PROGRAM * CCSD (Closed-shell coupled cluster)     Authors: C. Hampel, H.-J. Werner, 1991, M. Deegan, P.J. Knowles, 1992
+
+ Memory per process:        90 MW
+
+ A further 111.29 Mwords of memory are needed for the triples to run. Increase memory to 1111.34 Mwords.

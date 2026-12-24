@@ -13,10 +13,16 @@ import tempfile
 import unittest
 import unittest.mock
 
+import numpy as np
+
 from arc.checks.common import TS_IRC_FAILED_MARKER
 from arc.common import ARC_TESTING_PATH, save_yaml_file
+from arc.constants import E_h_kJmol
 from arc.exceptions import InputError
 from arc.level import Level
+from arc.parser import parser
+from arc.parser.adapters.qchem import QChemParser
+from arc.testing.qchem_outputs import qchem_scan_as_chain
 from arc.reaction import ARCReaction
 from arc.species import ARCSpecies
 from arc.statmech.adapter import StatmechEnum
@@ -36,10 +42,12 @@ from arc.statmech.arkane import (
     _warn_no_match,
     check_arkane_aec,
     check_arkane_bacs,
+    get_arkane_freq_log,
     get_arkane_model_chemistry,
     parse_e0,
     parse_reaction_kinetics,
     parse_thermo_data_block,
+    replace_discard_note,
     run_arkane,
     _classify_arkane_stderr,
     _extract_conformer_block,
@@ -765,6 +773,298 @@ kinetics(
         self.assertAlmostEqual(rxn.kinetics['A'][0], 5.0e20)
         self.assertNotIn('discarded', rxn.long_kinetic_description)
 
+    ch4_oh_kinetics_output_content = """
+conformer(
+    label = 'CH4',
+    E0 = (-105.336, 'kJ/mol'),
+    modes = [
+        IdealGasTranslation(mass=(16.0313, 'amu')),
+        NonlinearRotor(inertia=([3.17245, 3.17245, 3.17245], 'amu*angstrom^2'), symmetry=12),
+        HarmonicOscillator(frequencies=([1306.48, 1306.48, 1306.48, 1534.21, 1534.21, 2994.63, 3101.98, 3101.98,
+                                         3101.98], 'cm^-1')),
+    ],
+    spin_multiplicity = 1,
+    optical_isomers = 1,
+)
+
+conformer(
+    label = 'OH',
+    E0 = (22.2577, 'kJ/mol'),
+    modes = [
+        IdealGasTranslation(mass=(17.0027, 'amu')),
+        LinearRotor(inertia=(0.904473, 'amu*angstrom^2'), symmetry=1),
+        HarmonicOscillator(frequencies=([3675.45], 'cm^-1')),
+    ],
+    spin_multiplicity = 2,
+    optical_isomers = 1,
+)
+
+conformer(
+    label = 'CH3',
+    E0 = (128.583, 'kJ/mol'),
+    modes = [
+        IdealGasTranslation(mass=(15.0235, 'amu')),
+        NonlinearRotor(inertia=([1.78005, 1.78005, 3.56011], 'amu*angstrom^2'), symmetry=6),
+        HarmonicOscillator(frequencies=([537.94, 1395.31, 1395.31, 3097.85, 3276.88, 3276.88], 'cm^-1')),
+    ],
+    spin_multiplicity = 2,
+    optical_isomers = 1,
+)
+
+conformer(
+    label = 'H2O',
+    E0 = (-250.574, 'kJ/mol'),
+    modes = [
+        IdealGasTranslation(mass=(18.0106, 'amu')),
+        NonlinearRotor(inertia=([0.611436, 1.17966, 1.7911], 'amu*angstrom^2'), symmetry=2),
+        HarmonicOscillator(frequencies=([1615.43, 3782.01, 3887.1], 'cm^-1')),
+    ],
+    spin_multiplicity = 1,
+    optical_isomers = 1,
+)
+
+conformer(
+    label = 'TS0',
+    E0 = (-58.6912, 'kJ/mol'),
+    modes = [
+        IdealGasTranslation(mass=(33.0340, 'amu')),
+        NonlinearRotor(inertia=([3.84218, 31.1962, 32.0507], 'amu*angstrom^2'), symmetry=1),
+        HarmonicOscillator(frequencies=([-16.5, 297.43, 474.12, 765.31, 1066.24, 1093.52, 1209.83, 1399.61,
+                                         1442.74, 1453.02, 3055.13, 3171.42, 3177.95, 3794.21], 'cm^-1')),
+    ],
+    spin_multiplicity = 2,
+    optical_isomers = 1,
+    frequency = (-1823.56, 'cm^-1'),
+)
+
+kinetics(
+    label = 'CH4 + OH <=> CH3 + H2O',
+    kinetics = Arrhenius(
+        A = (-2065, 'cm^3/(mol*s)'),
+        n = 3.41,
+        Ea = (5.61, 'kJ/mol'),
+        T0 = (1, 'K'),
+        Tmin = (300, 'K'),
+        Tmax = (3000, 'K'),
+        comment = 'Fitted to 50 data points; dA = *|/ 1.31, dn = +|- 0.03, dEa = +|- 0.19 kJ/mol',
+    ),
+)
+"""
+
+    @staticmethod
+    def ch4_oh_reaction() -> ARCReaction:
+        """Build the CH4 + OH <=> CH3 + H2O reaction with a TS species named 'TS0'."""
+        rxn = ARCReaction(r_species=[ARCSpecies(label='CH4', smiles='C'), ARCSpecies(label='OH', smiles='[OH]')],
+                          p_species=[ARCSpecies(label='CH3', smiles='[CH3]'), ARCSpecies(label='H2O', smiles='O')])
+        rxn.ts_species = ARCSpecies(label='TS0', is_ts=True)
+        return rxn
+
+    def test_find_unphysical_frequencies_reports_a_negative_vibration(self):
+        """A negative frequency Arkane kept in a TS oscillator is reported, whatever its magnitude."""
+        content = self.ch4_oh_kinetics_output_content
+        self.assertEqual(find_unphysical_frequencies('TS0', content), [-16.5])
+        self.assertEqual(find_unphysical_frequencies('CH4', content), [])
+        large = content.replace('[-16.5, 297.43', '[-412.3, 297.43')
+        self.assertEqual(find_unphysical_frequencies('TS0', large), [-412.3])
+
+    def test_kinetics_discarded_for_a_negative_ts_vibration(self):
+        """A rate coefficient whose TS kept a second imaginary mode as a vibration is discarded, naming the case."""
+        with self.assertLogs('arc', level='ERROR') as cm:
+            rxn = self.parse_kinetics(self.ch4_oh_kinetics_output_content, rxn=self.ch4_oh_reaction())
+        self.assertIsNone(rxn.kinetics)
+        self.assertIn('TS0: [-16.5] cm^-1', rxn.long_kinetic_description)
+        log = '\n'.join(cm.output)
+        self.assertIn('second imaginary frequency of the TS that Arkane kept as a vibration (Q-Chem logs)', log)
+        self.assertIn('hindered rotor via a rotor scan', log)
+        self.assertIn('unphysical, and negative for an odd number of them', log)
+
+    def test_kinetics_kept_for_a_healthy_ts(self):
+        """A rate coefficient whose reactants, products and TS carry only positive vibrations is kept."""
+        content = self.ch4_oh_kinetics_output_content.replace('[-16.5, 297.43', '[297.43').replace(
+            "A = (-2065, 'cm^3/(mol*s)')", "A = (2.31e+07, 'cm^3/(mol*s)')")
+        rxn = self.parse_kinetics(content, rxn=self.ch4_oh_reaction())
+        self.assertAlmostEqual(rxn.kinetics['A'][0], 2.31e+07)
+        self.assertNotIn('discarded', rxn.long_kinetic_description)
+
+    def test_kinetics_discarded_for_a_negative_reactant_vibration(self):
+        """A negative vibration in a reactant, with a healthy TS, also discards the rate coefficient."""
+        content = self.ch4_oh_kinetics_output_content.replace('[-16.5, 297.43', '[297.43').replace(
+            '[1306.48, 1306.48, 1306.48', '[-35.2, 1306.48, 1306.48')
+        with self.assertLogs('arc', level='ERROR') as cm:
+            rxn = self.parse_kinetics(content, rxn=self.ch4_oh_reaction())
+        self.assertIsNone(rxn.kinetics)
+        self.assertIn('CH4: [-35.2] cm^-1', rxn.long_kinetic_description)
+        self.assertNotIn('TS0', rxn.long_kinetic_description)
+        self.assertNotIn('second imaginary frequency of the TS', '\n'.join(cm.output))
+
+    ch4_oh_ts_frequencies = """[-16.5, 297.43, 474.12, 765.31, 1066.24, 1093.52, 1209.83, 1399.61,
+                                         1442.74, 1453.02, 3055.13, 3171.42, 3177.95, 3794.21]"""
+    gaussian_ts_log = os.path.join(ARC_TESTING_PATH, 'freq', 'TS_CH4_OH.log')
+    gaussian_ts_frequencies = """[266.95, 362.85, 705.25, 885.55, 1127.56, 1249.61, 1389.68, 1441.34, 1471.72,
+                                         3081.17, 3206.08, 3211.75, 3750.37]"""
+    projected_gaussian_ts_frequencies = """[262.41, 360.12, 703.88, 884.97, 1126.85, 1249.02, 1389.11, 1440.96,
+                                         1471.20, 3081.03, 3205.97, 3211.62, 3750.29]"""
+    hindered_rotor_mode = """        HinderedRotor(inertia=(0.85213, 'amu*angstrom^2'), symmetry=1,
+                      fourier=([[-0.0302, -0.4167, 0.0122, -0.0381, -0.0091], [0.1527, 0.0213, -0.0154, 0.0076,
+                      0.0033]], 'kJ/mol'), quantum=None, semiclassical=True),
+"""
+    free_rotor_mode = """        FreeRotor(inertia=(0.85213, 'amu*angstrom^2'), symmetry=1),
+"""
+
+    def ts_kinetics_output_content(self, ts_frequencies: str, rotor_mode: str | None = None) -> str:
+        """
+        Return the CH4 + OH Arkane output with a positive rate, the TS oscillator set to ``ts_frequencies``,
+        and ``rotor_mode`` among the TS modes.
+        """
+        content = self.ch4_oh_kinetics_output_content.replace(self.ch4_oh_ts_frequencies, ts_frequencies).replace(
+            "A = (-2065, 'cm^3/(mol*s)')", "A = (2.31e+07, 'cm^3/(mol*s)')")
+        if rotor_mode is not None:
+            ts_modes = "        NonlinearRotor(inertia=([3.84218, 31.1962, 32.0507], 'amu*angstrom^2'), symmetry=1),\n"
+            content = content.replace(ts_modes, ts_modes + rotor_mode)
+        return content
+
+    def gaussian_ts_reaction(self, freqs: list[float] | None = None) -> ARCReaction:
+        """Build the CH4 + OH reaction, its TS with ``freqs`` or the frequencies ARC parses from a real Gaussian log."""
+        rxn = self.ch4_oh_reaction()
+        rxn.ts_species.freqs = freqs if freqs is not None \
+            else [float(freq) for freq in parser.parse_frequencies(self.gaussian_ts_log)]
+        return rxn
+
+    def test_kinetics_flagged_for_a_gaussian_ts_with_an_uncovered_imaginary_mode(self):
+        """A Gaussian TS whose second imaginary mode Arkane dropped keeps its rate coefficient, flagged, once."""
+        content = self.ts_kinetics_output_content(self.gaussian_ts_frequencies)
+        with self.assertLogs('arc', level='WARNING') as cm:
+            rxn = self.parse_kinetics(content, rxn=self.gaussian_ts_reaction())
+        self.assertAlmostEqual(rxn.kinetics['A'][0], 2.31e+07)
+        self.assertIn('Rate coefficient likely underestimated: TS TS0 has additional imaginary frequencies '
+                      '[-60.4674] cm^-1', rxn.long_kinetic_description)
+        log = '\n'.join(cm.output)
+        self.assertIn('CH4 + OH <=> CH3 + H2O', log)
+        self.assertIn('likely underestimated. If a mode is a torsion, treat it as a hindered rotor with a rotor '
+                      'scan; otherwise check whether it is numerical noise.', log)
+        rxn = self.parse_kinetics(content, rxn=rxn)
+        self.assertEqual(rxn.long_kinetic_description.count('likely underestimated'), 1)
+
+    def test_kinetics_flagged_for_an_orca_ts_with_an_uncovered_imaginary_mode(self):
+        """An ORCA TS whose second imaginary mode Arkane dropped (it keeps f > 0) keeps its rate, flagged."""
+        content = self.ts_kinetics_output_content(self.ch4_oh_ts_frequencies.replace('[-16.5, ', '['))
+        freqs = [-1823.56, -28.71, 297.43, 474.12, 765.31, 1066.24, 1093.52, 1209.83, 1399.61, 1442.74, 1453.02,
+                 3055.13, 3171.42, 3177.95, 3794.21]
+        rxn = self.parse_kinetics(content, rxn=self.gaussian_ts_reaction(freqs=freqs))
+        self.assertAlmostEqual(rxn.kinetics['A'][0], 2.31e+07)
+        self.assertIn('TS TS0 has additional imaginary frequencies [-28.71] cm^-1', rxn.long_kinetic_description)
+
+    def test_kinetics_not_flagged_when_a_hindered_rotor_covers_the_mode(self):
+        """A TS whose Arkane conformer has a hindered rotor is not flagged: Arkane projected the rotor out."""
+        content = self.ts_kinetics_output_content(self.projected_gaussian_ts_frequencies,
+                                                  rotor_mode=self.hindered_rotor_mode)
+        rxn = self.parse_kinetics(content, rxn=self.gaussian_ts_reaction())
+        self.assertAlmostEqual(rxn.kinetics['A'][0], 2.31e+07)
+        self.assertNotIn('likely underestimated', rxn.long_kinetic_description)
+
+    def test_kinetics_not_flagged_when_a_free_rotor_covers_the_mode(self):
+        """A TS whose Arkane conformer has a free rotor is not flagged either."""
+        content = self.ts_kinetics_output_content(self.projected_gaussian_ts_frequencies,
+                                                  rotor_mode=self.free_rotor_mode)
+        rxn = self.parse_kinetics(content, rxn=self.gaussian_ts_reaction())
+        self.assertAlmostEqual(rxn.kinetics['A'][0], 2.31e+07)
+        self.assertNotIn('likely underestimated', rxn.long_kinetic_description)
+
+    def test_kinetics_not_flagged_for_a_single_imaginary_mode(self):
+        """A TS with only its reaction mode imaginary is not flagged."""
+        freqs = [float(freq) for freq in parser.parse_frequencies(self.gaussian_ts_log) if not -100 < freq < 0]
+        rxn = self.parse_kinetics(self.ts_kinetics_output_content(self.gaussian_ts_frequencies),
+                                  rxn=self.gaussian_ts_reaction(freqs=freqs))
+        self.assertAlmostEqual(rxn.kinetics['A'][0], 2.31e+07)
+        self.assertNotIn('likely underestimated', rxn.long_kinetic_description)
+
+    def test_a_negative_vibration_discards_without_a_flag(self):
+        """A Q-Chem TS whose second imaginary mode Arkane kept as a negative vibration is discarded, not flagged."""
+        freqs = [-1823.56, -16.5, 297.43, 474.12, 765.31, 1066.24, 1093.52, 1209.83, 1399.61, 1442.74, 1453.02,
+                 3055.13, 3171.42, 3177.95, 3794.21]
+        with self.assertLogs('arc', level='WARNING') as cm:
+            rxn = self.parse_kinetics(self.ch4_oh_kinetics_output_content, rxn=self.gaussian_ts_reaction(freqs=freqs))
+        self.assertIsNone(rxn.kinetics)
+        self.assertIn('Rate coefficient discarded:', rxn.long_kinetic_description)
+        self.assertNotIn('likely underestimated', rxn.long_kinetic_description)
+        self.assertNotIn('likely underestimated', '\n'.join(cm.output))
+
+    def parse_thermo(self, output_content: str, species: list[ARCSpecies], e0_only: bool = False) -> None:
+        """Run the adapter's thermo parser over an Arkane ``output.py`` with ``output_content``."""
+        statmech_dir = tempfile.mkdtemp(prefix='test_Arkane_thermo_')
+        self.addCleanup(shutil.rmtree, statmech_dir, ignore_errors=True)
+        with open(os.path.join(statmech_dir, 'output.py'), 'w') as f:
+            f.write(output_content)
+        save_yaml_file(path=os.path.join(statmech_dir, 'thermo.yaml'),
+                       content={spc.label: {'H298': -74.6, 'S298': 186.3, 'data': 'NASA()'} for spc in species})
+        adapter = ArkaneAdapter(output_directory=os.path.join(statmech_dir, 'output'),
+                                calcs_directory=os.path.join(statmech_dir, 'calcs'),
+                                output_dict=dict(),
+                                bac_type=None,
+                                species=species,
+                                )
+        with unittest.mock.patch('arc.statmech.arkane.execute_command', return_value=('', '')):
+            adapter.parse_arkane_thermo_output(statmech_dir, e0_only=e0_only)
+
+    def test_thermo_discarded_for_a_negative_vibration(self):
+        """Thermo computed from a conformer with a negative vibration is discarded; a sound sibling keeps its thermo."""
+        content = self.ch4_oh_kinetics_output_content.replace(
+            '[1306.48, 1306.48, 1306.48', '[-35.2, 1306.48, 1306.48')
+        ch4, h2o = ARCSpecies(label='CH4', smiles='C'), ARCSpecies(label='H2O', smiles='O')
+        h2o.long_thermo_description = "Bond corrections: {'O-H': 2}\n"
+        self.parse_thermo(content, [ch4, h2o])
+        self.assertIsNone(ch4.thermo.H298)
+        self.assertIn('Thermo discarded: unphysical vibrational frequencies (CH4: [-35.2] cm^-1).',
+                      ch4.long_thermo_description)
+        self.assertEqual(h2o.thermo.H298, -74.6)
+        self.assertEqual(h2o.long_thermo_description, "Bond corrections: {'O-H': 2}\n")
+
+    def test_thermo_discard_note_clears_once_resolved(self):
+        """A species parsed again with physical vibrations keeps its thermo and drops the earlier discard note."""
+        ch4 = ARCSpecies(label='CH4', smiles='C')
+        self.parse_thermo(self.ch4_oh_kinetics_output_content.replace(
+            '[1306.48, 1306.48, 1306.48', '[-35.2, 1306.48, 1306.48'), [ch4])
+        self.parse_thermo(self.ch4_oh_kinetics_output_content, [ch4])
+        self.assertEqual(ch4.thermo.H298, -74.6)
+        self.assertNotIn('discarded', ch4.long_thermo_description)
+
+    ch4_thermo_block = """
+thermo(
+    label = 'CH4',
+    thermo = ThermoData(H298=(-74.87, 'kJ/mol'), S298=(186.25, 'J/(mol*K)'), Tmin=(10, 'K'), Tmax=(3000, 'K')),
+)
+"""
+
+    def test_thermo_parsed_clean_then_with_a_negative_vibration_is_discarded(self):
+        """Thermo a species had from a clean parse is removed when it is parsed again with a negative vibration."""
+        ch4 = ARCSpecies(label='CH4', smiles='C')
+        self.parse_thermo(self.ch4_oh_kinetics_output_content + self.ch4_thermo_block, [ch4])
+        self.assertEqual(ch4.thermo.H298, -74.6)
+        self.assertEqual(ch4.thermo.S298, 186.3)
+        self.assertEqual(ch4.thermo.data, 'NASA()')
+        self.parse_thermo(self.ch4_oh_kinetics_output_content.replace(
+            '[1306.48, 1306.48, 1306.48', '[-35.2, 1306.48, 1306.48') + self.ch4_thermo_block, [ch4])
+        self.assertIsNone(ch4.thermo.H298)
+        self.assertIsNone(ch4.thermo.S298)
+        self.assertIsNone(ch4.thermo.data)
+
+    def test_e0_only_pass_does_not_discard_thermo(self):
+        """An E0-only pass parses E0 from a conformer with a negative vibration without discarding any thermo."""
+        ts = ARCSpecies(label='TS0', is_ts=True)
+        with self.assertNoLogs('arc', level='ERROR'):
+            self.parse_thermo(self.ch4_oh_kinetics_output_content, [ts], e0_only=True)
+        self.assertAlmostEqual(ts.e0, -58.6912)
+        self.assertEqual(ts.long_thermo_description, '')
+
+    def test_replace_discard_note(self):
+        """A discard note replaces an earlier one, and a missing description with no note becomes empty."""
+        self.assertEqual(replace_discard_note(None, prefix='Thermo discarded:', note=None), '')
+        self.assertEqual(replace_discard_note('Bond corrections\n', prefix='Thermo discarded:', note=None),
+                         'Bond corrections\n')
+        self.assertEqual(replace_discard_note('Bond corrections\nThermo discarded: old.', prefix='Thermo discarded:',
+                                              note='Thermo discarded: new.'),
+                         'Bond corrections\nThermo discarded: new.')
+
     def test_parse_thermo_data_block_scalars_are_float(self):
         """Verify Tmin, Tmax, H298, S298 are parsed as floats, not strings."""
         block = """
@@ -1008,6 +1308,209 @@ conformer(
         self.assertEqual(spc.external_symmetry, 2)
         self.assertEqual(spc.optical_isomers, 1)
         self.assertEqual(spc.statmech_derived, {'optical_isomers'})
+
+
+class TestArkaneScanLog(unittest.TestCase):
+    """Tests for the scan Arkane reads a hindered rotor from."""
+
+    def setUp(self):
+        """Create a fresh scratch directory for each test."""
+        self.tmpdir = tempfile.mkdtemp(prefix='test_Arkane_scan_log_')
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        self.qchem_scan = os.path.join(ARC_TESTING_PATH, 'rotor_scans', 'QChem_methanol', 'scan_nosym.out')
+
+    def render(self, scan_path: str) -> str:
+        """
+        Generate the Arkane file of a methanol with one hindered rotor that was scanned in ``scan_path``.
+
+        Args:
+            scan_path (str): The path to the scan output file.
+
+        Returns:
+            str: The content of the generated file.
+        """
+        spc = ARCSpecies(label='CH3OH', smiles='CO')
+        spc.rotors_dict = {0: {'success': True, 'scan_path': scan_path, 'pivots': [1, 2], 'top': [3, 4, 5],
+                               'symmetry': 3}}
+        output_dict = {'CH3OH': {'paths': {'freq': '/path/freq.out', 'sp': '/path/sp.out', 'composite': ''}}}
+        adapter = ArkaneAdapter(output_directory=self.tmpdir, calcs_directory=self.tmpdir,
+                                output_dict=output_dict, species=[spc])
+        adapter.generate_species_files(statmech_dir=self.tmpdir, skip_rotors=False)
+        with open(os.path.join(self.tmpdir, 'species', 'CH3OH.py'), 'r', encoding='utf-8') as f:
+            return f.read()
+
+    def read_scan_file(self) -> tuple[list[float], list[float]]:
+        """
+        Read the scan file ARC wrote for Arkane.
+
+        Returns:
+            tuple[list[float], list[float]]: The angles in degrees and the energies in kJ/mol.
+        """
+        path = os.path.join(self.tmpdir, 'species', 'CH3OH_rotor_0_scan.txt')
+        with open(path, 'r', encoding='utf-8') as f:
+            lines = f.read().splitlines()
+        self.assertEqual(lines[0].split(), ['Angle', '(degrees)', 'Energy', '(kJ/mol)'])
+        rows = [[float(token) for token in line.split()] for line in lines[1:]]
+        return [row[0] for row in rows], [row[1] for row in rows]
+
+    def test_a_qchem_rotor_is_given_to_arkane_as_a_scan_file_that_starts_at_the_minimum(self):
+        """A Q-Chem scan is handed to Arkane as the closed scan ARC parsed, not as the raw log."""
+        content = self.render(self.qchem_scan)
+        scan_file = os.path.join(self.tmpdir, 'species', 'CH3OH_rotor_0_scan.txt')
+        self.assertIn(f"scanLog=ScanLog('{scan_file}'),", content)
+        self.assertNotIn('scan_nosym.out', content)
+        angles, energies = self.read_scan_file()
+        self.assertEqual(angles, [30.0 * i for i in range(13)])
+        self.assertEqual(energies[0], 0.0)
+        self.assertEqual(energies[-1], 0.0)
+        self.assertEqual(min(energies), 0.0)
+        self.assertAlmostEqual(energies[6], (-115.6290350045 + 115.6311991954) * E_h_kJmol, places=3)
+
+    def test_the_scan_file_of_a_qchem_rotor_starts_at_the_optimized_conformer(self):
+        """The first row of the scan file is the grid point nearest to the optimized conformer, which is not at
+        -180 degrees, and the scan turns a full rotation from it."""
+        reference = parser.parse_1d_scan_energies_hartree(log_file_path=self.qchem_scan)[0]
+        by_value = {30.0 * i - 180.0: reference[i] for i in range(13)}
+        scan = QChemParser(self.qchem_scan)._read_scan_points()
+        with unittest.mock.patch.object(QChemParser, '_read_scan_points', return_value={**scan, 'd0': -88.0}):
+            content = self.render(self.qchem_scan)
+        self.assertIn('ScanLog(', content)
+        angles, energies = self.read_scan_file()
+        self.assertEqual(angles, [30.0 * i for i in range(13)])
+        values = [-90.0 + 30.0 * i for i in range(12)]
+        values = [value - 360.0 if value > 150.0 else value for value in values]
+        expected = [(by_value[value] - min(reference)) * E_h_kJmol for value in values + [-90.0]]
+        for found, wanted in zip(energies, expected):
+            self.assertAlmostEqual(found, wanted, places=3)
+        self.assertEqual(energies[0], energies[-1])
+        self.assertNotAlmostEqual(energies[0], 0.0, places=1)
+
+    def test_a_qchem_rotor_scanned_as_a_chain_of_optimizations_is_given_to_arkane_as_the_same_scan_file(self):
+        """A Q-Chem scan that ran as a chain of constrained optimizations is handed to Arkane as the scan file of the
+        pes_scan job of the same points."""
+        with open(self.qchem_scan, 'r', encoding='utf-8') as f:
+            lines = f.read().splitlines()
+        chain_path = os.path.join(self.tmpdir, 'chain.out')
+        with open(chain_path, 'w', encoding='utf-8') as f:
+            f.write('\n'.join(qchem_scan_as_chain(lines)) + '\n')
+        self.render(self.qchem_scan)
+        expected = self.read_scan_file()
+        content = self.render(chain_path)
+        self.assertIn('ScanLog(', content)
+        self.assertNotIn('chain.out', content)
+        self.assertEqual(self.read_scan_file(), expected)
+
+    def test_a_gaussian_rotor_is_given_to_arkane_as_its_log(self):
+        """A Gaussian scan log is read by Arkane as it is, and no scan file is written."""
+        path = os.path.join(ARC_TESTING_PATH, 'rotor_scans', 'sBuOH.out')
+        content = self.render(path)
+        self.assertIn(f"scanLog=Log('{path}'),", content)
+        self.assertNotIn('ScanLog', content)
+        self.assertFalse(os.path.isfile(os.path.join(self.tmpdir, 'species', 'CH3OH_rotor_0_scan.txt')))
+
+    def test_an_unparsable_qchem_scan_falls_back_to_the_log_with_a_warning(self):
+        """A Q-Chem scan ARC cannot parse is given to Arkane as its log, and the fallback is logged."""
+        with unittest.mock.patch.object(QChemParser, '_read_scan_points', return_value=None):
+            with self.assertLogs('arc', level='WARNING') as cm:
+                content = self.render(self.qchem_scan)
+        self.assertIn(f"scanLog=Log('{self.qchem_scan}'),", content)
+        self.assertTrue(any('Could not parse the Q-Chem scan' in line for line in cm.output))
+
+
+class TestArkaneFreqLog(unittest.TestCase):
+    """Tests for the log Arkane reads the geometry and the force constants of a species with rotors from."""
+
+    def setUp(self):
+        """Create a fresh scratch directory for each test."""
+        self.tmpdir = tempfile.mkdtemp(prefix='test_Arkane_freq_log_')
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        self.qchem_freq = os.path.join(ARC_TESTING_PATH, 'freq', 'QChem_hessian', 'freq_v4.out')
+        self.copy_path = os.path.join(self.tmpdir, 'species', 'CH3OH_freq_hessian.out')
+
+    def render(self, freq_path: str, skip_rotors: bool = False) -> str:
+        """
+        Generate the Arkane file of a methanol with one hindered rotor.
+
+        Args:
+            freq_path (str): The path to the frequency log.
+            skip_rotors (bool, optional): Whether to skip the rotors.
+
+        Returns:
+            str: The content of the generated file.
+        """
+        spc = ARCSpecies(label='CH3OH', smiles='CO')
+        spc.rotors_dict = {0: {'success': True, 'scan_path': os.path.join(ARC_TESTING_PATH, 'rotor_scans', 'sBuOH.out'),
+                               'pivots': [1, 2], 'top': [3, 4, 5], 'symmetry': 3}}
+        output_dict = {'CH3OH': {'paths': {'freq': freq_path, 'sp': '/path/sp.out', 'composite': ''}}}
+        adapter = ArkaneAdapter(output_directory=self.tmpdir, calcs_directory=self.tmpdir,
+                                output_dict=output_dict, species=[spc])
+        adapter.generate_species_files(statmech_dir=self.tmpdir, skip_rotors=skip_rotors)
+        with open(os.path.join(self.tmpdir, 'species', 'CH3OH.py'), 'r', encoding='utf-8') as f:
+            return f.read()
+
+    def test_a_qchem_6_log_is_given_to_arkane_with_the_hessian_block_it_reads(self):
+        """The geometry and the force constants are read from a copy of the log with the Hessian below
+        ``Hessian of the SCF Energy``, and the copy holds the Hessian of the log and the log as it was."""
+        content = self.render(self.qchem_freq)
+        self.assertIn(f"geometry = Log('{self.copy_path}')\n", content)
+        self.assertIn(f"frequencies = Log('{self.copy_path}')\n", content)
+        self.assertIn("energy = Log('/path/sp.out')\n", content)
+        with open(self.qchem_freq) as f:
+            original = f.read()
+        with open(self.copy_path) as f:
+            copy = f.read()
+        self.assertTrue(copy.startswith(original.rstrip('\n') + '\n'))
+        self.assertEqual(copy.count('Hessian of the SCF Energy'), 1)
+        lines = copy.splitlines()
+        title = lines.index(' Hessian of the SCF Energy')
+        self.assertEqual(lines[title + 1], ''.join(f'{column:>12d}' for column in range(1, 7)))
+        self.assertEqual(lines[title + 2].split()[0], '1')
+        self.assertEqual(len(lines[title + 2].split()), 7)
+        self.assertEqual(lines[title + 1 + 3 * 22].split(), ['19', '20', '21'])
+        self.assertEqual(len(lines[title + 2 + 3 * 22].split()), 4)
+        reference = QChemParser(self.qchem_freq).parse_cartesian_hessian_lower_triangle()
+        written = QChemParser(self.copy_path).parse_cartesian_hessian_lower_triangle()
+        np.testing.assert_allclose(written, reference, atol=1e-7)
+        self.assertEqual(QChemParser(self.copy_path).parse_geometry(), QChemParser(self.qchem_freq).parse_geometry())
+
+    def test_other_logs_and_species_without_rotors_are_given_to_arkane_as_they_are(self):
+        """A Gaussian log, a log that is not there, a Q-Chem log that has the block, and any log of a species whose
+        rotors are skipped are not copied."""
+        gaussian = os.path.join(ARC_TESTING_PATH, 'rotor_scans', 'sBuOH.out')
+        content = self.render(gaussian)
+        self.assertIn(f"frequencies = Log('{gaussian}')\n", content)
+        self.assertIn(f"geometry = Log('{gaussian}')\n", content)
+        self.assertIn("frequencies = Log('/path/freq.out')\n", self.render('/path/freq.out'))
+        content = self.render(self.qchem_freq, skip_rotors=True)
+        self.assertNotIn('rotors', content)
+        self.assertIn(f"frequencies = Log('{self.qchem_freq}')\n", content)
+        self.assertFalse(os.path.isfile(self.copy_path))
+        qchem_5 = os.path.join(ARC_TESTING_PATH, 'freq', 'C2H6_freq_QChem.out')
+        self.assertEqual(get_arkane_freq_log(path=qchem_5, label='C2H6', directory=self.tmpdir), qchem_5)
+        self.assertFalse(os.path.isfile(os.path.join(self.tmpdir, 'C2H6_freq_hessian.out')))
+        copy = get_arkane_freq_log(path=self.qchem_freq, label='first', directory=self.tmpdir)
+        self.assertEqual(get_arkane_freq_log(path=copy, label='second', directory=self.tmpdir), copy)
+        self.assertFalse(os.path.isfile(os.path.join(self.tmpdir, 'second_freq_hessian.out')))
+
+    def test_a_qchem_log_without_a_hessian_in_the_frame_of_its_geometry_is_not_copied(self):
+        """A log without the printed Hessian, and one with a geometry after the Hessian, are given to Arkane as they
+        are, with a warning, since Arkane would pair the Hessian with another frame"""
+        plain = os.path.join(ARC_TESTING_PATH, 'normal_mode', 'QChem_freq', 'output.out')
+        with self.assertLogs('arc', level='WARNING') as cm:
+            self.assertEqual(get_arkane_freq_log(path=plain, label='plain', directory=self.tmpdir), plain)
+        self.assertIn('VIBMAN_PRINT 4', cm.output[0])
+        with open(self.qchem_freq) as f:
+            lines = f.read().splitlines()
+        last = max(i for i, line in enumerate(lines) if 'Standard Nuclear Orientation' in line)
+        table = lines[last:last + 11]
+        shifted = [line if i < 3 or i > 9 else line.replace(line.split()[2], f'{float(line.split()[2]) + 1.0:.10f}')
+                   for i, line in enumerate(table)]
+        later = os.path.join(self.tmpdir, 'later_geometry.out')
+        with open(later, 'w') as f:
+            f.write('\n'.join(lines + [''] + shifted) + '\n')
+        with self.assertLogs('arc', level='WARNING'):
+            self.assertEqual(get_arkane_freq_log(path=later, label='later', directory=self.tmpdir), later)
+        self.assertFalse(os.path.isfile(os.path.join(self.tmpdir, 'later_freq_hessian.out')))
 
 
 class TestCheckArkaneCorrections(unittest.TestCase):

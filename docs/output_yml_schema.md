@@ -88,6 +88,7 @@ output.yml
 │       │   └── correction_type, model, level_of_theory?, matched_arkane_key?,
 │       │       total, components, reference_atom_energies?, parameter_table?
 │       ├── ess_versions?, ess_software?
+│       ├── thermo_discarded_reason   (non-TS only, omitted unless thermo was discarded)
 │       ├── thermo?
 │       │   ├── h298_kj_mol, s298_j_mol_k, tmin_k, tmax_k
 │       │   ├── standard_state_pressure_pa?
@@ -140,7 +141,7 @@ TS entries share all species fields but add IRC/NEB/method fields and always hav
 
 | Field | Type | Description |
 |---|---|---|
-| `schema_version` | `str` | Output contract version. `1.1` adds the optional `parser_evidence` descriptor, renames the thermo block's `cp_data` to `thermo_points` (widened from Cp-only to Cp/H/S/G per temperature; there is no `cp_data` alias), renames the AEC `parameter_table` to `reference_atom_energies`, adds `imaginary_frequencies_cm1`, the per-correction `matched_arkane_key` and `freq_scale_factor_key`, adds `ess_software` so each `ess_versions` banner can be paired with the program that actually produced it, adds `arkane_version`, read together with `arkane_git_commit` from one install so the run carries an Arkane software identity even where there is no git repository to report a commit from, adds `freq_hessian_method`, whose three tokens are TCKDB's `HessianMethod` vocabulary and record the provenance of the frequency method ARC requested, adds the optional `statmech.rejected_torsions`, adds the TS-only `ts_checks` and the reaction's optional `ts_validation_caution`, adds `kinetics.T0_k` and the constraints' `target_value_units`, adds the thermo block's `standard_state_pressure_pa`, which names the standard state its entropy, free energy and NASA fit belong to, adds the `rotor_scans` block, whose samples carry `angle_degrees` — the **absolute** dihedral measured on each sample's own geometry, never a displacement — and whose `requested_step_size` is signed, so a reversed scan records its direction instead of losing the whole requested grid, and adds the reactions' `ts_adapter_failures`. Emitted from a single constant shared with the evidence sidecar's `output_schema_version`, so the two cannot drift |
+| `schema_version` | `str` | Output contract version. `1.1` adds the optional `parser_evidence` descriptor, renames the thermo block's `cp_data` to `thermo_points` (widened from Cp-only to Cp/H/S/G per temperature; there is no `cp_data` alias), renames the AEC `parameter_table` to `reference_atom_energies`, adds `imaginary_frequencies_cm1`, the per-correction `matched_arkane_key` and `freq_scale_factor_key`, adds `ess_software` so each `ess_versions` banner can be paired with the program that actually produced it, adds `arkane_version`, read together with `arkane_git_commit` from one install so the run carries an Arkane software identity even where there is no git repository to report a commit from, adds `freq_hessian_method`, whose three tokens are TCKDB's `HessianMethod` vocabulary and record the provenance of the frequency method ARC requested, adds the optional `statmech.rejected_torsions`, adds the TS-only `ts_checks` and the reaction's optional `ts_validation_caution`, adds the species' optional `thermo_discarded_reason`, adds `kinetics.T0_k` and the constraints' `target_value_units`, adds the thermo block's `standard_state_pressure_pa`, which names the standard state its entropy, free energy and NASA fit belong to, adds the `rotor_scans` block, whose samples carry `angle_degrees` — the **absolute** dihedral measured on each sample's own geometry, never a displacement — and whose `requested_step_size` is signed, so a reversed scan records its direction instead of losing the whole requested grid, and adds the reactions' `ts_adapter_failures`. Emitted from a single constant shared with the evidence sidecar's `output_schema_version`, so the two cannot drift |
 | `project` | `str` | ARC project name |
 | `arc_version` | `str` | ARC version string |
 | `arc_git_commit` | `str?` | ARC repo HEAD commit hash |
@@ -696,6 +697,12 @@ One entry per parsed scan point, in the order the ESS reported them.
 
 `thermo` is `null` for non-converged species or species without thermo data.
 
+`thermo_discarded_reason` (`str`) is set when ARC discarded the thermo Arkane computed for the species,
+because its conformer in Arkane's output has a negative, near-zero (below 5 cm-1) or nan vibrational
+frequency; `thermo` is then `null`, and the reason lists those frequencies, e.g.
+`unphysical vibrational frequencies (CH4: [-35.2] cm^-1).` **Omitted** (key absent) when the thermo was
+not discarded, and always absent for transition states.
+
 | Field | Type | Description |
 |---|---|---|
 | `h298_kj_mol` | `float` | Standard enthalpy at 298 K (kJ/mol) |
@@ -861,7 +868,7 @@ all `null` has not been shown to be wrong, only left unvalidated.
 | `multiplicity` | `int?` | Reaction spin multiplicity |
 | `ts_label` | `str?` | Label of the associated transition state |
 | `kinetics` | `dict?` | Fitted kinetics (see below); `null` if not computed |
-| `long_kinetic_description` | `str` | ARC's verbose description of how the rate coefficient was obtained. **Omitted** (key absent) when the reaction carries no such description |
+| `long_kinetic_description` | `str` | ARC's verbose description of how the rate coefficient was obtained. A line starting with `Rate coefficient discarded:` gives the unphysical vibrational frequencies for which ARC discarded the rate (`kinetics` is then `null`); a line starting with `Rate coefficient likely underestimated:` gives the additional imaginary frequencies of the TS that no hindered rotor covers and that Arkane's vibrations omit, for a rate ARC kept. **Omitted** (key absent) when the reaction carries no such description |
 | `ts_validation_caution` | `str` | A non-blocking caution: an IRC was requested for the TS and `ts_checks.IRC` of the TS is `null`, so the TS was not confirmed to connect this reaction's reactants and products. The rate is kept. Always starts with `IRC NOT CONFIRMED (<cause>)`, so a consumer can match on that prefix. The cause is `IRC job failed` (an IRC job gave no usable endpoint: the server errored it, or it ended on an ESS error before its path got 5 kJ/mol below the TS; its cause, with how far its path got, is in the TS's `ts_checks.warnings`), `endpoint opt not converged` (an IRC endpoint has no optimized geometry, so the endpoints were never compared), `comparison inconclusive` (both endpoints were optimized but could not be compared with the wells), or `IRC not completed` (no other cause applies). **Omitted** (key absent) when `kinetics` is `null`, when no IRC was requested for the TS (as for a TS loaded from an Arkane YAML file, on which ARC runs no jobs), or when `ts_checks.IRC` is `true` or `false` |
 | `ts_adapter_failures` | `list[dict]` | TS search adapters that raised an exception for this reaction. ARC logged each one's traceback at ERROR and went on with the other adapters; an adapter whose job had already reached a queue keeps that job tracked, any other is skipped. Each entry has `adapter`, `exception_type` and `message` (the first line of the exception message, or the type name when it is empty). `[]` when no adapter raised |
 

@@ -34,6 +34,7 @@ from arc.job.ssh import SUBMISSION_CAP_WAIT_SECONDS
 from arc.job.pipe.pipe_state import (
     PipeRunState,
     ROTOR_SCAN_1D_TASK_FAMILY,
+    TASK_FAMILY_TO_JOB_TYPE,
     TaskState,
     TaskSpec,
     get_task_attempt_dir,
@@ -612,12 +613,19 @@ def check_ess_convergence(pipe_run_id: str, spec: TaskSpec, output_file: str, la
 
     Returns ``True`` if the job converged (status == 'done'), ``False`` otherwise.
     Families that don't run ESS (e.g., ts_guess_batch_method) should skip this check.
+    The status is determined for the job type of the task's family. A task family with no job type is reported
+    as not converged.
     """
     from arc.job.trsh import determine_ess_status
+    job_type = TASK_FAMILY_TO_JOB_TYPE.get(spec.task_family)
+    if job_type is None:
+        logger.warning(f'Pipe run {pipe_run_id}, task {spec.task_id}: '
+                       f'task family {spec.task_family} has no job type, cannot determine the ESS status.')
+        return False
     try:
         status, keywords, error, line = determine_ess_status(
             output_path=output_file, species_label=label,
-            job_type='opt', software=spec.engine)
+            job_type=job_type, software=spec.engine)
     except Exception as e:
         logger.warning(f'Pipe run {pipe_run_id}, task {spec.task_id}: '
                        f'could not determine ESS status: {type(e).__name__}: {e}')

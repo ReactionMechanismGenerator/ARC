@@ -14,6 +14,7 @@ from types import SimpleNamespace
 import arc.job.adapters.common as common
 from arc.job.adapters.gaussian import GaussianAdapter
 from arc.job.adapters.molpro import MolproAdapter
+from arc.job.adapters.qchem import QChemAdapter
 from arc.level import Level
 from arc.species import ARCSpecies
 
@@ -431,6 +432,25 @@ H      0.00000000   -0.76336400   -0.47261500"""
                           species=[ARCSpecies(label='spc1', xyz=['O 0 0 1'], multiplicity=1)],
                           testing=True,
                           )
+        qchem_irc = QChemAdapter(execution_type='incore',
+                                 job_type='irc',
+                                 irc_direction='forward',
+                                 level=Level(method='wb97xd', basis='def2svp'),
+                                 project='test',
+                                 project_directory=self.project_directory,
+                                 species=[ARCSpecies(label='spc1', xyz=['O 0 0 1'], multiplicity=1)],
+                                 testing=True,
+                                 )
+        self.assertEqual(qchem_irc.irc_direction, 'forward')
+        with self.assertRaises(ValueError):
+            QChemAdapter(execution_type='incore',
+                         job_type='irc',
+                         level=Level(method='wb97xd', basis='def2svp'),
+                         project='test',
+                         project_directory=self.project_directory,
+                         species=[ARCSpecies(label='spc1', xyz=['O 0 0 1'], multiplicity=1)],
+                         testing=True,
+                         )
         with self.assertRaises(ValueError):
             GaussianAdapter(execution_type='incore',
                             job_type='irc',
@@ -500,6 +520,28 @@ H      0.00000000   -0.76336400   -0.47261500"""
 
         result_dict = common.update_input_dict_with_args(args=args, input_dict=input_dict)
         self.assertEqual(result_dict, expected_dict)
+
+    def test_get_scan_trsh(self):
+        """Test that the frozen internal coordinates of a job are read from the legacy trsh and the keyword arguments"""
+        self.assertEqual(common.get_scan_trsh(None), '')
+        self.assertEqual(common.get_scan_trsh({'keyword': {}, 'block': {}, 'trsh': {'scan_res': 4}}), '')
+        self.assertEqual(common.get_scan_trsh({'keyword': {'scan_trsh': 'D 2 3 4 5 F\n', 'general': 'scf=xqc'}}),
+                         'D 2 3 4 5 F\n')
+        self.assertEqual(common.get_scan_trsh({'trsh': {'scan_trsh': '  stre 3 4 1.5000'},
+                                               'keyword': {'scan_trsh': '\ntors 2 3 4 5 60.00\n\n'}}),
+                         'stre 3 4 1.5000\ntors 2 3 4 5 60.00\n')
+        self.assertEqual(common.get_scan_trsh({'trsh': 'legacy text', 'keyword': None}), '')
+
+    def test_job_has_constraints(self):
+        """Test that a job has constraints if it has constraints of its own, or if it is a rotor scan that freezes
+        internal coordinates"""
+        frozen = {'keyword': {'scan_trsh': 'tors 2 3 4 5 60.00\n'}}
+        self.assertFalse(common.job_has_constraints('scan', None, None))
+        self.assertFalse(common.job_has_constraints('scan', [], {'keyword': {}, 'trsh': {'scan_res': 4}}))
+        self.assertTrue(common.job_has_constraints('opt', [([1, 2], 1.0)], None))
+        self.assertTrue(common.job_has_constraints('scan', None, frozen))
+        self.assertTrue(common.job_has_constraints('scan', None, {'trsh': {'scan_trsh': 'D 2 3 4 5 F'}}))
+        self.assertFalse(common.job_has_constraints('opt', None, frozen))
 
     def test_set_job_args(self):
         """Test the set_job_args() function"""

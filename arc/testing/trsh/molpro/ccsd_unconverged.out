@@ -1,0 +1,11 @@
+
+ Working directory              : /scratch/molpro/job/
+ Global scratch directory       : /scratch/molpro/job/
+ Wavefunction directory         : /home/user/wfu/
+
+ PROGRAM * CCSD (Closed-shell coupled cluster)     Authors: C. Hampel, H.-J. Werner, 1991, M. Deegan, P.J. Knowles, 1992
+
+ ITER.      SQ.NORM     CORR.ENERGY   TOTAL ENERGY   ENERGY CHANGE        DEN1      VAR(S)    VAR(P)  DIIS     TIME  TIME/IT
+
+ ? Error
+ ? No convergence

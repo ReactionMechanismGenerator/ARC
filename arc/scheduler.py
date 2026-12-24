@@ -47,6 +47,8 @@ from arc.job.adapters.common import (adopted_reference_is_unrestricted,
                                       all_families_ts_adapters,
                                       default_incore_adapters,
                                       derived_reference_is_unrestricted,
+                                      get_scan_trsh,
+                                      job_has_constraints,
                                       job_scf_reference_is_restricted,
                                       level_admits_a_broken_symmetry_reference,
                                       REFERENCE_CHANGE_AVAILABLE_KEY,
@@ -1391,6 +1393,7 @@ class Scheduler(object):
                 reactions: list[ARCReaction] | None = None,
                 queue: str | None = None,
                 attempted_queues: list | None = None,
+                scan_res: float | None = None,
                 scan_trsh: str | None = '',
                 shift: str | None = '',
                 trsh: str | dict | list | None = None,
@@ -1419,7 +1422,11 @@ class Scheduler(object):
             max_job_time (int, optional): The maximal allowed job time on the server in hours.
             rotor_index (int, optional): The 0-indexed rotor number (key) in the species.rotors_dict dictionary.
             reactions (list[ARCReaction], optional): Entries are ARCReaction instances, used for TS search methods.
-            scan_trsh (str, optional): A troubleshooting method for rotor scans.
+            scan_res (float, optional): The scan resolution in degrees of a ``scan`` job, ahead of the resolution set
+                                        under ``trsh`` and of ``rotor_scan_resolution``.
+            scan_trsh (str, optional): A troubleshooting method for rotor scans, the ``scan_trsh`` of the ``keyword``
+                                       argument. The keywords and blocks of the level of theory are merged with
+                                       those of the job, whose entries win.
             shift (str, optional): A string representation alpha- and beta-spin orbitals shifts (molpro only).
             times_rerun (int, optional): Number of times this job was re-run with the same arguments (no trsh methods).
             torsions (list[list[int]], optional): The 0-indexed atom indices of the torsion(s).
@@ -1457,13 +1464,19 @@ class Scheduler(object):
                         args['trsh'][key] = value
             else:
                 args['trsh'] = trsh
+        if scan_res is not None and job_type == 'scan':
+            args['trsh'] = {**args.get('trsh', dict()), 'scan_res': scan_res}
         args = self.set_scan_resolution(args=args, job_type=job_type)
         if shift:
             args['shift'] = shift
         if scan_trsh:
             args['keyword']['scan_trsh'] = scan_trsh
         if isinstance(level_of_theory, Level) and level_of_theory.args is not None:
-            args.update(level_of_theory.get_args())
+            for key, value in level_of_theory.get_args().items():
+                if isinstance(value, dict) and isinstance(args.get(key), dict):
+                    args[key] = {**value, **args[key]}
+                else:
+                    args[key] = value
 
         job = job_factory(job_adapter=job_adapter,
                           project=self.project,
@@ -2430,13 +2443,19 @@ class Scheduler(object):
                         self.output_multi_spc[self.species_dict[label].multi_species]['scan'] = True
                         job_label = [species.label for species in self.species_list
                                      if species.multi_species == self.species_dict[label].multi_species]
-                    self.run_job(label=job_label,
-                                 xyz=self.species_dict[label].get_xyz(generate=False),
-                                 level_of_theory=self.scan_level,
-                                 job_type='scan',
-                                 torsions=torsions,
-                                 rotor_index=i,
-                                 )
+                    try:
+                        self.run_job(label=job_label,
+                                     xyz=self.species_dict[label].get_xyz(generate=False),
+                                     level_of_theory=self.scan_level,
+                                     job_type='scan',
+                                     torsions=torsions,
+                                     rotor_index=i,
+                                     )
+                    except NotImplementedError as e:
+                        logger.warning(f'Not scanning rotor {rotor["pivots"]} of {label} in ESS: {e}')
+                        rotor['success'] = False
+                        rotor['invalidation_reason'] = f'the scan is not implemented for the ESS: {e}'
+                        self.save_restart_dict()
 
     def run_irc_job(self, label, irc_direction='forward'):
         """
@@ -5630,6 +5649,7 @@ class Scheduler(object):
                                                     scan_list=scan_list,
                                                     methods=methods,
                                                     log_file=job.local_path_to_output_file,
+                                                    xyz=job.xyz,
                                                     )
             except TrshError as e:
                 logger.error(f'Troubleshooting of the rotor scan of pivots '
@@ -5762,7 +5782,10 @@ class Scheduler(object):
                          conformer: int | None = None,
                          ):
         """
-        Troubleshoot issues related to the electronic structure software, such as conversion.
+        Troubleshoot issues related to the electronic structure software, such as conversion. A rotor scan is rerun
+        as a scan at its scan resolution, and with the internal coordinates it freezes (``scan_trsh``) frozen. The job
+        has constraints for the troubleshooting if it has constraints of its own or is a rotor scan that freezes
+        internal coordinates (see ``job_has_constraints``).
 
         Args:
             label (str): The species label.
@@ -5778,7 +5801,9 @@ class Scheduler(object):
         level_of_theory = Level(repr=level_of_theory)
         logger.info('\n')
         # log job failure information before troubleshooting
-        warning_message = f'{label} Job {job.job_name} failed'
+        finished = job.job_status[1]['status'] == 'done'
+        warning_message = f'{label} Job {job.job_name} ' + \
+                          ('finished without an ESS error but its results were rejected' if finished else 'failed')
         if job.job_status[1]["status"] and job.job_status[1]["status"] != 'done':
             warning_message += f' with status: "{job.job_status[1]["status"]},"'
         if job.job_status[1]["keywords"]:
@@ -5848,6 +5873,8 @@ class Scheduler(object):
                          memory_gb=job.job_memory_gb,
                          cpu_cores=job.cpu_cores,
                          ess_trsh_methods=job.ess_trsh_methods,
+                         job_args=job.args,
+                         has_constraints=job_has_constraints(job.job_type, job.constraints, job.args),
                          )
         for output_error in output_errors:
             self.output[label]['errors'] += output_error
@@ -5878,6 +5905,8 @@ class Scheduler(object):
                          rotor_index=job.rotor_index,
                          cpu_cores=cpu_cores,
                          shift=shift,
+                         scan_res=job.scan_res if job_type == 'scan' else None,
+                         scan_trsh=get_scan_trsh(job.args) if job_type == 'scan' else '',
                          )
         elif self.species_dict[label].is_ts and not self.species_dict[label].ts_guesses_exhausted \
                 and conformer is None and self.ts_geometry_failure_discards_guess(label=label, job=job):
@@ -6152,7 +6181,19 @@ class Scheduler(object):
                     if 'reaction_indices' in job_description:
                         del job_description['reaction_indices']
                     restricted_used = job_description.pop('restricted_used', None)
-                    job = job_factory(**job_description)
+                    try:
+                        job = job_factory(**job_description)
+                    except NotImplementedError as e:
+                        self.running_jobs[spc_label].pop()
+                        logger.warning(f"Not restoring job {job_description.get('job_name')} of {spc_label}, which "
+                                       f"its job adapter does not implement: {e}")
+                        rotor_index = job_description.get('rotor_index')
+                        rotors_dict = self.species_dict[spc_label].rotors_dict
+                        if job_description.get('job_type') == 'scan' and rotor_index in rotors_dict:
+                            rotors_dict[rotor_index]['success'] = False
+                            rotors_dict[rotor_index]['invalidation_reason'] = \
+                                f'the scan is not implemented for the ESS: {e}'
+                        continue
                     if isinstance(restricted_used, (bool, list)):
                         job.restricted_used = restricted_used
                     if spc_label not in self.job_dict.keys():

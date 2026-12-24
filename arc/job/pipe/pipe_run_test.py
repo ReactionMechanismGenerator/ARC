@@ -13,17 +13,18 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest import mock
+from unittest.mock import patch
 
 import arc.job.local as local_module
-import arc.job.pipe.pipe_run as pipe_run_module
+from arc.job.pipe import pipe_run as pipe_run_module
 from arc.job.ssh import SUBMISSION_CAP_WAIT_SECONDS
 from arc.job.adapters.mockter import MockAdapter
-from arc.job.pipe.pipe_state import (TaskState, TaskStateRecord, PipeRunState, TaskSpec, get_task_attempt_dir,
-                                     read_task_state, update_task_state)
+from arc.job.pipe.pipe_state import (TASK_FAMILY_TO_JOB_TYPE, TaskState, TaskStateRecord, PipeRunState, TaskSpec,
+                                     get_task_attempt_dir, read_task_state, update_task_state)
 from arc.job.pipe.pipe_run import (PipeRun, build_rotor_scan_1d_tasks, local_cpu_budget,
                                    local_worker_limit, worker_cpu_cores)
 import arc.parser.parser as parser
+from arc.testing.qchem_outputs import qchem_chain_failures, qchem_irc_truncations
 from arc.common import ARC_TESTING_PATH
 from arc.level import Level
 from arc.species import ARCSpecies
@@ -226,8 +227,8 @@ class TestPipeRunWriteSubmitScript(unittest.TestCase):
         run.stage()
         servers = {'local': {'cluster_soft': 'local', 'cpus': 4}}
         pipe = {'local_max_workers': None}
-        with mock.patch.object(pipe_run_module, 'servers_dict', servers), \
-                mock.patch.dict(pipe_run_module.settings, {'pipe_settings': pipe, 'servers': servers}):
+        with patch.object(pipe_run_module, 'servers_dict', servers), \
+                patch.dict(pipe_run_module.settings, {'pipe_settings': pipe, 'servers': servers}):
             cpus, _, array_size = run._submission_resources()
         self.assertEqual(cpus, 4)                  # capped from 8 down to the 4-core budget
         self.assertLessEqual(cpus * array_size, 4)  # workers x cores stays within the budget
@@ -306,7 +307,6 @@ class TestPipeRunEnvPreamble(unittest.TestCase):
 
     def test_pre_cmd_injected(self):
         """User-configured pre_cmd appears in the submit script."""
-        from unittest.mock import patch
         run = self._make_run('slurm')
         patched = {'pre_cmd': 'module load openbabel/3.1'}
         with patch.dict('arc.job.pipe.pipe_run.pipe_settings', patched):
@@ -319,7 +319,7 @@ class TestPipeRunEnvPreamble(unittest.TestCase):
     def test_local_scratch_follows_pipe_root_under_calcs(self):
         """Local runs scratch under scratch_base using pipe_root relative to <project>/calcs."""
         run = self._make_run('local')
-        with mock.patch.dict('arc.job.pipe.pipe_run.pipe_settings', {'scratch_base': '/scratch'}):
+        with patch.dict('arc.job.pipe.pipe_run.pipe_settings', {'scratch_base': '/scratch'}):
             preamble = run._build_env_preamble()
         rel_root = os.path.relpath(run.pipe_root, os.path.join(self.tmpdir, 'calcs'))
         self.assertIn(f'export TMPDIR="/scratch/{rel_root}/$WORKER_ID"', preamble)
@@ -330,7 +330,7 @@ class TestPipeRunEnvPreamble(unittest.TestCase):
         moved = tempfile.mkdtemp(prefix='pipe_env_moved_')
         self.addCleanup(shutil.rmtree, moved, ignore_errors=True)
         run.project_directory = moved
-        with mock.patch.dict('arc.job.pipe.pipe_run.pipe_settings', {'scratch_base': '/scratch'}):
+        with patch.dict('arc.job.pipe.pipe_run.pipe_settings', {'scratch_base': '/scratch'}):
             preamble = run._build_env_preamble()
         self.assertIn('export TMPDIR="/scratch/env_test/$WORKER_ID"', preamble)
         self.assertNotIn('..', preamble)
@@ -349,12 +349,12 @@ class TestPipeRunQueueLimit(unittest.TestCase):
         self.sleeps = list()
         self.free = None
         self.allowance = None
-        for patcher in (mock.patch('arc.job.local.submit_job', side_effect=self._fake_submit_job),
-                        mock.patch.object(pipe_run_module, 'discover_job_allowance',
-                                          side_effect=lambda **kwargs: self.allowance),
-                        mock.patch.object(pipe_run_module.time, 'sleep', side_effect=self.sleeps.append),
-                        mock.patch.dict(pipe_run_module.settings['submit_command'], {'PBS': sys.executable}),
-                        mock.patch.dict(pipe_run_module.pipe_settings, {'max_queued_jobs': None})):
+        for patcher in (patch('arc.job.local.submit_job', side_effect=self._fake_submit_job),
+                        patch.object(pipe_run_module, 'discover_job_allowance',
+                                     side_effect=lambda **kwargs: self.allowance),
+                        patch.object(pipe_run_module.time, 'sleep', side_effect=self.sleeps.append),
+                        patch.dict(pipe_run_module.settings['submit_command'], {'PBS': sys.executable}),
+                        patch.dict(pipe_run_module.pipe_settings, {'max_queued_jobs': None})):
             patcher.start()
             self.addCleanup(patcher.stop)
 
@@ -427,15 +427,15 @@ class TestPipeRunQueueLimit(unittest.TestCase):
 
     def test_override_setting_is_passed_to_the_discovery(self):
         run = self._make_run(n_tasks=3)
-        with mock.patch.dict(pipe_run_module.pipe_settings, {'max_queued_jobs': 25}), \
-                mock.patch.object(pipe_run_module, 'discover_job_allowance', return_value=None) as discover:
+        with patch.dict(pipe_run_module.pipe_settings, {'max_queued_jobs': 25}), \
+                patch.object(pipe_run_module, 'discover_job_allowance', return_value=None) as discover:
             run.submit_to_scheduler()
         self.assertEqual(discover.call_args.kwargs['limit_override'], 25)
         self.assertEqual(discover.call_args.kwargs['cluster_software'], 'PBS')
 
     def test_non_cap_failure_is_returned_without_shrinking(self):
         run = self._make_run()
-        with mock.patch('arc.job.local.submit_job', return_value=(None, None)) as submit:
+        with patch('arc.job.local.submit_job', return_value=(None, None)) as submit:
             self.assertEqual(run.submit_to_scheduler(), (None, None))
         self.assertEqual(submit.call_count, 1)
 
@@ -785,32 +785,32 @@ class TestLocalCpuBudget(unittest.TestCase):
     def test_local_cpu_budget_reads_local_server_cpus(self):
         """The budget is the 'cpus' of the server whose cluster_soft is 'local'."""
         servers = {'local': {'cluster_soft': 'local', 'cpus': 12, 'memory': 32}}
-        with mock.patch.object(pipe_run_module, 'servers_dict', servers):
+        with patch.object(pipe_run_module, 'servers_dict', servers):
             self.assertEqual(local_cpu_budget(), 12)
 
     def test_local_cpu_budget_falls_back_to_machine_cores(self):
         """Without a local server 'cpus', the budget falls back to the physical core count."""
         servers = {'zeus': {'cluster_soft': 'pbs', 'cpus': 24}}
-        with mock.patch.object(pipe_run_module, 'servers_dict', servers):
+        with patch.object(pipe_run_module, 'servers_dict', servers):
             self.assertEqual(local_cpu_budget(), max(1, os.cpu_count() or 1))
 
     def test_local_cpu_budget_prefers_server_named_local(self):
         """When several servers are 'local', the one named 'local' wins (matches the submit script)."""
         servers = {'workstation': {'cluster_soft': 'local', 'cpus': 64},
                    'local': {'cluster_soft': 'local', 'cpus': 12}}
-        with mock.patch.object(pipe_run_module, 'servers_dict', servers):
+        with patch.object(pipe_run_module, 'servers_dict', servers):
             self.assertEqual(local_cpu_budget(), 12)
 
     def test_local_cpu_budget_uses_first_local_when_none_named_local(self):
         """If no server is named 'local', the first server with cluster_soft 'local' is used."""
         servers = {'workstation': {'cluster_soft': 'local', 'cpus': 16}}
-        with mock.patch.object(pipe_run_module, 'servers_dict', servers):
+        with patch.object(pipe_run_module, 'servers_dict', servers):
             self.assertEqual(local_cpu_budget(), 16)
 
     def test_local_cpu_budget_tolerates_whitespace_and_case(self):
         """'cluster_soft' matching ignores surrounding whitespace and case."""
         servers = {'local': {'cluster_soft': '  Local ', 'cpus': 8}}
-        with mock.patch.object(pipe_run_module, 'servers_dict', servers):
+        with patch.object(pipe_run_module, 'servers_dict', servers):
             self.assertEqual(local_cpu_budget(), 8)
 
     def test_local_cpu_budget_rejects_invalid_cpus(self):
@@ -818,15 +818,15 @@ class TestLocalCpuBudget(unittest.TestCase):
         fallback = max(1, os.cpu_count() or 1)
         for bad in (0, None, -8, 'local'):
             servers = {'local': {'cluster_soft': 'local', 'cpus': bad}}
-            with mock.patch.object(pipe_run_module, 'servers_dict', servers):
+            with patch.object(pipe_run_module, 'servers_dict', servers):
                 self.assertEqual(local_cpu_budget(), fallback)
 
     def test_local_worker_limit_bounded_by_cpu_budget(self):
         """The derived worker count is the CPU budget divided by the cores each worker needs."""
         servers = {'local': {'cluster_soft': 'local', 'cpus': 12}}
         pipe = {'local_max_workers': None}
-        with mock.patch.object(pipe_run_module, 'servers_dict', servers), \
-                mock.patch.dict(pipe_run_module.settings, {'pipe_settings': pipe, 'servers': servers}):
+        with patch.object(pipe_run_module, 'servers_dict', servers), \
+                patch.dict(pipe_run_module.settings, {'pipe_settings': pipe, 'servers': servers}):
             self.assertEqual(local_worker_limit(cpus_per_worker=1, memory_mb_per_worker=0), 12)
             self.assertEqual(local_worker_limit(cpus_per_worker=4, memory_mb_per_worker=0), 3)
 
@@ -834,8 +834,8 @@ class TestLocalCpuBudget(unittest.TestCase):
         """An explicit local_max_workers wins over the derived CPU budget."""
         servers = {'local': {'cluster_soft': 'local', 'cpus': 12}}
         pipe = {'local_max_workers': 4}
-        with mock.patch.object(pipe_run_module, 'servers_dict', servers), \
-                mock.patch.dict(pipe_run_module.settings, {'pipe_settings': pipe, 'servers': servers}):
+        with patch.object(pipe_run_module, 'servers_dict', servers), \
+                patch.dict(pipe_run_module.settings, {'pipe_settings': pipe, 'servers': servers}):
             self.assertEqual(local_worker_limit(cpus_per_worker=1, memory_mb_per_worker=0), 4)
 
     def test_worker_cpu_cores_reads_dedicated_env(self):
@@ -924,6 +924,151 @@ class TestIngestTsOpt(unittest.TestCase):
             self.assertIsNone(tsg.opt_xyz)
             self.assertIsNone(tsg.energy)
         self.assertEqual(sorted(tsg.index for tsg in self.ts_species.ts_guesses), [3, 7])
+
+
+class TestIngestIrc(unittest.TestCase):
+    """Test the ingestion of a completed pipe irc task."""
+
+    def setUp(self):
+        self.pipe_root = tempfile.mkdtemp(prefix='pipe_ingest_irc_')
+        self.addCleanup(shutil.rmtree, self.pipe_root, ignore_errors=True)
+        self.complete = os.path.join(ARC_TESTING_PATH, 'irc', 'QChem_rpath', 'irc_m1.out')
+
+    def ingest(self, log_path: str, task_id: str) -> dict:
+        """Run _ingest_irc() against an attempt directory whose result.json names ``log_path``."""
+        spec = _make_spec(task_id, label='TS_pipe', task_family='irc', engine='qchem')
+        state = TaskStateRecord(status=TaskState.COMPLETED.value, attempt_index=0)
+        attempt_dir = get_task_attempt_dir(self.pipe_root, task_id, state.attempt_index)
+        os.makedirs(attempt_dir, exist_ok=True)
+        with open(os.path.join(attempt_dir, 'result.json'), 'w') as f:
+            json.dump({'canonical_output_path': log_path}, f)
+        output = dict()
+        pipe_run_module._ingest_irc('run_0', self.pipe_root, spec, state, {'TS_pipe': None}, 'TS_pipe', output)
+        return output
+
+    def test_a_complete_qchem_irc_output_is_ingested(self):
+        """Test that the output of a Q-Chem IRC job, which has no OPTIMIZATION CONVERGED line, is ingested."""
+        self.assertEqual(self.ingest(self.complete, 't_irc_complete')['TS_pipe']['paths']['irc'], [self.complete])
+
+    def test_a_truncated_qchem_irc_output_is_not_ingested(self):
+        """Test that a Q-Chem IRC output that ends after its first job, or in its second, is not ingested."""
+        for name, cut in qchem_irc_truncations(self.complete).items():
+            with self.subTest(name=name):
+                path = os.path.join(self.pipe_root, f'{name.replace(" ", "_")}.out')
+                with open(path, 'w') as f:
+                    f.write(''.join(cut))
+                self.assertEqual(self.ingest(path, f't_irc_{name.replace(" ", "_")}'), dict())
+
+
+class TestCheckEssConvergenceJobType(unittest.TestCase):
+    """Test that the status of a pipe task is determined for the job type of its task family."""
+
+    expected_job_types = {'conf_opt': 'conf_opt',
+                          'conf_sp': 'conf_sp',
+                          'ts_opt': 'opt',
+                          'species_sp': 'sp',
+                          'species_freq': 'freq',
+                          'irc': 'irc',
+                          'rotor_scan_1d': 'scan'}
+
+    def test_job_type_follows_the_task_family(self):
+        """Test that determine_ess_status() is called with the job type of each task family."""
+        for family, job_type in self.expected_job_types.items():
+            with self.subTest(family=family):
+                spec = _make_spec(f't_{family}', task_family=family, engine='qchem')
+                with patch('arc.job.trsh.determine_ess_status', return_value=('done', [], '', '')) as status:
+                    converged = pipe_run_module.check_ess_convergence('run_0', spec, '/nonexistent.out', 'H2O')
+                self.assertTrue(converged)
+                self.assertEqual(status.call_args.kwargs['job_type'], job_type)
+
+    def test_a_family_without_a_job_type_is_not_converged(self):
+        """Test that a task family with no job type is reported as not converged, without a status check."""
+        spec = _make_spec('t_no_job_type', task_family='species_freq', engine='qchem')
+        with patch.dict(TASK_FAMILY_TO_JOB_TYPE):
+            del TASK_FAMILY_TO_JOB_TYPE['species_freq']
+            with patch('arc.job.trsh.determine_ess_status', return_value=('done', [], '', '')) as status, \
+                    self.assertLogs('arc', level='WARNING') as context_manager:
+                converged = pipe_run_module.check_ess_convergence('run_0', spec, '/nonexistent.out', 'H2O')
+        self.assertFalse(converged)
+        status.assert_not_called()
+        self.assertIn('species_freq', '\n'.join(context_manager.output))
+
+
+class TestIngestQChemOutputs(unittest.TestCase):
+    """Test the ingestion of Q-Chem outputs of the pipe task families that do not optimize a geometry."""
+
+    def setUp(self):
+        self.pipe_root = tempfile.mkdtemp(prefix='pipe_ingest_qchem_')
+        self.addCleanup(shutil.rmtree, self.pipe_root, ignore_errors=True)
+        self.freq = os.path.join(ARC_TESTING_PATH, 'freq', 'QChem_hessian', 'freq_v4.out')
+        self.sp = os.path.join(ARC_TESTING_PATH, 'trsh', 'qchem', 'completed_with_normal_error_lines.out')
+        self.chain = os.path.join(ARC_TESTING_PATH, 'rotor_scans', 'QChem_butane_chain', 'opt_chain.out')
+
+    def stage(self, task_family: str, log_path: str, task_id: str, metadata: dict = None):
+        """Make a spec and a completed state whose result.json names ``log_path``."""
+        spec = _make_spec(task_id, task_family=task_family, engine='qchem')
+        if metadata is not None:
+            spec.ingestion_metadata = metadata
+        state = TaskStateRecord(status=TaskState.COMPLETED.value, attempt_index=0)
+        attempt_dir = get_task_attempt_dir(self.pipe_root, task_id, state.attempt_index)
+        os.makedirs(attempt_dir, exist_ok=True)
+        with open(os.path.join(attempt_dir, 'result.json'), 'w') as f:
+            json.dump({'canonical_output_path': log_path}, f)
+        return spec, state
+
+    def test_a_qchem_species_freq_output_is_ingested(self):
+        """Test that a Q-Chem frequency output, which has no OPTIMIZATION CONVERGED line, is ingested."""
+        spec, state = self.stage('species_freq', self.freq, 't_freq')
+        output = dict()
+        pipe_run_module._ingest_species_freq('run_0', self.pipe_root, spec, state, {'H2O': None}, 'H2O', output)
+        self.assertEqual(output['H2O']['paths']['freq'], self.freq)
+
+    def test_a_qchem_species_sp_output_is_ingested(self):
+        """Test that a Q-Chem single point output, which has no OPTIMIZATION CONVERGED line, is ingested."""
+        spec, state = self.stage('species_sp', self.sp, 't_sp')
+        species = ARCSpecies(label='H2O', smiles='O')
+        pipe_run_module._ingest_species_sp('run_0', self.pipe_root, spec, state, {'H2O': species}, 'H2O')
+        self.assertIsNotNone(species.e_elect)
+        self.assertAlmostEqual(species.e_elect, parser.parse_e_elect(log_file_path=self.sp), 5)
+
+    def test_a_qchem_conf_sp_output_is_ingested(self):
+        """Test that a Q-Chem conformer single point output is ingested."""
+        spec, state = self.stage('conf_sp', self.sp, 't_conf_sp')
+        species = ARCSpecies(label='H2O', smiles='O')
+        species.conformer_energies = [None]
+        pipe_run_module._ingest_conf_sp('run_0', self.pipe_root, spec, state, {'H2O': species}, 'H2O', 0)
+        self.assertIsNotNone(species.conformer_energies[0])
+        self.assertAlmostEqual(species.conformer_energies[0], parser.parse_e_elect(log_file_path=self.sp), 5)
+
+    def test_a_qchem_freq_output_is_not_ingested_as_a_conf_opt(self):
+        """Test that an output without a converged optimization is not ingested as a conformer optimization."""
+        spec, state = self.stage('conf_opt', self.freq, 't_conf_opt')
+        species = ARCSpecies(label='H2O', smiles='O')
+        species.conformers = [None]
+        species.conformer_energies = [None]
+        pipe_run_module._ingest_conf_opt('run_0', self.pipe_root, spec, state, {'H2O': species}, 'H2O', 0)
+        self.assertIsNone(species.conformers[0])
+        self.assertIsNone(species.conformer_energies[0])
+
+    def scan(self, lines: list, task_id: str) -> dict:
+        """Ingest the Q-Chem rotor scan output made of ``lines`` and return the rotors_dict."""
+        log_path = os.path.join(self.pipe_root, f'{task_id}.out')
+        with open(log_path, 'w') as f:
+            f.write(''.join(lines))
+        spec, state = self.stage('rotor_scan_1d', log_path, task_id, metadata={'rotor_index': 0})
+        species = ARCSpecies(label='H2O', smiles='O')
+        species.rotors_dict = {0: dict()}
+        pipe_run_module._ingest_rotor_scan_1d('run_0', self.pipe_root, spec, state, {'H2O': species}, 'H2O')
+        return species.rotors_dict
+
+    def test_a_qchem_rotor_scan_chain_is_checked_as_a_scan(self):
+        """Test that a chain of constrained optimizations is ingested as a rotor scan only if every job converged."""
+        with open(self.chain) as f:
+            complete = f.readlines()
+        self.assertEqual(self.scan(complete, 't_scan_complete')[0]['scan_path'],
+                         os.path.join(self.pipe_root, 't_scan_complete.out'))
+        failed = qchem_chain_failures(self.chain)['with a first job that did not converge']
+        self.assertNotIn('scan_path', self.scan(failed, 't_scan_failed')[0])
 
 
 class TestBuildRotorScan1dTasks(unittest.TestCase):
