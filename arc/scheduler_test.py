@@ -15095,6 +15095,7 @@ class TestConformerEnergyRecord(queue_probe._ProbeTestCase):
                                            restart_dict=restart_dict if restart_dict is not None else dict())
                                     | kwargs)
         self.log = [record.getMessage() for record in logged.records]
+        self.errors = [record.getMessage() for record in logged.records if record.levelno == logging.ERROR]
         self.output = self.scheduler.output[species.label]
 
     def started(self):
@@ -15111,13 +15112,14 @@ class TestConformerEnergyRecord(queue_probe._ProbeTestCase):
         self.pipe_runs.append(run)
         return 'submitted', '4242[]'
 
-    def complete_pipe(self, run, results=('high', 'good')):
+    def complete_pipe(self, run, results=('high', 'good'), crash_state=TaskState.FAILED_TERMINAL):
         """
         Submit a pipe run whose tasks end at once.
 
         Args:
             run (PipeRun): The pipe run.
             results (tuple, optional): The output of each conformer. The task of a ``'crash'`` fails for good.
+            crash_state (TaskState, optional): The end state of the task of a ``'crash'``.
 
         Returns:
             tuple: The job status and the job ID.
@@ -15133,7 +15135,7 @@ class TestConformerEnergyRecord(queue_probe._ProbeTestCase):
             result = results[spec.ingestion_metadata['conformer_index']]
             self.queue.write_log(SimpleNamespace(label=spec.owner_key, name=spec.task_family, folder=folder), result)
             update_task_state(run.pipe_root, spec.task_id, ended_at=time.time(),
-                              new_status=TaskState.FAILED_TERMINAL if result == 'crash' else TaskState.COMPLETED)
+                              new_status=crash_state if result == 'crash' else TaskState.COMPLETED)
         return 'submitted', '4242[]'
 
     def killed_in_a_conformer_pipe(self, kinds, keep_records=True):
@@ -15474,6 +15476,49 @@ class TestConformerEnergyRecord(queue_probe._ProbeTestCase):
                 self.assertFalse([message for message in self.log if 'Failed to determine' in message])
                 self.assertEqual((self.started(), self.selections()), (list(), list()))
                 self.assertIsNot(self.output['convergence'], True)
+
+    def assert_refused_and_ended(self):
+        """The selection was refused, one error says that the species did not converge, and no job of it is left."""
+        for text in ('Not selecting a conformer of N2H4: ', 'Species N2H4 did not converge. '):
+            self.assertEqual(len([message for message in self.errors if text in message]), 1, text)
+        self.assertEqual(self.selections(), list())
+        self.assertIsNone(self.output['convergence'])
+        self.assertEqual((self.scheduler.running_jobs, self.scheduler.active_pipes, self.queue.copies()),
+                         (dict(), dict(), list()))
+
+    def test_refused_selection_ends_the_species_and_not_the_project(self):
+        """
+        A writer that keeps the energy of a failed conformer job makes a mixed set. The species ends with an error,
+        also if conf_opt is the only job type, and the project goes on until the other species converges.
+        """
+        write = ARCSpecies.set_conformer_energy
+        for kinds in (('conf_opt', 'opt'), ('conf_opt',)):
+            for submit_pipe in (None, lambda run: self.complete_pipe(run, results=('crash', 'good'))):
+                with self.subTest(kinds=kinds, piped=submit_pipe is not None), \
+                        patch.object(ARCSpecies, 'set_conformer_energy', new=lambda species, i, kind, *args, **kwargs:
+                                     write(species, i, kind, *args, **kwargs) if kind is not None else None):
+                    self.new_run(plan={'conf_opt_0': [('crash', 1)] * 20, 'other': [('good', 20)]})
+                    species = [ARCSpecies(label='N2H4', smiles='NN'),
+                               ARCSpecies(label='other', smiles='NN', xyz=self.guesses[0])]
+                    self.run_scheduler(species[0], kinds, submit_pipe=submit_pipe, species_list=species,
+                                       dont_gen_confs=['other'])
+                    self.assert_refused_and_ended()
+                    self.assertIs(self.scheduler.output['other']['convergence'], True)
+                    self.assertEqual(self.passes >= 20, 'opt' in kinds)
+
+    def test_refusal_after_a_handed_over_optimization_is_loud(self):
+        """
+        With the conformer SP stage on, a conf_opt task that failed is handed over as a single job. Its sibling gets
+        no single point, so the selection is refused, whether or not the single job ends well: the species fails.
+        """
+        for fate in ('good', 'crash'):
+            with self.subTest(fate=fate):
+                self.new_run(plan={'conf_opt_0': [(fate, 1)] * 20})
+                self.run_scheduler(ARCSpecies(label='N2H4', smiles='NN'), ('conf_opt', 'conf_sp', 'opt'),
+                                   submit_pipe=lambda run: self.complete_pipe(
+                                       run, results=('crash', 'good'), crash_state=TaskState.FAILED_ESS))
+                self.assertIn('conf_opt_0', self.started())
+                self.assert_refused_and_ended()
 
     def run_with_adaptive_levels(self, conformer_sp_level, adaptive_sp_level):
         """

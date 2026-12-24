@@ -6614,6 +6614,10 @@ class Scheduler(object):
                     and (self.species_dict[label].ts_guesses_exhausted
                          or self.species_dict[label].chosen_ts is None):
                 all_converged = False
+            elif not self.species_dict[label].is_ts and not self.may_select_conformer(label, check_busy=False) \
+                    and self.species_dict[label].initial_xyz is None and self.species_dict[label].final_xyz is None:
+                # Its conformer selection was refused. This holds also if conf_opt is the only job type.
+                all_converged = False
             else:
                 for job_type, spawn_job_type in self.job_types.items():
                     if job_type == 'stability':
