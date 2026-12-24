@@ -25,6 +25,7 @@ import importlib
 import io
 import logging
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -52,6 +53,7 @@ from arc.level import Level
 from arc.output import write_output_yml
 from arc.parser import parser
 from arc.parser.parser import parse_e_elect, parse_geometry
+from arc.processor import process_arc_project
 from arc.scheduler import Scheduler
 from arc.species.converter import str_to_xyz
 from arc.species.species import ARCSpecies
@@ -928,6 +930,202 @@ class TestTorchANIFrequencies(_ProbeTestCase):
                 with self.subTest(force=force, script=script):
                     self.assertIs('not a stationary point' in output, not passes)
                     self.assertIs('freqs:' in output, passes)
+
+
+class TestRestartOfAFinishedProject(_ProbeTestCase):
+    """
+    A restart of a project that finished before the TorchANI files held the vibrations only.
+
+    The Scheduler and the processor are the real ones. The Arkane run is replaced.
+    """
+
+    KINDS = ('opt', 'freq', 'sp')
+    ZERO_MODES = [.1, .2, .3, 1.1, 2.3, 3.4]
+    AMMONIA = str_to_xyz('N 0 0 .1\nH .94 0 -.27\nH -.47 .81 -.27\nH -.47 -.81 -.27')
+
+    def finish(self, species=('O', WATER), freqs=None):
+        """
+        Run a project to its end.
+
+        Returns:
+            dict: The content of its restart file.
+        """
+        geometry = species[1]
+        freq = ani_freq(ANI_FREQS)
+        if freqs is not None:
+            size, atoms = len(freqs), len(geometry['symbols'])
+            content = {'freqs': freqs, 'modes': [[[.1] * 3] * atoms] * size, 'schema_version': 3, 'xyz': geometry}
+            path = os.path.join(self.root, 'freq.yml')
+            save_yaml_file(path, content)
+            with open(path) as f:
+                freq = f.read()
+        path = os.path.join(self.root, 'opt.yml')
+        save_yaml_file(path, {'opt_xyz': geometry, 'sp': -200000.0})
+        with open(path) as f:
+            self.planned = {'opt': f.read(), 'freq': freq, 'sp': 'sp: -200000.0\n'}
+        self.run_arc('torchani', self.KINDS, species=species, outputs=self.planned)
+        self.assert_goes_on()
+        # The energy is the one of the optimization, which has the same level.
+        self.assertEqual([name.split('_')[0] for name in self.started], ['opt', 'freq'])
+        self.process()
+        saved = read_yaml_file(self.scheduler.restart_path)
+        saved['species'][0]['e0'] = self.species.e0
+        return saved
+
+    def age(self, saved, freqs):
+        """Give a finished project the frequencies, the file and the E0 of an old one."""
+        saved['species'][0].update(freqs=freqs, e0=-123.0)
+        content = read_yaml_file(saved['output']['spc']['paths']['freq'])
+        save_yaml_file(saved['output']['spc']['paths']['freq'], dict(content, freqs=freqs, schema_version=2))
+
+    def restart(self, saved, kinds=KINDS):
+        self.run_arc('torchani', kinds, species=('O', WATER), outputs=self.planned, restart=saved)
+
+    def process(self):
+        """
+        Run the processor. The stand-in for Arkane gives as E0 the sum of the frequencies in the file it is told to use,
+        and like Arkane, it has no output if that file has no frequencies.
+        """
+        def run_arkane(statmech_dir):
+            with open(os.path.join(statmech_dir, 'species', 'spc.py')) as f:
+                freq_path = re.search(r"frequencies = Log\('(.*)'\)", f.read()).group(1)
+            freqs = read_yaml_file(freq_path).get('freqs')
+            if freqs is None:
+                return False
+            with open(os.path.join(statmech_dir, 'output.py'), 'w') as f:
+                f.write(f"conformer(label='spc', E0=({sum(freqs)}, 'kJ/mol'))")
+            return True
+
+        with patch('arc.statmech.arkane.run_arkane', new=run_arkane), \
+                patch('arc.statmech.arkane.execute_command', new=lambda **kwargs: ([], [])):
+            process_arc_project(thermo_adapter='arkane', kinetics_adapter='arkane', project='probe',
+                                project_directory=self.project_directory, species_dict=self.scheduler.species_dict,
+                                reactions=[], output_dict=self.scheduler.output, sp_level=self.level,
+                                compute_rates=False, compare_to_rmg=False)
+
+    def assert_nothing_ran(self, freqs):
+        self.assertEqual(self.started, [])
+        self.assert_goes_on()
+        self.assertEqual(self.species.freqs, freqs)
+
+    def test_frequencies_with_zero_modes_are_computed_again(self):
+        """Only the frequency job runs again, and the E0 is the one of the new frequencies."""
+        for zero_modes, reason in (([float('nan')] * 3 + self.ZERO_MODES[3:], 'not finite'),
+                                   (self.ZERO_MODES, 'translations and rotations')):
+            with self.subTest(reason=reason):
+                self.new_project()
+                saved = self.finish()
+                self.age(saved, zero_modes + ANI_FREQS)
+                self.restart(saved)
+                self.assertEqual([name.split('_')[0] for name in self.started], ['freq'])
+                self.assert_goes_on(complaints=[reason])
+                self.assertIn('spc', self.complaints[0])
+                self.assertIn('frequency job runs again', self.complaints[0])
+                self.assertIsNone(self.species.e0)
+                self.process()
+                entry = self.report()
+                self.assertEqual(entry['statmech']['harmonic_frequencies_cm1'], ANI_FREQS)
+                self.assertEqual(entry['statmech']['e0_kj_mol'], sum(ANI_FREQS))
+
+    def test_a_restart_with_frequency_jobs_switched_off(self):
+        """The bad values are dropped, and the log and the species say that no frequency job runs and that E0 is missing."""
+        for zero_modes, reason in (([float('nan')] * 3 + self.ZERO_MODES[3:], 'not finite'),
+                                   (self.ZERO_MODES, 'translations and rotations')):
+            with self.subTest(reason=reason):
+                self.new_project()
+                saved = self.finish()
+                self.age(saved, zero_modes + ANI_FREQS)
+                self.restart(saved, kinds=('opt', 'sp'))
+                self.assertEqual(self.started, [])
+                self.assertEqual(len(self.complaints), 1, self.complaints)
+                for text in (self.complaints[0], self.output['warnings']):
+                    for part in ('spc', reason, 'were dropped', 'No frequency job is due', 'E0 is not available'):
+                        self.assertIn(part, text)
+                    self.assertNotIn('runs again', text)
+                self.assertIs(self.output['convergence'], True)
+                self.assertIn('E0 is not available', read_yaml_file(self.scheduler.restart_path)['output']['spc']['warnings'])
+                self.process()
+                self.assertIsNone(self.species.freqs)
+                self.assertIsNone(self.species.e0)
+                entry = self.report()
+                self.assertIsNone(entry['statmech']['e0_kj_mol'])
+                self.assertIsNone(entry['statmech']['harmonic_frequencies_cm1'])
+                self.assertIsNone(entry['freq_log'])
+
+    def test_a_restart_of_a_multi_species_group(self):
+        """The bad values are dropped, and ARC says as an error that a multi-species job cannot compute them again."""
+        for groups in ({'group': {'opt': True, 'freq': True}}, {'group': dict()}, dict()):
+            with self.subTest(groups=groups):
+                self.new_project()
+                saved = self.finish()
+                self.age(saved, [float('nan')] * 6 + ANI_FREQS)
+                saved['species'][0]['multi_species'] = 'group'
+                saved['output_multi_spc'] = groups
+                self.restart(saved)
+                self.assertEqual(self.started, [])
+                errors = [record.getMessage() for record in self.log_records if record.levelno == logging.ERROR
+                          and 'stored frequencies' in record.getMessage()]
+                self.assertEqual(len(errors), 1, self.complaints)
+                for text in (errors[0], self.output['errors']):
+                    for part in ('spc', 'not finite', 'frequencies and E0 were dropped', 'cannot compute them again', '#1202'):
+                        self.assertIn(part, text)
+                    self.assertNotIn('runs again', text)
+                self.assertFalse(self.output['convergence'])
+                self.assertIsNone(self.species.freqs)
+                self.assertIsNone(self.species.e0)
+                self.assertIs(self.report()['converged'], False)
+
+    def test_a_restart_file_without_a_frequency_path(self):
+        """The stored values alone decide if the restart file names no frequency file."""
+        for freqs, started in (([float('nan')] * 6 + ANI_FREQS, ['freq']), (ANI_FREQS, [])):
+            with self.subTest(started=started):
+                self.new_project()
+                saved = self.finish()
+                self.age(saved, freqs)
+                del saved['output']['spc']['paths']['freq']
+                self.restart(saved)
+                self.assertEqual([name.split('_')[0] for name in self.started], started)
+                self.assertEqual(self.species.freqs, ANI_FREQS)
+
+    def test_a_non_finite_frequency_is_computed_again_without_its_file(self):
+        """The stored values alone decide if the file is gone or cannot be read."""
+        for text in (None, 'freqs: [\n'):
+            with self.subTest(text=text):
+                self.new_project()
+                saved = self.finish()
+                self.age(saved, [float('nan')] * 6 + ANI_FREQS)
+                self.replace_file(saved, text)
+                self.restart(saved)
+                self.assertEqual([name.split('_')[0] for name in self.started], ['freq'])
+                self.assertEqual(self.species.freqs, ANI_FREQS)
+
+    @staticmethod
+    def replace_file(saved, text, name='output.yml'):
+        """Change the text and the name of the frequency file, or remove the file."""
+        paths = saved['output']['spc']['paths']
+        os.remove(paths['freq'])
+        path = paths['freq'] = os.path.join(os.path.dirname(paths['freq']), name)
+        if text is not None:
+            with open(path, 'w') as f:
+                f.write(text)
+
+    def test_as_many_good_values_as_coordinates_are_kept(self):
+        """Some parsers add up the frequency blocks of a file: two blocks of four atoms have ``3n`` good values."""
+        freqs = [1000., 1600., 1601., 3300., 3400., 3401.]
+        for text, name in (('a log file\n', 'output.log'), ('a log file\n', 'output.yml'), ('- a list\n', 'output.yml'),
+                           ('freqs: [\n', 'output.yml'), (None, 'output.yml'), ('schema_version: 3\n', 'output.yml')):
+            with self.subTest(text=text, name=name):
+                self.new_project()
+                saved = self.finish(species=('N', self.AMMONIA), freqs=freqs)
+                saved['species'][0]['freqs'] = freqs * 2
+                self.replace_file(saved, text, name)
+                self.restart(saved)
+                self.assert_nothing_ran(freqs * 2)
+
+    def test_good_frequencies_are_kept(self):
+        """A restart of a project with good frequencies starts nothing."""
+        self.restart(self.finish())
+        self.assert_nothing_ran(ANI_FREQS)
 
 
 class TestOpenBabel(_ProbeTestCase):

@@ -82,6 +82,7 @@ from arc.job.trsh import (scan_quality_check,
                           trsh_scan_job,
                           )
 from arc.level import Level
+from arc.parser.adapters.yaml import VIBRATIONS_ONLY_SCHEMA_VERSION, YAMLParser
 from arc.reaction import check_unique_reaction_labels
 from arc.species.species import (ARCSpecies,
                                  are_coords_compliant_with_graph,
@@ -1079,6 +1080,7 @@ class Scheduler(object):
                     species.initial_xyz = species.conformers[0]
                 if species.label not in self.running_jobs:
                     self.running_jobs[species.label if not species.multi_species else species.multi_species] = list()
+                self.discard_frequencies_with_zero_modes(species)
                 if self.output[species.label]['convergence']:
                     # A converged species is scheduled no further, except for a rotor that was never scanned.
                     if restored_rotor_scans_owed:
@@ -1189,6 +1191,46 @@ class Scheduler(object):
         self.warn_on_piped_queue_commands()
         if not self.testing:
             self.schedule_jobs()
+
+    def discard_frequencies_with_zero_modes(self, species: ARCSpecies) -> None:
+        """
+        Discard restored frequencies that are not only vibrations, and the E0 they gave, so that the freq job runs again.
+        If no freq job can run again, the log and the output of the species say that these values are missing.
+
+        Args:
+            species (ARCSpecies): The species, as restored from the restart file.
+        """
+        output, freqs, n_atoms = self.output[species.label], species.freqs, species.number_of_atoms
+        if not freqs or n_atoms < 2:
+            return
+        path, is_old_file = output['paths'].get('freq'), False
+        try:
+            is_old_file = path.endswith(('.yml', '.yaml')) and os.path.isfile(path) \
+                and YAMLParser(path).get_schema_version() < VIBRATIONS_ONLY_SCHEMA_VERSION
+        except Exception as e:
+            logger.debug(f'Could not read the schema version of {path}: {e}')
+        if not np.isfinite(freqs).all():
+            reason = 'are not finite'
+        elif len(freqs) == 3 * n_atoms and is_old_file:
+            reason = 'include translations and rotations'
+        else:
+            return
+        message = f'The stored frequencies of {species.label} {reason}. '
+        if species.multi_species:
+            message += 'The frequencies and E0 were dropped, and a multi-species job cannot compute them again ' \
+                       '(ARC issue #1202). '
+            logger.error(message)
+            output['errors'] += message
+            # With this flag, run_freq_job() does not try to submit the job of the group.
+            self.output_multi_spc.setdefault(species.multi_species, dict())['freq'] = True
+        elif self.job_types['freq']:
+            logger.warning(message + 'Its frequency job runs again.')
+        else:
+            message += 'They were dropped. No frequency job is due by the settings, so E0 is not available for it. '
+            logger.warning(message)
+            output['warnings'] += message
+        species.freqs, species.e0 = None, None
+        output['paths']['freq'], output['job_types']['freq'], output['convergence'] = '', False, None
 
     def cancel_reactive_ring_scan_jobs(self, label: str) -> None:
         """
