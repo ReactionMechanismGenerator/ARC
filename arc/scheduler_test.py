@@ -15738,6 +15738,75 @@ class TestConformerEnergyRecord(queue_probe._ProbeTestCase):
         self.assertEqual(sorted(job.folder.split(os.sep)[-2] for job in jobs), ['N2H4', 'TS0'])
         self.assertEqual(len(self.drops), 1)
 
+    def run_pipes(self, kinds, crash_state=TaskState.FAILED_ESS, plan=None, conf_opt=('good', 'high'), conf_sp=None,
+                  **kwargs):
+        """Run two conformers with these results in the pipe of each stage, and with this plan for the single jobs."""
+        self.new_run(plan=plan)
+        self.run_scheduler(ARCSpecies(label='N2H4', smiles='NN'), kinds, submit_pipe=lambda run: self.complete_pipe(
+            run, conf_opt if run.tasks[0].task_family == 'conf_opt' else conf_sp, crash_state), **kwargs)
+
+    def assert_conformers(self, selected, energies, kinds):
+        """
+        Check the conformers, the one selection, and that the species converged only if there is one.
+
+        Args:
+            selected (int): The conformer that is selected, ``None`` for no selection.
+            energies (list): The conformer energies in hartree above the ``'good'`` output: ``'high'`` is 0.1.
+            kinds (list): The kinds of the conformer energies.
+        """
+        good, species = parser.parse_e_elect(os.path.join(queue_probe.LOGS, 'N2H4_opt.out')), self.species
+        self.assertEqual([energy if energy is None else round((energy - good) / E_h_kJmol, 3)
+                          for energy in species.conformer_energies], energies)
+        self.assertEqual([record['kind'] for record in species.conformer_records], kinds)
+        self.assertNotEqual(*species.conformers)
+        self.assertEqual(self.selections(), list() if selected is None else [selected])
+        self.assertEqual(species.initial_xyz, None if selected is None else species.conformers[selected])
+        self.assertIs(self.output['convergence'], None if selected is None else True)
+
+    def test_no_conformer_is_selected_if_all_single_points_failed(self):
+        """Both conf_sp tasks fail, for good or again as single jobs. The optimization energies select no conformer."""
+        for crash_state, jobs in ((TaskState.FAILED_TERMINAL, set()),
+                                  (TaskState.FAILED_ESS, {'conf_sp_0', 'conf_sp_1'})):
+            with self.subTest(crash_state=crash_state.value):
+                self.run_pipes(('conf_opt', 'conf_sp', 'opt'), crash_state, conf_sp=('crash', 'crash'),
+                               plan={f'conf_sp_{i}': [('crash', 1)] * 20 for i in range(2)})
+                self.assertEqual(set(self.started()), jobs)
+                self.assert_conformers(None, [None, None], [None, None])
+                self.assertIn('No conformer converged for species N2H4', self.output['errors'])
+
+    def test_conformer_whose_single_point_failed_twice_is_not_selected(self):
+        """The conf_sp of conformer 0, the best by optimization, fails as a task and as a single job."""
+        self.run_pipes(('conf_opt', 'conf_sp', 'opt'), conf_sp=('crash', 'high'),
+                       plan={'conf_sp_0': [('crash', 1)] * 20})
+        self.assertEqual(set(self.started()), {'conf_sp_0', 'opt'})
+        self.assert_conformers(1, [None, 0.1], [None, 'sp'])
+
+    def test_handed_over_optimization_is_ranked_by_its_optimization_energy(self):
+        """With no conformer SP level, the conf_opt of conformer 1 fails as a task and ends well as a single job."""
+        for kinds in (('conf_opt', 'opt'), ('conf_opt', 'conf_sp', 'opt')):
+            with self.subTest(kinds=kinds):
+                self.run_pipes(kinds, conf_opt=('high', 'crash'), conformer_sp_level=None)
+                self.assertEqual(self.started(), ['conf_opt_1', 'opt'])
+                self.assert_conformers(1, [0.1, 0.0], ['opt', 'opt'])
+
+    def test_later_jobs_run_at_the_conformer_that_the_single_points_select(self):
+        """After the stage, opt, freq and sp run at conformer 1, and the final energy is the one of the sp job."""
+        self.run_pipes(('conf_opt', 'conf_sp', 'opt', 'freq', 'sp'), conf_sp=('high', 'good'), sp_level=self.sp_level,
+                       plan={'opt': [('high', 1)]})
+        self.assertEqual(sorted(self.started()), ['freq', 'opt', 'sp'])
+        self.assert_conformers(1, [0.1, 0.0], ['sp', 'sp'])
+        jobs = [job for kind in ('opt', 'freq', 'sp') for job in self.scheduler.job_dict['N2H4'][kind].values()]
+        self.assertEqual([job.xyz for job in jobs], [self.species.conformers[1]] * 3)
+        self.assertEqual(self.output['paths']['sp'], jobs[-1].local_path_to_output_file)
+        self.assertEqual(self.species.e_elect, self.species.conformer_energies[1])
+
+    def test_failed_optimization_with_a_log_gets_no_single_point(self):
+        """With no troubleshooting, the conf_opt of conformer 0 ends in an ESS error. Its conf_sp would be the best."""
+        self.new_run(plan={'conf_opt_0': [('crash', 1)], 'conf_opt_1': [('high', 1)], 'conf_sp_1': [('high', 1)]})
+        self.run_scheduler(ARCSpecies(label='N2H4', smiles='NN'), ('conf_opt', 'conf_sp', 'opt'), trsh_ess_jobs=False)
+        self.assertEqual(self.started(), ['conf_opt_0', 'conf_opt_1', 'conf_sp_1', 'opt'])
+        self.assert_conformers(1, [None, 0.1], [None, 'sp'])
+
 
 if __name__ == '__main__':
     unittest.main(testRunner=unittest.TextTestRunner(verbosity=2))
