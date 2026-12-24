@@ -10125,6 +10125,9 @@ class TestMultiSpeciesGroupRefusal(unittest.TestCase):
                     errors = [record.getMessage() for record in self.records if record.levelno == logging.ERROR]
                     self.assertEqual(errors, [str(raised.exception)])
                     self.assertIn(f': {named}.', errors[0])
+                    self.assertIn(' A project that already ran with this key cannot go on from its restart file: cancel its '
+                                  'jobs that are still queued or running, remove the key in the input file, and run '
+                                  'the input in a new project folder. ', errors[0])
                     self.assertIn('https://github.com/ReactionMechanismGenerator/ARC/issues/1202', errors[0])
 
     def test_species_with_no_group_are_not_refused(self):

@@ -167,7 +167,9 @@ Conformers, rotors, and geometry controls:
   Passed to Arkane when given; otherwise Arkane derives it from the point group of the optimized conformer
   (2 for a chiral point group).
 * ``multi_species`` - multi-species label. This key is refused in this version of ARC, see
-  https://github.com/ReactionMechanismGenerator/ARC/issues/1202.
+  https://github.com/ReactionMechanismGenerator/ARC/issues/1202. A project that already ran with it cannot go
+  on from its restart file: cancel its queued and running jobs, remove the key in the input file, and run the
+  input in a new project folder.
 * ``keep_mol`` - preserve the molecule object, i.e., keep the given 2D graph instead of the one perceived from
   the coordinates. Not needed for a serialized ``mol`` graph, which is kept regardless (see the note above).
 * ``project_directory`` - species-specific project directory metadata.

@@ -931,7 +931,9 @@ class Scheduler(object):
         if groups:
             message = f'Got species with the multi_species key, in these groups: {str(sorted(groups))[1:-1]}. ' \
                       f'multi_species does not complete in this version of ARC. Remove the key, and the species ' \
-                      f'run as single jobs. The feature is tracked in ' \
+                      f'run as single jobs. A project that already ran with this key cannot go on from its restart ' \
+                      f'file: cancel its jobs that are still queued or running, remove the key in the input file, ' \
+                      f'and run the input in a new project folder. The feature is tracked in ' \
                       f'https://github.com/ReactionMechanismGenerator/ARC/issues/1202'
             logger.error(message)
             raise InputError(message)
