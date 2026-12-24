@@ -136,13 +136,24 @@ class Level(object):
         """
         return self.string_representation()
 
-    def string_representation(self, include_args: bool = True) -> str:
+    def energy_key(self) -> str:
+        """
+        Get the key of the levels whose energies can be compared: the string representation without the software,
+        its version, and the ``args``, which a troubleshooting rerun may change.
+
+        Returns:
+            str: The energy key.
+        """
+        return self.string_representation(include_args=False, include_software=False)
+
+    def string_representation(self, include_args: bool = True, include_software: bool = True) -> str:
         """
         Return a humane-readable string representation of the object.
 
         Args:
             include_args (bool, optional): Whether to include the software-specific ``args``.
                                            Keyword args are listed in sorted key order, block args in the given order.
+            include_software (bool, optional): Whether to include the software and its version.
 
         Returns:
             str: The level of theory string representation.
@@ -163,8 +174,9 @@ class Level(object):
             if self.solvent is not None:
                 str_ += f', solvent: {self.solvent}'
             if self.solvation_scheme_level is not None:
-                str_ += f", solvation_scheme_level: '{str(self.solvation_scheme_level)}'"
-        if self.software is not None:
+                scheme = self.solvation_scheme_level
+                str_ += f", solvation_scheme_level: '{str(scheme) if include_software else scheme.energy_key()}'"
+        if include_software and self.software is not None:
             str_ += f', software: {self.software}'
             if self.software_version is not None:
                 str_ += f', software_version: {self.software_version}'
