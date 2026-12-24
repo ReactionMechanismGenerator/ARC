@@ -1,6 +1,13 @@
 project: MRCI_reaction_example
 
-level_of_theory: MP2_CASSCF_MRCI/aug-cc-pVTZ//B2PLYPD3/aug-cc-pVTZ
+sp_level:
+  method: MP2_CASSCF_MRCI
+  basis: aug-cc-pVTZ
+  software: molpro
+opt_level: B2PLYPD3/aug-cc-pVTZ
+freq_level: B2PLYPD3/aug-cc-pVTZ
+scan_level: B2PLYPD3/aug-cc-pVTZ
+irc_level: B2PLYPD3/aug-cc-pVTZ
 
 ts_adapters: []
 

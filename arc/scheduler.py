@@ -52,6 +52,7 @@ from arc.job.adapters.common import (adopted_reference_is_unrestricted,
                                       REFERENCE_CHANGE_AVAILABLE_KEY,
                                       ts_adapters_by_rmg_family,
                                       ts_adapters_for_unknown_unimolecular)
+from arc.job.adapters.orca import MULTIREFERENCE_METHOD_TOKENS
 from arc.job.factory import job_factory
 from arc.job.local import check_running_jobs_ids
 from arc.job.pipe.pipe_coordinator import PipeCoordinator
@@ -408,6 +409,31 @@ def is_conformer_isomorphism_trsh_exhausted(conformers_note: str | None) -> bool
     return CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED in conformers_note.rsplit(CONFORMER_SET_REPLACED_NOTE, 1)[-1]
 
 
+def is_multireference_form_served(method: str, software: str, job_type: str) -> bool:
+    """
+    Check whether ARC writes the active space of a multireference job into its input file.
+
+    Args:
+        method (str): The multireference method, a chain of parts separated by underscores.
+        software (str): The program that runs the job.
+        job_type (str): The job type.
+
+    Returns:
+        bool: Whether the form is served.
+    """
+    parts = method.lower().split('_')
+    if software not in ('molpro', 'orca') or job_type not in ('sp', 'conf_sp'):
+        return False
+    if software == 'molpro' and parts in (['mrci'], ['mrci-f12']):
+        return True
+    if 'casscf' not in parts:
+        return False
+    if software == 'orca':
+        return 'mrci' in parts and parts.index('casscf') < parts.index('mrci') \
+            and all(part in ('mp2', 'casscf', 'mrci') for part in parts)
+    return any(part in ('mrci', 'mrci-f12', 'rs2') for part in parts[parts.index('casscf') + 1:])
+
+
 class Scheduler(object):
     """
     ARC's Scheduler class. Creates jobs, submits, checks status, troubleshoots.
@@ -647,6 +673,10 @@ class Scheduler(object):
 
         self.servers = list()
         self.species_dict, self.rxn_dict = dict(), dict()
+        self.refuse_unserved_multireference_levels([
+            (conformer_opt_level, 'conf_opt'), (conformer_sp_level, 'conf_sp'), (ts_guess_level, 'opt'),
+            (opt_level, 'opt'), (freq_level, 'freq'), (scan_level, 'scan'), (sp_level, 'sp'),
+            (getattr(sp_level, 'solvation_scheme_level', None), 'sp')])
         for species in self.species_list:
             self.species_dict[species.label] = species
         for rxn in self.rxn_list:
@@ -1631,6 +1661,41 @@ class Scheduler(object):
                 level.software = 'terachem'
             job_adapter = level.software
         return job_adapter.lower()
+
+    def refuse_unserved_multireference_levels(self, levels: list[tuple[Level | None, str]]):
+        """
+        Refuse to run if a level is multireference in a form that no Molpro, Orca or CFOUR input writer serves.
+
+        Args:
+            levels (list[tuple[Level | None, str]]): The levels and the job types that run at them.
+                                                     The adaptive levels are added to them.
+
+        Raises:
+            InputError: If any level is refused. The message is also logged as an error.
+        """
+        adaptive = [(level, job_type) for by_job_type in (self.adaptive_levels or dict()).values()
+                    for job_types, level in by_job_type.items() for job_type in job_types]
+        refused = list()
+        for level, job_type in levels + adaptive:
+            if level is None:
+                continue
+            level = Level(repr=level)  # a copy, since deduce_job_adapter() sets the software of the level
+            if not any(token in level.method for token in MULTIREFERENCE_METHOD_TOKENS):
+                continue
+            software = self.deduce_job_adapter(level=level, job_type=job_type)
+            entry = f'{level.simple()} ({job_type} job in {software})'
+            if software in ('molpro', 'orca', 'cfour') and entry not in refused \
+                    and not is_multireference_form_served(level.method, software, job_type):
+                refused.append(entry)
+        if refused:
+            message = f'Cannot run at these multireference levels: {", ".join(refused)}. ARC cannot write the active ' \
+                      f'space for this method, job type or program, so the result would not be of the method that ' \
+                      f'was asked for. Use "software: molpro" with a casscf_mrci or a casscf_rs2 single point.'
+            if any('in cfour)' in entry for entry in refused):
+                message += ' If no software is given, the settings (levels_ess) choose CFOUR for a method that ' \
+                           'holds casscf.'
+            logger.error(message)
+            raise InputError(message)
 
     def end_job(self, job: JobAdapter,
                 label: str,

@@ -27,7 +27,7 @@ from arc.checks.ts import check_ts
 from arc.common import (ARC_PATH, ARC_TESTING_PATH, almost_equal_coords_lists, initialize_job_types, read_yaml_file,
                         save_yaml_file)
 from arc.constants import E_h_kJmol
-from arc.exceptions import DependencyError, ReactionError
+from arc.exceptions import DependencyError, InputError, ReactionError
 from arc.job.adapter import JobAdapter
 from arc.job.adapters.common import (adopted_reference_is_unrestricted, default_incore_adapters,
                                       derived_instability_breaks_spin_symmetry, is_restricted,
@@ -51,10 +51,11 @@ from arc.scheduler import (COLLAPSED_REFERENCE_MESSAGE, CONFORMER_ISOMORPHISM_TR
                            UNREADABLE_CONFORMER_TRSH_LEVEL_MESSAGE, Scheduler, SchedulerError,
                            exception_summary_line, get_conformer_isomorphism_trsh_history, get_conformer_trsh_levels,
                            get_respawned_conformer_trsh_methods, irc_ended_usably,
-                           is_conformer_isomorphism_trsh_exhausted, species_has_freq, species_has_geo, species_has_sp,
-                           species_has_sp_and_freq, tsg_method_matches_adapter)
+                           is_conformer_isomorphism_trsh_exhausted, is_multireference_form_served, species_has_freq,
+                           species_has_geo, species_has_sp, species_has_sp_and_freq, tsg_method_matches_adapter)
 from arc.imports import settings
 from arc.reaction import ARCReaction
+from arc.settings.settings import levels_ess as stock_levels_ess
 from arc.species.converter import str_to_xyz, xyz_to_str
 from arc.species.species import ARCSpecies, TSGuess
 
@@ -7982,6 +7983,201 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         with self.assertNoLogs('arc', level='ERROR'):
             self.sched1.run_sp_job(label=label)
         self.assertFalse(species_has_sp(self.sched1.output[label]))
+
+    def _start_at_levels(self, restart_dict=None, **levels):
+        """
+        Start a scheduler at the given levels.
+
+        Args:
+            restart_dict (dict, optional): A restart dictionary.
+            **levels: The level arguments of the scheduler, on top of an opt and an sp level at DFT.
+
+        Returns:
+            tuple: The scheduler (``None`` if the levels were refused), the ``InputError`` (``None`` if they were
+                   not), and the messages of the ERROR log records.
+        """
+        dft_level = Level(method='b3lyp', basis='6-31g(d)', software='gaussian')
+        sched, error, records, handler = None, None, list(), logging.Handler()
+        handler.emit = records.append
+        logging.getLogger('arc').addHandler(handler)
+        try:
+            sched = Scheduler(project='test_multireference_start', ess_settings=self.ess_settings,
+                              species_list=[self.spc1], project_directory=self.project_directory,
+                              job_types=self.job_types1, restart_dict=restart_dict, testing=True,
+                              **{'opt_level': dft_level, 'sp_level': dft_level, **levels})
+        except InputError as e:
+            error = e
+        finally:
+            logging.getLogger('arc').removeHandler(handler)
+        return sched, error, [record.getMessage() for record in records if record.levelno >= logging.ERROR]
+
+    def _assert_refused_at_start(self, *expected, **kwargs):
+        """
+        Assert that a scheduler refuses to start, with one ERROR record that has the text of the exception.
+
+        Args:
+            *expected (str): Texts that the message must hold.
+            **kwargs: The arguments of ``_start_at_levels()``.
+        """
+        sched, error, messages = self._start_at_levels(**kwargs)
+        self.assertIsNotNone(error, msg='InputError was not raised')
+        self.assertIsNone(sched)
+        self.assertEqual(messages, [str(error)])
+        for text in expected + ('active space', 'software: molpro', 'casscf_mrci', 'casscf_rs2'):
+            self.assertIn(text, messages[0])
+
+    def _assert_allowed_at_start(self, **levels):
+        """
+        Assert that a scheduler starts at the given levels and logs no ERROR record.
+
+        Args:
+            **levels: The level arguments of the scheduler.
+        """
+        sched, error, messages = self._start_at_levels(**levels)
+        self.assertIsNone(error)
+        self.assertIsInstance(sched, Scheduler)
+        self.assertEqual(messages, list())
+
+    def test_start_refuses_a_multireference_opt_level(self):
+        """A geometry optimization at CASSCF in Molpro is refused at the start"""
+        self._assert_refused_at_start('casscf/cc-pvtz', 'opt job in molpro',
+                                      opt_level=Level(method='casscf', basis='cc-pvtz', software='molpro'))
+
+    def test_start_refuses_a_lone_rs2_sp_level(self):
+        """An sp at RS2 with no CASSCF part in Molpro is refused at the start"""
+        self._assert_refused_at_start('rs2/cc-pvtz', 'sp job in molpro',
+                                      sp_level=Level(method='rs2', basis='cc-pvtz', software='molpro'))
+
+    def test_start_refuses_an_orca_mrci_chain_with_no_casscf(self):
+        """An sp at MP2_MRCI in ORCA is refused at the start"""
+        self._assert_refused_at_start('mp2_mrci/cc-pvtz', 'sp job in orca',
+                                      sp_level=Level(method='mp2_mrci', basis='cc-pvtz', software='orca'))
+
+    def test_start_refuses_a_molpro_chain_with_casscf_last(self):
+        """An sp at MRCI_CASSCF in Molpro, with the MRCI before the CASSCF, is refused at the start"""
+        self._assert_refused_at_start('mrci_casscf/cc-pvtz', 'sp job in molpro',
+                                      sp_level=Level(method='mrci_casscf', basis='cc-pvtz', software='molpro'))
+
+    def test_start_refuses_a_level_that_the_settings_send_to_cfour(self):
+        """An sp at CASSCF_RS2 that names no program goes to CFOUR by the stock settings, and is refused"""
+        with patch('arc.level.levels_ess', stock_levels_ess):
+            level = Level(method='casscf_rs2', basis='cc-pvtz')
+            self.assertEqual(level.software, 'cfour')
+            self._assert_refused_at_start('casscf_rs2/cc-pvtz', 'sp job in cfour', 'levels_ess', sp_level=level)
+
+    def test_start_refuses_a_multireference_adaptive_level(self):
+        """An adaptive opt level at CASPT2 in Molpro is refused, and the allowed levels beside it are not named"""
+        dft_level = Level(method='wb97xd', basis='def2tzvp', software='gaussian')
+        adaptive_levels = {(1, 5): {('opt', 'freq'): dft_level,
+                                    ('sp',): Level(method='casscf_rs2', basis='cc-pvdz', software='molpro')},
+                           (6, 'inf'): {('opt', 'freq'): Level(method='caspt2', basis='cc-pvtz', software='molpro'),
+                                        ('sp',): dft_level}}
+        self._assert_refused_at_start('caspt2/cc-pvtz (opt job in molpro)', 'caspt2/cc-pvtz (freq job in molpro)',
+                                      adaptive_levels=adaptive_levels)
+        self.assertNotIn('cc-pvdz', str(self._start_at_levels(adaptive_levels=adaptive_levels)[1]))
+
+    def test_start_judges_each_level_as_its_job_type(self):
+        """Each level of the run is judged, and is named with the job type that runs at it"""
+        refused = Level(method='nevpt2', basis='cc-pvtz', software='orca')
+        scheme_sp_level = Level(method='wb97xd', basis='def2tzvp', software='gaussian', solvation_method='smd',
+                                solvent='water', solvation_scheme_level=refused)
+        for argument, level, job_type in [('conformer_opt_level', refused, 'conf_opt'),
+                                          ('conformer_sp_level', refused, 'conf_sp'),
+                                          ('ts_guess_level', refused, 'opt'),
+                                          ('opt_level', refused, 'opt'),
+                                          ('freq_level', refused, 'freq'),
+                                          ('scan_level', refused, 'scan'),
+                                          ('sp_level', refused, 'sp'),
+                                          ('sp_level', scheme_sp_level, 'sp')]:
+            with self.subTest(argument=argument, level=str(level)):
+                self._assert_refused_at_start(f'nevpt2/cc-pvtz ({job_type} job in orca)', **{argument: level})
+
+    def test_a_restart_at_a_refused_level_restores_no_job(self):
+        """A restart with running jobs is refused before the running jobs are restored"""
+        restart_dict = {'output': dict(), 'running_jobs': {'methylamine': [{'job_name': 'sp_a1', 'job_type': 'sp'}]}}
+        with patch('arc.scheduler.Scheduler.restore_running_jobs') as mock_restore:
+            self._assert_refused_at_start('rs2/cc-pvtz', 'sp job in molpro', restart_dict=restart_dict,
+                                          sp_level=Level(method='rs2', basis='cc-pvtz', software='molpro'))
+            mock_restore.assert_not_called()
+            self._assert_allowed_at_start(restart_dict=restart_dict)
+            mock_restore.assert_called_once()
+
+    def test_start_allows_molpro_mrci(self):
+        """An sp at MRCI in Molpro is allowed"""
+        self._assert_allowed_at_start(sp_level=Level(method='mrci', basis='cc-pvtz', software='molpro'))
+
+    def test_start_allows_molpro_mrci_f12(self):
+        """An sp at MRCI-F12 in Molpro is allowed"""
+        self._assert_allowed_at_start(sp_level=Level(method='mrci-f12', basis='cc-pvtz-f12', software='molpro'))
+
+    def test_start_allows_molpro_casscf_mrci(self):
+        """An sp at CASSCF_MRCI in Molpro is allowed"""
+        self._assert_allowed_at_start(sp_level=Level(method='casscf_mrci', basis='cc-pvtz', software='molpro'))
+
+    def test_start_allows_molpro_casscf_rs2(self):
+        """An sp at CASSCF_RS2 in Molpro is allowed"""
+        self._assert_allowed_at_start(sp_level=Level(method='casscf_rs2', basis='cc-pvtz', software='molpro'))
+
+    def test_start_allows_molpro_mp2_casscf_mrci(self):
+        """An sp at MP2_CASSCF_MRCI in Molpro is allowed"""
+        self._assert_allowed_at_start(sp_level=Level(method='mp2_casscf_mrci', basis='cc-pvtz', software='molpro'))
+
+    def test_start_allows_orca_mp2_casscf_mrci(self):
+        """An sp at MP2_CASSCF_MRCI in ORCA is allowed"""
+        self._assert_allowed_at_start(sp_level=Level(method='mp2_casscf_mrci', basis='cc-pvtz', software='orca'))
+
+    def test_start_allows_a_multireference_conformer_sp_level(self):
+        """A conformer sp level in a form that is allowed for an sp is allowed"""
+        self._assert_allowed_at_start(
+            conformer_sp_level=Level(method='casscf_mrci', basis='cc-pvtz', software='molpro'))
+
+    def test_start_allows_a_multireference_solvation_scheme_level(self):
+        """A solvation scheme level in a form that is allowed for an sp is allowed"""
+        self._assert_allowed_at_start(
+            sp_level=Level(method='wb97xd', basis='def2tzvp', software='gaussian', solvation_method='smd',
+                           solvent='water', solvation_scheme_level=Level(method='casscf_rs2', basis='cc-pvtz',
+                                                                         software='molpro')))
+
+    def test_start_allows_single_reference_levels(self):
+        """Levels with no multireference method in Molpro and in ORCA are allowed for every job type"""
+        self._assert_allowed_at_start(opt_level=Level(method='wb97x-d3', basis='def2-tzvp', software='orca'),
+                                      freq_level=Level(method='mp2', basis='cc-pvtz', software='molpro'),
+                                      sp_level=Level(method='ccsd(t)-f12', basis='cc-pvtz-f12', software='molpro'))
+
+    def test_start_does_not_judge_the_irc_level(self):
+        """An IRC level at a multireference method is not judged, since every IRC job runs in Gaussian"""
+        self._assert_allowed_at_start(irc_level=Level(method='casscf', basis='cc-pvtz', software='molpro'))
+
+    def test_is_multireference_form_served(self):
+        """The form is judged by the exact parts of the method and their order, the program, and the job type"""
+        for method, software, job_type, served in [('MRCI', 'molpro', 'sp', True),
+                                                   ('mrci', 'molpro', 'conf_sp', True),
+                                                   ('mrci', 'molpro', 'opt', False),
+                                                   ('casscf_mrci', 'molpro', 'freq', False),
+                                                   ('casscf_mrci-f12', 'molpro', 'sp', True),
+                                                   ('casscf_mrcisd', 'molpro', 'sp', False),
+                                                   ('casscf_rs2c', 'molpro', 'sp', False),
+                                                   ('rs2_casscf', 'molpro', 'sp', False),
+                                                   ('mp2_rs2', 'molpro', 'sp', False),
+                                                   ('casscf', 'molpro', 'sp', False),
+                                                   ('casscf_caspt2', 'molpro', 'sp', False),
+                                                   ('casscf_mrci', 'orca', 'conf_sp', True),
+                                                   ('casscf_mrci', 'orca', 'opt', False),
+                                                   ('mrci', 'orca', 'sp', False),
+                                                   ('casscf_mrcisd', 'orca', 'sp', False),
+                                                   ('mrci_casscf', 'orca', 'sp', False),
+                                                   ('casscf_mrci_rs2', 'orca', 'sp', False),
+                                                   ('casscf_rs2', 'orca', 'sp', False),
+                                                   ('casscf_mrci', 'cfour', 'sp', False)]:
+            with self.subTest(method=method, software=software, job_type=job_type):
+                self.assertIs(is_multireference_form_served(method, software, job_type), served)
+
+    def test_the_mrci_example_is_served(self):
+        """The sp level of ARC's MRCI example names Molpro and is in a form that ARC can write"""
+        example = read_yaml_file(os.path.join(ARC_PATH, 'examples', 'Reactions', 'MRCI', 'input.yml'))
+        sp_level = Level(repr=example['sp_level'])
+        self.assertEqual((sp_level.method, sp_level.software), ('mp2_casscf_mrci', 'molpro'))
+        self.assertTrue(is_multireference_form_served(sp_level.method, sp_level.software, 'sp'))
 
     def test_check_directed_scan_job_skips_isomorphism_for_ts(self):
         """check_directed_scan_job must not call check_xyz_isomorphism for a TS; is_isomorphic is recorded as True."""

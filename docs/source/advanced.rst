@@ -436,14 +436,16 @@ MRCI calculation on CASSCF orbitals:
    sp_level:
      method: MP2_CASSCF_MRCI
      basis: aug-cc-pVTZ
+     software: molpro
 
 This chain, separated by underscores, performs an HF calculation (by default, no
 need to specify), an MP2 calculation, then a CASSCF calculation, and finally an
 MRCI calculation on the CASSCF orbitals. Requesting an MRCI job causes ARC to first
 automatically spawn a Molpro CCSD/cc-pVDZ job to identify the active space for the
 MRCI calculation. If the subsequent job is spawned in Orca, the active space is
-used; if it is spawned in Molpro, the entire space is currently considered (the
-active space is not determined explicitly). It is therefore recommended to set the
+used; if it is spawned in Molpro, ARC writes the ``occ`` and ``closed`` orbitals of the
+species' active space into the input when it holds them, and without them Molpro takes
+its default space. It is therefore recommended to set the
 ``levels_ess`` dict in settings so that ``MRCI`` jobs run in Orca, and ``F12`` and
 ``CCSD`` jobs run in Molpro.
 
