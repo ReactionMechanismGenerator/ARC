@@ -19,6 +19,8 @@ on:
       - arc/constants.py
       - arc/molecule/*.py
       - '!arc/molecule/*_test.py'
+      - functional/restart_test.py
+      - arc/testing/restart/**
       - docs/source/installation.rst
       - .github/workflows/install.yml
 
@@ -38,11 +40,40 @@ jobs:
       run:
         shell: bash
 
-    # The steps type the commands of docs/source/installation.rst word for word, so a red step is a
-    # break that a user meets too. Do not repair the install here.
+    # The conda and make steps run the Quick Install of docs/source/installation.rst, then its
+    # `make install-rmg`. The checkout stands for `git clone` and `cd ARC`. Do not repair the install here.
     steps:
       - name: Check out ARC
         uses: actions/checkout@v6
+
+      # Red when the page and this job differ: correct the wrong one, and keep the list equal to the steps.
+      - name: Compare the page with this job
+        run: |
+          python3 - <<'EOF'
+          import re
+          import sys
+          from pathlib import Path
+
+          def bash_commands(text):
+              commands, block_indent = [], None
+              for line in filter(str.strip, text.splitlines()):
+                  indent = len(line) - len(line.lstrip())
+                  if block_indent is not None and indent > block_indent:
+                      commands.append(line.strip())
+                  else:
+                      block_indent = indent if re.fullmatch(r'\s*\.\. code-block::\s*bash\s*', line) else None
+              return commands
+
+          page = Path('docs/source/installation.rst').read_text(encoding='utf-8')
+          wanted = ['git clone https://github.com/ReactionMechanismGenerator/ARC.git', 'cd ARC',
+                    'conda env create -f environment.yml', 'conda activate arc_env', 'make compile', 'make test']
+          found = bash_commands(page.partition('\nCore Requirements\n---')[0])
+          print('This job:', *wanted, '\nThe page:', *found, sep='\n  ')
+          if found != wanted:
+              sys.exit('The install commands of the page are not the commands of this job.')
+          if 'make install-rmg' not in bash_commands(page):
+              sys.exit('The page has no line "make install-rmg".')
+          EOF
 
       - name: Install Miniforge
         run: |
@@ -62,13 +93,19 @@ jobs:
           conda activate arc_env
           make compile
 
+      - name: make test
+        run: |
+          source "$RUNNER_TEMP/miniforge/etc/profile.d/conda.sh"
+          conda activate arc_env
+          make test
+
       - name: make install-rmg
         run: |
           source "$RUNNER_TEMP/miniforge/etc/profile.d/conda.sh"
           conda activate arc_env
           make install-rmg
 
-      # These tests restart finished projects from stored files, so they need no ESS.
+      # Not on the page: this is the proof of the RMG install. It restarts stored projects, so it needs no ESS.
       - name: Prove the install (thermo and rates)
         run: |
           source "$RUNNER_TEMP/miniforge/etc/profile.d/conda.sh"
