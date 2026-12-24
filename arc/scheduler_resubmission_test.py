@@ -12,6 +12,7 @@ call that starts the PySCF process.
 """
 
 import contextlib
+import logging
 import os
 import re
 import shlex
@@ -318,7 +319,7 @@ class _ProbeTestCase(unittest.TestCase):
                                     orbitals_level=level, project_directory=self.project_directory,
                                     job_types=job_types, restart_dict=restart_dict)
         self.log = [record.getMessage() for record in logged.records]
-        self.errors = [record.getMessage() for record in logged.records if record.levelname == 'ERROR']
+        self.errors = [record.getMessage() for record in logged.records if record.levelno == logging.ERROR]
         return self.scheduler
 
     def kill_after(self, accepted, when):
