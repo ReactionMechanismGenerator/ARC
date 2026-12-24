@@ -39,13 +39,14 @@ from ase.calculators.emt import EMT
 from ase.optimize import BFGS
 from ase.optimize.sciopt import Converged, OptimizerConvergenceError, SciPyFminBFGS, SciPyFminCG
 
+import arc.scheduler_resubmission_test as queue_probe
 from arc.common import ARC_TESTING_PATH, almost_equal_coords, read_yaml_file, save_yaml_file
 from arc.constants import E_h_kJmol
 from arc.exceptions import ConverterError
 from arc.level import Level
 from arc.output import write_output_yml
 from arc.parser import parser
-from arc.parser.parser import parse_geometry
+from arc.parser.parser import parse_e_elect, parse_geometry
 from arc.scheduler import Scheduler
 from arc.species.converter import str_to_xyz
 from arc.species.species import ARCSpecies
@@ -1870,3 +1871,159 @@ class TestMovedOutputs(_ProbeTestCase):
         self.assertEqual(job.job_status[1]['status'], 'done', job.job_status[1])
         self.assertEqual(list(self.species.freqs), [650.0, 651.0, 1300.0, 2400.0])
         self.assertIs(self.output['convergence'], True)
+
+
+class _ConformerSelectionTrace:
+    """Observe real parse/selection calls without replacing Scheduler methods."""
+
+    def __init__(self):
+        self.events = []
+
+    def __call__(self, frame, event, result):
+        if event not in ('call', 'return') or not frame.f_code.co_filename.endswith('/arc/scheduler.py'):
+            return
+        name = frame.f_code.co_name
+        if name not in ('parse_conformer', 'determine_most_stable_conformer', 'run_opt_job'):
+            return
+        scheduler, label = frame.f_locals['self'], frame.f_locals['label']
+        species = scheduler.species_dict[label]
+        row = {'event': event, 'function': name, 'energies': list(species.conformer_energies),
+               'chosen': species.most_stable_conformer}
+        if name == 'parse_conformer':
+            job = frame.f_locals['job']
+            row.update(kind=job.job_type, index=frame.f_locals['i'], status=job.job_status[1]['status'],
+                       times_rerun=job.times_rerun)
+        self.events.append(row)
+
+    @contextlib.contextmanager
+    def active(self):
+        previous = sys.getprofile()
+        sys.setprofile(self)
+        try:
+            yield
+        finally:
+            sys.setprofile(previous)
+
+
+class TestConformerSPSelection(queue_probe._ProbeTestCase):
+    def run_conformers(self):
+        xyz = parse_geometry(os.path.join(queue_probe.LOGS, 'N2H4_opt.out'))
+        other = dict(xyz, coords=tuple(tuple(1.01 * x for x in row) for row in xyz['coords']))
+        species = ARCSpecies(label='N2H4', smiles='NN', xyz=[xyz, other])
+        opt = Level(method='wb97xd', basis='def2svp', software='gaussian')
+        sp = Level(method='wb97xd', basis='def2tzvp', software='gaussian')
+        kinds = {k: k in ('conf_opt', 'conf_sp', 'opt') for k in JOB_TYPES}
+        self.scheduler = Scheduler.__new__(Scheduler)
+        self.trace = _ConformerSelectionTrace()
+        with self.assertLogs('arc', level=logging.INFO) as captured, self.trace.active():
+            self.scheduler.__init__(project='gate', species_list=[species],
+                                    ess_settings={'gaussian': ['local']}, composite_method=None,
+                                    conformer_opt_level=opt, conformer_sp_level=sp, opt_level=opt,
+                                    freq_level=sp, sp_level=sp, scan_level=sp, ts_guess_level=opt,
+                                    orbitals_level=sp, project_directory=self.project_directory,
+                                    job_types=kinds, restart_dict={}, dont_gen_confs=['N2H4'])
+        self.records = captured.records
+        self.species = species
+        self.output = self.scheduler.output['N2H4']
+
+    def observe(self, case):
+        jobs = [job for group in self.scheduler.job_dict['N2H4'].values() for job in group.values()]
+        row = {'case': case, 'energies': self.species.conformer_energies,
+               'chosen': self.species.most_stable_conformer, 'output': self.output,
+               'running': self.scheduler.running_jobs,
+               'starts': [job.name for job in self.queue.accepted],
+               'optimization_jobs': [job.job_name for job in jobs if job.job_type == 'opt'],
+               'events': self.trace.events,
+               'warnings': [record.getMessage() for record in self.records if record.levelno == logging.WARNING],
+               'jobs': [{'name': job.job_name, 'kind': job.job_type, 'status': job.job_status,
+                         'times_rerun': job.times_rerun} for job in jobs]}
+        return row
+
+    def test_1_one_terminal_failure(self):
+        self.new_run(plan={'conf_opt_0': [('good', 1)], 'conf_opt_1': [('high', 1)],
+                           'conf_sp_0': [('crash', 1)] * 20, 'conf_sp_1': [('high', 1)]})
+        self.run_conformers()
+        row = self.observe('one_terminal')
+        self.assertIsNone(row['energies'][0])
+        self.assertEqual(row['chosen'], 1)
+        self.assertEqual(len(row['optimization_jobs']), 1)
+        job = next(iter(self.scheduler.job_dict['N2H4']['opt'].values()))
+        self.assertTrue(almost_equal_coords(job.xyz, self.species.conformers[1]))
+        warnings = [line for line in row['warnings'] if 'not part of the selection' in line]
+        self.assertEqual(warnings, ['N2H4 conformer 0 is not part of the selection because its SP job failed.'])
+        self.assertTrue(row['output']['errors'])
+        self.assertIs(row['output']['convergence'], True)
+
+    def test_2_failed_resent_good(self):
+        self.new_run(plan={'conf_opt_0': [('good', 1)], 'conf_opt_1': [('high', 1)],
+                           'conf_sp_0': [('crash', 1), ('good', 1)], 'conf_sp_1': [('high', 1)]})
+        self.run_conformers()
+        row = self.observe('retry_good')
+        failed_returns = [event for event in row['events'] if event['event'] == 'return'
+                          and event['function'] == 'parse_conformer' and event.get('kind') == 'conf_sp'
+                          and event.get('status') == 'errored']
+        self.assertTrue(failed_returns)
+        for event in failed_returns:
+            self.assertIsNotNone(event['energies'][0])
+        self.assertEqual(sum(name == 'conf_sp_0' for name in row['starts']), 2)
+        self.assertTrue(all(job.job_status[1]['status'] == 'done'
+                            for job in self.scheduler.job_dict['N2H4']['conf_sp'].values()))
+        self.assertFalse(any('not part of the selection' in line for line in row['warnings']))
+        self.assertEqual(row['chosen'], 0)
+        self.assertEqual(row['output']['errors'], '')
+        self.assertIs(row['output']['convergence'], True)
+
+    def test_3_all_failed_plain(self):
+        self.new_run(plan={'conf_opt_0': [('good', 1)], 'conf_opt_1': [('high', 1)],
+                           'conf_sp_0': [('crash', 1)] * 20, 'conf_sp_1': [('crash', 1)] * 20})
+        self.run_conformers()
+        row = self.observe('all_terminal_plain')
+        self.assertEqual(row['energies'], [None, None])
+        self.assertEqual(row['optimization_jobs'], [], 'STOP: optimization launched after every conformer SP failed')
+        self.assertIsNot(row['output']['convergence'], True)
+        self.assertEqual(row['running'], {})
+        message = 'No conformer converged for species N2H4! Trying to troubleshoot conformer jobs...'
+        self.assertTrue(any(record.levelno == logging.ERROR and record.getMessage() == message
+                            for record in self.records))
+
+    def test_4_no_output_twice(self):
+        """An SP job that leaves no output, and neither does its rerun, must not leave the opt energy behind."""
+        self.new_run(plan={'conf_opt_0': [('good', 1)], 'conf_opt_1': [('high', 1)],
+                           'conf_sp_0': [('none', 1)] * 20, 'conf_sp_1': [('high', 1)]})
+        self.run_conformers()
+        row = self.observe('no_output_twice')
+        self.assertEqual([name.split('_a')[0] for name in row['starts']],
+                         ['conf_opt_0', 'conf_opt_1', 'conf_sp_0', 'conf_sp_1', 'conf_sp_0', 'opt'])
+        selections = [event for event in row['events'] if event['event'] == 'call'
+                      and event['function'] == 'determine_most_stable_conformer']
+        self.assertEqual(len(selections), 1)
+        self.assertIsNone(selections[0]['energies'][0])
+        self.assertIsNotNone(selections[0]['energies'][1])
+        self.assertIsNone(row['energies'][0])
+        warnings = [line for line in row['warnings'] if 'not part of the selection' in line]
+        self.assertEqual(warnings, ['N2H4 conformer 0 is not part of the selection because its SP job failed.'])
+        self.assertEqual(row['chosen'], 1)
+        self.assertEqual(len(row['optimization_jobs']), 1)
+        job = next(iter(self.scheduler.job_dict['N2H4']['opt'].values()))
+        self.assertTrue(almost_equal_coords(job.xyz, self.species.conformers[1]))
+        self.assertIs(row['output']['convergence'], True)
+
+    def test_5_no_output_once_then_good(self):
+        """An SP job that leaves no output once keeps its conformer, which gets the SP energy of the rerun."""
+        # The opt energies prefer conformer 1, and the SP energies prefer conformer 0.
+        self.new_run(plan={'conf_opt_0': [('high', 1)], 'conf_opt_1': [('good', 1)],
+                           'conf_sp_0': [('none', 1), ('good', 1)], 'conf_sp_1': [('high', 1)]})
+        self.run_conformers()
+        row = self.observe('no_output_once')
+        self.assertEqual([name.split('_a')[0] for name in row['starts']],
+                         ['conf_opt_0', 'conf_opt_1', 'conf_sp_0', 'conf_sp_1', 'conf_sp_0', 'opt'])
+        good = parse_e_elect(os.path.join(queue_probe.LOGS, 'N2H4_opt.out'))
+        selections = [event for event in row['events'] if event['event'] == 'call'
+                      and event['function'] == 'determine_most_stable_conformer']
+        self.assertEqual(len(selections), 1)
+        self.assertEqual(selections[0]['energies'][0], good)
+        self.assertGreater(selections[0]['energies'][1], good)
+        self.assertFalse(any('not part of the selection' in line for line in row['warnings']))
+        self.assertEqual(row['chosen'], 0)
+        self.assertEqual(len(row['optimization_jobs']), 1)
+        self.assertIs(row['output']['convergence'], True)

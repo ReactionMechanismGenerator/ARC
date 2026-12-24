@@ -1493,6 +1493,11 @@ class Scheduler(object):
                                     # mistakenly concludes no TS guess converged.
                                     if any(is_conformer_job(j) for j in self.unfinished_job_names(label)):
                                         break
+                            elif 'conf_sp' in job_name and job_name not in self.unfinished_job_names(label):
+                                # Ended for good without a result (e.g., no output), so parse_conformer() did not run.
+                                self.species_dict[label].conformer_energies[i] = None
+                                logger.warning(f'{label} conformer {i} is not part of the selection '
+                                               f'because its SP job failed.')
                             # Just terminated a conformer job.
                             # Are there additional conformer jobs currently running for this species?
                             # Note: end_job already removed the current job from running_jobs,
@@ -4427,10 +4432,15 @@ class Scheduler(object):
             if job.job_status[1]['status'] == 'errored' and job.times_rerun == 0:
                 job.times_rerun += 1
                 self.troubleshoot_ess(label=label, job=job, level_of_theory=job.level, conformer= job.conformer if job.conformer is not None else None) 
-                return True
+                if job.job_type != 'conf_sp' or job.job_name in self.unfinished_job_names(label):
+                    return True
             if job.times_rerun == 0 and self.trsh_ess_jobs:
                 self._run_a_job(job=job, label=label, rerun=True)
                 return True
+            # Only conf_sp failures remove an earlier opt energy from selection.
+            if job.job_type == 'conf_sp':
+                self.species_dict[label].conformer_energies[i] = None
+                logger.warning(f'{label} conformer {i} is not part of the selection because its SP job failed.')
         return False
 
     def determine_most_stable_conformer(self, label, sp_flag=False):
