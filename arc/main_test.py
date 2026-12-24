@@ -721,6 +721,23 @@ class TestARC(unittest.TestCase):
             self.assertIsInstance(arc.opt_level, Level)
             self.assertIsInstance(arc.freq_level, Level)
 
+    def test_conf_sp_with_no_level_is_turned_off(self):
+        """If conf_sp is requested and no conformer_sp_level is given, a warning says so and conf_sp is turned off."""
+        message = 'conf_sp is requested but no conformer_sp_level is given; the conformer SP stage is off.'
+        for sp_level, is_on in ((None, False), ('wb97xd/def2tzvp', True)):
+            with self.subTest(sp_level=sp_level):
+                arc = ARC(project='test_conf_sp', project_directory=os.path.join(self.scratch_dir, 'test_conf_sp'),
+                          level_of_theory='wb97xd/def2svp', conformer_sp_level=sp_level, bac_type=None,
+                          freq_scale_factor=1, compute_thermo=False, job_types={'conf_sp': True})
+                self.assertIs(arc.job_types['conf_sp'], is_on)
+                arc.job_types['conf_sp'] = True
+                with self.assertLogs('arc', level='DEBUG') as logged:  # ARC() drops the handlers of the logger.
+                    arc.set_levels_of_theory()
+                self.assertEqual([record.getMessage() for record in logged.records
+                                  if record.levelno == logging.WARNING and 'conf_sp' in record.getMessage()],
+                                 list() if is_on else [message])
+                self.assertIs(arc.job_types['conf_sp'], is_on)
+
     def test_unknown_ts_adapter(self):
         """
         Tests that ARC raises an error when unknown TS adapters are given.

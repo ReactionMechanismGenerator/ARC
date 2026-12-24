@@ -1663,7 +1663,7 @@ class Scheduler(object):
                                 if self.species_dict[label].is_ts:
                                     self.determine_most_likely_ts_conformer(label)
                                 elif not self.conformer_is_busy(label):
-                                    self.determine_most_stable_conformer(label, sp_flag=True if self.job_types['conf_sp'] else False)  # also checks isomorphism
+                                    self.determine_most_stable_conformer(label, sp_flag=self.sp_stage_applies(label))  # also checks isomorphism
                                 if self.species_dict[label].initial_xyz is not None \
                                         and (self.may_select_conformer(label) or self.species_dict[label].is_ts
                                              and not self.has_running_conformer_jobs(label)):
@@ -4597,7 +4597,7 @@ class Scheduler(object):
 
         Args:
             label (str): The species label.
-            sp_flag (bool): Whether this is a single point calculation job.
+            sp_flag (bool): Whether this is a single point calculation job. Always so if the conformer SP stage applies.
         """
         if self.species_dict[label].is_ts:
             raise SchedulerError('The determine_most_stable_conformer() method does not deal with transition '
@@ -4611,6 +4611,7 @@ class Scheduler(object):
             logger.error(message)
             self.output[label]['errors'] += f'{message} '
             return
+        sp_flag = sp_flag or self.sp_stage_applies(label)
         if 'conf_opt' in self.job_dict[label].keys() and all(e is None for e in self.species_dict[label].conformer_energies):
             logger.error(f'No conformer converged for species {label}! Trying to troubleshoot conformer jobs...')
             for i, job in self.job_dict[label]['conf_opt'].items():
@@ -6612,6 +6613,7 @@ class Scheduler(object):
                                          and job_type in ['conf_opt', 'opt', 'fine', 'freq', 'rotors', 'bde'])
                                      or job_type == 'bde' and self.species_dict[label].bdes is None
                                      or job_type == 'conf_opt'
+                                     or job_type == 'conf_sp' and not self.sp_stage_applies(label)
                                      or job_type == 'irc'
                                      or job_type == 'tsg'):
                         logger.debug(f'Species {label} did not converge.')
@@ -6626,8 +6628,8 @@ class Scheduler(object):
             conf_time = extremum_list([job.run_time for job in self.job_dict[label]['conf_opt'].values()],
                                       return_min=False) \
                 if 'conf_opt' in self.job_dict[label].keys() else zero_delta
-            conf_time = conf_time + extremum_list([job.run_time for job in self.job_dict[label]['conf_sp'].values()],
-                                      return_min=False) \
+            conf_time = (conf_time or zero_delta) + (extremum_list(
+                [job.run_time for job in self.job_dict[label]['conf_sp'].values()], return_min=False) or zero_delta) \
                 if 'conf_sp' in self.job_dict[label].keys() else zero_delta
             tsg_time = extremum_list([job.run_time for job in self.job_dict[label]['tsg'].values()], return_min=False) \
                 if 'tsg' in self.job_dict[label].keys() else zero_delta

@@ -1052,6 +1052,17 @@ H       4.27889520   -0.81548721   -0.22940984"""
                 self.assertIsNone(sched.species_dict[label].initial_xyz)
                 self.assertFalse(sched.output[label]['job_types']['conf_opt'])
 
+    def test_selection_by_single_point_energies_ends_the_conformer_sp_stage(self):
+        """A selection by conf_sp energies marks the conf_sp jobs as done, whether or not the caller says so."""
+        label = 'methylamine'
+        sched = self._scheduler_with_running_conformers(
+            energies=[-5.0, 0.0], running=list(), job_dict=dict(), kinds='sp')
+        sched.job_types = dict(self.job_types1, conf_sp=True)
+        sched.conformer_sp_level = Level(repr=default_levels_of_theory['sp'])
+        sched.determine_most_stable_conformer(label)
+        self.assertIsNotNone(sched.species_dict[label].initial_xyz)
+        self.assertTrue(sched.output[label]['job_types']['conf_sp'])
+
     def test_restart_before_any_conformer_finished_does_not_resubmit(self):
         """
         A restart before any conformer finished (all energies None) does not resubmit the running conformers.
@@ -15357,15 +15368,16 @@ class TestConformerEnergyRecord(queue_probe._ProbeTestCase):
         self.assertEqual(len(self.species.conformers), 2)
         self.assertEqual(self.selections(), [1])
 
-    def test_conf_sp_restored_from_an_old_restart_file_is_not_selected_by(self):
+    def killed_while_conf_sp_0_runs(self, kinds):
         """
-        An older ARC is killed while conf_sp_0 runs and after conf_sp_1 ended. ARC has no record that conformer 0
-        was optimized. The restored job runs on, its energy, which is the lowest, is dropped with one log line, and
-        conformer 0 is optimized. The one selection is by the energies of the new single points.
-        """
-        kinds = ('conf_opt', 'conf_sp', 'opt')
-        self.new_run(plan={'conf_opt_0': [('high', 1), ('high', 1)], 'conf_sp_0': [('good', 5), ('high', 1)]})
+        Kill a first run while conf_sp_0 runs and after conf_sp_1 ended, and read the restart file it left.
 
+        Args:
+            kinds (tuple): The job types of the run.
+
+        Returns:
+            dict: The restart dictionary.
+        """
         def save_and_kill():
             """Save the restart file and kill ARC once conf_sp_0 is the only job left."""
             if self.started()[2:] and self.scheduler.running_jobs['N2H4'] == ['conf_sp_0']:
@@ -15375,9 +15387,32 @@ class TestConformerEnergyRecord(queue_probe._ProbeTestCase):
         self.on_pass = save_and_kill
         self.run_scheduler(ARCSpecies(label='N2H4', smiles='NN'), kinds, expect=queue_probe._Killed)
         self.on_pass = None
-        before = ['conf_opt_0', 'conf_opt_1', 'conf_sp_0', 'conf_sp_1']
-        self.assertEqual(self.started(), before)
-        restart_dict = read_yaml_file(os.path.join(self.project_directory, 'restart.yml'))
+        self.assertEqual(self.started(), ['conf_opt_0', 'conf_opt_1', 'conf_sp_0', 'conf_sp_1'])
+        return read_yaml_file(os.path.join(self.project_directory, 'restart.yml'))
+
+    def test_restart_during_the_conf_sp_jobs_keeps_the_finished_conformers(self):
+        """
+        The run is killed while conf_sp_0 runs and after conf_sp_1 ended. The restart waits for the restored job,
+        runs no conformer job again, and selects once by the two single point energies.
+        """
+        kinds = ('conf_opt', 'conf_sp', 'opt')
+        self.new_run(plan={'conf_opt_0': [('high', 1)], 'conf_sp_0': [('high', 5)]})
+        restart_dict = self.killed_while_conf_sp_0_runs(kinds)
+        self.run_scheduler(ARCSpecies(species_dict=restart_dict['species'][0]), kinds, restart_dict=restart_dict)
+        self.assertEqual(self.started()[4:], ['opt'])
+        self.assertEqual(self.selections(), [1])
+        self.assertIs(self.output['convergence'], True)
+
+    def test_conf_sp_restored_from_an_old_restart_file_is_not_selected_by(self):
+        """
+        An older ARC is killed while conf_sp_0 runs and after conf_sp_1 ended. ARC has no record that conformer 0
+        was optimized. The restored job runs on, its energy, which is the lowest, is dropped with one log line, and
+        conformer 0 is optimized. The one selection is by the energies of the new single points.
+        """
+        kinds = ('conf_opt', 'conf_sp', 'opt')
+        self.new_run(plan={'conf_opt_0': [('high', 1), ('high', 1)], 'conf_sp_0': [('good', 5), ('high', 1)]})
+        restart_dict = self.killed_while_conf_sp_0_runs(kinds)
+        before = self.started()
         restart_dict['species'][0].pop('conformer_records', None)
 
         self.run_scheduler(ARCSpecies(species_dict=restart_dict['species'][0]), kinds, restart_dict=restart_dict)

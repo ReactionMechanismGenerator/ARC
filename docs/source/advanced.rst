@@ -20,6 +20,9 @@ The ``xyz`` field of an ``ARCSpecies`` can be:
 * a path to a supported ESS input or output file;
 * a path to ARC conformer files generated before or after optimization.
 
+The energies in a conformer file rank the conformers of a species only if ``conf_opt`` is off; otherwise ARC
+optimizes the conformers and ranks them by the computed energies.
+
 Example:
 
 .. code-block:: yaml
