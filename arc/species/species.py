@@ -1340,7 +1340,7 @@ class ARCSpecies(object):
                              ) -> bool:
         """
         Write the energy of a conformer together with its record. A conf_opt result also sets the geometry.
-        A result with a missing part (an energy, a level, or the geometry of a conf_opt) clears the energy.
+        A result with a missing part (a finite energy, a level, or the geometry of a conf_opt) clears the energy.
 
         Args:
             i (int): The conformer index.
@@ -1357,6 +1357,9 @@ class ARCSpecies(object):
             logger.error(f'Not writing the energy of conformer {i} of {self.label}: it has {len(self.conformers)} '
                          f'conformers, {len(self.conformer_energies)} energies and {len(self.conformer_records)} records.')
             return False
+        if energy is not None and not isfinite(energy):
+            logger.warning(f'Clearing the energy of conformer {i} of {self.label}, since it is {energy}.')
+            energy = None
         if energy is None or kind in ('opt', 'sp') and level is None or kind == 'opt' and xyz is None:
             kind = None
         self.conformer_energies[i] = energy if kind is not None else None

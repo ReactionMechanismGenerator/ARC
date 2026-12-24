@@ -4405,6 +4405,22 @@ class TestConformerEnergyRecord(unittest.TestCase):
                 self.assertEqual(len(logged.records), 1)
                 self.assertEqual(species.conformer_energies, [None, None])
 
+    def test_energy_that_is_not_finite_clears_the_entry(self):
+        """A nan or an infinite energy, of a user's file or of a job, is not stored, and one WARNING names its conformer."""
+        xyz = str_to_xyz('H 0.0 0.0 0.0\nH 0.0 0.0 0.7')
+        for energy in (math.nan, math.inf, -math.inf):
+            with self.subTest(energy=energy):
+                species = ARCSpecies(label='H2', smiles='[H][H]')
+                species.append_conformer(xyz, -1.0, 'user')
+                with self.assertLogs('arc', level=logging.WARNING) as logged:
+                    species.set_conformer_energy(0, 'opt', energy=energy, level='wb97xd/def2svp', xyz=xyz)
+                    species.append_conformer(xyz, energy, 'user')
+                self.assertEqual(species.conformer_energies, [None, None])
+                self.assertEqual([record['kind'] for record in species.conformer_records], [None, None])
+                self.assertEqual([record.levelno for record in logged.records], [logging.WARNING] * 2)
+                for i, record in enumerate(logged.records):
+                    self.assertIn(f'conformer {i} of H2', record.getMessage())
+
     def test_conformer_records_are_saved_and_loaded(self):
         """A saved species holds a copy of the records of its conformers, and loads them as they were."""
         xyz = str_to_xyz('H 0.0 0.0 0.0\nH 0.0 0.0 0.7')
