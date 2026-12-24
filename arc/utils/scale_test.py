@@ -10,6 +10,8 @@ import shutil
 import tempfile
 import unittest
 
+import yaml
+
 from arc.common import almost_equal_coords_lists
 from arc.level import Level
 from arc.utils.scale import (MAX_RENAMED_LEVEL_LENGTH,
@@ -95,9 +97,12 @@ class TestScale(unittest.TestCase):
         self.assertIn(" ['CO2']\n", lines)
         self.assertIn('Scale Factor for Fundamental Frequencies = 0.955\n', lines)
         self.assertIn('Scale Factor for Harmonic Frequencies    = 0.994\n', lines)
-        self.assertIn('You may copy-paste the computed harmonic frequency scaling factor(s) to ARC (under the `freq_dict` in ARC/data/freq_scale_factors.yml):\n', lines)
-        self.assertIn("  'cbs-qb3, software: gaussian': 0.963,  # [4]\n", lines)
-        self.assertIn("  'b2plypd3/def2tzvp, software: gaussian': 0.994,  # [4]\n", lines)
+        self.assertIn('You may copy-paste the computed harmonic frequency scaling factor(s) to ARC (under `freq_scale_factors` in ARC/data/freq_scale_factors.yml):\n', lines)
+        start = next(i for i, line in enumerate(lines) if line.startswith('You may copy-paste')) + 1
+        end = next(i for i, line in enumerate(lines) if line.startswith('Scaling factors calculation for'))
+        entries = yaml.safe_load('freq_scale_factors:\n' + ''.join(lines[start:end]))['freq_scale_factors']
+        self.assertEqual(entries, {'cbs-qb3, software: gaussian': {'factor': 0.963, 'source': 4},
+                                   'b2plypd3/def2tzvp, software: gaussian': {'factor': 0.994, 'source': 4}})
         self.assertIn('Scaling factors calculation for 2 levels of theory completed (elapsed time: 8.5).\n', lines)
 
     def test_get_species_list(self):

@@ -227,7 +227,7 @@ def summarize_results(lambda_zpes: list,
     with open(info_file_path, 'w') as f:
         f.write(HEADER)
         database_text = '\n\n\nYou may copy-paste the computed harmonic frequency scaling factor(s) to ARC ' \
-                        '(under the `freq_dict` in ARC/data/freq_scale_factors.yml):\n'
+                        '(under `freq_scale_factors` in ARC/data/freq_scale_factors.yml):\n'
         database_formats = list()
         harmonic_freq_scaling_factors = list()
         for lambda_zpe, level, zpe_dict, execution_time\
@@ -247,7 +247,9 @@ def summarize_results(lambda_zpes: list,
             logger.info(text)
             f.write(text)
             database_formats.append(
-                f"""  '{get_freq_scale_factor_key(level)}': {harmonic_freq_scaling_factor:.3f},  # [4]\n""")
+                f"  '{get_freq_scale_factor_key(level)}':\n"
+                f"    factor: {harmonic_freq_scaling_factor:.3f}\n"
+                f"    source: 4\n")
         logger.info(database_text)
         f.write(database_text)
         for database_format in database_formats:
