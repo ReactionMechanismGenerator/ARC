@@ -15111,8 +15111,17 @@ class TestConformerEnergyRecord(queue_probe._ProbeTestCase):
         self.pipe_runs.append(run)
         return 'submitted', '4242[]'
 
-    def complete_pipe(self, run):
-        """Submit a pipe run whose tasks end at once: conformer 0 with the higher energy, conformer 1 with the lower."""
+    def complete_pipe(self, run, results=('high', 'good')):
+        """
+        Submit a pipe run whose tasks end at once.
+
+        Args:
+            run (PipeRun): The pipe run.
+            results (tuple, optional): The output of each conformer. The task of a ``'crash'`` fails for good.
+
+        Returns:
+            tuple: The job status and the job ID.
+        """
         self.pipe_runs.append(run)
         for spec in run.tasks:
             now = time.time()
@@ -15121,9 +15130,10 @@ class TestConformerEnergyRecord(queue_probe._ProbeTestCase):
             update_task_state(run.pipe_root, spec.task_id, TaskState.RUNNING, started_at=now)
             folder = os.path.join(get_task_attempt_dir(run.pipe_root, spec.task_id, 0), 'calcs')
             os.makedirs(folder)
-            self.queue.write_log(SimpleNamespace(label=spec.owner_key, name=spec.task_family, folder=folder),
-                                 'good' if spec.ingestion_metadata['conformer_index'] else 'high')
-            update_task_state(run.pipe_root, spec.task_id, TaskState.COMPLETED, ended_at=time.time())
+            result = results[spec.ingestion_metadata['conformer_index']]
+            self.queue.write_log(SimpleNamespace(label=spec.owner_key, name=spec.task_family, folder=folder), result)
+            update_task_state(run.pipe_root, spec.task_id, ended_at=time.time(),
+                              new_status=TaskState.FAILED_TERMINAL if result == 'crash' else TaskState.COMPLETED)
         return 'submitted', '4242[]'
 
     def killed_in_a_conformer_pipe(self, kinds, keep_records=True):
@@ -15428,6 +15438,25 @@ class TestConformerEnergyRecord(queue_probe._ProbeTestCase):
                                                            'opt_level': self.opt_level.energy_key()}] * 2)
         self.assertEqual(self.selections(), [1])
         self.assertIs(self.output['convergence'], True)
+
+    def test_failed_conformer_job_clears_its_entry_in_both_paths(self):
+        """
+        Conformer 0 has the lowest energy until its optimization fails, or its single point after a good
+        optimization. As a single job and as a pipe task, its entry is cleared and conformer 1 is selected.
+        """
+        for failing, kinds in (('conf_opt', ('conf_opt', 'opt')), ('conf_opt', ('conf_opt', 'conf_sp', 'opt')),
+                               ('conf_sp', ('conf_opt', 'conf_sp', 'opt'))):
+            for piped in (False, True):
+                with self.subTest(failing=failing, kinds=kinds, piped=piped):
+                    self.new_run(plan={'conf_opt_1': [('high', 1)], f'{failing}_0': [('crash', 1)] * 20})
+                    self.run_scheduler(ARCSpecies(label='N2H4', smiles='NN'), kinds, submit_pipe=None if not piped else
+                                       lambda run: self.complete_pipe(run, results=(
+                                           'crash' if run.tasks[0].task_family == failing else 'good', 'high')))
+                    self.assertEqual(bool(self.pipe_runs), piped)
+                    self.assertIsNone(self.species.conformer_energies[0])
+                    self.assertIsNone(self.species.conformer_records[0]['kind'])
+                    self.assertEqual(self.selections(), [1])
+                    self.assertIs(self.output['convergence'], True)
 
 
 if __name__ == '__main__':

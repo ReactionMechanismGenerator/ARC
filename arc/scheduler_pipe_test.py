@@ -5,6 +5,7 @@
 This module contains unit tests for the pipe-mode methods of the arc.scheduler module
 """
 
+import logging
 import os
 import shutil
 import tempfile
@@ -14,6 +15,7 @@ from unittest.mock import MagicMock, patch
 
 from arc.imports import settings
 from arc.job.adapter import JobAdapter
+from arc.job.pipe.pipe_coordinator import PipeCoordinator
 from arc.job.pipe.pipe_state import (
     PipeRunState,
     TaskState,
@@ -77,13 +79,13 @@ def _make_scheduler(project_directory):
     )
 
 
-def _complete_task(pipe_root, task_id):
-    """Drive a task through the full lifecycle to COMPLETED."""
+def _complete_task(pipe_root, task_id, status=TaskState.COMPLETED):
+    """Drive a task through the full lifecycle to COMPLETED, or to another terminal status."""
     now = time.time()
     update_task_state(pipe_root, task_id, new_status=TaskState.CLAIMED,
                       claimed_by='w', claim_token='tok', claimed_at=now, lease_expires_at=now + 300)
     update_task_state(pipe_root, task_id, new_status=TaskState.RUNNING, started_at=now)
-    update_task_state(pipe_root, task_id, new_status=TaskState.COMPLETED, ended_at=now)
+    update_task_state(pipe_root, task_id, new_status=status, ended_at=now)
 
 
 def _patch_successful_submission(test_case):
@@ -509,6 +511,99 @@ class TestIngestPipeResults(unittest.TestCase):
         species = self.sched.species_dict['H2O']
         self.assertEqual(species.conformers[0], mock_xyz)
         self.assertIsNone(species.conformers[3])
+
+
+class TestConformerTaskTerminalStates(unittest.TestCase):
+    """A pipe conformer task that ends with no value clears its entry, whatever its terminal state is."""
+
+    def end_task(self, status=None, family='conf_opt', kind='ff', output='input.log', converged=True,
+                 parsed=OSError('not read'), level=None, run_job=OSError('not submitted'), end=None):
+        """
+        Store an energy of conformer 0, end its pipe task, and have the coordinator handle the run.
+
+        Args:
+            status (TaskState, optional): The terminal status of the task. ``None`` leaves it PENDING.
+            family (str, optional): The task family.
+            kind (str, optional): The kind of the energy that is stored before the task ends.
+            output (str, optional): The path of the output file.
+            converged (bool, optional): Whether the output converged.
+            parsed (Exception | float, optional): What the energy parser raises or returns.
+            level (dict, optional): The level of the task.
+            run_job (Exception | None, optional): What ``Scheduler.run_job()`` raises.
+            end (Callable, optional): Ends the run. The results are ingested without it.
+
+        Returns:
+            tuple: The energy that conformer 0 has at the end, and the number of post-ingestion steps.
+        """
+        tmpdir = tempfile.mkdtemp(prefix='pipe_terminal_test_')
+        self.addCleanup(shutil.rmtree, tmpdir, ignore_errors=True)
+        sched = _make_scheduler(tmpdir)
+        sched.job_types['conf_sp'], sched.conformer_sp_level = True, Level(repr=default_levels_of_theory['sp'])
+        species, coordinator = sched.species_dict['H2O'], sched.pipe_coordinator
+        if kind != 'ff':
+            species.set_conformer_energy(0, 'opt', energy=-5.0, level=sched.conformer_opt_level, xyz=species.get_xyz())
+        if kind != 'opt':
+            species.set_conformer_energy(0, kind, energy=-5.0, level=sched.conformer_sp_level)
+        pipe = coordinator.submit_pipe_run('run', [_make_task_spec('t_0', task_family=family, level=level)])
+        if status is not None:
+            _complete_task(pipe.pipe_root, 't_0', status)
+        with patch.object(sched, 'run_job', side_effect=[run_job]), \
+                patch.object(coordinator, '_post_ingest_pipe_run') as post_ingest, \
+                patch('arc.job.pipe.pipe_run.find_output_file', return_value=output), \
+                patch('arc.job.pipe.pipe_run.check_ess_convergence', return_value=converged), \
+                patch('arc.job.pipe.pipe_run.parser.parse_geometry', return_value=species.get_xyz()), \
+                patch('arc.job.pipe.pipe_run.parser.parse_e_elect', side_effect=[parsed]):
+            (end or PipeCoordinator.ingest_pipe_results)(coordinator, pipe)
+        return species.conformer_energies[0], post_ingest.call_count
+
+    def test_every_terminal_state(self):
+        """Each terminal state clears the entry, unless a single job owns the conformer or its value is the expected one."""
+        def lose_state(coordinator, pipe):
+            os.remove(os.path.join(pipe.pipe_root, 'tasks', 't_0', 'state.json'))
+            coordinator.ingest_pipe_results(pipe)
+
+        def give_up_submission(coordinator, pipe):
+            coordinator._submit_failures[pipe.pipe_root] = (9, 0.0)
+            coordinator._post_ingest_pipe_run.side_effect = \
+                lambda run: self.assertFalse(coordinator.sched.conformer_is_busy('H2O'))
+            coordinator.poll_pipes()
+
+        def lose_run(coordinator, pipe):
+            with patch.object(pipe, 'reconcile', side_effect=OSError('not read')), \
+                    self.assertLogs('arc', level=logging.ERROR) as logged:
+                for _ in range(3):
+                    coordinator.poll_pipes()
+            self.assertEqual(len([record for record in logged.records if record.levelno == logging.ERROR and
+                                  'H2O: its conformer run was lost; no conformer is selected' in record.getMessage()]), 1)
+
+        def restore_failed_run(coordinator, pipe):
+            pipe.status = PipeRunState.FAILED
+            coordinator.poll_pipes()
+
+        _patch_successful_submission(self)
+        sp_after_opt, known_sp = dict(family='conf_sp', kind='opt'), dict(family='conf_sp', kind='sp')
+        cases = {'2 no output, conf_opt': (dict(status=TaskState.COMPLETED, output=None), (None, 1)),
+                 '2 no output, conf_sp': (dict(status=TaskState.COMPLETED, output=None, **sp_after_opt), (None, 1)),
+                 '3 not converged, conf_opt': (dict(status=TaskState.COMPLETED, converged=False), (None, 1)),
+                 '3 not converged, conf_sp': (dict(status=TaskState.COMPLETED, converged=False, **sp_after_opt), (None, 1)),
+                 '4 not parsed, conf_opt': (dict(status=TaskState.COMPLETED), (None, 1)),
+                 '4 not parsed, conf_sp': (dict(status=TaskState.COMPLETED, **sp_after_opt), (None, 1)),
+                 '4 the writer raises': (dict(status=TaskState.COMPLETED, parsed=-7.0, level={'basis': 'mock'}), (None, 1)),
+                 '6 taken by the Scheduler': (dict(status=TaskState.FAILED_ESS, run_job=None), (-5.0, 0)),
+                 '7 not owed': (dict(status=TaskState.FAILED_ESS, family='conf_sp'), (None, 1)),
+                 '7 not owed, known': (dict(status=TaskState.FAILED_ESS, **known_sp), (-5.0, 1)),
+                 '8 not taken': (dict(status=TaskState.FAILED_ESS), (None, 1)),
+                 '9 failed for good': (dict(status=TaskState.FAILED_TERMINAL), (None, 1)),
+                 '10 cancelled': (dict(status=TaskState.CANCELLED), (-5.0, 1)),
+                 '11 state not read': (dict(end=lose_state), (None, 1)),
+                 '12 never submitted': (dict(end=give_up_submission), (None, 1)),
+                 '12 never submitted, handed': (dict(end=give_up_submission, run_job=None), (-5.0, 0)),
+                 '12 never submitted, known': (dict(end=give_up_submission, **known_sp), (-5.0, 1)),
+                 '13 run not read': (dict(end=lose_run), (None, 0)),
+                 '14 not terminal': (dict(end=restore_failed_run), (None, 1))}
+        for row, (kwargs, expected) in cases.items():
+            with self.subTest(row=row):
+                self.assertEqual(self.end_task(**kwargs), expected)
 
 
 class TestConfSpIngestion(unittest.TestCase):
