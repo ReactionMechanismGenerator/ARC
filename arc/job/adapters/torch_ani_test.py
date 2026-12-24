@@ -9,11 +9,13 @@ import os
 import shutil
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 from ase.data import atomic_masses, atomic_numbers
 
-from arc.common import almost_equal_coords, almost_equal_lists, read_yaml_file
+from arc.common import almost_equal_coords, almost_equal_lists, read_yaml_file, save_yaml_file
 from arc.job.adapters.torch_ani import TorchANIAdapter
 from arc.settings.settings import tani_default_options_dict
 from arc.species import ARCSpecies
@@ -201,8 +203,64 @@ class TestTorchANIAdapter(unittest.TestCase):
         self.job_7.execute()
         self.assertAlmostEqual(self.job_6.freqs[-1], 3756.57643, places=3)
         self.assertGreater(self.job_7.freqs[-1], 3800)
-        self.assertEqual(len(self.job_7.freqs), self.job_7.species[0].mol.get_num_atoms()*3-5)
-        self.assertEqual(len(self.job_6.freqs), self.job_6.species[0].mol.get_num_atoms()*3-5)
+        self.assertEqual(len(self.job_7.freqs), self.job_7.species[0].mol.get_num_atoms()*3-6)
+        self.assertEqual(len(self.job_6.freqs), self.job_6.species[0].mol.get_num_atoms()*3-6)
+
+    def run_stand_in(self, name, smiles, xyz, freqs, opt_xyz=None):
+        """
+        Run a frequency job whose program is replaced by one that writes the given frequencies.
+
+        Args:
+            name (str): The name of the job's folder.
+            smiles (str): The SMILES of the species.
+            xyz (str): The input geometry.
+            freqs (list): All ``3n`` frequencies, in the order that the script writes them.
+            opt_xyz (dict, optional): The optimized geometry. If given, the job is an ``optfreq`` job.
+
+        Returns:
+            TorchANIAdapter: The job after it ran.
+        """
+        job = TorchANIAdapter(execution_type='incore',
+                              job_type='optfreq' if opt_xyz else 'freq',
+                              project=name,
+                              project_directory=os.path.join(self.tmpdir, name),
+                              species=[ARCSpecies(label=name, smiles=smiles, xyz=xyz)],
+                              )
+        content = {'freqs': freqs, 'schema_version': TANI_SCHEMA_VERSION, 'xyz': opt_xyz or job.xyz}
+        if opt_xyz:
+            content.update({'opt_xyz': opt_xyz, 'sp': -1.0})
+
+        def run_script(*args):
+            save_yaml_file(path=job.local_path_to_output_file, content=content)
+            return SimpleNamespace(returncode=0, stdout='', stderr='')
+
+        with patch('arc.job.adapters.torch_ani.run_in_conda_env', new=run_script):
+            job.execute()
+        return job
+
+    def test_nonlinear_molecule_drops_six_zero_modes(self):
+        """A nonlinear molecule keeps 3n - 6 frequencies."""
+        nan = float('nan')
+        job = self.run_stand_in('water', 'O', 'O 0.0 0.0 0.0\nH 0.76 0.59 0.0\nH -0.76 0.59 0.0',
+                                [nan, nan, nan, 1.1, 2.3, 3.4, 1650.0, 3800.0, 3900.0])
+        self.assertEqual(job.freqs, [1650.0, 3800.0, 3900.0])
+
+    def test_linear_molecule_drops_five_zero_modes(self):
+        """A linear molecule keeps 3n - 5 frequencies, also if only the optimized geometry is linear."""
+        nan = float('nan')
+        linear, bent = 'O 0.0 0.0 -1.16\nC 0.0 0.0 0.0\nO 0.0 0.0 1.16', 'O 0.0 0.2 -1.16\nC 0.0 0.0 0.0\nO 0.0 0.2 1.16'
+        freqs = [nan, nan, 0.5, 1.1, 2.3, 660.0, 661.0, 1340.0, 2400.0]
+        job = self.run_stand_in('co2', 'O=C=O', linear, freqs)
+        self.assertEqual(job.freqs, freqs[5:])
+        job = self.run_stand_in('co2_optfreq', 'O=C=O', bent, freqs, opt_xyz=job.xyz)
+        self.assertEqual(job.freqs, freqs[5:])
+
+    def test_zero_modes_need_coordinates(self):
+        """The number of zero modes is not guessed if there is no geometry."""
+        job = self.run_stand_in('water_no_xyz', 'O', 'O 0.0 0.0 0.0\nH 0.76 0.59 0.0\nH -0.76 0.59 0.0', [0.0] * 9)
+        job.xyz = None
+        with self.assertRaisesRegex(ValueError, 'without coordinates'):
+            job.count_zero_modes(None)
 
     def test_check_settings(self):
         """Test the test_check_settings method"""

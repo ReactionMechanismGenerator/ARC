@@ -277,8 +277,14 @@ class TorchANIAdapter(JobAdapter):
                                                         output["opt_xyz"] if "opt_xyz" in output.keys() else None, \
                                                         output["freqs"] if "freqs" in output.keys() else None
         if self.freqs is not None:
-            dofs = 6 if is_xyz_linear(self.xyz["coords"] or self.opt_xyz["coords"]) else 5
-            self.freqs = self.freqs[dofs:]
+            self.freqs = self.freqs[self.count_zero_modes(self.opt_xyz):]
+
+    def count_zero_modes(self, opt_xyz: dict | None) -> int:
+        """Count the translations and rotations at the geometry of the frequencies, ``opt_xyz`` or else the input."""
+        linear = is_xyz_linear(opt_xyz or self.xyz)
+        if linear is None:
+            raise ValueError('Cannot count the zero modes without coordinates')
+        return 5 if linear else 6
 
     def execute_queue(self):
         """
