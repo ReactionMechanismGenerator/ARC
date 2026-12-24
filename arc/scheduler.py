@@ -2147,7 +2147,7 @@ class Scheduler(object):
                     return False
 
         RETRY_COUNT, RETRY_SLEEP_SECONDS = 5, 10
-        i = RETRY_COUNT
+        i = 0 if job.execution_type == 'incore' and job.job_adapter in ('xtb', 'torchani', 'openbabel') else RETRY_COUNT
         while i and not os.path.isfile(job.local_path_to_output_file):
             i -= 1
             time.sleep(RETRY_SLEEP_SECONDS)

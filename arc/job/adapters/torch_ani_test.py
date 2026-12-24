@@ -226,7 +226,8 @@ class TestTorchANIAdapter(unittest.TestCase):
                               project_directory=os.path.join(self.tmpdir, name),
                               species=[ARCSpecies(label=name, smiles=smiles, xyz=xyz)],
                               )
-        content = {'freqs': freqs, 'schema_version': TANI_SCHEMA_VERSION, 'xyz': opt_xyz or job.xyz}
+        content = {'freqs': freqs, 'modes': [[[0.1] * 3] * len(job.xyz['symbols'])] * len(freqs),
+                   'schema_version': TANI_SCHEMA_VERSION, 'xyz': opt_xyz or job.xyz}
         if opt_xyz:
             content.update({'opt_xyz': opt_xyz, 'sp': -1.0})
 

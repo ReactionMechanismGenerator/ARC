@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 
 from arc.common import ARC_PATH, get_logger, is_xyz_linear, save_yaml_file, read_yaml_file
 from arc.imports import settings
-from arc.job.adapter import JobAdapter
+from arc.job.adapter import JobAdapter, JobExecutionTypeEnum
 from arc.job.adapters.common import _initialize_adapter
 from arc.job.env_run import run_in_conda_env
 from arc.job.factory import register_job_adapter
@@ -261,12 +261,15 @@ class TorchANIAdapter(JobAdapter):
             TANI_PYTHON, TANI_SCRIPT_PATH,
             '--yml_path', self.local_path,
         )
+        self._incore_returncode = output.returncode
         if output.returncode:
             logger.warning(f'Torch ANI subprocess ran and did not '
                            f'give a successful return code for {self.job_name}.\n'
                            f'Got return code: {output.returncode}\n'
                            f'stdout: {output.stdout}\n'
                            f'stderr: {output.stderr}')
+        # Validate before the adapter reads and exposes the result to its caller.
+        self._check_incore_output()
         if os.path.isfile(os.path.join(self.local_path, "output.yml")):
             output = read_yaml_file(path=os.path.join(self.local_path, "output.yml"))
         else:
@@ -291,7 +294,8 @@ class TorchANIAdapter(JobAdapter):
         Execute a job to the server's queue.
         """
         logger.warning('Queue execution is not yet supported for TorchANI in ARC, executing incore instead.')
-        self.execute_incore()
+        self.execution_type = 'incore'
+        self._dispatch_execution(JobExecutionTypeEnum.incore)
 
 
 register_job_adapter('torchani', TorchANIAdapter)

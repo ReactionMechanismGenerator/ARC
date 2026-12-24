@@ -54,13 +54,14 @@ opt = Sella(
     logfile='${logfile}',
     trajectory='${trajectory}',
 )
-opt.run(${fmax}, ${steps})
+converged = opt.run(${fmax}, ${steps})
 
 coords = opt.atoms.positions
 energy = float(pd.read_csv('${logfile}').iloc[-1].values[0].split()[3])
 
 yaml_str = yaml.dump(data={'coords': coords.tolist(),
                            'sp': energy,
+                           'error': 'Optimization did not converge' if converged is not None and not converged else None,
                            })
 with open('output.yml', 'w') as f:
     f.write(yaml_str)
@@ -320,8 +321,9 @@ class xTBAdapter(JobAdapter):
         with open(self.sella_runner_path, 'w') as f:
             f.write(Template(input_template).render(**input_dict))
 
-        stdout, stderr = execute_command([f'cd {self.local_path}'] + incore_commands['sella'],
-                                         executable='/bin/bash')
+        stdout, stderr, self._incore_returncode = execute_command(
+            [f'cd {self.local_path}'] + incore_commands['sella'],
+            executable='/bin/bash', return_exit_status=True)
 
         # If Sella crashed, Python’s traceback is in stderr
         ignore_keywords = [
@@ -358,6 +360,8 @@ class xTBAdapter(JobAdapter):
                 f"output.yml missing at {self.local_path_to_output_file}\n\n"
                 "STDERR (tail):\n" + "\n".join(stderr[-40:])
             )
+        # Validate before the adapter reads and exposes the result to its caller.
+        self._check_incore_output()
         results = read_yaml_file(os.path.join(self.local_path_to_output_file))
         self.species[0].e_elect = results['sp']
         results['xyz'] = self.species[0].final_xyz = xyz_from_data(coords=results['coords'], numbers=z_list)
@@ -474,7 +478,9 @@ class xTBAdapter(JobAdapter):
             # Use Sella with xTB via ASE
             self.opt_ts()
         else:
-            stdout, stderr = execute_command([f'cd {self.local_path}'] + incore_commands[self.job_adapter], executable='/bin/bash')
+            stdout, stderr, self._incore_returncode = execute_command(
+                [f'cd {self.local_path}'] + incore_commands[self.job_adapter],
+                executable='/bin/bash', return_exit_status=True)
             logger.warning(stdout)
             print(stdout)
             logger.error(stderr)

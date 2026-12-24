@@ -1,0 +1,1872 @@
+#!/usr/bin/env python3
+# encoding: utf-8
+
+"""
+Caller controls and regressions for failures of incore jobs.
+
+The real Scheduler runs from its constructor through its main loop. Only program launches,
+time.sleep(), and the job-ledger location are replaced while it runs. Good-job controls run
+beside the failure cases.
+Failures below must be recorded without accepting partial results. Tests use default troubleshooting.
+
+The outputs are:
+
+- xTB: real logs from ``arc/testing``, whole or cut. The line of an optimization that ran out of cycles is the one that
+  xTB 6.3.3 prints; ``TestRealPrograms`` checks it.
+- TorchANI: the real ``arc/testing/tani_output.yml`` for an optimization. No real frequency output is known, so that one
+  has the keys, the key order and the block style that ``run_vibrational_analysis()`` of ``tani_script.py`` gives. The
+  script writes all ``3n`` values, and some of the first ones, which the adapter drops, are not finite.
+- Open Babel: a real output of ``ob_script.py`` for water, and the zero energy it gives for a molecule for which the
+  force field has no parameters, e.g., H2.
+"""
+
+import contextlib
+import io
+import logging
+import os
+import shutil
+import sys
+import tempfile
+import time
+import traceback
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import numpy as np
+from ase import Atoms
+from ase.calculators.emt import EMT
+from ase.optimize import BFGS
+from ase.optimize.sciopt import Converged, OptimizerConvergenceError, SciPyFminBFGS, SciPyFminCG
+
+from arc.common import ARC_TESTING_PATH, almost_equal_coords, read_yaml_file, save_yaml_file
+from arc.constants import E_h_kJmol
+from arc.exceptions import ConverterError
+from arc.level import Level
+from arc.output import write_output_yml
+from arc.parser import parser
+from arc.parser.parser import parse_geometry
+from arc.scheduler import Scheduler
+from arc.species.converter import str_to_xyz
+from arc.species.species import ARCSpecies
+
+
+REAL_SLEEP = time.sleep
+
+
+def read(*path):
+    """The text of a file in ``arc/testing``."""
+    with open(os.path.join(ARC_TESTING_PATH, *path)) as f:
+        return f.read()
+
+
+def through(text, mark, count=1, more=0):
+    """The start of a text, through the line that holds the ``count``-th ``mark`` and ``more`` lines after it."""
+    lines = text.splitlines(True)
+    index = [i for i, line in enumerate(lines) if mark in line][count - 1]
+    return ''.join(lines[:index + 1 + more])
+
+
+XTB_OPT = read('statmech', 'iC3H7_xtb', 'opt_a1596', 'output.out')  # iC3H7
+XTB_OPT_FAR = read('opt', 'xtb_opt_1.out')  # acrolein, from a start that is 4 kJ/mol above the minimum
+XTB_FREQ = read('statmech', 'iC3H7_xtb', 'freq_a1597', 'output.out')
+XTB_SP = read('sp', 'NCC_xTB.out')
+XTB_SCAN, XTB_SCAN_LOG = read('rotor_scans', 'xtb_1', 'output.out'), read('rotor_scans', 'xtb_1', 'xtbscan.log')
+XTB_CRASH = through(XTB_OPT, ' Reference  ')  # Where xTB 6.3.3 ends if it aborts at the start of the calculation.
+XTB_FAILED_TO_CONVERGE = '*** FAILED TO CONVERGE GEOMETRY OPTIMIZATION IN 200 ITERATIONS ***'
+XTB_LIMIT = XTB_OPT.replace('*** GEOMETRY OPTIMIZATION CONVERGED AFTER 1 ITERATIONS ***', XTB_FAILED_TO_CONVERGE)
+# A second conformer, lower than the first by 26 kJ/mol, from a start that is higher than the first by 26 kJ/mol.
+XTB_LOW = XTB_OPT.replace('-9.907945791540', '-9.917945791540').replace('-9.907945791528', '-9.897945791528') \
+    .replace('    1.2977    0.1650', '    1.2987    0.1650')
+
+ANI_OPT = read('tani_output.yml')  # 1,4-dioxane
+ANI_GEOMETRY = ANI_OPT[:ANI_OPT.index('sp:')]
+ANI_LOW = ANI_OPT.replace('0.7654381025760159', '0.7664381025760159').replace('-807559.', '-807585.')
+ANI_FREQS = ['.nan', '.nan', '.nan', 1.1, 2.3, 3.4, 1650.0, 3800.0, 3900.0]
+ANI_ERROR = 'error: file not found\n'
+
+
+def ani_freq(freqs):
+    """A TorchANI frequency output of water."""
+    return 'force_constants:\n' + '- 1.0\n' * 9 + 'freqs:\n' + ''.join(f'- {freq}\n' for freq in freqs) \
+        + 'hessian:\n' + '- - 0.1\n' + '  - 0.1\n' * 8 + ('- - 0.1\n' + '  - 0.1\n' * 8) * 8 \
+        + 'modes:\n' + ('- - - 0.1\n    - 0.1\n    - 0.1\n' + '  - - 0.1\n    - 0.1\n    - 0.1\n' * 2) * 9 \
+        + 'reduced_masses:\n' + '- 1.0\n' * 9 + 'schema_version: 2\nxyz:\n' \
+        + '  coords:\n  - - 0.0\n    - 0.0\n    - 0.0\n' \
+        + '  - - 0.76\n    - 0.59\n    - 0.0\n  - - -0.76\n    - 0.59\n    - 0.0\n' \
+        + '  isotopes:\n  - 16\n  - 1\n  - 1\n  symbols:\n  - O\n  - H\n  - H\n'
+
+
+def xtb_optfreq(xyz, freqs):
+    """The lines that ARC reads from the output of xTB 6.3.3 for ``--ohess``, in their real form and order."""
+    atoms = ''.join(f'{x:10.4f}{y:10.4f}{z:10.4f} {symbol}' + '   0' * 12 + '\n'
+                    for symbol, (x, y, z) in zip(xyz['symbols'], xyz['coords']))
+    return '     |                           x T B                           |\n' \
+        + '   *** GEOMETRY OPTIMIZATION CONVERGED AFTER 7 ITERATIONS ***\n\n final structure:\n================\n\n' \
+        + f'  xtb     12242610123D\nxtb: 6.3.3\n{len(xyz["symbols"]):3}  2  0     0  0            999 V2000\n{atoms}' \
+        + '  1  2  1  0  0  0  0\n  2  3  3  0  0  0  0\nM  END\n$$$$\n' \
+        + '         :: total energy              -5.504066218618 Eh    ::\n' \
+        + ''.join('eigval :     ' + ''.join(f'{freq:9.2f}' for freq in freqs[i:i + 6]) + '\n'
+                  for i in range(0, len(freqs), 6)) \
+        + '\n * finished run on written fixture\n'
+
+
+# The file that xTB 6.3.3 wrote beside its log for ``--hess --gfn2`` of WATER.
+XTB_WATER_SPECTRUM = '$vibrational spectrum\n' \
+    '#  mode     symmetry     wave number   IR intensity    selection rules\n' \
+    '#                         cm**(-1)        (amu)          IR     RAMAN\n' \
+    + ''.join(f'     {mode}                      {zero}         0.00000        -       - \n'
+              for mode, zero in enumerate(['-0.00'] * 3 + [' 0.00'] * 3, 1)) \
+    + '     7        a           1570.52         0.46217       YES     YES\n' \
+    '     8        a           3610.71         0.20507       YES     YES\n' \
+    '     9        a           3616.27         0.14280       YES     YES\n$end\n'
+
+OB_GEOMETRY = 'opt_xyz: |-\n  O         -0.00159        0.00358        0.00039\n' \
+              '  H          0.76312        0.59868        0.00749\n  H         -0.76154        0.59774        0.09212\n'
+OB_SP = 'sp: 2.59572201312893e-06\n'
+OB_OPT = OB_GEOMETRY + OB_SP
+WATER = str_to_xyz('O 0.0 0.0 0.0\nH 0.76 0.59 0.0\nH -0.76 0.59 0.0')
+
+GOOD = {'xtb': {'opt': XTB_OPT, 'conf_opt': XTB_OPT, 'conf_sp': XTB_SP, 'freq': XTB_FREQ, 'sp': XTB_SP, 'directed_scan': XTB_SP,
+                'scan': XTB_SCAN},
+        'torchani': {'opt': ANI_OPT, 'conf_opt': ANI_OPT, 'freq': ani_freq(ANI_FREQS),
+                     'sp': ANI_OPT[len(ANI_GEOMETRY):], 'directed_scan': ANI_OPT},
+        'openbabel': {'opt': OB_OPT, 'conf_opt': OB_OPT, 'sp': OB_SP, 'directed_scan': OB_OPT}}
+JOB_TYPES = ('conf_opt', 'conf_sp', 'opt', 'fine', 'freq', 'sp', 'rotors', 'orbitals', 'onedmin', 'irc', 'bde')
+METHODS = {'xtb': 'gfn2', 'torchani': 'ani2x', 'openbabel': 'mmff94s'}
+
+IC3H7 = ('C[CH]C', parse_geometry(os.path.join(ARC_TESTING_PATH, 'statmech', 'iC3H7_xtb', 'opt_a1596', 'output.out')))
+ACROLEIN = ('C=CC=O', parse_geometry(os.path.join(ARC_TESTING_PATH, 'opt', 'xtb_opt_1.out')))
+DIOXANE = ('C1COCCO1', parse_geometry(os.path.join(ARC_TESTING_PATH, 'tani_output.yml')))
+ETHYLAMINE = ('CCN', str_to_xyz("""C 1.08469107 -0.44181025 -0.01051992
+                                   C -0.09780501 0.55155421 0.10884527
+                                   N -1.38539257 -0.18395562 0.20574003
+                                   H 1.13583093 -1.11787610 0.87740954
+                                   H 0.99169395 -1.07434243 -0.92668202
+                                   H 2.05028863 0.11532499 -0.07441075
+                                   H 0.03405352 1.18664132 1.01771788
+                                   H -0.11690721 1.22700816 -0.78044927
+                                   H -2.17055451 0.49682278 0.23098873
+                                   H -1.52589881 -0.75936706 -0.64863947"""))
+ETHANOL = ('CCO', str_to_xyz('\n'.join(XTB_SCAN_LOG.splitlines()[2:11]).upper()))
+SPECIES = {'xtb': IC3H7, 'torchani': DIOXANE, 'openbabel': ('O', str_to_xyz(OB_GEOMETRY.split('|-\n')[1]))}
+
+XTB_ENDED_WELL = ["[]", "['normal termination of xtb']"]  # What ARC logs as WARNING and ERROR if xTB ends well.
+XTB_FAILURE = 'ERROR conda.cli.main_run:execute(142): `conda run bash input.sh` failed. (See above for error)'
+XTB_ENDED_BADLY = ["[]", f"['{XTB_FAILURE}']"]
+
+
+class _Killed(BaseException):
+    """ARC is killed: no ARC handler catches this."""
+
+
+class _RunLimit(BaseException):
+    """ARC started more programs, or made more passes of its main loop, than any run here needs."""
+
+
+class _ProbeTestCase(unittest.TestCase):
+    """A real Scheduler with one species, whose programs write the outputs that a test plans."""
+
+    MAX_STARTS, MAX_PASSES = 12, 20
+
+    def setUp(self):
+        self.root = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        self.project_directory = os.path.join(self.root, 'project')
+        self.outputs, self.exit_code, self.kill_in = dict(), 0, None
+        for patcher in (patch('arc.job.adapter.local_arc_path', self.root), patch('time.sleep', new=self.sleep)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def sleep(self, seconds):
+        """Do not wait, and count the passes of the main loop."""
+        if seconds < 1:
+            REAL_SLEEP(seconds)  # The standard library polls a child process.
+        elif sys._getframe(1).f_code.co_name == 'schedule_jobs':
+            self.passes += 1
+            if self.passes > self.MAX_PASSES:
+                raise _RunLimit('main loop')
+
+    def start_program(self, folder, file_name):
+        """
+        Stand in for one program: write the planned output, or the good one if none was planned.
+
+        Returns:
+            bool: Whether the program ended well.
+        """
+        name = os.path.basename(folder)
+        job_type = next(job_type for job_type in ('conf_opt', 'conf_sp', 'opt', 'freq', 'directed_scan', 'scan', 'sp')
+                        if name.startswith(job_type))
+        self.started.append(name)
+        if len(self.started) > self.MAX_STARTS:
+            raise _RunLimit('programs')
+        good = GOOD[self.software][job_type]
+        output = self.outputs.get(name, self.outputs.get((job_type, self.started_of(job_type)),
+                                                         self.outputs.get(job_type, good)))
+        if output is not None:
+            with open(os.path.join(folder, file_name), 'w') as f:
+                f.write(output)
+        if self.kill_in == job_type:
+            raise _Killed
+        return output == good
+
+    def started_of(self, job_type):
+        """The number of programs started for a job type."""
+        return len([name for name in self.started if name.startswith(job_type)])
+
+    def run_shell(self, command, executable=None, return_exit_status=False):
+        """Stand in for the shell that starts xTB."""
+        ended_well = self.start_program(folder=command[0][len('cd '):], file_name='output.out')
+        result = ([], ['normal termination of xtb' if ended_well or not self.exit_code else XTB_FAILURE])
+        return (*result, 0 if ended_well else self.exit_code) if return_exit_status else result
+
+    def run_script(self, python, script, flag, folder):
+        """Stand in for the process that runs the TorchANI or the Open Babel script."""
+        self.assertTrue(os.path.isfile(os.path.join(folder, 'input.yml')))
+        ended_well = self.start_program(folder=folder, file_name='output.yml')
+        return SimpleNamespace(returncode=0 if ended_well else self.exit_code, stdout='', stderr='')
+
+    def run_arc(self, software, kinds, species=None, expect=None, level=None, outputs=None, exit_code=0, real=False,
+                trsh_ess_jobs=True, extra_species=(), restart=None, conformer_sp_level=None, **species_args):
+        """
+        Construct a Scheduler, which runs the main loop to its end.
+
+        Args:
+            software (str): The program of every job.
+            kinds (tuple): The job types to run. With ``'conf_opt'`` the species has two conformers.
+            species (tuple, optional): The SMILES and the optimized geometry of the species.
+            expect (type, optional): The exception that ends the run.
+            level (Level, optional): The level of every job.
+            outputs (dict, optional): What a program writes, ``None`` for no file. Keys are job names (conformers), job
+                                      types, or a job type and the number of the start. Other programs end well.
+            exit_code (int, optional): The exit code of a program that does not write the good output.
+            real (bool, optional): Whether to start the real program.
+        """
+        self.software, self.outputs, self.exit_code = software, outputs or dict(), exit_code
+        self.started, self.passes = list(), 0
+        smiles, self.good_geometry = species or SPECIES[software]
+        xyz = [self.scaled(1.2 if species_args.get('is_ts') else 1.02),
+               self.scaled(0.8 if species_args.get('is_ts') else 0.98)] if 'conf_opt' in kinds else self.scaled(1.02)
+        self.level = level or Level(method=METHODS[software], software=software)
+        self.species = ARCSpecies(label='spc', smiles=smiles, xyz=xyz, **species_args)
+        if restart:
+            restored = [ARCSpecies(species_dict=entry) for entry in restart['species']]
+            self.species = next(spc for spc in restored if spc.label == 'spc')
+            extra_species = [spc for spc in restored if spc.label != 'spc']
+        self.scheduler = Scheduler.__new__(Scheduler)
+        with self.record(expect), contextlib.nullcontext() if real else self.stand_ins():
+            self.scheduler.__init__(project='probe', ess_settings={software: ['local']}, species_list=[self.species, *extra_species],
+                                    composite_method=None, conformer_opt_level=self.level, conformer_sp_level=conformer_sp_level, opt_level=self.level,
+                                    freq_level=self.level, sp_level=self.level, scan_level=self.level,
+                                    ts_guess_level=self.level, orbitals_level=self.level,
+                                    project_directory=self.project_directory, restart_dict=restart or dict(),
+                                    trsh_ess_jobs=trsh_ess_jobs,
+                                    job_types={job_type: job_type in kinds for job_type in JOB_TYPES},
+                                    dont_gen_confs=['spc'] if 'conf_opt' in kinds else None)
+        self.output = self.scheduler.output['spc']
+
+    @contextlib.contextmanager
+    def stand_ins(self):
+        """Replace the calls that start the programs."""
+        with patch('arc.job.adapters.xtb_adapter.execute_command', new=self.run_shell), \
+                patch('arc.job.adapters.torch_ani.run_in_conda_env', new=self.run_script), \
+                patch('arc.job.adapters.obabel.subprocess',
+                      new=SimpleNamespace(run=lambda command: self.run_script(*command))):
+            yield
+
+    @contextlib.contextmanager
+    def record(self, expect=None):
+        """Keep the log, and where the expected exception ends ARC. ``None`` if no exception is expected."""
+        self.stopped_by, self.stopped_in = None, None
+        with self.assertLogs('arc', level='INFO') as logged:
+            try:
+                yield
+            except (expect or ()) as e:
+                self.stopped_by = str(e)
+                self.stopped_in = [frame.name for frame in traceback.extract_tb(e.__traceback__)]
+        self.assertEqual(self.stopped_in is None, expect is None)
+        self.log_records = logged.records
+        self.log = [record.getMessage() for record in logged.records]
+        self.complaints = [record.getMessage() for record in logged.records if record.levelno >= logging.WARNING]
+
+    def scaled(self, factor):
+        """A geometry that is not the good one, so that each can be told apart."""
+        coords = tuple(tuple(factor * x for x in atom) for atom in self.good_geometry['coords'])
+        return dict(self.good_geometry, coords=coords)
+
+    def new_project(self):
+        """Start over with an empty project folder and job ledger."""
+        shutil.rmtree(self.root)
+        os.mkdir(self.root)
+
+    def report(self):
+        """The entry of the species, or of the TS if there is one, in the output.yml that ends an ARC run."""
+        with patch('arc.output.execute_command', new=lambda **kwargs: ([], [])):  # The point group program.
+            write_output_yml(project='probe', project_directory=self.project_directory, reactions=[],
+                             species_dict=self.scheduler.species_dict, output_dict=self.scheduler.output,
+                             opt_level=self.level, freq_level=self.level, sp_level=self.level)
+        document = read_yaml_file(os.path.join(self.project_directory, 'output', 'output.yml'))
+        return (document['species'] + document['transition_states'])[-1]
+
+    def assert_goes_on(self, complaints=()):
+        """
+        ARC reports the species as converged, with nothing in its entry.
+
+        Args:
+            complaints (tuple, optional): A part of each WARNING and ERROR message in the log, in order.
+        """
+        self.assertIs(self.output['convergence'], True)
+        self.assertEqual((self.output['warnings'], self.output['errors']), ('', ''))
+        self.assertTrue(any('All jobs for species spc successfully converged.' in message for message in self.log))
+        self.assertIs(self.report()['converged'], True)
+        self.assertEqual(len(self.complaints), len(complaints), self.complaints)
+        for message, part in zip(self.complaints, complaints):
+            self.assertIn(part, message)
+
+    def assert_failed(self, error):
+        """ARC reports the species as not converged: an ERROR line, an error in its entry, and output.yml."""
+        self.assertIsNone(self.output['convergence'])
+        self.assertIn(error, self.output['errors'])
+        self.assertTrue(any('Species spc did not converge. Job type status is' in line for line in self.complaints))
+        self.assertIs(self.report()['converged'], False)
+
+    def assert_bad(self):
+        """A failed result has an errored job and a species error, even if a different conformer succeeds."""
+        jobs = [job for group in self.scheduler.job_dict['spc'].values() for job in group.values()]
+        self.assertTrue(any(job.job_status[1]['status'] == 'errored' for job in jobs))
+        self.assertTrue(self.output['errors'])
+        self.assertEqual(self.scheduler.running_jobs, {})
+
+    def assert_stops(self, software, kinds, output, exception, where, **kwargs):
+        """ARC ends with an exception that is raised in, or right below, a function."""
+        self.new_project()
+        job_type = 'conf_opt_1' if 'conf_opt' in kinds else kinds[0]
+        self.run_arc(software, kinds, outputs={job_type: output}, expect=exception, **kwargs)
+        self.assertIn(where, self.stopped_in[-3:])
+
+    def assert_geometry(self, xyz, expected):
+        """Two geometries are the same."""
+        self.assertTrue(almost_equal_coords(xyz, expected))
+
+
+class TestControls(_ProbeTestCase):
+    """A program that ends well is read, in the same setup."""
+
+    def test_single_jobs(self):
+        """The result is the one in the output, and the species converges."""
+        for software, complaints in (('xtb', XTB_ENDED_WELL), ('torchani', ()), ('openbabel', ())):
+            with self.subTest(software=software, kind='opt'):
+                self.new_project()
+                self.run_arc(software, ('opt',))
+                self.assert_goes_on(complaints)
+                self.assert_geometry(self.species.final_xyz, self.good_geometry)
+                self.assertFalse(almost_equal_coords(self.species.initial_xyz, self.good_geometry))
+                self.assertAlmostEqual(self.species.e_elect, {'xtb': -9.907945791540 * E_h_kJmol,
+                                                              'torchani': -807559.3016080834,
+                                                              'openbabel': 2.59572201312893e-06}[software], 5)
+        for software, species, count in (('xtb', IC3H7, 24), ('torchani', ('O', WATER), 9)):
+            with self.subTest(software=software, kind='freq'):
+                self.new_project()
+                self.run_arc(software, ('freq',), species=species)
+                self.assert_goes_on(XTB_ENDED_WELL if software == 'xtb' else ())
+                self.assertEqual(len(self.species.freqs), count)
+        for software, species, energy in (('xtb', ETHYLAMINE, -10.752192838993 * E_h_kJmol),
+                                          ('torchani', DIOXANE, -807559.3016080834),
+                                          ('openbabel', ('O', WATER), 2.59572201312893e-06)):
+            with self.subTest(software=software, kind='sp'):
+                self.new_project()
+                self.run_arc(software, ('sp',), species=species)
+                self.assert_goes_on(XTB_ENDED_WELL if software == 'xtb' else ())
+                self.assertAlmostEqual(self.species.e_elect, energy, 5)
+
+    def test_the_lower_of_two_conformers_is_used(self):
+        """Both conformers end well, and the lower one, number 1, is optimized further."""
+        for software, low in (('xtb', XTB_LOW), ('torchani', ANI_LOW)):
+            with self.subTest(software=software):
+                self.new_project()
+                self.run_arc(software, ('conf_opt', 'opt'), outputs={'conf_opt_1': low}, exit_code=0)
+                self.assert_goes_on(XTB_ENDED_WELL * 3 if software == 'xtb' else ())
+                self.assertEqual(self.species.most_stable_conformer, 1)
+                self.assertEqual(self.started, ['conf_opt_0', 'conf_opt_1', 'opt_a3'])
+
+
+class TestFailureCaller(_ProbeTestCase):
+    """Default failures terminate and retain their errors across explicit reruns and restart."""
+
+    def run_failure(self, software, kind, repeat=None):
+        """Fail beside a healthy species, optionally fail again with or without an intervening restart."""
+        species = ('O', WATER) if kind == 'freq' and software == 'torchani' else SPECIES[software]
+        output = XTB_CRASH if software == 'xtb' else ANI_ERROR
+        healthy = ARCSpecies(label='healthy', smiles=species[0], xyz=species[1])
+        start_program = self.start_program
+
+        def start(folder, file_name):
+            saved = self.outputs
+            if 'healthy' in folder.split(os.sep):
+                self.outputs = {}
+            try:
+                return start_program(folder, file_name)
+            finally:
+                self.outputs = saved
+
+        with patch.object(self, 'start_program', new=start):
+            self.run_arc(software, (kind,), species=species, outputs={kind: output}, extra_species=[healthy])
+            self.assertEqual(len(self.started), 2)
+            self.assertIsNone(self.output['convergence'])
+            self.assertIs(self.scheduler.output['healthy']['convergence'], True)
+            if repeat:
+                self.kill_in = kind if repeat == 'restart' else None
+                with self.record(_Killed if self.kill_in else None), self.stand_ins():
+                    self.scheduler.run_job(label='spc', xyz=self.species.get_xyz(), level_of_theory=self.level,
+                                           job_type=kind, job_adapter=software)
+                    self.scheduler.schedule_jobs()
+                self.assertEqual(len(self.started), 3)
+                if repeat == 'restart':
+                    restart = read_yaml_file(self.scheduler.restart_path)
+                    self.assertIn('spc', restart['output'])
+                    self.assertIsNone(restart['output']['spc']['convergence'])
+                    self.kill_in = None
+                    self.run_arc(software, (kind,), species=species, outputs={kind: output}, restart=restart)
+                    self.assertEqual(len(self.started), 1)
+                    self.assertIs(self.scheduler.output['healthy']['convergence'], True)
+        self.assertIsNone(self.output['convergence'])
+        self.assertEqual(self.scheduler.running_jobs, {})
+
+    def test_default_frequency_failure_records_an_error(self):
+        """The existing failure route is bounded and records the failed species, including after restart."""
+        for software in ('xtb', 'torchani'):
+            for repeat in (None, 'rerun', 'restart'):
+                with self.subTest(software=software, repeat=repeat):
+                    self.new_project()
+                    self.run_failure(software, 'freq', repeat=repeat)
+                    self.assertIn('Could not troubleshoot freq for spc!', self.output['errors'])
+
+    def test_opt_and_sp_repeated_failure(self):
+        for software in ('xtb', 'torchani', 'openbabel'):
+            for kind in ('opt', 'sp'):
+                for repeat in (None, 'rerun', 'restart'):
+                    with self.subTest(software=software, kind=kind, repeat=repeat):
+                        self.new_project()
+                        self.run_failure(software, kind, repeat=repeat)
+                        self.assert_bad()
+
+
+class TestTorchANI(_ProbeTestCase):
+    """Failed torchani results are rejected before downstream parsing."""
+
+    def test_no_output_stops_arc(self):
+        """Missing or empty output fails this job without stopping ARC."""
+        for kinds in (('opt',), ('conf_opt', 'opt'), ('sp',), ('freq',)):
+            with self.subTest(kinds=kinds):
+                self.new_project()
+                key = 'conf_opt_1' if kinds[0] == 'conf_opt' else kinds[0]
+                self.run_arc('torchani', kinds, outputs={key: None})
+                self.assert_bad()
+
+    def test_an_empty_output_stops_arc(self):
+        """Missing or empty output fails this job without stopping ARC."""
+        for kinds in (('opt',), ('conf_opt', 'opt'), ('sp',), ('freq',)):
+            with self.subTest(kinds=kinds):
+                self.new_project()
+                key = 'conf_opt_1' if kinds[0] == 'conf_opt' else kinds[0]
+                self.run_arc('torchani', kinds, outputs={key: ''})
+                self.assert_bad()
+
+    def test_an_optimization_with_an_error_or_no_result_stops_arc(self):
+        """Explicit errors and missing optimized geometry fail this job."""
+        for output in (ANI_ERROR, 'opt_xyz: null\n'):
+            self.new_project()
+            self.run_arc('torchani', ('opt',), outputs={'opt': output})
+            self.assert_bad()
+
+    def test_a_cut_geometry_stops_arc(self):
+        """A geometry cut in coordinates or symbols fails this job."""
+        for lines in (20, 80):
+            for kinds in (('opt',), ('conf_opt', 'opt')):
+                self.new_project()
+                self.run_arc('torchani', kinds, outputs={kinds[0]: ''.join(ANI_OPT.splitlines(True)[:lines])})
+                self.assert_bad()
+
+    def test_a_ts_whose_optimization_failed_keeps_its_guess(self):
+        """A failed TS optimization must not certify its starting guess."""
+        self.run_arc('torchani', ('opt',), outputs={'opt': ANI_ERROR}, species=('', WATER), is_ts=True, multiplicity=1, charge=0)
+        self.assert_bad()
+
+    def test_an_optimization_that_ran_out_of_steps(self):
+        """The script reports step exhaustion, and the adapter rejects it even with exit code zero."""
+        self.run_arc('torchani', ('opt',), outputs={'opt': ANI_OPT + 'error: Optimization did not converge\n'}, exit_code=0)
+        self.assert_bad()
+
+    def test_an_optimization_killed_before_its_energy(self):
+        """Invalid output must produce a failed job and a species error."""
+        self.run_arc('torchani', ('opt',), outputs={'opt': ANI_GEOMETRY})
+        self.assert_bad()
+
+    def test_an_output_cut_in_the_energy(self):
+        """A truncated energy must not be read as a complete energy."""
+        for kind, output in (('opt', ANI_GEOMETRY + 'sp: -8075'), ('sp', 'sp: -8075')):
+            self.new_project()
+            self.run_arc('torchani', (kind,), outputs={kind: output})
+            self.assert_bad()
+
+    def test_a_single_point_with_an_error(self):
+        """Invalid output must produce a failed job and a species error."""
+        self.run_arc('torchani', ('sp',), outputs={'sp': ANI_ERROR})
+        self.assert_bad()
+
+    def test_a_lost_conformer(self):
+        """A failed lower conformer is recorded and excluded from selection."""
+        for output in (ANI_ERROR, ANI_LOW[:ANI_LOW.index('sp:')]):
+            self.new_project()
+            self.run_arc('torchani', ('conf_opt', 'opt'), outputs={'conf_opt_1': output})
+            self.assert_bad()
+            self.assertEqual(self.species.most_stable_conformer, 0)
+            self.assertIsNone(self.species.conformer_energies[1])
+
+    def test_a_frequency_job_with_an_error_fails(self):
+        """the species is reported as not converged."""
+        self.run_arc('torchani', ('freq',), species=('O', WATER), outputs={'freq': ANI_ERROR})
+        self.assert_failed('Could not troubleshoot freq for spc!')
+    def test_a_frequency_output_that_is_cut(self):
+        """Truncated or unsuccessfully written frequencies are rejected."""
+        for mark in ('- 1650.0', '- 3900.0', 'hessian:', 'modes:', 'reduced_masses:', 'schema_version:', 'xyz:', '- 0.59',
+                     'symbols:', '- O'):
+            with self.subTest(mark=mark):
+                self.new_project()
+                self.run_arc('torchani', ('freq',), species=('O', WATER),
+                             outputs={'freq': through(ani_freq(ANI_FREQS), mark)})
+                self.assert_bad()
+
+    def test_a_frequency_output_without_a_key_that_arc_reads(self):
+        """The modes, their convention and their geometry are read later, so a file without one of them is refused."""
+        whole = ani_freq(ANI_FREQS)
+        for key, end in (('modes:', 'reduced_masses:'), ('schema_version:', 'xyz:'), ('xyz:', None)):
+            with self.subTest(key=key):
+                self.new_project()
+                output = whole[:whole.index(key)] + (whole[whole.index(end):] if end else '')
+                self.run_arc('torchani', ('freq',), species=('O', WATER), outputs={'freq': output})
+                self.assert_bad()
+                self.assertTrue(any('Incomplete frequency output' in line for line in self.complaints))
+
+    def test_a_non_finite_kept_frequency_is_an_error(self):
+        """A kept frequency that is not finite fails with an explicit diagnostic; no value is guessed."""
+        self.run_arc('torchani', ('freq',), outputs={'freq': ani_freq(ANI_FREQS[:6] + ['.nan'] + ANI_FREQS[7:])},
+                     species=('O', WATER), exit_code=0)
+        self.assert_bad()
+
+        self.assertTrue(any('nan' in line for line in self.log))
+
+    def test_non_finite_dropped_frequencies_are_accepted(self):
+        """The adapter drops the first frequencies, so a value there that is not finite is not a failure."""
+        for freqs in (ANI_FREQS, ['.nan'] * 6 + ANI_FREQS[6:]):
+            with self.subTest(freqs=freqs):
+                self.new_project()
+                self.run_arc('torchani', ('freq',), species=('O', WATER), outputs={'freq': ani_freq(freqs)}, exit_code=0)
+                self.assert_goes_on()
+                job = next(iter(self.scheduler.job_dict['spc']['freq'].values()))
+                self.assertEqual(job.job_status[1]['status'], 'done')
+                self.assertEqual(job.freqs, ANI_FREQS[6:])
+
+    def test_non_finite_kept_frequencies_are_counted(self):
+        """The error line gives the number of kept frequencies that are not finite."""
+        for freqs, count in ((ANI_FREQS[:6] + ['.nan'] + ANI_FREQS[7:], 1), (ANI_FREQS[:7] + ['.nan', '.inf'], 2)):
+            with self.subTest(count=count):
+                self.new_project()
+                self.run_arc('torchani', ('freq',), species=('O', WATER), outputs={'freq': ani_freq(freqs)}, exit_code=0)
+                self.assert_bad()
+                error = f'{count} of 3 kept frequencies are not finite (nan or inf)'
+                self.assertTrue(any(record.levelno == logging.ERROR and record.getMessage().endswith(f'failed: {error}')
+                                    for record in self.log_records))
+
+    def test_an_optfreq_job_checks_the_kept_frequencies(self):
+        """An optfreq output, which also has a geometry and an energy, gets the same check."""
+        for freqs, status, error in ((ANI_FREQS, 'done', ''),
+                                     (ANI_FREQS[:6] + ['.nan'] + ANI_FREQS[7:], 'errored',
+                                      '1 of 3 kept frequencies are not finite (nan or inf)')):
+            with self.subTest(status=status):
+                self.new_project()
+                self.run_arc('torchani', ('freq',), species=('O', WATER), exit_code=0)
+                output = ani_freq(freqs)
+                self.outputs = {'opt': output + 'opt_xyz:' + output.split('xyz:')[1] + 'sp: -200000.0\n'}
+                with self.record(), self.stand_ins():
+                    self.scheduler.run_job(label='spc', xyz=self.species.get_xyz(), level_of_theory=self.level,
+                                           job_type='optfreq', job_adapter='torchani')
+                job = next(iter(self.scheduler.job_dict['spc']['optfreq'].values()))
+                self.assertEqual((job.job_status[1]['status'], job.job_status[1]['error']), (status, error))
+                self.assertEqual(job.freqs, ANI_FREQS[6:] if status == 'done' else None)
+
+
+class TestOpenBabel(_ProbeTestCase):
+    """Failed openbabel results are rejected before downstream parsing."""
+
+    def test_no_output_stops_arc(self):
+        """Missing or empty output fails this job without stopping ARC."""
+        for kinds in (('opt',), ('conf_opt', 'opt'), ('sp',)):
+            with self.subTest(kinds=kinds):
+                self.new_project()
+                key = 'conf_opt_1' if kinds[0] == 'conf_opt' else kinds[0]
+                self.run_arc('openbabel', kinds, outputs={key: None})
+                self.assert_bad()
+
+    def test_an_empty_output_stops_arc(self):
+        """Missing or empty output fails this job without stopping ARC."""
+        for kinds in (('opt',), ('conf_opt', 'opt'), ('sp',)):
+            with self.subTest(kinds=kinds):
+                self.new_project()
+                key = 'conf_opt_1' if kinds[0] == 'conf_opt' else kinds[0]
+                self.run_arc('openbabel', kinds, outputs={key: ''})
+                self.assert_bad()
+
+    def test_a_cut_geometry_stops_arc(self):
+        """Invalid output must produce a failed job and a species error."""
+        self.run_arc('openbabel', ('opt',), outputs={'opt': through(OB_OPT, '  H')})
+        self.assert_bad()
+
+    def test_a_frequency_job_stops_arc(self):
+        """Open Babel gives no frequencies, and the message says so."""
+        self.assert_stops('openbabel', ('freq',), None, NotImplementedError, 'execute_incore')
+        self.assertEqual(self.started, [])
+    def test_an_optimization_killed_before_its_energy(self):
+        """Invalid output must produce a failed job and a species error."""
+        self.run_arc('openbabel', ('opt',), outputs={'opt': OB_GEOMETRY})
+        self.assert_bad()
+
+    def test_an_output_cut_in_the_energy(self):
+        """Truncated energies fail instead of silently changing magnitude."""
+        for kind, output in (('opt', OB_GEOMETRY + 'sp: 2.5957'), ('sp', 'sp: 2.5957')):
+            self.new_project()
+            self.run_arc('openbabel', (kind,), outputs={kind: output})
+            self.assert_bad()
+
+    def test_a_lost_or_a_false_lowest_conformer(self):
+        """A lost or truncated conformer has an error and cannot be selected."""
+        low = OB_GEOMETRY.replace('0.76312', '0.76412')
+        for output in (low, low + 'sp: 3'):
+            self.new_project()
+            self.run_arc('openbabel', ('conf_opt', 'opt'), outputs={'conf_opt_1': output})
+            self.assert_bad()
+            self.assertEqual(self.species.most_stable_conformer, 0)
+
+
+class TestXTB(_ProbeTestCase):
+    """Failed xtb results are rejected before downstream parsing."""
+
+    def test_no_output_stops_arc(self):
+        """Missing or empty output fails this job without stopping ARC."""
+        for kinds in (('opt',), ('conf_opt', 'opt'), ('sp',), ('freq',)):
+            with self.subTest(kinds=kinds):
+                self.new_project()
+                key = 'conf_opt_1' if kinds[0] == 'conf_opt' else kinds[0]
+                self.run_arc('xtb', kinds, outputs={key: None})
+                self.assert_bad()
+
+    def test_an_empty_output_stops_arc(self):
+        """Missing or empty output fails this job without stopping ARC."""
+        for kinds in (('opt',), ('conf_opt', 'opt'), ('sp',), ('freq',)):
+            with self.subTest(kinds=kinds):
+                self.new_project()
+                key = 'conf_opt_1' if kinds[0] == 'conf_opt' else kinds[0]
+                self.run_arc('xtb', kinds, outputs={key: ''})
+                self.assert_bad()
+
+    def test_an_optimization_without_a_whole_geometry_stops_arc(self):
+        """An incomplete xTB geometry fails the job without crashing ARC."""
+        for output in ('', XTB_CRASH, through(XTB_OPT, '* total energy'), through(XTB_OPT, 'V2000', more=5)):
+            self.new_project()
+            self.run_arc('xtb', ('opt',), outputs={'opt': output})
+            self.assert_bad()
+
+    def test_an_optimization_that_did_not_converge(self):
+        """Invalid output must produce a failed job and a species error."""
+        self.run_arc('xtb', ('opt',), outputs={'opt': XTB_LIMIT}, exit_code=0)
+        self.assert_bad()
+
+    def test_the_jobs_after_an_optimization_that_did_not_converge(self):
+        """A failed optimization must not launch frequency or single-point work."""
+        self.run_arc('xtb', ('opt', 'freq', 'sp'), outputs={'opt': XTB_LIMIT}, exit_code=0)
+        self.assert_bad()
+
+        self.assertEqual(self.started, ['opt_a1'])
+
+    def test_an_optimization_killed_after_its_geometry(self):
+        """Invalid output must produce a failed job and a species error."""
+        self.run_arc('xtb', ('opt',), outputs={'opt': through(XTB_OPT_FAR, '$end')}, species=ACROLEIN)
+        self.assert_bad()
+
+    def test_a_coarse_optimization_that_failed_before_a_fine_one(self):
+        """Failed coarse output must not be accepted as input to a fine optimization."""
+        self.run_arc('xtb', ('opt', 'fine'), outputs={('opt', 1): XTB_CRASH})
+        self.assert_bad()
+
+    def test_a_coarse_optimization_that_failed_after_a_conformer_search(self):
+        """Failure after selecting conformer one must not turn its index into a geometry."""
+        self.run_arc('xtb', ('conf_opt', 'opt', 'fine'), outputs={'conf_opt_1': XTB_LOW, ('opt', 1): XTB_CRASH}, exit_code=0)
+        self.assert_bad()
+
+    def test_a_fine_optimization_that_failed(self):
+        """A failed fine optimization is recorded even when coarse optimization succeeded."""
+        for output in (XTB_LIMIT, XTB_CRASH):
+            self.new_project()
+            self.run_arc('xtb', ('opt', 'fine'), outputs={('opt', 2): output}, exit_code=0)
+            self.assert_bad()
+
+    def test_a_lost_conformer(self):
+        """A failed conformer retains an error and cannot supply a false lower energy."""
+        for output in ('', XTB_CRASH, through(XTB_LOW, '* total energy'), through(XTB_LOW, 'M  END')):
+            self.new_project()
+            self.run_arc('xtb', ('conf_opt', 'opt'), outputs={'conf_opt_1': output})
+            self.assert_bad()
+            self.assertIsNone(self.species.conformer_energies[1])
+
+    def test_a_conformer_that_did_not_converge(self):
+        """Invalid output must produce a failed job and a species error."""
+        self.run_arc('xtb', ('conf_opt', 'opt'), outputs={'conf_opt_1': XTB_LOW.replace('*** GEOMETRY OPTIMIZATION CONVERGED AFTER 1 ITERATIONS ***', XTB_FAILED_TO_CONVERGE)}, exit_code=0)
+        self.assert_bad()
+
+    def test_no_conformer_converged(self):
+        """the species is reported as not converged."""
+        self.run_arc('xtb', ('conf_opt', 'opt'), outputs={'conf_opt': XTB_CRASH})
+        self.assert_failed('Could not troubleshoot conf_opt for spc!')
+        self.assertEqual(self.started, ['conf_opt_0', 'conf_opt_1'])
+    def test_a_frequency_job_without_frequencies_fails(self):
+        """the species is reported as not converged."""
+        for output in ('', XTB_CRASH, through(XTB_FREQ, ':: total energy')):
+            with self.subTest(lines=output.count('\n')):
+                self.new_project()
+                self.run_arc('xtb', ('freq',), outputs={'freq': output})
+                self.assert_failed('Could not troubleshoot freq for spc!')
+    def test_a_single_point_without_an_energy(self):
+        """Invalid output must produce a failed job and a species error."""
+        self.run_arc('xtb', ('sp',), outputs={'sp': XTB_CRASH}, species=ETHYLAMINE)
+        self.assert_bad()
+
+    def test_a_frequency_output_that_is_cut(self):
+        """Invalid output must produce a failed job and a species error."""
+        self.run_arc('xtb', ('freq',), outputs={'freq': through(XTB_FREQ, 'eigval :', count=3)})
+        self.assert_bad()
+
+    def test_an_optfreq_job_counts_the_frequencies_of_the_optimized_geometry(self):
+        """The start and the optimized geometry can differ in linearity; the frequencies belong to the second."""
+        bent = str_to_xyz('H 0.0 0.2 -1.06\nC 0.0 0.0 0.0\nN 0.0 0.2 1.15')
+        linear = str_to_xyz('H 0.0 0.1310 -1.0548\nC 0.0 0.1333 0.0036\nN 0.0 0.1357 1.1412')
+        five_zeros, six_zeros = [0.0] * 5 + [776.69, 776.7, 2294.6, 3286.86], [0.0] * 6 + [776.7, 2294.6, 3286.86]
+        for start, optimized, freqs, status in ((bent, linear, five_zeros, 'done'),
+                                                (bent, linear, six_zeros, 'errored'),
+                                                (linear, bent, six_zeros, 'done'),
+                                                (linear, bent, five_zeros, 'errored')):
+            with self.subTest(start_is_linear=start is linear, frequencies=9 - freqs.count(0.0)):
+                self.new_project()
+                self.run_arc('xtb', ('sp',), species=('C#N', start), exit_code=0)
+                self.outputs = {'opt': xtb_optfreq(optimized, freqs)}
+                with self.record(), self.stand_ins():
+                    self.scheduler.run_job(label='spc', xyz=start, level_of_theory=self.level,
+                                           job_type='optfreq', job_adapter='xtb')
+                job = next(iter(self.scheduler.job_dict['spc']['optfreq'].values()))
+                self.assertEqual((job.job_status[1]['status'], job.job_status[1]['error']),
+                                 (status, '' if status == 'done' else 'Incomplete frequencies'))
+
+
+class TestSella(_ProbeTestCase):
+    """Sella results must be complete and converged before they become TS results."""
+
+    TS = 'coords:\n- - 0.0\n  - 0.0\n  - 0.0\n- - 0.76\n  - 0.59\n  - 0.0\n- - -0.76\n  - 0.59\n  - 0.0\nsp: -137.97\n'
+
+    def run_sella(self, output, stderr=(), expect=None, returncode=0):
+        """Optimize a TS. The stand-in writes the output, if there is one, and returns the stderr."""
+        def run_shell(command, executable=None, return_exit_status=False):
+            folder = command[0][len('cd '):]
+            self.assertTrue(os.path.isfile(os.path.join(folder, 'sella_runner.py')))
+            self.started.append(os.path.basename(folder))
+            if output is not None:
+                with open(os.path.join(folder, 'output.yml'), 'w') as f:
+                    f.write(output)
+            return ([], list(stderr), returncode) if return_exit_status else ([], list(stderr))
+        self.run_shell = run_shell
+        self.run_arc('xtb', ('opt',), species=('', WATER), expect=expect, is_ts=True, multiplicity=1, charge=0)
+    def test_control(self):
+        """the geometry in the output is the geometry of the TS."""
+        self.run_sella(self.TS)
+        self.assert_goes_on()
+        self.assert_geometry(self.species.final_xyz, WATER)
+    def test_a_failure_stops_arc(self):
+        """A failed Sella process fails the job without stopping ARC."""
+        for output, stderr, returncode in ((None, (), 0), (None, ('Traceback (most recent call last):',), 1),
+                                           (self.TS, ('Killed',), 1), (self.TS, (), 1)):
+            with self.subTest(whole=output is not None, stderr=stderr, returncode=returncode):
+                self.new_project()
+                self.run_sella(output, stderr, returncode=returncode)
+                self.assert_bad()
+
+    def test_a_cut_output(self):
+        """Sella output cut before or inside the energy is rejected."""
+        for output in (self.TS[:self.TS.index('sp:')], self.TS[:self.TS.index('.97')]):
+            self.new_project()
+            self.run_sella(output)
+            self.assert_bad()
+
+    def test_an_optimization_that_ran_out_of_steps(self):
+        """Sella must report step exhaustion and the job must fail."""
+        self.run_sella(self.TS + 'error: Optimization did not converge\n')
+        self.assert_bad()
+
+
+class TestScans(_ProbeTestCase):
+    """Whole scans and valid points survive; failed points cannot supply energies."""
+
+    def run_scans(self, output, scan_log, expect=None):
+        """Scan both rotors of ethanol with xTB, whose energies are in a second file."""
+        start_program = self.start_program
+
+        def start(folder, file_name):
+            if scan_log is not None:
+                with open(os.path.join(folder, 'xtbscan.log'), 'w') as f:
+                    f.write(scan_log)
+            return start_program(folder, file_name)
+        with patch.object(self, 'start_program', new=start):
+            self.run_arc('xtb', ('rotors',), species=ETHANOL, outputs={'scan': output}, expect=expect)
+    def run_two_points(self, software, output, expect=None):
+        """Run a directed scan of two points, the second of which gives the output."""
+        self.run_arc(software, ('opt',))
+        torsion = [1, 0, 2, 0] if software == 'openbabel' else [3, 0, 1, 2]
+        self.rotor = {'pivots': [[torsion[1] + 1, torsion[2] + 1]], 'torsion': [torsion],
+                      'scan': [[atom + 1 for atom in torsion]], 'directed_scan_type': 'brute_force_opt',
+                      'directed_scan': dict(), 'number_of_running_jobs': 2, 'original_dihedrals': [0.0],
+                      'cont_indices': [], 'invalidation_reason': '', 'success': None, 'scan_path': '',
+                      'trsh_methods': [], 'trsh_counter': 0, 'dimensions': 1, 'top': [[1, 3]], 'symmetry': None,
+                      'max_e': None}
+        self.species.rotors_dict = {0: self.rotor}
+        self.outputs = {('directed_scan', 2): output}
+        with self.record(expect), self.stand_ins():
+            for dihedral in (0.0, 8.0):
+                self.scheduler.run_job(label='spc', xyz=self.species.get_xyz(), level_of_theory=self.level,
+                                       job_type='directed_scan', job_adapter=software, torsions=[torsion],
+                                       directed_scan_type='brute_force_opt', dihedrals=[dihedral], rotor_index=0)
+            self.scheduler.schedule_jobs()
+    def test_control_of_a_scan(self):
+        """the 45 energies are read, and both rotors are used."""
+        self.run_scans(XTB_SCAN, XTB_SCAN_LOG)
+        self.assert_goes_on(XTB_ENDED_WELL * 2)
+        self.assertEqual([rotor['success'] for rotor in self.species.rotors_dict.values()], [True, True])
+        self.assertEqual([torsion['symmetry_number'] for torsion in self.report()['statmech']['torsions']], [3, 3])
+    def test_control_of_a_directed_scan(self):
+        """both energies are read, and are saved relative to the lower one."""
+        for software in ('xtb', 'torchani', 'openbabel'):
+            with self.subTest(software=software):
+                self.new_project()
+                self.run_two_points(software, GOOD[software]['directed_scan'])
+                points = read_yaml_file(self.rotor['scan_path'])['directed_scan']
+                self.assertEqual([point['energy'] for point in points.values()], ['0.00', '0.00'])
+    def test_a_scan_without_energies(self):
+        """A scan with no energies is a failed job with a species error."""
+        self.run_scans(XTB_CRASH, None)
+        self.assert_bad()
+
+    def test_a_cut_scan(self):
+        """Partial scans cannot be stretched to a full revolution."""
+        for points in (10, 15, 30):
+            self.new_project()
+            self.run_scans(through(XTB_SCAN, 'scaning constraint'), through(XTB_SCAN_LOG, 'energy:', points, more=9))
+            self.assert_bad()
+
+    def test_a_directed_scan_point_without_an_energy_stops_arc(self):
+        """A failed point is recorded and cannot stop the successful point from being saved."""
+        for software, output in (('xtb', ''), ('torchani', ANI_GEOMETRY), ('openbabel', OB_GEOMETRY)):
+            self.new_project()
+            self.run_two_points(software, output)
+            self.assert_bad()
+            self.assertEqual(len(read_yaml_file(self.rotor['scan_path'])['directed_scan']), 1)
+
+    def test_a_directed_scan_point_cut_in_its_energy(self):
+        """A truncated directed-scan energy is excluded."""
+        self.run_two_points('torchani', ANI_GEOMETRY + 'sp: -8075')
+        self.assert_bad()
+        self.assertEqual(len(read_yaml_file(self.rotor['scan_path'])['directed_scan']), 1)
+
+    def test_scan_and_directed_point_repeat_and_restart(self):
+        """Record bounded scan retries and the existing directed export/restart crashes that block intake."""
+        for software, kind in [('xtb', 'scan')] + [(adapter, 'directed_scan') for adapter in ('xtb', 'torchani', 'openbabel')]:
+            for restart in (False, True):
+                with self.subTest(software=software, kind=kind, restart=restart):
+                    self.new_project()
+                    if kind == 'scan':
+                        self.run_scans(XTB_CRASH, None)
+                    else:
+                        self.run_two_points(software, '')
+                    self.assert_bad()
+                    failed = next(j for j in self.scheduler.job_dict['spc'][kind].values()
+                                  if j.job_status[1]['status'] == 'errored')
+                    if restart:
+                        self.kill_in = kind
+                        with self.record(_Killed), self.stand_ins():
+                            self.scheduler._run_a_job(failed, 'spc')
+                        saved = read_yaml_file(self.scheduler.restart_path)
+                        self.kill_in = None
+                        if kind == 'directed_scan' and software == 'xtb':
+                            with self.assertRaisesRegex(ConverterError, 'Expected a string input'):
+                                self.run_arc(software, ('opt',), restart=saved, outputs={kind: ''})
+                            self.assertTrue(saved['output']['spc']['errors'])
+                            continue  # Existing restart defect: xTB directed SP points have xyz=None.
+                        self.run_arc(software, ('rotors',) if kind == 'scan' else ('opt',), restart=saved,
+                                     species=ETHANOL if kind == 'scan' else SPECIES[software], outputs={kind: ''})
+                    self.outputs = {kind: ''}
+                    self.output['convergence'] = None
+                    if kind == 'directed_scan':
+                        self.species.rotors_dict[0]['number_of_running_jobs'] = 1
+                    before = len(self.started)
+                    # Existing export defect: without restart, saved energies are strings in live state.
+                    stop = TypeError if kind == 'directed_scan' and not restart else None
+                    with self.record(stop), self.stand_ins():
+                        self.scheduler._run_a_job(failed, 'spc')
+                        self.scheduler.schedule_jobs()
+                    if stop:
+                        self.assertEqual(self.stopped_in[-1], 'process_directed_scans')
+                    self.assertEqual(len(self.started) - before, 1)
+                    if stop:
+                        self.assertTrue(self.output['errors'])
+                        self.assertEqual(self.scheduler.running_jobs, {'spc': []})
+                    else:
+                        self.assert_bad()
+                    if kind == 'directed_scan':
+                        rotor = self.species.rotors_dict[0]
+                        self.assertEqual(len(read_yaml_file(rotor['scan_path'])['directed_scan']), 1)
+
+
+class TestSecondRunInOneFolder(_ProbeTestCase):
+    """Old results are never accepted as the result of a new calculation."""
+
+    def test_an_optimization_after_a_run_that_was_killed(self):
+        """Old TorchANI output cannot satisfy a new run at a different level."""
+        self.kill_in = 'opt'
+        self.run_arc('torchani', ('opt',), expect=_Killed)
+        self.kill_in = None
+        self.run_arc('torchani', ('opt',), level=Level(method='ani1x', software='torchani'), outputs={'opt': None})
+        self.assert_bad()
+
+    def test_an_optimization_after_a_run_that_ended(self):
+        """A new job without output fails, even after a successful prior run."""
+        self.run_arc('torchani', ('opt',))
+        self.run_arc('torchani', ('opt',), outputs={'opt': None})
+        self.assert_bad()
+
+    def test_a_conformer_after_a_run_that_ended(self):
+        """An old lower conformer energy cannot contaminate a new level."""
+        self.run_arc('torchani', ('conf_opt', 'opt'), outputs={'conf_opt_1': ANI_LOW}, exit_code=0)
+        self.run_arc('torchani', ('conf_opt', 'opt'), level=Level(method='ani1x', software='torchani'), outputs={'conf_opt_1': None})
+        self.assert_bad()
+        self.assertIsNone(self.species.conformer_energies[1])
+
+    def test_xtb_and_open_babel(self):
+        """Old xTB and Open Babel output cannot satisfy a restarted new job."""
+        for software in ('xtb', 'openbabel'):
+            self.new_project()
+            self.kill_in = 'opt'
+            self.run_arc(software, ('opt',), expect=_Killed)
+            self.kill_in = None
+            self.run_arc(software, ('opt',), outputs={'opt': None})
+            self.assert_bad()
+
+
+class TestRealPrograms(_ProbeTestCase):
+    """Installed programs run through the real Scheduler and adapters."""
+
+    @staticmethod
+    def stretched_water():
+        """A start far enough from the minimum for one cycle not to reach it."""
+        return dict(WATER, coords=tuple(tuple(1.15 * x for x in atom) for atom in WATER['coords']))
+    def test_xtb_runs_out_of_cycles(self):
+        """Installed xTB succeeds normally and fails when its optimization exhausts one cycle."""
+        for accuracy, success in (('tight', True), ('tight --cycles 1', False)):
+            self.new_project()
+            self.run_arc('xtb', ('opt',), species=('O', self.stretched_water()), real=True,
+                         level=Level(method='gfn2', software='xtb', args={'keyword': {'accuracy': accuracy}}))
+            if success:
+                self.assert_goes_on(('[]', 'normal termination of xtb'))
+            else:
+                self.assert_bad()
+
+    def test_xtb_aborts(self):
+        """An installed xTB calculation that aborts cannot converge with no energy."""
+        self.run_arc('xtb', ('sp',), species=('O', WATER), real=True, number_of_radicals=9)
+        self.assert_bad()
+
+    def test_open_babel_without_parameters(self):
+        """Missing MMFF94s parameters fail H2; the installed water control still succeeds."""
+        self.run_arc('openbabel', ('opt',), species=('[H][H]', str_to_xyz('H 0.0 0.0 0.0\nH 0.0 0.0 0.8')), real=True)
+        self.assert_bad()
+        self.new_project()
+        self.run_arc('openbabel', ('opt',), species=('O', WATER), real=True)
+        self.assert_goes_on()
+
+
+
+class TestScriptResults(_ProbeTestCase):
+    """Exercise script functions without TorchANI, which cannot import here."""
+
+    @staticmethod
+    def script_function(relative_path, name, namespace):
+        """Load the actual function body without importing an unavailable third-party runtime."""
+        import ast
+        from pathlib import Path
+        path = Path(__file__).parent / 'job' / 'adapters' / 'scripts' / relative_path
+        tree = ast.parse(path.read_text())
+        node = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == name)
+        exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), 'exec'), namespace)
+        return namespace[name]
+
+    def test_yaml_writers_do_not_merge_stale_fields(self):
+        """Both script writers start fresh, then preserve fields written by this invocation."""
+        for script in ('tani_script.py', 'ob_script.py'):
+            with self.subTest(script=script):
+                self.new_project()
+                path = os.path.join(self.root, 'output.yml')
+                save_yaml_file(path, {'sp': -999, 'error': 'old failure'})
+                os.utime(path, (2147483647, 2147483647))  # An old file can have a future timestamp.
+                writer = self.script_function(script, 'save_output_file', {
+                    'os': os, 'read_yaml_file': read_yaml_file, 'save_yaml_file': save_yaml_file,
+                    'OUTPUT_WRITTEN': False,
+                })
+                writer(self.root, key='opt_xyz', val=WATER)
+                self.assertNotIn('sp', read_yaml_file(path))
+                self.assertNotIn('error', read_yaml_file(path))
+                stamp = int(os.stat(path).st_mtime)
+                os.utime(path, (stamp, stamp))
+                writer(self.root, key='sp', val=-1)
+                self.assertEqual(set(read_yaml_file(path)), {'sp', 'opt_xyz'})
+
+    def test_torchani_optimizer_return_value(self):
+        """Step exhaustion must not return an optimized geometry; convergence must still do so."""
+        class Atoms:
+            def __init__(self, symbols, coords):
+                self.coords = coords
+
+            def set_calculator(self, calculator):
+                pass
+
+            def get_positions(self):
+                return np.array(self.coords)
+
+        for converged, failed in ((False, True), (np.bool_(False), True), (True, False), (np.bool_(True), False),
+                                  (None, False)):
+            with self.subTest(converged=repr(converged)):
+                calls = []
+
+                class Optimizer:
+                    def __init__(self, atoms, logfile=None):
+                        pass
+
+                    def run(self, **kwargs):
+                        calls.append(kwargs)
+                        return converged
+
+                run_opt = self.script_function('tani_script.py', 'run_opt', {
+                    'Atoms': Atoms, 'BFGS': Optimizer, 'SciPyFminBFGS': Optimizer, 'SciPyFminCG': Optimizer,
+                    'Converged': RuntimeError, 'OptimizerConvergenceError': RuntimeError,
+                })
+                with contextlib.redirect_stdout(io.StringIO()) as printed:
+                    result = run_opt(WATER, SimpleNamespace(ase=lambda: None), steps=1, engine='bfgs')
+                self.assertEqual(printed.getvalue().count('Optimization did not converge'), 3 if failed else 0)
+                self.assertEqual(len(calls), 3 if failed else 1)
+                self.assertEqual(result is None, failed)
+
+    def test_torchani_script_with_real_optimizers(self):
+        """The optimizers of ASE return a NumPy boolean, which the script must read as a statement of convergence."""
+        atoms = Atoms(WATER['symbols'], WATER['coords'])
+        atoms.calc = EMT()
+        converged = BFGS(atoms, logfile=None).run(fmax=1e-6, steps=1)
+        self.assertIsNot(converged, False)
+        self.assertFalse(converged)
+        run_opt = self.script_function('tani_script.py', 'run_opt', {
+            'Atoms': Atoms, 'BFGS': BFGS, 'SciPyFminBFGS': SciPyFminBFGS, 'SciPyFminCG': SciPyFminCG,
+            'Converged': Converged, 'OptimizerConvergenceError': OptimizerConvergenceError,
+        })
+        for fmax, steps, failed in ((1e-6, 1, True), (1e-3, 1000, False)):
+            with self.subTest(steps=steps), contextlib.redirect_stdout(io.StringIO()) as printed:
+                result = run_opt(WATER, SimpleNamespace(ase=EMT), fmax=fmax, steps=steps, engine='bfgs')
+                self.assertEqual(result is None, failed)
+                self.assertEqual('engine bfgs did not converge: Optimization did not converge' in printed.getvalue(),
+                                 failed)
+
+
+class TestMoreRealControls(_ProbeTestCase):
+    """Small installed-program controls, with at most nine atoms per molecule."""
+
+    def assert_real_good(self):
+        self.assertIs(self.output['convergence'], True)
+        self.assertEqual(self.output['errors'], '')
+        jobs = [job for group in self.scheduler.job_dict['spc'].values() for job in group.values()]
+        self.assertTrue(jobs)
+        self.assertTrue(all(job.job_status[1]['status'] == 'done' for job in jobs))
+
+    def test_water_job_types(self):
+        for software in ('xtb', 'openbabel'):
+            kinds_list = [('opt',), ('opt', 'fine'), ('conf_opt', 'opt'), ('sp',)]
+            if software == 'xtb':
+                kinds_list.append(('freq',))
+            for kinds in kinds_list:
+                with self.subTest(software=software, kinds=kinds):
+                    self.new_project()
+                    self.run_arc(software, kinds, species=('O', WATER), real=True)
+                    self.assert_real_good()
+
+    def test_one_atom_linear_charged_and_radical(self):
+        cases = [
+            ('atom', '[H]', 'H 0 0 0'),
+            ('linear', 'O=C=O', 'O -1.16 0 0\nC 0 0 0\nO 1.16 0 0'),
+            ('charged', '[NH4+]', 'N 0 0 0\nH .6 .6 .6\nH -.6 -.6 .6\nH -.6 .6 -.6\nH .6 -.6 -.6'),
+            ('radical', '[CH3]', 'C 0 0 0\nH 1.08 0 0\nH -.54 .935 0\nH -.54 -.935 0'),
+        ]
+        for software in ('xtb', 'openbabel'):
+            for name, smiles, xyz in cases:
+                with self.subTest(software=software, species=name):
+                    self.new_project()
+                    level = Level(method='gfn2' if software == 'xtb' else 'uff', software=software)
+                    self.run_arc(software, ('sp',), species=(smiles, str_to_xyz(xyz)), real=True, level=level)
+                    self.assert_real_good()
+
+    def test_sella_small_ts(self):
+        self.run_arc('xtb', ('opt',), species=('', str_to_xyz('C -.7 0 0\nC .7 0 0\nH -1.2 .9 -.3\nH -1.2 -.9 -.3\nH 1.2 .9 -.3\nH 1.2 -.9 -.3\nH 0 0 1.1')),
+                     is_ts=True, multiplicity=2, charge=0, real=True)
+        self.assert_real_good()
+        self.assertEqual(len(self.species.final_xyz['symbols']), 7)
+
+    def test_real_xtb_scan(self):
+        self.run_arc('xtb', ('opt', 'rotors'), species=ETHANOL, real=True)
+        self.assert_real_good()
+        self.assertTrue(self.species.rotors_dict)
+        self.assertTrue(all(rotor['success'] for rotor in self.species.rotors_dict.values()))
+
+    def test_real_directed_points(self):
+        for software in ('xtb', 'openbabel'):
+            with self.subTest(software=software):
+                self.new_project()
+                self.run_arc(software, ('opt',), species=ETHANOL, real=True)
+                self.assert_real_good()
+                torsion = [3, 0, 1, 2]
+                kind = 'brute_force_sp' if software == 'xtb' else 'brute_force_opt'
+                rotor = {'pivots': [[1, 2]], 'torsion': [torsion], 'scan': [[4, 1, 2, 3]],
+                         'directed_scan_type': kind, 'directed_scan': {}, 'number_of_running_jobs': 2,
+                         'original_dihedrals': [0.0], 'cont_indices': [], 'invalidation_reason': '',
+                         'success': None, 'scan_path': '', 'trsh_methods': [], 'trsh_counter': 0,
+                         'dimensions': 1, 'top': [[1, 3]], 'symmetry': None, 'max_e': None}
+                self.species.rotors_dict = {0: rotor}
+                with self.record():
+                    for angle in (0.0, 8.0):
+                        self.scheduler.run_job(label='spc', xyz=self.species.get_xyz(), level_of_theory=self.level,
+                                               job_type='directed_scan', job_adapter=software, torsions=[torsion],
+                                               directed_scan_type=kind, dihedrals=[angle], rotor_index=0)
+                    self.scheduler.schedule_jobs()
+                self.assert_real_good()
+                self.assertEqual(len(read_yaml_file(rotor['scan_path'])['directed_scan']), 2)
+
+
+class TestGaussianPipe(_ProbeTestCase):
+    """The worker's incore dispatch of Gaussian retains its own ESS result handling."""
+
+    def test_gaussian_task(self):
+        from pathlib import Path
+        from arc.job.pipe.pipe_state import TaskSpec, initialize_task, read_task_state
+        from arc.scripts.pipe_worker import claim_task, run_task
+        binary = Path(self.root) / 'g16'
+        binary.write_text('#!/bin/sh\nexit 0\n')
+        binary.chmod(0o755)
+        species = ARCSpecies(label='spc', smiles='C[CH]C', xyz=IC3H7[1])
+        spec = TaskSpec(task_id='gaussian_opt', task_family='conf_opt', owner_type='species', owner_key='spc',
+                        input_fingerprint='fixture', engine='gaussian', level={'method': 'b3lyp', 'basis': '6-31g(d)'},
+                        required_cores=1, required_memory_mb=512,
+                        input_payload={'species_dicts': [species.as_dict()]}, ingestion_metadata={'conformer_index': 0})
+        initialize_task(self.root, spec)
+        task_id, state, token = claim_task(self.root, 'fixture-worker')
+        calls = []
+
+        def launch(command):
+            calls.append(command)
+            Path('input.log').write_text(read('opt', 'iC3H7.out'))
+            return [], []
+
+        with patch.dict(os.environ, {'PATH': self.root + os.pathsep + os.environ.get('PATH', '')}), \
+                patch('arc.job.adapters.gaussian.execute_command', new=launch):
+            run_task(self.root, task_id, state, 'fixture-worker', token)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(read_task_state(self.root, task_id).status, 'COMPLETED')
+
+
+class TestDefaultCallerTable(_ProbeTestCase):
+    """Run terminal failures and the Unknown/server-retry route with default settings."""
+
+    def test_stable_species_rows(self):
+        for software in ('xtb', 'torchani', 'openbabel'):
+            kinds_list = [('opt',), ('opt', 'fine'), ('conf_opt', 'opt'), ('sp',)]
+            if software != 'openbabel':
+                kinds_list.append(('freq',))
+            for kinds in kinds_list:
+                with self.subTest(software=software, kinds=kinds):
+                    self.new_project()
+                    species = ('O', WATER) if kinds == ('freq',) and software == 'torchani' else SPECIES[software]
+                    healthy = ARCSpecies(label='healthy', smiles=species[0], xyz=species[1])
+                    key = 'conf_opt_1' if kinds[0] == 'conf_opt' else ('opt', 3) if 'fine' in kinds else kinds[0]
+                    start_program = self.start_program
+
+                    def start(folder, file_name):
+                        saved = self.outputs
+                        if 'healthy' in folder.split(os.sep):
+                            self.outputs = {}
+                        try:
+                            return start_program(folder, file_name)
+                        finally:
+                            self.outputs = saved
+
+                    with patch.object(self, 'start_program', new=start):
+                        self.run_arc(software, kinds, species=species, outputs={key: ''}, extra_species=[healthy])
+                    self.assert_bad()
+                    self.assertIs(self.scheduler.output['healthy']['convergence'], True)
+                    if kinds[0] == 'conf_opt':
+                        self.assertEqual(self.species.most_stable_conformer, 0)
+
+    def test_unknown_server_retry_fails_again(self):
+        for software in ('xtb', 'torchani', 'openbabel'):
+            for kind in ('opt', 'sp', 'freq') if software != 'openbabel' else ('opt', 'sp'):
+                with self.subTest(software=software, kind=kind):
+                    self.new_project()
+                    species = ('O', WATER) if software == 'torchani' and kind == 'freq' else SPECIES[software]
+                    self.run_arc(software, (kind,), species=species, outputs={kind: ''})
+                    self.assert_bad()
+                    previous_starts = len(self.started)
+                    self.output['convergence'] = None
+                    with self.record(), self.stand_ins():
+                        self.scheduler.run_job(label='spc', xyz=self.species.get_xyz(),
+                                               level_of_theory=self.level, job_type=kind, job_adapter=software)
+                        job = list(self.scheduler.job_dict['spc'][kind].values())[-1]
+                        job.job_status[1]['keywords'] = ['Unknown']
+                        self.scheduler.schedule_jobs()
+                    self.assertEqual(len(self.started) - previous_starts, 2)
+                    self.assertIn('change_node', job.ess_trsh_methods)
+                    self.assertEqual(job.job_status[1]['status'], 'errored')
+                    self.assert_bad()
+
+    def test_unknown_server_retry_succeeds_without_stale_status(self):
+        for software in ('xtb', 'torchani', 'openbabel'):
+            with self.subTest(software=software):
+                self.new_project()
+                self.run_arc(software, ('opt',), outputs={'opt': ''})
+                self.assert_bad()
+                self.output['convergence'] = None
+                with self.record(), self.stand_ins():
+                    self.scheduler.run_job(label='spc', xyz=self.species.get_xyz(), level_of_theory=self.level,
+                                           job_type='opt', job_adapter=software)
+                    job = list(self.scheduler.job_dict['spc']['opt'].values())[-1]
+                    job.job_status[1]['keywords'] = ['Unknown']
+                    self.outputs = {}
+                    self.scheduler.schedule_jobs()
+                self.assertEqual(len(self.started), 3)
+                self.assertEqual(job.job_status[1], {'status': 'done', 'keywords': [], 'error': '', 'line': ''})
+                self.assertEqual(self.scheduler.running_jobs, {})
+                self.assertIs(self.output['convergence'], True)
+
+    def test_unsupported_pairs(self):
+        for software, kind in (('torchani', 'conf_sp'), ('torchani', 'scan'),
+                               ('openbabel', 'conf_sp'), ('openbabel', 'freq'), ('openbabel', 'scan')):
+            with self.subTest(software=software, kind=kind):
+                self.new_project()
+                self.run_arc(software, ('sp',), species=ETHANOL)
+                self.output['convergence'] = None
+                flag = 'rotors' if kind == 'scan' else kind
+                self.scheduler.job_types[flag] = True
+                self.output['job_types'][flag] = False
+                if kind == 'scan':
+                    self.species.determine_rotors()
+                self.species.conformers = [self.species.get_xyz()]
+                self.species.conformer_energies = [None]
+                self.scheduler.conformer_sp_level = self.level
+                with self.record(NotImplementedError if kind == 'freq' else None):
+                    self.scheduler.run_job(label='spc', xyz=self.species.get_xyz(), level_of_theory=self.level,
+                                           job_type=kind, job_adapter=software,
+                                           conformer=0 if kind == 'conf_sp' else None, rotor_index=0 if kind == 'scan' else None)
+                    self.scheduler.schedule_jobs()
+                if kind == 'freq':
+                    self.assertIn('frequency calculation option', self.stopped_by)
+                else:
+                    self.assert_bad()
+
+
+class TestAllDirectedPointsFail(TestScans):
+    """The dispatch explicitly leaves the pre-existing empty-scan plotting crash unchanged."""
+
+    # Inherit only the fixture helpers, not duplicate executions of every scan test.
+    test_scan_and_directed_point_repeat_and_restart = None
+    test_control_of_a_scan = None
+    test_control_of_a_directed_scan = None
+    test_a_scan_without_energies = None
+    test_a_cut_scan = None
+    test_a_directed_scan_point_without_an_energy_stops_arc = None
+    test_a_directed_scan_point_cut_in_its_energy = None
+
+    def test_every_point_fails_loudly(self):
+        self.run_arc('torchani', ('opt',))
+        original = self.start_program
+
+        def start(folder, file_name):
+            if os.path.basename(folder).startswith('directed_scan'):
+                self.outputs = {'directed_scan': ANI_ERROR}
+            return original(folder, file_name)
+
+        with patch.object(self, 'start_program', new=start):
+            self.run_two_points('torchani', ANI_ERROR, expect=IndexError)
+        self.assertEqual(self.stopped_in[-1], 'plot_1d_rotor_scan')
+        self.assertTrue(self.output['errors'])
+
+
+class TestSuccessfulExitWithInvalidResults(_ProbeTestCase):
+    """Exit zero alone cannot certify completeness or finite numbers."""
+
+    def test_geometry_and_energy_requirements(self):
+        for software, outputs in (
+            ('torchani', [ANI_GEOMETRY, ANI_OPT.replace('sp: -807559.3016080834', 'sp: .nan')]),
+            ('openbabel', [OB_GEOMETRY, through(OB_GEOMETRY, '  H') + OB_SP]),
+        ):
+            for output in outputs:
+                with self.subTest(software=software):
+                    self.new_project()
+                    self.run_arc(software, ('opt',), outputs={'opt': output}, exit_code=0)
+                    self.assert_bad()
+
+    def test_a_whole_output_with_a_failed_exit_code(self):
+        """The exit code alone refuses a job whose output is whole."""
+        for software in ('xtb', 'torchani', 'openbabel'):
+            with self.subTest(software=software):
+                self.new_project()
+                self.run_arc(software, ('opt',), outputs={'opt': GOOD[software]['opt'] + '\n'}, exit_code=0)
+                self.assert_goes_on(XTB_ENDED_WELL if software == 'xtb' else ())
+                self.new_project()
+                self.run_arc(software, ('opt',), outputs={'opt': GOOD[software]['opt'] + '\n'}, exit_code=1)
+                self.assert_bad()
+                self.assertTrue(any('Program exited with code 1' in line for line in self.complaints))
+
+    def test_incomplete_frequency_lists(self):
+        self.run_arc('torchani', ('freq',), species=('O', WATER),
+                     outputs={'freq': ani_freq(ANI_FREQS[:7])}, exit_code=0)
+        self.assert_bad()
+        self.new_project()
+        self.run_arc('xtb', ('freq',), outputs={
+            'freq': through(XTB_FREQ, 'eigval :', count=3) + '\n * finished run on fixture date\n'}, exit_code=0)
+        self.assert_bad()
+
+    def test_stale_vibrational_sidecar(self):
+        original = self.start_program
+
+        def start(folder, file_name):
+            path = os.path.join(folder, 'vibspectrum')
+            with open(path, 'w') as f:
+                f.write('$vibrational spectrum\n$end\n')
+            os.utime(path, (1, 1))
+            return original(folder, file_name)
+
+        for output in (XTB_FREQ, XTB_SP):
+            self.new_project()
+            with patch.object(self, 'start_program', new=start):
+                self.run_arc('xtb', ('freq',), outputs={'freq': output}, exit_code=0)
+            if output == XTB_FREQ:
+                self.assert_goes_on(XTB_ENDED_WELL)
+            else:
+                self.assert_bad()
+
+    def test_no_queue_delay_for_missing_output(self):
+        delays = []
+        original = self.sleep
+
+        def sleep(seconds):
+            delays.append(seconds)
+            original(seconds)
+
+        with patch('time.sleep', new=sleep):
+            self.run_arc('torchani', ('opt',), outputs={'opt': None})
+        self.assert_bad()
+        self.assertNotIn(10, delays)
+        self.assertNotIn(30, delays)
+
+
+class TestSellaScript(_ProbeTestCase):
+    """Execute the emitted script with the external optimizer replaced."""
+
+    def test_optimizer_return_value_is_written(self):
+        from mako.template import Template
+        from arc.job.adapters.xtb_adapter import input_template
+
+        class Atoms:
+            def __init__(self, positions, numbers):
+                self.positions = np.array(positions)
+
+        for converged, failed in ((False, True), (np.bool_(False), True), (True, False), (np.bool_(True), False),
+                                  (None, False)):
+            with self.subTest(converged=repr(converged)):
+                class Optimizer:
+                    def __init__(self, atoms, **kwargs):
+                        self.atoms = atoms
+
+                    def run(self, *args):
+                        return converged
+
+                modules = {
+                    'pandas': SimpleNamespace(read_csv=lambda path: SimpleNamespace(
+                        iloc=[SimpleNamespace(values=['Sella 0 0 -1.23'])])),
+                    'ase': SimpleNamespace(Atoms=Atoms),
+                    'sella': SimpleNamespace(Sella=Optimizer),
+                    'xtb.ase.calculator': SimpleNamespace(XTB=lambda **kwargs: None),
+                }
+                script = Template(input_template).render(coords=list(WATER['coords']), numbers=[8, 1, 1],
+                                                        method='GFN2-xTB', logfile='fixture.log',
+                                                        trajectory='fixture.traj', fmax=.001, steps=1)
+                previous = os.getcwd()
+                try:
+                    os.chdir(self.root)
+                    with patch.dict(sys.modules, modules):
+                        exec(compile(script, 'sella_runner.py', 'exec'), {})
+                finally:
+                    os.chdir(previous)
+                data = read_yaml_file(os.path.join(self.root, 'output.yml'))
+                self.assertEqual(data['error'], 'Optimization did not converge' if failed else None)
+
+
+class TestAdditionalFixtureControls(_ProbeTestCase):
+    """Script-shaped controls for combinations that cannot all run in the installed TorchANI environment."""
+
+    def test_fine_and_ts_yaml_optimizations(self):
+        for software in ('torchani', 'openbabel'):
+            for ts in (False, True):
+                with self.subTest(software=software, ts=ts):
+                    self.new_project()
+                    self.run_arc(software, ('opt',) if ts else ('opt', 'fine'),
+                                 is_ts=ts, multiplicity=1, charge=0)
+                    self.assert_goes_on()
+                    self.assertEqual(len(self.scheduler.job_dict['spc']['opt']), 1 if ts else 2)
+
+    def test_openbabel_conformer_selection(self):
+        self.run_arc('openbabel', ('conf_opt', 'opt'), exit_code=0,
+                     outputs={'conf_opt_1': OB_GEOMETRY.replace('0.76312', '0.76412') + 'sp: -1.0\n'})
+        self.assert_goes_on()
+        self.assertEqual(self.species.most_stable_conformer, 1)
+
+    def test_torchani_linear_frequency_shape(self):
+        xyz = str_to_xyz('H 0 0 0\nH 0 0 .74')
+        path = os.path.join(self.root, 'linear.yml')
+        save_yaml_file(path, {'schema_version': 2, 'xyz': xyz, 'freqs': [0., 0., 0., 0., 0., 4000.],
+                             'hessian': [[0.] * 6 for _ in range(6)],
+                             'modes': [[[0.] * 3 for _ in range(2)] for _ in range(6)],
+                             'force_constants': [0.] * 6, 'reduced_masses': [1.] * 6})
+        with open(path) as f:
+            output = f.read()
+        self.run_arc('torchani', ('freq',), species=('[H][H]', xyz), outputs={'freq': output}, exit_code=0)
+        self.assert_goes_on()
+        self.assertEqual(len(self.species.freqs), 6)
+
+
+class TestRemainingCallerRows(_ProbeTestCase):
+    """Conformer-SP and TS-guess routes must also consume the checked status."""
+
+    def run_conformer_sp(self, fail):
+        self.run_arc('xtb', ('conf_opt', 'conf_sp', 'opt'),
+                     conformer_sp_level=Level(method='gfn1', software='xtb'),
+                     outputs={'conf_sp_1': ''} if fail else {})
+        self.assertTrue(any(name.startswith('conf_sp') for name in self.started))
+
+    def test_xtb_conformer_sp_control(self):
+        self.run_conformer_sp(False)
+        jobs = list(self.scheduler.job_dict['spc']['conf_sp'].values())
+        self.assertEqual(len(jobs), 2)
+        self.assertTrue(all(job.job_status[1]['status'] == 'done' for job in jobs))
+
+    def test_xtb_conformer_sp_failure(self):
+        self.run_conformer_sp(True)
+        self.assert_bad()
+
+    def test_fine_and_conformer_repeat_and_restart(self):
+        for software in ('xtb', 'torchani', 'openbabel'):
+            for kind in ('fine', 'conf_opt'):
+                for restart in (False, True):
+                    with self.subTest(software=software, kind=kind, restart=restart):
+                        self.new_project()
+                        kinds = ('opt', 'fine') if kind == 'fine' else ('conf_opt', 'opt')
+                        outputs = {('opt', 2): ''} if kind == 'fine' else {'conf_opt_1': ''}
+                        self.run_arc(software, kinds, outputs=outputs)
+                        self.assert_bad()
+                        failed = next(j for group in self.scheduler.job_dict['spc'].values() for j in group.values()
+                                      if j.job_status[1]['status'] == 'errored')
+                        if restart:
+                            self.kill_in = failed.job_type
+                            with self.record(_Killed), self.stand_ins():
+                                self.scheduler._run_a_job(failed, 'spc')
+                            saved = read_yaml_file(self.scheduler.restart_path)
+                            self.kill_in = None
+                            self.run_arc(software, kinds, outputs=outputs, restart=saved)
+                        self.outputs = {failed.job_type: ''}
+                        self.output['convergence'] = None
+                        before = len(self.started)
+                        with self.record(), self.stand_ins():
+                            self.scheduler._run_a_job(failed, 'spc')
+                            self.scheduler.schedule_jobs()
+                        self.assertGreater(len(self.started), before)
+                        self.assertLessEqual(len(self.started) - before, 3)
+                        self.assert_bad()
+
+    def test_ts_guess_and_ts_opt_failure(self):
+        for software in ('xtb', 'torchani', 'openbabel'):
+            for guesses in (False, True):
+                for repeat in (None, 'rerun', 'restart'):
+                    with self.subTest(software=software, guesses=guesses, repeat=repeat):
+                        self.new_project()
+                        kinds = ('conf_opt', 'opt') if guesses else ('opt',)
+                        if software == 'xtb':
+                            def shell(command, executable=None, return_exit_status=False):
+                                folder = command[0][len('cd '):]
+                                name = os.path.basename(folder)
+                                self.started.append(name)
+                                if self.kill_in and name.startswith(self.kill_in):
+                                    raise _Killed
+                                with open(os.path.join(folder, 'output.yml'), 'w') as f:
+                                    f.write('error: failed optimizer\n')
+                                return ([], [], 0) if return_exit_status else ([], [])
+                            self.run_shell = shell
+                        kwargs = dict(is_ts=True, multiplicity=2 if software == 'xtb' else 1, charge=0,
+                                      outputs={'opt': ANI_ERROR, 'conf_opt': ANI_ERROR})
+                        self.run_arc(software, kinds, **kwargs)
+                        self.assert_bad()
+                        if guesses:
+                            self.species.ts_conf_spawned = True
+                            with self.record(), self.stand_ins():
+                                self.scheduler.run_ts_conformer_jobs('spc')
+                                self.scheduler.schedule_jobs()
+                            self.assertEqual(len(self.scheduler.job_dict['spc']['conf_opt']), 2)
+                        self.assertLessEqual(len(self.started), 4)
+                        group = self.scheduler.job_dict['spc']['conf_opt' if guesses else 'opt']
+                        failed = next(j for j in group.values() if j.job_status[1]['status'] == 'errored')
+                        if repeat:
+                            if repeat == 'restart':
+                                self.kill_in = failed.job_type
+                                with self.record(_Killed), self.stand_ins():
+                                    self.scheduler._run_a_job(failed, 'spc')
+                                saved = read_yaml_file(self.scheduler.restart_path)
+                                self.kill_in = None
+                                self.run_arc(software, kinds, restart=saved, **kwargs)
+                            before = len(self.started)
+                            with self.record(), self.stand_ins():
+                                self.scheduler._run_a_job(failed, 'spc')
+                                self.scheduler.schedule_jobs()
+                            self.assertGreater(len(self.started), before)
+                            self.assertLessEqual(len(self.started) - before, 2)
+                            self.assert_bad()
+                        self.assertIsNone(self.output['convergence'])
+
+    def test_ts_guess_controls(self):
+        for software in ('xtb', 'torchani', 'openbabel'):
+            with self.subTest(software=software):
+                self.new_project()
+                if software == 'xtb':
+                    def shell(command, executable=None, return_exit_status=False):
+                        folder = command[0][len('cd '):]
+                        self.started.append(os.path.basename(folder))
+                        with open(os.path.join(folder, 'output.yml'), 'w') as f:
+                            f.write(TestSella.TS)
+                        return ([], [], 0) if return_exit_status else ([], [])
+                    self.run_shell = shell
+                self.run_arc(software, ('conf_opt', 'opt'), is_ts=True, multiplicity=1, charge=0,
+                             species=('', WATER) if software == 'xtb' else SPECIES[software])
+                self.assert_goes_on()
+                self.output['convergence'] = None
+                self.species.ts_conf_spawned = True
+                with self.record(), self.stand_ins():
+                    self.scheduler.run_ts_conformer_jobs('spc')
+                    self.scheduler.schedule_jobs()
+                self.assertTrue(any(name.startswith('conf_opt') for name in self.started))
+                self.assertTrue(any(tsg.energy is not None for tsg in self.species.ts_guesses))
+                self.assertIs(self.output['convergence'], True)
+                self.assertEqual(self.output['errors'], '')
+
+
+class TestClockFreeResults(_ProbeTestCase):
+    """Result checks do not depend on file timestamp precision."""
+
+    def test_rounded_output_times(self):
+        original = self.start_program
+
+        def start(folder, file_name):
+            result = original(folder, file_name)
+            path = os.path.join(folder, file_name)
+            stamp = int(os.stat(path).st_mtime)
+            os.utime(path, (stamp, stamp))
+            return result
+
+        for software in ('xtb', 'torchani', 'openbabel'):
+            with self.subTest(software=software):
+                self.new_project()
+                with patch.object(self, 'start_program', new=start):
+                    self.run_arc(software, ('opt',))
+                self.assert_goes_on(XTB_ENDED_WELL if software == 'xtb' else ())
+                self.assert_geometry(self.species.final_xyz, self.good_geometry)
+
+    def test_validation_exception_logs_job_and_reason(self):
+        for software in ('xtb', 'torchani', 'openbabel'):
+            with self.subTest(software=software):
+                self.new_project()
+                self.run_arc(software, ('opt',), outputs={'opt': None}, exit_code=0)
+                self.assert_bad()
+                job = next(iter(self.scheduler.job_dict['spc']['opt'].values()))
+                expected = f'Incore job {job.job_name} failed: {job.job_status[1]["error"]}'
+                self.assertTrue(any(record.levelno == logging.ERROR and record.getMessage() == expected
+                                    for record in self.log_records))
+
+    def test_conformer_sp_resend_with_rounded_time(self):
+        """A good SP resend is accepted even when its file timestamp has whole-second precision."""
+        self.run_arc('xtb', ('conf_opt', 'conf_sp', 'opt'), outputs={'conf_sp_1': ''},
+                     conformer_sp_level=Level(method='gfn1', software='xtb'))
+        failed = self.scheduler.job_dict['spc']['conf_sp'][1]
+        self.assertEqual(failed.job_status[1]['status'], 'errored')
+        self.outputs = {}
+        self.output['convergence'] = None
+        original = self.start_program
+
+        def start(folder, file_name):
+            result = original(folder, file_name)
+            if os.path.basename(folder) == 'conf_sp_1':
+                path = os.path.join(folder, file_name)
+                stamp = int(os.stat(path).st_mtime)
+                os.utime(path, (stamp, stamp))
+            return result
+
+        with self.record(), self.stand_ins(), patch.object(self, 'start_program', new=start):
+            self.scheduler._run_a_job(failed, 'spc')
+            resent = self.scheduler.job_dict['spc']['conf_sp'][1]
+            self.assertEqual(resent.job_status[1]['status'], 'done', resent.job_status[1])
+            self.scheduler.schedule_jobs()
+        self.assertAlmostEqual(self.species.conformer_energies[1], -10.752192838993 * E_h_kJmol)
+
+
+class TestMovedOutputs(_ProbeTestCase):
+    """Move only the current incore job's outputs, retaining them under exact .old names."""
+
+    def same_conformer(self, execution_type='incore'):
+        from arc.job.factory import job_factory
+        return job_factory(job_adapter=self.software, execution_type=execution_type, job_type='conf_opt',
+                           project='probe', project_directory=self.project_directory,
+                           species=[self.species], xyz=self.species.conformers[0], level=self.level, conformer=0)
+
+    def test_previous_queue_output_is_moved_not_read(self):
+        self.run_arc('xtb', ('conf_opt', 'opt'))
+        queued = self.same_conformer('queue')
+        path = queued.local_path_to_output_file
+        old_text = XTB_OPT + '# earlier queue result for conf_opt_0\n'
+        with open(path, 'w') as handle:
+            handle.write(old_text)
+        incore = self.same_conformer()
+        self.assertEqual(incore.local_path, queued.local_path)
+        self.assertEqual(incore.local_path, os.path.join(self.project_directory, 'calcs', 'Species', 'spc', 'conf_opt_0'))
+        self.assertFalse(os.path.exists(path + '.old'))
+        self.outputs, self.exit_code = {'conf_opt': None}, 0
+        opened, original_open = [], open
+
+        def track(file, mode='r', *args, **kwargs):
+            if isinstance(file, (str, bytes, os.PathLike)) and 'r' in mode:
+                opened.append(os.fsdecode(file))
+            return original_open(file, mode, *args, **kwargs)
+
+        with self.stand_ins(), patch('builtins.open', side_effect=track):
+            incore.execute()
+        self.assertEqual(incore.job_status[1]['status'], 'errored')
+        self.assertFalse(os.path.exists(path))
+        self.assertNotIn(path + '.old', opened)
+        with open(path + '.old') as handle:
+            self.assertEqual(handle.read(), old_text)
+
+    def test_queue_submit_restart_read_and_download_do_not_move_output(self):
+        from arc.job.factory import job_factory
+        self.run_arc('xtb', ('conf_opt', 'opt'))
+        job = self.same_conformer('queue')
+        path = job.local_path_to_output_file
+        with open(path) as handle:
+            old_text = handle.read()
+        with patch('arc.job.adapter.submit_job', return_value=('running', '12345')) as submit:
+            job.execute()
+        submit.assert_called_once()
+        job.download_files()
+        saved = job.as_dict()
+        saved.pop('species_labels')
+        restored = job_factory(**saved, species=[self.species])
+        self.assertEqual(restored.local_path_to_output_file, path)
+        self.assertFalse(os.path.exists(path + '.old'))
+        with open(path) as handle:
+            self.assertEqual(handle.read(), old_text)
+
+    def test_repeated_move_replaces_old_and_leaves_other_files(self):
+        for software in ('xtb', 'torchani', 'openbabel'):
+            with self.subTest(software=software):
+                self.new_project()
+                self.run_arc(software, ('conf_opt', 'opt'))
+                job = self.same_conformer()
+                path = job.local_path_to_output_file
+                sentinel = os.path.join(job.local_path, 'unrelated.txt')
+                with open(sentinel, 'w') as handle:
+                    handle.write('keep this file\n')
+                self.outputs, self.exit_code = {'conf_opt': None}, 0
+                for old_text in ('first output\n', 'second output\n'):
+                    with open(path, 'w') as handle:
+                        handle.write(old_text)
+                    with self.stand_ins():
+                        job.execute()
+                    self.assertEqual(job.job_status[1]['status'], 'errored')
+                    self.assertEqual(job.local_path_to_output_file, path)
+                    self.assertFalse(os.path.exists(path))
+                    with open(path + '.old') as handle:
+                        self.assertEqual(handle.read(), old_text)
+                    with open(sentinel) as handle:
+                        self.assertEqual(handle.read(), 'keep this file\n')
+
+    def test_scan_moves_both_outputs(self):
+        from arc.job.factory import job_factory
+        self.run_arc('xtb', ('sp',), species=ETHANOL)
+        job = job_factory(job_adapter='xtb', execution_type='incore', job_type='scan',
+                          project='probe', project_directory=self.project_directory, species=[self.species],
+                          xyz=self.species.get_xyz(), level=self.level, torsions=[[0, 1, 2, 8]], rotor_index=0)
+        paths = [job.local_path_to_output_file, os.path.join(job.local_path, 'xtbscan.log')]
+        for path, text in zip(paths, (XTB_SCAN, XTB_SCAN_LOG)):
+            with open(path, 'w') as handle:
+                handle.write(text)
+        self.outputs, self.exit_code = {'scan': None}, 0
+        with self.stand_ins():
+            job.execute()
+        self.assertEqual(job.job_status[1]['status'], 'errored')
+        for path, text in zip(paths, (XTB_SCAN, XTB_SCAN_LOG)):
+            self.assertFalse(os.path.exists(path))
+            with open(path + '.old') as handle:
+                self.assertEqual(handle.read(), text)
+
+    def test_a_frequency_job_does_not_read_an_old_spectrum(self):
+        """A spectrum that an earlier run left beside the log cannot stand in for frequencies that the new log lacks."""
+        good, bad = (xtb_optfreq(WATER, freqs) for freqs in ([0.0] * 6 + [1570.52, 3610.71, 3616.27], []))
+        for kind in ('freq', 'optfreq'):
+            with self.subTest(kind=kind):
+                self.new_project()
+                self.run_arc('xtb', ('sp',), species=('O', WATER))
+                self.outputs = {'freq': good, 'opt': good}
+                with self.record(), self.stand_ins():
+                    self.scheduler.run_job(label='spc', xyz=WATER, level_of_theory=self.level, job_type=kind,
+                                           job_adapter='xtb')
+                job = next(iter(self.scheduler.job_dict['spc'][kind].values()))
+                self.assertEqual(job.job_status[1]['status'], 'done')
+                path = os.path.join(job.local_path, 'vibspectrum')
+
+                def write_spectrum():
+                    with open(path, 'w') as handle:
+                        handle.write(XTB_WATER_SPECTRUM)
+
+                write_spectrum()
+                self.outputs = {'freq': bad, 'opt': bad}
+                with self.record(), self.stand_ins():
+                    job.execute()
+                self.assertEqual((job.job_status[1]['status'], job.job_status[1]['error']),
+                                 ('errored', 'Incomplete frequencies'))
+                self.assertFalse(os.path.exists(path))
+                with open(path + '.old') as handle:
+                    self.assertEqual(handle.read(), XTB_WATER_SPECTRUM)
+
+                start_program = self.start_program
+
+                def start(folder, file_name):
+                    write_spectrum()
+                    return start_program(folder, file_name)
+
+                with self.record(), self.stand_ins(), patch.object(self, 'start_program', new=start):
+                    job.execute()
+                self.assertEqual(job.job_status[1]['status'], 'done', 'The spectrum of this run was not read')
+
+    def test_a_frequency_job_does_not_read_old_normal_modes(self):
+        """Modes that an earlier run left beside the log do not go with the new frequencies of a run that wrote none."""
+        old_modes = read('normal_mode', 'HO2', 'g98.out')
+        xyz = parse_geometry(os.path.join(ARC_TESTING_PATH, 'normal_mode', 'HO2', 'g98.out'))
+        old, new = [1224.98, 1355.27, 3158.76], [1111.11, 1444.44, 3333.33]
+        for kind in ('freq', 'optfreq'):
+            with self.subTest(kind=kind):
+                self.new_project()
+                self.run_arc('xtb', ('sp',), species=('[O]O', xyz))
+                self.outputs = dict.fromkeys(('freq', 'opt'), xtb_optfreq(xyz, [0.0] * 6 + old))
+                with self.record(), self.stand_ins():
+                    self.scheduler.run_job(label='spc', xyz=xyz, level_of_theory=self.level, job_type=kind,
+                                           job_adapter='xtb')
+                job = next(iter(self.scheduler.job_dict['spc'][kind].values()))
+                log_path, path = job.local_path_to_output_file, os.path.join(job.local_path, 'g98.out')
+                with open(path, 'w') as handle:
+                    handle.write(old_modes)
+                np.testing.assert_allclose(parser.parse_normal_mode_displacement(log_path)[0], old, atol=0.01)
+
+                self.outputs = dict.fromkeys(('freq', 'opt'), xtb_optfreq(xyz, [0.0] * 6 + new))
+                with self.record(), self.stand_ins():
+                    job.execute()
+                self.assertEqual((job.job_status[1]['status'], job.job_status[1]['error']), ('done', ''))
+                self.assertEqual(list(parser.parse_frequencies(log_path)), new)
+                freqs, modes = parser.parse_normal_mode_displacement(log_path)
+                self.assertIsNone(modes, f'The modes of an earlier run, at {freqs}, were read')
+                self.assertIsNone(parser.parse_geometry_in_normal_mode_frame(log_path))
+                self.assertFalse(os.path.exists(path))
+                with open(path + '.old') as handle:
+                    self.assertEqual(handle.read(), old_modes)
+
+    def test_a_queue_job_that_runs_incore_gets_the_same_check(self):
+        """The queue fallback records a failed check in the job's status, and does not raise."""
+        for software, bad in (('torchani', ANI_GEOMETRY), ('openbabel', OB_GEOMETRY)):
+            for output, status, error in ((bad, 'errored', 'Missing or non-finite energy'),
+                                          (GOOD[software]['conf_opt'], 'done', '')):
+                with self.subTest(software=software, status=status):
+                    self.new_project()
+                    self.run_arc(software, ('conf_opt', 'opt'))
+                    job = self.same_conformer('queue')
+                    self.outputs = {'conf_opt': output}
+                    with self.record(), self.stand_ins():
+                        job.execute()
+                    self.assertTrue(job.determine_job_status())
+                    self.assertEqual(job.job_status[0], 'done')
+                    self.assertEqual((job.job_status[1]['status'], job.job_status[1]['error']), (status, error))
+
+    def test_restart_after_move_before_output_restarts_job(self):
+        """Resume the real preceding checkpoint after an interruption inside a new launch."""
+        for software in ('xtb', 'torchani', 'openbabel'):
+            with self.subTest(software=software):
+                self.new_project()
+                self.run_arc(software, ('opt',), outputs={'opt': XTB_CRASH if software == 'xtb' else ANI_ERROR})
+                self.assertIsNone(self.output['convergence'])
+                saved = read_yaml_file(self.scheduler.restart_path)
+                previous = next(iter(self.scheduler.job_dict['spc']['opt'].values()))
+                folder = os.path.join(os.path.dirname(previous.local_path), f'opt_a{previous.job_num + 1}')
+                os.makedirs(folder, exist_ok=True)
+                path = os.path.join(folder, os.path.basename(previous.local_path_to_output_file))
+                old_text = GOOD[software]['opt']
+                with open(path, 'w') as handle:
+                    handle.write(old_text)
+                cuts = []
+
+                def cut(folder, file_name):
+                    self.assertEqual(os.path.join(folder, file_name), path)
+                    self.assertFalse(os.path.exists(path))
+                    with open(path + '.old') as handle:
+                        self.assertEqual(handle.read(), old_text)
+                    cuts.append(path)
+                    raise _Killed
+
+                with patch.object(self, 'start_program', new=cut):
+                    self.run_arc(software, ('opt',), restart=saved, expect=_Killed)
+                self.assertEqual(cuts, [path])
+                saved = read_yaml_file(self.scheduler.restart_path)
+                self.assertIsNone(saved['output']['spc']['convergence'])
+                self.run_arc(software, ('opt',), restart=saved)
+                self.assertEqual(len(self.started), 1)
+                restored = next(iter(self.scheduler.job_dict['spc']['opt'].values()))
+                self.assertEqual(restored.local_path_to_output_file, path)
+                self.assertEqual(restored.job_status[1]['status'], 'done')
+                self.assertIs(self.output['convergence'], True)
+
+    def test_written_linear_xtb_frequency_control(self):
+        """Written CO2 output, not an installed-xTB run: four modes are 3N-5."""
+        xyz = str_to_xyz('O 0 0 -1.16\nC 0 0 0\nO 0 0 1.16')
+        written = (' x T B version 6.3.3\n eigval : 0.0 0.0 0.0 0.0 0.0 650.0 651.0 1300.0 2400.0\n'
+                   ' finished run on written fixture\n')
+        self.run_arc('xtb', ('freq',), species=('O=C=O', xyz), outputs={'freq': written}, exit_code=0)
+        job = next(iter(self.scheduler.job_dict['spc']['freq'].values()))
+        self.assertEqual(job.job_status[1]['status'], 'done', job.job_status[1])
+        self.assertEqual(list(self.species.freqs), [650.0, 651.0, 1300.0, 2400.0])
+        self.assertIs(self.output['convergence'], True)
