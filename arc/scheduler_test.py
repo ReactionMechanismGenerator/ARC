@@ -15287,6 +15287,28 @@ class TestConformerEnergyRecord(queue_probe._ProbeTestCase):
                     self.assertEqual(self.started(), jobs)
                     self.assertIs(self.output['convergence'], True)
 
+    def test_conf_opt_pipe_ends_with_single_points_and_no_selection(self):
+        """
+        With the conformer SP stage on, the end of a conf_opt pipe selects no conformer. Each optimized conformer
+        gets a conf_sp, and then one conformer is selected by the single point energies.
+        """
+        submitted = list()
+
+        def complete_pipe(run):
+            """Complete a pipe run, and note what was selected before it was submitted."""
+            submitted.append((run.tasks[0].task_family, len(run.tasks), self.species.initial_xyz))
+            return self.complete_pipe(run)
+
+        self.new_run()
+        self.run_scheduler(ARCSpecies(label='N2H4', smiles='NN'), ('conf_opt', 'conf_sp', 'opt'),
+                           submit_pipe=complete_pipe)
+        self.assertEqual(submitted, [('conf_opt', 2, None), ('conf_sp', 2, None)])
+        self.assertEqual(self.selections(), [1])
+        self.assertEqual(self.species.conformer_records, [{'kind': 'sp', 'level': self.sp_level.energy_key(),
+                                                           'opt_level': self.opt_level.energy_key()}] * 2)
+        self.assertEqual(self.started(), ['opt'])
+        self.assertIs(self.output['convergence'], True)
+
     def test_pipe_mode_with_equal_sp_and_opt_levels_converges(self):
         """
         With conf_sp on and its level equal to the conf_opt level there is no SP stage. The species converges

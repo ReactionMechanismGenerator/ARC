@@ -582,9 +582,14 @@ class PipeCoordinator:
                 self.sched.run_composite_job(label)
 
     def _post_ingest_conf_opt(self, label: str) -> None:
-        """After all conformer opt tasks, pick the best conformer and run opt."""
+        """After all conformer opt tasks, queue the conf_sp jobs, if any, or pick the best conformer and run opt."""
         logger.info(f'\nConformer opt jobs for {label} successfully terminated (pipe mode).\n')
-        is_ts = self.sched.species_dict[label].is_ts
+        species = self.sched.species_dict[label]
+        is_ts = species.is_ts
+        owed_conf_sp = {i for i in range(len(species.conformers)) if self.sched.may_run_conformer_sp(label, i)}
+        if owed_conf_sp:
+            self.sched._pending_pipe_conf_sp.setdefault(label, set()).update(owed_conf_sp)
+            return
         try:
             if is_ts:
                 self.sched.determine_most_likely_ts_conformer(label)
