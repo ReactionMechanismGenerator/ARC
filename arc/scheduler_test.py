@@ -15339,6 +15339,61 @@ class TestConformerEnergyRecord(queue_probe._ProbeTestCase):
                 self.assertEqual(job.level.energy_key(), level.energy_key())
         self.assertNotEqual(self.opt_level.energy_key(), self.sp_level.energy_key())
 
+    def test_old_restart_file_clears_its_energies_with_one_warning(self):
+        """
+        A restart file of an older ARC holds energies with no records, and no geometries from before the
+        optimization. One warning names the species, and its own conformers are optimized before the selection.
+        """
+        self.new_run(plan=copy.deepcopy(self.COMPUTED_PREFERS_1))
+        restart_dict = self.killed_in_a_conformer_pipe(('conf_opt', 'opt'), keep_records=False)
+        restart_dict['species'][0].pop('conformers_before_opt')
+        self.run_scheduler(ARCSpecies(species_dict=restart_dict['species'][0]), ('conf_opt', 'opt'),
+                           restart_dict=restart_dict)
+        self.assertEqual([message for message in self.log if 'from a restart file with no record' in message],
+                         ['Clearing the conformer energies of N2H4: they are from a restart file with no record of '
+                          'their kind and level.'])
+        self.assertFalse([message for message in self.log if 'Not saving the conformer records' in message])
+        self.assertEqual(self.started(), ['conf_opt_0', 'conf_opt_1', 'opt'])
+        self.assertEqual(len(self.species.conformers), 2)
+        self.assertEqual(self.selections(), [1])
+
+    def test_conf_sp_restored_from_an_old_restart_file_is_not_selected_by(self):
+        """
+        An older ARC is killed while conf_sp_0 runs and after conf_sp_1 ended. ARC has no record that conformer 0
+        was optimized. The restored job runs on, its energy, which is the lowest, is dropped with one log line, and
+        conformer 0 is optimized. The one selection is by the energies of the new single points.
+        """
+        kinds = ('conf_opt', 'conf_sp', 'opt')
+        self.new_run(plan={'conf_opt_0': [('high', 1), ('high', 1)], 'conf_sp_0': [('good', 5), ('high', 1)]})
+
+        def save_and_kill():
+            """Save the restart file and kill ARC once conf_sp_0 is the only job left."""
+            if self.started()[2:] and self.scheduler.running_jobs['N2H4'] == ['conf_sp_0']:
+                self.scheduler.save_restart_dict()
+                raise queue_probe._Killed
+
+        self.on_pass = save_and_kill
+        self.run_scheduler(ARCSpecies(label='N2H4', smiles='NN'), kinds, expect=queue_probe._Killed)
+        self.on_pass = None
+        before = ['conf_opt_0', 'conf_opt_1', 'conf_sp_0', 'conf_sp_1']
+        self.assertEqual(self.started(), before)
+        restart_dict = read_yaml_file(os.path.join(self.project_directory, 'restart.yml'))
+        restart_dict['species'][0].pop('conformer_records', None)
+
+        self.run_scheduler(ARCSpecies(species_dict=restart_dict['species'][0]), kinds, restart_dict=restart_dict)
+        self.assertEqual(self.queue.cancelled, list())
+        started = self.started()[len(before):]
+        self.assertEqual(sorted(started[:-1]), before)
+        self.assertEqual(started[-1], 'opt')
+        self.assertLess(started.index('conf_opt_0'), started.index('conf_sp_0'))
+        self.assertEqual(len([message for message in self.log if 'Dropping the conf_sp energy of conformer 0 of N2H4'
+                              in message]), 1)
+        self.assertEqual(len([message for message in self.log if 'Dropping the conf_sp energy' in message]), 1)
+        self.assertEqual(self.species.conformer_records, [{'kind': 'sp', 'level': self.sp_level.energy_key(),
+                                                           'opt_level': self.opt_level.energy_key()}] * 2)
+        self.assertEqual(self.selections(), [1])
+        self.assertIs(self.output['convergence'], True)
+
 
 if __name__ == '__main__':
     unittest.main(testRunner=unittest.TextTestRunner(verbosity=2))

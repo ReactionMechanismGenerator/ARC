@@ -1041,6 +1041,7 @@ class Scheduler(object):
                 rxn.check_done_opt_r_n_p()
             logger.info('\n\n')
         self.resolve_ts_adapters(ts_adapters)
+        self.clear_unknown_conformer_energies()
 
         for species in self.species_list:
             if not isinstance(species, ARCSpecies):
@@ -1640,6 +1641,14 @@ class Scheduler(object):
                                 self.species_dict[label].set_conformer_energy(i, None)
                                 logger.warning(f'{label} conformer {i} is not part of the selection because its '
                                                f'{"SP" if "conf_sp" in job_name else "optimization"} job failed.')
+                            if 'conf_sp' in job_name and self.may_run_conformer_opt(label, i):
+                                species, opt_key = self.species_dict[label], self.expected_energy(label)['opt_level']
+                                if species.conformer_records[i]['opt_level'] != opt_key:
+                                    # The job was restored from a restart file with no record of a conf_opt job.
+                                    if species.conformer_energies[i] is not None:
+                                        logger.info(f'Dropping the conf_sp energy of conformer {i} of {label}, and '
+                                                    f'optimizing it: there is no record of a conf_opt at {opt_key}.')
+                                    self.run_owed_conformer_jobs(label, conformer=i)
                             # Just terminated a conformer job.
                             # Are there additional conformer jobs currently running for this species?
                             # Note: end_job already removed the current job from running_jobs,
@@ -2577,24 +2586,42 @@ class Scheduler(object):
             return False
         return self.run_owed_conformer_jobs(label)
 
-    def run_owed_conformer_jobs(self, label: str) -> bool:
+    def clear_unknown_conformer_energies(self) -> None:
+        """
+        Clear the conformer energies that come from a restart file with no conformer records. The present conformers
+        become the geometries to optimize if the file has none from before the optimization.
+        """
+        labels = list()
+        for label, species in self.species_dict.items():
+            for i, record in enumerate(species.conformer_records):
+                if record['kind'] == 'unknown':
+                    species.set_conformer_energy(i, None)
+                    labels.append(label)
+            if label in labels and species.conformers_before_opt is None:
+                species.conformers_before_opt = tuple(species.conformers)
+        if labels:
+            logger.warning(f'Clearing the conformer energies of {", ".join(dict.fromkeys(labels))}: they are from a '
+                           f'restart file with no record of their kind and level.')
+
+    def run_owed_conformer_jobs(self, label: str, conformer: int | None = None) -> bool:
         """
         Clear the conformer energies of a species that cannot be ranked, and run the conf_sp or the conf_opt job that
         each idle conformer is owed. If a conformer isomorphism troubleshooting round may not be recovered, run nothing.
 
         Args:
             label (str): The species label (not a TS).
+            conformer (int, optional): The index of the one conformer to handle. ``None`` for all.
 
         Returns:
             bool: Whether jobs were run, or were owed and refused with no energy left to select a conformer by.
         """
         species, expected = self.species_dict[label], self.expected_energy(label)
         xyzs = species.conformers_before_opt if species.conformers_before_opt is not None else species.conformers
-        indices = range(min(len(species.conformers), len(xyzs)))
+        indices = [i for i in range(min(len(species.conformers), len(xyzs))) if conformer in (None, i)]
         owed_sp = [i for i in indices if self.may_run_conformer_sp(label, i)]
         owed_opt = [i for i in indices if self.may_run_conformer_opt(label, i)]
         for i, record in enumerate(species.conformer_records if len(species.conformers) > 1 else list()):
-            if record != expected:
+            if record != expected and conformer in (None, i):
                 species.set_conformer_energy(i, None)
         if not owed_sp and not owed_opt:
             return False
