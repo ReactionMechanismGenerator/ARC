@@ -29,6 +29,7 @@ import arc.job.adapters.ts.kinbot_ts as kinbot_ts
 import arc.job.adapters.ts.rits_ts as rits_ts
 import arc.job.adapters.ts.xtb_gsm as xtb_gsm
 import arc.parser.parser as parser
+import arc.scheduler_resubmission_test as queue_probe
 import arc.settings.settings as repo_settings
 from arc.checks.common import (IRC_CAUSE_COMPARISON_INCONCLUSIVE, IRC_CAUSE_ENDPOINT_OPT_NOT_CONVERGED,
                                IRC_CAUSE_JOB_FAILED, IRC_JOB_FAILED_WARNING, NMD_ACCEPTED_ON_IRC_WARNING,
@@ -49,8 +50,8 @@ from arc.job.adapters.ts.crest import engine_unavailable_reason as crest_engine_
 from arc.job.factory import job_factory
 from arc.job.local import execute_command
 from arc.job.pipe.pipe_coordinator import PipeCoordinator
-from arc.job.pipe.pipe_run import build_rotor_scan_1d_tasks
-from arc.job.pipe.pipe_state import TaskState, initialize_task, update_task_state
+from arc.job.pipe.pipe_run import PipeRun, build_rotor_scan_1d_tasks
+from arc.job.pipe.pipe_state import TaskState, get_task_attempt_dir, initialize_task, update_task_state
 from arc.job.ssh import SSHClient
 from arc.job.trsh import determine_ess_status
 from arc.level import Level, get_freq_level_for_composite_method
@@ -3096,6 +3097,128 @@ H       1.27889520   -0.81548721   -0.12940984"""
         self.assertTrue(handled)
         self.assertEqual(sched.species_dict[label].conformer_energies, [None, None, None])
         run_job.assert_not_called()
+
+    @contextlib.contextmanager
+    def _conformer_jobs_not_submitted(self):
+        """Keep the real ``run_job``, which tracks each job, and stop only the submission itself."""
+        with patch.object(Scheduler, 'check_max_simultaneous_jobs_limit'), patch.object(JobAdapter, 'execute'):
+            yield
+
+    def _noted_level_scheduler(self, **overrides):
+        """
+        Run a first round of three conformers and respawn them all at the first conformer isomorphism
+        troubleshooting level. No conformer attribute is set here, only product code writes them.
+
+        Args:
+            **overrides: Scheduler kwargs that replace the shared ones.
+
+        Returns:
+            Scheduler: The scheduler, with the three conf_opt jobs of the troubleshooting round running.
+        """
+        label = 'methylamine'
+        spc = ARCSpecies(label=label, smiles='CN', xyz=[self._METHYLAMINE_XYZ] * 3)
+        sched = Scheduler(testing=True, restart_dict=dict(), **self._conformer_test_kwargs([spc], **overrides))
+        spc.conformers_before_opt = tuple(spc.conformers)
+        with self._conformer_jobs_not_submitted():
+            for i, xyz in enumerate(spc.conformers):
+                sched.run_job(label=label, xyz=xyz, job_type='conf_opt', level_of_theory=sched.conformer_opt_level,
+                              conformer=i)
+            for i in range(3):
+                self._end_conf_opt(sched, i, energy=-250000.0 - i, xyz=self._METHYLAMINE_NON_ISOMORPHIC_XYZ)
+            sched.troubleshoot_conformer_isomorphism(label=label)
+        self.assertEqual(get_conformer_isomorphism_trsh_history(sched.output[label]['conformers']),
+                         ['conformer wb97xd/def2TZVP'])
+        self.assertEqual(sched.running_jobs[label], ['conf_opt_0', 'conf_opt_1', 'conf_opt_2'])
+        self.assertEqual(spc.conformer_energies, [None, None, None])
+        return sched
+
+    def _end_conf_opt(self, sched, i, energy, xyz):
+        """
+        End a running conf_opt job with a result, which the real ``parse_conformer`` stores.
+
+        Args:
+            sched (Scheduler): The scheduler.
+            i (int): The conformer index.
+            energy (float): The energy in the output.
+            xyz (str): The geometry in the output, ``None`` if it has none.
+        """
+        label = 'methylamine'
+        job = sched.job_dict[label]['conf_opt'][i]
+        job.job_status = ['done', {'status': 'done', 'keywords': list(), 'error': '', 'line': ''}]
+        sched.running_jobs[label].remove(f'conf_opt_{i}')
+        with patch.object(parser, 'parse_geometry', return_value=str_to_xyz(xyz) if xyz is not None else None), \
+                patch.object(parser, 'parse_e_elect', return_value=energy):
+            self.assertFalse(sched.parse_conformer(job=job, label=label, i=i))
+
+    def test_conf_opt_with_an_energy_and_no_geometry_writes_neither(self):
+        """A conf_opt output with an energy and no geometry leaves the conformer as it was, without an energy."""
+        label = 'methylamine'
+        spc = ARCSpecies(label=label, smiles='CN', xyz=[self._METHYLAMINE_XYZ] * 2)
+        conformers = copy.deepcopy(spc.conformers)
+        sched = Scheduler(testing=True, restart_dict=dict(), **self._conformer_test_kwargs([spc]))
+        with self._conformer_jobs_not_submitted():
+            sched.run_job(label=label, xyz=spc.conformers[0], job_type='conf_opt',
+                          level_of_theory=sched.conformer_opt_level, conformer=0)
+        self._end_conf_opt(sched, 0, energy=-250000.0, xyz=None)
+        self.assertEqual(spc.conformer_energies, [None, None])
+        self.assertEqual(spc.conformers, conformers)
+
+    def test_old_restart_at_a_noted_level_gives_no_sp_to_an_unoptimized_conformer(self):
+        """
+        A restart file with no conformer records holds a troubleshooting round in which conformer 0 is running and
+        conformer 2 is idle, with an energy on its geometry from before the optimization. Conformer 2 gets no
+        single point: it is optimized at the noted level, as conformer 1 is, which has no energy.
+        """
+        label = 'methylamine'
+        overrides = dict(conformer_sp_level=Level(repr='ccsd(t)/cc-pvtz'),
+                         job_types=dict(self.job_types1, conf_sp=True))
+        sched = self._noted_level_scheduler(**overrides)
+        for i in (1, 2):
+            sched.running_jobs[label].remove(f'conf_opt_{i}')
+        sched.save_restart_dict()
+        restart_dict = read_yaml_file(sched.restart_path)
+        saved = restart_dict['species'][0]
+        saved.pop('conformer_records', None)
+        saved['conformer_energies'] = [None, None, 25.0]
+        saved['conformers'][2] = saved['conformers_before_opt'][2]
+        save_yaml_file(path=sched.restart_path, content=restart_dict)
+        with self._conformer_jobs_not_submitted():
+            restarted = self._conformer_trsh_restart(sched, **overrides)
+            self.assertEqual(sorted(restarted.job_dict[label]), ['conf_opt'])
+            restarted.run_conformer_jobs(labels=[label])
+        self.assertEqual(sorted(restarted.job_dict[label].get('conf_sp', dict())), list(),
+                         'a conformer that was not optimized got a single point job')
+        self.assertEqual({i: self._conformer_trsh_level(job.level)
+                          for i, job in restarted.job_dict[label]['conf_opt'].items()},
+                         {i: 'wb97xd/def2tzvp' for i in range(3)})
+
+    def test_noted_troubleshooting_level_survives_a_restart(self):
+        """
+        The run is killed in a troubleshooting round: conformers 0 and 2 ended at the noted level and conformer 1
+        ended with no result. The restart keeps the two energies, which are at the noted level, and optimizes
+        conformer 1 at that level before it selects a conformer.
+        """
+        label = 'methylamine'
+        sched = self._noted_level_scheduler()
+        with self._conformer_jobs_not_submitted():
+            for i, energy in ((0, -250100.0), (2, -250200.0)):
+                self._end_conf_opt(sched, i, energy=energy, xyz=self._METHYLAMINE_XYZ)
+        sched.running_jobs[label].remove('conf_opt_1')
+        sched.save_restart_dict()
+        saved = read_yaml_file(sched.restart_path)
+        self.assertIn('Troubleshooting conformer isomorphism at wb97xd/def2TZVP; ',
+                      saved['output'][label]['conformers'])
+        self.assertFalse(saved['running_jobs'].get(label))
+        with self._conformer_jobs_not_submitted(), \
+                patch.object(Scheduler, 'get_server_job_ids', side_effect=_StopLoop):
+            restarted = self._conformer_trsh_restart(sched)
+            with self.assertRaises(_StopLoop):
+                restarted.schedule_jobs()
+        self.assertEqual(restarted.running_jobs[label], ['conf_opt_1'],
+                         'a conformer was selected before the round at the noted level ended')
+        self.assertEqual(self._conformer_trsh_level(restarted.job_dict[label]['conf_opt'][1].level),
+                         'wb97xd/def2tzvp')
+        self.assertEqual(restarted.species_dict[label].conformer_energies, [-250100.0, None, -250200.0])
 
     def test_idle_conf_sp_restart_does_not_reopen_a_completed_selection(self):
         """An idle species whose conformer SP selection completed is not resubmitted."""
@@ -14798,6 +14921,302 @@ class TestSpawnTsJobsCrestQueueJob(unittest.TestCase):
         with patch.object(Scheduler, 'run_ts_conformer_jobs') as mock_run_ts_conformer_jobs:
             sched.run_conformer_jobs(labels=[rxn.ts_label])
         mock_run_ts_conformer_jobs.assert_not_called()
+
+
+class TestConformerEnergyRecord(queue_probe._ProbeTestCase):
+    """
+    What ARC does with a conformer depends on the kind and the level of its energy.
+
+    The real ``Scheduler`` runs from its constructor through its main loop, on the fake queue of the resubmission
+    tests. The stand-ins here are the force field search, which gives two planned conformers, and the submission of a
+    pipe run. The force field, and a file of the user, prefer conformer 0. The optimization, where conformer 0
+    ends with the ``'high'`` output and conformer 1 with the ``'good'`` one, prefers conformer 1.
+    """
+
+    FF_ENERGIES = (-320.0, -310.0)
+    COMPUTED_PREFERS_1 = {'conf_opt_0': [('high', 1)], 'conf_opt_1': [('good', 1)]}
+
+    def setUp(self):
+        super().setUp()
+        self.opt_level = Level(method='wb97xd', basis='def2svp', software='gaussian')
+        self.sp_level = Level(method='wb97xd', basis='def2tzvp', software='gaussian')
+        geometry = parser.parse_geometry(os.path.join(queue_probe.LOGS, 'N2H4_opt.out'))
+        # Neither is a geometry that an output holds.
+        self.guesses = [dict(geometry, coords=tuple(tuple(factor * x for x in atom) for atom in geometry['coords']))
+                        for factor in (1.02, 0.98)]
+
+    def new_run(self, **kwargs):
+        """Start over. Every species ends its jobs with the outputs of N2H4."""
+        super().new_run(**kwargs)
+        self.pipe_runs = list()
+        write_log = self.queue.write_log
+        self.queue.write_log = lambda job, result: write_log(SimpleNamespace(**{**vars(job), 'label': 'N2H4'}), result)
+
+    def run_scheduler(self, species, kinds, submit_pipe=None, expect=None, restart_dict=None, **kwargs):
+        """
+        Construct a Scheduler, which runs the main loop to its end.
+
+        Args:
+            species (ARCSpecies): The species.
+            kinds (tuple): The job types to run.
+            submit_pipe (Callable, optional): Stands in for the submission of a pipe run. Pipe mode is off without it.
+            expect (type, optional): The exception that ends the run.
+            restart_dict (dict, optional): The restart dictionary.
+            **kwargs: Scheduler kwargs that replace the shared ones.
+        """
+        conformers = [{'xyz': xyz, 'FF energy': energy} for xyz, energy in zip(self.guesses, self.FF_ENERGIES)]
+        job_types = {job_type: job_type in kinds for job_type in
+                     ('conf_opt', 'conf_sp', 'opt', 'fine', 'freq', 'sp', 'rotors', 'orbitals', 'onedmin', 'irc',
+                      'bde')}
+        self.species, self.scheduler = species, Scheduler.__new__(Scheduler)
+        with patch.dict('arc.job.pipe.pipe_coordinator.pipe_settings',
+                        {'enabled': submit_pipe is not None, 'min_tasks': 2}), \
+                patch.object(PipeRun, 'submit_to_scheduler', new=lambda run: submit_pipe(run)), \
+                patch('arc.species.conformers.generate_conformers', return_value=conformers), \
+                self.assertLogs('arc', level='INFO') as logged, \
+                self.assertRaises(expect) if expect is not None else contextlib.nullcontext():
+            self.scheduler.__init__(**dict(project='probe', ess_settings={'gaussian': ['local']},
+                                           species_list=[species], composite_method=None,
+                                           conformer_opt_level=self.opt_level, conformer_sp_level=self.sp_level,
+                                           opt_level=self.opt_level, freq_level=self.opt_level,
+                                           sp_level=self.opt_level, scan_level=self.opt_level,
+                                           ts_guess_level=self.opt_level, orbitals_level=self.opt_level,
+                                           project_directory=self.project_directory, job_types=job_types,
+                                           restart_dict=restart_dict if restart_dict is not None else dict())
+                                    | kwargs)
+        self.log = [record.getMessage() for record in logged.records]
+        self.output = self.scheduler.output[species.label]
+
+    def started(self):
+        """The jobs that the queue accepted, in order."""
+        return [job.name.split('_a')[0] for job in self.queue.accepted]
+
+    def selections(self):
+        """The conformer index that each selection logs."""
+        return [int(re.search(r'Conformer number (\d+)', message).group(1)) for message in self.log
+                if 'is used for geometry optimization' in message]
+
+    def keep_pipe_pending(self, run):
+        """Submit a pipe run whose tasks do not start."""
+        self.pipe_runs.append(run)
+        return 'submitted', '4242[]'
+
+    def complete_pipe(self, run):
+        """Submit a pipe run whose tasks end at once: conformer 0 with the higher energy, conformer 1 with the lower."""
+        self.pipe_runs.append(run)
+        for spec in run.tasks:
+            now = time.time()
+            update_task_state(run.pipe_root, spec.task_id, TaskState.CLAIMED, claimed_by='worker', claim_token='claim',
+                              claimed_at=now, lease_expires_at=now + 300)
+            update_task_state(run.pipe_root, spec.task_id, TaskState.RUNNING, started_at=now)
+            folder = os.path.join(get_task_attempt_dir(run.pipe_root, spec.task_id, 0), 'calcs')
+            os.makedirs(folder)
+            self.queue.write_log(SimpleNamespace(label=spec.owner_key, name=spec.task_family, folder=folder),
+                                 'good' if spec.ingestion_metadata['conformer_index'] else 'high')
+            update_task_state(run.pipe_root, spec.task_id, TaskState.COMPLETED, ended_at=time.time())
+        return 'submitted', '4242[]'
+
+    def killed_in_a_conformer_pipe(self, kinds, keep_records=True):
+        """
+        Kill a first run while its conf_opt pipe holds both conformers, and read the restart file it left.
+
+        Args:
+            kinds (tuple): The job types of the run.
+            keep_records (bool, optional): Whether the file keeps the conformer records. An older ARC writes none.
+
+        Returns:
+            dict: The restart dictionary.
+        """
+        def save_and_kill():
+            """Save the restart file, as the end of any job of another species does, and kill ARC."""
+            self.scheduler.save_restart_dict()
+            raise queue_probe._Killed
+
+        self.on_pass = save_and_kill
+        self.run_scheduler(ARCSpecies(label='N2H4', smiles='NN'), kinds, submit_pipe=self.keep_pipe_pending,
+                           expect=queue_probe._Killed)
+        self.on_pass = None
+        self.assertEqual([(run.tasks[0].task_family, len(run.tasks)) for run in self.pipe_runs], [('conf_opt', 2)])
+        self.assertEqual(self.started(), list())
+        restart_dict = read_yaml_file(os.path.join(self.project_directory, 'restart.yml'))
+        self.assertEqual(restart_dict['species'][0]['conformer_energies'], list(self.FF_ENERGIES))
+        self.assertFalse(restart_dict['running_jobs'].get('N2H4'))
+        if not keep_records:
+            restart_dict['species'][0].pop('conformer_records', None)
+        return restart_dict
+
+    def test_restart_during_a_conformer_pipe_does_not_select_by_force_field_energy(self):
+        """
+        A restart file that was saved during a conf_opt pipe holds force field energies and no running job. The
+        restart optimizes both conformers and then selects once, by the optimization energies. This holds for a
+        file with conformer records and for one of an older ARC, without them.
+        """
+        for keep_records in (True, False):
+            with self.subTest(keep_records=keep_records):
+                self.new_run(plan=copy.deepcopy(self.COMPUTED_PREFERS_1))
+                restart_dict = self.killed_in_a_conformer_pipe(('conf_opt', 'opt'), keep_records=keep_records)
+                self.run_scheduler(ARCSpecies(species_dict=restart_dict['species'][0]), ('conf_opt', 'opt'),
+                                   restart_dict=restart_dict)
+                self.assertEqual(self.started(), ['conf_opt_0', 'conf_opt_1', 'opt'],
+                                 f'selected conformer {self.selections()} by the force field energies')
+                self.assertEqual(self.selections(), [1])
+                self.assertIs(self.output['convergence'], True)
+
+    def test_user_conformer_file_energies_are_not_ranked_against_computed_ones(self):
+        """
+        The user gives a conformers file with an energy for both conformers, or for conformer 0 only. With conf_opt
+        on, both are optimized before the one selection. With conf_opt off, the file energies rank the conformers.
+        """
+        for conf_opt in (True, False):
+            for energies in ((0.0, 5.0), (0.0, None)):
+                with self.subTest(conf_opt=conf_opt, energies=energies):
+                    self.new_run(plan=copy.deepcopy(self.COMPUTED_PREFERS_1))
+                    path = os.path.join(self.root, 'conformers.txt')
+                    with open(path, 'w') as f:
+                        for i, (xyz, energy) in enumerate(zip(self.guesses, energies)):
+                            f.write(f'conformer {i}:\n{xyz_to_str(xyz)}\nSMILES: NN\n')
+                            f.write(f'Relative Energy: {energy} kJ/mol\n\n\n' if energy is not None else '\n\n')
+                    species = ARCSpecies(label='N2H4', smiles='NN', xyz=path)
+                    self.assertEqual(len(species.conformers), 2)
+                    self.assertEqual(species.conformer_energies, list(energies))
+                    self.run_scheduler(species, ('conf_opt', 'opt') if conf_opt else ('opt',), dont_gen_confs=['N2H4'])
+                    self.assertEqual(self.started(), ['conf_opt_0', 'conf_opt_1', 'opt'] if conf_opt else ['opt'],
+                                     f'selected conformer {self.selections()}')
+                    self.assertEqual(self.selections(), [1 if conf_opt else 0])
+
+    def test_conformer_whose_optimization_failed_for_good_cannot_win(self):
+        """
+        Without the conformer SP stage, a conformer whose optimization failed for good keeps no force field energy,
+        so it is not in the selection. If both optimizations fail, no conformer is selected.
+        """
+        crash = [('crash', 1)] * 20
+        with self.subTest('conformer 0 fails'):
+            self.new_run(plan={'conf_opt_0': list(crash), 'conf_opt_1': [('good', 1)]})
+            self.run_scheduler(ARCSpecies(label='N2H4', smiles='NN'), ('conf_opt', 'opt'))
+            self.assertGreaterEqual(self.started().count('conf_opt_0'), 2)
+            self.assertEqual(self.selections(), [1])
+            self.assertIsNone(self.species.conformer_energies[0], 'the force field energy is still in the selection')
+        with self.subTest('both fail'):
+            self.new_run(plan={'conf_opt_0': list(crash), 'conf_opt_1': list(crash)})
+            self.run_scheduler(ARCSpecies(label='N2H4', smiles='NN'), ('conf_opt', 'opt'))
+            self.assertEqual(self.selections(), list())
+            self.assertNotIn('opt', self.started())
+
+    def test_all_failed_conf_opt_gives_no_force_field_selection(self):
+        """
+        With the default job types, no conformer is selected and optimized further when no conf_opt job gives a
+        result, whether the jobs crash or leave no output.
+        """
+        default_kinds = tuple(job_type for job_type, is_on in initialize_job_types(dict()).items() if is_on)
+        self.assertIn('conf_opt', default_kinds)
+        self.assertNotIn('conf_sp', default_kinds)
+        for fate in ('crash', 'none'):
+            with self.subTest(fate=fate):
+                # Any later job fails too, so a wrong selection ends the run soon.
+                self.new_run(plan={name: [(fate, 1)] * 20 for name in ('conf_opt_0', 'conf_opt_1', 'N2H4')})
+                self.run_scheduler(ARCSpecies(label='N2H4', smiles='NN'), default_kinds)
+                self.assertEqual({name for name in self.started() if name.startswith('conf_opt')},
+                                 {'conf_opt_0', 'conf_opt_1'})
+                self.assertEqual(self.selections(), list())
+                self.assertEqual([name for name in self.started() if not name.startswith('conf_opt')], list())
+                self.assertIsNot(self.output['convergence'], True)
+
+    def test_conf_opt_off_with_force_field_energies(self):
+        """
+        With conf_opt off, ARC still generates conformers for a species with no geometry, optimizes them, and
+        selects by the optimization energies. A restart of that run which finds only force field energies must
+        not select by them: it optimizes the conformers too, or it refuses with an error that names conf_opt.
+        """
+        self.new_run(plan=copy.deepcopy(self.COMPUTED_PREFERS_1))
+        self.run_scheduler(ARCSpecies(label='N2H4', smiles='NN'), ('opt',))
+        self.assertEqual(self.started(), ['conf_opt_0', 'conf_opt_1', 'opt'])
+        self.assertEqual(self.selections(), [1])
+        self.assertIs(self.output['convergence'], True)
+
+        self.new_run(plan=copy.deepcopy(self.COMPUTED_PREFERS_1))
+        restart_dict = self.killed_in_a_conformer_pipe(('opt',))
+        self.run_scheduler(ARCSpecies(species_dict=restart_dict['species'][0]), ('opt',), restart_dict=restart_dict)
+        if 'opt' in self.started():
+            self.assertEqual(self.started(), ['conf_opt_0', 'conf_opt_1', 'opt'],
+                             f'selected conformer {self.selections()} by the force field energies')
+            self.assertEqual(self.selections(), [1])
+        else:
+            self.assertIn('conf_opt', self.output['errors'])
+
+    def ts_with_guesses(self, count):
+        """
+        A TS whose guesses are known, so that its conformer jobs are next.
+
+        Args:
+            count (int): The number of guesses.
+
+        Returns:
+            ARCSpecies: The TS.
+        """
+        # Expand the second guess, so that ARC does not cluster the two into one.
+        xyzs = [dict(self.guesses[0], coords=tuple(tuple(factor * x for x in atom) for atom in self.guesses[0]['coords']))
+                for factor in (1.0, 1.3)][:count]
+        ts = ARCSpecies(label='TS0', is_ts=True, multiplicity=1, charge=0, compute_thermo=False, xyz=xyzs)
+        self.assertEqual([tsg.success for tsg in ts.ts_guesses], [True] * count)
+        ts.rxn_label, ts.tsg_spawned = 'N2H4 <=> N2H4', True
+        return ts
+
+    def test_ts_conformer_optimization_queues_no_conformer_sp(self):
+        """With the conformer SP stage on, the conf_opt jobs of two TS guesses end and no single point is queued."""
+        self.new_run(plan=copy.deepcopy(self.COMPUTED_PREFERS_1))
+        self.run_scheduler(self.ts_with_guesses(2), ('conf_opt', 'conf_sp', 'opt'))
+        self.assertEqual(self.started(), ['conf_opt_0', 'conf_opt_1', 'opt'])
+        self.assertEqual(self.scheduler._pending_pipe_conf_sp, dict())
+        self.assertEqual(self.species.chosen_ts, 1)
+
+    def test_species_outside_the_conformer_stage_converge_with_the_stage_on(self):
+        """
+        A species with one conformer, an atom, and a TS have no conformer SP stage. Each converges with conf_sp on
+        as it does with conf_sp off, and runs the same jobs.
+        """
+        cases = {'one conformer': (lambda: ARCSpecies(label='N2H4', smiles='NN', xyz=self.guesses[0]),
+                                   ('conf_opt', 'opt'), ['opt']),
+                 'atom': (lambda: ARCSpecies(label='H', smiles='[H]'), ('conf_opt', 'opt', 'sp'), ['sp']),
+                 'TS': (lambda: self.ts_with_guesses(1), ('conf_opt', 'opt'), ['opt'])}
+        for name, (make_species, kinds, jobs) in cases.items():
+            for conf_sp in (False, True):
+                with self.subTest(species=name, conf_sp=conf_sp):
+                    self.new_run()
+                    species = make_species()
+                    self.run_scheduler(species, kinds + (('conf_sp',) if conf_sp else ()),
+                                       dont_gen_confs=[species.label])
+                    self.assertEqual(self.started(), jobs)
+                    self.assertIs(self.output['convergence'], True)
+
+    def test_pipe_mode_with_equal_sp_and_opt_levels_converges(self):
+        """
+        With conf_sp on and its level equal to the conf_opt level there is no SP stage. The species converges
+        after a conf_opt pipe as it does after single conf_opt jobs.
+        """
+        for submit_pipe in (None, self.complete_pipe):
+            with self.subTest(pipe=submit_pipe is not None):
+                self.new_run(plan=copy.deepcopy(self.COMPUTED_PREFERS_1))
+                self.run_scheduler(ARCSpecies(label='N2H4', smiles='NN'), ('conf_opt', 'conf_sp', 'opt'),
+                                   submit_pipe=submit_pipe, conformer_sp_level=self.opt_level)
+                self.assertEqual(self.started(), ['opt'] if submit_pipe else ['conf_opt_0', 'conf_opt_1', 'opt'])
+                self.assertEqual(self.selections(), [1])
+                self.assertIs(self.output['convergence'], True)
+
+    def test_energy_key_of_the_level_that_ran_equals_the_configured_one(self):
+        """
+        The level of each conformer job that ran has the energy key of the configured level, also after a crash that
+        ARC troubleshoots. The two conformer levels have different keys.
+        """
+        self.new_run(plan={'conf_opt_0': [('crash', 1), ('crash', 1), ('high', 1)], 'conf_opt_1': [('good', 1)]})
+        self.run_scheduler(ARCSpecies(label='N2H4', smiles='NN'), ('conf_opt', 'conf_sp', 'opt'))
+        self.assertEqual(self.started().count('conf_opt_0'), 3)
+        jobs = self.scheduler.job_dict['N2H4']
+        for job_type, level in (('conf_opt', self.opt_level), ('conf_sp', self.sp_level)):
+            self.assertEqual(sorted(jobs[job_type]), [0, 1])
+            for job in jobs[job_type].values():
+                self.assertEqual(job.level.simple(), level.simple())
+                self.assertEqual(job.level.energy_key(), level.energy_key())
+        self.assertNotEqual(self.opt_level.energy_key(), self.sp_level.energy_key())
 
 
 if __name__ == '__main__':
