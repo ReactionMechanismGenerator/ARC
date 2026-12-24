@@ -1552,7 +1552,7 @@ class Scheduler(object):
                                f'submitting them as individual jobs.')
                 piped = set()
             for i in sorted(conformer_indices - piped):
-                self.run_sp_job(label=label, level=self.conformer_sp_level, conformer=i)
+                self.run_sp_job(label=label, level=self.conformer_level(label, 'conf_sp'), conformer=i)
 
     def schedule_jobs(self):
         """
@@ -2602,7 +2602,7 @@ class Scheduler(object):
         if history and self.refuse_conformer_isomorphism_trsh_recovery(label):
             return all(energy is None for energy in species.conformer_energies)
         for i in owed_sp:
-            self.run_sp_job(label=label, level=self.conformer_sp_level, conformer=i)
+            self.run_sp_job(label=label, level=self.conformer_level(label, 'conf_sp'), conformer=i)
         if history:
             self.respawn_conformers(label=label, level_of_theory=history[-1].split(' ', 1)[1], conformers=owed_opt)
         else:
@@ -4410,7 +4410,7 @@ class Scheduler(object):
         plotter.save_conformers_file(project_directory=self.project_directory,
                                      label=label,
                                      xyzs=self.species_dict[label].conformers,
-                                     level_of_theory=self.conformer_opt_level,
+                                     level_of_theory=self.conformer_level(label, 'conf_opt'),
                                      multiplicity=self.species_dict[label].multiplicity,
                                      charge=self.species_dict[label].charge,
                                      is_ts=False,
@@ -4434,7 +4434,7 @@ class Scheduler(object):
                     self.run_job(label=label,
                                      xyz=xyz,
                                      job_type='conf_opt',
-                                     level_of_theory=self.conformer_opt_level,
+                                     level_of_theory=self.conformer_level(label, 'conf_opt'),
                                      conformer=i,
                                      )
             elif len(self.species_dict[label].conformers) == 1:
@@ -4606,7 +4606,8 @@ class Scheduler(object):
             plotter.save_conformers_file(project_directory=self.project_directory,
                                          label=label,
                                          xyzs=self.species_dict[label].conformers,
-                                         level_of_theory=self.conformer_opt_level if not sp_flag else self.conformer_sp_level,
+                                         level_of_theory=self.conformer_level(
+                                             label, 'conf_sp' if self.sp_stage_applies(label) else 'conf_opt'),
                                          multiplicity=self.species_dict[label].multiplicity,
                                          charge=self.species_dict[label].charge,
                                          is_ts=False,
@@ -7178,7 +7179,7 @@ class Scheduler(object):
             for i, xyz in enumerate(self.species_dict[label].conformers):
                 self.run_job(label=label,
                              xyz=xyz,
-                             level_of_theory=self.conformer_opt_level,
+                             level_of_theory=self.conformer_level(label, 'conf_opt'),
                              job_type='conf_opt',
                              conformer=i,
                              )

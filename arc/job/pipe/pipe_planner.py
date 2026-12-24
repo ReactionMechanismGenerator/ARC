@@ -121,7 +121,7 @@ class PipePlanner:
         Returns:
             set[int]: Conformer indices that were piped (all or empty).
         """
-        level = self.sched.conformer_opt_level
+        level = self.sched.conformer_level(label, 'conf_opt')
         n_conformers = len(self.sched.species_dict[label].conformers)
         submitted = self._try_pipe_job(
             run_id=f'{label}_conf_opt',
@@ -151,7 +151,7 @@ class PipePlanner:
             return set()
         if not self.sched.conformer_sp_stage_is_on():
             return set()
-        level = self.sched.conformer_sp_level
+        level = self.sched.conformer_level(label, 'conf_sp')
         candidate_set = set(conformer_indices)
         submitted = self._try_pipe_job(
             run_id=f'{label}_conf_sp',

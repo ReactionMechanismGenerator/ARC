@@ -66,6 +66,8 @@ def _make_mock_sched(project_directory):
     sched.species_dict = {'H2O': spc}
     sched.output = {'H2O': {'paths': {}, 'job_types': {}}}
     sched.conformer_sp_stage_is_on = lambda: Scheduler.conformer_sp_stage_is_on(sched)
+    sched.conformer_level = lambda label, job_type: \
+        sched.conformer_opt_level if job_type == 'conf_opt' else sched.conformer_sp_level
     sched.deduce_job_adapter = MagicMock(return_value='gaussian')
     # A real Scheduler defaults this to None (the rotor_scan_resolution input key was not given);
     # spell it out, since a bare MagicMock attribute is truthy and would pose as a run-level value.
