@@ -15520,6 +15520,52 @@ class TestConformerEnergyRecord(queue_probe._ProbeTestCase):
                 self.assertIn('conf_opt_0', self.started())
                 self.assert_refused_and_ended()
 
+    def run_to_no_geometry(self, species, kinds, crashing=(0, 1), submit_pipe=None):
+        """Run a species whose conformer stage gives no geometry: it ends with one error, and it is not converged."""
+        self.new_run(plan={f'conf_opt_{i}': [('crash', 1)] * 20 for i in crashing})
+        self.run_scheduler(species, kinds, submit_pipe=submit_pipe)
+        self.assertIsNone(self.output['convergence'])
+        self.assertEqual(len([message for message in self.errors if 'Species N2H4 did not converge. ' in message]), 1)
+        self.assertEqual((self.scheduler.running_jobs, self.scheduler.active_pipes), (dict(), dict()))
+
+    def test_no_conformer_converged_with_conf_opt_only(self):
+        """No conformer converged and conf_opt is the only job type: not converged, with single jobs and with a pipe."""
+        for submit_pipe in (None, lambda run: self.complete_pipe(run, results=('crash', 'crash'))):
+            with self.subTest(piped=submit_pipe is not None):
+                self.run_to_no_geometry(ARCSpecies(label='N2H4', smiles='NN'), ('conf_opt',), submit_pipe=submit_pipe)
+
+    def test_forgotten_pipe_run_with_one_task_handed_over(self):
+        """A run that is never submitted hands over conformer 0 only, and is forgotten: the species is not converged."""
+        eject = PipeCoordinator._eject_to_scheduler
+        for crashing in ((), (0,)):
+            with self.subTest(crashing=crashing), patch('arc.job.pipe.pipe_coordinator.SUBMIT_FALLBACK_DELAY', 0), \
+                    patch.object(PipeCoordinator, '_eject_to_scheduler', new=lambda *args: args[2].ingestion_metadata[
+                        'conformer_index'] == 0 and eject(*args)):
+                self.run_to_no_geometry(ARCSpecies(label='N2H4', smiles='NN'), ('conf_opt',), crashing,
+                                        submit_pipe=lambda run: ('errored', None))
+                self.assertEqual(set(self.started()), {'conf_opt_0'})
+
+    def test_two_user_geometries_with_sp_or_freq_only_converge(self):
+        """Two geometries of the user and only sp or freq: no conformer stage starts, and the species is converged."""
+        for kind in ('sp', 'freq'):
+            with self.subTest(kind=kind):
+                self.new_run()
+                self.run_scheduler(ARCSpecies(label='N2H4', smiles='NN', xyz=list(self.guesses)), (kind,))
+                self.assertEqual((self.started(), self.output['convergence']), ([kind], True))
+
+    def test_conformers_file_with_sp_or_freq_only_and_no_optimized_conformer(self):
+        """An old restart file holds the energies of a user's file. All conf_opt jobs fail: it is not converged."""
+        path = os.path.join(self.root, 'conformers.txt')
+        with open(path, 'w') as f:
+            f.writelines(f'conformer {i}:\n{xyz_to_str(xyz)}\nSMILES: NN\nRelative Energy: {5.0 * i} kJ/mol\n\n\n'
+                         for i, xyz in enumerate(self.guesses))
+        for kind in ('sp', 'freq'):
+            with self.subTest(kind=kind):
+                species_dict = ARCSpecies(label='N2H4', smiles='NN', xyz=path).as_dict()
+                self.assertEqual([record['kind'] for record in species_dict.pop('conformer_records')], ['user'] * 2)
+                self.run_to_no_geometry(ARCSpecies(species_dict=species_dict), (kind,))
+                self.assertEqual(set(self.started()), {kind, 'conf_opt_0', 'conf_opt_1'})
+
     def run_with_adaptive_levels(self, conformer_sp_level, adaptive_sp_level):
         """
         Run single and piped conformer jobs with the conf_opt jobs at one level, configured and adaptive.
