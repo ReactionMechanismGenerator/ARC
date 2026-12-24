@@ -2999,7 +2999,7 @@ class Scheduler(object):
             label (str): The species label.
         """
         if self.job_types['rotors'] and isinstance(self.species_dict[label].rotors_dict, dict):
-            ess_rotor_indices = []  # Collected for potential pipe batching below.
+            ess_rotor_indices = []
             for i, rotor in self.species_dict[label].rotors_dict.items():
                 if is_reactive_ring_rejection(rotor):
                     continue
@@ -3062,19 +3062,10 @@ class Scheduler(object):
                                     and scan_job.job_name in self.unfinished_job_names(label)
                                     for scan_job in self.job_dict[label].get('scan', dict()).values()
                                     for scan_torsion in nested_torsions(scan_job.torsions) or []):
-                    # This is a "normal" ESS scan (not directed). Collect for potential pipe batching.
+                    # This is a "normal" ESS scan (not directed). It runs as a single job, also in pipe mode.
                     ess_rotor_indices.append(i)
 
-            # Attempt to batch ESS scans through pipe mode; fall back per-rotor for the rest.
-            # run_scan_jobs() is also called from the restart loop in __init__, which runs before the
-            # pipe planner is constructed. Batching is an optimization, so without a planner every
-            # rotor is scanned individually.
-            pipe_planner = getattr(self, 'pipe_planner', None)
-            piped_rotors = pipe_planner.try_pipe_rotor_scans_1d(label, ess_rotor_indices) \
-                if ess_rotor_indices and pipe_planner is not None else set()
             for i in ess_rotor_indices:
-                if i in piped_rotors:
-                    continue
                 rotor = self.species_dict[label].rotors_dict[i]
                 torsions = rotor['torsion']
                 job_label = label

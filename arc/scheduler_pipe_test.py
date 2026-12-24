@@ -1668,6 +1668,56 @@ class TestConformerJobLevel(unittest.TestCase):
                 self.assertEqual(piped[job_type], single[job_type])
 
 
+class TestJobsNotPiped(unittest.TestCase):
+    """A job whose result the pipe does not check runs as a single job, which the main loop checks."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix='pipe_not_piped_')
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        _patch_successful_submission(self)
+        for patcher in (patch.object(JobAdapter, 'execute', JobAdapter.write_initiated_job_to_csv_file),
+                        patch.object(Scheduler, 'check_max_simultaneous_jobs_limit'),
+                        patch.object(Scheduler, 'run_conformer_jobs'), patch.object(Scheduler, 'get_server_job_ids')):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.sched = _make_scheduler(self.tmpdir)
+
+    def end_job(self, job, label, job_name):
+        """Take a job off the running jobs, as Scheduler.end_job() does for a job that ended well."""
+        self.sched.running_jobs[label].remove(job_name)
+        return True
+
+    def check_scans(self, n_carbons, n_rotors, is_ts):
+        """Run the 1D scans of an alkane through run_scan_jobs() and the main loop."""
+        species = ARCSpecies(label='H2O', smiles='C' * n_carbons)
+        species.determine_rotors()
+        species.final_xyz, species.is_ts = species.get_xyz(), is_ts
+        for rotor in species.rotors_dict.values():
+            rotor['directed_scan_type'] = 'ess'
+        self.sched.species_dict['H2O'], self.sched.job_types['rotors'] = species, True
+        self.sched.run_scan_jobs('H2O')
+        jobs = self.sched.job_dict['H2O'].get('scan', dict())
+        n_piped = sum(len(pipe.tasks) for pipe in self.sched.active_pipes.values())
+        self.assertEqual({'single': len(jobs), 'piped': n_piped}, {'single': n_rotors, 'piped': 0})
+        self.assertEqual(sorted(job.rotor_index for job in jobs.values()), list(range(n_rotors)))
+        with patch.object(self.sched, 'end_job', side_effect=self.end_job), \
+                patch.object(self.sched, 'check_scan_job') as check_scan_job:
+            self.sched.schedule_jobs()
+        self.assertEqual(sorted(call.kwargs['job'].job_name for call in check_scan_job.call_args_list), sorted(jobs))
+
+    def test_twelve_scans_of_a_well_are_single_jobs(self):
+        """The 12 scans of a well are above the pipe threshold, and each is a single job that is checked once."""
+        self.check_scans(n_carbons=13, n_rotors=12, is_ts=False)
+
+    def test_twelve_scans_of_a_ts_are_single_jobs(self):
+        """The 12 scans of a TS are above the pipe threshold, and each is a single job that is checked once."""
+        self.check_scans(n_carbons=13, n_rotors=12, is_ts=True)
+
+    def test_five_scans_are_single_jobs(self):
+        """Scans below the pipe threshold are single jobs."""
+        self.check_scans(n_carbons=6, n_rotors=5, is_ts=False)
+
+
 class TestDeterministicEssError(unittest.TestCase):
     """Tests for _is_deterministic_ess_error classification."""
 

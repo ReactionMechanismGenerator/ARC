@@ -12189,8 +12189,8 @@ class TestTrackedWorkInTheMainLoop(unittest.TestCase):
                     self.assertEqual(spawned.call_count, 0 if held_in else 1)
                     self.assertEqual(spawn_directed_scan_jobs.call_count + run_job.call_count, 0 if held_in else 1)
 
-    def test_a_held_scan_of_a_torsion_keeps_the_rotor_out_of_a_pipe_batch(self):
-        """A held scan excludes methylamine's single rotor even with different endpoints or reversed pivots."""
+    def test_a_held_scan_of_a_torsion_keeps_the_rotor_from_a_single_job(self):
+        """Methylamine's rotor gets one single job, or none if its scan is held, also with other endpoints or pivots."""
         self.sched.job_types['rotors'] = True
         species = self.sched.species_dict[self.label]
         species.final_xyz = str_to_xyz(TestScheduler._METHYLAMINE_XYZ)
@@ -12210,11 +12210,9 @@ class TestTrackedWorkInTheMainLoop(unittest.TestCase):
                     with patch.object(self.sched, 'run_job') as run_job, \
                             patch.object(self.sched, 'rotor_scan_owed_to_a_pipe_run', return_value=False), \
                             patch.object(self.sched.pipe_planner, 'try_pipe_rotor_scans_1d',
-                                         side_effect=lambda label, rotor_indices: set(rotor_indices)) as try_pipe:
+                                         side_effect=lambda label, rotor_indices: set(rotor_indices)):
                         self.sched.run_scan_jobs(self.label)
-                    piped = [i for c in try_pipe.call_args_list for i in c.args[1]]
-                    self.assertEqual(piped, [] if held_in else [0])
-                    self.assertEqual(run_job.call_count, 0)
+                    self.assertEqual([c.kwargs['rotor_index'] for c in run_job.call_args_list], [] if held_in else [0])
 
     def test_a_scan_restored_from_the_restart_file_keeps_a_second_scan_of_its_torsion_from_spawning(self):
         """A scan job rebuilt from restart.yml by restore_running_jobs() is seen as a scan of its rotor's torsion."""

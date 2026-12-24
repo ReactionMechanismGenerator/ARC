@@ -769,6 +769,7 @@ Enable it in ``~/.arc/settings.py`` only after your normal scheduler submission
 works. ARC considers pipe mode for eligible batches once ``min_tasks`` is met.
 Transition-state guess generation is not currently wired through pipe mode, so
 do not rely on pipe mode for TS-guess orchestration.
+1D rotor scans and IRC jobs run as single jobs also in pipe mode.
 
 Troubleshooting Controls
 ------------------------
