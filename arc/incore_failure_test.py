@@ -43,6 +43,7 @@ import arc.scheduler_resubmission_test as queue_probe
 from arc.common import ARC_TESTING_PATH, almost_equal_coords, read_yaml_file, save_yaml_file
 from arc.constants import E_h_kJmol
 from arc.exceptions import ConverterError
+from arc.job.adapter import JobAdapter
 from arc.level import Level
 from arc.output import write_output_yml
 from arc.parser import parser
@@ -2027,3 +2028,28 @@ class TestConformerSPSelection(queue_probe._ProbeTestCase):
         self.assertEqual(row['chosen'], 0)
         self.assertEqual(len(row['optimization_jobs']), 1)
         self.assertIs(row['output']['convergence'], True)
+
+    def test_conf_opt_with_a_stale_status_gets_no_sp(self):
+        """
+        ARC cannot read the output of one conf_opt job, so its server status is 'done' and its ESS status is still
+        'initializing'. With troubleshooting off, that conformer was not optimized and must not get an SP job.
+        """
+        self.new_run(plan={'conf_opt_0': [('good', 1)], 'conf_opt_1': [('high', 1)]})
+        real_init, real_check, statuses = Scheduler.__init__, JobAdapter._check_job_ess_status, list()
+
+        def check(job):
+            """Fail to get the output of conformer 1's optimization, as a failed download does."""
+            if job.job_type == 'conf_opt' and job.conformer == 1:
+                statuses.append(job.job_status)
+                raise IOError('no output file')
+            real_check(job)
+
+        with patch.object(Scheduler, '__init__',
+                          new=lambda sched, **kwargs: real_init(sched, trsh_ess_jobs=False, **kwargs)), \
+                patch.object(JobAdapter, '_check_job_ess_status', new=check):
+            self.run_conformers()
+        self.assertEqual({(status[0], status[1]['status']) for status in statuses}, {('done', 'initializing')})
+        self.assertEqual([job.name.split('_a')[0] for job in self.queue.accepted],
+                         ['conf_opt_0', 'conf_opt_1', 'conf_sp_0', 'opt'])
+        self.assertIsNone(self.species.conformer_energies[1])
+        self.assertEqual(self.species.most_stable_conformer, 0)
