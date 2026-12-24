@@ -4612,7 +4612,12 @@ class Scheduler(object):
             self.output[label]['errors'] += f'{message} '
             return
         sp_flag = sp_flag or self.sp_stage_applies(label)
-        if 'conf_opt' in self.job_dict[label].keys() and all(e is None for e in self.species_dict[label].conformer_energies):
+        if not self.job_dict[label].get('conf_opt') \
+                and all(e is None for e in self.species_dict[label].conformer_energies):
+            message = f'No conformer converged for species {label}, and there is no conf_opt job to troubleshoot.'
+            logger.error(message)
+            self.output[label]['errors'] += f'{message} '
+        elif 'conf_opt' in self.job_dict[label].keys() and all(e is None for e in self.species_dict[label].conformer_energies):
             logger.error(f'No conformer converged for species {label}! Trying to troubleshoot conformer jobs...')
             for i, job in self.job_dict[label]['conf_opt'].items():
                 self.troubleshoot_ess(label, job, level_of_theory=job.level, conformer=job.conformer)

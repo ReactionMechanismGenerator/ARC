@@ -15458,6 +15458,20 @@ class TestConformerEnergyRecord(queue_probe._ProbeTestCase):
                     self.assertEqual(self.selections(), [1])
                     self.assertIs(self.output['convergence'], True)
 
+    def test_pipe_with_no_result_ends_with_an_error(self):
+        """All tasks of a conf_opt pipe fail: an error of the species, with no geometry taken and no isomorphism round."""
+        for allow in (False, True):
+            with self.subTest(allow_nonisomorphic_2d=allow):
+                self.new_run()
+                self.run_scheduler(ARCSpecies(label='N2H4', smiles='NN'), ('conf_opt', 'opt'),
+                                   submit_pipe=lambda run: self.complete_pipe(run, results=('crash', 'crash')),
+                                   allow_nonisomorphic_2d=allow)
+                self.assertIn('No conformer converged for species N2H4', self.output['errors'])
+                self.assertEqual(self.output['conformers'], '')
+                self.assertFalse([message for message in self.log if 'Failed to determine' in message])
+                self.assertEqual((self.started(), self.selections()), (list(), list()))
+                self.assertIsNot(self.output['convergence'], True)
+
 
 if __name__ == '__main__':
     unittest.main(testRunner=unittest.TextTestRunner(verbosity=2))
