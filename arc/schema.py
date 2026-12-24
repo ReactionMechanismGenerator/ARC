@@ -158,6 +158,7 @@ class Species(BaseModel):
     compute_thermo: Flag | None = None
     conf_is_isomorphic: Flag | None = None
     conformer_energies: list | None = None
+    conformer_records: list | None = None
     conformers: list | None = None
     conformers_before_opt: list | None = None
     consider_all_diastereomers: Flag = True

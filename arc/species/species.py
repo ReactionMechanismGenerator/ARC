@@ -288,6 +288,11 @@ class ARCSpecies(object):
         rotors_dict (dict): A dictionary of rotors. structure given below.
         conformers (list): A list of selected conformers XYZs (dict format).
         conformer_energies (list): A list of conformers E0 (in kJ/mol).
+        conformer_records (list): What each conformer energy is, as ``{'kind', 'level', 'opt_level'}``. ``kind`` is
+                                  'ff', 'opt', 'sp', 'user', or ``None`` with no energy ('unknown': from a restart file
+                                  with no records). ``level`` is the energy key of the level of an 'opt' or 'sp' energy,
+                                  ``opt_level`` of the conf_opt that gave the geometry. ``set_conformer_energy()`` and
+                                  ``append_conformer()`` are the only writers.
         cheap_conformer (str): A string format xyz of a cheap conformer (not necessarily the best/lowest one).
         most_stable_conformer (int): The index of the best/lowest conformer in self.conformers.
         recent_md_conformer (list): A length three list containing the coordinates of the recent conformer
@@ -450,6 +455,7 @@ class ARCSpecies(object):
         self.most_stable_conformer = None
         self.recent_md_conformer = None
         self.conformer_energies = list()
+        self.conformer_records = list()
         self.initial_xyz = None
         self.thermo = ThermoData()
         self.rmg_thermo = ThermoData()
@@ -958,6 +964,10 @@ class ARCSpecies(object):
         if self.conformers:
             species_dict['conformers'] = [xyz_to_str(conf) for conf in self.conformers]
             species_dict['conformer_energies'] = self.conformer_energies
+            if any(record['kind'] == 'unknown' for record in self.conformer_records):
+                logger.error(f'Not saving the conformer records of {self.label}: it has energies of an unknown kind.')
+            else:
+                species_dict['conformer_records'] = [dict(record) for record in self.conformer_records]
         if self.conformers_before_opt is not None:
             species_dict['conformers_before_opt'] = [xyz_to_str(conf) for conf in self.conformers_before_opt]
         if self.bdes is not None:
@@ -1126,8 +1136,18 @@ class ARCSpecies(object):
                 self.charge = self.mol.get_net_charge()
         if 'conformers' in species_dict:
             self.conformers = [str_to_xyz(conf) for conf in species_dict['conformers']]
-            self.conformer_energies = species_dict['conformer_energies'] if 'conformer_energies' in species_dict \
-                else [None] * len(self.conformers)
+            energies = species_dict.get('conformer_energies')
+            self.conformer_energies = list(energies) if energies is not None else [None] * len(self.conformers)
+            records = species_dict.get('conformer_records')
+            if records is None:
+                records = [{'kind': None if energy is None else 'unknown', 'level': None, 'opt_level': None}
+                           for energy in self.conformer_energies]
+            self.conformer_records = [dict(record) for record in records]
+            if not len(self.conformers) == len(self.conformer_energies) == len(self.conformer_records):
+                logger.error(f'Clearing the conformer energies of {self.label}: the numbers of its conformers, their '
+                             f'energies and their records differ.')
+                self.conformer_energies = [None] * len(self.conformers)
+                self.conformer_records = [{'kind': None, 'level': None, 'opt_level': None} for _ in self.conformers]
         self.conformers_before_opt = [str_to_xyz(conf) for conf in species_dict['conformers_before_opt']] \
             if 'conformers_before_opt' in species_dict else None
         if self.mol is None and self.initial_xyz is None and self.final_xyz is None and not self.conformers \
@@ -1311,6 +1331,57 @@ class ARCSpecies(object):
         raise SpeciesError(f'Can only compare isomorphism to other ARCSpecies or Molecule '
                            f'object instances, got {other} which is of type {type(other)}.')
 
+    def set_conformer_energy(self,
+                             i: int,
+                             kind: str | None,
+                             energy: float | None = None,
+                             level: Level | dict | str | None = None,
+                             xyz: dict | None = None,
+                             ) -> bool:
+        """
+        Write the energy of a conformer together with its record. A conf_opt result also sets the geometry.
+        A result with a missing part (an energy, a level, or the geometry of a conf_opt) clears the energy.
+
+        Args:
+            i (int): The conformer index.
+            kind (str | None): The kind of the energy: 'ff', 'user', 'opt' or 'sp'. ``None`` clears the energy.
+            energy (float, optional): The energy in kJ/mol.
+            level (Level | dict | str, optional): The level that an 'opt' or 'sp' energy was computed at.
+            xyz (dict, optional): The optimized geometry, only used for 'opt'.
+
+        Returns:
+            bool: Whether the conformer was written. ``False`` for a bad index or for lists of unequal lengths.
+        """
+        if not len(self.conformers) == len(self.conformer_energies) == len(self.conformer_records) \
+                or not 0 <= i < len(self.conformers):
+            logger.error(f'Not writing the energy of conformer {i} of {self.label}: it has {len(self.conformers)} '
+                         f'conformers, {len(self.conformer_energies)} energies and {len(self.conformer_records)} records.')
+            return False
+        if energy is None or kind in ('opt', 'sp') and level is None or kind == 'opt' and xyz is None:
+            kind = None
+        self.conformer_energies[i] = energy if kind is not None else None
+        record = self.conformer_records[i]
+        record['kind'] = kind
+        record['level'] = None if kind not in ('opt', 'sp') \
+            else level.energy_key() if isinstance(level, Level) else Level(repr=level).energy_key()
+        if kind == 'opt':
+            self.conformers[i], record['opt_level'] = xyz, record['level']
+        return True
+
+    def append_conformer(self, xyz: dict, energy: float | None = None, kind: str | None = None) -> None:
+        """
+        Add a conformer that no job of this project optimized.
+
+        Args:
+            xyz (dict): The geometry.
+            energy (float, optional): The energy in kJ/mol.
+            kind (str, optional): The kind of the energy, 'ff' or 'user'.
+        """
+        self.conformers.append(xyz)
+        self.conformer_energies.append(None)
+        self.conformer_records.append({'kind': None, 'level': None, 'opt_level': None})
+        self.set_conformer_energy(len(self.conformers) - 1, kind, energy=energy)
+
     def generate_conformers(self,
                             n_confs: int = 10,
                             e_confs: float = 5,
@@ -1354,8 +1425,8 @@ class ARCSpecies(object):
                                                       economic_generation=economic_generation,
                                                       )
         if len(lowest_confs):
-            self.conformers.extend([conf['xyz'] for conf in lowest_confs])
-            self.conformer_energies.extend([conf['FF energy'] for conf in lowest_confs])
+            for conf in lowest_confs:
+                self.append_conformer(xyz=conf['xyz'], energy=conf['FF energy'], kind='ff')
         else:
             xyz = self.get_xyz(generate=False)
             if xyz is None or not xyz:
@@ -2262,8 +2333,8 @@ class ARCSpecies(object):
                 elif i:
                     check_atom_balance(xyz, xyzs[0])
             if not self.is_ts:
-                self.conformers.extend(xyzs)
-                self.conformer_energies.extend(energies)
+                for xyz, energy in zip(xyzs, energies):
+                    self.append_conformer(xyz=xyz, energy=energy, kind='user')
             else:
                 for xyz, energy in zip(xyzs, energies):
                     tsg_index = self.next_ts_guess_index()

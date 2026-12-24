@@ -733,6 +733,30 @@ H       4.27889520   -0.81548721   -0.22940984"""
                     job_types=self.job_types1, orbitals_level=default_levels_of_theory['orbitals'],
                     adaptive_levels=None) | overrides
 
+    @staticmethod
+    def _write_conformers(spc, conformers, energies, kinds='opt', opt_level=None, sp_level=None):
+        """
+        Give a species a set of conformers through its writers.
+
+        Args:
+            spc (ARCSpecies): The species. Its present conformers are dropped.
+            conformers (list): The geometries.
+            energies (list): The energies, ``None`` for a conformer with no result.
+            kinds (str | list, optional): The kind of each energy, or of all of them. A conformer with an 'sp' energy
+                                          was optimized before.
+            opt_level (Level | str, optional): The level of the conf_opt jobs. Defaults to the conformer level.
+            sp_level (Level | str, optional): The level of the conf_sp jobs. Defaults to the sp level.
+        """
+        opt_level = opt_level or Level(repr=default_levels_of_theory['conformer'])
+        sp_level = sp_level or Level(repr=default_levels_of_theory['sp'])
+        spc.conformers, spc.conformer_energies, spc.conformer_records = list(), list(), list()
+        kinds = [kinds] * len(conformers) if isinstance(kinds, str) else kinds
+        for i, (xyz, energy, kind) in enumerate(zip(conformers, energies, kinds)):
+            spc.append_conformer(xyz)
+            if kind == 'sp':
+                spc.set_conformer_energy(i, 'opt', energy=energy, level=opt_level, xyz=xyz)
+            spc.set_conformer_energy(i, kind, energy=energy, level=sp_level if kind == 'sp' else opt_level, xyz=xyz)
+
     def _restarted_scheduler_with_non_isomorphic_conformers(self, conformers_note='', allow_nonisomorphic_2d=False):
         """
         Rebuild a Scheduler from a restart dict holding a species with two optimized, non-isomorphic conformers,
@@ -748,9 +772,10 @@ H       4.27889520   -0.81548721   -0.22940984"""
         label = 'methylamine'
         broken_xyz = str_to_xyz(self._METHYLAMINE_NON_ISOMORPHIC_XYZ)
         spc = ARCSpecies(label=label, smiles='CN')
-        spc.conformers = [broken_xyz, broken_xyz]
+        history = get_conformer_isomorphism_trsh_history(conformers_note)
+        self._write_conformers(spc, [broken_xyz, broken_xyz], [0.0, 5.0],
+                               opt_level=history[-1].split(' ', 1)[1] if history else None)
         spc.conformers_before_opt = [str_to_xyz(self._METHYLAMINE_XYZ), str_to_xyz(self._METHYLAMINE_XYZ)]
-        spc.conformer_energies = [0.0, 5.0]
         restored_spc = ARCSpecies(species_dict=spc.as_dict())
         self.assertIsNone(restored_spc.initial_xyz)
         kwargs = self._conformer_test_kwargs([restored_spc], allow_nonisomorphic_2d=allow_nonisomorphic_2d)
@@ -1143,9 +1168,9 @@ H       1.27889520   -0.81548721   -0.12940984"""
         """
         label = 'methylamine'
         spc = ARCSpecies(label=label, smiles='CN')
-        spc.conformers = [str_to_xyz(xyz) for xyz in conformers]
+        self._write_conformers(spc, [str_to_xyz(xyz) for xyz in conformers], energies,
+                               kinds=['ff' if xyz == self._METHYLAMINE_XYZ else 'opt' for xyz in conformers])
         spc.conformers_before_opt = [str_to_xyz(self._METHYLAMINE_XYZ)] * len(conformers)
-        spc.conformer_energies = list(energies)
         restored_spc = ARCSpecies(species_dict=spc.as_dict())
         kwargs = self._conformer_test_kwargs([restored_spc])
         kwargs['job_types'] = dict(self.job_types1, conf_sp=True)
@@ -1756,14 +1781,17 @@ H       1.27889520   -0.81548721   -0.12940984"""
         label = 'methylamine'
         shifted_xyz = str_to_xyz(self._METHYLAMINE_NON_ISOMORPHIC_XYZ.replace('3.82084044', '3.83084044'))
         spc = ARCSpecies(label=label, smiles='CN')
-        spc.conformers = [str_to_xyz(self._METHYLAMINE_NON_ISOMORPHIC_XYZ), shifted_xyz]
+        overrides = dict(conformer_sp_level=Level(repr='ccsd(t)/cc-pvtz'),
+                         job_types=dict(self.job_types1, conf_sp=True)) | overrides
+        history = get_conformer_isomorphism_trsh_history(note)
+        self._write_conformers(spc, [str_to_xyz(self._METHYLAMINE_NON_ISOMORPHIC_XYZ), shifted_xyz], energies,
+                               kinds='sp' if overrides['job_types'].get('conf_sp') else 'opt',
+                               opt_level=history[-1].split(' ', 1)[1] if history else None,
+                               sp_level=overrides['conformer_sp_level'])
         spc.conformers_before_opt = [str_to_xyz(self._METHYLAMINE_XYZ)] * 2
-        spc.conformer_energies = list(energies)
         self.assertNotEqual(spc.conformers[0], spc.conformers[1])
         if geometry != 'none':
             setattr(spc, geometry, str_to_xyz(self._METHYLAMINE_XYZ))
-        overrides = dict(conformer_sp_level=Level(repr='ccsd(t)/cc-pvtz'),
-                         job_types=dict(self.job_types1, conf_sp=True)) | overrides
         with patch.object(Scheduler, 'run_job'):
             sched = Scheduler(testing=True, restart_dict=dict(), **self._conformer_test_kwargs([spc], **overrides))
         sched.output[label]['conformers'] += note
@@ -1954,9 +1982,8 @@ H       1.27889520   -0.81548721   -0.12940984"""
         spc = ARCSpecies(label=label, smiles='CN')
         geometry_attr = stale_attr if stale_attr in ('initial_xyz', 'final_xyz') else None
         n_confs = 2 if geometry_attr is not None else 1
-        spc.conformers = [conformer_xyz or stale_xyz] * n_confs
+        self._write_conformers(spc, [conformer_xyz or stale_xyz] * n_confs, [0.0, 5.0][:n_confs])
         spc.conformers_before_opt = [str_to_xyz(self._METHYLAMINE_XYZ)] * n_confs
-        spc.conformer_energies = [0.0, 5.0][:n_confs]
         if geometry_attr is not None:
             setattr(spc, geometry_attr, stale_xyz)
         restored_spc = ARCSpecies(species_dict=spc.as_dict())
@@ -2243,8 +2270,7 @@ H       1.27889520   -0.81548721   -0.12940984"""
         """
         label = 'methylamine'
         spc = ARCSpecies(label=label, smiles='CN')
-        spc.conformers = [str_to_xyz(self._METHYLAMINE_XYZ)] * 3
-        spc.conformer_energies = [None] * 3
+        self._write_conformers(spc, [str_to_xyz(self._METHYLAMINE_XYZ)] * 3, [None] * 3)
         sched = Scheduler(testing=True, restart_dict=dict(), **self._conformer_test_kwargs([spc], **overrides))
         sched.trsh_ess_jobs = True
         sched.species_dict[label].conformers_before_opt = tuple(spc.conformers)
@@ -2269,8 +2295,8 @@ H       1.27889520   -0.81548721   -0.12940984"""
             i = int(job_name.rsplit('_', 1)[1])
             sched.running_jobs[label].remove(job_name)
             sched.save_restart_dict()
-            spc.conformer_energies[i] = energies[i]
-            spc.conformers[i] = str_to_xyz(self._METHYLAMINE_NON_ISOMORPHIC_XYZ)
+            spc.set_conformer_energy(i, 'opt', energy=energies[i], level=sched.job_dict[label]['conf_opt'][i].level,
+                                     xyz=str_to_xyz(self._METHYLAMINE_NON_ISOMORPHIC_XYZ))
 
     def _conformer_trsh_restart(self, sched, **overrides):
         """
