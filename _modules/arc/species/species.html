@@ -2952,6 +2952,37 @@
                 <span class="n">normalized</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">method</span><span class="p">)</span>
         <span class="k">return</span> <span class="n">normalized</span>
 
+<div class="viewcode-block" id="TSGuess.add_method_source">
+<a class="viewcode-back" href="../../../api/species.html#arc.species.species.TSGuess.add_method_source">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">add_method_source</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">method</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""</span>
+<span class="sd">        Record that another method produced this guess's geometry.</span>
+
+<span class="sd">        The method is added to ``method_sources`` in the normalized form (lowercase, unique, in order</span>
+<span class="sd">        of addition) that ``ARCSpecies.cluster_tsgs`` uses when it folds two guesses.</span>
+
+<span class="sd">        Args:</span>
+<span class="sd">            method (str): The name of the method, e.g., ``'GoFlow'`` or ``'Linear (w=0.35, 1)'``.</span>
+<span class="sd">        """</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">method_sources</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_normalize_method_sources</span><span class="p">((</span><span class="bp">self</span><span class="o">.</span><span class="n">method_sources</span> <span class="ow">or</span> <span class="p">[])</span> <span class="o">+</span> <span class="p">[</span><span class="n">method</span><span class="p">])</span></div>
+
+
+<div class="viewcode-block" id="TSGuess.other_method_sources">
+<a class="viewcode-back" href="../../../api/species.html#arc.species.species.TSGuess.other_method_sources">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">other_method_sources</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">list</span><span class="p">[</span><span class="nb">str</span><span class="p">]:</span>
+<span class="w">        </span><span class="sd">"""</span>
+<span class="sd">        List the sources of this guess that its ``method`` name does not already name.</span>
+
+<span class="sd">        A guess may carry other sources in its ``method`` name as ``'&lt;method&gt; and &lt;Adapter&gt;'``, so each part of</span>
+<span class="sd">        ``method`` split on ``' and '`` counts as named. The comparison is case-insensitive.</span>
+
+<span class="sd">        Returns:</span>
+<span class="sd">            list[str]: The other sources, in ``method_sources`` order.</span>
+<span class="sd">        """</span>
+        <span class="n">named</span> <span class="o">=</span> <span class="p">{</span><span class="n">part</span><span class="o">.</span><span class="n">strip</span><span class="p">()</span><span class="o">.</span><span class="n">lower</span><span class="p">()</span> <span class="k">for</span> <span class="n">part</span> <span class="ow">in</span> <span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">method</span> <span class="ow">or</span> <span class="s1">''</span><span class="p">)</span><span class="o">.</span><span class="n">split</span><span class="p">(</span><span class="s1">' and '</span><span class="p">)}</span>
+        <span class="k">return</span> <span class="p">[</span><span class="n">source</span> <span class="k">for</span> <span class="n">source</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">method_sources</span> <span class="ow">or</span> <span class="p">[]</span> <span class="k">if</span> <span class="n">source</span><span class="o">.</span><span class="n">lower</span><span class="p">()</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">named</span><span class="p">]</span></div>
+
+
 <div class="viewcode-block" id="TSGuess.as_dict">
 <a class="viewcode-back" href="../../../api/species.html#arc.species.species.TSGuess.as_dict">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="nf">as_dict</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">for_report</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">dict</span><span class="p">:</span>

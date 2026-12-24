@@ -212,12 +212,14 @@
 <li class="toctree-l4"><a class="reference internal" href="#arc.species.species.TSGuess.errors"><code class="docutils literal notranslate"><span class="pre">TSGuess.errors</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.species.species.TSGuess.cluster"><code class="docutils literal notranslate"><span class="pre">TSGuess.cluster</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.species.species.TSGuess.log_path"><code class="docutils literal notranslate"><span class="pre">TSGuess.log_path</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="#arc.species.species.TSGuess.add_method_source"><code class="docutils literal notranslate"><span class="pre">TSGuess.add_method_source()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.species.species.TSGuess.almost_equal_tsgs"><code class="docutils literal notranslate"><span class="pre">TSGuess.almost_equal_tsgs()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.species.species.TSGuess.as_dict"><code class="docutils literal notranslate"><span class="pre">TSGuess.as_dict()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.species.species.TSGuess.from_dict"><code class="docutils literal notranslate"><span class="pre">TSGuess.from_dict()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.species.species.TSGuess.get_xyz"><code class="docutils literal notranslate"><span class="pre">TSGuess.get_xyz()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#id0"><code class="docutils literal notranslate"><span class="pre">TSGuess.initial_xyz</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#id1"><code class="docutils literal notranslate"><span class="pre">TSGuess.opt_xyz</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="#arc.species.species.TSGuess.other_method_sources"><code class="docutils literal notranslate"><span class="pre">TSGuess.other_method_sources()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.species.species.TSGuess.process_xyz"><code class="docutils literal notranslate"><span class="pre">TSGuess.process_xyz()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.species.species.TSGuess.tic"><code class="docutils literal notranslate"><span class="pre">TSGuess.tic()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.species.species.TSGuess.tok"><code class="docutils literal notranslate"><span class="pre">TSGuess.tok()</span></code></a></li>
@@ -2296,6 +2298,19 @@ Assigned only if self.success is <code class="docutils literal notranslate"><spa
 </dd></dl>
 
 <dl class="py method">
+<dt class="sig sig-object py" id="arc.species.species.TSGuess.add_method_source">
+<span class="sig-name descname"><span class="pre">add_method_source</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">method</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/species/species.html#TSGuess.add_method_source"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.species.species.TSGuess.add_method_source" title="Link to this definition"></a></dt>
+<dd><p>Record that another method produced this guess’s geometry.</p>
+<p>The method is added to <code class="docutils literal notranslate"><span class="pre">method_sources</span></code> in the normalized form (lowercase, unique, in order
+of addition) that <code class="docutils literal notranslate"><span class="pre">ARCSpecies.cluster_tsgs</span></code> uses when it folds two guesses.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><p><strong>method</strong> (<em>str</em>) – The name of the method, e.g., <code class="docutils literal notranslate"><span class="pre">'GoFlow'</span></code> or <code class="docutils literal notranslate"><span class="pre">'Linear</span> <span class="pre">(w=0.35,</span> <span class="pre">1)'</span></code>.</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py method">
 <dt class="sig sig-object py" id="arc.species.species.TSGuess.almost_equal_tsgs">
 <span class="sig-name descname"><span class="pre">almost_equal_tsgs</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">other</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/species/species.html#TSGuess.almost_equal_tsgs"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.species.species.TSGuess.almost_equal_tsgs" title="Link to this definition"></a></dt>
 <dd><p>Determine whether two TSGuess object instances represent the same geometry.</p>
@@ -2364,6 +2379,22 @@ Returns <code class="docutils literal notranslate"><span class="pre">None</span>
 <dt class="sig sig-object py" id="id1">
 <span class="property"><span class="k"><span class="pre">property</span></span><span class="w"> </span></span><span class="sig-name descname"><span class="pre">opt_xyz</span></span><a class="headerlink" href="#id1" title="Link to this definition"></a></dt>
 <dd><p>The optimized coordinates</p>
+</dd></dl>
+
+<dl class="py method">
+<dt class="sig sig-object py" id="arc.species.species.TSGuess.other_method_sources">
+<span class="sig-name descname"><span class="pre">other_method_sources</span></span><span class="sig-paren">(</span><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/species/species.html#TSGuess.other_method_sources"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.species.species.TSGuess.other_method_sources" title="Link to this definition"></a></dt>
+<dd><p>List the sources of this guess that its <code class="docutils literal notranslate"><span class="pre">method</span></code> name does not already name.</p>
+<p>A guess may carry other sources in its <code class="docutils literal notranslate"><span class="pre">method</span></code> name as <code class="docutils literal notranslate"><span class="pre">'&lt;method&gt;</span> <span class="pre">and</span> <span class="pre">&lt;Adapter&gt;'</span></code>, so each part of
+<code class="docutils literal notranslate"><span class="pre">method</span></code> split on <code class="docutils literal notranslate"><span class="pre">'</span> <span class="pre">and</span> <span class="pre">'</span></code> counts as named. The comparison is case-insensitive.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Returns<span class="colon">:</span></dt>
+<dd class="field-odd"><p>The other sources, in <code class="docutils literal notranslate"><span class="pre">method_sources</span></code> order.</p>
+</dd>
+<dt class="field-even">Return type<span class="colon">:</span></dt>
+<dd class="field-even"><p>list[str]</p>
+</dd>
+</dl>
 </dd></dl>
 
 <dl class="py method">
