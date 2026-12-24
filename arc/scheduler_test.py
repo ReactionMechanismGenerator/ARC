@@ -15316,9 +15316,12 @@ class TestConformerEnergyRecord(queue_probe._ProbeTestCase):
         submitted = list()
 
         def complete_pipe(run):
-            """Complete a pipe run, and note what was selected before it was submitted."""
+            """
+            Complete a pipe run, and note what was selected before it was submitted. The optimization energies prefer
+            conformer 0, and the single point energies prefer conformer 1.
+            """
             submitted.append((run.tasks[0].task_family, len(run.tasks), self.species.initial_xyz))
-            return self.complete_pipe(run)
+            return self.complete_pipe(run, ('good', 'high') if run.tasks[0].task_family == 'conf_opt' else ('high', 'good'))
 
         self.new_run()
         self.run_scheduler(ARCSpecies(label='N2H4', smiles='NN'), ('conf_opt', 'conf_sp', 'opt'),
