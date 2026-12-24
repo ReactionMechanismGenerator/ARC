@@ -5,6 +5,7 @@
 This module contains unit tests of the arc.job.adapters.common module
 """
 
+import os
 import shutil
 import tempfile
 import unittest
@@ -12,8 +13,14 @@ import unittest
 from types import SimpleNamespace
 
 import arc.job.adapters.common as common
+from arc.exceptions import InputError
+from arc.imports import settings
+from arc.job.factory import get_registered_job_adapters
 from arc.job.adapters.gaussian import GaussianAdapter
 from arc.job.adapters.molpro import MolproAdapter
+from arc.job.adapters.orca import OrcaAdapter
+from arc.job.adapters.psi_4 import Psi4Adapter
+from arc.job.adapters.xtb_adapter import xTBAdapter
 from arc.level import Level
 from arc.species import ARCSpecies
 
@@ -719,6 +726,134 @@ class TestResolveJobServer(unittest.TestCase):
         self.assertEqual(common.resolve_job_server({'gaussian': ['zeus']}, 'gaussian',
                                                    args={'keyword': {}}),
                          'zeus')
+
+
+class TestSolvationGuard(unittest.TestCase):
+    """
+    A level that asks for solvation must not reach an adapter that cannot write it into its input.
+    """
+
+    def setUp(self):
+        """
+        A method that is run before each unit test in this class.
+        """
+        self.project_directory = tempfile.mkdtemp(prefix='test_SolvationGuard_')
+        self.addCleanup(shutil.rmtree, self.project_directory, ignore_errors=True)
+
+    def make_job(self, adapter_class, level: Level, job_type: str = 'sp', ess_settings: dict | None = None):
+        """
+        Build a queue job of one O2 species at the given level.
+
+        Args:
+            adapter_class: The JobAdapter subclass to build.
+            level (Level): The level of theory of the job.
+            job_type (str, optional): The job type.
+            ess_settings (dict, optional): The ESS settings to pass to the job.
+
+        Returns:
+            JobAdapter: The constructed job.
+        """
+        return adapter_class(execution_type='queue',
+                             job_type=job_type,
+                             level=level,
+                             project='test',
+                             project_directory=self.project_directory,
+                             species=[ARCSpecies(label='O2', smiles='[O][O]')],
+                             ess_settings=ess_settings,
+                             testing=True,
+                             )
+
+    def read_input(self, job) -> str:
+        """
+        Write the job's input file and return its text.
+
+        Args:
+            job: The job adapter instance.
+
+        Returns:
+            str: The content of the job's input file.
+        """
+        job.write_input_file()
+        with open(os.path.join(job.local_path, settings['input_filenames'][job.job_adapter])) as f:
+            return f.read()
+
+    def written_files(self) -> list[str]:
+        """
+        List every file under the project directory.
+
+        Returns:
+            list[str]: The names of the files written under the project directory.
+        """
+        return [name for _, _, names in os.walk(self.project_directory) for name in names]
+
+    def test_solvated_level_on_a_non_writing_adapter_raises(self):
+        """Molpro writes no solvation, so a solvated level must stop the job before its input is written."""
+        level = Level(method='ccsd(t)-f12', basis='cc-pvtz-f12', solvation_method='smd', solvent='water')
+        with self.assertRaises(InputError) as cm:
+            self.make_job(MolproAdapter, level)
+        message = str(cm.exception)
+        for word in ['molpro', '"smd"', '"water"', 'gaussian, orca, xtb (as ALPB).']:
+            self.assertIn(word, message)
+        self.assertNotIn('input.in', self.written_files())
+
+    def test_orca_unwritten_method_raises(self):
+        """ORCA writes only smd, pcm and cpcm; any other method name would give a gas-phase input."""
+        level = Level(method='wb97x-d3', basis='def2-tzvp', solvation_method='cosmo', solvent='water')
+        with self.assertRaises(InputError) as cm:
+            self.make_job(OrcaAdapter, level)
+        self.assertIn('Adapters that write "cosmo": gaussian, xtb (as ALPB).', str(cm.exception))
+
+    def test_psi4_refuses(self):
+        """Psi4 builds through its own initializer, which must run the same guard."""
+        level = Level(method='wb97x-d', basis='def2-tzvp', solvation_method='pcm', solvent='water')
+        with self.assertRaises(InputError):
+            self.make_job(Psi4Adapter, level, ess_settings={'psi4': ['local']})
+
+    def test_writing_adapters_accept_their_methods(self):
+        """Gaussian, ORCA (smd, pcm, cpcm) and xTB still take a solvated level and write it as before."""
+        cases = [(GaussianAdapter, Level(method='wb97xd', basis='def2tzvp', solvation_method='smd', solvent='water'),
+                  'SCRF=(smd, Solvent=water)'),
+                 (OrcaAdapter, Level(method='wb97x-d3', basis='def2-tzvp', solvation_method='smd', solvent='water'),
+                  'SMDsolvent "water"'),
+                 (OrcaAdapter, Level(method='wb97x-d3', basis='def2-tzvp', solvation_method='pcm', solvent='water'),
+                  '!CPCM(water)'),
+                 (OrcaAdapter, Level(method='wb97x-d3', basis='def2-tzvp', solvation_method='cpcm', solvent='water'),
+                  '!CPCM(water)'),
+                 (xTBAdapter, Level(method='xtb', solvation_method='alpb', solvent='water'),
+                  '--alpb water'),
+                 ]
+        for adapter_class, level, expected in cases:
+            with self.subTest(adapter=adapter_class.__name__, method=level.solvation_method):
+                job = self.make_job(adapter_class, level, job_type='opt' if adapter_class is xTBAdapter else 'sp')
+                self.assertIn(expected, self.read_input(job))
+
+    def test_xtb_is_not_rejected_by_method_name(self):
+        """xTB writes ALPB whatever the method says; the guard must not judge an xTB level by its method name."""
+        job = self.make_job(xTBAdapter, Level(method='xtb', solvation_method='cosmo', solvent='water'),
+                            job_type='opt')
+        self.assertIn('--alpb water', self.read_input(job))
+
+    def test_gas_phase_level_is_untouched(self):
+        """A level without solvation builds and writes on any adapter as before."""
+        molpro = self.make_job(MolproAdapter, Level(method='ccsd(t)-f12', basis='cc-pvtz-f12'))
+        self.assertNotIn('solv', self.read_input(molpro).lower())
+        orca = self.make_job(OrcaAdapter, Level(method='wb97x-d3', basis='def2-tzvp'))
+        orca_input = self.read_input(orca)
+        self.assertNotIn('CPCM', orca_input)
+        self.assertNotIn('SMD', orca_input)
+
+    def test_solvation_table_is_consistent(self):
+        """The table names registered adapters only, leaves out the ones that write no solvation,
+        and lists for ORCA only methods its writer turns into a solvation block."""
+        registered = {adapter.value for adapter in get_registered_job_adapters()}
+        self.assertTrue(set(common.solvation_methods_by_adapter) <= registered)
+        for label in ['orca_neb', 'xtb_gsm', 'molpro', 'qchem', 'terachem', 'psi4', 'cfour', 'pyscf', 'ase']:
+            self.assertNotIn(label, common.solvation_methods_by_adapter)
+        for method in sorted(common.solvation_methods_by_adapter['orca']):
+            with self.subTest(method=method):
+                level = Level(method='wb97x-d3', basis='def2-tzvp', solvation_method=method, solvent='water')
+                orca_input = self.read_input(self.make_job(OrcaAdapter, level))
+                self.assertTrue('SMDsolvent "water"' in orca_input or '!CPCM(water)' in orca_input)
 
 
 if __name__ == '__main__':

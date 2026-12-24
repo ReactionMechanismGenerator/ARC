@@ -479,7 +479,13 @@ Solvation is specified on a level of theory with the top-level fields
 
 Support is adapter-dependent. Gaussian, ORCA, and xTB currently have solvation
 handling in their job adapters; always choose method and solvent names in the
-format expected by the selected ESS.
+format expected by the selected ESS. ORCA writes only ``smd``, ``pcm`` and
+``cpcm``. A job whose level asks for a solvation method its adapter does not
+write stops with an ``InputError`` before its input file is written, rather
+than running in the gas phase.
+The ORCA NEB TS search is the exception: it writes no solvation and runs in
+the gas phase with a warning, since its result is used only as a guess
+geometry for the TS optimization.
 
 Adaptive Levels
 ---------------

@@ -5,11 +5,14 @@
 This module contains unit tests for the arc.job.pipe.pipe_planner module
 """
 
+import os
 import shutil
 import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
+from arc.exceptions import InputError
+from arc.job.adapters.molpro import MolproAdapter
 from arc.job.pipe.pipe_coordinator import PipeCoordinator
 from arc.job.pipe.pipe_planner import PipePlanner, rotor_scan_resolution
 from arc.level import Level
@@ -205,6 +208,23 @@ class TestTryPipeSpeciesSp(unittest.TestCase):
     def test_no_pipe_below_threshold(self):
         handled = self.planner.try_pipe_species_sp(['spc_0', 'spc_1'])
         self.assertEqual(handled, set())
+
+    def test_solvated_level_on_a_non_writing_adapter_stops_before_piping(self):
+        """A solvated sp batch routed to Molpro must stop in the main process with the adapter's own message,
+        and leave no pipe task behind."""
+        level = Level(method='ccsd(t)-f12', basis='cc-pvtz-f12', solvation_method='smd', solvent='water')
+        self.sched.sp_level = level
+        self.sched.ess_settings = {'molpro': ['local']}
+        self.sched.deduce_job_adapter = MagicMock(return_value='molpro')
+        with self.assertRaises(InputError) as piped:
+            self.planner.try_pipe_species_sp([f'spc_{i}' for i in range(12)])
+        self.assertEqual(self.coord.active_pipes, {})
+        self.assertFalse(any(name.startswith('pipe_') for _, dirs, _ in os.walk(self.tmpdir) for name in dirs))
+        with self.assertRaises(InputError) as direct:
+            MolproAdapter(execution_type='queue', job_type='sp', level=level, project='test',
+                          project_directory=os.path.join(self.tmpdir, 'direct'),
+                          species=[ARCSpecies(label='spc_0', smiles='O')], testing=True)
+        self.assertEqual(str(piped.exception), str(direct.exception))
 
 
 class TestTryPipeIrc(unittest.TestCase):
