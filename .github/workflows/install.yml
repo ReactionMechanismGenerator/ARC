@@ -40,8 +40,8 @@ jobs:
       run:
         shell: bash
 
-    # The conda and make steps run the Quick Install of docs/source/installation.rst, then its
-    # `make install-rmg`. The checkout stands for `git clone` and `cd ARC`. Do not repair the install here.
+    # The conda and make steps run the Quick Install of docs/source/installation.rst, in its order.
+    # The checkout stands for `git clone` and `cd ARC`. Do not repair the install here.
     steps:
       - name: Check out ARC
         uses: actions/checkout@v6
@@ -66,13 +66,12 @@ jobs:
 
           page = Path('docs/source/installation.rst').read_text(encoding='utf-8')
           wanted = ['git clone https://github.com/ReactionMechanismGenerator/ARC.git', 'cd ARC',
-                    'conda env create -f environment.yml', 'conda activate arc_env', 'make compile', 'make test']
+                    'conda env create -f environment.yml', 'conda activate arc_env', 'make compile',
+                    'make install-rmg', 'make test']
           found = bash_commands(page.partition('\nCore Requirements\n---')[0])
           print('This job:', *wanted, '\nThe page:', *found, sep='\n  ')
           if found != wanted:
               sys.exit('The install commands of the page are not the commands of this job.')
-          if 'make install-rmg' not in bash_commands(page):
-              sys.exit('The page has no line "make install-rmg".')
           EOF
 
       - name: Install Miniforge
@@ -93,12 +92,6 @@ jobs:
           conda activate arc_env
           make compile
 
-      - name: make test
-        run: |
-          source "$RUNNER_TEMP/miniforge/etc/profile.d/conda.sh"
-          conda activate arc_env
-          make test
-
       - name: make install-rmg
         run: |
           source "$RUNNER_TEMP/miniforge/etc/profile.d/conda.sh"
@@ -112,7 +105,7 @@ jobs:
           conda activate arc_env
           python -m pytest functional/restart_test.py -q -k "thermo or rate"
 
-      # Runs after a red step too, because its output helps to read that failure.
+      # Runs when a step above is red too, because its output helps to read that failure.
       - name: Show the result
         if: ${{ !cancelled() }}
         run: |
@@ -120,3 +113,10 @@ jobs:
           conda env list
           conda activate arc_env
           python -c "import arc; print(arc.__file__)"
+
+      # Last, because a red unit test ends the job: the RMG proof has run by then.
+      - name: make test
+        run: |
+          source "$RUNNER_TEMP/miniforge/etc/profile.d/conda.sh"
+          conda activate arc_env
+          make test
