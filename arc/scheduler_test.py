@@ -8076,6 +8076,25 @@ H      -0.38158795    1.01273118   -0.02607927""")),
                                       adaptive_levels=adaptive_levels)
         self.assertNotIn('cc-pvdz', str(self._start_at_levels(adaptive_levels=adaptive_levels)[1]))
 
+    def test_start_allows_an_adaptive_level_under_a_string_key(self):
+        """An adaptive CASSCF_MRCI level in Molpro under the plain string key 'sp' is judged as an sp, and allowed"""
+        self._assert_allowed_at_start(
+            adaptive_levels={(1, 'inf'): {'sp': Level(method='casscf_mrci', basis='cc-pvtz', software='molpro')}})
+
+    def test_start_refuses_an_adaptive_level_under_a_string_key(self):
+        """An adaptive CASSCF_MRCI level in Molpro under the plain string key 'opt' is refused as an opt"""
+        self._assert_refused_at_start(
+            'levels: casscf_mrci/cc-pvtz (opt job in molpro).',
+            adaptive_levels={(1, 'inf'): {'opt': Level(method='casscf_mrci', basis='cc-pvtz', software='molpro')}})
+
+    def test_start_refuses_the_scheme_level_of_a_dictionary_sp_level(self):
+        """The solvation scheme level of an sp level that is given as a dictionary is judged, and refused at NEVPT2"""
+        self._assert_refused_at_start(
+            'levels: nevpt2/cc-pvtz (sp job in orca).',
+            sp_level={'method': 'wb97xd', 'basis': 'def2tzvp', 'software': 'gaussian', 'solvation_method': 'smd',
+                      'solvent': 'water',
+                      'solvation_scheme_level': {'method': 'nevpt2', 'basis': 'cc-pvtz', 'software': 'orca'}})
+
     def test_start_judges_each_level_as_its_job_type(self):
         """Each level of the run is judged, and is named with the job type that runs at it"""
         refused = Level(method='nevpt2', basis='cc-pvtz', software='orca')

@@ -676,7 +676,7 @@ class Scheduler(object):
         self.refuse_unserved_multireference_levels([
             (conformer_opt_level, 'conf_opt'), (conformer_sp_level, 'conf_sp'), (ts_guess_level, 'opt'),
             (opt_level, 'opt'), (freq_level, 'freq'), (scan_level, 'scan'), (sp_level, 'sp'),
-            (getattr(sp_level, 'solvation_scheme_level', None), 'sp')])
+            (Level(repr=sp_level).solvation_scheme_level if sp_level is not None else None, 'sp')])
         for species in self.species_list:
             self.species_dict[species.label] = species
         for rxn in self.rxn_list:
@@ -1674,7 +1674,8 @@ class Scheduler(object):
             InputError: If any level is refused. The message is also logged as an error.
         """
         adaptive = [(level, job_type) for by_job_type in (self.adaptive_levels or dict()).values()
-                    for job_types, level in by_job_type.items() for job_type in job_types]
+                    for job_types, level in by_job_type.items()
+                    for job_type in ([job_types] if isinstance(job_types, str) else job_types)]
         refused = list()
         for level, job_type in levels + adaptive:
             if level is None:
