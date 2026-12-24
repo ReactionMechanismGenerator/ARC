@@ -44,6 +44,10 @@ pipe_settings, output_filenames = settings['pipe_settings'], settings.get('outpu
 logger = logging.getLogger('pipe_worker')
 
 
+class IncoreJobError(Exception):
+    """The adapter marked its incore job as errored. The argument is the ESS status dictionary of the job."""
+
+
 def setup_logging(log_path: str) -> None:
     """Configure logging. Safe to call multiple times."""
     os.makedirs(os.path.dirname(log_path), exist_ok=True)
@@ -211,6 +215,8 @@ def run_task(pipe_root: str, task_id: str, state: TaskStateRecord,
         is_deterministic_ess = False
         if 'spec' in locals():
             ess_info = _parse_ess_error(attempt_dir, spec)
+            if isinstance(e, IncoreJobError) and not (ess_info and ess_info['keywords']):
+                ess_info = e.args[0]  # The output file does not show the error that the adapter found.
             if ess_info:
                 result['parser_summary'] = ess_info
                 if ess_info['status'] != 'done' and _is_deterministic_ess_error(ess_info):
@@ -358,6 +364,8 @@ def _run_adapter(spec: TaskSpec, scratch_dir: str, job_type: str, **extra_kwargs
     if output_file and not os.path.isfile(output_file):
         raise RuntimeError(f'{spec.engine} produced no output file at {output_file}. '
                            f'The engine may not be installed or configured on this node.')
+    if job.job_status[1].get('status') == 'errored':
+        raise IncoreJobError(job.job_status[1])
 
 
 # ---------------------------------------------------------------------------
