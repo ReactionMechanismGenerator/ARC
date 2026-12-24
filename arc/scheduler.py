@@ -1613,7 +1613,8 @@ class Scheduler(object):
                                     logger.info(f'\nAll brute force directed scan jobs for species {label} between '
                                                 f'pivots {job.pivots} successfully terminated.\n')
                                     self.process_directed_scans(label, pivots=job.pivots)
-                            shutil.rmtree(job.local_path, ignore_errors=True)
+                            if job_name not in self.unfinished_job_names(label):
+                                shutil.rmtree(job.local_path, ignore_errors=True)
                             self.timer = False
                             break
                     elif 'scan' in job_name and 'directed' not in job_name:
@@ -7248,6 +7249,10 @@ class Scheduler(object):
                 previous_job_num = latest_job_num
                 latest_job_num = job_name_int
                 job = self.job_dict[label]['opt'][job_name]
+        if job.job_name in self.running_jobs.get(label, []) or job.job_name in self.stranded_jobs.get(label, []) \
+                or job.job_status[0] in ('running', SUBMISSION_UNKNOWN):
+            logger.info(f'Leaving running or parked opt job {job.job_name} of {label} alone.')
+            return
         if job.job_status[0] == 'done':
             if job.job_status[1]['status'] == 'done':
                 if job.fine:
@@ -7381,12 +7386,15 @@ class Scheduler(object):
         if 'Unknown' in job.job_status[1]['keywords'] and 'change_node' not in job.ess_trsh_methods \
                 and not unknown_limit:
             job.ess_trsh_methods.append('change_node')
-            job.troubleshoot_server()
+            submitted = job.troubleshoot_server()
             if job.job_status[0] == SUBMISSION_UNKNOWN:
                 self.park_unknown_submission(label=label, job=job)
                 return None
-            if job.job_name not in self.running_jobs[label]:
-                self.running_jobs[label].append(job.job_name)  # mark as a running job
+            if submitted:
+                if job.job_name not in self.running_jobs.setdefault(label, []):
+                    self.running_jobs[label].append(job.job_name)
+                self.save_restart_dict()
+                return
         if job.job_adapter == 'gaussian':
             if self.species_dict[label].checkfile is None:
                 self.species_dict[label].checkfile = job.checkfile
