@@ -15097,6 +15097,8 @@ class TestConformerEnergyRecord(queue_probe._ProbeTestCase):
                                     | kwargs)
         self.log = [record.getMessage() for record in logged.records]
         self.errors = [record.getMessage() for record in logged.records if record.levelno == logging.ERROR]
+        self.drops = [text for text, record in zip(self.log, logged.records)
+                      if record.levelno == logging.WARNING and 'whose jobs were deleted' in text]
         self.output = self.scheduler.output[species.label]
 
     def started(self):
@@ -15110,7 +15112,7 @@ class TestConformerEnergyRecord(queue_probe._ProbeTestCase):
 
     def keep_pipe_pending(self, run):
         """Submit a pipe run whose tasks do not start."""
-        self.pipe_runs.append(run)
+        self.pipe_runs.append(SimpleNamespace(pipe_root=run.pipe_root, tasks=list(run.tasks)))  # As submitted.
         return 'submitted', '4242[]'
 
     def complete_pipe(self, run, results=('high', 'good'), crash_state=TaskState.FAILED_TERMINAL):
@@ -15133,7 +15135,7 @@ class TestConformerEnergyRecord(queue_probe._ProbeTestCase):
             update_task_state(run.pipe_root, spec.task_id, TaskState.RUNNING, started_at=now)
             folder = os.path.join(get_task_attempt_dir(run.pipe_root, spec.task_id, 0), 'calcs')
             os.makedirs(folder)
-            result = results[spec.ingestion_metadata['conformer_index']]
+            result = results[spec.ingestion_metadata.get('conformer_index', spec.owner_key)]
             self.queue.write_log(SimpleNamespace(label=spec.owner_key, name=spec.task_family, folder=folder), result)
             update_task_state(run.pipe_root, spec.task_id, ended_at=time.time(),
                               new_status=crash_state if result == 'crash' else TaskState.COMPLETED)
@@ -15658,6 +15660,83 @@ class TestConformerEnergyRecord(queue_probe._ProbeTestCase):
         """The configured conformer levels are different and the adaptive ones are equal: no conf_sp job runs."""
         self.assertEqual(self.run_with_adaptive_levels(self.sp_level, self.opt_level),
                          [({('opt', self.opt_level.energy_key())}, False)] * 2)
+
+    def test_old_conformer_array_does_not_write_over_the_new_conformers(self):
+        """A negative frequency replaces the conformers while a conf_opt array is open. It ends after the new jobs."""
+        self.new_run(plan={'freq': [('good', 2)], 'conf_opt_0': [('good', 4)], 'conf_opt_1': [('high', 4)]})
+        parse, answers = parser.parse_frequencies, [np.array([-900.0, 1000.0])]
+        good = os.path.join(queue_probe.LOGS, 'N2H4_opt.out')
+
+        def end_old_array():
+            """End the old array, with the high output for conformer 0."""
+            if len(self.pipe_runs) == 1 and 'conf_opt_1' in self.started() \
+                    and not any('conf_opt' in name for name in self.scheduler.running_jobs.get('N2H4', list())):
+                self.complete_pipe(self.pipe_runs[0])
+
+        self.on_pass = end_old_array
+        with patch('arc.scheduler.trsh_negative_freq', return_value=([], list(self.guesses), [], [])), \
+                patch('arc.scheduler.parser.parse_frequencies',
+                      side_effect=lambda *args, **kwargs: answers.pop() if answers else parse(*args, **kwargs)):
+            self.run_scheduler(ARCSpecies(label='N2H4', smiles='NN', xyz=list(self.guesses)), ('freq',),
+                               dont_gen_confs=['N2H4'], submit_pipe=self.keep_pipe_pending)
+        self.assertEqual(len(self.pipe_runs), 2, 'the old array did not end')
+        self.assertEqual(self.species.conformers[0], parser.parse_geometry(good))
+        self.assertAlmostEqual(self.species.conformer_energies[0], parser.parse_e_elect(good))
+        self.assertEqual((self.selections(), self.output['convergence']), ([0], True))
+        self.assertEqual(self.drops, ['Pipe run N2H4_conf_opt (job 4242[]): not taking the results of 2 task(s) of '
+                                      'N2H4, whose jobs were deleted.'])
+
+    def run_ts_that_changes_its_guess(self, submit_sp, on_pass=None):
+        """
+        The single points of a TS and a well share one job array. The first guess of the TS has two imaginary
+        frequencies, so the TS changes its guess while the array is open. Its new single point is a single job.
+
+        Args:
+            submit_sp (Callable): Stands in for the submission of the single-point array.
+            on_pass (Callable, optional): Called at each pass of the main loop.
+
+        Returns:
+            list: The single-point jobs that the queue accepted.
+        """
+        self.new_run()
+        self.on_pass = on_pass
+        parse, answers = parser.parse_frequencies, [[-900.0, 1000.0], [-900.0, -800.0, 1000.0]]
+        species = [self.ts_with_guesses(2), ARCSpecies(label='N2H4', smiles='NN', xyz=self.guesses[0])]
+        with patch('arc.job.pipe.pipe_planner.PipePlanner.try_pipe_species_freq', return_value=set()), \
+                patch('arc.scheduler.parser.parse_frequencies', side_effect=lambda log_file_path: np.array(
+                    answers.pop()) if 'TSs' in log_file_path and answers else parse(log_file_path)):
+            self.run_scheduler(species[0], ('conf_opt', 'opt', 'freq', 'sp'), species_list=species,
+                               submit_pipe=lambda run: submit_sp(run) if run.tasks[0].task_family == 'species_sp'
+                               else self.complete_pipe(run), sp_level=self.sp_level, dont_gen_confs=['N2H4'])
+        self.assertEqual((self.species.chosen_ts_list, self.scheduler.active_pipes), ([1, 0], dict()))
+        return [job for job in self.queue.accepted if job.name.startswith('sp')]
+
+    def test_old_single_point_array_does_not_give_its_energy_to_a_new_ts_guess(self):
+        """The array ends after the new single point of the TS, with another energy. The well takes its result."""
+        def end_old_array():
+            """End the array once the new single point of the TS has ended."""
+            if len(self.pipe_runs) == 2 and self.scheduler.output['TS0']['job_types']['sp']:
+                self.complete_pipe(self.pipe_runs[1], results={'TS0': 'high', 'N2H4': 'good'})
+
+        new_sp, = self.run_ts_that_changes_its_guess(self.keep_pipe_pending, on_pass=end_old_array)
+        self.assertEqual(len(self.pipe_runs), 3, 'the old array did not end')
+        new_path, (old_path, well_path) = os.path.join(new_sp.folder, 'input.log'), [os.path.join(
+            get_task_attempt_dir(self.pipe_runs[1].pipe_root, f'{label}_species_sp', 0), 'calcs', 'input.log')
+            for label in ('TS0', 'N2H4')]
+        new, old, well = (parser.parse_e_elect(path) for path in (new_path, old_path, well_path))
+        self.assertNotAlmostEqual(new, old)
+        self.assertEqual((self.species.e_elect, self.output['paths']['sp']), (new, new_path))
+        self.assertEqual((self.scheduler.species_dict['N2H4'].e_elect,
+                          self.scheduler.output['N2H4']['paths']['sp']), (well, well_path))
+        self.assertEqual(self.drops, ['Pipe run species_sp_batch (job 4242[]): not taking the results of 1 task(s) of '
+                                      'TS0, whose jobs were deleted.'])
+
+    def test_old_single_point_of_a_ts_is_not_handed_over(self):
+        """The queue refuses the array until ARC hands its tasks over. Only the task of the well becomes a job."""
+        with patch('arc.job.pipe.pipe_coordinator.SUBMIT_FALLBACK_DELAY', 0):
+            jobs = self.run_ts_that_changes_its_guess(lambda run: ('errored', None))
+        self.assertEqual(sorted(job.folder.split(os.sep)[-2] for job in jobs), ['N2H4', 'TS0'])
+        self.assertEqual(len(self.drops), 1)
 
 
 if __name__ == '__main__':

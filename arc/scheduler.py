@@ -7757,11 +7757,14 @@ class Scheduler(object):
         running job; if that fails, e.g., because the server still cannot be reached, a warning names the job and its
         ID, which may still run there, and the job is dropped anyway.
         A stranded job that was never submitted has nothing to delete on a server.
+        The species takes no result from a pipe run that was started before: its tasks are taken out of every active
+        run. The job array itself is not deleted.
 
         Args:
             label (str): The species label.
         """
         logger.debug(f'Deleting all jobs for species {label}')
+        self.pipe_coordinator.drop_species_tasks(label)
         stranded = self.stranded_jobs.get(label, list())
         for value in self.job_dict[label].values():
             if value in ['conf_opt', 'tsg']:

@@ -380,6 +380,8 @@ class PipeCoordinator:
         """
         max_consecutive_failures = 3
         for pipe_key in list(self.active_pipes.keys()):
+            if pipe_key not in self.active_pipes:  # The ingestion of another run emptied this one.
+                continue
             pipe = self.active_pipes[pipe_key]
             if pipe_key in self._submit_failures:
                 attempts, first_failure = self._submit_failures[pipe_key]
@@ -435,16 +437,34 @@ class PipeCoordinator:
     def _forget_pipe(self, pipe_key: str) -> None:
         """
         Remove a pipe run from the registry together with its poll-failure count and its last
-        logged summary.
+        logged summary. A run that is already forgotten is accepted.
 
         Args:
             pipe_key: The run's key in ``active_pipes`` (its ``pipe_root``).
         """
-        del self.active_pipes[pipe_key]
+        self.active_pipes.pop(pipe_key, None)
         self._submit_failures.pop(pipe_key, None)
         self._handed_tasks.pop(pipe_key, None)
         self._pipe_poll_failures.pop(pipe_key, None)
         self._last_pipe_summary.pop(pipe_key, None)
+
+    def drop_species_tasks(self, label: str) -> None:
+        """
+        Take the tasks of a species whose jobs are deleted out of every active run, so that no result of them is read.
+        The job array and the state files are left as they are. A run with no task left is forgotten.
+
+        Args:
+            label (str): The species label.
+        """
+        for pipe_key, pipe in list(self.active_pipes.items()):
+            kept = [spec for spec in pipe.tasks if spec.owner_key != label]
+            if len(kept) == len(pipe.tasks):
+                continue
+            logger.warning(f'Pipe run {pipe.run_id} (job {pipe.scheduler_job_id}): not taking the results of '
+                           f'{len(pipe.tasks) - len(kept)} task(s) of {label}, whose jobs were deleted.')
+            pipe.tasks = kept
+            if not kept:
+                self._forget_pipe(pipe_key)
 
     def _clear_conformer_entry(self, pipe: PipeRun, spec: TaskSpec, no_answer: bool = False) -> None:
         """
@@ -485,6 +505,8 @@ class PipeCoordinator:
         self._write_task_summary(pipe)
         ejected_count = 0
         for spec in pipe.tasks:
+            if spec not in pipe.tasks:  # An earlier task of this loop led to the deletion of the species' jobs.
+                continue
             try:
                 state = read_task_state(pipe.pipe_root, spec.task_id)
             except (FileNotFoundError, ValueError, KeyError):

@@ -386,6 +386,33 @@ class TestPollPipes(unittest.TestCase):
             self.coord.poll_pipes()
         self.assertIn('77777[]', self.coord.sched.server_job_ids)
 
+    def _poll_with_a_deletion(self, *runs):
+        """Submit the runs, complete the first and poll. Its first ingested task deletes the jobs of H2O."""
+        self.coord.sched.pipe_coordinator, ingested = self.coord, list()
+        pipes = [self.coord.submit_pipe_run(f'run_{i}', specs) for i, specs in enumerate(runs)]
+        for spec in runs[0]:
+            _complete_task(pipes[0].pipe_root, spec.task_id)
+
+        def ingest(run_id, pipe_root, spec, *args):
+            ingested.append(spec.task_id)
+            Scheduler.delete_all_species_jobs(self.coord.sched, 'H2O')
+
+        with patch('arc.job.pipe.pipe_coordinator.ingest_completed_task', new=ingest):
+            self.coord.poll_pipes()
+        return pipes, ingested
+
+    def test_an_ingestion_may_empty_another_run(self):
+        self._poll_with_a_deletion([_make_spec('t_other', species_label='NH3')], [_make_spec('t_alone')])
+        self.assertEqual(self.coord.active_pipes, dict())
+
+    def test_an_ingestion_may_empty_its_own_run(self):
+        pipes, _ = self._poll_with_a_deletion([_make_spec('t_alone')])
+        self.assertEqual((pipes[0].tasks, self.coord.active_pipes), (list(), dict()))
+
+    def test_a_task_dropped_during_the_ingestion_is_not_read(self):
+        _, ingested = self._poll_with_a_deletion([_make_spec('t_a'), _make_spec('t_b', conformer_index=1)])
+        self.assertEqual(ingested, ['t_a'])
+
 
 class TestUnsubmittedPipeRun(unittest.TestCase):
     """Tests for the retry and Scheduler fallback of a pipe run whose job array was never submitted."""
