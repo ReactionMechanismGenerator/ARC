@@ -99,13 +99,33 @@ def _report_unusable_overlay(path: str, module: str, error: ImportError, what: s
     queue_deferred_warning(msg)
 
 
+def _local_overlays_disabled() -> bool:
+    """
+    Check whether the ``~/.arc/{settings,submit,inputs}.py`` overlays should be skipped.
+
+    The repo's ``arc/settings/settings.py`` is always loaded as the baseline. This only controls whether a
+    user's personal ``~/.arc/*.py`` files are layered on top of it.
+
+    The overlays are skipped when ``ARC_IGNORE_LOCAL_SETTINGS=1``, or when a pytest session is running, which
+    pytest (and each of its xdist workers) signals by setting ``PYTEST_VERSION``, which needs pytest 8.2 or
+    later. Importing ``pytest`` into another program does not start a session and does not skip them.
+
+    Returns:
+        bool: Whether to skip the overlays.
+    """
+    if os.environ.get('ARC_IGNORE_LOCAL_SETTINGS') == '1':
+        return True
+    return 'PYTEST_VERSION' in os.environ
+
+
 # Common imports where the user can optionally put a modified copy of settings.py or submit.py file under ~/.arc
 home = os.getenv("HOME") or os.path.expanduser("~")
 local_arc_path = os.path.join(home, '.arc')
+_skip_local = _local_overlays_disabled()
 
 local_arc_settings_path = os.path.join(local_arc_path, 'settings.py')
 settings = {key: val for key, val in vars(arc_settings).items() if '__' not in key}
-if os.path.isfile(local_arc_settings_path):
+if not _skip_local and os.path.isfile(local_arc_settings_path):
     local_settings = dict()
     if local_arc_path not in sys.path:
         sys.path.insert(1, local_arc_path)
@@ -122,7 +142,7 @@ if os.path.isfile(local_arc_settings_path):
             if 'global_ess_settings' in local_settings_dict and local_settings_dict['global_ess_settings'] else None
 
 local_arc_submit_path = os.path.join(local_arc_path, 'submit.py')
-if os.path.isfile(local_arc_submit_path):
+if not _skip_local and os.path.isfile(local_arc_submit_path):
     local_incore_commands, local_pipe_submit, local_submit_scripts = dict(), dict(), dict()
     local_ase_submit = dict()
     if local_arc_path not in sys.path:
@@ -153,7 +173,7 @@ if os.path.isfile(local_arc_submit_path):
         submit_scripts.update(local_submit_scripts)
 
 local_arc_inputs_path = os.path.join(local_arc_path, 'inputs.py')
-if os.path.isfile(local_arc_inputs_path):
+if not _skip_local and os.path.isfile(local_arc_inputs_path):
     local_input_files = dict()
     if local_arc_path not in sys.path:
         sys.path.insert(1, local_arc_path)

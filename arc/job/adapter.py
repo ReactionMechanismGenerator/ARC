@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, ContextManager
 import numpy as np
 
 from arc.checks.common import get_conformer_job_name
-from arc.common import ARC_PATH, get_logger, read_yaml_file, save_yaml_file, torsions_to_scans, convert_to_hours
+from arc.common import ARC_PATH, convert_to_hours, get_logger, read_yaml_file, save_yaml_file, submit_script_memory_mib
 from arc.exceptions import JobError
 from arc.imports import local_arc_path, settings, submit_scripts
 from arc.job.local import (change_mode,
@@ -52,18 +52,6 @@ default_job_settings, servers, submit_filenames, t_max_format, input_filenames, 
     settings['input_filenames'], settings['output_filenames']
 
 constraint_type_dict = {2: 'B', 3: 'A', 4: 'D'}
-
-# ARC keeps job-memory math in base-2 units internally. In other words, ARC's
-# "GB" behaves as GiB and is converted using 1 GiB = 1024 MiB. This is
-# deliberate: many chemistry codes and cluster templates ultimately consume an
-# integer "MB"-style value, and using a consistent binary convention avoids
-# mixing 1000- and 1024-based conversions in different parts of the pipeline.
-# Human-facing decimal capacities are smaller when expressed in base-2, e.g.
-# 10 GB (decimal) ~= 9.31 GiB. ARC therefore interprets job_memory_gb=10 as
-# 10 GiB, not 10 decimal GB.
-MEMORY_GB_TO_MIB = 1024
-DEFAULT_JOB_MEMORY_OVERHEAD = 1.10
-CAPPED_JOB_MEMORY_OVERHEAD = 1.05
 
 
 class JobEnum(str, Enum):
@@ -783,10 +771,10 @@ class JobAdapter(ABC):
                            f'exceeds {100 * job_max_server_node_memory_allocation}% of the the maximum node memory on '
                            f'{self.server}. Setting it to {job_max_server_node_memory_allocation * max_mem:.2f} GB.')
             self.job_memory_gb = job_max_server_node_memory_allocation * max_mem
-            total_submit_script_memory_mib = math.ceil(self.job_memory_gb * MEMORY_GB_TO_MIB * CAPPED_JOB_MEMORY_OVERHEAD)
+            total_submit_script_memory_mib = submit_script_memory_mib(self.job_memory_gb, capped=True)
             self.job_status[1]['keywords'].append('max_total_job_memory')  # Useful info when troubleshooting.
         else:
-            total_submit_script_memory_mib = math.ceil(self.job_memory_gb * MEMORY_GB_TO_MIB * DEFAULT_JOB_MEMORY_OVERHEAD)
+            total_submit_script_memory_mib = submit_script_memory_mib(self.job_memory_gb)
         self.submit_script_memory_mib = total_submit_script_memory_mib
         # Determine amount of memory in submit script based on cluster job scheduling system.
         cluster_software = servers[self.server].get('cluster_soft').lower() if self.server is not None else None

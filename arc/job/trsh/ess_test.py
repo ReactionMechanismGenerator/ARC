@@ -2,28 +2,25 @@
 # encoding: utf-8
 
 """
-This module contains unit tests of the arc.job.trsh module
+This module contains unit tests of the arc.job.trsh.ess module
 """
 
-import numpy as np
 import os
 import shutil
 import tempfile
 import unittest
-from unittest.mock import patch
 
 import arc.job.trsh as trsh
 from arc.common import ARC_TESTING_PATH, save_yaml_file
 from arc.exceptions import TrshError
 from arc.imports import settings
-from arc.parser.parser import parse_1d_scan_energies, parse_geometry, parse_normal_mode_displacement
 
 supported_ess = settings["supported_ess"]
 
 
 class TestTrsh(unittest.TestCase):
     """
-    Contains unit tests for the job.trsh module
+    Contains unit tests for the arc.job.trsh.ess module
     """
 
     @classmethod
@@ -63,8 +60,8 @@ class TestTrsh(unittest.TestCase):
             output_path=path, species_label="tst", job_type="composite"
         )
         self.assertEqual(status, "errored")
-        self.assertEqual(keywords, ["MaxOptCycles", "GL913"])
-        self.assertEqual(error, "Maximum optimization cycles reached.")
+        self.assertEqual(keywords, ["CCMaxCycles", "GL913"])
+        self.assertIn("coupled-cluster amplitude equations did not converge", error)
         self.assertIn("Error termination via Lnk1e", line)
         self.assertIn("g09/l913.exe", line)
 
@@ -99,6 +96,26 @@ class TestTrsh(unittest.TestCase):
         self.assertEqual(error, "Basis set data is not on the checkpoint file.")
         self.assertIn("Error termination via Lnk1e", line)
         self.assertIn("g09/l401.exe", line)
+
+        path = os.path.join(self.base_path["gaussian"], "l401_projection.out")
+        status, keywords, error, line = trsh.determine_ess_status(
+            output_path=path, species_label="Zr2O4H", job_type="opt"
+        )
+        self.assertEqual(status, "errored")
+        self.assertEqual(keywords, ["CheckFile"])
+        self.assertNotIn("BasisSet", keywords)
+        self.assertIn("projection from the old to the new basis set", error)
+        self.assertIn("removing the checkfile", error)
+        self.assertIn("g09/l401.exe", line)
+
+        path = os.path.join(self.base_path["gaussian"], "l506_rohf_diagonalization.out")
+        status, keywords, error, line = trsh.determine_ess_status(
+            output_path=path, species_label="H2O", job_type="composite", software="gaussian"
+        )
+        self.assertEqual(status, "errored")
+        self.assertEqual(keywords, ["no_xqc", "GL506"])
+        self.assertIn("link 506", error)
+        self.assertIn("g16/l506.exe", line)
 
         path = os.path.join(self.base_path["gaussian"], "l9999.out")
         status, keywords, error, line = trsh.determine_ess_status(
@@ -422,6 +439,9 @@ class TestTrsh(unittest.TestCase):
 
         self.assertTrue(remove_checkfile)
         self.assertIn('scf=(qc)', ess_trsh_methods)
+        self.assertIn('scf=(qc)', trsh_keyword)
+        self.assertFalse(any('MaxCycle' in method for method in ess_trsh_methods))
+        self.assertFalse(any('MaxCycle' in keyword for keyword in trsh_keyword))
         self.assertFalse(couldnt_trsh)
 
         # Gaussian: test 5
@@ -450,27 +470,24 @@ class TestTrsh(unittest.TestCase):
 
         # Gaussian: test 7 - part 1
         job_status = {'keywords': ['SCF', 'GL502', 'NoSymm']}
-        ess_trsh_methods = ['scf=(NoDIIS)', 'int=(Acc2E=14)', 'checkfile=None', 'scf=(qc)', 'NoSymm','scf=(NDamp=30)', 'guess=INDO', 'scf=(Fermi)',
-                            'scf=(Noincfock)', 'scf=(NoVarAcc)']
+        ess_trsh_methods = ['scf=(NoDIIS)', 'int=(Acc2E=14)', 'checkfile=None', 'scf=(qc)', 'NoSymm',
+                            'scf=(CDIIS,NDamp=30)', 'guess=INDO', 'scf=(Fermi)', 'scf=(Noincfock)', 'scf=(NoVarAcc)']
         output_errors, ess_trsh_methods, remove_checkfile, level_of_theory, software, job_type, fine, trsh_keyword, \
             memory, shift, cpu_cores, couldnt_trsh = trsh.trsh_ess_job(label, level_of_theory, server, job_status,
                                                                     job_type, software, fine, memory_gb,
                                                                     num_heavy_atoms, cpu_cores, ess_trsh_methods)
         self.assertTrue(couldnt_trsh)
-        # assert the output contains the expected troubleshooting summary and final marker
         self.assertTrue(any('Tried troubleshooting' in e for e in output_errors))
         self.assertTrue(any('with the following methods' in e for e in output_errors))
         self.assertTrue(any('all_attempted' in e for e in output_errors))
         self.assertTrue(all('trsh_attempt' not in e for e in output_errors))
 
         # Gaussian: test 7 - part 2
-        # verify troubleshoot attempts counting (consolidated)
         job_status = {'keywords': ['MaxOptCycles', 'GL9999']}
         ess_trsh_methods = ['trsh_attempt',
                             'int=(Acc2E=14)', 'opt=(maxcycle=200)',
-                            'trsh_attempt', 'opt=(RFO)',
-                            'trsh_attempt', 'opt=(GDIIS)',
-                            'trsh_attempt', 'opt=(GEDIIS)',
+                            'trsh_attempt', 'opt=(recalcfc=5)',
+                            'trsh_attempt', 'opt=(calcall)',
                             'trsh_attempt']
         output_errors, ess_trsh_methods, remove_checkfile, level_of_theory, software, job_type, fine, trsh_keyword, \
             memory, shift, cpu_cores, couldnt_trsh = trsh.trsh_ess_job(label, level_of_theory, server, job_status,
@@ -478,9 +495,9 @@ class TestTrsh(unittest.TestCase):
                                                                     num_heavy_atoms, cpu_cores, ess_trsh_methods)
         self.assertTrue(couldnt_trsh)
         e = output_errors[-1]
-        self.assertIn('Tried troubleshooting 5 time(s)', e)
+        self.assertIn('Tried troubleshooting 4 time(s)', e)
         self.assertNotIn('trsh_attempt', e)
-        for opt in ("opt=(maxcycle=200)", "opt=(RFO)", "opt=(GDIIS)", "opt=(GEDIIS)"):
+        for opt in ("opt=(maxcycle=200)", "opt=(recalcfc=5)", "opt=(calcall)"):
             self.assertIn(opt, e)
         self.assertIn('all_attempted', e)
 
@@ -533,6 +550,21 @@ class TestTrsh(unittest.TestCase):
         self.assertIn('scf=(NoVarAcc)', ess_trsh_methods)
         self.assertIn('guess=INDO', ess_trsh_methods)
         
+        level_of_theory = {'method': 'ccsd', 'basis': 'vdz'}
+        job_status = {'keywords': ['MaxOptCycles', 'GL9999']}
+        ess_trsh_methods = ['int=(Acc2E=14)', 'opt=(maxcycle=200)']
+        output_errors, ess_trsh_methods, remove_checkfile, level_of_theory, software, job_type, fine, trsh_keyword, \
+            memory, shift, cpu_cores, couldnt_trsh = trsh.trsh_ess_job(label, level_of_theory, server, job_status,
+                                                                    'opt', software, False, memory_gb,
+                                                                    num_heavy_atoms, cpu_cores, ess_trsh_methods)
+        self.assertTrue(couldnt_trsh)
+        self.assertIn('all_attempted', ess_trsh_methods)
+        self.assertNotIn('opt=(recalcfc=5)', ess_trsh_methods)
+        self.assertNotIn('opt=(calcall)', ess_trsh_methods)
+        self.assertFalse(any('recalcfc' in keyword or 'calcall' in keyword for keyword in trsh_keyword))
+
+        level_of_theory = {'method': 'wb97xd', 'basis': 'def2tzvp'}
+
         # Gaussian: test 10 - part 1
         # 'MaxOptCycles', 'GL9999'
         # Adding maxcycle=200 to opt
@@ -546,8 +578,6 @@ class TestTrsh(unittest.TestCase):
         self.assertIn('opt=(maxcycle=200)', ess_trsh_methods)
         
         # Gaussian: test 10 - part 2
-        # 'MaxOptCycles', 'GL9999'
-        # Adding RFO to opt
         job_status = {'keywords': ['MaxOptCycles', 'GL9999']}
         ess_trsh_methods = ['int=(Acc2E=14)', 'opt=(maxcycle=200)']
         output_errors, ess_trsh_methods, remove_checkfile, level_of_theory, software, job_type, fine, trsh_keyword, \
@@ -555,56 +585,31 @@ class TestTrsh(unittest.TestCase):
                                                                     job_type, software, fine, memory_gb,
                                                                     num_heavy_atoms, cpu_cores, ess_trsh_methods)
         self.assertFalse(couldnt_trsh)
-        self.assertIn('opt=(maxcycle=200)', ess_trsh_methods)
-        self.assertIn('opt=(RFO)', ess_trsh_methods)
-        self.assertIn('opt=(maxcycle=200,RFO)', trsh_keyword)
-        
+        self.assertIn('opt=(recalcfc=5)', ess_trsh_methods)
+        self.assertNotIn('opt=(RFO)', ess_trsh_methods)
+        self.assertIn('opt=(maxcycle=200,recalcfc=5)', trsh_keyword)
+
         # Gaussian: test 10 - part 3
-        # 'MaxOptCycles', 'GL9999'
-        # Adding GDIIS to opt
-        # Removing RFO from opt
         job_status = {'keywords': ['MaxOptCycles', 'GL9999']}
-        ess_trsh_methods = ['int=(Acc2E=14)', 'opt=(maxcycle=200)', 'opt=(RFO)']
+        ess_trsh_methods = ['int=(Acc2E=14)', 'opt=(maxcycle=200)', 'opt=(recalcfc=5)']
         output_errors, ess_trsh_methods, remove_checkfile, level_of_theory, software, job_type, fine, trsh_keyword, \
             memory, shift, cpu_cores, couldnt_trsh = trsh.trsh_ess_job(label, level_of_theory, server, job_status,
                                                                     job_type, software, fine, memory_gb,
                                                                     num_heavy_atoms, cpu_cores, ess_trsh_methods)
         self.assertFalse(couldnt_trsh)
-        self.assertIn('opt=(maxcycle=200)', ess_trsh_methods)
-        self.assertIn('opt=(RFO)', ess_trsh_methods)
-        self.assertIn('opt=(GDIIS)', ess_trsh_methods)
-        self.assertIn('opt=(maxcycle=200,GDIIS)', trsh_keyword)
-        
+        self.assertIn('opt=(calcall)', ess_trsh_methods)
+        self.assertIn('opt=(maxcycle=200,calcall)', trsh_keyword)
+
         # Gaussian: test 10 - part 4
-        # 'MaxOptCycles', 'GL9999'
-        # Adding GEDIIS to opt
-        # Removing RFO from opt
-        # Removing GDIIS from opt
         job_status = {'keywords': ['MaxOptCycles', 'GL9999']}
-        ess_trsh_methods = ['int=(Acc2E=14)', 'opt=(maxcycle=200)', 'opt=(RFO)', 'opt=(GDIIS)']
-        output_errors, ess_trsh_methods, remove_checkfile, level_of_theory, software, job_type, fine, trsh_keyword, \
-            memory, shift, cpu_cores, couldnt_trsh = trsh.trsh_ess_job(label, level_of_theory, server, job_status,
-                                                                    job_type, software, fine, memory_gb,
-                                                                    num_heavy_atoms, cpu_cores, ess_trsh_methods)
-        self.assertFalse(couldnt_trsh)
-        self.assertIn('opt=(maxcycle=200)', ess_trsh_methods)
-        self.assertIn('opt=(RFO)', ess_trsh_methods)
-        self.assertIn('opt=(GDIIS)', ess_trsh_methods)
-        self.assertIn('opt=(GEDIIS)', ess_trsh_methods)
-        self.assertIn('opt=(maxcycle=200,GEDIIS)', trsh_keyword)
-        
-        # Gaussian: test 10 - part 5
-        # 'MaxOptCycles', 'GL9999'
-        # Final test to ensure that it cannot troubleshoot the job further
-        job_status = {'keywords': ['MaxOptCycles', 'GL9999']}
-        ess_trsh_methods = ['int=(Acc2E=14)', 'opt=(maxcycle=200)', 'opt=(RFO)', 'opt=(GDIIS)', 'opt=(GEDIIS)']
+        ess_trsh_methods = ['int=(Acc2E=14)', 'opt=(maxcycle=200)', 'opt=(recalcfc=5)', 'opt=(calcall)']
         output_errors, ess_trsh_methods, remove_checkfile, level_of_theory, software, job_type, fine, trsh_keyword, \
             memory, shift, cpu_cores, couldnt_trsh = trsh.trsh_ess_job(label, level_of_theory, server, job_status,
                                                                     job_type, software, fine, memory_gb,
                                                                     num_heavy_atoms, cpu_cores, ess_trsh_methods)
         self.assertIn('all_attempted', ess_trsh_methods)
         self.assertTrue(couldnt_trsh)
-        
+
         # Gaussian: test 10 - part 1
         # 'GL123', 'DeltaX'
         # Adding maxcycle=200 to irc
@@ -635,18 +640,16 @@ class TestTrsh(unittest.TestCase):
         self.assertIn('irc=(maxcycle=200,LQA)', trsh_keyword)
         
         # Gaussian: test 11
-        # 'NegEigenvalues', 'GL9999'
-        # Adding noeigen to opt
-        job_status = {'keywords': ['NegEigenvalues', 'GL9999']}
-        ess_trsh_methods = ['int=(Acc2E=14)']
-        job_type = 'opt'
+        job_status = {'keywords': ['NegEigenvalues', 'GL9999'], 'error': 'Wrong number of Negative eigenvalues'}
         output_errors, ess_trsh_methods, remove_checkfile, level_of_theory, software, job_type, fine, trsh_keyword, \
             memory, shift, cpu_cores, couldnt_trsh = trsh.trsh_ess_job(label, level_of_theory, server, job_status,
-                                                                    job_type, software, fine, memory_gb,
-                                                                    num_heavy_atoms, cpu_cores, ess_trsh_methods)
-        self.assertFalse(couldnt_trsh)
-        self.assertIn('opt=(noeigen)', ess_trsh_methods)
+                                                                    'opt', software, fine, memory_gb,
+                                                                    num_heavy_atoms, cpu_cores, ['int=(Acc2E=14)'])
+        self.assertTrue(couldnt_trsh)
+        self.assertNotIn('opt=(noeigen)', ess_trsh_methods)
+        self.assertTrue(any('non-retryable "NegEigenvalues"' in e for e in output_errors))
 
+        level_of_theory = {'method': 'ccsd', 'basis': 'vdz'}
 
         # Test Q-Chem
         software = "qchem"
@@ -857,82 +860,6 @@ class TestTrsh(unittest.TestCase):
         self.assertTrue(couldnt_trsh)
         self.assertTrue(any('No applicable troubleshooting methods found' in out for out in output_errors))
 
-    def test_determine_ess_status_memory_overallocation(self):
-        """
-        Test that a Gaussian galloc/malloc failure (a malloc failure inside an already-granted queue
-        allocation) is classified as 'GaussianMemoryAllocation'.
-        """
-        path = os.path.join(self.base_path['gaussian'], 'galloc.out')
-        status, keywords, error, line = trsh.determine_ess_status(
-            output_path=path, species_label='CH3CHO', job_type='opt', software='gaussian')
-        self.assertEqual(status, 'errored')
-        self.assertEqual(keywords, ['GaussianMemoryAllocation'])
-        self.assertIn('could not allocate memory', error)
-
-    def test_trsh_ess_job_memory_overallocation(self):
-        """
-        Test that a 'GaussianMemoryAllocation' keyword holds the memory request constant and instead
-        steps down the %mem headroom ladder, giving up with a clear, actionable message once the
-        ladder is exhausted.
-        """
-        label, level_of_theory, server = 'ethanol', {'method': 'wb97xd', 'basis': 'def2tzvp'}, 'server1'
-        job_type, software, fine, num_heavy_atoms, cpu_cores = 'opt', 'gaussian', False, 2, 8
-        job_status = {'keywords': ['GaussianMemoryAllocation'],
-                      'error': 'Gaussian could not allocate memory within its allocation.'}
-
-        # First galloc: memory is unchanged, and the ladder steps to its second rung. No other
-        # memory-related marker (e.g. 'memory', from the separate increase-memory branch) is added.
-        output_errors, ess_trsh_methods, *_, memory, shift, cpu_cores_out, couldnt_trsh = trsh.trsh_ess_job(
-            label, level_of_theory, server, job_status, job_type, software, fine, 32,
-            num_heavy_atoms, cpu_cores, [])
-        self.assertFalse(couldnt_trsh)
-        self.assertEqual(memory, 32)
-        memory_markers = [m for m in ess_trsh_methods if m.startswith('memory')]
-        self.assertEqual(memory_markers, ['memory_headroom_0.75'])
-
-        # Repeated galloc: feed the previous ess_trsh_methods back in; the ladder steps once more.
-        output_errors, ess_trsh_methods, *_, memory, shift, cpu_cores_out, couldnt_trsh = trsh.trsh_ess_job(
-            label, level_of_theory, server, job_status, job_type, software, fine, memory,
-            num_heavy_atoms, cpu_cores, ess_trsh_methods)
-        self.assertFalse(couldnt_trsh)
-        self.assertEqual(memory, 32)
-        memory_markers = [m for m in ess_trsh_methods if m.startswith('memory')]
-        self.assertEqual(memory_markers, ['memory_headroom_0.75', 'memory_headroom_0.6'])
-
-        # Ladder exhausted: couldnt_trsh with an actionable message, terminated by the '; ' separator
-        # used throughout output_errors (entries are concatenated into output[label]['errors']).
-        output_errors, ess_trsh_methods, *_, memory, shift, cpu_cores_out, couldnt_trsh = trsh.trsh_ess_job(
-            label, level_of_theory, server, job_status, job_type, software, fine, memory,
-            num_heavy_atoms, cpu_cores, ess_trsh_methods)
-        self.assertTrue(couldnt_trsh)
-        self.assertEqual(memory, 32)
-        ladder_exhausted_messages = [out for out in output_errors if 'job_total_memory_gb' in out]
-        self.assertEqual(len(ladder_exhausted_messages), 1)
-        self.assertTrue(ladder_exhausted_messages[0].endswith('; '))
-
-    def test_trsh_ess_job_gaussian_memory_alternation_terminates(self):
-        """
-        Test that alternating 'GaussianMemoryAllocation' and 'Memory' troubleshooting statuses
-        terminates within a bounded number of rounds rather than oscillating forever, since the
-        headroom-ladder marker ('memory_headroom_<fraction>') is distinct from the increase-memory
-        marker ('memory').
-        """
-        label, level_of_theory, server = 'ethanol', {'method': 'wb97xd', 'basis': 'def2tzvp'}, 'server1'
-        job_type, software, fine, num_heavy_atoms, cpu_cores = 'opt', 'gaussian', False, 2, 8
-        memory_status = {'keywords': ['GaussianMemoryAllocation'],
-                         'error': 'Gaussian could not allocate memory within its allocation.'}
-        increase_status = {'keywords': ['Memory'],
-                           'error': 'Insufficient job memory.'}
-        memory, ess_trsh_methods, couldnt_trsh = 32, [], False
-        for round_num in range(12):
-            job_status = memory_status if round_num % 2 == 0 else increase_status
-            result = trsh.trsh_ess_job(label, level_of_theory, server, job_status, job_type, software, fine,
-                                       memory, num_heavy_atoms, cpu_cores, ess_trsh_methods)
-            output_errors, ess_trsh_methods, memory, couldnt_trsh = result[0], result[1], result[8], result[-1]
-            if couldnt_trsh:
-                break
-        self.assertTrue(couldnt_trsh)
-
     def test_determine_job_log_memory_issues(self):
         """Test the determine_job_log_memory_issues() function."""
         job_log_path_1 = os.path.join(ARC_TESTING_PATH, 'job_log', 'no_issues.log')
@@ -959,214 +886,6 @@ class TestTrsh(unittest.TestCase):
         self.assertEqual(keywords, ['Memory'])
         self.assertIn('Memory requested is too high, used only', error)
         self.assertEqual(line, '\tJob Is Wasting Memory using less than 20 percent of requested Memory')
-
-    def test_trsh_negative_freq(self):
-        """Test troubleshooting a negative frequency"""
-        gaussian_neg_freq_path = os.path.join(ARC_TESTING_PATH, 'freq', 'Gaussian_neg_freq.out')
-        current_neg_freqs_trshed, conformers, output_errors, output_warnings = \
-            trsh.trsh_negative_freq(label='2-methoxy_n-methylaniline', log_file=gaussian_neg_freq_path)
-        expected_current_neg_freqs_trshed = [-18.07]
-        self.assertEqual(current_neg_freqs_trshed, expected_current_neg_freqs_trshed)
-
-        xyz = parse_geometry(log_file_path=gaussian_neg_freq_path)
-        freqs, modes = parse_normal_mode_displacement(log_file_path=gaussian_neg_freq_path)
-        largest_neg_freq_idx = min(range(len(freqs)), key=lambda i: freqs[i])
-        self.assertAlmostEqual(float(freqs[largest_neg_freq_idx]), -18.0696, places=4)
-        coords = np.array(xyz['coords'], np.float64)
-        mode = np.array(modes[largest_neg_freq_idx], np.float64)
-
-        self.assertEqual(len(conformers), 2)
-        steps = list()
-        for conformer in conformers:
-            self.assertEqual(conformer['symbols'], xyz['symbols'])
-            self.assertEqual(conformer['isotopes'], xyz['isotopes'])
-            steps.append(np.array(conformer['coords'], np.float64) - coords)
-        np.testing.assert_allclose(steps[0], 0.25 * mode, atol=1e-10)
-        np.testing.assert_allclose(steps[1], -0.25 * mode, atol=1e-10)
-
-        self.assertEqual(output_errors, list())
-        self.assertEqual(output_warnings, list())
-
-    def test_trsh_negative_freq_orca(self):
-        """Test troubleshooting a negative frequency using Orca normal-mode displacements."""
-        log_file = os.path.join(ARC_TESTING_PATH, 'freq', 'orca_neg_freq_ts.out')
-        current_neg_freqs_trshed, conformers, output_errors, output_warnings = \
-            trsh.trsh_negative_freq(label='orca_ts', log_file=log_file)
-
-        self.assertEqual(current_neg_freqs_trshed, [-1271.62])
-        self.assertEqual(len(conformers), 2)
-        xyz = parse_geometry(log_file_path=log_file)
-        freqs, modes = parse_normal_mode_displacement(log_file_path=log_file)
-        mode_index = int(np.argmin(freqs))
-        coords = np.array(xyz['coords'], np.float64)
-        mode = np.array(modes[mode_index], np.float64)
-        np.testing.assert_allclose(np.array(conformers[0]['coords']) - coords, 0.25 * mode, atol=1e-10)
-        np.testing.assert_allclose(np.array(conformers[1]['coords']) - coords, -0.25 * mode, atol=1e-10)
-        self.assertEqual(output_errors, list())
-        self.assertEqual(output_warnings, list())
-
-    def test_trsh_negative_freq_for_an_ess_without_normal_mode_displacements(self):
-        """Test that an ESS output file reporting no normal mode displacements is reported, not indexed."""
-        for file_name in ['orca6_example.out', 'CH2O_freq_molpro.out', 'C2H6_freq_QChem.out',
-                          'CH2O_freq_terachem.dat']:
-            log_file = os.path.join(ARC_TESTING_PATH, 'freq', file_name)
-            self.assertEqual(parse_normal_mode_displacement(log_file_path=log_file), (None, None))
-            current_neg_freqs_trshed, conformers, output_errors, output_warnings = \
-                trsh.trsh_negative_freq(label='spc', log_file=log_file)
-            self.assertEqual(current_neg_freqs_trshed, list())
-            self.assertEqual(conformers, list())
-            self.assertEqual(output_errors, list())
-            self.assertEqual(output_warnings, list())
-
-    def test_scan_quality_check(self):
-        """Test scan quality check for 1D rotor"""
-        log_file = os.path.join(ARC_TESTING_PATH, 'rotor_scans', 'CH2OOH.out')
-        # Case 1: non-smooth scan which troubleshot once
-        case1 = {'label': 'CH2OOH',
-                 'pivots': [1, 2],
-                 'energies': parse_1d_scan_energies(log_file_path=log_file)[0],
-                 'scan_res': 4.0,
-                 'used_methods': None,
-                 'log_file': log_file,
-                 }
-        invalidate, invalidation_reason, message, actions = trsh.scan_quality_check(**case1)
-        self.assertTrue(invalidate)
-        self.assertEqual(
-            invalidation_reason, 'Significant difference observed between consecutive conformers')
-        expect_message = 'Rotor scan of CH2OOH between pivots [1, 2] is inconsistent between ' \
-                         'two consecutive conformers.\nInconsistent consecutive conformers and ' \
-                         'problematic internal coordinates:\nconformer # 80 / # 81        D3, D2\n' \
-                         'ARC will attempt to troubleshoot this rotor scan.'
-        self.assertEqual(message, expect_message)
-        self.assertEqual(len(actions.keys()), 1)
-        self.assertIn('freeze', actions)
-        self.assertIn([5, 1, 2, 3], actions['freeze'])
-        self.assertIn([2, 1, 4, 5], actions['freeze'])
-
-        # Case 2: Lower conformer
-        log_file = os.path.join(ARC_TESTING_PATH, 'rotor_scans', 'COCCOO.out')
-        case2 = {'label': 'COCCOO',
-                 'pivots': [2, 5],
-                 'energies': parse_1d_scan_energies(log_file_path=log_file)[0],
-                 'scan_res': 8.0,
-                 'used_methods': None,
-                 'log_file': log_file,
-                 }
-        invalidate, invalidation_reason, message, actions = trsh.scan_quality_check(**case2)
-        self.assertTrue(invalidate)
-        self.assertEqual(
-            invalidation_reason, 'Another conformer for COCCOO exists which is 4.60 kJ/mol lower.')
-        expect_message = 'Species COCCOO is not oriented correctly around pivots [2, 5], ' \
-                         'searching for a better conformation...'
-        self.assertEqual(message, expect_message)
-        xyz = {'symbols': ('O', 'O', 'O', 'C', 'C', 'C', 'H', 'H', 'H', 'H', 'H', 'H', 'H', 'H'),
-               'isotopes': (16, 16, 16, 12, 12, 12, 1, 1, 1, 1, 1, 1, 1, 1),
-               'coords': ((-1.639663, -0.368391, -0.311199), (1.930494, -0.414242, 0.395362),
-                          (2.336326, 0.860359, -0.182795), (-0.455544, 0.118546, 0.291877),
-                          (0.685253, -0.766654, -0.191387), (-2.786077, 0.380303, 0.038396),
-                          (-0.519751, 0.071124, 1.38908), (-0.265861, 1.161629, 0.004955),
-                          (0.524003, -1.798434, 0.134335), (0.752145, -0.745698, -1.283946),
-                          (-3.635246, -0.06902, -0.477369), (-2.971297, 0.353777, 1.121854),
-                          (-2.692729, 1.430409, -0.273456), (3.12969, 0.581231, -0.659714))}
-        self.assertEqual(actions, {'change conformer': xyz})
-
-    def test_trsh_scan_job(self):
-        """Test troubleshooting problematic 1D rotor scan"""
-        case = {
-            "label": "CH2OOH",
-            "scan_res": 4.0,
-            "scan": [4, 1, 2, 3],
-            "scan_list": [[4, 1, 2, 3], [1, 2, 3, 6]],
-            "methods": {"freeze": [[5, 1, 2, 3], [2, 1, 4, 5]]},
-            "log_file": os.path.join(ARC_TESTING_PATH, 'rotor_scans', 'CH2OOH.out'),
-        }
-        scan_trsh, scan_res = trsh.trsh_scan_job(**case)
-        self.assertEqual(scan_trsh, "D 5 4 1 2 F\nD 1 2 3 6 F\nB 2 3 F\n")
-        self.assertEqual(scan_res, 4.0)
-
-    @patch(
-        "arc.job.trsh.servers",
-        {
-            "test_server": {
-                "cluster_soft": "PBS",
-                "un": "test_user",
-                "queues": {"short_queue": "24:00:0","middle_queue": "48:00:00", "long_queue": "3600:00:00"},
-            }
-        },
-    )  
-    @patch(
-        "arc.job.trsh.execute_command"
-    )
-    def test_user_queue_setting_trsh(self, mock_execute_command):
-        """ Test the trsh_job_queue function with user specified queue """
-        # Mocking the groups and qstat command outputs
-        mock_execute_command.side_effect = [
-            (["users group1"], []),  # Simulates 'groups' command output
-            (
-                ["Queue Memory CPU Time Walltime Node Run Que Lm State"],
-                [],
-            ),  # Simulates 'qstat' command output
-        ]
-
-        # Call the trsh_job_queue function with test data
-        result, success = trsh.trsh_job_queue("test_server", "test_job", 24)
-
-        # Assertions
-        self.assertIn("short_queue", result)
-        self.assertIn("long_queue", result)
-        self.assertTrue(success)
-
-        # Now put in 'short_queue' in attempted_queues
-        result, success = trsh.trsh_job_queue(
-            "test_server", "test_job", 24, attempted_queues=["short_queue"]
-        )
-
-        # Assertions
-        self.assertNotIn("short_queue", result)
-        self.assertIn("long_queue", result)
-        self.assertTrue(success)
-
-        # Now put in 'long_queue' in attempted_queues
-        result, success = trsh.trsh_job_queue(
-            "test_server", "test_job", 24, attempted_queues=["long_queue"]
-        )
-
-        # Assertions
-        self.assertIn("short_queue", result)
-        self.assertNotIn("long_queue", result)
-        self.assertTrue(success)
-
-    @patch('arc.job.trsh.servers', {
-        'test_server': {
-            'cluster_soft': 'PBS',
-            'un': 'test_user',
-            'queue': {},
-        }
-    })
-    @patch('arc.job.trsh.execute_command')
-    def test_query_pbs_trsh_job_queue(self, mock_execute_command):
-        """ Test the trsh_job_queue function with PBS queue """
-        # Setting up the mock responses for execute_command
-        mock_execute_command.side_effect = [
-            (["users group1"], []),
-            (["Queue Memory CPU Time Walltime Node Run Que Lm State",
-              "---------------- ------ -------- -------- ---- ----- ----- ----  -----",
-              "workq -- -- -- -- 0 0 -- D S",
-              "maytal_q -- -- -- -- 7 0 -- E R",
-              # ... add other queue lines as needed
-              ], []),  # Simulates 'qstat -q' command output
-            # Simulate 'qstat -Qf {queue_name}' for each queue
-            (["Queue: maytal_q", "other info", "resources_default.walltime = 48:00:00", "acl_groups = group1"], []),  # For maytal_q
-        ]
-
-        # Call the trsh_job_queue function with test data
-        result, success = trsh.trsh_job_queue("test_server", "test_job", 24, attempted_queues=None)
-
-        # Assertions to verify function behavior
-        self.assertIsNotNone(result)
-        self.assertIn('maytal_q', result.keys())
-        self.assertIn('48:00:00', result.values())
-        self.assertTrue(success)
 
     def test_determine_ess_status_of_a_yaml_output(self):
         """Test determining the status of an in-core adapter that reports results via YAML.
@@ -1208,101 +927,6 @@ class TestTrsh(unittest.TestCase):
             self.assertEqual(error, 'Optimization failed: boom')
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
-
-
-class TestTrshJobOnServerConnections(unittest.TestCase):
-    """Troubleshooting a server must not leave an SSH connection open behind it."""
-
-    def _trsh(self, nodes=None):
-        """Troubleshoot a job on a remote server, and return the borrow mock and the result."""
-        client = patch.object(trsh, 'borrow_ssh_client')
-        borrow = client.start()
-        self.addCleanup(client.stop)
-        ssh = borrow.return_value.__enter__.return_value
-        ssh.list_available_nodes.return_value = nodes if nodes is not None else ['node01']
-        ssh.read_remote_file.return_value = ['#!/bin/bash\n'] * 10
-        result = trsh.trsh_job_on_server(server='server1',
-                                         job_name='opt_a103',
-                                         job_id=123,
-                                         job_server_status='errored',
-                                         remote_path='/home/u/runs/job',
-                                         server_nodes=list())
-        return borrow, ssh, result
-
-    def test_every_connection_is_borrowed_and_released(self):
-        """The node lookup used to open a client with no context manager, and never close it."""
-        borrow, _, _ = self._trsh()
-        self.assertEqual(borrow.call_count, 4)
-        self.assertEqual(borrow.return_value.__exit__.call_count, borrow.call_count)
-
-    def test_every_connection_is_for_the_troubleshooted_server(self):
-        borrow, _, _ = self._trsh()
-        self.assertEqual({call.args[0] for call in borrow.call_args_list}, {'server1'})
-
-    def test_the_node_lookup_still_picks_a_node(self):
-        """The leak fix must not change what troubleshooting decides."""
-        _, ssh, result = self._trsh(nodes=['node01', 'node02'])
-        ssh.list_available_nodes.assert_called_once()
-        self.assertEqual(result, ('node01', True))
-
-    def test_an_unknown_cluster_software_is_reported_rather_than_raising(self):
-        """
-        The report of an unknown cluster software was spelled ``logger.denug``, so reaching this
-        branch raised AttributeError instead of declining to troubleshoot.
-        """
-        client = patch.object(trsh, 'borrow_ssh_client')
-        borrow = client.start()
-        self.addCleanup(client.stop)
-        ssh = borrow.return_value.__enter__.return_value
-        ssh.list_available_nodes.return_value = ['node01']
-        ssh.read_remote_file.return_value = ['#!/bin/bash\n'] * 10
-        server = dict(trsh.servers['server1'], cluster_soft='Cobalt')
-        with patch.dict(trsh.servers, {'server1': server}), \
-                patch.dict(trsh.submit_filenames, {'Cobalt': 'submit.sh'}), \
-                self.assertLogs(trsh.logger, level='DEBUG') as captured:
-            result = trsh.trsh_job_on_server(server='server1',
-                                             job_name='opt_a103',
-                                             job_id=123,
-                                             job_server_status='errored',
-                                             remote_path='/home/u/runs/job',
-                                             server_nodes=list())
-        self.assertEqual(result, (None, False))
-        self.assertIn('Unknown cluster software Cobalt', '\n'.join(captured.output))
-
-    def test_the_node_directive_is_inserted_when_the_submit_file_has_none(self):
-        """
-        The loop that looks for an existing node directive broke on its first iteration
-        regardless of what that line held, so a submit file without one was uploaded unchanged.
-        """
-        borrow, ssh, result = self._trsh()
-        uploaded = ssh.upload_file.call_args.kwargs['file_string']
-        self.assertIn('#$ -l h=node01', uploaded)
-        self.assertEqual(result, ('node01', True))
-
-    def test_an_existing_node_directive_is_replaced_rather_than_added(self):
-        """A submit file that already names a node must come back naming the new one, once."""
-        client = patch.object(trsh, 'borrow_ssh_client')
-        borrow = client.start()
-        self.addCleanup(client.stop)
-        ssh = borrow.return_value.__enter__.return_value
-        ssh.list_available_nodes.return_value = ['node02']
-        ssh.read_remote_file.return_value = ['#!/bin/bash\n'] * 4 + ['#$ -l h=node01\n'] + ['#!/bin/bash\n'] * 5
-        trsh.trsh_job_on_server(server='server1',
-                                job_name='opt_a103',
-                                job_id=123,
-                                job_server_status='errored',
-                                remote_path='/home/u/runs/job',
-                                server_nodes=list())
-        uploaded = ssh.upload_file.call_args.kwargs['file_string']
-        self.assertEqual(uploaded.count('#$ -l h='), 1)
-        self.assertIn('#$ -l h=node02', uploaded)
-
-    def test_no_node_available_gives_up_without_uploading(self):
-        """With nothing to switch to there is nothing to resubmit, and no third connection."""
-        borrow, ssh, result = self._trsh(nodes=list())
-        self.assertEqual(result, (None, False))
-        ssh.upload_file.assert_not_called()
-        self.assertEqual(borrow.return_value.__exit__.call_count, borrow.call_count)
 
 
 if __name__ == "__main__":
