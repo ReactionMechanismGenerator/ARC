@@ -31,7 +31,7 @@ from arc.job.ssh_pool import reset_default_pool, set_default_pool
 from arc.level import Level
 from arc.parser.parser import parse_e_elect, parse_geometry
 from arc.scheduler import Scheduler
-from arc.species.species import ARCSpecies
+from arc.species.species import ARCSpecies, TSGuess
 
 
 REAL_SLEEP = time.sleep
@@ -57,9 +57,10 @@ class _Queue(object):
     The queue of one server, behind the shell commands ARC sends.
 
     Args:
-        plan (dict, optional): Per species label, the fate of each job sent to the queue, in turn, as
+        plan (dict, optional): Per species label (or job-name prefix), the fate of each submission, in turn, as
                                ``(result, passes)``. The job ends after ``passes`` sleeps of the main loop. ``result``
-                               is ``'good'``, ``'crash'`` (a log that stops midway), ``'none'`` (no log),
+                               is ``'good'``, ``'high'`` (higher energy and expanded geometry),
+                               ``'crash'`` (a log that stops midway), ``'none'`` (no log),
                                ``'failed'`` (a good log, and the queue then lists the job as failed), or
                                ``'refused'`` (the queue does not accept the job). A job past the end of the plan is
                                ``('good', 1)``.
@@ -105,7 +106,7 @@ class _Queue(object):
         with open(os.path.join(folder, script_name)) as f:
             script = f.read()
         label = os.path.basename(os.path.dirname(folder))
-        fates = self.plan.get(label, list())
+        fates = self.plan.get(os.path.basename(folder).split('_a')[0], self.plan.get(label, list()))
         result, passes = fates.pop(0) if fates else ('good', 1)
         if result == 'refused':
             return list(), ['error: Batch job submission failed: Unspecified error'], 1
@@ -166,6 +167,14 @@ class _Queue(object):
         kind = 'freq' if job.name.startswith('freq') else 'opt'
         with open(os.path.join(LOGS, f'{job.label}_{kind}.out')) as f:
             lines = f.readlines()
+        if result == 'high':
+            text = ''.join(lines)
+            text = re.sub(r'(SCF Done:.*?=\s*)(-?\d+\.\d+)',
+                          lambda m: m[1] + str(float(m[2]) + 0.1), text)
+            text = re.sub(r'^( *\d+ +\d+ +\d+)( +-?\d+\.\d+){3} *$',
+                          lambda m: m[1] + ''.join(f'{float(v) * 1.01:16.6f}'
+                                                   for v in m[0].split()[-3:]), text, flags=re.MULTILINE)
+            lines = text.splitlines(keepends=True)
         with open(os.path.join(job.folder, 'input.log'), 'w') as f:
             f.writelines(lines[:600] if result == 'crash' else lines)
 
@@ -664,6 +673,161 @@ class TestOneRetry(_ProbeTestCase):
                 self.assertEqual(rotor['number_of_running_jobs'], 0)
                 self.assertTrue(os.path.isfile(rotor['scan_path']))
                 self.assertEqual(self.queue.jobs, {})
+
+
+class TestSecondConformerCrash(_ProbeTestCase):
+    """The same conformer may fail twice without disappearing from troubleshooting."""
+
+    def prepare_conformer(self, server, fates, kind='conf_opt', ts=False, software='gaussian'):
+        """Run a failing conformer beside a healthy alternative with a higher-energy output."""
+        if kind == 'conf_sp':
+            sched = self.prepare_conformer(server, ['good'])
+            self.finish_conformer()
+        else:
+            self.new_run()
+            sched = self.run_arc(server)
+        species = sched.species_dict['N2H4']
+        xyz = parse_geometry(os.path.join(LOGS, 'N2H4_opt.out'))
+        other = dict(xyz, coords=tuple(tuple(1.01 * x for x in atom) for atom in xyz['coords']))
+        species.conformers, species.conformer_energies = [xyz, other], [None, -5.0]
+        sched.output['N2H4']['convergence'] = None
+        sched.output['N2H4']['conformers'] = ''
+        sched.job_types['opt'] = False
+        sched.ess_settings[software] = [server]
+        if ts:
+            species.is_ts = True
+            species.ts_conf_spawned = True
+            species.ts_guesses = [TSGuess(index=i, method='user guess', success=True, xyz=geo)
+                                  for i, geo in enumerate(species.conformers)]
+            for i, guess in enumerate(species.ts_guesses):
+                guess.conformer_index = i
+        self.queue.plan['N2H4'] = [(fate, 2) for fate in fates]
+        self.queue.plan[f'{kind}_1'] = [('high', 1)] * 10
+        self.first_submission = len(self.queue.accepted)
+        sched.run_job(label='N2H4', xyz=xyz, job_type=kind, conformer=0, job_adapter=software,
+                      level_of_theory=Level(method='wb97xd', basis='def2tzvp', software=software))
+        sched.run_job(label='N2H4', xyz=other, job_type=kind, conformer=1, job_adapter='gaussian',
+                      level_of_theory=sched.opt_level)
+        return sched
+
+    def conformer_history(self):
+        """Normalize only conformer zero's submissions, excluding the setup and healthy conformer."""
+        jobs = [job for job in self.queue.accepted[self.first_submission:]
+                if job.name in ('conf_opt_0', 'conf_sp_0')]
+        names = list(dict.fromkeys(job.server_name for job in jobs))
+        return [names.index(job.server_name) + 1 for job in jobs]
+
+    def finish_conformer(self):
+        """Use the production main loop; retain its messages for assertions."""
+        with self.assertLogs('arc', level='INFO') as logged:
+            self.scheduler.schedule_jobs()
+        self.log = [record.getMessage() for record in logged.records]
+
+    def assert_lowest_read(self, ts=False):
+        """The failed conformer's result, not the already completed alternative, wins."""
+        species = self.scheduler.species_dict['N2H4']
+        expected = parse_geometry(os.path.join(LOGS, 'N2H4_opt.out'))
+        if ts:
+            guess = next(guess for guess in species.ts_guesses if guess.conformer_index == 0)
+            self.assertEqual(guess.energy, 0.0)  # TS selection makes energies relative.
+            self.assertTrue(almost_equal_coords(guess.opt_xyz, expected))
+            self.assertEqual(species.chosen_ts, 0)
+        else:
+            self.assertEqual(species.conformer_energies[0], parse_e_elect(os.path.join(LOGS, 'N2H4_opt.out')))
+            self.assertLess(species.conformer_energies[0], species.conformer_energies[1])
+            self.assertFalse(almost_equal_coords(species.conformers[0], species.conformers[1]))
+            self.assertTrue(almost_equal_coords(species.conformers[0], expected))
+            self.assertEqual(species.most_stable_conformer, 0)
+        self.assertTrue(almost_equal_coords(species.initial_xyz, expected))
+        self.assertEqual(self.scheduler.output['N2H4']['errors'], '')
+        self.assertEqual((self.scheduler.running_jobs, self.queue.jobs), ({}, {}))
+
+    def test_two_crashes_read_the_lowest_conformer(self):
+        for server in ('local', 'server2'):
+            for kind in ('conf_opt', 'conf_sp'):
+                with self.subTest(server=server, kind=kind):
+                    self.prepare_conformer(server, ['crash', 'crash', 'good'], kind=kind)
+                    self.finish_conformer()
+                    self.assert_lowest_read()
+                    self.assertEqual(self.conformer_history(), [1, 1, 2])
+
+    def test_one_crash_reads_the_resend(self):
+        for server in ('local', 'server2'):
+            with self.subTest(server=server):
+                self.prepare_conformer(server, ['crash', 'good'])
+                self.finish_conformer()
+                self.assert_lowest_read()
+                self.assertEqual(self.conformer_history(), [1, 1])
+
+    def test_restart_between_conformer_crashes(self):
+        for server in ('local', 'server2'):
+            for when in ('at once', 'at the next sleep'):
+                with self.subTest(server=server, when=when):
+                    self.prepare_conformer(server, ['crash', 'crash', 'good'])
+                    self.kill_after(accepted=4, when=when)
+                    with self.assertRaises(_Killed):
+                        self.finish_conformer()
+                    self.restart_arc(server)
+                    self.assert_lowest_read()
+                    self.assertEqual(self.conformer_history(), [1, 1, 2])
+
+    def test_parked_conformer_resend_restarts_and_advances(self):
+        for server in ('local', 'server2'):
+            with self.subTest(server=server):
+                self.prepare_conformer(server, ['crash', 'crash', 'good'])
+                self.queue.lose_answer_of = 4
+                self.finish_conformer()
+                self.assertEqual(len(self.queue.accepted), 4)
+                self.assertEqual(self.saved_jobs(), [(None, 'submission_unknown')])
+                self.assertTrue(self.scheduler.stranded_jobs['N2H4'])
+                self.assertIsNone(self.scheduler.species_dict['N2H4'].conformer_energies[0])
+                self.restart_arc(server)
+                self.assert_lowest_read()
+                self.assertEqual(self.conformer_history(), [1, 1, 2])
+                self.assertEqual(self.queue.most_copies_in_a_folder, 1)
+
+    def test_ts_guess_optimization_advances_after_two_crashes(self):
+        self.prepare_conformer('local', ['crash', 'crash', 'good'], ts=True)
+        self.finish_conformer()
+        self.assert_lowest_read(ts=True)
+        self.assertEqual(self.conformer_history(), [1, 1, 2])
+
+    def test_pbs_conformer_moves_directly_to_the_next_method(self):
+        self.prepare_conformer('server3', ['crash', 'good'])
+        self.finish_conformer()
+        self.assert_lowest_read()
+        self.assertEqual(self.conformer_history(), [1, 2])
+
+    def test_a_conformer_that_always_crashes_ends_with_an_error(self):
+        for server, expected in (('local', 3), ('server2', 3), ('server3', 2)):
+            with self.subTest(server=server):
+                self.prepare_conformer(server, ['crash'] * 20)
+                self.finish_conformer()
+                self.assertEqual(len(self.conformer_history()), expected)
+                self.assertIsNone(self.scheduler.species_dict['N2H4'].conformer_energies[0])
+                self.assertEqual(self.scheduler.species_dict['N2H4'].most_stable_conformer, 1)
+                self.assertIn('Could not troubleshoot conf_opt', self.scheduler.output['N2H4']['errors'])
+                self.assertEqual((self.scheduler.running_jobs, self.queue.jobs), ({}, {}))
+
+    def test_pyscf_conformer_two_failures_leave_an_error(self):
+        folders = []
+
+        def fail(python, script, flag, folder):
+            self.assertLess(len(folders), 2, 'PySCF must stop after its second failure')
+            folders.append(folder)
+            save_yaml_file(os.path.join(folder, 'output.yml'),
+                           {'schema_version': 1, 'adapter': 'pyscf', 'success': False,
+                            'error': f'RuntimeError: run {len(folders)} died'})
+            return SimpleNamespace(returncode=0, stdout='', stderr='')
+
+        with patch('arc.job.adapters.pyscf_adapter.run_in_conda_env', new=fail):
+            self.prepare_conformer('local', [], software='pyscf')
+            self.finish_conformer()
+        self.assertEqual(len(folders), 2)
+        self.assertEqual(len(set(folders)), 1)
+        self.assertIsNone(self.scheduler.species_dict['N2H4'].conformer_energies[0])
+        self.assertEqual(self.scheduler.species_dict['N2H4'].most_stable_conformer, 1)
+        self.assertIn('Could not troubleshoot conf_opt', self.scheduler.output['N2H4']['errors'])
 
 
 class TestInProcessRetry(_ProbeTestCase):

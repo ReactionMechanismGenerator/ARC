@@ -7351,6 +7351,7 @@ class Scheduler(object):
 
         if 'Unknown' in job.job_status[1]['keywords'] and 'change_node' not in job.ess_trsh_methods:
             job.ess_trsh_methods.append('change_node')
+            job.times_rerun = 0  # parse_conformer() troubleshoots only a job that was not rerun.
             submitted = job.troubleshoot_server()
             if job.job_status[0] == SUBMISSION_UNKNOWN:
                 self.park_unknown_submission(label=label, job=job)
