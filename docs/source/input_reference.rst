@@ -157,8 +157,11 @@ Conformers, rotors, and geometry controls:
 * ``consider_all_diastereomers`` - consider all diastereomers during conformer generation.
 * ``fragments`` - fragment atom indices.
 * ``active`` - active-space metadata.
-* ``external_symmetry`` - external symmetry number.
-* ``optical_isomers`` - number of optical isomers.
+* ``external_symmetry`` - external symmetry number (not including rotor symmetries). Passed to Arkane when
+  given; otherwise Arkane derives it from the point group of the optimized conformer.
+* ``optical_isomers`` - number of optical isomers (1 or 2) that Arkane multiplies the partition function by.
+  Passed to Arkane when given; otherwise Arkane derives it from the point group of the optimized conformer
+  (2 for a chiral point group).
 * ``multi_species`` - multi-species label.
 * ``keep_mol`` - preserve the molecule object, i.e., keep the given 2D graph instead of the one perceived from
   the coordinates. Not needed for a serialized ``mol`` graph, which is kept regardless (see the note above).
@@ -218,7 +221,8 @@ Accepted level dictionary keys are:
 * ``compatible_ess``
 * ``solvation_method``
 * ``solvent``
-* ``solvation_scheme_level``
+* ``solvation_scheme_level``: ARC computes single-point energies at this level with and without
+  solvation, but does not yet apply them to thermo or kinetics.
 * ``args``
 * ``year``
 

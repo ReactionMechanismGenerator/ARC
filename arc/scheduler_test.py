@@ -6222,6 +6222,585 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         content = read_yaml_file(e_elect_summary_path)
         self.assertEqual(content, {'formaldehyde': -300621.95378630824, 'mehylamine': -251360.00924747565})
 
+    def _run_main_and_scheme_sps(self, name, sol_first):
+        """
+        Replay the main sp of a species and then the two solvation-scheme sps it spawns.
+
+        Args:
+            name (str): The project directory name prefix.
+            sol_first (bool): Whether the solvated scheme sp returns before the gas-phase one.
+
+        Returns:
+            tuple: The scheduler, the species label, the three sp paths, the spin-check spy,
+                   and the main sp's e_elect, t1 and active.
+        """
+        project_directory = self.make_project_directory(name)
+        scheme_level = Level(method='CCSD(T)', basis='cc-pVDZ', software='molpro')
+        sp_level = Level(method='CCSD(T)', basis='cc-pVTZ', software='molpro', solvation_method='SMD',
+                         solvent='water', solvation_scheme_level=scheme_level)
+        label = 'methylamine'
+        sched = Scheduler(project=f'test_{name}',
+                          ess_settings=self.ess_settings,
+                          project_directory=project_directory,
+                          species_list=[ARCSpecies(label=label, smiles='CN')],
+                          freq_scale_factor=1.0,
+                          opt_level=Level(method='B3LYP', basis='6-31G(d,p)', software='gaussian'),
+                          sp_level=sp_level,
+                          job_types={'opt': True, 'fine_grid': False, 'freq': False, 'sp': True, 'rotors': False,
+                                     'conf_opt': False, 'conf_sp': False, 'irc': False},
+                          report_e_elect=True,
+                          testing=True,
+                          )
+        main_path = os.path.join(ARC_TESTING_PATH, 'sp', 'mehylamine_CCSD(T).out')
+        sol_path = os.path.join(ARC_TESTING_PATH, 'sp', 'TS_x118_sp_CCSD(T).out')
+        no_sol_path = os.path.join(ARC_TESTING_PATH, 'sp', 'ONHO(T)_sp_CCSD(T).out')
+        active_by_path = {main_path: {'e_o': (14, 9)}, sol_path: {'e_o': (2, 2)}, no_sol_path: {'e_o': (4, 4)}}
+        solvated_scheme_level = scheme_level.copy()
+        solvated_scheme_level.solvation_method = sp_level.solvation_method
+        solvated_scheme_level.solvent = sp_level.solvent
+        with patch.object(sched, 'run_sp_job') as run_sp_job, \
+                patch.object(sched, 'check_spin_contamination') as spin_check, \
+                patch('arc.scheduler.parser.parse_active_space',
+                      side_effect=lambda sp_path, species: active_by_path[sp_path]):
+            sched.post_sp_actions(label=label, sp_path=main_path, level=sp_level)
+            self.assertEqual(run_sp_job.call_count, 2)
+            main = (sched.species_dict[label].e_elect, sched.species_dict[label].t1,
+                    sched.species_dict[label].active)
+            scheme_sps = [(sol_path, solvated_scheme_level), (no_sol_path, scheme_level)]
+            for sp_path, level in (scheme_sps if sol_first else scheme_sps[::-1]):
+                sched.post_sp_actions(label=label, sp_path=sp_path, level=level)
+        return sched, label, (main_path, sol_path, no_sol_path), spin_check, main
+
+    def _assert_main_sp_results_kept(self, sol_first):
+        """
+        Assert that the species keeps its main-level sp results after both scheme sps return.
+
+        Args:
+            sol_first (bool): Whether the solvated scheme sp returns before the gas-phase one.
+        """
+        sched, label, paths, spin_check, main = self._run_main_and_scheme_sps(
+            name=f'scheme_sp_{"sol" if sol_first else "no_sol"}_first', sol_first=sol_first)
+        main_path, sol_path, no_sol_path = paths
+        main_e_elect, main_t1, main_active = main
+        species = sched.species_dict[label]
+        self.assertAlmostEqual(main_e_elect, -251360.00924747565)
+        self.assertIsNotNone(main_t1)
+        self.assertEqual(species.e_elect, main_e_elect)
+        self.assertEqual(species.t1, main_t1)
+        self.assertEqual(species.active, main_active)
+        self.assertEqual(sched.output[label]['paths']['sp'], main_path)
+        self.assertEqual(sched.output[label]['paths']['sp_sol'], sol_path)
+        self.assertEqual(sched.output[label]['paths']['sp_no_sol'], no_sol_path)
+        self.assertEqual([c.kwargs['sp_path'] for c in spin_check.call_args_list], [main_path])
+        self.assertEqual(sched.output[label]['info'].count('T1 = '), 1)
+        content = read_yaml_file(os.path.join(sched.project_directory, 'output', 'e_elect_summary.yml'))
+        self.assertEqual(content, {label: main_e_elect})
+
+    def test_scheme_sps_keep_the_main_sp_results_sol_first(self):
+        """Test that the solvated then the gas-phase scheme sp leave the main-level sp results in place"""
+        self._assert_main_sp_results_kept(sol_first=True)
+
+    def test_scheme_sps_keep_the_main_sp_results_no_sol_first(self):
+        """Test that the gas-phase then the solvated scheme sp leave the main-level sp results in place"""
+        self._assert_main_sp_results_kept(sol_first=False)
+
+    def test_a_solvation_scheme_level_warns_its_energies_are_not_applied(self):
+        """Test that a scheduler whose sp level carries a solvation scheme level warns its energies are unused"""
+        project_directory = self.make_project_directory('scheme_sp_warning')
+        sp_level = Level(method='CCSD(T)', basis='cc-pVTZ', software='molpro', solvation_method='SMD',
+                         solvent='water', solvation_scheme_level=Level(method='CCSD(T)', basis='cc-pVDZ'))
+        with self.assertLogs('arc', level='WARNING') as captured:
+            Scheduler(project='test_scheme_sp_warning',
+                      ess_settings=self.ess_settings,
+                      project_directory=project_directory,
+                      species_list=[ARCSpecies(label='methylamine', smiles='CN')],
+                      freq_scale_factor=1.0,
+                      opt_level=Level(method='B3LYP', basis='6-31G(d,p)', software='gaussian'),
+                      sp_level=sp_level,
+                      job_types={'opt': True, 'fine_grid': False, 'freq': False, 'sp': True, 'rotors': False,
+                                 'conf_opt': False, 'conf_sp': False, 'irc': False},
+                      testing=True,
+                      )
+        warnings = [r.getMessage() for r in captured.records
+                    if r.levelno == logging.WARNING and 'solvation scheme level' in r.getMessage()]
+        self.assertEqual(len(warnings), 1)
+        self.assertIn(str(sp_level.solvation_scheme_level), warnings[0])
+        self.assertIn('does not apply them to thermo or kinetics', warnings[0])
+
+    def test_a_ts_switch_does_not_turn_the_next_main_sp_into_a_scheme_sp(self):
+        """Test that the main sp of the guess a TS switch picks is not mistaken for a solvation-scheme sp"""
+        ts_xyz = str_to_xyz("""N       0.91779059    0.51946178    0.00000000
+        H       1.81402049    1.03819414    0.00000000
+        H       0.00000000    0.00000000    0.00000000
+        H       0.91779059    1.22790192    0.72426890""")
+        ts_spc = ARCSpecies(label='TS_scheme', is_ts=True, xyz=ts_xyz, multiplicity=1, charge=0,
+                            compute_thermo=False)
+        ts_spc.ts_guesses = [TSGuess(index=i, method='heuristics', success=True, energy=100.0 + i, xyz=ts_xyz,
+                                     execution_time='0:00:01') for i in range(2)]
+        for tsg, freq in zip(ts_spc.ts_guesses, [-500.0, -400.0]):
+            tsg.opt_xyz = ts_xyz
+            tsg.imaginary_freqs = [freq]
+        ts_spc.chosen_ts = 0
+        ts_spc.chosen_ts_list = [0]
+        ts_spc.ts_guesses_exhausted = False
+        project_directory = self.make_project_directory('scheme_sp_ts_switch')
+        scheme_level = Level(method='CCSD(T)', basis='cc-pVDZ', software='molpro')
+        sp_level = Level(method='CCSD(T)', basis='cc-pVTZ', software='molpro', solvation_method='SMD',
+                         solvent='water', solvation_scheme_level=scheme_level)
+        label = 'TS_scheme'
+        sched = Scheduler(project='test_scheme_sp_ts_switch',
+                          ess_settings=self.ess_settings,
+                          project_directory=project_directory,
+                          species_list=[ts_spc],
+                          freq_scale_factor=1.0,
+                          opt_level=Level(method='B3LYP', basis='6-31G(d,p)', software='gaussian'),
+                          sp_level=sp_level,
+                          job_types={'opt': True, 'fine_grid': False, 'freq': True, 'sp': True, 'rotors': False,
+                                     'conf_opt': False, 'conf_sp': False, 'irc': False},
+                          testing=True,
+                          )
+        sched.job_dict[label] = {}
+        sched.running_jobs[label] = []
+        sched.output[label]['paths']['freq'] = os.path.join(ARC_TESTING_PATH, 'freq', 'C2H6_freq_QChem.out')
+        first_path = os.path.join(ARC_TESTING_PATH, 'sp', 'mehylamine_CCSD(T).out')
+        second_path = os.path.join(ARC_TESTING_PATH, 'sp', 'TS_x118_sp_CCSD(T).out')
+
+        with patch.object(sched, 'run_sp_job') as run_sp_job, \
+                patch.object(sched, 'run_opt_job'), \
+                patch.object(sched, 'check_spin_contamination'), \
+                patch.object(sched, 'check_rxn_e0_by_spc', side_effect=sched.switch_ts) as e0_check, \
+                patch('arc.scheduler.parser.parse_active_space', return_value={}):
+            sched.post_sp_actions(label=label, sp_path=first_path, level=sp_level)
+            self.assertEqual(e0_check.call_count, 1)
+            self.assertEqual(sched.species_dict[label].chosen_ts, 1)
+            self.assertEqual(run_sp_job.call_count, 0)
+            sched.post_sp_actions(label=label, sp_path=second_path, level=sp_level)
+
+        self.assertEqual(e0_check.call_count, 1)
+        self.assertEqual(sched.output[label]['paths']['sp'], second_path)
+        self.assertEqual(sched.species_dict[label].e_elect, parser.parse_e_elect(second_path))
+        self.assertNotEqual(sched.species_dict[label].e_elect, parser.parse_e_elect(first_path))
+        self.assertEqual(run_sp_job.call_count, 2)
+        self.assertTrue(sched.output[label]['job_types']['sp'])
+
+    _SCHEME_SP_MAIN_E_ELECT = -251360.00924747565
+    _SCHEME_SP_PATHS = {'main': os.path.join(ARC_TESTING_PATH, 'sp', 'mehylamine_CCSD(T).out'),
+                        'sol': os.path.join(ARC_TESTING_PATH, 'sp', 'TS_x118_sp_CCSD(T).out'),
+                        'no_sol': os.path.join(ARC_TESTING_PATH, 'sp', 'ONHO(T)_sp_CCSD(T).out')}
+
+    def _run_scheme_sp_session(self, project_directory, species, output, running_jobs, opt):
+        """
+        Run an ARC session of HCN <=> HNC, with H as a bystander, whose sp level carries a solvation scheme level.
+
+        Args:
+            project_directory (str): The project directory.
+            species (list[ARCSpecies]): HCN, HNC, the TS, and H.
+            output (dict): The output dictionary the session starts from.
+            running_jobs (dict): The running jobs the session starts from.
+            opt (bool): Whether optimizations were requested.
+
+        Returns:
+            Scheduler: The scheduler, once all jobs ended.
+        """
+        sp_level = Level(method='CCSD(T)', basis='cc-pVTZ', software='molpro', solvation_method='SMD', solvent='water',
+                         solvation_scheme_level=Level(method='CCSD(T)', basis='cc-pVDZ', software='molpro'))
+        rxn = ARCReaction(r_species=[species[0]], p_species=[species[1]])
+        rxn.index, rxn.ts_label = 0, species[2].label
+        return Scheduler(project='test_scheme_sp_restart',
+                         ess_settings=self.ess_settings,
+                         project_directory=project_directory,
+                         species_list=species,
+                         rxn_list=[rxn],
+                         restart_dict={'output': output, 'running_jobs': running_jobs},
+                         freq_scale_factor=1.0,
+                         opt_level=Level(method='B3LYP', basis='6-31G(d,p)', software='gaussian'),
+                         freq_level=Level(method='B3LYP', basis='6-31G(d,p)', software='gaussian'),
+                         sp_level=sp_level,
+                         job_types={'opt': opt, 'fine': False, 'freq': True, 'sp': True, 'rotors': False,
+                                    'conf_opt': False, 'conf_sp': False, 'irc': False, 'onedmin': False},
+                         kinetics_adapter='arkane',
+                         testing=False,
+                         )
+
+    def _restart_in_the_scheme_sp_window(self, label, e_elects, killed_at, opt=True):
+        """
+        Run the main sp of a species, kill ARC once what follows it was saved, and restart ARC.
+        Only the main sp of ``label`` is missing at first: the frequencies and the other sps are done.
+        Only the servers and statmech are faked: a job ends when it is first polled, and E0 equals e_elect.
+
+        Args:
+            label (str): The label of the species whose sp is missing: ``'HCN'``, ``'TS0'``, or ``'H'``.
+            e_elects (dict): The electronic energies of the other species.
+            killed_at (tuple[str, ...]): What ARC does not outlive: the spawn of a job, ``'sol'``, ``'no_sol'``,
+                                         or ``'opt'``, or the end of a scheme sp, ``'sp_sol'`` or ``'sp_no_sol'``.
+            opt (bool): Whether optimizations were requested.
+
+        Returns:
+            tuple: The restarted scheduler, the ``(label, job)`` pairs that were run in both sessions,
+                   and the TS energies that were seen by the E0 checks in both sessions.
+        """
+        ts_xyz = str_to_xyz("""C       0.00000000    0.00000000    0.00000000
+        N       1.19000000    0.00000000    0.00000000
+        H       0.45000000    1.10000000    0.00000000""")
+        ts = ARCSpecies(label='TS0', is_ts=True, xyz=ts_xyz, multiplicity=1, charge=0, compute_thermo=False)
+        ts.ts_guesses = [TSGuess(index=i, method='heuristics', success=True, energy=100.0 + i, xyz=ts_xyz,
+                                 execution_time='0:00:01') for i in range(2)]
+        for tsg, freq in zip(ts.ts_guesses, [-500.0, -400.0]):
+            tsg.opt_xyz, tsg.imaginary_freqs = ts_xyz, [freq]
+        ts.chosen_ts, ts.chosen_ts_list, ts.ts_guesses_exhausted = 0, [0], False
+        ts.tsg_spawned, ts.ts_conf_spawned = True, True
+        species = [ARCSpecies(label='HCN', smiles='C#N', xyz="""H       0.00000000    0.00000000   -1.06000000
+                                                                C       0.00000000    0.00000000    0.00000000
+                                                                N       0.00000000    0.00000000    1.16000000"""),
+                   ARCSpecies(label='HNC', smiles='[C-]#[NH+]', xyz="""C       0.00000000    0.00000000    0.00000000
+                                                                       N       0.00000000    0.00000000    1.17000000
+                                                                       H       0.00000000    0.00000000    2.17000000"""),
+                   ts,
+                   ARCSpecies(label='H', smiles='[H]')]
+        output = dict()
+        for spc in species:
+            spc.final_xyz, spc.e_elect = spc.get_xyz(), e_elects.get(spc.label)
+            sp_done = spc.label != label
+            output[spc.label] = {'paths': {'geo': 'geo.out', 'freq': 'freq.out', 'sp': 'sp.out' if sp_done else '',
+                                           'composite': ''},
+                                 'job_types': {'opt': True, 'freq': True, 'sp': sp_done, 'composite': False,
+                                               'rotors': True, 'fine': False, 'onedmin': False},
+                                 'convergence': True if sp_done and not spc.is_ts else None,
+                                 **{key: '' for key in ['conformers', 'isomorphism', 'restart', 'errors', 'warnings',
+                                                        'info']}}
+            if sp_done:
+                output[spc.label]['paths'].update({'sp_sol': 'sp_sol.out', 'sp_no_sol': 'sp_no_sol.out'})
+        project_directory = self.make_project_directory('scheme_sp_restart')
+        run_jobs, e0_checks, killed = list(), list(), list()
+        save_restart_dict = Scheduler.save_restart_dict
+
+        def get_kind(job):
+            """Get the job type, or the kind of an sp job: 'main', 'sol', or 'no_sol'"""
+            if job.job_type != 'sp':
+                return job.job_type
+            return 'main' if job.level.basis == 'cc-pvtz' else 'sol' if job.level.solvation_method else 'no_sol'
+
+        def execute(job):
+            """Record the job instead of submitting it"""
+            run_jobs.append((job.species_label, get_kind(job)))
+            job.job_id = 5000 + len(run_jobs)
+            job.write_initiated_job_to_csv_file()  # numbers the next job
+
+        def save_and_kill(sched):
+            """Save the restart file, then kill ARC if it was just saved for something ARC does not outlive"""
+            save_restart_dict(sched)
+            if not killed and run_jobs and (run_jobs[-1][1] in killed_at
+                                            or any(sched.output[label]['paths'].get(key) for key in killed_at)):
+                killed.append(True)
+                raise SimulatedKill('ARC was killed after it saved the restart file.')
+
+        def end_job(sched, job, label, job_name):
+            """End a job. Only sp jobs are followed any further."""
+            sched.running_jobs[label].remove(job_name)
+            job.job_status = ['done', {'status': 'done', 'keywords': list(), 'error': '', 'line': ''}]
+            job.local_path_to_output_file = self._SCHEME_SP_PATHS.get(get_kind(job))
+            return job.job_type == 'sp'
+
+        def compute_rxn_e0(reaction, species_dict, **kwargs):
+            """Set each E0 to the electronic energy"""
+            rxn_copy = reaction.copy()
+            for spc in rxn_copy.r_species + rxn_copy.p_species + [rxn_copy.ts_species]:
+                spc.e0 = species_dict[spc.label].e_elect
+            e0_checks.append(rxn_copy.ts_species.e0)
+            return rxn_copy
+
+        with patch('arc.job.adapter.local_arc_path', project_directory), \
+                patch.object(JobAdapter, 'execute', autospec=True, side_effect=execute), \
+                patch.object(JobAdapter, 'delete'), \
+                patch.object(Scheduler, 'save_restart_dict', autospec=True, side_effect=save_and_kill), \
+                patch.object(Scheduler, 'end_job', autospec=True, side_effect=end_job), \
+                patch.object(Scheduler, 'get_server_job_ids', autospec=True,
+                             side_effect=lambda sched, **kwargs: sched.server_job_ids.clear()), \
+                patch('arc.checks.ts.compute_rxn_e0', side_effect=compute_rxn_e0), \
+                patch('arc.scheduler.time.sleep', side_effect=AssertionError('No job is left to wait for.')):
+            with self.assertRaises(SimulatedKill):
+                self._run_scheme_sp_session(project_directory, species, output=output, running_jobs=dict(), opt=opt)
+            restart_dict = read_yaml_file(os.path.join(project_directory, 'restart.yml'))
+            sched = self._run_scheme_sp_session(
+                project_directory, [ARCSpecies(species_dict=spc_dict) for spc_dict in restart_dict['species']],
+                output=restart_dict['output'], running_jobs=restart_dict['running_jobs'], opt=opt)
+        return sched, run_jobs, e0_checks
+
+    def _assert_scheme_sps_ended(self, sched, run_jobs, label):
+        """
+        Assert that a species ran each of its three sps once and kept its main-level results after a restart.
+
+        Args:
+            sched (Scheduler): The restarted scheduler.
+            run_jobs (list[tuple[str, str]]): The ``(label, job)`` pairs that were run in both sessions.
+            label (str): The species label.
+        """
+        with self.subTest('each sp is run once'):
+            self.assertEqual([job for spc_label, job in run_jobs if spc_label == label and job not in ['opt', 'freq']],
+                             ['main', 'sol', 'no_sol'])
+        with self.subTest('e_elect is the main one'):
+            self.assertAlmostEqual(sched.species_dict[label].e_elect, self._SCHEME_SP_MAIN_E_ELECT)
+        for key, kind in [('sp', 'main'), ('sp_sol', 'sol'), ('sp_no_sol', 'no_sol')]:
+            with self.subTest(f'the {key} path is stored'):
+                self.assertEqual(sched.output[label]['paths'].get(key), self._SCHEME_SP_PATHS[kind])
+        with self.subTest('the species converged'):
+            self.assertTrue(sched.output[label]['convergence'])
+
+    def _assert_a_restart_keeps_a_passing_e0_check(self, killed_at, opt=True):
+        """
+        Assert that a TS that passes its E0 check is checked once, at the main level, when ARC is restarted.
+
+        Args:
+            killed_at (str): What ARC does not outlive, see ``_restart_in_the_scheme_sp_window()``.
+            opt (bool): Whether optimizations were requested.
+        """
+        sched, run_jobs, e0_checks = self._restart_in_the_scheme_sp_window(
+            label='TS0', e_elects={'HCN': -251500.0, 'HNC': -251450.0}, killed_at=(killed_at,), opt=opt)
+        with self.subTest('the E0 check runs once at the main level'):
+            self.assertEqual(e0_checks, [self._SCHEME_SP_MAIN_E_ELECT])
+        with self.subTest('the E0 check passed'):
+            self.assertIs(sched.species_dict['TS0'].ts_checks['E0'], True)
+        with self.subTest('the TS guess is kept'):
+            self.assertEqual(sched.species_dict['TS0'].chosen_ts, 0)
+        self._assert_scheme_sps_ended(sched, run_jobs, label='TS0')
+
+    def test_a_restart_in_the_first_scheme_sp_spawn_keeps_the_e0_check(self):
+        """Test that a restart after the first scheme sp was spawned loses no E0 check, energy, or scheme sp"""
+        self._assert_a_restart_keeps_a_passing_e0_check(killed_at='sol')
+
+    def test_a_restart_in_the_second_scheme_sp_spawn_keeps_the_e0_check(self):
+        """Test that a restart after the second scheme sp was spawned loses no E0 check, energy, or scheme sp"""
+        self._assert_a_restart_keeps_a_passing_e0_check(killed_at='no_sol')
+
+    def test_a_restart_after_a_scheme_sp_ended_does_not_rerun_it(self):
+        """Test that a restart with one scheme sp done and the other one running spawns neither"""
+        self._assert_a_restart_keeps_a_passing_e0_check(killed_at='sp_sol')
+
+    def test_a_restart_in_the_scheme_sp_window_without_opt_jobs_does_not_rerun_the_main_sp(self):
+        """Test that a restart of a project without opt jobs does not take a second main sp for a scheme sp"""
+        self._assert_a_restart_keeps_a_passing_e0_check(killed_at='sol', opt=False)
+
+    def test_a_restart_in_the_scheme_sp_window_of_an_atom_spawns_the_second_scheme_sp(self):
+        """Test that a restart after the first scheme sp of an atom was spawned loses no energy or scheme sp"""
+        sched, run_jobs, _ = self._restart_in_the_scheme_sp_window(
+            label='H', e_elects={'HCN': -251500.0, 'HNC': -251450.0, 'TS0': -251400.0}, killed_at=('sol',))
+        self._assert_scheme_sps_ended(sched, run_jobs, label='H')
+
+    def _assert_a_restart_keeps_a_ts_switch(self, killed_at):
+        """
+        Assert that a TS that fails its E0 check at the main level is switched once when ARC is restarted.
+
+        Args:
+            killed_at (str): The scheme sp, ``'sol'`` or ``'no_sol'``, whose spawn ARC does not outlive.
+                             ARC does not outlive the opt of the next TS guess either, if that is spawned first.
+        """
+        sched, run_jobs, e0_checks = self._restart_in_the_scheme_sp_window(
+            label='TS0', e_elects={'HCN': -251300.0, 'HNC': -251250.0}, killed_at=(killed_at, 'opt'))
+        with self.subTest('the E0 check runs once at the main level'):
+            self.assertEqual(e0_checks, [self._SCHEME_SP_MAIN_E_ELECT])
+        with self.subTest('the next TS guess is optimized once'):
+            self.assertEqual(sched.species_dict['TS0'].chosen_ts, 1)
+            self.assertEqual(run_jobs.count(('TS0', 'opt')), 1)
+        with self.subTest('nothing of the failed guess is left'):
+            self.assertFalse(sched.output['TS0']['job_types']['sp'])
+            self.assertFalse(any(sched.output['TS0']['paths'].get(key) for key in ['geo', 'sp', 'sp_sol', 'sp_no_sol']))
+            self.assertIsNone(sched.species_dict['TS0'].ts_checks['E0'])
+            self.assertIsNone(sched.output['TS0']['convergence'])
+
+    def test_a_restart_in_the_first_scheme_sp_spawn_keeps_the_ts_switch(self):
+        """Test that a TS that fails its E0 check is switched if ARC is restarted once the next job is spawned"""
+        self._assert_a_restart_keeps_a_ts_switch(killed_at='sol')
+
+    def test_a_restart_in_the_second_scheme_sp_spawn_keeps_the_ts_switch(self):
+        """Test that a TS that fails its E0 check is switched if ARC is restarted once two more jobs are spawned"""
+        self._assert_a_restart_keeps_a_ts_switch(killed_at='no_sol')
+
+    def test_a_restart_in_a_ts_switch_keeps_the_scheme_sps_of_the_well(self):
+        """Test that a well whose sp leads to a TS switch gets its scheme sps if ARC is restarted in the switch"""
+        sched, run_jobs, e0_checks = self._restart_in_the_scheme_sp_window(
+            label='HCN', e_elects={'HNC': -251450.0, 'TS0': -251400.0}, killed_at=('opt',))
+        with self.subTest('the TS is switched once'):
+            self.assertEqual(e0_checks, [-251400.0])
+            self.assertEqual(sched.species_dict['TS0'].chosen_ts, 1)
+            self.assertEqual(run_jobs.count(('TS0', 'opt')), 1)
+        self._assert_scheme_sps_ended(sched, run_jobs, label='HCN')
+
+    def _make_scheme_sp_scheduler(self, name, sp_level, opt_level):
+        """
+        Create a scheduler of one species whose sp jobs are recorded instead of submitted.
+
+        Args:
+            name (str): The project directory name prefix.
+            sp_level (Level): The sp level.
+            opt_level (Level): The opt level.
+
+        Returns:
+            tuple: The scheduler, the species label, and the list of levels at which sp jobs were run.
+        """
+        label = 'methylamine'
+        sched = Scheduler(project=f'test_{name}',
+                          ess_settings=self.ess_settings,
+                          project_directory=self.make_project_directory(name),
+                          species_list=[ARCSpecies(label=label, smiles='CN')],
+                          freq_scale_factor=1.0,
+                          opt_level=opt_level,
+                          sp_level=sp_level,
+                          job_types={'opt': True, 'fine_grid': False, 'freq': False, 'sp': True, 'rotors': False,
+                                     'conf_opt': False, 'conf_sp': False, 'irc': False},
+                          testing=True,
+                          )
+        sched.job_dict[label] = dict()
+        run_levels = list()
+
+        def record_job(label, xyz, level_of_theory, job_type):
+            """Register the job as ``run_job()`` does, without submitting it"""
+            run_levels.append(Level(repr=level_of_theory))
+            sched.job_dict[label].setdefault(job_type, dict())[f'{job_type}_a{len(run_levels)}'] = None
+
+        patcher = patch.object(sched, 'run_job', side_effect=record_job)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return sched, label, run_levels
+
+    @staticmethod
+    def _return_sp_job(sched, label, level, path):
+        """
+        Return a converged sp job through ``check_sp_job()``.
+
+        Args:
+            sched (Scheduler): The scheduler.
+            label (str): The species label.
+            level (Level): The level of the job.
+            path (str): The path of the job's output file.
+        """
+        sched.check_sp_job(label=label, job=SimpleNamespace(job_type='sp',
+                                                            level=level,
+                                                            job_status=['done', {'status': 'done'}],
+                                                            local_path_to_output_file=path))
+
+    def _assert_scheme_sp_reuses_the_opt_output(self, solvated):
+        """
+        Assert that a scheme sp at the opt level stores the opt output as its own path and does nothing else.
+
+        Args:
+            solvated (bool): Whether the opt level equals the solvated scheme level, or the gas-phase one.
+        """
+        scheme_level = Level(method='B3LYP', basis='6-31G(d,p)', software='gaussian')
+        solvated_scheme_level = Level(method='B3LYP', basis='6-31G(d,p)', software='gaussian',
+                                      solvation_method='SMD', solvent='water')
+        sp_level = Level(method='CCSD(T)', basis='cc-pVTZ', software='molpro', solvation_method='SMD',
+                         solvent='water', solvation_scheme_level=scheme_level)
+        opt_level, other_level = (solvated_scheme_level, scheme_level) if solvated \
+            else (scheme_level, solvated_scheme_level)
+        opt_key, other_key = ('sp_sol', 'sp_no_sol') if solvated else ('sp_no_sol', 'sp_sol')
+        sched, label, run_levels = self._make_scheme_sp_scheduler(
+            name=f'scheme_sp_at_opt_level_{opt_key}', sp_level=sp_level, opt_level=opt_level)
+        main_path = os.path.join(ARC_TESTING_PATH, 'sp', 'mehylamine_CCSD(T).out')
+        opt_path = os.path.join(ARC_TESTING_PATH, 'sp', 'TS_x118_sp_CCSD(T).out')
+        other_path = os.path.join(ARC_TESTING_PATH, 'sp', 'ONHO(T)_sp_CCSD(T).out')
+        sched.job_dict[label]['opt'] = {'opt_a1': SimpleNamespace(job_type='opt',
+                                                                  level=opt_level,
+                                                                  local_path_to_output_file=opt_path,
+                                                                  rename_output_file=lambda: None)}
+        sched.output[label]['paths']['geo'] = opt_path
+
+        self._return_sp_job(sched, label, level=sp_level, path=main_path)
+        self.assertEqual(run_levels, [other_level])
+        self.assertEqual(sched.output[label]['paths'][opt_key], opt_path)
+        self.assertTrue(sched.output[label]['job_types']['sp'])
+        self._return_sp_job(sched, label, level=other_level, path=other_path)
+
+        self.assertEqual(run_levels, [other_level])
+        self.assertEqual(sched.output[label]['paths']['sp'], main_path)
+        self.assertEqual(sched.output[label]['paths'][opt_key], opt_path)
+        self.assertEqual(sched.output[label]['paths'][other_key], other_path)
+        self.assertAlmostEqual(sched.species_dict[label].e_elect, -251360.00924747565)
+
+    def test_a_gas_phase_scheme_sp_at_the_opt_level_reuses_the_opt_output(self):
+        """Test that a gas-phase scheme level that equals the opt level stores the opt output as sp_no_sol"""
+        self._assert_scheme_sp_reuses_the_opt_output(solvated=False)
+
+    def test_a_solvated_scheme_sp_at_the_opt_level_reuses_the_opt_output(self):
+        """Test that a solvated scheme level that equals the opt level stores the opt output as sp_sol"""
+        self._assert_scheme_sp_reuses_the_opt_output(solvated=True)
+
+    def _run_mrci_precursor(self, name, scheme_level):
+        """
+        Run an MRCI sp up to the return of its CCSD precursor, and assert that only the MRCI job follows it.
+
+        Args:
+            name (str): The project directory name prefix.
+            scheme_level (Level | None): The solvation scheme level.
+
+        Returns:
+            tuple: The scheduler, the species label, the sp level, and the list of levels at which sp jobs were run.
+        """
+        solvation = dict() if scheme_level is None \
+            else {'solvation_method': 'SMD', 'solvent': 'water', 'solvation_scheme_level': scheme_level}
+        sp_level = Level(method='MRCI', basis='cc-pVTZ', software='molpro', **solvation)
+        sched, label, run_levels = self._make_scheme_sp_scheduler(
+            name=name, sp_level=sp_level, opt_level=Level(method='B3LYP', basis='6-31G(d,p)', software='gaussian'))
+        precursor_path = os.path.join(ARC_TESTING_PATH, 'sp', 'mehylamine_CCSD(T).out')
+
+        sched.run_sp_job(label=label)
+        self.assertEqual([level.method for level in run_levels], ['ccsd'])
+        self._return_sp_job(sched, label, level=run_levels[0], path=precursor_path)
+
+        self.assertEqual([level.method for level in run_levels], ['ccsd', 'mrci'])
+        self.assertEqual(sched.output[label]['paths']['sp'], precursor_path)
+        self.assertFalse(sched.output[label]['job_types']['sp'])
+        self.assertIsNone(sched.species_dict[label].e_elect)
+        return sched, label, sp_level, run_levels
+
+    def _assert_scheme_sps_do_not_rerun_mrci(self, sol_first):
+        """
+        Assert that the scheme sps of an MRCI sp are not taken for its CCSD precursor.
+
+        Args:
+            sol_first (bool): Whether the solvated scheme sp returns before the gas-phase one.
+        """
+        scheme_level = Level(method='wb97xd', basis='def2-TZVP', software='gaussian')
+        sched, label, sp_level, run_levels = self._run_mrci_precursor(
+            name=f'mrci_scheme_sp_{"sol" if sol_first else "no_sol"}_first', scheme_level=scheme_level)
+        mrci_path = os.path.join(ARC_TESTING_PATH, 'sp', 'N_CCSD.out')  # stands in for an MRCI output
+        sol_path = os.path.join(ARC_TESTING_PATH, 'sp', 'TS_x118_sp_CCSD(T).out')
+        no_sol_path = os.path.join(ARC_TESTING_PATH, 'sp', 'ONHO(T)_sp_CCSD(T).out')
+
+        self._return_sp_job(sched, label, level=sp_level, path=mrci_path)
+        self.assertEqual([level.method for level in run_levels], ['ccsd', 'mrci', 'wb97xd', 'wb97xd'])
+        scheme_sps = [(run_levels[2], sol_path), (run_levels[3], no_sol_path)]
+        self.assertEqual([level.solvation_method for level, _ in scheme_sps], ['smd', None])
+        for level, path in (scheme_sps if sol_first else scheme_sps[::-1]):
+            self._return_sp_job(sched, label, level=level, path=path)
+
+        self.assertEqual(sched.output[label]['paths']['sp'], mrci_path)
+        self.assertEqual(sched.output[label]['paths']['sp_sol'], sol_path)
+        self.assertEqual(sched.output[label]['paths']['sp_no_sol'], no_sol_path)
+        self.assertEqual(sched.species_dict[label].e_elect, parser.parse_e_elect(mrci_path))
+        self.assertEqual([level.method for level in run_levels], ['ccsd', 'mrci', 'wb97xd', 'wb97xd'])
+
+    def test_scheme_sps_do_not_rerun_an_mrci_sp_sol_first(self):
+        """Test that the solvated then the gas-phase scheme sp are not taken for the precursor of an MRCI sp"""
+        self._assert_scheme_sps_do_not_rerun_mrci(sol_first=True)
+
+    def test_scheme_sps_do_not_rerun_an_mrci_sp_no_sol_first(self):
+        """Test that the gas-phase then the solvated scheme sp are not taken for the precursor of an MRCI sp"""
+        self._assert_scheme_sps_do_not_rerun_mrci(sol_first=False)
+
+    def test_the_ccsd_precursor_of_an_mrci_sp_with_a_scheme_level_is_followed_by_the_mrci_job(self):
+        """Test that a solvation scheme level leaves the CCSD precursor of an MRCI sp recognized"""
+        self._run_mrci_precursor(name='mrci_precursor_scheme',
+                                 scheme_level=Level(method='wb97xd', basis='def2-TZVP', software='gaussian'))
+
+    def test_the_ccsd_precursor_of_an_mrci_sp_without_a_scheme_level_is_followed_by_the_mrci_job(self):
+        """Test that an MRCI sp without a solvation scheme level runs its precursor, then the MRCI job, and no more"""
+        sched, label, sp_level, run_levels = self._run_mrci_precursor(name='mrci_precursor', scheme_level=None)
+        mrci_path = os.path.join(ARC_TESTING_PATH, 'sp', 'N_CCSD.out')  # stands in for an MRCI output
+        self._return_sp_job(sched, label, level=sp_level, path=mrci_path)
+        self.assertEqual([level.method for level in run_levels], ['ccsd', 'mrci'])
+        self.assertEqual(sched.output[label]['paths']['sp'], mrci_path)
+        self.assertEqual(sched.species_dict[label].e_elect, parser.parse_e_elect(mrci_path))
+
     def test_species_has_geo_sp_freq(self):
         """Test the species_has_geo() / species_has_sp() / species_has_freq() functions."""
         for property_, species_has_property in zip(['geo', 'sp', 'freq'], [species_has_geo, species_has_sp, species_has_freq]):
