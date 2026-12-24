@@ -287,8 +287,7 @@ H      -1.82570782    0.42754384   -0.56130718"""
         self.sched1.job_dict[label]['conf_opt'] = dict()
         self.sched1.job_dict[label]['conf_opt'][0] = self.job1
         self.sched1.job_dict[label]['conf_opt'][1] = self.job2
-        self.sched1.species_dict[label].conformer_energies = [None, None]
-        self.sched1.species_dict[label].conformers = [None, None]
+        self._write_conformers(self.sched1.species_dict[label], [None, None], [None, None])
         self.sched1.parse_conformer(job=self.job1, label=label, i=0)
         self.sched1.parse_conformer(job=self.job2, label=label, i=1)
         expecting = [-251596.4435088726, -254221.9433698632]
@@ -867,7 +866,7 @@ H       4.27889520   -0.81548721   -0.22940984"""
         self.assertIn('Error: No conformer was found to be isomorphic with the 2D graph representation!',
                       sched.output[label]['conformers'])
 
-    def _scheduler_with_running_conformers(self, energies, running, job_dict):
+    def _scheduler_with_running_conformers(self, energies, running, job_dict, kinds='opt', opt_level=None):
         """
         Build a Scheduler whose species has conformers, no initial_xyz, and conformer jobs listed as running,
         the state ``restore_running_jobs`` leaves behind when a restart catches the conformer phase mid-run.
@@ -876,15 +875,18 @@ H       4.27889520   -0.81548721   -0.22940984"""
             energies (list): The species' conformer energies.
             running (list): The job names listed in ``running_jobs`` for the species.
             job_dict (dict): The species' ``job_dict`` entry.
+            kinds (str, optional): The kind of the energies.
+            opt_level (str, optional): The level of the finished conf_opt jobs. Defaults to the conformer level.
 
         Returns:
             Scheduler: The scheduler.
         """
         label = 'methylamine'
         spc = ARCSpecies(label=label, smiles='CN')
-        spc.conformers = [str_to_xyz(self._METHYLAMINE_XYZ), str_to_xyz(self._METHYLAMINE_NON_ISOMORPHIC_XYZ)]
+        xyzs = [self._METHYLAMINE_XYZ, self._METHYLAMINE_NON_ISOMORPHIC_XYZ, self._METHYLAMINE_NON_ISOMORPHIC_XYZ]
+        self._write_conformers(spc, [str_to_xyz(xyz) for xyz in xyzs[:len(energies)]], energies, kinds=kinds,
+                               opt_level=opt_level)
         spc.conformers_before_opt = [str_to_xyz(self._METHYLAMINE_XYZ), str_to_xyz(self._METHYLAMINE_XYZ)]
-        spc.conformer_energies = energies
         sched = Scheduler(testing=True, **self._conformer_test_kwargs([spc]))
         self.assertIsNone(sched.species_dict[label].initial_xyz)
         sched.testing = False
@@ -2059,7 +2061,7 @@ H       1.27889520   -0.81548721   -0.12940984"""
         label = 'methylamine'
         job_0 = MagicMock(job_adapter='gaussian', ess_trsh_methods=list())
         sched = self._scheduler_with_running_conformers(
-            energies=[-50.0, -60.0, -70.0], running=['conf_opt_0'], job_dict={'conf_opt': {0: job_0}})
+            energies=[-50.0, -60.0, -70.0], running=['conf_opt_0'], job_dict={'conf_opt': {0: job_0}}, kinds='ff')
         spc = sched.species_dict[label]
         spc.conformers = [str_to_xyz(self._METHYLAMINE_XYZ)] * 3
         spc.conformers_before_opt = [str_to_xyz(self._METHYLAMINE_XYZ)] * 3
@@ -2091,7 +2093,7 @@ H       1.27889520   -0.81548721   -0.12940984"""
         label = 'methylamine'
         job_0 = MagicMock(job_adapter='gaussian', ess_trsh_methods=list(), job_id=100)
         sched = self._scheduler_with_running_conformers(
-            energies=[-50.0, -60.0, -70.0], running=['conf_opt_0'], job_dict={'conf_opt': {0: job_0}})
+            energies=[-50.0, -60.0, -70.0], running=['conf_opt_0'], job_dict={'conf_opt': {0: job_0}}, kinds='ff')
         spc = sched.species_dict[label]
         spc.conformers = [str_to_xyz(self._METHYLAMINE_XYZ)] * 3
         spc.conformers_before_opt = [str_to_xyz(self._METHYLAMINE_XYZ)] * 3
@@ -2206,7 +2208,6 @@ H       1.27889520   -0.81548721   -0.12940984"""
             energies=[0.0, None, 5.0], running=['conf_opt_0', 'conf_opt_1'],
             job_dict={'conf_opt': {0: job_0, 1: job_1}})
         sched.species_dict[label].conformers_before_opt.append(str_to_xyz(self._METHYLAMINE_XYZ))
-        sched.species_dict[label].conformers.append(str_to_xyz(self._METHYLAMINE_NON_ISOMORPHIC_XYZ))
         with patch.object(Scheduler, 'run_job') as run_job, patch.object(Scheduler, 'save_restart_dict'):
             sched.run_conformer_jobs(labels=[label])
         self.assertEqual([(c.kwargs['conformer'], c.kwargs['level_of_theory'], c.kwargs['ess_trsh_methods'])

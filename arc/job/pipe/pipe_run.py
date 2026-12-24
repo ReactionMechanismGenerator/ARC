@@ -745,10 +745,7 @@ def _ingest_conf_opt(run_id, pipe_root, spec, state, species_dict, label, confor
         logger.error(f'Pipe run {run_id}, task {spec.task_id}: '
                      f'parsing failed for {attempt_dir}: {type(e).__name__}: {e}')
         return
-    if conformer_index < len(species.conformers) and xyz is not None:
-        species.conformers[conformer_index] = xyz
-    if conformer_index < len(species.conformer_energies) and e_elect is not None:
-        species.conformer_energies[conformer_index] = e_elect
+    species.set_conformer_energy(conformer_index, 'opt', energy=e_elect, level=spec.level, xyz=xyz)
 
 
 def _ingest_conf_sp(run_id, pipe_root, spec, state, species_dict, label, conformer_index):
@@ -766,8 +763,7 @@ def _ingest_conf_sp(run_id, pipe_root, spec, state, species_dict, label, conform
         logger.error(f'Pipe run {run_id}, task {spec.task_id}: '
                      f'parsing failed for {attempt_dir}: {type(e).__name__}: {e}')
         return
-    if conformer_index < len(species.conformer_energies) and e_elect is not None:
-        species.conformer_energies[conformer_index] = e_elect
+    species.set_conformer_energy(conformer_index, 'sp', energy=e_elect, level=spec.level)
 
 
 def _ingest_ts_guess_batch(run_id, pipe_root, spec, state, species_dict, label):

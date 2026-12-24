@@ -57,8 +57,8 @@ def _make_scheduler(project_directory):
     # support lives on a separate branch — see pipe_coordinator.py:70-76).
     ess_settings = {'gaussian': ['local'], 'molpro': ['local'], 'qchem': ['local']}
     spc = ARCSpecies(label='H2O', smiles='O')
-    spc.conformers = [None] * 5
-    spc.conformer_energies = [None] * 5
+    for _ in range(5):
+        spc.append_conformer(None)
     return Scheduler(
         project='pipe_test',
         ess_settings=ess_settings,

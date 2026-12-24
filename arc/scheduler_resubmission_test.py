@@ -690,7 +690,9 @@ class TestSecondConformerCrash(_ProbeTestCase):
         species = sched.species_dict['N2H4']
         xyz = parse_geometry(os.path.join(LOGS, 'N2H4_opt.out'))
         other = dict(xyz, coords=tuple(tuple(1.01 * x for x in atom) for atom in xyz['coords']))
-        species.conformers, species.conformer_energies = [xyz, other], [None, -5.0]
+        species.conformers, species.conformer_energies, species.conformer_records = list(), list(), list()
+        species.append_conformer(xyz)
+        species.append_conformer(other, energy=-5.0, kind='ff')
         sched.output['N2H4']['convergence'] = None
         sched.output['N2H4']['conformers'] = ''
         sched.job_types['opt'] = False
