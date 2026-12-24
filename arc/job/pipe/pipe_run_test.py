@@ -1096,6 +1096,32 @@ class TestIngestTsOpt(unittest.TestCase):
         self.assertEqual(sorted(tsg.index for tsg in self.ts_species.ts_guesses), [3, 7])
 
 
+class TestIngestConfOpt(unittest.TestCase):
+    """Test the ingestion of a completed pipe conf_opt task into the species' conformers."""
+
+    def test_conf_opt_with_an_energy_and_no_geometry_writes_neither(self):
+        """An energy whose geometry cannot be read has no conformer to belong to, so neither is stored."""
+        water = str_to_xyz('O 0.0 0.0 0.0\nH 0.76 0.59 0.0\nH -0.76 0.59 0.0')
+        other = str_to_xyz('O 0.0 0.0 0.0\nH 0.77 0.59 0.0\nH -0.77 0.59 0.0')
+        species = ARCSpecies(label='H2O', smiles='O', xyz=[water, other])
+        self.assertEqual(species.conformers, [water, other])
+        self.assertEqual(species.conformer_energies, [None, None])
+        pipe_root = tempfile.mkdtemp(prefix='pipe_ingest_conf_opt_')
+        self.addCleanup(shutil.rmtree, pipe_root, ignore_errors=True)
+        spec = _make_spec('t_conf_opt_0', engine='gaussian', level={'method': 'wb97xd', 'basis': 'def2svp'})
+        state = TaskStateRecord(status=TaskState.COMPLETED.value, attempt_index=0)
+        attempt_dir = get_task_attempt_dir(pipe_root, spec.task_id, state.attempt_index)
+        os.makedirs(attempt_dir, exist_ok=True)
+        with open(os.path.join(attempt_dir, 'result.json'), 'w') as f:
+            json.dump({'canonical_output_path': os.path.join(ARC_TESTING_PATH, 'TS_confs', 'TS0_conf_0.out')}, f)
+        with mock.patch.object(pipe_run_module.parser, 'parse_geometry', return_value=None) as parse_geometry, \
+                mock.patch.object(pipe_run_module.parser, 'parse_e_elect', return_value=-200000.0):
+            pipe_run_module.ingest_completed_task('run_0', pipe_root, spec, state, {'H2O': species}, dict())
+        parse_geometry.assert_called_once()
+        self.assertEqual(species.conformers, [water, other])
+        self.assertEqual(species.conformer_energies, [None, None])
+
+
 class TestBuildRotorScan1dTasks(unittest.TestCase):
     """Unit tests for build_rotor_scan_1d_tasks: one task per rotor and scan_res propagation."""
 
