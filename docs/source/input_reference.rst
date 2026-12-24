@@ -166,7 +166,8 @@ Conformers, rotors, and geometry controls:
 * ``optical_isomers`` - number of optical isomers (1 or 2) that Arkane multiplies the partition function by.
   Passed to Arkane when given; otherwise Arkane derives it from the point group of the optimized conformer
   (2 for a chiral point group).
-* ``multi_species`` - multi-species label.
+* ``multi_species`` - multi-species label. This key is refused in this version of ARC, see
+  https://github.com/ReactionMechanismGenerator/ARC/issues/1202.
 * ``keep_mol`` - preserve the molecule object, i.e., keep the given 2D graph instead of the one perceived from
   the coordinates. Not needed for a serialized ``mol`` graph, which is kept regardless (see the note above).
 * ``project_directory`` - species-specific project directory metadata.

@@ -10066,6 +10066,75 @@ class TestSchedulerTsAdaptersSource(unittest.TestCase):
             self.make_scheduler(3, 'linear')
 
 
+class TestMultiSpeciesGroupRefusal(unittest.TestCase):
+    """
+    Contains unit tests for the refusal of species that carry the ``multi_species`` key.
+    """
+
+    def setUp(self):
+        """
+        A method that is run before each unit test in this class.
+        """
+        self.project_directory = tempfile.mkdtemp(prefix='arc_group_refusal_')
+        self.addCleanup(shutil.rmtree, self.project_directory, ignore_errors=True)
+        self.records = list()
+        handler = logging.Handler()
+        handler.emit = self.records.append
+        logger = logging.getLogger('arc')
+        self.addCleanup(logger.setLevel, logger.level)
+        self.addCleanup(logger.removeHandler, handler)
+        logger.setLevel(logging.DEBUG)
+        logger.addHandler(handler)
+
+    def make_scheduler(self, groups: tuple, restart_dict: dict | None = None) -> Scheduler:
+        """
+        Make a testing Scheduler with one species per entry of ``groups``.
+
+        Args:
+            groups (tuple): The ``multi_species`` value of each species.
+            restart_dict (dict, optional): The restart dictionary.
+
+        Returns:
+            Scheduler: The Scheduler.
+        """
+        return Scheduler(project='group_refusal',
+                         ess_settings={'gaussian': ['server1']},
+                         species_list=[ARCSpecies(label=f'H2O_{i}', smiles='O', multi_species=group)
+                                       for i, group in enumerate(groups)],
+                         project_directory=self.project_directory,
+                         restart_dict=restart_dict,
+                         job_types=initialize_job_types(),
+                         conformer_opt_level=Level(repr=default_levels_of_theory['conformer']),
+                         opt_level=Level(repr=default_levels_of_theory['opt']),
+                         testing=True,
+                         )
+
+    def test_a_group_is_refused_before_any_job_is_made(self):
+        """Test that a direct run and a restart with a group stop with one error that names each group once."""
+        for groups, named in ((('group', 'group'), "'group'"),
+                              (('group', None, 'a_set', 'group'), "'a_set', 'group'")):
+            for restart_dict in (None, {'running_jobs': dict()}):
+                with self.subTest(groups=groups, restart_dict=restart_dict):
+                    self.records.clear()
+                    with patch.object(Scheduler, 'run_job') as run_job, \
+                            patch.object(Scheduler, 'restore_running_jobs') as restore_running_jobs, \
+                            self.assertRaises(InputError) as raised:
+                        self.make_scheduler(groups=groups, restart_dict=restart_dict)
+                    run_job.assert_not_called()
+                    restore_running_jobs.assert_not_called()
+                    errors = [record.getMessage() for record in self.records if record.levelno == logging.ERROR]
+                    self.assertEqual(errors, [str(raised.exception)])
+                    self.assertIn(f': {named}.', errors[0])
+                    self.assertIn('https://github.com/ReactionMechanismGenerator/ARC/issues/1202', errors[0])
+
+    def test_species_with_no_group_are_not_refused(self):
+        """Test that a Scheduler is made, with nothing logged about groups, if no species carries the key."""
+        sched = self.make_scheduler(groups=(None, None))
+        self.assertEqual(list(sched.species_dict), ['H2O_0', 'H2O_1'])
+        self.assertTrue(self.records)
+        self.assertFalse([record for record in self.records if 'multi_species' in record.getMessage()])
+
+
 class TestExceptionSummaryLine(unittest.TestCase):
     """Contains unit tests for exception_summary_line()."""
 

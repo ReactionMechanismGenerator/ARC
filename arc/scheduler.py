@@ -926,6 +926,15 @@ class Scheduler(object):
 
         self.servers = list()
         self.species_dict, self.rxn_dict = dict(), dict()
+        groups = {str(species.multi_species) for species in self.species_list
+                  if getattr(species, 'multi_species', None) is not None}
+        if groups:
+            message = f'Got species with the multi_species key, in these groups: {str(sorted(groups))[1:-1]}. ' \
+                      f'multi_species does not complete in this version of ARC. Remove the key, and the species ' \
+                      f'run as single jobs. The feature is tracked in ' \
+                      f'https://github.com/ReactionMechanismGenerator/ARC/issues/1202'
+            logger.error(message)
+            raise InputError(message)
         for species in self.species_list:
             self.species_dict[species.label] = species
         for rxn in self.rxn_list:
@@ -1217,6 +1226,7 @@ class Scheduler(object):
             return
         message = f'The stored frequencies of {species.label} {reason}. '
         if species.multi_species:
+            # Not reached from a Scheduler start while groups are refused.
             message += 'The frequencies and E0 were dropped, and a multi-species job cannot compute them again ' \
                        '(ARC issue #1202). '
             logger.error(message)

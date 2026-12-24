@@ -47,7 +47,7 @@ from ase.vibrations import Vibrations
 import arc.scheduler_resubmission_test as queue_probe
 from arc.common import ARC_PATH, ARC_TESTING_PATH, almost_equal_coords, read_yaml_file, save_yaml_file
 from arc.constants import E_h_kJmol
-from arc.exceptions import ConverterError
+from arc.exceptions import ConverterError, InputError
 from arc.job.adapters.scripts import ase_script
 from arc.level import Level
 from arc.output import write_output_yml
@@ -1053,7 +1053,7 @@ class TestRestartOfAFinishedProject(_ProbeTestCase):
                 self.assertIsNone(entry['freq_log'])
 
     def test_a_restart_of_a_multi_species_group(self):
-        """The bad values are dropped, and ARC says as an error that a multi-species job cannot compute them again."""
+        """ARC refuses the group at the start of the restart, before any job is made."""
         for groups in ({'group': {'opt': True, 'freq': True}}, {'group': dict()}, dict()):
             with self.subTest(groups=groups):
                 self.new_project()
@@ -1061,19 +1061,16 @@ class TestRestartOfAFinishedProject(_ProbeTestCase):
                 self.age(saved, [float('nan')] * 6 + ANI_FREQS)
                 saved['species'][0]['multi_species'] = 'group'
                 saved['output_multi_spc'] = groups
-                self.restart(saved)
-                self.assertEqual(self.started, [])
-                errors = [record.getMessage() for record in self.log_records if record.levelno == logging.ERROR
-                          and 'stored frequencies' in record.getMessage()]
-                self.assertEqual(len(errors), 1, self.complaints)
-                for text in (errors[0], self.output['errors']):
-                    for part in ('spc', 'not finite', 'frequencies and E0 were dropped', 'cannot compute them again', '#1202'):
-                        self.assertIn(part, text)
-                    self.assertNotIn('runs again', text)
-                self.assertFalse(self.output['convergence'])
-                self.assertIsNone(self.species.freqs)
-                self.assertIsNone(self.species.e0)
-                self.assertIs(self.report()['converged'], False)
+                with patch.object(Scheduler, 'run_job') as run_job, self.record(InputError):
+                    Scheduler(project='probe', ess_settings={'torchani': ['local']},
+                              species_list=[ARCSpecies(species_dict=entry) for entry in saved['species']],
+                              opt_level=self.level, freq_level=self.level, sp_level=self.level,
+                              project_directory=self.project_directory, restart_dict=saved,
+                              job_types={job_type: job_type in self.KINDS for job_type in JOB_TYPES})
+                run_job.assert_not_called()
+                errors = [record.getMessage() for record in self.log_records if record.levelno == logging.ERROR]
+                self.assertEqual(errors, [self.stopped_by])
+                self.assertIn("'group'", errors[0])
 
     def test_a_restart_file_without_a_frequency_path(self):
         """The stored values alone decide if the restart file names no frequency file."""
