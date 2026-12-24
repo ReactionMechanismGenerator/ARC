@@ -302,6 +302,7 @@ H      -1.82570782    0.42754384   -0.56130718"""
         self.sched1.job_dict[label]['conf_opt'][0] = self.job1
         self.sched1.job_dict[label]['conf_opt'][1] = self.job2
         self._write_conformers(self.sched1.species_dict[label], [None, None], [None, None])
+        self.job1.level = self.job2.level = self.sched1.conformer_opt_level
         self.sched1.parse_conformer(job=self.job1, label=label, i=0)
         self.sched1.parse_conformer(job=self.job2, label=label, i=1)
         expecting = [-251596.4435088726, -254221.9433698632]
@@ -1029,6 +1030,28 @@ H       4.27889520   -0.81548721   -0.22940984"""
         self.assertEqual(sched.species_dict[label].conformer_energies, [0.0, None])
         self.assertEqual(sched.species_dict[label].conformer_records[0]['kind'], 'opt')
 
+    def test_energies_of_the_wrong_kind_or_level_select_no_conformer(self):
+        """
+        The energies of two conformers are of two kinds, are both from the force field, or are at a level that ARC
+        does not expect. No conformer is selected, and the error names what was found and what ARC expects.
+        """
+        label, other_level = 'methylamine', 'wb97xd/def2tzvp'
+        expected = Level(repr=default_levels_of_theory['conformer']).energy_key()
+        for kinds, opt_level, found in ((['opt', 'ff'], None, f'ff, opt at {expected}'), ('ff', None, 'ff'),
+                                        ('opt', other_level, f'opt at {Level(repr=other_level).energy_key()}')):
+            with self.subTest(kinds=str(kinds)):
+                sched = self._scheduler_with_running_conformers(
+                    energies=[-5.0, 0.0], running=list(), job_dict=dict(), kinds=kinds, opt_level=opt_level)
+                with self.assertLogs('arc', level='DEBUG') as logged:
+                    sched.determine_most_stable_conformer(label)
+                message = f'Not selecting a conformer of {label}: its energies are {found}; ' \
+                          f'ARC expects opt at {expected}.'
+                self.assertEqual([record.getMessage() for record in logged.records
+                                  if record.levelno >= logging.ERROR], [message])
+                self.assertIn(message, sched.output[label]['errors'])
+                self.assertIsNone(sched.species_dict[label].initial_xyz)
+                self.assertFalse(sched.output[label]['job_types']['conf_opt'])
+
     def test_restart_before_any_conformer_finished_does_not_resubmit(self):
         """
         A restart before any conformer finished (all energies None) does not resubmit the running conformers.
@@ -1566,10 +1589,9 @@ H       1.27889520   -0.81548721   -0.12940984"""
         """
         label = 'methylamine'
         spc = ARCSpecies(label=label, smiles='CN')
-        spc.conformers = [str_to_xyz(self._METHYLAMINE_NON_ISOMORPHIC_XYZ) for _ in range(2)]
+        self._write_conformers(spc, [str_to_xyz(self._METHYLAMINE_NON_ISOMORPHIC_XYZ) for _ in range(2)], [0.0, 5.0])
         if conformers_before_opt:
             spc.conformers_before_opt = [str_to_xyz(self._METHYLAMINE_XYZ), str_to_xyz(self._METHYLAMINE_XYZ)]
-        spc.conformer_energies = [0.0, 5.0]
         sched = Scheduler(testing=True, **self._conformer_test_kwargs([spc]))
         self.assertNotIn('conf_opt', sched.job_dict[label])
         return sched
@@ -2324,7 +2346,7 @@ H       1.27889520   -0.81548721   -0.12940984"""
                               conformer=i)
         return sched
 
-    def _conformer_trsh_end_conformer_jobs(self, sched, energies):
+    def _conformer_trsh_end_conformer_jobs(self, sched, energies, conf_sp=False):
         """
         End every running conf_opt job of the species as ``end_job`` and ``parse_conformer`` do: the name leaves
         running_jobs, the restart file is saved, then the energy and the optimized (non-isomorphic) xyz are set.
@@ -2332,6 +2354,7 @@ H       1.27889520   -0.81548721   -0.12940984"""
         Args:
             sched (Scheduler): The scheduler.
             energies (list): The energy each conformer's job yields, by conformer index.
+            conf_sp (bool, optional): Whether the conf_sp of each conformer ended too, with the same energy.
         """
         label = 'methylamine'
         spc = sched.species_dict[label]
@@ -2341,6 +2364,8 @@ H       1.27889520   -0.81548721   -0.12940984"""
             sched.save_restart_dict()
             spc.set_conformer_energy(i, 'opt', energy=energies[i], level=sched.job_dict[label]['conf_opt'][i].level,
                                      xyz=str_to_xyz(self._METHYLAMINE_NON_ISOMORPHIC_XYZ))
+            if conf_sp:
+                spc.set_conformer_energy(i, 'sp', energy=energies[i], level=sched.conformer_sp_level)
 
     def _conformer_trsh_restart(self, sched, **overrides):
         """
@@ -2633,8 +2658,8 @@ H       1.27889520   -0.81548721   -0.12940984"""
         for job_name in list(sched.running_jobs[label]):
             i = int(job_name.rsplit('_', 1)[1])
             sched.running_jobs[label].remove(job_name)
-            spc.conformer_energies[i] = 10.0 * i
-            spc.conformers[i] = str_to_xyz(self._METHYLAMINE_XYZ)
+            spc.set_conformer_energy(i, 'opt', energy=10.0 * i, level=sched.job_dict[label]['conf_opt'][i].level,
+                                     xyz=str_to_xyz(self._METHYLAMINE_XYZ))
         with patch.object(Scheduler, 'check_max_simultaneous_jobs_limit'), patch.object(JobAdapter, 'execute'):
             sched.determine_most_stable_conformer(label)
         self.assertIsNotNone(spc.initial_xyz)
@@ -2960,7 +2985,7 @@ H       1.27889520   -0.81548721   -0.12940984"""
         overrides = dict(conformer_sp_level=Level(repr=default_levels_of_theory['sp']),
                          job_types=dict(self.job_types1, conf_sp=True))
         sched = self._conformer_trsh_live_scheduler(**overrides)
-        self._conformer_trsh_end_conformer_jobs(sched, [0.0, 10.0, 20.0])
+        self._conformer_trsh_end_conformer_jobs(sched, [0.0, 10.0, 20.0], conf_sp=True)
         with patch.object(Scheduler, 'check_max_simultaneous_jobs_limit'), patch.object(JobAdapter, 'execute'):
             sched.determine_most_stable_conformer(label)
         self.assertEqual(get_conformer_isomorphism_trsh_history(sched.output[label]['conformers']),
@@ -3070,7 +3095,7 @@ H       1.27889520   -0.81548721   -0.12940984"""
         overrides = dict(conformer_sp_level=Level(repr=default_levels_of_theory['sp']),
                          job_types=dict(self.job_types1, conf_sp=True))
         sched = self._conformer_trsh_live_scheduler(**overrides)
-        self._conformer_trsh_end_conformer_jobs(sched, [0.0, 10.0, 20.0])
+        self._conformer_trsh_end_conformer_jobs(sched, [0.0, 10.0, 20.0], conf_sp=True)
         with patch.object(Scheduler, 'check_max_simultaneous_jobs_limit'), patch.object(JobAdapter, 'execute'):
             sched.determine_most_stable_conformer(label)
         self.assertEqual(get_conformer_isomorphism_trsh_history(sched.output[label]['conformers']),
@@ -3100,7 +3125,7 @@ H       1.27889520   -0.81548721   -0.12940984"""
                          job_types=dict(self.job_types1, conf_sp=True))
         sched = self._conformer_trsh_live_scheduler(**overrides)
         if troubleshooting:
-            self._conformer_trsh_end_conformer_jobs(sched, [0.0, 10.0, 20.0])
+            self._conformer_trsh_end_conformer_jobs(sched, [0.0, 10.0, 20.0], conf_sp=True)
             with patch.object(Scheduler, 'check_max_simultaneous_jobs_limit'), patch.object(JobAdapter, 'execute'):
                 sched.determine_most_stable_conformer(label)
         self._conformer_trsh_end_conformer_jobs(sched, [-250000.0, -250100.0, -320.0])
@@ -3655,6 +3680,7 @@ H       1.27889520   -0.81548721   -0.12940984"""
         for composite in (None, 'cbs-qb3'):
             with self.subTest(composite=composite):
                 sched, _ = self._scheduler_after_negative_freq_trsh()
+                self._write_conformers(sched.species_dict[label], sched.species_dict[label].conformers, [0.0, 5.0])
                 sched.species_dict[label].initial_xyz = str_to_xyz(self._METHYLAMINE_XYZ)
                 sched.composite_method = composite
                 sched.running_jobs[label] = ['conf_opt_0', 'conf_opt_1']
@@ -3719,7 +3745,8 @@ H       1.27889520   -0.81548721   -0.12940984"""
                             return True
 
                         def parse_conformer(job, label, i):
-                            sched.species_dict[label].conformer_energies[i] = float(i)
+                            sched.species_dict[label].set_conformer_energy(
+                                i, 'opt', energy=float(i), level=levels[-1], xyz=sched.species_dict[label].conformers[i])
                             return False
 
                         with patch.object(Scheduler, 'spawn_ts_jobs'), \

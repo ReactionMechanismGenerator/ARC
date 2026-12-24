@@ -693,6 +693,11 @@ class TestSecondConformerCrash(_ProbeTestCase):
         species.conformers, species.conformer_energies, species.conformer_records = list(), list(), list()
         species.append_conformer(xyz)
         species.append_conformer(other, energy=-5.0, kind='ff')
+        if kind == 'conf_sp':
+            sched.job_types['conf_sp'], sched.conformer_sp_level = True, sched.opt_level
+            sched.conformer_opt_level = Level(method='wb97xd', basis='def2svp', software=software)
+            for i, geometry in enumerate((xyz, other)):
+                species.set_conformer_energy(i, 'opt', energy=-5.0, level=sched.conformer_opt_level, xyz=geometry)
         sched.output['N2H4']['convergence'] = None
         sched.output['N2H4']['conformers'] = ''
         sched.job_types['opt'] = False

@@ -1468,19 +1468,20 @@ class Scheduler(object):
             return False
         return expected['kind'] == 'opt' or i >= len(records) or records[i]['opt_level'] != expected['opt_level']
 
-    def may_select_conformer(self, label: str) -> bool:
+    def may_select_conformer(self, label: str, check_busy: bool = True) -> bool:
         """
         Check whether a conformer of a species may be selected: no conformer is busy, and the energies are all of the
         expected kind and level. A single conformer has nothing to be ranked against.
 
         Args:
             label (str): The species label.
+            check_busy (bool, optional): Whether a busy conformer prevents it. ``False`` to check the energies only.
 
         Returns:
             bool: Whether to select a conformer.
         """
         species = self.species_dict[label]
-        if species.is_ts or self.conformer_is_busy(label):
+        if species.is_ts or check_busy and self.conformer_is_busy(label):
             return False
         expected = self.expected_energy(label)
         return len(species.conformers) < 2 or all(
@@ -4565,6 +4566,7 @@ class Scheduler(object):
         Determine the most stable conformer for a species (which is not a TS).
         Also run an isomorphism check.
         Save the resulting xyz as `initial_xyz`.
+        Energies that are not all of the expected kind and level are not ranked: this is an error of the species.
 
         Args:
             label (str): The species label.
@@ -4573,6 +4575,15 @@ class Scheduler(object):
         if self.species_dict[label].is_ts:
             raise SchedulerError('The determine_most_stable_conformer() method does not deal with transition '
                                  'state guesses.')
+        if not self.may_select_conformer(label, check_busy=False):
+            expected = self.expected_energy(label)
+            found = {record['kind'] + (f' at {record["level"]}' if record['level'] else '')
+                     for record in self.species_dict[label].conformer_records if record['kind'] is not None}
+            message = f'Not selecting a conformer of {label}: its energies are {", ".join(sorted(found))}; ' \
+                      f'ARC expects {expected["kind"]} at {expected["level"]}.'
+            logger.error(message)
+            self.output[label]['errors'] += f'{message} '
+            return
         if 'conf_opt' in self.job_dict[label].keys() and all(e is None for e in self.species_dict[label].conformer_energies):
             logger.error(f'No conformer converged for species {label}! Trying to troubleshoot conformer jobs...')
             for i, job in self.job_dict[label]['conf_opt'].items():
