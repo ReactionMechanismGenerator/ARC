@@ -103,7 +103,7 @@ class TestGoFlowSchedulerRegistration(unittest.TestCase):
 
 class TestWithinGoFlowSupportedDomain(unittest.TestCase):
     """
-    GoFlow was trained on RDB7 (small organic, H/C/N/O/F). Reactions outside
+    GoFlow was trained on RDB7 (small organic, H/C/N/O). Reactions outside
     the validated domain must be skipped cleanly with a clear warning, not
     sent to the model where they would either crash or produce silently bad
     geometries.
@@ -119,13 +119,72 @@ class TestWithinGoFlowSupportedDomain(unittest.TestCase):
         self.assertEqual(reason, '')
 
     def test_rejects_unsupported_element(self):
-        """Sulfur (or any element not in H/C/N/O/F) → reject."""
+        """Sulfur (or any element not in H/C/N/O) → reject."""
         rxn = ARCReaction(r_species=[ARCSpecies(label='H2S', smiles='S')],
                           p_species=[ARCSpecies(label='HS', smiles='[SH]'),
                                      ARCSpecies(label='H', smiles='[H]')])
         ok, reason = _within_goflow_supported_domain(rxn)
         self.assertFalse(ok)
         self.assertIn('S', reason)
+
+    def test_rejects_fluorine(self):
+        """RDB7 holds no fluorine, so an F reaction is outside GoFlow's domain."""
+        rxn = ARCReaction(r_species=[ARCSpecies(label='CH2CH2F', smiles='FC[CH2]')],
+                          p_species=[ARCSpecies(label='CH3CHF', smiles='F[CH]C')])
+        ok, reason = _within_goflow_supported_domain(rxn)
+        self.assertFalse(ok)
+        self.assertIn("'F'", reason)
+
+    def test_intra_halogen_migration_is_skipped(self):
+        """Fluorine 1,4-shift FCCC[C](F)F <=> [CH2]CCC(F)(F)F is skipped: RDB7 holds no F."""
+        r_xyz = """F   1.93592759 -1.04813200  0.17239309
+C   1.41395997 -0.06443750 -0.60748935
+C   0.46854139  0.77821484  0.23269059
+C   1.16469946  1.45000317  1.41577429
+C   2.13600384  2.49526387  0.98914077
+F   1.69221606  3.70990602  0.60332208
+F   3.45162393  2.20655153  0.91224277
+H   2.23977740  0.51935595 -1.02311040
+H   0.87599990 -0.54232434 -1.43132912
+H  -0.01588539  1.53022886 -0.40118094
+H  -0.31963114  0.12637206  0.62794629
+H   0.40903520  1.92224463  2.05360591
+H   1.67965177  0.70327850  2.03007255"""
+        p_xyz = """C  -2.10258623  0.28609914 -0.11161659
+C  -0.80850454 -0.44729615  0.01949484
+C  -0.27209648 -0.40163127  1.44584029
+C   1.03111915 -1.15786446  1.56235292
+F   1.97934384 -0.63177629  0.75822896
+F   0.87880578 -2.45776869  1.23195390
+F   1.49664262 -1.10927826  2.83007421
+H  -2.25664107  1.23858311  0.38402441
+H  -2.81716662 -0.01824459 -0.86926845
+H  -0.96292814 -1.48784377 -0.28803477
+H  -0.08395313 -0.00553132 -0.67357116
+H  -1.00377942 -0.83558539  2.13782580
+H  -0.11333646  0.63795904  1.75659256"""
+        rxn = ARCReaction(r_species=[ARCSpecies(label='R', smiles='FCCC[C](F)F', xyz=r_xyz)],
+                          p_species=[ARCSpecies(label='P', smiles='[CH2]CCC(F)(F)F', xyz=p_xyz)])
+        ok, reason = _within_goflow_supported_domain(rxn)
+        self.assertFalse(ok)
+        self.assertIn("'F'", reason)
+
+        tmpdir = tempfile.mkdtemp(prefix='goflow_halogen_')
+        self.addCleanup(shutil.rmtree, tmpdir, ignore_errors=True)
+        adapter = GoFlowAdapter(project='goflow_halogen',
+                                project_directory=tmpdir,
+                                job_type='tsg',
+                                reactions=[rxn],
+                                testing=False)
+        with unittest.mock.patch('arc.job.adapters.ts.goflow_ts._goflow_environment_ready', return_value=True), \
+             unittest.mock.patch('arc.job.adapters.ts.goflow_ts.subprocess.run') as run_mock, \
+             self.assertLogs('arc', level='WARNING') as logs:
+            adapter.execute_incore()
+        run_mock.assert_not_called()
+        self.assertTrue(any('outside validated domain' in line and "'F'" in line for line in logs.output),
+                        msg=f'No domain warning naming F in {logs.output}')
+        guesses = rxn.ts_species.ts_guesses if rxn.ts_species is not None else []
+        self.assertEqual(len(guesses), 0)
 
     def test_rejects_reaction_above_max_atom_threshold(self):
         """
@@ -1227,36 +1286,6 @@ H  -0.71560487 -1.25802813 -0.71249310
 H  -0.36288272 -1.12613201  1.02419042
 H  -1.03086141  1.13813060  0.58426610"""
         self._run_isomerization('intra_oh_migration', '[CH2]COO', r_xyz, '[O]CCO', p_xyz)
-
-    def test_intra_halogen_migration(self):
-        """Fluorine 1,4-shift: FCCC[C](F)F <=> [CH2]CCC(F)(F)F"""
-        r_xyz = """F   1.93592759 -1.04813200  0.17239309
-C   1.41395997 -0.06443750 -0.60748935
-C   0.46854139  0.77821484  0.23269059
-C   1.16469946  1.45000317  1.41577429
-C   2.13600384  2.49526387  0.98914077
-F   1.69221606  3.70990602  0.60332208
-F   3.45162393  2.20655153  0.91224277
-H   2.23977740  0.51935595 -1.02311040
-H   0.87599990 -0.54232434 -1.43132912
-H  -0.01588539  1.53022886 -0.40118094
-H  -0.31963114  0.12637206  0.62794629
-H   0.40903520  1.92224463  2.05360591
-H   1.67965177  0.70327850  2.03007255"""
-        p_xyz = """C  -2.10258623  0.28609914 -0.11161659
-C  -0.80850454 -0.44729615  0.01949484
-C  -0.27209648 -0.40163127  1.44584029
-C   1.03111915 -1.15786446  1.56235292
-F   1.97934384 -0.63177629  0.75822896
-F   0.87880578 -2.45776869  1.23195390
-F   1.49664262 -1.10927826  2.83007421
-H  -2.25664107  1.23858311  0.38402441
-H  -2.81716662 -0.01824459 -0.86926845
-H  -0.96292814 -1.48784377 -0.28803477
-H  -0.08395313 -0.00553132 -0.67357116
-H  -1.00377942 -0.83558539  2.13782580
-H  -0.11333646  0.63795904  1.75659256"""
-        self._run_isomerization('intra_halogen_migration', 'FCCC[C](F)F', r_xyz, '[CH2]CCC(F)(F)F', p_xyz)
 
     def test_intra_no2_ono_conversion(self):
         """NO2 ↔ ONO rearrangement: [O-][N+](=O)CC <=> CCON=O"""
