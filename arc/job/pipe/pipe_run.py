@@ -862,6 +862,7 @@ def _ingest_species_freq(run_id, pipe_root, spec, state, species_dict, label, ou
 
 
 def _ingest_irc(run_id, pipe_root, spec, state, species_dict, label, output):
+    # No IRC is piped in ARC 2.0.0, so nothing calls this: it stores the IRC path and does not check it, see #1211.
     if label not in species_dict:
         logger.warning(f'Pipe run {run_id}, task {spec.task_id}: '
                        f'TS species "{label}" not in species_dict, skipping.')

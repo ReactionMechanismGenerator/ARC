@@ -1503,7 +1503,7 @@ class Scheduler(object):
 
         For each family:
           1. Snapshot and clear the pending set.
-          2. Ask the planner for the handled subset.
+          2. Ask the planner for the handled subset. IRC jobs skip this step, each one runs as a single job.
           3. Fall back to per-job submission for the unhandled remainder.
 
         Called once per main-loop iteration, after all newly-ready work has been
@@ -1536,13 +1536,12 @@ class Scheduler(object):
             self.run_freq_job(label)
 
     def _flush_pending_pipe_irc(self) -> None:
-        """Flush pending IRC jobs through planner or fallback."""
+        """Start each pending IRC job as a single job, also in pipe mode. The planner is not asked."""
         if not self._pending_pipe_irc:
             return
         pending = set(self._pending_pipe_irc)
         self._pending_pipe_irc.clear()
-        piped = self.pipe_planner.try_pipe_irc(sorted(pending))
-        for label, direction in sorted(pending - piped):
+        for label, direction in sorted(pending):
             self.run_irc_job(label=label, irc_direction=direction)
 
     def _flush_pending_pipe_conf_sp(self) -> None:
@@ -1869,6 +1868,7 @@ class Scheduler(object):
                 self.report_running_jobs_snapshot()
 
         self.record_pending_conformer_changes()
+        self.warn_on_missing_irc_verdicts()
         # Generate a TS report:
         self.generate_final_ts_guess_report()
 
@@ -3876,7 +3876,7 @@ class Scheduler(object):
                 return None
             self.species_dict[label].stability_pending_opt_job = None
 
-        # Enqueue IRC if requested and if relevant (deferred for pipe batching).
+        # Enqueue IRC if requested and if relevant (single jobs, started with the deferred pipe batches).
         if label in self.output.keys() and self.job_types['irc'] and self.species_dict[label].is_ts:
             self._pending_pipe_irc.add((label, 'forward'))
             self._pending_pipe_irc.add((label, 'reverse'))
@@ -5170,6 +5170,21 @@ class Scheduler(object):
         for label in self.species_dict:
             if label in self.output:
                 self.output[label]['conformer_change_pending'] = len(self.pending_conformer_changes(label))
+
+    def warn_on_missing_irc_verdicts(self) -> None:
+        """
+        Warn, in the log and in the output warnings, on each TS that ended converged with IRC asked and no IRC verdict.
+        Called at the end of the run (also a restarted one). An entry of an earlier run that no longer holds is removed.
+        """
+        for label, species in self.species_dict.items():
+            if species.is_ts and label in self.output:
+                output = self.output[label]
+                message = f'TS {label} is reported as converged and IRC was asked, but ARC has no IRC verdict for it'
+                output['warnings'] = (output.get('warnings') or '').replace(f'{message}; ', '')
+                if output.get('convergence') is True and self.job_types.get('irc') and species.yml_path is None \
+                        and species.ts_checks.get('IRC') is None:
+                    logger.warning(message)
+                    output['warnings'] += f'{message}; '
 
     def stage_change_conformer_reopt(self, label: str, job: JobAdapter) -> None:
         """

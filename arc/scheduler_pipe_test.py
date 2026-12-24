@@ -1495,13 +1495,13 @@ class TestFlushPendingPipeIrc(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
-    def test_flush_falls_back_for_unhandled(self):
-        """Unhandled (label, direction) pairs fall back to run_irc_job."""
+    def test_flush_starts_a_single_job_for_each_direction(self):
+        """Both directions start a single job, whatever the planner would take."""
         self.sched._pending_pipe_irc = {('ts_A', 'forward'), ('ts_A', 'reverse')}
         with patch.object(self.sched.pipe_planner, 'try_pipe_irc', return_value={('ts_A', 'forward')}):
             with patch.object(self.sched, 'run_irc_job') as mock_irc:
                 self.sched._flush_pending_pipe_irc()
-        mock_irc.assert_called_once_with(label='ts_A', irc_direction='reverse')
+        self.assertEqual([c.kwargs['irc_direction'] for c in mock_irc.call_args_list], ['forward', 'reverse'])
 
     def test_flush_clears_pending(self):
         """Pending set is cleared after flush."""
@@ -1716,6 +1716,96 @@ class TestJobsNotPiped(unittest.TestCase):
     def test_five_scans_are_single_jobs(self):
         """Scans below the pipe threshold are single jobs."""
         self.check_scans(n_carbons=6, n_rotors=5, is_ts=False)
+
+    def add_species(self, label, **kwargs):
+        """Add a species, with a geometry and an output entry, to the scheduler."""
+        species = ARCSpecies(label=label, smiles='O', **kwargs)
+        species.final_xyz = species.get_xyz()
+        self.sched.species_dict[label] = species
+        self.sched.species_list.append(species)
+        self.sched.unique_species_labels.append(label)
+        self.sched.initialize_output_dict(label=label)
+        self.sched.job_dict[label] = dict()
+        return species
+
+    def verdict_warnings(self):
+        """Run the main loop to its end, and get the warnings it logs on a TS with no IRC verdict."""
+        with self.assertLogs('arc', level='INFO') as logs, \
+                patch.object(self.sched, 'end_job', side_effect=self.end_job):
+            logging.getLogger('arc').info('The run starts.')
+            self.sched.schedule_jobs()
+        return [record.getMessage() for record in logs.records
+                if record.levelno == logging.WARNING and 'no IRC verdict' in record.getMessage()]
+
+    def test_ten_irc_tasks_are_single_jobs(self):
+        """Ten IRC tasks pending in one pass are above the pipe threshold, and each is a single job."""
+        self.sched.irc_level = Level(method='wb97xd', basis='def2-tzvp')
+        pending = [(f'TS{i}', direction) for i in range(5) for direction in ('forward', 'reverse')]
+        for i in range(5):
+            self.add_species(f'TS{i}', is_ts=True)
+        self.sched._pending_pipe_irc = set(pending)
+        self.sched.flush_pending_pipe_batches()
+        singles = [(label, job.irc_direction) for label, jobs in self.sched.job_dict.items()
+                   for job in jobs.get('irc', dict()).values()]
+        n_piped = sum(len(pipe.tasks) for pipe in self.sched.active_pipes.values())
+        self.assertEqual({'single': sorted(singles), 'piped': n_piped}, {'single': pending, 'piped': 0})
+
+    def test_a_converged_ts_with_no_irc_verdict_is_named(self):
+        """Each run warns once, the output holds the text once, and a verdict that comes later removes it."""
+        ts, self.sched.job_types['irc'] = self.add_species('TS0', is_ts=True), True
+        output = self.sched.output['TS0']
+        output['convergence'], output['warnings'] = True, 'Another warning; '
+        for _ in range(2):
+            warnings = self.verdict_warnings()
+            self.assertEqual(len(warnings), 1)
+            self.assertIn('TS0', warnings[0])
+            self.assertEqual(output['warnings'], f'Another warning; {warnings[0]}; ')
+        ts.ts_checks['IRC'] = True
+        self.assertEqual(self.verdict_warnings(), list())
+        self.assertEqual(output['warnings'], 'Another warning; ')
+
+    def test_a_restored_ts_entry_with_no_warnings_key_is_named(self):
+        """The output entry of a TS from a restart file can lack the 'warnings' key. The TS is named as any other."""
+        self.add_species('TS0', is_ts=True)
+        output, self.sched.job_types['irc'] = self.sched.output['TS0'], True
+        output['convergence'] = True
+        del output['warnings']
+        warnings = self.verdict_warnings()
+        self.assertEqual(len(warnings), 1)
+        self.assertEqual(output['warnings'], f'{warnings[0]}; ')
+
+    def test_no_warning_on_a_ts_that_misses_no_irc_verdict(self):
+        """A TS with a verdict, with no IRC asked, from an Arkane YAML file, or not converged is not named."""
+        ts = self.add_species('TS0', is_ts=True)
+        for verdict, irc, yml_path, convergence in ((True, True, None, True), (None, False, None, True),
+                                                    (None, True, 'TS0.yml', True), (None, True, None, False)):
+            with self.subTest(verdict=verdict, irc=irc, yml_path=yml_path, convergence=convergence):
+                ts.ts_checks['IRC'], self.sched.job_types['irc'], ts.yml_path = verdict, irc, yml_path
+                self.sched.output['TS0']['convergence'] = convergence
+                self.assertEqual(self.verdict_warnings(), list())
+                self.assertEqual(self.sched.output['TS0']['warnings'], '')
+
+    def test_no_warning_if_the_irc_verdict_comes_after_the_ts_converged(self):
+        """A TS that converges while its IRC species are being optimized is not named, since its verdict comes."""
+        self.sched.job_types['irc'] = True
+        ts = self.add_species('TS0', is_ts=True)
+        output, convergence = self.sched.output['TS0'], list()
+        output['job_types'] = {job_type: True for job_type in output['job_types']}
+        output['paths']['irc'], ts.irc_label = ['irc_f.out', 'irc_r.out'], 'IRC_TS0_1 IRC_TS0_2'
+        self.sched.running_jobs['TS0'] = list()
+        for label in ts.irc_label.split():
+            self.add_species(label, irc_label='TS0')
+            self.sched.run_opt_job(label, fine=False)
+
+        def parse_opt_geo(label, job):
+            convergence.append(output['convergence'])
+            self.sched.output[label]['paths']['geo'] = 'geo.out'
+            self.sched.check_irc_species(label=label)
+
+        with patch.object(self.sched, 'parse_opt_geo', side_effect=parse_opt_geo), \
+                patch('arc.scheduler.check_irc_species_and_rxn', side_effect=lambda **_: ts.ts_checks.update(IRC=True)):
+            self.assertEqual(self.verdict_warnings(), list())
+        self.assertEqual((convergence, ts.ts_checks['IRC'], output['warnings']), ([True, True], True, ''))
 
 
 class TestDeterministicEssError(unittest.TestCase):
