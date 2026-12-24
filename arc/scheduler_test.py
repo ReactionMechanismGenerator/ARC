@@ -51,7 +51,8 @@ from arc.job.factory import job_factory
 from arc.job.local import execute_command
 from arc.job.pipe.pipe_coordinator import PipeCoordinator
 from arc.job.pipe.pipe_run import PipeRun, build_rotor_scan_1d_tasks
-from arc.job.pipe.pipe_state import TaskState, get_task_attempt_dir, initialize_task, update_task_state
+from arc.job.pipe.pipe_state import (PipeRunState, TaskState, get_task_attempt_dir, initialize_task,
+                                     update_task_state)
 from arc.job.ssh import SSHClient
 from arc.job.trsh import determine_ess_status
 from arc.level import Level, get_freq_level_for_composite_method
@@ -3346,10 +3347,12 @@ H       1.27889520   -0.81548721   -0.12940984"""
         """
         label = 'methylamine'
         new_confs = [str_to_xyz(self._METHYLAMINE_XYZ)] * 3
+        sched._conformers_without_answer = {label: {0}}
         with patch('arc.scheduler.trsh_negative_freq', return_value=([], new_confs, [], [])), \
                 patch.object(JobAdapter, 'delete'), patch.object(JobAdapter, 'execute'), \
                 patch.object(Scheduler, 'check_max_simultaneous_jobs_limit'):
             sched.troubleshoot_negative_freq(label=label, job=MagicMock())
+        self.assertEqual(sched._conformers_without_answer, dict())
         sched.save_restart_dict()
 
     def test_conformer_trsh_negative_freq_replacement_ends_the_trsh_history_in_the_restart_file(self):
@@ -15544,6 +15547,64 @@ class TestConformerEnergyRecord(queue_probe._ProbeTestCase):
                 self.run_to_no_geometry(ARCSpecies(label='N2H4', smiles='NN'), ('conf_opt',), crashing,
                                         submit_pipe=lambda run: ('errored', None))
                 self.assertEqual(set(self.started()), {'conf_opt_0'})
+
+    def lose_task_0(self, run, family, states, refused):
+        """
+        Submit a pipe run whose task of conformer 0 gives no answer. A run of another task family ends well.
+
+        Args:
+            run (PipeRun): The pipe run.
+            family (str): The task family of the run that loses the task.
+            states (tuple): The states that the task goes through. If empty, its state file is deleted.
+            refused (bool): Whether the queue refuses the job array. If not, the task of conformer 1 ends well.
+
+        Returns:
+            tuple: The job status and the job ID.
+        """
+        if run.tasks[0].task_family != family:
+            return self.complete_pipe(run, results=('good', 'high'))
+        if run not in self.pipe_runs:
+            self.pipe_runs.append(run)
+            self.assertEqual(run.tasks[0].ingestion_metadata['conformer_index'], 0)
+            task_id, now = run.tasks[0].task_id, time.time()
+            for state in states:
+                update_task_state(run.pipe_root, task_id, state, claimed_by='worker', claim_token='claim',
+                                  claimed_at=now, started_at=now, lease_expires_at=now + 300)
+            if not states:
+                os.remove(os.path.join(run.pipe_root, 'tasks', task_id, 'state.json'))
+            if not refused:
+                self.complete_pipe(SimpleNamespace(pipe_root=run.pipe_root, tasks=run.tasks[1:]), ('good', 'high'))
+        return ('errored', None) if refused else ('submitted', '4242[]')
+
+    def test_conformer_whose_task_gave_no_answer_blocks_the_selection(self):
+        """
+        The task of conformer 0, the most stable one, gives no answer, and conformer 1 ends well. No conformer is
+        selected, and one error names conformer 0. A restart runs the job of conformer 0 and selects it.
+        """
+        with_sp, no_sp = ('conf_opt', 'conf_sp', 'opt'), ('conf_opt', 'opt')
+        claimed, running = (TaskState.CLAIMED,), (TaskState.CLAIMED, TaskState.RUNNING)
+        cases = {'a1 refused conf_sp array, state not read': (with_sp, 'conf_sp', (), True),
+                 'a2 refused conf_opt array, state not read': (no_sp, 'conf_opt', (), True),
+                 'b refused conf_sp array, claimed': (with_sp, 'conf_sp', claimed, True),
+                 'c completed run, state not read': (with_sp, 'conf_sp', (), False),
+                 'd failed run, running': (no_sp, 'conf_opt', running, False)}
+        for case, (kinds, family, states, refused) in cases.items():
+            with self.subTest(case=case), patch('arc.job.pipe.pipe_coordinator.SUBMIT_FALLBACK_DELAY', 0):
+                self.new_run(plan={f'{family}_1': [('high', 3)]})
+                if case.startswith('d'):
+                    self.on_pass = lambda: setattr(self.pipe_runs[0], 'status', PipeRunState.FAILED)
+                user = dict(dont_gen_confs=['N2H4']) if case.startswith('a2') else dict()
+                self.run_scheduler(ARCSpecies(label='N2H4', smiles='NN', xyz=list(self.guesses) if user else None), kinds,
+                                   submit_pipe=lambda run: self.lose_task_0(run, family, states, refused), **user)
+                self.assert_refused_and_ended()
+                self.assertTrue([message for message in self.errors if 'Not selecting a conformer of N2H4: ' in message
+                                 and 'conformers [0] gave no answer. A restart starts their jobs.' in message])
+                self.assertEqual(self.started(), [f'{family}_1'] if refused else list())
+                before, restart_dict = len(self.started()), read_yaml_file(os.path.join(self.project_directory, 'restart.yml'))
+                self.run_scheduler(ARCSpecies(species_dict=restart_dict['species'][0]), kinds,
+                                   restart_dict=restart_dict, **user)
+                self.assertEqual(self.started()[before:], [f'{family}_0', 'opt'])
+                self.assertEqual((self.selections(), self.output['convergence']), ([0], True))
 
     def test_two_user_geometries_with_sp_or_freq_only_converge(self):
         """Two geometries of the user and only sp or freq: no conformer stage starts, and the species is converged."""

@@ -357,7 +357,8 @@ class PipeCoordinator:
             logger.debug(f'Pipe run {pipe.run_id}: best-effort FAILED persist failed: {e}')
         for spec in pipe.tasks:
             if spec.task_id not in handed:
-                self._clear_conformer_entry(pipe, spec)
+                self._clear_conformer_entry(pipe, spec, no_answer=spec.task_family != 'conf_sp' or
+                    self.sched.may_run_conformer_sp(spec.owner_key, spec.ingestion_metadata['conformer_index'], check_busy=False))
         if not handed and pipe.tasks[0].task_family in CONFORMER_FAMILIES:
             self._post_ingest_pipe_run(pipe)
 
@@ -409,7 +410,7 @@ class PipeCoordinator:
                         logger.debug(f'Pipe run {run_id}: best-effort FAILED persist failed: {e}')
                     self._forget_pipe(pipe_key)
                     for spec in pipe.tasks:
-                        self._clear_conformer_entry(pipe, spec)
+                        self._clear_conformer_entry(pipe, spec, no_answer=True)
                     if pipe.tasks[0].task_family in CONFORMER_FAMILIES:
                         logger.error(f'Species {pipe.tasks[0].owner_key}: its conformer run was lost; '
                                      f'no conformer is selected.')
@@ -445,7 +446,7 @@ class PipeCoordinator:
         self._pipe_poll_failures.pop(pipe_key, None)
         self._last_pipe_summary.pop(pipe_key, None)
 
-    def _clear_conformer_entry(self, pipe: PipeRun, spec: TaskSpec) -> None:
+    def _clear_conformer_entry(self, pipe: PipeRun, spec: TaskSpec, no_answer: bool = False) -> None:
         """
         Clear the energy of the conformer of a conf_opt or conf_sp task that ended with no value, as a failed single
         job does. The expected energy of a conf_sp is not the failed task's, and it is kept.
@@ -453,14 +454,19 @@ class PipeCoordinator:
         Args:
             pipe (PipeRun): The owning pipe run.
             spec (TaskSpec): The task's specification.
+            no_answer (bool, optional): ``True``, which blocks the selection, if the task was given up and not handed over,
+                its state or its run could not be read, or it did not end. ``False`` if it failed for good, gave no output
+                or did not converge, its hand-over from FAILED_ESS was refused, or it is not owed: these have an answer.
         """
         species, i = self.sched.species_dict.get(spec.owner_key), (spec.ingestion_metadata or {}).get('conformer_index')
         if spec.task_family not in CONFORMER_FAMILIES or species is None or i is None or spec.task_family == 'conf_sp' \
                 and species.conformer_records[i:i + 1] == [self.sched.expected_energy(spec.owner_key)]:
             return
         species.set_conformer_energy(i, None)
+        if no_answer:
+            self.sched._conformers_without_answer.setdefault(spec.owner_key, set()).add(i)
         logger.warning(f'Pipe run {pipe.run_id}, task {spec.task_id}: {spec.owner_key} conformer {i} is not part of '
-                       f'the selection because its {spec.task_family} task gave no result.')
+                       f'the selection because its {spec.task_family} task gave no {"answer" if no_answer else "result"}.')
 
     def ingest_pipe_results(self, pipe: PipeRun) -> None:
         """
@@ -484,7 +490,7 @@ class PipeCoordinator:
             except (FileNotFoundError, ValueError, KeyError):
                 logger.error(f'Pipe run {pipe.run_id}, task {spec.task_id}: '
                              f'could not read state, skipping.')
-                self._clear_conformer_entry(pipe, spec)
+                self._clear_conformer_entry(pipe, spec, no_answer=True)
                 continue
             if state.status == TaskState.COMPLETED.value:
                 ingest_completed_task(pipe.run_id, pipe.pipe_root, spec, state,
@@ -507,7 +513,7 @@ class PipeCoordinator:
                                f'was cancelled.')
             else:
                 logger.error(f'Pipe run {pipe.run_id}, task {spec.task_id}: did not end (status={state.status}).')
-                self._clear_conformer_entry(pipe, spec)
+                self._clear_conformer_entry(pipe, spec, no_answer=True)
         if ejected_count > 0:
             logger.info(f'Pipe run {pipe.run_id}: {ejected_count} task(s) ejected to Scheduler '
                         f'for troubleshooting. Deferring post-ingestion workflow.')

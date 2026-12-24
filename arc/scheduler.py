@@ -1184,6 +1184,7 @@ class Scheduler(object):
         self._pending_pipe_freq: set = set()        # species labels
         self._pending_pipe_irc: set = set()         # (label, direction) tuples
         self._pending_pipe_conf_sp: dict = dict()   # {label: set of conformer indices}
+        self._conformers_without_answer: dict = dict()   # {label: set of conformer indices}, not in the restart file
 
         self.save_restart = True
         self.timer = True
@@ -1479,6 +1480,7 @@ class Scheduler(object):
         """
         Check whether a conformer of a species may be selected: no conformer is busy, and the energies are all of the
         expected kind and level. A single conformer has nothing to be ranked against.
+        A conformer whose pipe task gave no answer prevents it, whatever ``check_busy`` is.
 
         Args:
             label (str): The species label.
@@ -1488,7 +1490,7 @@ class Scheduler(object):
             bool: Whether to select a conformer.
         """
         species = self.species_dict[label]
-        if species.is_ts or check_busy and self.conformer_is_busy(label):
+        if species.is_ts or label in self._conformers_without_answer or check_busy and self.conformer_is_busy(label):
             return False
         expected = self.expected_energy(label)
         return len(species.conformers) < 2 or all(
@@ -4614,6 +4616,8 @@ class Scheduler(object):
                      for record in self.species_dict[label].conformer_records if record['kind'] is not None}
             message = f'Not selecting a conformer of {label}: its energies are {", ".join(sorted(found))}; ' \
                       f'ARC expects {expected["kind"]} at {expected["level"]}.'
+            if indices := sorted(self._conformers_without_answer.get(label, set())):
+                message = f'Not selecting a conformer of {label}: conformers {indices} gave no answer. A restart starts their jobs.'
             logger.error(message)
             self.output[label]['errors'] += f'{message} '
             return
@@ -7215,6 +7219,7 @@ class Scheduler(object):
             self.species_dict[label].conformers = list()
             self.species_dict[label].conformer_energies = list()
             self.species_dict[label].conformer_records = list()
+            self._conformers_without_answer.pop(label, None)
             for xyz in confs:
                 self.species_dict[label].append_conformer(xyz)
             self.species_dict[label].conformers_before_opt = tuple(confs)

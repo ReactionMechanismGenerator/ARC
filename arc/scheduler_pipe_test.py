@@ -533,7 +533,8 @@ class TestConformerTaskTerminalStates(unittest.TestCase):
             end (Callable, optional): Ends the run. The results are ingested without it.
 
         Returns:
-            tuple: The energy that conformer 0 has at the end, and the number of post-ingestion steps.
+            tuple: The energy that conformer 0 has at the end, the number of post-ingestion steps, and whether
+                   conformer 0 is marked as one without an answer.
         """
         tmpdir = tempfile.mkdtemp(prefix='pipe_terminal_test_')
         self.addCleanup(shutil.rmtree, tmpdir, ignore_errors=True)
@@ -554,7 +555,8 @@ class TestConformerTaskTerminalStates(unittest.TestCase):
                 patch('arc.job.pipe.pipe_run.parser.parse_geometry', return_value=species.get_xyz()), \
                 patch('arc.job.pipe.pipe_run.parser.parse_e_elect', side_effect=[parsed]):
             (end or PipeCoordinator.ingest_pipe_results)(coordinator, pipe)
-        return species.conformer_energies[0], post_ingest.call_count
+        marked = getattr(sched, '_conformers_without_answer', dict()) == {'H2O': {0}}
+        return species.conformer_energies[0], post_ingest.call_count, marked
 
     def test_every_terminal_state(self):
         """Each terminal state clears the entry, unless a single job owns the conformer or its value is the expected one."""
@@ -599,11 +601,13 @@ class TestConformerTaskTerminalStates(unittest.TestCase):
                  '12 never submitted': (dict(end=give_up_submission), (None, 1)),
                  '12 never submitted, handed': (dict(end=give_up_submission, run_job=None), (-5.0, 0)),
                  '12 never submitted, known': (dict(end=give_up_submission, **known_sp), (-5.0, 1)),
+                 '12 never submitted, not owed': (dict(end=give_up_submission, family='conf_sp'), (None, 1)),
                  '13 run not read': (dict(end=lose_run), (None, 0)),
                  '14 not terminal': (dict(end=restore_failed_run), (None, 1))}
+        without_answer = ('11 state not read', '12 never submitted', '13 run not read', '14 not terminal')
         for row, (kwargs, expected) in cases.items():
             with self.subTest(row=row):
-                self.assertEqual(self.end_task(**kwargs), expected)
+                self.assertEqual(self.end_task(**kwargs), (*expected, row in without_answer))
 
 
 class TestConfSpIngestion(unittest.TestCase):
