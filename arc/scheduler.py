@@ -148,6 +148,11 @@ UNREACHABLE_REFERENCE_MESSAGE = 'the restricted reference is not the ground stat
                                 'such a state rather than describing it, so a multireference treatment (a CASSCF ' \
                                 'reference followed by MRCI or CASPT2) is what this species calls for; '
 
+SERVED_MULTIREFERENCE_METHODS = {
+    'molpro': ('mrci', 'mrci-f12', 'casscf_mrci', 'casscf_mrci-f12', 'mp2_casscf_mrci',
+               'mp2_casscf_mrci-f12', 'casscf_rs2c', 'mp2_casscf_rs2c'),
+    'orca': ('casscf_mrci', 'mp2_casscf_mrci')}
+
 MAX_S_SQUARED_DEVIATION = 0.1
 
 IRC_MIN_ENERGY_DROP = 5.0
@@ -411,27 +416,18 @@ def is_conformer_isomorphism_trsh_exhausted(conformers_note: str | None) -> bool
 
 def is_multireference_form_served(method: str, software: str, job_type: str) -> bool:
     """
-    Check whether ARC writes the active space of a multireference job into its input file.
+    Check whether ARC serves a multireference job: it writes the active space into the input file, and the energy
+    it reads is of the last step of the method. Only the listed methods are served, each as a whole.
 
     Args:
-        method (str): The multireference method, a chain of parts separated by underscores.
+        method (str): The multireference method, a chain of steps separated by underscores.
         software (str): The program that runs the job.
         job_type (str): The job type.
 
     Returns:
         bool: Whether the form is served.
     """
-    parts = method.lower().split('_')
-    if software not in ('molpro', 'orca') or job_type not in ('sp', 'conf_sp'):
-        return False
-    if software == 'molpro' and parts in (['mrci'], ['mrci-f12']):
-        return True
-    if 'casscf' not in parts:
-        return False
-    if software == 'orca':
-        return 'mrci' in parts and parts.index('casscf') < parts.index('mrci') \
-            and all(part in ('mp2', 'casscf', 'mrci') for part in parts)
-    return any(part in ('mrci', 'mrci-f12', 'rs2') for part in parts[parts.index('casscf') + 1:])
+    return job_type in ('sp', 'conf_sp') and method.lower() in SERVED_MULTIREFERENCE_METHODS.get(software, tuple())
 
 
 class Scheduler(object):
@@ -1689,9 +1685,12 @@ class Scheduler(object):
                     and not is_multireference_form_served(level.method, software, job_type):
                 refused.append(entry)
         if refused:
-            message = f'Cannot run at these multireference levels: {", ".join(refused)}. ARC cannot write the active ' \
-                      f'space for this method, job type or program, so the result would not be of the method that ' \
-                      f'was asked for. Use "software: molpro" with a casscf_mrci or a casscf_rs2 single point.'
+            served = '; '.join(f'in {software}: {", ".join(methods)}'
+                               for software, methods in SERVED_MULTIREFERENCE_METHODS.items())
+            message = f'Cannot run at these multireference levels: {", ".join(refused)}. ARC serves a multireference ' \
+                      f'method only when it writes its active space and reads the energy of its last step. The ' \
+                      f'served methods, as sp or conformer sp jobs, are {served}. ' \
+                      f'Use "software: molpro" with a casscf_mrci or a casscf_rs2c single point.'
             if any('in cfour)' in entry for entry in refused):
                 message += ' If no software is given, the settings (levels_ess) choose CFOUR for a method that ' \
                            'holds casscf.'
