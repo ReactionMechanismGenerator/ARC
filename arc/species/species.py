@@ -1362,11 +1362,12 @@ class ARCSpecies(object):
             energy = None
         if energy is None or kind in ('opt', 'sp') and level is None or kind == 'opt' and xyz is None:
             kind = None
+        # This may raise, so it comes before anything is written.
+        level_key = None if kind not in ('opt', 'sp') \
+            else level.energy_key() if isinstance(level, Level) else Level(repr=level).energy_key()
         self.conformer_energies[i] = energy if kind is not None else None
         record = self.conformer_records[i]
-        record['kind'] = kind
-        record['level'] = None if kind not in ('opt', 'sp') \
-            else level.energy_key() if isinstance(level, Level) else Level(repr=level).energy_key()
+        record['kind'], record['level'] = kind, level_key
         if kind == 'opt':
             self.conformers[i], record['opt_level'] = xyz, record['level']
         return True

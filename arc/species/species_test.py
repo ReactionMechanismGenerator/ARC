@@ -4421,6 +4421,18 @@ class TestConformerEnergyRecord(unittest.TestCase):
                 for i, record in enumerate(logged.records):
                     self.assertIn(f'conformer {i} of H2', record.getMessage())
 
+    def test_writer_changes_nothing_when_it_raises(self):
+        """A level that cannot be read raises, and the energy, the record and the geometry stay as they were."""
+        xyz, new_xyz = str_to_xyz('H 0.0 0.0 0.0\nH 0.0 0.0 0.7'), str_to_xyz('H 0.0 0.0 0.0\nH 0.0 0.0 0.8')
+        species = ARCSpecies(label='H2', smiles='[H][H]')
+        species.append_conformer(xyz, 5.0, 'ff')
+        for kind in ('opt', 'sp'):
+            with self.subTest(kind=kind):
+                with self.assertRaises(ValueError):
+                    species.set_conformer_energy(0, kind, energy=-1.0, level='not a level', xyz=new_xyz)
+                self.assertEqual((species.conformers, species.conformer_energies), ([xyz], [5.0]))
+                self.assertEqual(species.conformer_records, [{'kind': 'ff', 'level': None, 'opt_level': None}])
+
     def test_conformer_records_are_saved_and_loaded(self):
         """A saved species holds a copy of the records of its conformers, and loads them as they were."""
         xyz = str_to_xyz('H 0.0 0.0 0.0\nH 0.0 0.0 0.7')
