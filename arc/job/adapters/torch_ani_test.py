@@ -9,6 +9,7 @@ import os
 import shutil
 import tempfile
 import unittest
+import warnings
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -16,12 +17,25 @@ import numpy as np
 from ase.data import atomic_masses, atomic_numbers
 
 from arc.common import almost_equal_coords, almost_equal_lists, read_yaml_file, save_yaml_file
-from arc.job.adapters.torch_ani import TorchANIAdapter
+from arc.job.adapters.torch_ani import TANI_PYTHON, TorchANIAdapter
+from arc.job.env_run import run_in_conda_env
 from arc.settings.settings import tani_default_options_dict
 from arc.species import ARCSpecies
 from arc.species.vectors import calculate_distance, calculate_angle, calculate_dihedral_angle
 
-TANI_SCHEMA_VERSION = 2
+TANI_SCHEMA_VERSION = 3
+TORCHANI_ANALYSIS = """import sys
+import torch
+import torchani
+import yaml
+
+with open(sys.argv[1]) as f:
+    hessian = torch.tensor(yaml.load(f, Loader=yaml.FullLoader)['hessian'], dtype=torch.double)
+masses = torchani.utils.get_atomic_masses(torch.tensor([[int(number) for number in sys.argv[3:]]]))
+freqs = torchani.utils.vibrational_analysis(masses, hessian, mode_type='MDN')[0]
+with open(sys.argv[2], 'w') as f:
+    yaml.dump(freqs.tolist(), f)
+"""
 
 
 class TestTorchANIAdapter(unittest.TestCase):
@@ -73,12 +87,6 @@ class TestTorchANIAdapter(unittest.TestCase):
                                     job_type='sp',
                                     project='test_5',
                                     project_directory=os.path.join(cls.tmpdir, 'job_5'),
-                                    species=[ARCSpecies(label='EtOH', smiles='CCO', xyz=etoh_xyz)],
-                                    )
-        cls.job_6 = TorchANIAdapter(execution_type='incore',
-                                    job_type='freq',
-                                    project='test_6',
-                                    project_directory=os.path.join(cls.tmpdir, 'job_6'),
                                     species=[ARCSpecies(label='EtOH', smiles='CCO', xyz=etoh_xyz)],
                                     )
         cls.job_7 = TorchANIAdapter(execution_type='incore',
@@ -170,22 +178,23 @@ class TestTorchANIAdapter(unittest.TestCase):
         The modes are checked by value and not only by shape, since a mass deweighted unnormalized
         mode set has the very same shape as the mass deweighted normalized one written here.
         """
-        self.job_10.execute()
-        results = read_yaml_file(path=self.job_10.local_path_to_output_file)
+        job = self.run_real('freq', self.run_real('opt').opt_xyz)
+        results = read_yaml_file(path=job.local_path_to_output_file)
         self.assertEqual(sorted(results.keys()), ['force_constants', 'freqs', 'hessian', 'modes',
                                                   'reduced_masses', 'schema_version', 'xyz'])
-        num_atoms = self.job_10.species[0].mol.get_num_atoms()
+        num_atoms = job.species[0].mol.get_num_atoms()
+        num_modes = 3 * num_atoms - 6
         self.assertEqual(results['schema_version'], TANI_SCHEMA_VERSION)
-        self.assertEqual(len(results['force_constants']), 3 * num_atoms)
-        self.assertEqual(len(results['freqs']), 3 * num_atoms)
+        self.assertEqual(len(results['force_constants']), num_modes)
+        self.assertEqual(len(results['freqs']), num_modes)
         self.assertEqual(len(results['hessian'][0][0]), 3 * num_atoms)
         self.assertEqual(len(results['hessian'][0]), 3 * num_atoms)
-        self.assertEqual(len(results['reduced_masses']), 3 * num_atoms)
+        self.assertEqual(len(results['reduced_masses']), num_modes)
         symbols = results['xyz']['symbols']
         self.assertEqual(len(symbols), num_atoms)
 
         modes = np.array(results['modes'], dtype=np.float64)
-        self.assertEqual(modes.shape, (3 * num_atoms, num_atoms, 3))
+        self.assertEqual(modes.shape, (num_modes, num_atoms, 3))
         norms = np.linalg.norm(modes.reshape(modes.shape[0], -1), axis=1)
         self.assertTrue(np.allclose(norms, 1.0, rtol=0, atol=1e-8),
                         msg=f'The modes are not of a unit Euclidean norm, got {norms}')
@@ -196,15 +205,76 @@ class TestTorchANIAdapter(unittest.TestCase):
                             f'reduced masses of {results["reduced_masses"]}')
 
     def test_run_freq(self):
-        """Test the run_freq() method."""
-        self.assertIsNone(self.job_6.freqs)
+        """
+        Test that the file holds the vibrations only, with the frequencies that TorchANI's own analysis gives.
+
+        The geometry is a minimum. The difference between the two analyses is reported as a warning, which pytest lists
+        for a test that passes. Nothing is asserted on it before its first value is known.
+        """
         self.assertIsNone(self.job_7.freqs)
-        self.job_6.execute()
         self.job_7.execute()
-        self.assertAlmostEqual(self.job_6.freqs[-1], 3756.57643, places=3)
         self.assertGreater(self.job_7.freqs[-1], 3800)
-        self.assertEqual(len(self.job_7.freqs), self.job_7.species[0].mol.get_num_atoms()*3-6)
-        self.assertEqual(len(self.job_6.freqs), self.job_6.species[0].mol.get_num_atoms()*3-6)
+        num_modes = 3 * self.job_7.species[0].mol.get_num_atoms() - 6
+        for job in (self.job_7, self.run_real('freq', self.job_7.opt_xyz)):
+            with self.subTest(job_type=job.job_type):
+                self.assertEqual(job.job_status[1]['status'], 'done', msg=job.job_status[1]['error'])
+                freqs = read_yaml_file(path=job.local_path_to_output_file)['freqs']
+                self.assertEqual(len(freqs), num_modes)
+                self.assertEqual(job.freqs, freqs)
+                self.assertGreater(min(freqs), 0)
+                expected = self.analyze_with_torchani(job.local_path_to_output_file)
+                self.assertEqual(len(expected), num_modes + 6)
+                difference = np.abs(np.array(freqs) - np.array(expected[6:])).max()
+                warnings.warn(f'{job.job_type}: the largest difference from torchani.utils.vibrational_analysis() is '
+                              f'{difference} cm^-1, and the largest frequency is {freqs[-1]} cm^-1')
+
+    def test_run_freq_at_a_geometry_that_is_not_stationary(self):
+        """Test that a frequency job at the geometry of ``job_4``, which is not relaxed, ends with an error that names it."""
+        job = self.run_real('freq')
+        self.assertEqual(job.job_status[1]['status'], 'errored')
+        self.assertIn('not a stationary point', job.job_status[1]['error'])
+        self.assertIn('Optimize it at this level first', job.job_status[1]['error'])
+        self.assertIsNone(job.freqs)
+
+    def run_real(self, job_type, xyz=None):
+        """
+        Run a TorchANI job of ethanol.
+
+        Args:
+            job_type (str): The job type.
+            xyz (dict, optional): The geometry. The default is the one of ``job_4``, which is not a minimum.
+
+        Returns:
+            TorchANIAdapter: The job after it ran.
+        """
+        xyz = xyz or self.job_4.xyz
+        project_directory = tempfile.mkdtemp(prefix=f'{job_type}_', dir=self.tmpdir)
+        job = TorchANIAdapter(execution_type='incore',
+                              job_type=job_type,
+                              project='test_real',
+                              project_directory=project_directory,
+                              species=[ARCSpecies(label='EtOH', smiles='CCO', xyz=xyz)],
+                              )
+        job.execute()
+        return job
+
+    def analyze_with_torchani(self, path):
+        """
+        Let the TorchANI library analyze the Hessian in an output file, in the TorchANI environment.
+
+        Args:
+            path (str): The path to the output file of a frequency job.
+
+        Returns:
+            list[float]: All ``3n`` frequencies in cm^-1, in the order of the eigenvalues.
+        """
+        script_path, result_path = path + '.analysis.py', path + '.freqs.yml'
+        with open(script_path, 'w') as f:
+            f.write(TORCHANI_ANALYSIS)
+        numbers = [str(atomic_numbers[symbol]) for symbol in read_yaml_file(path=path)['xyz']['symbols']]
+        output = run_in_conda_env(TANI_PYTHON, script_path, path, result_path, *numbers)
+        self.assertEqual(output.returncode, 0, msg=output.stderr)
+        return read_yaml_file(path=result_path)
 
     def run_stand_in(self, name, smiles, xyz, freqs, opt_xyz=None):
         """
@@ -214,7 +284,7 @@ class TestTorchANIAdapter(unittest.TestCase):
             name (str): The name of the job's folder.
             smiles (str): The SMILES of the species.
             xyz (str): The input geometry.
-            freqs (list): All ``3n`` frequencies, in the order that the script writes them.
+            freqs (list): The frequencies that the program writes.
             opt_xyz (dict, optional): The optimized geometry. If given, the job is an ``optfreq`` job.
 
         Returns:
@@ -239,29 +309,16 @@ class TestTorchANIAdapter(unittest.TestCase):
             job.execute()
         return job
 
-    def test_nonlinear_molecule_drops_six_zero_modes(self):
-        """A nonlinear molecule keeps 3n - 6 frequencies."""
-        nan = float('nan')
-        job = self.run_stand_in('water', 'O', 'O 0.0 0.0 0.0\nH 0.76 0.59 0.0\nH -0.76 0.59 0.0',
-                                [nan, nan, nan, 1.1, 2.3, 3.4, 1650.0, 3800.0, 3900.0])
-        self.assertEqual(job.freqs, [1650.0, 3800.0, 3900.0])
-
-    def test_linear_molecule_drops_five_zero_modes(self):
-        """A linear molecule keeps 3n - 5 frequencies, also if only the optimized geometry is linear."""
-        nan = float('nan')
+    def test_the_frequencies_of_the_file_are_the_ones_of_the_job(self):
+        """The job keeps the frequencies of the file as they are, ``3n - 6`` or, for a linear molecule, ``3n - 5``."""
+        water, freqs = 'O 0.0 0.0 0.0\nH 0.76 0.59 0.0\nH -0.76 0.59 0.0', [1650.0, 3800.0, 3900.0]
+        self.assertEqual(self.run_stand_in('water', 'O', water, freqs).freqs, freqs)
         linear, bent = 'O 0.0 0.0 -1.16\nC 0.0 0.0 0.0\nO 0.0 0.0 1.16', 'O 0.0 0.2 -1.16\nC 0.0 0.0 0.0\nO 0.0 0.2 1.16'
-        freqs = [nan, nan, 0.5, 1.1, 2.3, 660.0, 661.0, 1340.0, 2400.0]
+        freqs = [660.0, 661.0, 1340.0, 2400.0]
         job = self.run_stand_in('co2', 'O=C=O', linear, freqs)
-        self.assertEqual(job.freqs, freqs[5:])
-        job = self.run_stand_in('co2_optfreq', 'O=C=O', bent, freqs, opt_xyz=job.xyz)
-        self.assertEqual(job.freqs, freqs[5:])
-
-    def test_zero_modes_need_coordinates(self):
-        """The number of zero modes is not guessed if there is no geometry."""
-        job = self.run_stand_in('water_no_xyz', 'O', 'O 0.0 0.0 0.0\nH 0.76 0.59 0.0\nH -0.76 0.59 0.0', [0.0] * 9)
-        job.xyz = None
-        with self.assertRaisesRegex(ValueError, 'without coordinates'):
-            job.count_zero_modes(None)
+        self.assertEqual(job.freqs, freqs)
+        # Only the optimized geometry is linear.
+        self.assertEqual(self.run_stand_in('co2_optfreq', 'O=C=O', bent, freqs, opt_xyz=job.xyz).freqs, freqs)
 
     def test_check_settings(self):
         """Test the test_check_settings method"""

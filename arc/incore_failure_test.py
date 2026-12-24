@@ -14,13 +14,14 @@ The outputs are:
 - xTB: real logs from ``arc/testing``, whole or cut. The line of an optimization that ran out of cycles is the one that
   xTB 6.3.3 prints; ``TestRealPrograms`` checks it.
 - TorchANI: the real ``arc/testing/tani_output.yml`` for an optimization. No real frequency output is known, so that one
-  has the keys, the key order and the block style that ``run_vibrational_analysis()`` of ``tani_script.py`` gives. The
-  script writes all ``3n`` values, and some of the first ones, which the adapter drops, are not finite.
+  has the keys, the key order and the block style that ``run_vibrational_analysis()`` of ``tani_script.py`` gives, which
+  are the vibrations only. ``TestTorchANIFrequencies`` lets the script itself write the file, from a Hessian of ASE's EMT.
 - Open Babel: a real output of ``ob_script.py`` for water, and the zero energy it gives for a molecule for which the
   force field has no parameters, e.g., H2.
 """
 
 import contextlib
+import importlib
 import io
 import logging
 import os
@@ -31,18 +32,22 @@ import time
 import traceback
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 from ase import Atoms
+from ase.calculators.calculator import Calculator, all_changes
 from ase.calculators.emt import EMT
+from ase.constraints import FixInternals
 from ase.optimize import BFGS
 from ase.optimize.sciopt import Converged, OptimizerConvergenceError, SciPyFminBFGS, SciPyFminCG
+from ase.vibrations import Vibrations
 
 import arc.scheduler_resubmission_test as queue_probe
-from arc.common import ARC_TESTING_PATH, almost_equal_coords, read_yaml_file, save_yaml_file
+from arc.common import ARC_PATH, ARC_TESTING_PATH, almost_equal_coords, read_yaml_file, save_yaml_file
 from arc.constants import E_h_kJmol
 from arc.exceptions import ConverterError
+from arc.job.adapters.scripts import ase_script
 from arc.level import Level
 from arc.output import write_output_yml
 from arc.parser import parser
@@ -53,6 +58,7 @@ from arc.species.species import ARCSpecies
 
 
 REAL_SLEEP = time.sleep
+SCRIPTS_PATH = os.path.join(ARC_PATH, 'arc', 'job', 'adapters', 'scripts')
 
 
 def read(*path):
@@ -83,16 +89,16 @@ XTB_LOW = XTB_OPT.replace('-9.907945791540', '-9.917945791540').replace('-9.9079
 ANI_OPT = read('tani_output.yml')  # 1,4-dioxane
 ANI_GEOMETRY = ANI_OPT[:ANI_OPT.index('sp:')]
 ANI_LOW = ANI_OPT.replace('0.7654381025760159', '0.7664381025760159').replace('-807559.', '-807585.')
-ANI_FREQS = ['.nan', '.nan', '.nan', 1.1, 2.3, 3.4, 1650.0, 3800.0, 3900.0]
+ANI_FREQS = [1650.0, 3800.0, 3900.0]
 ANI_ERROR = 'error: file not found\n'
 
 
 def ani_freq(freqs):
     """A TorchANI frequency output of water."""
-    return 'force_constants:\n' + '- 1.0\n' * 9 + 'freqs:\n' + ''.join(f'- {freq}\n' for freq in freqs) \
+    return 'force_constants:\n' + '- 1.0\n' * len(freqs) + 'freqs:\n' + ''.join(f'- {freq}\n' for freq in freqs) \
         + 'hessian:\n' + '- - 0.1\n' + '  - 0.1\n' * 8 + ('- - 0.1\n' + '  - 0.1\n' * 8) * 8 \
-        + 'modes:\n' + ('- - - 0.1\n    - 0.1\n    - 0.1\n' + '  - - 0.1\n    - 0.1\n    - 0.1\n' * 2) * 9 \
-        + 'reduced_masses:\n' + '- 1.0\n' * 9 + 'schema_version: 2\nxyz:\n' \
+        + 'modes:\n' + ('- - - 0.1\n    - 0.1\n    - 0.1\n' + '  - - 0.1\n    - 0.1\n    - 0.1\n' * 2) * len(freqs) \
+        + 'reduced_masses:\n' + '- 1.0\n' * len(freqs) + 'schema_version: 3\nxyz:\n' \
         + '  coords:\n  - - 0.0\n    - 0.0\n    - 0.0\n' \
         + '  - - 0.76\n    - 0.59\n    - 0.0\n  - - -0.76\n    - 0.59\n    - 0.0\n' \
         + '  isotopes:\n  - 16\n  - 1\n  - 1\n  symbols:\n  - O\n  - H\n  - H\n'
@@ -365,7 +371,7 @@ class TestControls(_ProbeTestCase):
                 self.assertAlmostEqual(self.species.e_elect, {'xtb': -9.907945791540 * E_h_kJmol,
                                                               'torchani': -807559.3016080834,
                                                               'openbabel': 2.59572201312893e-06}[software], 5)
-        for software, species, count in (('xtb', IC3H7, 24), ('torchani', ('O', WATER), 9)):
+        for software, species, count in (('xtb', IC3H7, 24), ('torchani', ('O', WATER), 3)):
             with self.subTest(software=software, kind='freq'):
                 self.new_project()
                 self.run_arc(software, ('freq',), species=species)
@@ -551,26 +557,51 @@ class TestTorchANI(_ProbeTestCase):
 
     def test_a_non_finite_kept_frequency_is_an_error(self):
         """A kept frequency that is not finite fails with an explicit diagnostic; no value is guessed."""
-        self.run_arc('torchani', ('freq',), outputs={'freq': ani_freq(ANI_FREQS[:6] + ['.nan'] + ANI_FREQS[7:])},
+        self.run_arc('torchani', ('freq',), outputs={'freq': ani_freq(['.nan'] + ANI_FREQS[1:])},
                      species=('O', WATER), exit_code=0)
         self.assert_bad()
 
         self.assertTrue(any('nan' in line for line in self.log))
 
-    def test_non_finite_dropped_frequencies_are_accepted(self):
-        """The adapter drops the first frequencies, so a value there that is not finite is not a failure."""
-        for freqs in (ANI_FREQS, ['.nan'] * 6 + ANI_FREQS[6:]):
-            with self.subTest(freqs=freqs):
+    def test_translations_and_rotations_are_refused(self):
+        """A list of all ``3n`` values, as the script wrote before schema version 3, is not a list of vibrations."""
+        for zero_modes in ([.1, .2, .3, 1.1, 2.3, 3.4], ['.nan', '.nan', '.nan', 1.1, 2.3, 3.4]):
+            with self.subTest(zero_modes=zero_modes):
                 self.new_project()
-                self.run_arc('torchani', ('freq',), species=('O', WATER), outputs={'freq': ani_freq(freqs)}, exit_code=0)
-                self.assert_goes_on()
-                job = next(iter(self.scheduler.job_dict['spc']['freq'].values()))
-                self.assertEqual(job.job_status[1]['status'], 'done')
-                self.assertEqual(job.freqs, ANI_FREQS[6:])
+                self.run_arc('torchani', ('freq',), species=('O', WATER), exit_code=0,
+                             outputs={'freq': ani_freq(zero_modes + ANI_FREQS)})
+                self.assert_bad()
+                self.assertTrue(any('Incomplete frequencies' in line for line in self.complaints))
+
+    def test_frequencies_that_are_not_a_flat_list_are_refused(self):
+        """Three rows of two values are not three frequencies."""
+        output = ani_freq(ANI_FREQS).replace('- 1650.0', '- [1650.0, 1.0]').replace('- 3800.0', '- [3800.0, 1.0]') \
+            .replace('- 3900.0', '- [3900.0, 1.0]')
+        self.run_arc('torchani', ('freq',), species=('O', WATER), outputs={'freq': output}, exit_code=0)
+        self.assert_bad()
+        self.assertTrue(any('Incomplete frequencies' in line for line in self.complaints), self.complaints)
+
+    def test_a_frequency_output_with_an_empty_key(self):
+        """There is one normal mode for each frequency, and a finite position for each atom."""
+        whole = ani_freq(ANI_FREQS)
+        modes = whole[whole.index('modes:'):whole.index('reduced_masses:')]
+        coords = whole[whole.index('  coords:'):whole.index('  isotopes:')]
+        for name, old, new in (('null modes', modes, 'modes: null\n'), ('no modes', modes, 'modes: []\n'),
+                               ('a lost mode', modes, 'modes:\n' + modes[len('modes:\n'):len(modes) - len(modes) // 3]),
+                               ('no coordinates', coords, ''), ('null coordinates', coords, '  coords: null\n'),
+                               ('a lost atom', coords, through(coords, '- 0.59', more=1)),
+                               ('a position that is not finite', '- 0.76', '- .nan')):
+            with self.subTest(name=name):
+                self.new_project()
+                output = whole.replace(old, new, 1)
+                self.assertNotEqual(output, whole)
+                self.run_arc('torchani', ('freq',), species=('O', WATER), outputs={'freq': output}, exit_code=0)
+                self.assert_bad()
+                self.assertTrue(any('Incomplete frequency output' in line for line in self.complaints), self.complaints)
 
     def test_non_finite_kept_frequencies_are_counted(self):
         """The error line gives the number of kept frequencies that are not finite."""
-        for freqs, count in ((ANI_FREQS[:6] + ['.nan'] + ANI_FREQS[7:], 1), (ANI_FREQS[:7] + ['.nan', '.inf'], 2)):
+        for freqs, count in ((['.nan'] + ANI_FREQS[1:], 1), (ANI_FREQS[:1] + ['.nan', '.inf'], 2)):
             with self.subTest(count=count):
                 self.new_project()
                 self.run_arc('torchani', ('freq',), species=('O', WATER), outputs={'freq': ani_freq(freqs)}, exit_code=0)
@@ -582,7 +613,7 @@ class TestTorchANI(_ProbeTestCase):
     def test_an_optfreq_job_checks_the_kept_frequencies(self):
         """An optfreq output, which also has a geometry and an energy, gets the same check."""
         for freqs, status, error in ((ANI_FREQS, 'done', ''),
-                                     (ANI_FREQS[:6] + ['.nan'] + ANI_FREQS[7:], 'errored',
+                                     (['.nan'] + ANI_FREQS[1:], 'errored',
                                       '1 of 3 kept frequencies are not finite (nan or inf)')):
             with self.subTest(status=status):
                 self.new_project()
@@ -594,7 +625,309 @@ class TestTorchANI(_ProbeTestCase):
                                            job_type='optfreq', job_adapter='torchani')
                 job = next(iter(self.scheduler.job_dict['spc']['optfreq'].values()))
                 self.assertEqual((job.job_status[1]['status'], job.job_status[1]['error']), (status, error))
-                self.assertEqual(job.freqs, ANI_FREQS[6:] if status == 'done' else None)
+                self.assertEqual(job.freqs, ANI_FREQS if status == 'done' else None)
+
+
+class _Tensor(np.ndarray):
+    """An array with the methods of a tensor that the TorchANI writers call."""
+
+    def cpu(self):
+        return self
+
+    def detach(self):
+        return self
+
+    def numpy(self):
+        return np.asarray(self)
+
+
+def torchani_analysis(masses, hessian, mode_type='MDN'):
+    """The arithmetic of ``torchani.utils.vibrational_analysis()`` (TorchANI 2.2.4) in NumPy: all ``3n`` values."""
+    assert mode_type == 'MDN'
+    inv_sqrt_mass = np.repeat(1 / np.sqrt(np.asarray(masses)[0]), 3)
+    eigenvalues, eigenvectors = np.linalg.eigh(np.asarray(hessian)[0] * inv_sqrt_mass[:, None] * inv_sqrt_mass)
+    hartree = 27.211386024367243 * 1.6021766208e-19  # In Joule.
+    with np.errstate(invalid='ignore'):
+        freqs = np.sqrt(eigenvalues * hartree / 1.660539040e-27) / 1e-10 / 299792458.0 / 100 / (2 * np.pi)
+    modes = eigenvectors.T * inv_sqrt_mass
+    norms = 1 / np.linalg.norm(modes, axis=1)
+    return [array.view(_Tensor) for array in (freqs, (modes * norms[:, None]).reshape(len(freqs), -1, 3),
+                                              eigenvalues * hartree * 1e18 * norms ** 2, norms ** 2)]
+
+
+class LinearCO2(Calculator):
+    """
+    CO2 (in the order O, C, O) with an exactly linear minimum, and the force constants of ``harmonic_co2()``.
+
+    The potential is harmonic in the bonds. In the angle it is ``5 * (1 + cos(angle))`` eV, which is smooth at 180 degrees.
+    """
+
+    implemented_properties = ['energy', 'forces']
+
+    def calculate(self, atoms=None, properties=('energy',), system_changes=all_changes):
+        super().calculate(atoms, properties, system_changes)
+        arms = self.atoms.positions[[0, 2]] - self.atoms.positions[1]
+        lengths = np.linalg.norm(arms, axis=1, keepdims=True)
+        units, stretches, constants = arms / lengths, lengths - 1.16, np.array([[100], [90]])
+        cosine = units[0] @ units[1]
+        gradient = constants * stretches * units + 5 * (units[::-1] - cosine * units) / lengths
+        self.results = {'energy': (constants * stretches ** 2).sum() / 2 + 5 * (1 + cosine),
+                        'forces': np.array([-gradient[0], gradient.sum(axis=0), -gradient[1]])}
+
+
+class TestTorchANIFrequencies(_ProbeTestCase):
+    """
+    The two scripts that write TorchANI frequencies, with a Hessian of ASE's EMT in place of the one of TorchANI.
+
+    The scripts and the Scheduler are the real ones. ``torch`` cannot be imported here, so a tensor is an array.
+    """
+
+    HARTREE = 27.211386024367243  # In eV, from TorchANI.
+
+    def relax(self, symbols, coords, calculator=None, fmax=1e-6):
+        """A stationary geometry of a calculator (default: EMT), and its Hessian in eV/A^2 by finite differences."""
+        atoms = Atoms(symbols, coords)
+        atoms.calc = calculator or EMT()
+        BFGS(atoms, logfile=None).run(fmax=fmax, steps=500)
+        self.assertLess(np.abs(atoms.get_forces()).max(), fmax)
+        vibrations = Vibrations(atoms, name=os.path.join(self.root, 'emt'), nfree=4)
+        vibrations.run()
+        hessian = vibrations.get_vibrations().get_hessian_2d()
+        vibrations.clean()
+        return {'symbols': tuple(symbols), 'isotopes': (None,) * len(symbols),
+                'coords': tuple(map(tuple, atoms.get_positions().tolist()))}, hessian
+
+    @staticmethod
+    def flip(hessian, indices):
+        """The Hessian with the sign of some of its eigenvalues, in ascending order, changed."""
+        values, vectors = np.linalg.eigh(hessian)
+        values[indices] *= -1
+        return vectors * values @ vectors.T
+
+    @staticmethod
+    def rebuild_forces(xyz, hessian):
+        """
+        The forces on the atoms, from a Hessian that turns with the molecule.
+
+        The Hessian times a rotation about an axis is the cross product of the axis and the gradient.
+
+        Args:
+            xyz (dict): The geometry of the Hessian.
+            hessian (np.ndarray): The Hessian in eV/A^2.
+
+        Returns:
+            np.ndarray: The forces in eV/A.
+        """
+        axes = np.eye(3)[:, None]
+        turned = (np.cross(axes, np.array(xyz['coords'])).reshape(3, -1) @ hessian).reshape(3, -1, 3)
+        return -np.cross(turned, axes).sum(axis=0) / 2
+
+    def write_both(self, xyz, hessian, forces=None):
+        """
+        Let each script compute and write the frequencies of a Hessian.
+
+        Args:
+            xyz (dict): The geometry of the Hessian.
+            hessian (np.ndarray): The Hessian in eV/A^2.
+            forces (np.ndarray, optional): The forces in eV/A. The default is zero, as at a stationary point.
+
+        Returns:
+            dict[str, str]: The text of the output file of each script.
+        """
+        masses, texts = Atoms(xyz['symbols']).get_masses(), dict()
+        gradient = -(np.zeros((len(masses), 3)) if forces is None else forces)[None] / self.HARTREE
+        torch = MagicMock()
+        torch.autograd.grad = lambda *args, **kwargs: (gradient.view(_Tensor),)
+        torchani = MagicMock()
+        torchani.utils = SimpleNamespace(get_atomic_masses=lambda species: masses[None].view(_Tensor),
+                                         hessian=lambda coords, **kwargs: (hessian[None] / self.HARTREE).view(_Tensor),
+                                         vibrational_analysis=torchani_analysis)
+        with patch.dict(sys.modules, {'torch': torch, 'torchani': torchani, 'torchani.ase': torchani.ase}), \
+                patch.object(sys, 'path', [SCRIPTS_PATH] + sys.path):
+            tani_script = importlib.import_module('tani_script')
+            # Without a calculator, the fallback of ase_script to a Hessian by ASE raises.
+            atoms = Atoms(xyz['symbols'], xyz['coords'])
+            results = {'tani_script': tani_script.run_vibrational_analysis(xyz=xyz, device='cpu', model=MagicMock()),
+                       'ase_script': dict(ase_script.run_vibrational_analysis(atoms, {'calculator': 'torchani'}), xyz=xyz)}
+        for name, content in results.items():
+            if 'error' not in content:
+                np.testing.assert_allclose(np.array(content['hessian']), hessian[None] / self.HARTREE)
+            path = os.path.join(self.root, f'{name}.yml')
+            save_yaml_file(path, content)
+            with open(path) as f:
+                texts[name] = f.read()
+        return texts
+
+    def run_freq(self, smiles, xyz, output, **species_args):
+        """Run a frequency job that writes the output, in a new project."""
+        self.new_project()
+        self.run_arc('torchani', ('freq',), species=(smiles, xyz), outputs={'freq': output}, exit_code=0, **species_args)
+
+    def test_only_vibrations_reach_the_species(self):
+        """
+        The file has ``3n - 6`` frequencies for a nonlinear molecule and ``3n - 5`` for a linear one.
+
+        EMT bends CO2, so linear CO2 is a saddle point of it. The signs of the two bending eigenvalues are changed.
+        """
+        for smiles, symbols, coords, count, bends in (
+                ('O', 'OHH', WATER['coords'], 3, []),
+                ('O=C=O', 'OCO', ((0, 0, -1.16), (0, 0, 0), (0, 0, 1.16)), 4, [0, 1])):
+            xyz, hessian = self.relax(symbols, coords)
+            hessian = self.flip(hessian, bends)
+            masses = Atoms(symbols).get_masses()
+            expected = np.asarray(torchani_analysis(masses[None], hessian[None] / self.HARTREE)[0])[-count:]
+            for script, output in self.write_both(xyz, hessian).items():
+                with self.subTest(symbols=symbols, script=script):
+                    self.run_freq(smiles, xyz, output)
+                    self.assertEqual(len(self.species.freqs), count)
+                    self.assert_goes_on()
+                    np.testing.assert_allclose(self.species.freqs, expected, rtol=1e-7)
+
+    @staticmethod
+    def harmonic_co2(angle):
+        """
+        CO2 bent to an angle, as the minimum of a potential that is harmonic in the two bonds and the angle.
+
+        The Hessian at the minimum is ``B^T F B``, with ``B`` the derivatives of the two bond lengths and the angle by
+        the positions. The frequencies come from the eigenvalues of ``G F`` (Wilson), which needs no external modes.
+
+        Args:
+            angle (float): The angle in degrees.
+
+        Returns:
+            tuple[dict, np.ndarray, np.ndarray]: The geometry, the Hessian in eV/A^2, and the frequencies in cm^-1.
+        """
+        length, tilt = 1.16, np.radians(180 - angle) / 2
+        sin, cos = np.sin(tilt), np.cos(tilt)
+        bonds, turns = np.array([[-cos, sin, 0], [cos, sin, 0]]), np.array([[-sin, -cos, 0], [sin, -cos, 0]]) / length
+        b_matrix = np.array([[bonds[0], -bonds[0], np.zeros(3)], [np.zeros(3), -bonds[1], bonds[1]],
+                             [turns[0], -turns.sum(axis=0), turns[1]]]).reshape(3, 9)
+        force_constants = np.array([100, 90, 5])  # eV/A^2 for the bonds, eV/rad^2 for the angle.
+        g_matrix = b_matrix / np.repeat(Atoms('OCO').get_masses(), 3) @ b_matrix.T
+        freqs = 521.4709 * np.sqrt(np.sort(np.linalg.eigvals(g_matrix * force_constants).real))
+        coords = (tuple((length * bonds[0]).tolist()), (0.0, 0.0, 0.0), tuple((length * bonds[1]).tolist()))
+        return {'symbols': ('O', 'C', 'O'), 'isotopes': (16, 12, 16), 'coords': coords}, \
+            b_matrix.T * force_constants @ b_matrix, freqs
+
+    def assert_vibrations(self, xyz, hessian, expected):
+        """Both scripts write the expected frequencies of a CO2 geometry, and the species gets them."""
+        for script, output in self.write_both(xyz, hessian).items():
+            with self.subTest(script=script):
+                path = os.path.join(self.root, 'co2.yml')
+                with open(path, 'w') as f:
+                    f.write(output)
+                freqs = read_yaml_file(path)['freqs']
+                self.assertEqual(len(freqs), len(expected), freqs)
+                np.testing.assert_allclose(freqs, expected, atol=0.01)
+                self.run_freq('O=C=O', xyz, output)
+                self.assertEqual(self.species.freqs, freqs)
+                self.assert_goes_on()
+
+    def test_a_bent_molecule_has_three_vibrations(self):
+        """A triatomic with a minimum at 170 degrees has 3 vibrations, in the file and in the species."""
+        self.assert_vibrations(*self.harmonic_co2(170))
+
+    def test_a_linear_molecule_that_was_relaxed_from_a_bend_keeps_both_bends(self):
+        """An optimization ends near the line, not on it: there are 4 vibrations, and the bend is there twice."""
+        start = self.harmonic_co2(178)[0]
+        xyz, hessian = self.relax(start['symbols'], start['coords'], calculator=LinearCO2(), fmax=0.001)
+        angle = Atoms(xyz['symbols'], xyz['coords']).get_angle(0, 1, 2)
+        self.assertLess(angle, 180)
+        self.assertGreater(angle, 179.9)
+        bend, *stretches = self.harmonic_co2(180)[2]
+        self.assert_vibrations(xyz, hessian, [bend, bend, *stretches])
+
+    def test_the_fallback_checks_the_forces(self):
+        """If TorchANI raises, a Hessian by ASE is analyzed only at a stationary point, whatever is constrained."""
+        def analyze(xyz, calculator='torchani', atoms_calculator=None, constraint=None):
+            atoms = Atoms(xyz['symbols'], xyz['coords'], calculator=atoms_calculator, constraint=constraint)
+            with patch.dict(sys.modules, {'torch': None}), contextlib.chdir(self.root):
+                return ase_script.run_vibrational_analysis(atoms, {'calculator': calculator})
+
+        water = Atoms(WATER['symbols'], WATER['coords'])
+        frozen = FixInternals(bonds=[[water.get_distance(0, i), [0, i]] for i in (1, 2)],
+                              angles_deg=[[water.get_angle(1, 0, 2), [1, 0, 2]]])
+        for constraint in (None, frozen):
+            with self.subTest(constrained=constraint is not None):
+                results = analyze(WATER, atoms_calculator=EMT(), constraint=constraint)
+                self.assertEqual(list(results), ['error'])
+                for part in ('not a stationary point', '0.05 eV/A', 'Optimize it at this level first'):
+                    self.assertIn(part, results['error'])
+        with self.subTest('no forces'):
+            results = analyze(WATER)
+            self.assertEqual(list(results), ['error'])
+            self.assertIn('forces are not available', results['error'])
+        with self.subTest('a stationary point'):
+            xyz, hessian = self.relax('OHH', WATER['coords'])
+            results = analyze(xyz, atoms_calculator=EMT())
+            expected = np.asarray(torchani_analysis(Atoms('OHH').get_masses()[None], hessian[None] / self.HARTREE)[0])[-3:]
+            np.testing.assert_allclose(results['freqs'], expected, atol=0.01)
+        with self.subTest('another calculator'):
+            self.assertEqual(len(analyze(WATER, calculator='emt', atoms_calculator=EMT())['freqs']), 3)
+
+    def test_an_imaginary_mode_is_kept(self):
+        """
+        The imaginary mode of a saddle point has a negative frequency: right for a TS, wrong for a stable species.
+
+        The saddle point is water, with the sign of the smallest of its three vibrational eigenvalues changed.
+        """
+        xyz, hessian = self.relax('OHH', WATER['coords'])
+        hessian = self.flip(hessian, [-3])
+        for script, output in self.write_both(xyz, hessian).items():
+            with self.subTest(script=script):
+                self.run_freq('', xyz, output, is_ts=True, multiplicity=1, charge=0)
+                self.assertIs(self.output['job_types']['freq'], True)
+                self.assertTrue(np.isfinite(self.species.freqs).all())
+                self.assertEqual(len([freq for freq in self.species.freqs if freq < 0]), 1)
+                job = next(iter(self.scheduler.job_dict['spc']['freq'].values()))
+                data = read_yaml_file(job.local_path_to_output_file)
+                self.assertEqual([len(data[key]) for key in ('freqs', 'modes', 'force_constants', 'reduced_masses')], [3] * 4)
+                self.assertLess(data['force_constants'][0], 0)
+                self.run_freq('O', xyz, output, trsh_ess_jobs=False)
+                self.assertIs(self.output['job_types']['freq'], False)
+                self.assertIn('1 imaginary freq for stable species', self.output['warnings'])
+
+    def test_the_rebuilt_forces(self):
+        """The forces that ``rebuild_forces()`` gives are the ones of the calculator at a geometry that is not stationary."""
+        atoms = Atoms('OHH', WATER['coords'])
+        atoms.calc = EMT()
+        vibrations = Vibrations(atoms, name=os.path.join(self.root, 'emt'), nfree=4)
+        vibrations.run()
+        self.assertGreater(np.abs(atoms.get_forces()).max(), 1)
+        np.testing.assert_allclose(self.rebuild_forces(WATER, vibrations.get_vibrations().get_hessian_2d()),
+                                   atoms.get_forces(), atol=1e-3)
+
+    def test_a_geometry_that_is_not_stationary_has_a_named_error(self):
+        """
+        The frequency job fails, for a TS too, and its error says what is wrong with the geometry and what to do.
+
+        The Hessian is one that TorchANI gave for an ethanol geometry that is not relaxed.
+        """
+        data = read_yaml_file(os.path.join(ARC_TESTING_PATH, 'freq', 'output.yml'))
+        hessian = np.array(data['hessian'][0]) * self.HARTREE
+        forces = self.rebuild_forces(data['xyz'], hessian)
+        for script, output in self.write_both(data['xyz'], hessian, forces).items():
+            for smiles, species_args in (('CCO', dict()), ('', dict(is_ts=True, multiplicity=1, charge=0))):
+                with self.subTest(script=script, **species_args):
+                    self.run_freq(smiles, data['xyz'], output, **species_args)
+                    self.assertIs(self.output['job_types']['freq'], False)
+                    self.assertIsNone(self.species.freqs)
+                    job = next(iter(self.scheduler.job_dict['spc']['freq'].values()))
+                    self.assertEqual(job.job_status[1]['status'], 'errored')
+                    for part in ('not a stationary point', '0.621 eV/A', '0.05 eV/A', 'Optimize it at this level first'):
+                        self.assertIn(part, job.job_status[1]['error'])
+                        self.assertTrue(any(part in line for line in self.complaints), self.complaints)
+
+    def test_the_limit_of_the_force(self):
+        """A geometry just under the limit passes, one just over it does not, and neither does a force that is not finite."""
+        xyz, hessian = self.relax('OHH', WATER['coords'])
+        for force, passes in ((0.049, True), (0.051, False), (float('nan'), False)):
+            forces = np.zeros((3, 3))
+            forces[1] = [0, 0.6 * force, 0.8 * force]
+            for script, output in self.write_both(xyz, hessian, forces).items():
+                with self.subTest(force=force, script=script):
+                    self.assertIs('not a stationary point' in output, not passes)
+                    self.assertIs('freqs:' in output, passes)
 
 
 class TestOpenBabel(_ProbeTestCase):
@@ -1344,7 +1677,7 @@ class TestSuccessfulExitWithInvalidResults(_ProbeTestCase):
 
     def test_incomplete_frequency_lists(self):
         self.run_arc('torchani', ('freq',), species=('O', WATER),
-                     outputs={'freq': ani_freq(ANI_FREQS[:7])}, exit_code=0)
+                     outputs={'freq': ani_freq(ANI_FREQS[:2])}, exit_code=0)
         self.assert_bad()
         self.new_project()
         self.run_arc('xtb', ('freq',), outputs={
@@ -1449,15 +1782,15 @@ class TestAdditionalFixtureControls(_ProbeTestCase):
     def test_torchani_linear_frequency_shape(self):
         xyz = str_to_xyz('H 0 0 0\nH 0 0 .74')
         path = os.path.join(self.root, 'linear.yml')
-        save_yaml_file(path, {'schema_version': 2, 'xyz': xyz, 'freqs': [0., 0., 0., 0., 0., 4000.],
+        save_yaml_file(path, {'schema_version': 3, 'xyz': xyz, 'freqs': [4000.],
                              'hessian': [[0.] * 6 for _ in range(6)],
-                             'modes': [[[0.] * 3 for _ in range(2)] for _ in range(6)],
-                             'force_constants': [0.] * 6, 'reduced_masses': [1.] * 6})
+                             'modes': [[[0.] * 3 for _ in range(2)]],
+                             'force_constants': [0.], 'reduced_masses': [1.]})
         with open(path) as f:
             output = f.read()
         self.run_arc('torchani', ('freq',), species=('[H][H]', xyz), outputs={'freq': output}, exit_code=0)
         self.assert_goes_on()
-        self.assertEqual(len(self.species.freqs), 6)
+        self.assertEqual(self.species.freqs, [4000.])
 
 
 class TestRemainingCallerRows(_ProbeTestCase):

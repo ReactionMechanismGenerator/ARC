@@ -28,7 +28,9 @@ amu = 1.660538921e-27
 pi = math.pi
 h = 6.62606896e-34
 E_h = 4.35974434e-18  # Hartree in Joules
-SCHEMA_VERSION = 2
+HARTREE_TO_EV = E_h / e
+SCHEMA_VERSION = 3
+STATIONARY_MAX_FORCE = 0.05  # eV/A, the default fmax of the ASE optimizers
 N_A = 6.02214179e23
 
 
@@ -465,27 +467,43 @@ def is_linear(atoms: Atoms) -> bool:
     return True
 
 
-def numpy_vibrational_analysis(masses: np.ndarray, hessian: np.ndarray, is_linear: bool = False):
+def numpy_vibrational_analysis(masses: np.ndarray, hessian: np.ndarray, positions: np.ndarray, is_linear: bool = False,
+                               forces: np.ndarray = None):
     """
     Computing vibrational wavenumbers, modes, reduced masses, and force constants from Hessian.
     NumPy implementation following physical constants and ASE units.
     Logic follows TorchANI and ASE VibrationsData standards.
-    
+    Translations and rotations are projected out by the geometry, whatever their frequencies are.
+
     Args:
         masses: (n_atoms,) array of atomic masses in AMU.
         hessian: (3*n_atoms, 3*n_atoms) array in eV/A^2.
-        
+        positions: (n_atoms, 3) array of the geometry of the Hessian in Angstrom.
+        is_linear: Whether the molecule is linear, so that it has one rotation less.
+        forces: (n_atoms, 3) array in eV/A. If given, only an error is returned unless the geometry is a stationary point.
+
     Returns:
         dict: Containing freqs, modes, force_constants, reduced_masses.
     """
+    max_force = 0.0 if forces is None else np.linalg.norm(forces, axis=1).max()
+    if not max_force <= STATIONARY_MAX_FORCE:
+        return {'error': f'The geometry is not a stationary point at this level: the largest force on an atom is '
+                         f'{max_force:.3f} eV/A, and the limit is {STATIONARY_MAX_FORCE} eV/A. '
+                         f'Optimize it at this level first.'}
     # 1. Mass-weighted Hessian
     # inv_sqrt_mass: (3*n_atoms,)
     inv_sqrt_mass = (1.0 / np.sqrt(masses)).repeat(3)
     # H_mw = M^-1/2 * H * M^-1/2
     mass_scaled_hessian = hessian * inv_sqrt_mass[:, np.newaxis] * inv_sqrt_mass[np.newaxis, :]
     
-    # 2. Diagonalize
-    eigenvalues, eigenvectors = np.linalg.eigh(mass_scaled_hessian)
+    # 2. Diagonalize in the space that is orthogonal to the mass-weighted translations and rotations
+    axes = np.eye(3)[:, np.newaxis]
+    rotations = np.cross(axes, positions - np.average(positions, axis=0, weights=masses))
+    external = np.concatenate([np.repeat(axes, len(masses), axis=1), rotations]).reshape(6, -1) / inv_sqrt_mass
+    num_external = 3 if len(masses) == 1 else 5 if is_linear or len(masses) == 2 else 6
+    internal = np.linalg.svd(external)[2][num_external:]
+    eigenvalues, eigenvectors = np.linalg.eigh(internal @ mass_scaled_hessian @ internal.T)
+    eigenvectors = internal.T @ eigenvectors
     
     # 3. Frequencies (cm^-1)
     # Factor to convert sqrt(eV / (A^2 * AMU)) to cm^-1
@@ -526,45 +544,43 @@ def numpy_vibrational_analysis(masses: np.ndarray, hessian: np.ndarray, is_linea
     norm_factors = 1.0 / np.sqrt(norm_sq)
     md_normalized = md_unnormalized * norm_factors[:, np.newaxis]
     
-    # Filter out translations and rotations (first 6 modes for non-linear, 5 for linear)
-    # Most ESS only report 3N-6 / 3N-5 modes.
-    # We'll filter modes with very small magnitude if they are in the first 6.
-    # Sorting by magnitude ensures we catch the smallest ones.
-    indices = np.argsort(np.abs(freqs))
-    
-    # Threshold for considering a mode as a translation/rotation (cm^-1)
-    rot_trans_threshold = 50.0
-    
-    if len(masses) == 1:
-        num_to_filter = 3
-    elif len(masses) == 2:
-        num_to_filter = 5
-    else:
-        num_to_filter = 5 if is_linear else 6
-    filtered_indices = []
-    for i in range(len(freqs)):
-        if i < num_to_filter and abs(freqs[indices[i]]) < rot_trans_threshold:
-            continue
-        filtered_indices.append(indices[i])
-    
-    # Sort back the remaining indices by their original order (which is by eigenvalue)
-    # but we'll return them sorted by frequency value (imaginary first, then increasing real)
-    final_indices = sorted(filtered_indices, key=lambda i: freqs[i])
-
     return {
         'schema_version': SCHEMA_VERSION,
-        'freqs': [freqs[i] for i in final_indices],
-        'modes': md_normalized[final_indices].reshape(len(final_indices), -1, 3).tolist(),
-        'force_constants': [fconstants[i].tolist() for i in final_indices],
-        'reduced_masses': [rmasses[i].tolist() for i in final_indices],
+        'freqs': freqs,
+        'modes': md_normalized.reshape(len(freqs), len(masses), 3).tolist(),
+        'force_constants': fconstants.tolist(),
+        'reduced_masses': rmasses.tolist(),
         'hessian': hessian.tolist()
     }
+
+
+def analyze_torchani_hessian(atoms: Atoms, masses, hessian, forces) -> dict:
+    """
+    Run ``numpy_vibrational_analysis()`` on the output of TorchANI.
+
+    Args:
+        atoms (Atoms): The geometry of the Hessian.
+        masses: (1, n_atoms) tensor of atomic masses in AMU.
+        hessian: (1, 3*n_atoms, 3*n_atoms) tensor in Hartree/A^2.
+        forces: (1, n_atoms, 3) tensor of the forces on the atoms in Hartree/A.
+
+    Returns:
+        dict: The results for the output file, or only an error. The Hessian is the one that was given.
+    """
+    masses, hessian = masses.cpu().numpy(), hessian.cpu().numpy()
+    results = numpy_vibrational_analysis(masses[0], hessian[0] * HARTREE_TO_EV, atoms.get_positions(), is_linear(atoms),
+                                         forces.detach().cpu().numpy()[0] * HARTREE_TO_EV)
+    if 'error' in results:
+        return results
+    results['hessian'] = hessian.tolist()
+    return results
 
 
 def run_vibrational_analysis(atoms: Atoms, settings: dict):
     """
     Perform vibrational analysis and return frequencies, modes, and other properties.
     """
+    forces = None
     if settings.get('calculator', '').lower() == 'torchani':
         try:
             import torch
@@ -582,19 +598,15 @@ def run_vibrational_analysis(atoms: Atoms, settings: dict):
             coordinates = torch.from_numpy(atoms.get_positions()).unsqueeze(0).requires_grad_(True)
             masses = torchani.utils.get_atomic_masses(species)
             energies = model.double()((species, coordinates)).energies
-            hessian = torchani.utils.hessian(coordinates, energies=energies)
-            freqs, modes, force_constants, reduced_masses = torchani.utils.vibrational_analysis(masses, hessian, mode_type='MDN')
-            
-            return {
-                'schema_version': SCHEMA_VERSION,
-                'freqs': (freqs.cpu().numpy().tolist() if hasattr(freqs, 'cpu') else freqs.numpy().tolist()),
-                'hessian': hessian.cpu().numpy().tolist() if hasattr(hessian, 'cpu') else hessian.tolist(),
-                'modes': modes.cpu().numpy().tolist() if hasattr(modes, 'cpu') else modes.tolist(),
-                'force_constants': force_constants.cpu().numpy().tolist() if hasattr(force_constants, 'cpu') else force_constants.tolist(),
-                'reduced_masses': reduced_masses.cpu().numpy().tolist() if hasattr(reduced_masses, 'cpu') else reduced_masses.tolist()
-            }
+            forces = -torch.autograd.grad(energies.sum(), coordinates, create_graph=True)[0]
+            hessian = torchani.utils.hessian(coordinates, forces=forces)
+            return analyze_torchani_hessian(atoms, masses, hessian, forces)
         except Exception as exc:
             print(f'TorchANI vibrational analysis failed, falling back to ASE: {exc}')
+            try:
+                forces = atoms.get_forces(apply_constraint=False)
+            except Exception as force_exc:
+                return {'error': f'The forces are not available, so the geometry cannot be checked: {force_exc}'}
 
     vib = Vibrations(atoms, name='vib_tmp', nfree=4)
     vib.run()
@@ -609,7 +621,7 @@ def run_vibrational_analysis(atoms: Atoms, settings: dict):
     masses = atoms.get_masses()
     vib.clean()
     is_lin = is_linear(atoms)
-    return numpy_vibrational_analysis(masses, hessian, is_linear=is_lin)
+    return numpy_vibrational_analysis(masses, hessian, atoms.get_positions(), is_linear=is_lin, forces=forces)
 
 
 def main():

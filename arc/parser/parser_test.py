@@ -5,6 +5,7 @@
 This module contains unit tests for the parser functions
 """
 
+import logging
 import math
 import numpy as np
 import os
@@ -16,7 +17,7 @@ import unittest
 import arc.parser.parser as parser
 from ase.data import atomic_masses, atomic_numbers
 
-from arc.common import ARC_TESTING_PATH, almost_equal_coords, get_element_mass, read_yaml_file
+from arc.common import ARC_TESTING_PATH, almost_equal_coords, get_element_mass, read_yaml_file, save_yaml_file
 from arc.constants import E_h_kJmol
 from arc.parser.adapters.gaussian import GaussianParser, parse_ic_info, parse_ic_values
 from arc.parser.adapters.orca import OrcaParser, SPIN_SYMMETRY_BREAKING_S_SQUARED
@@ -383,6 +384,30 @@ class TestParser(unittest.TestCase):
         stamped_parser.parse_normal_mode_displacement()
         self.assertEqual(stamped_parser.get_schema_version(), float(CARTESIAN_NORMAL_MODE_SCHEMA_VERSION))
         self.assertEqual(stamped_parser.normal_mode_convention, CARTESIAN_CONVENTION)
+
+    def test_parse_frequencies_warns_of_a_file_with_translations_and_rotations(self):
+        """Test the one warning for a file of an old schema version with 3n frequencies, which are returned as they are."""
+        scratch_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, scratch_dir, ignore_errors=True)
+        path = os.path.join(scratch_dir, 'output.yml')
+        xyz = str_to_xyz('O 0.0 0.0 0.0\nH 0.76 0.59 0.0\nH -0.76 0.59 0.0')
+        old, new = [float('nan'), 0.1, 0.2, 1.1, 2.3, 3.4, 1650.0, 3800.0, 3900.0], [1650.0, 3800.0, 3900.0]
+        modes = [[[0.1, 0.1, 0.1]] * 3] * 9
+        for extra, freqs, count in (({'schema_version': 2, 'xyz': xyz}, old, 1), ({'xyz': xyz}, old, 1),
+                                    ({'modes': modes}, old, 1),  # Files from before schema version 2 have no geometry.
+                                    ({'schema_version': 2, 'xyz': xyz}, new, 0), ({'modes': modes[:3]}, new, 0),
+                                    ({'schema_version': 3, 'xyz': xyz}, new, 0), ({'schema_version': 3, 'xyz': xyz}, old, 0),
+                                    ({}, old, 0)):
+            with self.subTest(keys=list(extra), version=extra.get('schema_version'), count=len(freqs)):
+                save_yaml_file(path=path, content={**extra, 'freqs': freqs})
+                with self.assertLogs('arc', level='DEBUG') as captured:
+                    logging.getLogger('arc').debug('assertLogs() needs a record')
+                    np.testing.assert_array_equal(parser.parse_frequencies(log_file_path=path), freqs)
+                warnings = [record.getMessage() for record in captured.records if record.levelno >= logging.WARNING]
+                self.assertEqual(len(warnings), count, warnings)
+                for warning in warnings:
+                    self.assertIn('translations and rotations', warning)
+                    self.assertIn('run the frequency job again', warning)
 
     def test_parse_normal_mode_displacement_warns_when_the_modes_look_mass_weighted(self):
         """Test that mass weighted modes, which rescaling cannot correct, are reported rather than accepted."""

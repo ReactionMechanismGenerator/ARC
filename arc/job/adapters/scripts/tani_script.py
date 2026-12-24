@@ -6,9 +6,8 @@ A standalone script to run TorhANI,
 should be run under the tani environment.
 """
 
-# tani_env's Python may predate PEP 604 (``X | Y`` unions); this
-# future-import defers annotation evaluation so the script imports on
-# any Python ≥3.7 regardless of the env's interpreter version.
+# This future-import defers the evaluation of the annotations of this script only.
+# ``ase_script.py``, imported below, needs Python ≥3.10, and ``devtools/tani_environment.yml`` pins 3.10.
 from __future__ import annotations
 
 import argparse
@@ -23,7 +22,8 @@ import torch
 import torchani
 from torchani.ase import Calculator
 
-SCHEMA_VERSION = 2
+from ase_script import analyze_torchani_hessian
+
 OUTPUT_WRITTEN = False
 
 elements = {'H': 1, 'He': 2, 'Li': 3, 'Be': 4, 'B': 5, 'C': 6, 'N': 7, 'O': 8,
@@ -157,7 +157,8 @@ def run_vibrational_analysis(xyz: dict = None,
     The normal modes are mass deweighted normalized, so each is a Cartesian displacement of unit
     Euclidean norm, ``sum(|d|^2) = 1``, and satisfies ``sum(m_a * |d_a|^2) = mu``, the reduced mass
     reported beside it. That is Gaussian's convention and the one ARC's YAML parser expects of a
-    file stamped with schema version ``SCHEMA_VERSION``. The modes are shaped (modes, atoms, 3).
+    file stamped with the ``SCHEMA_VERSION`` of ``ase_script.py``. The modes are shaped (modes, atoms, 3).
+    Translations and rotations are left out, and an imaginary frequency is a negative number.
 
     The geometry the modes were computed at is written beside them, so that a reader of the file
     alone can tell a Cartesian mode from a mass weighted one.
@@ -170,19 +171,9 @@ def run_vibrational_analysis(xyz: dict = None,
     coordinates = torch.from_numpy(atoms.get_positions()).unsqueeze(0).requires_grad_(True)
     masses = torchani.utils.get_atomic_masses(species)
     energies = model.double()((species, coordinates)).energies
-    hessian = torchani.utils.hessian(coordinates, energies=energies)
-    freqs, modes, force_constants, reduced_masses = torchani.utils.vibrational_analysis(masses, hessian, mode_type='MDN')
-    freqs = freqs.cpu().numpy() if hasattr(freqs, 'cpu') else freqs.numpy()
-    results = {
-        'schema_version': SCHEMA_VERSION,
-        'xyz': xyz,
-        'hessian': hessian.cpu().numpy().tolist() if hasattr(hessian, 'cpu') else hessian.tolist(),
-        'freqs': freqs.tolist(),
-        'modes': modes.cpu().numpy().tolist() if hasattr(modes, 'cpu') else modes.tolist(),
-        'force_constants': force_constants.cpu().numpy().tolist() if hasattr(force_constants, 'cpu') else force_constants.tolist(),
-        'reduced_masses': reduced_masses.cpu().numpy().tolist() if hasattr(reduced_masses, 'cpu') else reduced_masses.tolist(),
-    }
-    return results
+    forces = -torch.autograd.grad(energies.sum(), coordinates, create_graph=True)[0]
+    hessian = torchani.utils.hessian(coordinates, forces=forces)
+    return dict(analyze_torchani_hessian(atoms, masses, hessian, forces), xyz=xyz)
 
 
 def hartree_to_si(e: float,

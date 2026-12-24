@@ -15,12 +15,17 @@ import numpy as np
 
 from ase import Atoms
 from ase.calculators.emt import EMT
+from ase.optimize import BFGS
+from ase.vibrations import Vibrations
 
-from arc.common import read_yaml_file, save_yaml_file
+from arc.common import ARC_TESTING_PATH, read_yaml_file, save_yaml_file
+from arc.constants import bohr_to_angstrom
 from arc.job.adapters.ase_adapter import ASEAdapter, servers, submit_filenames
+from arc.parser.adapters.gaussian import GaussianParser
 from arc.parser.parser import parse_1d_scan_coords, parse_1d_scan_energies
 from arc.species.species import ARCSpecies
-from arc.job.adapters.scripts.ase_script import (apply_constraints,
+from arc.job.adapters.scripts.ase_script import (HARTREE_TO_EV,
+                                                 apply_constraints,
                                                  is_linear,
                                                  merge_scan_branches,
                                                  numpy_vibrational_analysis,
@@ -359,6 +364,7 @@ class TestASEAdapter(unittest.TestCase):
     def test_numpy_vibrational_analysis(self):
         """Test fallback numpy vibrational analysis directly"""
         masses = np.array([16.0, 1.0, 1.0])
+        positions = np.array([[0.0, 0.0, 0.0], [0.76, 0.59, 0.0], [-0.76, 0.59, 0.0]])
         n_atoms = len(masses)
         # Create a hessian with some very small eigenvalues (for translations/rotations)
         # and some large ones.
@@ -366,7 +372,7 @@ class TestASEAdapter(unittest.TestCase):
         for i in range(6, 9):
             hessian[i, i] = 10.0
         
-        results = numpy_vibrational_analysis(masses, hessian)
+        results = numpy_vibrational_analysis(masses, hessian, positions)
         self.assertIn('freqs', results)
         self.assertIn('modes', results)
         self.assertIn('force_constants', results)
@@ -411,10 +417,113 @@ class TestASEAdapter(unittest.TestCase):
         freqs = np.array([0., 0., 0., 0., 0., 666.85873322, 668.56887375, 1362.1172728, 2423.3776014])
 
         conv_factor = 27.211386245988 / (0.529177210903 ** 2)
-        results = numpy_vibrational_analysis(masses, hessian * conv_factor, is_linear=True)
+        # The molecule lies along the direction in which the Hessian stretches it.
+        axis = np.linalg.eigh(hessian)[1][:3, -1]
+        positions = np.array([0.0, 1.16, -1.16])[:, np.newaxis] * axis / np.linalg.norm(axis)
+        results = numpy_vibrational_analysis(masses, hessian * conv_factor, positions, is_linear=True)
         self.assertEqual(len(results['freqs']), 4)
         for i, val in enumerate(freqs[5:]):
             self.assertAlmostEqual(results['freqs'][i], val, delta=1e-3)
+
+    def test_numpy_vibrational_analysis_agrees_with_ase(self):
+        """Test the units of the frequencies against ASE's own analysis of the same Hessian"""
+        water = Atoms('OHH', [(0.0, 0.0, 0.0), (0.76, 0.59, 0.0), (-0.76, 0.59, 0.0)])
+        water.calc = EMT()
+        BFGS(water, logfile=None).run(fmax=1e-6, steps=500)
+        vibrations = Vibrations(water, name=os.path.join(self.project_directory, 'emt_water'), nfree=4)
+        vibrations.run()
+        results = numpy_vibrational_analysis(water.get_masses(), vibrations.get_vibrations().get_hessian_2d(),
+                                             water.get_positions())
+        expected = vibrations.get_frequencies()[6:]
+        self.assertEqual(len(results['freqs']), 3)
+        self.assertTrue(np.isreal(expected).all())
+        difference = np.abs(np.array(results['freqs']) - expected.real).max()
+        self.assertLess(difference, 1e-3, msg=f'The largest difference is {difference} cm^-1')
+
+    @staticmethod
+    def add_external_modes(masses, positions, hessian, external):
+        """
+        Give the translations and rotations of a molecule frequencies that are not zero.
+
+        Args:
+            masses (np.ndarray): The atomic masses in AMU.
+            positions (np.ndarray): The geometry in Angstrom.
+            hessian (np.ndarray): The Hessian in eV/A^2.
+            external (list): The six frequencies in cm^-1.
+
+        Returns:
+            np.ndarray: The Hessian in eV/A^2, whose translations and rotations have only these frequencies.
+        """
+        weights = np.sqrt(np.repeat(masses, 3))
+        centered = positions - masses @ positions / masses.sum()
+        vectors = [np.tile(axis, len(masses)) for axis in np.eye(3)] + [np.cross(axis, centered).ravel() for axis in np.eye(3)]
+        basis = np.linalg.qr(np.array(vectors).T * weights[:, None])[0]
+        projector = np.eye(len(weights)) - basis @ basis.T
+        # One eV/(A^2*AMU) is 521.47 cm^-1 squared.
+        eigenvalues = np.sign(external) * (np.array(external) / 521.4709) ** 2
+        weighted = projector @ (hessian / np.outer(weights, weights)) @ projector + basis * eigenvalues @ basis.T
+        return weighted * np.outer(weights, weights)
+
+    def test_a_soft_mode_of_a_minimum_is_kept(self):
+        """
+        Test that a real vibration under 50 cm^-1 is kept, whatever the size of the residual rotations.
+
+        The molecule is a converged minimum of seven atoms, for which Gaussian printed the vibrations 44.3, 397.2, ...
+        """
+        log = GaussianParser(os.path.join(ARC_TESTING_PATH, 'restart', '1_restart_thermo', 'calcs', 'freq_a19046.out'))
+        xyz, _ = log.parse_cartesian_hessian_geometry()
+        masses, positions = Atoms(xyz['symbols']).get_masses(), np.array(xyz['coords'])
+        hessian = np.zeros((3 * len(masses), 3 * len(masses)))
+        hessian[np.tril_indices(len(hessian))] = log.parse_cartesian_hessian_lower_triangle()
+        hessian = (hessian + np.tril(hessian, -1).T) * HARTREE_TO_EV / bohr_to_angstrom ** 2
+        expected = log.parse_frequencies()
+        self.assertAlmostEqual(expected[0], 44.3, delta=0.1)
+        for external in (None, [0, 0, 0, 1, 2, 49], [0, 0, 0, 10, 20, 80], [-60, 0, 0, 0, 48, 49]):
+            with self.subTest(external=external):
+                used = hessian if external is None else self.add_external_modes(masses, positions, hessian, external)
+                results = numpy_vibrational_analysis(masses, used, positions)
+                self.assertEqual(len(results['freqs']), 3 * len(masses) - 6)
+                np.testing.assert_allclose(results['freqs'], expected, atol=0.6)
+                self.assertAlmostEqual(results['freqs'][0], 44.3, delta=0.1)
+
+    def test_an_imaginary_vibration_is_not_exchanged_for_a_rotation(self):
+        """Test that a small imaginary vibration is kept where a rotation has a larger frequency"""
+        masses = np.array([15.999, 1.008, 1.008])
+        positions = np.array([[0.0, 0.0, 0.0], [0.76, 0.59, 0.0], [-0.76, 0.59, 0.0]])
+        weights = np.sqrt(np.repeat(masses, 3))
+        # The vibrations are the space that the external modes leave: unit eigenvalues there, zeros elsewhere.
+        ones = self.add_external_modes(masses, positions, np.diag(weights ** 2), [0] * 6) / np.outer(weights, weights)
+        vectors = np.linalg.eigh(ones)[1][:, -3:]
+        eigenvalues = np.array([-1, 1, 1]) * (np.array([45, 100, 200]) / 521.4709) ** 2
+        hessian = vectors * eigenvalues @ vectors.T * np.outer(weights, weights)
+        hessian = self.add_external_modes(masses, positions, hessian, [0, 0, 0, 1, 2, 49])
+        results = numpy_vibrational_analysis(masses, hessian, positions)
+        np.testing.assert_allclose(results['freqs'], [-45, 100, 200], atol=0.01)
+        self.assertLess(results['force_constants'][0], 0)
+
+    def test_the_modes_of_a_torchani_hessian(self):
+        """
+        Test that a TorchANI Hessian of an ethanol geometry that is not a minimum has ``3n - 6`` modes.
+
+        TorchANI's own analysis of it has 22 frequencies over 50 cm^-1 in size: 21 vibrations and one rotation.
+        """
+        data = read_yaml_file(os.path.join(ARC_TESTING_PATH, 'freq', 'output.yml'))
+        atoms = Atoms(data['xyz']['symbols'], data['xyz']['coords'])
+        masses, hessian = atoms.get_masses(), np.array(data['hessian'][0]) * HARTREE_TO_EV
+        results = numpy_vibrational_analysis(masses, hessian, atoms.get_positions())
+        self.assertEqual([len(results[key]) for key in ('freqs', 'modes', 'force_constants', 'reduced_masses')], [21] * 4)
+        self.assertAlmostEqual(results['freqs'][0], -174.06, delta=0.01)
+        # The rotations hardly change the stretches, so these test the units. They change the shapes of two stretches
+        # that are 8 cm^-1 apart by a relative 2e-4 in the force constant and the reduced mass.
+        np.testing.assert_allclose(results['freqs'][-6:], data['freqs'][-6:], atol=1e-3)
+        np.testing.assert_allclose(results['force_constants'][-6:], data['force_constants'][-6:], rtol=1e-3)
+        np.testing.assert_allclose(results['reduced_masses'][-6:], data['reduced_masses'][-6:], rtol=1e-3)
+
+    def test_numpy_vibrational_analysis_of_an_atom(self):
+        """Test that a single atom has no vibrations"""
+        results = numpy_vibrational_analysis(np.array([1.008]), np.zeros((3, 3)), np.zeros((1, 3)))
+        for key in ('freqs', 'modes', 'force_constants', 'reduced_masses'):
+            self.assertEqual(results[key], [])
 
     def test_write_input_file_scan(self):
         """Test that a scan job writes torsions and scan resolution into the input file"""

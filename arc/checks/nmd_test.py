@@ -13,14 +13,18 @@ import tempfile
 from unittest.mock import patch
 
 import numpy as np
+from ase import Atoms
 
 import arc.checks.nmd as nmd
 from arc.checks.common import NMD_NEAR_MISS_KEY
 from arc.checks.ts import check_normal_mode_displacement, check_ts
-from arc.common import ARC_PATH, ARC_TESTING_PATH, get_element_mass
+from arc.common import ARC_PATH, ARC_TESTING_PATH, get_element_mass, save_yaml_file
+from arc.constants import bohr_to_angstrom
+from arc.job.adapters.scripts.ase_script import HARTREE_TO_EV, numpy_vibrational_analysis
 from arc.job.factory import job_factory
 from arc.level import Level
 from arc.molecule import Molecule
+from arc.parser.adapters.gaussian import GaussianParser
 from arc.parser.parser import parse_geometry, parse_normal_mode_displacement
 from arc.reaction import ARCReaction
 from arc.scheduler import Scheduler
@@ -1276,6 +1280,34 @@ class TestNMD(unittest.TestCase):
         self.generic_job.local_path_to_output_file = log_path
         rxn.ts_species = ARCSpecies(label='TS', is_ts=True, xyz=log_path)
         self.assertTrue(nmd.analyze_ts_normal_mode_displacement(reaction=rxn, job=self.generic_job))
+
+    def test_the_imaginary_mode_of_a_file_that_holds_the_vibrations_only(self):
+        """Test that the check takes the reactive mode of a file written by ``numpy_vibrational_analysis()``.
+
+        The Hessian is the one of the IRC-verified saddle of C2H5Cl <=> C2H4 + HCl. The other rows of the file
+        are the control: with the modes shifted by one row, the same check does not pass.
+        """
+        log = GaussianParser(os.path.join(ARC_TESTING_PATH, 'freq', 'TS_C2H5Cl_HCl_elimination.log'))
+        xyz, _ = log.parse_cartesian_hessian_geometry()
+        size = 3 * len(xyz['symbols'])
+        hessian = np.zeros((size, size))
+        hessian[np.tril_indices(size)] = log.parse_cartesian_hessian_lower_triangle()
+        hessian = (hessian + np.tril(hessian, -1).T) * HARTREE_TO_EV / bohr_to_angstrom ** 2
+        content = dict(numpy_vibrational_analysis(Atoms(xyz['symbols']).get_masses(), hessian, np.array(xyz['coords'])), xyz=xyz)
+        self.assertEqual(len(content['freqs']), size - 6)
+        self.assertAlmostEqual(content['freqs'][0], -1703, delta=1)
+        self.assertGreater(content['freqs'][1], 0)
+
+        scratch_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, scratch_dir, ignore_errors=True)
+        path = os.path.join(scratch_dir, 'output.yml')
+        self.addCleanup(setattr, self.generic_job, 'local_path_to_output_file', self.generic_job.local_path_to_output_file)
+        self.generic_job.local_path_to_output_file = path
+        rxn = self.get_c2h5cl_hcl_elimination_reaction()
+        rxn.ts_species = ARCSpecies(label='TS', is_ts=True, xyz=xyz)
+        for modes, passes in ((content['modes'], True), (content['modes'][1:] + content['modes'][:1], False)):
+            save_yaml_file(path=path, content=dict(content, modes=modes))
+            self.assertIs(nmd.analyze_ts_normal_mode_displacement(reaction=rxn, job=self.generic_job), passes)
 
     def test_the_default_amplitudes_reject_the_second_c2h5cl_saddle_whose_reactive_c_cl_bond_is_already_broken(self):
         """Test that the default amplitudes reject a higher, weak saddle of C2H5Cl <=> C2H4 + HCl.

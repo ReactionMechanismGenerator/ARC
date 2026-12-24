@@ -10,7 +10,7 @@ import datetime
 import os
 from typing import TYPE_CHECKING
 
-from arc.common import ARC_PATH, get_logger, is_xyz_linear, save_yaml_file, read_yaml_file
+from arc.common import ARC_PATH, get_logger, save_yaml_file, read_yaml_file
 from arc.imports import settings
 from arc.job.adapter import JobAdapter, JobExecutionTypeEnum
 from arc.job.adapters.common import _initialize_adapter
@@ -279,15 +279,6 @@ class TorchANIAdapter(JobAdapter):
                                                         output["force"] if "force" in output.keys() else None, \
                                                         output["opt_xyz"] if "opt_xyz" in output.keys() else None, \
                                                         output["freqs"] if "freqs" in output.keys() else None
-        if self.freqs is not None:
-            self.freqs = self.freqs[self.count_zero_modes(self.opt_xyz):]
-
-    def count_zero_modes(self, opt_xyz: dict | None) -> int:
-        """Count the translations and rotations at the geometry of the frequencies, ``opt_xyz`` or else the input."""
-        linear = is_xyz_linear(opt_xyz or self.xyz)
-        if linear is None:
-            raise ValueError('Cannot count the zero modes without coordinates')
-        return 5 if linear else 6
 
     def execute_queue(self):
         """
