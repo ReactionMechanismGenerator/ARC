@@ -1581,7 +1581,8 @@ def _build_energy_corrections_for_species(
     key ARC hands Arkane as its model chemistry. Consumers own any
     database-specific scheme enums, roles, nesting, or reference rows. A correction
     the helper could not compute is left out here and recorded by
-    ``_build_energy_correction_failures``.
+    ``_build_energy_correction_failures``. If a bond has no parameter, the BAC
+    record has no ``components``, and ``unparameterized_bonds`` names such bonds.
     """
     entry = species_corrections.get(label) or {}
     applied: list[dict] = []
@@ -1621,7 +1622,7 @@ def _build_energy_corrections_for_species(
         components = bac_block.get('components')
         # Drop components when any bond is missing a parameter — partial
         # decompositions would not sum to the total and would mislead
-        # downstream consumers. Name those bonds instead.
+        # downstream consumers.
         unparameterized = [c.get('key') for c in components or [] if c.get('parameter_value') is None]
         if unparameterized:
             components = None

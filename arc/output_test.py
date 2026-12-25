@@ -3468,8 +3468,8 @@ class TestBuildAppliedCorrectionsForSpecies(unittest.TestCase):
         self.assertEqual(units['bond_additivity'], 'kcal_mol')
 
     def test_a_failed_aec_leaves_only_the_bac_in_the_applied_list(self):
-        # AEC failed (no 'aec' key), BAC succeeded → only BAC is applied; the
-        # failure itself is recorded by _build_energy_correction_failures.
+        """A failed AEC has no ``aec`` key, so only the BAC is applied. The failure itself is recorded by
+        ``_build_energy_correction_failures()``."""
         sc = {'X': {'aec_error': 'KeyError: Cl', 'bac': self._pbac_block()}}
         out = _build_energy_corrections_for_species('X', sc, self._lot(), 'p')
         roles = [e['correction_type'] for e in out]
