@@ -8261,7 +8261,9 @@ class TestSchedulerAdaptiveReactionLevels(unittest.TestCase):
         return sched
 
     def test_sp_not_reused_when_adaptive_sp_level_differs(self):
-        """Test that the opt output is not reused as the sp when adaptive levels give the sp its own level"""
+        """Test that the opt output is not reused as the sp when adaptive levels give the sp its own level.
+
+        ``run_job()`` applies that level itself, so the job runs at the level ``get_job_level()`` resolves to."""
         sp_level = Level(repr='ccsd(t)-f12/cc-pvtz-f12')
         sched = self.build_sp_reuse_scheduler({(1, 'inf'): {('sp',): sp_level}}, 'adaptive_sp_differs')
         self.assertFalse(sched.sp_reuses_opt_output('CH4'))
@@ -8270,7 +8272,6 @@ class TestSchedulerAdaptiveReactionLevels(unittest.TestCase):
         post_sp_actions.assert_not_called()
         run_job.assert_called_once()
         self.assertEqual(run_job.call_args.kwargs['job_type'], 'sp')
-        # run_job applies the adaptive level itself, so the job runs at the level get_job_level resolves to.
         self.assertEqual(sched.get_job_level('CH4', run_job.call_args.kwargs['level_of_theory'], 'sp'), sp_level)
 
     def test_sp_reused_when_adaptive_levels_keep_sp_and_opt_equal(self):

@@ -978,13 +978,15 @@ class Scheduler(object):
         self._flush_pending_pipe_conf_sp()
 
     def _flush_pending_pipe_sp(self) -> None:
-        """Flush pending species SP jobs through planner or fallback."""
+        """
+        Flush pending species SP jobs through planner or fallback. The planner builds every task at
+        ``self.sp_level``, so a species whose adaptive sp level differs runs on its own.
+        """
         if not self._pending_pipe_sp:
             return
         pending = set(self._pending_pipe_sp)
         self._pending_pipe_sp.clear()
         reusing_opt = {label for label in pending if self.sp_reuses_opt_output(label)}
-        # The planner builds every task at self.sp_level, so a species with an adaptive sp level runs on its own.
         adaptive_sp = {label for label in pending - reusing_opt
                        if self.get_job_level(label, self.sp_level, 'sp') != self.sp_level}
         piped = self.pipe_planner.try_pipe_species_sp(sorted(pending - reusing_opt - adaptive_sp))
