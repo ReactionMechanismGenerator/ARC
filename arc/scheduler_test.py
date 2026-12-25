@@ -73,6 +73,7 @@ from arc.scheduler import (COLLAPSED_REFERENCE_MESSAGE, CONFORMER_ISOMORPHISM_TR
                            species_has_geo, species_has_sp, species_has_sp_and_freq, tsg_method_matches_adapter)
 from arc.imports import settings
 from arc.reaction import ARCReaction
+from arc.schema import validate_input_dict
 from arc.species.conformers_test import (C2H5_XYZ, C2H6_XYZ, CH3_XYZ, CH4_XYZ, NC3H7OO_XYZ, QOOH_XYZ, TS0_XYZ,
                                          TS1_XYZ)
 from arc.species.conformers import find_internal_rotors
@@ -4651,7 +4652,8 @@ H      -0.38158795    1.01273118   -0.02607927""")),
             return True
 
         def submit(**kwargs):
-            """Mark a new IRC job of the TS as running."""
+            """Mark a new IRC job of the TS as running, in place of the job it replaces."""
+            sched.running_jobs[label].remove(kwargs['replaces'])
             sched.running_jobs[label].append('irc_a1588')
 
         with patch.object(job, 'determine_job_status', side_effect=server_error), \
@@ -13112,6 +13114,176 @@ class TestSaveBeforeSubmit(_FakeClusterTestCase):
                 self.assertEqual(len(self.cluster.submitted), 2)
 
 
+class TestOneEntryPerJob(_FakeClusterTestCase):
+    """A job that ARC runs again is listed once: in ``running_jobs``, in the restart file, and after a restart."""
+
+    KINDS = ('opt', 'conf_opt', 'tsg')
+    run_kind = TestLostSubmissionInTheMainLoop.run_kind
+    new_cluster = TestLostSubmissionInTheMainLoop.new_cluster
+
+    def job_without_output(self, server, kind):
+        """
+        Submit a job that leaves the queue without an output file, so that ``end_job()`` runs it again.
+
+        Args:
+            server (str): The server name.
+            kind (str): The kind of job, see ``run_kind()``.
+
+        Returns:
+            tuple[Scheduler, JobAdapter]: The session and the job.
+        """
+        self.new_cluster()
+        sched = self.scheduler(server, {'project': 'fake_cluster'})
+        job = self.run_kind(sched, kind)
+        self.cluster.jobs.clear()
+        return sched, job
+
+    def end_job(self, sched, job):
+        """End a job as the main loop does."""
+        return sched.end_job(job=job, label=self.LABEL, job_name=job.job_name)
+
+    def newest_name(self, sched, kind):
+        """The name of the job of a kind that was built last."""
+        return list(sched.job_dict[self.LABEL][kind].values())[-1].job_name
+
+    def saved_names(self, sched):
+        """The names of the species' jobs in the restart file."""
+        return [entry['job_name'] for entry in read_yaml_file(sched.restart_path)['running_jobs'][self.LABEL]]
+
+    def check_a_rerun_that_was_held_back(self, server, kind):
+        """
+        Run a job again while the queue cannot be read, stop ARC, and restart it from its file as ``ARC.py`` does.
+
+        Args:
+            server (str): The server name.
+            kind (str): The kind of job, see ``run_kind()``.
+        """
+        def sleep(seconds):
+            if seconds == 10:  # ARC waits for the missing output file: the queue answered so far.
+                self.cluster.failing_listings = 100
+            if seconds == 30:
+                raise _StopLoop
+            self.sleep(seconds)
+
+        with patch.dict(settings['servers'][server], {'max_simultaneous_jobs': 10}):
+            sched, job = self.job_without_output(server, kind)
+            with patch('time.sleep', side_effect=sleep), self.assertRaises(_StopLoop):
+                sched.schedule_jobs()
+            restart = validate_input_dict(read_yaml_file(sched.restart_path))
+            entries = [(entry['job_name'], entry['job_status'][0], entry['job_id'])
+                       for entry in restart['running_jobs'][self.LABEL]]
+            self.cluster.failing_listings = 0
+            restarted = self.scheduler(server, restart, rxn_list=job.reactions)
+            objects = len(restarted.unsubmitted_jobs)
+            restarted.schedule_jobs()
+        self.assertEqual((entries, objects, len(self.cluster.submitted) - 1),
+                         ([(job.job_name, 'initializing', None)], 1, 1))
+        self.assertEqual(self.cluster.most_copies, 1)
+        self.assertEqual(restarted.unfinished_job_names(self.LABEL), list())
+
+    def test_a_conformer_rerun_that_was_held_back_is_submitted_once_after_a_restart(self):
+        for server in ('local', 'server2'):
+            with self.subTest(server=server):
+                self.check_a_rerun_that_was_held_back(server, 'conf_opt')
+
+    def test_a_ts_guess_rerun_that_was_held_back_is_submitted_once_after_a_restart(self):
+        for server in ('local', 'server2'):
+            with self.subTest(server=server):
+                self.check_a_rerun_that_was_held_back(server, 'tsg')
+
+    def kill_during_rerun(self, server, kind, accepted):
+        """
+        Kill ARC while it submits a job for the second time.
+
+        Args:
+            server (str): The server name.
+            kind (str): The kind of job, see ``run_kind()``.
+            accepted (bool): Whether the queue took the second job before ARC was killed.
+
+        Returns:
+            tuple[Scheduler, JobAdapter]: The killed session and the first job.
+        """
+        sched, job = self.job_without_output(server, kind)
+        submit = self.cluster.submit
+
+        def killed_submit(**kwargs):
+            if accepted:
+                submit(**kwargs)
+            raise _KilledDuringSubmission
+
+        with patch.object(self.cluster, 'submit', side_effect=killed_submit), \
+                self.assertRaises(_KilledDuringSubmission):
+            self.end_job(sched, job)
+        return sched, job
+
+    def test_a_conformer_rerun_killed_during_its_submission_is_restored_once(self):
+        for server in ('local', 'server2'):
+            for accepted in (True, False):
+                with self.subTest(server=server, accepted=accepted):
+                    sched, _ = self.kill_during_rerun(server, 'conf_opt', accepted)
+                    names = self.saved_names(sched)
+                    restarted = self.scheduler(server, read_yaml_file(sched.restart_path))
+                    objects = len(restarted.unsubmitted_jobs)
+                    restarted.submit_unsubmitted_jobs()
+                    self.assertEqual((names, objects, len(self.cluster.submitted) - 1), (['conf_opt_0'], 1, 1))
+                    self.assertEqual(restarted.running_jobs[self.LABEL], ['conf_opt_0'])
+                    self.assertEqual(self.cluster.most_copies, 1)
+
+    def test_an_opt_rerun_killed_during_its_submission_is_saved_without_the_ended_job(self):
+        for server in ('local', 'server2'):
+            with self.subTest(server=server):
+                sched, job = self.kill_during_rerun(server, 'opt', accepted=True)
+                self.assertNotEqual(self.newest_name(sched, 'opt'), job.job_name)
+                self.assertEqual(self.saved_names(sched), [self.newest_name(sched, 'opt')])
+
+    def test_a_job_whose_status_cannot_be_read_from_its_files_is_run_again_once(self):
+        """An ``IOError`` starts one rerun, and the missing output file does not start a second one."""
+        for server in ('local', 'server2'):
+            for kind in self.KINDS:
+                with self.subTest(server=server, kind=kind):
+                    sched, job = self.job_without_output(server, kind)
+                    with patch.object(JobAdapter, '_get_additional_job_info', side_effect=IOError('out.txt')):
+                        self.assertFalse(self.end_job(sched, job))
+                    self.assertEqual((len(self.cluster.submitted) - 1, sched.running_jobs[self.LABEL]),
+                                     (1, [self.newest_name(sched, kind)]))
+
+    def test_a_rerun_that_cannot_be_built_leaves_the_old_name(self):
+        for kind in self.KINDS:
+            with self.subTest(kind=kind):
+                sched, job = self.job_without_output('local', kind)
+                with patch('arc.scheduler.job_factory', side_effect=JobError('no input')), \
+                        self.assertRaises(JobError):
+                    self.end_job(sched, job)
+                self.assertEqual(sched.running_jobs[self.LABEL], [job.job_name])
+
+    def test_a_rerun_without_an_answer_is_stranded_once(self):
+        def unanswered(**kwargs):
+            self.cluster.failing_listings = 100
+            return list(), list(), 0
+
+        for server in ('local', 'server2'):
+            for kind in self.KINDS:
+                with self.subTest(server=server, kind=kind):
+                    sched, job = self.job_without_output(server, kind)
+                    with patch.object(self.cluster, 'submit', side_effect=unanswered):
+                        self.assertFalse(self.end_job(sched, job))
+                    name = self.newest_name(sched, kind)
+                    self.assertEqual((sched.running_jobs[self.LABEL], sched.stranded_jobs[self.LABEL],
+                                      self.saved_names(sched)), (list(), [name], [name]))
+
+    def test_a_rerun_whose_submission_raises_is_listed_once(self):
+        for server in ('local', 'server2'):
+            for kind in self.KINDS:
+                with self.subTest(server=server, kind=kind):
+                    sched, job = self.job_without_output(server, kind)
+                    with patch.object(JobAdapter, 'upload_files', side_effect=JobError('disk full')), \
+                            self.assertRaises(JobError):
+                        self.end_job(sched, job)
+                    name = self.newest_name(sched, kind)
+                    self.assertEqual((sched.running_jobs[self.LABEL], sched.stranded_jobs, self.saved_names(sched)),
+                                     ([name], dict(), [name]))
+
+
 class TestTsGuessPathProvenance(unittest.TestCase):
     """Tests method-specific routing of TS path-search artifacts."""
 
@@ -13352,7 +13524,7 @@ class TestScanSoftwareStamp(unittest.TestCase):
                 sched.adaptive_levels = None
                 sched.max_job_time = 120
                 sched.memory = 14
-                sched._run_a_job = lambda job, label, rerun=False: Scheduler._run_a_job(sched, job, label, rerun)
+                sched._run_a_job = lambda **kwargs: Scheduler._run_a_job(sched, **kwargs)
                 sched.run_job = lambda **kwargs: Scheduler.run_job(sched, **kwargs)
 
                 job = MagicMock()

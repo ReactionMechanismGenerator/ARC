@@ -1789,6 +1789,7 @@ class Scheduler(object):
                 times_rerun: int = 0,
                 tsg: int | None = None,
                 xyz: dict | list[dict] | None= None,
+                replaces: str | None = None,
                 ):
         """
         A helper function for running (all) jobs.
@@ -1817,12 +1818,16 @@ class Scheduler(object):
             trsh (str, optional): A troubleshooting keyword to be used in input files.
             tsg (int, optional): TSGuess number if optimizing TS guesses.
             xyz (dict | list[dict], optional): The 3D coordinates for the species.
+            replaces (str, optional): The name of the ended job that this job runs again. It leaves ``running_jobs``
+                                      once the new job is built, before the restart file is saved.
         """
         if job_type in ['scan', 'directed_scan'] and isinstance(label, str) and rotor_index is not None:
             rotor = (self.species_dict[label].rotors_dict or dict()).get(rotor_index)
             if rotor is not None and is_reactive_ring_rejection(rotor):
                 logger.info(f"Not submitting a {job_type} job for rotor {rotor.get('pivots')} of {label}: "
                             f"its torsion lies in the reactive ring of the TS.")
+                if replaces in self.running_jobs.get(label, list()):
+                    self.running_jobs[label].remove(replaces)
                 return
         max_job_time = max_job_time or self.max_job_time  # if it's None, set to default
         ess_trsh_methods = ess_trsh_methods if ess_trsh_methods is not None else list()
@@ -1899,6 +1904,8 @@ class Scheduler(object):
         job._before_queue_submit = lambda: self.save_before_queue_submission(label, job)
         if label not in self.job_dict.keys():
             self.job_dict[label] = dict()
+        if replaces in self.running_jobs.get(label, list()):
+            self.running_jobs[label].remove(replaces)
         if conformer is None and tsg is None:
             # this is NOT a conformer DFT job nor a TS guess job
             self.running_jobs[label] = list() if label not in self.running_jobs else self.running_jobs[label]
@@ -2089,6 +2096,9 @@ class Scheduler(object):
         A job the bulk queue query did not list, but whose own status query answers ``running``, stays running, and
         the main loop sleeps after this pass as though no job ended.
 
+        A job that is run again is not ended here. ``run_job()`` replaces its name in ``running_jobs``, and the new
+        job may have the same name.
+
         Args:
             job (JobAdapter): The job object.
             label (str): The species label.
@@ -2110,7 +2120,8 @@ class Scheduler(object):
                 if job.job_type not in ['orbitals', 'stability']:
                     logger.warning(f'Tried to determine status of job {job.job_name}, '
                                    f'but it seems like the job never ran. Re-running job.')
-                    self._run_a_job(job=job, label=label)
+                    self._run_a_job(job=job, label=label, replaces=job_name)
+                    return False
                 if job_name in self.running_jobs[label]:
                     self.running_jobs[label].pop(self.running_jobs[label].index(job_name))
 
@@ -2126,7 +2137,8 @@ class Scheduler(object):
                 job.job_memory_gb *= 3
                 logger.warning(f'Job {job.job_name} errored because of insufficient memory. '
                                f'Was {original_mem} GB, rerunning job with {job.job_memory_gb} GB.')
-                self._run_a_job(job=job, label=label)
+                self._run_a_job(job=job, label=label, replaces=job_name)
+                return False
             elif 'memory requested is too high' in job.job_status[1]['error'].lower():
                 used_mem = None
                 if 'used only' in job.job_status[1]['error']:
@@ -2134,16 +2146,15 @@ class Scheduler(object):
                 logger.warning(f'Job {job.job_name} errored because the requested memory is too high. '
                                f'Was {original_mem} GB, rerunning job with {job.job_memory_gb} GB.')
                 job.job_memory_gb = used_mem * 4.5 if used_mem is not None else job.job_memory_gb * 0.5
-                self._run_a_job(job=job, label=label)
+                self._run_a_job(job=job, label=label, replaces=job_name)
+                return False
         if job.job_status[1]['status'] == 'errored' and job.job_status[1]['keywords'] == ['ServerTimeLimit']:
                 logger.warning(f'Job {job.job_name} errored because of a server time limit. '
                                f'Rerunning job with {job.max_job_time * 2} hours.')
                 job.max_job_time *= 2
                 run_again = job.troubleshoot_queue()
                 if run_again:
-                    self._run_a_job(job=job, label=label)
-                    if job_name in self.running_jobs[label]:
-                        self.running_jobs[label].pop(self.running_jobs[label].index(job_name))
+                    self._run_a_job(job=job, label=label, replaces=job_name)
                     return False
 
         RETRY_COUNT, RETRY_SLEEP_SECONDS = 5, 10
@@ -2164,7 +2175,8 @@ class Scheduler(object):
                 job.ess_trsh_methods.append('restart_due_to_file_not_found')
                 logger.warning(f'Did not find the output file of job {job.job_name} with path '
                                f'{job.local_path_to_output_file}. Maybe the job never ran. Re-running job.')
-                self._run_a_job(job=job, label=label)
+                self._run_a_job(job=job, label=label, replaces=job_name)
+                return False
             if job_name in self.running_jobs[label]:
                 self.running_jobs[label].pop(self.running_jobs[label].index(job_name))
             return False
@@ -2206,6 +2218,7 @@ class Scheduler(object):
                    job: JobAdapter,
                    label: str,
                    rerun: bool = False,
+                   replaces: str | None = None,
                    ):
         """
         A helper function to run an ARC job (used internally).
@@ -2214,6 +2227,7 @@ class Scheduler(object):
             job (JobAdapter): The job object.
             label (str): The species label.
             rerun (bool optional): Whether this job is being re-run.
+            replaces (str, optional): The name in ``running_jobs`` that the new job replaces, see ``run_job()``.
         """
         self.run_job(job_type=job.job_type,
                      conformer=job.conformer,
@@ -2237,6 +2251,7 @@ class Scheduler(object):
                      times_rerun=job.times_rerun + int(rerun),
                      tsg=job.tsg,
                      xyz=job.xyz,
+                     replaces=replaces,
                      )
 
     def has_running_conformer_jobs(self, label: str) -> bool:
