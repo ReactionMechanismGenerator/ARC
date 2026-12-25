@@ -403,10 +403,12 @@ class PipeRun:
             return job_status, job_id
         if not self.submission_unconfirmed:
             self.unconfirmed_since = time.time()
+            template = pipe_submit.get('sge' if self.cluster_software == 'oge' else self.cluster_software, '')
+            array = f'an array named pipe_{self.run_id}' if '{name}' in template else 'an array'
             logger.error(f'Pipe run {self.run_id}: the submission of its job array gave no job ID, and the queue gave '
                          f'no usable answer, so the array may be in the queue. ARC does not submit it again, and looks '
-                         f'for it until the queue answers. Look in the queue for an array named pipe_{self.run_id} '
-                         f'that was submitted from {self.pipe_root}.')
+                         f'for it until the queue answers. Look in the queue for {array} that was submitted from '
+                         f'{self.pipe_root}.')
         return 'running', UNCONFIRMED_JOB_ID
 
     def _initial_array_size(self, canonical_cs: str) -> int:

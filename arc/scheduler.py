@@ -1197,6 +1197,7 @@ class Scheduler(object):
         e.g., jobs restored from a restart file whose rotor the reactive-ring check rejected after the restart.
         Each such job is removed from ``running_jobs``, ``unsubmitted_jobs`` and ``job_dict``, and a queue job with
         a job ID is deleted from the server. A delete command that fails is logged as a warning.
+        A job whose submission is unknown is looked for in the queue first (see ``delete_stranded_job()``).
 
         Args:
             label (str): The TS label.
@@ -1214,7 +1215,9 @@ class Scheduler(object):
                             f"lies in the reactive ring of the TS.")
                 self.unsubmitted_jobs = [(queued_label, queued) for queued_label, queued in self.unsubmitted_jobs
                                          if queued is not job]
-                if job.execution_type != 'incore' and job.job_id is not None:
+                if job.job_status[0] == SUBMISSION_UNKNOWN:
+                    self.delete_stranded_job(label=label, job=job)
+                elif job.execution_type != 'incore' and job.job_id is not None:
                     try:
                         job.delete()
                     except Exception as e:
@@ -6395,8 +6398,9 @@ class Scheduler(object):
             label (str): The species label.
         """
         if self.stranded_jobs.get(label):
-            logger.info(f'Not judging the convergence of {label}: its jobs {self.stranded_jobs[label]} were left on an '
-                        f'unreadable queue, and a restart picks them up.')
+            logger.info(f'Not judging the convergence of {label}: ARC stopped following its jobs '
+                        f'{self.stranded_jobs[label]}, since the queue gave no answer or no clear one about them, and '
+                        f'a restart picks them up.')
             self.save_restart_dict()
             return
         if self.deferred_jobs.get(label):
@@ -7525,7 +7529,8 @@ class Scheduler(object):
 
     def delete_stranded_job(self, label: str, job: JobAdapter):
         """
-        Delete a submitted job that was left on a queue which stayed unreadable past the outage limit.
+        Delete a submitted job that ARC no longer needs: one left on a queue which stayed unreadable past the outage
+        limit, or one whose submission is unknown.
 
         A failure to delete the job does not stop the caller. A delete command that did not fail is reported as sent,
         not as confirmed. Either way one warning names the job, its ID and its server, says whether the delete
@@ -7552,8 +7557,8 @@ class Scheduler(object):
             outcome = f'the delete command failed: {e}'
         else:
             outcome = 'ARC sent the delete command but cannot confirm that the job ended'
-        logger.warning(f'Stopped tracking job {job.job_name} ({job.job_id}) of {label} on {job.server}, which was '
-                       f'left on a queue that could not be read; {outcome}. It may still be running there.')
+        logger.warning(f'Stopped tracking job {job.job_name} ({job.job_id}) of {label} on {job.server}: {outcome}. '
+                       f'It may still be running there.')
 
     def delete_all_species_jobs(self, label: str):
         """

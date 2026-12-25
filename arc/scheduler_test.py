@@ -12628,6 +12628,48 @@ class TestLostSubmissionInTheMainLoop(_FakeClusterTestCase):
         delete_job.assert_not_called()
         self.assertTrue(any(job.job_server_name in line and 'may still be running' in line for line in logged.output))
 
+    def test_new_ts_guess_jobs_delete_the_parked_job_of_an_old_guess(self):
+        """The parked job has no job ID, but it is in the queue."""
+        sched, _, _ = self._park('local', 'conf_opt')
+        species = sched.species_dict[self.LABEL]
+        species.ts_guesses = [TSGuess(index=i, method='heuristics', success=True, xyz=species.get_xyz())
+                              for i in range(2)]
+        sched.pipe_planner = MagicMock()
+        sched.pipe_planner.try_pipe_ts_opt.return_value = set()
+        with patch.object(sched, 'run_job') as run_job, patch('arc.scheduler.plotter.save_conformers_file'), \
+                patch('arc.job.adapter.delete_job') as delete_job:
+            sched.run_ts_conformer_jobs(label=self.LABEL)
+        delete_job.assert_called_once_with(job_id='101')
+        self.assertEqual(run_job.call_count, 2)
+        self.assertNotIn(self.LABEL, sched.stranded_jobs)
+
+    def test_a_restored_job_of_a_species_that_did_not_converge_is_deleted_in_the_queue(self):
+        restarted = self.scheduler('local', read_yaml_file(self._park('local', 'opt')[0].restart_path))
+        restarted.output[self.LABEL]['convergence'] = False
+        with patch('arc.job.adapter.delete_job') as delete_job:
+            restarted.submit_unsubmitted_jobs()
+        delete_job.assert_called_once_with(job_id='101')
+        self.assertEqual((restarted.unsubmitted_jobs, len(self.cluster.submitted)), ([], 1))
+
+    def test_a_restored_job_found_in_the_queue_does_not_wait_for_a_free_place(self):
+        """The job limit holds for new submissions only. This job has its place in the queue."""
+        restarted = self.scheduler('local', read_yaml_file(self._park('local', 'opt')[0].restart_path))
+        restored = next(iter(restarted.job_dict[self.LABEL]['opt'].values()))
+        with patch.object(restarted, 'check_max_simultaneous_jobs_limit', return_value='refuse') as check_limit:
+            restarted.submit_unsubmitted_jobs()
+        check_limit.assert_not_called()
+        self.assertEqual((restored.job_id, restarted.running_jobs[self.LABEL]), ('101', [restored.job_name]))
+
+    def test_the_report_of_a_parked_job_names_both_causes(self):
+        """The queue gave no answer, or it answered and ARC could not tell which job is meant."""
+        sched, job, _ = self._park('local', 'opt')
+        with self.assertLogs('arc', level='INFO') as logged:
+            Scheduler.check_all_done(sched, self.LABEL)
+        reports = [record.getMessage() for record in logged.records if 'Not judging' in record.getMessage()]
+        self.assertEqual(len(reports), 1)
+        for expected in (job.job_name, 'gave no answer', 'no clear one', 'a restart picks them up'):
+            self.assertIn(expected, reports[0])
+
 
 class _KilledDuringSubmission(BaseException):
     """Escape every ARC exception handler, like a process killed during submission."""

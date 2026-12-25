@@ -1177,6 +1177,8 @@ class TestKilledDuringASubmission(_ProbeTestCase):
         """ARC drops the scan from its lists with no look in the queue and no warning, and the job runs on."""
         warnings = self.restart_on_a_rejected_rotor()
         self.assertTrue(('102', True) in self.queue.cancelled or warnings, 'neither a delete nor a warning')
+        self.assertEqual(self.queue.cancelled, [('102', True)])
+        self.assertEqual(self.logged('that could not be read'), [], 'this queue answers')
 
     def test_a_directed_scan_of_a_rejected_rotor_is_deleted_or_reported(self):
         """ARC drops the scan point from its lists with no look in the queue and no warning, and the job runs on."""
