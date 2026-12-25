@@ -80,6 +80,7 @@ from arc.species.converter import str_to_xyz, xyz_to_str
 from arc.species.species import REACTIVE_RING_INVALIDATION_REASON, ARCSpecies, TSGuess
 from arc.species.vectors import calculate_dihedral_angle
 from arc.statmech.arkane import ROTOR_FALLBACK_SCAN_FAILED
+from arc.utils.delete import main as delete_main
 
 
 default_levels_of_theory = settings['default_levels_of_theory']
@@ -9073,6 +9074,7 @@ class StubJob(object):
         self.unavailable = unavailable
         self.raises = raises
         self.job_name = f'{job_type}_{job_adapter}'
+        self.job_num = self.job_server_name = None
         self.job_id = None
         self.job_status = ['initializing', {'status': 'initializing', 'keywords': list(), 'error': '', 'line': ''}]
         self.submitted_job_id = submitted_job_id
@@ -12599,6 +12601,7 @@ class TestSaveBeforeSubmit(_FakeClusterTestCase):
     """Crash and disk restart at the upload/queue boundary, using real Scheduler bookkeeping."""
 
     UNKNOWN = 'submission_unknown'
+    SCANNED = 'nC3H7OO'
     run_kind = TestLostSubmissionInTheMainLoop.run_kind
     new_cluster = TestLostSubmissionInTheMainLoop.new_cluster
 
@@ -12940,6 +12943,138 @@ class TestSaveBeforeSubmit(_FakeClusterTestCase):
                 restarted = self.restart(sched, job)
                 restarted.submit_unsubmitted_jobs()
                 self.assertEqual(restarted.job_dict[self.LABEL]['conf_opt'][0].job_id, '102')
+                self.assertEqual(len(self.cluster.submitted), 2)
+
+    def scan_session(self, server):
+        """
+        Make a first session with an empty queue, whose species ``SCANNED`` is optimized and has two rotors to scan.
+
+        Args:
+            server (str): The server name.
+
+        Returns:
+            Scheduler: The session, before it spawned a scan.
+        """
+        self.new_cluster()
+        self.JOB_TYPES = dict(type(self).JOB_TYPES, rotors=True)
+        species = ARCSpecies(label=self.SCANNED, smiles='CCCO[O]', xyz=NC3H7OO_XYZ)
+        sched = self.scheduler(server, extra_species=[species])
+        species.rotors_dict = {i: species.rotors_dict[i] for i in range(2)}
+        species.number_of_rotors = 2
+        sched.output[self.LABEL]['convergence'] = True  # Else the restart spawns its opt job before the scans.
+        sched.output[self.SCANNED]['paths'].update(geo='geo.log', freq='freq.log', sp='sp.log')
+        return sched
+
+    def restart_scan_session(self, sched, server):
+        """
+        Restart a scan session from its files on disk, through the restart loop of ``Scheduler.__init__()``.
+
+        Args:
+            sched (Scheduler): The session that ended.
+            server (str): The server name.
+
+        Returns:
+            Scheduler: The new session, before its main loop.
+        """
+        restart = read_yaml_file(sched.restart_path)
+        species = [ARCSpecies(species_dict=spc) for spc in restart['species'] if spc['label'] == self.SCANNED]
+        with patch.object(Scheduler, 'schedule_jobs'):
+            return self.scheduler(server, restart, testing=False, extra_species=species)
+
+    def check_one_job_per_rotor_after_a_kill(self, server, accepted):
+        """
+        Kill ARC while it submits the first of two rotor scans, restart it, and check that each rotor has its own job.
+
+        Args:
+            server (str): The server name.
+            accepted (bool): Whether the queue took the first job before ARC was killed.
+
+        Returns:
+            JobAdapter: The restored first job.
+        """
+        sched = self.scan_session(server)
+        submit = self.cluster.submit
+
+        def killed_submit(*args, **kwargs):
+            if accepted:
+                submit(*args, **kwargs)
+            raise _KilledDuringSubmission
+
+        with patch.object(self.cluster, 'submit', side_effect=killed_submit), \
+                self.assertRaises(_KilledDuringSubmission):
+            sched.run_scan_jobs(self.SCANNED)
+        first, = sched.job_dict[self.SCANNED]['scan']
+        restarted = self.restart_scan_session(sched, server)
+        restarted.submit_unsubmitted_jobs()
+        jobs = restarted.job_dict[self.SCANNED]['scan']
+        self.assertEqual(len(jobs), 2, f'the scans of both rotors are named {list(jobs)}')
+        self.assertIn(first, jobs)
+        self.assertEqual(sorted(restarted.running_jobs[self.SCANNED]), sorted(jobs))
+        self.assertEqual(sorted(job.rotor_index for job in jobs.values()), [0, 1])
+        self.assertEqual({job.job_id: job.local_path if server == 'local' else job.remote_path
+                          for job in jobs.values()},
+                         {job_id: queued['folder'] for job_id, queued in self.cluster.jobs.items()})
+        self.assertEqual(self.cluster.most_copies, 1)
+        self.assertEqual(len(self.cluster.submitted), 2)
+        return jobs[first]
+
+    def test_the_delete_utility_reads_the_two_rows_of_a_restored_job(self):
+        job = self.check_one_job_per_rotor_after_a_kill('server2', accepted=True)
+        with open(os.path.join(self.project_directory, 'initiated_jobs.csv')) as f:
+            rows = [(f'a{row["job_num"]}', row['job_id'])
+                    for row in csv.DictReader(f) if row['job_name'] == job.job_name]
+        self.assertEqual(rows, [(job.job_server_name, ''), (job.job_server_name, '101')])
+        self.cluster.jobs['90'] = {'name': 'a90', 'folder': '/another/run/opt_a90'}
+        with patch('sys.argv', ['delete.py', '-j', job.job_server_name, '-s', 'server2']), \
+                patch('arc.utils.delete.local_arc_path', self.project_directory), \
+                patch('arc.utils.delete.delete_all_arc_jobs', lambda jobs, **_: self.client.delete_jobs(jobs)), \
+                patch.object(self.client, 'delete_job') as delete_job:
+            delete_main()
+        self.assertEqual([call.args[0] for call in delete_job.call_args_list], ['101', '102'])
+
+    def test_a_scan_killed_after_acceptance_does_not_share_its_name_with_the_next_scan(self):
+        for server in ('local', 'server2'):
+            with self.subTest(server=server):
+                self.check_one_job_per_rotor_after_a_kill(server, accepted=True)
+
+    def test_a_scan_killed_before_acceptance_does_not_share_its_name_with_the_next_scan(self):
+        for server in ('local', 'server2'):
+            with self.subTest(server=server):
+                self.check_one_job_per_rotor_after_a_kill(server, accepted=False)
+
+    def test_a_job_parked_again_does_not_share_its_name_after_one_more_restart(self):
+        for server in ('local', 'server2'):
+            with self.subTest(server=server):
+                sched, job = self.kill(server, 'opt', 'accepted')
+                self.cluster.failing_listings = 3
+                restarted = self.restart(sched, job)
+                restarted.submit_unsubmitted_jobs()
+                self.assertEqual(restarted.stranded_jobs[self.LABEL], [job.job_name])
+                second = self.restart(restarted, job)
+                self.run_kind(second, 'opt')
+                second.submit_unsubmitted_jobs()
+                jobs = second.job_dict[self.LABEL]['opt']
+                self.assertEqual(len(jobs), 2, f'both jobs are named {list(jobs)}')
+                self.assertEqual(jobs[job.job_name].job_id, '101')
+                self.assertEqual({job.job_id for job in jobs.values()}, set(self.cluster.jobs))
+                self.assertEqual(self.cluster.most_copies, 1)
+
+    def test_a_normal_run_and_restart_write_one_row_per_submitted_job(self):
+        def submitted_scans():
+            with open(os.path.join(self.project_directory, 'initiated_jobs.csv')) as f:
+                return [(row['job_name'], row['job_id']) for row in csv.DictReader(f) if row['server'] == server]
+
+        for server in ('local', 'server2'):
+            with self.subTest(server=server):
+                sched = self.scan_session(server)
+                sched.run_scan_jobs(self.SCANNED)
+                jobs = [(name, job.job_id) for name, job in sched.job_dict[self.SCANNED]['scan'].items()]
+                self.assertEqual([job_id for _, job_id in jobs], ['101', '102'])
+                self.assertEqual(submitted_scans(), jobs)
+                restarted = self.restart_scan_session(sched, server)
+                restarted.submit_unsubmitted_jobs()
+                self.assertEqual(list(restarted.job_dict[self.SCANNED]['scan']), [name for name, _ in jobs])
+                self.assertEqual(submitted_scans(), jobs)
                 self.assertEqual(len(self.cluster.submitted), 2)
 
 

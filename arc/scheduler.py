@@ -7687,6 +7687,9 @@ class Scheduler(object):
                     job = job_factory(**job_description)
                     job._submission_ignored_job_ids = tuple(ignored_ids)
                     job._before_queue_submit = lambda job=job, label=spc_label: self.save_before_queue_submission(label, job)
+                    if job.job_server_name == f'a{job.job_num}':
+                        # ARC stopped before this job got its row, so the next new job would take its number and name.
+                        job.write_initiated_job_to_csv_file()
                     if isinstance(restricted_used, (bool, list)):
                         job.restricted_used = restricted_used
                     unsubmitted = job.execution_type != 'incore' and job.job_id is None \
