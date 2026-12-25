@@ -13283,6 +13283,38 @@ class TestOneEntryPerJob(_FakeClusterTestCase):
                     self.assertEqual((sched.running_jobs[self.LABEL], sched.stranded_jobs, self.saved_names(sched)),
                                      ([name], dict(), [name]))
 
+    def test_a_restart_file_with_one_job_twice_is_restored_once(self):
+        """Each case gives the job IDs of the two entries, the entry that is kept, and the job ID to warn about."""
+        for server in ('local', 'server2'):
+            for job_ids, kept, lost_id in ((('101', None), 0, None), ((None, '101'), 1, None),
+                                           (('101', '102'), 1, '101'), (('102', '101'), 1, '102'),
+                                           ((None, None), 1, None)):
+                with self.subTest(server=server, job_ids=job_ids):
+                    self.new_cluster()
+                    sched = self.scheduler(server)
+                    self.run_kind(sched, 'conf_opt')
+                    restart = read_yaml_file(sched.restart_path)
+                    entry, = restart['running_jobs'][self.LABEL]
+                    restart['running_jobs'][self.LABEL] = [
+                        dict(copy.deepcopy(entry), job_id=job_id, ess_trsh_methods=[f'entry {i}'],
+                             job_status=['running' if job_id else 'initializing', dict(entry['job_status'][1])])
+                        for i, job_id in enumerate(job_ids)]
+                    save_yaml_file(path=sched.restart_path, content=restart)
+                    with patch('arc.scheduler.job_factory', wraps=job_factory) as factory, \
+                            self.assertLogs('arc', level='INFO') as logged:
+                        restarted = self.scheduler(server, read_yaml_file(sched.restart_path))
+                        restarted.submit_unsubmitted_jobs()
+                    self.assertEqual((restarted.running_jobs[self.LABEL], factory.call_count,
+                                      len(self.cluster.submitted) - 1), (['conf_opt_0'], 1, int(not any(job_ids))))
+                    self.assertEqual(restarted.job_dict[self.LABEL]['conf_opt'][0].ess_trsh_methods, [f'entry {kept}'])
+                    records = [record for record in logged.records if 'more than once' in record.getMessage()]
+                    self.assertEqual([record.levelno for record in records],
+                                     [logging.WARNING if lost_id else logging.INFO])
+                    for expected in ('conf_opt_0', self.LABEL) + ((lost_id, server) if lost_id else ()):
+                        self.assertIn(expected, records[0].getMessage())
+                    restarted.save_restart_dict()
+                    self.assertEqual(self.saved_names(restarted), ['conf_opt_0'])
+
 
 class TestTsGuessPathProvenance(unittest.TestCase):
     """Tests method-specific routing of TS path-search artifacts."""

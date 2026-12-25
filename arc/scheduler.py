@@ -7664,7 +7664,7 @@ class Scheduler(object):
                     continue
                 if spc_label not in self.running_jobs.keys():
                     self.running_jobs[spc_label] = list()
-                for job_description in jobs[spc_label]:
+                for job_description in one_entry_per_job(spc_label, jobs[spc_label]):
                     # A job may reference a species that no longer exists in this session, e.g. a TS adapter
                     # job carrying an auto-generated '<rxn>_TS' label. Restoring it would raise a KeyError
                     # below and kill the run over one stale job, so skip it.
@@ -8089,6 +8089,36 @@ class Scheduler(object):
                     continue_lopping = False
             self.get_server_job_ids()
         return SUBMIT
+
+
+def one_entry_per_job(label: str, job_descriptions: list[dict]) -> list[dict]:
+    """
+    Choose one entry for each job name of a species in a restart file, since an older file may list a job twice.
+    An entry with a job ID is chosen over one without, and then the later one. Each entry left out is logged.
+
+    Args:
+        label (str): The species label.
+        job_descriptions (list[dict]): The species' entries in the restart file.
+
+    Returns:
+        list[dict]: The chosen entries, in the order of the file.
+    """
+    entries = dict()
+    for job_description in job_descriptions:
+        key = tuple(job_description.get(name) for name in ('job_name', 'conformer', 'tsg'))
+        entries.setdefault(key, list()).append(job_description)
+    for key, same_name in entries.items():
+        entries[key] = chosen = ([entry for entry in same_name if entry.get('job_id')] or same_name)[-1]
+        for entry in same_name:
+            if entry is chosen:
+                continue
+            message = f'The restart file lists job {key[0]} of {label} more than once. ARC restores it once'
+            if entry.get('job_id') and entry['job_id'] != chosen['job_id']:
+                logger.warning(f'{message}, as job ID {chosen["job_id"]}. Job ID {entry["job_id"]} on '
+                               f'{entry.get("server")} is not tracked, and may still be running there.')
+            else:
+                logger.info(f'{message}.')
+    return list(entries.values())
 
 
 def tracked_queue_jobs(job_dict: dict,
