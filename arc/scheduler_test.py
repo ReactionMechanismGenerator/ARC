@@ -41,6 +41,7 @@ from arc.job.pipe.pipe_run import build_rotor_scan_1d_tasks
 from arc.job.pipe.pipe_state import TaskState, initialize_task, update_task_state
 from arc.job.trsh import determine_ess_status
 from arc.level import Level, get_freq_level_for_composite_method
+from arc.main import ARC
 from arc.output import write_output_yml
 from arc.plotter import save_conformers_file
 from arc.scheduler import (COLLAPSED_REFERENCE_MESSAGE, CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED,
@@ -8106,7 +8107,7 @@ H      -0.38158795    1.01273118   -0.02607927""")),
 
         Args:
             restart_dict (dict, optional): A restart dictionary.
-            **levels: The level arguments of the scheduler, on top of an opt and an sp level at DFT.
+            **levels: The arguments of the scheduler, on top of methylamine with an opt and an sp level at DFT.
 
         Returns:
             tuple: The scheduler (``None`` if the levels were refused), the ``InputError`` (``None`` if they were
@@ -8118,9 +8119,9 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         logging.getLogger('arc').addHandler(handler)
         try:
             sched = Scheduler(project='test_multireference_start', ess_settings=self.ess_settings,
-                              species_list=[self.spc1], project_directory=self.project_directory,
-                              job_types=self.job_types1, restart_dict=restart_dict, testing=True,
-                              **{'opt_level': dft_level, 'sp_level': dft_level, **levels})
+                              project_directory=self.project_directory, restart_dict=restart_dict, testing=True,
+                              **{'opt_level': dft_level, 'sp_level': dft_level, 'species_list': [self.spc1],
+                                 'job_types': self.job_types1, **levels})
         except InputError as e:
             error = e
         finally:
@@ -8189,25 +8190,27 @@ H      -0.38158795    1.01273118   -0.02607927""")),
                                     ('sp',): Level(method='casscf_rs2c', basis='cc-pvdz', software='molpro')},
                            (6, 'inf'): {('opt', 'freq'): Level(method='caspt2', basis='cc-pvtz', software='molpro'),
                                         ('sp',): dft_level}}
+        self.spc1.active = {'e_o': (12, 9)}
         self._assert_refused_at_start('caspt2/cc-pvtz (opt job in molpro)', 'caspt2/cc-pvtz (freq job in molpro)',
                                       adaptive_levels=adaptive_levels)
         self.assertNotIn('cc-pvdz', str(self._start_at_levels(adaptive_levels=adaptive_levels)[1]))
 
     def test_start_allows_an_adaptive_level_under_a_string_key(self):
         """An adaptive CASSCF_MRCI level in Molpro under the plain string key 'sp' is judged as an sp, and allowed"""
+        self.spc1.active = {'e_o': (12, 9)}
         self._assert_allowed_at_start(
             adaptive_levels={(1, 'inf'): {'sp': Level(method='casscf_mrci', basis='cc-pvtz', software='molpro')}})
 
     def test_start_refuses_an_adaptive_level_under_a_string_key(self):
         """An adaptive CASSCF_MRCI level in Molpro under the plain string key 'opt' is refused as an opt"""
         self._assert_refused_at_start(
-            'levels: casscf_mrci/cc-pvtz (opt job in molpro).',
+            'levels: adaptive_levels casscf_mrci/cc-pvtz (opt job in molpro).',
             adaptive_levels={(1, 'inf'): {'opt': Level(method='casscf_mrci', basis='cc-pvtz', software='molpro')}})
 
     def test_start_refuses_the_scheme_level_of_a_dictionary_sp_level(self):
         """The solvation scheme level of an sp level that is given as a dictionary is judged, and refused at NEVPT2"""
         self._assert_refused_at_start(
-            'levels: nevpt2/cc-pvtz (sp job in orca).',
+            'levels: solvation_scheme_level nevpt2/cc-pvtz (sp job in orca).',
             sp_level={'method': 'wb97xd', 'basis': 'def2tzvp', 'software': 'gaussian', 'solvation_method': 'smd',
                       'solvent': 'water',
                       'solvation_scheme_level': {'method': 'nevpt2', 'basis': 'cc-pvtz', 'software': 'orca'}})
@@ -8217,16 +8220,18 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         refused = Level(method='nevpt2', basis='cc-pvtz', software='orca')
         scheme_sp_level = Level(method='wb97xd', basis='def2tzvp', software='gaussian', solvation_method='smd',
                                 solvent='water', solvation_scheme_level=refused)
+        run = {'species_list': [self.spc1, ARCSpecies(label='TS0', is_ts=True, xyz=self.spc1.get_xyz())],
+               'job_types': dict(self.job_types1, conf_sp=True, rotors=True)}
         for argument, level, job_type in [('conformer_opt_level', refused, 'conf_opt'),
                                           ('conformer_sp_level', refused, 'conf_sp'),
-                                          ('ts_guess_level', refused, 'opt'),
+                                          ('ts_guess_level', refused, 'conf_opt'),
                                           ('opt_level', refused, 'opt'),
                                           ('freq_level', refused, 'freq'),
                                           ('scan_level', refused, 'scan'),
                                           ('sp_level', refused, 'sp'),
                                           ('sp_level', scheme_sp_level, 'sp')]:
             with self.subTest(argument=argument, level=str(level)):
-                self._assert_refused_at_start(f'nevpt2/cc-pvtz ({job_type} job in orca)', **{argument: level})
+                self._assert_refused_at_start(f'nevpt2/cc-pvtz ({job_type} job in orca)', **{argument: level}, **run)
 
     def test_a_restart_at_a_refused_level_restores_no_job(self):
         """A restart with running jobs is refused before the running jobs are restored"""
@@ -8252,7 +8257,7 @@ H      -0.38158795    1.01273118   -0.02607927""")),
 
     def test_start_refuses_molpro_casscf_rs2(self):
         """An sp at CASSCF_RS2 in Molpro, whose energy ARC does not read, is refused"""
-        self._assert_refused_at_start('levels: casscf_rs2/cc-pvtz (sp job in molpro).',
+        self._assert_refused_at_start('levels: sp_level casscf_rs2/cc-pvtz (sp job in molpro).',
                                       sp_level=Level(method='casscf_rs2', basis='cc-pvtz', software='molpro'))
 
     def test_start_allows_molpro_casscf_rs2c(self):
@@ -8261,12 +8266,12 @@ H      -0.38158795    1.01273118   -0.02607927""")),
 
     def test_start_refuses_a_molpro_chain_that_goes_on_after_mrci(self):
         """An sp at CASSCF_MRCI_NEVPT2 in Molpro, whose reported energy would be of the MRCI step, is refused"""
-        self._assert_refused_at_start('levels: casscf_mrci_nevpt2/cc-pvtz (sp job in molpro).',
+        self._assert_refused_at_start('levels: sp_level casscf_mrci_nevpt2/cc-pvtz (sp job in molpro).',
                                       sp_level=Level(method='casscf_mrci_nevpt2', basis='cc-pvtz', software='molpro'))
 
     def test_start_refuses_a_molpro_chain_that_goes_on_after_rs2(self):
         """An sp at CASSCF_RS2_CASPT2 in Molpro is refused"""
-        self._assert_refused_at_start('levels: casscf_rs2_caspt2/cc-pvtz (sp job in molpro).',
+        self._assert_refused_at_start('levels: sp_level casscf_rs2_caspt2/cc-pvtz (sp job in molpro).',
                                       sp_level=Level(method='casscf_rs2_caspt2', basis='cc-pvtz', software='molpro'))
 
     def test_start_allows_molpro_mp2_casscf_mrci(self):
@@ -8277,10 +8282,66 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         """An sp at MP2_CASSCF_MRCI in ORCA is allowed"""
         self._assert_allowed_at_start(sp_level=Level(method='mp2_casscf_mrci', basis='cc-pvtz', software='orca'))
 
-    def test_start_allows_a_multireference_conformer_sp_level(self):
-        """A conformer sp level in a form that is allowed for an sp is allowed"""
-        self._assert_allowed_at_start(
-            conformer_sp_level=Level(method='casscf_mrci', basis='cc-pvtz', software='molpro'))
+    def test_start_needs_a_given_space_for_a_conformer_sp_and_an_adaptive_sp(self):
+        """ARC runs no CCSD job for these two, so each species of the run must hold an active space from the input"""
+        level = Level(method='casscf_mrci', basis='cc-pvtz', software='molpro')
+        self.spc1.active, loaded = {'occ': [9, 2], 'closed': [2, 0]}, ARCSpecies(label='loaded', smiles='CC')
+        loaded.yml_path = 'loaded.yml'
+        for entry, levels in [('conformer_sp_level casscf_mrci/cc-pvtz (conf_sp job in molpro).',
+                               {'conformer_sp_level': level, 'job_types': dict(self.job_types1, conf_sp=True)}),
+                              ('adaptive_levels casscf_mrci/cc-pvtz (sp job in molpro).',
+                               {'adaptive_levels': {(1, 'inf'): {('sp',): level}}})]:
+            with self.subTest(entry=entry):
+                self._assert_allowed_at_start(**levels, species_list=[self.spc1, loaded])
+                for others in ({'species_list': [self.spc1, self.spc2]}, {'rxn_list': [SimpleNamespace(
+                        reactants=['methylamine'], products=['methylamine'], ts_label='TS0')]}):
+                    self._assert_refused_at_start(f'levels: {entry}', 'only if each species', **levels, **others)
+
+    def test_start_judges_a_level_only_if_a_job_can_run_at_it(self):
+        """One MRCI level with only sp on starts, and is refused where an opt runs: by its key, or after another job"""
+        arc = ARC(project='test_one_level', project_directory=self.project_directory, species=[self.spc1],
+                  level_of_theory='MRCI/cc-pVTZ', specific_job_type='sp', compute_thermo=False, calc_freq_factor=False)
+        run = {'opt_level': arc.opt_level, 'sp_level': arc.sp_level, 'job_types': arc.job_types}
+        with patch('arc.scheduler.Scheduler.run_job') as mock_run_job:
+            for species in (self.spc1, ARCSpecies(label='H', smiles='[H]')):
+                self._assert_allowed_at_start(**run, species_list=[species])
+        jobs = [call.kwargs['level_of_theory'] for call in mock_run_job.call_args_list]
+        self.assertEqual(jobs, ['ccsd/cc-pvdz'] * 2)
+        for change in ({'job_types': dict(arc.job_types, opt=True)}, {'job_types': dict(arc.job_types, conf_opt=True)},
+                       {'species_list': [ARCSpecies(label='no_xyz', smiles='CC')]},
+                       {'species_list': [self.spc1, ARCSpecies(label='TS0', is_ts=True, xyz=self.spc1.get_xyz())]},
+                       {'rxn_list': [SimpleNamespace(reactants=['methylamine'], products=['methylamine'],
+                                                     ts_label='TS0')]}):
+            with self.subTest(change=str(change)):
+                self._assert_refused_at_start('levels: opt_level mrci/cc-pvtz (opt job in molpro).',
+                                              **{**run, **change})
+
+    def test_start_allows_an_orca_level_with_a_casscf_block_from_the_user(self):
+        """SC-NEVPT2 in ORCA is refused, but starts with one WARNING if its args hold a %casscf block"""
+        level = {'method': 'sc-nevpt2', 'basis': 'cc-pvtz', 'software': 'orca'}
+        self._assert_refused_at_start('levels: sp_level sc-nevpt2/cc-pvtz (sp job in orca).', sp_level=level)
+        level['args'] = {'block': {'space': '%CASSCF\n nel 4\n norb 4\nend'}}
+        with self.assertLogs('arc', level='WARNING') as cm:
+            self._assert_allowed_at_start(sp_level=Level(repr=level))
+        messages = [r.getMessage() for r in cm.records if r.levelno == logging.WARNING and '%casscf' in r.getMessage()]
+        self.assertEqual(len(messages), 1)
+        for text in ('sp_level sc-nevpt2/cc-pvtz', 'active space', 'no test of the energy'):
+            self.assertIn(text, messages[0])
+
+    def test_start_names_the_argument_of_each_refused_level(self):
+        """Two arguments with one refused level give two entries, and a TS guess level is judged only with a TS"""
+        refused = Level(method='nevpt2', basis='cc-pvtz', software='orca')
+        self._assert_allowed_at_start(ts_guess_level=refused)
+        self._assert_refused_at_start(
+            'levels: ts_guess_level nevpt2/cc-pvtz (conf_opt job in orca), opt_level nevpt2/cc-pvtz (opt job in orca).',
+            species_list=[self.spc1, ARCSpecies(label='TS0', is_ts=True, xyz=self.spc1.get_xyz())],
+            ts_guess_level=refused, opt_level=refused)
+
+    def test_start_does_not_judge_other_programs(self):
+        """Multireference levels in Gaussian and in Q-Chem start with no error, for an opt and for an sp"""
+        for software in ('gaussian', 'qchem'):
+            level = Level(method='casscf', basis='cc-pvtz', software=software)
+            self._assert_allowed_at_start(opt_level=level, sp_level=level)
 
     def test_start_allows_a_multireference_solvation_scheme_level(self):
         """A solvation scheme level in a form that is allowed for an sp is allowed"""
@@ -8302,9 +8363,11 @@ H      -0.38158795    1.01273118   -0.02607927""")),
     def test_the_refusal_gives_the_reason_and_the_served_methods(self):
         """The whole text of the refusal, for one level in each program"""
         reason = ('ARC serves a multireference method only when it writes its active space and reads the energy of its '
-                  'last step. The served methods, as sp or conformer sp jobs, are in molpro: mrci, mrci-f12, '
+                  'last step. The served methods, as sp jobs, are in molpro: mrci, mrci-f12, '
                   'casscf_mrci, casscf_mrci-f12, mp2_casscf_mrci, mp2_casscf_mrci-f12, casscf_rs2c, mp2_casscf_rs2c; '
-                  'in orca: casscf_mrci, mp2_casscf_mrci. Use "software: molpro" with a casscf_mrci or a casscf_rs2c '
+                  'in orca: casscf_mrci, mp2_casscf_mrci. A conformer sp job or an adaptive sp job can run at them '
+                  'only if each species of the run has an active space in the input (its "active" argument), since '
+                  'ARC runs no CCSD job to find one for it. Use "software: molpro" with a casscf_mrci or a casscf_rs2c '
                   'single point.')
         cfour = ' If no software is given, the settings (levels_ess) choose CFOUR for a method that holds casscf.'
         for method, software, ending in [('casscf_rs2', 'molpro', ''),
@@ -8312,7 +8375,7 @@ H      -0.38158795    1.01273118   -0.02607927""")),
                                          ('casscf', 'cfour', cfour)]:
             with self.subTest(method=method, software=software):
                 error = self._start_at_levels(sp_level=Level(method=method, basis='cc-pvtz', software=software))[1]
-                self.assertEqual(str(error), f'Cannot run at these multireference levels: {method}/cc-pvtz '
+                self.assertEqual(str(error), f'Cannot run at these multireference levels: sp_level {method}/cc-pvtz '
                                              f'(sp job in {software}). {reason}{ending}')
 
     def test_is_multireference_form_served(self):

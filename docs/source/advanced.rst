@@ -443,9 +443,14 @@ need to specify), an MP2 calculation, then a CASSCF calculation, and finally an
 MRCI calculation on the CASSCF orbitals. Requesting an MRCI job causes ARC to first
 automatically spawn a Molpro CCSD/cc-pVDZ job to identify the active space for the
 MRCI calculation. If the subsequent job is spawned in Orca, the active space is
-used; if it is spawned in Molpro, ARC writes the ``occ`` and ``closed`` orbitals of the
-species' active space into the input when it holds them, and without them Molpro takes
-its default space. By the default settings, ``MRCI``, ``MRCI-F12`` and ``CCSD`` jobs with
+used; if it is spawned in Molpro, ARC writes the ``occ`` and ``closed`` orbitals of that
+space into the input, and leaves a space with no ``occ``, as for the H atom, to Molpro's
+default. A species with no active space gets an error and no such job, and so does a species
+whose space holds one configuration. The space that ARC finds for a closed shell species does,
+so for now it is refused unless the species in the input gives another space, by orbitals per
+irreducible representation (Molpro) and by electrons and orbitals (Orca). For HNO in Cs, with
+all valence orbitals: ``active: {occ: [9, 2], closed: [2, 0], e_o: [12, 9]}``.
+By the default settings, ``MRCI``, ``MRCI-F12`` and ``CCSD`` jobs with
 no ``software`` run in Molpro; a chain with ``CASSCF`` and no ``software`` goes to CFOUR
 and is refused. In Orca a multireference single point needs a chain with ``casscf`` before
 ``mrci``; ``MRCI`` alone runs in Molpro.

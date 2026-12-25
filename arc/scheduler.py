@@ -672,9 +672,11 @@ class Scheduler(object):
         self.servers = list()
         self.species_dict, self.rxn_dict = dict(), dict()
         self.refuse_unserved_multireference_levels([
-            (conformer_opt_level, 'conf_opt'), (conformer_sp_level, 'conf_sp'), (ts_guess_level, 'opt'),
-            (opt_level, 'opt'), (freq_level, 'freq'), (scan_level, 'scan'), (sp_level, 'sp'),
-            (Level(repr=sp_level).solvation_scheme_level if sp_level is not None else None, 'sp')])
+            ('conformer_opt_level', conformer_opt_level, 'conf_opt'),
+            ('conformer_sp_level', conformer_sp_level, 'conf_sp'), ('ts_guess_level', ts_guess_level, 'conf_opt'),
+            ('opt_level', opt_level, 'opt'), ('freq_level', freq_level, 'freq'), ('scan_level', scan_level, 'scan'),
+            ('sp_level', sp_level, 'sp'), ('solvation_scheme_level', Level(repr=sp_level).solvation_scheme_level
+                                           if sp_level is not None else None, 'sp')])
         for species in self.species_list:
             self.species_dict[species.label] = species
         for rxn in self.rxn_list:
@@ -1660,38 +1662,56 @@ class Scheduler(object):
             job_adapter = level.software
         return job_adapter.lower()
 
-    def refuse_unserved_multireference_levels(self, levels: list[tuple[Level | None, str]]):
+    def refuse_unserved_multireference_levels(self, levels: list[tuple[str, Level | None, str]]):
         """
-        Refuse to run if a level is multireference in a form that no Molpro, Orca or CFOUR input writer serves.
+        Refuse to run if a job can run at a multireference level in a form that the input writer of its program (Molpro,
+        Orca or CFOUR) does not serve, or before its species has the active space that it needs. An Orca level with a
+        %casscf block from the user only gets a warning. The levels are copied, since deducing a program changes them.
 
         Args:
-            levels (list[tuple[Level | None, str]]): The levels and the job types that run at them.
-                                                     The adaptive levels are added to them.
+            levels (list[tuple[str, Level | None, str]]): The arguments, their levels and the job types that run at
+                                                          them. The adaptive levels are added to them.
 
         Raises:
             InputError: If any level is refused. The message is also logged as an error.
         """
-        adaptive = [(level, job_type) for by_job_type in (self.adaptive_levels or dict()).values()
+        adaptive = [('adaptive_levels', level, job_type) for by_job_type in (self.adaptive_levels or dict()).values()
                     for job_types, level in by_job_type.items()
                     for job_type in ([job_types] if isinstance(job_types, str) else job_types)]
-        refused = list()
-        for level, job_type in levels + adaptive:
-            if level is None:
+        has_ts = bool(self.rxn_list) or any(spc.is_ts for spc in self.species_list)
+        conf_opt = self.job_types['conf_opt'] or any(spc.get_xyz(generate=False) is None for spc in self.species_list
+                                                     if not spc.is_ts)
+        can_run = {**self.job_types, 'conformer_opt_level': conf_opt, 'ts_guess_level': has_ts,
+                   'conf_opt': conf_opt or has_ts, 'opt': self.job_types['opt'] or conf_opt or has_ts,
+                   'scan': self.job_types['rotors']}
+        given_spaces = all(spc.active or spc.yml_path for spc in self.species_list) \
+            and {rxn.ts_label for rxn in self.rxn_list} <= {spc.label for spc in self.species_list}
+        refused, given_blocks = list(), list()
+        for argument, level, job_type in levels + adaptive:
+            if level is None or not can_run.get(argument, can_run.get(job_type, True)):
                 continue
-            level = Level(repr=level)  # a copy, since deduce_job_adapter() sets the software of the level
+            level = Level(repr=level)
             if not any(token in level.method for token in MULTIREFERENCE_METHOD_TOKENS):
                 continue
             software = self.deduce_job_adapter(level=level, job_type=job_type)
-            entry = f'{level.simple()} ({job_type} job in {software})'
-            if software in ('molpro', 'orca', 'cfour') and entry not in refused \
-                    and not is_multireference_form_served(level.method, software, job_type):
-                refused.append(entry)
+            entry = f'{argument} {level.simple()} ({job_type} job in {software})'
+            is_served = is_multireference_form_served(level.method, software, job_type)
+            lacks_space = is_served and (job_type == 'conf_sp' or argument == 'adaptive_levels') and not given_spaces
+            if software in ('molpro', 'orca', 'cfour') and entry not in refused + given_blocks \
+                    and (lacks_space or not is_served):
+                by_user = software == 'orca' and not is_served and '%casscf' in str(level.args['block'])
+                (given_blocks if by_user else refused).append(entry)
+        if given_blocks:
+            logger.warning(f'The active space of {", ".join(given_blocks)} is that of the %casscf block of the user. '
+                           f'ARC has no test of the energy that it reads from this output.')
         if refused:
             served = '; '.join(f'in {software}: {", ".join(methods)}'
                                for software, methods in SERVED_MULTIREFERENCE_METHODS.items())
             message = f'Cannot run at these multireference levels: {", ".join(refused)}. ARC serves a multireference ' \
                       f'method only when it writes its active space and reads the energy of its last step. The ' \
-                      f'served methods, as sp or conformer sp jobs, are {served}. ' \
+                      f'served methods, as sp jobs, are {served}. A conformer sp job or an adaptive sp job can run ' \
+                      f'at them only if each species of the run has an active space in the input (its "active" ' \
+                      f'argument), since ARC runs no CCSD job to find one for it. ' \
                       f'Use "software: molpro" with a casscf_mrci or a casscf_rs2c single point.'
             if any('in cfour)' in entry for entry in refused):
                 message += ' If no software is given, the settings (levels_ess) choose CFOUR for a method that ' \
