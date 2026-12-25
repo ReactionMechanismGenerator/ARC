@@ -1521,8 +1521,29 @@ class TestSubmitJob(unittest.TestCase):
             with self.subTest(answer=answer):
                 client = self.make_client('HTCondor')
                 result, _, _ = self.submit(client, [(answer, []), folder, (['4242.0 R 8 100 a7 5\n'], [], 0),
-                                                    (['/remote/job\n'], [], 0)])
+                                                    (['Iwd = "/remote/job"\n', 'JobName = "a7"\n'], [], 0)])
                 self.assertEqual(result, ('running', '4242'))
+
+    def test_a_job_id_printed_after_a_banner_is_read(self):
+        """The queue is not asked: one command is sent."""
+        for cluster_soft, printed in (('Slurm', ['Submitted batch job 4242\n']), ('PBS', ['4242.pbs-server\n']),
+                                      ('OGE', ['Your job 4242 ("a7") has been submitted\n']),
+                                      ('HTCondor', ['Submitting job(s).\n', '1 job(s) submitted to cluster 4242.\n'])):
+            for banner in ('Welcome to X\n', '24 nodes are down\n', '2026.12.25 is a holiday\n', '2026.12.25\n'):
+                with self.subTest(cluster_soft=cluster_soft, banner=banner):
+                    result, send, _ = self.submit(self.make_client(cluster_soft), [([banner] + printed, [])])
+                    self.assertEqual(result, ('running', '4242'))
+                    send.assert_called_once()
+
+    def test_a_banner_alone_is_not_a_job_id(self):
+        banner = ['2026.12.25 is a holiday\n', '2026.12.25\n']
+        result, _, _ = self.submit(self.make_client('PBS'), [(banner, ['no ID']), self.FOLDER, self.EMPTY, self.EMPTY])
+        self.assertEqual(result, ('errored', 0))
+
+    def test_the_lookup_has_a_time_limit_for_each_command(self):
+        with patch.object(ssh, 'configured_queue_query_timeout', return_value=42):
+            _, send, _ = self.submit(self.make_client('PBS'), [([], []), self.FOLDER, self.LISTING, self.DETAILS])
+        self.assertEqual([call.kwargs.get('timeout') for call in send.call_args_list], [None, 42, 42, 42])
 
     def test_a_server_that_cannot_be_reached_stops_the_job(self):
         """A connection that is lost for good, or a queue that does not answer, leaves the submission unknown."""

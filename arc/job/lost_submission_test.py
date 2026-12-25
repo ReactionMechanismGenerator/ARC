@@ -1,6 +1,3 @@
-#!/usr/bin/env python3
-# encoding: utf-8
-
 """
 This module contains unit tests of the arc.job.lost_submission module
 
@@ -113,11 +110,9 @@ awk '{{printf "%7s 0.45326 %-10.10s tester       r     10/26/2018 11:08:30 long@
         'submit': ('condor_submit', 'echo "Submitting job(s)."; echo "1 job(s) submitted to cluster $id."\n'),
         'status': {'condor_q': """
 if [ "$1" != -cons ]; then
-  if [ "$4" = JobName ]; then
-    awk -v id="$1" '$1 == id && $3 != "-" {{print $3, ($2 == "none" ? "undefined" : $2)}}' {state}/queue
-    exit
-  fi
-  awk -v id="$1" '$1 == id && $3 != "-" {{print $3}}' {state}/queue
+  [ "$2 $3 $4" = '-long -attributes Iwd,JobName' ] || exit 1
+  awk -v id="$1" '$1 == id && $3 != "-" {{print "Iwd = \\"" $3 "\\""}}
+                  $1 == id && $2 != "none" {{print "JobName = \\"" $2 "\\""}}' {state}/queue
   exit
 fi
 awk '{{n[$1]++; print $1 "." n[$1] - 1 " R 8 14000 " ($2 == "none" ? "undefined" : $2) " 5"}}' {state}/queue
@@ -347,21 +342,15 @@ class TestLostSubmission(unittest.TestCase):
         for family in FAMILIES:
             with self.subTest(family=family):
                 scheduler = self.scheduler(family)
-                scheduler.add_job('90', 'none', self.folder)
-                if family != 'HTCondor':
-                    program = 'scontrol' if family == 'Slurm' else 'qstat'
-                    path = os.path.join(scheduler.root, 'bin', program)
-                    with open(path) as source:
-                        script = source.read()
-                    # Preserve the folder while omitting only the detail's full name.
-                    if family == 'Slurm':
-                        script = script.replace(' JobName=', ' OmittedName=')
-                    elif family == 'PBS':
-                        script = script.replace('Job_Name = ', 'OmittedName = ')
-                    else:
-                        script = script.replace('job_name:', 'omitted_name:')
-                    with open(path, 'w') as target:
-                        target.write(script)
+                scheduler.add_job('90', 'a12', self.folder)
+                program, label = {'Slurm': ('scontrol', ' JobName='), 'PBS': ('qstat', 'Job_Name = '),
+                                  'OGE': ('qstat', 'job_name:'), 'HTCondor': ('condor_q', 'JobName = ')}[family]
+                path = os.path.join(scheduler.root, 'bin', program)
+                with open(path) as source:
+                    script = source.read()
+                self.assertIn(label, script)
+                with open(path, 'w') as target:
+                    target.write(script.replace(label, ' Omitted: '))
                 with self.assertLogs('arc', level='WARNING') as logged:
                     self.assertEqual(self.recover_after_restart(scheduler, 'a12'), (SUBMISSION_UNKNOWN, None))
                 self.assertTrue(any('name' in line.lower() for line in logged.output))
@@ -376,8 +365,8 @@ class TestLostSubmission(unittest.TestCase):
                     self.assertEqual(self.recover_after_restart(scheduler, 'a12'), (SUBMISSION_UNKNOWN, None))
 
     def test_restart_permission_failure_does_not_mean_missing_folder(self):
+        """The refusal is a stand-in, since a real one by ``chmod`` depends on the user who runs the test."""
         scheduler = self.scheduler('Slurm')
-        # Inject the host read: chmod-based permission tests depend on the runner's uid.
         with patch.object(local, 'execute_command', return_value=([], ['Permission denied'], 2)):
             self.assertEqual(self.recover_after_restart(scheduler, 'a12'), (SUBMISSION_UNKNOWN, None))
 
@@ -541,7 +530,7 @@ class TestDetailsCommand(unittest.TestCase):
                 ('oge', settings['check_status_command']['OGE'],
                  'export SGE_ROOT=/opt/sge; /opt/sge/bin/lx24-amd64/qstat -j 7'),
                 ('pbs', '/usr/local/bin/qstat -u $USER', '/usr/local/bin/qstat -f 7'),
-                ('htcondor', HTCONDOR_STATUS, 'condor_q 7 -af Iwd'),
+                ('htcondor', HTCONDOR_STATUS, 'condor_q 7 -long -attributes Iwd,JobName'),
                 ('slurm', '/home/tester/bin/my_squeue', None)):
             with self.subTest(status_command=status_command):
                 self.assertEqual(details_command(status_command, DIALECTS[cluster_soft], '7'), expected)
@@ -556,19 +545,187 @@ class TestDetailsCommand(unittest.TestCase):
         self.assertFalse(is_shown_name('a1', 'a12'))
 
 
+class TestAnswersOfAllSchedulers(unittest.TestCase):
+    """
+    The lookup, after a submission and at a restart, on made up answers of a server in memory.
+
+    ``jobs`` gives, for each job ID in the queue, its name and the folders that the scheduler shows for it.
+    """
+
+    folder = '/r/job'
+    lists = {'Slurm': ('JOBID PARTITION NAME USER ST TIME NODES', '{i} normal {n:.8} tester R 0:05 1 node01'),
+             'PBS': ('Job ID Username Queue Jobname SessID', '{i}.srv tester workq {n:.10} 75 1 10 -- 730:00 R 0:20'),
+             'OGE': ('job-ID prior name user state', '{i} 0.45 {n:.10} tester r 10/26/2018 11:08:30 long'),
+             'HTCondor': ('', '{i}.0 R 10 28161 {n} 56')}
+    details = {'Slurm': ('scontrol show job ', 'JobId={i} JobName={n}', '   WorkDir={f}'),
+               'PBS': ('qstat -f ', '    Job_Name = {n}', '    Variable_List = PBS_O_WORKDIR={f},A=b'),
+               'OGE': ('qstat -j ', 'job_name:   {n}', 'sge_o_workdir:   {f}'),
+               'HTCondor': ('condor_q ', 'JobName = "{n}"', 'Iwd = "{f}"')}
+    names = {'Slurm': '#SBATCH --job-name={n}', 'PBS': '#PBS -N {n}', 'OGE': '#$ -N {n}', 'HTCondor': '+JobName = {n}'}
+
+    def look(self, family, jobs, name='a12', restart=False, script=None, banner=(), ended=(), command=None):
+        """
+        Look for the job ``name`` of ``folder``.
+
+        Args:
+            family (str): The cluster software.
+            jobs (dict): The jobs in the queue.
+            name (str, optional): The name in the submit script, ``None`` for a script that sets none.
+            restart (bool, optional): Whether ARC restarts, and so knows the name.
+            script (list, optional): More lines of the submit script.
+            banner (tuple, optional): What the server prints before each answer.
+            ended (tuple, optional): The jobs that leave the queue when ARC asks for their details.
+            command (Callable, optional): Another reader of a command, tried first.
+
+        Returns:
+            tuple: What ``recover()`` returned.
+        """
+        queue, self.commands = dict(jobs), list()
+        head, row = self.lists[family]
+        details, name_line, folder_line = self.details[family]
+        lines = [self.names[family].format(n=name)] if name is not None else []
+
+        def run(sent):
+            self.commands.append(sent)
+            if sent.startswith('cd -- '):
+                answer = [FOLDER_MARKER, self.folder, self.folder] + lines + (script or [])
+            elif sent.split('/')[-1].startswith(details) and '-cons' not in sent:
+                job_id = sent.split('/')[-1].removeprefix(details).split()[0]
+                if job_id in ended:
+                    queue.pop(job_id, None)
+                if job_id not in queue:
+                    return list(banner), [] if family == 'HTCondor' else ['no such job'], int(family != 'HTCondor')
+                answer = [name_line.format(i=job_id, n=queue[job_id][0])] \
+                    + [line if line.startswith('   Command=') else folder_line.format(f=line)
+                       for line in queue[job_id][1:]]
+            else:
+                answer = [head] + [row.format(i=job_id, n=job[0]) for job_id, job in queue.items()]
+                answer = command(answer) if command is not None else answer
+            return list(banner) + answer, [], 0
+
+        with patch('time.sleep'):
+            return SubmissionLookup(run=run, server='server1', cluster_soft=family, path=self.folder,
+                                    status_command=settings['check_status_command'][family], submit_filename='s',
+                                    expected_name=(name and name.strip('"')) if restart else '').recover()
+
+    def each(self, check, *cases):
+        """Run ``check(family, restart, *case)`` as subtests: each scheduler and case, with a restart and with none."""
+        for family, *case in cases or [(family, ) for family in self.lists]:
+            for restart in (False, True):
+                with self.subTest(family=family, restart=restart, case=str(case)):
+                    check(family, restart, *case)
+
+    def warned(self, family, jobs, **kwargs):
+        """The one warning of a lookup that cannot tell whether the job is in the queue."""
+        with self.assertLogs('arc', level='WARNING') as logged:
+            self.assertEqual(self.look(family, jobs, **kwargs), (SUBMISSION_UNKNOWN, None))
+        self.assertEqual(len(logged.records), 1)
+        return logged.records[0].getMessage()
+
+    def test_a_banner_before_each_answer_changes_nothing(self):
+        def check(family, restart, banner):
+            jobs = {'7': ('a99', '/r/other')}
+            self.assertIsNone(self.look(family, jobs, restart=restart, banner=(banner, )))
+            jobs['101'] = ('a12', '/r/job')
+            self.assertEqual(self.look(family, jobs, restart=restart, banner=(banner, )), ('running', '101'))
+
+        self.each(check, *[(family, banner) for family in self.lists for banner in
+                           ('Welcome to X', '24 nodes are down', '2026.12.25 is a holiday')])
+
+    def test_a_slurm_job_that_works_elsewhere_is_known_by_the_folder_of_its_script(self):
+        def check(family, restart, folder, found):
+            jobs = {'101': ('a12', '/scratch/u', f'   Command={folder}/submit.sl')}
+            self.assertEqual(self.look(family, jobs, restart=restart, script=['#SBATCH --chdir=/scratch/u']), found)
+
+        self.each(check, ('Slurm', '/r/job', ('running', '101')), ('Slurm', '/r/other', None))
+
+    def test_a_script_that_sets_the_work_folder_leaves_a_job_of_its_name_open(self):
+        """The queue shows only the work folder, so ARC cannot tell. A script that sets none has no such doubt."""
+        def check(family, restart, line):
+            jobs = {'101': ('a12', '/scratch/u')}
+            message = self.warned(family, jobs, restart=restart, script=[line])
+            self.assertIn('works in /scratch/u, and the submit script in /r/job ', message)
+            self.assertIsNone(self.look(family, jobs, restart=restart))
+            self.assertIsNone(self.look(family, {'101': ('conformer1', '/scratch/u')}, 'conformer0', restart, [line]))
+
+        self.each(check, ('Slurm', '#SBATCH --chdir=/scratch/u'), ('Slurm', '#SBATCH -D /scratch/u'),
+                  ('HTCondor', 'InitialDir = /scratch/u'))
+
+    def test_a_job_with_several_folders_is_mine_only_if_one_of_them_is(self):
+        def check(family, restart, name):
+            self.assertIsNone(self.look(family, {'7': ('a12', '/p/0', '/p/1')}, name=name, restart=restart))
+            jobs = {'7': ('a99', '/p/0', '/p/1'), '101': ('a12', '/p/0', '/r/job')}
+            found = (SUBMISSION_UNKNOWN, None) if restart and name is None else ('running', '101')
+            self.assertEqual(self.look(family, jobs, name=name, restart=restart), found)
+
+        self.each(check, ('HTCondor', 'a12'), ('HTCondor', None))
+
+    def test_a_job_that_ends_between_the_list_and_the_question_is_skipped(self):
+        def check(family, restart):
+            jobs = {'7': ('a12', '/r/other'), '101': ('a12', '/r/job')}
+            self.assertEqual(self.look(family, jobs, restart=restart, ended=('7', )), ('running', '101'))
+            self.assertIsNone(self.look(family, jobs, restart=restart, ended=('7', '101')))
+
+        self.each(check)
+
+    def test_a_quoted_name_is_read_whole(self):
+        """A list cuts it, also at a space: the first eight characters of the last name end with one."""
+        def check(family, restart, name):
+            jobs = {'101': (name, '/r/job')}
+            self.assertEqual(self.look(family, jobs, name=f'"{name}"', restart=restart), ('running', '101'))
+
+        self.each(check, *[(family, name) for family in self.lists for name in
+                           ('arc job', 'my arc job is long', 'arc job of mine')])
+
+    def test_only_the_jobs_shown_under_the_name_are_asked(self):
+        """The name is cut in the lists of three schedulers. One folder question, one list and one job are enough."""
+        def check(family, restart):
+            jobs = {str(1000 + i): (f'b{i}', '/r/other') for i in range(200)}
+            self.assertIsNone(self.look(family, jobs, name='pipe_conf_opt_0', restart=restart))
+            self.assertEqual(len(self.commands), 3)
+            jobs['101'] = ('pipe_conf_opt_0', '/r/job')
+            self.assertEqual(self.look(family, jobs, name='pipe_conf_opt_0', restart=restart), ('running', '101'))
+            self.assertEqual(len(self.commands), 3)
+
+        self.each(check)
+
+    def test_at_most_twenty_jobs_are_asked_when_no_name_can_choose_them(self):
+        """The script sets no name, or the list shows none."""
+        def check(family, restart, kwargs):
+            jobs = {str(1000 + i): (f'b{i}', '/r/other') for i in range(20)}
+            self.assertIsNone(self.look(family, jobs, restart=restart, **kwargs))
+            self.assertEqual(len(self.commands), 43)
+            jobs['101'] = ('a12', '/r/job')
+            self.assertIn('21 jobs', self.warned(family, jobs, restart=restart, **kwargs))
+            self.assertEqual(len(self.commands), 2)
+
+        def without_names(lines):
+            return [line.split()[0] + ' R' for line in lines if line[:1].isdigit()]
+
+        self.each(check, *[(family, kwargs) for family in ('Slurm', 'PBS', 'OGE')
+                           for kwargs in ({'name': None}, {'command': without_names})])
+
+    def test_a_comma_in_a_pbs_folder_is_read(self):
+        def check(family, restart):
+            with patch.object(self, 'folder', '/r/a,b'):
+                self.assertEqual(self.look(family, {'101': ('a12', '/r/a\\,b')}, restart=restart), ('running', '101'))
+
+        self.each(check, ('PBS', ))
+
+
 class TestOpenPBSAnswers(unittest.TestCase):
     """
     The lookup of a lost submission understands what an OpenPBS server prints.
 
     The texts in ``arc/testing/server/pbs_queue`` are real answers of an OpenPBS server, with stand-ins for all names,
-    numbers and paths. What this class adds to them is marked ``made up``.
+    numbers and paths. Three things are made up: ``near_row``, a job of the same name whose number is the start of
+    5000101, with its details; the answer of ``cd`` to a missing folder; and the marker, paths and script of the folder.
     """
 
     folder = '/home/user/runs/job-folder-1'
     missing_folder = '/home/user/runs/job-folder-1/no-such-folder'
     list_command = '/opt/pbs/bin/qstat -u $USER'
     details_command = '/opt/pbs/bin/qstat -f '
-    # made up: a job of the same name, whose number is the start of 5000101.
     near_row = '500010.pbs-ser* user     example* arcprobe   15000*   1   1  1024m 00:10 R 00:00\n'
 
     def setUp(self):
@@ -598,9 +755,9 @@ class TestOpenPBSAnswers(unittest.TestCase):
         if command == f'LC_ALL=C ls -d -- {self.missing_folder}':
             return [], self.text('ls_no_folder'), 2
         if command.startswith(f'cd -- {self.missing_folder} '):
-            return [], ['cd: No such file or directory\n'], 1  # made up
+            return [], ['cd: No such file or directory\n'], 1
         if command.startswith(f'cd -- {self.folder} '):
-            lines = [FOLDER_MARKER, self.folder, self.folder, '#!/bin/bash', f'#PBS -N {job_name}']  # made up
+            lines = [FOLDER_MARKER, self.folder, self.folder, '#!/bin/bash', f'#PBS -N {job_name}']
             return [f'{line}\n' for line in lines], [], 0
         raise AssertionError(f'Unexpected command: {command}')
 
@@ -624,7 +781,7 @@ class TestOpenPBSAnswers(unittest.TestCase):
     def add_near_job(self):
         """Give the made up job 500010 its details: those of 5000101, but with another folder."""
         self.details['500010'] = [line.replace('5000101', '500010').replace('job-folder-1', 'job-folder-2')
-                                  for line in self.details['5000101']]  # made up
+                                  for line in self.details['5000101']]
 
     def test_a_running_job_is_found(self):
         for restart in (False, True):
@@ -636,18 +793,18 @@ class TestOpenPBSAnswers(unittest.TestCase):
     def test_a_waiting_job_is_found(self):
         self.listing = self.text('qstat_u_two_jobs'), [], 0
         self.assertIn(' Q ', self.listing[0][-1])
-        for restart, asked_ids in ((False, ['5000102']), (True, ['5000101', '5000102'])):
+        for restart in (False, True):
             with self.subTest(restart=restart):
                 self.assertEqual(self.look('arcinner', restart), ('running', '5000102'))
-                self.assertEqual(self.asked_ids(), asked_ids)
+                self.assertEqual(self.asked_ids(), ['5000102'])
                 self.sleep.assert_not_called()
 
     def test_a_job_of_another_name_is_not_found(self):
-        for restart, asked_ids in ((False, []), (True, ['5000101'] * 2)):
+        for restart in (False, True):
             with self.subTest(restart=restart):
                 self.assertIsNone(self.look('arcother', restart))
                 self.assertEqual(self.commands.count(self.list_command), 2)
-                self.assertEqual(self.asked_ids(), asked_ids)
+                self.assertEqual(self.asked_ids(), [])
 
     def test_a_folder_that_was_never_made_means_no_job(self):
         for restart in (False, True):
