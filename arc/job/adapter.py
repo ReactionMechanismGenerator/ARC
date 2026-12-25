@@ -852,8 +852,6 @@ class JobAdapter(ABC):
             job_dict['reaction_indices'] = [reaction.index for reaction in self.reactions]
         if self.rotor_index is not None:
             job_dict['rotor_index'] = self.rotor_index
-        if getattr(self, 'run_multi_species', False):
-            job_dict['run_multi_species'] = True
         if self.server is not None:
             job_dict['server'] = self.server
         if isinstance(self.server_nodes, dict) and self.server_nodes:
