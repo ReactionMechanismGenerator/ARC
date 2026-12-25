@@ -69,6 +69,7 @@ MEMORY_GB_TO_MIB = 1024
 DEFAULT_JOB_MEMORY_OVERHEAD = 1.10
 CAPPED_JOB_MEMORY_OVERHEAD = 1.05
 
+SUBMISSIONS_FILE_NAME = 'submissions.txt'
 highest_job_numbers = dict()  # Of each project directory, in this session.
 
 
@@ -275,8 +276,11 @@ class JobAdapter(ABC):
         """
         execution_type = JobExecutionTypeEnum(self.execution_type)
         # These adapters' queue methods run locally instead of submitting to a queue.
-        if execution_type == JobExecutionTypeEnum.queue and self.job_adapter not in (
-                'autotst', 'heuristics', 'kinbot', 'linear', 'openbabel', 'pyscf', 'torchani'):
+        submits = execution_type == JobExecutionTypeEnum.queue and self.job_adapter not in (
+            'autotst', 'heuristics', 'kinbot', 'linear', 'openbabel', 'pyscf', 'torchani')
+        if submits:
+            ignored_ids = tuple(getattr(self, '_submission_ignored_job_ids', ())) + self.read_submissions()
+            self._submission_ignored_job_ids = tuple(dict.fromkeys(ignored_ids))
             checkpoint = getattr(self, '_before_queue_submit', None)
             if checkpoint is not None:
                 checkpoint()
@@ -299,10 +303,44 @@ class JobAdapter(ABC):
                     self._shared_ssh = None
         else:
             self._dispatch_execution(execution_type)
+        if submits and self.job_id:
+            self.record_submission()
         if self.job_status[0] != SUBMISSION_UNKNOWN:
             self._submission_ignored_job_ids = ()
         if not self.restarted:
             self.write_initiated_job_to_csv_file()
+
+    def read_submissions(self) -> tuple[str, ...]:
+        """
+        Read the IDs of the earlier jobs that were submitted from this job's folder to its server.
+
+        ``recover_submission()`` must not use them: the ID of the job it looks for may be among them.
+
+        Returns:
+            tuple[str, ...]: The IDs, without this job's present one and without a line that was cut.
+        """
+        path = os.path.join(self.local_path, SUBMISSIONS_FILE_NAME)
+        try:
+            with open(path, errors='replace') as f:
+                job_ids = [line.split('\t')[0] for line in f if line.endswith(f'\t{self.server}\n')]
+        except FileNotFoundError:
+            return ()
+        except OSError as e:
+            logger.warning(f'Could not read the earlier submissions of {self.job_name} in {path}: {e}')
+            return ()
+        return tuple(job_id for job_id in job_ids if job_id != str(self.job_id))
+
+    def record_submission(self) -> None:
+        """Add this submission to the file in the job's folder that ``read_submissions()`` reads."""
+        path = os.path.join(self.local_path, SUBMISSIONS_FILE_NAME)
+        try:
+            with open(path, 'a+', errors='replace') as f:
+                f.seek(0)
+                content = f.read()
+                line_end = '\n' if content and not content.endswith('\n') else ''
+                f.write(f'{line_end}{self.job_id}\t{self.server}\n')
+        except OSError as e:
+            logger.warning(f'Could not record job ID {self.job_id} of {self.job_name} in {path}: {e}')
 
     def _open_or_borrow_ssh(self) -> ContextManager[SSHClient]:
         """Return a context manager yielding an :class:`SSHClient` for ``self.server``,
@@ -397,6 +435,8 @@ class JobAdapter(ABC):
             logger.warning(f'Could not look for job {self.job_name} on {self.server}. Got: {e}')
             recovered = SUBMISSION_UNKNOWN, None
         self.job_status[0], self.job_id = recovered or ('initializing', None)
+        if self.job_id:
+            self.record_submission()
 
     def set_job_shell_file_to_upload(self) -> dict:
         """
