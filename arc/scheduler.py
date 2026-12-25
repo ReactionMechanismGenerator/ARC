@@ -23,7 +23,9 @@ from arc import plotter
 from arc.checks.common import (IRC_JOB_FAILED_WARNING, get_conformer_job_name, get_i_from_job_name, is_conformer_job,
                                record_ts_check_warning, sum_time_delta)
 from arc.checks.ts import check_imaginary_frequencies, check_ts, check_irc_species_and_rxn
-from arc.common import (extremum_list,
+from arc.common import (NUMBER_BY_SYMBOL,
+                        count_electrons,
+                        extremum_list,
                         get_angle_in_180_range,
                         get_logger,
                         get_number_with_ordinal_indicator,
@@ -52,6 +54,7 @@ from arc.job.adapters.common import (adopted_reference_is_unrestricted,
                                       REFERENCE_CHANGE_AVAILABLE_KEY,
                                       ts_adapters_by_rmg_family,
                                       ts_adapters_for_unknown_unimolecular)
+from arc.job.adapters.orca import MULTIREFERENCE_METHOD_TOKENS
 from arc.job.factory import job_factory
 from arc.job.local import check_running_jobs_ids
 from arc.job.pipe.pipe_coordinator import PipeCoordinator
@@ -146,6 +149,11 @@ UNREACHABLE_REFERENCE_MESSAGE = 'the restricted reference is not the ground stat
                                 'writes no symmetry-broken reference, and a broken-symmetry reference approximates ' \
                                 'such a state rather than describing it, so a multireference treatment (a CASSCF ' \
                                 'reference followed by MRCI or CASPT2) is what this species calls for; '
+
+SERVED_MULTIREFERENCE_METHODS = {
+    'molpro': ('mrci', 'mrci-f12', 'casscf_mrci', 'casscf_mrci-f12', 'mp2_casscf_mrci',
+               'mp2_casscf_mrci-f12', 'casscf_rs2c', 'mp2_casscf_rs2c'),
+    'orca': ('casscf_mrci', 'mp2_casscf_mrci')}
 
 MAX_S_SQUARED_DEVIATION = 0.1
 
@@ -408,6 +416,22 @@ def is_conformer_isomorphism_trsh_exhausted(conformers_note: str | None) -> bool
     return CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED in conformers_note.rsplit(CONFORMER_SET_REPLACED_NOTE, 1)[-1]
 
 
+def is_multireference_form_served(method: str, software: str, job_type: str) -> bool:
+    """
+    Check whether ARC serves a multireference job: it writes the active space into the input file, and the energy
+    it reads is of the last step of the method. Only the listed methods are served, each as a whole.
+
+    Args:
+        method (str): The multireference method, a chain of steps separated by underscores.
+        software (str): The program that runs the job.
+        job_type (str): The job type.
+
+    Returns:
+        bool: Whether the form is served.
+    """
+    return job_type in ('sp', 'conf_sp') and method.lower() in SERVED_MULTIREFERENCE_METHODS.get(software, tuple())
+
+
 class Scheduler(object):
     """
     ARC's Scheduler class. Creates jobs, submits, checks status, troubleshoots.
@@ -647,6 +671,12 @@ class Scheduler(object):
 
         self.servers = list()
         self.species_dict, self.rxn_dict = dict(), dict()
+        self.refuse_unserved_multireference_levels([
+            ('conformer_opt_level', conformer_opt_level, 'conf_opt'),
+            ('conformer_sp_level', conformer_sp_level, 'conf_sp'), ('ts_guess_level', ts_guess_level, 'conf_opt'),
+            ('opt_level', opt_level, 'opt'), ('freq_level', freq_level, 'freq'), ('scan_level', scan_level, 'scan'),
+            ('sp_level', sp_level, 'sp'), ('solvation_scheme_level', Level(repr=sp_level).solvation_scheme_level
+                                           if sp_level is not None else None, 'sp')])
         for species in self.species_list:
             self.species_dict[species.label] = species
         for rxn in self.rxn_list:
@@ -1632,6 +1662,73 @@ class Scheduler(object):
             job_adapter = level.software
         return job_adapter.lower()
 
+    def refuse_unserved_multireference_levels(self, levels: list[tuple[str, Level | None, str]]):
+        """
+        Refuse to run if a job can run at a multireference level in a form that the input writer of its program (Molpro,
+        Orca or CFOUR) does not serve, or before its species has the active space that it needs. An Orca level with a
+        %casscf block from the user only gets a warning. The levels are copied, since deducing a program changes them.
+        The opt and conformer opt levels are judged unless only sp, onedmin and orbitals jobs are on or running, and
+        each species has its geometry, with no choice between conformers and no stability verdict open. With a TS, the
+        opt level is always judged.
+
+        Args:
+            levels (list[tuple[str, Level | None, str]]): The arguments, their levels and the job types that run at
+                                                          them. The adaptive levels are added to them.
+
+        Raises:
+            InputError: If any level is refused. The message is also logged as an error.
+        """
+        adaptive = [('adaptive_levels', level, job_type) for by_job_type in (self.adaptive_levels or dict()).values()
+                    for job_types, level in by_job_type.items()
+                    for job_type in ([job_types] if isinstance(job_types, str) else job_types)]
+        has_ts = bool(self.rxn_list) or any(spc.is_ts for spc in self.species_list)
+        safe, restart = {'sp', 'onedmin', 'orbitals'}, self.restart_dict or dict()
+        outputs = (self.output, restart.get('output') or dict())
+        running = [job for jobs in (restart.get('running_jobs') or dict()).values() for job in jobs or list()]
+        waiting = [spc for spc in self.species_list if not spc.is_ts and not spc.yml_path and (
+            spc.get_xyz(generate=False) is None or len(spc.conformers) > 1 and not spc.initial_xyz and not spc.final_xyz
+            and (spc.label in self.dont_gen_confs or any(energy is not None for energy in spc.conformer_energies)
+                 or any(output.get(spc.label, dict()).get('conformers') for output in outputs)))]
+        settled = not waiting and all(job_type in safe for job_type, is_on in self.job_types.items() if is_on) \
+            and all(job.get('job_type') in safe for job in running) \
+            and not any(spc.stability_pending_opt_job for spc in self.species_list)
+        can_run = {**self.job_types, 'conformer_opt_level': not settled, 'ts_guess_level': has_ts,
+                   'conf_opt': not settled or has_ts, 'opt': not settled or has_ts, 'scan': self.job_types['rotors']}
+        given_spaces = all(spc.active or spc.yml_path for spc in self.species_list) \
+            and {rxn.ts_label for rxn in self.rxn_list} <= {spc.label for spc in self.species_list}
+        refused, given_blocks = list(), list()
+        for argument, level, job_type in levels + adaptive:
+            if level is None or not can_run.get(argument, can_run.get(job_type, True)):
+                continue
+            level = Level(repr=level)
+            if not any(token in level.method for token in MULTIREFERENCE_METHOD_TOKENS):
+                continue
+            software = self.deduce_job_adapter(level=level, job_type=job_type)
+            entry = f'{argument} {level.simple()} ({job_type} job in {software})'
+            is_served = is_multireference_form_served(level.method, software, job_type)
+            lacks_space = is_served and (job_type == 'conf_sp' or argument == 'adaptive_levels') and not given_spaces
+            if software in ('molpro', 'orca', 'cfour') and entry not in refused + given_blocks \
+                    and (lacks_space or not is_served):
+                by_user = software == 'orca' and not is_served and '%casscf' in str(level.args['block'])
+                (given_blocks if by_user else refused).append(entry)
+        if given_blocks:
+            logger.warning(f'The active space of {", ".join(given_blocks)} is that of the %casscf block of the user. '
+                           f'ARC has no test of the energy that it reads from this output.')
+        if refused:
+            served = '; '.join(f'in {software}: {", ".join(methods)}'
+                               for software, methods in SERVED_MULTIREFERENCE_METHODS.items())
+            message = f'Cannot run at these multireference levels: {", ".join(refused)}. ARC serves a multireference ' \
+                      f'method only when it writes its active space and reads the energy of its last step. The ' \
+                      f'served methods, as sp jobs, are {served}. A conformer sp job or an adaptive sp job can run ' \
+                      f'at them only if each species of the run has an active space in the input (its "active" ' \
+                      f'argument), since ARC runs no CCSD job to find one for it. ' \
+                      f'Use "software: molpro" with a casscf_mrci or a casscf_rs2c single point.'
+            if any('in cfour)' in entry for entry in refused):
+                message += ' If no software is given, the settings (levels_ess) choose CFOUR for a method that ' \
+                           'holds casscf.'
+            logger.error(message)
+            raise InputError(message)
+
     def end_job(self, job: JobAdapter,
                 label: str,
                 job_name: str,
@@ -2260,18 +2357,45 @@ class Scheduler(object):
 
     def lacks_active_space(self, label: str, level: Level | None) -> bool:
         """
-        Check whether a multireference (MRCI or RS2) sp of a species cannot run since no active space is known.
+        Check whether a multireference (MRCI or RS2) sp of a species cannot run since no active space is known, or
+        since its active space holds one configuration, which makes the reference a Hartree-Fock state.
 
         Args:
             label (str): The species label.
             level (Level, optional): The sp level of theory. ``None`` means no sp level is set.
 
         Returns:
-            bool: ``True`` if the level is MRCI or RS2 and the species has no active space.
+            bool: ``True`` if the level is MRCI or RS2 and the species has no active space with more configurations.
         """
-        if level is None:
+        if level is None or 'mrci' not in level.method and 'rs2' not in level.method:
             return False
-        return ('mrci' in level.method or 'rs2' in level.method) and self.species_dict[label].active is None
+        if self.species_dict[label].active is None:
+            return True
+        counts = self.count_active_space(label, level)
+        return counts is not None and counts[0] >= 2 * counts[1]
+
+    def count_active_space(self, label: str, level: Level) -> tuple[int, int] | None:
+        """
+        Count the active electrons and orbitals that the input file of a multireference sp of a species defines.
+        In Molpro these follow from the occupied and closed orbitals, unless the species has an atom beyond Ar, for
+        which a core potential may replace electrons. There, and in Orca, they are the 'e_o' of the active space.
+
+        Args:
+            label (str): The species label.
+            level (Level): The multireference sp level of theory.
+
+        Returns:
+            tuple[int, int] | None: The numbers of electrons and orbitals, ``None`` if they are not known.
+        """
+        species, active = self.species_dict[label], self.species_dict[label].active
+        symbols = species.get_xyz()['symbols']
+        if self.deduce_job_adapter(level=Level(repr=level), job_type='sp') != 'molpro' \
+                or any(NUMBER_BY_SYMBOL[symbol] > 18 for symbol in symbols):
+            return active.get('e_o')
+        if not active.get('occ') or not active.get('closed'):
+            return None
+        closed = sum(active['closed'])
+        return count_electrons(symbols, species.charge, label) - 2 * closed, sum(active['occ']) - closed
 
     def get_conformer_sp_level(self, label: str) -> Level:
         """
@@ -2291,7 +2415,7 @@ class Scheduler(object):
                                      prelim_path: str | None = None,
                                      ):
         """
-        Record that the multireference sp of a species cannot run since no active space is known.
+        Record that the multireference sp of a species cannot run since ``lacks_active_space()`` holds for it.
         Logs one ERROR and adds one error entry per species, however often it is called.
 
         Args:
@@ -2300,6 +2424,12 @@ class Scheduler(object):
             prelim_path (str, optional): The CCSD prelim output no active space could be parsed from.
         """
         reason = f'Cannot run the {level.method} sp job of {label}: no active space is known'
+        if self.species_dict[label].active is not None:
+            electrons, orbitals = self.count_active_space(label, level)
+            reason = f'Cannot run the {level.method} sp job of {label}: its active space of {electrons} electrons in ' \
+                     f'{orbitals} orbitals does not hold more than one configuration. Another active space can be ' \
+                     f'given in the "active" argument of the species'
+            prelim_path = None
         if reason in self.output[label]['errors']:
             return
         source = f' (none could be parsed from the CCSD output {prelim_path})' if prelim_path else ''
@@ -4814,11 +4944,18 @@ class Scheduler(object):
                      ):
         """
         Check that a single point job converged successfully.
+        A job of an earlier session whose active space holds one configuration gives no energy and is not run again.
 
         Args:
             label (str): The species label.
             job (JobAdapter): The single point job object.
         """
+        if self.species_dict[label].active is not None and self.lacks_active_space(label, job.level):
+            self.fail_sp_with_no_active_space(label=label, level=job.level)
+            if not self.is_solvation_scheme_sp(label):
+                self.output[label]['paths']['sp'] = ''
+            self.save_restart_dict()
+            return
         sp_level = self.get_job_level(label, self.sp_level, 'sp')
         if ('mrci' in sp_level.method or 'rs2' in sp_level.method) and job.level is not None \
                 and 'mrci' not in job.level.method and 'rs2' not in job.level.method \

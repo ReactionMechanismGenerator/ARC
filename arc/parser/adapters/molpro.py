@@ -242,6 +242,13 @@ class MolproParser(ESSAdapter, ABC):
                 except (ValueError, IndexError):
                     continue
 
+            if 'RS2C' in line and 'energy=' in line:
+                try:
+                    energy = float(line.split()[-1])
+                    break
+                except (ValueError, IndexError):
+                    continue
+
         if energy is not None:
             return energy * E_h_kJmol
         return None

@@ -1412,6 +1412,25 @@ H      -1.69381305    0.40788834    0.90078104"""
         e_elect = parser.parse_e_elect(path)
         self.assertAlmostEqual(e_elect, 50)
 
+    def test_parse_e_elect_molpro_rs2c(self):
+        """Test parsing the RS2C energy, and not that of the MP2 or CASSCF step before it, from a Molpro output"""
+        e_elect = parser.parse_e_elect(os.path.join(ARC_TESTING_PATH, 'sp', 'HO2_RS2C.out'))
+        self.assertIsNotNone(e_elect)
+        self.assertAlmostEqual(e_elect, -150.700151809954 * E_h_kJmol)
+
+    def test_parse_e_elect_molpro_coupled_cluster(self):
+        """Test parsing the electronic energy (given here in Hartree) from Molpro coupled cluster outputs"""
+        for path, e_elect in [(('sp', 'H_CCSD.out'), -0.499278403420),
+                              (('sp', 'N_CCSD.out'), -54.477748721781),
+                              (('sp', 'mehylamine_CCSD(T).out'), -95.737963362222),
+                              (('sp', 'TS_x118_sp_CCSD(T).out'), -280.518626873808),
+                              (('sp', 'ONHO(T)_sp_CCSD(T).out'), -205.390669651940),
+                              (('freq', 'CH2O_freq_molpro.out'), -114.342933637879),
+                              (('restart', '5_TS1', 'sp_a7003', 'output.out'), -310.579780947651)]:
+            with self.subTest(path=path):
+                self.assertAlmostEqual(parser.parse_e_elect(os.path.join(ARC_TESTING_PATH, *path)),
+                                       e_elect * E_h_kJmol)
+
     def test_parse_zpe(self):
         """Test the parse_zpe() function for parsing zero point energies"""
         path1 = os.path.join(ARC_TESTING_PATH, 'freq', 'C2H6_freq_QChem.out')
