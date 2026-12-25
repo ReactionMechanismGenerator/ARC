@@ -24,7 +24,7 @@ import paramiko
 from arc.common import get_logger
 from arc.exceptions import InputError, QueueQueryError, ServerError
 from arc.imports import settings
-from arc.job.lost_submission import SubmissionLookup, is_job_id
+from arc.job.lost_submission import DIALECTS, SubmissionLookup, read_printed_job_id
 from arc.job.queue_status import MISSING_COMMAND_EXIT_STATUS, configured_queue_query_timeout, run_queue_query
 
 
@@ -536,7 +536,6 @@ class SSHClient(object):
               not tell, so the job must not be submitted again.
             - The job ID of the submitted job.
         """
-        job_id = 0
         cluster_soft = servers[self.server]['cluster_soft']
         cmd = f'{submit_command[cluster_soft]} {submit_filenames[cluster_soft]}'
         stdout, stderr, exit_status = self._send_command_to_server(cmd, remote_path, return_exit_status=True,
@@ -560,20 +559,10 @@ class SSHClient(object):
                 if 'Memory specification can not be satisfied' in line:
                     logger.warning('User may be requesting more memory than is available. Please check server '
                                    'settings, such as cpus and memory, in ARC/arc/settings/settings.py.')
-        if cluster_soft.lower() in ['oge', 'sge'] and stdout and 'submitted' in stdout[0].lower():
-            job_id = stdout[0].split()[2]
-        elif cluster_soft.lower() == 'slurm' and stdout and 'submitted' in stdout[0].lower():
-            job_id = stdout[0].split()[3]
-        elif cluster_soft.lower() == 'pbs' and stdout:
-            job_id = stdout[0].split('.')[0]
-        elif cluster_soft.lower() == 'htcondor' and stdout and 'submitting' in stdout[0].lower():
-            # Submitting job(s).
-            # 1 job(s) submitted to cluster 443069.
-            if len(stdout) > 1 and len(stdout[1].split()) and len(stdout[1].split()[-1].split('.')):
-                job_id = stdout[1].split()[-1][:-1]
-        elif cluster_soft.lower() not in ['oge', 'sge', 'slurm', 'pbs', 'htcondor']:
+        if cluster_soft.lower() not in DIALECTS:
             raise ValueError(f'Unrecognized cluster software: {cluster_soft}')
-        if job_id and is_job_id(job_id):
+        job_id = read_printed_job_id(stdout, cluster_soft)
+        if job_id:
             return 'running', job_id
         if exit_status in NEVER_SUBMITTED_EXIT_STATUSES:
             logger.error(f'The submit command "{submit_command[cluster_soft]}" could not be run on {self.server} '
