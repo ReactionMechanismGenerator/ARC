@@ -812,7 +812,6 @@ class Scheduler(object):
                     if self.job_types['sp'] and not self.is_solvation_scheme_sp(species.label):
                         self.run_sp_job(species.label)
                     if self.job_types['rotors']:
-                        self.run_sp_job(species.label, level=self.scan_level)
                         if not self.job_types['opt']:
                             self.run_scan_jobs(species.label)
 

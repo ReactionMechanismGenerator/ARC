@@ -6149,6 +6149,93 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         content = read_yaml_file(e_elect_summary_path)
         self.assertEqual(content, {'formaldehyde': -300621.95378630824, 'mehylamine': -251360.00924747565})
 
+    def _run_sp_and_rotors_of_a_given_geometry(self, sp_level, scan_level, sp_paths, last_level, sp):
+        """
+        Run an ARC session of a species with a given geometry and a rotor, for which at most ``sp`` and
+        ``rotors`` were requested. Only the queue is faked, and no rotor scan is spawned.
+
+        Args:
+            sp_level (Level): The sp level.
+            scan_level (Level): The scan level.
+            sp_paths (dict): The output file of a single point, by the method of its level.
+            last_level (Level): The level of the single point that leaves the queue last, if two were spawned.
+            sp (bool): Whether ``sp`` was requested.
+
+        Returns:
+            tuple[Scheduler, MagicMock]: The scheduler, once all jobs ended, and the stand-in of ``run_scan_jobs()``.
+        """
+        label = 'methylamine'
+        project_directory = self.make_project_directory('sp_and_rotors')
+
+        def execute(job):
+            """Number the job instead of submitting it"""
+            job.job_id = 5000 + job.job_num
+            job._write_initiated_job_to_csv_file()  # numbers the next job
+
+        def get_server_job_ids(sched, **kwargs):
+            """List the single point that ends last for as long as another one runs"""
+            running = [job for job_name, job in sched.job_dict[label].get('sp', dict()).items()
+                       if job_name in sched.running_jobs[label]]
+            sched.server_job_ids = [job.job_id for job in running
+                                    if len(running) > 1 and job.level.method == last_level.method]
+
+        def determine_job_status(job):
+            """End the job with a stored output file"""
+            job.job_status = ['done', {'status': 'done', 'keywords': list(), 'error': '', 'line': ''}]
+            job.local_path_to_output_file = sp_paths[job.level.method]
+
+        with patch('arc.job.adapter.local_arc_path', project_directory), \
+                patch.object(JobAdapter, 'execute', autospec=True, side_effect=execute), \
+                patch.object(JobAdapter, 'determine_job_status', autospec=True, side_effect=determine_job_status), \
+                patch.object(Scheduler, 'get_server_job_ids', autospec=True, side_effect=get_server_job_ids), \
+                patch.object(Scheduler, 'run_scan_jobs', autospec=True) as run_scan_jobs, \
+                patch('arc.scheduler.time.sleep', side_effect=AssertionError('No job is left to wait for.')):
+            sched = Scheduler(project='test_sp_and_rotors',
+                              ess_settings=self.ess_settings,
+                              project_directory=project_directory,
+                              species_list=[ARCSpecies(label=label, smiles='CN', xyz=self._METHYLAMINE_XYZ)],
+                              sp_level=sp_level,
+                              scan_level=scan_level,
+                              job_types={'opt': False, 'fine': False, 'freq': False, 'sp': sp, 'rotors': True,
+                                         'conf_opt': False, 'conf_sp': False, 'irc': False, 'onedmin': False},
+                              testing=False,
+                              )
+        return sched, run_scan_jobs
+
+    def _assert_only_the_sp_level_is_run(self, scan_level_last=True, sp=True):
+        """
+        Assert that a species has one single point, at its sp level, or none if ``sp`` was not requested,
+        that it keeps the energy and the path of that single point, and that its rotor scans are spawned once.
+
+        Args:
+            scan_level_last (bool): Whether a single point at the scan level would end last.
+            sp (bool): Whether ``sp`` was requested.
+        """
+        sp_level = Level(method='CCSD(T)', basis='cc-pVTZ', software='molpro')
+        scan_level = Level(method='B3LYP', basis='6-31G(d,p)', software='gaussian')
+        sp_path = os.path.join(ARC_TESTING_PATH, 'sp', 'mehylamine_CCSD(T).out')
+        sp_paths = {sp_level.method: sp_path,
+                    scan_level.method: os.path.join(ARC_TESTING_PATH, 'methylamine_conformer_0.out')}
+        sched, run_scan_jobs = self._run_sp_and_rotors_of_a_given_geometry(
+            sp_level, scan_level, sp_paths, last_level=scan_level if scan_level_last else sp_level, sp=sp)
+        self.assertEqual((sched.species_dict['methylamine'].e_elect,
+                          sched.output['methylamine']['paths']['sp'],
+                          [job.level for job in sched.job_dict['methylamine'].get('sp', dict()).values()]),
+                         (-251360.00924747565, sp_path, [sp_level]) if sp else (None, '', []))
+        run_scan_jobs.assert_called_once_with(sched, 'methylamine')
+
+    def test_a_scan_level_sp_that_ends_last_does_not_replace_the_energy(self):
+        """Test that a species keeps its sp level energy if a single point at the scan level ends last"""
+        self._assert_only_the_sp_level_is_run(scan_level_last=True)
+
+    def test_a_scan_level_sp_that_ends_first_does_not_replace_the_energy(self):
+        """Test that a species keeps its sp level energy if a single point at the scan level ends first"""
+        self._assert_only_the_sp_level_is_run(scan_level_last=False)
+
+    def test_rotors_without_sp_run_no_single_point(self):
+        """Test that the rotor scans of a given geometry are spawned with no single point if sp was not requested"""
+        self._assert_only_the_sp_level_is_run(sp=False)
+
     def _run_main_and_scheme_sps(self, name, sol_first):
         """
         Replay the main sp of a species and then the two solvation-scheme sps it spawns.
