@@ -40,7 +40,7 @@ from arc.common import (ARC_PATH, ARC_TESTING_PATH, almost_equal_coords_lists, i
 from arc.constants import E_h_kJmol
 from arc.exceptions import (DependencyError, InputError, JobError, QueueQueryError, ReactionError, ServerError,
                             SettingsError)
-from arc.job.adapter import JobAdapter
+from arc.job.adapter import JobAdapter, highest_job_numbers
 from arc.job.adapters.common import (adopted_reference_is_unrestricted, default_incore_adapters,
                                       derived_instability_breaks_spin_symmetry, is_restricted,
                                       REFERENCE_AGNOSTIC_METHOD_TYPES, REFERENCE_CHANGE_AVAILABLE_KEY,
@@ -12166,6 +12166,7 @@ class _FakeClusterTestCase(unittest.TestCase):
 
     def scheduler(self, server='local', restart_dict=None, rxn_list=None, testing=True, extra_species=()) -> Scheduler:
         """A Scheduler with the science of its main loop replaced, so that only its bookkeeping of jobs is left."""
+        highest_job_numbers.clear()  # Each session is a new process.
         species = [ARCSpecies(label=self.LABEL, smiles='CN', xyz=TestQueueOutageBound.XYZ)]
         species.extend(extra_species)
         for rxn in rxn_list or []:
@@ -13112,6 +13113,118 @@ class TestSaveBeforeSubmit(_FakeClusterTestCase):
                 self.assertEqual(list(restarted.job_dict[self.SCANNED]['scan']), [name for name, _ in jobs])
                 self.assertEqual(submitted_scans(), jobs)
                 self.assertEqual(len(self.cluster.submitted), 2)
+
+    def job_list_path(self):
+        return os.path.join(self.project_directory, 'initiated_jobs.csv')
+
+    def fill_the_job_list(self):
+        """Add jobs of another project to the user's list of jobs, up to the 10,000 lines at which ARC archives it."""
+        with open(self.job_list_path()) as f:
+            lines = sum(1 for _ in f)
+        with open(self.job_list_path(), 'a') as f:
+            csv.writer(f).writerows([number, 'another_project', 'spc', 'opt', False, 0, 1, f'opt_a{number}',
+                                     number, 'server3', 'gaussian', 14, 'level'] for number in range(lines, 10000))
+
+    def new_scan_session(self, server):
+        """
+        Make a scan session (see ``scan_session()``) of a user whose list of jobs does not exist yet.
+
+        Args:
+            server (str): The server name.
+
+        Returns:
+            Scheduler: The session, whose first job gets the number 1.
+        """
+        if os.path.isfile(self.job_list_path()):
+            os.remove(self.job_list_path())
+        return self.scan_session(server)
+
+    def check_own_name_and_folder_per_scan(self, sched, rotors):
+        """
+        Check that ARC tracks one scan per rotor, and that no two queued jobs share a name or a folder.
+
+        Args:
+            sched (Scheduler): The session, after it submitted the last scan.
+            rotors (list[int]): The indices of the rotors, each with a queued scan.
+        """
+        jobs = sched.job_dict[self.SCANNED]['scan']
+        queue = [(job_id, job['name'], os.path.basename(job['folder'])) for job_id, job in self.cluster.jobs.items()]
+        self.assertEqual(sorted(job.rotor_index for job in jobs.values()), rotors,
+                         f'ARC tracks {[(name, job.job_id) for name, job in jobs.items()]}, the queue has {queue}')
+        self.assertEqual(sorted(sched.running_jobs[self.SCANNED]), sorted(jobs))
+        self.assertEqual(self.cluster.most_copies, 1, queue)
+        self.assertEqual(len({name for _, name, _ in queue}), len(queue), queue)
+
+    def check_the_next_scan_after_a_restart(self, change_the_job_list):
+        """
+        Kill ARC while an opt job a1 and a scan a2 are in the queue, change the list of jobs, and restart ARC, which
+        then starts the scan of the next rotor.
+
+        Args:
+            change_the_job_list (Callable[[], None]): What happens to the list of jobs between the two sessions.
+        """
+        self.SCANNED = 'C3H7OO'  # restart.yml is sorted by label: this species is restored before ``LABEL``.
+        for server in ('local', 'server2'):
+            with self.subTest(server=server):
+                sched = self.new_scan_session(server)
+                sched.output[self.LABEL]['convergence'] = None  # Its opt job still runs.
+                self.run_kind(sched, 'opt')
+                run_job = sched.run_job
+
+                def killed_before_the_second_scan(**kwargs):
+                    if kwargs['rotor_index'] == 1:
+                        raise _KilledDuringSubmission
+                    run_job(**kwargs)
+
+                with patch.object(sched, 'run_job', side_effect=killed_before_the_second_scan), \
+                        self.assertRaises(_KilledDuringSubmission):
+                    sched.run_scan_jobs(self.SCANNED)
+                saved = read_yaml_file(sched.restart_path)['running_jobs']
+                self.assertEqual([(label, [job['job_name'] for job in jobs]) for label, jobs in saved.items()],
+                                 [(self.SCANNED, ['scan_a2']), (self.LABEL, ['opt_a1'])])
+                change_the_job_list()
+                restarted = self.restart_scan_session(sched, server)
+                self.assertEqual(len(self.cluster.submitted), 3)
+                self.check_own_name_and_folder_per_scan(restarted, rotors=[0, 1])
+
+    def test_a_new_scan_does_not_take_the_name_of_a_queued_one_after_the_job_list_was_deleted(self):
+        self.check_the_next_scan_after_a_restart(lambda: os.remove(self.job_list_path()))
+
+    def test_a_new_scan_does_not_take_the_name_of_a_queued_one_after_a_restart_archived_the_job_list(self):
+        self.check_the_next_scan_after_a_restart(self.fill_the_job_list)
+
+    def test_a_new_scan_does_not_take_the_name_of_a_queued_one_after_a_session_archived_the_job_list(self):
+        """The other project adds its jobs while ARC submits its first scan, e.g., while it waits for the job cap."""
+        for server in ('local', 'server2'):
+            with self.subTest(server=server):
+                sched = self.new_scan_session(server)
+                species = sched.species_dict[self.SCANNED]
+                species.rotors_dict, species.number_of_rotors = dict(), 0
+                species.determine_rotors()  # All of its rotors: the third scan is the second one after the archiving.
+                rotors = sorted(species.rotors_dict)
+                self.assertGreater(len(rotors), 2)
+                submit = self.cluster.submit
+
+                def submit_beside_another_project(*args, **kwargs):
+                    if not self.cluster.submitted:
+                        self.fill_the_job_list()
+                    return submit(*args, **kwargs)
+
+                with patch.object(self.cluster, 'submit', side_effect=submit_beside_another_project):
+                    sched.run_scan_jobs(self.SCANNED)
+                self.assertEqual(self.cluster.submitted[0][0], 'scan_a1')
+                self.assertEqual(len(self.cluster.submitted), len(rotors))
+                self.check_own_name_and_folder_per_scan(sched, rotors)
+
+    def test_a_new_job_does_not_take_the_number_of_a_directed_scan_whose_folder_was_removed(self):
+        sched = self.scheduler()
+        self.spawn_scan(sched, points=(0.0,))
+        scan, = sched.job_dict[self.LABEL]['directed_scan'].values()
+        self.assertEqual(scan.job_num, 1)
+        sched.schedule_jobs()
+        self.assertFalse(os.path.exists(scan.local_path))
+        os.rename(self.job_list_path(), f'{self.job_list_path()}.old')
+        self.assertEqual(self.run_kind(sched, 'opt').job_num, 2)
 
 
 class TestOneEntryPerJob(_FakeClusterTestCase):

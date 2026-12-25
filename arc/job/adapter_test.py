@@ -403,6 +403,28 @@ class TestDirectedScanSurvivesTheRestartFile(unittest.TestCase):
         self.assertNotIn('queue', job.as_dict())
         self.assertNotIn('attempted_queues', job.as_dict())
 
+
+class TestJobNumber(unittest.TestCase):
+    """
+    Contains unit tests for the number that a new job gets.
+    """
+
+    def test_a_new_job_gets_a_number_above_the_job_folders_of_its_project(self):
+        """The list of jobs is new, and the project directory has a name that is also a pattern."""
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        project_directory = os.path.join(root, 'run[1]')
+        for folder in ('Species/spc1/opt_a7', 'TSs/TS0/directed_scan_a12', 'TS_guesses/TS0/tsg20',
+                       'Species/spc_a30/conf_opt_31', 'Species/spc1/scan_a40_old', 'batches/pipe_a50'):
+            os.makedirs(os.path.join(project_directory, 'calcs', folder))
+        with patch('arc.job.adapter.local_arc_path', root):
+            jobs = [GaussianAdapter(execution_type='queue', job_type='opt', level=Level(method='b3lyp', basis='6-31g'),
+                                    project='test', project_directory=project_directory,
+                                    species=[ARCSpecies(label='spc1', smiles='CCO')], testing=True) for _ in range(2)]
+        self.assertEqual([(job.job_num, job.job_server_name, job.job_name) for job in jobs],
+                         [(13, 'a13', 'opt_a13'), (14, 'a14', 'opt_a14')])
+
+
 class TestRotateCSV(unittest.TestCase):
     """
     Contains unit tests for the CSV rotation logic.

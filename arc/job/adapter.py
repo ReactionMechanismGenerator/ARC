@@ -11,6 +11,7 @@ or be submitted to the queue, in which case a powerful "pipe" (similar to job ar
 
 import csv
 import datetime
+import glob
 import itertools
 import math
 import os
@@ -67,6 +68,24 @@ constraint_type_dict = {2: 'B', 3: 'A', 4: 'D'}
 MEMORY_GB_TO_MIB = 1024
 DEFAULT_JOB_MEMORY_OVERHEAD = 1.10
 CAPPED_JOB_MEMORY_OVERHEAD = 1.05
+
+highest_job_numbers = dict()  # Of each project directory, in this session.
+
+
+def raise_highest_job_number(project_directory: str, names: list[str]) -> int:
+    """
+    Raise the highest job number known for a project to the numbers in some job names, folders or queue names.
+
+    Args:
+        project_directory (str): The project directory.
+        names (list[str]): Names such as ``'opt_a12'`` or ``'a12'``. A name without a number is skipped.
+
+    Returns:
+        int: The highest number known by now, ``0`` if there is none.
+    """
+    numbers = [int(match.group(1)) for match in (re.search(r'(?:^|_)a(\d+)$', name) for name in names) if match]
+    highest_job_numbers[project_directory] = max(numbers + [highest_job_numbers.get(project_directory, 0)])
+    return highest_job_numbers[project_directory]
 
 
 class JobEnum(str, Enum):
@@ -738,7 +757,10 @@ class JobAdapter(ABC):
                 job_num += 1
                 if job_num == 100000:
                     job_num = 0
-            self.job_num = job_num
+        # The count starts again when the file is archived or deleted, the numbers of a project must not.
+        folders = glob.glob(os.path.join('*', '*', '*_a*'), root_dir=os.path.join(self.project_directory, 'calcs'))
+        self.job_num = max(job_num, raise_highest_job_number(self.project_directory, folders) + 1)
+        raise_highest_job_number(self.project_directory, [f'a{self.job_num}'])
         # Rotate after counting to avoid a second full read of the file.
         self._rotate_csv_if_needed(csv_path, max_lines=10000, line_count=line_count)
         # 2. Set other related attributes job_name and job_server_name.
