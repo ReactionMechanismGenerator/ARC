@@ -5,6 +5,7 @@
 This module contains unit tests for the arc.main module related to the restart feature of ARC
 """
 
+import copy
 import os
 import shutil
 import tempfile
@@ -225,11 +226,8 @@ class TestRestart(unittest.TestCase):
         self.addCleanup(shutil.rmtree, os.path.dirname(project_directory), ignore_errors=True)
         shutil.copytree(fixture_dir, project_directory)
         restart_path = os.path.join(project_directory, 'restart_paths.yml')
-        input_dict = read_yaml_file(path=restart_path, project_directory=project_directory)
-        input_dict['project_directory'] = project_directory
-        ARC(**input_dict)
-        globalized_restart_path = os.path.join(project_directory, 'restart_paths_globalized.yml')
-        content = read_yaml_file(globalized_restart_path)  # not giving a project directory, this is tested in common
+        content = read_yaml_file(path=restart_path, project_directory=project_directory)
+        ARC(**copy.deepcopy(content), project_directory=project_directory)
         self.assertEqual(content['output']['restart'], 'Restarted ARC at 2020-02-28 12:51:14.446086; ')
         self.assertIn(os.path.join(project_directory, 'calcs', 'Species', 'HCN', 'freq_a38229', 'output.out'),
                       content['output']['spc']['paths']['freq'])

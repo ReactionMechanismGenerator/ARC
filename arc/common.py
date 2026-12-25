@@ -23,7 +23,7 @@ import warnings
 import yaml
 from collections import Counter, deque
 from typing import TYPE_CHECKING, Any
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 import numpy as np
 import pandas as pd
@@ -440,19 +440,20 @@ def read_yaml_file(path: str,
 
     Args:
         path (str): The YAML file path to read.
-        project_directory (str, optional): The current project directory to rebase upon.
+        project_directory (str, optional): The current project directory. If given, the paths of a restart file
+                                           are rebased on it (see ``rebase_restart_paths``).
 
     Returns: dict | list
         The content read from the file.
     """
-    if project_directory is not None:
-        path = globalize_paths(path, project_directory)
     if not isinstance(path, str):
         raise InputError(f'path must be a string, got {path} which is a {type(path)}')
     if not os.path.isfile(path):
         raise InputError(f'Could not find the YAML file {path}')
     with open(path, 'r') as f:
         content = yaml.load(stream=f, Loader=ARCYAMLLoader)
+    if project_directory is not None:
+        content = rebase_restart_paths(content, project_directory)
     return content
 
 
@@ -524,177 +525,93 @@ def to_yaml(py_content: list | dict) -> str:
     return yaml_str
 
 
-def globalize_paths(file_path: str,
-                    project_directory: str,
-                    ) -> str:
+PROJECT_SUBFOLDER_PATH = re.compile(r'(?=/)(.*?)/(?:calcs/(?:Species|TSs|TS_guesses|batches)|output/(?:Species|rxns))/')
+
+
+def rebase_restart_paths(content: dict | list, project_directory: str) -> dict | list:
     """
-    Rebase all file paths in the contents of the given file on the current project path.
+    Rebase the paths in the content of a restart file on the current project directory.
     Useful when restarting an ARC project in a different folder or on a different machine.
 
-    The folder the file was written in is read from the file itself (see ``find_old_project_directory``).
-    When it is found, every absolute path inside it is rebased, and paths outside it are left untouched.
-    Otherwise, only paths under the project's ``calcs/`` species, TS and TS-guess folders are rebased.
+    A restart file has a non-empty ``output`` or ``running_jobs``. Any other content, e.g., of a new input file,
+    is returned as it is. In a restart file, each string value that is the old project directory or a path inside it
+    is rebased, and the project directory of the file and of each running job becomes the current one.
+    If the old project directory is the root folder, only paths in ``/calcs`` and ``/output`` are rebased.
 
     Args:
-        file_path (str): A path to the file to check.
-                         The contents of this file will be changed and saved as a different file.
+        content (dict | list): The content of the file.
         project_directory (str): The current project directory to rebase upon.
 
-    Returns: str
-        A path to the respective file with rebased absolute file paths.
+    Returns:
+        dict | list: The content with the rebased paths.
     """
-    modified = False
-    new_lines = list()
-    if project_directory[-1] != '/':
-        project_directory += '/'
-    with open(file_path, 'r') as f:
-        lines = f.readlines()
-    joined_lines = join_wrapped_yaml_paths(lines, file_path)
-    old_project_directory = find_old_project_directory([joined for joined, _ in joined_lines if joined is not None])
-    for joined, original in joined_lines:
-        new_line = joined if joined is None else globalize_path(joined, project_directory, old_project_directory)
-        new_line = original if new_line == joined else new_line  # A path that is not rebased keeps its text.
-        modified = modified or new_line != original
-        new_lines.append(new_line)
-    if modified:
-        base_name, file_name = os.path.split(file_path)
-        file_name_splits = file_name.split('.')
-        new_file_name = '.'.join(file_name_splits[:-1]) + '_globalized.' + str(file_name_splits[-1])
-        new_path = os.path.join(base_name, new_file_name)
-        with open(new_path, 'w') as f:
-            f.writelines(new_lines)
-        return new_path
-    else:
-        return file_path
+    if not isinstance(content, dict) or not (content.get('output') or content.get('running_jobs')):
+        return content
+    new = project_directory.rstrip('/')
+    old = find_old_project_directory(content, new)
+    if old is not None and old != new:
+        inside_old = re.compile(re.escape(old) + (r'(?:/|\Z)' if old else '/(?:calcs|output)/'))
+        content = map_strings(content, lambda value: new + value[len(old):] if inside_old.match(value) else value)
+    for entry in [content] + [job for jobs in (content.get('running_jobs') or dict()).values() for job in jobs]:
+        if 'project_directory' in entry:
+            entry['project_directory'] = new
+    return content
 
 
-YAML_PATH_LINE = re.compile(r"""^\s*(?:-\s+)?(?:(?P<key>[^\s'"#][^'"#]*?):\s+)?(?P<quote>['"]?)(?P<value>/.*?)(?P=quote)"""
-                            r"""(?P<comment>\s+#.*)?\s*$""")
-PROJECT_SUBFOLDER_PATH = re.compile(r"""(/.+?)/(?:calcs/(?:Species|TSs|TS_guesses)|output/(?:Species|rxns))/""")
-
-
-def join_wrapped_yaml_paths(lines: list[str], file_path: str) -> list[tuple[str | None, str]]:
+def map_strings(value: Any, function: Callable[[str], str]) -> Any:
     """
-    Join each absolute path that YAML wrapped over several lines (``yaml.dump`` wraps a long value at a space)
-    into one line, so the path is read and rebased whole. PyYAML's scanner gives the start and end of each value.
-    A path in a block scalar (``|`` or ``>``) is not joined; it is left as it is (its joined line is ``None``)
-    and named in a warning.
+    Apply a function to each string value in nested dictionaries, lists and tuples. Dictionary keys are not changed.
 
     Args:
-        lines (list[str]): The lines of the file.
-        file_path (str): The path of the file, for the warning.
+        value (Any): The value to go through.
+        function (Callable[[str], str]): The function to apply.
 
     Returns:
-        list[tuple[str | None, str]]: For each line, or group of lines that holds one wrapped path, the joined
-                                      line and the original text.
+        Any: A copy of the value with the results.
     """
-    try:
-        tokens = list(yaml.scan(''.join(lines), Loader=getattr(yaml, 'CSafeLoader', yaml.SafeLoader)))
-    except yaml.YAMLError:
-        return [(line, line) for line in lines]
-    key, spans = None, list()
-    for previous, token in zip([None] + tokens, tokens):
-        if not isinstance(token, yaml.ScalarToken):
-            continue
-        if isinstance(previous, yaml.KeyToken):
-            key = token.value
-        first, last = token.start_mark.line, token.end_mark.line - (token.end_mark.column == 0)
-        if first == last or not token.value.startswith('/') or (spans and first <= spans[-1][1]):
-            continue
-        if token.style in ('|', '>'):
-            logger.warning(f'Could not rebase the path under "{key}" in {file_path}, it is left as it is.')
-            spans.append((first, last, None))
-            continue
-        spans.append((first, last, lines[first][:token.start_mark.column]
-                      + format_yaml_path_scalar(token.value, token.style or '') + lines[last][token.end_mark.column:]))
-    joined_lines = [(line, line) for line in lines]
-    for first, last, joined in reversed(spans):
-        joined_lines[first:last + 1] = [(joined, ''.join(lines[first:last + 1]))]
-    return joined_lines
+    if isinstance(value, dict):
+        return {key: map_strings(val, function) for key, val in value.items()}
+    if isinstance(value, (list, tuple)):
+        return type(value)(map_strings(val, function) for val in value)
+    return function(value) if isinstance(value, str) else value
 
 
-def parse_yaml_path_line(line: str) -> tuple[re.Match, str] | None:
+def find_old_project_directory(content: dict, project_directory: str) -> str | None:
     """
-    Read the absolute path a YAML line holds as its whole scalar value, e.g. ``  freq: /a b/output.out``.
-    A YAML comment after the value (whitespace and ``#``) is not part of the path.
+    Find the project directory a restart file was written in: the absolute one that its running jobs state,
+    otherwise the most common one among the paths in ``output``. A choice between several is logged as a warning.
 
     Args:
-        line (str): A line of a YAML file.
-
-    Returns:
-        tuple[re.Match, str] | None: The ``YAML_PATH_LINE`` match and the path with its YAML quoting removed,
-                                     or ``None`` if the line's value is not an absolute path.
-    """
-    match = YAML_PATH_LINE.match(line)
-    if match is None:
-        return None
-    quote, value = match.group('quote'), match.group('value')
-    if quote == "'":
-        return match, value.replace("''", "'")
-    if quote == '"':
-        try:
-            value = yaml.safe_load(f'"{value}"')
-        except yaml.YAMLError:
-            return None
-    return match, value
-
-
-def format_yaml_path_scalar(path: str, quote: str) -> str:
-    """
-    Write a path as a YAML scalar in the given quote style, quoting a plain path that would not read back as itself.
-
-    Args:
-        path (str): The path.
-        quote (str): The quote style of the scalar it replaces: ``"'"``, ``'"'``, or ``''`` for a plain scalar.
-
-    Returns:
-        str: The YAML scalar.
-    """
-    if quote == '"':
-        return '"' + path.replace('\\', '\\\\').replace('"', '\\"') + '"'
-    if quote == '':
-        try:
-            if yaml.safe_load(path) == path:
-                return path
-        except yaml.YAMLError:
-            pass  # Not a valid plain scalar; fall through to the single-quoted form.
-    return "'" + path.replace("'", "''") + "'"
-
-
-def find_old_project_directory(lines: list[str]) -> str | None:
-    """
-    Find the project directory a restart (or input) file was written in.
-
-    A ``project_directory:`` entry (each running job records one) is authoritative. Without one, the
-    directory is the most common prefix of paths into the ARC project subfolders ``calcs/Species``,
-    ``calcs/TSs``, ``calcs/TS_guesses``, ``output/Species`` and ``output/rxns``. Only whole YAML scalar
-    values are read, so a path may hold spaces.
-
-    Args:
-        lines (list[str]): The lines of the file.
+        content (dict): The content of the restart file.
+        project_directory (str): The current project directory, returned if the running jobs state it, or if they
+                                 state none and ``output`` has a path in it, since the project was not moved.
 
     Returns:
         str | None: The old project directory without a trailing slash, or ``None`` if none is found.
     """
     stated, inferred = Counter(), Counter()
-    for line in lines:
-        parsed = parse_yaml_path_line(line)
-        if parsed is None:
-            continue
-        match, path = parsed
-        if match.group('key') == 'project_directory':
-            stated[path.rstrip('/')] += 1
-        elif (subfolder := PROJECT_SUBFOLDER_PATH.match(path)) is not None:
-            inferred[subfolder.group(1)] += 1
-    for counter in (stated, inferred):
-        if counter:
-            return counter.most_common(1)[0][0]
-    return None
+    for jobs in (content.get('running_jobs') or dict()).values():
+        stated.update(job['project_directory'].rstrip('/') for job in jobs
+                      if os.path.isabs(job.get('project_directory') or ''))
+
+    def infer(value: str) -> str:
+        if (match := PROJECT_SUBFOLDER_PATH.match(value)) is not None:
+            inferred[match.group(1)] += 1
+        return value
+
+    map_strings(content.get('output'), infer)
+    candidates = stated or inferred
+    if project_directory in candidates:
+        return project_directory
+    old, *others = [directory for directory, _ in candidates.most_common()] or [None]
+    if others and not stated:
+        logger.warning(f'The output in the restart file has paths of several projects. Rebasing the paths in "{old}" '
+                       f'on "{project_directory}", and leaving the paths in {others} as they are.')
+    return old
 
 
 def globalize_path(string: str,
                    project_directory: str,
-                   old_project_directory: str | None = None,
                    ) -> str:
     """
     Rebase an absolute file path on the current project path.
@@ -703,33 +620,11 @@ def globalize_path(string: str,
     Args:
         string (str): A string containing a path to rebase.
         project_directory (str): The current project directory to rebase upon.
-        old_project_directory (str, optional): The project directory the string was written in. If given, the
-                                               string is read as a YAML line: a whole scalar value that is a path
-                                               inside it, or a ``project_directory`` value, is rebased, and no other
-                                               value is changed. If not, only paths under ``calcs/Species``,
-                                               ``calcs/TSs`` and ``calcs/TS_guesses`` are rebased.
 
     Returns: str
         A string with the rebased path.
     """
     new_directory = project_directory.rstrip('/') or project_directory
-    if old_project_directory is not None:
-        parsed = parse_yaml_path_line(string)
-        if parsed is None:
-            return string
-        match, path = parsed
-        old_directory = old_project_directory.rstrip('/')
-        if match.group('key') == 'project_directory':
-            new_path = new_directory
-        elif old_directory and (path == old_directory or path.startswith(old_directory + '/')):
-            new_path = new_directory + path[len(old_directory):]
-        else:
-            return string
-        if new_path == path:
-            return string
-        quote = match.group('quote')
-        return string[:match.start('quote')] + format_yaml_path_scalar(new_path, quote) \
-            + string[match.end('value') + len(quote):]
     if any(f'/calcs/{folder}/' in string for folder in ('Species', 'TSs', 'TS_guesses')) \
             and new_directory + '/' not in string:
         splits = string.split('/calcs/')

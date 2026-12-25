@@ -7,6 +7,7 @@ This module contains unit tests for ARC's common module
 
 import copy
 import datetime
+import logging
 import os
 import shutil
 import tempfile
@@ -1065,9 +1066,7 @@ class TestCommon(unittest.TestCase):
         self.addCleanup(shutil.rmtree, os.path.dirname(project_directory), ignore_errors=True)
         shutil.copytree(os.path.join(common.ARC_TESTING_PATH, 'restart', '4_globalized_paths'), project_directory)
         restart_path = os.path.join(project_directory, 'restart_paths.yml')
-        common.globalize_paths(file_path=restart_path, project_directory=project_directory)
-        globalized_restart_path = os.path.join(project_directory, 'restart_paths_globalized.yml')
-        content = common.read_yaml_file(globalized_restart_path)
+        content = common.read_yaml_file(path=restart_path, project_directory=project_directory)
         self.assertEqual(content['output']['restart'], 'Restarted ARC at 2020-02-28 12:51:14.446086; ')
         self.assertIn(os.path.join(project_directory, 'calcs', 'Species', 'HCN', 'freq_a38229', 'output.out'),
                       content['output']['spc']['paths']['freq'])
@@ -1095,295 +1094,15 @@ class TestCommon(unittest.TestCase):
         globalized_string = common.globalize_path(string=string, project_directory='~/Code/runs/run_1/')
         self.assertEqual(globalized_string, '    project_directory: ~/Code/runs/run_1/')
 
-    def test_globalize_paths_rebases_every_path_inside_the_old_project(self):
-        """Test that a moved project gets output/ and calcs/TS_guesses/ paths rebased too, and nothing outside it"""
-        tmp_dir = tempfile.mkdtemp(prefix='arc_test_globalize_')
-        self.addCleanup(shutil.rmtree, tmp_dir, ignore_errors=True)
-        new_dir = os.path.join(tmp_dir, 'moved', 'proj')
-        old = '/old/home/runs/proj'
-        restart = {'project': 'proj',
-                   'output': {'H2O': {'paths': {'freq': f'{old}/calcs/Species/H2O/freq_a1/output.out',
-                                                'geo': f'{old}/output/Species/H2O/geometry/H2O.xyz'}}},
-                   'species': [{'label': 'H2O',
-                                'rotors_dict': {0: {'scan_path': f'{old}/output/Species/H2O/rotors/scan_a2.out'}},
-                                'yml_path': '/elsewhere/other_proj/output/Species/OH/OH.yml'},
-                               {'label': 'TS0', 'checkfile': f'{old}/calcs/TS_guesses/TS0/tsg_a3/check.chk'}],
-                   'reactions': [{'label': 'rxn', 'ts_xyz_guess': f'{old}/output/rxns/rxn/ts.xyz'}],
-                   'running_jobs': {'H2O': [{'job_name': 'sp_a4', 'project_directory': old}]},
-                   'notes': f'{old}_backup/calcs is a sibling folder, and so is {old}2/output',
-                   }
-        os.makedirs(new_dir)
-        restart_path = os.path.join(new_dir, 'restart.yml')
-        common.save_yaml_file(path=restart_path, content=restart)
-        globalized_path = common.globalize_paths(file_path=restart_path, project_directory=new_dir)
-        self.assertNotEqual(globalized_path, restart_path)
-        content = common.read_yaml_file(globalized_path)
-        self.assertEqual(content['output']['H2O']['paths']['freq'], f'{new_dir}/calcs/Species/H2O/freq_a1/output.out')
-        self.assertEqual(content['output']['H2O']['paths']['geo'], f'{new_dir}/output/Species/H2O/geometry/H2O.xyz')
-        self.assertEqual(content['species'][0]['rotors_dict'][0]['scan_path'],
-                         f'{new_dir}/output/Species/H2O/rotors/scan_a2.out')
-        self.assertEqual(content['species'][0]['yml_path'], '/elsewhere/other_proj/output/Species/OH/OH.yml')
-        self.assertEqual(content['species'][1]['checkfile'], f'{new_dir}/calcs/TS_guesses/TS0/tsg_a3/check.chk')
-        self.assertEqual(content['reactions'][0]['ts_xyz_guess'], f'{new_dir}/output/rxns/rxn/ts.xyz')
-        self.assertEqual(content['running_jobs']['H2O'][0]['project_directory'], new_dir)
-        self.assertEqual(content['notes'], restart['notes'])
-
     def test_find_old_project_directory(self):
-        """Test inferring the project directory a restart file was written in"""
-        self.assertIsNone(common.find_old_project_directory([]))
-        self.assertIsNone(common.find_old_project_directory(['project: proj\n', 'freq: /tmp/x/output.out\n']))
-        lines = ['      freq: /a/b/proj/calcs/Species/H2O/freq_a1/output.out\n',
-                 '      geo: /a/b/proj/output/Species/H2O/geometry/H2O.xyz\n',
-                 '  yml_path: /x/other/output/Species/OH/OH.yml\n']
-        self.assertEqual(common.find_old_project_directory(lines), '/a/b/proj')
-        lines.append('    project_directory: /stated/proj/\n')
-        self.assertEqual(common.find_old_project_directory(lines), '/stated/proj')
-
-    def test_globalize_paths_with_spaces_in_the_old_and_new_project_directories(self):
-        """Test that a move between two project folders whose paths hold a space rebases whole path values"""
-        tmp_dir = tempfile.mkdtemp(prefix='arc_test_globalize_')
-        self.addCleanup(shutil.rmtree, tmp_dir, ignore_errors=True)
-        new_dir = os.path.join(tmp_dir, 'my moved', 'proj')
-        os.makedirs(new_dir)
-        old = '/old/my runs/proj'
-        restart_path = os.path.join(new_dir, 'restart.yml')
-        with open(restart_path, 'w') as f:
-            f.write(f"""project: proj
-output:
-  H2O:
-    paths:
-      freq: {old}/calcs/Species/H2O/freq_a1/output.out
-      geo: '{old}/output/Species/H2O/geometry/H2O.xyz'
-      sp: "{old}/calcs/Species/H2O/sp_a2/output.out"
-species:
-- label: H2O
-  rotors_dict:
-    0:
-      scan_path: {old}/output/Species/H2O/rotors/scan_a3.out
-  yml_path: /old/my runs/projB/output/Species/OH/OH.yml
-reactions:
-- label: rxn
-  ts_xyz_guess: '{old}/output/rxns/rxn/ts.xyz'
-running_jobs:
-  H2O:
-  - job_name: sp_a4
-    project_directory: {old}
-  - project_directory: '{old}/'
-    job_name: sp_a5
-notes: {old} is where it ran
-""")
-        globalized_path = common.globalize_paths(file_path=restart_path, project_directory=new_dir)
-        content = common.read_yaml_file(globalized_path)
-        paths = content['output']['H2O']['paths']
-        self.assertEqual(paths['freq'], f'{new_dir}/calcs/Species/H2O/freq_a1/output.out')
-        self.assertEqual(paths['geo'], f'{new_dir}/output/Species/H2O/geometry/H2O.xyz')
-        self.assertEqual(paths['sp'], f'{new_dir}/calcs/Species/H2O/sp_a2/output.out')
-        self.assertEqual(content['species'][0]['rotors_dict'][0]['scan_path'],
-                         f'{new_dir}/output/Species/H2O/rotors/scan_a3.out')
-        self.assertEqual(content['species'][0]['yml_path'], '/old/my runs/projB/output/Species/OH/OH.yml')
-        self.assertEqual(content['reactions'][0]['ts_xyz_guess'], f'{new_dir}/output/rxns/rxn/ts.xyz')
-        self.assertEqual([job['project_directory'] for job in content['running_jobs']['H2O']], [new_dir, new_dir])
-        self.assertEqual(content['notes'], f'{old} is where it ran')
-
-        self.assertEqual(common.find_old_project_directory([f'      freq: {old}/calcs/Species/H2O/freq_a1/output.out\n',
-                                                            f"      geo: '{old}/output/Species/H2O/H2O.xyz'\n"]),
-                         old)
-        self.assertEqual(common.find_old_project_directory([f"    project_directory: '{old}/'\n"]), old)
-
-    def _globalize_small_restart_file(self, body: str, old: str = '/old/proj') -> tuple[dict, str, str]:
-        """Write a small restart file made of ``body`` (``{old}`` is the old project folder), globalize it,
-        and return the globalized content, the globalized text, and the new project folder"""
-        tmp_dir = tempfile.mkdtemp(prefix='arc_test_globalize_')
-        self.addCleanup(shutil.rmtree, tmp_dir, ignore_errors=True)
-        new_dir = os.path.join(tmp_dir, 'proj')
-        os.makedirs(new_dir)
-        restart_path = os.path.join(new_dir, 'restart.yml')
-        with open(restart_path, 'w') as f:
-            f.write(body.replace('{old}', old))
-        globalized_path = common.globalize_paths(file_path=restart_path, project_directory=new_dir)
-        with open(globalized_path, 'r') as f:
-            text = f.read()
-        return common.read_yaml_file(globalized_path), text, new_dir
-
-    def test_globalize_paths_with_no_yaml_comment(self):
-        """Test that a plain path, a quoted path and the project directory are rebased when no line has a comment"""
-        content, text, new_dir = self._globalize_small_restart_file("""project: proj
-output:
-  H2O:
-    paths:
-      freq: {old}/calcs/Species/H2O/freq_a1/output.out
-      geo: '{old}/output/Species/H2O/geometry/H2O #1.xyz'
-running_jobs:
-  H2O:
-  - job_name: sp_a4
-    project_directory: {old}
-""")
-        self.assertEqual(content['output']['H2O']['paths']['freq'], f'{new_dir}/calcs/Species/H2O/freq_a1/output.out')
-        self.assertEqual(content['output']['H2O']['paths']['geo'], f'{new_dir}/output/Species/H2O/geometry/H2O #1.xyz')
-        self.assertEqual(content['running_jobs']['H2O'][0]['project_directory'], new_dir)
-        self.assertNotIn('/old/proj', text)
-
-    def test_globalize_paths_with_a_yaml_comment_after_the_project_directory(self):
-        """Test that the project directory is rebased when a YAML comment follows it, and the comment is kept"""
-        content, text, new_dir = self._globalize_small_restart_file("""project: proj
-output:
-  H2O:
-    paths:
-      freq: {old}/calcs/Species/H2O/freq_a1/output.out
-running_jobs:
-  H2O:
-  - job_name: sp_a4
-    project_directory: {old} # where it ran
-""")
-        self.assertEqual(content['running_jobs']['H2O'][0]['project_directory'], new_dir)
-        self.assertEqual(content['output']['H2O']['paths']['freq'], f'{new_dir}/calcs/Species/H2O/freq_a1/output.out')
-        self.assertIn(f'    project_directory: {new_dir} # where it ran\n', text)
-
-    def test_globalize_paths_with_a_yaml_comment_after_a_plain_path(self):
-        """Test that a plain path is rebased when a YAML comment follows it, and the comment is kept"""
-        content, text, new_dir = self._globalize_small_restart_file("""project: proj
-output:
-  H2O:
-    paths:
-      freq: {old}/calcs/Species/H2O/freq_a1/output.out  # the plain path
-""")
-        self.assertEqual(content['output']['H2O']['paths']['freq'], f'{new_dir}/calcs/Species/H2O/freq_a1/output.out')
-        self.assertIn('  # the plain path\n', text)
-        self.assertNotIn('/old/proj', text)
-
-    def test_globalize_paths_with_a_yaml_comment_after_a_quoted_path(self):
-        """Test that a quoted path is rebased when a YAML comment follows it, and the comment is kept"""
-        content, text, new_dir = self._globalize_small_restart_file("""project: proj
-output:
-  H2O:
-    paths:
-      geo: '{old}/output/Species/H2O/geometry/H2O #1.xyz' # the quoted path
-      sp: "{old}/calcs/Species/H2O/sp_a2/output.out"   # it's the sp
-""")
-        self.assertEqual(content['output']['H2O']['paths']['geo'], f'{new_dir}/output/Species/H2O/geometry/H2O #1.xyz')
-        self.assertEqual(content['output']['H2O']['paths']['sp'], f'{new_dir}/calcs/Species/H2O/sp_a2/output.out')
-        self.assertIn(' # the quoted path\n', text)
-        self.assertIn("   # it's the sp\n", text)
-        self.assertNotIn('/old/proj', text)
-
-    LONG_OLD_PROJECT = '/home/user/My Research Projects/combustion of oxygenated fuels/ARC runs/project one'
-
-    def _restart_data_with_long_paths(self, old: str, with_project_directory: bool) -> dict:
-        """Restart data whose paths ``to_yaml`` wraps over two lines when ``old`` is long"""
-        data = {'output': {'H2O': {'paths': {'freq': f'{old}/calcs/Species/H2O/freq_a1/output.out',
-                                             'geo': f'{old}/output/Species/H2O/geometry/H2O.xyz',
-                                             'sp': f'{old}/calcs/Species/H2O/sp it: is/output.out'}}}}
-        if with_project_directory:
-            data['running_jobs'] = {'H2O': [{'job_name': 'sp_a4', 'project_directory': old}]}
-        return data
-
-    def test_globalize_paths_with_paths_that_to_yaml_wrapped(self):
-        """Test that restart data written by to_yaml with a long project folder with spaces is rebased whole"""
-        for with_project_directory in (True, False):
-            with self.subTest(with_project_directory=with_project_directory):
-                body = common.to_yaml(self._restart_data_with_long_paths('{old}', with_project_directory))
-                wrapped = common.to_yaml(self._restart_data_with_long_paths(self.LONG_OLD_PROJECT,
-                                                                            with_project_directory))
-                self.assertTrue(any(line.startswith('        ') and ':' not in line.split('/')[0]
-                                    for line in wrapped.splitlines()), 'to_yaml did not wrap a path')
-                content, text, new_dir = self._globalize_small_restart_file(wrapped)
-                self.assertEqual(content, common.from_yaml(body.replace('{old}', new_dir)))
-                self.assertNotIn('My Research Projects', text)
-                self.assertNotIn('project\n', text)
-
-    def test_globalize_paths_with_a_wrapped_quoted_path(self):
-        """Test that a single-quoted and a double-quoted path wrapped over two lines are rebased whole"""
-        content, text, new_dir = self._globalize_small_restart_file("""project: proj
-output:
-  H2O:
-    paths:
-      geo: '{old}/output/Species/H2O/geometry/it''s
-        the H2O #1.xyz' # the geometry
-      sp: "{old}/calcs/Species/H2O/sp
-        \\"a2\\"/output.out"
-""", old=self.LONG_OLD_PROJECT)
-        self.assertEqual(content['output']['H2O']['paths']['geo'],
-                         f"{new_dir}/output/Species/H2O/geometry/it's the H2O #1.xyz")
-        self.assertEqual(content['output']['H2O']['paths']['sp'], f'{new_dir}/calcs/Species/H2O/sp "a2"/output.out')
-        self.assertIn(' # the geometry\n', text)
-        self.assertNotIn('My Research Projects', text)
-
-    def test_globalize_paths_with_a_space_in_a_file_name_on_a_long_line(self):
-        """Test that a path with one space, in its file name, is rebased when the long line is wrapped there"""
-        old = '/home/user/My_Research_Projects/combustion_of_oxygenated_fuels/ARC_runs/project_one'
-        wrapped = common.to_yaml({'output': {'H2O': {'paths': {
-            'freq': f'{old}/calcs/Species/H2O/freq_a1/output.out',
-            'geo': f'{old}/output/Species/H2O/geometry/it: is.xyz'}}}})
-        self.assertEqual(len(wrapped.splitlines()), 6, 'to_yaml did not wrap the path')
-        content, text, new_dir = self._globalize_small_restart_file(wrapped)
-        self.assertEqual(content['output']['H2O']['paths'], {'freq': f'{new_dir}/calcs/Species/H2O/freq_a1/output.out',
-                                                             'geo': f'{new_dir}/output/Species/H2O/geometry/it: is.xyz'})
-        self.assertNotIn('My_Research_Projects', text)
-
-    def test_globalize_paths_leaves_a_value_it_cannot_rebase_as_it_was(self):
-        """Test that a wrapped path outside the old project keeps its text, and that a path in a block scalar
-        is left as it was and named in a warning"""
-        outside = """      yml_path: /some other place with spaces/a long folder name/another long folder name/and
-        one more/H2O.yml
-"""
-        block = """      notes: >-
-        {old}/calcs/Species/H2O/a folded
-        block/output.out
-""".replace('{old}', self.LONG_OLD_PROJECT)
-        with self.assertLogs('arc', level='WARNING') as logs:
-            content, text, new_dir = self._globalize_small_restart_file("""project: proj
-output:
-  H2O:
-    paths:
-      freq: {old}/calcs/Species/H2O/freq_a1/output.out
-""" + outside + block, old=self.LONG_OLD_PROJECT)
-        self.assertEqual(content['output']['H2O']['paths']['freq'], f'{new_dir}/calcs/Species/H2O/freq_a1/output.out')
-        self.assertIn(outside, text)
-        self.assertIn(block, text)
-        self.assertEqual(len(logs.output), 1)
-        self.assertIn('"notes"', logs.output[0])
-        self.assertIn('restart.yml', logs.output[0])
-
-    def test_globalize_paths_writes_the_same_text_when_no_line_is_wrapped(self):
-        """Test the exact text written for a file with no wrapped line and no comment"""
-        content, text, new_dir = self._globalize_small_restart_file("""project: proj
-level: 'wb97xd/def2-tzvp'
-output:
-  H2O:
-    paths:
-      freq: {old}/calcs/Species/H2O/freq_a1/output.out
-      geo: '{old}/output/Species/H2O/geometry/H2O #1.xyz'
-      sp: "{old}/calcs/Species/H2O/sp_a2/output.out"
-      other: /elsewhere/H2O.yml
-species:
-- label: H2O
-  xyz: |
-    O 0.0 0.0 0.1
-    H 0.0 0.7 -0.4
-running_jobs:
-  H2O:
-  - job_name: sp_a4
-    project_directory: {old}
-""")
-        self.assertEqual(text, f"""project: proj
-level: 'wb97xd/def2-tzvp'
-output:
-  H2O:
-    paths:
-      freq: {new_dir}/calcs/Species/H2O/freq_a1/output.out
-      geo: '{new_dir}/output/Species/H2O/geometry/H2O #1.xyz'
-      sp: "{new_dir}/calcs/Species/H2O/sp_a2/output.out"
-      other: /elsewhere/H2O.yml
-species:
-- label: H2O
-  xyz: |
-    O 0.0 0.0 0.1
-    H 0.0 0.7 -0.4
-running_jobs:
-  H2O:
-  - job_name: sp_a4
-    project_directory: {new_dir}
-""")
+        """Test finding the project directory a restart file was written in"""
+        self.assertIsNone(common.find_old_project_directory({'output': {'freq': '/tmp/x/output.out'}}, '/new'))
+        content = {'output': {'freq': '/a/b/proj/calcs/Species/H2O/freq_a1/output.out',
+                              'geo': '/a/b/proj/output/Species/H2O/geometry/H2O.xyz'},
+                   'species': [{'yml_path': '/x/other/output/Species/OH/OH.yml'}]}
+        self.assertEqual(common.find_old_project_directory(content, '/new'), '/a/b/proj')
+        content['running_jobs'] = {'H2O': [{'project_directory': '/stated/proj/'}]}
+        self.assertEqual(common.find_old_project_directory(content, '/new'), '/stated/proj')
 
     def test_estimate_orca_mem_cpu_requirement(self):
         """Test estimating memory and cpu requirements for an Orca job."""
@@ -1985,6 +1704,168 @@ class TestCheckRemotePathsOfPathNamingAdapters(unittest.TestCase):
             path = settings['servers'][name].get('path')
             self.assertIsNotNone(path, f'{name} has no "path" entry')
             self.assertTrue(os.path.isabs(path), f'{name} has a relative path: {path!r}')
+
+
+class TestRebaseRestartPaths(unittest.TestCase):
+    """
+    Contains unit tests for reading an input or restart file from the folder it lies in, as ARC.py does
+    """
+
+    def setUp(self):
+        """
+        A method that is run before each unit test in this class.
+        """
+        self.root = os.path.join(common.ARC_TESTING_PATH, f'rebase_restart_paths_{self._testMethodName}')
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        self.here = os.path.join(self.root, 'here')
+        self.other = os.path.join(self.root, 'other')
+        os.makedirs(self.here)
+
+    def read(self, text: str, name: str = 'restart.yml') -> dict:
+        """Write a file in the current project folder and read it with that folder as the project directory"""
+        path = os.path.join(self.here, name)
+        with open(path, 'w') as f:
+            f.write(text)
+        return common.read_yaml_file(path=path, project_directory=self.here)
+
+    def check_new_input_with_a_species_of_another_project(self, folder: str):
+        """Check that a new input file loads a species from the given folder of another project"""
+        path = os.path.join(self.other, folder, 'Species', 'N4H6', 'N4H6.yml')
+        os.makedirs(os.path.dirname(path))
+        shutil.copy(os.path.join(common.ARC_TESTING_PATH, 'yml_testing', 'N4H6.yml'), path)
+        content = self.read(f'project: new\nspecies:\n- label: N4H6\n  yml_path: {path}\n', name='input.yml')
+        self.assertEqual(ARCSpecies(species_dict=content['species'][0]).mol.get_formula(), 'H6N4')
+        self.assertEqual(content['species'][0]['yml_path'], path)
+
+    def test_new_input_points_into_the_output_folder_of_another_project(self):
+        """Test that a new input file loads a species from the output folder of another project"""
+        self.check_new_input_with_a_species_of_another_project('output')
+
+    def test_new_input_points_into_the_calcs_folder_of_another_project(self):
+        """Test that a new input file loads a species from the calcs folder of another project"""
+        self.check_new_input_with_a_species_of_another_project('calcs')
+
+    def test_new_input_keeps_a_path_under_the_project_directory_it_states(self):
+        """Test that a path under the project directory that a new input file states is not changed"""
+        content = self.read(f'project: new\nproject_directory: {self.other}\n'
+                            f'species:\n- label: OH\n  xyz: {self.other}/geoms/OH.xyz\n', name='input.yml')
+        self.assertEqual(content['species'][0]['xyz'], f'{self.other}/geoms/OH.xyz')
+
+    def test_new_input_keeps_the_project_directory_it_states(self):
+        """Test that a new input file keeps its own project directory"""
+        content = self.read(f'project: new\nproject_directory: {self.other}\n'
+                            f'species:\n- label: OH\n  smiles: "[OH]"\n', name='input.yml')
+        self.assertEqual(content['project_directory'], self.other)
+
+    def test_new_input_in_flow_style(self):
+        """Test that a path in a flow-style mapping of a new input file is read as written"""
+        path = f'{self.other}/calcs/Species/OH/a/out.log'
+        content = self.read(f'project: new\nspecies:\n- {{label: OH, xyz: {path}, charge: 0}}\n', name='input.yml')
+        self.assertEqual(content['species'][0], {'label': 'OH', 'xyz': path, 'charge': 0})
+
+    def test_moved_restart_with_a_quoted_key(self):
+        """Test that a path under a quoted key moves"""
+        content = self.read("project: p\noutput:\n  plain: /old/p/calcs/Species/x/o\n"
+                            "  'C#C': /old/p/calcs/Species/x/o\n")
+        self.assertEqual(content['output'], {'plain': f'{self.here}/calcs/Species/x/o',
+                                             'C#C': f'{self.here}/calcs/Species/x/o'})
+
+    def test_moved_restart_with_a_nested_list(self):
+        """Test that a path in a nested list moves"""
+        content = self.read('project: p\noutput:\n  plain: /old/p/calcs/Species/x/o\n  nested:\n'
+                            '  - - /old/p/calcs/Species/x/o\n    - 1\n')
+        self.assertEqual(content['output'], {'plain': f'{self.here}/calcs/Species/x/o',
+                                             'nested': [[f'{self.here}/calcs/Species/x/o', 1]]})
+
+    def test_moved_restart_with_a_project_directory_under_the_home_folder(self):
+        """Test that the project directory of a running job moves when it is written with a tilde"""
+        content = self.read('project: p\noutput:\n  plain: /old/p/calcs/Species/x/o\nrunning_jobs:\n  x:\n'
+                            '  - job_name: sp_a1\n    project_directory: ~/runs/p\n')
+        self.assertEqual(content['running_jobs']['x'][0]['project_directory'], self.here)
+
+    def test_moved_restart_with_paths_of_two_projects(self):
+        """Test that only the paths of the most common project in ``output`` move, and one warning names both"""
+        with self.assertLogs('arc', level=logging.WARNING) as logs:
+            content = self.read('project: p\noutput:\n  freq: /old/p/calcs/Species/x/o\n'
+                                '  geo: /old/p/output/Species/x/x.xyz\n  sp: /old/q/calcs/Species/x/o\n')
+        self.assertEqual(content['output'], {'freq': f'{self.here}/calcs/Species/x/o',
+                                             'geo': f'{self.here}/output/Species/x/x.xyz',
+                                             'sp': '/old/q/calcs/Species/x/o'})
+        self.assertEqual([record.levelno for record in logs.records], [logging.WARNING])
+        self.assertIn('/old/p', logs.records[0].getMessage())
+        self.assertIn('/old/q', logs.records[0].getMessage())
+
+    def check_unmoved_restart(self, own: int, foreign: int):
+        """Check that a restart file in its own folder is read as written, with no warning"""
+        paths = [f'{self.here}/calcs/Species/x/{i}' for i in range(own)] \
+            + [f'{self.other}/calcs/Species/x/{i}' for i in range(foreign)]
+        restart = {'project': 'p', 'output': {'x': {'paths': paths}},
+                   'species': [{'label': 'x', 'yml_path': f'{self.other}/output/Species/x/x.yml'}]}
+        with self.assertNoLogs('arc', level=logging.WARNING):
+            content = self.read(common.to_yaml(restart))
+        self.assertEqual(content, restart)
+
+    def test_unmoved_restart_with_a_species_of_another_project(self):
+        """Test that an unmoved restart file with a species of another project is not changed"""
+        self.check_unmoved_restart(own=2, foreign=0)
+
+    def test_unmoved_restart_with_more_paths_of_another_project(self):
+        """Test that an unmoved restart file is not changed when most paths in ``output`` are of another project"""
+        self.check_unmoved_restart(own=1, foreign=2)
+
+    def test_moved_restart_with_running_jobs(self):
+        """Test that each path below the project directory of the running jobs moves, and nothing else changes"""
+
+        def restart(project: str, *job_directories: str) -> dict:
+            return {'output': {'H2O': {'paths': {'freq': f'{project}/calcs/Species/H2O/freq_a1/output.out',
+                                                 'irc': [f'{project}/calcs/TSs/TS0/irc_a2/output.out'],
+                                                 'composite': ''}}},
+                    'species': [{'label': 'H2O', 'extensions': {'/old/runs/p/key': (f'{project}/pair', 1)},
+                                 'rotors_dict': {0: {'scan_path': f'{project}/output/Species/H2O/rotors/a3.out'}},
+                                 'yml_path': '/old/runs/p2/output/Species/OH/OH.yml'},
+                                {'label': 'TS0', 'checkfile': f'{project}/calcs/TS_guesses/TS0/tsg_a4/check.chk'}],
+                    'reactions': [{'label': 'rxn', 'ts_xyz_guess': f'{project}/output/rxns/rxn/ts.xyz'}],
+                    'running_jobs': {'H2O': [{'job_name': f'sp_a{i}', 'project_directory': directory}
+                                             for i, directory in enumerate(job_directories)]},
+                    'notes': 'It ran in /old/runs/p, a sibling of /old/runs/p2'}
+
+        content = self.read(common.to_yaml(restart('/old/runs/p', '/old/runs/p', '/old/runs/p/', 'runs/p')))
+        self.assertEqual(content, restart(self.here, self.here, self.here, self.here))
+
+    def test_moved_restart_with_a_top_level_project_directory(self):
+        """Test that the top-level project directory of a moved restart file becomes the current one"""
+        content = self.read('project_directory: /old/p\noutput:\n  freq: /old/p/calcs/Species/x/o\n')
+        self.assertEqual(content, {'project_directory': self.here,
+                                   'output': {'freq': f'{self.here}/calcs/Species/x/o'}})
+
+    def test_moved_restart_with_one_wrapped_path(self):
+        """Test that a path that YAML wraps moves whole, whichever project subfolder it is the only one in"""
+        old = '/home/user/My Research Projects/combustion of oxygenated fuels/ARC runs/project one'
+        task = 'tasks/H2O/attempts/0/calcs/Species/H2O/sp_a1/output.out'
+        for path in [f'calcs/Species/H2O/pipe_species_sp_0/{task}', f'calcs/batches/pipe_species_sp_0/{task}',
+                     'calcs/TSs/TS0/freq a2/output.out', 'calcs/TS_guesses/TS0/tsg_a3/check.chk',
+                     "output/Species/H2O/geometry/it's: the H2O #1.xyz", 'output/rxns/rxn/ts.xyz']:
+            with self.subTest(path=path):
+                text = common.to_yaml({'output': {'H2O': {'paths': {'geo': f'{old}/{path}'}}}})
+                self.assertNotIn(old, text)
+                self.assertEqual(self.read(text)['output']['H2O']['paths']['geo'], f'{self.here}/{path}')
+
+    def test_moved_restart_of_a_project_in_the_root_folder(self):
+        """Test that only the calcs and output paths of a project in the root folder move"""
+        content = self.read("output:\n  x:\n    composite: ''\n    freq: /calcs/Species/x/o\n"
+                            "species:\n- yml_path: /elsewhere/x.yml\n")
+        self.assertEqual(content, {'output': {'x': {'composite': '', 'freq': f'{self.here}/calcs/Species/x/o'}},
+                                   'species': [{'yml_path': '/elsewhere/x.yml'}]})
+
+    def test_moved_restart_is_saved_and_read_again(self):
+        """Test that a moved restart file that is saved and read again gives the same data, and no other file"""
+        content = self.read('output:\n  x:\n    freq: /old/p/calcs/Species/x/o\nrunning_jobs:\n  x:\n'
+                            '  - job_name: sp_a1\n    project_directory: /old/p\n')
+        self.assertEqual(content['output']['x']['freq'], f'{self.here}/calcs/Species/x/o')
+        path = os.path.join(self.here, 'restart.yml')
+        common.save_yaml_file(path=path, content=content)
+        self.assertEqual(common.read_yaml_file(path=path, project_directory=self.here), content)
+        self.assertEqual(os.listdir(self.here), ['restart.yml'])
 
 
 if __name__ == '__main__':
