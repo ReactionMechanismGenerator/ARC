@@ -6670,6 +6670,7 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         sched, label, run_levels = self._make_scheme_sp_scheduler(
             name=name, sp_level=sp_level, opt_level=Level(method='B3LYP', basis='6-31G(d,p)', software='gaussian'))
         precursor_path = os.path.join(ARC_TESTING_PATH, 'sp', 'mehylamine_CCSD(T).out')
+        sched.species_dict[label].active = {'occ': [9, 2], 'closed': [4, 1]}
 
         sched.run_sp_job(label=label)
         self.assertEqual([level.method for level in run_levels], ['ccsd'])
@@ -7984,6 +7985,120 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         with self.assertNoLogs('arc', level='ERROR'):
             self.sched1.run_sp_job(label=label)
         self.assertFalse(species_has_sp(self.sched1.output[label]))
+
+    def _ask_for_multireference_sp(self, method, software, output='mehylamine_CCSD(T).out', **species_kwargs):
+        """
+        Take a species through its CCSD job, and ask twice for its multireference sp. Only ``run_job()`` is patched.
+
+        Args:
+            method (str): The multireference method.
+            software (str): The program of the multireference sp.
+            output (str, optional): The output file of the CCSD job.
+            **species_kwargs: The arguments of the species.
+
+        Returns:
+            tuple: The methods of the jobs after the CCSD job, the ERROR messages, and the output of the species.
+        """
+        self.spc1, self.job_types1['onedmin'] = ARCSpecies(label='spc', **species_kwargs), False
+        with patch('arc.scheduler.Scheduler.run_job') as mock_run_job, self.assertLogs('arc', level='INFO') as cm:
+            sched = self._start_at_levels(sp_level=Level(method=method, basis='cc-pvtz', software=software))[0]
+            sched.run_sp_job(label='spc')
+            self.assertEqual(mock_run_job.call_args.kwargs['level_of_theory'], 'ccsd/cc-pvdz')
+            mock_run_job.reset_mock()
+            sched.job_dict['spc']['sp'] = {'sp_a1': MagicMock()}
+            sched.output['spc']['paths']['sp'] = os.path.join(ARC_TESTING_PATH, 'sp', output)
+            for _ in range(2):
+                sched.run_sp_job(label='spc')
+        return [call.kwargs['level_of_theory'].method for call in mock_run_job.call_args_list], \
+            [r.getMessage() for r in cm.records if r.levelno >= logging.ERROR], sched.output['spc']
+
+    def _assert_one_configuration_is_refused(self, method, software, electrons, orbitals, **kwargs):
+        """Assert that the sp gets no job, but one ERROR and one entry with the counts and the way out."""
+        methods, messages, output = self._ask_for_multireference_sp(method, software, **kwargs)
+        self.assertEqual((methods, len(messages), output['errors'].count('Error: '), species_has_sp(output)),
+                         (list(), 1, 1, False))
+        for text in ('spc', f'the {method} sp', f'{electrons} electrons in {orbitals} orbitals', '"active" argument'):
+            self.assertIn(text, messages[0])
+            self.assertIn(text, output['errors'])
+
+    def test_a_closed_shell_species_gets_no_multireference_sp(self):
+        """The space that ARC parses for methylamine holds one configuration, in Molpro and in ORCA"""
+        for args in [('casscf_rs2c', 'molpro', 4, 2), ('mrci', 'molpro', 4, 2), ('casscf_mrci', 'orca', 14, 7)]:
+            self._assert_one_configuration_is_refused(*args, smiles='CN')
+
+    def test_an_open_shell_species_gets_its_multireference_sp(self):
+        """HO2 has more than one configuration, and the space of the H atom is left to Molpro"""
+        for smiles, output in [('[O]O', 'HO2_RS2C.out'), ('[H]', 'H_CCSD.out')]:
+            methods, messages, _ = self._ask_for_multireference_sp('casscf_rs2c', 'molpro', output, smiles=smiles)
+            self.assertEqual((methods, messages), (['casscf_rs2c'] * 2, list()), msg=smiles)
+
+    def test_a_given_space_of_one_configuration_is_refused(self):
+        """A space from a restart file, one from the user, and a count that cannot be are all judged"""
+        restart = ARCSpecies(label='spc', smiles='CN', active={'occ': [7, 2], 'closed': [5, 2], 'e_o': [14, 7]})
+        self._assert_one_configuration_is_refused('mrci', 'molpro', 4, 2, species_dict=restart.as_dict())
+        self._assert_one_configuration_is_refused('mrci', 'molpro', 6, 3, smiles='N', active=dict(occ=[5], closed=[2]))
+        self._assert_one_configuration_is_refused('casscf_mrci', 'orca', 16, 4, smiles='S', active={'e_o': (16, 4)})
+
+    def test_the_space_of_a_species_with_a_core_potential(self):
+        """Beyond Ar the total electron count is not used for Molpro, as a core potential replaces electrons"""
+        self._assert_one_configuration_is_refused('casscf_rs2c', 'molpro', 8, 4, smiles='Br', active={'e_o': (8, 4)})
+        methods, messages, _ = self._ask_for_multireference_sp(
+            'casscf_rs2c', 'molpro', smiles='[CH2]Br', active={'e_o': (13, 7), 'occ': [17], 'closed': [6]})
+        self.assertEqual((methods, messages), (['casscf_rs2c'] * 2, list()))
+
+    def test_a_restored_multireference_sp_is_judged_when_it_returns(self):
+        """One configuration: one entry, no energy, no new job. A right or an unknown space: the energy is stored"""
+        level, one = Level(method='casscf_rs2c', basis='cc-pvtz', software='molpro'), {'occ': [7, 2], 'closed': [5, 2]}
+        ccsd, rs2c = [os.path.join(ARC_TESTING_PATH, 'sp', name) for name in ('mehylamine_CCSD(T).out', 'HO2_RS2C.out')]
+        for smiles, active, status, path in [('[O]O', {'occ': [8, 2], 'closed': [5, 1]}, 'done', rs2c),
+                                             ('[O]O', None, 'done', rs2c), ('CN', one, 'done', ''),
+                                             ('CN', one, 'errored', ''), ('CN', one, 'done', ccsd)]:
+            self.spc1, stored = ARCSpecies(label='spc', smiles=smiles, active=active), path == rs2c
+            with self.subTest((active, status, path)), patch('arc.job.adapters.molpro.MolproAdapter.set_files'), \
+                    patch.multiple(Scheduler, run_job=MagicMock(), save_restart_dict=MagicMock()):
+                job = job_factory(job_adapter='molpro', project='test', project_directory=self.project_directory,
+                                  job_type='sp', level=level, species=[self.spc1], ess_settings=self.ess_settings)
+                sched = self._start_at_levels(sp_level=level, restart_dict={
+                    'output': dict(), 'running_jobs': {'spc': [job.as_dict()]}})[0]
+                job, output = sched.job_dict['spc']['sp'][job.job_name], sched.output['spc']
+                job.job_status = ['done', {'status': status, 'keywords': ['memory'], 'error': 'e', 'line': ''}]
+                job.local_path_to_output_file, output['paths']['sp'] = rs2c, ccsd
+                sched.is_solvation_scheme_sp = MagicMock(return_value=path == ccsd)
+                sched.check_sp_job(label='spc', job=job)
+                self.assertEqual((output['paths']['sp'], bool(self.spc1.e_elect), output['errors'].count('Error'),
+                                  sched.run_job.called, sched.save_restart_dict.called),
+                                 (path, stored, int(not stored), False, True))
+
+    def test_a_conformer_sp_with_one_configuration_is_not_piped(self):
+        """A conformer sp whose space holds one configuration is made neither in a pipe nor on its own"""
+        species = self.sched1.species_dict['methylamine']
+        species.conformers, species.conformer_energies, species.active = [species.get_xyz()], [-1.0], {'e_o': (14, 7)}
+        self.sched1.job_types['conf_sp'], self.sched1._pending_pipe_conf_sp = True, {'methylamine': {0}}
+        self.sched1.conformer_sp_level = Level(method='casscf_mrci', basis='cc-pvtz', software='orca')
+        with patch.object(self.sched1.pipe_planner, 'try_pipe_conf_sp', return_value={0}) as mock_pipe, \
+                patch.object(self.sched1, 'run_job') as mock_run_job:
+            self.sched1._flush_pending_pipe_conf_sp()
+        self.assertEqual((mock_pipe.call_count, mock_run_job.call_count, species.conformer_energies), (0, 0, [None]))
+
+    def test_the_counted_space_is_the_written_space(self):
+        """The numbers that are judged are those in the Molpro and in the ORCA input files"""
+        for smiles, output, total in [('CN', 'mehylamine_CCSD(T).out', 18), ('[O]O', 'HO2_RS2C.out', 17)]:
+            self.sched1.species_dict['spc'] = species = ARCSpecies(label='spc', smiles=smiles)
+            species.active = parser.parse_active_space(os.path.join(ARC_TESTING_PATH, 'sp', output), species)
+            for method, software in [('casscf_rs2c', 'molpro'), ('mrci', 'molpro'), ('casscf_mrci', 'orca')]:
+                with self.subTest(smiles=smiles, method=method), patch(f'arc.job.adapters.{software}.'
+                                                                       f'{software.capitalize()}Adapter.set_files'):
+                    level = Level(method=method, basis='cc-pvtz', software=software)
+                    job = job_factory(job_adapter=software, project='test', project_directory=self.project_directory,
+                                      job_type='sp', level=level, species=[species], ess_settings={software: ['local']})
+                    os.makedirs(job.local_path, exist_ok=True)
+                    job.write_input_file()
+                    with open(os.path.join(job.local_path, settings['input_filenames'][software])) as f:
+                        numbers = {key: sum(int(n) for n in value.split(',')) for key, value
+                                   in re.findall(r'^\s*(occ|closed|nel|norb)[, ]([\d,]+)', f.read(), re.MULTILINE)}
+                    written = (numbers['nel'], numbers['norb']) if software == 'orca' \
+                        else (total - 2 * numbers['closed'], numbers['occ'] - numbers['closed'])
+                    self.assertEqual(self.sched1.count_active_space('spc', level), written)
 
     def _start_at_levels(self, restart_dict=None, **levels):
         """

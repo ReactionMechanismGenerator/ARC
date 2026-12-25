@@ -23,7 +23,9 @@ from arc import plotter
 from arc.checks.common import (IRC_JOB_FAILED_WARNING, get_conformer_job_name, get_i_from_job_name, is_conformer_job,
                                record_ts_check_warning, sum_time_delta)
 from arc.checks.ts import check_imaginary_frequencies, check_ts, check_irc_species_and_rxn
-from arc.common import (extremum_list,
+from arc.common import (NUMBER_BY_SYMBOL,
+                        count_electrons,
+                        extremum_list,
                         get_angle_in_180_range,
                         get_logger,
                         get_number_with_ordinal_indicator,
@@ -2325,18 +2327,45 @@ class Scheduler(object):
 
     def lacks_active_space(self, label: str, level: Level | None) -> bool:
         """
-        Check whether a multireference (MRCI or RS2) sp of a species cannot run since no active space is known.
+        Check whether a multireference (MRCI or RS2) sp of a species cannot run since no active space is known, or
+        since its active space holds one configuration, which makes the reference a Hartree-Fock state.
 
         Args:
             label (str): The species label.
             level (Level, optional): The sp level of theory. ``None`` means no sp level is set.
 
         Returns:
-            bool: ``True`` if the level is MRCI or RS2 and the species has no active space.
+            bool: ``True`` if the level is MRCI or RS2 and the species has no active space with more configurations.
         """
-        if level is None:
+        if level is None or 'mrci' not in level.method and 'rs2' not in level.method:
             return False
-        return ('mrci' in level.method or 'rs2' in level.method) and self.species_dict[label].active is None
+        if self.species_dict[label].active is None:
+            return True
+        counts = self.count_active_space(label, level)
+        return counts is not None and counts[0] >= 2 * counts[1]
+
+    def count_active_space(self, label: str, level: Level) -> tuple[int, int] | None:
+        """
+        Count the active electrons and orbitals that the input file of a multireference sp of a species defines.
+        In Molpro these follow from the occupied and closed orbitals, unless the species has an atom beyond Ar, for
+        which a core potential may replace electrons. There, and in Orca, they are the 'e_o' of the active space.
+
+        Args:
+            label (str): The species label.
+            level (Level): The multireference sp level of theory.
+
+        Returns:
+            tuple[int, int] | None: The numbers of electrons and orbitals, ``None`` if they are not known.
+        """
+        species, active = self.species_dict[label], self.species_dict[label].active
+        symbols = species.get_xyz()['symbols']
+        if self.deduce_job_adapter(level=Level(repr=level), job_type='sp') != 'molpro' \
+                or any(NUMBER_BY_SYMBOL[symbol] > 18 for symbol in symbols):
+            return active.get('e_o')
+        if not active.get('occ') or not active.get('closed'):
+            return None
+        closed = sum(active['closed'])
+        return count_electrons(symbols, species.charge, label) - 2 * closed, sum(active['occ']) - closed
 
     def get_conformer_sp_level(self, label: str) -> Level:
         """
@@ -2356,7 +2385,7 @@ class Scheduler(object):
                                      prelim_path: str | None = None,
                                      ):
         """
-        Record that the multireference sp of a species cannot run since no active space is known.
+        Record that the multireference sp of a species cannot run since ``lacks_active_space()`` holds for it.
         Logs one ERROR and adds one error entry per species, however often it is called.
 
         Args:
@@ -2365,6 +2394,12 @@ class Scheduler(object):
             prelim_path (str, optional): The CCSD prelim output no active space could be parsed from.
         """
         reason = f'Cannot run the {level.method} sp job of {label}: no active space is known'
+        if self.species_dict[label].active is not None:
+            electrons, orbitals = self.count_active_space(label, level)
+            reason = f'Cannot run the {level.method} sp job of {label}: its active space of {electrons} electrons in ' \
+                     f'{orbitals} orbitals does not hold more than one configuration. Another active space can be ' \
+                     f'given in the "active" argument of the species'
+            prelim_path = None
         if reason in self.output[label]['errors']:
             return
         source = f' (none could be parsed from the CCSD output {prelim_path})' if prelim_path else ''
@@ -4879,11 +4914,18 @@ class Scheduler(object):
                      ):
         """
         Check that a single point job converged successfully.
+        A job of an earlier session whose active space holds one configuration gives no energy and is not run again.
 
         Args:
             label (str): The species label.
             job (JobAdapter): The single point job object.
         """
+        if self.species_dict[label].active is not None and self.lacks_active_space(label, job.level):
+            self.fail_sp_with_no_active_space(label=label, level=job.level)
+            if not self.is_solvation_scheme_sp(label):
+                self.output[label]['paths']['sp'] = ''
+            self.save_restart_dict()
+            return
         sp_level = self.get_job_level(label, self.sp_level, 'sp')
         if ('mrci' in sp_level.method or 'rs2' in sp_level.method) and job.level is not None \
                 and 'mrci' not in job.level.method and 'rs2' not in job.level.method \
