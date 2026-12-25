@@ -1424,6 +1424,7 @@ class Scheduler(object):
 
         A species whose conformer isomorphism troubleshooting is exhausted restarts, if it does, from its most
         stable conformer: a geometry left from the exhausted run is dropped.
+        A conf_sp job that ends for good without a result skips ``parse_conformer()``: the energy is cleared here.
         """
         self.release_held_stability_work()
         self.submit_unsubmitted_jobs()
@@ -1494,7 +1495,6 @@ class Scheduler(object):
                                     if any(is_conformer_job(j) for j in self.unfinished_job_names(label)):
                                         break
                             elif 'conf_sp' in job_name and job_name not in self.unfinished_job_names(label):
-                                # Ended for good without a result (e.g., no output), so parse_conformer() did not run.
                                 self.species_dict[label].conformer_energies[i] = None
                                 logger.warning(f'{label} conformer {i} is not part of the selection '
                                                f'because its SP job failed.')
@@ -4393,7 +4393,7 @@ class Scheduler(object):
                         ):
         """
         Parse E0 (kJ/mol) from the conformer opt output file.
-        For species, save it in the Species.conformer_energies attribute.
+        For species, save it in the Species.conformer_energies attribute. Only a failed conf_sp job clears it.
         Fot TSs, save it in the TSGuess.energy attribute, and also parse the geometry.
 
         Args:
@@ -4437,7 +4437,6 @@ class Scheduler(object):
             if job.times_rerun == 0 and self.trsh_ess_jobs:
                 self._run_a_job(job=job, label=label, rerun=True)
                 return True
-            # Only conf_sp failures remove an earlier opt energy from selection.
             if job.job_type == 'conf_sp':
                 self.species_dict[label].conformer_energies[i] = None
                 logger.warning(f'{label} conformer {i} is not part of the selection because its SP job failed.')
