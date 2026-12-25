@@ -592,6 +592,10 @@ Use ``ess_settings`` to override global software routing for a project:
 The order matters when a list is supplied; ARC tries the listed servers in
 priority order.
 
+ARC's xTB frequency jobs skip the symmetry search of xTB. The entropy and the free
+energy that xTB prints in its own thermo table are therefore computed with a
+symmetry number of 1, and they are not ARC's result.
+
 Current supported ESS keys include ``cfour``, ``gaussian``, ``mockter``,
 ``molpro``, ``orca``, ``qchem``, ``terachem``, ``onedmin``, ``xtb``,
 ``torchani``, and ``openbabel``. Some additional adapters, such as TS-search

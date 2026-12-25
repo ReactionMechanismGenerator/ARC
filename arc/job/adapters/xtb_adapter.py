@@ -214,6 +214,8 @@ class xTBAdapter(JobAdapter):
     def write_input_file(self) -> None:
         """
         Write the input file to execute the job on the server.
+        Frequency jobs skip the symmetry search of xTB, which can abort the program for a linear species.
+        ARC does not use the result of this search.
         """
         directives, block = '', ''
         uhf = self.species[0].number_of_radicals or self.multiplicity - 1
@@ -238,6 +240,9 @@ class xTBAdapter(JobAdapter):
 
         elif self.job_type in ['sp', 'conf_sp']:
             pass
+
+        if self.job_type in ['freq', 'optfreq']:
+            block += '$symmetry\n   maxat=1\n$end\n'
 
         directives += f' --{self.level.method}' if self.level is not None and self.level.method != 'xtb' else ' --gfn2'
 
