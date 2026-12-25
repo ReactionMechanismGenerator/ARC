@@ -2792,8 +2792,14 @@ class Scheduler(object):
         if self.sp_reuses_opt_output(label, level):
             logger.info(f'Not running an sp job for {label} at {level} since the optimization was done at the '
                         f'same level of theory. Using the optimization output to parse the sp energy.')
-            if 'opt' in self.job_dict[label].keys():
-                recent_opt_job = in_submission_order(self.job_dict[label]['opt'])[-1]
+            if self.job_dict[label].get('opt'):
+                opt_jobs = in_submission_order(self.job_dict[label]['opt'])
+                geo_path = self.output[label]['paths']['geo']
+                recent_opt_job = next((job for job in opt_jobs if job.local_path_to_output_file == geo_path), None)
+                if recent_opt_job is None:
+                    recent_opt_job = opt_jobs[-1]
+                    logger.warning(f'No opt job of {label} has the output of its accepted geometry, {geo_path}. '
+                                   f'Reading the sp energy from the last, {recent_opt_job.local_path_to_output_file}.')
                 recent_opt_job.rename_output_file()
                 self.post_sp_actions(label=label,
                                      sp_path=os.path.join(recent_opt_job.local_path_to_output_file),
@@ -3951,7 +3957,8 @@ class Scheduler(object):
                                     self._roll_back_failed_tsg_job(rxn=rxn, method=method, tsg_index=tsg_index)
                                     continue
                                 job = self.job_dict[rxn.ts_label]['tsg'][tsg_index]
-                                if job.job_status[0] == SUBMISSION_UNKNOWN:
+                                if job.job_status[0] == SUBMISSION_UNKNOWN \
+                                        and job.job_name not in self.stranded_jobs.get(rxn.ts_label, list()):
                                     # The main loop looks for it in the queue, and submits it only if it is not there.
                                     self.defer_job_on_unreadable_queue(label=rxn.ts_label, job=job)
                             tsg_index += 1
