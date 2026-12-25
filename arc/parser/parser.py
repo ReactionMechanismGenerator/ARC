@@ -941,12 +941,9 @@ def process_conformers_file(conformers_path: str) -> tuple[list[dict[str, tuple]
     return xyzs, energies
 
 
-# (last atomic number of the range, frozen-core electrons): the noble-gas core, plus the filled
-# (n-1)d shell for p-block elements from Ga on and the filled 4f shell from Lu on.
 NOBLE_GAS_CORE_RANGES = ((2, 0), (10, 2), (18, 10), (30, 18), (36, 28), (48, 36), (54, 46),
                          (70, 54), (80, 68), (86, 78))
 
-# Library entry BR     ECP ECP10MDF             selected for group  1
 MOLPRO_LIBRARY_ECP_PATTERN = re.compile(r'Library entry\s+\S+\s+ECP\s')
 
 
@@ -965,7 +962,9 @@ def get_atomic_number(symbol: str) -> int:
 
 def get_core_electrons(symbol: str) -> int:
     """
-    Get the number of frozen-core electrons of an element.
+    Get the number of frozen-core electrons of an element: the noble-gas core, plus the filled (n-1)d shell for
+    p-block elements from Ga on and the filled 4f shell from Lu on. Each entry of ``NOBLE_GAS_CORE_RANGES`` is
+    the last atomic number of a range and the number of frozen-core electrons in it.
 
     Args:
         symbol (str): The element symbol, e.g., 'S'. 'D' and 'T' are treated as hydrogen.
@@ -999,6 +998,8 @@ def sum_core_electrons(symbols: Iterable[str]) -> int | None:
 def parse_active_space(sp_path: str, species: 'ARCSpecies') -> dict[str, list[int] | tuple[int, int]] | None:
     """
     Parse the active space (electrons and orbitals) from a Molpro CCSD output file.
+    Molpro reports an ECP from its library in a line such as
+    ``Library entry BR     ECP ECP10MDF             selected for group  1``.
 
     Args:
         sp_path (str): The path to the sp job output file.
@@ -1032,7 +1033,6 @@ def parse_active_space(sp_path: str, species: 'ARCSpecies') -> dict[str, list[in
         lines = f.readlines()
     for line in lines:
         if MOLPRO_LIBRARY_ECP_PATTERN.search(line):
-            # Library entry BR     ECP ECP10MDF             selected for group  1
             has_library_ecp = True
         if 'NUCLEAR CHARGE:' in line:
             #  NUCLEAR CHARGE:                   32
