@@ -70,12 +70,12 @@ DEFAULT_JOB_MEMORY_OVERHEAD = 1.10
 CAPPED_JOB_MEMORY_OVERHEAD = 1.05
 
 SUBMISSIONS_FILE_NAME = 'submissions.txt'
-highest_job_numbers = dict()  # Of each project directory, in this session.
+highest_job_numbers = dict()
 
 
 def raise_highest_job_number(project_directory: str, names: list[str]) -> int:
     """
-    Raise the highest job number known for a project to the numbers in some job names, folders or queue names.
+    Raise the highest number known for a project in this session to the numbers in some job, folder or queue names.
 
     Args:
         project_directory (str): The project directory.
@@ -795,8 +795,8 @@ class JobAdapter(ABC):
         Used as the entry number in the database, as well as the job name on the server.
         Also sets other attributes: job_name, job_server_id.
         This is not an abstract method and should not be overwritten.
+        The count of initiated_jobs.csv starts again when it is archived or deleted, the numbers of a project must not.
         """
-        # 1. Set job_number.
         csv_path = self.make_job_list()
         with open(csv_path, 'r') as f:
             reader = csv.reader(f, dialect='excel')
@@ -807,7 +807,6 @@ class JobAdapter(ABC):
                 job_num += 1
                 if job_num == 100000:
                     job_num = 0
-        # The count starts again when the file is archived or deleted, the numbers of a project must not.
         folders = glob.glob(os.path.join('*', '*', '*_a*'), root_dir=os.path.join(self.project_directory, 'calcs'),
                             include_hidden=True)
         self.job_num = max(job_num, raise_highest_job_number(self.project_directory, folders) + 1)

@@ -7654,6 +7654,8 @@ class Scheduler(object):
         """
         Make Job objects for jobs which were running in the previous session.
         Important for the restart feature so long jobs won't run twice.
+        The numbers of all entries in the restart file stay taken: one that is not restored may still be queued, and the
+        folder of a conformer or TS guess job does not show its number.
 
         Rebuilding a job adapter re-composes its input file, which recomputes the SCF reference
         from the species' state as it is now. The reference the queued job actually ran with is
@@ -7667,7 +7669,6 @@ class Scheduler(object):
             logger.debug('It seems that there are no running jobs specified in the ARC restart file. '
                          'Assuming all jobs have finished.')
         else:
-            # An entry that is not restored may still be queued, and a conformer or TS guess folder shows no number.
             raise_highest_job_number(self.project_directory, [
                 name for entries in jobs.values() for entry in entries or []
                 for name in (f"a{entry.get('job_num')}", entry.get('job_server_name') or '')])
