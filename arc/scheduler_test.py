@@ -13678,6 +13678,83 @@ class TestFolderOfATSSearch(_FakeClusterTestCase):
                                      else ('103', ['tsg0', 'tsg1', 'tsg0']))
 
 
+class TestLatestOptJob(_FakeClusterTestCase):
+    """The latest optimization of a species is the one that was submitted last."""
+
+    run_kind = TestLostSubmissionInTheMainLoop.run_kind
+    new_cluster = TestLostSubmissionInTheMainLoop.new_cluster
+    EARLY, LATE = '2026-12-25 10:00:00.700000', '2026-12-25 11:00:00.200000'
+
+    def restart_with_two_opt_jobs(self, server, *changes):
+        """
+        Restart ARC from a file that lists two opt jobs, which both crashed while ARC was down.
+
+        Args:
+            server (str): The server name.
+            changes: What the file lists for the job with the lower number, and for the one with the higher number.
+
+        Returns:
+            tuple[Scheduler, list[JobAdapter]]: The new session, and the two jobs in the order of their numbers.
+        """
+        self.new_cluster()
+        sched = self.scheduler(server)
+        for _ in changes:
+            self.run_kind(sched, 'opt')
+        restart = read_yaml_file(sched.restart_path)
+        for entry, change in zip(restart['running_jobs'][self.LABEL], changes):
+            del entry['initial_time']
+            entry.update(change)
+        save_yaml_file(sched.restart_path, restart)
+        restarted = self.scheduler(server, read_yaml_file(sched.restart_path))
+        restarted.running_jobs[self.LABEL].clear()
+        restarted.output[self.LABEL]['paths']['geo'] = 'geo.log'
+        jobs = list(restarted.job_dict[self.LABEL]['opt'].values())
+        self.assertLess(*[int(job.job_name.split('_a')[1]) for job in jobs])
+        for job in jobs:
+            job.job_status = ['done', {'status': 'errored', 'keywords': list(), 'error': '', 'line': ''}]
+        return restarted, jobs
+
+    def check_the_latest(self, expected, *changes):
+        """
+        Check which job is troubleshot, and which one gives the single point energy.
+
+        Args:
+            expected (int): 0 for the job with the lower number, 1 for the one with the higher number.
+            changes: See ``restart_with_two_opt_jobs()``.
+        """
+        for server in ('local', 'server2'):
+            with self.subTest(server=server, changes=changes):
+                sched, jobs = self.restart_with_two_opt_jobs(server, *changes)
+                with patch.object(sched, 'troubleshoot_ess') as troubleshoot_ess, \
+                        patch.object(sched, 'post_sp_actions') as post_sp_actions:
+                    sched.troubleshoot_opt_jobs(self.LABEL)
+                    sched.run_sp_job(self.LABEL, level=sched.opt_level)
+                latest = [mock.call_args.kwargs['job'].job_name for mock in (troubleshoot_ess, post_sp_actions)]
+                self.assertEqual(latest, [jobs[expected].job_name] * 2)
+
+    def test_a_fine_job_that_was_submitted_last_is_the_latest_although_its_number_is_lower(self):
+        self.check_the_latest(0, {'initial_time': self.LATE, 'fine': True}, {'initial_time': self.EARLY})
+
+    def test_a_coarse_job_that_was_submitted_after_a_fine_one_is_the_latest(self):
+        self.check_the_latest(1, {'initial_time': self.EARLY, 'fine': True}, {'initial_time': self.LATE})
+
+    def test_the_number_decides_without_a_time_and_between_equal_times(self):
+        for first, second in (({'initial_time': self.LATE}, {}), ({}, {'initial_time': self.EARLY}), ({}, {}),
+                              ({'initial_time': self.EARLY}, {'initial_time': self.EARLY.replace('.7', '.1')})):
+            self.check_the_latest(1, first, second)
+
+    def test_the_coarse_geometry_is_used_if_the_fine_job_of_a_lower_number_cannot_be_troubleshot(self):
+        for server in ('local', 'server2'):
+            with self.subTest(server=server):
+                fine = {'initial_time': self.LATE, 'fine': True, 'ess_trsh_methods': ['all_attempted']}
+                sched, (_, coarse) = self.restart_with_two_opt_jobs(server, fine, {'initial_time': self.EARLY})
+                coarse.job_status[1]['status'] = 'done'
+                with patch.object(sched, 'parse_opt_geo') as parse_opt_geo, patch.object(sched, 'run_job') as run_job:
+                    sched.troubleshoot_opt_jobs(self.LABEL)
+                parse_opt_geo.assert_called_once_with(label=self.LABEL, job=coarse)
+                run_job.assert_not_called()
+
+
 class TestOneEntryPerJob(_FakeClusterTestCase):
     """A job that ARC runs again is listed once: in ``running_jobs``, in the restart file, and after a restart."""
 

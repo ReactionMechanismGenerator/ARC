@@ -2792,13 +2792,9 @@ class Scheduler(object):
         if self.sp_reuses_opt_output(label, level):
             logger.info(f'Not running an sp job for {label} at {level} since the optimization was done at the '
                         f'same level of theory. Using the optimization output to parse the sp energy.')
-            recent_opt_job_name, recent_opt_job = 'opt_a0', None
             if 'opt' in self.job_dict[label].keys():
-                for opt_job_name, opt_job in self.job_dict[label]['opt'].items():
-                    if int(opt_job_name.split('_a')[-1]) > int(recent_opt_job_name.split('_a')[-1]):
-                        recent_opt_job_name, recent_opt_job = opt_job_name, opt_job
-                if recent_opt_job is not None:
-                    recent_opt_job.rename_output_file()
+                recent_opt_job = in_submission_order(self.job_dict[label]['opt'])[-1]
+                recent_opt_job.rename_output_file()
                 self.post_sp_actions(label=label,
                                      sp_path=os.path.join(recent_opt_job.local_path_to_output_file),
                                      level=level,
@@ -7234,14 +7230,7 @@ class Scheduler(object):
                            f'"trsh_ess_jobs" to "True".')
             return None
 
-        previous_job_num, latest_job_num = -1, -1
-        job = None
-        for job_name in self.job_dict[label]['opt'].keys():  # get the latest Job object for the species / TS
-            job_name_int = int(job_name[5:])
-            if job_name_int > latest_job_num:
-                previous_job_num = latest_job_num
-                latest_job_num = job_name_int
-                job = self.job_dict[label]['opt'][job_name]
+        *earlier_jobs, job = in_submission_order(self.job_dict[label]['opt'])
         if job.job_name in self.running_jobs.get(label, []) or job.job_name in self.stranded_jobs.get(label, []) \
                 or job.job_status[0] in ('running', SUBMISSION_UNKNOWN):
             logger.info(f'Leaving running or parked opt job {job.job_name} of {label} alone.')
@@ -7266,8 +7255,8 @@ class Scheduler(object):
             else:
                 trsh_opt = True
                 # job passed on the server, but failed in ESS calculation
-                if previous_job_num >= 0 and job.fine:
-                    previous_job = self.job_dict[label]['opt']['opt_a' + str(previous_job_num)]
+                if earlier_jobs and job.fine:
+                    previous_job = earlier_jobs[-1]
                     if not previous_job.fine and previous_job.job_status[0] == 'done' \
                             and previous_job.job_status[1]['status'] == 'done' \
                                 and 'all_attempted' in job.ess_trsh_methods:
@@ -8187,6 +8176,13 @@ def may_be_in_queue(job: JobAdapter) -> bool:
         bool: Whether the job may be in a queue. ``False`` for an incore job and for one that was never submitted.
     """
     return job.execution_type != 'incore' and (job.job_id is not None or job.job_status[0] == SUBMISSION_UNKNOWN)
+
+
+def in_submission_order(jobs: dict[str, JobAdapter]) -> list[JobAdapter]:
+    """Sort named jobs by their submission time in seconds, then by number; by number alone if a job has no time."""
+    timed = all(getattr(job, 'initial_time', None) for job in jobs.values())
+    return [jobs[name] for name in sorted(jobs, key=lambda name: (
+        jobs[name].initial_time.replace(microsecond=0) if timed else 0, int(name.split('_a')[-1])))]
 
 
 def outage_record(now: float) -> dict:
