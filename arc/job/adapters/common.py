@@ -328,7 +328,7 @@ def _initialize_adapter(obj: JobAdapter,
             for spc in obj.species:
                 obj.xyz.append(spc.get_xyz() if xyz is None else xyz)
 
-    if obj.job_num is None or obj.job_name is None or obj.job_server_name:
+    if obj.job_num is None or obj.job_name is None or obj.job_server_name is None:
         obj._set_job_number()
 
     if obj.species is not None:

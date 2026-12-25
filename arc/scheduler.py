@@ -52,6 +52,7 @@ from arc.exceptions import (DependencyError,
                             TrshError,
                             )
 from arc.imports import local_settings_keys, repo_default_ts_adapters, settings
+from arc.job.adapter import raise_highest_job_number
 from arc.job.adapters.common import (adopted_reference_is_unrestricted,
                                      all_families_ts_adapters,
                                      default_incore_adapters,
@@ -6745,7 +6746,7 @@ class Scheduler(object):
 
         The job is not submitted. It moves from ``running_jobs`` to ``stranded_jobs`` and stays in restart.yml with
         no job ID, and a restart submits it (see ``submit_unsubmitted_jobs()``). A new job gets its row in
-        initiated_jobs.csv with no job ID and is marked ``restarted``; a restored job already has its row.
+        initiated_jobs.csv with no job ID and is marked ``restarted``; a restored job gets no row here.
 
         Args:
             label (str): The species label.
@@ -7703,9 +7704,8 @@ class Scheduler(object):
                     job = job_factory(**job_description)
                     job._submission_ignored_job_ids = tuple(ignored_ids)
                     job._before_queue_submit = lambda job=job, label=spc_label: self.save_before_queue_submission(label, job)
-                    if job.job_server_name == f'a{job.job_num}':
-                        # ARC stopped before this job got its row, so the next new job would take its number and name.
-                        job.write_initiated_job_to_csv_file()
+                    # The folder of a conformer or a TS guess job does not show the job's number.
+                    raise_highest_job_number(self.project_directory, [job.job_server_name or ''])
                     if isinstance(restricted_used, (bool, list)):
                         job.restricted_used = restricted_used
                     unsubmitted = job.execution_type != 'incore' and job.job_id is None \

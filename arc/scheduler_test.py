@@ -13055,12 +13055,12 @@ class TestSaveBeforeSubmit(_FakeClusterTestCase):
         self.assertEqual(len(self.cluster.submitted), 2)
         return jobs[first]
 
-    def test_the_delete_utility_reads_the_two_rows_of_a_restored_job(self):
+    def test_the_delete_utility_reads_the_row_of_a_restored_job(self):
         job = self.check_one_job_per_rotor_after_a_kill('server2', accepted=True)
         with open(os.path.join(self.project_directory, 'initiated_jobs.csv')) as f:
             rows = [(f'a{row["job_num"]}', row['job_id'])
                     for row in csv.DictReader(f) if row['job_name'] == job.job_name]
-        self.assertEqual(rows, [(job.job_server_name, ''), (job.job_server_name, '101')])
+        self.assertEqual(rows, [(job.job_server_name, '101')])
         self.cluster.jobs['90'] = {'name': 'a90', 'folder': '/another/run/opt_a90'}
         with patch('sys.argv', ['delete.py', '-j', job.job_server_name, '-s', 'server2']), \
                 patch('arc.utils.delete.local_arc_path', self.project_directory), \
@@ -13215,6 +13215,38 @@ class TestSaveBeforeSubmit(_FakeClusterTestCase):
                 self.assertEqual(self.cluster.submitted[0][0], 'scan_a1')
                 self.assertEqual(len(self.cluster.submitted), len(rotors))
                 self.check_own_name_and_folder_per_scan(sched, rotors)
+
+    def test_a_new_job_does_not_take_the_name_of_a_queued_conformer_job(self):
+        """The folder of conformer job a2 does not show its number, and the list of jobs was deleted."""
+        for server in ('local', 'server2'):
+            with self.subTest(server=server):
+                sched = self.new_scan_session(server)
+                self.run_kind(sched, 'opt')
+                sched.running_jobs[self.LABEL].clear()  # The opt job a1 ended.
+                del self.cluster.jobs['101']
+                self.assertEqual(self.run_kind(sched, 'conf_opt').job_server_name, 'a2')
+                os.remove(self.job_list_path())
+                restart = read_yaml_file(sched.restart_path)
+                restart['running_jobs'][self.LABEL][0]['job_num'] = 1  # Earlier versions numbered a restored job anew.
+                restarted = self.scheduler(server, restart)
+                for _ in range(2):
+                    self.run_kind(restarted, 'opt')
+                names = [job['name'] for job in self.cluster.jobs.values()]
+                self.assertEqual((len(names), len(set(names))), (3, 3), names)
+
+    def test_a_restored_job_is_saved_with_the_number_and_the_names_it_had(self):
+        for server in ('local', 'server2'):
+            for kind in ('opt', 'conf_opt', 'tsg'):
+                with self.subTest(server=server, kind=kind):
+                    self.new_cluster()
+                    sched = self.scheduler(server)
+                    job = self.run_kind(sched, kind)
+                    before = self.saved_job(sched)
+                    restarted = self.restart(sched, job)
+                    restarted.save_restart_dict(force=True)
+                    after = self.saved_job(restarted)
+                    for key in ('job_num', 'job_server_name', 'job_name'):
+                        self.assertEqual(after[key], before[key], key)
 
     def test_a_new_job_does_not_take_the_number_of_a_directed_scan_whose_folder_was_removed(self):
         sched = self.scheduler()
