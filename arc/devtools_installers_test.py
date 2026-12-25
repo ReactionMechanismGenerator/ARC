@@ -289,6 +289,7 @@ def run_install_gcn(root: str, *flags: str, nvcc: str | None = None, nvidia_smi:
                     grep: str | None = None) -> tuple[subprocess.CompletedProcess, list[str]]:
     """
     Run a copy of ``install_gcn.sh`` that can reach only stub commands and a few system tools.
+    A tool that has a stub is not linked: a stub written over the link would go to the system tool.
 
     Args:
         root (str): A temporary directory for the copied checkout, the clone, HOME and the stubs.
@@ -313,7 +314,7 @@ def run_install_gcn(root: str, *flags: str, nvcc: str | None = None, nvidia_smi:
              if body is not None}
     for tool in GCN_SYSTEM_TOOLS:
         if tool in stubs:
-            continue  # a stub written over the link would go to the system tool
+            continue
         os.symlink(shutil.which(tool), os.path.join(bin_dir, tool))
     os.symlink(os.path.join(GETOPT_DIR, 'getopt'), os.path.join(bin_dir, 'getopt'))
     write_stub(bin_dir, 'git', """\
