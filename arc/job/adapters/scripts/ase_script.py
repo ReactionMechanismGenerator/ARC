@@ -68,7 +68,7 @@ def set_xtb_charge_and_spin(atoms: Atoms, charge: int, uhf: int) -> None:
 
     xtb-python's ``XTB`` ignores ``charge=`` and ``uhf=`` keywords; it takes the totals only from the sums of the
     atoms' initial charges and initial magnetic moments. Atom 0 carries each whole total, so the sums are exact.
-    This script has no ``number_of_radicals``, so the caller passes ``multiplicity - 1`` unless the user set ``uhf``.
+    The caller passes the user's ``uhf`` when set, else the declared ``number_of_radicals``, else ``multiplicity - 1``.
 
     Args:
         atoms (Atoms): The atoms to set.
@@ -686,7 +686,8 @@ def main():
     if settings.get('calculator', '').lower() == 'xtb':
         xtb_kwargs = settings['calculator_kwargs'] = settings.get('calculator_kwargs') or {}
         xtb_charge = int(xtb_kwargs.pop('charge', charge))
-        set_xtb_charge_and_spin(atoms, xtb_charge, int(xtb_kwargs.pop('uhf', multiplicity - 1)))
+        uhf = input_dict.get('number_of_radicals') or multiplicity - 1
+        set_xtb_charge_and_spin(atoms, xtb_charge, int(xtb_kwargs.pop('uhf', uhf)))
     calc = get_calculator(settings, charge, multiplicity)
     atoms.calc = calc
     if settings.get('calculator', '').lower() == 'xtb':

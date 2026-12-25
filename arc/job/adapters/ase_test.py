@@ -119,6 +119,22 @@ class TestASEAdapter(unittest.TestCase):
         self.assertEqual(data['settings']['calculator'], 'torchani')
         self.assertEqual(data['settings']['model'], 'ANI2x')
         self.assertEqual(data['xyz']['symbols'], ('O', 'H', 'H'))
+        self.assertIsNone(data.get('number_of_radicals'))
+
+    def test_write_input_file_with_declared_radicals(self):
+        """The declared number of radicals of an open-shell singlet is written to the input file"""
+        job = ASEAdapter(execution_type='incore',
+                         job_type='sp',
+                         project='test_radicals',
+                         project_directory=os.path.join(self.project_directory, 'test_radicals'),
+                         species=[ARCSpecies(label='O', xyz=['O 0 0 1'], multiplicity=1, number_of_radicals=2)],
+                         args={'keyword': {'calculator': 'xtb'}},
+                         testing=True)
+        os.makedirs(job.local_path, exist_ok=True)
+        job.write_input_file()
+        data = read_yaml_file(os.path.join(job.local_path, 'input.yml'))
+        self.assertEqual(data['multiplicity'], 1)
+        self.assertEqual(data.get('number_of_radicals'), 2)
 
     def test_write_submit_script(self):
         """Test writing the submission script for queue execution"""
@@ -739,7 +755,8 @@ class TestASEScriptXTBChargeAndSpin(unittest.TestCase):
         self.work_dir = tempfile.mkdtemp(prefix='arc_test_ase_xtb_')
         self.addCleanup(shutil.rmtree, self.work_dir, ignore_errors=True)
 
-    def run_main(self, symbols: tuple, coords: tuple, charge: int, multiplicity: int, env: dict | None = None) -> dict:
+    def run_main(self, symbols: tuple, coords: tuple, charge: int, multiplicity: int, env: dict | None = None,
+                 extra_input: dict | None = None) -> dict:
         """
         Run ase_script.main() for an xtb single point through the xtb-python stand-in.
 
@@ -749,6 +766,7 @@ class TestASEScriptXTBChargeAndSpin(unittest.TestCase):
             charge (int): The species charge.
             multiplicity (int): The species multiplicity.
             env (dict, optional): Extra environment variables for the stand-in.
+            extra_input (dict, optional): Input file entries to add or replace.
 
         Returns:
             dict: The totals the stand-in calculator received.
@@ -758,7 +776,8 @@ class TestASEScriptXTBChargeAndSpin(unittest.TestCase):
                                 'xyz': {'symbols': list(symbols), 'coords': [list(c) for c in coords]},
                                 'settings': {'calculator': 'xtb'},
                                 'charge': charge,
-                                'multiplicity': multiplicity})
+                                'multiplicity': multiplicity,
+                                **(extra_input or {})})
         record_path = os.path.join(self.work_dir, 'xtb_stub_record.json')
         with patch.dict(sys.modules, load_xtb_stub_modules()), \
                 patch.dict(os.environ, {'XTB_STUB_RECORD': record_path, **(env or {})}), \
@@ -786,6 +805,19 @@ class TestASEScriptXTBChargeAndSpin(unittest.TestCase):
         record = self.run_main(('O', 'H'), ((0.0, 0.0, 0.0), (0.0, 0.0, 0.97)), charge=0, multiplicity=2)
         self.assertEqual((record['charge'], record['uhf']), (0, 1))
         self.assertEqual(record['ignored_kwargs'], [])
+
+    def test_main_gives_xtb_the_declared_radicals(self):
+        """An open-shell singlet O atom reaches xtb with its two declared unpaired electrons."""
+        record = self.run_main(('O',), ((0.0, 0.0, 0.0),), charge=0, multiplicity=1,
+                               extra_input={'number_of_radicals': 2})
+        self.assertEqual((record['charge'], record['uhf']), (0, 2))
+
+    def test_main_prefers_the_users_uhf_over_the_declared_radicals(self):
+        """A uhf of 0 in calculator_kwargs wins over the declared number of radicals."""
+        record = self.run_main(('O',), ((0.0, 0.0, 0.0),), charge=0, multiplicity=1,
+                               extra_input={'number_of_radicals': 2,
+                                            'settings': {'calculator': 'xtb', 'calculator_kwargs': {'uhf': 0}}})
+        self.assertEqual((record['charge'], record['uhf']), (0, 0))
 
     def test_main_exits_when_xtb_computes_another_charge(self):
         """ase_script exits with an error, writing no output.yml, when xtb's charges sum to another total."""
