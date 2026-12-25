@@ -145,7 +145,9 @@ class ARC(object):
         output (dict, optional): Output dictionary with status and final QM file paths for all species.
                                  Only used for restarting.
         output_multi_spc (dict, optional): Output dictionary with status and final QM file paths for the multi species. 
-                                           Only used for restarting.
+                                           Only used for restarting. The species key ``multi_species`` is refused in
+                                           this version of ARC, see
+                                           https://github.com/ReactionMechanismGenerator/ARC/issues/1202
         running_jobs (dict, optional): A dictionary of jobs submitted in a precious ARC instance, used for restarting.
         ts_adapters (list, optional): Entries represent different TS adapters.
         report_e_elect (bool, optional): Whether to report electronic energy. Default is ``False``.
@@ -182,6 +184,8 @@ class ARC(object):
                        the actual object used is in the Scheduler class.
         output_multi_spc (dict): Output dictionary with status and final QM file paths for the multi species. 
                                  Only used for restarting, the actual object used is in the Scheduler class.
+                                 The species key ``multi_species`` is refused in this version of ARC, see
+                                 https://github.com/ReactionMechanismGenerator/ARC/issues/1202
         bac_type (str): The bond additivity correction type. 'p' for Petersson- or 'm' for Melius-type BAC.
                         ``None`` to not use BAC.
         arkane_level_of_theory (Level): The Arkane level of theory to use for AEC and BAC.

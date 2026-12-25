@@ -797,6 +797,8 @@ class Scheduler(object):
         server_job_ids (list): A list of relevant job IDs currently running on the server.
         output (dict): Output dictionary with status per job type and final QM file paths for all species.
         output_multi_spc (dict): Output dictionary with status per job type of multi-species clusters.
+                                 The species key ``multi_species`` is refused in this version of ARC, see
+                                 https://github.com/ReactionMechanismGenerator/ARC/issues/1202
         ess_settings (dict): A dictionary of available ESS and a corresponding server list.
         restart_dict (dict): A restart dictionary parsed from a YAML restart file.
         project_directory (str): Folder path for the project: the input file path or ARC/Projects/project-name.
@@ -1228,7 +1230,6 @@ class Scheduler(object):
             return
         message = f'The stored frequencies of {species.label} {reason}. '
         if species.multi_species:
-            # Not reached from a Scheduler start while groups are refused.
             message += 'The frequencies and E0 were dropped, and a multi-species job cannot compute them again ' \
                        '(ARC issue #1202). '
             logger.error(message)
