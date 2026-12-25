@@ -644,11 +644,12 @@ class _Tensor(np.ndarray):
 
 
 def torchani_analysis(masses, hessian, mode_type='MDN'):
-    """The arithmetic of ``torchani.utils.vibrational_analysis()`` (TorchANI 2.2.4) in NumPy: all ``3n`` values."""
+    """The arithmetic of ``torchani.utils.vibrational_analysis()`` (TorchANI 2.2.4) in NumPy: all ``3n`` values.
+    The variable ``hartree`` is in Joule."""
     assert mode_type == 'MDN'
     inv_sqrt_mass = np.repeat(1 / np.sqrt(np.asarray(masses)[0]), 3)
     eigenvalues, eigenvectors = np.linalg.eigh(np.asarray(hessian)[0] * inv_sqrt_mass[:, None] * inv_sqrt_mass)
-    hartree = 27.211386024367243 * 1.6021766208e-19  # In Joule.
+    hartree = 27.211386024367243 * 1.6021766208e-19
     with np.errstate(invalid='ignore'):
         freqs = np.sqrt(eigenvalues * hartree / 1.660539040e-27) / 1e-10 / 299792458.0 / 100 / (2 * np.pi)
     modes = eigenvectors.T * inv_sqrt_mass
@@ -682,9 +683,10 @@ class TestTorchANIFrequencies(_ProbeTestCase):
     The two scripts that write TorchANI frequencies, with a Hessian of ASE's EMT in place of the one of TorchANI.
 
     The scripts and the Scheduler are the real ones. ``torch`` cannot be imported here, so a tensor is an array.
+    ``HARTREE`` is in eV, with the value that TorchANI uses.
     """
 
-    HARTREE = 27.211386024367243  # In eV, from TorchANI.
+    HARTREE = 27.211386024367243
 
     def relax(self, symbols, coords, calculator=None, fmax=1e-6):
         """A stationary geometry of a calculator (default: EMT), and its Hessian in eV/A^2 by finite differences."""
@@ -727,6 +729,7 @@ class TestTorchANIFrequencies(_ProbeTestCase):
     def write_both(self, xyz, hessian, forces=None):
         """
         Let each script compute and write the frequencies of a Hessian.
+        The atoms have no calculator, so the fallback of ``ase_script`` to a Hessian by ASE cannot give a result.
 
         Args:
             xyz (dict): The geometry of the Hessian.
@@ -747,7 +750,6 @@ class TestTorchANIFrequencies(_ProbeTestCase):
         with patch.dict(sys.modules, {'torch': torch, 'torchani': torchani, 'torchani.ase': torchani.ase}), \
                 patch.object(sys, 'path', [SCRIPTS_PATH] + sys.path):
             tani_script = importlib.import_module('tani_script')
-            # Without a calculator, the fallback of ase_script to a Hessian by ASE raises.
             atoms = Atoms(xyz['symbols'], xyz['coords'])
             results = {'tani_script': tani_script.run_vibrational_analysis(xyz=xyz, device='cpu', model=MagicMock()),
                        'ase_script': dict(ase_script.run_vibrational_analysis(atoms, {'calculator': 'torchani'}), xyz=xyz)}
@@ -792,6 +794,7 @@ class TestTorchANIFrequencies(_ProbeTestCase):
 
         The Hessian at the minimum is ``B^T F B``, with ``B`` the derivatives of the two bond lengths and the angle by
         the positions. The frequencies come from the eigenvalues of ``G F`` (Wilson), which needs no external modes.
+        The force constants ``F`` are in eV/A^2 for the bonds and in eV/rad^2 for the angle.
 
         Args:
             angle (float): The angle in degrees.
@@ -804,7 +807,7 @@ class TestTorchANIFrequencies(_ProbeTestCase):
         bonds, turns = np.array([[-cos, sin, 0], [cos, sin, 0]]), np.array([[-sin, -cos, 0], [sin, -cos, 0]]) / length
         b_matrix = np.array([[bonds[0], -bonds[0], np.zeros(3)], [np.zeros(3), -bonds[1], bonds[1]],
                              [turns[0], -turns.sum(axis=0), turns[1]]]).reshape(3, 9)
-        force_constants = np.array([100, 90, 5])  # eV/A^2 for the bonds, eV/rad^2 for the angle.
+        force_constants = np.array([100, 90, 5])
         g_matrix = b_matrix / np.repeat(Atoms('OCO').get_masses(), 3) @ b_matrix.T
         freqs = 521.4709 * np.sqrt(np.sort(np.linalg.eigvals(g_matrix * force_constants).real))
         coords = (tuple((length * bonds[0]).tolist()), (0.0, 0.0, 0.0), tuple((length * bonds[1]).tolist()))
@@ -945,7 +948,7 @@ class TestRestartOfAFinishedProject(_ProbeTestCase):
 
     def finish(self, species=('O', WATER), freqs=None):
         """
-        Run a project to its end.
+        Run a project to its end. No sp job starts: the optimization has the same level and gives the energy.
 
         Returns:
             dict: The content of its restart file.
@@ -965,7 +968,6 @@ class TestRestartOfAFinishedProject(_ProbeTestCase):
             self.planned = {'opt': f.read(), 'freq': freq, 'sp': 'sp: -200000.0\n'}
         self.run_arc('torchani', self.KINDS, species=species, outputs=self.planned)
         self.assert_goes_on()
-        # The energy is the one of the optimization, which has the same level.
         self.assertEqual([name.split('_')[0] for name in self.started], ['opt', 'freq'])
         self.process()
         saved = read_yaml_file(self.scheduler.restart_path)

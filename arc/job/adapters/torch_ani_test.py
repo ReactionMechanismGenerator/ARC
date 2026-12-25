@@ -317,7 +317,6 @@ class TestTorchANIAdapter(unittest.TestCase):
         freqs = [660.0, 661.0, 1340.0, 2400.0]
         job = self.run_stand_in('co2', 'O=C=O', linear, freqs)
         self.assertEqual(job.freqs, freqs)
-        # Only the optimized geometry is linear.
         self.assertEqual(self.run_stand_in('co2_optfreq', 'O=C=O', bent, freqs, opt_xyz=job.xyz).freqs, freqs)
 
     def test_check_settings(self):

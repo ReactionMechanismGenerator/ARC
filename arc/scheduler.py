@@ -1196,6 +1196,7 @@ class Scheduler(object):
         """
         Discard restored frequencies that are not only vibrations, and the E0 they gave, so that the freq job runs again.
         If no freq job can run again, the log and the output of the species say that these values are missing.
+        The ``freq`` flag of a multi-species group keeps ``run_freq_job()`` from submitting the job of the group.
 
         Args:
             species (ARCSpecies): The species, as restored from the restart file.
@@ -1221,7 +1222,6 @@ class Scheduler(object):
                        '(ARC issue #1202). '
             logger.error(message)
             output['errors'] += message
-            # With this flag, run_freq_job() does not try to submit the job of the group.
             self.output_multi_spc.setdefault(species.multi_species, dict())['freq'] = True
         elif self.job_types['freq']:
             logger.warning(message + 'Its frequency job runs again.')
