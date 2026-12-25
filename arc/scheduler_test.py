@@ -12385,6 +12385,40 @@ class TestLostSubmissionInTheMainLoop(_FakeClusterTestCase):
         self.assertEqual(restored.job_id, '101')
         self.assertEqual(len(self.cluster.submitted), 1)
 
+    def restart_with_a_fixed_name(self, server, **queued):
+        """
+        Restart a parked job whose submit script names every job ``chemistry``, as a user's own template may do.
+
+        Args:
+            server (str): The server name.
+            queued: What differs in the queue from the parked job under this name, e.g., its ``folder``.
+
+        Returns:
+            JobAdapter: The restored job, after the restart looked for it.
+        """
+        restarted = self.scheduler(server, read_yaml_file(self._park(server, 'opt')[0].restart_path))
+        restored = next(iter(restarted.job_dict[self.LABEL]['opt'].values()))
+        filename, directive = ('submit.sl', '#SBATCH -J') if server == 'local' else ('submit.sh', '#$ -N')
+        with open(os.path.join(restored.local_path, filename), 'w') as script:
+            script.write(f'#!/bin/sh\n{directive} chemistry\n')
+        self.cluster.jobs['101'].update(name='chemistry', **queued)
+        restarted.submit_unsubmitted_jobs()
+        return restored
+
+    def test_unknown_restart_finds_a_job_under_the_fixed_name_of_its_script(self):
+        for server in ('local', 'server2'):
+            with self.subTest(server=server):
+                restored = self.restart_with_a_fixed_name(server)
+                self.assertEqual((restored.job_status[0], restored.job_id), ('running', '101'))
+                self.assertEqual(len(self.cluster.submitted), 1)
+
+    def test_unknown_restart_does_not_take_a_job_of_the_fixed_name_in_another_folder(self):
+        for server in ('local', 'server2'):
+            with self.subTest(server=server):
+                restored = self.restart_with_a_fixed_name(server, folder='/another/run/opt_a1')
+                self.assertEqual((restored.job_status[0], restored.job_id), ('running', '102'))
+                self.assertEqual(len(self.cluster.submitted), 2)
+
     def test_probe_unknown_restart_uses_saved_name_if_local_script_is_missing(self):
         sched, job, _ = self._park('server2', 'opt')
         restarted = self.scheduler('server2', read_yaml_file(sched.restart_path))

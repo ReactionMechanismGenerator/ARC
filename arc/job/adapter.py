@@ -364,8 +364,6 @@ class JobAdapter(ABC):
             with open(os.path.join(self.local_path, submit_filenames[cluster_soft])) as script:
                 names = set(re.findall(DIALECTS[cluster_soft.lower()].directive, script.read(), re.MULTILINE))
             expected_name = names.pop().strip('"\'') if len(names) == 1 else None
-            if expected_name and self.job_server_name not in expected_name:
-                raise OSError('the local script does not contain the saved queue name')
         except OSError as e:
             expected_name = self.job_server_name
             logger.warning(f'Using saved queue name {expected_name} for {self.job_name}: {e}')
