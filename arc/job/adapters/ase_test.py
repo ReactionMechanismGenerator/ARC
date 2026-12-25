@@ -4,6 +4,9 @@
 """
 This module contains unit tests for the arc.job.adapters.ase module.
 These tests verify IO and logic without executing the external ASE script in CI.
+
+``ETHANE_BONDS`` is the real bond graph of ethane as 0-indexed pairs, in the atom order of ``ETHANE_XYZ``:
+the C-C bond plus three C-H per carbon, with atoms 2-4 on carbon 0 and atoms 5-7 on carbon 1.
 """
 
 import contextlib
@@ -42,8 +45,6 @@ ETHANE_XYZ = {'symbols': ('C', 'C', 'H', 'H', 'H', 'H', 'H', 'H'),
                          (-0.880844, 0.508556, -1.157241),
                          (0.0, -1.017111, -1.157241))}
 
-#: Ethane's real bond graph as 0-indexed pairs: the C-C bond plus three C-H per carbon. Atoms 2-4
-#: hang off carbon 0 and atoms 5-7 off carbon 1, matching ETHANE_XYZ's order.
 ETHANE_BONDS = [[0, 1], [0, 2], [0, 3], [0, 4], [1, 5], [1, 6], [1, 7]]
 
 
@@ -422,7 +423,11 @@ class TestASEAdapter(unittest.TestCase):
             self.assertAlmostEqual(results['freqs'][i], val, delta=1e-3)
 
     def test_write_input_file_scan(self):
-        """Test that a scan job writes torsions and scan resolution into the input file"""
+        """
+        Test that a scan job writes torsions, scan resolution and the real bond graph into the input file.
+        The script cannot import ARC or RMG-Py, so the graph has to travel in this file. Without it the script
+        infers connectivity from the geometry and cannot tell a stretched bond from a close contact.
+        """
         scan_dir = os.path.join(self.project_directory, 'scan_input')
         os.makedirs(scan_dir, exist_ok=True)
         job = ASEAdapter(execution_type='incore',
@@ -440,9 +445,6 @@ class TestASEAdapter(unittest.TestCase):
         self.assertEqual(data['job_type'], 'scan')
         self.assertEqual(data['torsions'], [[2, 0, 1, 5]])
         self.assertEqual(data['scan_res'], 8.0)
-        # The script cannot import ARC or RMG-Py, so the real bond graph has to travel in the input
-        # file; without it the script infers connectivity from the geometry and cannot tell a
-        # stretched bond from a close contact. Ethane: the C-C bond plus three C-H per carbon.
         self.assertEqual([sorted(bond) for bond in data['bonds']], ETHANE_BONDS)
 
     def test_determine_bonds_declines_a_graph_that_does_not_match_the_geometry(self):
@@ -498,6 +500,8 @@ class TestASEAdapter(unittest.TestCase):
         just enough to call every one of those pairs a bond -- fusing C-N-C into a triangle and
         rejecting EVERY rotor in the molecule as "part of a ring". Ethane above cannot catch this;
         it has no branched centre and so no 1-3 heavy-atom pair at all.
+
+        Across the C-N pivot only that methyl rotates, and across the N-N pivot only the NH2 group.
         """
         dimethylhydrazine = Atoms(symbols=('C', 'N', 'C', 'N', 'H', 'H', 'H', 'H', 'H', 'H', 'H', 'H'),
                                   positions=((-1.118847, -0.669646, -0.028393),
@@ -512,9 +516,7 @@ class TestASEAdapter(unittest.TestCase):
                                              (1.293624, -0.549481, 1.069229),
                                              (0.602477, 2.019935, -0.081734),
                                              (-0.994088, 1.851965, -0.082191)))
-        # the C-N pivot: the rotating top is that methyl, and nothing else
         self.assertEqual(rotor_top(dimethylhydrazine, 1, 0), [0, 4, 5, 6])
-        # and the N-N pivot, the one the whole probe exists to scan
         self.assertEqual(rotor_top(dimethylhydrazine, 1, 3), [3, 10, 11])
 
     def test_rotor_top_keeps_an_atom_whose_only_bond_is_stretched(self):
@@ -529,14 +531,13 @@ class TestASEAdapter(unittest.TestCase):
         a TS or a distorted scan point reaches, which is the case `pivot_mult` exists for.
 
         The fix is the real bond graph, not a geometric guess: given `bonds`, the stretch is
-        irrelevant because the bond is simply known.
+        irrelevant because the bond is simply known. Without `bonds` the atom is still left out, since
+        distance alone cannot tell a stretched bond from a separate fragment, but a warning names it.
         """
         atoms = Atoms(symbols=ETHANE_XYZ['symbols'], positions=ETHANE_XYZ['coords'])
         axis = atoms.positions[5] - atoms.positions[1]
         atoms.positions[5] = atoms.positions[1] + axis / np.linalg.norm(axis) * 1.40
         self.assertEqual(rotor_top(atoms, 0, 1, bonds=ETHANE_BONDS), [1, 5, 6, 7])
-        # Without the graph the atom is still lost - deliberately, since distance alone cannot tell
-        # a stretched bond from a separate fragment - but it is reported rather than dropped mutely.
         with contextlib.redirect_stdout(io.StringIO()) as captured:
             self.assertEqual(rotor_top(atoms, 0, 1), [1, 6, 7])
         self.assertIn('[5]', captured.getvalue())
@@ -582,7 +583,7 @@ class TestASEAdapter(unittest.TestCase):
         atoms.positions[2] = atoms.positions[1] + (0.0, 0.0, 1.05)
         self.assertEqual(rotor_top(atoms, 0, 1, bonds=ETHANE_BONDS), [1, 5, 6, 7])
         with self.assertRaises(ValueError):
-            rotor_top(atoms, 0, 1)  # the geometric reading, for contrast
+            rotor_top(atoms, 0, 1)
 
     def test_relaxed_torsion_scan(self):
         """Test a full 1D relaxed torsional scan on the machinery (EMT keeps it hermetic)"""

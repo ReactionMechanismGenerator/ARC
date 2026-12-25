@@ -213,7 +213,17 @@ def rotor_top(atoms: Atoms, pivot_1: int, pivot_2: int, bonds: list | None = Non
     Only the pivot pair is given the looser ``pivot_mult`` allowance; the rest of the graph stays at
     ``mult``. Loosening the whole graph instead would let the substituents on the two pivots reach
     each other across the widened gap and fuse into a spurious ring, which the ring check below
-    would then report.
+    would then report. The allowance decides whenever the graph lacks the pivot bond: the geometry
+    stretched it past ``mult``, or ``bonds`` does not carry it (e.g., the forming bond of a TS).
+
+    The neighbor list needs ``skin=0.0``. ASE adds its default skin, 0.3 Angstrom per atom, to the
+    neighbor test, so a pair would count as bonded at ``d < mult * sum_r + 0.6``. This bonds the 1-3
+    pairs around the central N of 1,1-dimethylhydrazine (C-C at 2.38 A, C-N at 2.33 A) into spurious
+    rings, and every rotor is rejected. Its real bonds have ``d / sum_r <= 1.03``, well within ``mult``.
+
+    Atoms connected to neither pivot are not an error, but a warning names them. In a graph from
+    ``bonds`` they are a separate fragment, which stays out of the top. In a graph from the geometry
+    they may instead have a bond stretched past ``mult``.
 
     Args:
         atoms (Atoms): The molecule.
@@ -233,14 +243,6 @@ def rotor_top(atoms: Atoms, pivot_1: int, pivot_2: int, bonds: list | None = Non
     Returns:
         list: The sorted 0-indexed atoms of the rotating group.
     """
-    # skin=0.0 is load-bearing, not tidying. ASE's default skin is 0.3 Angstrom PER ATOM, a
-    # rebuild buffer that is nonetheless added to the neighbour test, so a pair counts as bonded
-    # at d < mult * sum_r + 0.6 rather than the d < mult * sum_r this function reasons in and the
-    # pivot check below applies literally. On 1,1-dimethylhydrazine that 0.6 was the difference
-    # between a correct graph and one where every 1-3 pair around the central N (C-C at 2.38 A,
-    # C-N at 2.33 A) became a bond: the three heavy neighbours fused into a spurious ring and
-    # every rotor in the molecule was rejected as "part of a ring". Real bonds here sit at
-    # d/sum_r <= 1.03 against a 1.2 threshold, so the tolerance was never the tight part.
     if bonds is not None:
         adj = _adjacency_from_bonds(bonds, len(atoms))
     else:
@@ -248,9 +250,6 @@ def rotor_top(atoms: Atoms, pivot_1: int, pivot_2: int, bonds: list | None = Non
                                  self_interaction=False, bothways=True, skin=0.0)
         adj = {i: set(nl.get_neighbors(i)[0]) for i in range(len(atoms))}
     if pivot_2 not in adj[pivot_1]:
-        # Reached both when the geometry stretched the pivot bond past ``mult`` and when a real bond
-        # graph does not carry it at all (a TS's forming bond is absent from the 2D graph). Either
-        # way the distance decides, under the allowance the pivot bond alone is given.
         numbers = atoms.get_atomic_numbers()
         radii_sum = covalent_radii[numbers[pivot_1]] + covalent_radii[numbers[pivot_2]]
         distance = float(atoms.get_distance(pivot_1, pivot_2))
@@ -265,10 +264,6 @@ def rotor_top(atoms: Atoms, pivot_1: int, pivot_2: int, bonds: list | None = Non
                          f'a 1D rotor scan is ill-defined.')
     stranded = sorted(set(range(len(atoms))) - seen - _reachable(adj, pivot_1))
     if stranded:
-        # Not an error: these atoms are genuinely attached to neither side of the rotation axis.
-        # With a real bond graph that means a separate fragment, which correctly stays out of the
-        # top. Without one it may instead be a bond stretched past ``mult``, which this function
-        # will not guess at - so say so, since the alternative is omitting them silently.
         source = 'the supplied bond graph' if bonds is not None else f'the geometry at mult={mult}'
         print(f'Warning: atoms {stranded} are connected to neither pivot {pivot_1} nor {pivot_2} '
               f'according to {source}, so they are not part of the rotating top and will not move '

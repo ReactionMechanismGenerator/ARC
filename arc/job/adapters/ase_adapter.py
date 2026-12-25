@@ -243,6 +243,10 @@ class ASEAdapter(JobAdapter):
     def write_input_file(self) -> None:
         """
         Write the input file for ase_script.py.
+
+        A scan job gets the real bond graph whenever there is one: the script runs without ARC or RMG-Py, and
+        without the graph it rebuilds connectivity from the geometry alone, which cannot distinguish a bond
+        stretched past the cutoff from two atoms that merely sit close together.
         """
         input_dict = {
             'job_type': self.job_type,
@@ -263,9 +267,6 @@ class ASEAdapter(JobAdapter):
             self.set_scan_torsions()
             input_dict['torsions'] = self.torsions
             input_dict['scan_res'] = self.scan_res
-            # The script runs without ARC or RMG-Py and otherwise rebuilds connectivity from the
-            # geometry alone, which cannot distinguish a bond stretched past the cutoff from two
-            # atoms that merely sit close together. Hand it the real graph whenever there is one.
             bonds = self.determine_bonds()
             if bonds is not None:
                 input_dict['bonds'] = bonds
