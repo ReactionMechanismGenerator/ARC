@@ -2779,6 +2779,9 @@ class Scheduler(object):
         """
         Spawn a single point job using 'final_xyz' for species or a TS represented by 'label'.
         If the method is MRCI, first spawn a simple CCSD(T) job, and use orbital determination to run the MRCI job.
+        If the optimization was done at this level, its output gives the energy and no job is spawned. The species has
+        no opt job in ``job_dict`` after a restart, or if a job of several species ran under their shared label: then
+        the path of the accepted geometry is used.
 
         Args:
             label (str): The species label.
@@ -2810,7 +2813,6 @@ class Scheduler(object):
                                      level=level,
                                      job=recent_opt_job,
                                      )
-            # If opt is not in the job dictionary, the likely explanation is this job has been restarted
             elif 'geo' in self.output[label]['paths']:  # Then just use this path directly
                 self.post_sp_actions(label=label,
                                      sp_path=self.output[label]['paths']['geo'],
@@ -3888,7 +3890,9 @@ class Scheduler(object):
         Don't spawn TS jobs if the multiplicity of the reaction could not be determined.
 
         A TS-search adapter that runs as a queue job is submitted here and tracked as a running ``tsg`` job; its
-        guesses are ingested when it completes, and the TS conformer jobs wait for it.
+        guesses are ingested when it completes, and the TS conformer jobs wait for it. If its adapter raised after a
+        submission that gave no job ID, the main loop looks for it in the queue, and submits it only if it is not there;
+        if it was set aside already (``stranded_jobs``), a restart does so.
 
         While the TS-search adapters of a TS are being launched, its label is in ``tsg_spawn_in_progress``,
         so :meth:`save_restart_dict` saves it with ``tsg_spawned`` unset; the restart file is saved once
@@ -3964,7 +3968,6 @@ class Scheduler(object):
                                 job = self.job_dict[rxn.ts_label]['tsg'][tsg_index]
                                 if job.job_status[0] == SUBMISSION_UNKNOWN \
                                         and job.job_name not in self.stranded_jobs.get(rxn.ts_label, list()):
-                                    # The main loop looks for it in the queue, and submits it only if it is not there.
                                     self.defer_job_on_unreadable_queue(label=rxn.ts_label, job=job)
                             tsg_index += 1
                     if unavailable:

@@ -13722,7 +13722,7 @@ class TestFolderOfATSSearch(_FakeClusterTestCase):
             for in_queue in (True, False):
                 with self.subTest(server=server, in_queue=in_queue):
                     sched = self.spawn_two_adapters(server, lost=True)
-                    self.cluster.most_copies = 0  # Of the submissions from now on.
+                    self.cluster.most_copies = 0
                     if not in_queue:
                         del self.cluster.jobs['101']
                     finish, first_ids = self.cluster.finish, list()
