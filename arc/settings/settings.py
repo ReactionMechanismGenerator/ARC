@@ -3,6 +3,12 @@ ARC's settings
 
 You may keep a short version of this file in a local ".arc" folder under your home folder.
 Any definitions made to the local file will take precedence over this file.
+
+``ts_adapters`` lists the TS search methods to try for a reaction; user guesses are always allowed. The default is
+every adapter registered in ``ts_adapters_by_rmg_family`` (arc/job/adapters/common.py) except ``opt_in_ts_adapters``.
+A listed adapter runs only if it is registered for the RMG family of the reaction. For a unimolecular reaction
+without a registered family, the ones in ``ts_adapters_for_unknown_unimolecular`` run.
+The seed builder of the XY_Addition_MultipleBond family runs only if 'crest' is listed.
 """
 
 import glob
@@ -115,11 +121,6 @@ global_ess_settings = {
 # Electronic structure software ARC may access (use lowercase):
 supported_ess = ['cfour', 'gaussian', 'mockter', 'molpro', 'orca', 'qchem', 'terachem', 'onedmin', 'xtb', 'torchani', 'openbabel', 'ase', 'pyscf']
 
-# TS methods to try when appropriate for a reaction (other than user guesses which are always allowed).
-# Every registered adapter in ts_adapters_by_rmg_family (arc/job/adapters/common.py) except common.opt_in_ts_adapters.
-# An adapter runs only if it is both registered for the reaction's family and listed here.
-# The XY_Addition_MultipleBond seed builder is reached only through 'crest', so it never runs
-# unless CREST is requested.
 ts_adapters = ['heuristics', 'linear', 'autotst', 'gcn', 'xtb_gsm', 'orca_neb', 'kinbot', 'goflow']
 
 # List here job types to execute by default
