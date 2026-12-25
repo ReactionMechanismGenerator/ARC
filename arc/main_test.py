@@ -1250,5 +1250,51 @@ class TestTsAdapterFailureLines(unittest.TestCase):
         self.assertEqual(ts_adapter_failure_lines([]), [])
 
 
+class TestThermoWarnings(unittest.TestCase):
+    """ARC says when the atom energies are of another method than the energies, and when an Arkane step failed."""
+
+    def setUp(self):
+        self.project_directory = tempfile.mkdtemp(prefix='arc_test_thermo_warnings_')
+        self.addCleanup(shutil.rmtree, self.project_directory, ignore_errors=True)
+
+    def start(self, **kwargs) -> tuple[ARC, list[str]]:
+        """Return an ARC object, and the warnings on enthalpies of formation that it gave when it was made."""
+        kwargs = {'project': 'p', 'bac_type': None, 'freq_scale_factor': 1.0, **kwargs}
+        with patch('arc.main.initialize_log'), patch('arc.main.check_arkane_aec'), \
+                self.assertLogs('arc', level=logging.INFO) as logs:
+            arc_object = ARC(project_directory=self.project_directory, **kwargs)
+        messages = [record.getMessage() for record in logs.records if record.levelno == logging.WARNING]
+        return arc_object, [message for message in messages if 'enthalpies of formation' in message]
+
+    def test_atom_energies_of_another_method(self):
+        """Test that one warning names both methods, for a single point level and for a composite method"""
+        for method in ['gfn2', 'g4']:
+            with self.subTest(method=method):
+                _, warnings = self.start(level_of_theory=method, arkane_level_of_theory='cbs-qb3')
+                self.assertEqual(len(warnings), 1)
+                self.assertRegex(warnings[0], f'cbs-qb3.*{method}')
+
+    def test_atom_energies_of_another_method_without_thermo(self):
+        """Test that there is no warning if thermochemistry is not wanted"""
+        _, warnings = self.start(level_of_theory='gfn2', arkane_level_of_theory='cbs-qb3', compute_thermo=False)
+        self.assertEqual(warnings, [])
+
+    def test_atom_energies_of_the_same_method(self):
+        """Test that a year, a spelling, a basis, no named level, or a name that is run as the other is no warning"""
+        for method, level in [('b97d3/def2tzvp', 'b97d32023/def2tzvp'), ('wb97xd/def2tzvp', 'wB97X-D/def2-TZVP'),
+                              ('wb97xd/def2tzvp', {'method': 'wb97xd', 'basis': 'def2tzvp', 'year': 2023}),
+                              ('wb97xd/def2tzvp', 'wb97xd/6-311+g(d,p)'), ('wb97xd/def2tzvp', None),
+                              ('cbs-qb3', 'cbs-qb3-paraskevas'), ('cbs-qb3-paraskevas', 'cbs-qb3')]:
+            with self.subTest(method=method, level=level):
+                _, warnings = self.start(level_of_theory=method, arkane_level_of_theory=level)
+                self.assertEqual(warnings, [])
+
+    def test_restart_with_the_level_that_arc_took(self):
+        """Test that a restart gives no warning on the level that ARC took itself and saved"""
+        restart = self.start(level_of_theory='gfn2')[0].as_dict()
+        self.assertEqual(restart['arkane_level_of_theory']['method'], 'gfn2')
+        self.assertEqual(self.start(**restart)[1], [])
+
+
 if __name__ == '__main__':
     unittest.main(testRunner=unittest.TextTestRunner(verbosity=2))

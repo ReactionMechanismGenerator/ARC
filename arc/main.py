@@ -42,7 +42,8 @@ from arc.scheduler import Scheduler
 from arc.species.converter import str_to_xyz
 from arc.species.species import ARCSpecies
 from arc.statmech.adapter import StatmechEnum
-from arc.statmech.arkane import check_arkane_aec, check_arkane_bacs, record_harmonic_fallback_warnings
+from arc.statmech.arkane import (check_arkane_aec, check_arkane_bacs, get_aec_method_mismatch,
+                                 record_harmonic_fallback_warnings)
 from arc.utils.scale import determine_scaling_factors
 
 
@@ -1312,6 +1313,10 @@ class ARC(object):
             else:
                 source = ' (from sp level)'
             logger.info(f'Arkane level of theory:{source} {self.arkane_level_of_theory}')
+            mismatch = get_aec_method_mismatch(self.composite_method, self.sp_level, self.arkane_level_of_theory)
+            if self.compute_thermo and mismatch is not None:
+                logger.warning(f'Arkane uses atom energies of {mismatch["aec_method"]}, but the energies are of '
+                               f'{mismatch["sp_method"]}. Do not use the enthalpies of formation as absolute values.')
             if self.bac_type is not None:
                 check_arkane_bacs(sp_level=self.arkane_level_of_theory, bac_type=self.bac_type,
                                   raise_error=self.compute_thermo)

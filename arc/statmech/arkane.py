@@ -16,6 +16,7 @@ from arc.checks.common import get_ts_validation_comment
 from arc.common import ARC_PATH, get_logger, is_str_float, read_yaml_file
 from arc.exceptions import AtomTypeError, InputError
 from arc.imports import incore_commands, settings
+from arc.level import METHODS_RUN_AS
 from arc.molecule.converter import to_rdkit_mol
 from arc.molecule.molecule import Molecule
 from arc.molecule.resonance import generate_resonance_structures_safely
@@ -1543,6 +1544,28 @@ def _split_method_year(method_norm: str) -> tuple:
         return method_norm, None
     base, year_str = m.groups()
     return base, int(year_str)
+
+
+def get_aec_method_mismatch(composite_method: 'Level | None', sp_level: 'Level | None',
+                            arkane_level: 'Level | None', species: 'ARCSpecies | None' = None) -> dict | None:
+    """
+    Return the method of the energies and the method of the atom energies if they differ.
+    A year, another spelling, another basis set or a name in ``METHODS_RUN_AS`` makes no difference.
+
+    Args:
+        composite_method (Level, optional): The composite method. It gives the energies if there is one.
+        sp_level (Level, optional): The single point level. It gives the energies if there is no composite method.
+        arkane_level (Level, optional): The level whose atom energies Arkane uses.
+        species (ARCSpecies, optional): If given, only a species whose thermo ARC computed can have a mismatch.
+
+    Returns:
+        dict | None: ``{'sp_method': <method>, 'aec_method': <method>}``, or ``None``.
+    """
+    if species is not None and (species.is_ts or species.yml_path or getattr(species.thermo, 'H298', None) is None):
+        return None
+    methods = [level.method for level in (composite_method or sp_level, arkane_level) if level is not None]
+    run_as = {_split_method_year(_normalize_name(METHODS_RUN_AS.get(method, method)))[0] for method in methods}
+    return dict(zip(('sp_method', 'aec_method'), methods)) if len(run_as) == 2 else None
 
 
 def _parse_lot_params(lot_str: str) -> dict:

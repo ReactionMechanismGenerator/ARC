@@ -63,6 +63,8 @@ Levels of theory:
 * ``irc_level`` - IRC level.
 * ``orbitals_level`` - orbitals level.
 * ``arkane_level_of_theory`` - level used for Arkane atom and bond corrections.
+  If its method is not the method of the energies, ARC gives a warning and sets ``aec_method_mismatch`` in
+  ``output.yml``: do not use the enthalpies of formation as absolute values.
 * ``adaptive_levels`` - level choices by heavy-atom count.
 
 Job selection and resources:
