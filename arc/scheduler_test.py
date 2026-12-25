@@ -13312,6 +13312,14 @@ class TestSaveBeforeSubmit(_FakeClusterTestCase):
         os.rename(self.job_list_path(), f'{self.job_list_path()}.old')
         self.assertEqual(self.run_kind(sched, 'opt').job_num, 2)
 
+    def test_a_long_job_list_does_not_lower_the_number_of_a_new_job(self):
+        """The count of the lines in the user's list of jobs starts again at 100,000 lines."""
+        sched = self.scheduler()
+        with open(self.job_list_path(), 'w') as f:
+            f.writelines(['job_num,project\n'] + ['1,another_project\n'] * 100005)
+        os.makedirs(os.path.join(self.project_directory, 'calcs', 'Species', self.LABEL, 'opt_a100007'))
+        self.assertEqual(self.run_kind(sched, 'opt').job_num, 100008)
+
     @staticmethod
     def one_name_for_every_job(server):
         """
@@ -13579,6 +13587,95 @@ class TestSaveBeforeSubmit(_FakeClusterTestCase):
                                                      for file_ in job.files_to_upload + job.files_to_download])
                 if server != 'local':
                     self.assertNotIn('submissions.txt', os.listdir(job.remote_path))
+
+
+class TestFolderOfATSSearch(_FakeClusterTestCase):
+    """Two TS search adapters do not share a folder if the first one raises after a submission that may be queued."""
+
+    UNKNOWN = 'submission_unknown'
+    run_kind = TestLostSubmissionInTheMainLoop.run_kind
+    new_cluster = TestLostSubmissionInTheMainLoop.new_cluster
+
+    def spawn_two_adapters(self, server, lost):
+        """
+        Let two TS adapters submit a Gaussian job each. The disk is full for a moment, and the first adapter raises.
+
+        Args:
+            server (str): The server name.
+            lost (bool): Whether the first adapter raises after a submission that got no answer, or else before it
+                         submits.
+
+        Returns:
+            Scheduler: The session.
+        """
+        self.new_cluster()
+        sched = self.scheduler(server)
+        rxn, = self.run_kind(sched, 'tsg').reactions
+        self.new_cluster(['lost'] if lost else [])
+        self.cluster.failing_listings = 3 if lost else 0
+        sched.job_dict[self.LABEL].clear()
+        sched.running_jobs[self.LABEL].clear()
+        rxn.ts_label, rxn.done_opt_r_n_p = self.LABEL, True
+        sched.rxn_list, sched.ts_adapters = [rxn], ['crest', 'xtb_gsm']
+        run_job = sched.run_job
+
+        def run_gaussian_job(job_type, job_adapter, **kwargs):
+            run_job(label=self.LABEL, xyz=sched.species_dict[self.LABEL].get_xyz(), job_type='opt',
+                    level_of_theory=sched.opt_level, job_adapter='gaussian', **kwargs)
+
+        target, method = (JobAdapter, 'write_initiated_job_to_csv_file') if lost \
+            else (sched, 'save_before_queue_submission')
+        with patch.object(sched, 'run_job', side_effect=run_gaussian_job), \
+                patch.object(sched, 'ts_adapter_admission', return_value='admitted'), \
+                patch('arc.scheduler.ts_adapter_unavailable_reason', return_value=None), \
+                patch.object(target, method, side_effect=[OSError('No space left on device'), None, None]):
+            Scheduler.spawn_ts_jobs(sched)
+        return sched
+
+    def saved_jobs(self, sched):
+        """The TS search jobs in the restart file: the server status and the job ID of each name."""
+        return {job['job_name']: (job['job_status'][0], job['job_id'])
+                for job in read_yaml_file(sched.restart_path)['running_jobs'][self.LABEL]}
+
+    def test_an_adapter_does_not_use_the_folder_of_one_that_raised_after_a_lost_submission(self):
+        for server in ('local', 'server2'):
+            with self.subTest(server=server):
+                sched = self.spawn_two_adapters(server, lost=True)
+                folders = [os.path.basename(job['folder']) for job in self.cluster.jobs.values()]
+                self.assertEqual((folders, self.saved_jobs(sched)),
+                                 (['tsg0', 'tsg1'], {'tsg0': (self.UNKNOWN, None), 'tsg1': ('running', '102')}))
+
+    def test_an_adapter_uses_the_folder_of_one_that_raised_before_it_submitted(self):
+        for server in ('local', 'server2'):
+            with self.subTest(server=server):
+                sched = self.spawn_two_adapters(server, lost=False)
+                folders = [os.path.basename(job['folder']) for job in self.cluster.jobs.values()]
+                self.assertEqual((folders, self.saved_jobs(sched)), (['tsg0'], {'tsg0': ('running', '101')}))
+
+    def test_the_search_ends_after_an_adapter_raised_after_a_lost_submission(self):
+        """The queue answers again: the job is tracked by its ID if it is there, and the search ends if it is not."""
+        for server in ('local', 'server2'):
+            for in_queue in (True, False):
+                with self.subTest(server=server, in_queue=in_queue):
+                    sched = self.spawn_two_adapters(server, lost=True)
+                    self.cluster.most_copies = 0  # Of the submissions from now on.
+                    if not in_queue:
+                        del self.cluster.jobs['101']
+                    finish, first_ids = self.cluster.finish, list()
+
+                    def observe_and_finish():
+                        first_ids.append(sched.job_dict[self.LABEL]['tsg'][0].job_id)
+                        finish()
+
+                    with patch.object(self.cluster, 'finish', side_effect=observe_and_finish), \
+                            patch.object(sched, 'run_conformer_jobs') as run_conformer_jobs:
+                        sched.schedule_jobs()
+                    submitted = [name for name, _ in self.cluster.submitted]
+                    self.assertEqual(sched.unfinished_job_names(self.LABEL), list())
+                    run_conformer_jobs.assert_called_with(labels=[self.LABEL])
+                    self.assertLessEqual(self.cluster.most_copies, 1, submitted)
+                    self.assertEqual((first_ids[0], submitted), ('101', ['tsg0', 'tsg1']) if in_queue
+                                     else ('103', ['tsg0', 'tsg1', 'tsg0']))
 
 
 class TestOneEntryPerJob(_FakeClusterTestCase):

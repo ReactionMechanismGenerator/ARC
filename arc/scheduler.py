@@ -3954,6 +3954,10 @@ class Scheduler(object):
                                 if not submitted:
                                     self._roll_back_failed_tsg_job(rxn=rxn, method=method, tsg_index=tsg_index)
                                     continue
+                                job = self.job_dict[rxn.ts_label]['tsg'][tsg_index]
+                                if job.job_status[0] == SUBMISSION_UNKNOWN:
+                                    # The main loop looks for it in the queue, and submits it only if it is not there.
+                                    self.defer_job_on_unreadable_queue(label=rxn.ts_label, job=job)
                             tsg_index += 1
                     if unavailable:
                         self.save_restart_dict()
@@ -4017,7 +4021,7 @@ class Scheduler(object):
 
     def _tsg_job_was_submitted(self, rxn: ARCReaction, tsg_index: int) -> bool:
         """
-        Whether a TS guess job reached a server queue (it is not incore and has a job ID).
+        Whether a TS guess job reached a server queue, or may have reached it (see ``may_be_in_queue()``).
 
         Args:
             rxn (ARCReaction): The reaction of the job.
@@ -4027,8 +4031,7 @@ class Scheduler(object):
             bool: Whether the job was submitted.
         """
         job = self.job_dict.get(rxn.ts_label, dict()).get('tsg', dict()).get(tsg_index)
-        return job is not None and getattr(job, 'execution_type', 'incore') != 'incore' \
-            and getattr(job, 'job_id', None) is not None
+        return job is not None and may_be_in_queue(job)
 
     def _roll_back_failed_tsg_job(self, rxn: ARCReaction, method: str, tsg_index: int) -> None:
         """
