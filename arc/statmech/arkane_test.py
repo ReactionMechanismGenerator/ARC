@@ -139,7 +139,13 @@ class TestArkaneAdapter(unittest.TestCase):
                 self.assertIn(f'sp_level={arkane.sp_level.simple()}', repr)
 
     def test_run_statmech_using_molecular_properties(self):
-        """Test running statmech using molecular properties."""
+        """
+        Test running statmech using molecular properties.
+
+        The expected E0 is by hand from the two logs: the last SCF Done of opt/iC3H7.out, -116.986089069 hartree
+        = -307146.9 kJ/mol, plus the zero-point correction of freq/iC3H7.out, 0.094453 hartree = 247.99 kJ/mol,
+        over 1.014 = 244.6 kJ/mol. Together -306902.4 kJ/mol; Arkane writes E0 with six digits.
+        """
         self.arkane_3.compute_thermo()
         plot_path = os.path.join(self.tmpdir, 'calcs_3', 'statmech', 'thermo', 'plots', 'iC3H7.pdf')
         if not os.path.isfile(plot_path):
@@ -156,9 +162,6 @@ class TestArkaneAdapter(unittest.TestCase):
                     stderr_text = f.read()
             self.fail(f'Arkane did not generate {plot_path}.\nstdout.log:\n{stdout_text}\nstderr.log:\n{stderr_text}')
         self.assertTrue(os.path.isfile(plot_path))
-        # By hand from the two logs: the last SCF Done of opt/iC3H7.out, -116.986089069 hartree = -307146.9 kJ/mol,
-        # plus the zero-point correction of freq/iC3H7.out, 0.094453 hartree = 247.99 kJ/mol, over 1.014 = 244.6 kJ/mol.
-        # Together -306902.3 kJ/mol; Arkane writes E0 with six digits.
         self.assertAlmostEqual(self.ic3h7.e0, -306902.0)
 
     def test_parse_arkane_thermo_output_recovers_missing_thermo_container(self):
