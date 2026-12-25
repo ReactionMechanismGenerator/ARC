@@ -2109,6 +2109,11 @@ def add_old_thermo(spc: ARCSpecies) -> ARCSpecies:
     return spc
 
 
+def get_mark_steps(output_dict: dict, labels: list) -> list:
+    """Return the step of the ``statmech_failure`` mark of each label, ``None`` for a label without a mark."""
+    return [(output_dict[label].get(STATMECH_FAILURE_KEY) or dict()).get('step') for label in labels]
+
+
 class TestArkaneFailedStep(unittest.TestCase):
     """
     A failed Arkane step must leave no older E0 on the records it ran for, and must mark them.
@@ -2283,6 +2288,25 @@ class TestArkaneFailedStep(unittest.TestCase):
                 adapter.compute_high_p_rate_coefficient(require_ts_convergence=False)
         self.assertEqual(len(fake.arkane_dirs), 1)
         return cm.records
+
+    def test_a_thermo_step_leaves_a_species_without_compute_thermo_alone(self):
+        """A species with ``compute_thermo=False`` is not in the step: it keeps its E0 and thermo and gets no mark."""
+        for output, step, e0 in [(arkane_conformer_block('X', 11.0) + arkane_thermo_block('X'), None, 11.0),
+                                 ('', 'thermo', None)]:
+            spc_x, spc_y = [add_old_thermo(make_ic3h7(label, e0=20.0)) for label in ('X', 'Y')]
+            spc_y.compute_thermo = False
+            output_dict = {'X': ic3h7_output_entry(), 'Y': ic3h7_output_entry()}
+            self.run_thermo([spc_x, spc_y], output_dict, outputs=[output])
+            self.assertEqual((spc_x.e0, spc_x.thermo.H298), (e0, None))
+            with self.subTest(check='E0 and thermo', step=step):
+                self.assertEqual((spc_y.e0, spc_y.thermo.H298, spc_y.thermo.S298, spc_y.thermo.data),
+                                 (20.0, 7777.0, 777.0, 'OLD'))
+            with self.subTest(check='mark', step=step):
+                self.assertEqual(get_mark_steps(output_dict, ['X', 'Y']), [step, None])
+        with self.subTest(check='an E0-only step has all species'):
+            self.run_thermo([spc_y], output_dict, outputs=[''], e0_only=True)
+            self.assertEqual((spc_y.e0, spc_y.thermo.H298), (None, 7777.0))
+            self.assertEqual(get_mark_steps(output_dict, ['Y']), ['e0'])
 
     def test_a_reaction_without_its_kinetics_block_is_marked_and_keeps_its_ts_e0(self):
         """In a two-reaction kinetics run, the TS whose reaction has no kinetics block is marked; its E0 stays."""

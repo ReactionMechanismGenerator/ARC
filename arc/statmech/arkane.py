@@ -264,8 +264,9 @@ class ArkaneAdapter(StatmechAdapter, ABC):
                        ) -> None:
         """
         Generate thermodynamic data for a species. Populates the species.thermo attribute.
-        A thermo step gives each species a new empty ``ThermoData`` before Arkane runs, so that a failed step leaves
-        no older thermo. An E0-only step does not touch ``species.thermo``.
+        A thermo step computes only the species with ``compute_thermo`` and leaves the others as they are. It gives
+        each of its species a new empty ``ThermoData`` before Arkane runs, so that a failed step leaves no older
+        thermo. An E0-only step computes all species and does not touch ``species.thermo``.
 
         Args:
             e0_only (bool, optional): Whether to only run statmech (w/o thermo) to compute E0.
@@ -277,15 +278,16 @@ class ArkaneAdapter(StatmechAdapter, ABC):
         self.generate_arkane_input(statmech_dir=statmech_dir, skip_rotors=skip_rotors, e0_only=e0_only)
         self.generate_species_files(statmech_dir, skip_rotors, check_compute_thermo=not e0_only)
         kind = 'e0' if e0_only else 'thermo'
-        self.reset_step_records(self.species)
+        step_species = [species for species in self.species if e0_only or species.compute_thermo]
+        self.reset_step_records(step_species)
         if not e0_only:
-            for species in self.species:
+            for species in step_species:
                 species.thermo = ThermoData()
         if not run_arkane(statmech_dir, kind=kind):
-            self.mark_failed_records(self.species, kind, get_arkane_failure_cause(statmech_dir, kind))
+            self.mark_failed_records(step_species, kind, get_arkane_failure_cause(statmech_dir, kind))
             return
         self.parse_arkane_thermo_output(statmech_dir)
-        self.mark_records_without_result(self.species, kind, statmech_dir)
+        self.mark_records_without_result(step_species, kind, statmech_dir)
 
     def compute_high_p_rate_coefficient(self,
                                         skip_rotors: bool = False,
