@@ -1876,6 +1876,71 @@ class TestRebaseRestartPaths(unittest.TestCase):
         self.assertEqual(common.read_yaml_file(path=path, project_directory=self.here), content)
         self.assertEqual(os.listdir(self.here), ['restart.yml'])
 
+    def make_files(self, *paths: str):
+        """Make empty files, and the folders they are in"""
+        for path in paths:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            open(path, 'w').close()
+
+    def read_species(self, *species: dict, geo: str = '') -> list:
+        """Read the given species from a restart file with no running job and one path in ``output``"""
+        return self.read(common.to_yaml({'output': {'x': {'paths': {'geo': geo}}}, 'species': [*species]}))['species']
+
+    def test_moved_restart_with_empty_output_paths(self):
+        """Test that the paths ARC saved in a TS move, and the paths of two other projects do not"""
+        checkfile, log = 'calcs/TSs/TS0/opt_a1/check.chk', 'calcs/TS_guesses/TS0/tsg_a2/stringfile.xyz0000'
+
+        def ts(project: str) -> dict:
+            return {'label': 'TS0', 'rotors_dict': None, 'checkfile': f'{project}/{checkfile}', 'ts_guesses': [
+                {'log_path': f'{project}/{log}', 'method_source_paths': {'xtb_gsm': f'{project}/{log}'}}]}
+
+        yml_files = [f'output/Species/{label}/{label}.yml' for label in 'ABCD']
+        self.make_files(*[f'{self.here}/{path}' for path in [checkfile, log] + yml_files],
+                        *[f'{self.other}/{path}' for path in yml_files])
+        others = [{'yml_path': f'{self.other}/{path}'} for path in yml_files] \
+            + [{'checkfile': '/old/q/calcs/Species/E/opt_a1/check.chk'}, {'checkfile': '/elsewhere/check.chk'}]
+        with self.assertNoLogs('arc', level=logging.WARNING):
+            species = self.read_species(ts('/old/p'), *others)
+        self.assertEqual(species, [ts(self.here)] + others)
+
+    def test_moved_restart_with_one_path_in_a_species(self):
+        """Test that each path ARC saves in a species shows the old project directory when it is the only one"""
+        path = 'calcs/Species/x/job_a1/output.out'
+        self.make_files(f'{self.here}/{path}')
+        for name, build in {'checkfile': lambda p: {'checkfile': p},
+                            'log_path': lambda p: {'ts_guesses': [{'log_path': p}]},
+                            'method_source_paths': lambda p: {'ts_guesses': [{'method_source_paths': {'xtb_gsm': p}}]},
+                            'scan_path': lambda p: {'rotors_dict': {0: {'scan_path': p}}},
+                            'log': lambda p: {'derived_stability_verdict': {'log': p}}}.items():
+            with self.subTest(name=name):
+                self.assertEqual(self.read_species(build(f'/old/p/{path}')), [build(f'{self.here}/{path}')])
+
+    def test_unmoved_restart_with_a_missing_checkfile(self):
+        """Test that paths stay with no warning: of another project with one file left, and of this one with none"""
+        others, own = [[{'checkfile': f'{project}/calcs/Species/{label}/opt_a1/check.chk'} for label in 'AB']
+                       for project in [self.other, self.here]]
+        self.make_files(others[0]['checkfile'])
+        for species in [others, own]:
+            with self.subTest(species=species), self.assertNoLogs('arc', level=logging.WARNING):
+                self.assertEqual(self.read_species(*species), species)
+        self.assertEqual(self.read('output:\n  x: 1\n'), {'output': {'x': 1}})
+
+    def test_moved_restart_without_its_files(self):
+        """Test that the paths stay when their files are nowhere, and one warning names the old project directory"""
+        species = {'checkfile': '/old/p/calcs/TSs/TS0/opt_a1/check.chk'}
+        with self.assertLogs('arc', level=logging.WARNING) as logs:
+            self.assertEqual(self.read_species(species), [species])
+        self.assertEqual([record.levelno for record in logs.records], [logging.WARNING])
+        self.assertIn('/old/p', logs.records[0].getMessage())
+
+    def test_moved_restart_shows_its_old_directory_in_output_first(self):
+        """Test that a path in ``output`` shows the old project directory before the paths of the species do"""
+        path = 'calcs/Species/x/opt_a1/check.chk'
+        self.make_files(f'{self.here}/{path}', f'{self.other}/{path}')
+        species = [{'checkfile': f'{self.other}/{path}'}, {'checkfile': f'/old/p/{path}'}]
+        self.assertEqual(self.read_species(*species, geo='/old/p/calcs/Species/x/opt_a1/output.out'),
+                         [species[0], {'checkfile': f'{self.here}/{path}'}])
+
 
 if __name__ == '__main__':
     unittest.main(testRunner=unittest.TextTestRunner(verbosity=2))

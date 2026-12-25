@@ -596,12 +596,13 @@ def map_strings(value: Any, function: Callable[[str], str]) -> Any:
 def find_old_project_directory(content: dict, project_directory: str) -> str | None:
     """
     Find the project directory a restart file was written in: the absolute one that its running jobs state,
-    otherwise the most common one among the paths in ``output``. A choice between several is logged as a warning.
+    otherwise the most common one among the paths in ``output``, or, if it has none, among the paths that ARC saved
+    in the species. A choice between several is logged as a warning.
 
     Args:
         content (dict): The content of the restart file.
         project_directory (str): The current project directory, returned if the running jobs state it, or if they
-                                 state none and ``output`` has a path in it, since the project was not moved.
+                                 state none and the paths searched have it, since the project was not moved.
 
     Returns:
         str | None: The old project directory without a trailing slash, or ``None`` if none is found.
@@ -617,14 +618,46 @@ def find_old_project_directory(content: dict, project_directory: str) -> str | N
         return value
 
     map_strings(content.get('output'), infer)
-    candidates = stated or inferred
+    candidates = stated or inferred or count_species_directories(content.get('species'), project_directory)
     if project_directory in candidates:
         return project_directory
     old, *others = [directory for directory, _ in candidates.most_common()] or [None]
     if others and not stated:
-        logger.warning(f'The output in the restart file has paths of several projects. Rebasing the paths in "{old}" '
+        logger.warning(f'The restart file has paths of several projects. Rebasing the paths in "{old}" '
                        f'on "{project_directory}", and leaving the paths in {others} as they are.')
     return old
+
+
+def count_species_directories(species: list[dict] | None, project_directory: str) -> Counter:
+    """
+    Count the files of each project directory among the paths that ARC saved in the species of a restart file.
+    Only files that are at the same place in the current project directory count, since a path that a user gave
+    can be in another project. If no directory counts, those whose files are all missing are logged in a warning.
+
+    Args:
+        species (list[dict] | None): The species in the restart file.
+        project_directory (str): The current project directory. It is always in the result if a path is in it.
+
+    Returns:
+        Counter: The number of files by project directory.
+    """
+    saved, files, counts = list(), dict(), Counter()
+    for spc in species or list():
+        guesses, rotors = spc.get('ts_guesses') or list(), spc.get('rotors_dict') or dict()
+        map_strings([spc.get('checkfile'), (spc.get('derived_stability_verdict') or dict()).get('log'),
+                     [[guess.get('log_path'), guess.get('method_source_paths')] for guess in guesses],
+                     [rotor.get('scan_path') for rotor in rotors.values()]], saved.append)
+    for match in filter(None, map(PROJECT_SUBFOLDER_PATH.match, saved)):
+        files.setdefault(match.group(1), set()).add(match.string)
+    for directory, paths in files.items():
+        found = [path for path in paths
+                 if os.path.isfile(project_directory + path[len(directory):])]
+        if found or directory == project_directory:
+            counts[directory] = len(found)
+    missing = [directory for directory, paths in files.items() if not any(map(os.path.isfile, paths))]
+    if missing and not counts:
+        logger.warning(f'Could not find the files of the old project in {missing}. Leaving their paths as they are.')
+    return counts
 
 
 def globalize_path(string: str,
