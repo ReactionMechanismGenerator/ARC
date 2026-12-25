@@ -268,7 +268,6 @@ class TorchANIAdapter(JobAdapter):
                            f'Got return code: {output.returncode}\n'
                            f'stdout: {output.stdout}\n'
                            f'stderr: {output.stderr}')
-        # Validate before the adapter reads and exposes the result to its caller.
         self._check_incore_output()
         if os.path.isfile(os.path.join(self.local_path, "output.yml")):
             output = read_yaml_file(path=os.path.join(self.local_path, "output.yml"))

@@ -529,6 +529,16 @@ class TestPipeRunLostSubmission(unittest.TestCase):
         self.assertIn(self.pipe.pipe_root, self.coordinator.active_pipes)
         self.assertEqual(self.coordinator._submit_failures, dict())
 
+    def test_the_report_gives_the_name_of_the_array_only_where_the_submit_template_sets_it(self):
+        for cluster_software, named in (('slurm', True), ('pbs', True), ('oge', True), ('htcondor', False)):
+            with self.subTest(cluster_software=cluster_software):
+                self.pipe.cluster_software, self.pipe.scheduler_job_id = cluster_software, None
+                with self.assertLogs('arc', level='ERROR') as logged:
+                    self.pipe._check_confirmed(*self.UNKNOWN)
+                message = logged.records[0].getMessage()
+                self.assertEqual('an array named pipe_lost' in message, named)
+                self.assertIn(f'that was submitted from {self.pipe.pipe_root}', message)
+
     def test_the_array_is_looked_for_until_the_queue_answers(self):
         """Many unanswered looks neither submit the array nor hand its tasks over; an answer gives its ID."""
         with self.assertNoLogs('arc', level='ERROR'):
