@@ -26,7 +26,15 @@ logger = get_logger()
 
 SUBMISSION_UNKNOWN = 'submission_unknown'
 FOLDER_MARKER = 'ARC_JOB_FOLDER'
-MIN_CUT_NAME_LENGTH = 8  # squeue cuts a name at 8 characters, qstat at 10 or more.
+MIN_CUT_NAME_LENGTH = 8
+MAX_ASKED_JOBS = 20
+"""
+The most jobs that one look in the queue asks for their folder. Two looks, each with one list and 20 questions, and one
+question for the job's own folder are at most 43 commands, over one open connection, if each command answers at once and
+no job leaves the queue meanwhile. The cap limits the processes on a login node.
+"""
+NAME = r'("[^"\n]*"|\'[^\'\n]*\'|\S+)'
+NEVER = r'(?!)'
 
 
 class Dialect(NamedTuple):
@@ -36,13 +44,18 @@ class Dialect(NamedTuple):
     ``row_id`` captures a job ID in the first field of a status line, without a server, task or process suffix.
     ``details`` is the command that shows one job, and ``folder`` and ``name`` capture the job's submission folder and
     its full name in what that command prints. ``directive`` captures the job's name in a submit script.
+    Slurm and HTCondor show the folder a job works in, which its script can set: ``sets_folder`` matches such a line.
+    ``script_folder`` captures the folder of the submit script, which Slurm shows too.
+    The form of HTCondor's ``details`` is taken from its manual, not from the answers of a real queue.
     """
     status_program: str
     details: str
     row_id: str
     folder: str
-    name: str | None
+    name: str
     directive: str
+    sets_folder: str = NEVER
+    script_folder: str = NEVER
 
 
 GRID_ENGINE = Dialect(status_program='qstat',
@@ -50,27 +63,30 @@ GRID_ENGINE = Dialect(status_program='qstat',
                       row_id=r'(\d+)$',
                       folder=r'^sge_o_workdir:\s+(.+)$',
                       name=r'^job_name:\s+(.+)$',
-                      directive=r'^#\$\s+(?:.*?\s)?-N\s*(\S+)')
+                      directive=r'^#\$\s+(?:.*?\s)?-N\s*' + NAME)
 DIALECTS = {'slurm': Dialect(status_program='squeue',
                              details='scontrol show job {job_id}',
                              row_id=r'(\d+)(?:[_+].*)?$',
                              folder=r'^\s*WorkDir=(.+)$',
                              name=r'\bJobName=(.+)$',
-                             directive=r'^#SBATCH\s+(?:.*?\s)?(?:-J\s*|--job-name(?:=|\s+))(\S+)'),
+                             directive=r'^#SBATCH\s+(?:.*?\s)?(?:-J\s*|--job-name(?:=|\s+))' + NAME,
+                             sets_folder=r'^#SBATCH\s+(?:.*?\s)?(?:-D|--chdir[=\s])',
+                             script_folder=r'^\s*Command=(/.*)/'),
             'pbs': Dialect(status_program='qstat',
                            details='qstat -f {job_id}',
                            row_id=r'(\d+(?:\[\d*\])?)(?:\..*)?$',
                            folder=r'\bPBS_O_WORKDIR=(.+?)(?=,\w+=|$)',
                            name=r'^\s*Job_Name = (.+)$',
-                           directive=r'^#PBS\s+(?:.*?\s)?-N\s*(\S+)'),
+                           directive=r'^#PBS\s+(?:.*?\s)?-N\s*' + NAME),
             'oge': GRID_ENGINE,
             'sge': GRID_ENGINE,
             'htcondor': Dialect(status_program='condor_q',
-                                details='condor_q {job_id} -af Iwd',
+                                details='condor_q {job_id} -long -attributes Iwd,JobName',
                                 row_id=r'(\d+)(?:\.\d*)?$',
-                                folder=r'^(.+)$',
-                                name=None,
-                                directive=r'^\s*(?:\+|MY\.)JobName\s*=\s*(\S+)'),
+                                folder=r'^Iwd = "(.*)"$',
+                                name=r'^JobName = "(.*)"$',
+                                directive=r'^\s*(?:\+|MY\.)JobName\s*=\s*' + NAME,
+                                sets_folder=r'(?i)^\s*initialdir\s*='),
             }
 
 
@@ -108,6 +124,7 @@ class SubmissionLookup(object):
         self.submit_filename = submit_filename
         self.ignored_job_ids = {re.match(r'\d*(?:\[\])?', str(job_id)).group() for job_id in ignored_job_ids}
         self.job_name = None
+        self.sets_folder = False
         self.expected_name = expected_name
 
     def recover(self) -> tuple[str, str | None] | None:
@@ -146,7 +163,8 @@ class SubmissionLookup(object):
         """
         Read what the job was submitted with, on the server: its folder, and the name its submit script gives it.
 
-        Sets ``job_name``, to ``None`` if the script does not set exactly one name.
+        Sets ``job_name``, to ``None`` if the script does not set exactly one name, and ``sets_folder``, whether the
+        script gives the job another folder to work in.
 
         Raises:
             QueueQueryError: If the folder could not be read.
@@ -163,6 +181,7 @@ class SubmissionLookup(object):
         names = {match.group(1).strip('"\'') for match in (re.search(self.dialect().directive, line)
                                                            for line in script) if match}
         self.job_name = names.pop() if len(names) == 1 else None
+        self.sets_folder = any(re.search(self.dialect().sets_folder, line) for line in script)
         if self.expected_name != '':
             self.job_name = self.expected_name
         return folders
@@ -171,41 +190,49 @@ class SubmissionLookup(object):
         """
         Look once for the job in the queue.
 
-        Only the jobs shown under the job's name are asked for their folder. If the submit script does not set the
-        name, or the status command does not show names, each of the user's jobs is asked.
-        A restart asks every job for its full name and folder, so a missing name cannot hide an ambiguous match.
+        Only the jobs shown under the job's name are asked for their folder. If the name is not known, or the status
+        command does not show names, each of the user's jobs is asked, up to ``MAX_ASKED_JOBS``.
+        A job that left the queue before it was asked is skipped.
 
         Args:
             folders (set[str]): The accepted spellings of the job's folder.
 
         Raises:
-            QueueQueryError: If the queue did not answer, a job shown under the name has no folder, or several jobs
-                             match.
+            QueueQueryError: If the queue did not answer, a job in it shows no folder, several jobs match, too many
+                             jobs can be this one, or a job of this name works in a folder that its script may set.
 
         Returns:
             str | None: The job ID, or ``None`` if the job is not in the queue.
         """
         rows, names_shown = self.list_queue()
-        by_name = self.expected_name == '' and self.job_name is not None and names_shown
-        candidates = [job_id for job_id, fields in rows.items() if job_id not in self.ignored_job_ids
-                      and (not by_name or any(is_shown_name(field, self.job_name) for field in fields))]
+        by_name = self.job_name is not None and names_shown
+        candidates = [job_id for job_id, lines in rows.items() if job_id not in self.ignored_job_ids
+                      and (not by_name or any(shows_name(fields, self.job_name) for fields in lines))]
+        if len(candidates) > MAX_ASKED_JOBS:
+            raise self.no_answer(f'the list holds {len(rows)} jobs, {len(candidates)} of them can be this one, and ARC '
+                                 f'asks at most {MAX_ASKED_JOBS} for their folder')
         matches = list()
         for job_id in candidates:
             try:
-                folder, name = self.read_details(job_id)
+                shown_folders, name, shows_script = self.read_details(job_id)
             except QueueQueryError:
-                if not by_name and job_id not in self.list_queue()[0]:
+                if job_id not in self.list_queue()[0]:
                     continue
                 raise
-            if folder in folders and self.expected_name != '' and None in (name, self.job_name):
-                raise self.no_answer(f'cannot compare the expected and queued names for job {job_id}')
-            if folder in folders and (None in (name, self.job_name) or name == self.job_name):
-                matches.append(job_id)
+            name_fits = None in (name, self.job_name) or name == self.job_name
+            if folders & shown_folders:
+                if self.expected_name != '' and None in (name, self.job_name):
+                    raise self.no_answer(f'cannot compare the expected and queued names for job {job_id}')
+                if name_fits:
+                    matches.append(job_id)
+            elif name_fits and self.sets_folder and not shows_script:
+                raise self.no_answer(f'job {job_id} works in {", ".join(sorted(shown_folders))}, and the submit script '
+                                     f'in {self.path} sets the folder to work in, so this can be the job')
         if len(matches) > 1:
             raise self.no_answer(f'jobs {", ".join(matches)} all match')
         return matches[0] if matches else None
 
-    def list_queue(self) -> tuple[dict[str, set[str]], bool]:
+    def list_queue(self) -> tuple[dict[str, list[list[str]]], bool]:
         """
         List the user's jobs with their own status command.
 
@@ -213,8 +240,8 @@ class SubmissionLookup(object):
             QueueQueryError: If the queue did not answer.
 
         Returns:
-            tuple[dict[str, set[str]], bool]:
-                - The fields shown for each job, keyed by its job ID. The tasks of an array are one job.
+            tuple[dict[str, list[list[str]]], bool]:
+                - The fields of each line of a job, keyed by its job ID. The tasks of an array are one job.
                 - Whether the listing shows job names.
         """
         dialect = self.dialect()
@@ -225,36 +252,40 @@ class SubmissionLookup(object):
             fields = line.split()
             match = re.match(dialect.row_id, fields[0]) if fields else None
             if match:
-                rows.setdefault(re.sub(r'\[\d+\]', '[]', match.group(1)), set()).update(fields[1:])
+                rows.setdefault(re.sub(r'\[\d+\]', '[]', match.group(1)), list()).append(fields[1:])
             elif any(re.fullmatch(r'(?:job_?)?name', field, re.IGNORECASE) for field in fields):
                 names_shown = True
         return rows, names_shown
 
-    def read_details(self, job_id: str) -> tuple[str, str | None]:
+    def read_details(self, job_id: str) -> tuple[set[str], str | None, bool]:
         """
-        Ask the scheduler for the submission folder and the full name of a job.
+        Ask the scheduler for the folders and the full name of a job. ``qstat -f`` breaks a long line and continues it
+        after a tab, so such lines are joined first.
 
         Args:
             job_id (str): The job ID.
 
         Raises:
-            QueueQueryError: If the scheduler did not answer, or gave no single folder.
+            QueueQueryError: If the scheduler did not answer, or gave no folder.
 
         Returns:
-            tuple[str, str | None]: The folder and the name, ``None`` if the name is not shown.
+            tuple[set[str], str | None, bool]:
+                - The folders. The processes of one HTCondor cluster can have different ones.
+                - The name, ``None`` if it is not shown.
+                - Whether the folder of the job's submit script is one of the folders.
         """
         dialect = self.dialect()
         command = details_command(self.status_command, dialect, job_id)
         if command is None:
             raise self.no_answer(f'ARC cannot make the command that shows a job out of the check_status_command '
                                  f'{self.status_command}')
-        text = '\n'.join(self.query(command)).replace('\n\t', '')  # qstat -f continues a broken line after a tab.
+        text = '\n'.join(self.query(command)).replace('\n\t', '')
         folders = {folder.replace('\\,', ',').strip() for folder in re.findall(dialect.folder, text, re.MULTILINE)}
-        names = {name.strip() for name in re.findall(dialect.name, text, re.MULTILINE)} if dialect.name else set()
-        names.discard('undefined')
-        if len(folders) != 1:
-            raise self.no_answer(f'the scheduler gave no single folder for job {job_id}')
-        return folders.pop(), names.pop() if len(names) == 1 else None
+        script_folders = set(re.findall(dialect.script_folder, text, re.MULTILINE))
+        names = {name.strip() for name in re.findall(dialect.name, text, re.MULTILINE)}
+        if not folders:
+            raise self.no_answer(f'the scheduler gave no folder for job {job_id}')
+        return folders | script_folders, names.pop() if len(names) == 1 else None, bool(script_folders)
 
     def query(self, command: str) -> list[str]:
         """
@@ -288,9 +319,6 @@ class SubmissionLookup(object):
         """
         if self.cluster_soft not in DIALECTS:
             raise self.no_answer(f'ARC cannot look for a job on {self.cluster_soft}')
-        if self.cluster_soft == 'htcondor' and self.expected_name != '':
-            return DIALECTS['htcondor']._replace(details='condor_q {job_id} -af Iwd JobName',
-                                                folder=r'^(.+) \S+$', name=r' (\S+)$')
         return DIALECTS[self.cluster_soft]
 
     def no_answer(self, reason: str) -> QueueQueryError:
@@ -320,19 +348,89 @@ def is_job_id(text: object) -> bool:
     return re.fullmatch(r'\d+(?:\[\d*\]|\.\d+-\d+:\d+)?', str(text).strip()) is not None
 
 
-def is_shown_name(shown: str, job_name: str) -> bool:
+def read_printed_job_id(stdout: list[str], cluster_soft: str) -> str:
     """
-    Check whether a field of a status line shows a job's name, in full or cut to the width of its column.
+    Read the job ID a submission printed, if it printed one.
+
+    The last line is read first, since a site banner stands before the ID.
 
     Args:
-        shown (str): The field. PBS may end a cut name with ``*``.
+        stdout (list[str]): The stdout got from submitting a job.
+        cluster_soft (str): The server cluster software.
+
+    Returns:
+        str: The job ID, empty if stdout holds none.
+    """
+    for i in reversed(range(len(stdout))):
+        try:
+            job_id = determine_job_id(stdout=stdout[i:], cluster_soft=cluster_soft)
+        except (IndexError, ValueError):
+            continue
+        if is_job_id(job_id):
+            return job_id
+    return ''
+
+
+def determine_job_id(stdout: list[str], cluster_soft: str) -> str:
+    """
+    Determine the job ID right after it was submitted from the stdout.
+
+    PBS prints the ID alone on its line, before the server's name, so a line of several words or a date is not an ID.
+
+    Args:
+        stdout (list[str]): The stdout got from submitting a job.
+        cluster_soft (str): The server cluster software.
+
+    Returns:
+        str: The determined job ID.
+    """
+    job_id = ''
+    cluster_soft = cluster_soft.lower()
+    if cluster_soft in ['oge', 'sge'] and 'submitted' in stdout[0].lower():
+        job_id = stdout[0].split()[2]
+    elif cluster_soft == 'slurm' and 'submitted' in stdout[0].lower():
+        job_id = stdout[0].split()[3]
+    elif cluster_soft == 'pbs':
+        if re.fullmatch(r'\d+(?:\[\d*\])?(?:\.\S*[a-zA-Z]\S*)?', stdout[0].strip()):
+            job_id = stdout[0].strip().split('.')[0]
+    elif cluster_soft == 'htcondor' and 'submitting' in stdout[0].lower():
+        if len(stdout) and len(stdout[1].split()) and len(stdout[1].split()[-1].split('.')):
+            job_id = stdout[1].split()[-1].split('.')[0]
+    else:
+        raise ValueError(f'Unrecognized cluster software: {cluster_soft}')
+    return job_id
+
+
+def shows_name(fields: list[str], job_name: str) -> bool:
+    """
+    Check whether a status line shows a job's name, in one field or, if the name holds spaces, in neighbouring ones.
+
+    Args:
+        fields (list[str]): The fields of the line.
         job_name (str): The job's full name.
 
     Returns:
-        bool: Whether the field shows the name.
+        bool: Whether the line shows the name.
     """
+    return any(is_shown_name(' '.join(fields[start:end]), job_name) for start in range(len(fields))
+               for end in range(start + 1, start + 1 + len(job_name.split())))
+
+
+def is_shown_name(shown: str, job_name: str) -> bool:
+    """
+    Check whether a text shows a job's name, in full or cut to the width of its column. ``squeue`` cuts a name at 8
+    characters (``MIN_CUT_NAME_LENGTH``), ``qstat`` at 10 or more.
+
+    Args:
+        shown (str): The text, with single spaces. PBS may end a cut name with ``*``.
+        job_name (str): The job's full name.
+
+    Returns:
+        bool: Whether the text shows the name.
+    """
+    name, shortest = (' '.join(text.split()) for text in (job_name, job_name[:MIN_CUT_NAME_LENGTH]))
     start = shown.rstrip('*')
-    return shown == job_name or len(start) >= MIN_CUT_NAME_LENGTH and job_name.startswith(start)
+    return shown == name or len(start) >= len(shortest) and name.startswith(start)
 
 
 def details_command(status_command: str, dialect: Dialect, job_id: str) -> str | None:

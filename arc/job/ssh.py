@@ -24,7 +24,7 @@ import paramiko
 from arc.common import get_logger
 from arc.exceptions import InputError, QueueQueryError, ServerError
 from arc.imports import settings
-from arc.job.lost_submission import SubmissionLookup, is_job_id
+from arc.job.lost_submission import DIALECTS, SubmissionLookup, read_printed_job_id
 from arc.job.queue_status import MISSING_COMMAND_EXIT_STATUS, configured_queue_query_timeout, run_queue_query
 
 
@@ -38,7 +38,7 @@ KNOWN_HOSTS_PATH = '~/.ssh/known_hosts'
 PLACEHOLDER_ADDRESS_SUFFIX = '.host.edu'
 PLACEHOLDER_USERNAME = '<username>'
 SUBMISSION_CAP_WAIT_SECONDS = 5 * 60
-NEVER_SUBMITTED_EXIT_STATUSES = (126, MISSING_COMMAND_EXIT_STATUS)  # The shell's: cannot be executed, not found.
+NEVER_SUBMITTED_EXIT_STATUSES = (126, MISSING_COMMAND_EXIT_STATUS)
 
 
 def submission_cap_reached(cluster_soft: str, stderr: list[str]) -> bool:
@@ -268,7 +268,8 @@ class SSHClient(object):
         Args:
             command (str | list): A string or an array of string commands to send.
             remote_path (str | None): The directory path at which the command will be executed.
-            return_exit_status (bool, optional): Whether to also return the command's exit status.
+            return_exit_status (bool, optional): Whether to also return the command's exit status. Nothing may run after
+                                                 the command then, since the last command gives the exit status.
             timeout (float, optional): Seconds to wait for the channel to open, for each read, and for the exit
                                        status. ``None`` waits for them.
             retry (bool, optional): Whether to send the command again if its channel failed. Pass ``False`` for a
@@ -292,7 +293,7 @@ class SSHClient(object):
             # Make sure to change directory back after the command is executed
             if self._check_dir_exists(remote_path):
                 command = f'cd -- {shlex.quote(remote_path)}; {command}'
-                if not return_exit_status:  # The last command gives the exit status.
+                if not return_exit_status:
                     command += '; cd '
             else:
                 raise InputError(
@@ -535,6 +536,8 @@ class SSHClient(object):
         A submission that gave no job ID is looked for in the queue, see :meth:`recover_submission`, unless its exit
         status is 127 (the shell did not find the submit command) or 126 (it could not execute it): then nothing was
         submitted. Any other status, or none, does not tell whether the job is in the queue.
+        A job that a known scheduler neither accepted nor holds (a full queue, a rejected resource request) is reported
+        as errored, not raised, so that one job does not stop ARC and troubleshooting decides what to do with it.
 
         Args:
             remote_path (str): The remote path contains the input file and the submission script.
@@ -546,7 +549,6 @@ class SSHClient(object):
               not tell, so the job must not be submitted again.
             - The job ID of the submitted job.
         """
-        job_id = 0
         cluster_soft = servers[self.server]['cluster_soft']
         cmd = f'{submit_command[cluster_soft]} {submit_filenames[cluster_soft]}'
         stdout, stderr, exit_status = self._send_command_to_server(cmd, remote_path, return_exit_status=True,
@@ -570,20 +572,10 @@ class SSHClient(object):
                 if 'Memory specification can not be satisfied' in line:
                     logger.warning('User may be requesting more memory than is available. Please check server '
                                    'settings, such as cpus and memory, in ARC/arc/settings/settings.py.')
-        if cluster_soft.lower() in ['oge', 'sge'] and stdout and 'submitted' in stdout[0].lower():
-            job_id = stdout[0].split()[2]
-        elif cluster_soft.lower() == 'slurm' and stdout and 'submitted' in stdout[0].lower():
-            job_id = stdout[0].split()[3]
-        elif cluster_soft.lower() == 'pbs' and stdout:
-            job_id = stdout[0].split('.')[0]
-        elif cluster_soft.lower() == 'htcondor' and stdout and 'submitting' in stdout[0].lower():
-            # Submitting job(s).
-            # 1 job(s) submitted to cluster 443069.
-            if len(stdout) > 1 and len(stdout[1].split()) and len(stdout[1].split()[-1].split('.')):
-                job_id = stdout[1].split()[-1][:-1]
-        elif cluster_soft.lower() not in ['oge', 'sge', 'slurm', 'pbs', 'htcondor']:
+        if cluster_soft.lower() not in DIALECTS:
             raise ValueError(f'Unrecognized cluster software: {cluster_soft}')
-        if job_id and is_job_id(job_id):
+        job_id = read_printed_job_id(stdout, cluster_soft)
+        if job_id:
             return 'running', job_id
         if exit_status in NEVER_SUBMITTED_EXIT_STATUSES:
             logger.error(f'The submit command "{submit_command[cluster_soft]}" could not be run on {self.server} '
@@ -592,11 +584,6 @@ class SSHClient(object):
         recovered = self.recover_submission(remote_path, ignored_job_ids=ignored_job_ids)
         if recovered is not None:
             return recovered
-        # A recognized scheduler that returned nothing parsable on stdout, and does not hold the job. This is
-        # a failed submission (a full queue, a rejected resource request), not an unsupported cluster:
-        # raising here would kill the whole ARC process over one job, under a message that
-        # blames the scheduler name. Report it as an errored job instead, and let the
-        # scheduler's own troubleshooting decide whether to resubmit.
         logger.error(f'Could not parse a job ID from the {cluster_soft} submission in {remote_path}. '
                      f'stdout was:\n{stdout}\nstderr was:\n{stderr}')
         return 'errored', 0
