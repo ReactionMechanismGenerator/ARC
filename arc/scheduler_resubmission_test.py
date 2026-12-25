@@ -284,7 +284,7 @@ class _ProbeTestCase(unittest.TestCase):
             self.on_pass()
         self.queue.advance()
 
-    def run_arc(self, server, labels=('N2H4',), restart=False, expect=None, kind='opt', software='gaussian'):
+    def run_arc(self, server, labels=('N2H4',), restart=False, expect=None, kind='opt', software='gaussian', also=()):
         """
         Construct a Scheduler, which runs the main loop to its end, as an ARC run or a restart does.
 
@@ -295,6 +295,7 @@ class _ProbeTestCase(unittest.TestCase):
             expect (type, optional): The exception that ends the run.
             kind (str, optional): The one job type enabled for this run.
             software (str, optional): The electronic structure software of every job.
+            also (tuple, optional): More job types enabled for this run.
 
         Returns:
             Scheduler: The scheduler, in the state the run left it.
@@ -307,7 +308,7 @@ class _ProbeTestCase(unittest.TestCase):
             species = [ARCSpecies(label=label, smiles=SMILES[label],
                                   xyz=parse_geometry(os.path.join(LOGS, f'{label}_opt.out'))) for label in labels]
         level = Level(method='wb97xd', basis='def2tzvp', software=software)
-        job_types = {job_type: job_type == kind for job_type in
+        job_types = {job_type: job_type == kind or job_type in also for job_type in
                      ('conf_opt', 'conf_sp', 'opt', 'fine', 'freq', 'sp', 'rotors', 'orbitals', 'onedmin', 'irc',
                       'bde')}
         self.scheduler = Scheduler.__new__(Scheduler)
@@ -320,6 +321,7 @@ class _ProbeTestCase(unittest.TestCase):
                                     job_types=job_types, restart_dict=restart_dict)
         self.log = [record.getMessage() for record in logged.records]
         self.errors = [record.getMessage() for record in logged.records if record.levelno == logging.ERROR]
+        self.warnings = [record.getMessage() for record in logged.records if record.levelno == logging.WARNING]
         return self.scheduler
 
     def kill_after(self, accepted, when):
@@ -332,10 +334,10 @@ class _ProbeTestCase(unittest.TestCase):
         else:
             self.on_pass = kill
 
-    def restart_arc(self, server):
+    def restart_arc(self, server, **kwargs):
         """Start a new Scheduler from restart.yml, on the queue as the earlier run left it."""
         self.queue.after_accept = self.on_pass = None
-        return self.run_arc(server, restart=True)
+        return self.run_arc(server, restart=True, **kwargs)
 
     def logged(self, text):
         """The log messages that hold a text."""
@@ -911,6 +913,166 @@ class TestInProcessRetry(_ProbeTestCase):
         self.assert_ended()
         job, = self.scheduler.job_dict['N2H4']['opt'].values()
         self.assertEqual(job.job_status[1]['error'], 'RuntimeError: run 2 died')
+
+
+class TestKilledDuringASubmission(_ProbeTestCase):
+    """
+    ARC is killed right after the queue accepts a job, and starts again from the restart.yml that it saved just before
+    that submission. The restart must do all the work that a run with no kill does.
+    """
+
+    def start(self, server, species, kill_at=None, **kwargs):
+        """
+        Run ARC on one species, from a restart.yml that holds only the species.
+
+        Args:
+            server (str): The server.
+            species (ARCSpecies): The species.
+            kill_at (int, optional): The number of the accepted job at which ARC is killed. ``None`` runs to the end.
+        """
+        self.new_run()
+        save_yaml_file(os.path.join(self.project_directory, 'restart.yml'), {'species': [species.as_dict()]})
+        if kill_at is not None:
+            self.kill_after(accepted=kill_at, when='at once')
+        self.run_arc(server, restart=True, expect=_Killed if kill_at is not None else None, **kwargs)
+
+    def scan(self, server, killed_at_point=None):
+        """
+        Optimize a species, then scan its one rotor by brute force. Every job ends well.
+
+        Args:
+            server (str): The server.
+            killed_at_point (int, optional): The scan point at whose submission ARC is killed. ARC then starts again.
+
+        Returns:
+            list: The number of points that the scan holds, at each call of ``process_directed_scans()``.
+        """
+        points = list()
+
+        def observe_processing(frame, event, arg):
+            if event == 'call' and frame.f_code is Scheduler.process_directed_scans.__code__:
+                species = frame.f_locals['self'].species_dict[frame.f_locals['label']]
+                points.append(len(species.rotors_dict[0]['directed_scan']))
+
+        species = ARCSpecies(label='N2H4', smiles=SMILES['N2H4'], directed_rotors={'brute_force_sp': ['all']},
+                             xyz=parse_geometry(os.path.join(LOGS, 'N2H4_opt.out')))
+        previous_profile = sys.getprofile()
+        sys.setprofile(observe_processing)
+        try:
+            self.start(server, species, kill_at=killed_at_point and 1 + killed_at_point, also=('rotors',))
+            if killed_at_point is not None:
+                self.assertEqual(points, [])
+                self.assertEqual(self.queue.accepted[-1].name.rsplit('_', 1)[0], 'directed_scan')
+                self.restart_arc(server, also=('rotors',))
+        finally:
+            sys.setprofile(previous_profile)
+        self.assert_converged()
+        self.assertEqual((self.scheduler.running_jobs, self.queue.jobs), ({}, {}))
+        return points
+
+    def scan_submissions(self):
+        """The number of scan points that the queue accepted."""
+        return len([job for job in self.queue.accepted if job.name.startswith('directed_scan')])
+
+    def test_a_directed_scan_with_no_kill_has_all_its_points(self):
+        """The control: one job per angle, and the scan is processed once, with every angle of its jobs."""
+        for server in ('local', 'server2'):
+            with self.subTest(server=server):
+                points = self.scan(server)
+                jobs = self.scheduler.job_dict['N2H4']['directed_scan'].values()
+                self.assertEqual(points, [len({f'{job.dihedrals[0]:.2f}' for job in jobs})])
+                self.assertEqual(self.scan_submissions(), 360 / settings['rotor_scan_resolution'] + 1)
+                self.assertGreater(points[0], 2)
+
+    def assert_scan_is_whole(self, killed_at_point):
+        """A scan that a kill interrupts holds as many points as one with no kill, on the local machine and by SSH."""
+        for server in ('local', 'server2'):
+            with self.subTest(server=server):
+                whole = self.scan(server)
+                points = self.scan(server, killed_at_point=killed_at_point)
+                self.assertEqual(points, whole, f'points processed, after {self.scan_submissions()} submissions')
+
+    def test_a_directed_scan_killed_at_its_first_point_has_all_its_points(self):
+        """The restart finds one unfinished point, submits no other, and processes the scan with that point alone."""
+        self.assert_scan_is_whole(killed_at_point=1)
+
+    def test_a_directed_scan_killed_at_its_second_point_has_all_its_points(self):
+        """The restart finds two unfinished points, submits no other, and processes the scan with these two."""
+        self.assert_scan_is_whole(killed_at_point=2)
+
+    def ts_guess_record(self, kill_at=None):
+        """
+        Optimize a TS from its one successful guess.
+
+        Args:
+            kill_at (int, optional): The number of the accepted job at which ARC is killed. ARC then starts again.
+
+        Returns:
+            tuple: The chosen method, the successful methods, and the path of the guess's log, as ARC recorded them.
+        """
+        self.guess_log = os.path.join(ARC_TESTING_PATH, 'neb', 'neb_res.out')
+        ts = ARCSpecies(label='N2H4', is_ts=True, multiplicity=1, rxn_label='NH2 + NH2 <=> N2H4')
+        ts.append_ts_guess(TSGuess(method='orca_neb', success=True, log_path=self.guess_log,
+                                   xyz=parse_geometry(os.path.join(LOGS, 'N2H4_opt.out'))))
+        ts.tsg_spawned = True
+        self.start('local', ts, kill_at=kill_at)
+        if kill_at is not None:
+            self.restart_arc('local')
+        self.assert_converged()
+        ts = self.scheduler.species_dict['N2H4']
+        return ts.chosen_ts_method, ts.successful_methods, self.scheduler.output['N2H4']['paths']['neb']
+
+    def test_the_one_ts_guess_is_recorded_with_no_kill(self):
+        """The control: ARC records the method and the log of the guess that it optimizes."""
+        self.assertEqual(self.ts_guess_record(), ('orca_neb', ['orca_neb'], self.guess_log))
+
+    def test_the_one_ts_guess_is_recorded_after_a_kill_at_its_optimization(self):
+        """The restart finds the optimization, so it never records the method and the log of the guess."""
+        self.assertEqual(self.ts_guess_record(kill_at=1), ('orca_neb', ['orca_neb'], self.guess_log))
+
+    def restart_on_a_rejected_rotor(self, directed_rotors=None, in_queue=True):
+        """
+        Kill ARC at the submission of a TS scan, and restart it with a check that rejects the rotor of the scan.
+        The first run has no such check, like a project of an ARC version from before the check.
+
+        Args:
+            directed_rotors (dict, optional): The directed scans of the TS. ``None`` leaves the scan to Gaussian.
+            in_queue (bool, optional): Whether the scan job is still in the queue at the restart.
+
+        Returns:
+            list: The warnings that the scan job may still run.
+        """
+        log = os.path.join(ARC_TESTING_PATH, 'composite', 'TS_butylene_intra_H_migration.out')
+        shutil.copyfile(log, os.path.join(self.root, 'TS_opt.out'))
+        ts = ARCSpecies(label='TS', is_ts=True, xyz=parse_geometry(log), directed_rotors=directed_rotors)
+        ts.initial_xyz = parse_geometry(log)
+        with patch.dict(globals(), LOGS=self.root):
+            with patch.object(ARCSpecies, 'check_reactive_ring_rotors'):
+                self.start('local', ts, kill_at=2, also=('rotors',))
+            name = self.queue.accepted[1].name
+            self.assertEqual(name.rsplit('_', 1)[0], 'directed_scan' if directed_rotors else 'scan')
+            self.assertEqual(self.saved_jobs('TS'), [(None, 'submission_unknown')])
+            if not in_queue:
+                self.queue.jobs.clear()
+            self.assertEqual(self.queue.copies('TS'), [('102', name)] if in_queue else [])
+            self.restart_arc('local', also=('rotors',))
+        self.assertIn('reactive ring', self.scheduler.species_dict['TS'].rotors_dict[0]['invalidation_reason'])
+        self.assertEqual((self.scheduler.running_jobs, len(self.queue.accepted)), ({}, 2))
+        return [text for text in self.warnings if name in text and re.search('may still (be )?run', text)]
+
+    def test_a_scan_of_a_rejected_rotor_is_deleted_or_reported(self):
+        """ARC drops the scan from its lists with no look in the queue and no warning, and the job runs on."""
+        warnings = self.restart_on_a_rejected_rotor()
+        self.assertTrue(('102', True) in self.queue.cancelled or warnings, 'neither a delete nor a warning')
+
+    def test_a_directed_scan_of_a_rejected_rotor_is_deleted_or_reported(self):
+        """ARC drops the scan point from its lists with no look in the queue and no warning, and the job runs on."""
+        warnings = self.restart_on_a_rejected_rotor(directed_rotors={'brute_force_sp': ['all']})
+        self.assertTrue(('102', True) in self.queue.cancelled or warnings, 'neither a delete nor a warning')
+
+    def test_a_scan_of_a_rejected_rotor_that_left_the_queue_is_dropped_in_silence(self):
+        """Right: there is nothing to delete, and no warning says that the job may still run."""
+        self.assertEqual((self.restart_on_a_rejected_rotor(in_queue=False), self.queue.cancelled), ([], []))
 
 
 if __name__ == '__main__':
