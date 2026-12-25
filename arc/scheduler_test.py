@@ -81,7 +81,7 @@ from arc.species.conformers import find_internal_rotors
 from arc.species.converter import str_to_xyz, xyz_to_str
 from arc.species.species import REACTIVE_RING_INVALIDATION_REASON, ARCSpecies, TSGuess
 from arc.species.vectors import calculate_dihedral_angle
-from arc.statmech.arkane import ROTOR_FALLBACK_SCAN_FAILED
+from arc.statmech.arkane import ROTOR_FALLBACK_SCAN_FAILED, get_harmonic_fallback_torsions
 from arc.utils.delete import main as delete_main
 
 
@@ -13993,13 +13993,14 @@ class TestScanResolution(_FakeClusterTestCase):
                     self.check_submitted(job, resolution or self.DEFAULT)
 
     def test_a_scan_that_is_run_again_keeps_the_resolution_of_its_troubleshooting(self):
+        """The scan leaves the queue without an output file, so ARC runs it again."""
         for server in ('local', 'server2'):
             with self.subTest(server=server):
                 sched = self.one_rotor_session(server)
                 sched.run_scan_jobs(self.SCANNED)
                 job = self.increase_resolution(sched, self.newest_scan(sched))
                 self.check_submitted(job, 4.0)
-                self.cluster.jobs.clear()  # It leaves the queue without an output file.
+                self.cluster.jobs.clear()
                 self.assertFalse(sched.end_job(job=job, label=self.SCANNED, job_name=job.job_name))
                 self.assertIsNot(self.newest_scan(sched), job)
                 self.check_submitted(self.newest_scan(sched), 4.0)
@@ -14034,6 +14035,59 @@ class TestScanResolution(_FakeClusterTestCase):
                 self.cluster.jobs.clear()
                 self.assertFalse(restarted.end_job(job=job, label=self.SCANNED, job_name=job.job_name))
                 self.check_submitted(self.newest_scan(restarted), 4.0)
+
+
+class TestScanThatCannotBeFrozen(_FakeClusterTestCase):
+    """An inconsistent scan of a program whose frozen coordinates ARC cannot write costs the rotor, not the run."""
+
+    SCANNED = TestSaveBeforeSubmit.SCANNED
+    new_cluster = TestLostSubmissionInTheMainLoop.new_cluster
+    scan_session = TestSaveBeforeSubmit.scan_session
+    LEVELS = {'orca': {'method': 'wb97x-d3', 'basis': 'def2-tzvp', 'software': 'orca'},
+              'xtb': {'method': 'gfn2', 'software': 'xtb'}}
+    LOGS = {'orca': os.path.join(ARC_TESTING_PATH, 'rotor_scans', 'orca', 'dft.txt'),
+            'xtb': os.path.join(ARC_TESTING_PATH, 'rotor_scans', 'xtb_1', 'output.out')}
+    ENERGIES = ([0.0, 2.0, 5.0, 9.0, 10.0, 9.0, 8.0], [60.0 * i for i in range(7)])
+
+    def test_the_rotors_are_given_up_and_the_main_loop_ends(self):
+        """
+        Two scans end with a real log, whose energies are replaced so that the last point is 8 kJ/mol above the first.
+
+        ARC runs xTB itself and not through a queue, so there only the shell command that runs xTB is replaced.
+        """
+        for server, program in (('local', 'orca'), ('server2', 'orca'), ('local', 'xtb')):
+            with self.subTest(server=server, program=program):
+                sched = self.scan_session(server)
+                sched.ess_settings[program] = [server]
+                sched.scan_level = Level(repr=self.LEVELS[program])
+                with patch('arc.job.adapters.xtb_adapter.execute_command', return_value=(list(), list())):
+                    sched.run_scan_jobs(self.SCANNED)
+                jobs = list(sched.job_dict[self.SCANNED]['scan'].values())
+                self.assertEqual([job.job_adapter for job in jobs], [program] * 2)
+                for job in jobs:
+                    shutil.copyfile(self.LOGS[program], job.local_path_to_output_file)
+                self.cluster.jobs.clear()
+                submitted, species = list(self.cluster.submitted), sched.species_dict[self.SCANNED]
+                with patch('arc.parser.parser.parse_1d_scan_energies', return_value=self.ENERGIES), \
+                        self.assertLogs('arc', level='ERROR') as logs:
+                    try:
+                        sched.schedule_jobs()
+                    except NotImplementedError as e:
+                        self.fail(f'"{e}" left the main loop, and the rotors are recorded as '
+                                  f'{get_harmonic_fallback_torsions(species)}')
+                self.assertEqual(sched.running_jobs, dict())
+                errors = [record.getMessage() for record in logs.records if record.levelno == logging.ERROR]
+                torsions = get_harmonic_fallback_torsions(species)
+                self.assertEqual(len(torsions), 2)
+                for rotor, torsion in zip(species.rotors_dict.values(), torsions):
+                    self.assertEqual(sum(f'pivots {rotor["pivots"]} for {self.SCANNED} failed' in error
+                                         and f'frozen coordinates for {program}.' in error for error in errors), 1)
+                    self.assertIs(rotor['success'], False)
+                    self.assertIn('initial and final points are inconsistent', rotor['invalidation_reason'])
+                    self.assertEqual((torsion['pivots'], torsion['cause']),
+                                     (rotor['pivots'], ROTOR_FALLBACK_SCAN_FAILED))
+                self.assertEqual(list(sched.job_dict[self.SCANNED]['scan'].values()), jobs)
+                self.assertEqual(self.cluster.submitted, submitted)
 
 
 class TestTsGuessPathProvenance(unittest.TestCase):
