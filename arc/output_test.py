@@ -2076,9 +2076,9 @@ class TestSpcToDict(unittest.TestCase):
             self.assertIs(result['aec_applied'], expected)
 
     def test_aec_applied_is_null_when_no_arkane_run_covered_the_species(self):
-        """An unset or non-boolean flag is reported as null, never as a guess."""
+        """An unset or non-boolean flag (here a MagicMock attribute) is reported as null, never as a guess."""
         output_dict = {'CH4': {'convergence': True, 'paths': {}, 'job_types': {'opt': True}}}
-        spc = self._make_spc_mock()  # a MagicMock attribute, not a bool
+        spc = self._make_spc_mock()
         self.assertIn('aec_applied', _spc_to_dict(spc, output_dict, '/abs'))
         self.assertIsNone(_spc_to_dict(spc, output_dict, '/abs')['aec_applied'])
         spc.aec_applied = None

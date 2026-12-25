@@ -801,13 +801,13 @@ def _get_thermo_lib_duplicate(adjlist: str,
     return None
 
 
-#: Opens the longDesc of a thermo library entry whose species was computed without atom energy corrections.
 NO_AEC_MARKER = 'No atom energy corrections (AEC) were applied'
 
 
 def no_aec_note(sp_level: Level | None = None) -> str:
     """
     The sentence that marks a thermo library entry computed without atom energy corrections (AEC).
+    It opens the ``longDesc`` of the entry, and starts with ``NO_AEC_MARKER``.
 
     Args:
         sp_level (Level, optional): The level of theory of the energies Arkane used.
