@@ -43,7 +43,7 @@ from arc.species.converter import str_to_xyz
 from arc.species.species import ARCSpecies
 from arc.statmech.adapter import StatmechEnum
 from arc.statmech.arkane import (check_arkane_aec, check_arkane_bacs, get_aec_method_mismatch,
-                                 record_harmonic_fallback_warnings)
+                                 normalize_statmech_failure, record_harmonic_fallback_warnings, STATMECH_FAILURE_KEY)
 from arc.utils.scale import determine_scaling_factors
 
 
@@ -809,9 +809,11 @@ class ARC(object):
         spin-contaminated wavefunction are all raised on a species that converges.
 
         Returns: dict
-            Status dictionary indicating which species converged successfully.
+            Status dictionary indicating which species converged successfully. ``True`` means that all jobs
+            converged. A failed Arkane step (``statmech_failure``) gets a warning and does not change it.
         """
         status_dict = {}
+        species = {spc.label: spc for spc in self.species}
         logger.info(f'\n\n\nAll jobs terminated. Summary for project {self.project}:\n')
         for label, output in self.output.items():
             if output['convergence']:
@@ -821,6 +823,14 @@ class ARC(object):
                     logger.info(f'  Wavefunction stability: {output["wavefunction_stability"]}')
                 if output.get('warnings'):
                     logger.info(f'  with warnings: {output["warnings"]}')
+                failure = normalize_statmech_failure(output.get(STATMECH_FAILURE_KEY))
+                if failure is not None:
+                    logger.warning(f'  The last Arkane step of {label} ({failure["step"]}) failed: {failure["cause"]}')
+                mismatch = get_aec_method_mismatch(self.composite_method, self.sp_level, self.arkane_level_of_theory,
+                                                   species=species[label]) if label in species else None
+                if mismatch is not None:
+                    logger.warning(f'  The enthalpy of {label} is not an enthalpy of formation: its energy is of '
+                                   f'{mismatch["sp_method"]}, its atom energies are of {mismatch["aec_method"]}')
                 logger.info('\n')
             elif not label.startswith('IRC_'):
                 status_dict[label] = False

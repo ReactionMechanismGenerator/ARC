@@ -1266,6 +1266,14 @@ class TestThermoWarnings(unittest.TestCase):
         messages = [record.getMessage() for record in logs.records if record.levelno == logging.WARNING]
         return arc_object, [message for message in messages if 'enthalpies of formation' in message]
 
+    def summarize(self, output: dict, **kwargs) -> tuple[dict, list[str]]:
+        """Return the status and the warnings of the summary of a run at gfn2 with atom energies of CBS-QB3."""
+        arc_object, _ = self.start(level_of_theory='gfn2', arkane_level_of_theory='cbs-qb3', **kwargs)
+        arc_object.output = output
+        with self.assertLogs('arc', level=logging.INFO) as logs:
+            status = arc_object.summary()
+        return status, [record.getMessage() for record in logs.records if record.levelno == logging.WARNING]
+
     def test_atom_energies_of_another_method(self):
         """Test that one warning names both methods, for a single point level and for a composite method"""
         for method in ['gfn2', 'g4']:
@@ -1294,6 +1302,25 @@ class TestThermoWarnings(unittest.TestCase):
         restart = self.start(level_of_theory='gfn2')[0].as_dict()
         self.assertEqual(restart['arkane_level_of_theory']['method'], 'gfn2')
         self.assertEqual(self.start(**restart)[1], [])
+
+    def test_summary_of_a_species_with_a_failure_or_with_other_atom_energies(self):
+        """Test that one warning names the failed step and its cause, or both methods, and the status stays True"""
+        spc = ARCSpecies(label='spc1', smiles='CC')
+        spc.thermo.H298 = 7777.0
+        mark = {'step': 'thermo', 'cause': 'Arkane output.py is empty'}
+        for species, failure, texts in [([], mark, mark.values()), ([spc], None, ['gfn2', 'cbs-qb3'])]:
+            with self.subTest(failure=failure):
+                status, warnings = self.summarize({'spc1': {'convergence': True, 'statmech_failure': failure}},
+                                                  species=species)
+                self.assertEqual((status, len(warnings)), ({'spc1': True}, 1))
+                for text in ['spc1', *texts]:
+                    self.assertIn(text, warnings[0])
+
+    def test_summary_without_a_failed_arkane_step(self):
+        """Test that the summary has no warning on species with no failure and no thermo, or with no object"""
+        output = {'spc1': {'convergence': True, 'statmech_failure': None}, 'spc2': {'convergence': True}}
+        status, warnings = self.summarize(output, species=[ARCSpecies(label='spc1', smiles='CC')])
+        self.assertEqual((status, warnings), ({'spc1': True, 'spc2': True}, []))
 
 
 if __name__ == '__main__':
