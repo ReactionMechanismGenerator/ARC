@@ -70,12 +70,12 @@ DEFAULT_JOB_MEMORY_OVERHEAD = 1.10
 CAPPED_JOB_MEMORY_OVERHEAD = 1.05
 
 SUBMISSIONS_FILE_NAME = 'submissions.txt'
-highest_job_numbers = dict()  # Of each project directory, in this session.
+highest_job_numbers = dict()
 
 
 def raise_highest_job_number(project_directory: str, names: list[str]) -> int:
     """
-    Raise the highest job number known for a project to the numbers in some job names, folders or queue names.
+    Raise the highest number known for a project in this session to the numbers in some job, folder or queue names.
 
     Args:
         project_directory (str): The project directory.
@@ -257,6 +257,7 @@ class JobAdapter(ABC):
 
         A 'queue' execution type assumes a single job (if more are given, only the first one will be executed),
         and submits that single job to the server queue. The server could be either remote (accessed via SSH) or local.
+        The scheduler saves its restart file first, except for an adapter whose queue method runs the job locally.
 
         A 'pipe' execution type assumes an array of jobs and submits several ARC instances (workers)
         with an HDF5 file that contains specific directions.
@@ -392,6 +393,7 @@ class JobAdapter(ABC):
         """
         Execute a job to the server's queue.
         The server could be either "local" or remote.
+        A job that is submitted again has the ID of its deleted copy, which is ignored: the queue may still list it.
 
         ``ssh`` is an explicitly-passed shared connection. When ``None``
         we route through :meth:`_open_or_borrow_ssh` which prefers
@@ -399,7 +401,6 @@ class JobAdapter(ABC):
         process-global pool, then opens fresh.
         """
         self._log_job_execution()
-        # A job that is submitted again has the ID of its deleted copy, which the queue may still list.
         ignored_ids = tuple(getattr(self, '_submission_ignored_job_ids', ())) + ((str(self.job_id),) if self.job_id else ())
         earlier = {'ignored_job_ids': ignored_ids} if ignored_ids else dict()
         # Submit to queue, differentiate between local (same machine using its queue) and remote servers.
@@ -794,8 +795,8 @@ class JobAdapter(ABC):
         Used as the entry number in the database, as well as the job name on the server.
         Also sets other attributes: job_name, job_server_id.
         This is not an abstract method and should not be overwritten.
+        The count of initiated_jobs.csv starts again when it is archived or deleted, the numbers of a project must not.
         """
-        # 1. Set job_number.
         csv_path = self.make_job_list()
         with open(csv_path, 'r') as f:
             reader = csv.reader(f, dialect='excel')
@@ -806,7 +807,6 @@ class JobAdapter(ABC):
                 job_num += 1
                 if job_num == 100000:
                     job_num = 0
-        # The count starts again when the file is archived or deleted, the numbers of a project must not.
         folders = glob.glob(os.path.join('*', '*', '*_a*'), root_dir=os.path.join(self.project_directory, 'calcs'),
                             include_hidden=True)
         self.job_num = max(job_num, raise_highest_job_number(self.project_directory, folders) + 1)

@@ -356,6 +356,17 @@ class TestJobAdapter(unittest.TestCase):
         self.assertIn('middle_queue', self.job_6.attempted_queues)
 
 
+class TestNameOfALostSubmission(unittest.TestCase):
+    def test_a_restart_reads_a_quoted_name_whole(self):
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.dict('arc.job.adapter.servers', {'local': {'cluster_soft': 'Slurm'}}), \
+                patch('arc.job.adapter.recover_submission', return_value=None) as recover:
+            with open(os.path.join(folder, 'submit.sl'), 'w') as f:
+                f.write('#SBATCH --job-name="arc job"\n')
+            JobAdapter.recover_submission(MagicMock(server='local', local_path=folder))
+        self.assertEqual(recover.call_args.kwargs['expected_name'], 'arc job')
+
+
 class TestDirectedScanSurvivesTheRestartFile(unittest.TestCase):
     """A job rebuilt from restart.yml keeps what its resubmission or its end reads: scan type and queue."""
 
