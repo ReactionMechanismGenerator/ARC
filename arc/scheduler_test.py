@@ -6168,9 +6168,9 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         project_directory = self.make_project_directory('sp_and_rotors')
 
         def execute(job):
-            """Number the job instead of submitting it"""
+            """Number the job instead of submitting it. Its row in the csv file gives the next job a new number"""
             job.job_id = 5000 + job.job_num
-            job._write_initiated_job_to_csv_file()  # numbers the next job
+            job._write_initiated_job_to_csv_file()
 
         def get_server_job_ids(sched, **kwargs):
             """List the single point that ends last for as long as another one runs"""
