@@ -807,7 +807,8 @@ class JobAdapter(ABC):
                 if job_num == 100000:
                     job_num = 0
         # The count starts again when the file is archived or deleted, the numbers of a project must not.
-        folders = glob.glob(os.path.join('*', '*', '*_a*'), root_dir=os.path.join(self.project_directory, 'calcs'))
+        folders = glob.glob(os.path.join('*', '*', '*_a*'), root_dir=os.path.join(self.project_directory, 'calcs'),
+                            include_hidden=True)
         self.job_num = max(job_num, raise_highest_job_number(self.project_directory, folders) + 1)
         raise_highest_job_number(self.project_directory, [f'a{self.job_num}'])
         # Rotate after counting to avoid a second full read of the file.

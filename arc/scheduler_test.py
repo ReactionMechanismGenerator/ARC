@@ -13261,6 +13261,33 @@ class TestSaveBeforeSubmit(_FakeClusterTestCase):
                 names = [job['name'] for job in self.cluster.jobs.values()]
                 self.assertEqual((len(names), len(set(names))), (3, 3), names)
 
+    def test_a_new_job_gets_a_number_above_every_job_of_the_restart_file(self):
+        """Conformer job a1 is in the queue, its folder does not show its number, and the list of jobs was deleted."""
+        def another_number(jobs):
+            jobs[self.LABEL][0]['job_num'] = 2  # An older ARC numbered a restored job anew, and kept its queue name.
+
+        def species_not_in_the_project(jobs):
+            entry = dict(copy.deepcopy(jobs[self.LABEL][0]), job_id='100', job_num=5, job_server_name='a5')
+            jobs.update({'gone': [entry, {'job_name': 'opt_a3'}], 'gone_too': None})
+
+        def older_of_two_entries(jobs):
+            entry = dict(copy.deepcopy(jobs[self.LABEL][0]), job_id='100', job_num=5, job_server_name='a5')
+            jobs[self.LABEL].insert(0, entry)
+
+        for server in ('local', 'server2'):
+            for change, restored, number in ((another_number, (2, 'a1'), 3), (species_not_in_the_project, (1, 'a1'), 6),
+                                             (older_of_two_entries, (1, 'a1'), 6)):
+                with self.subTest(server=server, change=change.__name__):
+                    sched = self.new_scan_session(server)
+                    self.run_kind(sched, 'conf_opt')
+                    os.remove(self.job_list_path())
+                    restart = read_yaml_file(sched.restart_path)
+                    change(restart['running_jobs'])
+                    restarted = self.scheduler(server, restart)
+                    jobs = [(job.job_num, job.job_server_name) for kinds in restarted.job_dict.values()
+                            for job in kinds.get('conf_opt', dict()).values()]
+                    self.assertEqual((jobs, self.run_kind(restarted, 'opt').job_num), ([restored], number))
+
     def test_a_restored_job_is_saved_with_the_number_and_the_names_it_had(self):
         for server in ('local', 'server2'):
             for kind in ('opt', 'conf_opt', 'tsg'):

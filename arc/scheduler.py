@@ -7658,6 +7658,10 @@ class Scheduler(object):
             logger.debug('It seems that there are no running jobs specified in the ARC restart file. '
                          'Assuming all jobs have finished.')
         else:
+            # An entry that is not restored may still be queued, and a conformer or TS guess folder shows no number.
+            raise_highest_job_number(self.project_directory, [
+                name for entries in jobs.values() for entry in entries or []
+                for name in (f"a{entry.get('job_num')}", entry.get('job_server_name') or '')])
             for spc_label in jobs.keys():
                 if spc_label not in self.species_dict:
                     # An entry left by a species that is no longer in the project. Creating a
@@ -7704,8 +7708,6 @@ class Scheduler(object):
                     job = job_factory(**job_description)
                     job._submission_ignored_job_ids = tuple(ignored_ids)
                     job._before_queue_submit = lambda job=job, label=spc_label: self.save_before_queue_submission(label, job)
-                    # The folder of a conformer or a TS guess job does not show the job's number.
-                    raise_highest_job_number(self.project_directory, [job.job_server_name or ''])
                     job.make_job_list()
                     if job.job_id and job.submits_to_queue():
                         job.record_submission()

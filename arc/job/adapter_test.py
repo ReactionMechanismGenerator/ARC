@@ -424,6 +424,18 @@ class TestJobNumber(unittest.TestCase):
         self.assertEqual([(job.job_num, job.job_server_name, job.job_name) for job in jobs],
                          [(13, 'a13', 'opt_a13'), (14, 'a14', 'opt_a14')])
 
+    def test_a_new_job_gets_a_number_above_the_job_folders_of_a_species_whose_label_starts_with_a_dot(self):
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        for folder in ('Species/spc1/opt_a1', 'Species/.CH3/opt_a2'):
+            os.makedirs(os.path.join(root, 'calcs', folder))
+        with patch('arc.job.adapter.local_arc_path', root):
+            job = GaussianAdapter(execution_type='queue', job_type='opt', level=Level(method='b3lyp', basis='6-31g'),
+                                  project='test', project_directory=root,
+                                  species=[ARCSpecies(label='.CH3', smiles='[CH3]')], testing=True)
+        self.assertEqual((job.job_num, job.job_name, job.local_path),
+                         (3, 'opt_a3', os.path.join(root, 'calcs', 'Species', '.CH3', 'opt_a3')))
+
 
 class TestRotateCSV(unittest.TestCase):
     """
