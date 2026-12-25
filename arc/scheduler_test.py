@@ -12099,6 +12099,7 @@ class _FakeClusterTestCase(unittest.TestCase):
                  'rotors': False, 'orbitals': False, 'lennard_jones': False, 'irc': False, 'bde': False}
     LABEL = 'methylamine'
     TORSION = [[2, 0, 1, 5]]
+    ROTOR_SCAN_RESOLUTION = None
     MAX_PASSES = 40
 
     def setUp(self):
@@ -12186,6 +12187,7 @@ class _FakeClusterTestCase(unittest.TestCase):
                           ts_guess_level=Level(repr=default_levels_of_theory['ts_guesses']),
                           project_directory=self.project_directory, testing=testing,
                           job_types=dict(self.JOB_TYPES), dont_gen_confs=[self.LABEL],
+                          rotor_scan_resolution=self.ROTOR_SCAN_RESOLUTION,
                           restart_dict=restart_dict if restart_dict is not None else dict(),
                           orbitals_level=default_levels_of_theory['orbitals'], adaptive_levels=None)
         for name in ('run_conformer_jobs', 'spawn_ts_jobs', 'generate_final_ts_guess_report', 'run_opt_job',
@@ -13856,6 +13858,150 @@ class TestOneEntryPerJob(_FakeClusterTestCase):
                 message, = [record.getMessage() for record in logged.records if record.levelno == logging.WARNING]
                 for expected in (job.job_name, '101', server, 'still listed', 'may still be running in the queue'):
                     self.assertIn(expected, message)
+
+
+class TestScanResolution(_FakeClusterTestCase):
+    """A rotor scan keeps its resolution when ARC restores it from the restart file, and when ARC runs it again."""
+
+    SCANNED = TestSaveBeforeSubmit.SCANNED
+    DEFAULT = settings['rotor_scan_resolution']
+    new_cluster = TestLostSubmissionInTheMainLoop.new_cluster
+    scan_session = TestSaveBeforeSubmit.scan_session
+    restart_scan_session = TestSaveBeforeSubmit.restart_scan_session
+
+    def one_rotor_session(self, server):
+        """
+        Make a first session with an empty queue, whose species ``SCANNED`` has one rotor to scan.
+
+        Args:
+            server (str): The server name.
+
+        Returns:
+            Scheduler: The session, before it spawned the scan.
+        """
+        sched = self.scan_session(server)
+        species = sched.species_dict[self.SCANNED]
+        species.rotors_dict, species.number_of_rotors = {0: species.rotors_dict[0]}, 1
+        return sched
+
+    def newest_scan(self, sched):
+        """The scan job that was built last."""
+        return list(sched.job_dict[self.SCANNED]['scan'].values())[-1]
+
+    @contextlib.contextmanager
+    def unreadable_queue(self, server):
+        """A queue that cannot be read, on a server with a job limit: ARC holds back each new job."""
+        with patch.dict(settings['servers'][server], {'max_simultaneous_jobs': 10}):
+            self.cluster.failing_listings = 100
+            yield
+        self.cluster.failing_listings = 0
+
+    def increase_resolution(self, sched, job):
+        """
+        End a scan and troubleshoot it for a finer resolution, as ``check_scan_job()`` does.
+
+        Args:
+            sched (Scheduler): The session.
+            job (JobAdapter): The scan job that ended.
+
+        Returns:
+            JobAdapter: The next scan job of the rotor.
+        """
+        self.cluster.finish()
+        sched.running_jobs[self.SCANNED].clear()
+        success, actions = sched.troubleshoot_scan_job(job=job, methods={'inc_res': None})
+        self.assertTrue(success, f'ARC gave up the rotor after a scan at {job.scan_res} degrees')
+        sched.species_dict[self.SCANNED].rotors_dict[0]['trsh_methods'].append(actions)
+        sched.save_restart_dict()
+        return self.newest_scan(sched)
+
+    def check_submitted(self, job, scan_res):
+        """
+        Check the resolution of a queued scan job, and of the input file in the folder that was submitted.
+
+        Args:
+            job (JobAdapter): The scan job.
+            scan_res (float): The expected resolution in degrees.
+        """
+        with open(os.path.join(self.cluster.jobs[job.job_id]['folder'], 'input.gjf')) as f:
+            steps = re.findall(r'^D [\d ]+ S (\d+) (\S+)$', f.read(), re.MULTILINE)
+        self.assertEqual((job.scan_res, steps), (scan_res, [(str(int(360 / scan_res)), f'{scan_res:.1f}')]))
+
+    def submit_after_restart(self, sched, server):
+        """Restart ARC, which submits the one scan that was held back, and return this scan."""
+        restarted = self.restart_scan_session(sched, server)
+        restarted.submit_unsubmitted_jobs()
+        job, = restarted.job_dict[self.SCANNED]['scan'].values()
+        return job
+
+    def test_a_held_back_scan_keeps_the_resolution_of_its_troubleshooting_after_a_restart(self):
+        for server in ('local', 'server2'):
+            with self.subTest(server=server):
+                sched = self.one_rotor_session(server)
+                sched.run_scan_jobs(self.SCANNED)
+                self.check_submitted(self.newest_scan(sched), self.DEFAULT)
+                with self.unreadable_queue(server):
+                    held = self.increase_resolution(sched, self.newest_scan(sched))
+                self.assertEqual(sched.deferred_jobs, {self.SCANNED: [held.job_name]})
+                self.assertEqual(len(self.cluster.submitted), 1)
+                self.check_submitted(self.submit_after_restart(sched, server), 4.0)
+                self.assertEqual(len(self.cluster.submitted), 2)
+
+    def test_a_held_back_scan_keeps_the_resolution_of_the_user_after_a_restart(self):
+        """Without a value of the user, the input file has the default resolution before and after the restart."""
+        for server in ('local', 'server2'):
+            for resolution in (4.0, None):
+                with self.subTest(server=server, resolution=resolution):
+                    self.ROTOR_SCAN_RESOLUTION = resolution
+                    sched = self.one_rotor_session(server)
+                    with self.unreadable_queue(server):
+                        sched.run_scan_jobs(self.SCANNED)
+                    self.assertEqual(sched.deferred_jobs, {self.SCANNED: [self.newest_scan(sched).job_name]})
+                    job = self.submit_after_restart(sched, server)
+                    self.check_submitted(job, resolution or self.DEFAULT)
+
+    def test_a_scan_that_is_run_again_keeps_the_resolution_of_its_troubleshooting(self):
+        for server in ('local', 'server2'):
+            with self.subTest(server=server):
+                sched = self.one_rotor_session(server)
+                sched.run_scan_jobs(self.SCANNED)
+                job = self.increase_resolution(sched, self.newest_scan(sched))
+                self.check_submitted(job, 4.0)
+                self.cluster.jobs.clear()  # It leaves the queue without an output file.
+                self.assertFalse(sched.end_job(job=job, label=self.SCANNED, job_name=job.job_name))
+                self.assertIsNot(self.newest_scan(sched), job)
+                self.check_submitted(self.newest_scan(sched), 4.0)
+                self.assertEqual(job.args['trsh'], dict())
+
+    def test_a_restored_scan_is_troubleshot_from_the_resolution_it_ran_at(self):
+        for server in ('local', 'server2'):
+            with self.subTest(server=server):
+                sched = self.one_rotor_session(server)
+                sched.run_scan_jobs(self.SCANNED)
+                self.increase_resolution(sched, self.newest_scan(sched))
+                restarted = self.restart_scan_session(sched, server)
+                used = restarted.species_dict[self.SCANNED].rotors_dict[0]['trsh_methods']
+                self.assertEqual([method['scan_res'] for method in used], [4.0])
+                self.check_submitted(self.increase_resolution(restarted, self.newest_scan(restarted)), 2.0)
+
+    def test_a_scan_of_an_older_restart_file_is_run_again_at_the_resolution_of_the_user(self):
+        """An older restart file does not have the resolution of the job, and a second restart does not add it."""
+        self.ROTOR_SCAN_RESOLUTION = 4.0
+        for server in ('local', 'server2'):
+            with self.subTest(server=server):
+                sched = self.one_rotor_session(server)
+                sched.run_scan_jobs(self.SCANNED)
+                restart = read_yaml_file(sched.restart_path)
+                restart['running_jobs'][self.SCANNED][0]['args']['trsh'].pop('scan_res', None)
+                save_yaml_file(path=sched.restart_path, content=restart)
+                restarted = self.restart_scan_session(sched, server)
+                restarted.save_restart_dict(force=True)
+                restarted = self.restart_scan_session(restarted, server)
+                job = self.newest_scan(restarted)
+                self.assertEqual(job.scan_res, self.DEFAULT)
+                self.cluster.jobs.clear()
+                self.assertFalse(restarted.end_job(job=job, label=self.SCANNED, job_name=job.job_name))
+                self.check_submitted(self.newest_scan(restarted), 4.0)
 
 
 class TestTsGuessPathProvenance(unittest.TestCase):

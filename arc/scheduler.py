@@ -2247,7 +2247,7 @@ class Scheduler(object):
                      reactions=job.reactions,
                      queue=job.queue if job.queue is not None else None,
                      attempted_queues=job.attempted_queues if job.attempted_queues is not None else list(),
-                     trsh=job.args['trsh'] if 'trsh' in job.args else {},
+                     trsh=job.args_with_scan_res()['trsh'] if 'trsh' in job.args else {},
                      torsions=job.torsions,
                      times_rerun=job.times_rerun + int(rerun),
                      tsg=job.tsg,
