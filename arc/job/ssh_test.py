@@ -7,6 +7,7 @@ This module contains unit tests of the arc.job.ssh module
 
 import base64
 import hashlib
+import logging
 import os
 import shlex
 import shutil
@@ -398,6 +399,36 @@ class TestQueueQueryExitStatusOverSSH(unittest.TestCase):
         self._connect([], [], 0, raises=True)
         with self.assertRaises(QueueQueryError):
             self.client.check_running_jobs_ids()
+
+    def _warnings_of_a_delete(self, *reply, **kwargs) -> list[str]:
+        """Delete job 4242 over a connection that gives one reply, and return the warnings that ARC logged."""
+        self._connect(*reply, **kwargs)
+        with patch('arc.job.ssh.configured_queue_query_timeout', return_value=0.05), \
+                self.assertLogs('arc', level='DEBUG') as logged:
+            ssh.logger.debug('A sentinel, so that assertLogs holds a record.')
+            self.client.delete_job(4242)
+        return [record.getMessage() for record in logged.records if record.levelno >= logging.WARNING]
+
+    def _check_an_unconfirmed_delete(self, text: str, *reply, **kwargs):
+        """Check that a delete with this reply gives one warning with the job, the server and the text."""
+        warned = self._warnings_of_a_delete(*reply, **kwargs)
+        self.assertEqual(len(warned), 1, warned)
+        for expected in ('4242', 'srv', text, 'it may have ended already, or it may still be running'):
+            self.assertIn(expected, warned[0])
+
+    def test_a_refused_delete_gives_a_warning(self):
+        self._check_an_unconfirmed_delete('Access denied', [], ['scancel: error: Access denied\n'], 1)
+
+    def test_a_delete_without_an_answer_gives_a_warning(self):
+        for text, reply, kwargs in (('ssh timed-out after two trials', ([], [], 0), {'raises': True}),
+                                    ('gave no exit status', ([], [], None), {'silent': True}),
+                                    ('timed out', (None, [], 0), {}),
+                                    ('exit status -1', ([], [], None), {})):
+            with self.subTest(text=text):
+                self._check_an_unconfirmed_delete(text, *reply, **kwargs)
+
+    def test_a_delete_with_a_banner_on_stderr_gives_no_warning(self):
+        self.assertEqual(self._warnings_of_a_delete([], ['Welcome to the cluster.\n'], 0), list())
 
 
 class TestSSHOptionalKey(unittest.TestCase):

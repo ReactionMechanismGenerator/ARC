@@ -13346,7 +13346,35 @@ class TestOneEntryPerJob(_FakeClusterTestCase):
                 self.assertEqual(sorted(self.deleted_ids(delete)), job_ids)
                 self.assertEqual(sched.unfinished_job_names(self.LABEL), list())
 
+    def test_a_delete_that_the_server_refuses_gives_a_warning(self):
+        """The server REFUSES the first delete: the real ``SSHClient.delete_job()`` gets the refusal as an answer."""
+        deleted = list()
+
+        def send(command, **kwargs):
+            if 'qdel' not in command:
+                return self.send_command(command, **kwargs)
+            deleted.append(command.split()[-1])
+            reply = (list(), ['denied: not the owner\n'], 1) if deleted == ['101'] else (list(), list(), 0)
+            return reply if kwargs.get('return_exit_status') else reply[:2]
+
+        sched = self.scheduler('server2')
+        for _ in range(2):
+            self.run_kind(sched, 'opt')
+        with patch.object(self.client, '_send_command_to_server', send), \
+                self.assertLogs('arc', level='INFO') as logged:
+            sched.delete_all_species_jobs(self.LABEL)
+        self.assertEqual((deleted, sched.unfinished_job_names(self.LABEL)), (['101', '102'], list()))
+        warned = [record.getMessage() for record in logged.records if record.levelno >= logging.WARNING]
+        self.assertEqual(len(warned), 1, logged.output)
+        for expected in ('101', 'server2', 'denied: not the owner'):
+            self.assertIn(expected, warned[0])
+        messages = [record.getMessage() for record in logged.records]
+        self.assertFalse([message for message in messages if 'Deleted job' in message])
+        for job in sched.job_dict[self.LABEL]['opt'].values():
+            self.assertIn(f'Sent the delete command for job {job.job_name} ({job.job_id}) of {self.LABEL}', messages)
+
     def test_a_running_job_that_cannot_be_deleted_does_not_stop_the_cancel(self):
+        """The delete call RAISES for the first job, as the local one does for a job that is still listed."""
         for server in ('local', 'server2'):
             with self.subTest(server=server):
                 self.new_cluster()

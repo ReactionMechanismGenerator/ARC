@@ -7577,7 +7577,8 @@ class Scheduler(object):
         running job; if that fails, e.g., because the server still cannot be reached, a warning names the job and its
         ID, which may still run there, and the job is dropped anyway.
         A stranded job that was never submitted has nothing to delete on a server.
-        A running job that could not be deleted is dropped too, with a warning that names it.
+        A running job that could not be deleted is dropped too, with a warning that names it. If an SSH server did not
+        confirm the delete, the warning is the SSH client's.
 
         Args:
             label (str): The species label.
@@ -7594,7 +7595,7 @@ class Scheduler(object):
                                        f'{job.server}: {e}. ARC stopped tracking it, and it may still be running in '
                                        f'the queue.')
                     else:
-                        logger.info(f'Deleted job {job.job_name}')
+                        logger.info(f'Sent the delete command for job {job.job_name} ({job.job_id}) of {label}')
                 elif job.job_name in stranded and may_be_in_queue(job):
                     self.delete_stranded_job(label=label, job=job)
         self.running_jobs[label] = list()

@@ -462,11 +462,21 @@ class SSHClient(object):
         """
         Deletes a running job.
 
+        A delete that the server refuses, or does not answer in time, is logged as a warning and does not raise.
+
         Args:
             job_id (int | str): The job's ID.
         """
         cmd = f"{delete_command[servers[self.server]['cluster_soft']]} {job_id}"
-        self._send_command_to_server(cmd)
+        try:
+            stdout, stderr, exit_status = self._send_command_to_server(
+                cmd, return_exit_status=True, timeout=configured_queue_query_timeout())
+        except TimeoutError as e:
+            stdout, stderr, exit_status = list(), [f'TimeoutError: {e}'], None
+        if exit_status != 0:
+            answer = ' '.join(line.strip() for line in stderr + stdout if line.strip()) or f'exit status {exit_status}'
+            logger.warning(f'ARC cannot confirm that it deleted job {job_id} on {self.server}: it may have ended '
+                           f'already, or it may still be running there. Got: {answer}')
 
     def delete_jobs(self,
                     jobs: list[str | int] | None = None
