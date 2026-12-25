@@ -2336,6 +2336,52 @@ class TestArkaneFailedStep(unittest.TestCase):
                 self.assertEqual(rxn_0.kinetics['A'], (1e+10, 'cm^3/(mol*s)'))
                 self.assertIsNone(rxn_1.kinetics)
 
+    def test_a_cut_thermo_block_is_no_result(self):
+        """Real Arkane text that ends inside its last thermo block: P1 has no result, R1 and R2 have one."""
+        with open(os.path.join(ARC_TESTING_PATH, 'statmech', 'thermo_aa', 'output.py')) as f:
+            content = f.read().rstrip()
+        first, last = content.index('\nthermo('), content.rindex('\nthermo(')
+        for end in (content.index('NASA(', last) + 5, content.rindex('NASAPolynomial(') + 30, len(content) - 1):
+            with self.subTest(check='whole run', end=content[end - 20:end]):
+                self.assertFalse(arkane_output_has_result(content[:first] + content[last:end], kind='thermo'))
+            with self.subTest(check='per record', end=content[end - 20:end]):
+                species = [ARCSpecies(label=label, smiles=smiles)
+                           for label, smiles in [('R1', '[OH]'), ('R2', '[OH]'), ('P1', 'O')]]
+                output_dict = {spc.label: ic3h7_output_entry() for spc in species}
+                self.run_thermo(species, output_dict, outputs=[content[:end]])
+                self.assertEqual(get_mark_steps(output_dict, ['R1', 'R2', 'P1']), [None, None, 'thermo'])
+
+    def test_a_cut_kinetics_block_is_no_result(self):
+        """
+        Text that ends inside its last kinetics block: TS1 is marked and its reaction has no rate, TS0 has its result.
+        A parenthesis in the comment string neither closes a cut block nor keeps a whole one open.
+        The text is written like Arkane's output; it is not from a real run.
+        """
+        text = TestArkaneOutputParsing.kinetics_output_content
+        text = text[text.index('kinetics('):].rstrip()
+        conformers = arkane_conformer_block('TS0', 300.0) + arkane_conformer_block('TS1', 310.0)
+        rxns = [self.make_reaction(index) for index in (0, 1)]
+        block_0, block_1 = [text.replace('nitroethane <=> ethyl_nitrite', rxn.label) for rxn in rxns]
+        closing = block_1.replace('Fitted to', 'Fitted :)) to')
+        for cut in (block_1[:block_1.index('Arrhenius(') + 10], closing[:closing.index(':))') + 6],
+                    closing[:closing.rindex("',") + 2], block_1[:-1]):
+            with self.subTest(check='whole run', cut=cut[-20:]):
+                self.assertFalse(arkane_output_has_result(conformers + cut, kind='kinetics'))
+            rxns = [self.make_reaction(index) for index in (0, 1)]
+            output_dict = {label: ic3h7_output_entry() for label in ['R0', 'P0', 'TS0', 'R1', 'P1', 'TS1']}
+            self.run_kinetics(rxns, output_dict, outputs=[f'{conformers}{block_0}\n\n{cut}'])
+            self.assertEqual(rxns[0].kinetics['A'], (5.0, 's^-1'))
+            with self.subTest(check='per record', cut=cut[-20:]):
+                self.assertEqual(get_mark_steps(output_dict, ['TS0', 'TS1']), [None, 'kinetics'])
+            with self.subTest(check='rate', cut=cut[-20:]):
+                self.assertIsNone(rxns[1].kinetics)
+        for comment in ('Fitted :)) to', 'Fitted :(( to'):
+            with self.subTest(check='whole block', comment=comment):
+                whole, rxn = conformers + block_1.replace('Fitted to', comment), self.make_reaction(1)
+                self.assertTrue(arkane_output_has_result(whole, kind='kinetics', label='TS1', reaction_label=rxn.label))
+                parse_reaction_kinetics(rxn, whole)
+                self.assertEqual((rxn.kinetics or dict()).get('A'), (5.0, 's^-1'))
+
     def test_a_reaction_without_its_kinetics_block_is_marked_and_keeps_its_ts_e0(self):
         """In a two-reaction kinetics run, the TS whose reaction has no kinetics block is marked; its E0 stays."""
         rxn_0, rxn_1 = self.make_reaction(0), self.make_reaction(1)

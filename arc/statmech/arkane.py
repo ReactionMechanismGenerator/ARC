@@ -1200,6 +1200,26 @@ def read_arkane_output(statmech_dir: str) -> str:
         return f.read()
 
 
+def find_closed_block(start_pattern: str, content: str) -> str | None:
+    """
+    Find the first block of Arkane's ``output.py`` that is closed. Parentheses inside a quoted string do not count.
+
+    Args:
+        start_pattern (str): A regular expression for the start of the block, with its opening parenthesis.
+        content (str): The ``output.py`` content.
+
+    Returns:
+        str | None: The block up to its closing parenthesis, ``None`` if no such block is closed.
+    """
+    for start in re.finditer(start_pattern, content):
+        block, depth = content[start.start():], 0
+        for token in re.finditer(r"""'(?:\\.|[^'\\])*'?|"(?:\\.|[^"\\])*"?|[()]""", block, re.DOTALL):
+            depth += {'(': 1, ')': -1}.get(token.group(), 0)
+            if depth == 0:
+                return block[:token.end()]
+    return None
+
+
 def arkane_output_has_result(content: str,
                              kind: str,
                              label: str | None = None,
@@ -1207,7 +1227,8 @@ def arkane_output_has_result(content: str,
                              ) -> bool:
     """
     Whether Arkane's ``output.py`` content holds a result of an Arkane step kind.
-    This is the one definition of a parsed result, used both for a whole run and for one record:
+    This is the one definition of a parsed result, used both for a whole run and for one record.
+    A ``thermo`` or ``kinetics`` block counts only if it is closed:
 
     - ``'e0'``: a ``conformer`` block with a parseable E0 (no ``thermo`` block is required).
     - ``'thermo'``: the ``'e0'`` result and a ``thermo`` block with a thermo model (Arkane writes ``NASA``).
@@ -1234,13 +1255,13 @@ def arkane_output_has_result(content: str,
     if kind == 'e0':
         return has_e0
     if kind == 'thermo':
-        return has_e0 and re.search(
+        return has_e0 and find_closed_block(
             rf"thermo\(\s*label\s*=\s*['\"]{label_pattern}['\"]\s*,\s*thermo\s*=\s*\w+\(",
             content) is not None
     if label is not None and reaction_label is None:
         return has_e0
     kinetics_label = re.escape(reaction_label) if reaction_label is not None else r'[^\'"]+'
-    has_kinetics = re.search(rf"kinetics\(\s*label\s*=\s*['\"]{kinetics_label}['\"]", content) is not None
+    has_kinetics = find_closed_block(rf"kinetics\(\s*label\s*=\s*['\"]{kinetics_label}['\"]", content) is not None
     return has_kinetics and (label is None or has_e0)
 
 
@@ -1985,32 +2006,11 @@ def parse_reaction_kinetics(reaction, output_content: str) -> None:
     e0 = parse_e0(reaction.ts_species.label, output_content)
     if e0 is not None:
         reaction.ts_species.e0 = e0
-    label_pat = rf"kinetics\(\s*label\s*=\s*['\"]{re.escape(reaction.label)}['\"],"
-    m_label = re.search(label_pat, output_content)
-    if not m_label:
-        logger.warning(f"Kinetics block not found for reaction: {reaction.label}")
+    block = find_closed_block(rf"kinetics\(\s*label\s*=\s*['\"]{re.escape(reaction.label)}['\"]", output_content)
+    arr_block = find_closed_block(r"Arrhenius\(", block or '')
+    if arr_block is None:
+        logger.warning(f"No closed kinetics block with an Arrhenius rate found for reaction: {reaction.label}")
         return
-
-    arr_start = output_content.find("Arrhenius(", m_label.end())
-    if arr_start == -1:
-        logger.warning(f"'Arrhenius(' not found after label for reaction: {reaction.label}")
-        return
-    idx = arr_start + len("Arrhenius(")
-    depth = 1
-
-    while idx < len(output_content) and depth > 0:
-        c = output_content[idx]
-        if c == "(":
-            depth += 1
-        elif c == ")":
-            depth -= 1
-        idx += 1
-
-    if depth != 0:
-        logger.warning(f"Unbalanced parentheses in Arrhenius block for {reaction.label}")
-        return
-
-    arr_block = output_content[arr_start + len("Arrhenius(") : idx - 1]  # Extract the interior of Arrhenius( … )
 
     kinetics = dict()
     def find_tuple(key):
