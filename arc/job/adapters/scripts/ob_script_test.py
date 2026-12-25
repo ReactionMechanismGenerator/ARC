@@ -3,6 +3,8 @@
 
 """
 Unit tests for arc/job/adapters/scripts/ob_script.py
+
+``arc.settings.settings`` is imported because it sets BABEL_LIBDIR and BABEL_DATADIR, before openbabel loads.
 """
 
 import os
@@ -12,7 +14,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-import arc.settings.settings  # noqa: F401  (sets BABEL_LIBDIR and BABEL_DATADIR before openbabel loads)
+import arc.settings.settings
 from openbabel import openbabel
 
 from arc.common import read_yaml_file, save_yaml_file

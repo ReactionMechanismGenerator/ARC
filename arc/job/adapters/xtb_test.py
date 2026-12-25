@@ -309,8 +309,8 @@ $end"""
         self.assertAlmostEqual(self.job_10.species[0].e_elect, -25828.77, places=1)
 
     def test_opt_ts_reports_opt_final_energy_in_hartree(self):
-        """output.yml reports a GFN2 TS's opt energy in Hartree when its geometry file is the Sella runner's output."""
-        # Real xtb, not the stub: the stub returns energy 0, the same in every unit, so a unit error could not fail.
+        """output.yml reports a GFN2 TS's opt energy in Hartree when its geometry file is the Sella runner's output.
+        The xtb is real: the stub returns energy 0, the same in every unit, so a unit error would not fail the test."""
         sella_python = sella_env_python_or_skip(self)
         project_directory = os.path.join(self.scratch_dir, 'opt_final_energy')
         job = xTBAdapter(execution_type='incore',
