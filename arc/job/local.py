@@ -16,7 +16,7 @@ from collections.abc import Callable
 from arc.common import get_logger
 from arc.exceptions import QueueQueryError, SettingsError
 from arc.imports import settings
-from arc.job.lost_submission import SubmissionLookup, is_job_id
+from arc.job.lost_submission import SubmissionLookup, determine_job_id, read_printed_job_id
 from arc.job.queue_status import configured_queue_query_timeout, run_queue_query
 from arc.job.ssh import (NEVER_SUBMITTED_EXIT_STATUSES, SUBMISSION_CAP_WAIT_SECONDS, check_job_status_in_stdout,
                          submission_cap_reached)
@@ -344,7 +344,7 @@ def submit_job(path: str,
             if recovered is not None:
                 return recovered
         stdout, stderr, exit_status = execute_command(cmd, return_exit_status=True)
-    job_id = _read_printed_job_id(stdout, cluster_soft)
+    job_id = read_printed_job_id(stdout, cluster_soft)
     if not job_id and not wait_on_cap and stderr and submission_cap_reached(cluster_soft, stderr):
         logger.warning(f'The scheduler refused the submission because of the per-user job cap:\n{stderr}')
         return SUBMISSION_CAP_REACHED, None
@@ -355,7 +355,7 @@ def submit_job(path: str,
         time.sleep(SUBMISSION_CAP_WAIT_SECONDS)
         waited = True
         stdout, stderr, exit_status = execute_command(cmd, return_exit_status=True)
-        job_id = _read_printed_job_id(stdout, cluster_soft)
+        job_id = read_printed_job_id(stdout, cluster_soft)
     if waited and len(stdout):
         logger.info('The job was submitted after waiting for the per-user job cap to clear.')
     if job_id:
@@ -379,8 +379,8 @@ def submit_job(path: str,
         logger.warning(f'Got the following error when trying to submit job:\n{stderr}.')
         job_status = 'errored'
     else:
-        job_id = _determine_job_id(stdout=stdout, cluster_soft=cluster_soft)
-    job_status = 'running' if job_id else job_status
+        job_id = determine_job_id(stdout=stdout, cluster_soft=cluster_soft)
+    job_status = 'running' if job_id else 'errored'
     return job_status, job_id
 
 
@@ -424,57 +424,6 @@ def _is_pbs_refusal(cluster_soft: str, stderr: list[str]) -> bool:
         bool: Whether the submission was refused.
     """
     return cluster_soft.lower() == 'pbs' and any(phrase in line for line in stderr for phrase in PBS_REFUSALS)
-
-
-def _read_printed_job_id(stdout: list[str], cluster_soft: str) -> str:
-    """
-    Read the job ID a submission printed, if it printed one.
-
-    Args:
-        stdout (list[str]): The stdout got from submitting a job.
-        cluster_soft (str): The server cluster software.
-
-    Returns:
-        str: The job ID, empty if stdout holds none. A site banner is not an ID, and may stand before one.
-    """
-    for i in range(len(stdout)):
-        try:
-            job_id = _determine_job_id(stdout=stdout[i:], cluster_soft=cluster_soft)
-        except (IndexError, ValueError):
-            continue
-        if is_job_id(job_id):
-            return job_id
-    return ''
-
-
-def _determine_job_id(stdout: list[str],
-                      cluster_soft: str | None = None
-                      ) -> str:
-    """
-    Determine the job ID right after it was submitted from the stdout.
-
-    Args:
-        stdout (list[str]): The stdout got from submitting a job.
-        cluster_soft (str, optional): The server cluster software.
-
-    Returns:
-        str: The determined job ID.
-    """
-    job_id = ''
-    cluster_soft = cluster_soft or servers['local']['cluster_soft']
-    cluster_soft = cluster_soft.lower() if cluster_soft is not None else None
-    if cluster_soft in ['oge', 'sge'] and 'submitted' in stdout[0].lower():
-        job_id = stdout[0].split()[2]
-    elif cluster_soft == 'slurm' and 'submitted' in stdout[0].lower():
-        job_id = stdout[0].split()[3]
-    elif cluster_soft == 'pbs':
-        job_id = stdout[0].split('.')[0]
-    elif cluster_soft == 'htcondor' and 'submitting' in stdout[0].lower():
-        if len(stdout) and len(stdout[1].split()) and len(stdout[1].split()[-1].split('.')):
-            job_id = stdout[1].split()[-1].split('.')[0]
-    else:
-        raise ValueError(f'Unrecognized cluster software: {cluster_soft}')
-    return job_id
 
 
 def get_last_modified_time(file_path_1: str,

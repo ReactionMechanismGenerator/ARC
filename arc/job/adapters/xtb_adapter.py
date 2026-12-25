@@ -360,7 +360,6 @@ class xTBAdapter(JobAdapter):
                 f"output.yml missing at {self.local_path_to_output_file}\n\n"
                 "STDERR (tail):\n" + "\n".join(stderr[-40:])
             )
-        # Validate before the adapter reads and exposes the result to its caller.
         self._check_incore_output()
         results = read_yaml_file(os.path.join(self.local_path_to_output_file))
         self.species[0].e_elect = results['sp']

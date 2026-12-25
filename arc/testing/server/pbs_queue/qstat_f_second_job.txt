@@ -1,0 +1,49 @@
+Job Id: 5000102.pbs-server1
+    Job_Name = arcinner
+    Job_Owner = user@n001.host.somewhere.test
+    job_state = R
+    queue = example1234
+    server = pbs-server1
+    Checkpoint = u
+    ctime = Fri Dec 25 05:45:21 2026
+    Error_Path = n001.host.somewhere.test:/home/user/runs/job-folder-1/inner_er
+	r.txt
+    exec_host = n002/18
+    exec_vnode = (n002:ncpus=1:mem=102400kb)
+    Hold_Types = n
+    Join_Path = n
+    Keep_Files = n
+    Mail_Points = a
+    mtime = Fri Dec 25 05:45:22 2026
+    Output_Path = n001.host.somewhere.test:/home/user/runs/job-folder-1/inner_o
+	ut.txt
+    Priority = 0
+    qtime = Fri Dec 25 05:45:21 2026
+    Rerunable = True
+    Resource_List.mem = 100mb
+    Resource_List.ncpus = 1
+    Resource_List.nodect = 1
+    Resource_List.place = free
+    Resource_List.select = 1:ncpus=1:mem=100mb
+    Resource_List.walltime = 00:02:00
+    stime = Fri Dec 25 05:45:22 2026
+    substate = 41
+    Variable_List = PBS_O_HOME=/home/user,PBS_O_LANG=en_US.UTF-8,
+	PBS_O_LOGNAME=user,
+	PBS_O_PATH=/xxxx/xxxx/.xxxxxxx/xxx:/xxxx/xxxx/.xxxxx/xxx:/xxx/xxxxx/xx
+	xxx.x/xxx:/xxx/xxxxx/xx/xxxxxxxx/xxxxxxxx/x.xx/xxx:/xxx/xxxxx/xxxxxxx-x
+	.x.x-xxx/xxx:/xxxx/xxxx/xxxxxxxxxx/xxx:/xxxx/xxxx/xxxxxxxxxx/xxxxxxxx:/
+	xxx/xxxxx/xxx:/xxx/xxxxx/xxxx/xxxx/xxxxxxx:/xxx:/xxx/xxx:/xxx/xxxxx/xxx
+	x:/xxx/xxxx:/xxx/xxx/xxx:/xxx/xxxxx/xxxxxxx:/xxx/xxxxx/xxx/xxx:/xxx/xxx
+	xx/xxx:/xxxx/xxxx/xxxx/xxxxx/xxx/:/xxxx/xxxx/xxxx/xxxx/:/xxxx/xxxx/xxx,
+	PBS_O_MAIL=/xxx/xxxxx/xxxx/xxxx,PBS_O_SHELL=/bin/bash,
+	PBS_O_TZ=xxxx/xxxxxxxxx,PBS_O_HOST=n001.host.somewhere.test,
+	PBS_O_WORKDIR=/home/user/runs/job-folder-1,PBS_O_SYSTEM=Linux,
+	PBS_O_QUEUE=example1234
+    comment = Job run at Fri Dec 25 at 05:45 on (n002:ncpus=1:mem=102400kb)
+    etime = Fri Dec 25 05:45:21 2026
+    run_count = 1
+    Submit_arguments = inner.pbs
+    project = _pbs_project_default
+    Submit_Host = n001.host.somewhere.test
+

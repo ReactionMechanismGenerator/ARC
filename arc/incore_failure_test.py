@@ -12,7 +12,10 @@ Failures below must be recorded without accepting partial results. Tests use def
 The outputs are:
 
 - xTB: real logs from ``arc/testing``, whole or cut. The line of an optimization that ran out of cycles is the one that
-  xTB 6.3.3 prints; ``TestRealPrograms`` checks it.
+  xTB 6.3.3 prints; ``TestRealPrograms`` checks it. ``XTB_CRASH`` ends where xTB does if it aborts at the start.
+  ``XTB_OPT_FAR`` starts 4 kJ/mol above its minimum. ``XTB_LOW`` is a second conformer of ``XTB_OPT``, which starts
+  26 kJ/mol higher and ends 26 kJ/mol lower. ``XTB_WATER_SPECTRUM`` is the file that xTB 6.3.3 writes beside its log
+  for ``--hess --gfn2`` of ``WATER``. ``XTB_ENDED_WELL`` is the WARNING and the ERROR that ARC logs if xTB ends well.
 - TorchANI: the real ``arc/testing/tani_output.yml`` for an optimization. No real frequency output is known, so that one
   has the keys, the key order and the block style that ``run_vibrational_analysis()`` of ``tani_script.py`` gives, which
   are the vibrations only. ``TestTorchANIFrequencies`` lets the script itself write the file, from a Hessian of ASE's EMT.
@@ -76,19 +79,18 @@ def through(text, mark, count=1, more=0):
     return ''.join(lines[:index + 1 + more])
 
 
-XTB_OPT = read('statmech', 'iC3H7_xtb', 'opt_a1596', 'output.out')  # iC3H7
-XTB_OPT_FAR = read('opt', 'xtb_opt_1.out')  # acrolein, from a start that is 4 kJ/mol above the minimum
+XTB_OPT = read('statmech', 'iC3H7_xtb', 'opt_a1596', 'output.out')
+XTB_OPT_FAR = read('opt', 'xtb_opt_1.out')
 XTB_FREQ = read('statmech', 'iC3H7_xtb', 'freq_a1597', 'output.out')
 XTB_SP = read('sp', 'NCC_xTB.out')
 XTB_SCAN, XTB_SCAN_LOG = read('rotor_scans', 'xtb_1', 'output.out'), read('rotor_scans', 'xtb_1', 'xtbscan.log')
-XTB_CRASH = through(XTB_OPT, ' Reference  ')  # Where xTB 6.3.3 ends if it aborts at the start of the calculation.
+XTB_CRASH = through(XTB_OPT, ' Reference  ')
 XTB_FAILED_TO_CONVERGE = '*** FAILED TO CONVERGE GEOMETRY OPTIMIZATION IN 200 ITERATIONS ***'
 XTB_LIMIT = XTB_OPT.replace('*** GEOMETRY OPTIMIZATION CONVERGED AFTER 1 ITERATIONS ***', XTB_FAILED_TO_CONVERGE)
-# A second conformer, lower than the first by 26 kJ/mol, from a start that is higher than the first by 26 kJ/mol.
 XTB_LOW = XTB_OPT.replace('-9.907945791540', '-9.917945791540').replace('-9.907945791528', '-9.897945791528') \
     .replace('    1.2977    0.1650', '    1.2987    0.1650')
 
-ANI_OPT = read('tani_output.yml')  # 1,4-dioxane
+ANI_OPT = read('tani_output.yml')
 ANI_GEOMETRY = ANI_OPT[:ANI_OPT.index('sp:')]
 ANI_LOW = ANI_OPT.replace('0.7654381025760159', '0.7664381025760159').replace('-807559.', '-807585.')
 ANI_FREQS = [1650.0, 3800.0, 3900.0]
@@ -120,7 +122,6 @@ def xtb_optfreq(xyz, freqs):
         + '\n * finished run on written fixture\n'
 
 
-# The file that xTB 6.3.3 wrote beside its log for ``--hess --gfn2`` of WATER.
 XTB_WATER_SPECTRUM = '$vibrational spectrum\n' \
     '#  mode     symmetry     wave number   IR intensity    selection rules\n' \
     '#                         cm**(-1)        (amu)          IR     RAMAN\n' \
@@ -160,7 +161,7 @@ ETHYLAMINE = ('CCN', str_to_xyz("""C 1.08469107 -0.44181025 -0.01051992
 ETHANOL = ('CCO', str_to_xyz('\n'.join(XTB_SCAN_LOG.splitlines()[2:11]).upper()))
 SPECIES = {'xtb': IC3H7, 'torchani': DIOXANE, 'openbabel': ('O', str_to_xyz(OB_GEOMETRY.split('|-\n')[1]))}
 
-XTB_ENDED_WELL = ["[]", "['normal termination of xtb']"]  # What ARC logs as WARNING and ERROR if xTB ends well.
+XTB_ENDED_WELL = ["[]", "['normal termination of xtb']"]
 XTB_FAILURE = 'ERROR conda.cli.main_run:execute(142): `conda run bash input.sh` failed. (See above for error)'
 XTB_ENDED_BADLY = ["[]", f"['{XTB_FAILURE}']"]
 
@@ -188,9 +189,9 @@ class _ProbeTestCase(unittest.TestCase):
             self.addCleanup(patcher.stop)
 
     def sleep(self, seconds):
-        """Do not wait, and count the passes of the main loop."""
+        """Do not wait, and count the passes of the main loop. A short sleep polls a child process, and is real."""
         if seconds < 1:
-            REAL_SLEEP(seconds)  # The standard library polls a child process.
+            REAL_SLEEP(seconds)
         elif sys._getframe(1).f_code.co_name == 'schedule_jobs':
             self.passes += 1
             if self.passes > self.MAX_PASSES:
@@ -309,8 +310,8 @@ class _ProbeTestCase(unittest.TestCase):
         os.mkdir(self.root)
 
     def report(self):
-        """The entry of the species, or of the TS if there is one, in the output.yml that ends an ARC run."""
-        with patch('arc.output.execute_command', new=lambda **kwargs: ([], [])):  # The point group program.
+        """The entry of the species (or TS) in the output.yml that ends an ARC run, without the point group program."""
+        with patch('arc.output.execute_command', new=lambda **kwargs: ([], [])):
             write_output_yml(project='probe', project_directory=self.project_directory, reactions=[],
                              species_dict=self.scheduler.species_dict, output_dict=self.scheduler.output,
                              opt_level=self.level, freq_level=self.level, sp_level=self.level)
@@ -644,11 +645,12 @@ class _Tensor(np.ndarray):
 
 
 def torchani_analysis(masses, hessian, mode_type='MDN'):
-    """The arithmetic of ``torchani.utils.vibrational_analysis()`` (TorchANI 2.2.4) in NumPy: all ``3n`` values."""
+    """The arithmetic of ``torchani.utils.vibrational_analysis()`` (TorchANI 2.2.4) in NumPy: all ``3n`` values.
+    The variable ``hartree`` is in Joule."""
     assert mode_type == 'MDN'
     inv_sqrt_mass = np.repeat(1 / np.sqrt(np.asarray(masses)[0]), 3)
     eigenvalues, eigenvectors = np.linalg.eigh(np.asarray(hessian)[0] * inv_sqrt_mass[:, None] * inv_sqrt_mass)
-    hartree = 27.211386024367243 * 1.6021766208e-19  # In Joule.
+    hartree = 27.211386024367243 * 1.6021766208e-19
     with np.errstate(invalid='ignore'):
         freqs = np.sqrt(eigenvalues * hartree / 1.660539040e-27) / 1e-10 / 299792458.0 / 100 / (2 * np.pi)
     modes = eigenvectors.T * inv_sqrt_mass
@@ -682,9 +684,10 @@ class TestTorchANIFrequencies(_ProbeTestCase):
     The two scripts that write TorchANI frequencies, with a Hessian of ASE's EMT in place of the one of TorchANI.
 
     The scripts and the Scheduler are the real ones. ``torch`` cannot be imported here, so a tensor is an array.
+    ``HARTREE`` is in eV, with the value that TorchANI uses.
     """
 
-    HARTREE = 27.211386024367243  # In eV, from TorchANI.
+    HARTREE = 27.211386024367243
 
     def relax(self, symbols, coords, calculator=None, fmax=1e-6):
         """A stationary geometry of a calculator (default: EMT), and its Hessian in eV/A^2 by finite differences."""
@@ -727,6 +730,7 @@ class TestTorchANIFrequencies(_ProbeTestCase):
     def write_both(self, xyz, hessian, forces=None):
         """
         Let each script compute and write the frequencies of a Hessian.
+        The atoms have no calculator, so the fallback of ``ase_script`` to a Hessian by ASE cannot give a result.
 
         Args:
             xyz (dict): The geometry of the Hessian.
@@ -747,7 +751,6 @@ class TestTorchANIFrequencies(_ProbeTestCase):
         with patch.dict(sys.modules, {'torch': torch, 'torchani': torchani, 'torchani.ase': torchani.ase}), \
                 patch.object(sys, 'path', [SCRIPTS_PATH] + sys.path):
             tani_script = importlib.import_module('tani_script')
-            # Without a calculator, the fallback of ase_script to a Hessian by ASE raises.
             atoms = Atoms(xyz['symbols'], xyz['coords'])
             results = {'tani_script': tani_script.run_vibrational_analysis(xyz=xyz, device='cpu', model=MagicMock()),
                        'ase_script': dict(ase_script.run_vibrational_analysis(atoms, {'calculator': 'torchani'}), xyz=xyz)}
@@ -792,6 +795,7 @@ class TestTorchANIFrequencies(_ProbeTestCase):
 
         The Hessian at the minimum is ``B^T F B``, with ``B`` the derivatives of the two bond lengths and the angle by
         the positions. The frequencies come from the eigenvalues of ``G F`` (Wilson), which needs no external modes.
+        The force constants ``F`` are in eV/A^2 for the bonds and in eV/rad^2 for the angle.
 
         Args:
             angle (float): The angle in degrees.
@@ -804,7 +808,7 @@ class TestTorchANIFrequencies(_ProbeTestCase):
         bonds, turns = np.array([[-cos, sin, 0], [cos, sin, 0]]), np.array([[-sin, -cos, 0], [sin, -cos, 0]]) / length
         b_matrix = np.array([[bonds[0], -bonds[0], np.zeros(3)], [np.zeros(3), -bonds[1], bonds[1]],
                              [turns[0], -turns.sum(axis=0), turns[1]]]).reshape(3, 9)
-        force_constants = np.array([100, 90, 5])  # eV/A^2 for the bonds, eV/rad^2 for the angle.
+        force_constants = np.array([100, 90, 5])
         g_matrix = b_matrix / np.repeat(Atoms('OCO').get_masses(), 3) @ b_matrix.T
         freqs = 521.4709 * np.sqrt(np.sort(np.linalg.eigvals(g_matrix * force_constants).real))
         coords = (tuple((length * bonds[0]).tolist()), (0.0, 0.0, 0.0), tuple((length * bonds[1]).tolist()))
@@ -945,7 +949,7 @@ class TestRestartOfAFinishedProject(_ProbeTestCase):
 
     def finish(self, species=('O', WATER), freqs=None):
         """
-        Run a project to its end.
+        Run a project to its end. No sp job starts: the optimization has the same level and gives the energy.
 
         Returns:
             dict: The content of its restart file.
@@ -965,7 +969,6 @@ class TestRestartOfAFinishedProject(_ProbeTestCase):
             self.planned = {'opt': f.read(), 'freq': freq, 'sp': 'sp: -200000.0\n'}
         self.run_arc('torchani', self.KINDS, species=species, outputs=self.planned)
         self.assert_goes_on()
-        # The energy is the one of the optimization, which has the same level.
         self.assertEqual([name.split('_')[0] for name in self.started], ['opt', 'freq'])
         self.process()
         saved = read_yaml_file(self.scheduler.restart_path)
@@ -1412,7 +1415,8 @@ class TestScans(_ProbeTestCase):
         self.assertEqual(len(read_yaml_file(self.rotor['scan_path'])['directed_scan']), 1)
 
     def test_scan_and_directed_point_repeat_and_restart(self):
-        """Record bounded scan retries and the existing directed export/restart crashes that block intake."""
+        """Record bounded scan retries and the existing directed export/restart crashes that block intake.
+        A restart cannot read the ``xyz`` None of an xTB point, and a live run has saved energies as strings."""
         for software, kind in [('xtb', 'scan')] + [(adapter, 'directed_scan') for adapter in ('xtb', 'torchani', 'openbabel')]:
             for restart in (False, True):
                 with self.subTest(software=software, kind=kind, restart=restart):
@@ -1434,7 +1438,7 @@ class TestScans(_ProbeTestCase):
                             with self.assertRaisesRegex(ConverterError, 'Expected a string input'):
                                 self.run_arc(software, ('opt',), restart=saved, outputs={kind: ''})
                             self.assertTrue(saved['output']['spc']['errors'])
-                            continue  # Existing restart defect: xTB directed SP points have xyz=None.
+                            continue
                         self.run_arc(software, ('rotors',) if kind == 'scan' else ('opt',), restart=saved,
                                      species=ETHANOL if kind == 'scan' else SPECIES[software], outputs={kind: ''})
                     self.outputs = {kind: ''}
@@ -1442,7 +1446,6 @@ class TestScans(_ProbeTestCase):
                     if kind == 'directed_scan':
                         self.species.rotors_dict[0]['number_of_running_jobs'] = 1
                     before = len(self.started)
-                    # Existing export defect: without restart, saved energies are strings in live state.
                     stop = TypeError if kind == 'directed_scan' and not restart else None
                     with self.record(stop), self.stand_ins():
                         self.scheduler._run_a_job(failed, 'spc')
@@ -1543,13 +1546,13 @@ class TestScriptResults(_ProbeTestCase):
         return namespace[name]
 
     def test_yaml_writers_do_not_merge_stale_fields(self):
-        """Both script writers start fresh, then preserve fields written by this invocation."""
+        """Both script writers start fresh, even if the old file has a future timestamp, then keep their own fields."""
         for script in ('tani_script.py', 'ob_script.py'):
             with self.subTest(script=script):
                 self.new_project()
                 path = os.path.join(self.root, 'output.yml')
                 save_yaml_file(path, {'sp': -999, 'error': 'old failure'})
-                os.utime(path, (2147483647, 2147483647))  # An old file can have a future timestamp.
+                os.utime(path, (2147483647, 2147483647))
                 writer = self.script_function(script, 'save_output_file', {
                     'os': os, 'read_yaml_file': read_yaml_file, 'save_yaml_file': save_yaml_file,
                     'OUTPUT_WRITTEN': False,
@@ -1818,9 +1821,9 @@ class TestDefaultCallerTable(_ProbeTestCase):
 
 
 class TestAllDirectedPointsFail(TestScans):
-    """The dispatch explicitly leaves the pre-existing empty-scan plotting crash unchanged."""
+    """The dispatch explicitly leaves the pre-existing empty-scan plotting crash unchanged.
+    Only the helpers of ``TestScans`` are inherited: its tests are None here, so that they do not run twice."""
 
-    # Inherit only the fixture helpers, not duplicate executions of every scan test.
     test_scan_and_directed_point_repeat_and_restart = None
     test_control_of_a_scan = None
     test_control_of_a_directed_scan = None
@@ -2433,7 +2436,7 @@ class _ConformerSelectionTrace:
             sys.setprofile(previous)
 
 
-class TestConformerSPSelection(queue_probe._ProbeTestCase):
+class TestConformerSPSelection(queue_probe._FakeQueueTestCase):
     def run_conformers(self):
         xyz = parse_geometry(os.path.join(queue_probe.LOGS, 'N2H4_opt.out'))
         other = dict(xyz, coords=tuple(tuple(1.01 * x for x in row) for row in xyz['coords']))
@@ -2537,8 +2540,8 @@ class TestConformerSPSelection(queue_probe._ProbeTestCase):
         self.assertIs(row['output']['convergence'], True)
 
     def test_5_no_output_once_then_good(self):
-        """An SP job that leaves no output once keeps its conformer, which gets the SP energy of the rerun."""
-        # The opt energies prefer conformer 1, and the SP energies prefer conformer 0.
+        """An SP job that leaves no output once keeps its conformer, which gets the SP energy of the rerun.
+        The opt energies prefer conformer 1, and the SP energies prefer conformer 0."""
         self.new_run(plan={'conf_opt_0': [('high', 1)], 'conf_opt_1': [('good', 1)],
                            'conf_sp_0': [('none', 1), ('good', 1)], 'conf_sp_1': [('high', 1)]})
         self.run_conformers()

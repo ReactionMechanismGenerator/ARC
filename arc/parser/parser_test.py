@@ -394,7 +394,7 @@ class TestParser(unittest.TestCase):
         old, new = [float('nan'), 0.1, 0.2, 1.1, 2.3, 3.4, 1650.0, 3800.0, 3900.0], [1650.0, 3800.0, 3900.0]
         modes = [[[0.1, 0.1, 0.1]] * 3] * 9
         for extra, freqs, count in (({'schema_version': 2, 'xyz': xyz}, old, 1), ({'xyz': xyz}, old, 1),
-                                    ({'modes': modes}, old, 1),  # Files from before schema version 2 have no geometry.
+                                    ({'modes': modes}, old, 1),
                                     ({'schema_version': 2, 'xyz': xyz}, new, 0), ({'modes': modes[:3]}, new, 0),
                                     ({'schema_version': 3, 'xyz': xyz}, new, 0), ({'schema_version': 3, 'xyz': xyz}, old, 0),
                                     ({}, old, 0)):
