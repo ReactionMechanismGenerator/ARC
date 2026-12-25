@@ -111,16 +111,16 @@ class TestCommon(unittest.TestCase):
         self.assertGreater(modes[1][1], 0)
         self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
 
-    def test_save_yaml_file_keeps_the_mode_of_a_file_that_others_can_read(self):
-        """Test that an old file of mode 0644 keeps it, although its replacement is created with mode 0600"""
+    def test_save_yaml_file_keeps_the_mode_of_a_file_that_its_group_can_read(self):
+        """Test that a file that its group can read (0640) keeps its mode, although its replacement starts at 0600"""
         tmp_dir = tempfile.mkdtemp(prefix='arc_test_save_yaml_')
         self.addCleanup(shutil.rmtree, tmp_dir, ignore_errors=True)
         path = os.path.join(tmp_dir, 'restart.yml')
         common.save_yaml_file(path=path, content={'project': 'first'})
-        os.chmod(path, 0o644)
+        os.chmod(path, 0o640)
         common.save_yaml_file(path=path, content={'project': 'second'})
         self.assertEqual(common.read_yaml_file(path), {'project': 'second'})
-        self.assertEqual(os.stat(path).st_mode & 0o777, 0o644)
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o640)
 
     def test_save_yaml_file_writes_through_a_symbolic_link(self):
         """Test that a save through a symbolic link updates the linked file and keeps the link"""
@@ -1856,6 +1856,15 @@ class TestRebaseRestartPaths(unittest.TestCase):
                             "species:\n- yml_path: /elsewhere/x.yml\n")
         self.assertEqual(content, {'output': {'x': {'composite': '', 'freq': f'{self.here}/calcs/Species/x/o'}},
                                    'species': [{'yml_path': '/elsewhere/x.yml'}]})
+
+    def test_moved_restart_into_a_folder_with_a_space_in_its_name(self):
+        """Test that paths move whole and unquoted into a project folder with a space in its name"""
+        self.here = os.path.join(self.root, 'new folder')
+        os.makedirs(self.here)
+        content = self.read('output:\n  x:\n    freq: /old/p/calcs/Species/x/o\n'
+                            'species:\n- yml_path: /old/p/output/Species/x/x.yml\n')
+        self.assertEqual(content, {'output': {'x': {'freq': f'{self.root}/new folder/calcs/Species/x/o'}},
+                                   'species': [{'yml_path': f'{self.root}/new folder/output/Species/x/x.yml'}]})
 
     def test_moved_restart_is_saved_and_read_again(self):
         """Test that a moved restart file that is saved and read again gives the same data, and no other file"""
