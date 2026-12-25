@@ -5,6 +5,7 @@
 This module contains unit tests for ARC's statmech.arkane module
 """
 
+import logging
 import math
 import os
 import re
@@ -155,7 +156,10 @@ class TestArkaneAdapter(unittest.TestCase):
                     stderr_text = f.read()
             self.fail(f'Arkane did not generate {plot_path}.\nstdout.log:\n{stdout_text}\nstderr.log:\n{stderr_text}')
         self.assertTrue(os.path.isfile(plot_path))
-        self.assertAlmostEqual(self.ic3h7.e0, 6.75565e+07)
+        # By hand from the two logs: the last SCF Done of opt/iC3H7.out, -116.986089069 hartree = -307146.9 kJ/mol,
+        # plus the zero-point correction of freq/iC3H7.out, 0.094453 hartree = 247.99 kJ/mol, over 1.014 = 244.6 kJ/mol.
+        # Together -306902.3 kJ/mol; Arkane writes E0 with six digits.
+        self.assertAlmostEqual(self.ic3h7.e0, -306902.0)
 
     def test_parse_arkane_thermo_output_recovers_missing_thermo_container(self):
         """
@@ -474,6 +478,20 @@ class TestArkaneAdapter(unittest.TestCase):
         self.assertIn('1 C u0 p1', content)              # correct singlet-carbene adjlist
         self.assertNotIn("SMILES('[CH2]')", content)     # must NOT use the lossy SMILES
         self.assertIn("structure=SMILES('O')", content)  # normal species unchanged
+
+    def test_level_unknown_to_arkane_disables_atom_corrections(self):
+        """A level that Arkane has no atom energies for must be rendered with the atom corrections off and
+        without an ``atomEnergies`` dictionary, and the user must be warned."""
+        for method in ('gfn2', 'torchani'):
+            with self.subTest(method=method):
+                adapter = ArkaneAdapter(output_directory=self.tmpdir, calcs_directory=self.tmpdir, output_dict={},
+                                        species=[ARCSpecies(label='H2O', smiles='O')], sp_level=Level(method))
+                with self.assertLogs('arc', level='WARNING') as cm:
+                    content = adapter.render_arkane_input_template(statmech_dir=self.tmpdir)
+                    self.assertNotIn('atomEnergies', content)
+                self.assertIn('useAtomCorrections = False', content.splitlines())
+                self.assertTrue(any(record.levelno == logging.WARNING and 'will be DISABLED' in record.getMessage()
+                                    for record in cm.records))
 
     def test_kinetics_input_declares_reaction_species_without_compute_thermo(self):
         """A reactant/product carrying ``compute_thermo=False`` must still be declared as a
