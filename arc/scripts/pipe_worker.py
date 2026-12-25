@@ -139,7 +139,7 @@ def run_task(pipe_root: str, task_id: str, state: TaskStateRecord,
 
     Detects ESS-level errors (non-convergence) even when the adapter returns
     without exception. Saves ESS error diagnostics into result.json for
-    downstream troubleshooting decisions.
+    downstream troubleshooting decisions. The error of an incore adapter is used if the output file does not show it.
     """
     attempt_dir = get_task_attempt_dir(pipe_root, task_id, state.attempt_index)
     os.makedirs(attempt_dir, exist_ok=True)
@@ -216,7 +216,7 @@ def run_task(pipe_root: str, task_id: str, state: TaskStateRecord,
         if 'spec' in locals():
             ess_info = _parse_ess_error(attempt_dir, spec)
             if isinstance(e, IncoreJobError) and not (ess_info and ess_info['keywords']):
-                ess_info = e.args[0]  # The output file does not show the error that the adapter found.
+                ess_info = e.args[0]
             if ess_info:
                 result['parser_summary'] = ess_info
                 if ess_info['status'] != 'done' and _is_deterministic_ess_error(ess_info):

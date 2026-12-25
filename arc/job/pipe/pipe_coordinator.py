@@ -376,11 +376,11 @@ class PipeCoordinator:
         terminal runs, and removes completed/failed runs from the registry.
 
         Tolerates up to 3 consecutive reconciliation failures per run before
-        marking it as FAILED and removing it.
+        marking it as FAILED and removing it. A run that the ingestion of another run emptied is skipped.
         """
         max_consecutive_failures = 3
         for pipe_key in list(self.active_pipes.keys()):
-            if pipe_key not in self.active_pipes:  # The ingestion of another run emptied this one.
+            if pipe_key not in self.active_pipes:
                 continue
             pipe = self.active_pipes[pipe_key]
             if pipe_key in self._submit_failures:
@@ -500,12 +500,14 @@ class PipeCoordinator:
         Ejected tasks will complete through the Scheduler's normal
         pipeline, and the Scheduler's main loop will trigger the
         next workflow steps when all conformer jobs are done.
+        A task is skipped if an earlier task of the run led to the deletion of the jobs of its species. The conformer
+        of a CANCELLED task is not cleared: ``_hand_to_scheduler()`` cancelled the task, so a single job owns it.
         """
         # Write a task summary mapping tasks to workers and outcomes.
         self._write_task_summary(pipe)
         ejected_count = 0
         for spec in pipe.tasks:
-            if spec not in pipe.tasks:  # An earlier task of this loop led to the deletion of the species' jobs.
+            if spec not in pipe.tasks:
                 continue
             try:
                 state = read_task_state(pipe.pipe_root, spec.task_id)
@@ -530,7 +532,6 @@ class PipeCoordinator:
                              f'Manual troubleshooting required.')
                 self._clear_conformer_entry(pipe, spec)
             elif state.status == TaskState.CANCELLED.value:
-                # Its conformer is not cleared: _hand_to_scheduler() cancelled the task, so a single job owns it.
                 logger.warning(f'Pipe run {pipe.run_id}, task {spec.task_id}: '
                                f'was cancelled.')
             else:

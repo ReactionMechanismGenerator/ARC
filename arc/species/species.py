@@ -1341,6 +1341,7 @@ class ARCSpecies(object):
         """
         Write the energy of a conformer together with its record. A conf_opt result also sets the geometry.
         A result with a missing part (a finite energy, a level, or the geometry of a conf_opt) clears the energy.
+        A bad level raises before anything is written.
 
         Args:
             i (int): The conformer index.
@@ -1362,7 +1363,6 @@ class ARCSpecies(object):
             energy = None
         if energy is None or kind in ('opt', 'sp') and level is None or kind == 'opt' and xyz is None:
             kind = None
-        # This may raise, so it comes before anything is written.
         level_key = None if kind not in ('opt', 'sp') \
             else level.energy_key() if isinstance(level, Level) else Level(repr=level).energy_key()
         self.conformer_energies[i] = energy if kind is not None else None

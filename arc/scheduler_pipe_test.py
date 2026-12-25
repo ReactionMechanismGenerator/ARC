@@ -1595,7 +1595,7 @@ class TestConformerJobLevel(unittest.TestCase):
             name (str): The project folder name.
 
         Returns:
-            Scheduler: The scheduler, before any job.
+            Scheduler: The scheduler, before any job. It ran no main loop, and submits jobs as in a real run.
         """
         xyzs = [{'symbols': ('O', 'H', 'H'), 'isotopes': (16, 1, 1),
                  'coords': ((0.0, 0.0, 0.0), (0.76 + 0.001 * i, 0.59, 0.0), (-0.76 - 0.001 * i, 0.59, 0.0))}
@@ -1613,7 +1613,7 @@ class TestConformerJobLevel(unittest.TestCase):
                                       'onedmin', 'irc', 'bde')},
                           adaptive_levels={(1, 'inf'): {(job_type,): adaptive_level
                                                         for job_type, adaptive_level in self.adaptive.items()}})
-        sched.testing = False  # Construct without the main loop, then submit as a real run does.
+        sched.testing = False
         return sched
 
     def levels_that_run(self, pipe):

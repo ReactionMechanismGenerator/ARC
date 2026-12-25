@@ -891,7 +891,7 @@ H       4.27889520   -0.81548721   -0.22940984"""
             energies (list): The species' conformer energies.
             running (list): The job names listed in ``running_jobs`` for the species.
             job_dict (dict): The species' ``job_dict`` entry.
-            kinds (str, optional): The kind of the energies.
+            kinds (str, optional): The kind of the energies. ``'unknown'`` is as in an old restart file, with no record.
             opt_level (str, optional): The level of the finished conf_opt jobs. Defaults to the conformer level.
 
         Returns:
@@ -1012,7 +1012,6 @@ H       4.27889520   -0.81548721   -0.22940984"""
         """
         label = 'methylamine'
         job_1 = MagicMock(job_adapter='gaussian', ess_trsh_methods=list())
-        # The state of an old restart file: an energy with no record of its kind.
         sched = self._scheduler_with_running_conformers(
             energies=[0.0, None], running=['conf_opt_1'], job_dict={'conf_opt': {1: job_1}}, kinds='unknown')
         self._assert_top_block_does_not_decide(sched, resubmitted=(0,))
@@ -1085,7 +1084,6 @@ H       4.27889520   -0.81548721   -0.22940984"""
         """
         label = 'methylamine'
         job_1 = MagicMock(job_adapter='qchem', ess_trsh_methods=['memory'])
-        # The state of an old restart file: an energy with no record of its kind.
         sched = self._scheduler_with_running_conformers(
             energies=[0.0, None], running=['conf_opt_1'], job_dict={'conf_opt': {1: job_1}}, kinds='unknown')
         self._assert_top_block_does_not_decide(sched, resubmitted=(0,))
@@ -1119,7 +1117,6 @@ H       4.27889520   -0.81548721   -0.22940984"""
         makes no decision while they run, and troubleshooting uses the conformer level's adapter.
         """
         label = 'methylamine'
-        # The state of an old restart file: energies with no record of their kind.
         sched = self._scheduler_with_running_conformers(
             energies=[0.0, 5.0], running=['conf_sp_0'], job_dict={'conf_opt': dict(), 'conf_sp': {0: MagicMock()}},
             kinds='unknown')
@@ -1137,7 +1134,6 @@ H       4.27889520   -0.81548721   -0.22940984"""
         still running: the restart picks no conformer and spawns no opt before the running one ends.
         """
         label = 'methylamine'
-        # The state of an old restart file: energies with no record of their kind.
         sched = self._scheduler_with_running_conformers(
             energies=[0.0, 3.0, None], running=['conf_opt_2'], job_dict={'conf_opt': {2: MagicMock()}},
             kinds='unknown')
@@ -1159,7 +1155,6 @@ H       4.27889520   -0.81548721   -0.22940984"""
             tuple[Scheduler, MagicMock]: The scheduler and the held conformer 1 job.
         """
         job_1 = MagicMock(job_adapter='gaussian', ess_trsh_methods=list())
-        # The state of an old restart file: an energy with no record of its kind.
         sched = self._scheduler_with_running_conformers(
             energies=[0.0, None], running=list(), job_dict={'conf_opt': {1: job_1}}, kinds='unknown')
         getattr(sched, held_in)['methylamine'] = ['conf_opt_1']
@@ -1406,7 +1401,7 @@ H       1.27889520   -0.81548721   -0.12940984"""
         Run a fresh (not restarted) first conformer round with conf_sp jobs on through ``schedule_jobs`` until no
         job is left. Conformer 0's conf_opt and conf_sp ended earlier; its conf_sp and conformer 1's conf_opt are
         real adapter jobs that both end in the first poll, so conformer 1's conf_sp is still owed when the last
-        conformer job ends.
+        conformer job ends. Conformer 0 has no energy, as a restart clears a conf_opt energy while the conf_sp runs.
 
         Args:
             conformer_sp_level (Level, optional): The conformer sp level. Defaults to the sp level.
@@ -1423,7 +1418,7 @@ H       1.27889520   -0.81548721   -0.12940984"""
         spc = ARCSpecies(label=label, smiles='CN')
         self._write_conformers(spc, [str_to_xyz(self._METHYLAMINE_XYZ), str_to_xyz(self._METHYLAMINE_OPTIMIZED_XYZ)],
                                [-200000.0, None])
-        spc.set_conformer_energy(0, None)  # A restart clears the conf_opt energy of a conformer whose conf_sp runs.
+        spc.set_conformer_energy(0, None)
         spc.conformers_before_opt = [str_to_xyz(self._METHYLAMINE_XYZ)] * 2
         spc.initial_xyz = initial_xyz
         events = events if events is not None else list()
@@ -15042,6 +15037,7 @@ class TestConformerEnergyRecord(queue_probe._ProbeTestCase):
     tests. The stand-ins here are the force field search, which gives two planned conformers, and the submission of a
     pipe run. The force field, and a file of the user, prefer conformer 0. The optimization, where conformer 0
     ends with the ``'high'`` output and conformer 1 with the ``'good'`` one, prefers conformer 1.
+    No output holds the geometry of a planned conformer.
     """
 
     FF_ENERGIES = (-320.0, -310.0)
@@ -15052,7 +15048,6 @@ class TestConformerEnergyRecord(queue_probe._ProbeTestCase):
         self.opt_level = Level(method='wb97xd', basis='def2svp', software='gaussian')
         self.sp_level = Level(method='wb97xd', basis='def2tzvp', software='gaussian')
         geometry = parser.parse_geometry(os.path.join(queue_probe.LOGS, 'N2H4_opt.out'))
-        # Neither is a geometry that an output holds.
         self.guesses = [dict(geometry, coords=tuple(tuple(factor * x for x in atom) for atom in geometry['coords']))
                         for factor in (1.02, 0.98)]
 
@@ -15112,7 +15107,7 @@ class TestConformerEnergyRecord(queue_probe._ProbeTestCase):
 
     def keep_pipe_pending(self, run):
         """Submit a pipe run whose tasks do not start."""
-        self.pipe_runs.append(SimpleNamespace(pipe_root=run.pipe_root, tasks=list(run.tasks)))  # As submitted.
+        self.pipe_runs.append(SimpleNamespace(pipe_root=run.pipe_root, tasks=list(run.tasks)))
         return 'submitted', '4242[]'
 
     def complete_pipe(self, run, results=('high', 'good'), crash_state=TaskState.FAILED_TERMINAL):
@@ -15230,14 +15225,13 @@ class TestConformerEnergyRecord(queue_probe._ProbeTestCase):
     def test_all_failed_conf_opt_gives_no_force_field_selection(self):
         """
         With the default job types, no conformer is selected and optimized further when no conf_opt job gives a
-        result, whether the jobs crash or leave no output.
+        result, whether the jobs crash or leave no output. Later jobs fail too, so a wrong selection ends the run soon.
         """
         default_kinds = tuple(job_type for job_type, is_on in initialize_job_types(dict()).items() if is_on)
         self.assertIn('conf_opt', default_kinds)
         self.assertNotIn('conf_sp', default_kinds)
         for fate in ('crash', 'none'):
             with self.subTest(fate=fate):
-                # Any later job fails too, so a wrong selection ends the run soon.
                 self.new_run(plan={name: [(fate, 1)] * 20 for name in ('conf_opt_0', 'conf_opt_1', 'N2H4')})
                 self.run_scheduler(ARCSpecies(label='N2H4', smiles='NN'), default_kinds)
                 self.assertEqual({name for name in self.started() if name.startswith('conf_opt')},
@@ -15271,6 +15265,7 @@ class TestConformerEnergyRecord(queue_probe._ProbeTestCase):
     def ts_with_guesses(self, count):
         """
         A TS whose guesses are known, so that its conformer jobs are next.
+        The second guess is expanded, so that ARC does not cluster the two into one.
 
         Args:
             count (int): The number of guesses.
@@ -15278,7 +15273,6 @@ class TestConformerEnergyRecord(queue_probe._ProbeTestCase):
         Returns:
             ARCSpecies: The TS.
         """
-        # Expand the second guess, so that ARC does not cluster the two into one.
         xyzs = [dict(self.guesses[0], coords=tuple(tuple(factor * x for x in atom) for atom in self.guesses[0]['coords']))
                 for factor in (1.0, 1.3)][:count]
         ts = ARCSpecies(label='TS0', is_ts=True, multiplicity=1, charge=0, compute_thermo=False, xyz=xyzs)

@@ -4346,7 +4346,7 @@ class TestConformerEnergyRecord(unittest.TestCase):
         """
         with self.assertLogs('arc', level='DEBUG') as logged:
             species = ARCSpecies(species_dict=self.old_restart_dict(energies=[-10.0, -20.0]))
-            logging.getLogger('arc').debug('loaded')  # assertLogs() needs one record.
+            logging.getLogger('arc').debug('loaded')
         self.assertEqual(species.conformer_energies, [None, None, None])
         errors = [record.getMessage() for record in logged.records if record.levelno >= logging.ERROR]
         self.assertEqual(len(errors), 1, errors)

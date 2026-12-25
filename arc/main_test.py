@@ -722,7 +722,8 @@ class TestARC(unittest.TestCase):
             self.assertIsInstance(arc.freq_level, Level)
 
     def test_conf_sp_with_no_level_is_turned_off(self):
-        """If conf_sp is requested and no conformer_sp_level is given, a warning says so and conf_sp is turned off."""
+        """If conf_sp is requested and no conformer_sp_level is given, a warning says so and conf_sp is turned off.
+        ``ARC()`` drops the handlers of the logger, so the log is captured only after it."""
         message = 'conf_sp is requested but no conformer_sp_level is given; the conformer SP stage is off.'
         for sp_level, is_on in ((None, False), ('wb97xd/def2tzvp', True)):
             with self.subTest(sp_level=sp_level):
@@ -731,7 +732,7 @@ class TestARC(unittest.TestCase):
                           freq_scale_factor=1, compute_thermo=False, job_types={'conf_sp': True})
                 self.assertIs(arc.job_types['conf_sp'], is_on)
                 arc.job_types['conf_sp'] = True
-                with self.assertLogs('arc', level='DEBUG') as logged:  # ARC() drops the handlers of the logger.
+                with self.assertLogs('arc', level='DEBUG') as logged:
                     arc.set_levels_of_theory()
                 self.assertEqual([record.getMessage() for record in logged.records
                                   if record.levelno == logging.WARNING and 'conf_sp' in record.getMessage()],
