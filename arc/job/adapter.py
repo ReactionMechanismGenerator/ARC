@@ -69,7 +69,6 @@ MEMORY_GB_TO_MIB = 1024
 DEFAULT_JOB_MEMORY_OVERHEAD = 1.10
 CAPPED_JOB_MEMORY_OVERHEAD = 1.05
 
-# E.g., "=>> pbs: job killed: walltime 10837 exceeded limit 10800"
 PBS_KILL_PATTERN = re.compile(r'job killed:\s+(\w+)\s+\S+\s+exceeded limit\s+(\S+)')
 
 
@@ -817,6 +816,8 @@ class JobAdapter(ABC):
         """
         Set cpu and memory based on ESS and cluster software.
         This is not an abstract method and should not be overwritten.
+        A job just below the memory cap asks for no more than a job that was cut to it: with the default overhead, its
+        request would exceed the node.
         """
         max_cpu = servers[self.server].get('cpus', None) if self.server is not None else 8  # Max cpus per node on server
         # Set to 8 if user did not specify cpu in settings and in ARC input file.
@@ -834,7 +835,6 @@ class JobAdapter(ABC):
                            f'{self.server}. Setting it to {job_max_server_node_memory_allocation * max_mem:.2f} GB.')
             self.job_memory_gb = job_max_server_node_memory_allocation * max_mem
             self.job_status[1]['keywords'].append('max_total_job_memory')  # Useful info when troubleshooting.
-        # A job just below the cap must not ask for more than a job that was cut to it, or the request exceeds the node.
         total_submit_script_memory_mib = math.ceil(min(self.job_memory_gb * MEMORY_GB_TO_MIB * DEFAULT_JOB_MEMORY_OVERHEAD,
                                                        capped_request_mib))
         self.submit_script_memory_mib = total_submit_script_memory_mib
@@ -986,6 +986,7 @@ class JobAdapter(ABC):
 
         When the server's queue cannot be read, the job keeps the status it had, so the next poll checks it again,
         and the error is kept in ``last_queue_query_error`` for the scheduler's outage record.
+        PBS reports a kill as, e.g., ``=>> pbs: job killed: walltime 10837 exceeded limit 10800``.
 
         Returns:
             bool: ``False`` if the queue could not be read and the status is unknown, ``True`` otherwise.

@@ -14882,14 +14882,15 @@ class TestJobKilledAtALimit(unittest.TestCase):
             self.assertLessEqual(int(request), self.NODE_MEMORY * 1024)
 
     def test_a_memory_kill_is_sent_again_with_more_memory(self):
-        # Twice the 40 GB is above the node memory cap, so that Gaussian job is sent again at exactly the cap.
+        """Twice the 40 GB is above the node memory cap, so that Gaussian job is sent again at exactly the cap.
+        An earlier rerun for a missing output does not use up the one for the memory."""
         for (adapter, memory), output in itertools.product((('gaussian', 10), ('gaussian', 40), ('orca', 10),
                                                             ('molpro', 10)), ('cut short\n', None)):
             with self.subTest(adapter=adapter, memory=memory, output=output):
                 self.submitted.clear()
                 sched = self.scheduler()
                 job = self.run_sp(sched, adapter=adapter, memory=memory)
-                if output is None:  # An earlier rerun for a missing output does not use up this one.
+                if output is None:
                     job.ess_trsh_methods.append('restart_due_to_file_not_found')
                 with self.assertLogs('arc', level='INFO') as logged:
                     self.end(sched, job, self.MEMORY_LINE, output=output)

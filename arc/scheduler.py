@@ -7336,6 +7336,7 @@ class Scheduler(object):
                          ):
         """
         Troubleshoot issues related to the electronic structure software, such as conversion.
+        A job that is sent again unchanged gets ``times_rerun`` 0, since ``parse_conformer()`` skips a rerun job.
 
         Args:
             label (str): The species label.
@@ -7378,7 +7379,7 @@ class Scheduler(object):
         unknown_limit = is_scheduler_kill(job.job_status[1], 'Unknown')
         if unknown_limit and 'unknown_limit_resend' not in job.ess_trsh_methods:
             job.ess_trsh_methods.append('unknown_limit_resend')
-            job.times_rerun = 0  # parse_conformer() troubleshoots only a job that was not rerun.
+            job.times_rerun = 0
             logger.warning(f'The scheduler killed job {job.job_name} of {label} at a limit that ARC does not know. '
                            f'Sending it again once. Got: {job.job_status[1]["line"]}')
             self._run_a_job(job=job, label=label)
