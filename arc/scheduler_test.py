@@ -13315,6 +13315,53 @@ class TestOneEntryPerJob(_FakeClusterTestCase):
                     restarted.save_restart_dict()
                     self.assertEqual(self.saved_names(restarted), ['conf_opt_0'])
 
+    def delete_command(self, server, effect=None):
+        """
+        Patch the command that deletes a queue job.
+
+        Args:
+            server (str): The server name.
+            effect (list, optional): What each delete command does, in turn.
+
+        Returns:
+            The patcher, whose mock records the commands.
+        """
+        if server == 'local':
+            return patch('arc.job.adapter.delete_job', side_effect=effect)
+        return patch.object(self.client, 'delete_job', side_effect=effect)
+
+    @staticmethod
+    def deleted_ids(delete):
+        """The job IDs that the delete commands named."""
+        return [call.kwargs['job_id'] if call.kwargs else call.args[0] for call in delete.call_args_list]
+
+    def test_cancelling_a_species_deletes_each_of_its_running_jobs_once(self):
+        for server in ('local', 'server2'):
+            with self.subTest(server=server):
+                self.new_cluster()
+                sched = self.scheduler(server)
+                job_ids = [self.run_kind(sched, kind).job_id for kind in ('conf_opt', 'tsg', 'opt')]
+                with self.delete_command(server) as delete:
+                    sched.delete_all_species_jobs(self.LABEL)
+                self.assertEqual(sorted(self.deleted_ids(delete)), job_ids)
+                self.assertEqual(sched.unfinished_job_names(self.LABEL), list())
+
+    def test_a_running_job_that_cannot_be_deleted_does_not_stop_the_cancel(self):
+        for server in ('local', 'server2'):
+            with self.subTest(server=server):
+                self.new_cluster()
+                sched = self.scheduler(server)
+                job = self.run_kind(sched, 'opt')
+                self.run_kind(sched, 'opt')
+                with self.delete_command(server, effect=[RuntimeError('still listed'), None]) as delete, \
+                        self.assertLogs('arc', level='WARNING') as logged:
+                    sched.delete_all_species_jobs(self.LABEL)
+                self.assertEqual(self.deleted_ids(delete), ['101', '102'])
+                self.assertEqual(sched.unfinished_job_names(self.LABEL), list())
+                message, = [record.getMessage() for record in logged.records if record.levelno == logging.WARNING]
+                for expected in (job.job_name, '101', server, 'still listed', 'may still be running in the queue'):
+                    self.assertIn(expected, message)
+
 
 class TestTsGuessPathProvenance(unittest.TestCase):
     """Tests method-specific routing of TS path-search artifacts."""

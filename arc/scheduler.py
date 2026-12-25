@@ -7577,24 +7577,24 @@ class Scheduler(object):
         running job; if that fails, e.g., because the server still cannot be reached, a warning names the job and its
         ID, which may still run there, and the job is dropped anyway.
         A stranded job that was never submitted has nothing to delete on a server.
+        A running job that could not be deleted is dropped too, with a warning that names it.
 
         Args:
             label (str): The species label.
         """
         logger.debug(f'Deleting all jobs for species {label}')
-        stranded = self.stranded_jobs.get(label, list())
-        for value in self.job_dict[label].values():
-            if value in ['conf_opt', 'tsg']:
-                for job_name, job in self.job_dict[label][value].items():
-                    if label in self.running_jobs.keys() and job_name in self.running_jobs[label] \
-                            and job.execution_type != 'incore':
-                        logger.info(f'Deleted job {value}{job_name}')
+        running, stranded = self.running_jobs.get(label, list()), self.stranded_jobs.get(label, list())
+        for jobs in self.job_dict[label].values():
+            for job in jobs.values():
+                if job.job_name in running and job.execution_type != 'incore':
+                    try:
                         job.delete()
-            for job_name, job in value.items():
-                if label in self.running_jobs.keys() and job_name in self.running_jobs[label] \
-                        and job.execution_type != 'incore':
-                    logger.info(f'Deleted job {job_name}')
-                    job.delete()
+                    except Exception as e:
+                        logger.warning(f'Could not delete job {job.job_name} ({job.job_id}) of {label} on '
+                                       f'{job.server}: {e}. ARC stopped tracking it, and it may still be running in '
+                                       f'the queue.')
+                    else:
+                        logger.info(f'Deleted job {job.job_name}')
                 elif job.job_name in stranded and may_be_in_queue(job):
                     self.delete_stranded_job(label=label, job=job)
         self.running_jobs[label] = list()
