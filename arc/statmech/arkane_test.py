@@ -2109,6 +2109,20 @@ def add_old_thermo(spc: ARCSpecies) -> ARCSpecies:
     return spc
 
 
+# The rate coefficient of an earlier kinetics step.
+OLD_RATE = {'A': (7.0e+07, 's^-1'), 'n': 0.7, 'Ea': (77.0, 'kJ/mol'), 'T0': (1, 'K'),
+            'Tmin': (300, 'K'), 'Tmax': (3000, 'K')}
+
+
+def make_ic3h7_reaction(index: int, kinetics: dict | None = None) -> ARCReaction:
+    """Return reaction R<index> <=> P<index> whose TS TS<index> is built from ARC's test logs."""
+    rxn = ARCReaction(r_species=[make_ic3h7(f'R{index}')], p_species=[make_ic3h7(f'P{index}')], kinetics=kinetics)
+    rxn.ts_species = ARCSpecies(label=f'TS{index}', is_ts=True, xyz=parse_geometry(IC3H7_FREQ_PATH))
+    rxn.ts_species.e_elect = 200.0
+    rxn.ts_label = f'TS{index}'
+    return rxn
+
+
 def get_mark_steps(output_dict: dict, labels: list) -> list:
     """Return the step of the ``statmech_failure`` mark of each label, ``None`` for a label without a mark."""
     return [(output_dict[label].get(STATMECH_FAILURE_KEY) or dict()).get('step') for label in labels]
@@ -2269,15 +2283,10 @@ class TestArkaneFailedStep(unittest.TestCase):
         self.assertNotIn(STATMECH_FAILURE_KEY, output_dict['R'])
         self.assertFalse(any('(proceeding)' in line for line in cm.output), cm.output)
 
-    def make_reaction(self, index: int) -> ARCReaction:
-        """Return reaction R<index> <=> P<index> whose TS TS<index> is built from ARC's test logs."""
-        rxn = ARCReaction(r_species=[make_ic3h7(f'R{index}')], p_species=[make_ic3h7(f'P{index}')])
-        rxn.ts_species = ARCSpecies(label=f'TS{index}', is_ts=True, xyz=parse_geometry(IC3H7_FREQ_PATH))
-        rxn.ts_species.e_elect = 200.0
-        rxn.ts_label = f'TS{index}'
-        return rxn
+    make_reaction = staticmethod(make_ic3h7_reaction)
 
-    def run_kinetics(self, reactions: list, output_dict: dict, outputs: list) -> list:
+    def run_kinetics(self, reactions: list, output_dict: dict, outputs: list,
+                     require_ts_convergence: bool = False) -> list:
         species = [spc for rxn in reactions for spc in rxn.r_species + rxn.p_species]
         adapter = self.make_adapter(species, output_dict, reactions=reactions)
         fake = FakeArkaneRun(outputs, stderr=ARKANE_FAILURE_STDERR)
@@ -2285,7 +2294,7 @@ class TestArkaneFailedStep(unittest.TestCase):
                 patch('arc.statmech.arkane.get_ts_validation_comment', return_value=None), \
                 patch('arc.statmech.arkane.plotter.log_kinetics'):
             with self.assertLogs('arc', level='DEBUG') as cm:
-                adapter.compute_high_p_rate_coefficient(require_ts_convergence=False)
+                adapter.compute_high_p_rate_coefficient(require_ts_convergence=require_ts_convergence)
         self.assertEqual(len(fake.arkane_dirs), 1)
         return cm.records
 
@@ -2307,6 +2316,25 @@ class TestArkaneFailedStep(unittest.TestCase):
             self.run_thermo([spc_y], output_dict, outputs=[''], e0_only=True)
             self.assertEqual((spc_y.e0, spc_y.thermo.H298), (None, 7777.0))
             self.assertEqual(get_mark_steps(output_dict, ['Y']), ['e0'])
+
+    def test_a_failed_kinetics_step_leaves_no_old_rate(self):
+        """A kinetics step that fails as a whole leaves no older rate on the reaction."""
+        rxn = self.make_reaction(0, kinetics=dict(OLD_RATE))
+        self.run_kinetics([rxn], {label: ic3h7_output_entry() for label in ['R0', 'P0', 'TS0']}, outputs=[''])
+        self.assertIsNone(rxn.kinetics)
+
+    def test_a_reaction_missing_from_a_kinetics_step_keeps_no_old_rate(self):
+        """A step with a rate for one of two reactions, the other in the step or left out for its unconverged TS."""
+        for converged in (True, False):
+            with self.subTest(converged=converged):
+                rxn_0, rxn_1 = [self.make_reaction(index, kinetics=dict(OLD_RATE)) for index in (0, 1)]
+                output_dict = {label: ic3h7_output_entry() for label in ['R0', 'P0', 'TS0', 'R1', 'P1', 'TS1']}
+                output_dict['TS1']['convergence'] = converged
+                self.run_kinetics([rxn_0, rxn_1], output_dict, require_ts_convergence=True,
+                                  outputs=[arkane_conformer_block('TS0', 300.0) + arkane_conformer_block('TS1', 310.0)
+                                           + arkane_kinetics_block(rxn_0.label)])
+                self.assertEqual(rxn_0.kinetics['A'], (1e+10, 'cm^3/(mol*s)'))
+                self.assertIsNone(rxn_1.kinetics)
 
     def test_a_reaction_without_its_kinetics_block_is_marked_and_keeps_its_ts_e0(self):
         """In a two-reaction kinetics run, the TS whose reaction has no kinetics block is marked; its E0 stays."""

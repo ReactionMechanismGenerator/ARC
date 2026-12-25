@@ -298,6 +298,8 @@ class ArkaneAdapter(StatmechAdapter, ABC):
         """
         Generate a high pressure rate coefficient for a reaction.
         Populates the reaction.kinetics attribute.
+        An older rate of any reaction given to this step, also one that the caller set, is removed before Arkane runs,
+        so that a step that fails or leaves out an unconverged TS leaves no older rate.
 
         Args:
             skip_rotors (bool, optional): Whether to skip internal rotor consideration. Default: ``False``.
@@ -307,6 +309,8 @@ class ArkaneAdapter(StatmechAdapter, ABC):
             require_ts_convergence (bool, optional): Whether to attempt computing a rate only for converged TS species.
             verbose (bool, optional): Whether to log messages.
         """
+        for reaction in self.reactions:
+            reaction.kinetics = None
         self.filter_out_unconverged_reactions(require_ts_convergence=require_ts_convergence)
         statmech_dir = create_statmech_dir(calcs_directory=self.calcs_directory,
                                            subdir='kinetics',

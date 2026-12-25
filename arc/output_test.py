@@ -62,7 +62,7 @@ from arc.processor import process_arc_project, select_thermo_lib_species
 from arc.species.species import ARCSpecies, TSGuess, ThermoData
 from arc.statmech.arkane import STATMECH_FAILURE_KEY, ArkaneAdapter
 from arc.statmech.arkane_test import (
-    ARKANE_FAILURE_STDERR, FakeArkaneRun, add_old_thermo, ic3h7_output_entry, make_ic3h7,
+    ARKANE_FAILURE_STDERR, OLD_RATE, FakeArkaneRun, add_old_thermo, ic3h7_output_entry, make_ic3h7, make_ic3h7_reaction,
 )
 
 
@@ -4931,22 +4931,27 @@ class TestStatmechFailureAcrossARestart(unittest.TestCase):
         content = read_yaml_file(path)
         return [ARCSpecies(species_dict=spc_dict) for spc_dict in content['species']], content['output']
 
-    def process_and_write(self, species: list, output_dict: dict, compute_thermo: bool) -> dict:
-        """Run ARC's processing with Arkane failing, write output.yml, and return its species entries by label."""
+    def process_and_write(self, species: list, output_dict: dict, compute_thermo: bool,
+                          reactions: list | None = None) -> dict:
+        """
+        Run ARC's processing with its one Arkane step failing, a kinetics step if there are reactions, write
+        output.yml, and return its species entries by label.
+        """
+        reactions = reactions or list()
         species_dict = {spc.label: spc for spc in species}
         fake = FakeArkaneRun([''], stderr=ARKANE_FAILURE_STDERR)
         with patch('arc.statmech.arkane.execute_command', side_effect=fake):
             process_arc_project(thermo_adapter='arkane', kinetics_adapter='arkane', project='restart',
-                                project_directory=self.tmp_dir, species_dict=species_dict, reactions=[],
+                                project_directory=self.tmp_dir, species_dict=species_dict, reactions=reactions,
                                 output_dict=output_dict, bac_type=None, sp_level=Level('gfn2'),
                                 freq_level=Level('gfn2'), freq_scale_factor=1.0, compute_thermo=compute_thermo,
-                                compute_rates=False, compare_to_rmg=False)
-        self.assertEqual(len(fake.arkane_dirs), 1 if compute_thermo else 0)
+                                compute_rates=bool(reactions), compare_to_rmg=False)
+        self.assertEqual(len(fake.arkane_dirs), 1 if compute_thermo or reactions else 0)
         with patch('arc.output._compute_point_groups', return_value={}), \
                 patch('arc.output._get_arkane_provenance', return_value=(None, None)), \
                 patch('arc.output.get_git_commit', return_value=('', '')):
             write_output_yml(project='restart', project_directory=self.tmp_dir, species_dict=species_dict,
-                             reactions=[], output_dict=output_dict, opt_level=Level('gfn2'),
+                             reactions=reactions, output_dict=output_dict, opt_level=Level('gfn2'),
                              freq_level=Level('gfn2'), sp_level=Level('gfn2'), freq_scale_factor=1.0, bac_type=None,
                              compute_thermo=compute_thermo, arkane_level_of_theory=Level('gfn2'),
                              irc_requested=False)
@@ -4985,6 +4990,24 @@ class TestStatmechFailureAcrossARestart(unittest.TestCase):
             self.assertIsNone(entries[label]['statmech_failure'])
         self.assertEqual(entries['A']['statmech']['e0_kj_mol'], 42.0)
         self.assertIsNone(entries['B']['statmech']['e0_kj_mol'])
+
+    def test_an_old_rate_is_not_published_after_a_failed_kinetics_step(self):
+        """The kinetics step of a reaction with an older rate fails: no rate in output.yml, and no kinetics library."""
+        rxn = make_ic3h7_reaction(0, kinetics=dict(OLD_RATE))
+        rxn.family = 'intra_H_migration'
+        species = rxn.r_species + rxn.p_species + [rxn.ts_species]
+        lib_path = os.path.join(self.tmp_dir, 'output', 'RMG libraries', 'kinetics')
+        os.makedirs(lib_path)
+        with open(os.path.join(lib_path, 'reactions.py'), 'w') as f:
+            f.write('# written by an earlier run\n')
+        self.process_and_write(species, {spc.label: ic3h7_output_entry() for spc in species},
+                               compute_thermo=False, reactions=[rxn])
+        doc = read_yaml_file(os.path.join(self.tmp_dir, 'output', 'output.yml'))
+        self.assertEqual(doc['transition_states'][0]['statmech_failure']['step'], 'kinetics')
+        with self.subTest(published='output.yml'):
+            self.assertIsNone(doc['reactions'][0]['kinetics'])
+        with self.subTest(published='kinetics library'):
+            self.assertFalse(os.path.exists(lib_path), os.path.isdir(lib_path) and os.listdir(lib_path))
 
 
 if __name__ == '__main__':
