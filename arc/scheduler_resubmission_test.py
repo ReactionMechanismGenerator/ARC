@@ -37,7 +37,7 @@ from arc.species.species import ARCSpecies, TSGuess
 
 REAL_SLEEP = time.sleep
 LOGS = os.path.join(ARC_TESTING_PATH, 'restart', '2_restart_rate', 'calcs', 'Species')
-SMILES = {'N2H4': 'NN', 'NH2': '[NH2]'}
+SMILES = {'N2H4': 'NN', 'NH2': '[NH2]', 'nC3H7': '[CH2]CC'}
 
 SCRIPTS = {'Slurm': '#!/bin/bash -l\n#SBATCH -J {name}\n#SBATCH -N 1\n#SBATCH -n {cpus}\n#SBATCH -t {t_max}\n'
                     '#SBATCH --mem-per-cpu={memory}\n\ng16 input.gjf\n',
@@ -61,6 +61,7 @@ class _Queue(object):
         plan (dict, optional): Per species label (or job-name prefix), the fate of each submission, in turn, as
                                ``(result, passes)``. The job ends after ``passes`` sleeps of the main loop. ``result``
                                is ``'good'``, ``'high'`` (higher energy and expanded geometry),
+                               ``'turned'`` (N2H4, half a degree more), ``'imaginary'`` (N2H4, one frequency),
                                ``'crash'`` (a log that stops midway), ``'none'`` (no log),
                                ``'failed'`` (a good log, and the queue then lists the job as failed), or
                                ``'refused'`` (the queue does not accept the job). A job past the end of the plan is
@@ -168,13 +169,16 @@ class _Queue(object):
         kind = 'freq' if job.name.startswith('freq') else 'opt'
         with open(os.path.join(LOGS, f'{job.label}_{kind}.out')) as f:
             lines = f.readlines()
-        if result == 'high':
+        if result == 'imaginary':
+            lines = [line.replace(' 459.7240', '-459.7240') for line in lines]
+        if result in ('high', 'turned'):
             text = ''.join(lines)
+            raised, factors = (0.1, (1.01, 1.01, 1.01)) if result == 'high' else (0.0, (1.0, 1.0, 1.02))
             text = re.sub(r'(SCF Done:.*?=\s*)(-?\d+\.\d+)',
-                          lambda m: m[1] + str(float(m[2]) + 0.1), text)
+                          lambda m: m[1] + str(float(m[2]) + raised), text)
             text = re.sub(r'^( *\d+ +\d+ +\d+)( +-?\d+\.\d+){3} *$',
-                          lambda m: m[1] + ''.join(f'{float(v) * 1.01:16.6f}'
-                                                   for v in m[0].split()[-3:]), text, flags=re.MULTILINE)
+                          lambda m: m[1] + ''.join(f'{float(v) * factor:16.6f}' for v, factor in
+                                                   zip(m[0].split()[-3:], factors)), text, flags=re.MULTILINE)
             lines = text.splitlines(keepends=True)
         with open(os.path.join(job.folder, 'input.log'), 'w') as f:
             f.writelines(lines[:600] if result == 'crash' else lines)
@@ -921,7 +925,7 @@ class TestKilledDuringASubmission(_ProbeTestCase):
     that submission. The restart must do all the work that a run with no kill does.
     """
 
-    def start(self, server, species, kill_at=None, **kwargs):
+    def start(self, server, species, kill_at=None, plan=None, on_pass=None, **kwargs):
         """
         Run ARC on one species, from a restart.yml that holds only the species.
 
@@ -929,20 +933,29 @@ class TestKilledDuringASubmission(_ProbeTestCase):
             server (str): The server.
             species (ARCSpecies): The species.
             kill_at (int, optional): The number of the accepted job at which ARC is killed. ``None`` runs to the end.
+            plan (dict, optional): The fates of the submissions (see ``_Queue``).
+            on_pass (Callable, optional): What to do at each sleep of the main loop.
         """
-        self.new_run()
+        self.new_run(plan=plan)
+        self.on_pass = on_pass
         save_yaml_file(os.path.join(self.project_directory, 'restart.yml'), {'species': [species.as_dict()]})
         if kill_at is not None:
             self.kill_after(accepted=kill_at, when='at once')
         self.run_arc(server, restart=True, expect=_Killed if kill_at is not None else None, **kwargs)
 
-    def scan(self, server, killed_at_point=None):
+    def scan(self, server, killed_at_point=None, label='N2H4', scan_types=('brute_force_sp',), pivots='all',
+             before_restart=lambda: None, also=('rotors',), **kwargs):
         """
         Optimize a species, then scan its one rotor by brute force. Every job ends well.
 
         Args:
             server (str): The server.
             killed_at_point (int, optional): The scan point at whose submission ARC is killed. ARC then starts again.
+            label (str, optional): The species.
+            scan_types (tuple, optional): The types of the directed scans of the rotor.
+            pivots (str | list, optional): The rotors to scan: ``'all'`` one by one, or ``['all']`` together.
+            before_restart (Callable, optional): What to do between the kill and the restart.
+            also (tuple, optional): The job types enabled beside the optimization.
 
         Returns:
             list: The number of points that the scan holds, at each call of ``process_directed_scans()``.
@@ -954,19 +967,20 @@ class TestKilledDuringASubmission(_ProbeTestCase):
                 species = frame.f_locals['self'].species_dict[frame.f_locals['label']]
                 points.append(len(species.rotors_dict[0]['directed_scan']))
 
-        species = ARCSpecies(label='N2H4', smiles=SMILES['N2H4'], directed_rotors={'brute_force_sp': ['all']},
-                             xyz=parse_geometry(os.path.join(LOGS, 'N2H4_opt.out')))
+        species = ARCSpecies(label=label, smiles=SMILES[label], directed_rotors={key: [pivots] for key in scan_types},
+                             xyz=parse_geometry(os.path.join(LOGS, f'{label}_opt.out')))
         previous_profile = sys.getprofile()
         sys.setprofile(observe_processing)
         try:
-            self.start(server, species, kill_at=killed_at_point and 1 + killed_at_point, also=('rotors',))
+            self.start(server, species, kill_at=killed_at_point and 1 + killed_at_point, also=also, **kwargs)
             if killed_at_point is not None:
                 self.assertEqual(points, [])
                 self.assertEqual(self.queue.accepted[-1].name.rsplit('_', 1)[0], 'directed_scan')
-                self.restart_arc(server, also=('rotors',))
+                before_restart()
+                self.restart_arc(server, also=also)
         finally:
             sys.setprofile(previous_profile)
-        self.assert_converged()
+        self.assert_converged(label)
         self.assertEqual((self.scheduler.running_jobs, self.queue.jobs), ({}, {}))
         return points
 
@@ -984,21 +998,120 @@ class TestKilledDuringASubmission(_ProbeTestCase):
                 self.assertEqual(self.scan_submissions(), 360 / settings['rotor_scan_resolution'] + 1)
                 self.assertGreater(points[0], 2)
 
-    def assert_scan_is_whole(self, killed_at_point):
+    def assert_scan_is_whole(self, killed_at_point, submissions=45, **kwargs):
         """A scan that a kill interrupts holds as many points as one with no kill, on the local machine and by SSH."""
         for server in ('local', 'server2'):
             with self.subTest(server=server):
-                whole = self.scan(server)
-                points = self.scan(server, killed_at_point=killed_at_point)
+                whole = self.scan(server, **kwargs)
+                points = self.scan(server, killed_at_point=killed_at_point, **kwargs)
                 self.assertEqual(points, whole, f'points processed, after {self.scan_submissions()} submissions')
+                self.assertEqual(self.scan_submissions(), submissions)
 
     def test_a_directed_scan_killed_at_its_first_point_has_all_its_points(self):
-        """The restart finds one unfinished point, submits no other, and processes the scan with that point alone."""
         self.assert_scan_is_whole(killed_at_point=1)
 
     def test_a_directed_scan_killed_at_its_second_point_has_all_its_points(self):
-        """The restart finds two unfinished points, submits no other, and processes the scan with these two."""
         self.assert_scan_is_whole(killed_at_point=2)
+
+    def test_a_diagonal_scan_has_all_its_points(self):
+        points = self.scan('local', scan_types=('brute_force_sp_diagonal',))
+        self.assertEqual((points, self.scan_submissions()), ([45], 46))
+
+    def test_two_scans_of_one_torsion_share_their_points(self):
+        points = self.scan('local', scan_types=('brute_force_sp', 'brute_force_opt'))
+        self.assertEqual((points, self.scan_submissions()), ([45], 46))
+
+    def test_a_diagonal_scan_killed_at_its_second_point_has_all_its_points(self):
+        self.assert_scan_is_whole(killed_at_point=2, scan_types=('brute_force_sp_diagonal',))
+
+    @contextlib.contextmanager
+    def two_torsions(self):
+        """Scan two torsions, four angles for each, the first one twice. ``self.plot`` stands in for the 2D plot."""
+        shutil.copyfile(os.path.join(ARC_TESTING_PATH, 'opt', 'nC3H7.out'), os.path.join(self.root, 'nC3H7_opt.out'))
+        with patch.dict(globals(), LOGS=self.root), patch('arc.scheduler.rotor_scan_resolution', 120), \
+                patch('arc.scheduler.plotter.plot_2d_rotor_scan') as self.plot:
+            yield {'label': 'nC3H7', 'pivots': ['all']}
+
+    def test_a_scan_of_two_torsions_killed_at_its_third_point_has_all_its_combinations(self):
+        with self.two_torsions() as torsions:
+            self.assert_scan_is_whole(killed_at_point=3, submissions=11, **torsions)
+            whole = self.scan('local', **torsions)
+        self.assertEqual((whole, self.scan_submissions(), self.plot.called), ([9], 16, True))
+
+    def test_a_diagonal_scan_of_two_torsions_is_not_plotted_as_a_grid(self):
+        with self.two_torsions() as torsions:
+            points = self.scan('local', scan_types=('brute_force_sp_diagonal',), **torsions)
+        self.assertEqual((points, self.scan_submissions(), self.plot.called), ([3], 4, False))
+
+    def test_a_restart_knows_an_angle_in_any_notation(self):
+        """One saved angle is a full turn away from the angle of the scan, and the other differs by the rounding."""
+        def rewrite_angles():
+            path = os.path.join(self.project_directory, 'restart.yml')
+            restart = read_yaml_file(path)
+            for job, shift in zip(restart['running_jobs']['N2H4'], (360, 0.01), strict=True):
+                job['dihedrals'] = [angle + shift for angle in job['dihedrals']]
+            save_yaml_file(path, restart)
+
+        self.assertEqual(self.scan('local', killed_at_point=2, before_restart=rewrite_angles), [45])
+        self.assertEqual(self.scan_submissions(), 45)
+
+    def scan_with_three_results(self, act=lambda: None, opt=('good', 'good'), **kwargs):
+        """
+        Scan N2H4, and do something once, when the first three points have a result and the other 43 are in the queue.
+        A frequency job, if enabled, ends then too, with an imaginary frequency.
+
+        Args:
+            act (Callable, optional): What to do.
+            opt (tuple, optional): The results of the optimizations (see ``_Queue``).
+
+        Returns:
+            list: The number of points that the scan holds, at each call of ``process_directed_scans()``.
+        """
+        def on_pass():
+            rotors = self.scheduler.species_dict['N2H4'].rotors_dict
+            if rotors and len(rotors[0]['directed_scan']) == 3:
+                self.on_pass = None
+                act()
+
+        plan = {'opt': [(result, 1) for result in opt], 'freq': [('imaginary', 2)],
+                'directed_scan': [('good', 1)] * 3 + [('good', 9)] * 43}
+        return self.scan('local', plan=plan, on_pass=on_pass, **kwargs)
+
+    def test_a_restart_submits_no_point_that_has_a_result(self):
+        def kill():
+            self.scheduler.save_restart_dict(force=True)
+            raise _Killed
+
+        self.assertEqual((self.scan_with_three_results(kill, killed_at_point=47), self.scan_submissions()), ([45], 46))
+
+    def change_conformer(self):
+        """Take the geometry of the sixth point as the new conformer, as the troubleshooting of a scan does."""
+        job = list(self.scheduler.job_dict['N2H4']['directed_scan'].values())[5]
+        self.assertTrue(self.scheduler.troubleshoot_scan_job(job, methods={'change conformer': job.xyz})[0])
+
+    def test_a_restart_after_a_change_of_conformer_takes_no_result_of_the_old_one(self):
+        """The change deletes the 43 jobs. ARC is killed at the first point of the new scan, with the same angles."""
+        def check():
+            species = read_yaml_file(os.path.join(self.project_directory, 'restart.yml'))['species'][0]
+            self.assertEqual([rotor['directed_scan'] for rotor in species['rotors_dict'].values()], [{}])
+
+        points = self.scan_with_three_results(self.change_conformer, killed_at_point=48, before_restart=check)
+        self.assertEqual((points, self.scan_submissions()), ([45], 46 + 45))
+
+    def assert_only_new_points(self, points):
+        """A half-done scan of 46 jobs was given up, and the processed one holds the angles of the next 46 jobs only."""
+        jobs = list(self.scheduler.job_dict['N2H4']['directed_scan'].values())
+        old, new = ({(f'{job.dihedrals[0]:.2f}',) for job in part} for part in (jobs[:46], jobs[46:]))
+        self.assertEqual((len(jobs), len(self.queue.cancelled), old & new, points), (92, 43, set(), [45]))
+        self.assertEqual(set(self.scheduler.species_dict['N2H4'].rotors_dict[0]['directed_scan']), new)
+
+    def test_a_scan_after_a_change_of_conformer_holds_only_its_own_points(self):
+        self.assert_only_new_points(self.scan_with_three_results(self.change_conformer, opt=('good', 'turned')))
+
+    def test_a_scan_after_an_imaginary_frequency_holds_only_its_own_points(self):
+        """ARC gives up the scan, optimizes two perturbed conformers and then the better one, and scans that one."""
+        self.assert_only_new_points(self.scan_with_three_results(opt=('good', 'turned'), also=('rotors', 'freq')))
+        self.assertTrue(self.logged('Species N2H4 has 1 imaginary frequencies'))
 
     def ts_guess_record(self, kill_at=None):
         """

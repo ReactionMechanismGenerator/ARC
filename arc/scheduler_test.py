@@ -11927,33 +11927,35 @@ class TestTrackedWorkInTheMainLoop(unittest.TestCase):
         """
         A directed or ordinary scan put off or held back by a queue guard counts as already running.
         A directed rotor's torsion, scan and pivots are nested even in 1D, as ``initialize_directed_rotors()``
-        stores them.
+        stores them. Of a brute-force scan only the held point counts as running, and the other 45 are submitted.
         """
         torsion = [2, 0, 1, 5]
         self.sched.job_types['rotors'] = True
         self.sched.species_dict[self.label].final_xyz = str_to_xyz(TestScheduler._METHYLAMINE_XYZ)
-        for directed_scan_type, job_type in (('brute_force_sp', 'directed_scan'), ('ess', 'scan')):
+        for directed_scan_type, job_type, jobs in (('brute_force_sp', 'directed_scan', 46), ('ess', 'scan', 1)):
             for held_in in ('deferred_jobs', 'stranded_jobs', None):
                 with self.subTest(job_type=job_type, held_in=held_in):
                     nest = (lambda value: [value]) if job_type == 'directed_scan' else (lambda value: value)
                     self.sched.species_dict[self.label].rotors_dict = {
                         0: {'torsion': nest(torsion), 'scan': nest([t + 1 for t in torsion]), 'pivots': nest([1, 2]),
                             'scan_path': '', 'success': None, 'invalidation_reason': '',
-                            'directed_scan_type': directed_scan_type}}
+                            'directed_scan_type': directed_scan_type, 'directed_scan': {}, 'number_of_running_jobs': 0}}
                     job = self._scan_job(job_type, torsion)
+                    job.dihedrals = [77.04] if job_type == 'directed_scan' else None
                     self.sched.job_dict[self.label] = {job_type: {job.job_name: job}}
                     self.sched.running_jobs[self.label] = list()
                     self.sched.deferred_jobs, self.sched.stranded_jobs = dict(), dict()
                     if held_in is not None:
                         getattr(self.sched, held_in)[self.label] = [job.job_name]
-                    with patch.object(self.sched, 'spawn_directed_scan_jobs') as spawn_directed_scan_jobs, \
+                    with patch.object(self.sched, 'spawn_directed_scan_jobs',
+                                      wraps=self.sched.spawn_directed_scan_jobs) as spawn_directed_scan_jobs, \
                             patch.object(self.sched, 'run_job') as run_job, \
                             patch.object(self.sched, 'rotor_scan_owed_to_a_pipe_run', return_value=False), \
                             patch.object(self.sched.pipe_planner, 'try_pipe_rotor_scans_1d', return_value=set()):
                         self.sched.run_scan_jobs(self.label)
-                    spawned = spawn_directed_scan_jobs if job_type == 'directed_scan' else run_job
-                    self.assertEqual(spawned.call_count, 0 if held_in else 1)
-                    self.assertEqual(spawn_directed_scan_jobs.call_count + run_job.call_count, 0 if held_in else 1)
+                    points = [call.kwargs.get('dihedrals') for call in run_job.call_args_list]
+                    self.assertEqual((len(points), job.dihedrals in points, spawn_directed_scan_jobs.called),
+                                     (jobs - bool(held_in), not held_in, job_type == 'directed_scan'))
 
     def test_a_held_scan_of_a_torsion_keeps_the_rotor_out_of_a_pipe_batch(self):
         """A held scan excludes methylamine's single rotor even with different endpoints or reversed pivots."""

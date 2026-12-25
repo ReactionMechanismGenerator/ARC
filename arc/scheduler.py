@@ -38,6 +38,7 @@ from arc.common import (ARC_PATH,
                         read_yaml_file,
                         safe_copy_file,
                         save_yaml_file,
+                        signed_angular_diff,
                         sort_two_lists_by_the_first,
                         torsions_to_scans,
                         )
@@ -2645,15 +2646,15 @@ class Scheduler(object):
                 chosen_tsg.energy = 0.0
                 self.species_dict[label].initial_xyz = chosen_tsg.initial_xyz
                 self.species_dict[label].mol_from_xyz(get_cheap=False)
-                if not self.composite_method:
-                    self.run_opt_job(label, fine=self.fine_only)
-                else:
-                    self.run_composite_job(label)
                 self.species_dict[label].chosen_ts_method = chosen_tsg.method
                 self.species_dict[label].successful_methods = [chosen_tsg.method]
                 paths_key, log_path = _ts_guess_path_provenance(chosen_tsg)
                 if paths_key and log_path:
                     self.output[label]['paths'][paths_key] = log_path
+                if not self.composite_method:
+                    self.run_opt_job(label, fine=self.fine_only)
+                else:
+                    self.run_composite_job(label)
 
     def run_opt_job(self, label: str, fine: bool = False):
         """
@@ -2890,7 +2891,8 @@ class Scheduler(object):
                     # Check that this job isn't already running on the server (from a restarted project).
                     for directed_scan_job in self.job_dict[label]['directed_scan'].values():
                         if directed_scan_job.torsions == nested_torsions(torsions) \
-                                and directed_scan_job.job_name in self.unfinished_job_names(label):
+                                and directed_scan_job.job_name in self.unfinished_job_names(label) \
+                                and not ('brute' in directed_scan_type and directed_scan_job.rotor_index == i):
                             break
                     else:
                         if 'cont' in directed_scan_type:
@@ -4050,6 +4052,9 @@ class Scheduler(object):
         'brute_force_sp_diagonal', 'brute_force_opt_diagonal', or 'cont_opt_diagonal'.
         Here we treat ``cont`` and ``brute_force`` separately, and also consider the ``diagonal`` keyword.
         The differentiation between ``sp`` and ``opt`` is done in the Job module.
+        While a ``brute_force`` scan of this rotor is unfinished, e.g., if ARC was stopped during its submission, only
+        its missing points are submitted (see ``get_known_scan_points()``). Otherwise the whole scan is submitted, and
+        results of an earlier scan of the rotor are dropped, since they can belong to another geometry.
 
         Args:
             label (str): The species label.
@@ -4097,50 +4102,28 @@ class Scheduler(object):
                                                                                     index=0))
                 dihedrals[tuple(torsion)] = [get_angle_in_180_range(original_dihedral + i * increment) for i in
                                              range(int(360 / increment) + 1)]
+            known_points = self.get_known_scan_points(label=label, rotor_index=rotor_index)
+            if not known_points:
+                self.species_dict[label].rotors_dict[rotor_index]['directed_scan'] = dict()
             modified_xyz = xyz
             if 'diagonal' not in directed_scan_type:
                 # increment dihedrals one by one (resulting in an ND scan)
-                all_dihedral_combinations = list(itertools.product(*[dihedrals[tuple(torsion)] for torsion in torsions]))
-                for dihedral_tuple in all_dihedral_combinations:
-                    for torsion, dihedral in zip(torsions, dihedral_tuple):
-                        self.species_dict[label].set_dihedral(scan=torsion,
-                                                              index=0,
-                                                              deg_abs=dihedral,
-                                                              count=False,
-                                                              xyz=modified_xyz)
-                        modified_xyz = self.species_dict[label].initial_xyz
-                    self.species_dict[label].rotors_dict[rotor_index]['number_of_running_jobs'] += 1
-                    self.run_job(label=label,
-                                 xyz=modified_xyz,
-                                 level_of_theory=self.scan_level,
-                                 job_type='directed_scan',
-                                 directed_scan_type=directed_scan_type,
-                                 torsions=torsions,
-                                 dihedrals=list(dihedral_tuple),
-                                 rotor_index=rotor_index,
-                                 )
+                points = list(itertools.product(*[dihedrals[tuple(torsion)] for torsion in torsions]))
             else:
                 # increment all dihedrals at once (resulting in a unique 1D scan along several changing dimensions)
-                for i in range(len(dihedrals[tuple(torsions[0])])):
-                    for torsion in torsions:
-                        dihedral = dihedrals[tuple(torsion)][i]
-                        self.species_dict[label].set_dihedral(scan=torsion,
-                                                              index=0,
-                                                              deg_abs=dihedral,
-                                                              count=False,
-                                                              xyz=modified_xyz)
-                        modified_xyz = self.species_dict[label].initial_xyz
-                    dihedrals = [dihedrals[tuple(torsion)][i] for torsion in torsions]
-                    self.species_dict[label].rotors_dict[rotor_index]['number_of_running_jobs'] += 1
-                    self.run_job(label=label,
-                                 xyz=modified_xyz,
-                                 level_of_theory=self.scan_level,
-                                 job_type='directed_scan',
-                                 directed_scan_type=directed_scan_type,
-                                 torsions=torsions,
-                                 dihedrals=dihedrals,
-                                 rotor_index=rotor_index,
-                                 )
+                points = list(zip(*[dihedrals[tuple(torsion)] for torsion in torsions]))
+            for point in points:
+                if any(all(abs(signed_angular_diff(*angles)) <= 0.02 for angles in zip(point, known_point))
+                       for known_point in known_points):
+                    continue
+                for torsion, dihedral in zip(torsions, point):
+                    self.species_dict[label].set_dihedral(scan=torsion, index=0, deg_abs=dihedral, count=False,
+                                                          xyz=modified_xyz)
+                    modified_xyz = self.species_dict[label].initial_xyz
+                self.species_dict[label].rotors_dict[rotor_index]['number_of_running_jobs'] += 1
+                self.run_job(label=label, xyz=modified_xyz, level_of_theory=self.scan_level, job_type='directed_scan',
+                             directed_scan_type=directed_scan_type, torsions=torsions, dihedrals=list(point),
+                             rotor_index=rotor_index)
 
         elif 'cont' in directed_scan_type:
             # spawn jobs one by one
@@ -4275,10 +4258,10 @@ class Scheduler(object):
                         label=label,
                         original_dihedral=self.species_dict[label].rotors_dict[rotor_dict_index]['original_dihedrals'],
                     )
-                elif len(results['scans']) == 2:
+                elif len(results['scans']) == 2 and 'diagonal' not in rotor_dict['directed_scan_type']:
                     plotter.plot_2d_rotor_scan(results=results, path=rotor_path)
                 else:
-                    logger.debug('Not plotting ND rotors with N > 2')
+                    logger.debug('Not plotting ND rotors with N > 2, nor a diagonal scan of several torsions')
 
     def process_conformers(self, label):
         """
@@ -6686,6 +6669,26 @@ class Scheduler(object):
         return sum(job.job_name in unfinished and job.rotor_index == rotor_index
                    and 'brute_force' in job.directed_scan_type
                    for job in self.job_dict[label]['directed_scan'].values())
+
+    def get_known_scan_points(self, label: str, rotor_index: int) -> list[list[float]]:
+        """
+        Get the points of an unfinished brute-force directed scan that must not be submitted again.
+        A point that failed for good has no result, so each restart submits it once more while the scan is unfinished.
+
+        Args:
+            label (str): The species label.
+            rotor_index (int): The rotor's index in ``species.rotors_dict``.
+
+        Returns:
+            list[list[float]]: The angles of each point with a result or an unfinished job. Empty if no job is left.
+        """
+        if not self.count_unfinished_scan_points(label=label, rotor_index=rotor_index):
+            return list()
+        unfinished = self.unfinished_job_names(label)
+        return [[float(angle) for angle in key]
+                for key in self.species_dict[label].rotors_dict[rotor_index]['directed_scan']] \
+            + [job.dihedrals for job in self.job_dict[label]['directed_scan'].values()
+               if job.job_name in unfinished and job.rotor_index == rotor_index]
 
     def keeps_local_check_files(self) -> bool:
         """
