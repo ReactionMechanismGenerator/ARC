@@ -6,6 +6,8 @@ This module contains unit tests of the arc.job.lost_submission module
 
 The scheduler programs and their output are synthetic: small shell scripts that ARC's local submission runs through
 the real ``execute_command()``.
+
+``TestOpenPBSAnswers`` differs: it reads recorded answers of a real server.
 """
 
 import logging
@@ -17,8 +19,12 @@ import unittest
 from unittest.mock import patch
 
 import arc.job.local as local
+from arc.common import ARC_TESTING_PATH
+from arc.exceptions import QueueQueryError
 from arc.imports import settings
 from arc.job.lost_submission import DIALECTS, SUBMISSION_UNKNOWN, details_command, is_shown_name
+from arc.job.lost_submission import FOLDER_MARKER, SubmissionLookup
+from arc.job.queue_status import run_queue_query
 
 
 REAL_SLEEP = time.sleep
@@ -548,6 +554,145 @@ class TestDetailsCommand(unittest.TestCase):
                                ('pipe_conf_sp', False), ('pipe_conf_opt_1', False)):
             self.assertEqual(is_shown_name(shown, 'pipe_conf_opt'), matches, shown)
         self.assertFalse(is_shown_name('a1', 'a12'))
+
+
+class TestOpenPBSAnswers(unittest.TestCase):
+    """
+    The lookup of a lost submission understands what an OpenPBS server prints.
+
+    The texts in ``arc/testing/server/pbs_queue`` are real answers of an OpenPBS server, with stand-ins for all names,
+    numbers and paths. What this class adds to them is marked ``made up``.
+    """
+
+    folder = '/home/user/runs/job-folder-1'
+    missing_folder = '/home/user/runs/job-folder-1/no-such-folder'
+    list_command = '/opt/pbs/bin/qstat -u $USER'
+    details_command = '/opt/pbs/bin/qstat -f '
+    # made up: a job of the same name, whose number is the start of 5000101.
+    near_row = '500010.pbs-ser* user     example* arcprobe   15000*   1   1  1024m 00:10 R 00:00\n'
+
+    def setUp(self):
+        self.commands = list()
+        self.listing = self.text('qstat_u_one_job'), [], 0
+        self.details = {'5000101': self.text('qstat_f_running'), '5000102': self.text('qstat_f_second_job')}
+        patcher = patch('time.sleep')
+        self.sleep = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def text(name: str) -> list[str]:
+        """Read the lines of a recorded answer."""
+        with open(os.path.join(ARC_TESTING_PATH, 'server', 'pbs_queue', f'{name}.txt')) as f:
+            return f.readlines()
+
+    def answer(self, command: str, job_name: str) -> tuple[list[str], list[str], int]:
+        """Answer a command of the lookup as the server did."""
+        self.commands.append(command)
+        if command == self.list_command:
+            return self.listing
+        if command.startswith(self.details_command):
+            job_id = command.removeprefix(self.details_command)
+            if job_id in self.details:
+                return self.details[job_id], [], 0
+            return [], self.text('qstat_f_unknown_job'), 153
+        if command == f'LC_ALL=C ls -d -- {self.missing_folder}':
+            return [], self.text('ls_no_folder'), 2
+        if command.startswith(f'cd -- {self.missing_folder} '):
+            return [], ['cd: No such file or directory\n'], 1  # made up
+        if command.startswith(f'cd -- {self.folder} '):
+            lines = [FOLDER_MARKER, self.folder, self.folder, '#!/bin/bash', f'#PBS -N {job_name}']  # made up
+            return [f'{line}\n' for line in lines], [], 0
+        raise AssertionError(f'Unexpected command: {command}')
+
+    def look(self, job_name: str, restart: bool, path: str | None = None) -> tuple[str, str | None] | None:
+        """Look for a job, either right after its submission or after a restart of ARC, which knows the job's name."""
+        self.commands.clear()
+        self.sleep.reset_mock()
+        return SubmissionLookup(run=lambda command: self.answer(command, job_name),
+                                server='server1',
+                                cluster_soft='PBS',
+                                status_command=self.list_command,
+                                path=path or self.folder,
+                                submit_filename='submit.sh',
+                                expected_name=job_name if restart else '').recover()
+
+    def asked_ids(self) -> list[str]:
+        """Get the job IDs whose details were asked for, in order."""
+        return [command.removeprefix(self.details_command) for command in self.commands
+                if command.startswith(self.details_command)]
+
+    def add_near_job(self):
+        """Give the made up job 500010 its details: those of 5000101, but with another folder."""
+        self.details['500010'] = [line.replace('5000101', '500010').replace('job-folder-1', 'job-folder-2')
+                                  for line in self.details['5000101']]  # made up
+
+    def test_a_running_job_is_found(self):
+        for restart in (False, True):
+            with self.subTest(restart=restart):
+                self.assertEqual(self.look('arcprobe', restart), ('running', '5000101'))
+                self.assertEqual(self.asked_ids(), ['5000101'])
+                self.sleep.assert_not_called()
+
+    def test_a_waiting_job_is_found(self):
+        self.listing = self.text('qstat_u_two_jobs'), [], 0
+        self.assertIn(' Q ', self.listing[0][-1])
+        for restart, asked_ids in ((False, ['5000102']), (True, ['5000101', '5000102'])):
+            with self.subTest(restart=restart):
+                self.assertEqual(self.look('arcinner', restart), ('running', '5000102'))
+                self.assertEqual(self.asked_ids(), asked_ids)
+                self.sleep.assert_not_called()
+
+    def test_a_job_of_another_name_is_not_found(self):
+        for restart, asked_ids in ((False, []), (True, ['5000101'] * 2)):
+            with self.subTest(restart=restart):
+                self.assertIsNone(self.look('arcother', restart))
+                self.assertEqual(self.commands.count(self.list_command), 2)
+                self.assertEqual(self.asked_ids(), asked_ids)
+
+    def test_a_folder_that_was_never_made_means_no_job(self):
+        for restart in (False, True):
+            with self.subTest(restart=restart):
+                self.assertIsNone(self.look('arcprobe', restart, path=self.missing_folder))
+                self.assertTrue(self.commands[-1].startswith('LC_ALL=C ls '))
+                self.assertNotIn(self.list_command, self.commands)
+
+    def test_a_list_without_a_server_is_not_an_empty_queue(self):
+        self.listing = [], self.text('qstat_u_no_server'), 255
+        for restart in (False, True):
+            with self.subTest(restart=restart):
+                self.assertEqual(self.look('arcprobe', restart), (SUBMISSION_UNKNOWN, None))
+                self.assertEqual(self.commands.count(self.list_command), 3)
+
+    def check_failed_query(self, name: str, exit_status: int):
+        """Check that a recorded failure is raised with its own text, and not read as an answer."""
+        lines = self.text(name)
+        with self.assertRaises(QueueQueryError) as cm:
+            run_queue_query(lambda: ([], lines, exit_status), server='server1')
+        self.assertEqual(cm.exception.exit_status, exit_status)
+        self.assertEqual(cm.exception.output, ' '.join(line.strip() for line in lines))
+
+    def test_an_unknown_job_is_a_failed_query(self):
+        self.check_failed_query('qstat_f_unknown_job', 153)
+
+    def test_no_server_is_a_failed_query(self):
+        self.check_failed_query('qstat_u_no_server', 255)
+
+    def test_a_job_is_told_from_one_whose_number_starts_the_same(self):
+        rows = self.text('qstat_u_one_job')
+        self.listing = rows[:-1] + [self.near_row] + rows[-1:], [], 0
+        self.add_near_job()
+        for restart in (False, True):
+            with self.subTest(restart=restart):
+                self.assertEqual(self.look('arcprobe', restart), ('running', '5000101'))
+                self.assertEqual(self.asked_ids(), ['500010', '5000101'])
+
+    def test_a_number_that_starts_the_same_is_not_our_job(self):
+        self.listing = self.text('qstat_u_one_job')[:-1] + [self.near_row], [], 0
+        self.add_near_job()
+        for restart in (False, True):
+            with self.subTest(restart=restart):
+                self.assertIsNone(self.look('arcprobe', restart))
+                self.assertEqual(self.asked_ids(), ['500010'] * 2)
 
 
 if __name__ == '__main__':
