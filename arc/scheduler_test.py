@@ -13197,13 +13197,14 @@ class TestOneEntryPerJob(_FakeClusterTestCase):
     def check_a_rerun_that_was_held_back(self, server, kind):
         """
         Run a job again while the queue cannot be read, stop ARC, and restart it from its file as ``ARC.py`` does.
+        The queue answers until ARC waits for the missing output file, 10 seconds at a time.
 
         Args:
             server (str): The server name.
             kind (str): The kind of job, see ``run_kind()``.
         """
         def sleep(seconds):
-            if seconds == 10:  # ARC waits for the missing output file: the queue answered so far.
+            if seconds == 10:
                 self.cluster.failing_listings = 100
             if seconds == 30:
                 raise _StopLoop
