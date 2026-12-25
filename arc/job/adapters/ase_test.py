@@ -496,7 +496,7 @@ class TestASEAdapter(unittest.TestCase):
 
         1,1-dimethylhydrazine at its UMA geometry: three heavy atoms hang off the central N, and
         their mutual 1-3 distances are 2.33-2.38 A against covalent-radii sums of 1.47-1.52. ASE's
-        default 0.3 A per-atom `skin` adds 0.6 A to the pair cutoff on top of `mult`, which was
+        default 0.3 A per-atom `skin` adds 0.6 A to the pair cutoff on top of `mult`, which is
         just enough to call every one of those pairs a bond -- fusing C-N-C into a triangle and
         rejecting EVERY rotor in the molecule as "part of a ring". Ethane above cannot catch this;
         it has no branched centre and so no 1-3 heavy-atom pair at all.
@@ -522,17 +522,16 @@ class TestASEAdapter(unittest.TestCase):
     def test_rotor_top_keeps_an_atom_whose_only_bond_is_stretched(self):
         """A stretched NON-pivot bond must not silently drop its atom from the top.
 
-        `skin=0.0` makes the pair test literally `d < mult * sum_r`, which is the point of this
-        change -- but it also means a bond stretched past that cutoff is simply absent, and an atom
-        whose only bond is the stretched one leaves the graph altogether. Measured beforehand on
-        this geometry: `rotor_top(0, 1)` returned `[1, 6, 7]`, so for the torsion `[2, 0, 1, 5]`
-        the rotation left atom 5 standing still while the rest of its own methyl turned. The C-H
+        With `skin=0.0` a graph from the geometry has a bond only where `d < mult * sum_r`. A bond
+        stretched past that cutoff is absent, and an atom whose only bond is the stretched one leaves
+        the graph altogether. Here, with the bond of atom 5 at 1.40 A, the top is then `[1, 6, 7]`: for
+        the torsion `[2, 0, 1, 5]` atom 5 stands still while the rest of its own methyl turns. The C-H
         cutoff here is 1.2 * 1.07 = 1.284 A, so the loss starts at 1.29 A -- well inside the range
-        a TS or a distorted scan point reaches, which is the case `pivot_mult` exists for.
+        a TS or a distorted scan point reaches. `pivot_mult` allows for this only in the pivot bond.
 
-        The fix is the real bond graph, not a geometric guess: given `bonds`, the stretch is
-        irrelevant because the bond is simply known. Without `bonds` the atom is still left out, since
-        distance alone cannot tell a stretched bond from a separate fragment, but a warning names it.
+        So `bonds` is needed: distance alone cannot tell a stretched bond from a separate fragment,
+        and with the real graph the stretch is irrelevant because the bond is simply known. Without
+        `bonds` the atom is left out, but a warning names it.
         """
         atoms = Atoms(symbols=ETHANE_XYZ['symbols'], positions=ETHANE_XYZ['coords'])
         axis = atoms.positions[5] - atoms.positions[1]
@@ -546,22 +545,20 @@ class TestASEAdapter(unittest.TestCase):
         """Two molecules that merely sit close must not be fused into one rotating top.
 
         ARC scans rotors on multi-fragment geometries (a van der Waals complex, a bimolecular TS),
-        where the second fragment is legitimately connected to neither pivot. An earlier revision of
-        this function repaired connectivity by joining the nearest cross-fragment pair under
-        `pivot_mult` until one component remained, which silently rotated the other molecule along
-        with the top -- and raised when it could not reach it.
+        where the second fragment is legitimately connected to neither pivot. A repair by distance,
+        which joins the nearest cross-fragment pair under `pivot_mult` until one component remains,
+        would silently rotate the other molecule along with the top, or raise if it cannot reach it.
 
-        Two details are what make this bite, and the negative control caught both when they were
-        wrong:
+        Two details make the test fail on such a repair:
 
         - The 3.6 A offset sits INSIDE the window where that repair fires. The closest
-          cross-fragment pair is H-H at 1.37 x the covalent-radii sum: above `mult` (1.2, so the
+          cross-fragment pair is C-C at 1.37 x the covalent-radii sum: above `mult` (1.2, so the
           two are separate components to begin with) and below `pivot_mult` (1.8, so a
-          distance-based repair would bridge them). At the 5.0 A first written here the ratio is
-          2.3, past the allowance, so nothing bridged and the test passed either way.
+          distance-based repair would bridge them). At 5.0 A the ratio is 2.3, past the allowance,
+          so nothing would be bridged.
         - The offset is NEGATIVE, putting the second fragment on the `pivot_2` side. Shifted the
           other way it approaches `pivot_1` instead, so a bridged fragment joins the FIXED side and
-          never shows up in the returned top -- passing even with the repair restored.
+          never shows up in the returned top.
         """
         coords = list(ETHANE_XYZ['coords'])
         shifted = [(x, y, z - 3.6) for x, y, z in ETHANE_XYZ['coords']]

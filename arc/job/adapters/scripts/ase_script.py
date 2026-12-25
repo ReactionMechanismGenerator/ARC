@@ -208,7 +208,7 @@ def rotor_top(atoms: Atoms, pivot_1: int, pivot_2: int, bonds: list | None = Non
       only bond was that one drops out of the top. This function does **not** invent a bond to
       repair that: guessing from distance alone cannot distinguish a stretched bond from a separate
       fragment (a van der Waals complex, a counterion), and bridging the two corrupts the top
-      silently. Atoms left connected to neither pivot are reported on stderr instead.
+      silently. Atoms left connected to neither pivot are named in a warning on stdout instead.
 
     Only the pivot pair is given the looser ``pivot_mult`` allowance; the rest of the graph stays at
     ``mult``. Loosening the whole graph instead would let the substituents on the two pivots reach
@@ -230,7 +230,8 @@ def rotor_top(atoms: Atoms, pivot_1: int, pivot_2: int, bonds: list | None = Non
         pivot_1 (int): The 0-indexed atom on the fixed side of the rotation axis.
         pivot_2 (int): The 0-indexed atom on the rotating side of the rotation axis.
         bonds (list, optional): The real bond graph as pairs of 0-indexed atom indices. When given,
-                                the geometry is not used to infer connectivity at all.
+                                the geometry is not used to infer connectivity, but the pivot distance
+                                is still checked against ``pivot_mult`` if ``bonds`` lacks the pivot pair.
         mult (float, optional): The natural-cutoff multiplier defining the bond graph, used only
                                 when ``bonds`` is not supplied.
         pivot_mult (float, optional): The covalent-radii multiplier allowed for the pivot bond
