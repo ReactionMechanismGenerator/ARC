@@ -552,7 +552,7 @@ class TestPipeRunReconcile(unittest.TestCase):
                           lease_expires_at=now - 10)
         update_task_state(run.pipe_root, 't0', new_status=TaskState.RUNNING, started_at=now - 7200)
         stale = read_task_state(run.pipe_root, 't0')
-        update_task_state(run.pipe_root, 't0', lease_expires_at=now + 3600)  # the worker's heartbeat
+        update_task_state(run.pipe_root, 't0', lease_expires_at=now + 3600)
         with mock.patch.object(pipe_run_module, 'read_task_state', return_value=stale):
             counts = run.reconcile()
         state = read_task_state(run.pipe_root, 't0')

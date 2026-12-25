@@ -464,8 +464,9 @@ def save_yaml_file(path: str,
 
     The content is written to a temporary file in the same directory, flushed and fsynced, and then
     renamed onto ``path``, so a crash mid-write leaves either the old file or the new one, never a
-    truncated file. An existing file keeps its permission bits. If ``path`` is a symbolic link, the file
-    it points to is replaced and the link stays.
+    truncated file. An existing file keeps its permission bits: its replacement is owner-only until it gets
+    them, before any content is written, so others can never read a private file. If ``path`` is a
+    symbolic link, the file it points to is replaced and the link stays.
 
     Args:
         path (str): The YAML file path to save.
@@ -480,8 +481,6 @@ def save_yaml_file(path: str,
     tmp_path = f'{path}.{uuid.uuid4().hex}.tmp'
     mode = stat.S_IMODE(os.stat(path).st_mode) if os.path.isfile(path) else None
     try:
-        # A file that replaces an old one is opened owner-only and given the old file's mode before any
-        # content is written, so a private file is never readable by others, not even for a moment.
         if mode is None:
             f = open(tmp_path, 'x')
         else:

@@ -74,12 +74,10 @@ def lease_duration_seconds() -> float:
 
 class LeaseHeartbeat(threading.Thread):
     """
-    A background thread that keeps renewing a worker's lease on a task while the task runs.
+    A background thread that renews a worker's lease on a task while the task runs.
 
-    Without it the lease set at claim time expires under a task that runs longer than the lease,
-    and the coordinator orphans and re-runs a task whose worker is still running it. The thread
-    renews every ``interval`` seconds (a third of the lease by default) under the task's lock, and
-    stops when it is stopped or when the worker no longer owns the task.
+    It renews the lease every ``interval`` seconds (a third of the lease by default) under the task's
+    lock. It ends when it is stopped, or when the worker no longer owns the task, which sets ``lost``.
     Use it as a context manager around the task's execution.
     """
 

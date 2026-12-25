@@ -201,15 +201,24 @@ class TestRunTask(unittest.TestCase):
                           expected_claimed_by='worker-B', expected_claim_token=token_b)
         self.assertEqual(read_task_state(self.tmpdir, 'sp_stolen').claimed_by, 'worker-B')
 
-    def test_reassignment_just_before_the_terminal_write_is_not_overwritten(self):
-        """A task reassigned between the worker's ownership check and its terminal write keeps the new attempt."""
-        spec = _make_h2o_spec('sp_race')
-        initialize_task(self.tmpdir, spec)
-        state, token = self._claim('sp_race', worker_id='worker-A')
+    def _check_reassignment_is_kept(self, task_id, write, new_attempt_status):
+        """
+        Run a task as worker-A, reassign it to worker-B just before worker-A writes a status, and check that
+        the attempt of worker-B is kept.
+
+        Args:
+            task_id (str): The task identifier.
+            write (TaskState): The status whose write by worker-A comes too late.
+            new_attempt_status (TaskState): The status of worker-B's attempt then, ``CLAIMED`` or ``RUNNING``.
+        """
+        initialize_task(self.tmpdir, _make_h2o_spec(task_id))
+        state, token = self._claim(task_id, worker_id='worker-A')
         token_b = generate_claim_token()
+        writes = list()
 
         def reassign_then_write(pipe_root, task_id, new_status=None, **kwargs):
-            if new_status == TaskState.COMPLETED:
+            writes.append(new_status)
+            if new_status == write:
                 now = time.time()
                 update_task_state(pipe_root, task_id, new_status=TaskState.ORPHANED, claimed_by=None,
                                   claim_token=None, claimed_at=None, lease_expires_at=None)
@@ -217,14 +226,35 @@ class TestRunTask(unittest.TestCase):
                                   started_at=None)
                 update_task_state(pipe_root, task_id, new_status=TaskState.CLAIMED, claimed_by='worker-B',
                                   claim_token=token_b, claimed_at=now, lease_expires_at=now + 86400)
-                update_task_state(pipe_root, task_id, new_status=TaskState.RUNNING, started_at=now)
+                if new_attempt_status == TaskState.RUNNING:
+                    update_task_state(pipe_root, task_id, new_status=TaskState.RUNNING, started_at=now)
             return update_task_state(pipe_root, task_id, new_status=new_status, **kwargs)
 
         with patch('arc.scripts.pipe_worker.update_task_state', side_effect=reassign_then_write):
-            run_task(self.tmpdir, 'sp_race', state, 'worker-A', token)
-        final = read_task_state(self.tmpdir, 'sp_race')
+            run_task(self.tmpdir, task_id, state, 'worker-A', token)
+        final = read_task_state(self.tmpdir, task_id)
         self.assertEqual((final.status, final.claimed_by, final.claim_token, final.attempt_index),
-                         ('RUNNING', 'worker-B', token_b, 1))
+                         (new_attempt_status.value, 'worker-B', token_b, 1))
+        self.assertEqual(writes[-1], write)
+
+    def test_reassignment_just_before_the_terminal_write_is_not_overwritten(self):
+        """A task reassigned between the worker's ownership check and its terminal write keeps the new attempt."""
+        self._check_reassignment_is_kept('sp_race', TaskState.COMPLETED, TaskState.RUNNING)
+
+    def test_reassignment_just_before_the_running_write_is_not_overwritten(self):
+        """A task reassigned just before the worker marks it RUNNING keeps the new claim."""
+        self._check_reassignment_is_kept('sp_race_running', TaskState.RUNNING, TaskState.CLAIMED)
+
+    def test_reassignment_just_before_the_ess_failure_write_is_not_overwritten(self):
+        """A task reassigned just before the worker marks an ESS failure keeps the new attempt."""
+        ess_info = {'status': 'errored', 'keywords': ['SCF'], 'error': 'no SCF convergence', 'line': ''}
+        with patch('arc.scripts.pipe_worker._parse_ess_error', return_value=ess_info):
+            self._check_reassignment_is_kept('sp_race_ess', TaskState.FAILED_ESS, TaskState.RUNNING)
+
+    def test_reassignment_just_before_the_exception_failure_write_is_not_overwritten(self):
+        """A task reassigned just before the worker marks a failure of its execution keeps the new attempt."""
+        with patch('arc.scripts.pipe_worker._dispatch_execution', side_effect=RuntimeError('execution failed')):
+            self._check_reassignment_is_kept('sp_race_exception', TaskState.FAILED_RETRYABLE, TaskState.RUNNING)
 
     def test_scratch_cleanup(self):
         spec = _make_h2o_spec('sp_clean')
@@ -410,7 +440,8 @@ class TestLeaseHeartbeat(unittest.TestCase):
                 patch.dict('arc.scripts.pipe_worker.pipe_settings', {'lease_duration_hrs': 0.6 / 3600}):
             run_task(self.tmpdir, 'hb_long', state, 'worker-A', token)
         self.assertEqual(len(seen), 6)
-        self.assertTrue(all(remaining > 0 for remaining in seen), seen)
+        for remaining in seen:
+            self.assertGreater(remaining, 0)
         self.assertEqual(read_task_state(self.tmpdir, 'hb_long').status, 'COMPLETED')
 
 

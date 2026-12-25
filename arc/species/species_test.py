@@ -2634,6 +2634,7 @@ H       1.11582953    0.94384729   -0.10134685"""
         self.assertEqual(spc.bdes, ['all_h'])
         restored = ARCSpecies(species_dict=spc.as_dict())
         self.assertEqual(restored.bdes, ['all_h'])
+        self.assertEqual(ARCSpecies(species_dict={**spc.as_dict(), 'bdes': 'all_h'}).bdes, ['all_h'])
         self.assertEqual(ARCSpecies(label='ethane', smiles='CC', bdes=[(1, 2)]).bdes, [(1, 2)])
         with self.assertRaises(SpeciesError):
             ARCSpecies(label='ethane', smiles='CC', bdes='all')

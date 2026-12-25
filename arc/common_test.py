@@ -105,10 +105,21 @@ class TestCommon(unittest.TestCase):
         with patch('arc.common.os.fdopen', side_effect=recording_fdopen), \
                 patch('arc.common.os.fsync', side_effect=recording_fsync):
             common.save_yaml_file(path=path, content={'project': 'second'})
-        self.assertEqual(modes[0], (0o600, 0))  # owner-only while still empty
+        self.assertEqual(modes[0], (0o600, 0))
         self.assertEqual(modes[1][0], 0o600)
         self.assertGreater(modes[1][1], 0)
         self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+
+    def test_save_yaml_file_keeps_the_mode_of_a_file_that_others_can_read(self):
+        """Test that an old file of mode 0644 keeps it, although its replacement is created with mode 0600"""
+        tmp_dir = tempfile.mkdtemp(prefix='arc_test_save_yaml_')
+        self.addCleanup(shutil.rmtree, tmp_dir, ignore_errors=True)
+        path = os.path.join(tmp_dir, 'restart.yml')
+        common.save_yaml_file(path=path, content={'project': 'first'})
+        os.chmod(path, 0o644)
+        common.save_yaml_file(path=path, content={'project': 'second'})
+        self.assertEqual(common.read_yaml_file(path), {'project': 'second'})
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o644)
 
     def test_save_yaml_file_writes_through_a_symbolic_link(self):
         """Test that a save through a symbolic link updates the linked file and keeps the link"""
