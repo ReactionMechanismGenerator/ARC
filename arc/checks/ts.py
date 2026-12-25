@@ -89,8 +89,6 @@ def check_ts(reaction: ARCReaction,
             if rxn_copy is not None:
                 clear_e0_not_computed(reaction=reaction, rxn_copy=rxn_copy, species_dict=species_dict)
                 reaction.copy_e0_values(rxn_copy)
-                if rxn_copy.ts_species.e0 is not None:
-                    reaction.ts_species.e0 = rxn_copy.ts_species.e0
                 check_rxn_e0(reaction=rxn_copy, verbose=verbose)
                 reaction.ts_species.ts_checks['E0'] = rxn_copy.ts_species.ts_checks['E0']
                 if reaction.ts_species.ts_checks['E0'] is None:

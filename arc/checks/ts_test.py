@@ -512,9 +512,16 @@ class TestTSChecks(unittest.TestCase):
                         verbose=False,
                         )
         self.assertIs(rxn.ts_species.ts_checks['E0'], True)
-        self.assertAlmostEqual(rxn.r_species[0].e0, 500.0)
-        self.assertAlmostEqual(rxn.p_species[0].e0, 500.0)
+        self.assertAlmostEqual(rxn.r_species[0].e0, 100.0)
+        self.assertAlmostEqual(rxn.p_species[0].e0, 90.0)
         self.assertAlmostEqual(rxn.ts_species.e0, 200.0)
+
+    def test_copy_e0_values_replaces_the_older_values(self):
+        """An E0 of the other reaction replaces the older one, also an E0 of 0.0 and one that is missing."""
+        rxn, other_rxn = self._rxn_8_with_preset_e0(ts_e0=999.0), self._rxn_8_with_preset_e0(ts_e0=200.0)
+        other_rxn.r_species[0].e0, other_rxn.p_species[0].e0 = 0.0, None
+        rxn.copy_e0_values(other_rxn)
+        self.assertEqual([spc.e0 for spc in rxn.r_species + rxn.p_species + [rxn.ts_species]], [0.0, None, 200.0])
 
     def test_check_ts_energy_does_not_compare_preset_e0_values_when_they_cannot_be_recomputed(self):
         """Test that preset E0 values are never compared if the consistent E0 values cannot be computed."""
