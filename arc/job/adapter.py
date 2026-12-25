@@ -41,7 +41,6 @@ from arc.job.trsh import determine_ess_status
 from arc.species.vectors import calculate_dihedral_angle
 
 if TYPE_CHECKING:
-    from arc.reaction import ARCReaction
     from arc.species import ARCSpecies
 
 logger = get_logger()
@@ -871,56 +870,6 @@ class JobAdapter(ABC):
         if self.xyz is not None:
             job_dict['xyz'] = self.xyz
         return job_dict
-
-    @classmethod
-    def from_dict(cls,
-                  job_dict: dict,
-                  species_dict: dict[str, ARCSpecies] | None = None,
-                  rxn_dict: dict[int, ARCReaction] | None = None,
-                  testing: bool = False,
-                  ) -> JobAdapter:
-        """
-        Rebuild a job adapter from the dictionary ``as_dict()`` wrote, e.g., a ``running_jobs`` entry of ``restart.yml``.
-
-        The adapter class is taken from ``job_dict['job_adapter']`` and built through ``job_factory``. The species
-        and reactions, which ``as_dict()`` stores by label and by index, are looked up in ``species_dict`` and
-        ``rxn_dict``. ``job_dict`` is not modified.
-
-        Args:
-            job_dict (dict): The job dictionary, as written by ``as_dict()``.
-            species_dict (dict[str, ARCSpecies], optional): Species by label, for ``species_labels``.
-            rxn_dict (dict[int, ARCReaction], optional): Reactions by index, for ``reaction_indices``.
-            testing (bool, optional): Whether the adapter is built for testing (no files are written).
-
-        Raises:
-            ValueError: If a species label or a reaction index is not found.
-
-        Returns:
-            JobAdapter: The rebuilt job adapter, an instance of the registered subclass.
-        """
-        # arc.job.factory imports this module, so it can only be imported once this module is loaded.
-        from arc.job.factory import job_factory
-        description = dict(job_dict)
-        species_labels = description.pop('species_labels', None)
-        reaction_indices = description.pop('reaction_indices', None)
-        restricted_used = description.pop('restricted_used', None)
-        species_dict, rxn_dict = species_dict or dict(), rxn_dict or dict()
-        missing = [label for label in species_labels or list() if label not in species_dict] \
-            + [index for index in reaction_indices or list() if index not in rxn_dict]
-        if missing:
-            raise ValueError(f'Cannot rebuild job {description.get("job_name")}: species or reactions {missing} '
-                             f'were not given.')
-        description['species'] = [species_dict[label] for label in species_labels] \
-            if species_labels is not None else None
-        description['reactions'] = [rxn_dict[index] for index in reaction_indices] \
-            if reaction_indices is not None else None
-        job = job_factory(testing=testing, **description)
-        if description.get('job_num') is not None:
-            # The adapter takes a new number from the job counter when it gets a server name; keep the saved one.
-            job.job_num = description['job_num']
-        if isinstance(restricted_used, (bool, list)):
-            job.restricted_used = restricted_used
-        return job
 
     def format_max_job_time(self, time_format: str) -> str:
         """

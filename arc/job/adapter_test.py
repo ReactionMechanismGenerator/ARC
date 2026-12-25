@@ -5,7 +5,6 @@
 This module contains unit tests of the arc.job.adapter module
 """
 
-import copy
 import datetime
 import glob
 import math
@@ -309,49 +308,19 @@ class TestJobAdapter(unittest.TestCase):
                          'trsh': {'no_xqc': 'no_xqc'}}
         self.assertEqual(job_with_args.args, expected_args)
 
-    def test_from_dict_round_trip(self):
-        """Test that JobAdapter.from_dict() rebuilds an adapter that dumps to the same dictionary"""
-        for job in [self.job_1, self.job_2, self.job_5]:
-            job_dict = job.as_dict()
-            job_dict['job_num'] += 1000  # a restored job keeps its number, whatever the job counter holds now
-            frozen = copy.deepcopy(job_dict)
-            species_dict = {spc.label: spc for spc in job.species}
-            restored = JobAdapter.from_dict(job_dict, species_dict=species_dict, testing=True)
-            self.assertIs(type(restored), type(job))
-            self.assertEqual(job_dict, frozen)
-            restored_dict = restored.as_dict()
-            if 'initial_time' in job_dict:  # the restore path keeps whole seconds
-                self.assertEqual(restored_dict.pop('initial_time'), job_dict.pop('initial_time').split('.')[0])
-            self.assertEqual(restored_dict, job_dict)
-            self.assertEqual([spc.label for spc in restored.species], [spc.label for spc in job.species])
-
-        job = GaussianAdapter(execution_type='queue', job_type='opt', level=Level(method='wb97xd', basis='def2-tzvp'),
-                              project='test', project_directory=os.path.join(self.scratch_dir, 'test_from_dict'),
-                              species=[ARCSpecies(label='spc1', xyz=['O 0 0 1'])], testing=True)
-        job.restricted_used = False
-        restored = JobAdapter.from_dict(job.as_dict(), species_dict={'spc1': job.species[0]}, testing=True)
-        self.assertIs(restored.restricted_used, False)
-        self.assertEqual(restored.level, job.level)
-
-        with self.assertRaises(ValueError):
-            JobAdapter.from_dict(job.as_dict(), species_dict={}, testing=True)
-
-    def test_from_dict_round_trips_a_multi_species_gaussian_job(self):
-        """Test that a Gaussian Link1 job for several species is rebuilt in multi-species mode"""
+    def test_a_multi_species_job_takes_one_geometry_per_species(self):
+        """Test that a multi-species job saves its mode, and maps a list of geometries to its species"""
         species = [ARCSpecies(label='spc1', xyz=['O 0 0 1'], multi_species='mltspc1', multiplicity=3),
                    ARCSpecies(label='spc2', xyz=['O 0 0 2'], multi_species='mltspc1', multiplicity=3)]
+        xyzs = [spc.get_xyz() for spc in species]
         job = GaussianAdapter(execution_type='incore', job_type='opt', level=Level(method='wb97xd', basis='def2-tzvp'),
-                              project='test', project_directory=os.path.join(self.scratch_dir, 'test_from_dict_multi'),
-                              species=species, run_multi_species=True, testing=True)
-        job_dict = job.as_dict()
-        self.assertIs(job_dict['run_multi_species'], True)
+                              project='test', project_directory=os.path.join(self.scratch_dir, 'test_multi_species'),
+                              species=species, run_multi_species=True, xyz=xyzs, testing=True)
+        self.assertIs(job.as_dict()['run_multi_species'], True)
         self.assertNotIn('run_multi_species', self.job_1.as_dict())
-        restored = JobAdapter.from_dict(job_dict, species_dict={spc.label: spc for spc in species}, testing=True)
-        self.assertIs(restored.run_multi_species, True)
-        self.assertEqual(restored.xyz, job.xyz)
-        self.assertEqual(restored.as_dict(), job_dict)
-        restored.write_input_file()
-        with open(os.path.join(restored.local_path, settings['input_filenames']['gaussian']), 'r') as f:
+        self.assertEqual(job.xyz, xyzs)
+        job.write_input_file()
+        with open(os.path.join(job.local_path, settings['input_filenames']['gaussian']), 'r') as f:
             self.assertEqual(f.read().count('--link1--'), 1)
 
     def test_get_file_property_dictionary(self):
