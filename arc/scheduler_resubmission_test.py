@@ -675,6 +675,35 @@ class TestOneRetry(_ProbeTestCase):
                 self.assertTrue(os.path.isfile(rotor['scan_path']))
                 self.assertEqual(self.queue.jobs, {})
 
+    def test_directed_scan_point_is_read_after_a_restart(self):
+        """ARC restarts while the last point of a directed scan runs. It reads the point and processes the scan."""
+        torsions, last_index = [[2, 0, 1, 4]], int(360 / settings['rotor_scan_resolution'])
+        for server in ('local', 'server2'):
+            for scan_type, points, cont_indices in (('brute_force_sp', 1, []), ('cont_opt', 0, [last_index])):
+                with self.subTest(server=server, scan_type=scan_type):
+                    self.new_run()
+                    sched = self.run_arc(server)
+                    sched.species_dict['N2H4'].rotors_dict = {0: {
+                        'pivots': [[1, 2]], 'torsion': torsions, 'scan': [[3, 1, 2, 5]],
+                        'directed_scan_type': scan_type, 'directed_scan': {}, 'number_of_running_jobs': points,
+                        'original_dihedrals': ['0.00'], 'cont_indices': cont_indices, 'invalidation_reason': '',
+                        'success': None, 'scan_path': '', 'trsh_methods': [], 'trsh_counter': 0, 'dimensions': 1,
+                        'top': [[1, 3]], 'symmetry': None, 'max_e': None}}
+                    sched.run_job(label='N2H4', xyz=sched.species_dict['N2H4'].get_xyz(),
+                                  level_of_theory=sched.scan_level, job_type='directed_scan', job_adapter='gaussian',
+                                  directed_scan_type=scan_type, torsions=torsions, dihedrals=[0.0], rotor_index=0)
+                    self.assertEqual(self.saved_jobs(), [('102', 'running')])
+                    restarted = self.restart_arc(server)
+                    self.assertIsNot(restarted, sched)
+                    point, = restarted.job_dict['N2H4']['directed_scan'].values()
+                    self.assertEqual((point.directed_scan_type, point.job_status[1]['status']), (scan_type, 'done'))
+                    rotor = restarted.species_dict['N2H4'].rotors_dict[0]
+                    self.assertEqual(list(rotor['directed_scan']), [('0.00',)])
+                    self.assertEqual(float(rotor['directed_scan'][('0.00',)]['energy']), 0.0)
+                    self.assertTrue(os.path.isfile(rotor['scan_path']))
+                    self.assertEqual(self.queue.history(), [('101', 1), ('102', 2)])
+                    self.assertEqual(self.queue.jobs, {})
+
 
 class TestSecondConformerCrash(_ProbeTestCase):
     """The same conformer may fail twice without disappearing from troubleshooting."""
