@@ -33,7 +33,8 @@ Top-Level Keys
 Project and execution:
 
 * ``project`` - project name. Required for new projects.
-* ``project_directory`` - local directory for project output.
+* ``project_directory`` - local directory for project output. A relative path is counted from the folder of the
+  input file, and ``~`` is the home folder.
 * ``verbose`` - logging level.
 * ``running_jobs`` - restart state for submitted jobs.
 * ``output`` - restart/status state for species.

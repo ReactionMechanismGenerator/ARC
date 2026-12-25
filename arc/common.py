@@ -525,6 +525,23 @@ def to_yaml(py_content: list | dict) -> str:
     return yaml_str
 
 
+def absolute_project_directory(project_directory: str, base: str) -> str:
+    """
+    Get the absolute path of a project directory that a user stated. Symbolic links in it are kept.
+
+    Args:
+        project_directory (str): The stated project directory. It may be relative, or begin with ``~`` or ``~user``.
+        base (str): The directory that a relative project directory is counted from.
+
+    Returns:
+        str: The absolute project directory.
+    """
+    expanded = os.path.expanduser(project_directory)
+    if expanded.startswith('~'):
+        raise InputError(f'Could not find the home directory in the project directory "{project_directory}"')
+    return os.path.abspath(os.path.join(base, expanded))
+
+
 PROJECT_SUBFOLDER_PATH = re.compile(r'(?=/)(.*?)/(?:calcs/(?:Species|TSs|TS_guesses|batches)|output/(?:Species|rxns))/')
 
 
