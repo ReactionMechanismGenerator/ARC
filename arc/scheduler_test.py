@@ -36,7 +36,7 @@ from arc.checks.common import (IRC_CAUSE_COMPARISON_INCONCLUSIVE, IRC_CAUSE_ENDP
 from arc.checks.nmd_test import make_c2h5cl_rxn
 from arc.checks.ts import check_ts
 from arc.common import (ARC_PATH, ARC_TESTING_PATH, almost_equal_coords_lists, initialize_job_types, read_yaml_file,
-                        save_yaml_file)
+                        save_yaml_file, signed_angular_diff)
 from arc.constants import E_h_kJmol
 from arc.exceptions import (DependencyError, InputError, JobError, QueueQueryError, ReactionError, ServerError,
                             SettingsError)
@@ -6314,6 +6314,48 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         self.assertEqual(self.sched1.species_dict['CtripCO'].rotors_dict[0]['invalidation_reason'],
                          'not a torsional mode (angles = 0.20, 13.03 degrees)')
         self.assertFalse(self.sched1.species_dict['CtripCO'].rotors_dict[0]['success'])
+
+    def test_each_point_of_a_diagonal_continuous_scan_turns_every_torsion(self):
+        """
+        Each point of a diagonal continuous scan turns every torsion by one increment.
+        The first points of a continuous scan that is not diagonal turn the first torsion only.
+        The angles are measured in the geometries that the jobs get.
+        """
+        xyz = str_to_xyz("""O       1.19051468    0.74721872    0.55745278
+C       0.42396685   -0.33421819    0.04897215
+C      -0.98542075    0.14578863   -0.22414249
+H       2.08706846    0.40878057    0.72232827
+H       0.41841326   -1.14061638    0.78839856
+H       0.89171403   -0.69551584   -0.87175392
+H      -0.97955985    0.96896352   -0.94625607
+H      -1.44657152    0.52976777    0.69182626
+H      -1.60463449   -0.66494303   -0.61804700""")
+        torsions = [[0, 1, 2, 6], [3, 0, 1, 2]]
+        increment = settings['rotor_scan_resolution']
+        for scan_type, turns in (('cont_opt', (1, 0)), ('cont_opt_diagonal', (1, 1))):
+            species = ARCSpecies(label='ethanol', smiles='CCO', xyz=xyz)
+            species.final_xyz = xyz
+            species.rotors_dict = {
+                0: {'pivots': [[2, 3], [1, 2]], 'torsion': torsions, 'top': [[3, 7, 8, 9], [1, 4]],
+                    'scan': [[1, 2, 3, 7], [4, 1, 2, 3]], 'number_of_running_jobs': 0, 'success': None,
+                    'invalidation_reason': '', 'times_dihedral_set': 0, 'trsh_methods': [], 'scan_path': '',
+                    'directed_scan_type': scan_type, 'directed_scan': {}, 'dimensions': 2, 'original_dihedrals': [],
+                    'cont_indices': []}}
+            self.sched1.species_dict['ethanol'] = species
+            with patch.object(self.sched1, 'run_job') as run_job:
+                for _ in range(3):
+                    previous_xyz = run_job.call_args.kwargs['xyz'] if run_job.called else None
+                    self.sched1.spawn_directed_scan_jobs(label='ethanol', rotor_index=0, xyz=previous_xyz)
+            self.assertEqual(run_job.call_count, 3)
+            steps = [[signed_angular_diff(calculate_dihedral_angle(coords=call.kwargs['xyz'], torsion=torsion),
+                                          calculate_dihedral_angle(coords=xyz, torsion=torsion))
+                      for torsion in torsions] for call in run_job.call_args_list]
+            for point, measured in enumerate(steps):
+                wanted = [point * increment * turn for turn in turns]
+                with self.subTest(scan_type=scan_type, point=point):
+                    self.assertTrue(all(abs(signed_angular_diff(*pair)) <= 0.1 for pair in zip(measured, wanted)),
+                                    msg=f'Point {point} of a {scan_type} scan turned the torsions by {measured} '
+                                        f'degrees, not by {wanted}. The steps of all points: {steps}')
 
     def test_set_scan_resolution(self):
         """Test that set_scan_resolution() routes the run-level value only for scan jobs."""

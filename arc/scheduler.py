@@ -4150,7 +4150,8 @@ class Scheduler(object):
                 original_dihedrals.append(get_angle_in_180_range(dihedral))
             if not any(self.species_dict[label].rotors_dict[rotor_index]['cont_indices']):
                 # This is the first call for this cont_opt directed rotor, spawn the first job w/o changing dihedrals.
-                self.species_dict[label].rotors_dict[rotor_index]['cont_indices'][0] += 1
+                for index in range(len(torsions) if 'diagonal' in directed_scan_type else 1):
+                    self.species_dict[label].rotors_dict[rotor_index]['cont_indices'][index] += 1
                 self.run_job(label=label,
                              xyz=self.species_dict[label].final_xyz,
                              level_of_theory=self.scan_level,
