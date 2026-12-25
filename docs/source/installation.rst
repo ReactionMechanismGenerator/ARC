@@ -42,6 +42,8 @@ installs the RMG database that they need:
    make install-rmg
    make test
 
+The tests of optional programs that are not installed are skipped.
+
 If you only need the Docker image, see :ref:`docker`.
 
 Core Requirements
