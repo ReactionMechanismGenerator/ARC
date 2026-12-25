@@ -300,6 +300,7 @@ class ArkaneAdapter(StatmechAdapter, ABC):
         Populates the reaction.kinetics attribute.
         An older rate of any reaction given to this step, also one that the caller set, is removed before Arkane runs,
         so that a step that fails or leaves out an unconverged TS leaves no older rate.
+        The E0 and the ``statmech_failure`` mark of each well and TS of the step are those of this step.
 
         Args:
             skip_rotors (bool, optional): Whether to skip internal rotor consideration. Default: ``False``.
@@ -318,14 +319,15 @@ class ArkaneAdapter(StatmechAdapter, ABC):
         self.generate_arkane_input(statmech_dir=statmech_dir, skip_rotors=skip_rotors)
         self.generate_species_files(statmech_dir, skip_rotors, check_compute_thermo=False)
         self.generate_ts_files(statmech_dir, skip_rotors)
-        ts_species = [reaction.ts_species for reaction in self.reactions]
-        self.reset_step_records(ts_species)
+        records = list(dict.fromkeys(record for reaction in self.reactions for record in
+                                     reaction.r_species + reaction.p_species + [reaction.ts_species]))
+        self.reset_step_records(records)
         success = run_arkane(statmech_dir, kind='kinetics')
         if not success:
-            self.mark_failed_records(ts_species, 'kinetics', get_arkane_failure_cause(statmech_dir, 'kinetics'))
+            self.mark_failed_records(records, 'kinetics', get_arkane_failure_cause(statmech_dir, 'kinetics'))
             return
         self.parse_arkane_kinetics_output(statmech_dir)
-        self.mark_records_without_result(ts_species, 'kinetics', statmech_dir,
+        self.mark_records_without_result(records, 'kinetics', statmech_dir,
                                          reaction_labels={reaction.ts_species.label: reaction.label
                                                           for reaction in self.reactions})
         for reaction in self.reactions:
@@ -1232,8 +1234,8 @@ def arkane_output_has_result(content: str,
 
     - ``'e0'``: a ``conformer`` block with a parseable E0 (no ``thermo`` block is required).
     - ``'thermo'``: the ``'e0'`` result and a ``thermo`` block with a thermo model (Arkane writes ``NASA``).
-    - ``'kinetics'``: for a whole run, a ``kinetics`` block; for one record (a TS), a parseable E0 and, when
-      ``reaction_label`` is given, the ``kinetics`` block of that reaction.
+    - ``'kinetics'``: for a whole run, a ``kinetics`` block; for one record (a well or a TS), a parseable E0 and,
+      when ``reaction_label`` is given (a TS), the ``kinetics`` block of that reaction.
 
     Args:
         content (str): The ``output.py`` content.
@@ -2002,10 +2004,12 @@ def parse_reaction_kinetics(reaction, output_content: str) -> None:
 
     Populates:
         reaction.kinetics (dict): A dictionary with Arrhenius parameters and units.
+        The ``e0`` (float) of each well and of the TS that has one in the output, in kJ/mol.
     """
-    e0 = parse_e0(reaction.ts_species.label, output_content)
-    if e0 is not None:
-        reaction.ts_species.e0 = e0
+    for record in [*reaction.r_species, *reaction.p_species, reaction.ts_species]:
+        e0 = parse_e0(record.label, output_content)
+        if e0 is not None:
+            record.e0 = e0
     block = find_closed_block(rf"kinetics\(\s*label\s*=\s*['\"]{re.escape(reaction.label)}['\"]", output_content)
     arr_block = find_closed_block(r"Arrhenius\(", block or '')
     if arr_block is None:

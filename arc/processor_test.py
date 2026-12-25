@@ -20,7 +20,8 @@ from arc.reaction import ARCReaction
 from arc.species import ARCSpecies
 from arc.statmech.arkane import STATMECH_FAILURE_KEY
 from arc.statmech.arkane_test import (
-    ARKANE_FAILURE_STDERR, FakeArkaneRun, arkane_conformer_block, arkane_thermo_block, ic3h7_output_entry, make_ic3h7
+    ARKANE_FAILURE_STDERR, FakeArkaneRun, arkane_conformer_block, arkane_kinetics_block, arkane_thermo_block,
+    get_mark_steps, ic3h7_output_entry, make_ic3h7, make_ic3h7_reaction
 )
 
 
@@ -344,7 +345,7 @@ class TestStaleThermoLibrary(unittest.TestCase):
     """
 
     def run_project(self, species: list, outputs: list, thermo: dict | None = None, converged: bool = True,
-                    compute_thermo: bool = True) -> tuple[str, dict, list]:
+                    compute_thermo: bool = True, reactions: list | tuple = ()) -> tuple[str, dict, list]:
         """
         Run ``process_arc_project()`` with a stand-in for Arkane and an old thermo library in place.
 
@@ -354,6 +355,7 @@ class TestStaleThermoLibrary(unittest.TestCase):
             thermo (dict, optional): What the thermo-saving script writes, ``None`` if it writes nothing.
             converged (bool, optional): Whether the species converged.
             compute_thermo (bool, optional): Whether the project computes thermo.
+            reactions (list, optional): The ARCReaction objects of the project.
 
         Returns:
             tuple[str, dict, list]: The library path, the output dictionary, and the texts of the removal warnings.
@@ -370,12 +372,13 @@ class TestStaleThermoLibrary(unittest.TestCase):
             return arkane(command, **kwargs)
 
         with patch('arc.statmech.arkane.execute_command', side_effect=execute), \
+                patch('arc.processor.plotter.save_kinetics_lib'), patch('arc.statmech.arkane.plotter.log_kinetics'), \
                 self.assertLogs('arc', level='DEBUG') as logs:
             logging.getLogger('arc').debug('assertLogs needs one record')
             processor.process_arc_project(thermo_adapter='arkane', kinetics_adapter='arkane', project='new',
-                                          project_directory=project_directory, reactions=[], output_dict=output_dict,
+                                          project_directory=project_directory, output_dict=output_dict,
                                           species_dict={spc.label: spc for spc in species}, sp_level=Level('gfn2'),
-                                          compute_thermo=compute_thermo, compare_to_rmg=False)
+                                          compute_thermo=compute_thermo, compare_to_rmg=False, reactions=reactions)
         self.assertEqual(len(arkane.arkane_dirs), len(outputs))
         return lib_path, output_dict, [record.getMessage() for record in logs.records
                                        if record.levelno == logging.WARNING
@@ -423,6 +426,34 @@ class TestStaleThermoLibrary(unittest.TestCase):
                 lib_path, _, warnings = self.run_project(**kwargs)
                 self.assertEqual(os.listdir(lib_path), ['old.py'])
                 self.assertEqual(warnings, list())
+
+    def run_rate_step(self, outputs: list, compute_thermo: bool = False) -> dict:
+        """Process R0 <=> P0, each record with an older E0, and return the E0 and the mark's step of each record."""
+        rxn = make_ic3h7_reaction(0)
+        rxn.family = 'intra_H_migration'
+        records = rxn.r_species + rxn.p_species + [rxn.ts_species]
+        for spc in records:
+            spc.e0 = 9999.0
+        _, output_dict, _ = self.run_project(records, outputs, compute_thermo=compute_thermo, reactions=[rxn])
+        return {spc.label: (spc.e0, *get_mark_steps(output_dict, [spc.label])) for spc in records}
+
+    def test_a_failed_kinetics_step_leaves_no_older_e0(self):
+        """With thermo off, a kinetics step that fails clears and marks its wells and its TS."""
+        self.assertEqual(self.run_rate_step(outputs=['']),
+                         {'R0': (None, 'kinetics'), 'P0': (None, 'kinetics'), 'TS0': (None, 'kinetics')})
+
+    def test_a_kinetics_step_that_works_sets_the_e0_of_its_records(self):
+        """With thermo off, the wells and the TS have the E0 of the output.py of the kinetics step, and no mark."""
+        output = ''.join(arkane_conformer_block(label, e0) for label, e0 in [('R0', 11.0), ('P0', 12.0), ('TS0', 99.0)])
+        self.assertEqual(self.run_rate_step(outputs=[output + arkane_kinetics_block('R0 <=> P0')]),
+                         {'R0': (11.0, None), 'P0': (12.0, None), 'TS0': (99.0, None)})
+
+    def test_a_thermo_step_after_a_failed_kinetics_step_sets_the_e0_of_the_wells(self):
+        """The thermo step that follows a failed kinetics step works: only the TS keeps the mark."""
+        output = ''.join(arkane_conformer_block(label, e0) + arkane_thermo_block(label)
+                         for label, e0 in [('R0', 21.0), ('P0', 22.0)])
+        self.assertEqual(self.run_rate_step(outputs=['', output], compute_thermo=True),
+                         {'R0': (21.0, None), 'P0': (22.0, None), 'TS0': (None, 'kinetics')})
 
 
 def make_stale_library(libraries_path: str, library: str, file_names: list[str]) -> str:
