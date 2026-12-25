@@ -58,10 +58,12 @@ from arc.output import (
 )
 from arc.family.family import get_reaction_family
 from arc.reaction.reaction import ARCReaction
-from arc.processor import process_arc_project
+from arc.processor import process_arc_project, select_thermo_lib_species
 from arc.species.species import ARCSpecies, TSGuess, ThermoData
 from arc.statmech.arkane import STATMECH_FAILURE_KEY, ArkaneAdapter
-from arc.statmech.arkane_test import ARKANE_FAILURE_STDERR, FakeArkaneRun, ic3h7_output_entry, make_ic3h7
+from arc.statmech.arkane_test import (
+    ARKANE_FAILURE_STDERR, FakeArkaneRun, add_old_thermo, ic3h7_output_entry, make_ic3h7,
+)
 
 
 class TestLevelToDict(unittest.TestCase):
@@ -4870,6 +4872,33 @@ class TestStatmechFailureInOutputYml(unittest.TestCase):
             self.assertNotIn('/opt/envs', entry['statmech_failure']['cause'])
         self.assertEqual(entries['K']['statmech']['e0_kj_mol'], 42.0)
         self.assertIsNone(entries['K']['statmech_failure'])
+
+    def step_with_old_thermo(self, labels: tuple) -> tuple[list, ARCSpecies, dict]:
+        """Run a failed thermo step of species with an old E0 and thermo; ``K`` has an old thermo and is in no step."""
+        species = [add_old_thermo(make_ic3h7(label, e0=9999.0)) for label in labels]
+        output_dict = {label: ic3h7_output_entry() for label in [*labels, 'K']}
+        self.run_failed_thermo_step(species, output_dict)
+        return species, add_old_thermo(make_ic3h7('K')), output_dict
+
+    def test_no_old_thermo_in_output_yml_after_a_failed_thermo_step(self):
+        """In both orders of the species, a failed record has its mark and no thermo; K shows that thermo is written."""
+        for labels in [('A', 'B'), ('B', 'A')]:
+            with self.subTest(labels=labels):
+                species, kept, output_dict = self.step_with_old_thermo(labels)
+                entries = self.write([*species, kept], output_dict)
+                self.assertEqual(entries['K']['thermo']['h298_kj_mol'], 7777.0)
+                for label in labels:
+                    self.assertIs(entries[label]['converged'], True)
+                    self.assertEqual(entries[label]['statmech_failure']['step'], 'thermo')
+                    self.assertIsNone(entries[label]['thermo'])
+
+    def test_no_old_thermo_in_the_rmg_library_after_a_failed_thermo_step(self):
+        """In both orders of the species, the RMG thermo library takes none of them; K shows that it takes a thermo."""
+        for labels in [('A', 'B'), ('B', 'A')]:
+            with self.subTest(labels=labels):
+                species, kept, output_dict = self.step_with_old_thermo(labels)
+                self.assertEqual(select_thermo_lib_species([kept], output_dict)[0], [kept])
+                self.assertEqual(select_thermo_lib_species(species, output_dict)[0], [])
 
     def test_malformed_mark_is_written_as_null(self):
         spc = make_ic3h7('M', e0=1.0)

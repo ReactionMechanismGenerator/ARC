@@ -2103,6 +2103,12 @@ def make_ic3h7(label: str = 'iC3H7', e0: float | None = None) -> ARCSpecies:
     return spc
 
 
+def add_old_thermo(spc: ARCSpecies) -> ARCSpecies:
+    """Give ``spc`` the thermo of an earlier step (H298 of 7777.0 kJ/mol), and return it."""
+    spc.thermo.H298, spc.thermo.S298, spc.thermo.data = 7777.0, 777.0, 'OLD'
+    return spc
+
+
 class TestArkaneFailedStep(unittest.TestCase):
     """
     A failed Arkane step must leave no older E0 on the records it ran for, and must mark them.
@@ -2188,6 +2194,54 @@ class TestArkaneFailedStep(unittest.TestCase):
         self.run_thermo([spc], output_dict, outputs=[''], e0_only=True)
         self.assertIsNone(spc.e0)
         self.assertEqual(output_dict['iC3H7'][STATMECH_FAILURE_KEY]['step'], 'e0')
+
+    def test_a_failed_thermo_step_leaves_no_old_thermo(self):
+        """
+        One thermo step of a good and a cut species fails as with real Arkane: with the good species first, output.py
+        holds only its conformer block; with the cut species first, it is empty. Neither keeps an older E0 or thermo.
+        """
+        for labels, output in [(('good', 'cut'), arkane_conformer_block('good', 11.0)), (('cut', 'good'), '')]:
+            with self.subTest(labels=labels):
+                species = [add_old_thermo(make_ic3h7(label, e0=9999.0)) for label in labels]
+                output_dict = {label: ic3h7_output_entry() for label in labels}
+                self.run_thermo(species, output_dict, outputs=[output])
+                for spc in species:
+                    self.assertEqual(output_dict[spc.label][STATMECH_FAILURE_KEY]['step'], 'thermo')
+                    self.assertIsNone(spc.e0)
+                    self.assertEqual((spc.thermo.H298, spc.thermo.S298, spc.thermo.data), (None, None, None))
+
+    def test_a_record_missing_from_a_thermo_step_keeps_no_old_thermo(self):
+        """A thermo step with a result for X only marks Y, which does not keep its older thermo."""
+        species = [add_old_thermo(make_ic3h7(label)) for label in ('X', 'Y')]
+        output_dict = {'X': ic3h7_output_entry(), 'Y': ic3h7_output_entry()}
+        self.run_thermo(species, output_dict, outputs=[arkane_conformer_block('X', 11.0) + arkane_thermo_block('X')])
+        self.assertIsNone(output_dict['X'][STATMECH_FAILURE_KEY])
+        self.assertEqual(output_dict['Y'][STATMECH_FAILURE_KEY]['step'], 'thermo')
+        self.assertIsNone(species[1].thermo.H298)
+
+    def test_a_thermo_step_that_works_replaces_the_old_thermo_with_real_arkane(self):
+        """Real Arkane, no stub: after a thermo step that works, the species has the thermo of this step."""
+        spc = add_old_thermo(ARCSpecies(yml_path=os.path.join(ARC_TESTING_PATH, 'yml_testing', 'N4H6.yml')))
+        output_dict = {'N4H6': {'convergence': True, 'paths': dict(), 'job_types': dict()}}
+        self.make_adapter([spc], output_dict).compute_thermo()
+        self.assertIsNone(output_dict['N4H6'][STATMECH_FAILURE_KEY])
+        self.assertAlmostEqual(spc.thermo.H298, 288.9, delta=1.0)
+        self.assertLess(spc.thermo.S298, 500.0)
+        self.assertIn('NASA', spc.thermo.data)
+
+    def test_an_e0_only_or_a_kinetics_step_keeps_the_old_thermo(self):
+        """An E0-only step, one that fails and one that works, and a failed kinetics step do not touch the thermo."""
+        for output, mark_step in [('', 'e0'), (arkane_conformer_block('X', 7.0), None)]:
+            with self.subTest(mark_step=mark_step):
+                spc = add_old_thermo(make_ic3h7('X'))
+                output_dict = {'X': ic3h7_output_entry()}
+                self.run_thermo([spc], output_dict, outputs=[output], e0_only=True)
+                self.assertEqual((output_dict['X'][STATMECH_FAILURE_KEY] or dict()).get('step'), mark_step)
+                self.assertEqual((spc.thermo.H298, spc.thermo.S298, spc.thermo.data), (7777.0, 777.0, 'OLD'))
+        rxn = self.make_reaction(0)
+        wells = [add_old_thermo(spc) for spc in rxn.r_species + rxn.p_species]
+        self.run_kinetics([rxn], {label: ic3h7_output_entry() for label in ['R0', 'P0', 'TS0']}, outputs=[''])
+        self.assertEqual([spc.thermo.H298 for spc in wells], [7777.0, 7777.0])
 
     def test_ts_e0_on_a_failed_kinetics_step(self):
         """T4: a TS with an older E0 whose kinetics step fails gets no E0, a kinetics mark, and no rate."""

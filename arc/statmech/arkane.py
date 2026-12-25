@@ -264,6 +264,8 @@ class ArkaneAdapter(StatmechAdapter, ABC):
                        ) -> None:
         """
         Generate thermodynamic data for a species. Populates the species.thermo attribute.
+        A thermo step gives each species a new empty ``ThermoData`` before Arkane runs, so that a failed step leaves
+        no older thermo. An E0-only step does not touch ``species.thermo``.
 
         Args:
             e0_only (bool, optional): Whether to only run statmech (w/o thermo) to compute E0.
@@ -276,6 +278,9 @@ class ArkaneAdapter(StatmechAdapter, ABC):
         self.generate_species_files(statmech_dir, skip_rotors, check_compute_thermo=not e0_only)
         kind = 'e0' if e0_only else 'thermo'
         self.reset_step_records(self.species)
+        if not e0_only:
+            for species in self.species:
+                species.thermo = ThermoData()
         if not run_arkane(statmech_dir, kind=kind):
             self.mark_failed_records(self.species, kind, get_arkane_failure_cause(statmech_dir, kind))
             return

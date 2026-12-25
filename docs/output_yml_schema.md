@@ -637,7 +637,9 @@ configured. A `bond_additivity` record therefore appears only where the thermo s
 run — the only Arkane run that applies a BAC — actually covered the species: never on a
 run that computes rates without thermo, never on a transition state, and never on a
 species whose own `compute_thermo` is off. Read the run-level `bac_type` as the request
-and this list as the outcome.
+and this list as the outcome. Beside a `statmech_failure` whose `step` is `thermo`, this
+list says what ARC gave to the step that failed, and the record has no thermochemistry
+from it.
 
 | Field | Type | Description |
 |---|---|---|
