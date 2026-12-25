@@ -12,10 +12,13 @@ import shutil
 import tempfile
 import unittest
 
+from arc.common import get_angle_in_180_range
 from arc.job.adapters.gaussian import STABILITY_KEYWORD, GaussianAdapter, get_memory_headroom_fraction
 from arc.level import Level
 from arc.settings.settings import input_filenames, output_filenames, servers, submit_filenames
 from arc.species import ARCSpecies
+from arc.species.converter import xyz_to_str
+from arc.species.vectors import calculate_dihedral_angle
 import arc.job.trsh as trsh
 
 
@@ -1357,6 +1360,46 @@ H       0.04768200    1.19305700   -0.88359100
         """Test that no other job type emits any form of the stability keyword"""
         for job_type in ['opt', 'freq', 'sp', 'composite']:
             self.assertNotIn('stable', self._route_for_job_type(job_type).lower())
+
+    def test_a_directed_scan_with_optimization_holds_its_angles(self):
+        """
+        A directed scan with optimization optimizes the geometry of each point and holds every scanned torsion.
+        A directed scan of single points does neither.
+        """
+        decks = list()
+        for scan_type, optimizes in (('brute_force_sp', False), ('cont_opt', True), ('brute_force_opt', True)):
+            species = ARCSpecies(label='ethanol', directed_rotors={scan_type: [[[1, 2], [2, 3]]]},
+                                 xyz="""C	1.1658210	-0.4043550	0.0000000
+                                        C	0.0000000	0.5518050	0.0000000
+                                        O	-1.1894600	-0.2141940	0.0000000
+                                        H	-1.9412580	0.3751850	0.0000000
+                                        H	2.1054020	0.1451160	0.0000000
+                                        H	1.1306240	-1.0387850	0.8830320
+                                        H	1.1306240	-1.0387850	-0.8830320
+                                        H	0.0476820	1.1930570	0.8835910
+                                        H	0.0476820	1.1930570	-0.8835910""")
+            species.determine_rotors()
+            xyz, rotor = species.get_xyz(), species.rotors_dict[0]
+            self.assertEqual((rotor['directed_scan_type'], len(rotor['torsion'])), (scan_type, 2))
+            dihedrals = [get_angle_in_180_range(calculate_dihedral_angle(coords=xyz['coords'], torsion=torsion))
+                         for torsion in rotor['torsion']]
+            job = GaussianAdapter(project='test', job_type='directed_scan', execution_type='queue', testing=True,
+                                  project_directory=os.path.join(self.project_directory, f'directed_{scan_type}'),
+                                  level=Level(method='wb97xd', basis='def2-TZVP'), args={'keyword': {}, 'block': {}},
+                                  constraints=None, torsions=rotor['torsion'], dihedrals=dihedrals, rotor_index=0,
+                                  directed_scan_type=scan_type, species=[species], xyz=xyz)
+            job.write_input_file()
+            with open(os.path.join(job.local_path, input_filenames[job.job_adapter]), 'r') as f:
+                deck = f.read()
+            decks.append(f'{scan_type}:\n{deck}')
+            route = next(line for line in deck.splitlines() if line.startswith('#P'))
+            held = re.findall(r'^D [\d ]+ F$', deck, flags=re.MULTILINE)
+            wanted = [f'D {" ".join(str(atom) for atom in scan)} F' for scan in rotor['scan']] if optimizes else []
+            with self.subTest(directed_scan_type=scan_type):
+                self.assertEqual((re.search(r'\bopt\b', route) is not None, held), (optimizes, wanted),
+                                 msg=f'The route line of a {scan_type} point is:\n{route}\n'
+                                     f'After the geometry stands:\n{deck.split(xyz_to_str(xyz))[-1]!r}\n'
+                                     f'The inputs so far:\n{"".join(decks)}')
 
 
 class TestGaussianConstraintBlock(unittest.TestCase):
