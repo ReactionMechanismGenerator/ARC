@@ -464,7 +464,8 @@ def save_yaml_file(path: str,
 
     The content is written to a temporary file in the same directory, flushed and fsynced, and then
     renamed onto ``path``, so a crash mid-write leaves either the old file or the new one, never a
-    truncated file. An existing file keeps its permission bits.
+    truncated file. An existing file keeps its permission bits. If ``path`` is a symbolic link, the file
+    it points to is replaced and the link stays.
 
     Args:
         path (str): The YAML file path to save.
@@ -475,6 +476,7 @@ def save_yaml_file(path: str,
     yaml_str = to_yaml(py_content=content)
     if '/' in path and os.path.dirname(path) and not os.path.exists(os.path.dirname(path)):
         os.makedirs(os.path.dirname(path))
+    path = os.path.realpath(path)
     tmp_path = f'{path}.{uuid.uuid4().hex}.tmp'
     mode = stat.S_IMODE(os.stat(path).st_mode) if os.path.isfile(path) else None
     try:

@@ -110,6 +110,21 @@ class TestCommon(unittest.TestCase):
         self.assertGreater(modes[1][1], 0)
         self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
 
+    def test_save_yaml_file_writes_through_a_symbolic_link(self):
+        """Test that a save through a symbolic link updates the linked file and keeps the link"""
+        tmp_dir = tempfile.mkdtemp(prefix='arc_test_save_yaml_')
+        self.addCleanup(shutil.rmtree, tmp_dir, ignore_errors=True)
+        project_dir, other_disk = os.path.join(tmp_dir, 'project'), os.path.join(tmp_dir, 'other_disk')
+        os.makedirs(project_dir)
+        target, link = os.path.join(other_disk, 'restart.yml'), os.path.join(project_dir, 'restart.yml')
+        common.save_yaml_file(path=target, content={'project': 'first'})
+        os.symlink(os.path.join('..', 'other_disk', 'restart.yml'), link)
+        common.save_yaml_file(path=link, content={'project': 'second'})
+        self.assertTrue(os.path.islink(link))
+        self.assertEqual(common.read_yaml_file(target), {'project': 'second'})
+        self.assertEqual(os.listdir(project_dir), ['restart.yml'])
+        self.assertEqual(os.listdir(other_disk), ['restart.yml'])
+
     def test_save_yaml_file_keeps_the_old_file_when_the_write_fails(self):
         """Test that a failure before the rename leaves the previous file intact and no temp file behind"""
         tmp_dir = tempfile.mkdtemp(prefix='arc_test_save_yaml_')
