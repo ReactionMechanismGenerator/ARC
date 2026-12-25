@@ -382,7 +382,7 @@ class TestASEAdapter(unittest.TestCase):
         self.assertFalse(is_linear(h2o))
 
     def test_numpy_vibrational_analysis(self):
-        """Test fallback numpy vibrational analysis directly"""
+        """Test fallback numpy vibrational analysis directly. CO2 is placed along the stretch of its Hessian"""
         masses = np.array([16.0, 1.0, 1.0])
         positions = np.array([[0.0, 0.0, 0.0], [0.76, 0.59, 0.0], [-0.76, 0.59, 0.0]])
         n_atoms = len(masses)
@@ -437,7 +437,6 @@ class TestASEAdapter(unittest.TestCase):
         freqs = np.array([0., 0., 0., 0., 0., 666.85873322, 668.56887375, 1362.1172728, 2423.3776014])
 
         conv_factor = 27.211386245988 / (0.529177210903 ** 2)
-        # The molecule lies along the direction in which the Hessian stretches it.
         axis = np.linalg.eigh(hessian)[1][:3, -1]
         positions = np.array([0.0, 1.16, -1.16])[:, np.newaxis] * axis / np.linalg.norm(axis)
         results = numpy_vibrational_analysis(masses, hessian * conv_factor, positions, is_linear=True)
@@ -464,6 +463,7 @@ class TestASEAdapter(unittest.TestCase):
     def add_external_modes(masses, positions, hessian, external):
         """
         Give the translations and rotations of a molecule frequencies that are not zero.
+        An eigenvalue of 1 eV/(A^2*AMU) is a frequency of 521.47 cm^-1.
 
         Args:
             masses (np.ndarray): The atomic masses in AMU.
@@ -479,7 +479,6 @@ class TestASEAdapter(unittest.TestCase):
         vectors = [np.tile(axis, len(masses)) for axis in np.eye(3)] + [np.cross(axis, centered).ravel() for axis in np.eye(3)]
         basis = np.linalg.qr(np.array(vectors).T * weights[:, None])[0]
         projector = np.eye(len(weights)) - basis @ basis.T
-        # One eV/(A^2*AMU) is 521.47 cm^-1 squared.
         eigenvalues = np.sign(external) * (np.array(external) / 521.4709) ** 2
         weighted = projector @ (hessian / np.outer(weights, weights)) @ projector + basis * eigenvalues @ basis.T
         return weighted * np.outer(weights, weights)
@@ -507,11 +506,11 @@ class TestASEAdapter(unittest.TestCase):
                 self.assertAlmostEqual(results['freqs'][0], 44.3, delta=0.1)
 
     def test_an_imaginary_vibration_is_not_exchanged_for_a_rotation(self):
-        """Test that a small imaginary vibration is kept where a rotation has a larger frequency"""
+        """Test that a small imaginary vibration is kept where a rotation has a larger frequency.
+        The vibrations are the space that the external modes leave, where ``ones`` has unit eigenvalues."""
         masses = np.array([15.999, 1.008, 1.008])
         positions = np.array([[0.0, 0.0, 0.0], [0.76, 0.59, 0.0], [-0.76, 0.59, 0.0]])
         weights = np.sqrt(np.repeat(masses, 3))
-        # The vibrations are the space that the external modes leave: unit eigenvalues there, zeros elsewhere.
         ones = self.add_external_modes(masses, positions, np.diag(weights ** 2), [0] * 6) / np.outer(weights, weights)
         vectors = np.linalg.eigh(ones)[1][:, -3:]
         eigenvalues = np.array([-1, 1, 1]) * (np.array([45, 100, 200]) / 521.4709) ** 2
@@ -526,6 +525,7 @@ class TestASEAdapter(unittest.TestCase):
         Test that a TorchANI Hessian of an ethanol geometry that is not a minimum has ``3n - 6`` modes.
 
         TorchANI's own analysis of it has 22 frequencies over 50 cm^-1 in size: 21 vibrations and one rotation.
+        The rotations change the six highest modes, the stretches, by a relative 2e-4 at most, so these test the units.
         """
         data = read_yaml_file(os.path.join(ARC_TESTING_PATH, 'freq', 'output.yml'))
         atoms = Atoms(data['xyz']['symbols'], data['xyz']['coords'])
@@ -533,8 +533,6 @@ class TestASEAdapter(unittest.TestCase):
         results = numpy_vibrational_analysis(masses, hessian, atoms.get_positions())
         self.assertEqual([len(results[key]) for key in ('freqs', 'modes', 'force_constants', 'reduced_masses')], [21] * 4)
         self.assertAlmostEqual(results['freqs'][0], -174.06, delta=0.01)
-        # The rotations hardly change the stretches, so these test the units. They change the shapes of two stretches
-        # that are 8 cm^-1 apart by a relative 2e-4 in the force constant and the reduced mass.
         np.testing.assert_allclose(results['freqs'][-6:], data['freqs'][-6:], atol=1e-3)
         np.testing.assert_allclose(results['force_constants'][-6:], data['force_constants'][-6:], rtol=1e-3)
         np.testing.assert_allclose(results['reduced_masses'][-6:], data['reduced_masses'][-6:], rtol=1e-3)

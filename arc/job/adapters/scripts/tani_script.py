@@ -3,11 +3,10 @@
 
 """
 A standalone script to run TorhANI,
-should be run under the tani environment.
+should be run under the tani environment, for which ``devtools/tani_environment.yml`` pins Python 3.10.
+``ase_script.py`` needs Python 3.10 or later: the future-import defers only the annotations of this script.
 """
 
-# This future-import defers the evaluation of the annotations of this script only.
-# ``ase_script.py``, imported below, needs Python ≥3.10, and ``devtools/tani_environment.yml`` pins 3.10.
 from __future__ import annotations
 
 import argparse

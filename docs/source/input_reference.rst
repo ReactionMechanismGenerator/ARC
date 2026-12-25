@@ -37,7 +37,8 @@ Project and execution:
 * ``verbose`` - logging level.
 * ``running_jobs`` - restart state for submitted jobs.
 * ``output`` - restart/status state for species.
-* ``output_multi_spc`` - restart/status state for multi-species workflows.
+* ``output_multi_spc`` - restart/status state for multi-species workflows. The species key ``multi_species`` is
+  refused in this version of ARC, see https://github.com/ReactionMechanismGenerator/ARC/issues/1202.
 
 Species and reactions:
 

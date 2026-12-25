@@ -30,7 +30,7 @@ h = 6.62606896e-34
 E_h = 4.35974434e-18  # Hartree in Joules
 HARTREE_TO_EV = E_h / e
 SCHEMA_VERSION = 3
-STATIONARY_MAX_FORCE = 0.05  # eV/A, the default fmax of the ASE optimizers
+STATIONARY_MAX_FORCE = 0.05
 N_A = 6.02214179e23
 
 
@@ -513,6 +513,7 @@ def numpy_vibrational_analysis(masses: np.ndarray, hessian: np.ndarray, position
         positions: (n_atoms, 3) array of the geometry of the Hessian in Angstrom.
         is_linear: Whether the molecule is linear, so that it has one rotation less.
         forces: (n_atoms, 3) array in eV/A. If given, only an error is returned unless the geometry is a stationary point.
+                The limit is ``STATIONARY_MAX_FORCE`` in eV/A, the default ``fmax`` of the ASE optimizers.
 
     Returns:
         dict: Containing freqs, modes, force_constants, reduced_masses.
@@ -528,7 +529,7 @@ def numpy_vibrational_analysis(masses: np.ndarray, hessian: np.ndarray, position
     # H_mw = M^-1/2 * H * M^-1/2
     mass_scaled_hessian = hessian * inv_sqrt_mass[:, np.newaxis] * inv_sqrt_mass[np.newaxis, :]
     
-    # 2. Diagonalize in the space that is orthogonal to the mass-weighted translations and rotations
+    # 2. Diagonalize
     axes = np.eye(3)[:, np.newaxis]
     rotations = np.cross(axes, positions - np.average(positions, axis=0, weights=masses))
     external = np.concatenate([np.repeat(axes, len(masses), axis=1), rotations]).reshape(6, -1) / inv_sqrt_mass
