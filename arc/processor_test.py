@@ -5,6 +5,7 @@
 This module contains unit tests for the arc.processor module
 """
 
+import logging
 import os
 import shutil
 import tempfile
@@ -13,9 +14,14 @@ from unittest.mock import patch
 
 import arc.processor as processor
 from arc.checks.common import TS_IRC_FAILED_MARKER
-from arc.common import read_yaml_file
+from arc.common import read_yaml_file, save_yaml_file
+from arc.level import Level
 from arc.reaction import ARCReaction
 from arc.species import ARCSpecies
+from arc.statmech.arkane import STATMECH_FAILURE_KEY
+from arc.statmech.arkane_test import (
+    ARKANE_FAILURE_STDERR, FakeArkaneRun, arkane_conformer_block, arkane_thermo_block, ic3h7_output_entry, make_ic3h7
+)
 
 
 class TestProcessor(unittest.TestCase):
@@ -330,6 +336,93 @@ class TestNotVerifiedGate(unittest.TestCase):
                 self.assertRaisesRegex(OSError, 'rename failed'):
             processor.remove_gated_out_library(libraries_path=libraries_path, library='thermo', gated_out=True)
         rename.assert_called_once()
+
+
+class TestStaleThermoLibrary(unittest.TestCase):
+    """
+    The thermo library of a previous session, after a session whose thermo step gives nothing to write.
+    """
+
+    def run_project(self, species: list, outputs: list, thermo: dict | None = None, converged: bool = True,
+                    compute_thermo: bool = True) -> tuple[str, dict, list]:
+        """
+        Run ``process_arc_project()`` with a stand-in for Arkane and an old thermo library in place.
+
+        Args:
+            species (list): The ARCSpecies objects of the project.
+            outputs (list): The output.py content of each expected Arkane run.
+            thermo (dict, optional): What the thermo-saving script writes, ``None`` if it writes nothing.
+            converged (bool, optional): Whether the species converged.
+            compute_thermo (bool, optional): Whether the project computes thermo.
+
+        Returns:
+            tuple[str, dict, list]: The library path, the output dictionary, and the texts of the removal warnings.
+        """
+        project_directory = tempfile.mkdtemp(prefix='arc_test_stale_thermo_lib_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        lib_path = make_stale_library(os.path.join(project_directory, 'output', 'RMG libraries'), 'thermo', ['old.py'])
+        output_dict = {spc.label: {**ic3h7_output_entry(), 'convergence': converged} for spc in species}
+        arkane = FakeArkaneRun(outputs, stderr=ARKANE_FAILURE_STDERR)
+
+        def execute(command, **kwargs):
+            if thermo is not None and 'save_arkane_thermo.py' in command:
+                save_yaml_file(os.path.join(arkane.arkane_dirs[-1], 'thermo.yaml'), thermo)
+            return arkane(command, **kwargs)
+
+        with patch('arc.statmech.arkane.execute_command', side_effect=execute), \
+                self.assertLogs('arc', level='DEBUG') as logs:
+            logging.getLogger('arc').debug('assertLogs needs one record')
+            processor.process_arc_project(thermo_adapter='arkane', kinetics_adapter='arkane', project='new',
+                                          project_directory=project_directory, reactions=[], output_dict=output_dict,
+                                          species_dict={spc.label: spc for spc in species}, sp_level=Level('gfn2'),
+                                          compute_thermo=compute_thermo, compare_to_rmg=False)
+        self.assertEqual(len(arkane.arkane_dirs), len(outputs))
+        return lib_path, output_dict, [record.getMessage() for record in logs.records
+                                       if record.levelno == logging.WARNING
+                                       and 'removing the thermo library' in record.getMessage()]
+
+    def test_a_failed_thermo_step_removes_the_old_library(self):
+        """The thermo step fails for every species: the old thermo library is removed with a warning"""
+        lib_path, output_dict, warnings = self.run_project([make_ic3h7('A'), make_ic3h7('B')], outputs=[''])
+        self.assertEqual([output_dict[label][STATMECH_FAILURE_KEY]['step'] for label in 'AB'], ['thermo', 'thermo'])
+        self.assertFalse(os.path.exists(lib_path))
+        self.assertEqual(len(warnings), 1)
+
+    def test_a_thermo_script_without_a_result_removes_the_old_library(self):
+        """Arkane works, but the script that reads its thermo gives nothing: the old thermo library is removed"""
+        lib_path, output_dict, warnings = self.run_project(
+            [make_ic3h7('A')], outputs=[arkane_conformer_block('A', 11.0) + arkane_thermo_block('A')])
+        self.assertIsNone(output_dict['A'][STATMECH_FAILURE_KEY])
+        self.assertFalse(os.path.exists(lib_path))
+        self.assertEqual(len(warnings), 1)
+
+    def test_a_partly_failed_thermo_step_writes_the_library_of_this_session(self):
+        """The thermo step fails for one of two species: the new library holds the other one only"""
+        failed = ARCSpecies(label='failed', smiles='CCC')
+        failed.e_elect = 150.1
+        lib_path, output_dict, warnings = self.run_project(
+            [make_ic3h7('good'), failed], outputs=[arkane_conformer_block('good', 11.0) + arkane_thermo_block('good')],
+            thermo={'good': {'H298': 90.0, 'S298': 290.0, 'data': 'NASA()'}})
+        self.assertEqual(output_dict['failed'][STATMECH_FAILURE_KEY]['step'], 'thermo')
+        self.assertEqual(sorted(os.listdir(lib_path)), ['new.py', 'species_dictionary.txt'])
+        with open(os.path.join(lib_path, 'new.py')) as f:
+            content = f.read()
+        self.assertIn('label = "good"', content)
+        self.assertNotIn('failed', content)
+        self.assertEqual(warnings, list())
+
+    def test_the_old_library_stays_without_a_thermo_step_for_it(self):
+        """No thermo step ran for a species meant for the library: the old thermo library stays"""
+        not_for_lib, e0_only = make_ic3h7('A'), make_ic3h7('A')
+        not_for_lib.include_in_thermo_lib, e0_only.e0_only = False, True
+        for case, kwargs in {'not converged': dict(species=[make_ic3h7('A')], outputs=[], converged=False),
+                             'thermo off': dict(species=[make_ic3h7('A')], outputs=[], compute_thermo=False),
+                             'E0 only': dict(species=[e0_only], outputs=['']),
+                             'not for the library': dict(species=[not_for_lib], outputs=[''])}.items():
+            with self.subTest(case=case):
+                lib_path, _, warnings = self.run_project(**kwargs)
+                self.assertEqual(os.listdir(lib_path), ['old.py'])
+                self.assertEqual(warnings, list())
 
 
 def make_stale_library(libraries_path: str, library: str, file_names: list[str]) -> str:

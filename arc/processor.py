@@ -150,15 +150,16 @@ def select_thermo_lib_species(species: list,
 
 def remove_gated_out_library(libraries_path: str, library: str, gated_out: bool) -> None:
     """
-    Remove a library left from an earlier run when the not-verified gate left out every entry of this run.
-    Nothing is removed if nothing was gated out.
+    Remove a library left from an earlier run, with a warning, when this run computed entries for it but can write none:
+    the computation gave no result, or the not-verified gate left the results out.
 
     Args:
         libraries_path (str): The path of the RMG libraries directory.
         library (str): The library directory name, 'thermo' or 'kinetics'.
-        gated_out (bool): Whether this run had entries to write that the gate left out.
+        gated_out (bool): Whether this run computed entries meant for the library, none of which can be written.
     """
-    if gated_out:
+    if gated_out and os.path.isdir(os.path.join(libraries_path, library)):
+        logger.warning(f'No entry to write; removing the {library} library of a previous session.')
         remove_stale_library(libraries_path=libraries_path, library=library)
 
 
@@ -373,8 +374,7 @@ def process_arc_project(thermo_adapter: str,
                                 not_verified=spc_not_verified)
     else:
         remove_gated_out_library(libraries_path=libraries_path, library='thermo',
-                                 gated_out=any(spc.thermo is not None and spc.thermo.data and spc.include_in_thermo_lib
-                                               for spc in converged_species))
+                                 gated_out=any(spc.include_in_thermo_lib for spc in converged_species))
 
     # 3. Transport
     if compute_transport:
