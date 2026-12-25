@@ -9117,6 +9117,7 @@ class RestartableStubJob(StubJob):
         super().__init__(job_type=job_type, job_adapter=job_adapter)
         self.tsg = tsg
         self.killed = job_adapter in killed_adapters
+        self.make_job_list = MagicMock()
 
     def as_dict(self) -> dict:
         """Return a dictionary representation of the job, used when saving the restart file."""
@@ -12887,6 +12888,8 @@ class TestSaveBeforeSubmit(_FakeClusterTestCase):
                 self.run_kind(sched, 'opt')
         self.assertEqual(save.call_count, 1)
         self.assertEqual(self.cluster.submitted, [])
+        job, = self.scheduler(restart_dict=read_yaml_file(sched.restart_path)).job_dict[self.LABEL]['opt'].values()
+        self.assertEqual((job.job_id, os.path.exists(os.path.join(job.local_path, 'submissions.txt'))), (1, False))
 
     def test_real_queue_programs_accept_then_kill_and_restart_without_a_second_copy(self):
         from arc.job.lost_submission_test import FakeScheduler as QueuePrograms
@@ -13069,6 +13072,29 @@ class TestSaveBeforeSubmit(_FakeClusterTestCase):
                 patch.object(self.client, 'delete_job') as delete_job:
             delete_main()
         self.assertEqual([call.args[0] for call in delete_job.call_args_list], ['101', '102'])
+
+    def test_the_delete_utility_finds_the_job_list_that_a_restart_made_again(self):
+        job = self.run_kind(self.scheduler('server2'), 'opt')
+        os.remove(self.job_list_path())
+        self.scheduler('server2', read_yaml_file(os.path.join(self.project_directory, 'restart.yml')))
+        with patch('sys.argv', ['delete.py', '-j', job.job_server_name, '-s', 'server2']), \
+                patch('arc.utils.delete.local_arc_path', self.project_directory), \
+                patch('arc.utils.delete.delete_all_arc_jobs', lambda jobs, **_: self.client.delete_jobs(jobs)), \
+                patch.object(self.client, 'delete_job', side_effect=AssertionError('a job was deleted')):
+            delete_main()
+        with open(self.job_list_path()) as f:
+            self.assertEqual([row[0] for row in csv.reader(f)], ['job_num'])
+
+    def test_a_killed_job_gets_the_second_line_of_a_job_list_that_was_deleted(self):
+        for server in ('local', 'server2'):
+            for when in ('accepted', 'before_acceptance'):
+                with self.subTest(server=server, when=when):
+                    sched, job = self.kill(server, 'opt', when)
+                    os.remove(self.job_list_path())
+                    self.restart(sched, job).submit_unsubmitted_jobs()
+                    with open(self.job_list_path()) as f:
+                        rows = [(row.get('job_name'), row.get('job_id')) for row in csv.DictReader(f)]
+                    self.assertEqual(rows, [(job.job_name, '101')])
 
     def test_a_scan_killed_after_acceptance_does_not_share_its_name_with_the_next_scan(self):
         for server in ('local', 'server2'):
@@ -13400,6 +13426,30 @@ class TestSaveBeforeSubmit(_FakeClusterTestCase):
                 # As in check_the_rerun_is_not_the_queued_job(), only the local queue gets a second submission.
                 self.assertEqual((new.job_id, len(self.cluster.submitted)),
                                  ('102', 2) if server == 'local' else (0, 1))
+
+    def restart_without_a_record(self, server, content=None):
+        """Restart ARC with conformer job 101, for which its folder has no whole line. The queue drops the next job."""
+        self.new_cluster(['accepted', 'dropped'])
+        path = self.rewrite_the_submissions(self.scheduler(server), content=content)
+        return self.scheduler(server, read_yaml_file(os.path.join(self.project_directory, 'restart.yml'))), path
+
+    def test_a_new_job_ignores_an_older_one_of_its_folder_that_an_older_arc_submitted(self):
+        for server, expected in (('local', ('102', 2)), ('server2', (0, 1))):
+            with self.subTest(server=server), self.one_name_for_every_job(server):
+                restarted, path = self.restart_without_a_record(server)
+                state = f'record: {os.path.exists(path)}, saved: {self.saved_job(restarted)}'
+                new = self.run_kind(restarted, 'conf_opt')
+                self.assertEqual((new.job_id, len(self.cluster.submitted)), expected, state)
+
+    def test_a_queued_job_has_one_record_after_each_restart(self):
+        for server, cut in (('local', False), ('server2', False), ('local', True), ('server2', True)):
+            with self.subTest(server=server, cut=cut):
+                sched, path = self.restart_without_a_record(server, f'101\t{server}' if cut else None)
+                for _ in range(2):
+                    with open(path) as f:
+                        self.assertEqual(f.read(), f'101\t{server}\n')
+                    sched.save_restart_dict(force=True)
+                    sched = self.scheduler(server, read_yaml_file(sched.restart_path))
 
     def test_a_restart_records_a_lost_submission_only_if_it_is_in_the_queue(self):
         for server in ('local', 'server2'):

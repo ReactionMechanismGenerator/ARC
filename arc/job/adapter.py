@@ -275,9 +275,7 @@ class JobAdapter(ABC):
         leverage available short of full remote-pipe support.
         """
         execution_type = JobExecutionTypeEnum(self.execution_type)
-        # These adapters' queue methods run locally instead of submitting to a queue.
-        submits = execution_type == JobExecutionTypeEnum.queue and self.job_adapter not in (
-            'autotst', 'heuristics', 'kinbot', 'linear', 'openbabel', 'pyscf', 'torchani')
+        submits = self.submits_to_queue()
         if submits:
             ignored_ids = tuple(getattr(self, '_submission_ignored_job_ids', ())) + self.read_submissions()
             self._submission_ignored_job_ids = tuple(dict.fromkeys(ignored_ids))
@@ -310,6 +308,11 @@ class JobAdapter(ABC):
         if not self.restarted:
             self.write_initiated_job_to_csv_file()
 
+    def submits_to_queue(self) -> bool:
+        """Whether this job goes to a queue. The queue methods of the adapters listed here run locally instead."""
+        return JobExecutionTypeEnum(self.execution_type) == JobExecutionTypeEnum.queue and self.job_adapter not in (
+            'autotst', 'heuristics', 'kinbot', 'linear', 'openbabel', 'pyscf', 'torchani')
+
     def read_submissions(self) -> tuple[str, ...]:
         """
         Read the IDs of the earlier jobs that were submitted from this job's folder to its server.
@@ -338,7 +341,8 @@ class JobAdapter(ABC):
                 f.seek(0)
                 content = f.read()
                 line_end = '\n' if content and not content.endswith('\n') else ''
-                f.write(f'{line_end}{self.job_id}\t{self.server}\n')
+                line = f'{self.job_id}\t{self.server}'
+                f.write(line_end if line in content.splitlines() else f'{line_end}{line}\n')
         except OSError as e:
             logger.warning(f'Could not record job ID {self.job_id} of {self.job_name} in {path}: {e}')
 
@@ -766,13 +770,8 @@ class JobAdapter(ABC):
             except FileNotFoundError:
                 pass  # Another process already rotated the file.
 
-    def _set_job_number(self):
-        """
-        Used as the entry number in the database, as well as the job name on the server.
-        Also sets other attributes: job_name, job_server_id.
-        This is not an abstract method and should not be overwritten.
-        """
-        # 1. Set job_number.
+    def make_job_list(self) -> str:
+        """Make initiated_jobs.csv with its header if it is missing or of a very old version, and return its path."""
         local_arc_path_ = local_arc_path if os.path.isdir(local_arc_path) else ARC_PATH
         csv_path = os.path.join(local_arc_path_, 'initiated_jobs.csv')
         if os.path.isfile(csv_path):
@@ -788,6 +787,16 @@ class JobAdapter(ABC):
                 row = ['job_num', 'project', 'species_label', 'job_type', 'is_ts', 'charge', 'multiplicity',
                        'job_name', 'job_id', 'server', 'job_adapter', 'memory', 'level']
                 writer.writerow(row)
+        return csv_path
+
+    def _set_job_number(self):
+        """
+        Used as the entry number in the database, as well as the job name on the server.
+        Also sets other attributes: job_name, job_server_id.
+        This is not an abstract method and should not be overwritten.
+        """
+        # 1. Set job_number.
+        csv_path = self.make_job_list()
         with open(csv_path, 'r') as f:
             reader = csv.reader(f, dialect='excel')
             line_count = 0
@@ -821,9 +830,7 @@ class JobAdapter(ABC):
         Write an initiated ARC job into the initiated_jobs.csv file.
         """
         if not self.testing:
-            local_arc_path_ = local_arc_path if os.path.isdir(local_arc_path) else ARC_PATH
-            csv_path = os.path.join(local_arc_path_, 'initiated_jobs.csv')
-            with open(csv_path, 'a') as f:
+            with open(self.make_job_list(), 'a') as f:
                 writer = csv.writer(f, dialect='excel')
                 row = [self.job_num, self.project, self.species_label, self.job_type, self.is_ts, self.charge,
                        self.multiplicity, self.job_name, self.job_id, self.server, self.job_adapter,

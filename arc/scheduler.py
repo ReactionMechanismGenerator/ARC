@@ -7706,6 +7706,9 @@ class Scheduler(object):
                     job._before_queue_submit = lambda job=job, label=spc_label: self.save_before_queue_submission(label, job)
                     # The folder of a conformer or a TS guess job does not show the job's number.
                     raise_highest_job_number(self.project_directory, [job.job_server_name or ''])
+                    job.make_job_list()
+                    if job.job_id and job.submits_to_queue():
+                        job.record_submission()
                     if isinstance(restricted_used, (bool, list)):
                         job.restricted_used = restricted_used
                     unsubmitted = job.execution_type != 'incore' and job.job_id is None \
