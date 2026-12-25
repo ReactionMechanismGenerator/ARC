@@ -13923,9 +13923,41 @@ class TestScanResolution(_FakeClusterTestCase):
             job (JobAdapter): The scan job.
             scan_res (float): The expected resolution in degrees.
         """
-        with open(os.path.join(self.cluster.jobs[job.job_id]['folder'], 'input.gjf')) as f:
-            steps = re.findall(r'^D [\d ]+ S (\d+) (\S+)$', f.read(), re.MULTILINE)
+        steps = re.findall(r'^D [\d ]+ S (\d+) (\S+)$', self.submitted_input(job), re.MULTILINE)
         self.assertEqual((job.scan_res, steps), (scan_res, [(str(int(360 / scan_res)), f'{scan_res:.1f}')]))
+
+    def submitted_input(self, job):
+        """The text of the input file in the folder that was submitted."""
+        folder = self.cluster.jobs[job.job_id]['folder']
+        with open(os.path.join(folder, settings['input_filenames'][job.job_adapter])) as f:
+            return f.read()
+
+    def end_with_error(self, sched, job):
+        """End a scan with the status of a real Gaussian scan that ran out of steps, and return the next scan."""
+        self.cluster.finish()
+        sched.running_jobs[self.SCANNED].clear()
+        path = os.path.join(ARC_TESTING_PATH, 'trsh', 'gaussian', 'ts_scan_maxsteps.out')
+        status = determine_ess_status(output_path=path, species_label=self.SCANNED, job_type='scan')
+        job.job_status = ['done', dict(zip(('status', 'keywords', 'error', 'line'), status))]
+        sched.check_scan_job(label=self.SCANNED, job=job)
+        return self.newest_scan(sched)
+
+    def test_a_scan_that_ends_with_an_ess_error_keeps_its_resolution(self):
+        """
+        After an ESS error, a scan keeps the resolution that troubleshooting gave it. A scan at the default gets none
+        of its own.
+        """
+        for server in ('local', 'server2'):
+            for resolution in (4.0, self.DEFAULT):
+                with self.subTest(server=server, resolution=resolution):
+                    sched = self.one_rotor_session(server)
+                    sched.run_scan_jobs(self.SCANNED)
+                    if resolution != self.DEFAULT:
+                        self.increase_resolution(sched, self.newest_scan(sched))
+                    job = self.end_with_error(sched, self.newest_scan(sched))
+                    self.assertIn('maxcycle=200', self.submitted_input(job))
+                    self.check_submitted(job, resolution)
+                    self.assertEqual('scan_res' in job.as_dict()['args']['trsh'], resolution != self.DEFAULT)
 
     def submit_after_restart(self, sched, server):
         """Restart ARC, which submits the one scan that was held back, and return this scan."""
