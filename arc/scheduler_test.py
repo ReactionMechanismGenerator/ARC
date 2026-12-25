@@ -8316,6 +8316,91 @@ H      -0.38158795    1.01273118   -0.02607927""")),
                 self._assert_refused_at_start('levels: opt_level mrci/cc-pvtz (opt job in molpro).',
                                               **{**run, **change})
 
+    def _run_with_no_opt(self, geometries=2, on=('sp',), running=None, note_in=None, attributes=None, **kwargs):
+        """
+        Get a run of methylamine with an opt and an sp level at MRCI, and with opt and conf_opt off.
+
+        Args:
+            geometries (int, optional): The number of geometries that are given for the species.
+            on (tuple, optional): The job types that are on.
+            running (dict, optional): A job that the restart file lists as running.
+            note_in (str, optional): The argument whose output has the note of a conformer troubleshooting round.
+            attributes (dict, optional): Attributes of the species.
+            **kwargs: More arguments of the scheduler, or other values for them.
+
+        Returns:
+            dict: The arguments of the scheduler.
+        """
+        mrci, dft = Level(method='mrci', basis='cc-pvtz', software='molpro'), Level(repr='b3lyp/6-31g(d)')
+        species = ARCSpecies(label='methylamine', smiles='CN', xyz=[self.spc1.get_xyz()] * geometries)
+        vars(species).update(attributes or dict())
+        run = {'opt_level': mrci, 'sp_level': mrci, 'freq_level': dft, 'scan_level': dft, 'species_list': [species],
+               'job_types': {key: key in on for key in initialize_job_types(specific_job_type='sp')}}
+        if running is not None:
+            run['restart_dict'] = {'running_jobs': {'methylamine': [{'job_name': 'a1', **running}]}}
+        if note_in is not None:
+            output = self._start_at_levels()[0].output
+            output['methylamine']['conformers'] = CONFORMER_ISOMORPHISM_TRSH_NOTE.format(level='wb97xd/def2tzvp')
+            run[note_in] = {'output': output} if note_in == 'restart_dict' else output
+        return {**run, **kwargs}
+
+    @patch('arc.scheduler.job_factory')
+    @patch('arc.scheduler.Scheduler.run_job')
+    def test_start_refuses_an_opt_level_if_an_optimization_can_follow(self, _, __):
+        """Conformers that wait for a choice, other job types and a restart lead to an opt with opt and conf_opt off"""
+        dft, mrci = Level(repr='b3lyp/6-31g(d)'), Level(method='mrci', basis='cc-pvtz', software='molpro')
+        for run in ({'dont_gen_confs': ['methylamine']}, {'attributes': {'conformer_energies': [None, -1.0]}},
+                    {'geometries': 1, 'on': ('sp', 'rotors')}, {'geometries': 1, 'on': ('sp', 'freq')},
+                    {'running': {'job_type': 'conf_opt', 'conformer': 0}},
+                    {'geometries': 1, 'running': {'job_type': 'opt'}},
+                    {'geometries': 1, 'running': {'job_type': 'scan'}}, {'note_in': 'restart_dict'},
+                    {'geometries': 1, 'attributes': {'stability_pending_opt_job': 'opt_a1'}}, {'note_in': 'output'}):
+            for expected, levels in [
+                    ('opt_level mrci/cc-pvtz (opt', {}),
+                    ('conformer_opt_level mrci/cc-pvtz (conf_opt', {'opt_level': dft, 'conformer_opt_level': mrci}),
+                    ('adaptive_levels mrci/cc-pvtz (opt job in molpro), adaptive_levels mrci/cc-pvtz (conf_opt',
+                     {'opt_level': dft, 'adaptive_levels': {(1, 'inf'): {('opt', 'conf_opt'): mrci}}})]:
+                with self.subTest(expected=expected, run=str(run)):
+                    self._assert_refused_at_start(f'levels: {expected} job in molpro).',
+                                                  **self._run_with_no_opt(**levels, **run))
+
+    @patch('arc.scheduler.job_factory')
+    @patch('arc.scheduler.Scheduler.run_job')
+    def test_start_allows_an_opt_level_if_no_optimization_can_follow(self, _, __):
+        """Conformers that nobody asks about, a chosen or loaded geometry, and only safe jobs, on or running"""
+        chosen, listed = {'initial_xyz': self.spc1.get_xyz()}, {'dont_gen_confs': ['methylamine']}
+        for run in ({}, {'attributes': chosen, **listed}, {'attributes': {'final_xyz': self.spc1.get_xyz()}, **listed},
+                    {'attributes': {'yml_path': 'loaded.yml'}, **listed}, {'on': ('sp', 'onedmin', 'orbitals')},
+                    {'geometries': 1, 'note_in': 'restart_dict'}, {'attributes': chosen, 'note_in': 'restart_dict'},
+                    {'geometries': 1, 'running': {'job_type': 'sp'}, 'attributes': {'active': {'e_o': (12, 9)}}}):
+            with self.subTest(run=str(run)):
+                self._assert_allowed_at_start(**self._run_with_no_opt(**run))
+        run = self._run_with_no_opt(opt_level=Level(repr='b3lyp/6-31g(d)'))
+        run['species_list'].append(ARCSpecies(label='TS0', is_ts=True))
+        self._assert_allowed_at_start(**{**run, 'conformer_opt_level': run['sp_level']})
+
+    @patch('arc.scheduler.Scheduler.refuse_unserved_multireference_levels')
+    @patch('arc.scheduler.Scheduler.run_job')
+    def test_an_opt_follows_conformer_jobs_with_opt_and_conf_opt_off(self, mock_run_job, _):
+        """Given conformers, and a freq job with a negative frequency, lead to an opt job at the MRCI opt level"""
+        path, dft = os.path.join(ARC_TESTING_PATH, 'freq', 'Gaussian_neg_freq.out'), Level(repr='b3lyp/6-31g(d)')
+        for on, geometries in [(('sp',), 2), (('sp', 'freq'), 1)]:
+            species = ARCSpecies(label='spc', xyz=[parser.parse_geometry(path)] * geometries)
+            for job in (self.job3, self.job1):
+                job.job_status = ['done', {'status': 'done', 'keywords': [], 'error': '', 'line': ''}]
+                job.local_path_to_output_file = path
+            sched = self._start_at_levels(**self._run_with_no_opt(
+                on=on, species_list=[species], conformer_opt_level=dft, dont_gen_confs=['spc'] * (geometries - 1)))[0]
+            sched.testing = False
+            sched.check_freq_job('spc', self.job3) if 'freq' in on else sched.run_conformer_jobs()
+            self.assertNotIn('opt', [call.kwargs['job_type'] for call in mock_run_job.call_args_list])
+            sched.job_dict['spc']['conf_opt'], sched.running_jobs = {0: self.job1}, {'spc': ['conf_opt_0']}
+            sched.schedule_jobs()
+            self.assertIsNotNone(species.conformer_energies[0])
+            self.assertIn(('opt', 'mrci/cc-pvtz, software: molpro'), [
+                (call.kwargs['job_type'], str(call.kwargs['level_of_theory'])) for call in mock_run_job.call_args_list])
+            mock_run_job.reset_mock()
+
     def test_start_allows_an_orca_level_with_a_casscf_block_from_the_user(self):
         """SC-NEVPT2 in ORCA is refused, but starts with one WARNING if its args hold a %casscf block"""
         level = {'method': 'sc-nevpt2', 'basis': 'cc-pvtz', 'software': 'orca'}

@@ -1667,6 +1667,9 @@ class Scheduler(object):
         Refuse to run if a job can run at a multireference level in a form that the input writer of its program (Molpro,
         Orca or CFOUR) does not serve, or before its species has the active space that it needs. An Orca level with a
         %casscf block from the user only gets a warning. The levels are copied, since deducing a program changes them.
+        The opt and conformer opt levels are judged unless only sp, onedmin and orbitals jobs are on or running, and
+        each species has its geometry, with no choice between conformers and no stability verdict open. With a TS, the
+        opt level is always judged.
 
         Args:
             levels (list[tuple[str, Level | None, str]]): The arguments, their levels and the job types that run at
@@ -1679,11 +1682,18 @@ class Scheduler(object):
                     for job_types, level in by_job_type.items()
                     for job_type in ([job_types] if isinstance(job_types, str) else job_types)]
         has_ts = bool(self.rxn_list) or any(spc.is_ts for spc in self.species_list)
-        conf_opt = self.job_types['conf_opt'] or any(spc.get_xyz(generate=False) is None for spc in self.species_list
-                                                     if not spc.is_ts)
-        can_run = {**self.job_types, 'conformer_opt_level': conf_opt, 'ts_guess_level': has_ts,
-                   'conf_opt': conf_opt or has_ts, 'opt': self.job_types['opt'] or conf_opt or has_ts,
-                   'scan': self.job_types['rotors']}
+        safe, restart = {'sp', 'onedmin', 'orbitals'}, self.restart_dict or dict()
+        outputs = (self.output, restart.get('output') or dict())
+        running = [job for jobs in (restart.get('running_jobs') or dict()).values() for job in jobs or list()]
+        waiting = [spc for spc in self.species_list if not spc.is_ts and not spc.yml_path and (
+            spc.get_xyz(generate=False) is None or len(spc.conformers) > 1 and not spc.initial_xyz and not spc.final_xyz
+            and (spc.label in self.dont_gen_confs or any(energy is not None for energy in spc.conformer_energies)
+                 or any(output.get(spc.label, dict()).get('conformers') for output in outputs)))]
+        settled = not waiting and all(job_type in safe for job_type, is_on in self.job_types.items() if is_on) \
+            and all(job.get('job_type') in safe for job in running) \
+            and not any(spc.stability_pending_opt_job for spc in self.species_list)
+        can_run = {**self.job_types, 'conformer_opt_level': not settled, 'ts_guess_level': has_ts,
+                   'conf_opt': not settled or has_ts, 'opt': not settled or has_ts, 'scan': self.job_types['rotors']}
         given_spaces = all(spc.active or spc.yml_path for spc in self.species_list) \
             and {rxn.ts_label for rxn in self.rxn_list} <= {spc.label for spc in self.species_list}
         refused, given_blocks = list(), list()
