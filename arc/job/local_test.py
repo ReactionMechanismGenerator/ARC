@@ -69,17 +69,17 @@ class TestLocal(unittest.TestCase):
         """Test determining a job ID from the stdout of a job submission command."""
         # Slurm
         stdout_1 = ['Submitted batch job 17670585']
-        job_id = local._determine_job_id(stdout_1, cluster_soft='slurm')
+        job_id = local.determine_job_id(stdout_1, cluster_soft='slurm')
         self.assertEqual(job_id, '17670585')
 
         # HTCondor
         stdout_2 = ['Submitting job(s).', '1 job(s) submitted to cluster 5263.']
-        job_id = local._determine_job_id(stdout_2)
+        job_id = local.determine_job_id(stdout_2, cluster_soft='HTCondor')
         self.assertEqual(job_id, '5263')
 
         # Wrong server name
         with self.assertRaises(ValueError):
-            local._determine_job_id(stdout_2, cluster_soft='wrong')
+            local.determine_job_id(stdout_2, cluster_soft='wrong')
 
     def test_get_last_modified_time(self):
         """Test the get_last_modified_time() function"""
@@ -258,10 +258,10 @@ class TestLocal(unittest.TestCase):
         self.assertEqual(mock_execute.call_count, 1)
 
     def test_submit_job_does_not_read_a_banner_beside_an_error_as_an_id(self):
-        for cluster_soft in ('slurm', 'pbs', 'oge', 'htcondor'):
+        for cluster_soft, error in (('slurm', ['-']), ('pbs', ['-']), ('pbs', []), ('oge', ['-']), ('htcondor', ['-'])):
             with self.subTest(cluster_soft=cluster_soft), \
                     patch('arc.job.local.execute_command', side_effect=self._cluster_without_jobs(
-                        (['Welcome.'], ['submission failed']), list())), patch('time.sleep'):
+                        (['2026.12.25 is a holiday'], error), list())), patch('time.sleep'):
                 status, job_id = local.submit_job(path='.', cluster_soft=cluster_soft, submit_cmd='sub',
                                                   submit_filename='submit.sh')
                 self.assertEqual(status, 'errored')
@@ -474,6 +474,13 @@ class TestLocalQueueQueryExitStatus(unittest.TestCase):
             local.check_running_jobs_ids()
             local.check_job_status(4242)
             local.delete_all_local_arc_jobs(jobs=list())
+        self.assertEqual([c.kwargs.get('timeout') for c in execute.call_args_list], [42, 42, 42])
+
+    def test_the_lookup_of_a_lost_submission_passes_the_timeout(self):
+        with patch.dict(local.servers, {'local': {'cluster_soft': 'Slurm'}}), \
+                patch('arc.job.local.configured_queue_query_timeout', return_value=42), \
+                patch('arc.job.local.execute_command', return_value=(['ARC_JOB_FOLDER', '/r', '/r'], [], 0)) as execute:
+            self.assertIsNone(local.recover_submission('/r'))
         self.assertEqual([c.kwargs.get('timeout') for c in execute.call_args_list], [42, 42, 42])
 
     def test_other_commands_keep_no_timeout(self):

@@ -38,6 +38,7 @@ from arc.common import (ARC_PATH,
                         read_yaml_file,
                         safe_copy_file,
                         save_yaml_file,
+                        signed_angular_diff,
                         sort_two_lists_by_the_first,
                         torsions_to_scans,
                         )
@@ -1197,6 +1198,7 @@ class Scheduler(object):
         e.g., jobs restored from a restart file whose rotor the reactive-ring check rejected after the restart.
         Each such job is removed from ``running_jobs``, ``unsubmitted_jobs`` and ``job_dict``, and a queue job with
         a job ID is deleted from the server. A delete command that fails is logged as a warning.
+        A job whose submission is unknown is looked for in the queue first (see ``delete_stranded_job()``).
 
         Args:
             label (str): The TS label.
@@ -1214,7 +1216,9 @@ class Scheduler(object):
                             f"lies in the reactive ring of the TS.")
                 self.unsubmitted_jobs = [(queued_label, queued) for queued_label, queued in self.unsubmitted_jobs
                                          if queued is not job]
-                if job.execution_type != 'incore' and job.job_id is not None:
+                if job.job_status[0] == SUBMISSION_UNKNOWN:
+                    self.delete_stranded_job(label=label, job=job)
+                elif job.execution_type != 'incore' and job.job_id is not None:
                     try:
                         job.delete()
                     except Exception as e:
@@ -1970,6 +1974,7 @@ class Scheduler(object):
     def execute_job(self, label: str, job: JobAdapter) -> bool:
         """
         Execute a job, and stop it if it may be in the queue without ARC knowing its job ID.
+        An adapter may raise a ``JobError`` on such a submission, which is then not raised again.
 
         Args:
             label (str): The species label.
@@ -1981,7 +1986,6 @@ class Scheduler(object):
         try:
             job.execute()
         except JobError:
-            # An adapter may raise on a submission that gave no job ID.
             if job.job_status[0] != SUBMISSION_UNKNOWN:
                 raise
             if not job.restarted:
@@ -2661,15 +2665,15 @@ class Scheduler(object):
                 chosen_tsg.energy = 0.0
                 self.species_dict[label].initial_xyz = chosen_tsg.initial_xyz
                 self.species_dict[label].mol_from_xyz(get_cheap=False)
-                if not self.composite_method:
-                    self.run_opt_job(label, fine=self.fine_only)
-                else:
-                    self.run_composite_job(label)
                 self.species_dict[label].chosen_ts_method = chosen_tsg.method
                 self.species_dict[label].successful_methods = [chosen_tsg.method]
                 paths_key, log_path = _ts_guess_path_provenance(chosen_tsg)
                 if paths_key and log_path:
                     self.output[label]['paths'][paths_key] = log_path
+                if not self.composite_method:
+                    self.run_opt_job(label, fine=self.fine_only)
+                else:
+                    self.run_composite_job(label)
 
     def run_opt_job(self, label: str, fine: bool = False):
         """
@@ -2906,7 +2910,8 @@ class Scheduler(object):
                     # Check that this job isn't already running on the server (from a restarted project).
                     for directed_scan_job in self.job_dict[label]['directed_scan'].values():
                         if directed_scan_job.torsions == nested_torsions(torsions) \
-                                and directed_scan_job.job_name in self.unfinished_job_names(label):
+                                and directed_scan_job.job_name in self.unfinished_job_names(label) \
+                                and not ('brute' in directed_scan_type and directed_scan_job.rotor_index == i):
                             break
                     else:
                         if 'cont' in directed_scan_type:
@@ -4066,6 +4071,9 @@ class Scheduler(object):
         'brute_force_sp_diagonal', 'brute_force_opt_diagonal', or 'cont_opt_diagonal'.
         Here we treat ``cont`` and ``brute_force`` separately, and also consider the ``diagonal`` keyword.
         The differentiation between ``sp`` and ``opt`` is done in the Job module.
+        While a ``brute_force`` scan of this rotor is unfinished, e.g., if ARC was stopped during its submission, only
+        its missing points are submitted (see ``get_known_scan_points()``). Otherwise the whole scan is submitted, and
+        results of an earlier scan of the rotor are dropped, since they can belong to another geometry.
 
         Args:
             label (str): The species label.
@@ -4113,50 +4121,28 @@ class Scheduler(object):
                                                                                     index=0))
                 dihedrals[tuple(torsion)] = [get_angle_in_180_range(original_dihedral + i * increment) for i in
                                              range(int(360 / increment) + 1)]
+            known_points = self.get_known_scan_points(label=label, rotor_index=rotor_index)
+            if not known_points:
+                self.species_dict[label].rotors_dict[rotor_index]['directed_scan'] = dict()
             modified_xyz = xyz
             if 'diagonal' not in directed_scan_type:
                 # increment dihedrals one by one (resulting in an ND scan)
-                all_dihedral_combinations = list(itertools.product(*[dihedrals[tuple(torsion)] for torsion in torsions]))
-                for dihedral_tuple in all_dihedral_combinations:
-                    for torsion, dihedral in zip(torsions, dihedral_tuple):
-                        self.species_dict[label].set_dihedral(scan=torsion,
-                                                              index=0,
-                                                              deg_abs=dihedral,
-                                                              count=False,
-                                                              xyz=modified_xyz)
-                        modified_xyz = self.species_dict[label].initial_xyz
-                    self.species_dict[label].rotors_dict[rotor_index]['number_of_running_jobs'] += 1
-                    self.run_job(label=label,
-                                 xyz=modified_xyz,
-                                 level_of_theory=self.scan_level,
-                                 job_type='directed_scan',
-                                 directed_scan_type=directed_scan_type,
-                                 torsions=torsions,
-                                 dihedrals=list(dihedral_tuple),
-                                 rotor_index=rotor_index,
-                                 )
+                points = list(itertools.product(*[dihedrals[tuple(torsion)] for torsion in torsions]))
             else:
                 # increment all dihedrals at once (resulting in a unique 1D scan along several changing dimensions)
-                for i in range(len(dihedrals[tuple(torsions[0])])):
-                    for torsion in torsions:
-                        dihedral = dihedrals[tuple(torsion)][i]
-                        self.species_dict[label].set_dihedral(scan=torsion,
-                                                              index=0,
-                                                              deg_abs=dihedral,
-                                                              count=False,
-                                                              xyz=modified_xyz)
-                        modified_xyz = self.species_dict[label].initial_xyz
-                    dihedrals = [dihedrals[tuple(torsion)][i] for torsion in torsions]
-                    self.species_dict[label].rotors_dict[rotor_index]['number_of_running_jobs'] += 1
-                    self.run_job(label=label,
-                                 xyz=modified_xyz,
-                                 level_of_theory=self.scan_level,
-                                 job_type='directed_scan',
-                                 directed_scan_type=directed_scan_type,
-                                 torsions=torsions,
-                                 dihedrals=dihedrals,
-                                 rotor_index=rotor_index,
-                                 )
+                points = list(zip(*[dihedrals[tuple(torsion)] for torsion in torsions]))
+            for point in points:
+                if any(all(abs(signed_angular_diff(*angles)) <= 0.02 for angles in zip(point, known_point))
+                       for known_point in known_points):
+                    continue
+                for torsion, dihedral in zip(torsions, point):
+                    self.species_dict[label].set_dihedral(scan=torsion, index=0, deg_abs=dihedral, count=False,
+                                                          xyz=modified_xyz)
+                    modified_xyz = self.species_dict[label].initial_xyz
+                self.species_dict[label].rotors_dict[rotor_index]['number_of_running_jobs'] += 1
+                self.run_job(label=label, xyz=modified_xyz, level_of_theory=self.scan_level, job_type='directed_scan',
+                             directed_scan_type=directed_scan_type, torsions=torsions, dihedrals=list(point),
+                             rotor_index=rotor_index)
 
         elif 'cont' in directed_scan_type:
             # spawn jobs one by one
@@ -4291,10 +4277,10 @@ class Scheduler(object):
                         label=label,
                         original_dihedral=self.species_dict[label].rotors_dict[rotor_dict_index]['original_dihedrals'],
                     )
-                elif len(results['scans']) == 2:
+                elif len(results['scans']) == 2 and 'diagonal' not in rotor_dict['directed_scan_type']:
                     plotter.plot_2d_rotor_scan(results=results, path=rotor_path)
                 else:
-                    logger.debug('Not plotting ND rotors with N > 2')
+                    logger.debug('Not plotting ND rotors with N > 2, nor a diagonal scan of several torsions')
 
     def process_conformers(self, label):
         """
@@ -6428,8 +6414,9 @@ class Scheduler(object):
             label (str): The species label.
         """
         if self.stranded_jobs.get(label):
-            logger.info(f'Not judging the convergence of {label}: its jobs {self.stranded_jobs[label]} were left on an '
-                        f'unreadable queue, and a restart picks them up.')
+            logger.info(f'Not judging the convergence of {label}: ARC stopped following its jobs '
+                        f'{self.stranded_jobs[label]}, since the queue gave no answer or no clear one about them, and '
+                        f'a restart picks them up.')
             self.save_restart_dict()
             return
         if self.deferred_jobs.get(label):
@@ -6702,6 +6689,26 @@ class Scheduler(object):
         return sum(job.job_name in unfinished and job.rotor_index == rotor_index
                    and 'brute_force' in job.directed_scan_type
                    for job in self.job_dict[label]['directed_scan'].values())
+
+    def get_known_scan_points(self, label: str, rotor_index: int) -> list[list[float]]:
+        """
+        Get the points of an unfinished brute-force directed scan that must not be submitted again.
+        A point that failed for good has no result, so each restart submits it once more while the scan is unfinished.
+
+        Args:
+            label (str): The species label.
+            rotor_index (int): The rotor's index in ``species.rotors_dict``.
+
+        Returns:
+            list[list[float]]: The angles of each point with a result or an unfinished job. Empty if no job is left.
+        """
+        if not self.count_unfinished_scan_points(label=label, rotor_index=rotor_index):
+            return list()
+        unfinished = self.unfinished_job_names(label)
+        return [[float(angle) for angle in key]
+                for key in self.species_dict[label].rotors_dict[rotor_index]['directed_scan']] \
+            + [job.dihedrals for job in self.job_dict[label]['directed_scan'].values()
+               if job.job_name in unfinished and job.rotor_index == rotor_index]
 
     def keeps_local_check_files(self) -> bool:
         """
@@ -7326,6 +7333,7 @@ class Scheduler(object):
                          ):
         """
         Troubleshoot issues related to the electronic structure software, such as conversion.
+        A job sent to another node counts as not rerun, since ``parse_conformer()`` troubleshoots only such a job.
 
         Args:
             label (str): The species label.
@@ -7367,7 +7375,7 @@ class Scheduler(object):
 
         if 'Unknown' in job.job_status[1]['keywords'] and 'change_node' not in job.ess_trsh_methods:
             job.ess_trsh_methods.append('change_node')
-            job.times_rerun = 0  # parse_conformer() troubleshoots only a job that was not rerun.
+            job.times_rerun = 0
             submitted = job.troubleshoot_server()
             if job.job_status[0] == SUBMISSION_UNKNOWN:
                 self.park_unknown_submission(label=label, job=job)
@@ -7540,7 +7548,8 @@ class Scheduler(object):
 
     def delete_stranded_job(self, label: str, job: JobAdapter):
         """
-        Delete a submitted job that was left on a queue which stayed unreadable past the outage limit.
+        Delete a submitted job that ARC no longer needs: one left on a queue which stayed unreadable past the outage
+        limit, or one whose submission is unknown.
 
         A failure to delete the job does not stop the caller. A delete command that did not fail is reported as sent,
         not as confirmed. Either way one warning names the job, its ID and its server, says whether the delete
@@ -7567,8 +7576,8 @@ class Scheduler(object):
             outcome = f'the delete command failed: {e}'
         else:
             outcome = 'ARC sent the delete command but cannot confirm that the job ended'
-        logger.warning(f'Stopped tracking job {job.job_name} ({job.job_id}) of {label} on {job.server}, which was '
-                       f'left on a queue that could not be read; {outcome}. It may still be running there.')
+        logger.warning(f'Stopped tracking job {job.job_name} ({job.job_id}) of {label} on {job.server}: {outcome}. '
+                       f'It may still be running there.')
 
     def delete_all_species_jobs(self, label: str):
         """
@@ -7647,6 +7656,8 @@ class Scheduler(object):
         """
         Make Job objects for jobs which were running in the previous session.
         Important for the restart feature so long jobs won't run twice.
+        The numbers of all entries in the restart file stay taken: one that is not restored may still be queued, and the
+        folder of a conformer or TS guess job does not show its number.
 
         Rebuilding a job adapter re-composes its input file, which recomputes the SCF reference
         from the species' state as it is now. The reference the queued job actually ran with is
@@ -7660,7 +7671,6 @@ class Scheduler(object):
             logger.debug('It seems that there are no running jobs specified in the ARC restart file. '
                          'Assuming all jobs have finished.')
         else:
-            # An entry that is not restored may still be queued, and a conformer or TS guess folder shows no number.
             raise_highest_job_number(self.project_directory, [
                 name for entries in jobs.values() for entry in entries or []
                 for name in (f"a{entry.get('job_num')}", entry.get('job_server_name') or '')])
