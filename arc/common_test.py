@@ -1715,7 +1715,7 @@ class TestRebaseRestartPaths(unittest.TestCase):
         """
         A method that is run before each unit test in this class.
         """
-        self.root = os.path.join(common.ARC_TESTING_PATH, f'rebase_restart_paths_{self._testMethodName}')
+        self.root = tempfile.mkdtemp(prefix='arc_test_rebase_')
         self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
         self.here = os.path.join(self.root, 'here')
         self.other = os.path.join(self.root, 'other')
