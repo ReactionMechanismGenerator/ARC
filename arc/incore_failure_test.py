@@ -1906,7 +1906,7 @@ class _ConformerSelectionTrace:
             sys.setprofile(previous)
 
 
-class TestConformerSPSelection(queue_probe._ProbeTestCase):
+class TestConformerSPSelection(queue_probe._FakeQueueTestCase):
     def run_conformers(self):
         xyz = parse_geometry(os.path.join(queue_probe.LOGS, 'N2H4_opt.out'))
         other = dict(xyz, coords=tuple(tuple(1.01 * x for x in row) for row in xyz['coords']))

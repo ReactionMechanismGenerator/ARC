@@ -238,6 +238,7 @@ class JobAdapter(ABC):
 
         A 'queue' execution type assumes a single job (if more are given, only the first one will be executed),
         and submits that single job to the server queue. The server could be either remote (accessed via SSH) or local.
+        The scheduler saves its restart file first, except for an adapter whose queue method runs the job locally.
 
         A 'pipe' execution type assumes an array of jobs and submits several ARC instances (workers)
         with an HDF5 file that contains specific directions.
@@ -256,7 +257,6 @@ class JobAdapter(ABC):
         leverage available short of full remote-pipe support.
         """
         execution_type = JobExecutionTypeEnum(self.execution_type)
-        # These adapters' queue methods run locally instead of submitting to a queue.
         if execution_type == JobExecutionTypeEnum.queue and self.job_adapter not in (
                 'autotst', 'heuristics', 'kinbot', 'linear', 'openbabel', 'pyscf', 'torchani'):
             checkpoint = getattr(self, '_before_queue_submit', None)
@@ -398,6 +398,7 @@ class JobAdapter(ABC):
         """
         Execute a job to the server's queue.
         The server could be either "local" or remote.
+        A job that is submitted again has the ID of its deleted copy, which is ignored: the queue may still list it.
 
         ``ssh`` is an explicitly-passed shared connection. When ``None``
         we route through :meth:`_open_or_borrow_ssh` which prefers
@@ -405,7 +406,6 @@ class JobAdapter(ABC):
         process-global pool, then opens fresh.
         """
         self._log_job_execution()
-        # A job that is submitted again has the ID of its deleted copy, which the queue may still list.
         ignored_ids = tuple(getattr(self, '_submission_ignored_job_ids', ())) + ((str(self.job_id),) if self.job_id else ())
         earlier = {'ignored_job_ids': ignored_ids} if ignored_ids else dict()
         # Submit to queue, differentiate between local (same machine using its queue) and remote servers.
@@ -431,8 +431,6 @@ class JobAdapter(ABC):
             with open(os.path.join(self.local_path, submit_filenames[cluster_soft])) as script:
                 names = set(re.findall(DIALECTS[cluster_soft.lower()].directive, script.read(), re.MULTILINE))
             expected_name = names.pop().strip('"\'') if len(names) == 1 else None
-            if expected_name and self.job_server_name not in expected_name:
-                raise OSError('the local script does not contain the saved queue name')
         except OSError as e:
             expected_name = self.job_server_name
             logger.warning(f'Using saved queue name {expected_name} for {self.job_name}: {e}')
