@@ -1966,6 +1966,7 @@ class Scheduler(object):
     def execute_job(self, label: str, job: JobAdapter) -> bool:
         """
         Execute a job, and stop it if it may be in the queue without ARC knowing its job ID.
+        An adapter may raise a ``JobError`` on such a submission, which is then not raised again.
 
         Args:
             label (str): The species label.
@@ -1977,7 +1978,6 @@ class Scheduler(object):
         try:
             job.execute()
         except JobError:
-            # An adapter may raise on a submission that gave no job ID.
             if job.job_status[0] != SUBMISSION_UNKNOWN:
                 raise
             if not job.restarted:
@@ -7317,6 +7317,7 @@ class Scheduler(object):
                          ):
         """
         Troubleshoot issues related to the electronic structure software, such as conversion.
+        A job sent to another node counts as not rerun, since ``parse_conformer()`` troubleshoots only such a job.
 
         Args:
             label (str): The species label.
@@ -7358,7 +7359,7 @@ class Scheduler(object):
 
         if 'Unknown' in job.job_status[1]['keywords'] and 'change_node' not in job.ess_trsh_methods:
             job.ess_trsh_methods.append('change_node')
-            job.times_rerun = 0  # parse_conformer() troubleshoots only a job that was not rerun.
+            job.times_rerun = 0
             submitted = job.troubleshoot_server()
             if job.job_status[0] == SUBMISSION_UNKNOWN:
                 self.park_unknown_submission(label=label, job=job)
@@ -7641,6 +7642,9 @@ class Scheduler(object):
         from the species' state as it is now. The reference the queued job actually ran with is
         therefore restored onto the rebuilt adapter from the restart file, so that a job which was
         submitted before a stability verdict was adopted still reports the reference it declared.
+
+        A job without a row in initiated_jobs.csv, since ARC stopped before it wrote one, gets its row here. Otherwise
+        the next new job would take its number and name.
         """
         jobs = self.restart_dict['running_jobs']
         if not jobs or not any([job for job in jobs.values()]):
@@ -7696,7 +7700,6 @@ class Scheduler(object):
                     job._submission_ignored_job_ids = tuple(ignored_ids)
                     job._before_queue_submit = lambda job=job, label=spc_label: self.save_before_queue_submission(label, job)
                     if job.job_server_name == f'a{job.job_num}':
-                        # ARC stopped before this job got its row, so the next new job would take its number and name.
                         job.write_initiated_job_to_csv_file()
                     if isinstance(restricted_used, (bool, list)):
                         job.restricted_used = restricted_used

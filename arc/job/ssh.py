@@ -38,7 +38,7 @@ KNOWN_HOSTS_PATH = '~/.ssh/known_hosts'
 PLACEHOLDER_ADDRESS_SUFFIX = '.host.edu'
 PLACEHOLDER_USERNAME = '<username>'
 SUBMISSION_CAP_WAIT_SECONDS = 5 * 60
-NEVER_SUBMITTED_EXIT_STATUSES = (126, MISSING_COMMAND_EXIT_STATUS)  # The shell's: cannot be executed, not found.
+NEVER_SUBMITTED_EXIT_STATUSES = (126, MISSING_COMMAND_EXIT_STATUS)
 
 
 def submission_cap_reached(cluster_soft: str, stderr: list[str]) -> bool:
@@ -268,7 +268,8 @@ class SSHClient(object):
         Args:
             command (str | list): A string or an array of string commands to send.
             remote_path (str | None): The directory path at which the command will be executed.
-            return_exit_status (bool, optional): Whether to also return the command's exit status.
+            return_exit_status (bool, optional): Whether to also return the command's exit status. Nothing may run after
+                                                 the command then, since the last command gives the exit status.
             timeout (float, optional): Seconds to wait for the channel to open, for each read, and for the exit
                                        status. ``None`` waits for them.
             retry (bool, optional): Whether to send the command again if its channel failed. Pass ``False`` for a
@@ -292,7 +293,7 @@ class SSHClient(object):
             # Make sure to change directory back after the command is executed
             if self._check_dir_exists(remote_path):
                 command = f'cd -- {shlex.quote(remote_path)}; {command}'
-                if not return_exit_status:  # The last command gives the exit status.
+                if not return_exit_status:
                     command += '; cd '
             else:
                 raise InputError(
@@ -525,6 +526,8 @@ class SSHClient(object):
         A submission that gave no job ID is looked for in the queue, see :meth:`recover_submission`, unless its exit
         status is 127 (the shell did not find the submit command) or 126 (it could not execute it): then nothing was
         submitted. Any other status, or none, does not tell whether the job is in the queue.
+        A job that a known scheduler neither accepted nor holds (a full queue, a rejected resource request) is reported
+        as errored, not raised, so that one job does not stop ARC and troubleshooting decides what to do with it.
 
         Args:
             remote_path (str): The remote path contains the input file and the submission script.
@@ -571,11 +574,6 @@ class SSHClient(object):
         recovered = self.recover_submission(remote_path, ignored_job_ids=ignored_job_ids)
         if recovered is not None:
             return recovered
-        # A recognized scheduler that returned nothing parsable on stdout, and does not hold the job. This is
-        # a failed submission (a full queue, a rejected resource request), not an unsupported cluster:
-        # raising here would kill the whole ARC process over one job, under a message that
-        # blames the scheduler name. Report it as an errored job instead, and let the
-        # scheduler's own troubleshooting decide whether to resubmit.
         logger.error(f'Could not parse a job ID from the {cluster_soft} submission in {remote_path}. '
                      f'stdout was:\n{stdout}\nstderr was:\n{stderr}')
         return 'errored', 0

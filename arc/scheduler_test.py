@@ -12148,7 +12148,7 @@ class _FakeClusterTestCase(unittest.TestCase):
 
     def sleep(self, seconds):
         if seconds < 1:
-            REAL_SLEEP(seconds)  # The standard library polls a child process.
+            REAL_SLEEP(seconds)
             return
         self.passes += seconds == 30
         if self.passes > self.MAX_PASSES:
@@ -12268,7 +12268,7 @@ class TestLostSubmissionInTheMainLoop(_FakeClusterTestCase):
                     sched.species_dict[spc.label] = spc
                     sched.unique_species_labels.append(spc.label)
                     sched.initialize_output_dict(spc.label)
-                    sched.output[spc.label]['convergence'] = True  # Chemistry is outside this queue fixture.
+                    sched.output[spc.label]['convergence'] = True
                     sched.running_jobs[spc.label] = []
                     sched.job_dict[spc.label] = {}
             kwargs['reactions'] = [rxn]
@@ -12291,8 +12291,8 @@ class TestLostSubmissionInTheMainLoop(_FakeClusterTestCase):
     def listings(self):
         return sum('squeue' in command or 'qstat -u' in command for command in self.cluster.commands)
 
-    def test_probe_unknown_restart_all_job_kinds(self):
-        """P1: a real restart tracks an accepted job or submits an absent job exactly once."""
+    def test_unknown_restart_tracks_or_submits_a_job_of_each_kind(self):
+        """A restart tracks an accepted job, or submits an absent job exactly once."""
         for server in ('local', 'server2'):
             for kind in ('opt', 'conf_opt', 'tsg'):
                 for present in (True, False):
@@ -12315,8 +12315,8 @@ class TestLostSubmissionInTheMainLoop(_FakeClusterTestCase):
                         self.assertEqual(len(self.cluster.submitted), 1 if present else 2)
                         self.assertEqual(len(self.cluster.jobs), 1)
 
-    def test_probe_unknown_restart_missing_remote_folder(self):
-        """P2: a definite missing upload folder permits one fresh submission."""
+    def test_unknown_restart_submits_a_job_whose_remote_folder_is_missing(self):
+        """A job whose folder is not on the server was never submitted, so it is submitted once."""
         for kind in ('opt', 'conf_opt', 'tsg'):
             with self.subTest(kind=kind):
                 sched, job, _ = self._park('server2', kind)
@@ -12330,7 +12330,7 @@ class TestLostSubmissionInTheMainLoop(_FakeClusterTestCase):
                 self.assertEqual(len(self.cluster.submitted), 2)
                 self.assertEqual(len(self.cluster.jobs), 1)
 
-    def test_probe_unknown_restart_rejects_wrong_name_when_script_is_missing(self):
+    def test_unknown_restart_rejects_wrong_name_when_script_is_missing(self):
         """A missing remote submit script must not make another job in that folder a match."""
         sched, job, _ = self._park('server2', 'opt')
         self.cluster.jobs = {'90': {'name': 'unrelated_job', 'folder': job.remote_path}}
@@ -12343,7 +12343,7 @@ class TestLostSubmissionInTheMainLoop(_FakeClusterTestCase):
         self.assertEqual((restored.job_status[0], restored.job_id), ('running', '102'))
         self.assertEqual(len(self.cluster.submitted), 2)
 
-    def test_probe_unknown_restart_ignores_old_remote_script(self):
+    def test_unknown_restart_ignores_old_remote_script(self):
         for kind in ('conf_opt', 'tsg'):
             for present in (False, True):
                 with self.subTest(kind=kind, present=present):
@@ -12363,7 +12363,7 @@ class TestLostSubmissionInTheMainLoop(_FakeClusterTestCase):
                     self.assertEqual(restored.job_id, '101' if present else '102')
                     self.assertEqual(len(self.cluster.submitted), 1 if present else 2)
 
-    def test_probe_unknown_restart_without_local_template_name_stays_unknown(self):
+    def test_unknown_restart_without_local_template_name_stays_unknown(self):
         sched, job, _ = self._park('server2', 'opt')
         restarted = self.scheduler('server2', read_yaml_file(sched.restart_path))
         restored = next(iter(restarted.job_dict[self.LABEL]['opt'].values()))
@@ -12375,7 +12375,7 @@ class TestLostSubmissionInTheMainLoop(_FakeClusterTestCase):
         self.assertEqual(len(self.cluster.submitted), 1)
         self.assertTrue(any('name' in line.lower() for line in logged.output))
 
-    def test_probe_unknown_restart_reads_prefixed_local_name(self):
+    def test_unknown_restart_reads_prefixed_local_name(self):
         sched, job, _ = self._park('server2', 'opt')
         restarted = self.scheduler('server2', read_yaml_file(sched.restart_path))
         restored = next(iter(restarted.job_dict[self.LABEL]['opt'].values()))
@@ -12421,7 +12421,7 @@ class TestLostSubmissionInTheMainLoop(_FakeClusterTestCase):
                 self.assertEqual((restored.job_status[0], restored.job_id), ('running', '102'))
                 self.assertEqual(len(self.cluster.submitted), 2)
 
-    def test_probe_unknown_restart_uses_saved_name_if_local_script_is_missing(self):
+    def test_unknown_restart_uses_saved_name_if_local_script_is_missing(self):
         sched, job, _ = self._park('server2', 'opt')
         restarted = self.scheduler('server2', read_yaml_file(sched.restart_path))
         restored = next(iter(restarted.job_dict[self.LABEL]['opt'].values()))
@@ -12684,9 +12684,10 @@ class TestSaveBeforeSubmit(_FakeClusterTestCase):
     new_cluster = TestLostSubmissionInTheMainLoop.new_cluster
 
     def test_unknown_job_is_parked_after_two_looks_and_the_run_finishes(self):
+        """The job shows in the queue only at the second look. The limit of passes makes a main loop that hangs fail."""
         from arc.job.lost_submission import SubmissionLookup
 
-        self.MAX_PASSES = 4  # A hang fails; successful completion must return from the real main loop.
+        self.MAX_PASSES = 4
         finished = ARCSpecies(label='finished', smiles='CN', xyz=TestQueueOutageBound.XYZ)
         expected_xyz = copy.deepcopy(finished.get_xyz())
         write_script = JobAdapter.write_submit_script
@@ -12702,7 +12703,6 @@ class TestSaveBeforeSubmit(_FakeClusterTestCase):
 
         def finish_only_answered_job(seconds):
             if seconds == 10:
-                # A queued job becomes visible only on the second lookup.
                 self.cluster.jobs['90'] = {'name': 'unnamed', 'folder': unknown.remote_path}
             elif seconds == 30:
                 ambiguous = self.cluster.jobs.pop('90')
@@ -12745,7 +12745,7 @@ class TestSaveBeforeSubmit(_FakeClusterTestCase):
             self.assertEqual(restarted.running_jobs, {})
             self.assertEqual(restarted.unsubmitted_jobs, [])
             self.assertEqual(restarted.stranded_jobs[self.LABEL], [unknown.job_name])
-            self.assertEqual(len(self.cluster.submitted), 1)  # Only the second species was submitted.
+            self.assertEqual(len(self.cluster.submitted), 1)
             saved = read_yaml_file(restarted.restart_path)['running_jobs'][self.LABEL][0]
             self.assertEqual((saved['job_status'][0], saved['job_id']), (self.UNKNOWN, None))
             message = '\n'.join(logged.output)
@@ -12794,9 +12794,10 @@ class TestSaveBeforeSubmit(_FakeClusterTestCase):
         self.assertEqual((saved['job_status'][0], saved['job_id']), ('running', '101'))
 
     def kill(self, server, kind, when):
+        """Kill ARC during a submission. The mark of an unknown submission is only on disk, not on the live job."""
         self.new_cluster()
         sched = self.scheduler(server)
-        sched.save_restart_dict()  # The file on disk before the new job is constructed.
+        sched.save_restart_dict()
         submit = self.cluster.submit
 
         def killed_submit(*args, **kwargs):
@@ -12809,7 +12810,7 @@ class TestSaveBeforeSubmit(_FakeClusterTestCase):
         with patch.object(target, method, side_effect=effect), self.assertRaises(_KilledDuringSubmission):
             self.run_kind(sched, kind)
         job = next(iter(sched.job_dict[self.LABEL][kind].values()))
-        self.assertNotEqual(job.job_status[0], self.UNKNOWN)  # The mark is only on disk.
+        self.assertNotEqual(job.job_status[0], self.UNKNOWN)
         saved = self.saved_job(sched)
         self.assertEqual((saved['job_status'][0], saved['job_id']), (self.UNKNOWN, None))
         return sched, job
@@ -12829,7 +12830,6 @@ class TestSaveBeforeSubmit(_FakeClusterTestCase):
                     self.assertEqual(len(self.cluster.submitted), 1)
                     self.assertEqual(self.cluster.most_copies, 1)
                     self.assertEqual(len(self.cluster.jobs), 1)
-                    # The simulated ESS writes once for each queued process, into its actual folder.
                     writes = []
                     for queued in self.cluster.jobs.values():
                         output = os.path.join(queued['folder'], 'input.log')
@@ -12871,6 +12871,7 @@ class TestSaveBeforeSubmit(_FakeClusterTestCase):
                     self.assertEqual(self.saved_job(second)['job_id'], '101')
 
     def test_normal_submission_adds_one_save_and_preserves_final_file(self):
+        """The mark of the first save is gone from the last file, which is the same if the live jobs are saved again."""
         for server in ('local', 'server2'):
             with self.subTest(server=server):
                 self.new_cluster()
@@ -12889,7 +12890,6 @@ class TestSaveBeforeSubmit(_FakeClusterTestCase):
                 self.assertEqual((before['job_status'][0], before['job_id']), (self.UNKNOWN, None))
                 self.assertEqual((after['job_status'][0], after['job_id']), ('running', '101'))
                 self.assertEqual(after, job.as_dict())
-                # The old ordering's sole save serializes exactly this unmarked live state.
                 save()
                 self.assertEqual(read_yaml_file(sched.restart_path), snapshots[-1])
 
@@ -12965,6 +12965,7 @@ class TestSaveBeforeSubmit(_FakeClusterTestCase):
                     self.assertEqual(len(queue.lines('queue')), 1)
 
     def test_cfour_own_submission_saves_before_acceptance(self):
+        """The job has the input files of Gaussian, and is submitted by the method that CFour has of its own."""
         from arc.job.adapters.cfour import CFourAdapter
 
         for server in ('local', 'server2'):
@@ -12972,7 +12973,6 @@ class TestSaveBeforeSubmit(_FakeClusterTestCase):
                 self.new_cluster()
                 sched = self.scheduler(server)
                 sched.save_restart_dict()
-                # Use the Gaussian fixture's input setup but the real CFour submission implementation.
                 with patch('arc.job.adapters.gaussian.GaussianAdapter.execute_queue', CFourAdapter.execute_queue), \
                         patch.object(self.cluster, 'submit', side_effect=_KilledDuringSubmission), \
                         self.assertRaises(_KilledDuringSubmission):
@@ -12988,7 +12988,7 @@ class TestSaveBeforeSubmit(_FakeClusterTestCase):
                 job = self.run_kind(sched, 'conf_opt')
                 restarted = self.restart(sched, job)
                 restored = restarted.job_dict[self.LABEL]['conf_opt'][0]
-                restarted.running_jobs[self.LABEL].clear()  # end_job removes it before troubleshooting.
+                restarted.running_jobs[self.LABEL].clear()
                 submit = self.cluster.submit
 
                 def killed_submit(*args, **kwargs):
@@ -13007,12 +13007,12 @@ class TestSaveBeforeSubmit(_FakeClusterTestCase):
                 self.assertEqual(len(self.cluster.submitted), 2)
 
     def test_retry_killed_before_acceptance_does_not_adopt_its_deleted_copy(self):
+        """ARC asked to delete the old copy, but the queue still lists it."""
         for server in ('local', 'server2'):
             with self.subTest(server=server):
                 self.new_cluster()
                 sched = self.scheduler(server)
                 job = self.run_kind(sched, 'conf_opt')
-                # Deletion has been requested, but the scheduler still lists the old copy.
                 with patch('arc.job.adapter.trsh_job_on_server', return_value=(None, True)), \
                         patch.object(self.cluster, 'submit', side_effect=_KilledDuringSubmission), \
                         self.assertRaises(_KilledDuringSubmission):
@@ -13039,7 +13039,7 @@ class TestSaveBeforeSubmit(_FakeClusterTestCase):
         sched = self.scheduler(server, extra_species=[species])
         species.rotors_dict = {i: species.rotors_dict[i] for i in range(2)}
         species.number_of_rotors = 2
-        sched.output[self.LABEL]['convergence'] = True  # Else the restart spawns its opt job before the scans.
+        sched.output[self.LABEL]['convergence'] = True
         sched.output[self.SCANNED]['paths'].update(geo='geo.log', freq='freq.log', sp='sp.log')
         return sched
 

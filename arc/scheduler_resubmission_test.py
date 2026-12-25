@@ -1,6 +1,3 @@
-#!/usr/bin/env python3
-# encoding: utf-8
-
 """
 Regression tests for one submission per retry, with healthy and parked jobs left alone.
 
@@ -228,7 +225,7 @@ class _Transport(object):
     stat = staticmethod(os.stat)
 
 
-class _ProbeTestCase(unittest.TestCase):
+class _FakeQueueTestCase(unittest.TestCase):
     """A real Scheduler, one requested job type per species, on the fake queue."""
 
     MAX_PASSES = 60
@@ -275,9 +272,9 @@ class _ProbeTestCase(unittest.TestCase):
         return answer if return_exit_status else answer[:2]
 
     def sleep(self, seconds):
-        """The queue moves on only when the main loop itself sleeps."""
+        """The queue moves on only when the main loop itself sleeps. The standard library's short sleeps are real."""
         if seconds < 1:
-            REAL_SLEEP(seconds)  # The standard library polls a child process.
+            REAL_SLEEP(seconds)
             return
         if sys._getframe(1).f_code.co_name != 'schedule_jobs':
             return
@@ -318,7 +315,7 @@ class _ProbeTestCase(unittest.TestCase):
         self.scheduler = Scheduler.__new__(Scheduler)
         with self.assertLogs('arc', level='INFO') as logged, \
                 self.assertRaises(expect) if expect is not None else contextlib.nullcontext():
-            self.scheduler.__init__(project='probe', ess_settings={software: [server]}, species_list=species,
+            self.scheduler.__init__(project='retry', ess_settings={software: [server]}, species_list=species,
                                     composite_method=None, conformer_opt_level=level, opt_level=level,
                                     freq_level=level, sp_level=level, scan_level=level, ts_guess_level=level,
                                     orbitals_level=level, project_directory=self.project_directory,
@@ -373,7 +370,7 @@ class _ProbeTestCase(unittest.TestCase):
         self.assertTrue(self.logged(f'Species {label} did not converge. Job type status is: '))
 
 
-class TestControl(_ProbeTestCase):
+class TestControl(_FakeQueueTestCase):
     """The setup reads a job that ends well."""
 
     def test_an_optimization_that_ends_well_is_read(self):
@@ -390,7 +387,7 @@ class TestControl(_ProbeTestCase):
                     self.assertEqual((sched.running_jobs, self.queue.jobs, self.queue.cancelled), ({}, {}, []))
 
 
-class TestWhatReachesTheLastBranch(_ProbeTestCase):
+class TestWhatReachesTheLastBranch(_FakeQueueTestCase):
     """
     The last branch needs the latest opt job of the species to have a server status that is not ``done``.
 
@@ -416,12 +413,12 @@ class TestWhatReachesTheLastBranch(_ProbeTestCase):
         self.assert_failed()
 
 
-class TestOneRetry(_ProbeTestCase):
+class TestOneRetry(_FakeQueueTestCase):
     """A crash either resubmits this job or starts the next method, never both."""
 
     PLAN = {'N2H4': [('crash', 1), ('crash', 2), ('good', 6)], 'NH2': [('good', 12)]}
 
-    def test_fault1_a_healthy_next_job_runs_untouched(self):
+    def test_a_healthy_next_job_runs_untouched(self):
         """PBS and Slurm without a node must forget the old crash and read the next job."""
         for server, nodes in (('server2', ()), ('server3', ('node01',))):
             for labels in (('N2H4',), ('N2H4', 'NH2')):
@@ -436,7 +433,7 @@ class TestOneRetry(_ProbeTestCase):
                     for label in labels:
                         self.assert_converged(label)
 
-    def test_fault3_one_retry_then_the_next_method(self):
+    def test_one_retry_then_the_next_method(self):
         """The first crash sends one copy; the second crash advances beyond change_node."""
         for server in ('local', 'server2'):
             for labels in (('N2H4',), ('N2H4', 'NH2')):
@@ -473,7 +470,7 @@ class TestOneRetry(_ProbeTestCase):
                     self.assert_converged()
 
     def test_restart_with_the_next_method_in_the_queue(self):
-        """The probe's kill/restart of the healthy next job still recovers exactly one copy."""
+        """ARC is killed while the healthy next job is in the queue, and a restart tracks its one copy."""
         for server in ('local', 'server2'):
             for when in ('at once', 'at the next sleep'):
                 with self.subTest(server=server, when=when):
@@ -506,7 +503,7 @@ class TestOneRetry(_ProbeTestCase):
                 self.assertEqual(self.queue.cancelled, [])
                 self.assertEqual(self.queue.copies(), [('101', job.job_name)])
 
-    def test_fault2_parked_job_is_not_sent_again_and_restart_reads_it(self):
+    def test_a_parked_job_is_not_sent_again_and_a_restart_reads_it(self):
         """A lost answer leaves one queued copy, preserved through the optimization fallback."""
         for server in ('local', 'server2'):
             for lost in (2, 3):
@@ -531,8 +528,8 @@ class TestOneRetry(_ProbeTestCase):
                     self.assertEqual(self.queue.most_copies_in_a_folder, 1)
                     self.assert_converged()
 
-    def test_faults1_and3_frequency_retry(self):
-        """The same choice works through the real frequency completion caller."""
+    def test_a_crashed_frequency_job_has_one_retry_or_the_next_method(self):
+        """The same choice as for an optimization, through the code that ends a frequency job."""
         for server, nodes, expected in (('server3', ('node01',), [1, 2]),
                                         ('server2', (), [1, 2]),
                                         ('local', ('node01',), [1, 1, 2]),
@@ -593,8 +590,8 @@ class TestOneRetry(_ProbeTestCase):
         self.assertEqual(self.queue.cancelled, [('101', False)])
         self.assert_converged()
 
-    def test_the_old_errored_overlap_plans_no_longer_orphan_a_job(self):
-        """Without overlapping retries, the old probe's fifth, orphaned submission is never sent."""
+    def test_failures_after_two_crashes_leave_no_job_in_the_queue(self):
+        """Each retry follows the end of the job before it, so ARC sends no job that it does not track."""
         for server, failures in (('local', [('none', 1), ('none', 1)]),
                                   ('server2', [('refused', 0), ('refused', 0)])):
             for labels in (('N2H4',), ('N2H4', 'NH2')):
@@ -624,7 +621,10 @@ class TestOneRetry(_ProbeTestCase):
 
 
     def test_directed_scan_retry_keeps_its_folder_until_the_point_finishes(self):
-        """A retried point stays unfinished, keeps its files, and is processed once after its energy arrives."""
+        """
+        A retried point stays unfinished, keeps its files, and is processed once after its energy arrives, which makes
+        the energies relative. A profile function sees the call, so no method of the Scheduler or the job is replaced.
+        """
         for server in ('local', 'server2'):
             with self.subTest(server=server):
                 self.new_run()
@@ -654,7 +654,6 @@ class TestOneRetry(_ProbeTestCase):
                         retry_observations.append(point.job_id)
 
                 def observe_processing(frame, event, arg):
-                    # Observe the real call without replacing any Scheduler or job method.
                     if event == 'call' and frame.f_code is Scheduler.process_directed_scans.__code__:
                         processed.append((sched.count_unfinished_scan_points('N2H4', 0),
                                           rotor['directed_scan'][('0.00',)]['energy']))
@@ -675,14 +674,14 @@ class TestOneRetry(_ProbeTestCase):
                 expected_energy = parse_e_elect(os.path.join(LOGS, 'N2H4_opt.out'))
                 self.assertIsNotNone(expected_energy)
                 self.assertEqual(processed, [(0, expected_energy)])
-                self.assertEqual(float(rotor['directed_scan'][('0.00',)]['energy']), 0.0)  # normalized by processing
+                self.assertEqual(float(rotor['directed_scan'][('0.00',)]['energy']), 0.0)
                 self.assertEqual(sched.count_unfinished_scan_points('N2H4', 0), 0)
                 self.assertEqual(rotor['number_of_running_jobs'], 0)
                 self.assertTrue(os.path.isfile(rotor['scan_path']))
                 self.assertEqual(self.queue.jobs, {})
 
 
-class TestSecondConformerCrash(_ProbeTestCase):
+class TestSecondConformerCrash(_FakeQueueTestCase):
     """The same conformer may fail twice without disappearing from troubleshooting."""
 
     def prepare_conformer(self, server, fates, kind='conf_opt', ts=False, software='gaussian'):
@@ -736,7 +735,7 @@ class TestSecondConformerCrash(_ProbeTestCase):
         expected = parse_geometry(os.path.join(LOGS, 'N2H4_opt.out'))
         if ts:
             guess = next(guess for guess in species.ts_guesses if guess.conformer_index == 0)
-            self.assertEqual(guess.energy, 0.0)  # TS selection makes energies relative.
+            self.assertEqual(guess.energy, 0.0)
             self.assertTrue(almost_equal_coords(guess.opt_xyz, expected))
             self.assertEqual(species.chosen_ts, 0)
         else:
@@ -837,19 +836,19 @@ class TestSecondConformerCrash(_ProbeTestCase):
         self.assertIn('Could not troubleshoot conf_opt', self.scheduler.output['N2H4']['errors'])
 
 
-class TestInProcessRetry(_ProbeTestCase):
+class TestInProcessRetry(_FakeQueueTestCase):
     """A PySCF job runs in ARC's own process. One that fails runs once more, and the second result is the one read."""
 
     def run_pyscf(self, cluster_soft, fates):
         """
         Optimize one species with PySCF on the local machine, and check that each planned run was used.
+        The optimized geometry is not the one that the job starts from, so a test can see which of them was read.
 
         Args:
             cluster_soft (str): The queue software of the local machine, ``'local'`` if it has none.
             fates (tuple): Whether each run of PySCF ends well, in turn. A run past the end fails the test.
         """
         start = parse_geometry(os.path.join(LOGS, 'N2H4_opt.out'))
-        # Not the geometry the job starts from, so that one read from the output can be told apart.
         self.optimized = dict(start, coords=tuple(tuple(1.01 * x for x in atom) for atom in start['coords']))
         folders = list()
 
@@ -919,7 +918,7 @@ class TestInProcessRetry(_ProbeTestCase):
         self.assertEqual(job.job_status[1]['error'], 'RuntimeError: run 2 died')
 
 
-class TestKilledDuringASubmission(_ProbeTestCase):
+class TestKilledDuringASubmission(_FakeQueueTestCase):
     """
     ARC is killed right after the queue accepts a job, and starts again from the restart.yml that it saved just before
     that submission. The restart must do all the work that a run with no kill does.

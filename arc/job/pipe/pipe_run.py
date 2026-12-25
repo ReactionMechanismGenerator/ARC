@@ -46,7 +46,7 @@ from arc.job.pipe.pipe_state import (
 logger = get_logger()
 
 RESUBMIT_GRACE = 120  # seconds – grace period after resubmission before flagging again
-UNCONFIRMED_JOB_ID = 'unconfirmed'  # stands for the ID of an array that may be in the queue
+UNCONFIRMED_JOB_ID = 'unconfirmed'
 
 pipe_settings = settings['pipe_settings']
 default_job_settings = settings['default_job_settings']
@@ -94,7 +94,7 @@ class PipeRun:
         self.submitted_at = None
         self.completed_at = None
         self.scheduler_job_id = None
-        self.unconfirmed_since = None  # when the queue first gave no answer about the last unconfirmed array
+        self.unconfirmed_since = None
         self.earlier_job_ids = list()
 
     def _save_run_metadata(self) -> None:
@@ -387,7 +387,8 @@ class PipeRun:
 
     def _check_confirmed(self, job_status: str | None, job_id: str | None) -> tuple[str | None, str | None]:
         """
-        Report an array that may be in the queue, and stand in for its job ID.
+        Report an array that may be in the queue, and let ``UNCONFIRMED_JOB_ID`` stand in for its job ID.
+        ``unconfirmed_since`` keeps the time at which the queue first gave no answer about it.
 
         Such an array is treated as submitted, so its tasks are not handed over as individual jobs and their results
         are read if it does run. ``reconcile()`` asks to look for it again while none of its workers started.

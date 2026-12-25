@@ -1,6 +1,3 @@
-#!/usr/bin/env python3
-# encoding: utf-8
-
 """
 This module contains unit tests of the arc.job.lost_submission module
 
@@ -368,8 +365,8 @@ class TestLostSubmission(unittest.TestCase):
                     self.assertEqual(self.recover_after_restart(scheduler, 'a12'), (SUBMISSION_UNKNOWN, None))
 
     def test_restart_permission_failure_does_not_mean_missing_folder(self):
+        """The refusal is a stand-in, since a real one by ``chmod`` depends on the user who runs the test."""
         scheduler = self.scheduler('Slurm')
-        # Inject the host read: chmod-based permission tests depend on the runner's uid.
         with patch.object(local, 'execute_command', return_value=([], ['Permission denied'], 2)):
             self.assertEqual(self.recover_after_restart(scheduler, 'a12'), (SUBMISSION_UNKNOWN, None))
 
@@ -721,14 +718,14 @@ class TestOpenPBSAnswers(unittest.TestCase):
     The lookup of a lost submission understands what an OpenPBS server prints.
 
     The texts in ``arc/testing/server/pbs_queue`` are real answers of an OpenPBS server, with stand-ins for all names,
-    numbers and paths. What this class adds to them is marked ``made up``.
+    numbers and paths. Three things are made up: ``near_row``, a job of the same name whose number is the start of
+    5000101, with its details; the answer of ``cd`` to a missing folder; and the marker, paths and script of the folder.
     """
 
     folder = '/home/user/runs/job-folder-1'
     missing_folder = '/home/user/runs/job-folder-1/no-such-folder'
     list_command = '/opt/pbs/bin/qstat -u $USER'
     details_command = '/opt/pbs/bin/qstat -f '
-    # made up: a job of the same name, whose number is the start of 5000101.
     near_row = '500010.pbs-ser* user     example* arcprobe   15000*   1   1  1024m 00:10 R 00:00\n'
 
     def setUp(self):
@@ -758,9 +755,9 @@ class TestOpenPBSAnswers(unittest.TestCase):
         if command == f'LC_ALL=C ls -d -- {self.missing_folder}':
             return [], self.text('ls_no_folder'), 2
         if command.startswith(f'cd -- {self.missing_folder} '):
-            return [], ['cd: No such file or directory\n'], 1  # made up
+            return [], ['cd: No such file or directory\n'], 1
         if command.startswith(f'cd -- {self.folder} '):
-            lines = [FOLDER_MARKER, self.folder, self.folder, '#!/bin/bash', f'#PBS -N {job_name}']  # made up
+            lines = [FOLDER_MARKER, self.folder, self.folder, '#!/bin/bash', f'#PBS -N {job_name}']
             return [f'{line}\n' for line in lines], [], 0
         raise AssertionError(f'Unexpected command: {command}')
 
@@ -784,7 +781,7 @@ class TestOpenPBSAnswers(unittest.TestCase):
     def add_near_job(self):
         """Give the made up job 500010 its details: those of 5000101, but with another folder."""
         self.details['500010'] = [line.replace('5000101', '500010').replace('job-folder-1', 'job-folder-2')
-                                  for line in self.details['5000101']]  # made up
+                                  for line in self.details['5000101']]
 
     def test_a_running_job_is_found(self):
         for restart in (False, True):

@@ -26,7 +26,7 @@ logger = get_logger()
 
 SUBMISSION_UNKNOWN = 'submission_unknown'
 FOLDER_MARKER = 'ARC_JOB_FOLDER'
-MIN_CUT_NAME_LENGTH = 8  # squeue cuts a name at 8 characters, qstat at 10 or more.
+MIN_CUT_NAME_LENGTH = 8
 MAX_ASKED_JOBS = 20
 """
 The most jobs that one look in the queue asks for their folder. Two looks, each with one list and 20 questions, and one
@@ -259,7 +259,8 @@ class SubmissionLookup(object):
 
     def read_details(self, job_id: str) -> tuple[set[str], str | None, bool]:
         """
-        Ask the scheduler for the folders and the full name of a job.
+        Ask the scheduler for the folders and the full name of a job. ``qstat -f`` breaks a long line and continues it
+        after a tab, so such lines are joined first.
 
         Args:
             job_id (str): The job ID.
@@ -278,7 +279,7 @@ class SubmissionLookup(object):
         if command is None:
             raise self.no_answer(f'ARC cannot make the command that shows a job out of the check_status_command '
                                  f'{self.status_command}')
-        text = '\n'.join(self.query(command)).replace('\n\t', '')  # qstat -f continues a broken line after a tab.
+        text = '\n'.join(self.query(command)).replace('\n\t', '')
         folders = {folder.replace('\\,', ',').strip() for folder in re.findall(dialect.folder, text, re.MULTILINE)}
         script_folders = set(re.findall(dialect.script_folder, text, re.MULTILINE))
         names = {name.strip() for name in re.findall(dialect.name, text, re.MULTILINE)}
@@ -417,7 +418,8 @@ def shows_name(fields: list[str], job_name: str) -> bool:
 
 def is_shown_name(shown: str, job_name: str) -> bool:
     """
-    Check whether a text shows a job's name, in full or cut to the width of its column.
+    Check whether a text shows a job's name, in full or cut to the width of its column. ``squeue`` cuts a name at 8
+    characters (``MIN_CUT_NAME_LENGTH``), ``qstat`` at 10 or more.
 
     Args:
         shown (str): The text, with single spaces. PBS may end a cut name with ``*``.
