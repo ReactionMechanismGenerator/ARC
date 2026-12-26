@@ -26,7 +26,8 @@ import numpy as np
 from yaml import YAMLError
 
 from arc.checks.common import get_conformer_job_name
-from arc.common import ARC_PATH, get_logger, read_yaml_file, save_yaml_file, torsions_to_scans, convert_to_hours
+from arc.common import (ARC_PATH, convert_to_hours, get_linearity, get_logger, read_yaml_file, save_yaml_file,
+                        torsions_to_scans)
 from arc.exceptions import ConverterError, InputError, JobError, QueueQueryError
 from arc.imports import local_arc_path, settings, submit_scripts
 from arc.job.local import (change_mode,
@@ -350,7 +351,6 @@ class JobAdapter(ABC):
     def _check_incore_output(self):
         """Reject failed or incomplete results from the three incore energy adapters."""
         from arc.parser import parser
-        from arc.common import is_xyz_linear
 
         path = self.local_path_to_output_file
         if self._incore_returncode != 0:
@@ -371,7 +371,11 @@ class JobAdapter(ABC):
                 raise ValueError('Incomplete or non-finite optimized geometry')
         if self.job_type in ('freq', 'optfreq'):
             freqs = parser.parse_frequencies(path)
-            linear = is_xyz_linear(xyz if self.job_type == 'optfreq' else self.xyz)
+            linear = get_linearity(xyz if self.job_type == 'optfreq' else self.xyz,
+                                   len(freqs) if freqs is not None else None)
+            stated = re.findall(r'linear\?\s+(true|false)', text) if self.job_adapter == 'xtb' and n > 2 else []
+            if stated:
+                linear = stated[-1] == 'true'
             count = 3 * n if self.job_adapter == 'torchani' else max(0, 3 * n - (5 if linear else 6))
             if freqs is None or len(freqs) != count:
                 raise ValueError('Incomplete frequencies')

@@ -57,6 +57,7 @@ R = 8.31446261815324  # J/(mol*K)
 EA_UNIT_CONVERSION = {'J/mol': 1, 'kJ/mol': 1e+3, 'cal/mol': 4.184, 'kcal/mol': 4.184e+3}
 FULL_CIRCLE = 360.0
 HALF_CIRCLE = 180.0
+WIDE_LINEAR_TOLERANCE = 5.0
 
 default_job_types, servers, supported_ess = settings['default_job_types'], settings['servers'], settings['supported_ess']
 
@@ -1637,12 +1638,15 @@ def is_angle_linear(angle: float,
     return (180 - tolerance < angle <= 180) or (0 <= angle < tolerance)
 
 
-def is_xyz_linear(xyz: dict | None) -> bool | None:
+def is_xyz_linear(xyz: dict | None,
+                  tolerance: float = 0.9,
+                  ) -> bool | None:
     """
     Determine whether the xyz coords represents a linear molecule.
 
     Args:
         xyz (dict): The xyz coordinates in dict format.
+        tolerance (float): The largest deviation from the line, in degrees, of each three consecutive atoms.
 
     Returns:
         bool: Whether the molecule is linear, ``True`` if it is.
@@ -1666,9 +1670,34 @@ def is_xyz_linear(xyz: dict | None) -> bool | None:
         cos_angle = np.dot(v1, v2) / (norm1 * norm2)
         cos_angle = np.clip(cos_angle, -1.0, 1.0)
         angle = math.degrees(np.arccos(cos_angle))
-        if not is_angle_linear(angle, tolerance=0.1):
+        if not is_angle_linear(angle, tolerance=tolerance):
             return False
     return True
+
+
+def get_linearity(xyz: dict | None,
+                  n_freqs: int | None = None,
+                  ) -> bool | None:
+    """
+    Determine whether a molecule is linear from its geometry and, near the line, from its number of frequencies.
+
+    With three atoms or more, 3N-5 frequencies make a molecule linear if each angle is within ``WIDE_LINEAR_TOLERANCE``
+    degrees of the line, and 3N-6 frequencies make it not linear. In any other case the geometry decides.
+
+    Args:
+        xyz (dict): The xyz coordinates in dict format.
+        n_freqs (int, optional): The number of harmonic frequencies.
+
+    Returns:
+        bool | None: Whether the molecule is linear, ``None`` if there is no geometry.
+    """
+    linear = is_xyz_linear(xyz)
+    if linear is not None and len(xyz['symbols']) >= 3:
+        if n_freqs == 3 * len(xyz['symbols']) - 6:
+            return False
+        if n_freqs == 3 * len(xyz['symbols']) - 5:
+            return is_xyz_linear(xyz, tolerance=WIDE_LINEAR_TOLERANCE)
+    return linear
 
 
 def get_angle_in_180_range(angle: int | float | str,

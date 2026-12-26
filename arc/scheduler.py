@@ -35,6 +35,7 @@ from arc.common import (ARC_PATH,
                         get_single_bond_length,
                         is_angle_linear,
                         is_same_pivot,
+                        is_xyz_linear,
                         read_yaml_file,
                         safe_copy_file,
                         save_yaml_file,
@@ -5237,6 +5238,7 @@ class Scheduler(object):
             return False, switch_ts
         if vibfreqs is not None:
             self.species_dict[label].freqs = [float(f) for f in vibfreqs]
+            self.update_linearity(label)
         # Copy the frequency file to the species / TS output folder.
         folder_name = 'rxns' if self.species_dict[label].is_ts else 'Species'
         freq_path = os.path.join(self.project_directory, 'output', folder_name, label, 'geometry', 'freq.out')
@@ -5284,6 +5286,29 @@ class Scheduler(object):
         if not switch_ts and species_has_sp(self.output[label], self.species_dict[label].yml_path):
             self.check_rxn_e0_by_spc(label)
         return True, switch_ts
+
+    def update_linearity(self, label: str) -> None:
+        """
+        Determine again whether a species is linear, after its frequencies were stored.
+        Warn if their number overruled the geometry, or if it does not fit the shape of the species.
+        Exactly 3N values still hold the translations and the rotations, and give no warning.
+
+        Args:
+            label (str): The species label.
+        """
+        species = self.species_dict[label]
+        species.is_linear = None
+        linear, xyz, n_freqs = species.is_linear, species.get_xyz(), len(species.freqs)
+        if linear is None or len(xyz['symbols']) == 1 or n_freqs == 3 * len(xyz['symbols']):
+            return
+        if linear != is_xyz_linear(xyz):
+            shape, count, place = ('linear', '3N-5', 'not within') if linear else ('bent', '3N-6', 'within')
+            logger.warning(f'{label} is taken as {shape} because its frequency job gave {n_freqs} values ({count}), '
+                           f'although its geometry is {place} 0.9 degrees of the line.')
+        elif n_freqs != 3 * len(xyz['symbols']) - (5 if linear else 6):
+            logger.warning(f'The frequency job of {label} gave {n_freqs} values, which do not fit its shape '
+                           f'({"linear" if linear else "not linear"}). Arkane gets frequencies that do not fit its '
+                           f'"linear" line.')
 
     def check_negative_freq(self,
                             label: str,
