@@ -516,6 +516,23 @@ class TestTSChecks(unittest.TestCase):
         self.assertAlmostEqual(rxn.p_species[0].e0, 90.0)
         self.assertAlmostEqual(rxn.ts_species.e0, 200.0)
 
+    def test_check_ts_energy_replaces_the_e0_of_wells_restored_by_a_restart(self):
+        """Wells restored with the E0 of an earlier session take, as the TS does, the E0 of the one new run."""
+        rxn = self._rxn_8_with_preset_e0(well_e0=500.0)
+        rxn.r_species = [ARCSpecies(species_dict=spc.as_dict()) for spc in rxn.r_species]
+        rxn.p_species = [ARCSpecies(species_dict=spc.as_dict()) for spc in rxn.p_species]
+        records = rxn.r_species + rxn.p_species + [rxn.ts_species]
+        self.assertEqual([spc.e0 for spc in records], [500.0, 500.0, None])
+        project_directory = self._make_project_with_freq_files(['nC3H7', 'iC3H7', 'TS8'],
+                                                               self.species_dict_8, self.output_dict_8)
+        factory = self._fake_statmech_factory({'nC3H7': 100.0, 'iC3H7': 90.0, 'TS8': 200.0}, list())
+        with patch.object(ts, 'statmech_factory', side_effect=factory):
+            ts.check_ts(reaction=rxn, checks=['energy'], species_dict={spc.label: spc for spc in records},
+                        project_directory=project_directory, kinetics_adapter='arkane', output=self.output_dict_8,
+                        sp_level=Level(repr='cbs-qb3'), freq_scale_factor=1.0, verbose=False)
+        self.assertEqual([spc.e0 for spc in records], [100.0, 90.0, 200.0])
+        self.assertIs(rxn.ts_species.ts_checks['E0'], True)
+
     def test_copy_e0_values_replaces_the_older_values(self):
         """An E0 of the other reaction replaces the older one, also an E0 of 0.0 and one that is missing."""
         rxn, other_rxn = self._rxn_8_with_preset_e0(ts_e0=999.0), self._rxn_8_with_preset_e0(ts_e0=200.0)

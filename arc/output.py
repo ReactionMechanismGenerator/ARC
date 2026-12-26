@@ -221,8 +221,10 @@ def write_output_yml(
 
     # ---- species and TSs --------------------------------------------------------
     point_groups = _compute_point_groups(species_dict, project_directory)
+    corrected_by_arkane = {label: spc for label, spc in species_dict.items()
+                           if output_dict.get(label, {}).get('convergence') and not spc.yml_path}
     species_corrections = _compute_species_corrections(
-        species_dict, corrections.aec_key, bac_type if compute_thermo else None, project_directory,
+        corrected_by_arkane, corrections.aec_key, bac_type if compute_thermo else None, project_directory,
     )
     doc['species'] = []
     doc['transition_states'] = []
@@ -243,8 +245,8 @@ def write_output_yml(
         if failures:
             d['energy_correction_failures'] = failures
             for failure in failures:
-                logger.warning(f"Could not compute the {failure['correction_type']} correction of "
-                               f"{spc.label} for output.yml ({failure['scope']} failure): {failure['error']}")
+                logger.warning(f"output.yml has no {failure['correction_type']} correction for "
+                               f"{spc.label} ({failure['scope']} failure): {failure['error']}")
         if spc.is_ts:
             doc['transition_states'].append(d)
         else:
@@ -1431,15 +1433,16 @@ def _bac_is_applied_to(spc, compute_thermo: bool) -> bool:
     A bond additivity correction is applied only by the thermo statmech run.
     That run does not happen at all when the project does not compute thermo,
     it never includes a transition state, and it excludes a species whose own
-    ``compute_thermo`` is off. The kinetics statmech run — the only Arkane run
-    a rates-only project performs — is invoked with no BAC type, so nothing in
-    such a run carries one.
+    ``compute_thermo`` and ``e0_only`` are both off. An ``e0_only`` species,
+    such as a fragment of a bond dissociation energy, is corrected as any other.
+    The kinetics statmech run — the only Arkane run a rates-only project
+    performs — is invoked with no BAC type, so nothing in such a run carries one.
     """
     if not compute_thermo:
         return False
     if getattr(spc, 'is_ts', False):
         return False
-    return bool(getattr(spc, 'compute_thermo', True))
+    return bool(getattr(spc, 'compute_thermo', True) or getattr(spc, 'e0_only', False))
 
 
 def _compute_species_corrections(
@@ -1456,9 +1459,12 @@ def _compute_species_corrections(
     chemistry. Both correction kinds are computed from it in a single invocation,
     and nothing is computed when it is ``None``.
 
-    Returns a dict ``{label: {'aec': {...}, 'bac': {...}}}``. Species whose
-    inputs are insufficient (no xyz, no bonds, etc.) are not sent and are
-    omitted; per-species Arkane errors land as ``aec_error``/``bac_error`` keys.
+    ``species_dict`` holds only the species and TSs that Arkane corrects: the
+    converged ones that were not loaded from an Arkane YAML file.
+
+    Returns a dict ``{label: {'aec': {...}, 'bac': {...}}}``. A species with no
+    usable geometry is not sent and is omitted; one with no bonds is sent, with
+    empty ``bonds``. Per-species Arkane errors land as ``aec_error``/``bac_error`` keys.
     A whole-batch failure marks every sent species with a ``batch_error`` key,
     so that output.yml writing proceeds and records the failure rather than
     aborting. ``_build_energy_correction_failures`` turns the error keys into
@@ -1520,7 +1526,7 @@ def _run_species_corrections_script(species_inputs: list[dict],
         for inp in species_inputs:
             if inp['label'] not in out:
                 out[inp['label']] = {'batch_error': 'get_species_corrections.py returned no result '
-                                                    'for this species; its stderr is in arc.log'}
+                                                    'for this species; any stderr is in arc.log'}
         return out
     except Exception as e:
         logger.warning(f'Per-species correction computation failed: {e}')
@@ -1585,7 +1591,9 @@ def _build_energy_corrections_for_species(
     key ARC hands Arkane as its model chemistry. Consumers own any
     database-specific scheme enums, roles, nesting, or reference rows. A correction
     the helper could not compute is left out here and recorded by
-    ``_build_energy_correction_failures``.
+    ``_build_energy_correction_failures``. Arkane stops at a missing atom energy,
+    so with no atom-energy record there is no BAC record. If a bond has no parameter, the
+    BAC record has no ``components``, and ``unparameterized_bonds`` names such bonds.
     """
     entry = species_corrections.get(label) or {}
     applied: list[dict] = []
@@ -1621,11 +1629,11 @@ def _build_energy_corrections_for_species(
         applied.append(correction)
 
     bac_block = entry.get('bac')
-    if bac_block and bac_block.get('value') is not None and bac_type in ('p', 'm'):
+    if applied and bac_block and bac_block.get('value') is not None and bac_type in ('p', 'm'):
         components = bac_block.get('components')
         # Drop components when any bond is missing a parameter — partial
         # decompositions would not sum to the total and would mislead
-        # downstream consumers. Name those bonds instead.
+        # downstream consumers.
         unparameterized = [c.get('key') for c in components or [] if c.get('parameter_value') is None]
         if unparameterized:
             components = None
@@ -1663,19 +1671,20 @@ def _build_energy_correction_failures(label: str,
                                       bac_type: str | None,
                                       ) -> list[dict]:
     """
-    List the corrections ARC expected to record for ``label`` but could not compute.
+    List the corrections ARC expected to record for ``label`` but could not compute, or that Arkane did not reach.
 
     An atom-energy correction is expected for every species sent to the helper (every
     label in ``species_corrections``); a bond-additivity correction is expected as well
     when ``bac_type`` is ``'p'`` or ``'m'``. ``bac_type`` must be the same gated value
     given to ``_build_energy_corrections_for_species``, so the applied and failed types
-    are disjoint and together equal the expected set.
+    are disjoint and together equal the expected set. When the atom-energy correction
+    failed, the bond-additivity row says that Arkane stops before it, also in place of a
+    ``bac_error``; a ``batch_error`` stands on both rows.
 
     A record for which no correction is expected by design gets no row: no atom-energy
     key matched for the run, or the run applies no BAC to it (a TS, or thermo off). A
-    species that was not sent gets no row either: it has no usable geometry, and its
-    record has a null ``xyz``. The symbols of a geometry need no check here, since ARC
-    already resolved them as elements to write and parse the jobs.
+    species that was not sent gets no row either: Arkane does not correct it (it did not
+    converge, or it was loaded from an Arkane YAML file), or it has no usable geometry.
 
     Args:
         label (str): The species or TS label.
@@ -1688,19 +1697,19 @@ def _build_energy_correction_failures(label: str,
     """
     if label not in species_corrections:
         return []
-    entry = species_corrections.get(label)
-    if not isinstance(entry, dict):
-        entry = {}
+    entry = species_corrections[label]
     expected = ['atom_energy'] + (['bond_additivity'] if bac_type in ('p', 'm') else [])
     applied_types = {record.get('correction_type') for record in applied}
     failures = []
     for correction_type, error_key in _FAILURE_ERROR_KEYS:
         if correction_type not in expected or correction_type in applied_types:
             continue
-        if entry.get(error_key) is not None:
-            scope, error = 'species', entry[error_key]
-        elif entry.get('batch_error') is not None:
+        if entry.get('batch_error') is not None:
             scope, error = 'batch', entry['batch_error']
+        elif correction_type == 'bond_additivity' and 'atom_energy' not in applied_types:
+            scope, error = 'species', 'not applied: Arkane stops at the atom energy'
+        elif entry.get(error_key) is not None:
+            scope, error = 'species', entry[error_key]
         else:
             scope, error = 'species', 'the helper returned no value for this correction'
         failures.append({'correction_type': correction_type, 'scope': scope, 'error': str(error)})
