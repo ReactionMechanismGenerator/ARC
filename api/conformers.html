@@ -90,15 +90,24 @@
 <li class="toctree-l3"><a class="reference internal" href="#arc.species.conformers.generate_force_field_conformers"><code class="docutils literal notranslate"><span class="pre">generate_force_field_conformers()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.species.conformers.generate_monoatomic_conformer"><code class="docutils literal notranslate"><span class="pre">generate_monoatomic_conformer()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.species.conformers.get_force_field_energies"><code class="docutils literal notranslate"><span class="pre">get_force_field_energies()</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="#arc.species.conformers.get_graph_stereocenters"><code class="docutils literal notranslate"><span class="pre">get_graph_stereocenters()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.species.conformers.get_lowest_confs"><code class="docutils literal notranslate"><span class="pre">get_lowest_confs()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.species.conformers.get_lowest_diastereomers"><code class="docutils literal notranslate"><span class="pre">get_lowest_diastereomers()</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="#arc.species.conformers.get_neighbors"><code class="docutils literal notranslate"><span class="pre">get_neighbors()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.species.conformers.get_number_of_chiral_centers"><code class="docutils literal notranslate"><span class="pre">get_number_of_chiral_centers()</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="#arc.species.conformers.get_reachable"><code class="docutils literal notranslate"><span class="pre">get_reachable()</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="#arc.species.conformers.get_stereo_rd_mol"><code class="docutils literal notranslate"><span class="pre">get_stereo_rd_mol()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.species.conformers.get_top_element_count"><code class="docutils literal notranslate"><span class="pre">get_top_element_count()</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="#arc.species.conformers.get_top_from_bonds"><code class="docutils literal notranslate"><span class="pre">get_top_from_bonds()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.species.conformers.get_torsion_angles"><code class="docutils literal notranslate"><span class="pre">get_torsion_angles()</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="#arc.species.conformers.get_ts_bonds"><code class="docutils literal notranslate"><span class="pre">get_ts_bonds()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.species.conformers.get_wells"><code class="docutils literal notranslate"><span class="pre">get_wells()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.species.conformers.identify_chiral_nitrogen_centers"><code class="docutils literal notranslate"><span class="pre">identify_chiral_nitrogen_centers()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.species.conformers.initialize_log"><code class="docutils literal notranslate"><span class="pre">initialize_log()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.species.conformers.inverse_chirality_symbol"><code class="docutils literal notranslate"><span class="pre">inverse_chirality_symbol()</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="#arc.species.conformers.is_ring_twist"><code class="docutils literal notranslate"><span class="pre">is_ring_twist()</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="#arc.species.conformers.is_ts_graph_out_of_order"><code class="docutils literal notranslate"><span class="pre">is_ts_graph_out_of_order()</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="#arc.species.conformers.mirror_xyz"><code class="docutils literal notranslate"><span class="pre">mirror_xyz()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.species.conformers.mix_rdkit_and_openbabel_force_field"><code class="docutils literal notranslate"><span class="pre">mix_rdkit_and_openbabel_force_field()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.species.conformers.openbabel_force_field"><code class="docutils literal notranslate"><span class="pre">openbabel_force_field()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.species.conformers.openbabel_force_field_on_rdkit_conformers"><code class="docutils literal notranslate"><span class="pre">openbabel_force_field_on_rdkit_conformers()</span></code></a></li>
@@ -861,6 +870,33 @@ The coordinates are returned in the order of atoms in mol.</p>
 </dd></dl>
 
 <dl class="py function">
+<dt class="sig sig-object py" id="arc.species.conformers.get_graph_stereocenters">
+<span class="sig-prename descclassname"><span class="pre">arc.species.conformers.</span></span><span class="sig-name descname"><span class="pre">get_graph_stereocenters</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">label</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">mol</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">xyz</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/species/conformers.html#get_graph_stereocenters"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.species.conformers.get_graph_stereocenters" title="Link to this definition"></a></dt>
+<dd><p>Determine whether the 2D graph of a well is chiral, and which atoms are its stereocenters.
+The configuration of each stereocenter is read from <code class="docutils literal notranslate"><span class="pre">xyz</span></code>, and the graph is chiral if its stereo-perceived
+graph differs from that of its mirror image. Only graph stereocenters carry a configuration: conformational
+chirality of a single geometry (e.g., a gauche conformer of 1-propanol) does not count. Meso species
+and species whose only stereo elements are E/Z double bonds are not chiral.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>label</strong> (<em>str</em>) – The species label.</p></li>
+<li><p><strong>mol</strong> (<em>Molecule</em><em> | </em><em>None</em>) – The 2D graph.</p></li>
+<li><p><strong>xyz</strong> (<em>dict</em><em> | </em><em>None</em>) – The coordinates, in the atom order of <code class="docutils literal notranslate"><span class="pre">mol</span></code>.</p></li>
+</ul>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>Whether the graph is chiral (<code class="docutils literal notranslate"><span class="pre">None</span></code> if it could not be determined);
+the 0-indexed stereocenters with a CIP label, if chiral;
+and the reason it could not be determined (an empty string otherwise).</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>tuple[bool | None, list[int], str]</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py function">
 <dt class="sig sig-object py" id="arc.species.conformers.get_lowest_confs">
 <span class="sig-prename descclassname"><span class="pre">arc.species.conformers.</span></span><span class="sig-name descname"><span class="pre">get_lowest_confs</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">label</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">confs</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">n</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">10</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">e</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">5.0</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">energy</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">'FF</span> <span class="pre">energy'</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/species/conformers.html#get_lowest_confs"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.species.conformers.get_lowest_confs" title="Link to this definition"></a></dt>
 <dd><p>Get the most stable conformer.</p>
@@ -918,6 +954,26 @@ representing specific diastereomers to keep.</p></li>
 </dd></dl>
 
 <dl class="py function">
+<dt class="sig sig-object py" id="arc.species.conformers.get_neighbors">
+<span class="sig-prename descclassname"><span class="pre">arc.species.conformers.</span></span><span class="sig-name descname"><span class="pre">get_neighbors</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">bonds</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">n</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/species/conformers.html#get_neighbors"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.species.conformers.get_neighbors" title="Link to this definition"></a></dt>
+<dd><p>Get the neighbors of each atom of a graph.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>bonds</strong> (<em>set</em><em>[</em><em>tuple</em><em>[</em><em>int</em><em>, </em><em>int</em><em>]</em><em>]</em>) – The bonds.</p></li>
+<li><p><strong>n</strong> (<em>int</em>) – The number of atoms.</p></li>
+</ul>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>The neighbors of each atom.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>dict[int, set[int]]</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py function">
 <dt class="sig sig-object py" id="arc.species.conformers.get_number_of_chiral_centers">
 <span class="sig-prename descclassname"><span class="pre">arc.species.conformers.</span></span><span class="sig-name descname"><span class="pre">get_number_of_chiral_centers</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">label</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">mol</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">conformer</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">xyz</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">just_get_the_number</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">True</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/species/conformers.html#get_number_of_chiral_centers"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.species.conformers.get_number_of_chiral_centers" title="Link to this definition"></a></dt>
 <dd><p>Determine the number of chiral centers by type. Either <code class="docutils literal notranslate"><span class="pre">conformer</span></code> or <code class="docutils literal notranslate"><span class="pre">xyz</span></code> must be given.</p>
@@ -946,6 +1002,49 @@ just returns the number of chiral centers (integer).</p>
 </dd></dl>
 
 <dl class="py function">
+<dt class="sig sig-object py" id="arc.species.conformers.get_reachable">
+<span class="sig-prename descclassname"><span class="pre">arc.species.conformers.</span></span><span class="sig-name descname"><span class="pre">get_reachable</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">neighbors</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">start</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">cut</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/species/conformers.html#get_reachable"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.species.conformers.get_reachable" title="Link to this definition"></a></dt>
+<dd><p>Get the atoms reachable from an atom, optionally without crossing one bond.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>neighbors</strong> (<em>dict</em><em>[</em><em>int</em><em>, </em><em>set</em><em>[</em><em>int</em><em>]</em><em>]</em>) – The neighbors of each atom.</p></li>
+<li><p><strong>start</strong> (<em>int</em>) – The atom to start from.</p></li>
+<li><p><strong>cut</strong> (<em>tuple</em><em>[</em><em>int</em><em>, </em><em>int</em><em>]</em><em>, </em><em>optional</em>) – A bond that is not crossed.</p></li>
+</ul>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>The reachable atoms, including <code class="docutils literal notranslate"><span class="pre">start</span></code>.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>set[int]</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py function">
+<dt class="sig sig-object py" id="arc.species.conformers.get_stereo_rd_mol">
+<span class="sig-prename descclassname"><span class="pre">arc.species.conformers.</span></span><span class="sig-name descname"><span class="pre">get_stereo_rd_mol</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">label</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">mol</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">xyz</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">use_isotopes</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">False</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/species/conformers.html#get_stereo_rd_mol"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.species.conformers.get_stereo_rd_mol" title="Link to this definition"></a></dt>
+<dd><p>Embed a molecule in RDKit at the given coordinates and assign its stereochemistry (CIP codes, E/Z) from them.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>label</strong> (<em>str</em>) – The species label.</p></li>
+<li><p><strong>mol</strong> (<em>Molecule</em>) – The molecule, with chiral nitrogen centers already replaced by carbon atoms.</p></li>
+<li><p><strong>xyz</strong> (<em>dict</em>) – The coordinates, in the atom order of <code class="docutils literal notranslate"><span class="pre">mol</span></code>.</p></li>
+<li><p><strong>use_isotopes</strong> (<em>bool</em><em>, </em><em>optional</em>) – Whether to label the atoms with the isotopes of <code class="docutils literal notranslate"><span class="pre">xyz</span></code> (e.g., D vs. H).</p></li>
+</ul>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>The RDKit molecule with stereochemistry assigned, <code class="docutils literal notranslate"><span class="pre">None</span></code> if it could not be embedded.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>Chem.rdchem.Mol | None</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py function">
 <dt class="sig sig-object py" id="arc.species.conformers.get_top_element_count">
 <span class="sig-prename descclassname"><span class="pre">arc.species.conformers.</span></span><span class="sig-name descname"><span class="pre">get_top_element_count</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">mol</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">top</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/species/conformers.html#get_top_element_count"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.species.conformers.get_top_element_count" title="Link to this definition"></a></dt>
 <dd><p>Returns the element count for the molecule considering only the atom indices in <code class="docutils literal notranslate"><span class="pre">top</span></code>.</p>
@@ -961,6 +1060,27 @@ just returns the number of chiral centers (integer).</p>
 </dd>
 <dt class="field-odd">Return type<span class="colon">:</span></dt>
 <dd class="field-odd"><p>dict</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py function">
+<dt class="sig sig-object py" id="arc.species.conformers.get_top_from_bonds">
+<span class="sig-prename descclassname"><span class="pre">arc.species.conformers.</span></span><span class="sig-name descname"><span class="pre">get_top_from_bonds</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">bonds</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">pivots</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/species/conformers.html#get_top_from_bonds"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.species.conformers.get_top_from_bonds" title="Link to this definition"></a></dt>
+<dd><p>Get the atoms connected to the first pivot of a torsion once the pivot bond is removed, i.e., the top of the
+first pivot. If the pivot bond lies on a ring, the result also holds the second pivot.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>bonds</strong> (<em>set</em><em>[</em><em>tuple</em><em>[</em><em>int</em><em>, </em><em>int</em><em>]</em><em>]</em>) – The bonds of the graph, each a tuple of 0-indexed atom indices.</p></li>
+<li><p><strong>pivots</strong> (<em>tuple</em><em>[</em><em>int</em><em>, </em><em>int</em><em>] </em><em>| </em><em>list</em><em>[</em><em>int</em><em>]</em>) – The 0-indexed atom indices of the torsion pivots.</p></li>
+</ul>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>The 0-indexed atoms of the top, including the first pivot.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>set[int]</p>
 </dd>
 </dl>
 </dd></dl>
@@ -984,6 +1104,41 @@ just returns the number of chiral centers (integer).</p>
 </dd>
 <dt class="field-odd">Return type<span class="colon">:</span></dt>
 <dd class="field-odd"><p>dict</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py function">
+<dt class="sig sig-object py" id="arc.species.conformers.get_ts_bonds">
+<span class="sig-prename descclassname"><span class="pre">arc.species.conformers.</span></span><span class="sig-name descname"><span class="pre">get_ts_bonds</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">mol</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">xyz</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">reaction</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/species/conformers.html#get_ts_bonds"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.species.conformers.get_ts_bonds" title="Link to this definition"></a></dt>
+<dd><p>Get the bonds of a TS graph: the bonds of the TS 2D graph plus the bonds the reaction forms and breaks.
+A TS 2D graph perceived from coordinates lacks the partial (forming and breaking) bonds, so a reactive ring
+(e.g., the 6-membered ring of a 1,5 H-shift) looks like a chain. Two sources add the reactive bonds, in order:
+the reaction (its atom map, or its RMG family recipe), trusted only if the TS is in the atom order of the
+reactants (same element sequence, and every reactant bond the reaction does not break is present in the TS
+geometry, or in the TS 2D graph if there is no geometry), and the TS geometry (atom pairs no farther apart than
+<code class="docutils literal notranslate"><span class="pre">TS_PARTIAL_BOND_RATIO</span></code> times their single bond length, <code class="docutils literal notranslate"><span class="pre">TS_PARTIAL_BOND_RATIO_H</span></code> for a pair with an H atom).
+The bonds the reaction forms or breaks are added only if they are within <code class="docutils literal notranslate"><span class="pre">TS_STRETCHED_BOND_RATIO</span></code> in the TS
+geometry. A reaction whose bonds could not be determined
+is not tried again until a reactant or product geometry changes.
+A TS 2D-graph bond that the TS geometry puts farther apart than <code class="docutils literal notranslate"><span class="pre">TS_CONTRADICTED_BOND_RATIO</span></code> times its single
+bond length is dropped, unless the reaction forms or breaks it.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>mol</strong> (<em>Molecule</em><em> | </em><em>None</em>) – The TS 2D graph.</p></li>
+<li><p><strong>xyz</strong> (<em>dict</em><em> | </em><em>None</em><em>, </em><em>optional</em>) – The TS coordinates, in the atom order of <code class="docutils literal notranslate"><span class="pre">mol</span></code>.</p></li>
+<li><p><strong>reaction</strong> (<em>ARCReaction</em><em> | </em><em>None</em><em>, </em><em>optional</em>) – The reaction of the TS.</p></li>
+</ul>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>The TS bonds, each a sorted tuple of 0-indexed atom indices;
+the sources of reactive bonds that were used (‘reaction’, ‘geometry’), empty if neither was;
+why a source was not used (an empty string if both were);
+and the dropped TS 2D-graph bonds, each as 0-indexed atoms, distance in Angstrom, and distance ratio.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>tuple[set[tuple[int, int]], list[str], str, list[tuple[int, int, float, float]]]</p>
 </dd>
 </dl>
 </dd></dl>
@@ -1057,6 +1212,64 @@ Note that chiral double bonds (‘E’ and ‘Z’) must not be inversed (they a
 </dd>
 <dt class="field-even">Return type<span class="colon">:</span></dt>
 <dd class="field-even"><p>str</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py function">
+<dt class="sig sig-object py" id="arc.species.conformers.is_ring_twist">
+<span class="sig-prename descclassname"><span class="pre">arc.species.conformers.</span></span><span class="sig-name descname"><span class="pre">is_ring_twist</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">bonds</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">pivots</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/species/conformers.html#is_ring_twist"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.species.conformers.is_ring_twist" title="Link to this definition"></a></dt>
+<dd><p>Determine whether a torsion is a ring twist that no rotor can cover, i.e., whether its pivot bond lies on a ring.
+Pass the bonds of a TS graph (see <code class="docutils literal notranslate"><span class="pre">get_ts_bonds</span></code>) to account for a reactive ring.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>bonds</strong> (<em>set</em><em>[</em><em>tuple</em><em>[</em><em>int</em><em>, </em><em>int</em><em>]</em><em>]</em>) – The bonds of the graph, each a tuple of 0-indexed atom indices.</p></li>
+<li><p><strong>pivots</strong> (<em>tuple</em><em>[</em><em>int</em><em>, </em><em>int</em><em>] </em><em>| </em><em>list</em><em>[</em><em>int</em><em>]</em>) – The 0-indexed atom indices of the torsion pivots.</p></li>
+</ul>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>Whether the pivot bond lies on a ring of the graph.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>bool</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py function">
+<dt class="sig sig-object py" id="arc.species.conformers.is_ts_graph_out_of_order">
+<span class="sig-prename descclassname"><span class="pre">arc.species.conformers.</span></span><span class="sig-name descname"><span class="pre">is_ts_graph_out_of_order</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">mol</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">xyz</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/species/conformers.html#is_ts_graph_out_of_order"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.species.conformers.is_ts_graph_out_of_order" title="Link to this definition"></a></dt>
+<dd><p>Determine whether a TS 2D graph and the TS geometry are in different atom orders (different element sequences).</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>mol</strong> (<em>Molecule</em><em> | </em><em>None</em>) – The TS 2D graph.</p></li>
+<li><p><strong>xyz</strong> (<em>dict</em><em> | </em><em>None</em>) – The TS coordinates.</p></li>
+</ul>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>Whether both exist and their element sequences differ.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>bool</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py function">
+<dt class="sig sig-object py" id="arc.species.conformers.mirror_xyz">
+<span class="sig-prename descclassname"><span class="pre">arc.species.conformers.</span></span><span class="sig-name descname"><span class="pre">mirror_xyz</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">xyz</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/species/conformers.html#mirror_xyz"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.species.conformers.mirror_xyz" title="Link to this definition"></a></dt>
+<dd><p>Get the mirror image of a geometry, reflected through the yz plane.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><p><strong>xyz</strong> (<em>dict</em>) – The coordinates.</p>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>The mirrored coordinates.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>dict</p>
 </dd>
 </dl>
 </dd></dl>

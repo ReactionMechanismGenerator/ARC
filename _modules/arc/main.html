@@ -138,7 +138,7 @@
 <span class="kn">from</span><span class="w"> </span><span class="nn">arc.species.converter</span><span class="w"> </span><span class="kn">import</span> <span class="n">str_to_xyz</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">arc.species.species</span><span class="w"> </span><span class="kn">import</span> <span class="n">ARCSpecies</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">arc.statmech.adapter</span><span class="w"> </span><span class="kn">import</span> <span class="n">StatmechEnum</span>
-<span class="kn">from</span><span class="w"> </span><span class="nn">arc.statmech.arkane</span><span class="w"> </span><span class="kn">import</span> <span class="n">check_arkane_aec</span><span class="p">,</span> <span class="n">check_arkane_bacs</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">arc.statmech.arkane</span><span class="w"> </span><span class="kn">import</span> <span class="n">check_arkane_aec</span><span class="p">,</span> <span class="n">check_arkane_bacs</span><span class="p">,</span> <span class="n">record_harmonic_fallback_warnings</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">arc.utils.scale</span><span class="w"> </span><span class="kn">import</span> <span class="n">determine_scaling_factors</span>
 
 
@@ -751,6 +751,7 @@
                                    <span class="p">)</span>
 
         <span class="bp">self</span><span class="o">.</span><span class="n">output</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">scheduler</span><span class="o">.</span><span class="n">output</span>
+        <span class="n">record_harmonic_fallback_warnings</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">output</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">scheduler</span><span class="o">.</span><span class="n">species_dict</span><span class="p">)</span>
         <span class="n">save_yaml_file</span><span class="p">(</span><span class="n">path</span><span class="o">=</span><span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">join</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">project_directory</span><span class="p">,</span> <span class="s1">'output'</span><span class="p">,</span> <span class="s1">'status.yml'</span><span class="p">),</span> <span class="n">content</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">output</span><span class="p">)</span>
 
         <span class="bp">self</span><span class="o">.</span><span class="n">clean_check_files</span><span class="p">(</span><span class="n">remote_project_paths</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">scheduler</span><span class="o">.</span><span class="n">cleanable_remote_project_paths</span><span class="p">(),</span>

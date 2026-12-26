@@ -166,6 +166,35 @@
 <span class="n">LEGACY_FLAT_EXTENSION_KEYS</span> <span class="o">=</span> <span class="p">{</span><span class="s1">'t3'</span><span class="p">:</span> <span class="p">(</span><span class="s1">'key'</span><span class="p">,</span> <span class="s1">'qm_label'</span><span class="p">,</span> <span class="s1">'rmg_label'</span><span class="p">,</span> <span class="s1">'thermo_method'</span><span class="p">,</span> <span class="s1">'thermo_source'</span><span class="p">,</span>
                                      <span class="s1">'thermo_comment'</span><span class="p">,</span> <span class="s1">'t3_status'</span><span class="p">,</span> <span class="s1">'created_at_iteration'</span><span class="p">,</span> <span class="s1">'reasons'</span><span class="p">)}</span>
 
+<span class="c1"># The optical_isomers_cause of a value the user gave (see arc.species.optical_isomers).</span>
+<span class="n">USER_OPTICAL_ISOMERS_CAUSE</span> <span class="o">=</span> <span class="s1">'given by the user'</span>
+
+<span class="n">REACTIVE_RING_INVALIDATION_REASON</span> <span class="o">=</span> <span class="s1">'Torsion lies in the TS reactive ring (code: reactive ring). '</span>
+<span class="n">TS_GRAPH_INVALIDATION_REASON</span> <span class="o">=</span> <span class="s1">'TS graph contradicts the geometry (code: ts graph). '</span>
+
+
+<div class="viewcode-block" id="is_reactive_ring_rejection">
+<a class="viewcode-back" href="../../../api/species.html#arc.species.species.is_reactive_ring_rejection">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">is_reactive_ring_rejection</span><span class="p">(</span><span class="n">rotor</span><span class="p">:</span> <span class="nb">dict</span><span class="p">,</span> <span class="n">sole_reason</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""</span>
+<span class="sd">    Determine whether a rotor was rejected by a TS rotor check (see ``ARCSpecies.check_reactive_ring_rotors``):</span>
+<span class="sd">    its torsion lies in the reactive ring of its TS, or the TS graph contradicts the TS geometry.</span>
+<span class="sd">    No scan of such a rotor is submitted, continued, or used.</span>
+
+<span class="sd">    Args:</span>
+<span class="sd">        rotor (dict): A ``rotors_dict`` entry.</span>
+<span class="sd">        sole_reason (bool, optional): Whether a TS rotor check must be the only recorded invalidation reason.</span>
+
+<span class="sd">    Returns:</span>
+<span class="sd">        bool: Whether the rotor carries a TS rotor check rejection (as its only reason, if ``sole_reason``).</span>
+<span class="sd">    """</span>
+    <span class="n">reason</span> <span class="o">=</span> <span class="n">rotor</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'invalidation_reason'</span><span class="p">)</span> <span class="ow">or</span> <span class="s1">''</span>
+    <span class="k">if</span> <span class="n">rotor</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'success'</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">False</span><span class="p">:</span>
+        <span class="k">return</span> <span class="kc">False</span>
+    <span class="n">reasons</span> <span class="o">=</span> <span class="p">(</span><span class="n">REACTIVE_RING_INVALIDATION_REASON</span><span class="p">,</span> <span class="n">TS_GRAPH_INVALIDATION_REASON</span><span class="p">)</span>
+    <span class="k">return</span> <span class="n">reason</span> <span class="ow">in</span> <span class="n">reasons</span> <span class="k">if</span> <span class="n">sole_reason</span> <span class="k">else</span> <span class="nb">any</span><span class="p">(</span><span class="n">check_reason</span> <span class="ow">in</span> <span class="n">reason</span> <span class="k">for</span> <span class="n">check_reason</span> <span class="ow">in</span> <span class="n">reasons</span><span class="p">)</span></div>
+
+
 
 <div class="viewcode-block" id="ARCSpecies">
 <a class="viewcode-back" href="../../../api/species.html#arc.species.species.ARCSpecies">[docs]</a>
@@ -194,6 +223,10 @@
 <span class="sd">                              'directed_scan_type': ``str``,</span>
 <span class="sd">                              'directed_scan': ``dict``,  # keys: tuples of dihedrals as strings,</span>
 <span class="sd">                                                          # values: dicts of energy, xyz, is_isomorphic, trsh</span>
+<span class="sd">                              'ring_check': ``str`` (TSs only: the sources of the reactive ring check,</span>
+<span class="sd">                                            or 'unverified: &lt;reason&gt;'),</span>
+<span class="sd">                              'ring_check_dropped_bonds': ``list[dict]`` (TSs only: the TS 2D-graph bonds the</span>
+<span class="sd">                                                          reactive ring check dropped, see ``get_ts_bonds``),</span>
 <span class="sd">                             }</span>
 <span class="sd">                          1: {}, ...</span>
 <span class="sd">                         }</span>
@@ -237,8 +270,9 @@
 <span class="sd">                                           symmetries). When given it is passed to Arkane, otherwise Arkane derives it</span>
 <span class="sd">                                           from the point group of the optimized conformer.</span>
 <span class="sd">        optical_isomers (int, optional): The number of optical isomers (1 or 2) Arkane multiplies the partition</span>
-<span class="sd">                                         function by. When given it is passed to Arkane, otherwise Arkane derives it</span>
-<span class="sd">                                         from the point group of the optimized conformer (2 for a chiral point group).</span>
+<span class="sd">                                         function by. When given it is passed to Arkane, otherwise ARC decides it</span>
+<span class="sd">                                         from the treated rotors (see ``arc.species.optical_isomers``), or, if it</span>
+<span class="sd">                                         cannot, Arkane estimates it from the point group of the optimized conformer.</span>
 <span class="sd">                                         A mirror-image conformer reached by a scanned hindered rotor is already</span>
 <span class="sd">                                         counted by that rotor's full-period potential.</span>
 <span class="sd">        run_time (timedelta | int | float, optional): Overall species execution time,</span>
@@ -415,14 +449,18 @@
 <span class="sd">                                 given it is passed to Arkane, otherwise Arkane derives it from the point group of the</span>
 <span class="sd">                                 optimized conformer.</span>
 <span class="sd">        optical_isomers (int): The number of optical isomers (1 or 2) Arkane multiplies the partition function by.</span>
-<span class="sd">                               When given it is passed to Arkane, otherwise Arkane derives it from the point group of</span>
-<span class="sd">                               the optimized conformer (2 for a chiral point group). A mirror-image conformer reached</span>
-<span class="sd">                               by a scanned hindered rotor is already counted by that rotor's full-period potential.</span>
+<span class="sd">                               When given it is passed to Arkane, otherwise ARC decides it from the treated rotors</span>
+<span class="sd">                               (see ``arc.species.optical_isomers``), or, if it cannot, Arkane estimates it from</span>
+<span class="sd">                               the point group of the optimized conformer.</span>
+<span class="sd">        optical_isomers_cause (str): Why ARC wrote its number of optical isomers into the Arkane file, if it did.</span>
+<span class="sd">                                     An explanatory string only; ``statmech_derived`` records whether the value</span>
+<span class="sd">                                     was given by the user.</span>
 <span class="sd">        statmech_derived (set[str]): The names of the attributes among ``external_symmetry`` and</span>
-<span class="sd">                                     ``optical_isomers`` whose current values were adopted from Arkane (its</span>
-<span class="sd">                                     output, or the Arkane YAML file at ``yml_path``) rather than given by the</span>
-<span class="sd">                                     user. Such a value is replaced by every later Arkane run, is not passed to</span>
-<span class="sd">                                     Arkane, and is not saved by ``as_dict()``.</span>
+<span class="sd">                                     ``optical_isomers`` whose current values were not given by the user: adopted</span>
+<span class="sd">                                     from Arkane (its output, or the Arkane YAML file at ``yml_path``), or, for</span>
+<span class="sd">                                     ``optical_isomers``, decided by ARC for the Arkane input. Such a value is</span>
+<span class="sd">                                     replaced by every later Arkane run, is not treated as user-given, and is not</span>
+<span class="sd">                                     saved by ``as_dict()``.</span>
 <span class="sd">        transport_data (TransportData): A placeholder for updating transport properties after Lennard-Jones</span>
 <span class="sd">                                        calculation (using OneDMin).</span>
 <span class="sd">        force_field (str): The force field to be used for conformer screening. The default is MMFF94s.</span>
@@ -528,6 +566,7 @@
         <span class="bp">self</span><span class="o">.</span><span class="n">irc_label</span> <span class="o">=</span> <span class="n">irc_label</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">active</span> <span class="o">=</span> <span class="n">active</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">optical_isomers</span> <span class="o">=</span> <span class="n">optical_isomers</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">optical_isomers_cause</span> <span class="o">=</span> <span class="kc">None</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">charge</span> <span class="o">=</span> <span class="n">charge</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">run_time</span> <span class="o">=</span> <span class="n">process_run_time</span><span class="p">(</span><span class="n">run_time</span><span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">checkfile</span> <span class="o">=</span> <span class="n">checkfile</span>
@@ -827,6 +866,18 @@
 <span class="w">        </span><span class="sd">"""Allow setting the is_linear property"""</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_is_linear</span> <span class="o">=</span> <span class="n">value</span>
 
+<div class="viewcode-block" id="ARCSpecies.has_user_optical_isomers">
+<a class="viewcode-back" href="../../../api/species.html#arc.species.species.ARCSpecies.has_user_optical_isomers">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">has_user_optical_isomers</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""</span>
+<span class="sd">        Check whether the stored optical_isomers value came from the user rather than from ARC or Arkane.</span>
+
+<span class="sd">        Returns:</span>
+<span class="sd">            bool: Whether the value is set and is not listed in ``statmech_derived``.</span>
+<span class="sd">        """</span>
+        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">optical_isomers</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="s1">'optical_isomers'</span> <span class="ow">not</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">statmech_derived</span></div>
+
+
 <div class="viewcode-block" id="ARCSpecies.copy">
 <a class="viewcode-back" href="../../../api/species.html#arc.species.species.ARCSpecies.copy">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="nf">copy</span><span class="p">(</span><span class="bp">self</span><span class="p">):</span>
@@ -906,7 +957,7 @@
             <span class="n">species_dict</span><span class="p">[</span><span class="s1">'adjlist'</span><span class="p">]</span> <span class="o">=</span> <span class="s1">'</span><span class="se">\n</span><span class="s1">'</span><span class="o">.</span><span class="n">join</span><span class="p">(</span><span class="n">line</span><span class="o">.</span><span class="n">strip</span><span class="p">()</span> <span class="k">for</span> <span class="n">line</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">adjlist</span><span class="o">.</span><span class="n">splitlines</span><span class="p">()</span> <span class="k">if</span> <span class="n">line</span><span class="o">.</span><span class="n">strip</span><span class="p">())</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">irc_label</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
             <span class="n">species_dict</span><span class="p">[</span><span class="s1">'irc_label'</span><span class="p">]</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">irc_label</span>
-        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">optical_isomers</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="s1">'optical_isomers'</span> <span class="ow">not</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">statmech_derived</span><span class="p">:</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">has_user_optical_isomers</span><span class="p">():</span>
             <span class="n">species_dict</span><span class="p">[</span><span class="s1">'optical_isomers'</span><span class="p">]</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">optical_isomers</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">neg_freqs_trshed</span><span class="p">:</span>
             <span class="n">species_dict</span><span class="p">[</span><span class="s1">'neg_freqs_trshed'</span><span class="p">]</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">neg_freqs_trshed</span><span class="o">.</span><span class="n">tolist</span><span class="p">()</span> \
@@ -1516,15 +1567,26 @@
 
 <div class="viewcode-block" id="ARCSpecies.determine_rotors">
 <a class="viewcode-back" href="../../../api/species.html#arc.species.species.ARCSpecies.determine_rotors">[docs]</a>
-    <span class="k">def</span><span class="w"> </span><span class="nf">determine_rotors</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">verbose</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">determine_rotors</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span>
+                         <span class="n">verbose</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
+                         <span class="n">reaction</span><span class="p">:</span> <span class="s1">'ARCReaction | None'</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+                         <span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
 <span class="w">        </span><span class="sd">"""</span>
 <span class="sd">        Determine possible unique rotors in the species to be treated as hindered rotors,</span>
 <span class="sd">        taking into account all localized structures.</span>
 <span class="sd">        The resulting rotors are saved in a ``{'pivots': [1, 3], 'top': [3, 7], 'scan': [2, 1, 3, 7]}`` format</span>
 <span class="sd">        in ``self.rotors_dict``. Also updates ``self.number_of_rotors``.</span>
+<span class="sd">        For a TS, rotors in the reactive ring are invalidated (see ``check_reactive_ring_rotors``),</span>
+<span class="sd">        also when the rotors dictionary already exists.</span>
+
+<span class="sd">        Args:</span>
+<span class="sd">            verbose (bool, optional): Whether to log the rotors found.</span>
+<span class="sd">            reaction (ARCReaction, optional): The reaction of a TS, used to find its reactive ring.</span>
 <span class="sd">        """</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">rotors_dict</span> <span class="o">!=</span> <span class="p">{}:</span>
             <span class="c1"># This species was marked to skip rotor scans (when ``rotors_dict`` is ``None``), or a rotors dictionary already exist.</span>
+            <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">rotors_dict</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">check_reactive_ring_rotors</span><span class="p">(</span><span class="n">reaction</span><span class="o">=</span><span class="n">reaction</span><span class="p">)</span>
             <span class="k">return</span>
         <span class="n">mol_list</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">mol_list</span> <span class="ow">or</span> <span class="p">[</span><span class="bp">self</span><span class="o">.</span><span class="n">mol</span><span class="p">]</span>
         <span class="k">if</span> <span class="n">mol_list</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">or</span> <span class="ow">not</span> <span class="nb">len</span><span class="p">(</span><span class="n">mol_list</span><span class="p">)</span> <span class="ow">or</span> <span class="nb">all</span><span class="p">([</span><span class="n">mol</span> <span class="ow">is</span> <span class="kc">None</span> <span class="k">for</span> <span class="n">mol</span> <span class="ow">in</span> <span class="n">mol_list</span><span class="p">]):</span>
@@ -1550,7 +1612,114 @@
             <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">number_of_rotors</span> <span class="o">&gt;</span> <span class="mi">0</span><span class="p">:</span>
                 <span class="n">logger</span><span class="o">.</span><span class="n">info</span><span class="p">(</span><span class="sa">f</span><span class="s1">'Pivot list(s) for </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">label</span><span class="si">}</span><span class="s1">: '</span>
                             <span class="sa">f</span><span class="s1">'</span><span class="si">{</span><span class="p">[</span><span class="bp">self</span><span class="o">.</span><span class="n">rotors_dict</span><span class="p">[</span><span class="n">i</span><span class="p">][</span><span class="s2">"pivots"</span><span class="p">]</span><span class="w"> </span><span class="k">for</span><span class="w"> </span><span class="n">i</span><span class="w"> </span><span class="ow">in</span><span class="w"> </span><span class="nb">range</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">number_of_rotors</span><span class="p">)]</span><span class="si">}</span><span class="se">\n</span><span class="s1">'</span><span class="p">)</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">initialize_directed_rotors</span><span class="p">()</span></div>
+        <span class="bp">self</span><span class="o">.</span><span class="n">initialize_directed_rotors</span><span class="p">()</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">check_reactive_ring_rotors</span><span class="p">(</span><span class="n">reaction</span><span class="o">=</span><span class="n">reaction</span><span class="p">)</span></div>
+
+
+<div class="viewcode-block" id="ARCSpecies.check_reactive_ring_rotors">
+<a class="viewcode-back" href="../../../api/species.html#arc.species.species.ARCSpecies.check_reactive_ring_rotors">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">check_reactive_ring_rotors</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">reaction</span><span class="p">:</span> <span class="s1">'ARCReaction | None'</span> <span class="o">=</span> <span class="kc">None</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""</span>
+<span class="sd">        Invalidate the rotors of a TS whose pivot bond lies in a ring of the TS graph, e.g., the reactive ring of an</span>
+<span class="sd">        intra-molecular H migration, which the TS 2D graph lacks.</span>
+<span class="sd">        Also invalidate the rotors of a TS whose 2D graph the TS geometry contradicts: all rotors if the graph and the</span>
+<span class="sd">        geometry are in different atom orders, and, if a graph bond was dropped (see ``conformers.get_ts_bonds``),</span>
+<span class="sd">        each rotor whose top differs from its top in the TS bonds.</span>
+<span class="sd">        Rotors that were not scanned yet are judged, and so are rotors that only this check invalidated (judged on an</span>
+<span class="sd">        earlier geometry, e.g. a TS guess), which are restored if no longer invalid, and rotors with a successful</span>
+<span class="sd">        scan (e.g., restored from a run before this check existed), which are rejected with a warning if invalid.</span>
+<span class="sd">        Rotors with a failed scan are not judged.</span>
+<span class="sd">        The sources used are recorded in each rotor's ``ring_check``.</span>
+<span class="sd">        If neither the reaction nor the TS geometry is available, the rotors are kept, marked as unverified,</span>
+<span class="sd">        and judged on the next call.</span>
+
+<span class="sd">        Args:</span>
+<span class="sd">            reaction (ARCReaction, optional): The reaction of the TS.</span>
+<span class="sd">        """</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">is_ts</span> <span class="ow">or</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">rotors_dict</span><span class="p">:</span>
+            <span class="k">return</span>
+        <span class="n">rotors</span> <span class="o">=</span> <span class="p">[</span><span class="n">rotor</span> <span class="k">for</span> <span class="n">rotor</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">rotors_dict</span><span class="o">.</span><span class="n">values</span><span class="p">()</span>
+                  <span class="k">if</span> <span class="n">rotor</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'success'</span><span class="p">)</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">or</span> <span class="n">rotor</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'success'</span><span class="p">)</span> <span class="ow">is</span> <span class="kc">True</span>
+                  <span class="ow">or</span> <span class="p">(</span><span class="n">is_reactive_ring_rejection</span><span class="p">(</span><span class="n">rotor</span><span class="p">,</span> <span class="n">sole_reason</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">rotor</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'scan_path'</span><span class="p">))]</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="n">rotors</span><span class="p">:</span>
+            <span class="k">return</span>
+        <span class="n">xyz</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">get_xyz</span><span class="p">(</span><span class="n">generate</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span>
+
+        <span class="k">def</span><span class="w"> </span><span class="nf">reject</span><span class="p">(</span><span class="n">rotor</span><span class="p">:</span> <span class="nb">dict</span><span class="p">,</span> <span class="n">reason</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">cause</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">            </span><span class="sd">"""</span>
+<span class="sd">            Invalidate a rotor by a TS rotor check, replacing an earlier verdict of these checks.</span>
+
+<span class="sd">            Args:</span>
+<span class="sd">                rotor (dict): The ``rotors_dict`` entry.</span>
+<span class="sd">                reason (str): The invalidation reason to record.</span>
+<span class="sd">                cause (str): Why the rotor is invalid, for the log.</span>
+<span class="sd">            """</span>
+            <span class="k">if</span> <span class="n">rotor</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'success'</span><span class="p">)</span> <span class="ow">is</span> <span class="kc">True</span><span class="p">:</span>
+                <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Rejecting the hindered rotor with pivots </span><span class="si">{</span><span class="n">rotor</span><span class="p">[</span><span class="s1">'pivots'</span><span class="p">]</span><span class="si">}</span><span class="s2"> of TS </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">label</span><span class="si">}</span><span class="s2">, "</span>
+                               <span class="sa">f</span><span class="s2">"restored with a successful scan: </span><span class="si">{</span><span class="n">reason</span><span class="o">.</span><span class="n">strip</span><span class="p">()</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
+            <span class="k">else</span><span class="p">:</span>
+                <span class="n">logger</span><span class="o">.</span><span class="n">info</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Not considering rotor with pivots </span><span class="si">{</span><span class="n">rotor</span><span class="p">[</span><span class="s1">'pivots'</span><span class="p">]</span><span class="si">}</span><span class="s2"> in TS </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">label</span><span class="si">}</span><span class="s2">: </span><span class="si">{</span><span class="n">cause</span><span class="si">}</span><span class="s2">."</span><span class="p">)</span>
+            <span class="n">invalidation_reason</span> <span class="o">=</span> <span class="s1">''</span> <span class="k">if</span> <span class="n">is_reactive_ring_rejection</span><span class="p">(</span><span class="n">rotor</span><span class="p">,</span> <span class="n">sole_reason</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span> \
+                <span class="k">else</span> <span class="n">rotor</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'invalidation_reason'</span><span class="p">)</span> <span class="ow">or</span> <span class="s1">''</span>
+            <span class="n">rotor</span><span class="p">[</span><span class="s1">'success'</span><span class="p">]</span> <span class="o">=</span> <span class="kc">False</span>
+            <span class="k">if</span> <span class="n">reason</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">invalidation_reason</span><span class="p">:</span>
+                <span class="n">rotor</span><span class="p">[</span><span class="s1">'invalidation_reason'</span><span class="p">]</span> <span class="o">=</span> <span class="n">invalidation_reason</span> <span class="o">+</span> <span class="n">reason</span>
+
+        <span class="k">if</span> <span class="n">conformers</span><span class="o">.</span><span class="n">is_ts_graph_out_of_order</span><span class="p">(</span><span class="n">mol</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">mol</span><span class="p">,</span> <span class="n">xyz</span><span class="o">=</span><span class="n">xyz</span><span class="p">):</span>
+            <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span><span class="sa">f</span><span class="s1">'The 2D graph of TS </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">label</span><span class="si">}</span><span class="s1"> is not in the atom order of its geometry, '</span>
+                           <span class="sa">f</span><span class="s1">'so none of its </span><span class="si">{</span><span class="nb">len</span><span class="p">(</span><span class="n">rotors</span><span class="p">)</span><span class="si">}</span><span class="s1"> rotor(s) is scanned.'</span><span class="p">)</span>
+            <span class="k">for</span> <span class="n">rotor</span> <span class="ow">in</span> <span class="n">rotors</span><span class="p">:</span>
+                <span class="n">rotor</span><span class="p">[</span><span class="s1">'ring_check'</span><span class="p">]</span> <span class="o">=</span> <span class="s1">'not run: the TS geometry is not in the atom order of the TS 2D graph'</span>
+                <span class="n">reject</span><span class="p">(</span><span class="n">rotor</span><span class="p">,</span> <span class="n">TS_GRAPH_INVALIDATION_REASON</span><span class="p">,</span>
+                       <span class="s1">'the TS 2D graph is not in the atom order of the TS geometry'</span><span class="p">)</span>
+            <span class="k">return</span>
+        <span class="n">bonds</span><span class="p">,</span> <span class="n">sources</span><span class="p">,</span> <span class="n">reason</span><span class="p">,</span> <span class="n">dropped</span> <span class="o">=</span> <span class="n">conformers</span><span class="o">.</span><span class="n">get_ts_bonds</span><span class="p">(</span><span class="n">mol</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">mol</span><span class="p">,</span> <span class="n">xyz</span><span class="o">=</span><span class="n">xyz</span><span class="p">,</span> <span class="n">reaction</span><span class="o">=</span><span class="n">reaction</span><span class="p">)</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="n">sources</span><span class="p">:</span>
+            <span class="n">unjudged_rotors</span> <span class="o">=</span> <span class="p">[</span><span class="n">rotor</span> <span class="k">for</span> <span class="n">rotor</span> <span class="ow">in</span> <span class="n">rotors</span> <span class="k">if</span> <span class="n">rotor</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'success'</span><span class="p">)</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">]</span>
+            <span class="k">if</span> <span class="n">unjudged_rotors</span><span class="p">:</span>
+                <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span><span class="sa">f</span><span class="s1">'Could not check whether </span><span class="si">{</span><span class="nb">len</span><span class="p">(</span><span class="n">unjudged_rotors</span><span class="p">)</span><span class="si">}</span><span class="s1"> rotor(s) of TS </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">label</span><span class="si">}</span><span class="s1"> lie in '</span>
+                               <span class="sa">f</span><span class="s1">'its reactive ring (</span><span class="si">{</span><span class="n">reason</span><span class="si">}</span><span class="s1">). They are kept as rotors, marked unverified, and will '</span>
+                               <span class="sa">f</span><span class="s1">'be checked again once a reaction or a TS geometry is available.'</span><span class="p">)</span>
+            <span class="k">for</span> <span class="n">rotor</span> <span class="ow">in</span> <span class="n">unjudged_rotors</span><span class="p">:</span>
+                <span class="n">rotor</span><span class="p">[</span><span class="s1">'ring_check'</span><span class="p">]</span> <span class="o">=</span> <span class="sa">f</span><span class="s1">'unverified: </span><span class="si">{</span><span class="n">reason</span><span class="si">}</span><span class="s1">'</span>
+            <span class="k">return</span>
+        <span class="k">if</span> <span class="n">reaction</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="s1">'reaction'</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">sources</span><span class="p">:</span>
+            <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span><span class="sa">f</span><span class="s1">'The reactive ring of TS </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">label</span><span class="si">}</span><span class="s1"> was found from its geometry alone, '</span>
+                           <span class="sa">f</span><span class="s1">'since its reaction could not be used: </span><span class="si">{</span><span class="n">reason</span><span class="si">}</span><span class="s1">'</span><span class="p">)</span>
+        <span class="n">dropped_bonds</span> <span class="o">=</span> <span class="p">[{</span><span class="s1">'atoms'</span><span class="p">:</span> <span class="p">[</span><span class="n">i</span> <span class="o">+</span> <span class="mi">1</span><span class="p">,</span> <span class="n">j</span> <span class="o">+</span> <span class="mi">1</span><span class="p">],</span> <span class="s1">'distance_angstrom'</span><span class="p">:</span> <span class="nb">round</span><span class="p">(</span><span class="n">distance</span><span class="p">,</span> <span class="mi">3</span><span class="p">),</span> <span class="s1">'ratio'</span><span class="p">:</span> <span class="nb">round</span><span class="p">(</span><span class="n">ratio</span><span class="p">,</span> <span class="mi">3</span><span class="p">)}</span>
+                         <span class="k">for</span> <span class="n">i</span><span class="p">,</span> <span class="n">j</span><span class="p">,</span> <span class="n">distance</span><span class="p">,</span> <span class="n">ratio</span> <span class="ow">in</span> <span class="n">dropped</span><span class="p">]</span>
+        <span class="k">if</span> <span class="n">dropped_bonds</span> <span class="ow">and</span> <span class="nb">any</span><span class="p">(</span><span class="n">rotor</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'ring_check_dropped_bonds'</span><span class="p">)</span> <span class="o">!=</span> <span class="n">dropped_bonds</span> <span class="k">for</span> <span class="n">rotor</span> <span class="ow">in</span> <span class="n">rotors</span><span class="p">):</span>
+            <span class="n">described</span> <span class="o">=</span> <span class="s1">', '</span><span class="o">.</span><span class="n">join</span><span class="p">(</span><span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">xyz</span><span class="p">[</span><span class="s1">'symbols'</span><span class="p">][</span><span class="n">i</span><span class="p">]</span><span class="si">}{</span><span class="n">i</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="mi">1</span><span class="si">}</span><span class="s2">-</span><span class="si">{</span><span class="n">xyz</span><span class="p">[</span><span class="s1">'symbols'</span><span class="p">][</span><span class="n">j</span><span class="p">]</span><span class="si">}{</span><span class="n">j</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="mi">1</span><span class="si">}</span><span class="s2"> "</span>
+                                  <span class="sa">f</span><span class="s2">"(</span><span class="si">{</span><span class="n">distance</span><span class="si">:</span><span class="s2">.3f</span><span class="si">}</span><span class="s2"> A, </span><span class="si">{</span><span class="n">ratio</span><span class="si">:</span><span class="s2">.2f</span><span class="si">}</span><span class="s2"> times the single bond)"</span>
+                                  <span class="k">for</span> <span class="n">i</span><span class="p">,</span> <span class="n">j</span><span class="p">,</span> <span class="n">distance</span><span class="p">,</span> <span class="n">ratio</span> <span class="ow">in</span> <span class="n">dropped</span><span class="p">)</span>
+            <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span><span class="sa">f</span><span class="s1">'The reactive ring check of TS </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">label</span><span class="si">}</span><span class="s1"> dropped 2D-graph bonds that its geometry '</span>
+                           <span class="sa">f</span><span class="s1">'contradicts: </span><span class="si">{</span><span class="n">described</span><span class="si">}</span><span class="s1">'</span><span class="p">)</span>
+        <span class="k">for</span> <span class="n">rotor</span> <span class="ow">in</span> <span class="n">rotors</span><span class="p">:</span>
+            <span class="n">rotor</span><span class="p">[</span><span class="s1">'ring_check'</span><span class="p">]</span> <span class="o">=</span> <span class="s1">', '</span><span class="o">.</span><span class="n">join</span><span class="p">(</span><span class="n">sources</span><span class="p">)</span> <span class="o">+</span> <span class="p">(</span><span class="sa">f</span><span class="s1">' (</span><span class="si">{</span><span class="n">reason</span><span class="si">}</span><span class="s1">)'</span> <span class="k">if</span> <span class="n">reason</span> <span class="k">else</span> <span class="s1">''</span><span class="p">)</span>
+            <span class="n">rotor</span><span class="p">[</span><span class="s1">'ring_check_dropped_bonds'</span><span class="p">]</span> <span class="o">=</span> <span class="n">dropped_bonds</span>
+            <span class="n">nested</span> <span class="o">=</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">rotor</span><span class="p">[</span><span class="s1">'pivots'</span><span class="p">][</span><span class="mi">0</span><span class="p">],</span> <span class="nb">list</span><span class="p">)</span>
+            <span class="n">pivots_list</span> <span class="o">=</span> <span class="n">rotor</span><span class="p">[</span><span class="s1">'pivots'</span><span class="p">]</span> <span class="k">if</span> <span class="n">nested</span> <span class="k">else</span> <span class="p">[</span><span class="n">rotor</span><span class="p">[</span><span class="s1">'pivots'</span><span class="p">]]</span>
+            <span class="k">if</span> <span class="nb">any</span><span class="p">(</span><span class="n">conformers</span><span class="o">.</span><span class="n">is_ring_twist</span><span class="p">(</span><span class="n">bonds</span><span class="o">=</span><span class="n">bonds</span><span class="p">,</span> <span class="n">pivots</span><span class="o">=</span><span class="p">(</span><span class="n">pivots</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="o">-</span> <span class="mi">1</span><span class="p">,</span> <span class="n">pivots</span><span class="p">[</span><span class="mi">1</span><span class="p">]</span> <span class="o">-</span> <span class="mi">1</span><span class="p">))</span>
+                   <span class="k">for</span> <span class="n">pivots</span> <span class="ow">in</span> <span class="n">pivots_list</span><span class="p">):</span>
+                <span class="n">reject</span><span class="p">(</span><span class="n">rotor</span><span class="p">,</span> <span class="n">REACTIVE_RING_INVALIDATION_REASON</span><span class="p">,</span> <span class="s1">'its torsion lies in the reactive ring'</span><span class="p">)</span>
+                <span class="k">continue</span>
+            <span class="k">if</span> <span class="n">dropped</span> <span class="ow">and</span> <span class="n">rotor</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'top'</span><span class="p">):</span>
+                <span class="n">tops</span> <span class="o">=</span> <span class="n">rotor</span><span class="p">[</span><span class="s1">'top'</span><span class="p">]</span> <span class="k">if</span> <span class="n">nested</span> <span class="k">else</span> <span class="p">[</span><span class="n">rotor</span><span class="p">[</span><span class="s1">'top'</span><span class="p">]]</span>
+                <span class="n">differing</span> <span class="o">=</span> <span class="nb">list</span><span class="p">()</span>
+                <span class="k">for</span> <span class="n">pivots</span><span class="p">,</span> <span class="n">top</span> <span class="ow">in</span> <span class="nb">zip</span><span class="p">(</span><span class="n">pivots_list</span><span class="p">,</span> <span class="n">tops</span><span class="p">):</span>
+                    <span class="n">start</span> <span class="o">=</span> <span class="p">(</span><span class="n">pivots</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="o">-</span> <span class="mi">1</span><span class="p">,</span> <span class="n">pivots</span><span class="p">[</span><span class="mi">1</span><span class="p">]</span> <span class="o">-</span> <span class="mi">1</span><span class="p">)</span> <span class="k">if</span> <span class="n">pivots</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="ow">in</span> <span class="n">top</span> <span class="k">else</span> <span class="p">(</span><span class="n">pivots</span><span class="p">[</span><span class="mi">1</span><span class="p">]</span> <span class="o">-</span> <span class="mi">1</span><span class="p">,</span> <span class="n">pivots</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="o">-</span> <span class="mi">1</span><span class="p">)</span>
+                    <span class="n">bond_top</span> <span class="o">=</span> <span class="n">conformers</span><span class="o">.</span><span class="n">get_top_from_bonds</span><span class="p">(</span><span class="n">bonds</span><span class="o">=</span><span class="n">bonds</span><span class="p">,</span> <span class="n">pivots</span><span class="o">=</span><span class="n">start</span><span class="p">)</span>
+                    <span class="n">differing</span><span class="o">.</span><span class="n">append</span><span class="p">((</span><span class="n">top</span><span class="p">,</span> <span class="nb">sorted</span><span class="p">(</span><span class="n">i</span> <span class="o">+</span> <span class="mi">1</span> <span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="n">bond_top</span><span class="p">)))</span>
+                <span class="n">differing</span> <span class="o">=</span> <span class="p">[(</span><span class="n">top</span><span class="p">,</span> <span class="n">bond_top</span><span class="p">)</span> <span class="k">for</span> <span class="n">top</span><span class="p">,</span> <span class="n">bond_top</span> <span class="ow">in</span> <span class="n">differing</span> <span class="k">if</span> <span class="nb">sorted</span><span class="p">(</span><span class="n">top</span><span class="p">)</span> <span class="o">!=</span> <span class="n">bond_top</span><span class="p">]</span>
+                <span class="k">if</span> <span class="n">differing</span><span class="p">:</span>
+                    <span class="n">reject</span><span class="p">(</span><span class="n">rotor</span><span class="p">,</span> <span class="n">TS_GRAPH_INVALIDATION_REASON</span><span class="p">,</span>
+                           <span class="s1">'its top in the TS 2D graph differs from its top in the TS geometry ('</span>
+                           <span class="o">+</span> <span class="s1">'; '</span><span class="o">.</span><span class="n">join</span><span class="p">(</span><span class="sa">f</span><span class="s1">'</span><span class="si">{</span><span class="nb">sorted</span><span class="p">(</span><span class="n">top</span><span class="p">)</span><span class="si">}</span><span class="s1"> vs. </span><span class="si">{</span><span class="n">bond_top</span><span class="si">}</span><span class="s1">'</span> <span class="k">for</span> <span class="n">top</span><span class="p">,</span> <span class="n">bond_top</span> <span class="ow">in</span> <span class="n">differing</span><span class="p">)</span> <span class="o">+</span> <span class="s1">')'</span><span class="p">)</span>
+                    <span class="k">continue</span>
+            <span class="k">if</span> <span class="n">rotor</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'success'</span><span class="p">)</span> <span class="ow">is</span> <span class="kc">False</span><span class="p">:</span>
+                <span class="n">rotor</span><span class="p">[</span><span class="s1">'success'</span><span class="p">],</span> <span class="n">rotor</span><span class="p">[</span><span class="s1">'invalidation_reason'</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span> <span class="s1">''</span>
+                <span class="n">logger</span><span class="o">.</span><span class="n">info</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Considering rotor with pivots </span><span class="si">{</span><span class="n">rotor</span><span class="p">[</span><span class="s1">'pivots'</span><span class="p">]</span><span class="si">}</span><span class="s2"> in TS </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">label</span><span class="si">}</span><span class="s2"> again: "</span>
+                            <span class="sa">f</span><span class="s2">"its torsion is no longer in a ring and its top agrees with the TS geometry."</span><span class="p">)</span></div>
 
 
 <div class="viewcode-block" id="ARCSpecies.initialize_directed_rotors">

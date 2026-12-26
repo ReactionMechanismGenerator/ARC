@@ -123,6 +123,7 @@
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.skip_nmd"><code class="docutils literal notranslate"><span class="pre">Scheduler.skip_nmd</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.add_label_to_unique_species_labels"><code class="docutils literal notranslate"><span class="pre">Scheduler.add_label_to_unique_species_labels()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.adopt_stability_orbitals"><code class="docutils literal notranslate"><span class="pre">Scheduler.adopt_stability_orbitals()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.cancel_reactive_ring_scan_jobs"><code class="docutils literal notranslate"><span class="pre">Scheduler.cancel_reactive_ring_scan_jobs()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.carry_stability_verdict_across_ts_switch"><code class="docutils literal notranslate"><span class="pre">Scheduler.carry_stability_verdict_across_ts_switch()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.check_all_done"><code class="docutils literal notranslate"><span class="pre">Scheduler.check_all_done()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.check_directed_scan"><code class="docutils literal notranslate"><span class="pre">Scheduler.check_directed_scan()</span></code></a></li>
@@ -1004,6 +1005,20 @@ reference the analysis rejected and is dropped rather than passed on.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><p><strong>label</strong> (<em>str</em>) – The species label.</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py method">
+<dt class="sig sig-object py" id="arc.scheduler.Scheduler.cancel_reactive_ring_scan_jobs">
+<span class="sig-name descname"><span class="pre">cancel_reactive_ring_scan_jobs</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">label</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#Scheduler.cancel_reactive_ring_scan_jobs"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.Scheduler.cancel_reactive_ring_scan_jobs" title="Link to this definition"></a></dt>
+<dd><p>Cancel the running scan and directed scan jobs of a TS whose rotor is a reactive-ring rejection,
+e.g., jobs restored from a restart file whose rotor the reactive-ring check rejected after the restart.
+Each such job is removed from <code class="docutils literal notranslate"><span class="pre">running_jobs</span></code>, <code class="docutils literal notranslate"><span class="pre">unsubmitted_jobs</span></code> and <code class="docutils literal notranslate"><span class="pre">job_dict</span></code>, and a queue job with
+a job ID is deleted from the server. A delete command that fails is logged as a warning.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><p><strong>label</strong> (<em>str</em>) – The TS label.</p>
 </dd>
 </dl>
 </dd></dl>

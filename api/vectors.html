@@ -70,6 +70,7 @@
 <li class="toctree-l3"><a class="reference internal" href="#arc.species.vectors.apply_rodrigues_rotation"><code class="docutils literal notranslate"><span class="pre">apply_rodrigues_rotation()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.species.vectors.calculate_angle"><code class="docutils literal notranslate"><span class="pre">calculate_angle()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.species.vectors.calculate_dihedral_angle"><code class="docutils literal notranslate"><span class="pre">calculate_dihedral_angle()</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="#arc.species.vectors.calculate_dihedral_angles"><code class="docutils literal notranslate"><span class="pre">calculate_dihedral_angles()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.species.vectors.calculate_distance"><code class="docutils literal notranslate"><span class="pre">calculate_distance()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.species.vectors.calculate_param"><code class="docutils literal notranslate"><span class="pre">calculate_param()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.species.vectors.get_angle"><code class="docutils literal notranslate"><span class="pre">get_angle()</span></code></a></li>
@@ -212,6 +213,25 @@
 </dl>
 <dl class="simple">
 <dt>Returns: float</dt><dd><p>The dihedral angle in a 0-360 degrees range.</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py function">
+<dt class="sig sig-object py" id="arc.species.vectors.calculate_dihedral_angles">
+<span class="sig-prename descclassname"><span class="pre">arc.species.vectors.</span></span><span class="sig-name descname"><span class="pre">calculate_dihedral_angles</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">coords</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">torsions</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">tol</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">1e-08</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/species/vectors.html#calculate_dihedral_angles"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.species.vectors.calculate_dihedral_angles" title="Link to this definition"></a></dt>
+<dd><p>Calculate the dihedral angles of many torsions at once, as <code class="docutils literal notranslate"><span class="pre">calculate_dihedral_angle()</span></code> does for one.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>coords</strong> (<em>list</em><em>, </em><em>tuple</em><em>, </em><em>np.ndarray</em>) – The array-format coordinates.</p></li>
+<li><p><strong>torsions</strong> (<em>list</em><em>, </em><em>tuple</em><em>, </em><em>np.ndarray</em>) – Rows of four 0-indexed atoms.</p></li>
+<li><p><strong>tol</strong> (<em>float</em><em>, </em><em>optional</em>) – The tolerance below which a cross product is zero (three collinear atoms).</p></li>
+</ul>
+</dd>
+</dl>
+<dl class="simple">
+<dt>Returns: np.ndarray</dt><dd><p>The dihedral angles in degrees, in a 0-360 range, <code class="docutils literal notranslate"><span class="pre">NaN</span></code> where three of the atoms are collinear.</p>
 </dd>
 </dl>
 </dd></dl>
