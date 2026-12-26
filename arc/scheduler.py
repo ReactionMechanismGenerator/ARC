@@ -737,7 +737,8 @@ class Scheduler(object):
                                 ts_species.rxn_label = rxn.label
                             if ts_species.rxn_index is None:
                                 ts_species.rxn_index = rxn.index
-                            ts_species.take_state_of_reaction(rxn.charge, rxn.multiplicity, rxn.label)
+                            if ts_species.yml_path is None:
+                                ts_species.take_state_of_reaction(rxn.charge, rxn.multiplicity, rxn.label)
                             break
                 if ts_species is None:
                     raise SchedulerError(f'Could not identify a TS species for {rxn}')

@@ -9169,6 +9169,27 @@ class TestSchedulerListedTSState(unittest.TestCase):
                 self.assertRegex(str(cm.exception), rf'TS0.*charge of {charge}\b.*charge of {reaction_charge}\b')
                 self.assertIn(reaction['label'], str(cm.exception))
 
+    def test_a_ts_loaded_from_an_arkane_yaml_file_keeps_its_state(self):
+        """Test that the state of a TS with a ``yml_path`` is not compared with that of its reaction"""
+        def build(yml_path):
+            """Build a Scheduler of the anionic reaction with a TS of charge 0, return it with the TS"""
+            wells = [ARCSpecies(label=label, smiles=smiles) for label, smiles in self.anion['smiles'].items()]
+            rxn = ARCReaction(label=self.anion['label'], r_species=wells[:2], p_species=wells[2:], ts_label='TS0')
+            ts = ARCSpecies(label='TS0', is_ts=True, xyz=self.anion['xyz'], charge=0, multiplicity=2)
+            ts.yml_path = yml_path
+            return self.build_scheduler(species_list=wells + [ts], rxn_list=[rxn]), ts
+
+        with self.subTest(yml_path='TS0.yml'):
+            with self.assertLogs('arc', level='INFO') as logs:
+                sched, ts = build(yml_path='TS0.yml')
+            self.assertEqual((ts.charge, ts.multiplicity), (0, 2))
+            self.assertIn('Loaded from an Arkane YAML file', sched.output['TS0']['info'])
+            self.assertEqual([record.getMessage() for record in logs.records if record.levelno >= logging.INFO
+                              and re.search(r'TS0.*(charge|multiplicity)', record.getMessage())], list())
+        with self.subTest(yml_path=None):
+            with self.assertRaisesRegex(SpeciesError, r'TS0.*charge of 0\b.*charge of -1\b'):
+                build(yml_path=None)
+
     def test_a_restart_keeps_what_was_not_stated(self):
         """Test that a restarted TS runs at the same state, and still knows which values were not stated"""
         for reaction, stated, expected_state, deduced_state in (
