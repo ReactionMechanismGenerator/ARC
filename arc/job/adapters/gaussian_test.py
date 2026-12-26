@@ -17,7 +17,7 @@ from arc.job.adapters.gaussian import STABILITY_KEYWORD, GaussianAdapter, get_me
 from arc.level import Level
 from arc.settings.settings import input_filenames, output_filenames, servers, submit_filenames
 from arc.species import ARCSpecies
-from arc.species.converter import xyz_to_str
+from arc.species.converter import str_to_xyz, xyz_to_str
 from arc.species.vectors import calculate_dihedral_angle
 import arc.job.trsh as trsh
 
@@ -26,6 +26,16 @@ class TestGaussianAdapter(unittest.TestCase):
     """
     Contains unit tests for the GaussianAdapter class.
     """
+    point_xyz = """C       1.16582100   -0.40435500    0.00000000
+C       0.00000000    0.55180500    0.00000000
+O      -1.18946000   -0.21419400    0.00000000
+H      -1.94125800    0.37518500    0.00000000
+H       2.10540200    0.14511600    0.00000000
+H       1.13062400   -1.03878500    0.88303200
+H       1.13062400   -1.03878500   -0.88303200
+H       0.04768200    1.19305700    0.88359100
+H       0.04768200    1.19305700   -0.88359100"""
+
     @classmethod
     def setUpClass(cls):
         """
@@ -1400,6 +1410,61 @@ H       0.04768200    1.19305700   -0.88359100
                                  msg=f'The route line of a {scan_type} point is:\n{route}\n'
                                      f'After the geometry stands:\n{deck.split(xyz_to_str(xyz))[-1]!r}\n'
                                      f'The inputs so far:\n{"".join(decks)}')
+
+    def _scan_point_deck(self, scan_type: str, is_ts: bool = False, job_type: str = 'directed_scan') -> str:
+        """
+        Write the Gaussian input of a point of a directed scan of two torsions of ethanol.
+
+        Args:
+            scan_type (str): The directed scan type.
+            is_ts (bool, optional): Whether the species is a transition state.
+            job_type (str, optional): The job type.
+
+        Returns:
+            str: The content of the input file.
+        """
+        species = ARCSpecies(label='TS0' if is_ts else 'ethanol', is_ts=is_ts, multiplicity=1, xyz=self.point_xyz)
+        job = GaussianAdapter(project='test', job_type=job_type, execution_type='queue', testing=True,
+                              project_directory=os.path.join(self.project_directory, f'point_{scan_type}_{is_ts}'),
+                              level=Level(method='wb97xd', basis='def2-TZVP'), args={'keyword': {}, 'block': {}},
+                              torsions=[[4, 0, 1, 2], [0, 1, 2, 3]], dihedrals=[37.5, -120.0],
+                              directed_scan_type=scan_type, species=[species], xyz=str_to_xyz(self.point_xyz))
+        job.write_input_file()
+        with open(os.path.join(job.local_path, input_filenames[job.job_adapter]), 'r') as f:
+            return f.read()
+
+    def test_a_scan_point_with_optimization_has_the_route_of_a_scan(self):
+        """
+        The route of a scan point with optimization is the route of a scan that Gaussian drives.
+        It has modredundant, without which Gaussian does not read the held angles, and ts for a TS only.
+        """
+        for is_ts in (False, True):
+            scan_deck = self._scan_point_deck('ess', is_ts=is_ts, job_type='scan')
+            scan_route = next(line for line in scan_deck.splitlines() if line.startswith('#P'))
+            for scan_type in ('cont_opt', 'brute_force_opt', 'cont_opt_diagonal', 'brute_force_opt_diagonal'):
+                with self.subTest(directed_scan_type=scan_type, is_ts=is_ts):
+                    deck = self._scan_point_deck(scan_type, is_ts=is_ts)
+                    route = next(line for line in deck.splitlines() if line.startswith('#P'))
+                    terms = [term.strip() for term in ','.join(re.findall(r'opt=\((.*?)\)', route)).split(',')]
+                    self.assertEqual(('modredundant' in terms, 'ts' in terms), (True, is_ts), msg=route)
+                    self.assertEqual(route, scan_route)
+
+    def test_a_scan_point_with_optimization_holds_the_values_of_its_dihedrals(self):
+        """Each scanned torsion of a point with optimization is set to the value of its dihedral and held."""
+        wanted = ['D 5 1 2 3 =37.50 B', 'D 5 1 2 3 F', 'D 1 2 3 4 =-120.00 B', 'D 1 2 3 4 F']
+        for scan_type in ('cont_opt', 'brute_force_opt', 'cont_opt_diagonal', 'brute_force_opt_diagonal'):
+            with self.subTest(directed_scan_type=scan_type):
+                lines = self._scan_point_deck(scan_type).splitlines()
+                self.assertEqual([line for line in lines if line.startswith('D ')], wanted)
+
+    def test_a_scan_point_without_optimization_is_a_single_point(self):
+        """The input of a scan point without optimization has no optimization, no held angle and no grid keyword."""
+        wanted = f'#P  guess=mix wb97xd/def2tzvp   IOp(2/9=2000)   \n\nethanol\n\n0 1\n' \
+                 f'{xyz_to_str(str_to_xyz(self.point_xyz))}\n\n\n'
+        for scan_type in ('brute_force_sp', 'brute_force_sp_diagonal'):
+            with self.subTest(directed_scan_type=scan_type):
+                deck = self._scan_point_deck(scan_type)
+                self.assertEqual(deck[deck.index('#P'):], wanted)
 
 
 class TestGaussianConstraintBlock(unittest.TestCase):

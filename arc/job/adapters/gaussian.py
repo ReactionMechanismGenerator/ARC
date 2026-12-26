@@ -16,6 +16,8 @@ from arc.common import get_logger, get_memory_headroom_fraction, torsions_to_sca
 from arc.imports import incore_commands, settings
 from arc.job.adapter import JobAdapter, constraint_type_dict
 from arc.job.adapters.common import (_initialize_adapter,
+                                     determine_directed_scan_constraints,
+                                     get_directed_scan_kind,
                                      is_restricted,
                                      species_may_read_previous_orbitals,
                                      update_input_dict_with_args,
@@ -352,12 +354,6 @@ class GaussianAdapter(JobAdapter):
             if self.torsions is None or not len(self.torsions):
                 self.torsions = torsions_to_scans(scans, direction=-1)
 
-            ts = 'ts, ' if self.is_ts else ''
-            input_dict['job_type_1'] = f'opt=({ts}modredundant, calcfc, noeigentest, maxStep=5)' \
-                                       f'integral=(grid=ultrafine, {integral_algorithm})'
-            if input_dict['trsh']:
-                input_dict['trsh'] += ' '
-            input_dict['trsh'] += 'scf=(tight, direct)'
             input_dict['scan'] = '\n\n' if not input_dict['scan'] else input_dict['scan']
             for scan in scans_strings:
                 input_dict['scan'] += f'D {scan} S {int(360 / self.scan_res)} {self.scan_res:.1f}\n'
@@ -386,7 +382,17 @@ class GaussianAdapter(JobAdapter):
                 
             input_dict['job_type_1'] = f'irc=(CalcAll, {self.irc_direction}, maxpoints=50, stepsize=7)'
 
-        for constraint_tuple in self.constraints:
+        optimizes_scan_point = self.job_type == 'directed_scan' \
+            and get_directed_scan_kind(self.directed_scan_type) == 'opt'
+        if self.job_type == 'scan' or optimizes_scan_point:
+            ts = 'ts, ' if self.is_ts else ''
+            input_dict['job_type_1'] = f'opt=({ts}modredundant, calcfc, noeigentest, maxStep=5)' \
+                                       f'integral=(grid=ultrafine, {integral_algorithm})'
+            if input_dict['trsh']:
+                input_dict['trsh'] += ' '
+            input_dict['trsh'] += 'scf=(tight, direct)'
+
+        for constraint_tuple in determine_directed_scan_constraints(self) if optimizes_scan_point else self.constraints:
             constraint_type = constraint_type_dict[len(constraint_tuple[0])]
             constraint_atom_indices = ' '.join([str(atom_index) for atom_index in constraint_tuple[0]])
             input_dict['scan'] = '\n\n' if not input_dict['scan'] else input_dict['scan']
