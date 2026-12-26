@@ -71,6 +71,7 @@
 <li class="toctree-l2"><a class="reference internal" href="reaction.html">arc.reaction</a></li>
 <li class="toctree-l2 current"><a class="current reference internal" href="#">arc.scheduler</a><ul>
 <li class="toctree-l3"><a class="reference internal" href="#arc.scheduler.IRC_BONDED_PAIR_TOLERANCE"><code class="docutils literal notranslate"><span class="pre">IRC_BONDED_PAIR_TOLERANCE</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="#arc.scheduler.QUEUE_COMMAND_WRAPPERS"><code class="docutils literal notranslate"><span class="pre">QUEUE_COMMAND_WRAPPERS</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.scheduler.SYMMETRY_BREAKING_ADAPTERS"><code class="docutils literal notranslate"><span class="pre">SYMMETRY_BREAKING_ADAPTERS</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.scheduler.Scheduler"><code class="docutils literal notranslate"><span class="pre">Scheduler</span></code></a><ul>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.project"><code class="docutils literal notranslate"><span class="pre">Scheduler.project</span></code></a></li>
@@ -136,8 +137,13 @@
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.check_sp_job"><code class="docutils literal notranslate"><span class="pre">Scheduler.check_sp_job()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.check_spin_contamination"><code class="docutils literal notranslate"><span class="pre">Scheduler.check_spin_contamination()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.check_stability_job"><code class="docutils literal notranslate"><span class="pre">Scheduler.check_stability_job()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.cleanable_remote_project_paths"><code class="docutils literal notranslate"><span class="pre">Scheduler.cleanable_remote_project_paths()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.clear_job_query_failure"><code class="docutils literal notranslate"><span class="pre">Scheduler.clear_job_query_failure()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.clear_job_query_failures_seen_running"><code class="docutils literal notranslate"><span class="pre">Scheduler.clear_job_query_failures_seen_running()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.deduce_job_adapter"><code class="docutils literal notranslate"><span class="pre">Scheduler.deduce_job_adapter()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.defer_job_on_unreadable_queue"><code class="docutils literal notranslate"><span class="pre">Scheduler.defer_job_on_unreadable_queue()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.delete_all_species_jobs"><code class="docutils literal notranslate"><span class="pre">Scheduler.delete_all_species_jobs()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.delete_stranded_job"><code class="docutils literal notranslate"><span class="pre">Scheduler.delete_stranded_job()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.determine_adaptive_level"><code class="docutils literal notranslate"><span class="pre">Scheduler.determine_adaptive_level()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.determine_most_likely_ts_conformer"><code class="docutils literal notranslate"><span class="pre">Scheduler.determine_most_likely_ts_conformer()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.determine_most_stable_conformer"><code class="docutils literal notranslate"><span class="pre">Scheduler.determine_most_stable_conformer()</span></code></a></li>
@@ -154,6 +160,8 @@
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.has_running_conformer_jobs"><code class="docutils literal notranslate"><span class="pre">Scheduler.has_running_conformer_jobs()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.initialize_output_dict"><code class="docutils literal notranslate"><span class="pre">Scheduler.initialize_output_dict()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.is_solvation_scheme_sp"><code class="docutils literal notranslate"><span class="pre">Scheduler.is_solvation_scheme_sp()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.job_ids_in_query_cooldown"><code class="docutils literal notranslate"><span class="pre">Scheduler.job_ids_in_query_cooldown()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.keeps_local_check_files"><code class="docutils literal notranslate"><span class="pre">Scheduler.keeps_local_check_files()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.log_open_shell_character_sources"><code class="docutils literal notranslate"><span class="pre">Scheduler.log_open_shell_character_sources()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.make_reaction_labels_info_file"><code class="docutils literal notranslate"><span class="pre">Scheduler.make_reaction_labels_info_file()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.parse_composite_geo"><code class="docutils literal notranslate"><span class="pre">Scheduler.parse_composite_geo()</span></code></a></li>
@@ -166,13 +174,17 @@
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.process_conformers"><code class="docutils literal notranslate"><span class="pre">Scheduler.process_conformers()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.process_directed_scans"><code class="docutils literal notranslate"><span class="pre">Scheduler.process_directed_scans()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.process_irc_verdict"><code class="docutils literal notranslate"><span class="pre">Scheduler.process_irc_verdict()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.prune_job_query_failure"><code class="docutils literal notranslate"><span class="pre">Scheduler.prune_job_query_failure()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.record_failed_irc"><code class="docutils literal notranslate"><span class="pre">Scheduler.record_failed_irc()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.record_job_query_failure"><code class="docutils literal notranslate"><span class="pre">Scheduler.record_job_query_failure()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.record_scf_reference"><code class="docutils literal notranslate"><span class="pre">Scheduler.record_scf_reference()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.record_tsg_job_error"><code class="docutils literal notranslate"><span class="pre">Scheduler.record_tsg_job_error()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.refuse_conformer_isomorphism_trsh_recovery"><code class="docutils literal notranslate"><span class="pre">Scheduler.refuse_conformer_isomorphism_trsh_recovery()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.refuse_job_on_unreadable_queue"><code class="docutils literal notranslate"><span class="pre">Scheduler.refuse_job_on_unreadable_queue()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.release_held_stability_work"><code class="docutils literal notranslate"><span class="pre">Scheduler.release_held_stability_work()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.report_running_jobs_snapshot"><code class="docutils literal notranslate"><span class="pre">Scheduler.report_running_jobs_snapshot()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.respawn_conformers"><code class="docutils literal notranslate"><span class="pre">Scheduler.respawn_conformers()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.restart_command"><code class="docutils literal notranslate"><span class="pre">Scheduler.restart_command()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.restore_running_jobs"><code class="docutils literal notranslate"><span class="pre">Scheduler.restore_running_jobs()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.resume_conformer_isomorphism_trsh"><code class="docutils literal notranslate"><span class="pre">Scheduler.resume_conformer_isomorphism_trsh()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.resume_idle_conformer_isomorphism_trsh"><code class="docutils literal notranslate"><span class="pre">Scheduler.resume_idle_conformer_isomorphism_trsh()</span></code></a></li>
@@ -202,29 +214,40 @@
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.spawn_solvation_scheme_sps"><code class="docutils literal notranslate"><span class="pre">Scheduler.spawn_solvation_scheme_sps()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.spawn_ts_jobs"><code class="docutils literal notranslate"><span class="pre">Scheduler.spawn_ts_jobs()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.stability_verdict_can_be_honoured"><code class="docutils literal notranslate"><span class="pre">Scheduler.stability_verdict_can_be_honoured()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.strand_unreadable_queue_jobs"><code class="docutils literal notranslate"><span class="pre">Scheduler.strand_unreadable_queue_jobs()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.submit_unsubmitted_jobs"><code class="docutils literal notranslate"><span class="pre">Scheduler.submit_unsubmitted_jobs()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.switch_ts"><code class="docutils literal notranslate"><span class="pre">Scheduler.switch_ts()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.troubleshoot_conformer_isomorphism"><code class="docutils literal notranslate"><span class="pre">Scheduler.troubleshoot_conformer_isomorphism()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.troubleshoot_ess"><code class="docutils literal notranslate"><span class="pre">Scheduler.troubleshoot_ess()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.troubleshoot_negative_freq"><code class="docutils literal notranslate"><span class="pre">Scheduler.troubleshoot_negative_freq()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.troubleshoot_opt_jobs"><code class="docutils literal notranslate"><span class="pre">Scheduler.troubleshoot_opt_jobs()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.troubleshoot_scan_job"><code class="docutils literal notranslate"><span class="pre">Scheduler.troubleshoot_scan_job()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.unfinished_job_names"><code class="docutils literal notranslate"><span class="pre">Scheduler.unfinished_job_names()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.warn_on_collapsible_unrestricted_reference"><code class="docutils literal notranslate"><span class="pre">Scheduler.warn_on_collapsible_unrestricted_reference()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.warn_on_piped_queue_commands"><code class="docutils literal notranslate"><span class="pre">Scheduler.warn_on_piped_queue_commands()</span></code></a></li>
 </ul>
 </li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.scheduler.describe_irc_path_progress"><code class="docutils literal notranslate"><span class="pre">describe_irc_path_progress()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.scheduler.exception_summary_line"><code class="docutils literal notranslate"><span class="pre">exception_summary_line()</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="#arc.scheduler.format_duration"><code class="docutils literal notranslate"><span class="pre">format_duration()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.scheduler.get_conformer_isomorphism_trsh_history"><code class="docutils literal notranslate"><span class="pre">get_conformer_isomorphism_trsh_history()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.scheduler.get_conformer_trsh_levels"><code class="docutils literal notranslate"><span class="pre">get_conformer_trsh_levels()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.scheduler.get_irc_path_progress"><code class="docutils literal notranslate"><span class="pre">get_irc_path_progress()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.scheduler.get_respawned_conformer_trsh_methods"><code class="docutils literal notranslate"><span class="pre">get_respawned_conformer_trsh_methods()</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="#arc.scheduler.hidden_failure_forms"><code class="docutils literal notranslate"><span class="pre">hidden_failure_forms()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.scheduler.irc_ended_usably"><code class="docutils literal notranslate"><span class="pre">irc_ended_usably()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.scheduler.irc_path_got_far_enough"><code class="docutils literal notranslate"><span class="pre">irc_path_got_far_enough()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.scheduler.is_conformer_isomorphism_trsh_exhausted"><code class="docutils literal notranslate"><span class="pre">is_conformer_isomorphism_trsh_exhausted()</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="#arc.scheduler.outage_record"><code class="docutils literal notranslate"><span class="pre">outage_record()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.scheduler.species_has_freq"><code class="docutils literal notranslate"><span class="pre">species_has_freq()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.scheduler.species_has_geo"><code class="docutils literal notranslate"><span class="pre">species_has_geo()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.scheduler.species_has_sp"><code class="docutils literal notranslate"><span class="pre">species_has_sp()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.scheduler.species_has_sp_and_freq"><code class="docutils literal notranslate"><span class="pre">species_has_sp_and_freq()</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="#arc.scheduler.strip_unreadable_queue_errors"><code class="docutils literal notranslate"><span class="pre">strip_unreadable_queue_errors()</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="#arc.scheduler.tracked_queue_job_ids"><code class="docutils literal notranslate"><span class="pre">tracked_queue_job_ids()</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="#arc.scheduler.tracked_queue_jobs"><code class="docutils literal notranslate"><span class="pre">tracked_queue_jobs()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.scheduler.tsg_method_matches_adapter"><code class="docutils literal notranslate"><span class="pre">tsg_method_matches_adapter()</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="#arc.scheduler.unwrap_queue_command"><code class="docutils literal notranslate"><span class="pre">unwrap_queue_command()</span></code></a></li>
 </ul>
 </li>
 <li class="toctree-l2"><a class="reference internal" href="job.html">arc.job</a></li>
@@ -287,6 +310,12 @@ an IRC endpoint (see <code class="docutils literal notranslate"><span class="pre
 reports, or, where the log reports none, a change of more than <code class="docutils literal notranslate"><span class="pre">IRC_MIN_ENDPOINT_DISPLACEMENT</span></code> (Angstrom)
 in the distance of a TS-bonded atom pair: a pair whose distance in the TS is at most <code class="docutils literal notranslate"><span class="pre">IRC_BONDED_PAIR_TOLERANCE</span></code>
 times the single bond length of its two elements.</p>
+</dd></dl>
+
+<dl class="py data">
+<dt class="sig sig-object py" id="arc.scheduler.QUEUE_COMMAND_WRAPPERS">
+<span class="sig-prename descclassname"><span class="pre">arc.scheduler.</span></span><span class="sig-name descname"><span class="pre">QUEUE_COMMAND_WRAPPERS</span></span><span class="property"><span class="w"> </span><span class="p"><span class="pre">=</span></span><span class="w"> </span><span class="pre">{'env':</span> <span class="pre">('-u',</span> <span class="pre">'-C',</span> <span class="pre">'-S',</span> <span class="pre">'--unset',</span> <span class="pre">'--chdir',</span> <span class="pre">'--split-string'),</span> <span class="pre">'ssh':</span> <span class="pre">('-B',</span> <span class="pre">'-b',</span> <span class="pre">'-c',</span> <span class="pre">'-D',</span> <span class="pre">'-E',</span> <span class="pre">'-e',</span> <span class="pre">'-F',</span> <span class="pre">'-I',</span> <span class="pre">'-i',</span> <span class="pre">'-J',</span> <span class="pre">'-L',</span> <span class="pre">'-l',</span> <span class="pre">'-m',</span> <span class="pre">'-O',</span> <span class="pre">'-o',</span> <span class="pre">'-P',</span> <span class="pre">'-p',</span> <span class="pre">'-Q',</span> <span class="pre">'-R',</span> <span class="pre">'-S',</span> <span class="pre">'-W',</span> <span class="pre">'-w'),</span> <span class="pre">'timeout':</span> <span class="pre">('-s',</span> <span class="pre">'-k',</span> <span class="pre">'--signal',</span> <span class="pre">'--kill-after')}</span></span><a class="headerlink" href="#arc.scheduler.QUEUE_COMMAND_WRAPPERS" title="Link to this definition"></a></dt>
+<dd><p>Commands that run another command and exit with its status, each with its options that take a separate value.</p>
 </dd></dl>
 
 <dl class="py data">
@@ -1131,9 +1160,23 @@ A TS for which the IRC check positively failed is rejected, and a different TS g
 <dt class="sig sig-object py" id="arc.scheduler.Scheduler.check_max_simultaneous_jobs_limit">
 <span class="sig-name descname"><span class="pre">check_max_simultaneous_jobs_limit</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">server</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#Scheduler.check_max_simultaneous_jobs_limit"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.Scheduler.check_max_simultaneous_jobs_limit" title="Link to this definition"></a></dt>
 <dd><p>Check if the number of running jobs on the server is not above the set server limit.</p>
+<p>While the server’s queue answers and is full, ARC waits for a slot. While the queue cannot be read, ARC does not
+wait: the job is put off and the main loop goes on. Once the queue has been unreadable past the outage limit,
+the job is held back for a restart. A job put off or held back leaves <code class="docutils literal notranslate"><span class="pre">server_job_ids</span></code> as the check found it,
+with no query of the other servers.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><p><strong>server</strong> (<em>str</em>) – The server name.</p>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p><dl class="simple">
+<dt><code class="docutils literal notranslate"><span class="pre">SUBMIT</span></code> if a job may be submitted to the server now, <code class="docutils literal notranslate"><span class="pre">DEFER</span></code></dt><dd><p>while its queue cannot be read, and <code class="docutils literal notranslate"><span class="pre">REFUSE</span></code> once its queue was unreadable past the outage limit.</p>
+</dd>
+</dl>
+</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>Literal[‘submit’, ‘defer’, ‘refuse’]</p>
 </dd>
 </dl>
 </dd></dl>
@@ -1342,6 +1385,52 @@ the published energy belongs to.</p>
 </dd></dl>
 
 <dl class="py method">
+<dt class="sig sig-object py" id="arc.scheduler.Scheduler.cleanable_remote_project_paths">
+<span class="sig-name descname"><span class="pre">cleanable_remote_project_paths</span></span><span class="sig-paren">(</span><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#Scheduler.cleanable_remote_project_paths"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.Scheduler.cleanable_remote_project_paths" title="Link to this definition"></a></dt>
+<dd><p>Get the remote project paths whose check files may be deleted once the run ends.</p>
+<p>A server whose queue was unreadable past the outage limit still runs the jobs ARC left there for a restart,
+so its check files are kept.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Returns<span class="colon">:</span></dt>
+<dd class="field-odd"><p>Keys are server names, values are the respective remote paths of the project’s directory.</p>
+</dd>
+<dt class="field-even">Return type<span class="colon">:</span></dt>
+<dd class="field-even"><p>dict</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py method">
+<dt class="sig sig-object py" id="arc.scheduler.Scheduler.clear_job_query_failure">
+<span class="sig-name descname"><span class="pre">clear_job_query_failure</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">job</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#Scheduler.clear_job_query_failure"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.Scheduler.clear_job_query_failure" title="Link to this definition"></a></dt>
+<dd><p>Note that a job’s per-job status query answered.</p>
+<p>The server’s per-job outage clock keeps running while any other job whose query failed there is still
+unresolved. The clock stops once no such job is left.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><p><strong>job</strong> (<em>JobAdapter</em>) – The job whose status query answered.</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py method">
+<dt class="sig sig-object py" id="arc.scheduler.Scheduler.clear_job_query_failures_seen_running">
+<span class="sig-name descname"><span class="pre">clear_job_query_failures_seen_running</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">server</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">server_job_ids</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#Scheduler.clear_job_query_failures_seen_running"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.Scheduler.clear_job_query_failures_seen_running" title="Link to this definition"></a></dt>
+<dd><p>Resolve the per-job query failures of the jobs a good bulk answer lists as running.</p>
+<p>The ID of each job the server’s bulk answer lists leaves the server’s per-job outage record, as does the ID
+of a failing job ARC no longer tracks (e.g., a cancelled one). The record goes once no failing job is left
+in it.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>server</strong> (<em>str</em>) – The server name.</p></li>
+<li><p><strong>server_job_ids</strong> (<em>list</em>) – The job IDs the server’s bulk query listed.</p></li>
+</ul>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py method">
 <dt class="sig sig-object py" id="arc.scheduler.Scheduler.deduce_job_adapter">
 <span class="sig-name descname"><span class="pre">deduce_job_adapter</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">level</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">job_type</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#Scheduler.deduce_job_adapter"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.Scheduler.deduce_job_adapter" title="Link to this definition"></a></dt>
 <dd><p>Deduce the job adapter (the software) to be used for jobs other than TS searches.</p>
@@ -1360,12 +1449,55 @@ the published energy belongs to.</p>
 </dd></dl>
 
 <dl class="py method">
+<dt class="sig sig-object py" id="arc.scheduler.Scheduler.defer_job_on_unreadable_queue">
+<span class="sig-name descname"><span class="pre">defer_job_on_unreadable_queue</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">label</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">job</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#Scheduler.defer_job_on_unreadable_queue"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.Scheduler.defer_job_on_unreadable_queue" title="Link to this definition"></a></dt>
+<dd><p>Put off a job that was about to be submitted to a server whose queue cannot be read right now.</p>
+<p>The server sets <code class="docutils literal notranslate"><span class="pre">max_simultaneous_jobs</span></code> and its job count is unknown. The call does not wait for the queue: the job moves from <code class="docutils literal notranslate"><span class="pre">running_jobs</span></code> to <code class="docutils literal notranslate"><span class="pre">deferred_jobs</span></code>
+and joins <code class="docutils literal notranslate"><span class="pre">unsubmitted_jobs</span></code>, which the main loop tries again on each pass (see
+<code class="docutils literal notranslate"><span class="pre">submit_unsubmitted_jobs()</span></code>). Other servers, incore jobs, pipes, reports and restart saves go on
+meanwhile. restart.yml lists the job with no job ID, so a restart submits it. A new job gets its row in
+initiated_jobs.csv with no job ID and is marked <code class="docutils literal notranslate"><span class="pre">restarted</span></code>.
+A job already put off is only queued again for the next pass, with no log line and no restart save.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>label</strong> (<em>str</em>) – The species label.</p></li>
+<li><p><strong>job</strong> (<em>JobAdapter</em>) – The job that was not submitted yet.</p></li>
+</ul>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py method">
 <dt class="sig sig-object py" id="arc.scheduler.Scheduler.delete_all_species_jobs">
 <span class="sig-name descname"><span class="pre">delete_all_species_jobs</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">label</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#Scheduler.delete_all_species_jobs"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.Scheduler.delete_all_species_jobs" title="Link to this definition"></a></dt>
 <dd><p>Delete all jobs of a species/TS.</p>
+<p>Jobs put off while a queue could not be read are dropped too, and are not submitted later.
+Jobs left on a queue that stayed unreadable past the outage limit (<code class="docutils literal notranslate"><span class="pre">stranded_jobs</span></code>) are dropped as well,
+and restart.yml no longer lists them. A stranded job that was submitted is deleted on its server like a
+running job; if that fails, e.g., because the server still cannot be reached, a warning names the job and its
+ID, which may still run there, and the job is dropped anyway.
+A stranded job that was never submitted has nothing to delete on a server.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><p><strong>label</strong> (<em>str</em>) – The species label.</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py method">
+<dt class="sig sig-object py" id="arc.scheduler.Scheduler.delete_stranded_job">
+<span class="sig-name descname"><span class="pre">delete_stranded_job</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">label</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">job</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#Scheduler.delete_stranded_job"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.Scheduler.delete_stranded_job" title="Link to this definition"></a></dt>
+<dd><p>Delete a submitted job that was left on a queue which stayed unreadable past the outage limit.</p>
+<p>A failure to delete the job does not stop the caller. A delete command that did not fail is reported as sent,
+not as confirmed. Either way one warning names the job, its ID and its server, says whether the delete
+command failed or was only sent, and that the job may still be running there.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>label</strong> (<em>str</em>) – The species label.</p></li>
+<li><p><strong>job</strong> (<em>JobAdapter</em>) – The stranded job.</p></li>
+</ul>
 </dd>
 </dl>
 </dd></dl>
@@ -1447,6 +1579,8 @@ and an <code class="docutils literal notranslate"><span class="pre">input.gbw</s
 A zero-byte file is refused: paramiko creates the local file before it opens the remote
 one, so a download that failed leaves an empty file behind that <code class="docutils literal notranslate"><span class="pre">os.path.isfile</span></code> cannot
 tell from a real one, and adopting it would hand every subsequent job an unreadable guess.</p>
+<p>A job the bulk queue query did not list, but whose own status query answers <code class="docutils literal notranslate"><span class="pre">running</span></code>, stays running, and
+the main loop sleeps after this pass as though no job ended.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">
@@ -1565,9 +1699,23 @@ the given level.</p>
 <dt class="sig sig-object py" id="arc.scheduler.Scheduler.get_server_job_ids">
 <span class="sig-name descname"><span class="pre">get_server_job_ids</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">specific_server</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#Scheduler.get_server_job_ids"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.Scheduler.get_server_job_ids" title="Link to this definition"></a></dt>
 <dd><p>Check job status on a specific server or on all active servers, get a list of relevant running job IDs.</p>
+<p>A server whose queue cannot be read reports the queue jobs ARC tracks there as still running, and it is not
+queried again for <code class="docutils literal notranslate"><span class="pre">QUEUE_QUERY_COOLDOWN</span></code> seconds after the failed query round ends. The outage is timed from
+the start of its first failed round, and warned about at most every <code class="docutils literal notranslate"><span class="pre">QUEUE_OUTAGE_WARNING_INTERVAL</span></code> seconds. A
+server past the outage limit is not queried at all (see <code class="docutils literal notranslate"><span class="pre">strand_unreadable_queue_jobs()</span></code>).</p>
+<p>A check of all servers skips a server where ARC tracks no queue job. A check of a specific server (the job
+limit check before a submission) queries it anyway. A check of all servers also lists as running each job
+whose own status query failed less than <code class="docutils literal notranslate"><span class="pre">QUEUE_QUERY_COOLDOWN</span></code> seconds ago (see <code class="docutils literal notranslate"><span class="pre">record_job_query_failure()</span></code>).</p>
+<p>A missing queue command (exit status 127) on a server whose queue has not answered once in this run stops ARC at
+once. Once a server has answered, a later 127 is an outage like any other failure. On the local machine a 127
+reads as an empty queue only while ARC tracks no queue job there and the local server sets no
+<code class="docutils literal notranslate"><span class="pre">max_simultaneous_jobs</span></code>; such a reading does not count as an answer, while a real answer in that mode does.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><p><strong>specific_server</strong> (<em>str</em><em>, </em><em>optional</em>) – The server to check. If <code class="docutils literal notranslate"><span class="pre">None</span></code>, check all active servers.</p>
+</dd>
+<dt class="field-even">Raises<span class="colon">:</span></dt>
+<dd class="field-even"><p><strong>SettingsError</strong> – If the queue command is missing on a server whose queue has not answered in this run.</p>
 </dd>
 </dl>
 </dd></dl>
@@ -1597,13 +1745,14 @@ marked as converged even once every one of its piped jobs had succeeded.</p>
 <dl class="py method">
 <dt class="sig sig-object py" id="arc.scheduler.Scheduler.has_running_conformer_jobs">
 <span class="sig-name descname"><span class="pre">has_running_conformer_jobs</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">label</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#Scheduler.has_running_conformer_jobs"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.Scheduler.has_running_conformer_jobs" title="Link to this definition"></a></dt>
-<dd><p>Check whether a species has a conformer job (conf_opt or conf_sp) listed as running.</p>
+<dd><p>Check whether a species has a conformer job (conf_opt or conf_sp) that has not finished: one that is running,
+one left on an unreadable queue, or one held back from an unreadable queue.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><p><strong>label</strong> (<em>str</em>) – The species label.</p>
 </dd>
 <dt class="field-even">Returns<span class="colon">:</span></dt>
-<dd class="field-even"><p><code class="docutils literal notranslate"><span class="pre">True</span></code> if a conformer job of the species is running.</p>
+<dd class="field-even"><p><code class="docutils literal notranslate"><span class="pre">True</span></code> if a conformer job of the species has not finished.</p>
 </dd>
 <dt class="field-odd">Return type<span class="colon">:</span></dt>
 <dd class="field-odd"><p>bool</p>
@@ -1642,6 +1791,41 @@ the scheme sps.</p>
 </dd>
 <dt class="field-odd">Return type<span class="colon">:</span></dt>
 <dd class="field-odd"><p>bool</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py method">
+<dt class="sig sig-object py" id="arc.scheduler.Scheduler.job_ids_in_query_cooldown">
+<span class="sig-name descname"><span class="pre">job_ids_in_query_cooldown</span></span><span class="sig-paren">(</span><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#Scheduler.job_ids_in_query_cooldown"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.Scheduler.job_ids_in_query_cooldown" title="Link to this definition"></a></dt>
+<dd><p>Get the IDs of the tracked queue jobs whose own status query failed less than <code class="docutils literal notranslate"><span class="pre">QUEUE_QUERY_COOLDOWN</span></code> seconds
+ago.</p>
+<p>The per-job outage record of a server (<code class="docutils literal notranslate"><span class="pre">job_query_failures</span></code>) holds the IDs of the jobs whose status query
+failed there and, per job, the time of its last failed query. While that time is within the cooldown, the
+job is not queried again. A server past the outage limit is left out, and so is a job ARC no longer tracks. An
+ID that a tracked queue job on another server also holds is left out too, and that job is queried as usual.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Returns<span class="colon">:</span></dt>
+<dd class="field-odd"><p>The job IDs, as the job objects hold them.</p>
+</dd>
+<dt class="field-even">Return type<span class="colon">:</span></dt>
+<dd class="field-even"><p>list</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py method">
+<dt class="sig sig-object py" id="arc.scheduler.Scheduler.keeps_local_check_files">
+<span class="sig-name descname"><span class="pre">keeps_local_check_files</span></span><span class="sig-paren">(</span><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#Scheduler.keeps_local_check_files"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.Scheduler.keeps_local_check_files" title="Link to this definition"></a></dt>
+<dd><p>Whether the local check files are kept after the run.</p>
+<p>A job left on an unreadable queue, or held back from one, may read a check file from the local <code class="docutils literal notranslate"><span class="pre">calcs</span></code>
+tree after a restart, e.g., as the initial guess its restart uploads.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Returns<span class="colon">:</span></dt>
+<dd class="field-odd"><p><code class="docutils literal notranslate"><span class="pre">True</span></code> if any queue was left unreadable or any job was left for a restart.</p>
+</dd>
+<dt class="field-even">Return type<span class="colon">:</span></dt>
+<dd class="field-even"><p>bool</p>
 </dd>
 </dl>
 </dd></dl>
@@ -1885,6 +2069,22 @@ Once every guess was tried, the TS is marked unconverged and the verdict is rest
 </dd></dl>
 
 <dl class="py method">
+<dt class="sig sig-object py" id="arc.scheduler.Scheduler.prune_job_query_failure">
+<span class="sig-name descname"><span class="pre">prune_job_query_failure</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">server</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">job_ids</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#Scheduler.prune_job_query_failure"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.Scheduler.prune_job_query_failure" title="Link to this definition"></a></dt>
+<dd><p>Keep only the given unresolved jobs in a server’s per-job outage record, and time the outage from them.</p>
+<p>The outage starts at the earliest first failure of the jobs still unresolved. The record goes once no job is
+left.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>server</strong> (<em>str</em>) – The server name.</p></li>
+<li><p><strong>job_ids</strong> (<em>set</em>) – The IDs (as strings) of the jobs whose status query is still unresolved there.</p></li>
+</ul>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py method">
 <dt class="sig sig-object py" id="arc.scheduler.Scheduler.record_failed_irc">
 <span class="sig-name descname"><span class="pre">record_failed_irc</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">label</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">job</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">ess_status</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">parse_error</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">server_status</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">path_note</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#Scheduler.record_failed_irc"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.Scheduler.record_failed_irc" title="Link to this definition"></a></dt>
 <dd><p>Record an IRC job that gave no usable endpoint as a failed IRC of its TS.</p>
@@ -1901,6 +2101,25 @@ and to its <code class="docutils literal notranslate"><span class="pre">ts_check
 <li><p><strong>server_status</strong> (<em>str</em><em>, </em><em>optional</em>) – The server status of the job.</p></li>
 <li><p><strong>path_note</strong> (<em>str</em><em>, </em><em>optional</em>) – How far the converged IRC points got from the TS.</p></li>
 </ul>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py method">
+<dt class="sig sig-object py" id="arc.scheduler.Scheduler.record_job_query_failure">
+<span class="sig-name descname"><span class="pre">record_job_query_failure</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">job</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#Scheduler.record_job_query_failure"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.Scheduler.record_job_query_failure" title="Link to this definition"></a></dt>
+<dd><p>Time a failed per-job status query on the job’s server.</p>
+<p>A per-job query has its own outage clock in <code class="docutils literal notranslate"><span class="pre">job_query_failures</span></code>, separate from the bulk query of the same
+server, started at its first failure, with the IDs of the jobs whose query failed and the time of each one’s
+last failed query. A bulk answer does not stop it; it stops once each of those jobs has answered a per-job query
+(see <code class="docutils literal notranslate"><span class="pre">clear_job_query_failure()</span></code>). The record keeps the output and exit status of the job’s last failed query,
+which the outage ERROR and status.yml report. Past the outage limit <code class="docutils literal notranslate"><span class="pre">strand_unreadable_queue_jobs()</span></code> leaves
+the server’s jobs for a restart, as it does for an unreadable queue. Each failed job is not queried again for
+<code class="docutils literal notranslate"><span class="pre">QUEUE_QUERY_COOLDOWN</span></code> seconds after its own last failure (see <code class="docutils literal notranslate"><span class="pre">job_ids_in_query_cooldown()</span></code>), and the
+main loop sleeps after this pass as though no job ended.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><p><strong>job</strong> (<em>JobAdapter</em>) – The job whose status query failed.</p>
 </dd>
 </dl>
 </dd></dl>
@@ -1981,6 +2200,23 @@ naming the species, and record the warning once in the species’ output warning
 </dd></dl>
 
 <dl class="py method">
+<dt class="sig sig-object py" id="arc.scheduler.Scheduler.refuse_job_on_unreadable_queue">
+<span class="sig-name descname"><span class="pre">refuse_job_on_unreadable_queue</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">label</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">job</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#Scheduler.refuse_job_on_unreadable_queue"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.Scheduler.refuse_job_on_unreadable_queue" title="Link to this definition"></a></dt>
+<dd><p>Hold back a job that was about to be submitted to a server whose queue stayed unreadable past the outage limit.</p>
+<p>The job is not submitted. It moves from <code class="docutils literal notranslate"><span class="pre">running_jobs</span></code> to <code class="docutils literal notranslate"><span class="pre">stranded_jobs</span></code> and stays in restart.yml with
+no job ID, and a restart submits it (see <code class="docutils literal notranslate"><span class="pre">submit_unsubmitted_jobs()</span></code>). A new job gets its row in
+initiated_jobs.csv with no job ID and is marked <code class="docutils literal notranslate"><span class="pre">restarted</span></code>; a restored job already has its row.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>label</strong> (<em>str</em>) – The species label.</p></li>
+<li><p><strong>job</strong> (<em>JobAdapter</em>) – The job that was not submitted.</p></li>
+</ul>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py method">
 <dt class="sig sig-object py" id="arc.scheduler.Scheduler.release_held_stability_work">
 <span class="sig-name descname"><span class="pre">release_held_stability_work</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">label</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#Scheduler.release_held_stability_work"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.Scheduler.release_held_stability_work" title="Link to this definition"></a></dt>
 <dd><p>Release the post-optimization work of every species held for an analysis that is not running.</p>
@@ -2018,6 +2254,20 @@ from their geometries before optimization, clearing their energies.</p>
 <li><p><strong>level_of_theory</strong> (<em>str</em>) – The troubleshooting level.</p></li>
 <li><p><strong>conformers</strong> (<em>list</em><em>[</em><em>int</em><em>]</em>) – The conformer indices to submit.</p></li>
 </ul>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py method">
+<dt class="sig sig-object py" id="arc.scheduler.Scheduler.restart_command">
+<span class="sig-name descname"><span class="pre">restart_command</span></span><span class="sig-paren">(</span><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#Scheduler.restart_command"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.Scheduler.restart_command" title="Link to this definition"></a></dt>
+<dd><p>Get the command that restarts this project from its restart file.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Returns<span class="colon">:</span></dt>
+<dd class="field-odd"><p>The command.</p>
+</dd>
+<dt class="field-even">Return type<span class="colon">:</span></dt>
+<dd class="field-even"><p>str</p>
 </dd>
 </dl>
 </dd></dl>
@@ -2597,6 +2847,33 @@ verdict is measured and logged without being acted on.</p>
 </dd></dl>
 
 <dl class="py method">
+<dt class="sig sig-object py" id="arc.scheduler.Scheduler.strand_unreadable_queue_jobs">
+<span class="sig-name descname"><span class="pre">strand_unreadable_queue_jobs</span></span><span class="sig-paren">(</span><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#Scheduler.strand_unreadable_queue_jobs"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.Scheduler.strand_unreadable_queue_jobs" title="Link to this definition"></a></dt>
+<dd><p>Leave the jobs of every server whose queue stayed unreadable past the outage limit for a restart.</p>
+<p>Two clocks lead here: the bulk queue query (<code class="docutils literal notranslate"><span class="pre">queue_query_failures</span></code>) and the per-job status query
+(<code class="docutils literal notranslate"><span class="pre">job_query_failures</span></code>), which a good bulk answer does not reset. A per-job clock forgets each failing job
+ARC no longer tracks, e.g., a cancelled one, and is dropped once none is left. Their jobs are neither ended
+nor deleted. They move from <code class="docutils literal notranslate"><span class="pre">running_jobs</span></code> to <code class="docutils literal notranslate"><span class="pre">stranded_jobs</span></code>, which restart.yml still lists as running.
+The run finishes its other work, and a restart polls them again.
+The server is not queried any more, one ERROR names it, and status.yml records it per species.</p>
+<p>A job queue outage on a server where ARC tracks no queue job strands nothing. It is dropped once no job waits
+for that server either; while a put-off job waits, its clock runs on, and the job limit check holds the job
+back at the outage limit (see <code class="docutils literal notranslate"><span class="pre">check_max_simultaneous_jobs_limit()</span></code>).</p>
+</dd></dl>
+
+<dl class="py method">
+<dt class="sig sig-object py" id="arc.scheduler.Scheduler.submit_unsubmitted_jobs">
+<span class="sig-name descname"><span class="pre">submit_unsubmitted_jobs</span></span><span class="sig-paren">(</span><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#Scheduler.submit_unsubmitted_jobs"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.Scheduler.submit_unsubmitted_jobs" title="Link to this definition"></a></dt>
+<dd><p>Submit the queue jobs that were put off or never submitted, as <code class="docutils literal notranslate"><span class="pre">run_job()</span></code> would.</p>
+<p>These are jobs restored from restart.yml with no job ID, held back on a server whose queue was unreadable
+past the outage limit (see <code class="docutils literal notranslate"><span class="pre">refuse_job_on_unreadable_queue()</span></code>), and jobs put off while a server’s queue
+could not be read (see <code class="docutils literal notranslate"><span class="pre">defer_job_on_unreadable_queue()</span></code>). Each job is submitted once, put off again while
+its queue stays unreadable, or held back for a restart once the outage limit passes. A submitted job moves
+to <code class="docutils literal notranslate"><span class="pre">running_jobs</span></code> and gets one more row in initiated_jobs.csv, now with its job ID. A job of a species
+marked unconverged meanwhile is dropped, not submitted, since the main loop no longer tracks that species.</p>
+</dd></dl>
+
+<dl class="py method">
 <dt class="sig sig-object py" id="arc.scheduler.Scheduler.switch_ts">
 <span class="sig-name descname"><span class="pre">switch_ts</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">label</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#Scheduler.switch_ts"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.Scheduler.switch_ts" title="Link to this definition"></a></dt>
 <dd><p>Try the next optimized TS guess in line if a previous TS guess was found to be wrong.</p>
@@ -2696,6 +2973,25 @@ Using the following methods:
 </dd></dl>
 
 <dl class="py method">
+<dt class="sig sig-object py" id="arc.scheduler.Scheduler.unfinished_job_names">
+<span class="sig-name descname"><span class="pre">unfinished_job_names</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">label</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#Scheduler.unfinished_job_names"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.Scheduler.unfinished_job_names" title="Link to this definition"></a></dt>
+<dd><p>Get the names of a species’ jobs that have not finished: those ARC polls, those left on an unreadable queue,
+and those waiting for an unreadable queue to answer before they are submitted.</p>
+<p>A family of jobs (e.g., conformers or TS guesses) is done only when none of its members is in this list.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><p><strong>label</strong> (<em>str</em>) – The species label.</p>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>The job names.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>list[str]</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py method">
 <dt class="sig sig-object py" id="arc.scheduler.Scheduler.warn_on_collapsible_unrestricted_reference">
 <span class="sig-name descname"><span class="pre">warn_on_collapsible_unrestricted_reference</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">label</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">job</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#Scheduler.warn_on_collapsible_unrestricted_reference"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.Scheduler.warn_on_collapsible_unrestricted_reference" title="Link to this definition"></a></dt>
 <dd><p>Report a job running an adopted unrestricted reference its adapter cannot keep from collapsing.</p>
@@ -2747,6 +3043,30 @@ not reported either.</p>
 </dl>
 </dd></dl>
 
+<dl class="py method">
+<dt class="sig sig-object py" id="arc.scheduler.Scheduler.warn_on_piped_queue_commands">
+<span class="sig-name descname"><span class="pre">warn_on_piped_queue_commands</span></span><span class="sig-paren">(</span><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#Scheduler.warn_on_piped_queue_commands"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.Scheduler.warn_on_piped_queue_commands" title="Link to this definition"></a></dt>
+<dd><p>Log one warning per server this run uses whose <code class="docutils literal notranslate"><span class="pre">check_status_command</span></code> can hide the queue command’s exit
+status.</p>
+<p>ARC judges a queue query by the exit status of the whole command. The check warns on three forms:</p>
+<ul class="simple">
+<li><p>a pipe (<code class="docutils literal notranslate"><span class="pre">|</span></code>): a pipeline exits with its last command’s status. A filter such as <code class="docutils literal notranslate"><span class="pre">grep</span></code> exits non-zero on
+an empty queue, which ARC reads as an unreadable queue. A command such as <code class="docutils literal notranslate"><span class="pre">tail</span></code> or <code class="docutils literal notranslate"><span class="pre">awk</span></code> exits 0 when
+the queue command failed, which ARC reads as an empty queue.</p></li>
+<li><p>an OR-list (<code class="docutils literal notranslate"><span class="pre">||</span></code>), e.g., <code class="docutils literal notranslate"><span class="pre">squeue</span> <span class="pre">-u</span> <span class="pre">$USER</span> <span class="pre">||</span> <span class="pre">true</span></code> or <code class="docutils literal notranslate"><span class="pre">...</span> <span class="pre">||</span> <span class="pre">echo</span></code>: it exits 0 when the queue command
+failed.</p></li>
+<li><p>a <code class="docutils literal notranslate"><span class="pre">;</span></code> list whose last command is not the queue command, e.g., <code class="docutils literal notranslate"><span class="pre">qstat</span> <span class="pre">-u</span> <span class="pre">$USER;</span> <span class="pre">true</span></code>: the list exits
+with the status of its last command. A list that ends with the queue command, as in
+<code class="docutils literal notranslate"><span class="pre">export</span> <span class="pre">SGE_ROOT=/opt/sge;</span> <span class="pre">qstat</span> <span class="pre">-u</span> <span class="pre">$USER</span></code> or <code class="docutils literal notranslate"><span class="pre">module</span> <span class="pre">load</span> <span class="pre">slurm;</span> <span class="pre">squeue</span> <span class="pre">-u</span> <span class="pre">$USER</span></code>, is not warned about.</p></li>
+</ul>
+<p>The check splits the command into words and operators as the shell does (see <code class="docutils literal notranslate"><span class="pre">hidden_failure_forms()</span></code>), so
+a <code class="docutils literal notranslate"><span class="pre">|</span></code> or <code class="docutils literal notranslate"><span class="pre">;</span></code> inside an ordinary quoted argument is not warned about. A quoted SSH remote command is
+parsed as a shell command, so its pipes, OR-lists and failure-hiding <code class="docutils literal notranslate"><span class="pre">;</span></code> lists are warned about too.
+The check does not catch a failure hidden elsewhere: in a wrapper script, a shell function or alias,
+a command substitution, a newline, or an <code class="docutils literal notranslate"><span class="pre">exit</span> <span class="pre">0</span></code>. An <code class="docutils literal notranslate"><span class="pre">&amp;&amp;</span></code>-list is not warned about, since it exits
+non-zero once the queue command fails.</p>
+</dd></dl>
+
 </dd></dl>
 
 <dl class="py function">
@@ -2780,6 +3100,23 @@ or its type name when the message is empty, cut to <code class="docutils literal
 </dd>
 <dt class="field-even">Returns<span class="colon">:</span></dt>
 <dd class="field-even"><p>The one-line summary.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>str</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py function">
+<dt class="sig sig-object py" id="arc.scheduler.format_duration">
+<span class="sig-prename descclassname"><span class="pre">arc.scheduler.</span></span><span class="sig-name descname"><span class="pre">format_duration</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">seconds</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#format_duration"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.format_duration" title="Link to this definition"></a></dt>
+<dd><p>Format a duration in whole hours and minutes.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><p><strong>seconds</strong> (<em>float</em>) – The duration in seconds.</p>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>E.g., <code class="docutils literal notranslate"><span class="pre">'3</span> <span class="pre">h</span> <span class="pre">49</span> <span class="pre">min'</span></code> or <code class="docutils literal notranslate"><span class="pre">'21</span> <span class="pre">min'</span></code>.</p>
 </dd>
 <dt class="field-odd">Return type<span class="colon">:</span></dt>
 <dd class="field-odd"><p>str</p>
@@ -2874,6 +3211,32 @@ with no job of its own: the species’ troubleshooting history plus the tags of 
 </dd></dl>
 
 <dl class="py function">
+<dt class="sig sig-object py" id="arc.scheduler.hidden_failure_forms">
+<span class="sig-prename descclassname"><span class="pre">arc.scheduler.</span></span><span class="sig-name descname"><span class="pre">hidden_failure_forms</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">command</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#hidden_failure_forms"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.hidden_failure_forms" title="Link to this definition"></a></dt>
+<dd><p>Find the shell forms in a queue status command that can make it exit with another command’s status.</p>
+<p>The command is split into words and operators as the shell splits it, so a <code class="docutils literal notranslate"><span class="pre">|</span></code> or <code class="docutils literal notranslate"><span class="pre">;</span></code> inside a quoted
+argument is part of that argument. A pipe (<code class="docutils literal notranslate"><span class="pre">|</span></code> or <code class="docutils literal notranslate"><span class="pre">|&amp;</span></code>) and an OR-list (<code class="docutils literal notranslate"><span class="pre">||</span></code>) are found anywhere. A <code class="docutils literal notranslate"><span class="pre">;</span></code>
+is found when the last command of the <code class="docutils literal notranslate"><span class="pre">;</span></code> list does not run a queue command (<code class="docutils literal notranslate"><span class="pre">QUEUE_COMMANDS</span></code>, by base name,
+after any variable assignments and <code class="docutils literal notranslate"><span class="pre">QUEUE_COMMAND_WRAPPERS</span></code>), as in <code class="docutils literal notranslate"><span class="pre">qstat</span> <span class="pre">-u</span> <span class="pre">$USER;</span> <span class="pre">true</span></code>. A list that ends
+with the queue command, as in <code class="docutils literal notranslate"><span class="pre">module</span> <span class="pre">load</span> <span class="pre">slurm;</span> <span class="pre">squeue</span> <span class="pre">-u</span> <span class="pre">$USER</span></code> or <code class="docutils literal notranslate"><span class="pre">module</span> <span class="pre">load</span> <span class="pre">slurm;</span> <span class="pre">timeout</span> <span class="pre">60</span> <span class="pre">squeue</span></code>,
+exits with its status and is not found. SSH remote commands are inspected as shell commands too.
+A word that is only operator characters in quotes, e.g., <code class="docutils literal notranslate"><span class="pre">';'</span></code>, reads as an operator. A <code class="docutils literal notranslate"><span class="pre">#</span></code> is read as part
+of a word, also where the shell would start a comment. A command that cannot be split, e.g., one with an
+unbalanced quote, has no forms.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><p><strong>command</strong> (<em>str</em>) – The queue status command.</p>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>The forms found, of <code class="docutils literal notranslate"><span class="pre">'a</span> <span class="pre">pipe'</span></code>, <code class="docutils literal notranslate"><span class="pre">'an</span> <span class="pre">OR-list</span> <span class="pre">(||)'</span></code> and <code class="docutils literal notranslate"><span class="pre">'a</span> <span class="pre">&quot;;&quot;'</span></code>, in that order.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>list[str]</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py function">
 <dt class="sig sig-object py" id="arc.scheduler.irc_ended_usably">
 <span class="sig-prename descclassname"><span class="pre">arc.scheduler.</span></span><span class="sig-name descname"><span class="pre">irc_ended_usably</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">server_status</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">ess_status</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">ts_xyz</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">irc_points</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">ts_energy</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#irc_ended_usably"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.irc_ended_usably" title="Link to this definition"></a></dt>
 <dd><p>Determine whether an IRC job ended in a way that gives an IRC endpoint.</p>
@@ -2934,6 +3297,27 @@ Scoped as <code class="docutils literal notranslate"><span class="pre">get_confo
 </dd>
 <dt class="field-odd">Return type<span class="colon">:</span></dt>
 <dd class="field-odd"><p>bool</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py function">
+<dt class="sig sig-object py" id="arc.scheduler.outage_record">
+<span class="sig-prename descclassname"><span class="pre">arc.scheduler.</span></span><span class="sig-name descname"><span class="pre">outage_record</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">now</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#outage_record"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.outage_record" title="Link to this definition"></a></dt>
+<dd><p>Start the record of a server’s queue outage.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><p><strong>now</strong> (<em>float</em>) – The scheduler’s queue clock reading at the outage’s first failure.</p>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p><dl class="simple">
+<dt>The record: when the outage began (clock and wall time), the last attempt and warning, and the last</dt><dd><p>error.</p>
+</dd>
+</dl>
+</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>dict</p>
 </dd>
 </dl>
 </dd></dl>
@@ -3011,6 +3395,69 @@ Scoped as <code class="docutils literal notranslate"><span class="pre">get_confo
 </dd></dl>
 
 <dl class="py function">
+<dt class="sig sig-object py" id="arc.scheduler.strip_unreadable_queue_errors">
+<span class="sig-prename descclassname"><span class="pre">arc.scheduler.</span></span><span class="sig-name descname"><span class="pre">strip_unreadable_queue_errors</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">errors</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#strip_unreadable_queue_errors"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.strip_unreadable_queue_errors" title="Link to this definition"></a></dt>
+<dd><p>Remove the errors an unreadable queue wrote into a species’ status, which a restart makes stale.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><p><strong>errors</strong> (<em>str</em>) – The species’ <code class="docutils literal notranslate"><span class="pre">errors</span></code> entry in the output dict.</p>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>The errors without those of <code class="docutils literal notranslate"><span class="pre">UNREADABLE_QUEUE_ERROR</span></code> and <code class="docutils literal notranslate"><span class="pre">HELD_BACK_JOB_ERROR</span></code>.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>str</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py function">
+<dt class="sig sig-object py" id="arc.scheduler.tracked_queue_job_ids">
+<span class="sig-prename descclassname"><span class="pre">arc.scheduler.</span></span><span class="sig-name descname"><span class="pre">tracked_queue_job_ids</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">job_dict</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">running_jobs</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">server</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#tracked_queue_job_ids"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.tracked_queue_job_ids" title="Link to this definition"></a></dt>
+<dd><p>Get the IDs of the queue jobs ARC tracks as running on a server.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>job_dict</strong> (<em>dict</em>) – The scheduler’s job objects, keyed by label, then job type, then job name or index.</p></li>
+<li><p><strong>running_jobs</strong> (<em>dict</em>) – The names of the running jobs, keyed by label.</p></li>
+<li><p><strong>server</strong> (<em>str</em>) – The server name.</p></li>
+</ul>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>The job IDs. Incore jobs and jobs without an ID are left out.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>list</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py function">
+<dt class="sig sig-object py" id="arc.scheduler.tracked_queue_jobs">
+<span class="sig-prename descclassname"><span class="pre">arc.scheduler.</span></span><span class="sig-name descname"><span class="pre">tracked_queue_jobs</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">job_dict</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">running_jobs</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">server</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#tracked_queue_jobs"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.tracked_queue_jobs" title="Link to this definition"></a></dt>
+<dd><p>Get the queue jobs ARC tracks as running on a server.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>job_dict</strong> (<em>dict</em>) – The scheduler’s job objects, keyed by label, then job type, then job name or index.</p></li>
+<li><p><strong>running_jobs</strong> (<em>dict</em>) – The names of the running jobs, keyed by label.</p></li>
+<li><p><strong>server</strong> (<em>str</em>) – The server name.</p></li>
+</ul>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p><dl class="simple">
+<dt>The (label, job name, job ID) of each job. Incore jobs and jobs without an</dt><dd><p>ID are left out.</p>
+</dd>
+</dl>
+</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>list[tuple[str, str, int | str]]</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py function">
 <dt class="sig sig-object py" id="arc.scheduler.tsg_method_matches_adapter">
 <span class="sig-prename descclassname"><span class="pre">arc.scheduler.</span></span><span class="sig-name descname"><span class="pre">tsg_method_matches_adapter</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">method</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">job_adapter</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#tsg_method_matches_adapter"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.tsg_method_matches_adapter" title="Link to this definition"></a></dt>
 <dd><p>Determine whether a <code class="docutils literal notranslate"><span class="pre">TSGuess.method</span></code> was produced by a given TS-search adapter.</p>
@@ -3029,6 +3476,26 @@ and stripped of <code class="docutils literal notranslate"><span class="pre">'-'
 </dd>
 <dt class="field-odd">Return type<span class="colon">:</span></dt>
 <dd class="field-odd"><p>bool</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py function">
+<dt class="sig sig-object py" id="arc.scheduler.unwrap_queue_command">
+<span class="sig-prename descclassname"><span class="pre">arc.scheduler.</span></span><span class="sig-name descname"><span class="pre">unwrap_queue_command</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">words</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">forms</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#unwrap_queue_command"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.unwrap_queue_command" title="Link to this definition"></a></dt>
+<dd><p>Return the terminal command after removing queue wrappers and inspecting SSH remote shell lists.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>words</strong> (<em>list</em><em>[</em><em>str</em><em>]</em>) – The words of a simple command.</p></li>
+<li><p><strong>forms</strong> (<em>list</em><em>[</em><em>str</em><em>]</em><em>, </em><em>optional</em>) – Append forms that can hide a failure in an SSH remote command to this list.</p></li>
+</ul>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>The words of the terminal command the wrappers run.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>list[str]</p>
 </dd>
 </dl>
 </dd></dl>

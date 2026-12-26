@@ -105,12 +105,15 @@
 <span class="kn">import</span><span class="w"> </span><span class="nn">os</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">re</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">shutil</span>
+<span class="kn">import</span><span class="w"> </span><span class="nn">signal</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">subprocess</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">time</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">collections.abc</span><span class="w"> </span><span class="kn">import</span> <span class="n">Callable</span>
 
 <span class="kn">from</span><span class="w"> </span><span class="nn">arc.common</span><span class="w"> </span><span class="kn">import</span> <span class="n">get_logger</span>
-<span class="kn">from</span><span class="w"> </span><span class="nn">arc.exceptions</span><span class="w"> </span><span class="kn">import</span> <span class="n">SettingsError</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">arc.exceptions</span><span class="w"> </span><span class="kn">import</span> <span class="n">QueueQueryError</span><span class="p">,</span> <span class="n">SettingsError</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">arc.imports</span><span class="w"> </span><span class="kn">import</span> <span class="n">settings</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">arc.job.queue_status</span><span class="w"> </span><span class="kn">import</span> <span class="n">configured_queue_query_timeout</span><span class="p">,</span> <span class="n">run_queue_query</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">arc.job.ssh</span><span class="w"> </span><span class="kn">import</span> <span class="n">SUBMISSION_CAP_WAIT_SECONDS</span><span class="p">,</span> <span class="n">check_job_status_in_stdout</span><span class="p">,</span> <span class="n">submission_cap_reached</span>
 
 
@@ -129,7 +132,9 @@
                     <span class="n">shell</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
                     <span class="n">no_fail</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
                     <span class="n">executable</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-                    <span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">list</span> <span class="o">|</span> <span class="kc">None</span><span class="p">,</span> <span class="nb">list</span> <span class="o">|</span> <span class="kc">None</span><span class="p">]:</span>
+                    <span class="n">return_exit_status</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
+                    <span class="n">timeout</span><span class="p">:</span> <span class="nb">float</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+                    <span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">list</span> <span class="o">|</span> <span class="kc">None</span><span class="p">,</span> <span class="nb">list</span> <span class="o">|</span> <span class="kc">None</span><span class="p">]</span> <span class="o">|</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">list</span> <span class="o">|</span> <span class="kc">None</span><span class="p">,</span> <span class="nb">list</span> <span class="o">|</span> <span class="kc">None</span><span class="p">,</span> <span class="nb">int</span> <span class="o">|</span> <span class="kc">None</span><span class="p">]:</span>
 <span class="w">    </span><span class="sd">"""</span>
 <span class="sd">    Execute a command.</span>
 
@@ -143,10 +148,16 @@
 <span class="sd">        no_fail (bool, optional): If ``True`` then ARC will not crash if an error is encountered.</span>
 <span class="sd">        executable (str, optional): Select a specific shell to run with, e.g., '/bin/bash'.</span>
 <span class="sd">                                    Default shell of the subprocess command is '/bin/sh'.</span>
+<span class="sd">        return_exit_status (bool, optional): Whether to also return the command's exit status.</span>
+<span class="sd">        timeout (float, optional): Seconds the command may run before it is killed. ``None`` waits for it.</span>
 
-<span class="sd">    Returns: tuple[list, list]:</span>
+<span class="sd">    Raises:</span>
+<span class="sd">        TimeoutError: If the command ran longer than ``timeout`` seconds.</span>
+
+<span class="sd">    Returns: tuple[list, list] | tuple[list, list, int]:</span>
 <span class="sd">        - A list of lines of standard output stream.</span>
 <span class="sd">        - A list of lines of the standard error stream.</span>
+<span class="sd">        - The exit status, only if ``return_exit_status`` is ``True``.</span>
 <span class="sd">    """</span>
     <span class="n">error</span> <span class="o">=</span> <span class="kc">None</span>
     <span class="k">if</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">command</span><span class="p">,</span> <span class="nb">list</span><span class="p">):</span>
@@ -156,16 +167,19 @@
     <span class="n">sleep_time</span> <span class="o">=</span> <span class="mi">60</span>  <span class="c1"># Seconds</span>
     <span class="k">while</span> <span class="n">i</span> <span class="o">&lt;</span> <span class="n">max_times_to_try</span><span class="p">:</span>
         <span class="k">try</span><span class="p">:</span>
-            <span class="k">if</span> <span class="n">executable</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
-                <span class="n">completed_process</span> <span class="o">=</span> <span class="n">subprocess</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">command</span><span class="p">,</span> <span class="n">shell</span><span class="o">=</span><span class="n">shell</span><span class="p">,</span> <span class="n">capture_output</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
-            <span class="k">else</span><span class="p">:</span>
+            <span class="k">if</span> <span class="n">timeout</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
                 <span class="n">completed_process</span> <span class="o">=</span> <span class="n">subprocess</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">command</span><span class="p">,</span> <span class="n">shell</span><span class="o">=</span><span class="n">shell</span><span class="p">,</span> <span class="n">capture_output</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span> <span class="n">executable</span><span class="o">=</span><span class="n">executable</span><span class="p">)</span>
+            <span class="k">else</span><span class="p">:</span>
+                <span class="n">completed_process</span> <span class="o">=</span> <span class="n">run_with_timeout</span><span class="p">(</span><span class="n">command</span><span class="p">,</span> <span class="n">shell</span><span class="o">=</span><span class="n">shell</span><span class="p">,</span> <span class="n">executable</span><span class="o">=</span><span class="n">executable</span><span class="p">,</span> <span class="n">timeout</span><span class="o">=</span><span class="n">timeout</span><span class="p">)</span>
+            <span class="k">if</span> <span class="n">return_exit_status</span><span class="p">:</span>
+                <span class="k">return</span> <span class="p">(</span><span class="n">_format_stdout</span><span class="p">(</span><span class="n">completed_process</span><span class="o">.</span><span class="n">stdout</span><span class="p">),</span> <span class="n">_format_stdout</span><span class="p">(</span><span class="n">completed_process</span><span class="o">.</span><span class="n">stderr</span><span class="p">),</span>
+                        <span class="n">completed_process</span><span class="o">.</span><span class="n">returncode</span><span class="p">)</span>
             <span class="k">return</span> <span class="n">_format_stdout</span><span class="p">(</span><span class="n">completed_process</span><span class="o">.</span><span class="n">stdout</span><span class="p">),</span> <span class="n">_format_stdout</span><span class="p">(</span><span class="n">completed_process</span><span class="o">.</span><span class="n">stderr</span><span class="p">)</span>
         <span class="k">except</span> <span class="n">subprocess</span><span class="o">.</span><span class="n">CalledProcessError</span> <span class="k">as</span> <span class="n">e</span><span class="p">:</span>
             <span class="n">error</span> <span class="o">=</span> <span class="n">e</span>  <span class="c1"># Store the error so we can raise a SettingsError if needed.</span>
             <span class="k">if</span> <span class="n">no_fail</span><span class="p">:</span>
                 <span class="n">_output_command_error_message</span><span class="p">(</span><span class="n">command</span><span class="p">,</span> <span class="n">e</span><span class="p">,</span> <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">)</span>
-                <span class="k">return</span> <span class="kc">None</span><span class="p">,</span> <span class="kc">None</span>
+                <span class="k">return</span> <span class="p">(</span><span class="kc">None</span><span class="p">,</span> <span class="kc">None</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span> <span class="k">if</span> <span class="n">return_exit_status</span> <span class="k">else</span> <span class="p">(</span><span class="kc">None</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
             <span class="k">else</span><span class="p">:</span>
                 <span class="n">_output_command_error_message</span><span class="p">(</span><span class="n">command</span><span class="p">,</span> <span class="n">e</span><span class="p">,</span> <span class="n">logger</span><span class="o">.</span><span class="n">error</span><span class="p">)</span>
                 <span class="n">logger</span><span class="o">.</span><span class="n">error</span><span class="p">(</span><span class="sa">f</span><span class="s1">'ARC is sleeping for </span><span class="si">{</span><span class="n">sleep_time</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="n">i</span><span class="si">}</span><span class="s1"> seconds before retrying.</span><span class="se">\n</span><span class="s1">Please check whether '</span>
@@ -181,6 +195,40 @@
                         <span class="sa">f</span><span class="s1">'</span><span class="se">\n</span><span class="s1">Tips: use "which" command to locate cluster software commands on server.'</span>
                         <span class="sa">f</span><span class="s1">'</span><span class="se">\n</span><span class="s1">Example: type "which sbatch" on a server running Slurm to find the correct '</span>
                         <span class="sa">f</span><span class="s1">'sbatch path required in the submit_command dictionary.'</span><span class="p">)</span></div>
+
+
+
+<div class="viewcode-block" id="run_with_timeout">
+<a class="viewcode-back" href="../../../api/local.html#arc.job.local.run_with_timeout">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">run_with_timeout</span><span class="p">(</span><span class="n">command</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="nb">str</span><span class="p">],</span>
+                     <span class="n">shell</span><span class="p">:</span> <span class="nb">bool</span><span class="p">,</span>
+                     <span class="n">executable</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span><span class="p">,</span>
+                     <span class="n">timeout</span><span class="p">:</span> <span class="nb">float</span><span class="p">,</span>
+                     <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">subprocess</span><span class="o">.</span><span class="n">CompletedProcess</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""</span>
+<span class="sd">    Run a command in its own process group, and kill the whole group if it runs too long.</span>
+
+<span class="sd">    Args:</span>
+<span class="sd">        command (list[str]): The command.</span>
+<span class="sd">        shell (bool): Whether to run the command through the shell.</span>
+<span class="sd">        executable (str | None): The shell to run it with, ``None`` for the default one.</span>
+<span class="sd">        timeout (float): Seconds the command may run.</span>
+
+<span class="sd">    Raises:</span>
+<span class="sd">        TimeoutError: If the command ran longer than ``timeout`` seconds. Its process group is killed first.</span>
+
+<span class="sd">    Returns:</span>
+<span class="sd">        subprocess.CompletedProcess: The finished command, with its stdout and stderr.</span>
+<span class="sd">    """</span>
+    <span class="k">with</span> <span class="n">subprocess</span><span class="o">.</span><span class="n">Popen</span><span class="p">(</span><span class="n">command</span><span class="p">,</span> <span class="n">shell</span><span class="o">=</span><span class="n">shell</span><span class="p">,</span> <span class="n">executable</span><span class="o">=</span><span class="n">executable</span><span class="p">,</span> <span class="n">stdout</span><span class="o">=</span><span class="n">subprocess</span><span class="o">.</span><span class="n">PIPE</span><span class="p">,</span>
+                          <span class="n">stderr</span><span class="o">=</span><span class="n">subprocess</span><span class="o">.</span><span class="n">PIPE</span><span class="p">,</span> <span class="n">start_new_session</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span> <span class="k">as</span> <span class="n">process</span><span class="p">:</span>
+        <span class="k">try</span><span class="p">:</span>
+            <span class="n">stdout</span><span class="p">,</span> <span class="n">stderr</span> <span class="o">=</span> <span class="n">process</span><span class="o">.</span><span class="n">communicate</span><span class="p">(</span><span class="n">timeout</span><span class="o">=</span><span class="n">timeout</span><span class="p">)</span>
+        <span class="k">except</span> <span class="n">subprocess</span><span class="o">.</span><span class="n">TimeoutExpired</span> <span class="k">as</span> <span class="n">e</span><span class="p">:</span>
+            <span class="n">os</span><span class="o">.</span><span class="n">killpg</span><span class="p">(</span><span class="n">process</span><span class="o">.</span><span class="n">pid</span><span class="p">,</span> <span class="n">signal</span><span class="o">.</span><span class="n">SIGKILL</span><span class="p">)</span>
+            <span class="n">process</span><span class="o">.</span><span class="n">communicate</span><span class="p">()</span>
+            <span class="k">raise</span> <span class="ne">TimeoutError</span><span class="p">(</span><span class="sa">f</span><span class="s1">'The command "</span><span class="si">{</span><span class="n">command</span><span class="si">}</span><span class="s1">" did not finish within </span><span class="si">{</span><span class="n">timeout</span><span class="si">}</span><span class="s1"> seconds.'</span><span class="p">)</span> <span class="kn">from</span><span class="w"> </span><span class="nn">e</span>
+    <span class="k">return</span> <span class="n">subprocess</span><span class="o">.</span><span class="n">CompletedProcess</span><span class="p">(</span><span class="n">process</span><span class="o">.</span><span class="n">args</span><span class="p">,</span> <span class="n">process</span><span class="o">.</span><span class="n">returncode</span><span class="p">,</span> <span class="n">stdout</span><span class="p">,</span> <span class="n">stderr</span><span class="p">)</span></div>
 
 
 
@@ -253,10 +301,15 @@
 <span class="sd">        3268.0 R 10 28161 a2726 18</span>
 <span class="sd">        3269.0 R 10 28161 a2727 17</span>
 <span class="sd">        3270.0 P 10 28161 a2728 23</span>
+
+<span class="sd">    Raises:</span>
+<span class="sd">        QueueQueryError: If the queue status command keeps failing, so the job's status is unknown.</span>
 <span class="sd">    """</span>
     <span class="n">server</span> <span class="o">=</span> <span class="s1">'local'</span>
     <span class="n">cmd</span> <span class="o">=</span> <span class="n">check_status_command</span><span class="p">[</span><span class="n">servers</span><span class="p">[</span><span class="n">server</span><span class="p">][</span><span class="s1">'cluster_soft'</span><span class="p">]]</span>
-    <span class="n">stdout</span> <span class="o">=</span> <span class="n">execute_command</span><span class="p">(</span><span class="n">cmd</span><span class="p">)[</span><span class="mi">0</span><span class="p">]</span>
+    <span class="n">stdout</span> <span class="o">=</span> <span class="n">run_queue_query</span><span class="p">(</span><span class="k">lambda</span><span class="p">:</span> <span class="n">execute_command</span><span class="p">(</span><span class="n">cmd</span><span class="p">,</span> <span class="n">return_exit_status</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
+                                                     <span class="n">timeout</span><span class="o">=</span><span class="n">configured_queue_query_timeout</span><span class="p">()),</span>
+                             <span class="n">server</span><span class="o">=</span><span class="n">server</span><span class="p">)</span>
     <span class="k">return</span> <span class="n">check_job_status_in_stdout</span><span class="p">(</span><span class="n">job_id</span><span class="o">=</span><span class="n">job_id</span><span class="p">,</span> <span class="n">stdout</span><span class="o">=</span><span class="n">stdout</span><span class="p">,</span> <span class="n">server</span><span class="o">=</span><span class="n">server</span><span class="p">)</span></div>
 
 
@@ -272,7 +325,11 @@
     <span class="k">if</span> <span class="ow">not</span> <span class="n">success</span><span class="p">:</span>
         <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span><span class="sa">f</span><span class="s1">'Detected possible error when trying to delete job </span><span class="si">{</span><span class="n">job_id</span><span class="si">}</span><span class="s1">. Checking to see if the job is '</span>
                        <span class="sa">f</span><span class="s1">'still running...'</span><span class="p">)</span>
-        <span class="n">running_jobs</span> <span class="o">=</span> <span class="n">check_running_jobs_ids</span><span class="p">()</span>
+        <span class="k">try</span><span class="p">:</span>
+            <span class="n">running_jobs</span> <span class="o">=</span> <span class="n">check_running_jobs_ids</span><span class="p">(</span><span class="n">missing_command_reads_empty</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span>
+        <span class="k">except</span> <span class="n">QueueQueryError</span> <span class="k">as</span> <span class="n">e</span><span class="p">:</span>
+            <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span><span class="sa">f</span><span class="s1">'ARC could not verify whether job </span><span class="si">{</span><span class="n">job_id</span><span class="si">}</span><span class="s1"> is still running: </span><span class="si">{</span><span class="n">e</span><span class="si">}</span><span class="s1">'</span><span class="p">)</span>
+            <span class="k">return</span>
         <span class="k">if</span> <span class="n">job_id</span> <span class="ow">in</span> <span class="n">running_jobs</span><span class="p">:</span>
             <span class="n">logger</span><span class="o">.</span><span class="n">error</span><span class="p">(</span><span class="sa">f</span><span class="s1">'Job </span><span class="si">{</span><span class="n">job_id</span><span class="si">}</span><span class="s1"> was scheduled for deletion, but the deletion command has appeared to errored. '</span>
                          <span class="sa">f</span><span class="s1">'The job is still running.'</span><span class="p">)</span>
@@ -284,9 +341,19 @@
 
 <div class="viewcode-block" id="check_running_jobs_ids">
 <a class="viewcode-back" href="../../../api/local.html#arc.job.local.check_running_jobs_ids">[docs]</a>
-<span class="k">def</span><span class="w"> </span><span class="nf">check_running_jobs_ids</span><span class="p">()</span> <span class="o">-&gt;</span> <span class="nb">list</span><span class="p">[</span><span class="nb">str</span><span class="p">]:</span>
+<span class="k">def</span><span class="w"> </span><span class="nf">check_running_jobs_ids</span><span class="p">(</span><span class="n">missing_command_reads_empty</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
+                           <span class="n">on_missing_command</span><span class="p">:</span> <span class="n">Callable</span><span class="p">[[],</span> <span class="kc">None</span><span class="p">]</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+                           <span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">list</span><span class="p">[</span><span class="nb">str</span><span class="p">]:</span>
 <span class="w">    </span><span class="sd">"""</span>
 <span class="sd">    Check which jobs are still running on the server for this user.</span>
+
+<span class="sd">    Args:</span>
+<span class="sd">        missing_command_reads_empty (bool, optional): Whether a missing queue command (exit status 127) reads as no</span>
+<span class="sd">                                                      jobs. Pass ``False`` while ARC tracks jobs on the local queue.</span>
+<span class="sd">        on_missing_command (Callable[[], None], optional): Called when a missing queue command was read as no jobs.</span>
+
+<span class="sd">    Raises:</span>
+<span class="sd">        QueueQueryError: If the queue status command keeps failing, so which jobs run is unknown.</span>
 
 <span class="sd">    Returns:</span>
 <span class="sd">        list[str]: List of job IDs.</span>
@@ -299,7 +366,11 @@
     <span class="k">if</span> <span class="n">cluster_soft</span> <span class="ow">not</span> <span class="ow">in</span> <span class="p">[</span><span class="s1">'slurm'</span><span class="p">,</span> <span class="s1">'oge'</span><span class="p">,</span> <span class="s1">'sge'</span><span class="p">,</span> <span class="s1">'pbs'</span><span class="p">,</span> <span class="s1">'htcondor'</span><span class="p">]:</span>
         <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Server cluster software </span><span class="si">{</span><span class="n">servers</span><span class="p">[</span><span class="s1">'local'</span><span class="p">][</span><span class="s1">'cluster_soft'</span><span class="p">]</span><span class="si">}</span><span class="s2"> is not supported."</span><span class="p">)</span>
     <span class="n">cmd</span> <span class="o">=</span> <span class="n">check_status_command</span><span class="p">[</span><span class="n">servers</span><span class="p">[</span><span class="s1">'local'</span><span class="p">][</span><span class="s1">'cluster_soft'</span><span class="p">]]</span>
-    <span class="n">stdout</span> <span class="o">=</span> <span class="n">execute_command</span><span class="p">(</span><span class="n">cmd</span><span class="p">)[</span><span class="mi">0</span><span class="p">]</span>
+    <span class="n">stdout</span> <span class="o">=</span> <span class="n">run_queue_query</span><span class="p">(</span><span class="k">lambda</span><span class="p">:</span> <span class="n">execute_command</span><span class="p">(</span><span class="n">cmd</span><span class="p">,</span> <span class="n">return_exit_status</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
+                                                     <span class="n">timeout</span><span class="o">=</span><span class="n">configured_queue_query_timeout</span><span class="p">()),</span>
+                             <span class="n">server</span><span class="o">=</span><span class="s1">'local'</span><span class="p">,</span>
+                             <span class="n">missing_command_reads_empty</span><span class="o">=</span><span class="n">missing_command_reads_empty</span><span class="p">,</span>
+                             <span class="n">on_missing_command</span><span class="o">=</span><span class="n">on_missing_command</span><span class="p">)</span>
     <span class="n">running_job_ids</span> <span class="o">=</span> <span class="n">parse_running_jobs_ids</span><span class="p">(</span><span class="n">stdout</span><span class="p">,</span> <span class="n">cluster_soft</span><span class="o">=</span><span class="n">cluster_soft</span><span class="p">)</span>
     <span class="k">return</span> <span class="n">running_job_ids</span></div>
 
@@ -542,12 +613,18 @@
 
 <span class="sd">    Args:</span>
 <span class="sd">        jobs (list[str | int], optional): Specific ARC job IDs to delete.</span>
+
+<span class="sd">    Raises:</span>
+<span class="sd">        QueueQueryError: If the queue status command keeps failing, so the jobs to delete are unknown.</span>
 <span class="sd">    """</span>
     <span class="n">server</span> <span class="o">=</span> <span class="s1">'local'</span>
     <span class="k">if</span> <span class="n">server</span> <span class="ow">in</span> <span class="n">servers</span><span class="p">:</span>
         <span class="nb">print</span><span class="p">(</span><span class="s1">'</span><span class="se">\n</span><span class="s1">Deleting all ARC jobs from local server...'</span><span class="p">)</span>
         <span class="n">cmd</span> <span class="o">=</span> <span class="n">check_status_command</span><span class="p">[</span><span class="n">servers</span><span class="p">[</span><span class="n">server</span><span class="p">][</span><span class="s1">'cluster_soft'</span><span class="p">]]</span>
-        <span class="n">stdout</span> <span class="o">=</span> <span class="n">execute_command</span><span class="p">(</span><span class="n">cmd</span><span class="p">,</span> <span class="n">no_fail</span><span class="o">=</span><span class="kc">True</span><span class="p">)[</span><span class="mi">0</span><span class="p">]</span>
+        <span class="n">stdout</span> <span class="o">=</span> <span class="n">run_queue_query</span><span class="p">(</span><span class="k">lambda</span><span class="p">:</span> <span class="n">execute_command</span><span class="p">(</span><span class="n">cmd</span><span class="p">,</span> <span class="n">no_fail</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span> <span class="n">return_exit_status</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
+                                                         <span class="n">timeout</span><span class="o">=</span><span class="n">configured_queue_query_timeout</span><span class="p">()),</span>
+                                 <span class="n">server</span><span class="o">=</span><span class="n">server</span><span class="p">,</span>
+                                 <span class="n">missing_command_reads_empty</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
         <span class="k">for</span> <span class="n">status_line</span> <span class="ow">in</span> <span class="n">stdout</span><span class="p">:</span>
             <span class="n">s</span> <span class="o">=</span> <span class="n">re</span><span class="o">.</span><span class="n">search</span><span class="p">(</span><span class="sa">r</span><span class="s1">' a\d+'</span><span class="p">,</span> <span class="n">status_line</span><span class="p">)</span>
             <span class="k">if</span> <span class="n">s</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>

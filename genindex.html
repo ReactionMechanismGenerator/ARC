@@ -114,6 +114,7 @@
  | <a href="#N"><strong>N</strong></a>
  | <a href="#O"><strong>O</strong></a>
  | <a href="#P"><strong>P</strong></a>
+ | <a href="#Q"><strong>Q</strong></a>
  | <a href="#R"><strong>R</strong></a>
  | <a href="#S"><strong>S</strong></a>
  | <a href="#T"><strong>T</strong></a>
@@ -501,10 +502,10 @@
 </li>
       <li><a href="api/common.html#arc.common.check_that_all_entries_are_in_list">check_that_all_entries_are_in_list() (in module arc.common)</a>
 </li>
-  </ul></td>
-  <td style="width: 33%; vertical-align: top;"><ul>
       <li><a href="api/common.html#arc.common.check_torsion_change">check_torsion_change() (in module arc.common)</a>
 </li>
+  </ul></td>
+  <td style="width: 33%; vertical-align: top;"><ul>
       <li><a href="api/species.html#arc.species.species.check_xyz">check_xyz() (in module arc.species.species)</a>
 </li>
       <li><a href="api/converter.html#arc.species.converter.check_xyz_dict">check_xyz_dict() (in module arc.species.converter)</a>
@@ -532,6 +533,12 @@
       <li><a href="api/plotter.html#arc.plotter.clean_scan_results">clean_scan_results() (in module arc.plotter)</a>
 </li>
       <li><a href="api/common.html#arc.common.clean_text">clean_text() (in module arc.common)</a>
+</li>
+      <li><a href="api/scheduler.html#arc.scheduler.Scheduler.cleanable_remote_project_paths">cleanable_remote_project_paths() (arc.scheduler.Scheduler method)</a>
+</li>
+      <li><a href="api/scheduler.html#arc.scheduler.Scheduler.clear_job_query_failure">clear_job_query_failure() (arc.scheduler.Scheduler method)</a>
+</li>
+      <li><a href="api/scheduler.html#arc.scheduler.Scheduler.clear_job_query_failures_seen_running">clear_job_query_failures_seen_running() (arc.scheduler.Scheduler method)</a>
 </li>
       <li><a href="api/ssh.html#arc.job.ssh.SSHClient.close">close() (arc.job.ssh.SSHClient method)</a>
 </li>
@@ -635,6 +642,8 @@
 </li>
       <li><a href="api/level.html#arc.level.Level.deduce_software">deduce_software() (arc.level.Level method)</a>
 </li>
+      <li><a href="api/scheduler.html#arc.scheduler.Scheduler.defer_job_on_unreadable_queue">defer_job_on_unreadable_queue() (arc.scheduler.Scheduler method)</a>
+</li>
       <li><a href="api/ssh.html#arc.job.ssh.delete_all_arc_jobs">delete_all_arc_jobs() (in module arc.job.ssh)</a>
 </li>
       <li><a href="api/local.html#arc.job.local.delete_all_local_arc_jobs">delete_all_local_arc_jobs() (in module arc.job.local)</a>
@@ -658,6 +667,8 @@
       <li><a href="api/plotter.html#arc.plotter.delete_multi_species_output_file">delete_multi_species_output_file() (in module arc.plotter)</a>
 </li>
       <li><a href="api/ssh.html#arc.job.ssh.SSHClient.delete_remote_check_files">delete_remote_check_files() (arc.job.ssh.SSHClient method)</a>
+</li>
+      <li><a href="api/scheduler.html#arc.scheduler.Scheduler.delete_stranded_job">delete_stranded_job() (arc.scheduler.Scheduler method)</a>
 </li>
       <li><a href="api/species.html#arc.species.species.ARCSpecies.derived_stability_verdict">derived_stability_verdict (arc.species.species.ARCSpecies attribute)</a>
 </li>
@@ -689,10 +700,10 @@
 </li>
       <li><a href="api/scheduler.html#arc.scheduler.Scheduler.determine_most_likely_ts_conformer">determine_most_likely_ts_conformer() (arc.scheduler.Scheduler method)</a>
 </li>
-      <li><a href="api/scheduler.html#arc.scheduler.Scheduler.determine_most_stable_conformer">determine_most_stable_conformer() (arc.scheduler.Scheduler method)</a>
-</li>
   </ul></td>
   <td style="width: 33%; vertical-align: top;"><ul>
+      <li><a href="api/scheduler.html#arc.scheduler.Scheduler.determine_most_stable_conformer">determine_most_stable_conformer() (arc.scheduler.Scheduler method)</a>
+</li>
       <li><a href="api/species.html#arc.species.species.ARCSpecies.determine_multiplicity">determine_multiplicity() (arc.species.species.ARCSpecies method)</a>
 </li>
       <li><a href="api/species.html#arc.species.species.ARCSpecies.determine_multiplicity_from_descriptors">determine_multiplicity_from_descriptors() (arc.species.species.ARCSpecies method)</a>
@@ -849,6 +860,8 @@
 </li>
   </ul></td>
   <td style="width: 33%; vertical-align: top;"><ul>
+      <li><a href="api/scheduler.html#arc.scheduler.format_duration">format_duration() (in module arc.scheduler)</a>
+</li>
       <li><a href="api/species.html#arc.species.species.ARCSpecies.fragments">fragments (arc.species.species.ARCSpecies attribute)</a>
 </li>
       <li><a href="api/main.html#arc.main.ARC.freq_level">freq_level (arc.main.ARC attribute)</a>
@@ -1069,6 +1082,8 @@
   <td style="width: 33%; vertical-align: top;"><ul>
       <li><a href="api/scheduler.html#arc.scheduler.Scheduler.has_running_conformer_jobs">has_running_conformer_jobs() (arc.scheduler.Scheduler method)</a>
 </li>
+      <li><a href="api/scheduler.html#arc.scheduler.hidden_failure_forms">hidden_failure_forms() (in module arc.scheduler)</a>
+</li>
       <li><a href="api/ssh.html#arc.job.ssh.HostKeyMismatchError">HostKeyMismatchError</a>
 </li>
   </ul></td>
@@ -1179,6 +1194,8 @@
   <td style="width: 33%; vertical-align: top;"><ul>
       <li><a href="api/scheduler.html#arc.scheduler.Scheduler.job_dict">job_dict (arc.scheduler.Scheduler attribute)</a>
 </li>
+      <li><a href="api/scheduler.html#arc.scheduler.Scheduler.job_ids_in_query_cooldown">job_ids_in_query_cooldown() (arc.scheduler.Scheduler method)</a>
+</li>
   </ul></td>
   <td style="width: 33%; vertical-align: top;"><ul>
       <li><a href="api/main.html#arc.main.ARC.job_types">job_types (arc.main.ARC attribute)</a>
@@ -1205,6 +1222,8 @@
 </li>
   </ul></td>
   <td style="width: 33%; vertical-align: top;"><ul>
+      <li><a href="api/scheduler.html#arc.scheduler.Scheduler.keeps_local_check_files">keeps_local_check_files() (arc.scheduler.Scheduler method)</a>
+</li>
       <li><a href="api/ssh.html#arc.job.ssh.SSHClient.key">key (arc.job.ssh.SSHClient attribute)</a>
 </li>
       <li><a href="api/common.html#arc.common.key_by_val">key_by_val() (in module arc.common)</a>
@@ -1418,10 +1437,10 @@
         <li><a href="api/scheduler.html#arc.scheduler.Scheduler.orbitals_level">(arc.scheduler.Scheduler attribute)</a>
 </li>
       </ul></li>
-  </ul></td>
-  <td style="width: 33%; vertical-align: top;"><ul>
       <li><a href="api/converter.html#arc.species.converter.order_atoms">order_atoms() (in module arc.species.converter)</a>
 </li>
+  </ul></td>
+  <td style="width: 33%; vertical-align: top;"><ul>
       <li><a href="api/converter.html#arc.species.converter.order_atoms_in_mol_list">order_atoms_in_mol_list() (in module arc.species.converter)</a>
 </li>
       <li><a href="api/zmat.html#arc.species.zmat.order_fragments_by_constraints">order_fragments_by_constraints() (in module arc.species.zmat)</a>
@@ -1433,6 +1452,8 @@
       <li><a href="api/species.html#arc.species.species.ARCSpecies.original_label">original_label (arc.species.species.ARCSpecies attribute)</a>
 </li>
       <li><a href="api/species.html#arc.species.species.TSGuess.other_method_sources">other_method_sources() (arc.species.species.TSGuess method)</a>
+</li>
+      <li><a href="api/scheduler.html#arc.scheduler.outage_record">outage_record() (in module arc.scheduler)</a>
 </li>
       <li><a href="api/main.html#arc.main.ARC.output">output (arc.main.ARC attribute)</a>
 
@@ -1486,10 +1507,10 @@
 </li>
       <li><a href="api/main.html#arc.main.process_adaptive_levels">process_adaptive_levels() (in module arc.main)</a>
 </li>
-  </ul></td>
-  <td style="width: 33%; vertical-align: top;"><ul>
       <li><a href="api/processor.html#arc.processor.process_arc_project">process_arc_project() (in module arc.processor)</a>
 </li>
+  </ul></td>
+  <td style="width: 33%; vertical-align: top;"><ul>
       <li><a href="api/processor.html#arc.processor.process_bdes">process_bdes() (in module arc.processor)</a>
 </li>
       <li><a href="api/species.html#arc.species.species.ARCSpecies.process_completed_tsg_queue_jobs">process_completed_tsg_queue_jobs() (arc.species.species.ARCSpecies method)</a>
@@ -1526,9 +1547,23 @@
       </ul></li>
       <li><a href="api/conformers.html#arc.species.conformers.prune_enantiomers_dict">prune_enantiomers_dict() (in module arc.species.conformers)</a>
 </li>
+      <li><a href="api/scheduler.html#arc.scheduler.Scheduler.prune_job_query_failure">prune_job_query_failure() (arc.scheduler.Scheduler method)</a>
+</li>
       <li><a href="api/zmat.html#arc.species.zmat.purge_references_to_atom_0">purge_references_to_atom_0() (in module arc.species.zmat)</a>
 </li>
       <li><a href="api/converter.html#arc.species.converter.pybel_to_inchi">pybel_to_inchi() (in module arc.species.converter)</a>
+</li>
+  </ul></td>
+</tr></table>
+
+<h2 id="Q">Q</h2>
+<table style="width: 100%" class="indextable genindextable"><tr>
+  <td style="width: 33%; vertical-align: top;"><ul>
+      <li><a href="api/scheduler.html#arc.scheduler.QUEUE_COMMAND_WRAPPERS">QUEUE_COMMAND_WRAPPERS (in module arc.scheduler)</a>
+</li>
+  </ul></td>
+  <td style="width: 33%; vertical-align: top;"><ul>
+      <li><a href="api/ssh.html#arc.job.ssh.queue_query_connection">queue_query_connection() (in module arc.job.ssh)</a>
 </li>
   </ul></td>
 </tr></table>
@@ -1560,11 +1595,15 @@
 </li>
       <li><a href="api/scheduler.html#arc.scheduler.Scheduler.record_failed_irc">record_failed_irc() (arc.scheduler.Scheduler method)</a>
 </li>
+      <li><a href="api/scheduler.html#arc.scheduler.Scheduler.record_job_query_failure">record_job_query_failure() (arc.scheduler.Scheduler method)</a>
+</li>
       <li><a href="api/scheduler.html#arc.scheduler.Scheduler.record_scf_reference">record_scf_reference() (arc.scheduler.Scheduler method)</a>
 </li>
       <li><a href="api/scheduler.html#arc.scheduler.Scheduler.record_tsg_job_error">record_tsg_job_error() (arc.scheduler.Scheduler method)</a>
 </li>
       <li><a href="api/scheduler.html#arc.scheduler.Scheduler.refuse_conformer_isomorphism_trsh_recovery">refuse_conformer_isomorphism_trsh_recovery() (arc.scheduler.Scheduler method)</a>
+</li>
+      <li><a href="api/scheduler.html#arc.scheduler.Scheduler.refuse_job_on_unreadable_queue">refuse_job_on_unreadable_queue() (arc.scheduler.Scheduler method)</a>
 </li>
       <li><a href="api/ssh.html#arc.job.ssh.RejectUnknownHostKeyPolicy">RejectUnknownHostKeyPolicy (class in arc.job.ssh)</a>
 </li>
@@ -1607,6 +1646,8 @@
   </ul></td>
   <td style="width: 33%; vertical-align: top;"><ul>
       <li><a href="api/scheduler.html#arc.scheduler.Scheduler.respawn_conformers">respawn_conformers() (arc.scheduler.Scheduler method)</a>
+</li>
+      <li><a href="api/scheduler.html#arc.scheduler.Scheduler.restart_command">restart_command() (arc.scheduler.Scheduler method)</a>
 </li>
       <li><a href="api/scheduler.html#arc.scheduler.Scheduler.restart_dict">restart_dict (arc.scheduler.Scheduler attribute)</a>
 </li>
@@ -1659,6 +1700,8 @@
       <li><a href="api/species.html#arc.species.species.ARCSpecies.run_time">run_time (arc.species.species.ARCSpecies attribute)</a>
 </li>
       <li><a href="api/scheduler.html#arc.scheduler.Scheduler.run_ts_conformer_jobs">run_ts_conformer_jobs() (arc.scheduler.Scheduler method)</a>
+</li>
+      <li><a href="api/local.html#arc.job.local.run_with_timeout">run_with_timeout() (in module arc.job.local)</a>
 </li>
       <li><a href="api/main.html#arc.main.ARC.running_jobs">running_jobs (arc.main.ARC attribute)</a>
 
@@ -1776,10 +1819,10 @@
         <li><a href="api/scheduler.html#arc.scheduler.Scheduler.sp_level">(arc.scheduler.Scheduler attribute)</a>
 </li>
       </ul></li>
-  </ul></td>
-  <td style="width: 33%; vertical-align: top;"><ul>
       <li><a href="api/scheduler.html#arc.scheduler.Scheduler.sp_reuses_opt_output">sp_reuses_opt_output() (arc.scheduler.Scheduler method)</a>
 </li>
+  </ul></td>
+  <td style="width: 33%; vertical-align: top;"><ul>
       <li><a href="api/scheduler.html#arc.scheduler.Scheduler.spawn_directed_scan_jobs">spawn_directed_scan_jobs() (arc.scheduler.Scheduler method)</a>
 </li>
       <li><a href="api/scheduler.html#arc.scheduler.Scheduler.spawn_post_irc_jobs">spawn_post_irc_jobs() (arc.scheduler.Scheduler method)</a>
@@ -1836,9 +1879,13 @@
 </li>
       <li><a href="api/converter.html#arc.species.converter.str_to_zmat">str_to_zmat() (in module arc.species.converter)</a>
 </li>
+      <li><a href="api/scheduler.html#arc.scheduler.Scheduler.strand_unreadable_queue_jobs">strand_unreadable_queue_jobs() (arc.scheduler.Scheduler method)</a>
+</li>
       <li><a href="api/level.html#arc.level.Level.string_representation">string_representation() (arc.level.Level method)</a>
 </li>
       <li><a href="api/common.html#arc.common.string_representer">string_representer() (in module arc.common)</a>
+</li>
+      <li><a href="api/scheduler.html#arc.scheduler.strip_unreadable_queue_errors">strip_unreadable_queue_errors() (in module arc.scheduler)</a>
 </li>
       <li><a href="api/ssh.html#arc.job.ssh.submission_cap_reached">submission_cap_reached() (in module arc.job.ssh)</a>
 </li>
@@ -1848,6 +1895,8 @@
         <li><a href="api/local.html#arc.job.local.submit_job">(in module arc.job.local)</a>
 </li>
       </ul></li>
+      <li><a href="api/scheduler.html#arc.scheduler.Scheduler.submit_unsubmitted_jobs">submit_unsubmitted_jobs() (arc.scheduler.Scheduler method)</a>
+</li>
       <li><a href="api/species.html#arc.species.species.TSGuess.success">success (arc.species.species.TSGuess attribute)</a>
 </li>
       <li><a href="api/species.html#arc.species.species.TSGuess.successful_irc">successful_irc (arc.species.species.TSGuess attribute)</a>
@@ -1918,6 +1967,10 @@
 </li>
       <li><a href="api/common.html#arc.common.torsions_to_scans">torsions_to_scans() (in module arc.common)</a>
 </li>
+      <li><a href="api/scheduler.html#arc.scheduler.tracked_queue_job_ids">tracked_queue_job_ids() (in module arc.scheduler)</a>
+</li>
+      <li><a href="api/scheduler.html#arc.scheduler.tracked_queue_jobs">tracked_queue_jobs() (in module arc.scheduler)</a>
+</li>
       <li><a href="api/conformers.html#arc.species.conformers.translate_group">translate_group() (in module arc.species.conformers)</a>
 </li>
       <li><a href="api/conformers.html#arc.species.conformers.translate_groups">translate_groups() (in module arc.species.conformers)</a>
@@ -1944,14 +1997,14 @@
 </li>
       <li><a href="api/trsh.html#arc.job.trsh.trsh_ess_job">trsh_ess_job() (in module arc.job.trsh)</a>
 </li>
+  </ul></td>
+  <td style="width: 33%; vertical-align: top;"><ul>
       <li><a href="api/main.html#arc.main.ARC.trsh_ess_jobs">trsh_ess_jobs (arc.main.ARC attribute)</a>
 
       <ul>
         <li><a href="api/scheduler.html#arc.scheduler.Scheduler.trsh_ess_jobs">(arc.scheduler.Scheduler attribute)</a>
 </li>
       </ul></li>
-  </ul></td>
-  <td style="width: 33%; vertical-align: top;"><ul>
       <li><a href="api/trsh.html#arc.job.trsh.trsh_job_on_server">trsh_job_on_server() (in module arc.job.trsh)</a>
 </li>
       <li><a href="api/trsh.html#arc.job.trsh.trsh_job_queue">trsh_job_queue() (in module arc.job.trsh)</a>
@@ -2036,6 +2089,8 @@
 </li>
       <li><a href="api/scheduler.html#arc.scheduler.Scheduler.unbreakable_reference_ess">unbreakable_reference_ess (arc.scheduler.Scheduler attribute)</a>
 </li>
+      <li><a href="api/scheduler.html#arc.scheduler.Scheduler.unfinished_job_names">unfinished_job_names() (arc.scheduler.Scheduler method)</a>
+</li>
       <li><a href="api/scheduler.html#arc.scheduler.Scheduler.unique_species_labels">unique_species_labels (arc.scheduler.Scheduler attribute)</a>
 </li>
       <li><a href="api/vectors.html#arc.species.vectors.unit_vector">unit_vector() (in module arc.species.vectors)</a>
@@ -2046,6 +2101,8 @@
 </li>
   </ul></td>
   <td style="width: 33%; vertical-align: top;"><ul>
+      <li><a href="api/scheduler.html#arc.scheduler.unwrap_queue_command">unwrap_queue_command() (in module arc.scheduler)</a>
+</li>
       <li><a href="api/zmat.html#arc.species.zmat.up_param">up_param() (in module arc.species.zmat)</a>
 </li>
       <li><a href="api/species.html#arc.species.species.ThermoData.update">update() (arc.species.species.ThermoData method)</a>
@@ -2067,6 +2124,8 @@
       <li><a href="api/level.html#arc.level.Level.warn_if_year_set">warn_if_year_set() (arc.level.Level method)</a>
 </li>
       <li><a href="api/scheduler.html#arc.scheduler.Scheduler.warn_on_collapsible_unrestricted_reference">warn_on_collapsible_unrestricted_reference() (arc.scheduler.Scheduler method)</a>
+</li>
+      <li><a href="api/scheduler.html#arc.scheduler.Scheduler.warn_on_piped_queue_commands">warn_on_piped_queue_commands() (arc.scheduler.Scheduler method)</a>
 </li>
   </ul></td>
   <td style="width: 33%; vertical-align: top;"><ul>

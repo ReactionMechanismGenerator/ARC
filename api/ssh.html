@@ -114,6 +114,7 @@
 <li class="toctree-l3"><a class="reference internal" href="#arc.job.ssh.get_host_key_fingerprint"><code class="docutils literal notranslate"><span class="pre">get_host_key_fingerprint()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.job.ssh.get_servers_missing_host_keys"><code class="docutils literal notranslate"><span class="pre">get_servers_missing_host_keys()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.job.ssh.get_servers_with_conflicting_host_keys"><code class="docutils literal notranslate"><span class="pre">get_servers_with_conflicting_host_keys()</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="#arc.job.ssh.queue_query_connection"><code class="docutils literal notranslate"><span class="pre">queue_query_connection()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.job.ssh.submission_cap_reached"><code class="docutils literal notranslate"><span class="pre">submission_cap_reached()</span></code></a></li>
 </ul>
 </li>
@@ -366,10 +367,12 @@ under a directory.``True`` for recursively change.</p></li>
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><p><strong>job_id</strong> (<em>int</em>) – The job’s ID.</p>
 </dd>
+<dt class="field-even">Raises<span class="colon">:</span></dt>
+<dd class="field-even"><p><strong>QueueQueryError</strong> – If the queue status command keeps failing, so the job’s status is unknown.</p>
+</dd>
 </dl>
 <dl class="simple">
-<dt>Returns: str</dt><dd><p>Possible statuses: <cite>before_submission</cite>, <cite>running</cite>, <cite>errored on node xx</cite>,
-<cite>done</cite>, and <cite>errored: …</cite></p>
+<dt>Returns: str</dt><dd><p>Possible statuses: <cite>before_submission</cite>, <cite>running</cite>, <cite>errored on node xx</cite>, and <cite>done</cite>.</p>
 </dd>
 </dl>
 </dd></dl>
@@ -378,6 +381,11 @@ under a directory.``True`` for recursively change.</p></li>
 <dt class="sig sig-object py" id="arc.job.ssh.SSHClient.check_running_jobs_ids">
 <span class="sig-name descname"><span class="pre">check_running_jobs_ids</span></span><span class="sig-paren">(</span><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/job/ssh.html#SSHClient.check_running_jobs_ids"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.job.ssh.SSHClient.check_running_jobs_ids" title="Link to this definition"></a></dt>
 <dd><p>Check all jobs submitted by the user on a server.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Raises<span class="colon">:</span></dt>
+<dd class="field-odd"><p><strong>QueueQueryError</strong> – If the queue status command keeps failing, so which jobs run is unknown.</p>
+</dd>
+</dl>
 <dl class="simple">
 <dt>Returns: list</dt><dd><p>A list of job IDs.</p>
 </dd>
@@ -566,6 +574,8 @@ case this branch exists to serve.</p>
 <dt class="sig sig-object py" id="arc.job.ssh.check_job_status_in_stdout">
 <span class="sig-prename descclassname"><span class="pre">arc.job.ssh.</span></span><span class="sig-name descname"><span class="pre">check_job_status_in_stdout</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">job_id</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">stdout</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">server</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/job/ssh.html#check_job_status_in_stdout"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.job.ssh.check_job_status_in_stdout" title="Link to this definition"></a></dt>
 <dd><p>A helper function for checking job status.</p>
+<p>The job is found by its job ID field, the first field of a status line, with any <code class="docutils literal notranslate"><span class="pre">.&lt;suffix&gt;</span></code> dropped (e.g.,
+<code class="docutils literal notranslate"><span class="pre">7654321.zeus-m</span></code> on PBS or <code class="docutils literal notranslate"><span class="pre">5231.0</span></code> on HTCondor). An ID that appears in another column does not match.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">
@@ -721,6 +731,23 @@ Defaults to <code class="xref py py-data docutils literal notranslate"><span cla
 <dl class="simple">
 <dt>Returns: dict[str, list[str]]</dt><dd><p>The key types recorded more than once, sorted, keyed by server name. Servers whose
 entries do not contradict each other are absent.</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py function">
+<dt class="sig sig-object py" id="arc.job.ssh.queue_query_connection">
+<span class="sig-prename descclassname"><span class="pre">arc.job.ssh.</span></span><span class="sig-name descname"><span class="pre">queue_query_connection</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">server</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/job/ssh.html#queue_query_connection"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.job.ssh.queue_query_connection" title="Link to this definition"></a></dt>
+<dd><p>Read a failure to reach a server during a queue status query as a failed query.</p>
+<p>A <code class="docutils literal notranslate"><span class="pre">ServerError</span></code> (e.g., connecting gave up or was refused), a paramiko <code class="docutils literal notranslate"><span class="pre">SSHException</span></code> or an <code class="docutils literal notranslate"><span class="pre">OSError</span></code> raised
+in the block becomes a <code class="docutils literal notranslate"><span class="pre">QueueQueryError</span></code> for <code class="docutils literal notranslate"><span class="pre">server</span></code> with no exit status, whose output names the original
+error. A <code class="docutils literal notranslate"><span class="pre">QueueQueryError</span></code> passes through unchanged.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><p><strong>server</strong> (<em>str</em>) – The server name.</p>
+</dd>
+<dt class="field-even">Raises<span class="colon">:</span></dt>
+<dd class="field-even"><p><strong>QueueQueryError</strong> – If the block could not reach the server or its queue did not answer.</p>
 </dd>
 </dl>
 </dd></dl>

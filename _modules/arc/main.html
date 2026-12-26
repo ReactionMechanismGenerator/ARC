@@ -753,7 +753,8 @@
         <span class="bp">self</span><span class="o">.</span><span class="n">output</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">scheduler</span><span class="o">.</span><span class="n">output</span>
         <span class="n">save_yaml_file</span><span class="p">(</span><span class="n">path</span><span class="o">=</span><span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">join</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">project_directory</span><span class="p">,</span> <span class="s1">'output'</span><span class="p">,</span> <span class="s1">'status.yml'</span><span class="p">),</span> <span class="n">content</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">output</span><span class="p">)</span>
 
-        <span class="bp">self</span><span class="o">.</span><span class="n">clean_check_files</span><span class="p">(</span><span class="n">remote_project_paths</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">scheduler</span><span class="o">.</span><span class="n">remote_project_paths</span><span class="p">)</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">clean_check_files</span><span class="p">(</span><span class="n">remote_project_paths</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">scheduler</span><span class="o">.</span><span class="n">cleanable_remote_project_paths</span><span class="p">(),</span>
+                               <span class="n">keep_local</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">scheduler</span><span class="o">.</span><span class="n">keeps_local_check_files</span><span class="p">())</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">delete_leftovers</span><span class="p">()</span>
 
         <span class="bp">self</span><span class="o">.</span><span class="n">save_project_info_file</span><span class="p">()</span>
@@ -1108,7 +1109,7 @@
 
 <div class="viewcode-block" id="ARC.clean_check_files">
 <a class="viewcode-back" href="../../api/main.html#arc.main.ARC.clean_check_files">[docs]</a>
-    <span class="k">def</span><span class="w"> </span><span class="nf">clean_check_files</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">remote_project_paths</span><span class="p">:</span> <span class="nb">dict</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">clean_check_files</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">remote_project_paths</span><span class="p">:</span> <span class="nb">dict</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span> <span class="n">keep_local</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
 <span class="w">        </span><span class="sd">"""</span>
 <span class="sd">        Delete ESS checkfiles, both locally and on the servers this project ran jobs on.</span>
 <span class="sd">        Pass ``True`` to the ``keep_checks`` flag in ARC to avoid deleting check files.</span>
@@ -1116,10 +1117,13 @@
 <span class="sd">        Args:</span>
 <span class="sd">            remote_project_paths (dict, optional): Keys are server names, values are the respective remote</span>
 <span class="sd">                                                   paths of the project's directory on that server.</span>
+<span class="sd">            keep_local (bool, optional): Whether to keep the local check files, e.g., while jobs are left on an</span>
+<span class="sd">                                         unreadable queue or held back from one for a restart.</span>
 <span class="sd">        """</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">keep_checks</span><span class="p">:</span>
             <span class="k">return</span>
-        <span class="n">delete_check_files</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">project_directory</span><span class="p">)</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="n">keep_local</span><span class="p">:</span>
+            <span class="n">delete_check_files</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">project_directory</span><span class="p">)</span>
         <span class="n">delete_check_files_on_servers</span><span class="p">(</span><span class="n">remote_project_paths</span> <span class="ow">or</span> <span class="nb">dict</span><span class="p">())</span></div>
 
 

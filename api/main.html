@@ -936,13 +936,17 @@ otherwise, and if <code class="docutils literal notranslate"><span class="pre">c
 
 <dl class="py method">
 <dt class="sig sig-object py" id="arc.main.ARC.clean_check_files">
-<span class="sig-name descname"><span class="pre">clean_check_files</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">remote_project_paths</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/main.html#ARC.clean_check_files"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.main.ARC.clean_check_files" title="Link to this definition"></a></dt>
+<span class="sig-name descname"><span class="pre">clean_check_files</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">remote_project_paths</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">keep_local</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">False</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/main.html#ARC.clean_check_files"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.main.ARC.clean_check_files" title="Link to this definition"></a></dt>
 <dd><p>Delete ESS checkfiles, both locally and on the servers this project ran jobs on.
 Pass <code class="docutils literal notranslate"><span class="pre">True</span></code> to the <code class="docutils literal notranslate"><span class="pre">keep_checks</span></code> flag in ARC to avoid deleting check files.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
-<dd class="field-odd"><p><strong>remote_project_paths</strong> (<em>dict</em><em>, </em><em>optional</em>) – Keys are server names, values are the respective remote
-paths of the project’s directory on that server.</p>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>remote_project_paths</strong> (<em>dict</em><em>, </em><em>optional</em>) – Keys are server names, values are the respective remote
+paths of the project’s directory on that server.</p></li>
+<li><p><strong>keep_local</strong> (<em>bool</em><em>, </em><em>optional</em>) – Whether to keep the local check files, e.g., while jobs are left on an
+unreadable queue or held back from one for a restart.</p></li>
+</ul>
 </dd>
 </dl>
 </dd></dl>

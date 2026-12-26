@@ -82,6 +82,7 @@
 <li class="toctree-l3"><a class="reference internal" href="#arc.job.local.get_last_modified_time"><code class="docutils literal notranslate"><span class="pre">get_last_modified_time()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.job.local.parse_running_jobs_ids"><code class="docutils literal notranslate"><span class="pre">parse_running_jobs_ids()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.job.local.rename_output"><code class="docutils literal notranslate"><span class="pre">rename_output()</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="#arc.job.local.run_with_timeout"><code class="docutils literal notranslate"><span class="pre">run_with_timeout()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.job.local.submit_job"><code class="docutils literal notranslate"><span class="pre">submit_job()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.job.local.write_file"><code class="docutils literal notranslate"><span class="pre">write_file()</span></code></a></li>
 </ul>
@@ -181,13 +182,28 @@ Status line formats:</p>
 <span class="mf">3270.0</span> <span class="n">P</span> <span class="mi">10</span> <span class="mi">28161</span> <span class="n">a2728</span> <span class="mi">23</span>
 </pre></div>
 </div>
+<dl class="field-list simple">
+<dt class="field-odd">Raises<span class="colon">:</span></dt>
+<dd class="field-odd"><p><strong>QueueQueryError</strong> – If the queue status command keeps failing, so the job’s status is unknown.</p>
+</dd>
+</dl>
 </dd></dl>
 
 <dl class="py function">
 <dt class="sig sig-object py" id="arc.job.local.check_running_jobs_ids">
-<span class="sig-prename descclassname"><span class="pre">arc.job.local.</span></span><span class="sig-name descname"><span class="pre">check_running_jobs_ids</span></span><span class="sig-paren">(</span><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/job/local.html#check_running_jobs_ids"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.job.local.check_running_jobs_ids" title="Link to this definition"></a></dt>
+<span class="sig-prename descclassname"><span class="pre">arc.job.local.</span></span><span class="sig-name descname"><span class="pre">check_running_jobs_ids</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">missing_command_reads_empty</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">True</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">on_missing_command</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/job/local.html#check_running_jobs_ids"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.job.local.check_running_jobs_ids" title="Link to this definition"></a></dt>
 <dd><p>Check which jobs are still running on the server for this user.</p>
 <dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>missing_command_reads_empty</strong> (<em>bool</em><em>, </em><em>optional</em>) – Whether a missing queue command (exit status 127) reads as no
+jobs. Pass <code class="docutils literal notranslate"><span class="pre">False</span></code> while ARC tracks jobs on the local queue.</p></li>
+<li><p><strong>on_missing_command</strong> (<em>Callable</em><em>[</em><em>[</em><em>]</em><em>, </em><em>None</em><em>]</em><em>, </em><em>optional</em>) – Called when a missing queue command was read as no jobs.</p></li>
+</ul>
+</dd>
+<dt class="field-even">Raises<span class="colon">:</span></dt>
+<dd class="field-even"><p><strong>QueueQueryError</strong> – If the queue status command keeps failing, so which jobs run is unknown.</p>
+</dd>
 <dt class="field-odd">Returns<span class="colon">:</span></dt>
 <dd class="field-odd"><p>List of job IDs.</p>
 </dd>
@@ -207,6 +223,9 @@ Useful when terminating ARC while some (ghost) jobs are still running.</p>
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><p><strong>jobs</strong> (<em>list</em><em>[</em><em>str</em><em> | </em><em>int</em><em>]</em><em>, </em><em>optional</em>) – Specific ARC job IDs to delete.</p>
 </dd>
+<dt class="field-even">Raises<span class="colon">:</span></dt>
+<dd class="field-even"><p><strong>QueueQueryError</strong> – If the queue status command keeps failing, so the jobs to delete are unknown.</p>
+</dd>
 </dl>
 </dd></dl>
 
@@ -218,7 +237,7 @@ Useful when terminating ARC while some (ghost) jobs are still running.</p>
 
 <dl class="py function">
 <dt class="sig sig-object py" id="arc.job.local.execute_command">
-<span class="sig-prename descclassname"><span class="pre">arc.job.local.</span></span><span class="sig-name descname"><span class="pre">execute_command</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">command</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">shell</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">True</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">no_fail</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">False</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">executable</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/job/local.html#execute_command"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.job.local.execute_command" title="Link to this definition"></a></dt>
+<span class="sig-prename descclassname"><span class="pre">arc.job.local.</span></span><span class="sig-name descname"><span class="pre">execute_command</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">command</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">shell</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">True</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">no_fail</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">False</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">executable</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">return_exit_status</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">False</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">timeout</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/job/local.html#execute_command"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.job.local.execute_command" title="Link to this definition"></a></dt>
 <dd><p>Execute a command.</p>
 <p class="rubric">Notes</p>
 <p>If <code class="docutils literal notranslate"><span class="pre">no_fail</span></code> is <code class="docutils literal notranslate"><span class="pre">True</span></code>, then a warning is logged and <code class="docutils literal notranslate"><span class="pre">False</span></code> is returned
@@ -231,13 +250,19 @@ so that the calling function can debug the situation.</p>
 <li><p><strong>no_fail</strong> (<em>bool</em><em>, </em><em>optional</em>) – If <code class="docutils literal notranslate"><span class="pre">True</span></code> then ARC will not crash if an error is encountered.</p></li>
 <li><p><strong>executable</strong> (<em>str</em><em>, </em><em>optional</em>) – Select a specific shell to run with, e.g., ‘/bin/bash’.
 Default shell of the subprocess command is ‘/bin/sh’.</p></li>
+<li><p><strong>return_exit_status</strong> (<em>bool</em><em>, </em><em>optional</em>) – Whether to also return the command’s exit status.</p></li>
+<li><p><strong>timeout</strong> (<em>float</em><em>, </em><em>optional</em>) – Seconds the command may run before it is killed. <code class="docutils literal notranslate"><span class="pre">None</span></code> waits for it.</p></li>
 </ul>
+</dd>
+<dt class="field-even">Raises<span class="colon">:</span></dt>
+<dd class="field-even"><p><strong>TimeoutError</strong> – If the command ran longer than <code class="docutils literal notranslate"><span class="pre">timeout</span></code> seconds.</p>
 </dd>
 </dl>
 <dl class="simple">
-<dt>Returns: tuple[list, list]:</dt><dd><ul class="simple">
+<dt>Returns: tuple[list, list] | tuple[list, list, int]:</dt><dd><ul class="simple">
 <li><p>A list of lines of standard output stream.</p></li>
 <li><p>A list of lines of the standard error stream.</p></li>
+<li><p>The exit status, only if <code class="docutils literal notranslate"><span class="pre">return_exit_status</span></code> is <code class="docutils literal notranslate"><span class="pre">True</span></code>.</p></li>
 </ul>
 </dd>
 </dl>
@@ -288,6 +313,31 @@ else returns the last modified time of <code class="docutils literal notranslate
 <li><p><strong>local_file_path</strong> (<em>str</em>) – The full path to the output.out file.</p></li>
 <li><p><strong>software</strong> (<em>str</em>) – The software used for the job by which the original output file name was determined.</p></li>
 </ul>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py function">
+<dt class="sig sig-object py" id="arc.job.local.run_with_timeout">
+<span class="sig-prename descclassname"><span class="pre">arc.job.local.</span></span><span class="sig-name descname"><span class="pre">run_with_timeout</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">command</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">shell</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">executable</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">timeout</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/job/local.html#run_with_timeout"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.job.local.run_with_timeout" title="Link to this definition"></a></dt>
+<dd><p>Run a command in its own process group, and kill the whole group if it runs too long.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>command</strong> (<em>list</em><em>[</em><em>str</em><em>]</em>) – The command.</p></li>
+<li><p><strong>shell</strong> (<em>bool</em>) – Whether to run the command through the shell.</p></li>
+<li><p><strong>executable</strong> (<em>str</em><em> | </em><em>None</em>) – The shell to run it with, <code class="docutils literal notranslate"><span class="pre">None</span></code> for the default one.</p></li>
+<li><p><strong>timeout</strong> (<em>float</em>) – Seconds the command may run.</p></li>
+</ul>
+</dd>
+<dt class="field-even">Raises<span class="colon">:</span></dt>
+<dd class="field-even"><p><strong>TimeoutError</strong> – If the command ran longer than <code class="docutils literal notranslate"><span class="pre">timeout</span></code> seconds. Its process group is killed first.</p>
+</dd>
+<dt class="field-odd">Returns<span class="colon">:</span></dt>
+<dd class="field-odd"><p>The finished command, with its stdout and stderr.</p>
+</dd>
+<dt class="field-even">Return type<span class="colon">:</span></dt>
+<dd class="field-even"><p>subprocess.CompletedProcess</p>
 </dd>
 </dl>
 </dd></dl>
