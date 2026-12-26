@@ -196,6 +196,30 @@ $end"""
         job_9_expected_input_file = 'mol.sdf --opt tight --gfn2 --alpb water --parallel --uhf 1 --chrg 0 > output.out\n'
         self.assertEqual(content_9.split('xtb ')[1], job_9_expected_input_file)
 
+    def test_only_frequency_jobs_skip_the_symmetry_search(self):
+        """Test that the input of freq and optfreq jobs, and of no other job, switches off the symmetry search of xTB"""
+        block = '$symmetry\n   maxat=1\n$end\n'
+        for job_type, expected_block in [('freq', block), ('optfreq', block),
+                                         ('opt', None), ('sp', None), ('conf_opt', None)]:
+            with self.subTest(job_type=job_type):
+                job = xTBAdapter(execution_type='incore',
+                                 job_type=job_type,
+                                 project='test_symmetry',
+                                 project_directory=os.path.join(self.scratch_dir, f'test_symmetry_{job_type}'),
+                                 species=[ARCSpecies(label='OH', smiles='[OH]')],
+                                 conformer=0 if job_type == 'conf_opt' else None,
+                                 testing=True,
+                                 )
+                with open(os.path.join(job.local_path, input_filenames[job.job_adapter]), 'r') as f:
+                    command = f.read()
+                self.assertIn(' mol.sdf --', command)
+                block_path, content = os.path.join(job.local_path, 'input.in'), None
+                if os.path.isfile(block_path):
+                    with open(block_path, 'r') as f:
+                        content = f.read()
+                self.assertEqual(content, expected_block)
+                self.assertEqual(command.count(' --input input.in '), 0 if expected_block is None else 1)
+
     def test_add_constraints_to_block(self):
         """Test the add_constraints_to_block() method."""
         block = self.job_4.add_constraints_to_block()
