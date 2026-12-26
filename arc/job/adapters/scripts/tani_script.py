@@ -24,6 +24,7 @@ import torchani
 from torchani.ase import Calculator
 
 SCHEMA_VERSION = 2
+OUTPUT_WRITTEN = False
 
 elements = {'H': 1, 'He': 2, 'Li': 3, 'Be': 4, 'B': 5, 'C': 6, 'N': 7, 'O': 8,
  'F': 9, 'Ne': 10, 'Na': 11, 'Mg': 12, 'Al': 13, 'Si': 14, 'P': 15, 'S': 16, 'Cl': 17,
@@ -131,7 +132,9 @@ def run_opt(xyz,
         opt = opt_engine(atoms, logfile=None)
         try:
             print(f'steps: {steps}, fmax: {fmax}, engine: {opt_engine_name}')
-            opt.run(fmax=fmax, steps=steps)
+            converged = opt.run(fmax=fmax, steps=steps)
+            if converged is not None and not converged:
+                raise OptimizerConvergenceError('Optimization did not converge')
         except (Converged, NotImplementedError, OptimizerConvergenceError) as exc:
             print(f'engine {opt_engine_name} did not converge: {exc}')
         else:
@@ -246,13 +249,15 @@ def save_output_file(path,
         content_dict (dict, optional): A dictionary to store.
 
     """
+    global OUTPUT_WRITTEN
     yml_out_path = os.path.join(path, 'output.yml')
-    content = read_yaml_file(yml_out_path) if os.path.isfile(yml_out_path) else dict()
+    content = read_yaml_file(yml_out_path) if OUTPUT_WRITTEN and os.path.isfile(yml_out_path) else dict()
     if content_dict is not None:
         content.update(content_dict)
     if key is not None:
         content[key] = val
     save_yaml_file(path=yml_out_path, content=content)
+    OUTPUT_WRITTEN = True
 
 
 def convert_list_index_0_to_1(_list: list, direction: int = 1):
@@ -369,6 +374,9 @@ def main():
         constraints = input_dict["constraints"] if "constraints" in input_dict.keys() else None
         opt_xyz = run_opt(xyz=xyz, constraints=constraints, fmax=input_dict["fmax"], model=model,
                           steps=input_dict["steps"] if "steps" in input_dict.keys() else None, engine=input_dict["engine"])
+        if opt_xyz is None:
+            save_output_file(path=str(args.yml_path), content_dict={'error': 'Optimization did not converge'})
+            return
         save_output_file(path = str(args.yml_path), key="opt_xyz", val=opt_xyz)
         sp = run_sp(xyz=opt_xyz, device=device, model=model)
         save_output_file(path = str(args.yml_path), key="sp", val=sp)

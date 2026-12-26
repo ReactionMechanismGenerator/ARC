@@ -1796,6 +1796,66 @@ H      -1.69381305    0.40788834    0.90078104"""
         # 24 modes total (3*8 - 6 = 18 + 6 zero = 24, but only 18 non-zero in TS)
         self.assertEqual(len(freqs), 18)
 
+    def parse_xtb_text(self, text):
+        """
+        Parse the frequencies of an xTB log that is written to a temporary folder.
+
+        Args:
+            text (str): The log.
+
+        Returns:
+            list[float]: The frequencies.
+        """
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+        path = os.path.join(folder, 'output.out')
+        with open(path, 'w') as f:
+            f.write(text)
+        return parser.parse_frequencies(log_file_path=path).tolist()
+
+    def test_xtb_parse_frequencies_of_an_interrupted_table(self):
+        """The last table of the benzene log has two lines about the symmetry inside. Each frequency is read."""
+        path = os.path.join(ARC_TESTING_PATH, 'freq', 'benzene_xtb.out')
+        expected = [368.29, 368.4, 579.05, 579.12, 657.46, 692.67, 881.99, 882.15, 930.36, 930.53, 936.95, 956.95,
+                    1067.03, 1090.43, 1090.56, 1176.07, 1198.24, 1198.41, 1304.17, 1319.76, 1460.37, 1460.73, 1599.91,
+                    1600.25, 3068.28, 3071.73, 3072.18, 3083.89, 3084.29, 3092.46]
+        self.assertEqual(len(expected), 30)
+        with self.subTest(rows_before=3):
+            self.assertEqual(parser.parse_frequencies(log_file_path=path).tolist(), expected)
+
+        with open(path, 'r') as f:
+            lines = f.readlines()
+        first = next(i for i, line in enumerate(lines) if line.startswith('Molecule has the following symmetry'))
+        symmetry = lines[first:first + 2]
+        del lines[first:first + 2]
+        table = first - 3
+        self.assertTrue(all(line.startswith('eigval :') for line in lines[table:table + 6]))
+        for rows_before in (2, 4, 5):
+            with self.subTest(rows_before=rows_before):
+                place = table + rows_before
+                text = ''.join(lines[:place] + symmetry + lines[place:])
+                self.assertEqual(self.parse_xtb_text(text), expected)
+
+    def test_xtb_parse_frequencies_of_whole_tables(self):
+        """A log whose last table is not interrupted gives the values of that table."""
+        for path, count, first, last in ((('normal_mode', 'HO2', 'output.out'), 3, 1224.98, 3158.76),
+                                         (('normal_mode', 'TS_0', 'output.out'), 24, -1826.09, 3159.6),
+                                         (('statmech', 'iC3H7_xtb', 'freq_a1597', 'output.out'), 24, 63.91, 3105.52),
+                                         (('freq', 'TS_NH2+N2H3_xtb.out'), 18, -781.89, 3467.59),
+                                         (('freq', 'CO2_xtb.out'), 4, 600.7, 2592.18)):
+            with self.subTest(path=path):
+                freqs = parser.parse_frequencies(log_file_path=os.path.join(ARC_TESTING_PATH, *path)).tolist()
+                self.assertEqual((len(freqs), freqs[0], freqs[-1]), (count, first, last))
+
+    def test_xtb_parse_frequencies_of_two_different_tables(self):
+        """Two tables are not joined. The last one counts, unless the log ends before its first value."""
+        with open(os.path.join(ARC_TESTING_PATH, 'normal_mode', 'HO2', 'output.out'), 'r') as f:
+            text = f.read().replace('1224.98  1355.27  3158.76', '1000.00  1100.00  3000.00', 1)
+        self.assertEqual(self.parse_xtb_text(text), [1224.98, 1355.27, 3158.76])
+        cut = text[:text.rindex('eigval :       -0.00')]
+        self.assertTrue(cut.rstrip().endswith('vibrational frequencies (cm⁻¹)'))
+        self.assertEqual(self.parse_xtb_text(cut), [1000.0, 1100.0, 3000.0])
+
     def test_xtb_parse_zpe_correction_regex(self):
         """parse_zpe_correction uses regex to find ZPE in scientific notation safely."""
         from arc.constants import E_h_kJmol

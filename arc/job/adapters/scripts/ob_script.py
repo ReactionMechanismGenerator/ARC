@@ -6,6 +6,8 @@ import argparse
 import os
 import yaml
 
+OUTPUT_WRITTEN = False
+
 
 def xyz_to_OBMol(xyz: str) ->  openbabel.OBMol:
     """
@@ -24,7 +26,8 @@ def xyz_to_OBMol(xyz: str) ->  openbabel.OBMol:
 
 def run_sp(mol : openbabel.OBMol, ff_method : str) -> int:
     ff = openbabel.OBForceField.FindForceField(ff_method)
-    ff.Setup(mol)
+    if not ff.Setup(mol):
+        raise ValueError('Force field has no parameters for this species')
     return ff.Energy() * 4.184 # kcal/mol to kj/mol
 
 
@@ -70,9 +73,11 @@ def constraint_opt(mol: openbabel.OBMol,
         for dihedral in dihedrals:
             constraints.AddTorsionConstraint(*dihedral[0], dihedral[1])
         ff.SetConstraints(constraints)
-        ff.Setup(mol, constraints)
+        if not ff.Setup(mol, constraints):
+            raise ValueError('Force field has no parameters for this species')
     else:
-        ff.Setup(mol)
+        if not ff.Setup(mol):
+            raise ValueError('Force field has no parameters for this species')
     # Optimize the molecule
     ff.SteepestDescent(steps, econv)
     ff.GetCoordinates(mol)
@@ -147,13 +152,15 @@ def save_output_file(path,
         val (Union[float, dict, np.ndarray], optional): The value to be stored.
         content_dict (dict, optional): A dictionary to store.
     """
+    global OUTPUT_WRITTEN
     yml_out_path = os.path.join(path, 'output.yml')
-    content = read_yaml_file(yml_out_path) if os.path.isfile(yml_out_path) else dict()
+    content = read_yaml_file(yml_out_path) if OUTPUT_WRITTEN and os.path.isfile(yml_out_path) else dict()
     if content_dict is not None:
         content.update(content_dict)
     if key is not None:
         content[key] = val
     save_yaml_file(path=yml_out_path, content=content)
+    OUTPUT_WRITTEN = True
 
 
 def main():

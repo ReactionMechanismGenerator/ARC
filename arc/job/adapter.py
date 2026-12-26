@@ -23,10 +23,12 @@ from enum import Enum
 from typing import TYPE_CHECKING, ContextManager
 
 import numpy as np
+from yaml import YAMLError
 
 from arc.checks.common import get_conformer_job_name
-from arc.common import ARC_PATH, get_logger, read_yaml_file, save_yaml_file, torsions_to_scans, convert_to_hours
-from arc.exceptions import JobError, QueueQueryError
+from arc.common import (ARC_PATH, convert_to_hours, get_linearity, get_logger, read_yaml_file, save_yaml_file,
+                        torsions_to_scans)
+from arc.exceptions import ConverterError, InputError, JobError, QueueQueryError
 from arc.imports import local_arc_path, settings, submit_scripts
 from arc.job.local import (change_mode,
                            check_job_status,
@@ -55,6 +57,8 @@ default_job_settings, servers, submit_filenames, t_max_format, input_filenames, 
     settings['input_filenames'], settings['output_filenames']
 
 constraint_type_dict = {2: 'B', 3: 'A', 4: 'D'}
+
+CHECKED_INCORE_ADAPTERS = ('xtb', 'torchani', 'openbabel')
 
 # ARC keeps job-memory math in base-2 units internally. In other words, ARC's
 # "GB" behaves as GiB and is converted using 1 GiB = 1024 MiB. This is
@@ -315,9 +319,28 @@ class JobAdapter(ABC):
         if execution_type == JobExecutionTypeEnum.incore:
             self.initial_time = datetime.datetime.now()
             self.job_status[0] = 'running'
-            self.execute_incore()
+            if self.job_adapter in CHECKED_INCORE_ADAPTERS:
+                self.job_status[1].update(status='done', keywords=[], error='', line='')
+                try:
+                    outputs = [self.local_path_to_output_file]
+                    if self.job_adapter == 'xtb' and self.job_type == 'scan':
+                        outputs.append(os.path.join(self.local_path, 'xtbscan.log'))
+                    if self.job_adapter == 'xtb' and self.job_type in ('freq', 'optfreq'):
+                        outputs.append(os.path.join(self.local_path, 'vibspectrum'))
+                        outputs.append(os.path.join(self.local_path, 'g98.out'))
+                    for path in outputs:
+                        if os.path.isfile(path):
+                            os.replace(path, path + '.old')
+                    self.execute_incore()
+                    self._check_incore_output()
+                except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError,
+                        InputError, ConverterError, YAMLError) as e:
+                    logger.error(f'Incore job {self.job_name} failed: {e}')
+                    self.job_status[1].update(status='errored', keywords=['Incore'], error=str(e), line=str(e))
+            else:
+                self.execute_incore()
+                self.job_status[1]['status'] = 'done'
             self.job_status[0] = 'done'
-            self.job_status[1]['status'] = 'done'
             self.final_time = datetime.datetime.now()
             self.determine_run_time()
         elif execution_type == JobExecutionTypeEnum.queue:
@@ -326,6 +349,72 @@ class JobAdapter(ABC):
             raise ValueError('Pipe execution is handled at the Scheduler level. '
                              'JobAdapters inside a pipe must be executed by the worker '
                              "with execution_type='incore'.")
+
+    def _check_incore_output(self):
+        """
+        Check the result of a job of one of the ``CHECKED_INCORE_ADAPTERS``.
+
+        Every job: the exit code is 0, and the output is whole and has no error. A constrained ``opt`` or ``conf_opt``
+        job of xTB may stop before it converges, since ARC gives it only five cycles.
+        ``opt``, ``conf_opt``, ``optfreq``, and ``directed_scan`` (not of xTB): the optimized geometry has the symbols
+        of the job, and its coordinates are finite.
+        ``freq`` and ``optfreq``: the number of frequencies fits the shape that the log of xTB states or, without such
+        a statement, the one that ``get_linearity()`` gives. TorchANI gives 3N values, with the modes and the geometry
+        that belong to them. Each frequency that ARC keeps is finite.
+        ``scan``: there is one finite energy for each step.
+        Every job but ``freq``, ``scan``, ``force``, and ``fukui``: there is a finite energy.
+
+        Raises:
+            ValueError: If the result is refused.
+        """
+        from arc.parser import parser
+        from arc.parser.adapters.xtb import parse_scan_log_energies
+
+        path = self.local_path_to_output_file
+        if self._incore_returncode != 0:
+            raise ValueError(f'Program exited with code {self._incore_returncode}')
+        with open(path) as f:
+            text = f.read()
+        data = read_yaml_file(path) if path.endswith('.yml') else {}
+        if data.get('error') or not text.endswith('\n'):
+            raise ValueError(data.get('error') or 'Incomplete output')
+        may_stop_early = self.constraints and self.job_type in ('opt', 'conf_opt')
+        if not path.endswith('.yml') and ('finished run on' not in text
+                                          or 'FAILED TO CONVERGE' in text and not may_stop_early):
+            raise ValueError('xTB did not finish normally or FAILED TO CONVERGE')
+        n = len(self.xyz['symbols'])
+        if (self.job_type in ('opt', 'conf_opt', 'optfreq')
+                or self.job_type == 'directed_scan' and self.job_adapter != 'xtb'):
+            xyz = dict(self.xyz, coords=data['coords']) if 'coords' in data else parser.parse_geometry(path)
+            if (xyz is None or tuple(xyz['symbols']) != tuple(self.xyz['symbols'])
+                    or np.shape(xyz['coords']) != (n, 3) or not np.isfinite(xyz['coords']).all()):
+                raise ValueError('Incomplete or non-finite optimized geometry')
+        if self.job_type in ('freq', 'optfreq'):
+            freqs = parser.parse_frequencies(path)
+            linear = get_linearity(xyz if self.job_type == 'optfreq' else self.xyz,
+                                   len(freqs) if freqs is not None else None)
+            stated = re.findall(r'linear\?\s+(true|false)', text) if self.job_adapter == 'xtb' and n > 2 else []
+            if stated:
+                linear = stated[-1] == 'true'
+            count = 3 * n if self.job_adapter == 'torchani' else max(0, 3 * n - (5 if linear else 6))
+            if freqs is None or len(freqs) != count:
+                raise ValueError('Incomplete frequencies')
+            if self.job_adapter == 'torchani' and (
+                    'modes' not in data or 'schema_version' not in data
+                    or tuple((data.get('xyz') or dict()).get('symbols') or ()) != tuple(self.xyz['symbols'])):
+                raise ValueError('Incomplete frequency output')
+            dropped = self.count_zero_modes(data.get('opt_xyz')) if self.job_adapter == 'torchani' else 0
+            finite = np.isfinite(freqs[dropped:])
+            if not finite.all():
+                raise ValueError(f'{(~finite).sum()} of {len(finite)} kept frequencies are not finite (nan or inf)')
+        elif self.job_type == 'scan':
+            energies = parse_scan_log_energies(os.path.join(self.local_path, 'xtbscan.log'))
+            if len(energies) != int(360 / self.scan_res) or not np.isfinite(energies).all():
+                raise ValueError('Incomplete or non-finite scan energies')
+        if self.job_type not in ('freq', 'scan', 'force', 'fukui'):
+            energy = data.get('sp') if path.endswith('.yml') else parser.parse_e_elect(path)
+            if energy is None or isinstance(energy, bool) or not math.isfinite(energy):
+                raise ValueError('Missing or non-finite energy')
 
     def legacy_queue_execution(self, ssh: SSHClient | None = None) -> None:
         """
@@ -965,6 +1054,9 @@ class JobAdapter(ABC):
         Returns:
             bool: ``False`` if the queue could not be read and the status is unknown, ``True`` otherwise.
         """
+        if (self.execution_type == 'incore' and self.job_adapter in CHECKED_INCORE_ADAPTERS
+                and self.job_status[0] == 'done'):
+            return True
         cluster_soft = servers[self.server]['cluster_soft'].lower()
         if self.job_status[0] == 'errored':
             return True

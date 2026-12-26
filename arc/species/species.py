@@ -15,11 +15,11 @@ from arc.common import (almost_equal_coords,
                         convert_list_index_0_to_1,
                         count_electrons,
                         dfs,
+                        get_linearity,
                         get_logger,
                         get_single_bond_length,
                         is_angle_linear,
                         is_multiplicity_parity_valid,
-                        is_xyz_linear,
                         read_yaml_file,
                         timedelta_from_str,
                         sort_atoms_in_descending_label_order,
@@ -755,13 +755,14 @@ class ARCSpecies(object):
     @property
     def is_linear(self) -> float:
         """
-        Determine whether the species is linear
+        Determine whether the species is linear, from its geometry and the number of its frequencies.
+        The answer is kept until ``is_linear`` is set to ``None``.
 
         Returns:
             bool: ``True`` if the species is linear, ``False`` otherwise.
         """
         if self._is_linear is None:
-            self._is_linear = is_xyz_linear(self.get_xyz())
+            self._is_linear = get_linearity(self.get_xyz(), len(self.freqs) if self.freqs is not None else None)
         return self._is_linear
 
     @is_linear.setter
@@ -2315,7 +2316,7 @@ class ARCSpecies(object):
             shape_index = 0
             comment += '; The molecule is monoatomic'
         else:
-            if is_xyz_linear(self.get_xyz()):
+            if self.is_linear:
                 shape_index = 1
                 comment += '; The molecule is linear'
             else:
