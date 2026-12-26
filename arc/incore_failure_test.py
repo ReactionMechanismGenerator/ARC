@@ -2204,7 +2204,7 @@ class TestConformerSPSelection(queue_probe._FakeQueueTestCase):
 
     def test_6_one_failed_in_its_optimization_and_the_other_in_its_single_point(self):
         """The conformer whose optimization ended well is used, though it has no SP energy."""
-        self.new_run(plan={'conf_opt_0': [('crash', 1)] * 20, 'conf_opt_1': [('good', 1)],
+        self.new_run(plan={'conf_opt_0': [('crash', 1)] * 20, 'conf_opt_1': [('turned', 1)],
                            'conf_sp_1': [('crash', 1)] * 20})
         self.run_conformers()
         row = self.observe('one_opt_and_one_sp')
