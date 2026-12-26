@@ -185,7 +185,9 @@ def process_arc_project(thermo_adapter: str,
         elif os.path.isdir(os.path.join(libraries_path, 'kinetics')):
             # A previous session's library may hold rates this session discarded.
             stale_lib_path = os.path.join(libraries_path, 'kinetics')
-            logger.warning('No rate coefficient survived; removing the kinetics library of a previous session.')
+            cause = 'Every rate coefficient was left out for the failed IRC check of its TS' if rxns_for_kinetics_lib \
+                else 'No rate coefficient survived'
+            logger.warning(f'{cause}; removing the kinetics library of a previous session.')
             try:
                 shutil.rmtree(stale_lib_path)
             except OSError as e:

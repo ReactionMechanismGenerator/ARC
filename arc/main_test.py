@@ -21,8 +21,8 @@ from arc.job.adapters.gaussian import GaussianAdapter
 from arc.job.ssh import SSHClient
 from arc.level import Level
 from arc.main import ARC, process_adaptive_levels, ts_adapter_failure_lines
-from arc.reaction import ARCReaction
 from arc.settings.settings import default_levels_of_theory as repo_default_levels_of_theory
+from arc.reaction import ARCReaction
 from arc.species.species import ARCSpecies, ThermoData
 
 servers = settings['servers']
@@ -746,10 +746,10 @@ class TestARC(unittest.TestCase):
                                               (False, True, False, False)]:
             with self.subTest(irc=irc, keep_failed_irc_rates=keep, converged=converged):
                 ts_species = SimpleNamespace(label='TS0', ts_checks={'IRC': irc})
-                arc0.reactions = [SimpleNamespace(label='A <=> B', ts_species=ts_species)]
+                arc0.reactions = [SimpleNamespace(label='A <=> B', ts_species=ts_species, kinetics={'n': 1.0})]
                 arc0.output = {'TS0': {'convergence': converged}}
                 arc0.keep_failed_irc_rates = keep
-                arc0.save_project_info_file()
+                arc0.save_project_info_yaml()
                 self.assertIs(read_yaml_file(info_path)['reactions'][0]['success'], success)
 
     def make_finished_project(self, sub_dir: str) -> ARC:
@@ -802,7 +802,7 @@ class TestARC(unittest.TestCase):
         Returns:
             dict: Keys are species and reaction labels, values are the reported ``success``.
         """
-        arc0.save_project_info_file()
+        arc0.save_project_info_yaml()
         content = read_yaml_file(os.path.join(arc0.project_directory, 'arc_test_info.yml'))
         return {entry['label']: entry['success'] for entry in content['species'] + content['reactions']}
 
@@ -846,6 +846,10 @@ class TestARC(unittest.TestCase):
                 rxn.kinetics, arc0.compute_rates = kinetics, compute_rates
                 arc0.output['TS0']['convergence'] = converged
                 self.assertIs(self.write_and_read_success(arc0)[rxn.label], success)
+        with self.subTest('a failed IRC verdict, no rate, compute_rates off'):
+            arc0.compute_rates, arc0.output['TS0']['convergence'] = False, True
+            rxn.ts_species.ts_checks['IRC'] = False
+            self.assertIs(self.write_and_read_success(arc0)[rxn.label], False)
 
     def test_success_of_a_species_needs_its_thermo(self):
         """Test that a species without the thermo that the run was asked for is not reported as a success"""

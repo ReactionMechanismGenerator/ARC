@@ -682,6 +682,7 @@ class ARC(object):
                             skip_nmd=self.skip_nmd,
                             keep_failed_irc_rates=self.keep_failed_irc_rates,
                             )
+        self.save_project_info_yaml()
 
         # Determine whether the user supplied the scale factor explicitly, or ARC looked it up.
         _freq_level_for_lookup = self.composite_method if self.composite_method is not None else self.freq_level
@@ -719,7 +720,8 @@ class ARC(object):
 
     def save_project_info_file(self):
         """
-        Save a project info file.
+        Save the project info text file, and remove the info YAML file of an earlier run.
+        This comes before the rates and the thermo are computed, since the RMG libraries take this text.
         """
         self.execution_time = time_lapse(t0=self.t0)
         path = os.path.join(self.project_directory, f'{self.project}.info')
@@ -756,6 +758,8 @@ class ARC(object):
         for species in self.species:
             descriptor = 'TS' if species.is_ts else 'Species'
             failed = '' if self.output[species.label]['convergence'] else ' (Failed!)'
+            if not failed and get_ts_validation_comment(species) is not None:
+                failed = ' (Failed its IRC check!)'
             txt += f'{descriptor} {species.label}{failed} (run time: {species.run_time})\n'
         if self.reactions:
             for rxn in self.reactions:
@@ -767,17 +771,31 @@ class ARC(object):
             f.write(str(txt))
         self.lib_long_desc = txt
 
-        # Save a YAML file to be used by T3.
+        yaml_path = os.path.join(self.project_directory, f'{self.project}_info.yml')
+        if os.path.exists(yaml_path):
+            os.remove(yaml_path)
+
+    def save_project_info_yaml(self):
+        """
+        Save the project info YAML file, which T3 reads.
+
+        ``success`` means that what the run was asked for is there. A species must have converged, and must have its
+        thermo if it was requested. A reaction must have a converged TS, must have its rate if rates were requested,
+        and the rate must not be one that the kinetics library leaves out because its TS failed the IRC check.
+        The file is written last, after the rates and the thermo were computed, since only then this is known.
+        A run that breaks while it computes them leaves no such file.
+        """
         content = dict()
         content['species'], content['reactions'] = list(), list()
         path = os.path.join(self.project_directory, f'{self.project}_info.yml')
-        if os.path.exists(path):
-            os.remove(path)
         for species in self.species:
             if not species.is_ts:
                 spc_dict = dict()
                 spc_dict['label'] = species.label
                 spc_dict['success'] = self.output[species.label]['convergence']
+                if spc_dict['success'] and self.compute_thermo and species.compute_thermo and not species.e0_only \
+                        and (species.thermo is None or species.thermo.H298 is None):
+                    spc_dict['success'] = False
                 spc_dict['smiles'] = species.mol.copy(deep=True).to_smiles() if species.mol is not None else None
                 spc_dict['adj'] = species.mol.copy(deep=True).to_adjacency_list() if species.mol is not None else None
                 content['species'].append(spc_dict)
@@ -785,8 +803,10 @@ class ARC(object):
             rxn_dict = dict()
             rxn_dict['label'] = reaction.label
             rxn_dict['success'] = self.output[reaction.ts_species.label]['convergence']
-            if rxn_dict['success'] and self.keep_failed_irc_rates is not True \
-                    and get_ts_validation_comment(reaction.ts_species) is not None:
+            rate_is_missing = self.compute_rates and reaction.kinetics is None
+            rate_is_left_out = self.keep_failed_irc_rates is not True \
+                and get_ts_validation_comment(reaction.ts_species) is not None
+            if rxn_dict['success'] and (rate_is_missing or rate_is_left_out):
                 rxn_dict['success'] = False
             content['reactions'].append(rxn_dict)
         save_yaml_file(path=path, content=content)
