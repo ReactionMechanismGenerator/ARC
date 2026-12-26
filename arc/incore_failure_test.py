@@ -1927,6 +1927,15 @@ class TestSellaScript(_ProbeTestCase):
             def __init__(self, positions, numbers):
                 self.positions = np.array(positions)
 
+            def set_initial_charges(self, charges):
+                pass
+
+            def set_initial_magnetic_moments(self, magmoms):
+                pass
+
+            def get_potential_energy(self):
+                return -1.23
+
         for converged, failed in ((False, True), (np.bool_(False), True), (True, False), (np.bool_(True), False),
                                   (None, False)):
             with self.subTest(converged=repr(converged)):
@@ -1938,15 +1947,14 @@ class TestSellaScript(_ProbeTestCase):
                         return converged
 
                 modules = {
-                    'pandas': SimpleNamespace(read_csv=lambda path: SimpleNamespace(
-                        iloc=[SimpleNamespace(values=['Sella 0 0 -1.23'])])),
-                    'ase': SimpleNamespace(Atoms=Atoms),
+                    'ase': SimpleNamespace(Atoms=Atoms, units=SimpleNamespace(mol=1.0, kJ=1.0)),
                     'sella': SimpleNamespace(Sella=Optimizer),
-                    'xtb.ase.calculator': SimpleNamespace(XTB=lambda **kwargs: None),
+                    'xtb.ase.calculator': SimpleNamespace(XTB=lambda **kwargs: SimpleNamespace(results=dict())),
                 }
                 script = Template(input_template).render(coords=list(WATER['coords']), numbers=[8, 1, 1],
                                                         method='GFN2-xTB', logfile='fixture.log',
-                                                        trajectory='fixture.traj', fmax=.001, steps=1)
+                                                        trajectory='fixture.traj', fmax=.001, steps=1,
+                                                        charge=0, uhf=0)
                 previous = os.getcwd()
                 try:
                     os.chdir(self.root)

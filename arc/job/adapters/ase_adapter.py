@@ -249,6 +249,7 @@ class ASEAdapter(JobAdapter):
             'xyz': self.xyz,
             'charge': self.charge,
             'multiplicity': self.multiplicity,
+            'number_of_radicals': self.species[0].number_of_radicals if self.species else None,
             'is_ts': self.species[0].is_ts if self.species else False,
             'constraints': self.determine_constraints(),
             'irc_direction': self.irc_direction,

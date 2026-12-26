@@ -24,6 +24,7 @@ import arc.species.converter as converter
 import arc.species.vectors as vectors
 from arc.common import ARC_PATH, ARC_TESTING_PATH, almost_equal_coords_lists, read_yaml_file
 from arc.exceptions import ConformerError, ReactionError
+from arc.job.adapters.scripts.ob_script import KJ_MOL_PER_UNIT
 from arc.molecule.atomtype import ATOMTYPES
 from arc.molecule.group import GroupAtom, GroupBond, Group
 from arc.molecule.molecule import Molecule
@@ -911,7 +912,72 @@ H       0.68104300    0.74807180    0.61546062""")]
                                                           method='diverse',
                                                           )
         self.assertEqual(len(xyzs), 1)
-        self.assertAlmostEqual(energies[0], 2.931930, 3)
+        self.assertAlmostEqual(energies[0], 2.931930 / 4.184, 3)
+
+    def run_openbabel_force_field_recording_native(self, force_field: str, unit: str | None = None) -> tuple:
+        """
+        Run ``openbabel_force_field`` on SO2 while recording each native ``Energy()`` the force field returns.
+
+        Args:
+            force_field (str): The OpenBabel force field.
+            unit (str, optional): A unit string for ``GetUnit()`` to report instead of the real one.
+
+        Returns:
+            tuple: The returned energies, the native energies, and the force field's real unit.
+        """
+        find = conformers.ob.OBForceField.FindForceField
+        natives = list()
+
+        class Recorder:
+            def __init__(self, ff):
+                self._ff = ff
+
+            def __getattr__(self, name):
+                return getattr(self._ff, name)
+
+            def Energy(self):
+                natives.append(self._ff.Energy())
+                return natives[-1]
+
+            def GetUnit(self):
+                return unit or self._ff.GetUnit()
+
+        spc = ARCSpecies(label='SO2', smiles='O=S=O')
+        with unittest.mock.patch.object(conformers.ob.OBForceField, 'FindForceField',
+                                        side_effect=lambda name: Recorder(find(name))):
+            _, energies = conformers.openbabel_force_field(label='SO2', mol=spc.mol, num_confs=1,
+                                                           force_field=force_field)
+        return energies, natives, find(force_field).GetUnit()
+
+    def test_openbabel_force_field_converts_kj_mol_to_kcal_mol(self):
+        """A force field that reports kJ/mol (GAFF) gives conformer energies of native / 4.184 kcal/mol."""
+        energies, natives, unit = self.run_openbabel_force_field_recording_native('GAFF')
+        self.assertEqual(unit, 'kJ/mol')
+        self.assertTrue(len(energies))
+        self.assertNotAlmostEqual(natives[-1], 0.0, places=2)
+        for energy, native in zip(energies, natives[-len(energies):]):
+            self.assertAlmostEqual(energy, native / 4.184, places=9)
+
+    def test_openbabel_force_field_keeps_kcal_mol(self):
+        """A force field that reports kcal/mol (MMFF94) gives its native conformer energies unchanged."""
+        energies, natives, unit = self.run_openbabel_force_field_recording_native('MMFF94')
+        self.assertEqual(unit, 'kcal/mol')
+        self.assertTrue(len(energies))
+        for energy, native in zip(energies, natives[-len(energies):]):
+            self.assertAlmostEqual(energy, native, places=9)
+
+    def test_openbabel_force_field_unknown_unit_raises(self):
+        """A force field that reports neither kcal/mol nor kJ/mol raises, naming the force field and the unit."""
+        with self.assertRaises(ValueError) as cm:
+            self.run_openbabel_force_field_recording_native('GAFF', unit='eV')
+        self.assertIn('GAFF', str(cm.exception))
+        self.assertIn("'eV'", str(cm.exception))
+
+    def test_openbabel_unit_table_matches_ob_script(self):
+        """The conformer kcal/mol table and ob_script's kJ/mol table hold the same units and the same factor."""
+        self.assertEqual(set(conformers.KCAL_MOL_PER_OB_UNIT), set(KJ_MOL_PER_UNIT))
+        for unit, kcal_factor in conformers.KCAL_MOL_PER_OB_UNIT.items():
+            self.assertAlmostEqual(kcal_factor * 4.184, KJ_MOL_PER_UNIT[unit], places=12)
 
     def test_openbabel_force_field_on_rdkit_conformers(self):
         """Test Open Babel force field on RDKit conformers"""

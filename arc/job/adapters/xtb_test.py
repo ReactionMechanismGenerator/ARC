@@ -5,17 +5,56 @@
 This module contains unit tests of the arc.job.adapters.xtb module
 """
 
+import json
 import os
 import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from arc.common import almost_equal_coords
+from arc.common import ARC_TESTING_PATH, almost_equal_coords, read_yaml_file
+from arc.exceptions import InputError
 from arc.job.adapters.xtb_adapter import xTBAdapter
 from arc.level import Level
+from arc.output import write_output_yml
 from arc.parser.parser import parse_e_elect, parse_frequencies, parse_geometry
 from arc.settings.settings import input_filenames, output_filenames
 from arc.species import ARCSpecies
+
+C3H7_TS_XYZ = """C       -1.317288   -0.260819   -0.032638
+C       -0.041481    0.531329    0.023478
+C        1.279070   -0.197051   -0.023973
+H       -2.209628    0.216416   -0.384249
+H       -1.256224   -1.330754   -0.054542
+H       -0.820484    0.291169    1.063154
+H       -0.088157    1.550626   -0.307983
+H        2.089909    0.431147    0.325728
+H        1.509031   -0.512144   -1.040023
+H        1.253745   -1.087218    0.596715"""
+
+
+def sella_env_python_or_skip(test: unittest.TestCase) -> str:
+    """
+    Return the python of the ``sella_env`` that sits next to this environment, with xtb importable.
+
+    CI installs ``sella_env`` with xtb, so there a missing environment fails the test; elsewhere it skips it.
+
+    Args:
+        test (unittest.TestCase): The calling test, failed or skipped when the environment or xtb is missing.
+
+    Returns:
+        str: The path of the ``sella_env`` python.
+    """
+    missing = test.fail if os.environ.get('CI', '').strip().lower() not in ('', '0', 'false', 'no') else test.skipTest
+    sella_python = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(sys.executable))),
+                                'sella_env', 'bin', 'python')
+    if not os.path.isfile(sella_python):
+        missing(f'sella_env is not installed at {sella_python}')
+    if subprocess.run([sella_python, '-c', 'import xtb.ase.calculator'], capture_output=True).returncode:
+        missing('xtb cannot be imported in sella_env')
+    return sella_python
 
 
 class TestxTBAdapter(unittest.TestCase):
@@ -267,6 +306,139 @@ $end"""
         self.assertIsNone(self.job_10.species[0].final_xyz)
         self.job_10.execute_incore()
         self.assertTrue(almost_equal_coords(self.job_10.species[0].final_xyz, self.ts_xyz))
+        self.assertAlmostEqual(self.job_10.species[0].e_elect, -25828.77, places=1)
+
+    def test_opt_ts_reports_opt_final_energy_in_hartree(self):
+        """output.yml reports a GFN2 TS's opt energy in Hartree when its geometry file is the Sella runner's output.
+        The xtb is real: the stub returns energy 0, the same in every unit, so a unit error would not fail the test."""
+        sella_python = sella_env_python_or_skip(self)
+        project_directory = os.path.join(self.scratch_dir, 'opt_final_energy')
+        job = xTBAdapter(execution_type='incore',
+                         job_type='opt',
+                         project='opt_final_energy',
+                         level=Level(method='gfn2'),
+                         project_directory=project_directory,
+                         species=[ARCSpecies(label='TS', is_ts=True, xyz=C3H7_TS_XYZ)],
+                         )
+        fake_sella = os.path.join(ARC_TESTING_PATH, 'xtb_stub', 'fake_sella')
+        command = f'PYTHONPATH={fake_sella} OMP_NUM_THREADS=1 {sella_python} sella_runner.py'
+        with patch('arc.job.adapters.xtb_adapter.incore_commands', {'sella': [command]}):
+            job.opt_ts()
+        output_dict = {'TS': {'convergence': True,
+                              'paths': {'geo': job.local_path_to_output_file},
+                              'job_types': {'opt': True}}}
+        write_output_yml(project='opt_final_energy', project_directory=project_directory,
+                         species_dict={'TS': job.species[0]}, reactions=[], output_dict=output_dict,
+                         opt_level=Level(method='gfn2'), compute_thermo=False)
+        report = read_yaml_file(os.path.join(project_directory, 'output', 'output.yml'))
+        self.assertAlmostEqual(report['transition_states'][0]['opt_final_energy_hartree'], -9.835984, places=4)
+
+    def run_opt_ts_with_stub(self, label: str, xyz: str, charge: int, multiplicity: int,
+                             env: str = '') -> dict:
+        """
+        Run ``opt_ts`` with the rendered Sella runner, using the xtb and Sella stand-ins.
+
+        Args:
+            label (str): The job folder label.
+            xyz (str): The TS geometry.
+            charge (int): The TS charge.
+            multiplicity (int): The TS multiplicity.
+            env (str, optional): Extra ``NAME=value`` assignments for the runner's environment.
+
+        The job is kept as ``self.stub_job``, for tests where ``opt_ts`` raises.
+
+        Returns:
+            dict: The totals the stand-in calculator received, and the runner's ``output.yml`` under ``'output'``.
+        """
+        job = self.stub_job = xTBAdapter(execution_type='incore',
+                         job_type='opt',
+                         project=label,
+                         level=Level(method='gfn2'),
+                         project_directory=os.path.join(self.scratch_dir, label),
+                         species=[ARCSpecies(label='TS', is_ts=True, xyz=xyz,
+                                             charge=charge, multiplicity=multiplicity)],
+                         )
+        stub_dir = os.path.join(ARC_TESTING_PATH, 'xtb_stub')
+        python_path = os.pathsep.join([os.path.join(stub_dir, 'fake_xtb'), os.path.join(stub_dir, 'fake_sella')])
+        command = f'{env} PYTHONPATH={python_path} {sys.executable} sella_runner.py'
+        with patch('arc.job.adapters.xtb_adapter.incore_commands', {'sella': [command]}):
+            job.opt_ts()
+        with open(os.path.join(job.local_path, 'xtb_stub_record.json')) as f:
+            record = json.load(f)
+        record['output'] = read_yaml_file(job.local_path_to_output_file)
+        return record
+
+    def test_sella_runner_passes_charge_of_a_cation(self):
+        """The Sella runner gives xtb the total charge of a cationic TS."""
+        record = self.run_opt_ts_with_stub('cation', C3H7_TS_XYZ, charge=1, multiplicity=1)
+        self.assertEqual((record['charge'], record['uhf']), (1, 0))
+
+    def test_sella_runner_passes_spin_of_a_triplet(self):
+        """The Sella runner gives xtb two unpaired electrons for a neutral triplet TS."""
+        xyz = '\n'.join(C3H7_TS_XYZ.splitlines()[:-1])
+        record = self.run_opt_ts_with_stub('triplet', xyz, charge=0, multiplicity=3)
+        self.assertEqual((record['charge'], record['uhf']), (0, 2))
+
+    def test_sella_runner_passes_spin_of_a_doublet(self):
+        """The Sella runner gives xtb one unpaired electron for a doublet TS."""
+        record = self.run_opt_ts_with_stub('doublet', C3H7_TS_XYZ, charge=0, multiplicity=2)
+        self.assertEqual((record['charge'], record['uhf']), (0, 1))
+
+    def test_opt_ts_fails_on_a_charge_mismatch(self):
+        """opt_ts stores the total charge xtb computed, and fails, storing nothing, when it differs."""
+        record = self.run_opt_ts_with_stub('readback_ok', C3H7_TS_XYZ, charge=1, multiplicity=1)
+        self.assertEqual(record['output'].get('charge'), 1.0)
+        self.assertIsNotNone(self.stub_job.species[0].e_elect)
+        with self.assertRaises(InputError) as cm:
+            self.run_opt_ts_with_stub('readback_off', C3H7_TS_XYZ, charge=1, multiplicity=1,
+                                      env='XTB_STUB_CHARGE_SHIFT=1')
+        self.assertIn('total charge of 2.0', str(cm.exception))
+        self.assertIn('charge 1', str(cm.exception))
+        self.assertIsNone(self.stub_job.species[0].e_elect)
+        self.assertIsNone(self.stub_job.species[0].final_xyz)
+
+    def test_missing_sella_env_fails_in_ci_and_skips_elsewhere(self):
+        """A missing sella_env fails a real-xtb test when CI is set, and skips it otherwise."""
+        def outcome(ci):
+            env = {key: value for key, value in os.environ.items() if key != 'CI'}
+            if ci is not None:
+                env['CI'] = ci
+            with patch.dict(os.environ, env, clear=True), \
+                    patch('arc.job.adapters.xtb_test.sys.executable',
+                          os.path.join(self.scratch_dir, 'no_env', 'bin', 'python')):
+                try:
+                    sella_env_python_or_skip(self)
+                except (unittest.SkipTest, self.failureException) as e:
+                    return type(e)
+            return None
+
+        for ci in ('true', '1'):
+            self.assertIs(outcome(ci), self.failureException, ci)
+        for ci in ('', 'false', None):
+            self.assertIs(outcome(ci), unittest.SkipTest, ci)
+
+    def test_xtb_api_receives_the_atoms_totals(self):
+        """With real xtb in sella_env, the Sella runner hands libxtb the declared totals."""
+        sella_python = sella_env_python_or_skip(self)
+        stub_dir = os.path.join(ARC_TESTING_PATH, 'xtb_stub')
+        python_path = os.pathsep.join([os.path.join(stub_dir, 'fake_sella'), os.path.join(stub_dir, 'spy')])
+        command = f'PYTHONPATH={python_path} OMP_NUM_THREADS=1 {sella_python} sella_runner.py'
+        for label, xyz, charge, multiplicity, expected in (
+                ('anchor_o', 'O 0.0 0.0 0.0', 0, 3, (0, 2)),
+                ('anchor_h3o', 'O 0.0 0.0 0.1\nH 0.0 0.94 -0.27\nH 0.81 -0.47 -0.27\nH -0.81 -0.47 -0.27', 1, 1, (1, 0))):
+            job = xTBAdapter(execution_type='incore',
+                             job_type='opt',
+                             project=label,
+                             level=Level(method='gfn2'),
+                             project_directory=os.path.join(self.scratch_dir, label),
+                             species=[ARCSpecies(label='TS', is_ts=True, xyz=xyz,
+                                                 charge=charge, multiplicity=multiplicity)],
+                             )
+            with patch('arc.job.adapters.xtb_adapter.incore_commands', {'sella': [command]}):
+                job.opt_ts()
+            with open(os.path.join(job.local_path, 'xtb_spy_record.json')) as f:
+                record = json.load(f)
+            self.assertEqual((record['charge'], record['uhf']), expected)
 
     def test_freq(self):
         """Test running a vibrational frequency calculation using xTB."""
