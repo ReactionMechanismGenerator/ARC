@@ -24,7 +24,7 @@ from arc.job.adapters.common import (_initialize_adapter,
                                      )
 from arc.job.factory import register_job_adapter
 from arc.job.local import execute_command
-from arc.level import Level
+from arc.level import Level, METHODS_RUN_AS
 from arc.species.converter import xyz_to_str
 
 if TYPE_CHECKING:
@@ -250,6 +250,7 @@ class GaussianAdapter(JobAdapter):
         input_dict['cpus'] = self.cpu_cores
         input_dict['label'] = self.species_label
         input_dict['memory'] = self.input_file_memory
+        self.level.method = METHODS_RUN_AS.get(self.level.method, self.level.method)
         input_dict['method'] = self.level.method
         input_dict['multiplicity'] = self.multiplicity
         input_dict['scan_trsh'] = self.args['keyword']['scan_trsh'] if 'scan_trsh' in self.args['keyword'] else ''
@@ -274,10 +275,6 @@ class GaussianAdapter(JobAdapter):
             # xqc will do qc (quadratic convergence) if the job fails w/o it, so use it by default.
             # replace qc with xqc if it's not already there
             input_dict['trsh'] = input_dict['trsh'].replace('qc', 'xqc')
-
-        if self.level.method == 'cbs-qb3-paraskevas':
-            # convert cbs-qb3-paraskevas to cbs-qb3
-            self.level.method = 'cbs-qb3'
 
         # Job type specific options
         max_c = 100

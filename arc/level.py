@@ -20,6 +20,9 @@ default_levels_of_theory = settings['default_levels_of_theory']
 # running queue jobs (see ASEAdapter.determine_submit_config).
 CASE_SENSITIVE_BLOCK_ARGS = ('python', 'env_setup', 'queue', 'gpu_resource')
 
+METHODS_RUN_AS = {'cbs-qb3-paraskevas': 'cbs-qb3'}
+"""The method that a program is given for a name that only Arkane tells apart. A ``Level`` keeps its own name."""
+
 
 class Level(object):
     """
