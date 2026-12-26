@@ -1354,19 +1354,49 @@ class TestFlushPendingPipeSp(unittest.TestCase):
         mock_planner.assert_called_once_with(['spc_B'])
         mock_sp.assert_called_once_with('spc_A')
 
-    def test_flush_keeps_species_with_adaptive_sp_level_out_of_pipe(self):
-        """A species whose adaptive sp level differs from the configured sp level runs as its own sp job."""
-        self.sched.species_dict['H2'] = ARCSpecies(label='H2', smiles='[H][H]')
-        self.sched.output['H2'] = {'paths': {'geo': ''}}
-        self.sched.output['H2O'] = {'paths': {'geo': ''}}
-        self.sched.adaptive_levels = {(0, 0): {('opt', 'freq'): self.sched.opt_level},
-                                      (1, 'inf'): {('sp',): Level(repr='ccsd(t)/cc-pvtz')}}
-        self.sched._pending_pipe_sp = {'H2O', 'H2'}
-        with patch.object(self.sched.pipe_planner, 'try_pipe_species_sp', return_value={'H2'}) as mock_planner, \
-             patch.object(self.sched, 'run_sp_job') as mock_sp:
+    def test_flush_does_not_pipe_multireference_sp(self):
+        """An MRCI or RS2 sp is never batched, with or without an active space, since run_sp_job runs CCSD first."""
+        labels = [f'spc_{i:02d}' for i in range(10)]
+        for label in labels:
+            self.sched.species_dict[label] = ARCSpecies(label=label, smiles='O')
+            self.sched.output[label] = {'paths': {'geo': ''}}
+        self.sched.species_dict['spc_00'].active = {'e_o': (8, 6)}
+        for method, software in (('mp2_casscf_mrci', 'orca'), ('rs2c', 'molpro')):
+            with self.subTest(method=method):
+                self.sched.sp_level = Level(method=method, basis='aug-cc-pvtz', software=software)
+                self.sched._pending_pipe_sp = set(labels)
+                with patch.object(self.sched.pipe_planner, 'try_pipe_species_sp', side_effect=set) as mock_planner, \
+                     patch.object(self.sched, 'run_sp_job') as mock_sp:
+                    self.sched._flush_pending_pipe_sp()
+                self.assertEqual([label for c in mock_planner.call_args_list for label in c.args[0]], [])
+                self.assertEqual([c.args[0] for c in mock_sp.call_args_list], labels)
+
+    def test_flush_runs_adaptive_level_sp_at_its_own_level(self):
+        """A species with another adaptive sp level runs on its own at that level, and the others are piped."""
+        _patch_successful_submission(self)
+        small = [f'small_{i:02d}' for i in range(10)]
+        for label, smiles in [(label, 'O') for label in small] + [('large', 'CCO')]:
+            self.sched.species_dict[label] = ARCSpecies(label=label, smiles=smiles)
+            self.sched.species_dict[label].final_xyz = self.sched.species_dict[label].get_xyz()
+            self.sched.output[label] = {'paths': {'geo': '', 'sp': ''}, 'errors': ''}
+            self.sched.job_dict[label] = dict()
+        adaptive_level = Level(method='b3lyp', basis='6-31g(d)', software='gaussian')
+        self.sched.adaptive_levels = {(1, 2): {('sp',): self.sched.sp_level}, (3, 'inf'): {('sp',): adaptive_level}}
+        self.assertNotEqual(adaptive_level, self.sched.sp_level)
+        self.sched.job_types['conf_sp'] = False
+        self.sched._pending_pipe_sp = set(small + ['large'])
+
+        with patch('arc.job.adapter.JobAdapter.execute', autospec=True) as mock_execute, \
+             patch.object(self.sched, 'save_restart_dict'):
             self.sched._flush_pending_pipe_sp()
-        mock_planner.assert_called_once_with(['H2'])
-        mock_sp.assert_called_once_with('H2O')
+
+        tasks = [task for pipe in self.sched.active_pipes.values() for task in pipe.tasks]
+        self.assertEqual(sorted(task.owner_key for task in tasks), small)
+        for task in tasks:
+            self.assertEqual(Level(repr=task.level), self.sched.sp_level)
+        jobs = [c.args[0] for c in mock_execute.call_args_list]
+        self.assertEqual([(job.species[0].label, job.job_type, job.level) for job in jobs],
+                         [('large', 'sp', adaptive_level)])
 
     def test_sp_reuses_opt_output(self):
         """The sp job is skipped only for an identical, non-composite level with an opt job that made the geometry."""
