@@ -1099,6 +1099,14 @@ class TestMeliusRunValidates(SchemaAssertionMixin, unittest.TestCase):
         melius['parameter_table'] = {'unit': 'kcal_mol', 'values': {'C-H': -0.17}}
         self.assert_invalid(document, "'parameter_table'")
 
+    def test_unparameterized_bonds_on_a_melius_correction_are_rejected(self):
+        """``unparameterized_bonds`` is Petersson-only, as ``parameter_table`` is."""
+        document = copy.deepcopy(self.document)
+        melius = next(correction for correction in document['species'][0]['energy_corrections']
+                      if correction['model'] == 'melius')
+        melius['unparameterized_bonds'] = ['C-C']
+        self.assert_invalid(document, "False schema does not allow ['C-C']")
+
 
 class TestSchemaRejectsInvalidDocuments(SchemaAssertionMixin, unittest.TestCase):
     """The schema must reject the mistakes it exists to catch.
@@ -1256,6 +1264,22 @@ class TestSchemaRejectsInvalidDocuments(SchemaAssertionMixin, unittest.TestCase)
                    if correction['correction_type'] == 'atom_energy')
         aec['parameter_table'] = {'unit': 'kcal_mol', 'values': {'C-H': -0.17}}
         self.assert_invalid(self.document, "'parameter_table'")
+
+    def test_unparameterized_bonds_on_an_atom_energy_correction_are_rejected(self):
+        """``unparameterized_bonds`` names bonds, so it has no place on an atom-energy record."""
+        aec = next(correction for correction in self.species['energy_corrections']
+                   if correction['correction_type'] == 'atom_energy')
+        aec['unparameterized_bonds'] = ['C-C']
+        self.assert_invalid(self.document, "False schema does not allow ['C-C']")
+
+    def test_empty_unparameterized_bonds_are_rejected(self):
+        """The key is omitted when every bond is parameterized, never written empty."""
+        bac = next(correction for correction in self.species['energy_corrections']
+                   if correction['correction_type'] == 'bond_additivity')
+        bac['unparameterized_bonds'] = ['C-C']
+        self.assert_valid(self.document)
+        bac['unparameterized_bonds'] = []
+        self.assert_invalid(self.document, "'unparameterized_bonds'")
 
     def test_records_naming_different_arkane_blocks_are_accepted(self):
         """The AEC and BAC sections are matched independently, so the keys may differ."""
@@ -1465,6 +1489,110 @@ class TestTsAdapterFailuresValidate(SchemaAssertionMixin, unittest.TestCase):
         del document['reactions'][0]['ts_adapter_failures'][0]['exception_type']
         self.assert_invalid(document, 'exception_type')
 
+
+
+class TestEnergyCorrectionFailuresValidate(SchemaAssertionMixin, unittest.TestCase):
+    """A correction the helper could not compute is recorded on its own species or TS record."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.schema = load_output_schema()
+        cls.validator = Draft202012Validator(cls.schema)
+        cls.tmp_dir = tempfile.mkdtemp()
+        cls.addClassCleanup(shutil.rmtree, cls.tmp_dir, ignore_errors=True)
+        cls.error = 'AtomEnergyCorrectionError: An energy correction for element "O" is unavailable'
+        corrections = make_species_corrections()
+        healthy = copy.deepcopy(corrections['sBuOH'])
+        failing = {'aec_error': cls.error, 'bac': corrections['sBuOH']['bac']}
+        cls.document = build_output_document(
+            project_directory=cls.tmp_dir,
+            species_dict={'sBuOH': make_rich_species(), 'nBuOH': make_directed_rotor_species(),
+                          'TS0': make_transition_state()},
+            output_dict={label: {'convergence': True, 'paths': {}, 'job_types': {}}
+                         for label in ('sBuOH', 'nBuOH', 'TS0')},
+            species_corrections={'sBuOH': failing, 'nBuOH': healthy,
+                                 'TS0': {'batch_error': 'get_species_corrections.py failed: boom'}},
+            arkane_level_of_theory=Level(method='cbs-qb3', software='gaussian'),
+            bac_type='p',
+        )
+        cls.species = {record['label']: record for record in cls.document['species']}
+
+    def test_document_validates(self):
+        """The document, carrying failure rows, passes the schema."""
+        self.assertIn('energy_correction_failures', self.species['sBuOH'])
+        self.assert_valid(self.document)
+
+    def test_the_failure_is_recorded_on_its_species_only(self):
+        """The failing species lists its row; a species with every correction computed has no key."""
+        self.assertEqual(self.species['sBuOH']['energy_correction_failures'],
+                         [{'correction_type': 'atom_energy', 'scope': 'species', 'error': self.error},
+                          {'correction_type': 'bond_additivity', 'scope': 'species',
+                           'error': 'not applied: Arkane stops at the atom energy'}])
+        self.assertEqual(self.species['sBuOH']['energy_corrections'], [])
+        self.assertNotIn('energy_correction_failures', self.species['nBuOH'])
+
+    def test_a_failure_with_an_unknown_key_is_rejected(self):
+        """A row is closed: a stray key fails the schema."""
+        document = copy.deepcopy(self.document)
+        document['species'][0]['energy_correction_failures'][0]['traceback'] = 'Traceback ...'
+        self.assert_invalid(document, 'traceback')
+
+    def test_a_failure_without_one_of_its_keys_is_rejected(self):
+        """Each of the three keys of a row is required."""
+        for key in ('correction_type', 'scope', 'error'):
+            with self.subTest(key=key):
+                document = copy.deepcopy(self.document)
+                del document['species'][0]['energy_correction_failures'][0][key]
+                self.assert_invalid(document, f"'{key}' is a required property")
+
+    def test_an_unknown_correction_type_is_rejected(self):
+        """The correction type is one of atom_energy or bond_additivity."""
+        document = copy.deepcopy(self.document)
+        document['species'][0]['energy_correction_failures'][0]['correction_type'] = 'spin_orbit'
+        self.assert_invalid(document, "'spin_orbit' is not one of")
+
+    def test_an_error_that_is_a_number_is_rejected(self):
+        """The error is a text."""
+        document = copy.deepcopy(self.document)
+        document['species'][0]['energy_correction_failures'][0]['error'] = 137
+        self.assert_invalid(document, "137 is not of type 'string'")
+
+    def test_an_unknown_scope_is_rejected(self):
+        """The scope is one of species or batch."""
+        document = copy.deepcopy(self.document)
+        document['species'][0]['energy_correction_failures'][0]['scope'] = 'reaction'
+        self.assert_invalid(document, 'reaction')
+
+    def test_an_empty_failure_list_is_rejected(self):
+        """The key is omitted when there is no failure, never written empty."""
+        document = copy.deepcopy(self.document)
+        for record in document['species']:
+            if 'energy_correction_failures' in record:
+                record['energy_correction_failures'] = []
+        self.assert_invalid(document, 'energy_correction_failures')
+
+    def test_a_transition_state_carrying_a_failure_validates(self):
+        """A TS gets an AEC row only, here from a batch failure."""
+        self.assertEqual(self.document['transition_states'][0]['energy_correction_failures'],
+                         [{'correction_type': 'atom_energy', 'scope': 'batch',
+                           'error': 'get_species_corrections.py failed: boom'}])
+        self.assert_valid(self.document)
+
+
+    def test_a_partial_bac_names_its_unparameterized_bond(self):
+        """A bond with no Petersson parameter is named on the BAC record, not listed as a failure."""
+        corrections = make_species_corrections()
+        corrections['sBuOH']['bac']['components'][1].update(parameter_value=None, contribution_value=None)
+        document = build_output_document(
+            project_directory=tempfile.mkdtemp(dir=self.tmp_dir), species_dict={'sBuOH': make_rich_species()},
+            output_dict={'sBuOH': {'convergence': True, 'paths': {}, 'job_types': {}}},
+            species_corrections=corrections, arkane_level_of_theory=Level(method='cbs-qb3', software='gaussian'),
+            bac_type='p')
+        record = document['species'][0]
+        bac = next(r for r in record['energy_corrections'] if r['correction_type'] == 'bond_additivity')
+        self.assertEqual(bac['unparameterized_bonds'], ['C-C'])
+        self.assertNotIn('energy_correction_failures', record)
+        self.assert_valid(document)
 
 if __name__ == '__main__':
     unittest.main(testRunner=unittest.TextTestRunner(verbosity=2))
