@@ -24,8 +24,8 @@ from arc.checks.common import (IRC_CAUSE_COMPARISON_INCONCLUSIVE, IRC_CAUSE_ENDP
                                IRC_CAUSE_JOB_FAILED, IRC_JOB_FAILED_WARNING, TS_IRC_NOT_CONFIRMED_MARKER,
                                get_ts_validation_comment)
 from arc.checks.ts import check_ts
-from arc.common import (ARC_PATH, ARC_TESTING_PATH, almost_equal_coords_lists, initialize_job_types, read_yaml_file,
-                        save_yaml_file)
+from arc.common import (ARC_PATH, ARC_TESTING_PATH, almost_equal_coords_lists, get_angle_in_180_range,
+                        initialize_job_types, read_yaml_file, save_yaml_file)
 from arc.constants import E_h_kJmol
 from arc.exceptions import DependencyError, InputError, ReactionError
 from arc.job.adapter import JobAdapter
@@ -33,6 +33,7 @@ from arc.job.adapters.common import (adopted_reference_is_unrestricted, default_
                                       derived_instability_breaks_spin_symmetry, is_restricted,
                                       REFERENCE_AGNOSTIC_METHOD_TYPES, REFERENCE_CHANGE_AVAILABLE_KEY,
                                       ts_adapters_by_rmg_family, ts_adapters_for_unknown_unimolecular)
+from arc.job.adapters.gaussian import GaussianAdapter
 from arc.job.adapters.ts.crest import engine_unavailable_reason as crest_engine_unavailable_reason
 from arc.job.factory import job_factory
 from arc.job.pipe.pipe_coordinator import PipeCoordinator
@@ -57,6 +58,7 @@ from arc.imports import settings
 from arc.reaction import ARCReaction
 from arc.species.converter import str_to_xyz, xyz_to_str
 from arc.species.species import ARCSpecies, TSGuess
+from arc.species.vectors import calculate_dihedral_angle
 
 
 default_levels_of_theory = settings['default_levels_of_theory']
@@ -8924,15 +8926,17 @@ class TestDirectedScanPairs(unittest.TestCase):
                       for software in ('gaussian', 'orca', 'molpro', 'cfour', 'pyscf', 'qchem', 'terachem')}
         cls.levels.update({'ase': Level(method='uma'), 'xtb': Level(method='gfn2')})
 
-    def start(self, software, *scan_types, rotors=True, yml_path=None, **kwargs):
+    def start(self, software, *scan_types, rotors=True, yml_path=None, prepare=None, **kwargs):
         """
         Start a testing Scheduler with run_job patched, with one species of ethanol for each directed scan type.
+        The Scheduler is kept in ``self.scheduler``.
 
         Args:
             software (str): The program of the scan level.
             scan_types (str): The directed scan type of each species, which is also the end of its label.
             rotors (bool, optional): Whether rotor scans are asked for.
             yml_path (str, optional): The Arkane YAML file that each species is read from, in place of ethanol.
+            prepare (Callable, optional): A function that changes each of these species before the start.
 
         Returns:
             MagicMock: The patched run_job.
@@ -8941,13 +8945,15 @@ class TestDirectedScanPairs(unittest.TestCase):
         self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
         species = [ARCSpecies(label=f'spc_{scan_type}', smiles=None if yml_path else 'CCO', yml_path=yml_path,
                               directed_rotors={scan_type: ['all']}) for scan_type in scan_types]
+        for spc in species if prepare is not None else list():
+            prepare(spc)
         with patch.object(Scheduler, 'run_job') as run_job:
-            Scheduler(project='directed_scan_pairs', ess_settings={software: ['server1']}, testing=True,
-                      species_list=[ARCSpecies(label='H', smiles='[H]')] + species,
-                      opt_level=self.levels['gaussian'], freq_level=self.levels['gaussian'],
-                      sp_level=Level(repr='b3lyp/6-311+g(d,p)'), scan_level=self.levels[software],
-                      project_directory=project_directory, job_types={**initialize_job_types(), 'rotors': rotors},
-                      **kwargs)
+            self.scheduler = Scheduler(
+                project='directed_scan_pairs', ess_settings={software: ['server1']}, testing=True,
+                species_list=[ARCSpecies(label='H', smiles='[H]')] + species,
+                opt_level=self.levels['gaussian'], freq_level=self.levels['gaussian'],
+                sp_level=Level(repr='b3lyp/6-311+g(d,p)'), scan_level=self.levels[software],
+                project_directory=project_directory, job_types={**initialize_job_types(), 'rotors': rotors}, **kwargs)
         return run_job
 
     def refuse(self, software, *scan_types, **kwargs):
@@ -9015,6 +9021,42 @@ class TestDirectedScanPairs(unittest.TestCase):
         """ARC starts with adaptive levels and a species whose heavy atoms are not known yet, e.g., a TS."""
         with patch.object(ARCSpecies, 'number_of_heavy_atoms', None):
             self.start('orca', 'cont_opt', adaptive_levels={(0, 'inf'): dict()})
+
+    def test_a_scan_point_holds_the_angles_that_it_reports(self):
+        """The input of each scan point has the angles of its dihedrals in the geometry, and holds these torsions."""
+        def prepare(spc):
+            """Join the two rotors of the species to one scan of two dimensions."""
+            spc.final_xyz = spc.get_xyz()
+            spc.directed_rotors = {scan_type: [['all']] for scan_type in spc.directed_rotors}
+            spc.determine_rotors()
+
+        for scan_type, number_of_points in (('brute_force_opt', 16), ('cont_opt', 2)):
+            self.start('gaussian', scan_type, prepare=prepare)
+            spc = self.scheduler.species_dict[f'spc_{scan_type}']
+            with patch('arc.scheduler.rotor_scan_resolution', 120), \
+                    patch.object(self.scheduler, 'run_job') as run_job:
+                self.scheduler.spawn_directed_scan_jobs(spc.label, rotor_index=0)
+                if scan_type == 'cont_opt':
+                    self.scheduler.spawn_directed_scan_jobs(spc.label, rotor_index=0, xyz=spc.final_xyz)
+            self.assertEqual(run_job.call_count, number_of_points)
+            for i, call in enumerate(run_job.call_args_list):
+                arguments = dict(call.kwargs)
+                self.assertEqual(arguments.pop('label'), spc.label)
+                torsions, dihedrals = arguments['torsions'], arguments['dihedrals']
+                with self.subTest(directed_scan_type=scan_type, point=i, dihedrals=dihedrals):
+                    job = GaussianAdapter(project='test', project_directory=self.scheduler.project_directory,
+                                          job_name=f'point_{i}', job_num=i, level=arguments.pop('level_of_theory'),
+                                          species=[spc], testing=True, **arguments)
+                    job.write_input_file()
+                    with open(os.path.join(job.local_path, 'input.gjf'), 'r') as f:
+                        deck = f.read()
+                    xyz = str_to_xyz(deck.split('\n0 1\n')[1].split('\n\n')[0])
+                    self.assertEqual((len(torsions), len(dihedrals)), (2, 2))
+                    for torsion, dihedral in zip(torsions, dihedrals):
+                        angle = calculate_dihedral_angle(coords=xyz['coords'], torsion=torsion)
+                        self.assertAlmostEqual(get_angle_in_180_range(angle - dihedral, round_to=None), 0, delta=0.01)
+                    self.assertEqual([line for line in deck.splitlines() if line.startswith('D ')],
+                                     [f'D {" ".join(str(index + 1) for index in torsion)} F' for torsion in torsions])
 
 
 class TestScanSoftwareStamp(unittest.TestCase):

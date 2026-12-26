@@ -1449,9 +1449,9 @@ H       0.04768200    1.19305700   -0.88359100
                     self.assertEqual(('modredundant' in terms, 'ts' in terms), (True, is_ts), msg=route)
                     self.assertEqual(route, scan_route)
 
-    def test_a_scan_point_with_optimization_holds_the_values_of_its_dihedrals(self):
-        """Each scanned torsion of a point with optimization is set to the value of its dihedral and held."""
-        wanted = ['D 5 1 2 3 =37.50 B', 'D 5 1 2 3 F', 'D 1 2 3 4 =-120.00 B', 'D 1 2 3 4 F']
+    def test_a_scan_point_with_optimization_holds_the_angles_that_its_geometry_has(self):
+        """Each scanned torsion of a point with optimization is held by one line, which gives no value."""
+        wanted = ['D 5 1 2 3 F', 'D 1 2 3 4 F']
         for scan_type in ('cont_opt', 'brute_force_opt', 'cont_opt_diagonal', 'brute_force_opt_diagonal'):
             with self.subTest(directed_scan_type=scan_type):
                 lines = self._scan_point_deck(scan_type).splitlines()
