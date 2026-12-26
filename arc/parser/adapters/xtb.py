@@ -19,6 +19,27 @@ from arc.parser.factory import register_ess_adapter
 from arc.parser.parser import _get_lines_from_file, parse_geometry
 
 
+def parse_scan_log_energies(path: str) -> list[float]:
+    """
+    Parse each energy of an xTB scan log file. A line whose energy is not a number is skipped.
+
+    Args:
+        path (str): The path to the ``xtbscan.log`` file.
+
+    Returns:
+        list[float]: The energies in Hartree, in the order of the file.
+    """
+    energies = list()
+    for line in _get_lines_from_file(path):
+        parts = line.lower().split()
+        if 'energy:' in parts:
+            try:
+                energies.append(float(parts[parts.index('energy:') + 1]))
+            except (ValueError, IndexError):
+                continue
+    return energies
+
+
 class XTBParser(ESSAdapter, ABC):
     """
     A class for parsing xTB log files.
@@ -120,7 +141,10 @@ class XTBParser(ESSAdapter, ABC):
         Parse the frequencies from a freq job output file.
         xTB prints frequencies twice (once after the Hessian and once in the
         Frequency Printout section). This method reads ALL eigval blocks and
-        returns only the last complete one to ensure we get the final values.
+        returns only the last one that holds a value to ensure we get the final values.
+        xTB can print other lines inside a table, so a table ends only where the next
+        ``vibrational frequencies`` line starts another one. In a log without such a
+        line, a table ends at the first line that is not an ``eigval :`` line.
 
         Returns: np.ndarray | None
             The parsed frequencies (in cm^-1).
@@ -129,6 +153,7 @@ class XTBParser(ESSAdapter, ABC):
         all_blocks = list()
         current_block = list()
         lines = _get_lines_from_file(self.log_file_path)
+        has_headers = any('vibrational frequencies' in line for line in lines)
 
         for line in lines:
             if 'eigval :' in line:
@@ -138,7 +163,7 @@ class XTBParser(ESSAdapter, ABC):
                         current_block.append(float(split))
                     except ValueError:
                         continue
-            elif current_block:
+            elif current_block and (not has_headers or 'vibrational frequencies' in line):
                 # End of an eigval run
                 all_blocks.append(current_block)
                 current_block = list()
@@ -352,19 +377,7 @@ class XTBParser(ESSAdapter, ABC):
             logger.warning(f'xTB scan log file {scan_path} not found.')
             return None, None
 
-        lines = _get_lines_from_file(scan_path)
-        energies = []
-
-        for line in lines:
-            if 'energy:' in line.lower():
-                try:
-                    parts = line.lower().split()
-                    idx = parts.index('energy:')
-                    energy = float(parts[idx + 1])
-                    energies.append(energy * 2625.49962)  # Convert Hartree to kJ/mol
-                except (ValueError, IndexError):
-                    continue
-
+        energies = [energy * 2625.49962 for energy in parse_scan_log_energies(scan_path)]
         if not energies:
             logger.warning(f'No energies found in xTB scan log file {scan_path}.')
             return None, None

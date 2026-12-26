@@ -34,7 +34,7 @@ from copy import deepcopy
 from typing import TYPE_CHECKING
 from collections.abc import Callable
 
-from arc.common import get_logger, is_angle_linear, key_by_val
+from arc.common import WIDE_LINEAR_TOLERANCE, get_logger, is_angle_linear, key_by_val
 from arc.exceptions import ZMatError, VectorsError
 from arc.molecule.molecule import Molecule
 from arc.species import vectors
@@ -175,7 +175,7 @@ def xyz_to_zmat(xyz: dict[str, tuple],
                                  f'cannot define a valid Z-matrix reference distance.')
         if len(anchors) == 3:
             angle = vectors.calculate_param(coords=xyz['coords'], atoms=[anchors[0], anchors[1], anchors[2]], index=0)
-            if is_angle_linear(angle, tolerance=5.0):
+            if is_angle_linear(angle, tolerance=WIDE_LINEAR_TOLERANCE):
                 raise ValueError(f'Anchors {anchors} are collinear (angle at atom {anchors[1]} = {angle:.2f}°); '
                                  f'cannot define a valid torsional plane.')
         atom_order = list(anchors) + [a for a in atom_order if a not in anchors]

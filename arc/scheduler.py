@@ -35,6 +35,7 @@ from arc.common import (ARC_PATH,
                         get_single_bond_length,
                         is_angle_linear,
                         is_same_pivot,
+                        is_xyz_linear,
                         read_yaml_file,
                         safe_copy_file,
                         save_yaml_file,
@@ -53,6 +54,7 @@ from arc.exceptions import (DependencyError,
                             TrshError,
                             )
 from arc.imports import local_settings_keys, repo_default_ts_adapters, settings
+from arc.job.adapter import CHECKED_INCORE_ADAPTERS
 from arc.job.adapters.common import (adopted_reference_is_unrestricted,
                                      all_families_ts_adapters,
                                      default_incore_adapters,
@@ -2198,7 +2200,7 @@ class Scheduler(object):
                     return False
 
         RETRY_COUNT, RETRY_SLEEP_SECONDS = 5, 10
-        i = 0 if job.execution_type == 'incore' and job.job_adapter in ('xtb', 'torchani', 'openbabel') else RETRY_COUNT
+        i = 0 if job.execution_type == 'incore' and job.job_adapter in CHECKED_INCORE_ADAPTERS else RETRY_COUNT
         while i and not os.path.isfile(job.local_path_to_output_file):
             i -= 1
             time.sleep(RETRY_SLEEP_SECONDS)
@@ -4475,6 +4477,7 @@ class Scheduler(object):
         Determine the most stable conformer for a species (which is not a TS).
         Also run an isomorphism check.
         Save the resulting xyz as `initial_xyz`.
+        If every single-point job failed, the energies of the finished conformer optimizations are used.
 
         Args:
             label (str): The species label.
@@ -4483,6 +4486,17 @@ class Scheduler(object):
         if self.species_dict[label].is_ts:
             raise SchedulerError('The determine_most_stable_conformer() method does not deal with transition '
                                  'state guesses.')
+        sp_stage_ended = sp_flag
+        if sp_flag and self.job_dict[label].get('conf_sp') \
+                and all(e is None for e in self.species_dict[label].conformer_energies):
+            for i, job in self.job_dict[label].get('conf_opt', dict()).items():
+                if job.job_status[1]['status'] == 'done':
+                    self.species_dict[label].conformer_energies[i] = \
+                        parser.parse_e_elect(log_file_path=job.local_path_to_output_file)
+            if any(e is not None for e in self.species_dict[label].conformer_energies):
+                sp_flag = False
+                logger.warning(f'Every conformer single-point job of {label} failed. Its conformers are ranked by the '
+                               f'energies of their optimizations, at the {self.conformer_opt_level.simple()} level.')
         if 'conf_opt' in self.job_dict[label].keys() and all(e is None for e in self.species_dict[label].conformer_energies):
             logger.error(f'No conformer converged for species {label}! Trying to troubleshoot conformer jobs...')
             for i, job in self.job_dict[label]['conf_opt'].items():
@@ -4625,7 +4639,7 @@ class Scheduler(object):
                 logger.info(f'Conformer number {xyzs_in_original_order.index(conformer_xyz)} for species {label} is '
                             f'used for geometry optimization.')
                 self.output[label]['job_types']['conf_opt'] = True
-                if sp_flag:
+                if sp_stage_ended:
                     self.output[label]['job_types']['conf_sp'] = True
 
     def determine_most_likely_ts_conformer(self, label: str):
@@ -5279,6 +5293,7 @@ class Scheduler(object):
             return False, switch_ts
         if vibfreqs is not None:
             self.species_dict[label].freqs = [float(f) for f in vibfreqs]
+            self.update_linearity(label)
         # Copy the frequency file to the species / TS output folder.
         folder_name = 'rxns' if self.species_dict[label].is_ts else 'Species'
         freq_path = os.path.join(self.project_directory, 'output', folder_name, label, 'geometry', 'freq.out')
@@ -5326,6 +5341,29 @@ class Scheduler(object):
         if not switch_ts and species_has_sp(self.output[label], self.species_dict[label].yml_path):
             self.check_rxn_e0_by_spc(label)
         return True, switch_ts
+
+    def update_linearity(self, label: str) -> None:
+        """
+        Determine again whether a species is linear, after its frequencies were stored.
+        Warn if their number overruled the geometry, or if it does not fit the shape of the species.
+        Exactly 3N values still hold the translations and the rotations, and give no warning.
+
+        Args:
+            label (str): The species label.
+        """
+        species = self.species_dict[label]
+        species.is_linear = None
+        linear, xyz, n_freqs = species.is_linear, species.get_xyz(), len(species.freqs)
+        if linear is None or len(xyz['symbols']) == 1 or n_freqs == 3 * len(xyz['symbols']):
+            return
+        if linear != is_xyz_linear(xyz):
+            shape, count, place = ('linear', '3N-5', 'not within') if linear else ('bent', '3N-6', 'within')
+            logger.warning(f'{label} is taken as {shape} because its frequency job gave {n_freqs} values ({count}), '
+                           f'although its geometry is {place} 0.9 degrees of the line.')
+        elif n_freqs != 3 * len(xyz['symbols']) - (5 if linear else 6):
+            logger.warning(f'The frequency job of {label} gave {n_freqs} values, which do not fit its shape '
+                           f'({"linear" if linear else "not linear"}). Arkane gets frequencies that do not fit its '
+                           f'"linear" line.')
 
     def check_negative_freq(self,
                             label: str,

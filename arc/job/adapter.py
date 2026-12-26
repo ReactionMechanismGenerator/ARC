@@ -26,7 +26,8 @@ import numpy as np
 from yaml import YAMLError
 
 from arc.checks.common import get_conformer_job_name
-from arc.common import ARC_PATH, get_logger, read_yaml_file, save_yaml_file, torsions_to_scans, convert_to_hours
+from arc.common import (ARC_PATH, convert_to_hours, get_linearity, get_logger, read_yaml_file, save_yaml_file,
+                        torsions_to_scans)
 from arc.exceptions import ConverterError, InputError, JobError, QueueQueryError
 from arc.imports import local_arc_path, settings, submit_scripts
 from arc.job.local import (change_mode,
@@ -56,6 +57,8 @@ default_job_settings, servers, submit_filenames, t_max_format, input_filenames, 
     settings['input_filenames'], settings['output_filenames']
 
 constraint_type_dict = {2: 'B', 3: 'A', 4: 'D'}
+
+CHECKED_INCORE_ADAPTERS = ('xtb', 'torchani', 'openbabel')
 
 # ARC keeps job-memory math in base-2 units internally. In other words, ARC's
 # "GB" behaves as GiB and is converted using 1 GiB = 1024 MiB. This is
@@ -316,7 +319,7 @@ class JobAdapter(ABC):
         if execution_type == JobExecutionTypeEnum.incore:
             self.initial_time = datetime.datetime.now()
             self.job_status[0] = 'running'
-            if self.job_adapter in ('xtb', 'torchani', 'openbabel'):
+            if self.job_adapter in CHECKED_INCORE_ADAPTERS:
                 self.job_status[1].update(status='done', keywords=[], error='', line='')
                 try:
                     outputs = [self.local_path_to_output_file]
@@ -348,9 +351,24 @@ class JobAdapter(ABC):
                              "with execution_type='incore'.")
 
     def _check_incore_output(self):
-        """Reject failed or incomplete results from the three incore energy adapters."""
+        """
+        Check the result of a job of one of the ``CHECKED_INCORE_ADAPTERS``.
+
+        Every job: the exit code is 0, and the output is whole and has no error. A constrained ``opt`` or ``conf_opt``
+        job of xTB may stop before it converges, since ARC gives it only five cycles.
+        ``opt``, ``conf_opt``, ``optfreq``, and ``directed_scan`` (not of xTB): the optimized geometry has the symbols
+        of the job, and its coordinates are finite.
+        ``freq`` and ``optfreq``: the number of frequencies fits the shape that the log of xTB states or, without such
+        a statement, the one that ``get_linearity()`` gives. TorchANI gives them with the modes and the geometry
+        that belong to them. Each frequency that ARC keeps is finite.
+        ``scan``: there is one finite energy for each step.
+        Every job but ``freq``, ``scan``, ``force``, and ``fukui``: there is a finite energy.
+
+        Raises:
+            ValueError: If the result is refused.
+        """
         from arc.parser import parser
-        from arc.common import is_xyz_linear
+        from arc.parser.adapters.xtb import parse_scan_log_energies
 
         path = self.local_path_to_output_file
         if self._incore_returncode != 0:
@@ -360,7 +378,9 @@ class JobAdapter(ABC):
         data = read_yaml_file(path) if path.endswith('.yml') else {}
         if data.get('error') or not text.endswith('\n'):
             raise ValueError(data.get('error') or 'Incomplete output')
-        if not path.endswith('.yml') and ('finished run on' not in text or 'FAILED TO CONVERGE' in text):
+        may_stop_early = self.constraints and self.job_type in ('opt', 'conf_opt')
+        if not path.endswith('.yml') and ('finished run on' not in text
+                                          or 'FAILED TO CONVERGE' in text and not may_stop_early):
             raise ValueError('xTB did not finish normally or FAILED TO CONVERGE')
         n = len(self.xyz['symbols'])
         if (self.job_type in ('opt', 'conf_opt', 'optfreq')
@@ -371,7 +391,11 @@ class JobAdapter(ABC):
                 raise ValueError('Incomplete or non-finite optimized geometry')
         if self.job_type in ('freq', 'optfreq'):
             freqs = parser.parse_frequencies(path)
-            linear = is_xyz_linear(xyz if self.job_type == 'optfreq' else self.xyz)
+            linear = get_linearity(xyz if self.job_type == 'optfreq' else self.xyz,
+                                   len(freqs) if freqs is not None else None)
+            stated = re.findall(r'linear\?\s+(true|false)', text) if self.job_adapter == 'xtb' and n > 2 else []
+            if stated:
+                linear = stated[-1] == 'true'
             if np.shape(freqs) != (max(0, 3 * n - (5 if linear else 6)),):
                 raise ValueError('Incomplete frequencies')
             file_xyz = data.get('xyz') or dict()
@@ -384,9 +408,7 @@ class JobAdapter(ABC):
             if not finite.all():
                 raise ValueError(f'{(~finite).sum()} of {len(finite)} kept frequencies are not finite (nan or inf)')
         elif self.job_type == 'scan':
-            scan_path = os.path.join(self.local_path, 'xtbscan.log')
-            energies = [float(line.split('energy:')[1].split()[0])
-                        for line in parser._get_lines_from_file(scan_path) if 'energy:' in line]
+            energies = parse_scan_log_energies(os.path.join(self.local_path, 'xtbscan.log'))
             if len(energies) != int(360 / self.scan_res) or not np.isfinite(energies).all():
                 raise ValueError('Incomplete or non-finite scan energies')
         if self.job_type not in ('freq', 'scan', 'force', 'fukui'):
@@ -1032,7 +1054,7 @@ class JobAdapter(ABC):
         Returns:
             bool: ``False`` if the queue could not be read and the status is unknown, ``True`` otherwise.
         """
-        if (self.execution_type == 'incore' and self.job_adapter in ('xtb', 'torchani', 'openbabel')
+        if (self.execution_type == 'incore' and self.job_adapter in CHECKED_INCORE_ADAPTERS
                 and self.job_status[0] == 'done'):
             return True
         cluster_soft = servers[self.server]['cluster_soft'].lower()

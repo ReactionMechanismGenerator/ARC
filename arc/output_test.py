@@ -13,6 +13,7 @@ import yaml
 
 from arc.checks.common import IRC_CAUSE_NOT_COMPLETED, TS_IRC_NOT_CONFIRMED_MARKER
 from arc.common import ARC_PATH, read_yaml_file
+from arc.common_test import bent_hcn
 from arc.constants import E_h_kJmol
 from arc.exceptions import InputError, RecipeError
 from arc.level import Level
@@ -518,6 +519,8 @@ class TestStatmechToDict(unittest.TestCase):
         spc = MagicMock()
         spc.is_ts = is_ts
         spc._is_linear = is_linear
+        spc.is_linear = is_linear
+        spc.get_xyz.return_value = bent_hcn(0.0 if is_linear else 20.0)
         spc.is_monoatomic.return_value = False
         spc.e0 = 100.5
         spc.multiplicity = 1
@@ -556,6 +559,26 @@ class TestStatmechToDict(unittest.TestCase):
         result = _statmech_to_dict(spc, '/tmp/project')
         self.assertEqual(result['rigid_rotor_kind'], 'linear')
         self.assertTrue(result['is_linear'])
+
+    def test_linear_species_whose_shape_nobody_asked_for(self):
+        """A molecule that its frequencies make linear is linear after a restart, before anybody asks for its shape."""
+        xyz = bent_hcn(2.0)
+        spc = ARCSpecies(label='HCN', smiles='C#N', xyz=xyz)
+        spc.final_xyz, spc.freqs = xyz, [712.6, 712.7, 2089.4, 3311.5]
+        restarted = ARCSpecies(species_dict=spc.as_dict())
+        self.assertIsNone(restarted._is_linear)
+        result = _statmech_to_dict(restarted, '/tmp/project')
+        self.assertEqual(result['rigid_rotor_kind'], 'linear')
+        self.assertIs(result['is_linear'], True)
+
+    def test_species_without_a_geometry(self):
+        """The shape of a species that has no geometry is not known, and no geometry is made to learn it."""
+        spc = ARCSpecies(label='HCN', smiles='C#N')
+        self.assertIsNone(spc.get_xyz(generate=False))
+        result = _statmech_to_dict(spc, '/tmp/project')
+        self.assertEqual(result['rigid_rotor_kind'], 'asymmetric_top')
+        self.assertIsNone(result['is_linear'])
+        self.assertIsNone(spc.get_xyz(generate=False))
 
     def test_ts_filters_imaginary(self):
         spc = self._make_spc(is_ts=True, freqs=[-1500.0, 100.0, 200.0])
@@ -1719,6 +1742,8 @@ class TestTsWithSmiles(unittest.TestCase):
         spc.e_elect = -100.0
         spc.e0 = -95.0
         spc._is_linear = False
+        spc.is_linear = False
+        spc.get_xyz.return_value = spc.final_xyz
         spc.optical_isomers = 1
         spc.optical_isomers_cause = None
         spc.external_symmetry = 1
@@ -1750,6 +1775,8 @@ class TestTsWithSmiles(unittest.TestCase):
         spc.e_elect = -100.0
         spc.e0 = -95.0
         spc._is_linear = False
+        spc.is_linear = False
+        spc.get_xyz.return_value = spc.final_xyz
         spc.optical_isomers = 1
         spc.optical_isomers_cause = None
         spc.external_symmetry = 1
@@ -1780,6 +1807,8 @@ class TestTsWithSmiles(unittest.TestCase):
         spc.is_monoatomic.return_value = False
         spc.e_elect = None
         spc._is_linear = False
+        spc.is_linear = False
+        spc.get_xyz.return_value = spc.final_xyz
         spc.optical_isomers = 1
         spc.optical_isomers_cause = None
         spc.external_symmetry = 1
@@ -1822,6 +1851,8 @@ class TestTsWithSmiles(unittest.TestCase):
         spc.is_monoatomic.return_value = False
         spc.e_elect = None
         spc._is_linear = False
+        spc.is_linear = False
+        spc.get_xyz.return_value = spc.final_xyz
         spc.optical_isomers = 1
         spc.optical_isomers_cause = None
         spc.external_symmetry = 1
@@ -2148,6 +2179,8 @@ class TestSpcToDict(unittest.TestCase):
         spc.e_elect = -105236.6  # kJ/mol
         spc.e0 = -105136.6      # kJ/mol (e_elect + ZPE in kJ/mol)
         spc._is_linear = False
+        spc.is_linear = False
+        spc.get_xyz.return_value = spc.final_xyz
         spc.optical_isomers = 1
         spc.optical_isomers_cause = None
         spc.external_symmetry = 12
@@ -2659,6 +2692,8 @@ class TestWriteOutputYml(unittest.TestCase):
         spc.e_elect = -105236.6
         spc.e0 = -105136.6
         spc._is_linear = False
+        spc.is_linear = False
+        spc.get_xyz.return_value = spc.final_xyz
         spc.optical_isomers = 1
         spc.optical_isomers_cause = None
         spc.external_symmetry = 12
