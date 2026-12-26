@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+# encoding: utf-8
+
+"""
+This module contains unit tests for restarting ARC from a restart file that has paths of two project folders
+"""
+
+import logging
+import os
+import shutil
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from arc.common import get_logger, read_yaml_file, save_yaml_file
+from arc.main import ARC
+
+ETHANOL_GEO = 'calcs/Species/ethanol/opt_a1/output.out'
+ETHANOL_SCAN = 'calcs/Species/ethanol/scan_a2/output.out'
+PROPANE_GEO = 'calcs/Species/propane/opt_a3/output.out'
+
+
+class TestRestartPathsOfTwoProjects(unittest.TestCase):
+    """
+    Contains unit tests for the paths that an ARC object has after a restart, as ARC.py does it.
+    No job type is requested, so no level of theory is looked up and no job can be spawned.
+    """
+
+    def setUp(self):
+        """
+        A method that is run before each unit test in this class.
+        """
+        self.maxDiff = None
+        self.root = tempfile.mkdtemp(prefix='arc_test_restart_paths_')
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        self.here = os.path.join(self.root, 'here')
+        self.other = os.path.join(self.root, 'other')
+        os.makedirs(self.here)
+        os.makedirs(self.other)
+
+    def write_here(self, place: str, text: str):
+        """
+        Write a file in the current project folder.
+
+        Args:
+            place (str): The path of the file, relative to the project folder.
+            text (str): The content of the file.
+        """
+        path = os.path.join(self.here, place)
+        os.makedirs(os.path.dirname(path))
+        with open(path, 'w') as f:
+            f.write(text)
+
+    def read_restart(self, geo_paths: dict[str, str], species: list[dict]) -> dict:
+        """
+        Write a restart file in the current project folder and read it with that folder as the project directory.
+
+        Args:
+            geo_paths (dict[str, str]): The ``geo`` path in ``output`` by species label.
+            species (list[dict]): The species of the restart file.
+
+        Returns:
+            dict: The arguments for ARC.
+        """
+        job_types = ['conf_opt', 'conf_sp', 'opt', 'fine', 'freq', 'sp', 'rotors', 'orbitals', 'bde', 'onedmin',
+                     'irc', 'stability']
+        path = os.path.join(self.here, 'restart.yml')
+        save_yaml_file(path=path,
+                       content={'project': 'restart_paths',
+                                'ess_settings': {'gaussian': 'local'},
+                                'job_types': {job_type: False for job_type in job_types},
+                                'output': {label: {'paths': {'geo': geo}} for label, geo in geo_paths.items()},
+                                'species': species})
+        content = read_yaml_file(path=path, project_directory=self.here)
+        content.setdefault('project_directory', self.here)
+        return content
+
+    def check_geo_and_scan_are_here(self, geo_project: str):
+        """
+        Check that ARC has the geo and the scan path of a species in the current project folder,
+        when the scan path in the restart file is in the other project, whose files are gone.
+
+        Args:
+            geo_project (str): The project folder that the geo path in the restart file is in.
+        """
+        self.write_here(ETHANOL_GEO, 'the geometry of ethanol')
+        self.write_here(ETHANOL_SCAN, 'the rotor scan of ethanol')
+        rotor = {'pivots': [1, 2], 'top': [1, 4, 5, 6], 'scan': [4, 1, 2, 3], 'dimensions': 1, 'success': True,
+                 'invalidation_reason': '', 'scan_path': os.path.join(self.other, ETHANOL_SCAN)}
+        content = self.read_restart(geo_paths={'ethanol': os.path.join(geo_project, ETHANOL_GEO)},
+                                    species=[{'label': 'ethanol', 'smiles': 'CCO', 'number_of_rotors': 1,
+                                              'rotors_dict': {0: rotor}}])
+        arc_object = ARC(**content)
+        self.assertEqual({'geo': arc_object.output['ethanol']['paths']['geo'],
+                          'scan_path': arc_object.species[0].rotors_dict[0]['scan_path']},
+                         {'geo': os.path.join(self.here, ETHANOL_GEO),
+                          'scan_path': os.path.join(self.here, ETHANOL_SCAN)})
+
+    def test_geo_and_scan_in_the_other_project(self):
+        """Test that the geo and the scan path move when both are in the old project"""
+        self.check_geo_and_scan_are_here(geo_project=self.other)
+
+    def test_geo_here_and_scan_in_the_other_project(self):
+        """Test that the scan path moves when the geo path is in the current project already"""
+        self.check_geo_and_scan_are_here(geo_project=self.here)
+
+    def test_missing_geo_of_the_other_project_is_not_replaced_silently(self):
+        """Test that a path to a missing file of another project is kept, or that a warning names it"""
+        self.write_here(ETHANOL_GEO, 'the geometry of ethanol')
+        self.write_here(PROPANE_GEO, 'a geometry of propane that the other project did not write')
+        old = os.path.join(self.other, PROPANE_GEO)
+        logger = get_logger()
+        with patch.object(logger, 'handle', wraps=logger.handle) as handle:
+            content = self.read_restart(geo_paths={'ethanol': os.path.join(self.here, ETHANOL_GEO), 'propane': old},
+                                        species=[{'label': 'ethanol', 'smiles': 'CCO'},
+                                                 {'label': 'propane', 'smiles': 'CCC'}])
+            path_after_read = content['output']['propane']['paths']['geo']
+            arc_object = ARC(**content)
+        path_after_arc = arc_object.output['propane']['paths']['geo']
+        records = [call.args[0] for call in handle.call_args_list]
+        warnings = [record.getMessage() for record in records if record.levelno >= logging.WARNING]
+        self.assertTrue(path_after_arc == old or any(old in warning for warning in warnings),
+                        f'The path {os.path.relpath(old, self.root)} was replaced and no warning names it. '
+                        f'After read_yaml_file(): {os.path.relpath(path_after_read, self.root)}. '
+                        f'After ARC(): {os.path.relpath(path_after_arc, self.root)}. '
+                        f'Warnings seen: {len(warnings)}.')
+
+
+if __name__ == '__main__':
+    unittest.main(testRunner=unittest.TextTestRunner(verbosity=2))
