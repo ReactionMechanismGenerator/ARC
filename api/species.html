@@ -1659,6 +1659,10 @@ full auto-scaling is wasteful.</p></li>
 <span class="sig-name descname"><span class="pre">get_cheap_conformer</span></span><span class="sig-paren">(</span><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/species/species.html#ARCSpecies.get_cheap_conformer"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.species.species.ARCSpecies.get_cheap_conformer" title="Link to this definition"></a></dt>
 <dd><p>Cheaply (limiting the number of possible conformers) get a reasonable conformer,
 this could very well not be the best (lowest energy) one.</p>
+<p>The 2D graph is taken from <code class="docutils literal notranslate"><span class="pre">mol_list</span></code> when <code class="docutils literal notranslate"><span class="pre">mol</span></code> is unset, which is the same fallback
+that <code class="docutils literal notranslate"><span class="pre">is_monoatomic()</span></code>, <code class="docutils literal notranslate"><span class="pre">is_diatomic()</span></code> and the <code class="docutils literal notranslate"><span class="pre">generate</span></code> branch of <code class="docutils literal notranslate"><span class="pre">get_xyz()</span></code>
+already make. Without it a polyatomic species holding only a <code class="docutils literal notranslate"><span class="pre">mol_list</span></code> raises an
+<code class="docutils literal notranslate"><span class="pre">AttributeError</span></code> here rather than getting a conformer.</p>
 </dd></dl>
 
 <dl class="py method">

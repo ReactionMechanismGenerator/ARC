@@ -150,11 +150,13 @@
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.determine_most_stable_conformer"><code class="docutils literal notranslate"><span class="pre">Scheduler.determine_most_stable_conformer()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.end_irc_job"><code class="docutils literal notranslate"><span class="pre">Scheduler.end_irc_job()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.end_job"><code class="docutils literal notranslate"><span class="pre">Scheduler.end_job()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.fail_sp_with_no_active_space"><code class="docutils literal notranslate"><span class="pre">Scheduler.fail_sp_with_no_active_space()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.flush_pending_pipe_batches"><code class="docutils literal notranslate"><span class="pre">Scheduler.flush_pending_pipe_batches()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.generate_final_ts_guess_report"><code class="docutils literal notranslate"><span class="pre">Scheduler.generate_final_ts_guess_report()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.get_chosen_tsg"><code class="docutils literal notranslate"><span class="pre">Scheduler.get_chosen_tsg()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.get_completed_incore_jobs"><code class="docutils literal notranslate"><span class="pre">Scheduler.get_completed_incore_jobs()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.get_conformer_isomorphism_trsh_basis"><code class="docutils literal notranslate"><span class="pre">Scheduler.get_conformer_isomorphism_trsh_basis()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.get_conformer_sp_level"><code class="docutils literal notranslate"><span class="pre">Scheduler.get_conformer_sp_level()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.get_job_level"><code class="docutils literal notranslate"><span class="pre">Scheduler.get_job_level()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.get_server_job_ids"><code class="docutils literal notranslate"><span class="pre">Scheduler.get_server_job_ids()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.has_pending_pipe_work"><code class="docutils literal notranslate"><span class="pre">Scheduler.has_pending_pipe_work()</span></code></a></li>
@@ -163,6 +165,7 @@
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.is_solvation_scheme_sp"><code class="docutils literal notranslate"><span class="pre">Scheduler.is_solvation_scheme_sp()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.job_ids_in_query_cooldown"><code class="docutils literal notranslate"><span class="pre">Scheduler.job_ids_in_query_cooldown()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.keeps_local_check_files"><code class="docutils literal notranslate"><span class="pre">Scheduler.keeps_local_check_files()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.lacks_active_space"><code class="docutils literal notranslate"><span class="pre">Scheduler.lacks_active_space()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.log_open_shell_character_sources"><code class="docutils literal notranslate"><span class="pre">Scheduler.log_open_shell_character_sources()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.make_reaction_labels_info_file"><code class="docutils literal notranslate"><span class="pre">Scheduler.make_reaction_labels_info_file()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.parse_composite_geo"><code class="docutils literal notranslate"><span class="pre">Scheduler.parse_composite_geo()</span></code></a></li>
@@ -1614,6 +1617,22 @@ the main loop sleeps after this pass as though no job ended.</p>
 </dd></dl>
 
 <dl class="py method">
+<dt class="sig sig-object py" id="arc.scheduler.Scheduler.fail_sp_with_no_active_space">
+<span class="sig-name descname"><span class="pre">fail_sp_with_no_active_space</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">label</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">level</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">prelim_path</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#Scheduler.fail_sp_with_no_active_space"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.Scheduler.fail_sp_with_no_active_space" title="Link to this definition"></a></dt>
+<dd><p>Record that the multireference sp of a species cannot run since no active space is known.
+Logs one ERROR and adds one error entry per species, however often it is called.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>label</strong> (<em>str</em>) – The species label.</p></li>
+<li><p><strong>level</strong> (<a class="reference internal" href="level.html#arc.level.Level" title="arc.level.Level"><em>Level</em></a>) – The multireference sp level of theory.</p></li>
+<li><p><strong>prelim_path</strong> (<em>str</em><em>, </em><em>optional</em>) – The CCSD prelim output no active space could be parsed from.</p></li>
+</ul>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py method">
 <dt class="sig sig-object py" id="arc.scheduler.Scheduler.flush_pending_pipe_batches">
 <span class="sig-name descname"><span class="pre">flush_pending_pipe_batches</span></span><span class="sig-paren">(</span><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#Scheduler.flush_pending_pipe_batches"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.Scheduler.flush_pending_pipe_batches" title="Link to this definition"></a></dt>
 <dd><p>Attempt to submit accumulated deferred pipe batches for SP, freq, IRC, and conf_sp.</p>
@@ -1682,6 +1701,23 @@ job is tagged with.</p>
 </dd>
 <dt class="field-odd">Return type<span class="colon">:</span></dt>
 <dd class="field-odd"><p>tuple[str, list[str]]</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py method">
+<dt class="sig sig-object py" id="arc.scheduler.Scheduler.get_conformer_sp_level">
+<span class="sig-name descname"><span class="pre">get_conformer_sp_level</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">label</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#Scheduler.get_conformer_sp_level"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.Scheduler.get_conformer_sp_level" title="Link to this definition"></a></dt>
+<dd><p>Get the level of theory the conformer sp jobs of a species run at, including adaptive levels.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><p><strong>label</strong> (<em>str</em>) – The species label.</p>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>The conformer sp level of theory.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p><a class="reference internal" href="level.html#arc.level.Level" title="arc.level.Level">Level</a></p>
 </dd>
 </dl>
 </dd></dl>
@@ -1841,6 +1877,26 @@ tree after a restart, e.g., as the initial guess its restart uploads.</p>
 </dd>
 <dt class="field-even">Return type<span class="colon">:</span></dt>
 <dd class="field-even"><p>bool</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py method">
+<dt class="sig sig-object py" id="arc.scheduler.Scheduler.lacks_active_space">
+<span class="sig-name descname"><span class="pre">lacks_active_space</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">label</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">level</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#Scheduler.lacks_active_space"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.Scheduler.lacks_active_space" title="Link to this definition"></a></dt>
+<dd><p>Check whether a multireference (MRCI or RS2) sp of a species cannot run since no active space is known.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>label</strong> (<em>str</em>) – The species label.</p></li>
+<li><p><strong>level</strong> (<a class="reference internal" href="level.html#arc.level.Level" title="arc.level.Level"><em>Level</em></a><em>, </em><em>optional</em>) – The sp level of theory. <code class="docutils literal notranslate"><span class="pre">None</span></code> means no sp level is set.</p></li>
+</ul>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p><code class="docutils literal notranslate"><span class="pre">True</span></code> if the level is MRCI or RS2 and the species has no active space.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>bool</p>
 </dd>
 </dl>
 </dd></dl>
