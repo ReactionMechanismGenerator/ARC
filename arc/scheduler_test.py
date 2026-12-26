@@ -6776,6 +6776,30 @@ H      -0.38158795    1.01273118   -0.02607927""")),
                                      level_of_theory=Level(repr='wb97xd/def2tzvp'))
         self.assertIn('ESS troubleshooting attempts exhausted', self.sched1.output[label]['errors'])
 
+    def test_a_failed_scan_point_runs_again_on_its_own_geometry(self):
+        """
+        A failed point of a directed scan runs again on the geometry of the point.
+        A failed single point of a species runs again on the geometry of the species.
+        """
+        label, species_xyz = 'methylamine', self.spc1.get_xyz()
+        self.spc1.final_xyz = species_xyz
+        point_xyz = {**species_xyz, 'coords': species_xyz['coords'][:-1] + ((1.3, -0.7, 0.4),)}
+        scan = {'directed_scan_type': 'brute_force_sp', 'torsions': [[2, 0, 1, 5]], 'dihedrals': [120.0],
+                'rotor_index': 0}
+        cases = (('directed_scan', scan, point_xyz, 211), ('sp', dict(), species_xyz, 212))
+        for job_type, arguments, wanted_xyz, job_num in cases:
+            with self.subTest(job_type=job_type):
+                job = job_factory(job_adapter='gaussian', project='project_test', ess_settings=self.ess_settings,
+                                  species=[self.spc1], xyz=point_xyz, job_type=job_type, job_num=job_num,
+                                  level=Level(repr={'method': 'wb97xd', 'basis': 'def2tzvp'}),
+                                  project_directory=self.project_directory, **arguments)
+                job.job_status = ['done', {'status': 'errored', 'keywords': ['SCF'], 'error': '', 'line': ''}]
+                with patch.object(self.sched1, 'run_job') as run_job:
+                    self.sched1.troubleshoot_ess(label=label, job=job, level_of_theory=job.level)
+                run_job.assert_called_once()
+                self.assertEqual(run_job.call_args.kwargs['job_type'], job_type)
+                self.assertEqual(run_job.call_args.kwargs['xyz'], wanted_xyz)
+
     def test_troubleshoot_ess_under_max_attempts(self):
         """Test that troubleshoot_ess does not block when under the max_ess_trsh limit."""
         label = 'methylamine'

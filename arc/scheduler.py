@@ -5832,6 +5832,8 @@ class Scheduler(object):
                 return None
         elif conformer is not None:
             xyz = self.species_dict[label].conformers[conformer]
+        elif job.job_type == 'directed_scan':
+            xyz = job.xyz
         else:
             xyz = self.species_dict[label].final_xyz or self.species_dict[label].initial_xyz
 
