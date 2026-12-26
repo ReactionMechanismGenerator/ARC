@@ -241,8 +241,8 @@ def write_output_yml(
         if failures:
             d['energy_correction_failures'] = failures
             for failure in failures:
-                logger.warning(f"Could not compute the {failure['correction_type']} correction of "
-                               f"{spc.label} for output.yml ({failure['scope']} failure): {failure['error']}")
+                logger.warning(f"output.yml has no {failure['correction_type']} correction for "
+                               f"{spc.label} ({failure['scope']} failure): {failure['error']}")
         if spc.is_ts:
             doc['transition_states'].append(d)
         else:

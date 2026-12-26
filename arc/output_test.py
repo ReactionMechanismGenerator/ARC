@@ -3109,8 +3109,11 @@ class TestWriteOutputYml(unittest.TestCase):
                           {'correction_type': 'bond_additivity', 'scope': 'species',
                            'error': 'not applied: Arkane stops at the atom energy'}])
         self.assertEqual(record['energy_corrections'], [])
-        for correction_type in ('atom_energy', 'bond_additivity'):
-            self.assertTrue(any('CH4' in line and correction_type in line for line in logs.output))
+        messages = [log.getMessage() for log in logs.records]
+        self.assertIn(f'output.yml has no atom_energy correction for CH4 (species failure): {error}', messages)
+        self.assertIn('output.yml has no bond_additivity correction for CH4 (species failure): '
+                      'not applied: Arkane stops at the atom energy', messages)
+        self.assertFalse([message for message in messages if 'Could not compute' in message])
 
     def test_only_a_species_that_arkane_corrects_is_sent_to_the_helper(self):
         """An unconverged species or TS, and one with an Arkane YAML file, are not sent and have empty lists."""
