@@ -4434,6 +4434,7 @@ class Scheduler(object):
         Determine the most stable conformer for a species (which is not a TS).
         Also run an isomorphism check.
         Save the resulting xyz as `initial_xyz`.
+        If every single-point job failed, the energies of the finished conformer optimizations are used.
 
         Args:
             label (str): The species label.
@@ -4442,6 +4443,17 @@ class Scheduler(object):
         if self.species_dict[label].is_ts:
             raise SchedulerError('The determine_most_stable_conformer() method does not deal with transition '
                                  'state guesses.')
+        sp_stage_ended = sp_flag
+        if sp_flag and self.job_dict[label].get('conf_sp') \
+                and all(e is None for e in self.species_dict[label].conformer_energies):
+            for i, job in self.job_dict[label].get('conf_opt', dict()).items():
+                if job.job_status[1]['status'] == 'done':
+                    self.species_dict[label].conformer_energies[i] = \
+                        parser.parse_e_elect(log_file_path=job.local_path_to_output_file)
+            if any(e is not None for e in self.species_dict[label].conformer_energies):
+                sp_flag = False
+                logger.warning(f'Every conformer single-point job of {label} failed. Its conformers are ranked by the '
+                               f'energies of their optimizations, at the {self.conformer_opt_level.simple()} level.')
         if 'conf_opt' in self.job_dict[label].keys() and all(e is None for e in self.species_dict[label].conformer_energies):
             logger.error(f'No conformer converged for species {label}! Trying to troubleshoot conformer jobs...')
             for i, job in self.job_dict[label]['conf_opt'].items():
@@ -4584,7 +4596,7 @@ class Scheduler(object):
                 logger.info(f'Conformer number {xyzs_in_original_order.index(conformer_xyz)} for species {label} is '
                             f'used for geometry optimization.')
                 self.output[label]['job_types']['conf_opt'] = True
-                if sp_flag:
+                if sp_stage_ended:
                     self.output[label]['job_types']['conf_sp'] = True
 
     def determine_most_likely_ts_conformer(self, label: str):
