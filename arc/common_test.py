@@ -7,6 +7,7 @@ This module contains unit tests for ARC's common module
 
 import copy
 import datetime
+import math
 import os
 import shutil
 import tempfile
@@ -27,6 +28,23 @@ from arc.species.species import ARCSpecies
 
 
 servers = settings['servers']
+
+BENDS = ((0.0, True), (0.05, True), (0.15, True), (0.25, True), (0.6, True), (1.5, False))
+
+
+def bent_hcn(bend):
+    """
+    HCN, whose angle at C differs from 180 degrees.
+
+    Args:
+        bend (float): The difference in degrees.
+
+    Returns:
+        dict: The coordinates.
+    """
+    angle = math.radians(bend)
+    return {'symbols': ('H', 'C', 'N'), 'isotopes': (1, 12, 14),
+            'coords': ((0.0, 0.0, -1.06), (0.0, 0.0, 0.0), (0.0, 1.15 * math.sin(angle), 1.15 * math.cos(angle)))}
 
 
 class TestCommon(unittest.TestCase):
@@ -1101,7 +1119,10 @@ class TestCommon(unittest.TestCase):
         self.assertTrue(common.is_angle_linear(angle=3.0, tolerance=5.0))
 
     def test_is_xyz_linear(self):
-        """Test that we can determine the linearity of a molecule from its coordinates"""
+        """
+        Test that we can determine the linearity of a molecule from its coordinates.
+        ``xyz8`` is C2H2 0.5 degrees off the line, which is linear.
+        """
         # All 'symbols' are dummy, as linearity only depends on coordinates
         xyz1 = {'symbols': ('X', 'X', 'X'),
                 'coords': ((0.000000, 0.000000, 0.000000),
@@ -1149,7 +1170,7 @@ class TestCommon(unittest.TestCase):
                 'coords': ((-1.02600933, 2.12845307, 0.00000000),
                            (-0.77966935, 0.95278385, 0.00000000),
                            (-1.23666197, 3.17751246, 0.00000000),
-                           (-0.56023545, -0.09447399, 0.00000000))}  # C2H2, just 0.5 degree off from linearity, so NOT linear
+                           (-0.56023545, -0.09447399, 0.00000000))}
 
         xyz9 = {'symbols': ('X', 'X', 'X'),
                 'coords': ((-1.1998, 0.1610, 0.0275),
@@ -1182,8 +1203,32 @@ class TestCommon(unittest.TestCase):
         self.assertFalse(common.is_xyz_linear(xyz3))  # NO2, a non-linear 3-atom molecule
         self.assertFalse(common.is_xyz_linear(xyz4))  # NH2, a non-linear 3-atom molecule
         self.assertFalse(common.is_xyz_linear(xyz5))  # HSO, a non-linear 3-atom molecule
-        self.assertFalse(common.is_xyz_linear(xyz8))  # C2H2, just 0.5 degree off from linearity, so NOT linear
+        self.assertTrue(common.is_xyz_linear(xyz8), 'C2H2, just 0.5 degrees off the line, is linear')
         self.assertFalse(common.is_xyz_linear(xyz10)) # mono-atomic species, non-linear
+
+    def test_is_xyz_linear_by_bend(self):
+        """Test that a bend counts as linear up to the limit that a single angle has"""
+        for bend, linear in BENDS:
+            with self.subTest(bend=bend):
+                self.assertIs(common.is_xyz_linear(bent_hcn(bend)), linear)
+
+    def test_get_linearity(self):
+        """Test that the number of frequencies overrules the geometry only within 5 degrees of the line"""
+        water = {'symbols': ('H', 'O', 'H'), 'isotopes': (1, 16, 1),
+                 'coords': ((0.76, 0.59, 0.0), (0.0, 0.0, 0.0), (-0.76, 0.59, 0.0))}
+        pair = {'symbols': ('H', 'H'), 'isotopes': (1, 1), 'coords': ((0.0, 0.0, 0.0), (0.0, 0.0, 0.74))}
+        atom = {'symbols': ('H',), 'isotopes': (1,), 'coords': ((0.0, 0.0, 0.0),)}
+        for name, xyz, n_freqs, linear in (('water', water, None, False), ('water', water, 3, False),
+                                           ('water', water, 4, False),
+                                           ('0.6', bent_hcn(0.6), None, True), ('0.6', bent_hcn(0.6), 4, True),
+                                           ('0.6', bent_hcn(0.6), 3, False), ('0.6', bent_hcn(0.6), 9, True),
+                                           ('4.9', bent_hcn(4.9), None, False), ('4.9', bent_hcn(4.9), 4, True),
+                                           ('4.9', bent_hcn(4.9), 3, False), ('4.9', bent_hcn(4.9), 9, False),
+                                           ('5.1', bent_hcn(5.1), 4, False),
+                                           ('pair', pair, 1, True), ('pair', pair, 0, True),
+                                           ('atom', atom, 0, False), ('no geometry', None, 4, None)):
+            with self.subTest(molecule=name, n_freqs=n_freqs):
+                self.assertIs(common.get_linearity(xyz, n_freqs), linear)
 
     def test_get_angle_in_180_range(self):
         """Test the getting a corresponding angle in the -180 to +180 range"""
