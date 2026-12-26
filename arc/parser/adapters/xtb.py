@@ -141,7 +141,10 @@ class XTBParser(ESSAdapter, ABC):
         Parse the frequencies from a freq job output file.
         xTB prints frequencies twice (once after the Hessian and once in the
         Frequency Printout section). This method reads ALL eigval blocks and
-        returns only the last complete one to ensure we get the final values.
+        returns only the last one that holds a value to ensure we get the final values.
+        xTB can print other lines inside a table, so a table ends only where the next
+        ``vibrational frequencies`` line starts another one. In a log without such a
+        line, a table ends at the first line that is not an ``eigval :`` line.
 
         Returns: np.ndarray | None
             The parsed frequencies (in cm^-1).
@@ -150,6 +153,7 @@ class XTBParser(ESSAdapter, ABC):
         all_blocks = list()
         current_block = list()
         lines = _get_lines_from_file(self.log_file_path)
+        has_headers = any('vibrational frequencies' in line for line in lines)
 
         for line in lines:
             if 'eigval :' in line:
@@ -159,8 +163,8 @@ class XTBParser(ESSAdapter, ABC):
                         current_block.append(float(split))
                     except ValueError:
                         continue
-            elif current_block:
-                # End of an eigval run
+            elif current_block and (not has_headers or 'vibrational frequencies' in line):
+                # End of an eigval table
                 all_blocks.append(current_block)
                 current_block = list()
         if current_block:
