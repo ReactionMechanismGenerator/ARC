@@ -390,6 +390,30 @@ H      -1.16115119    0.31478894   -0.81506145
         filtered_results_2 = plotter.clean_scan_results(results_2)
         self.assertEqual(filtered_results_2, correct_results)
 
+    def assert_1d_plot_after(self, plot_2d):
+        """
+        Draw a 2D scan and then a 1D scan in one process, and check that both figures are saved.
+
+        Args:
+            plot_2d (Callable): The function that draws the 2D scan.
+        """
+        for name in ('xlim', 'ylim'):
+            self.addCleanup(setattr, plotter.plt, name, getattr(plotter.plt, name))
+        points = {(120.0 * i, 120.0 * j): {'energy': i + j} for i in range(-1, 2) for j in range(-1, 2)}
+        plot_2d(results={'directed_scan_type': 'cont_opt', 'scans': [[1, 2, 3, 4], [2, 3, 4, 5]],
+                         'directed_scan': points}, path=self.scratch_dir)
+        plotter.plot_1d_rotor_scan(angles=[-180, -60, 60, 180], energies=[0, 5, 5, 0], path=self.scratch_dir,
+                                   scan=[1, 2, 3, 4])
+        self.assertEqual(sorted(os.listdir(self.scratch_dir)),
+                         ['[2, 3].png', 'cont_opt_[[1, 2, 3, 4], [2, 3, 4, 5]].png'])
+        self.assertTrue(callable(plotter.plt.xlim) and callable(plotter.plt.ylim))
+
+    def test_a_1d_rotor_scan_is_plotted_after_a_2d_one(self):
+        self.assert_1d_plot_after(plotter.plot_2d_rotor_scan)
+
+    def test_a_1d_rotor_scan_is_plotted_after_a_scan_of_a_bond_and_a_dihedral(self):
+        self.assert_1d_plot_after(plotter.plot_2d_scan_bond_dihedral)
+
     def test_make_multi_species_output_file(self):
         """Test the make_multi_species_output_file function"""
         # The xyzs used in the ARCSpecies are dummy xyzs, they are not the actual xyzs used in the output file

@@ -2844,6 +2844,9 @@ class Scheduler(object):
     def run_scan_jobs(self, label: str):
         """
         Spawn rotor scan jobs using 'final_xyz' for species (or TS).
+        A continuous directed scan that has no unfinished job starts here, at its first point. Its counter, start
+        angles and results are emptied first, since they can belong to another geometry. So if a restart finds no job
+        of a continuous scan, the whole scan begins again.
 
         Args:
             label (str): The species label.
@@ -2905,6 +2908,7 @@ class Scheduler(object):
                                     # The previous job hasn't finished.
                                     break
                             else:
+                                rotor.update(cont_indices=list(), original_dihedrals=list(), directed_scan=dict())
                                 self.spawn_directed_scan_jobs(label, rotor_index=i)
                         else:
                             self.spawn_directed_scan_jobs(label, rotor_index=i)
@@ -4058,6 +4062,8 @@ class Scheduler(object):
         While a ``brute_force`` scan of this rotor is unfinished, e.g., if ARC was stopped during its submission, only
         its missing points are submitted (see ``get_known_scan_points()``). Otherwise the whole scan is submitted, and
         results of an earlier scan of the rotor are dropped, since they can belong to another geometry.
+        The counter of a ``cont`` scan moves to the next point before a job is submitted, because the restart file is
+        saved during the submission. A restart that finds the job then goes on with the next point.
 
         Args:
             label (str): The species label.
@@ -4144,6 +4150,8 @@ class Scheduler(object):
                 original_dihedrals.append(get_angle_in_180_range(dihedral))
             if not any(self.species_dict[label].rotors_dict[rotor_index]['cont_indices']):
                 # This is the first call for this cont_opt directed rotor, spawn the first job w/o changing dihedrals.
+                for index in range(len(torsions) if 'diagonal' in directed_scan_type else 1):
+                    self.species_dict[label].rotors_dict[rotor_index]['cont_indices'][index] += 1
                 self.run_job(label=label,
                              xyz=self.species_dict[label].final_xyz,
                              level_of_theory=self.scan_level,
@@ -4153,7 +4161,6 @@ class Scheduler(object):
                              dihedrals=original_dihedrals,
                              rotor_index=rotor_index,
                              )
-                self.species_dict[label].rotors_dict[rotor_index]['cont_indices'][0] += 1
                 return
             else:
                 # this is NOT the first call for this cont_opt directed rotor, check that ``xyz`` was given.
@@ -4187,15 +4194,6 @@ class Scheduler(object):
                                                       count=False,
                                                       xyz=modified_xyz)
                 modified_xyz = self.species_dict[label].initial_xyz
-            self.run_job(label=label,
-                         xyz=modified_xyz,
-                         level_of_theory=self.scan_level,
-                         job_type='directed_scan',
-                         directed_scan_type=directed_scan_type,
-                         torsions=torsions,
-                         dihedrals=dihedrals,
-                         rotor_index=rotor_index,
-                         )
 
             if 'diagonal' in directed_scan_type:
                 # increment ALL counters for a diagonal scan
@@ -4210,6 +4208,9 @@ class Scheduler(object):
                     elif (self.species_dict[label].rotors_dict[rotor_index]['cont_indices'][index] == max_num - 1
                           and index < len(torsions) - 1):
                         self.species_dict[label].rotors_dict[rotor_index]['cont_indices'][index] = 0
+            self.run_job(label=label, xyz=modified_xyz, level_of_theory=self.scan_level, job_type='directed_scan',
+                         directed_scan_type=directed_scan_type, torsions=torsions, dihedrals=dihedrals,
+                         rotor_index=rotor_index)
 
     def process_directed_scans(self, label: str, pivots: list[int] | list[list[int]]):
         """
