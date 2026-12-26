@@ -164,7 +164,7 @@ class XTBParser(ESSAdapter, ABC):
                     except ValueError:
                         continue
             elif current_block and (not has_headers or 'vibrational frequencies' in line):
-                # End of an eigval table
+                # End of an eigval run
                 all_blocks.append(current_block)
                 current_block = list()
         if current_block:
