@@ -12,6 +12,7 @@ import shutil
 import tempfile
 import time
 import unittest
+from unittest.mock import Mock
 
 import arc.parser.parser as parser
 from ase.data import atomic_masses, atomic_numbers
@@ -1754,6 +1755,135 @@ H      -1.69381305    0.40788834    0.90078104"""
                                            species=ARCSpecies(label='N', is_ts=False,
                                                               xyz="""N      0.0   0.0    0.0"""))
         self.assertEqual(active, {'e_o': (5, 4), 'occ': [3, 1, 1, 0, 1, 0, 0, 0], 'closed': [1, 0, 0, 0, 0, 0, 0, 0]})
+
+    def test_get_core_electrons(self):
+        """Test the frozen-core electron count of each element"""
+        expected = {'H': 0, 'D': 0, 'T': 0, 'He': 0, 'Li': 2, 'C': 2, 'Ne': 2, 'Na': 10, 'S': 10, 'Cl': 10,
+                    'Ar': 10, 'K': 18, 'Zn': 18, 'Ga': 28, 'Br': 28, 'Kr': 28, 'Rb': 36, 'Cd': 36, 'In': 46,
+                    'I': 46, 'Xe': 46, 'Cs': 54, 'Yb': 54, 'Lu': 68, 'Hg': 68, 'Tl': 78, 'Rn': 78}
+        for symbol, core_electrons in expected.items():
+            self.assertEqual(parser.get_core_electrons(symbol), core_electrons, symbol)
+        with self.assertRaises(ValueError):
+            parser.get_core_electrons('Fr')
+
+    def test_parse_active_space_third_row(self):
+        """Test that a third-row atom contributes 10 core electrons to the active space count"""
+        sp_lines = ['                                         ***  PROGRAM SYSTEM MOLPRO  ***\n',
+                    ' NUCLEAR CHARGE:                   18\n',
+                    ' Number of core orbitals:           5 (   3   1   1   0 )\n',
+                    ' Number of closed-shell orbitals:   4 (   2   1   1   0 )\n',
+                    ' Molpro calculation terminated\n']
+        tmp_dir = tempfile.mkdtemp()
+        try:
+            path = os.path.join(tmp_dir, 'H2S_CCSD.out')
+            with open(path, 'w') as f:
+                f.writelines(sp_lines)
+            active = parser.parse_active_space(sp_path=path, species=ARCSpecies(label='H2S', smiles='S'))
+        finally:
+            shutil.rmtree(tmp_dir)
+        self.assertEqual(active, {'e_o': (8, 4), 'occ': [5, 2, 2, 0], 'closed': [2, 1, 1, 0]})
+
+    def _parse_synthetic_molpro(self, sp_lines, species):
+        """
+        Write a synthetic Molpro output and parse its active space.
+
+        Args:
+            sp_lines (list[str]): The output lines.
+            species (ARCSpecies): The species to consider.
+
+        Returns:
+            dict: The parsed active space.
+        """
+        tmp_dir = tempfile.mkdtemp()
+        try:
+            path = os.path.join(tmp_dir, 'sp_CCSD.out')
+            with open(path, 'w') as f:
+                f.writelines(['                                         ***  PROGRAM SYSTEM MOLPRO  ***\n']
+                             + sp_lines + [' Molpro calculation terminated\n'])
+            return parser.parse_active_space(sp_path=path, species=species)
+        finally:
+            shutil.rmtree(tmp_dir)
+
+    def test_parse_active_space_ecp(self):
+        """Test that the printed core is used when an ECP removes electrons from the nuclear charge"""
+        sp_lines = [' Library entry BR     ECP ECP10MDF             selected for group  1\n',
+                    ' Library entry BR     S cc-pVTZ-PP           selected for orbital group  1\n',
+                    ' NUCLEAR CHARGE:                   26\n',
+                    ' Number of core orbitals:           9 (   4   2   2   1 )\n',
+                    ' Number of closed-shell orbitals:   4 (   2   1   1   0 )\n']
+        species = ARCSpecies(label='HBr', smiles='Br')
+        with self.assertNoLogs('arc', level='WARNING'):
+            active = self._parse_synthetic_molpro(sp_lines, species)
+        self.assertEqual(active, {'e_o': (8, 4), 'occ': [6, 3, 3, 1], 'closed': [2, 1, 1, 0]})
+
+    def test_parse_active_space_no_core_line(self):
+        """Test that the element table gives the core electrons when no core line is printed"""
+        sp_lines = [' NUCLEAR CHARGE:                   18\n',
+                    ' Number of closed-shell orbitals:   9 (   9 )\n']
+        active = self._parse_synthetic_molpro(sp_lines, ARCSpecies(label='H2S', smiles='S'))
+        self.assertEqual(active, {'e_o': (8, 9)})
+
+    def test_parse_active_space_core_mismatch_warns(self):
+        """Test that a printed core which disagrees with the table, with no ECP, is used and warned about"""
+        sp_lines = [' NUCLEAR CHARGE:                   18\n',
+                    ' Number of core orbitals:           1 (   1   0   0   0 )\n',
+                    ' Number of closed-shell orbitals:   8 (   4   2   2   0 )\n']
+        with self.assertLogs('arc', level='WARNING') as cm:
+            active = self._parse_synthetic_molpro(sp_lines, ARCSpecies(label='H2S', smiles='S'))
+        self.assertEqual(active, {'e_o': (16, 8), 'occ': [5, 2, 2, 0], 'closed': [4, 2, 2, 0]})
+        self.assertEqual(len(cm.output), 1)
+        self.assertIn('H2S', cm.output[0])
+        self.assertIn('2', cm.output[0])
+        self.assertIn('10', cm.output[0])
+
+    def test_parse_active_space_past_rn_printed_core(self):
+        """Test that a printed core line is used for an element the core table does not cover"""
+        sp_lines = [' NUCLEAR CHARGE:                   88\n',
+                    ' Number of core orbitals:          43 (  43 )\n',
+                    ' Number of closed-shell orbitals:   1 (   1 )\n']
+        species = Mock(label='FrH', charge=0)
+        species.get_xyz.return_value = {'symbols': ('Fr', 'H')}
+        with self.assertNoLogs('arc', level='WARNING'):
+            active = self._parse_synthetic_molpro(sp_lines, species)
+        self.assertEqual(active, {'e_o': (2, 1), 'occ': [44], 'closed': [1]})
+
+    def test_parse_active_space_ecp_no_core_line(self):
+        """Test that an ECP with no core line gives no active space and a warning"""
+        sp_lines = [' Library entry BR     ECP ECP28MDF             selected for group  1\n',
+                    ' NUCLEAR CHARGE:                    8\n',
+                    ' Number of closed-shell orbitals:   4 (   4 )\n']
+        with self.assertLogs('arc', level='WARNING') as cm:
+            active = self._parse_synthetic_molpro(sp_lines, ARCSpecies(label='HBr', smiles='Br'))
+        self.assertIsNone(active)
+        self.assertEqual(len(cm.output), 1)
+        self.assertIn('HBr', cm.output[0])
+        self.assertIn('ECP', cm.output[0])
+
+    def test_parse_active_space_large_core_ecp_no_core_line(self):
+        """Test that an ECP larger than its element's table core, with no core line, gives no active space"""
+        sp_lines = [' Library entry CU     ECP ECP28MDF             selected for group  1\n',
+                    ' NUCLEAR CHARGE:                   10\n',
+                    ' Number of closed-shell orbitals:   5 (   5 )\n']
+        species = Mock(label='CuF', charge=0)
+        species.get_xyz.return_value = {'symbols': ('Cu', 'F')}
+        with self.assertLogs('arc', level='WARNING') as cm:
+            active = self._parse_synthetic_molpro(sp_lines, species)
+        self.assertIsNone(active)
+        self.assertEqual(len(cm.output), 1)
+        self.assertIn('CuF', cm.output[0])
+        self.assertIn('ECP', cm.output[0])
+
+    def test_parse_active_space_core_exceeds_electrons(self):
+        """Test that a core count above the electron count is refused with a warning"""
+        sp_lines = [' NUCLEAR CHARGE:                   18\n',
+                    ' Number of core orbitals:          10 (  10 )\n',
+                    ' Number of closed-shell orbitals:   1 (   1 )\n']
+        with self.assertLogs('arc', level='WARNING') as cm:
+            active = self._parse_synthetic_molpro(sp_lines, ARCSpecies(label='H2S', smiles='S'))
+        self.assertIsNone(active)
+        self.assertIn('H2S', cm.output[-1])
+        self.assertIn('20', cm.output[-1])
+        self.assertIn('18', cm.output[-1])
 
     # ----- xTB-specific improvements -----
 

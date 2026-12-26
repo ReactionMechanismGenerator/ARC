@@ -4,7 +4,7 @@ A module for parsing information from various files.
 
 import os
 import re
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Iterable
 from collections.abc import Callable
 
 import numpy as np
@@ -12,6 +12,7 @@ import pandas as pd
 
 from arc.common import get_angle_in_180_range, get_logger
 from arc.exceptions import ConverterError, InputError, ParserError
+from arc.molecule.element import get_element
 from arc.parser.factory import ess_factory
 from arc.species.converter import str_to_xyz
 
@@ -940,9 +941,65 @@ def process_conformers_file(conformers_path: str) -> tuple[list[dict[str, tuple]
     return xyzs, energies
 
 
+NOBLE_GAS_CORE_RANGES = ((2, 0), (10, 2), (18, 10), (30, 18), (36, 28), (48, 36), (54, 46),
+                         (70, 54), (80, 68), (86, 78))
+
+MOLPRO_LIBRARY_ECP_PATTERN = re.compile(r'Library entry\s+\S+\s+ECP\s')
+
+
+def get_atomic_number(symbol: str) -> int:
+    """
+    Get the atomic number of an element.
+
+    Args:
+        symbol (str): The element symbol, e.g., 'S'. 'D' and 'T' are treated as hydrogen.
+
+    Returns:
+        int: The atomic number.
+    """
+    return get_element('H' if symbol in ('D', 'T') else symbol).number
+
+
+def get_core_electrons(symbol: str) -> int:
+    """
+    Get the number of frozen-core electrons of an element: the noble-gas core, plus the filled (n-1)d shell for
+    p-block elements from Ga on and the filled 4f shell from Lu on. Each entry of ``NOBLE_GAS_CORE_RANGES`` is
+    the last atomic number of a range and the number of frozen-core electrons in it.
+
+    Args:
+        symbol (str): The element symbol, e.g., 'S'. 'D' and 'T' are treated as hydrogen.
+
+    Returns:
+        int: The number of core electrons.
+    """
+    number = get_atomic_number(symbol)
+    for last_number, core_electrons in NOBLE_GAS_CORE_RANGES:
+        if number <= last_number:
+            return core_electrons
+    raise ValueError(f'No frozen-core electron count is defined for element {symbol} (Z = {number}).')
+
+
+def sum_core_electrons(symbols: Iterable[str]) -> int | None:
+    """
+    Sum the frozen-core electrons of the given atoms.
+
+    Args:
+        symbols (Iterable[str]): The element symbols of the atoms.
+
+    Returns:
+        int | None: The number of core electrons, or ``None`` if an element has no table entry.
+    """
+    try:
+        return sum(get_core_electrons(symbol) for symbol in symbols)
+    except ValueError:
+        return None
+
+
 def parse_active_space(sp_path: str, species: 'ARCSpecies') -> dict[str, list[int] | tuple[int, int]] | None:
     """
     Parse the active space (electrons and orbitals) from a Molpro CCSD output file.
+    Molpro reports an ECP from its library in a line such as
+    ``Library entry BR     ECP ECP10MDF             selected for group  1``.
 
     Args:
         sp_path (str): The path to the sp job output file.
@@ -956,21 +1013,27 @@ def parse_active_space(sp_path: str, species: 'ARCSpecies') -> dict[str, list[in
                  'frozen' (list[int]): The frozen orbitals.
                  'core' (list[int]): The core orbitals.
                  'e_o' (tuple[int, int]): The number of active electrons, determined by the total number
-                 of electrons minus the core electrons (2 e's per heavy atom), and the number of active
-                 orbitals, determined by the number of closed-shell orbitals and active orbitals
+                 of electrons minus twice the number of core orbitals Molpro printed (or, if it printed
+                 none, the frozen-core electrons of each atom, see ``get_core_electrons``), and the number
+                 of active orbitals, determined by the number of closed-shell orbitals and active orbitals
                  (w/o core orbitals).
+            ``None`` if the file is not a Molpro output, if an ECP is used and Molpro printed no core
+            orbitals, or if no core count in [0, number of electrons] can be determined.
     """
     if not os.path.isfile(sp_path):
         raise InputError(f'Could not find file {sp_path}')
     if not determine_ess(sp_path) == 'molpro':
         return None
     active = dict()
-    num_heavy_atoms = sum([1 for symbol in species.get_xyz()['symbols'] if symbol not in ['H', 'D', 'T']])
+    symbols = species.get_xyz()['symbols']
     nuclear_charge, total_closed_shell_orbitals, total_active_orbitals = None, None, None
     core_orbitals, closed_shell_orbitals, active_orbitals = None, None, None
+    total_core_orbitals, has_library_ecp = None, False
     with open(sp_path, 'r') as f:
         lines = f.readlines()
     for line in lines:
+        if MOLPRO_LIBRARY_ECP_PATTERN.search(line):
+            has_library_ecp = True
         if 'NUCLEAR CHARGE:' in line:
             #  NUCLEAR CHARGE:                   32
             nuclear_charge = int(line.split()[-1])
@@ -978,6 +1041,7 @@ def parse_active_space(sp_path: str, species: 'ARCSpecies') -> dict[str, list[in
             # Number of core orbitals:           1 (   1   0   0   0   0   0   0   0 )
             # Number of core orbitals:           3 (   3 )
             core_orbitals = line.split('(')[-1].split(')')[0].split()
+            total_core_orbitals = int(line.split('(')[0].split()[-1])
         if 'Number of closed-shell orbitals:' in line:
             #  Number of closed-shell orbitals:  11 (   9   2 )
             #  Number of closed-shell orbitals:   8 (   8 )
@@ -993,7 +1057,31 @@ def parse_active_space(sp_path: str, species: 'ARCSpecies') -> dict[str, list[in
             break
     if nuclear_charge is None:
         return None
-    active_space_electrons = nuclear_charge - species.charge - 2 * num_heavy_atoms
+    atomic_number_sum = sum(get_atomic_number(symbol) for symbol in symbols)
+    has_ecp = has_library_ecp or nuclear_charge < atomic_number_sum
+    if total_core_orbitals is None:
+        if has_ecp:
+            logger.warning(f'Molpro printed no core orbitals for {species.label}, which has an ECP. '
+                           f'The ECP core cannot be split per atom. Not setting an active space.')
+            return None
+        num_core_electrons = sum_core_electrons(symbols)
+        if num_core_electrons is None:
+            logger.warning(f'Molpro printed no core orbitals for {species.label}, and the element table '
+                           f'has no core count for one of its elements. Not setting an active space.')
+            return None
+    else:
+        num_core_electrons = 2 * total_core_orbitals
+        table_core_electrons = None if has_ecp else sum_core_electrons(symbols)
+        if table_core_electrons is not None and num_core_electrons != table_core_electrons:
+            logger.warning(f'Molpro froze {num_core_electrons} core electrons for {species.label}, '
+                           f'but the element table gives {table_core_electrons}. '
+                           f'Using the {num_core_electrons} core electrons Molpro printed.')
+    num_electrons = nuclear_charge - species.charge
+    if not 0 <= num_core_electrons <= num_electrons:
+        logger.warning(f'Got {num_core_electrons} core electrons for {species.label}, which has '
+                       f'{num_electrons} electrons. Not setting an active space.')
+        return None
+    active_space_electrons = num_electrons - num_core_electrons
     if (total_closed_shell_orbitals is None) ^ (total_active_orbitals is None):
         num_active_space_orbitals = total_closed_shell_orbitals or total_active_orbitals
     else:
