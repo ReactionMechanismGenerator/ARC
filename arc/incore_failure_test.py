@@ -2,12 +2,11 @@
 # encoding: utf-8
 
 """
-Caller controls and regressions for failures of incore jobs.
+Tests of what ARC does with a failed incore job, and with a good one in the same setup.
 
 The real Scheduler runs from its constructor through its main loop. Only program launches,
-time.sleep(), and the job-ledger location are replaced while it runs. Good-job controls run
-beside the failure cases.
-Failures below must be recorded without accepting partial results. Tests use default troubleshooting.
+time.sleep(), and the job-ledger location are replaced while it runs.
+A failure is recorded, and no part of its result is accepted. The troubleshooting is the default one.
 
 The outputs are:
 
@@ -442,7 +441,7 @@ class TestFailureCaller(_ProbeTestCase):
         self.assertEqual(self.scheduler.running_jobs, {})
 
     def test_default_frequency_failure_records_an_error(self):
-        """The existing failure route is bounded and records the failed species, including after restart."""
+        """A failed frequency job is not repeated without end, and its species has an error, also after a restart."""
         for software in ('xtb', 'torchani'):
             for repeat in (None, 'rerun', 'restart'):
                 with self.subTest(software=software, repeat=repeat):
@@ -463,7 +462,7 @@ class TestFailureCaller(_ProbeTestCase):
 class TestTorchANI(_ProbeTestCase):
     """Failed torchani results are rejected before downstream parsing."""
 
-    def test_no_output_stops_arc(self):
+    def test_no_output_fails_the_job(self):
         """Missing or empty output fails this job without stopping ARC."""
         for kinds in (('opt',), ('conf_opt', 'opt'), ('sp',), ('freq',)):
             with self.subTest(kinds=kinds):
@@ -472,7 +471,7 @@ class TestTorchANI(_ProbeTestCase):
                 self.run_arc('torchani', kinds, outputs={key: None})
                 self.assert_bad()
 
-    def test_an_empty_output_stops_arc(self):
+    def test_an_empty_output_fails_the_job(self):
         """Missing or empty output fails this job without stopping ARC."""
         for kinds in (('opt',), ('conf_opt', 'opt'), ('sp',), ('freq',)):
             with self.subTest(kinds=kinds):
@@ -481,14 +480,14 @@ class TestTorchANI(_ProbeTestCase):
                 self.run_arc('torchani', kinds, outputs={key: ''})
                 self.assert_bad()
 
-    def test_an_optimization_with_an_error_or_no_result_stops_arc(self):
+    def test_an_optimization_with_an_error_or_no_result_fails_the_job(self):
         """Explicit errors and missing optimized geometry fail this job."""
         for output in (ANI_ERROR, 'opt_xyz: null\n'):
             self.new_project()
             self.run_arc('torchani', ('opt',), outputs={'opt': output})
             self.assert_bad()
 
-    def test_a_cut_geometry_stops_arc(self):
+    def test_a_cut_geometry_fails_the_job(self):
         """A geometry cut in coordinates or symbols fails this job."""
         for lines in (20, 80):
             for kinds in (('opt',), ('conf_opt', 'opt')):
@@ -497,9 +496,13 @@ class TestTorchANI(_ProbeTestCase):
                 self.assert_bad()
 
     def test_a_ts_whose_optimization_failed_keeps_its_guess(self):
-        """A failed TS optimization must not certify its starting guess."""
+        """A failed TS optimization leaves the guess as it was, and the guess does not become the optimized geometry."""
         self.run_arc('torchani', ('opt',), outputs={'opt': ANI_ERROR}, species=('', WATER), is_ts=True, multiplicity=1, charge=0)
         self.assert_bad()
+        self.assertIsNone(self.species.final_xyz)
+        self.assertEqual(len(self.species.ts_guesses), 1)
+        self.assert_geometry(self.species.ts_guesses[0].get_xyz(), self.scaled(1.02))
+        self.assert_geometry(self.species.get_xyz(), self.scaled(1.02))
 
     def test_an_optimization_that_ran_out_of_steps(self):
         """The script reports step exhaustion, and the adapter rejects it even with exit code zero."""
@@ -533,7 +536,7 @@ class TestTorchANI(_ProbeTestCase):
             self.assertIsNone(self.species.conformer_energies[1])
 
     def test_a_frequency_job_with_an_error_fails(self):
-        """the species is reported as not converged."""
+        """The species is reported as not converged."""
         self.run_arc('torchani', ('freq',), species=('O', WATER), outputs={'freq': ANI_ERROR})
         self.assert_failed('Could not troubleshoot freq for spc!')
     def test_a_frequency_output_that_is_cut(self):
@@ -608,7 +611,7 @@ class TestTorchANI(_ProbeTestCase):
 class TestOpenBabel(_ProbeTestCase):
     """Failed openbabel results are rejected before downstream parsing."""
 
-    def test_no_output_stops_arc(self):
+    def test_no_output_fails_the_job(self):
         """Missing or empty output fails this job without stopping ARC."""
         for kinds in (('opt',), ('conf_opt', 'opt'), ('sp',)):
             with self.subTest(kinds=kinds):
@@ -617,7 +620,7 @@ class TestOpenBabel(_ProbeTestCase):
                 self.run_arc('openbabel', kinds, outputs={key: None})
                 self.assert_bad()
 
-    def test_an_empty_output_stops_arc(self):
+    def test_an_empty_output_fails_the_job(self):
         """Missing or empty output fails this job without stopping ARC."""
         for kinds in (('opt',), ('conf_opt', 'opt'), ('sp',)):
             with self.subTest(kinds=kinds):
@@ -626,7 +629,7 @@ class TestOpenBabel(_ProbeTestCase):
                 self.run_arc('openbabel', kinds, outputs={key: ''})
                 self.assert_bad()
 
-    def test_a_cut_geometry_stops_arc(self):
+    def test_a_cut_geometry_fails_the_job(self):
         """Invalid output must produce a failed job and a species error."""
         self.run_arc('openbabel', ('opt',), outputs={'opt': through(OB_OPT, '  H')})
         self.assert_bad()
@@ -660,7 +663,7 @@ class TestOpenBabel(_ProbeTestCase):
 class TestXTB(_ProbeTestCase):
     """Failed xtb results are rejected before downstream parsing."""
 
-    def test_no_output_stops_arc(self):
+    def test_no_output_fails_the_job(self):
         """Missing or empty output fails this job without stopping ARC."""
         for kinds in (('opt',), ('conf_opt', 'opt'), ('sp',), ('freq',)):
             with self.subTest(kinds=kinds):
@@ -669,7 +672,7 @@ class TestXTB(_ProbeTestCase):
                 self.run_arc('xtb', kinds, outputs={key: None})
                 self.assert_bad()
 
-    def test_an_empty_output_stops_arc(self):
+    def test_an_empty_output_fails_the_job(self):
         """Missing or empty output fails this job without stopping ARC."""
         for kinds in (('opt',), ('conf_opt', 'opt'), ('sp',), ('freq',)):
             with self.subTest(kinds=kinds):
@@ -678,7 +681,7 @@ class TestXTB(_ProbeTestCase):
                 self.run_arc('xtb', kinds, outputs={key: ''})
                 self.assert_bad()
 
-    def test_an_optimization_without_a_whole_geometry_stops_arc(self):
+    def test_an_optimization_without_a_whole_geometry_fails_the_job(self):
         """An incomplete xTB geometry fails the job without crashing ARC."""
         for output in ('', XTB_CRASH, through(XTB_OPT, '* total energy'), through(XTB_OPT, 'V2000', more=5)):
             self.new_project()
@@ -733,12 +736,12 @@ class TestXTB(_ProbeTestCase):
         self.assert_bad()
 
     def test_no_conformer_converged(self):
-        """the species is reported as not converged."""
+        """The species is reported as not converged."""
         self.run_arc('xtb', ('conf_opt', 'opt'), outputs={'conf_opt': XTB_CRASH})
         self.assert_failed('Could not troubleshoot conf_opt for spc!')
         self.assertEqual(self.started, ['conf_opt_0', 'conf_opt_1'])
     def test_a_frequency_job_without_frequencies_fails(self):
-        """the species is reported as not converged."""
+        """The species is reported as not converged."""
         for output in ('', XTB_CRASH, through(XTB_FREQ, ':: total energy')):
             with self.subTest(lines=output.count('\n')):
                 self.new_project()
@@ -927,11 +930,11 @@ class TestSella(_ProbeTestCase):
         self.run_shell = run_shell
         self.run_arc('xtb', ('opt',), species=('', WATER), expect=expect, is_ts=True, multiplicity=1, charge=0)
     def test_control(self):
-        """the geometry in the output is the geometry of the TS."""
+        """The geometry in the output is the geometry of the TS."""
         self.run_sella(self.TS)
         self.assert_goes_on()
         self.assert_geometry(self.species.final_xyz, WATER)
-    def test_a_failure_stops_arc(self):
+    def test_a_failed_run_fails_the_job(self):
         """A failed Sella process fails the job without stopping ARC."""
         for output, stderr, returncode in ((None, (), 0), (None, ('Traceback (most recent call last):',), 1),
                                            (self.TS, ('Killed',), 1), (self.TS, (), 1)):
@@ -948,7 +951,7 @@ class TestSella(_ProbeTestCase):
             self.assert_bad()
 
     def test_an_optimization_that_ran_out_of_steps(self):
-        """Sella must report step exhaustion and the job must fail."""
+        """A whole output that also says that the optimization did not converge fails the job."""
         self.run_sella(self.TS + 'error: Optimization did not converge\n')
         self.assert_bad()
 
@@ -986,13 +989,13 @@ class TestScans(_ProbeTestCase):
                                        directed_scan_type='brute_force_opt', dihedrals=[dihedral], rotor_index=0)
             self.scheduler.schedule_jobs()
     def test_control_of_a_scan(self):
-        """the 45 energies are read, and both rotors are used."""
+        """The 45 energies are read, and both rotors are used."""
         self.run_scans(XTB_SCAN, XTB_SCAN_LOG)
         self.assert_goes_on(XTB_ENDED_WELL * 2)
         self.assertEqual([rotor['success'] for rotor in self.species.rotors_dict.values()], [True, True])
         self.assertEqual([torsion['symmetry_number'] for torsion in self.report()['statmech']['torsions']], [3, 3])
     def test_control_of_a_directed_scan(self):
-        """both energies are read, and are saved relative to the lower one."""
+        """Both energies are read, and are saved relative to the lower one."""
         for software in ('xtb', 'torchani', 'openbabel'):
             with self.subTest(software=software):
                 self.new_project()
@@ -1011,7 +1014,24 @@ class TestScans(_ProbeTestCase):
             self.run_scans(through(XTB_SCAN, 'scaning constraint'), through(XTB_SCAN_LOG, 'energy:', points, more=9))
             self.assert_bad()
 
-    def test_a_directed_scan_point_without_an_energy_stops_arc(self):
+    def assert_scan_energies_are_refused(self, scan_log):
+        """The log of xTB is whole, and each scan job fails for the energies in its second file alone."""
+        self.run_scans(XTB_SCAN, scan_log)
+        self.assert_bad()
+        self.assertEqual({job.job_status[1]['error'] for job in self.scheduler.job_dict['spc']['scan'].values()},
+                         {'Incomplete or non-finite scan energies'})
+
+    def test_a_scan_with_one_energy_too_few(self):
+        """A scan that lacks the last of its 45 energies is refused."""
+        self.assert_scan_energies_are_refused(through(XTB_SCAN_LOG, 'energy:', 44, more=9))
+
+    def test_a_scan_with_an_energy_that_is_not_finite(self):
+        """A scan whose 45 energies hold a nan is refused."""
+        scan_log = XTB_SCAN_LOG.replace('energy: -11.391534220448', 'energy: nan')
+        self.assertEqual(scan_log.count('energy: nan'), 1)
+        self.assert_scan_energies_are_refused(scan_log)
+
+    def test_a_directed_scan_point_without_an_energy_is_left_out(self):
         """A failed point is recorded and cannot stop the successful point from being saved."""
         for software, output in (('xtb', ''), ('torchani', ANI_GEOMETRY), ('openbabel', OB_GEOMETRY)):
             self.new_project()
@@ -1026,8 +1046,11 @@ class TestScans(_ProbeTestCase):
         self.assertEqual(len(read_yaml_file(self.rotor['scan_path'])['directed_scan']), 1)
 
     def test_scan_and_directed_point_repeat_and_restart(self):
-        """Record bounded scan retries and the existing directed export/restart crashes that block intake.
-        A restart cannot read the ``xyz`` None of an xTB point, and a live run has saved energies as strings."""
+        """
+        A failed scan or directed point that is run again starts one program and fails again, also after a restart.
+        ARC crashes if a point of a directed scan is refused again, since it saved the energies as strings, and if a
+        restart reads the ``xyz`` None of an xTB point. This is a known fault that has its own pull request.
+        """
         for software, kind in [('xtb', 'scan')] + [(adapter, 'directed_scan') for adapter in ('xtb', 'torchani', 'openbabel')]:
             for restart in (False, True):
                 with self.subTest(software=software, kind=kind, restart=restart):
@@ -1143,7 +1166,7 @@ class TestRealPrograms(_ProbeTestCase):
 
 
 class TestScriptResults(_ProbeTestCase):
-    """Exercise script functions without TorchANI, which cannot import here."""
+    """Functions of the scripts, loaded without the third-party programs that the scripts import."""
 
     @staticmethod
     def script_function(relative_path, name, namespace):
@@ -1175,6 +1198,20 @@ class TestScriptResults(_ProbeTestCase):
                 os.utime(path, (stamp, stamp))
                 writer(self.root, key='sp', val=-1)
                 self.assertEqual(set(read_yaml_file(path)), {'sp', 'opt_xyz'})
+
+    def test_open_babel_single_point_without_parameters(self):
+        """A force field that has no parameters for a species gives an error, and not its zero energy."""
+        for has_parameters, energy in ((True, 1.5), (False, 0.0)):
+            with self.subTest(has_parameters=has_parameters):
+                force_field = SimpleNamespace(Setup=lambda mol: has_parameters, Energy=lambda: energy)
+                openbabel = SimpleNamespace(
+                    OBMol=None, OBForceField=SimpleNamespace(FindForceField=lambda method: force_field))
+                run_sp = self.script_function('ob_script.py', 'run_sp', {'openbabel': openbabel})
+                if has_parameters:
+                    self.assertAlmostEqual(run_sp(mol=None, ff_method='MMFF94s'), 1.5 * 4.184)
+                else:
+                    with self.assertRaisesRegex(ValueError, 'Force field has no parameters for this species'):
+                        run_sp(mol=None, ff_method='MMFF94s')
 
     def test_torchani_optimizer_return_value(self):
         """Step exhaustion must not return an optimized geometry; convergence must still do so."""
@@ -1303,7 +1340,7 @@ class TestMoreRealControls(_ProbeTestCase):
 
 
 class TestGaussianPipe(_ProbeTestCase):
-    """The worker's incore dispatch of Gaussian retains its own ESS result handling."""
+    """A Gaussian task of the pipe worker does not go through the check of the incore adapters."""
 
     def test_gaussian_task(self):
         from pathlib import Path
@@ -1334,7 +1371,7 @@ class TestGaussianPipe(_ProbeTestCase):
 
 
 class TestDefaultCallerTable(_ProbeTestCase):
-    """Run terminal failures and the Unknown/server-retry route with default settings."""
+    """Failures that stay, and the second start after an ``Unknown`` error, with the default settings."""
 
     def test_stable_species_rows(self):
         for software in ('xtb', 'torchani', 'openbabel'):
@@ -1432,18 +1469,23 @@ class TestDefaultCallerTable(_ProbeTestCase):
 
 
 class TestAllDirectedPointsFail(TestScans):
-    """The dispatch explicitly leaves the pre-existing empty-scan plotting crash unchanged.
-    Only the helpers of ``TestScans`` are inherited: its tests are None here, so that they do not run twice."""
+    """
+    A directed scan of which every point is refused.
+    Only the helpers of ``TestScans`` are inherited: its tests are None here, so that they do not run twice.
+    """
 
     test_scan_and_directed_point_repeat_and_restart = None
     test_control_of_a_scan = None
     test_control_of_a_directed_scan = None
     test_a_scan_without_energies = None
     test_a_cut_scan = None
-    test_a_directed_scan_point_without_an_energy_stops_arc = None
+    test_a_scan_with_one_energy_too_few = None
+    test_a_scan_with_an_energy_that_is_not_finite = None
+    test_a_directed_scan_point_without_an_energy_is_left_out = None
     test_a_directed_scan_point_cut_in_its_energy = None
 
     def test_every_point_fails_loudly(self):
+        """ARC crashes in the plot of the empty scan. This is a known fault that has its own pull request."""
         self.run_arc('torchani', ('opt',))
         original = self.start_program
 
@@ -1471,6 +1513,22 @@ class TestSuccessfulExitWithInvalidResults(_ProbeTestCase):
                     self.new_project()
                     self.run_arc(software, ('opt',), outputs={'opt': output}, exit_code=0)
                     self.assert_bad()
+
+    def assert_geometry_is_refused(self, output):
+        """The energy of the output is good, and the job fails for its geometry alone."""
+        self.assertNotEqual(output, ANI_OPT)
+        self.run_arc('torchani', ('opt',), outputs={'opt': output}, exit_code=0)
+        self.assert_bad()
+        job = next(iter(self.scheduler.job_dict['spc']['opt'].values()))
+        self.assertEqual(job.job_status[1]['error'], 'Incomplete or non-finite optimized geometry')
+
+    def test_an_optimized_geometry_of_other_atoms(self):
+        """An optimized geometry with a sulfur atom in the place of an oxygen atom is refused."""
+        self.assert_geometry_is_refused(ANI_OPT.replace('  - O\n', '  - S\n', 1))
+
+    def test_an_optimized_geometry_with_a_coordinate_that_is_not_finite(self):
+        """An optimized geometry of the right atoms, one coordinate of which is a nan, is refused."""
+        self.assert_geometry_is_refused(ANI_OPT.replace('0.7654381025760159', '.nan', 1))
 
     def test_a_whole_output_with_a_failed_exit_code(self):
         """The exit code alone refuses a job whose output is whole."""
@@ -1570,7 +1628,7 @@ class TestSellaScript(_ProbeTestCase):
 
 
 class TestAdditionalFixtureControls(_ProbeTestCase):
-    """Script-shaped controls for combinations that cannot all run in the installed TorchANI environment."""
+    """Good outputs, in the form that the scripts write, are accepted."""
 
     def test_fine_and_ts_yaml_optimizations(self):
         for software in ('torchani', 'openbabel'):
@@ -1603,7 +1661,7 @@ class TestAdditionalFixtureControls(_ProbeTestCase):
 
 
 class TestRemainingCallerRows(_ProbeTestCase):
-    """Conformer-SP and TS-guess routes must also consume the checked status."""
+    """The status that the check gives also decides for conformer single points and for TS guesses."""
 
     def run_conformer_sp(self, fail):
         self.run_arc('xtb', ('conf_opt', 'conf_sp', 'opt'),
@@ -1967,7 +2025,7 @@ class TestMovedOutputs(_ProbeTestCase):
                     self.assertEqual((job.job_status[1]['status'], job.job_status[1]['error']), (status, error))
 
     def test_restart_after_move_before_output_restarts_job(self):
-        """Resume the real preceding checkpoint after an interruption inside a new launch."""
+        """ARC is killed after it moved an old output and before the new one is there. A restart runs the job."""
         for software in ('xtb', 'torchani', 'openbabel'):
             with self.subTest(software=software):
                 self.new_project()
