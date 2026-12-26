@@ -60,6 +60,7 @@ from arc.statmech.arkane import (
     check_arkane_aec,
     check_arkane_bacs,
     count_harmonic_fallback_torsions,
+    get_aec_method_mismatch,
     get_arkane_model_chemistry,
     get_harmonic_fallback_torsions,
     parse_e0,
@@ -286,6 +287,18 @@ class TestArkaneAdapter(unittest.TestCase):
         self.assertEqual(params["method"], "dlpnoccsd(t)f122023")
         self.assertEqual(params["basis"], "ccpvtzf12")
         self.assertEqual(params["software"], "orca")
+
+    def test_aec_method_mismatch_reads_names_in_any_spelling(self):
+        """Test that another spelling or a year does not hide a name in METHODS_RUN_AS."""
+        for sp, software, aec, expected in (
+                ('cbsqb3paraskevas', 'gaussian', 'cbs-qb3', None),
+                ('gfn2xtb', 'xtb', 'gfn2', None),
+                ('cbs-qb3-paraskevas2023', 'gaussian', 'cbs-qb3', None),
+                ('cbsqb3paraskevas', 'gaussian', 'gfn2', {'sp_method': 'cbsqb3paraskevas', 'aec_method': 'gfn2'}),
+        ):
+            with self.subTest(sp=sp, aec=aec):
+                mismatch = get_aec_method_mismatch(None, Level(method=sp, software=software), Level(method=aec))
+                self.assertEqual(mismatch, expected)
 
     def test_level_key_selection(self):
         """Test matching of LevelOfTheory keys by year and no-year preference."""

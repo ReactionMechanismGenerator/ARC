@@ -1154,6 +1154,7 @@ class TestSchemaRejectsInvalidDocuments(SchemaAssertionMixin, unittest.TestCase)
             },
             reactions=[make_reaction()],
             species_corrections=make_species_corrections(),
+            sp_level=Level(method='gfn2'),
             arkane_level_of_theory=Level(method='cbs-qb3', software='gaussian'),
             bac_type='p',
         )
@@ -1181,6 +1182,14 @@ class TestSchemaRejectsInvalidDocuments(SchemaAssertionMixin, unittest.TestCase)
         """statmech_failure is always emitted, null when no step failed."""
         del self.ts['statmech_failure']
         self.assert_invalid(self.document, 'statmech_failure')
+
+    def test_a_wrong_or_missing_aec_method_mismatch_is_rejected(self):
+        """aec_method_mismatch is always emitted. It names both methods of this species, and must be null for a TS."""
+        self.assertIsNone(self.ts.get('aec_method_mismatch', 'no key'))
+        self.ts['aec_method_mismatch'] = {'sp_method': 'gfn2', 'aec_method': 'cbs-qb3'}
+        self.assert_invalid(self.document, 'gfn2')
+        self.assertEqual(self.species.pop('aec_method_mismatch')['aec_method'], 'cbs-qb3')
+        self.assert_invalid(self.document, "'aec_method_mismatch' is a required property")
 
     def test_an_unknown_ts_adapters_source_is_rejected(self):
         """The ts_adapters source vocabulary is closed."""

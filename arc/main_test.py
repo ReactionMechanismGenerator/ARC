@@ -22,6 +22,7 @@ from arc.job.adapters.gaussian import GaussianAdapter
 from arc.job.ssh import SSHClient
 from arc.level import Level
 from arc.main import ARC, process_adaptive_levels, ts_adapter_failure_lines
+from arc.output import EnergyCorrections
 from arc.reaction import ARCReaction
 from arc.scheduler import Scheduler
 from arc.settings.settings import default_levels_of_theory as repo_default_levels_of_theory
@@ -841,7 +842,7 @@ class TestOutputYmlNebLevel(unittest.TestCase):
         scheduler = SimpleNamespace(ts_adapters=['heuristics', 'orca_neb'], ts_adapters_source='repo default',
                                     output=dict(), species_dict=dict(), rxn_list=list(), remote_project_paths=dict(),
                                     cleanable_remote_project_paths=lambda: dict(),
-                                    keeps_local_check_files=lambda: False)
+                                    keeps_local_check_files=lambda: False, get_job_level=None)
         neb_settings = dict(settings, orca_neb_settings={'level': 'wb97xd/def2svp'})
         with patch('arc.main.Scheduler', return_value=scheduler), \
                 patch('arc.processor.settings', neb_settings), \
@@ -1248,6 +1249,116 @@ class TestTsAdapterFailureLines(unittest.TestCase):
     def test_no_failures_give_no_lines(self):
         """A run with no caught failure adds nothing to the summary."""
         self.assertEqual(ts_adapter_failure_lines([]), [])
+
+
+class TestThermoWarnings(unittest.TestCase):
+    """ARC says when the atom energies are of another method than the energies, and when an Arkane step failed."""
+
+    def setUp(self):
+        self.project_directory = tempfile.mkdtemp(prefix='arc_test_thermo_warnings_')
+        self.addCleanup(shutil.rmtree, self.project_directory, ignore_errors=True)
+
+    def start(self, **kwargs) -> tuple[ARC, list[str]]:
+        """Return an ARC object, and the warnings on enthalpies of formation that it gave when it was made."""
+        kwargs = {'project': 'p', 'bac_type': None, 'freq_scale_factor': 1.0, **kwargs}
+        with patch('arc.main.initialize_log'), patch('arc.main.check_arkane_aec'), \
+                self.assertLogs('arc', level=logging.INFO) as logs:
+            arc_object = ARC(project_directory=self.project_directory, **kwargs)
+        messages = [record.getMessage() for record in logs.records if record.levelno == logging.WARNING]
+        return arc_object, [message for message in messages if 'enthalpies of formation' in message]
+
+    def summarize(self, output: dict, **kwargs) -> tuple[dict, list[str]]:
+        """Return the status and the warnings of the summary of a run at gfn2 with atom energies of CBS-QB3."""
+        arc_object, _ = self.start(level_of_theory='gfn2', arkane_level_of_theory='cbs-qb3', **kwargs)
+        arc_object.output = output
+        with self.assertLogs('arc', level=logging.INFO) as logs:
+            status = arc_object.summary()
+        return status, [record.getMessage() for record in logs.records if record.levelno == logging.WARNING]
+
+    def test_atom_energies_of_another_method(self):
+        """Test that one warning names both methods, for a single point level and for a composite method"""
+        for method in ['gfn2', 'g4']:
+            with self.subTest(method=method):
+                _, warnings = self.start(level_of_theory=method, arkane_level_of_theory='cbs-qb3')
+                self.assertEqual(len(warnings), 1)
+                self.assertRegex(warnings[0], f'cbs-qb3.*{method}')
+
+    def test_atom_energies_of_another_method_without_thermo(self):
+        """Test that there is no warning if thermochemistry is not wanted"""
+        _, warnings = self.start(level_of_theory='gfn2', arkane_level_of_theory='cbs-qb3', compute_thermo=False)
+        self.assertEqual(warnings, [])
+
+    def test_atom_energies_of_the_same_method(self):
+        """Test that a year, a spelling, a basis, no named level, or a name that is run as the other is no warning"""
+        for method, level in [('b97d3/def2tzvp', 'b97d32023/def2tzvp'), ('wb97xd/def2tzvp', 'wB97X-D/def2-TZVP'),
+                              ('wb97xd/def2tzvp', {'method': 'wb97xd', 'basis': 'def2tzvp', 'year': 2023}),
+                              ('wb97xd/def2tzvp', 'wb97xd/6-311+g(d,p)'), ('wb97xd/def2tzvp', None),
+                              ('cbs-qb3', 'cbs-qb3-paraskevas'), ('cbs-qb3-paraskevas', 'cbs-qb3'),
+                              ('gfn2', 'gfn2-xtb'), ('gfn2-xtb', 'gfn2')]:
+            with self.subTest(method=method, level=level):
+                _, warnings = self.start(level_of_theory=method, arkane_level_of_theory=level)
+                self.assertEqual(warnings, [])
+
+    def test_restart_with_the_level_that_arc_took(self):
+        """Test that a restart gives no warning on the level that ARC took itself and saved"""
+        restart = self.start(level_of_theory='gfn2')[0].as_dict()
+        self.assertEqual(restart['arkane_level_of_theory']['method'], 'gfn2')
+        self.assertEqual(self.start(**restart)[1], [])
+
+    def test_summary_of_a_species_with_a_failure_or_with_other_atom_energies(self):
+        """Test that one warning names the failed step and its cause, or both methods, and the status stays True"""
+        spc = ARCSpecies(label='spc1', smiles='CC')
+        spc.thermo.H298 = 7777.0
+        mark = {'step': 'thermo', 'cause': 'Arkane output.py is empty'}
+        for species, failure, texts in [([], mark, mark.values()), ([spc], None, ['gfn2', 'cbs-qb3'])]:
+            with self.subTest(failure=failure):
+                status, warnings = self.summarize({'spc1': {'convergence': True, 'statmech_failure': failure}},
+                                                  species=species)
+                self.assertEqual((status, len(warnings)), ({'spc1': True}, 1))
+                for text in ['spc1', *texts]:
+                    self.assertIn(text, warnings[0])
+
+    def test_summary_without_a_failed_arkane_step(self):
+        """Test that the summary has no warning on species with no failure and no thermo, or with no object"""
+        output = {'spc1': {'convergence': True, 'statmech_failure': None}, 'spc2': {'convergence': True}}
+        status, warnings = self.summarize(output, species=[ARCSpecies(label='spc1', smiles='CC')])
+        self.assertEqual((status, warnings), ({'spc1': True, 'spc2': True}, []))
+
+    def test_adaptive_levels_compare_the_level_of_each_species(self):
+        """Test that output.yml and the summary use the level of each species, whatever the level of the run is"""
+        def finish_the_jobs(**kwargs) -> Scheduler:
+            scheduler = Scheduler(**kwargs, testing=True)
+            for spc in scheduler.species_list:
+                spc.thermo.H298, scheduler.output[spc.label]['convergence'] = 7777.0, True
+            return scheduler
+
+        adaptive_levels = [{'atom_range': [1, 2], 'levels': {'sp': 'b3lyp/def2qzvp', 'composite': 'g4'}},
+                           {'atom_range': [3, 'inf'], 'levels': {'sp': 'wb97xd/def2qzvp'}}]
+        for run, methods in [({'sp_level': 'wb97xd/def2qzvp'}, {'C2H6': 'b3lyp', 'C3H8': None}),
+                             ({'sp_level': 'b3lyp/def2qzvp'}, {'C2H6': 'b3lyp', 'C3H8': None}),
+                             ({'composite_method': 'cbs-qb3'}, {'C2H6': 'g4', 'C3H8': 'cbs-qb3'}),
+                             ({'sp_level': 'b3lyp/def2qzvp'}, {'H2': 'b3lyp', 'C3H8': None}),
+                             ({'sp_level': 'wb97xd/def2qzvp'}, {'H2_rxn': 'b3lyp', 'C3H8': None})]:
+            smiles = {'H2': '[H][H]', 'H2_rxn': '[H][H]', 'C2H6': 'CC', 'C3H8': 'CCC'}
+            species = [ARCSpecies(label=label, smiles=smiles[label],
+                                  adaptive_lot_n_heavy=1 if label == 'H2_rxn' else None) for label in methods]
+            arc_object, _ = self.start(arkane_level_of_theory='wb97xd/def2tzvp', species=species, **run,
+                                       adaptive_levels=adaptive_levels, ess_settings={'gaussian': ['local']})
+            with self.subTest(run=run, species=[*methods]), patch('arc.main.Scheduler', side_effect=finish_the_jobs), \
+                    patch('arc.main.process_arc_project') as process, \
+                    patch('arc.output._get_arkane_provenance', return_value=(None, None)), \
+                    patch('arc.output._get_energy_corrections', return_value=EnergyCorrections(*[None] * 4)), \
+                    patch('arc.output._compute_species_corrections', return_value={}), \
+                    self.assertLogs('arc', level=logging.INFO) as logs:
+                arc_object.execute()
+                doc = read_yaml_file(os.path.join(self.project_directory, 'output', 'output.yml'))
+                fields = {spc['label']: spc['aec_method_mismatch'] for spc in doc['species']}
+                named = [log.getMessage().split()[3] for log in logs.records if 'not an enthalpy' in log.getMessage()]
+                expected = {spc: name and {'sp_method': name, 'aec_method': 'wb97xd'} for spc, name in methods.items()}
+                self.assertEqual((fields, named), (expected, [spc for spc, name in methods.items() if name]))
+                given = process.call_args.kwargs
+                mismatches = {label: given['get_aec_mismatch'](spc) for label, spc in given['species_dict'].items()}
+                self.assertEqual(mismatches, expected)
 
 
 if __name__ == '__main__':

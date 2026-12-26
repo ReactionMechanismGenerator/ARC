@@ -42,7 +42,8 @@ from arc.scheduler import Scheduler
 from arc.species.converter import str_to_xyz
 from arc.species.species import ARCSpecies
 from arc.statmech.adapter import StatmechEnum
-from arc.statmech.arkane import check_arkane_aec, check_arkane_bacs, record_harmonic_fallback_warnings
+from arc.statmech.arkane import (check_arkane_aec, check_arkane_bacs, get_aec_method_mismatch,
+                                 normalize_statmech_failure, record_harmonic_fallback_warnings, STATMECH_FAILURE_KEY)
 from arc.utils.scale import determine_scaling_factors
 
 
@@ -152,7 +153,8 @@ class ARC(object):
         skip_nmd (bool, optional): Whether to skip normal mode displacement check. Default is ``False``.
         allow_not_verified_in_libraries (bool, optional): Whether to write not verified species and reactions
                                                           (e.g., ``conformer_verified`` is ``False``) to the RMG
-                                                          libraries, with the cause in their comment.
+                                                          libraries, with the cause in their comment. Also for
+                                                          thermo with atom energies of another method.
                                                           Default is ``False``.
         schema_version (int, optional): The input schema version read from a restart file.
                                         Accepted for restart compatibility and ignored.
@@ -688,6 +690,9 @@ class ARC(object):
                             freq_level=self.freq_level,
                             skip_nmd=self.skip_nmd,
                             allow_not_verified_in_libraries=self.allow_not_verified_in_libraries,
+                            get_aec_mismatch=lambda spc: get_aec_method_mismatch(
+                                self.composite_method, self.sp_level, self.arkane_level_of_theory, spc,
+                                self.scheduler.get_job_level),
                             )
 
         # Determine whether the user supplied the scale factor explicitly, or ARC looked it up.
@@ -718,6 +723,7 @@ class ARC(object):
                 t0=self.t0,
                 ts_adapters=self.scheduler.ts_adapters,
                 ts_adapters_source=self.scheduler.ts_adapters_source,
+                get_job_level=self.scheduler.get_job_level,
             )
         except Exception as e:
             logger.error(f'Could not write output.yml: {e}')
@@ -808,9 +814,11 @@ class ARC(object):
         spin-contaminated wavefunction are all raised on a species that converges.
 
         Returns: dict
-            Status dictionary indicating which species converged successfully.
+            Status dictionary indicating which species converged successfully. ``True`` means that all jobs
+            converged. A failed Arkane step (``statmech_failure``) gets a warning and does not change it.
         """
         status_dict = {}
+        species = {spc.label: spc for spc in self.species}
         logger.info(f'\n\n\nAll jobs terminated. Summary for project {self.project}:\n')
         for label, output in self.output.items():
             if output['convergence']:
@@ -820,6 +828,15 @@ class ARC(object):
                     logger.info(f'  Wavefunction stability: {output["wavefunction_stability"]}')
                 if output.get('warnings'):
                     logger.info(f'  with warnings: {output["warnings"]}')
+                failure = normalize_statmech_failure(output.get(STATMECH_FAILURE_KEY))
+                if failure is not None:
+                    logger.warning(f'  The last Arkane step of {label} ({failure["step"]}) failed: {failure["cause"]}')
+                mismatch = get_aec_method_mismatch(self.composite_method, self.sp_level, self.arkane_level_of_theory,
+                                                   species[label], self.scheduler and self.scheduler.get_job_level
+                                                   ) if label in species else None
+                if mismatch is not None:
+                    logger.warning(f'  The enthalpy of {label} is not an enthalpy of formation: its energy is of '
+                                   f'{mismatch["sp_method"]}, its atom energies are of {mismatch["aec_method"]}')
                 logger.info('\n')
             elif not label.startswith('IRC_'):
                 status_dict[label] = False
@@ -1312,6 +1329,10 @@ class ARC(object):
             else:
                 source = ' (from sp level)'
             logger.info(f'Arkane level of theory:{source} {self.arkane_level_of_theory}')
+            mismatch = get_aec_method_mismatch(self.composite_method, self.sp_level, self.arkane_level_of_theory)
+            if self.compute_thermo and mismatch is not None:
+                logger.warning(f'Arkane uses atom energies of {mismatch["aec_method"]}, but the energies are of '
+                               f'{mismatch["sp_method"]}. Do not use the enthalpies of formation as absolute values.')
             if self.bac_type is not None:
                 check_arkane_bacs(sp_level=self.arkane_level_of_theory, bac_type=self.bac_type,
                                   raise_error=self.compute_thermo)

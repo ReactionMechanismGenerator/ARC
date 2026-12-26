@@ -14,7 +14,7 @@ import math
 import os
 import re
 import tempfile
-from typing import Any, NamedTuple
+from typing import Any, Callable, NamedTuple
 import uuid
 
 import yaml
@@ -60,7 +60,7 @@ from arc.statmech.arkane import (
     MBAC_SECTION_START, MBAC_SECTION_END,
     PBAC_SECTION_START, PBAC_SECTION_END,
     count_harmonic_fallback_torsions, find_best_across_files, get_harmonic_fallback_torsions,
-    get_qm_corrections_files, normalize_statmech_failure, STATMECH_FAILURE_KEY,
+    get_aec_method_mismatch, get_qm_corrections_files, normalize_statmech_failure, STATMECH_FAILURE_KEY,
 )
 from arc.parser_evidence import (
     EVIDENCE_FILENAME,
@@ -133,6 +133,7 @@ def write_output_yml(
     t0: float | None = None,
     ts_adapters: list[str] | None = None,
     ts_adapters_source: str | None = None,
+    get_job_level: Callable | None = None,
 ) -> None:
     """
     Write the consolidated output.yml to <project_directory>/output/output.yml.
@@ -163,6 +164,7 @@ def write_output_yml(
         ts_adapters (list, optional): The TS adapters the run used. Not recorded when ``None``.
         ts_adapters_source (str, optional): Where ``ts_adapters`` came from: 'repo default',
             '~/.arc/settings.py', or 'input file'. Without a known source ``ts_adapters`` is not recorded.
+        get_job_level (Callable, optional): ``Scheduler.get_job_level()``, for the adaptive level of a species.
     """
     doc: dict[str, Any] = {}
 
@@ -230,6 +232,8 @@ def write_output_yml(
         d = _spc_to_dict(spc, output_dict, project_directory, point_groups,
                          irc_requested=irc_requested, software_by_job=software_by_job,
                          freq_level=freq_level or opt_level)
+        d['aec_method_mismatch'] = get_aec_method_mismatch(
+            composite_method, sp_level, arkane_level_of_theory, spc, get_job_level) if d.get('converged') else None
         spc_bac_type = bac_type if _bac_is_applied_to(spc, compute_thermo) else None
         applied = _build_energy_corrections_for_species(
             spc.label, species_corrections, arkane_level_of_theory, spc_bac_type,

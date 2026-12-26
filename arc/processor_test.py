@@ -7,6 +7,7 @@ This module contains unit tests for the arc.processor module
 
 import logging
 import os
+import re
 import shutil
 import tempfile
 import unittest
@@ -298,6 +299,23 @@ class TestNotVerifiedGate(unittest.TestCase):
                                                           allow_not_verified=True)
         self.assertEqual(selected, [oh_1])
 
+    def test_select_thermo_lib_species_with_atom_energies_of_another_method(self):
+        """The comment has both reasons, and a species with a mismatch does not displace an isomorphic one without."""
+        oh_1, oh_2 = ARCSpecies(label='OH_1', smiles='[OH]'), ARCSpecies(label='OH_2', smiles='[OH]')
+        oh_1.thermo.data = oh_2.thermo.data = 'NASA()'
+        mismatches = {'OH_1': {'sp_method': 'gfn2', 'aec_method': 'cbs-qb3'}, 'OH_2': None}
+        not_verified = {'OH_1': {'conformer_verified': False, 'conformer_verified_cause': self.cause}}
+        selected, comments = processor.select_thermo_lib_species(species=[oh_1], output_dict=not_verified,
+                                                                 allow_not_verified=True, aec_mismatches=mismatches)
+        self.assertEqual(selected, [oh_1])
+        self.assertTrue(comments['OH_1'].startswith('ATOM ENERGIES OF ANOTHER METHOD: '))
+        self.assertTrue(comments['OH_1'].endswith(f' NOT VERIFIED: {self.cause}'))
+        for allow in [True, False]:
+            with self.subTest(allow=allow):
+                selected, comments = processor.select_thermo_lib_species(
+                    species=[oh_1, oh_2], output_dict=dict(), allow_not_verified=allow, aec_mismatches=mismatches)
+                self.assertEqual((selected, comments), ([oh_2], dict()))
+
 
     def test_remove_gated_out_library(self):
         """A library left from an earlier run is removed only when this run's entries were all gated out."""
@@ -345,7 +363,8 @@ class TestStaleThermoLibrary(unittest.TestCase):
     """
 
     def run_project(self, species: list, outputs: list, thermo: dict | None = None, converged: bool = True,
-                    compute_thermo: bool = True, reactions: list | tuple = ()) -> tuple[str, dict, list]:
+                    compute_thermo: bool = True, reactions: list | tuple = (),
+                    warning: str = 'removing the thermo library', **options) -> tuple[str, dict, list]:
         """
         Run ``process_arc_project()`` with a stand-in for Arkane and an old thermo library in place.
 
@@ -356,9 +375,12 @@ class TestStaleThermoLibrary(unittest.TestCase):
             converged (bool, optional): Whether the species converged.
             compute_thermo (bool, optional): Whether the project computes thermo.
             reactions (list, optional): The ARCReaction objects of the project.
+            warning (str, optional): A part of the warnings to return.
+            options: More arguments of ``process_arc_project()``.
 
         Returns:
-            tuple[str, dict, list]: The library path, the output dictionary, and the texts of the removal warnings.
+            tuple[str, dict, list]: The library path, the output dictionary, and the texts of the warnings with
+                ``warning`` in them.
         """
         project_directory = tempfile.mkdtemp(prefix='arc_test_stale_thermo_lib_')
         self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
@@ -378,11 +400,80 @@ class TestStaleThermoLibrary(unittest.TestCase):
             processor.process_arc_project(thermo_adapter='arkane', kinetics_adapter='arkane', project='new',
                                           project_directory=project_directory, output_dict=output_dict,
                                           species_dict={spc.label: spc for spc in species}, sp_level=Level('gfn2'),
-                                          compute_thermo=compute_thermo, compare_to_rmg=False, reactions=reactions)
+                                          compute_thermo=compute_thermo, compare_to_rmg=False, reactions=reactions,
+                                          **options)
         self.assertEqual(len(arkane.arkane_dirs), len(outputs))
         return lib_path, output_dict, [record.getMessage() for record in logs.records
-                                       if record.levelno == logging.WARNING
-                                       and 'removing the thermo library' in record.getMessage()]
+                                       if record.levelno == logging.WARNING and warning in record.getMessage()]
+
+    def run_marked_project(self, labels: list, **options) -> tuple[str, list]:
+        """
+        Run a project whose thermo step works, in which ``marked`` has atom energies of another method.
+
+        Args:
+            labels (list): The labels of the species, of ``good`` and ``marked``.
+            options: More arguments of ``run_project()``.
+
+        Returns:
+            tuple[str, list]: The library path, and the texts of the warnings.
+        """
+        def get_aec_mismatch(spc: ARCSpecies) -> dict | None:
+            has_mismatch = spc.label == 'marked' and spc.thermo.H298 is not None
+            return {'sp_method': 'gfn2', 'aec_method': 'cbs-qb3'} if has_mismatch else None
+
+        marked = ARCSpecies(label='marked', smiles='CCC')
+        marked.e_elect = 150.1
+        lib_path, _, warnings = self.run_project(
+            [{'good': make_ic3h7('good'), 'marked': marked}[label] for label in labels],
+            outputs=[''.join(arkane_conformer_block(label, 11.0) + arkane_thermo_block(label) for label in labels)],
+            thermo={label: {'H298': 90.0, 'S298': 290.0, 'data': 'NASA()'} for label in labels},
+            get_aec_mismatch=get_aec_mismatch, **options)
+        return lib_path, warnings
+
+    @staticmethod
+    def read_long_descriptions(lib_path: str) -> dict:
+        """Return the ``longDesc`` of each entry of the thermo library of the run, by label."""
+        with open(os.path.join(lib_path, 'new.py')) as f:
+            return dict(re.findall(r'label = "(\w+)".*?longDesc = u"""\n(.*?)\n""",\n\)', f.read(), re.DOTALL))
+
+    def test_atom_energies_of_another_method_leave_a_species_out(self):
+        """The library holds the other species only, and one warning names the species, both methods and the input"""
+        lib_path, warnings = self.run_marked_project(['marked', 'good'], warning='cbs-qb3')
+        self.assertEqual(list(self.read_long_descriptions(lib_path)), ['good'])
+        self.assertEqual(len(warnings), 1)
+        for text in ['marked', 'gfn2', 'allow_not_verified_in_libraries']:
+            self.assertIn(text, warnings[0])
+
+    def test_atom_energies_of_another_method_are_named_in_the_entry(self):
+        """With the input that allows it, the species is written, and its entry starts with the mark"""
+        lib_path, warnings = self.run_marked_project(['marked', 'good'], warning='cbs-qb3',
+                                                     allow_not_verified_in_libraries=True)
+        entries = self.read_long_descriptions(lib_path)
+        self.assertEqual(sorted(entries), ['good', 'marked'])
+        mark = entries['marked'].splitlines()[0]
+        self.assertTrue(mark.startswith('ATOM ENERGIES OF ANOTHER METHOD: '), mark)
+        for text in ['gfn2', 'cbs-qb3', 'H298 is not an enthalpy of formation']:
+            self.assertIn(text, mark)
+        self.assertNotIn('ATOM ENERGIES', entries['good'])
+        self.assertEqual(len(warnings), 1)
+
+    def test_atom_energies_of_another_method_remove_the_old_library(self):
+        """The only species has a mismatch: the old thermo library is removed with a warning"""
+        lib_path, warnings = self.run_marked_project(['marked'])
+        self.assertFalse(os.path.exists(lib_path))
+        self.assertEqual(len(warnings), 1)
+
+    def test_a_rate_has_no_bond_corrections(self):
+        """In a project with bond corrections, Arkane uses them for the thermo and not for the rate"""
+        rxn = make_ic3h7_reaction(0)
+        rxn.family = 'intra_H_migration'
+        with patch('arc.statmech.arkane.get_arkane_model_chemistry', return_value="LevelOfTheory('cbs-qb3')"):
+            lib_path, _, _ = self.run_project(rxn.r_species + rxn.p_species + [rxn.ts_species], outputs=['', ''],
+                                              reactions=[rxn], bac_type='p')
+        for step, used in [('kinetics', False), ('thermo', True)]:
+            with self.subTest(step=step), open(os.path.normpath(os.path.join(
+                    lib_path, '..', '..', '..', 'calcs', 'statmech', step, 'input.py'))) as f:
+                self.assertIn(f'\nuseBondCorrections = {used}\n', f.read())
 
     def test_a_failed_thermo_step_removes_the_old_library(self):
         """The thermo step fails for every species: the old thermo library is removed with a warning"""

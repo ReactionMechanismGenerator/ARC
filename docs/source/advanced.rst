@@ -783,7 +783,8 @@ finds. Such a species is marked ``conformer_verified: false`` in ``output.yml``,
 with the cause and the energy gap, and is left out of the RMG thermo library (as
 is any reaction it takes part in, from the kinetics library). Set
 ``allow_not_verified_in_libraries: true`` to write these entries anyway, with the
-cause in their library comment.
+cause in their library comment. This input also writes thermo with atom energies of
+another method (``aec_method_mismatch``), which the thermo library leaves out otherwise.
 
 Use ``keep_checks: true`` when Gaussian checkfiles or other retained files are
 needed for manual diagnosis. Otherwise ARC deletes checkfiles when it terminates,
