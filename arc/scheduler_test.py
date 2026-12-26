@@ -277,8 +277,8 @@ H      -1.82570782    0.42754384   -0.56130718"""
                           scan_level=Level(repr=default_levels_of_theory['scan']),
                           ts_guess_level=Level(repr=default_levels_of_theory['ts_guesses']),
                           project_directory=os.path.join(ARC_PATH, 'Projects', 'project_test_cheap_ff'),
-                          testing=True, job_types={'conf_opt': False, 'opt': False, 'freq': True, 'sp': True,
-                                                   'rotors': False, 'irc': False, 'fine': False},
+                          testing=True, job_types={'conf_opt': False, 'conf_sp': False, 'opt': False, 'freq': True,
+                                                   'sp': True, 'rotors': False, 'irc': False, 'fine': False},
                           orbitals_level=default_levels_of_theory['orbitals'], adaptive_levels=None,
                           )
         sched.run_conformer_jobs(labels=['propane_cheap'])
