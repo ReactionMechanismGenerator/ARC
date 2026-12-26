@@ -1349,24 +1349,13 @@
 
 
     <span class="k">def</span><span class="w"> </span><span class="nf">_flush_pending_pipe_sp</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""</span>
-<span class="sd">        Flush pending species SP jobs through planner or fallback.</span>
-
-<span class="sd">        A batch runs at ``self.sp_level``, so a species with another adaptive sp level is submitted individually.</span>
-<span class="sd">        So is an MRCI or RS2 sp, since only ``run_sp_job()`` spawns the CCSD job that precedes it.</span>
-<span class="sd">        """</span>
+<span class="w">        </span><span class="sd">"""Flush pending species SP jobs through planner or fallback."""</span>
         <span class="k">if</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">_pending_pipe_sp</span><span class="p">:</span>
             <span class="k">return</span>
         <span class="n">pending</span> <span class="o">=</span> <span class="nb">set</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_pending_pipe_sp</span><span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_pending_pipe_sp</span><span class="o">.</span><span class="n">clear</span><span class="p">()</span>
-        <span class="n">individual</span> <span class="o">=</span> <span class="nb">set</span><span class="p">()</span>
-        <span class="k">for</span> <span class="n">label</span> <span class="ow">in</span> <span class="n">pending</span><span class="p">:</span>
-            <span class="n">level</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">get_job_level</span><span class="p">(</span><span class="n">label</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">sp_level</span><span class="p">,</span> <span class="s1">'sp'</span><span class="p">)</span>
-            <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">sp_reuses_opt_output</span><span class="p">(</span><span class="n">label</span><span class="p">)</span> <span class="ow">or</span> <span class="n">level</span> <span class="o">!=</span> <span class="bp">self</span><span class="o">.</span><span class="n">sp_level</span> \
-                    <span class="ow">or</span> <span class="n">level</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="p">(</span><span class="s1">'mrci'</span> <span class="ow">in</span> <span class="n">level</span><span class="o">.</span><span class="n">method</span> <span class="ow">or</span> <span class="s1">'rs2'</span> <span class="ow">in</span> <span class="n">level</span><span class="o">.</span><span class="n">method</span><span class="p">):</span>
-                <span class="n">individual</span><span class="o">.</span><span class="n">add</span><span class="p">(</span><span class="n">label</span><span class="p">)</span>
-        <span class="n">batch</span> <span class="o">=</span> <span class="nb">sorted</span><span class="p">(</span><span class="n">pending</span> <span class="o">-</span> <span class="n">individual</span><span class="p">)</span>
-        <span class="n">piped</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">pipe_planner</span><span class="o">.</span><span class="n">try_pipe_species_sp</span><span class="p">(</span><span class="n">batch</span><span class="p">)</span> <span class="k">if</span> <span class="n">batch</span> <span class="k">else</span> <span class="nb">set</span><span class="p">()</span>
+        <span class="n">reusing_opt</span> <span class="o">=</span> <span class="p">{</span><span class="n">label</span> <span class="k">for</span> <span class="n">label</span> <span class="ow">in</span> <span class="n">pending</span> <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">sp_reuses_opt_output</span><span class="p">(</span><span class="n">label</span><span class="p">)}</span>
+        <span class="n">piped</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">pipe_planner</span><span class="o">.</span><span class="n">try_pipe_species_sp</span><span class="p">(</span><span class="nb">sorted</span><span class="p">(</span><span class="n">pending</span> <span class="o">-</span> <span class="n">reusing_opt</span><span class="p">))</span>
         <span class="k">for</span> <span class="n">label</span> <span class="ow">in</span> <span class="nb">sorted</span><span class="p">(</span><span class="n">pending</span> <span class="o">-</span> <span class="n">piped</span><span class="p">):</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">run_sp_job</span><span class="p">(</span><span class="n">label</span><span class="p">)</span>
 
@@ -1398,17 +1387,13 @@
         <span class="bp">self</span><span class="o">.</span><span class="n">_pending_pipe_conf_sp</span><span class="o">.</span><span class="n">clear</span><span class="p">()</span>
         <span class="k">for</span> <span class="n">label</span> <span class="ow">in</span> <span class="nb">sorted</span><span class="p">(</span><span class="n">pending</span><span class="p">):</span>
             <span class="n">conformer_indices</span> <span class="o">=</span> <span class="n">pending</span><span class="p">[</span><span class="n">label</span><span class="p">]</span>
-            <span class="n">conformer_sp_level</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">get_conformer_sp_level</span><span class="p">(</span><span class="n">label</span><span class="p">)</span>
-            <span class="k">if</span> <span class="n">conformer_sp_level</span> <span class="o">!=</span> <span class="bp">self</span><span class="o">.</span><span class="n">conformer_sp_level</span> <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">lacks_active_space</span><span class="p">(</span><span class="n">label</span><span class="p">,</span> <span class="n">conformer_sp_level</span><span class="p">):</span>
+            <span class="k">try</span><span class="p">:</span>
+                <span class="n">piped</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">pipe_planner</span><span class="o">.</span><span class="n">try_pipe_conf_sp</span><span class="p">(</span><span class="n">label</span><span class="p">,</span> <span class="nb">sorted</span><span class="p">(</span><span class="n">conformer_indices</span><span class="p">))</span>
+            <span class="k">except</span> <span class="ne">Exception</span> <span class="k">as</span> <span class="n">e</span><span class="p">:</span>
+                <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span><span class="sa">f</span><span class="s1">'Could not route the conf_sp jobs of </span><span class="si">{</span><span class="n">label</span><span class="si">}</span><span class="s1"> to pipe mode '</span>
+                               <span class="sa">f</span><span class="s1">'(</span><span class="si">{</span><span class="n">exception_summary_line</span><span class="p">(</span><span class="n">e</span><span class="p">)</span><span class="si">}</span><span class="s1">); '</span>
+                               <span class="sa">f</span><span class="s1">'submitting them as individual jobs.'</span><span class="p">)</span>
                 <span class="n">piped</span> <span class="o">=</span> <span class="nb">set</span><span class="p">()</span>
-            <span class="k">else</span><span class="p">:</span>
-                <span class="k">try</span><span class="p">:</span>
-                    <span class="n">piped</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">pipe_planner</span><span class="o">.</span><span class="n">try_pipe_conf_sp</span><span class="p">(</span><span class="n">label</span><span class="p">,</span> <span class="nb">sorted</span><span class="p">(</span><span class="n">conformer_indices</span><span class="p">))</span>
-                <span class="k">except</span> <span class="ne">Exception</span> <span class="k">as</span> <span class="n">e</span><span class="p">:</span>
-                    <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span><span class="sa">f</span><span class="s1">'Could not route the conf_sp jobs of </span><span class="si">{</span><span class="n">label</span><span class="si">}</span><span class="s1"> to pipe mode '</span>
-                                   <span class="sa">f</span><span class="s1">'(</span><span class="si">{</span><span class="n">exception_summary_line</span><span class="p">(</span><span class="n">e</span><span class="p">)</span><span class="si">}</span><span class="s1">); '</span>
-                                   <span class="sa">f</span><span class="s1">'submitting them as individual jobs.'</span><span class="p">)</span>
-                    <span class="n">piped</span> <span class="o">=</span> <span class="nb">set</span><span class="p">()</span>
             <span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="nb">sorted</span><span class="p">(</span><span class="n">conformer_indices</span> <span class="o">-</span> <span class="n">piped</span><span class="p">):</span>
                 <span class="bp">self</span><span class="o">.</span><span class="n">run_sp_job</span><span class="p">(</span><span class="n">label</span><span class="o">=</span><span class="n">label</span><span class="p">,</span> <span class="n">level</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">conformer_sp_level</span><span class="p">,</span> <span class="n">conformer</span><span class="o">=</span><span class="n">i</span><span class="p">)</span>
 
@@ -2710,63 +2695,6 @@
                     <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">output</span><span class="p">[</span><span class="n">label</span><span class="p">][</span><span class="s1">'paths'</span><span class="p">][</span><span class="s1">'geo'</span><span class="p">])</span></div>
 
 
-<div class="viewcode-block" id="Scheduler.lacks_active_space">
-<a class="viewcode-back" href="../../api/scheduler.html#arc.scheduler.Scheduler.lacks_active_space">[docs]</a>
-    <span class="k">def</span><span class="w"> </span><span class="nf">lacks_active_space</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">label</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">level</span><span class="p">:</span> <span class="n">Level</span> <span class="o">|</span> <span class="kc">None</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""</span>
-<span class="sd">        Check whether a multireference (MRCI or RS2) sp of a species cannot run since no active space is known.</span>
-
-<span class="sd">        Args:</span>
-<span class="sd">            label (str): The species label.</span>
-<span class="sd">            level (Level, optional): The sp level of theory. ``None`` means no sp level is set.</span>
-
-<span class="sd">        Returns:</span>
-<span class="sd">            bool: ``True`` if the level is MRCI or RS2 and the species has no active space.</span>
-<span class="sd">        """</span>
-        <span class="k">if</span> <span class="n">level</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="k">return</span> <span class="kc">False</span>
-        <span class="k">return</span> <span class="p">(</span><span class="s1">'mrci'</span> <span class="ow">in</span> <span class="n">level</span><span class="o">.</span><span class="n">method</span> <span class="ow">or</span> <span class="s1">'rs2'</span> <span class="ow">in</span> <span class="n">level</span><span class="o">.</span><span class="n">method</span><span class="p">)</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">species_dict</span><span class="p">[</span><span class="n">label</span><span class="p">]</span><span class="o">.</span><span class="n">active</span> <span class="ow">is</span> <span class="kc">None</span></div>
-
-
-<div class="viewcode-block" id="Scheduler.get_conformer_sp_level">
-<a class="viewcode-back" href="../../api/scheduler.html#arc.scheduler.Scheduler.get_conformer_sp_level">[docs]</a>
-    <span class="k">def</span><span class="w"> </span><span class="nf">get_conformer_sp_level</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">label</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Level</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""</span>
-<span class="sd">        Get the level of theory the conformer sp jobs of a species run at, including adaptive levels.</span>
-
-<span class="sd">        Args:</span>
-<span class="sd">            label (str): The species label.</span>
-
-<span class="sd">        Returns:</span>
-<span class="sd">            Level: The conformer sp level of theory.</span>
-<span class="sd">        """</span>
-        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">get_job_level</span><span class="p">(</span><span class="n">label</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">conformer_sp_level</span><span class="p">,</span> <span class="s1">'conf_sp'</span><span class="p">)</span></div>
-
-
-<div class="viewcode-block" id="Scheduler.fail_sp_with_no_active_space">
-<a class="viewcode-back" href="../../api/scheduler.html#arc.scheduler.Scheduler.fail_sp_with_no_active_space">[docs]</a>
-    <span class="k">def</span><span class="w"> </span><span class="nf">fail_sp_with_no_active_space</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span>
-                                     <span class="n">label</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span>
-                                     <span class="n">level</span><span class="p">:</span> <span class="n">Level</span><span class="p">,</span>
-                                     <span class="n">prelim_path</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-                                     <span class="p">):</span>
-<span class="w">        </span><span class="sd">"""</span>
-<span class="sd">        Record that the multireference sp of a species cannot run since no active space is known.</span>
-<span class="sd">        Logs one ERROR and adds one error entry per species, however often it is called.</span>
-
-<span class="sd">        Args:</span>
-<span class="sd">            label (str): The species label.</span>
-<span class="sd">            level (Level): The multireference sp level of theory.</span>
-<span class="sd">            prelim_path (str, optional): The CCSD prelim output no active space could be parsed from.</span>
-<span class="sd">        """</span>
-        <span class="n">reason</span> <span class="o">=</span> <span class="sa">f</span><span class="s1">'Cannot run the </span><span class="si">{</span><span class="n">level</span><span class="o">.</span><span class="n">method</span><span class="si">}</span><span class="s1"> sp job of </span><span class="si">{</span><span class="n">label</span><span class="si">}</span><span class="s1">: no active space is known'</span>
-        <span class="k">if</span> <span class="n">reason</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">output</span><span class="p">[</span><span class="n">label</span><span class="p">][</span><span class="s1">'errors'</span><span class="p">]:</span>
-            <span class="k">return</span>
-        <span class="n">source</span> <span class="o">=</span> <span class="sa">f</span><span class="s1">' (none could be parsed from the CCSD output </span><span class="si">{</span><span class="n">prelim_path</span><span class="si">}</span><span class="s1">)'</span> <span class="k">if</span> <span class="n">prelim_path</span> <span class="k">else</span> <span class="s1">''</span>
-        <span class="n">logger</span><span class="o">.</span><span class="n">error</span><span class="p">(</span><span class="sa">f</span><span class="s1">'</span><span class="si">{</span><span class="n">reason</span><span class="si">}{</span><span class="n">source</span><span class="si">}</span><span class="s1">. Not running the sp job of </span><span class="si">{</span><span class="n">label</span><span class="si">}</span><span class="s1">.'</span><span class="p">)</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">output</span><span class="p">[</span><span class="n">label</span><span class="p">][</span><span class="s1">'errors'</span><span class="p">]</span> <span class="o">+=</span> <span class="sa">f</span><span class="s1">'Error: </span><span class="si">{</span><span class="n">reason</span><span class="si">}</span><span class="s1">; '</span></div>
-
-
 <div class="viewcode-block" id="Scheduler.run_sp_job">
 <a class="viewcode-back" href="../../api/scheduler.html#arc.scheduler.Scheduler.run_sp_job">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="nf">run_sp_job</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span>
@@ -2785,16 +2713,6 @@
 <span class="sd">        """</span>
         <span class="n">level</span> <span class="o">=</span> <span class="n">level</span> <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">sp_level</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">job_types</span><span class="p">[</span><span class="s1">'conf_sp'</span><span class="p">]</span> <span class="ow">and</span> <span class="n">conformer</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">conformer_sp_level</span> <span class="o">!=</span> <span class="bp">self</span><span class="o">.</span><span class="n">conformer_opt_level</span><span class="p">:</span>
-            <span class="n">conformer_sp_level</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">get_conformer_sp_level</span><span class="p">(</span><span class="n">label</span><span class="p">)</span>
-            <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">lacks_active_space</span><span class="p">(</span><span class="n">label</span><span class="p">,</span> <span class="n">conformer_sp_level</span><span class="p">):</span>
-                <span class="bp">self</span><span class="o">.</span><span class="n">fail_sp_with_no_active_space</span><span class="p">(</span><span class="n">label</span><span class="o">=</span><span class="n">label</span><span class="p">,</span> <span class="n">level</span><span class="o">=</span><span class="n">conformer_sp_level</span><span class="p">)</span>
-                <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">species_dict</span><span class="p">[</span><span class="n">label</span><span class="p">]</span><span class="o">.</span><span class="n">is_ts</span><span class="p">:</span>
-                    <span class="k">for</span> <span class="n">tsg</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">species_dict</span><span class="p">[</span><span class="n">label</span><span class="p">]</span><span class="o">.</span><span class="n">ts_guesses</span><span class="p">:</span>
-                        <span class="k">if</span> <span class="n">tsg</span><span class="o">.</span><span class="n">conformer_index</span> <span class="o">==</span> <span class="n">conformer</span><span class="p">:</span>
-                            <span class="n">tsg</span><span class="o">.</span><span class="n">energy</span> <span class="o">=</span> <span class="kc">None</span>
-                <span class="k">elif</span> <span class="n">conformer</span> <span class="o">&lt;</span> <span class="nb">len</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">species_dict</span><span class="p">[</span><span class="n">label</span><span class="p">]</span><span class="o">.</span><span class="n">conformer_energies</span><span class="p">):</span>
-                    <span class="bp">self</span><span class="o">.</span><span class="n">species_dict</span><span class="p">[</span><span class="n">label</span><span class="p">]</span><span class="o">.</span><span class="n">conformer_energies</span><span class="p">[</span><span class="n">conformer</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span>
-                <span class="k">return</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">run_job</span><span class="p">(</span><span class="n">label</span><span class="o">=</span><span class="n">label</span><span class="p">,</span>
                          <span class="n">xyz</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">species_dict</span><span class="p">[</span><span class="n">label</span><span class="p">]</span><span class="o">.</span><span class="n">conformers</span><span class="p">[</span><span class="n">conformer</span><span class="p">],</span>
                          <span class="n">level_of_theory</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">conformer_sp_level</span><span class="p">,</span>
@@ -2830,24 +2748,17 @@
             <span class="bp">self</span><span class="o">.</span><span class="n">job_dict</span><span class="p">[</span><span class="n">label</span><span class="p">][</span><span class="s1">'sp'</span><span class="p">]</span> <span class="o">=</span> <span class="nb">dict</span><span class="p">()</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">composite_method</span><span class="p">:</span>
             <span class="k">raise</span> <span class="n">SchedulerError</span><span class="p">(</span><span class="sa">f</span><span class="s1">'run_sp_job() was called for </span><span class="si">{</span><span class="n">label</span><span class="si">}</span><span class="s1"> which has a composite method level of theory'</span><span class="p">)</span>
-        <span class="n">sp_level</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">get_job_level</span><span class="p">(</span><span class="n">label</span><span class="p">,</span> <span class="n">level</span><span class="p">,</span> <span class="s1">'sp'</span><span class="p">)</span>
-        <span class="k">if</span> <span class="s1">'mrci'</span> <span class="ow">in</span> <span class="n">sp_level</span><span class="o">.</span><span class="n">method</span> <span class="ow">or</span> <span class="s1">'rs2'</span> <span class="ow">in</span> <span class="n">sp_level</span><span class="o">.</span><span class="n">method</span><span class="p">:</span>
-            <span class="n">prelim_level</span> <span class="o">=</span> <span class="s1">'ccsd/cc-pvdz'</span>
-            <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">job_dict</span><span class="p">[</span><span class="n">label</span><span class="p">][</span><span class="s1">'sp'</span><span class="p">]</span> <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">get_job_level</span><span class="p">(</span><span class="n">label</span><span class="p">,</span> <span class="n">prelim_level</span><span class="p">,</span> <span class="s1">'sp'</span><span class="p">)</span> <span class="o">!=</span> <span class="n">prelim_level</span><span class="p">:</span>
-                <span class="n">prelim_path</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">output</span><span class="p">[</span><span class="n">label</span><span class="p">][</span><span class="s1">'paths'</span><span class="p">][</span><span class="s1">'sp'</span><span class="p">]</span> <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">job_dict</span><span class="p">[</span><span class="n">label</span><span class="p">][</span><span class="s1">'sp'</span><span class="p">]</span> <span class="k">else</span> <span class="s1">''</span>
-                <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">species_dict</span><span class="p">[</span><span class="n">label</span><span class="p">]</span><span class="o">.</span><span class="n">active</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">prelim_path</span><span class="p">:</span>
+        <span class="k">if</span> <span class="s1">'mrci'</span> <span class="ow">in</span> <span class="n">level</span><span class="o">.</span><span class="n">method</span> <span class="ow">or</span> <span class="s1">'rs2'</span> <span class="ow">in</span> <span class="n">level</span><span class="o">.</span><span class="n">method</span><span class="p">:</span>
+            <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">job_dict</span><span class="p">[</span><span class="n">label</span><span class="p">][</span><span class="s1">'sp'</span><span class="p">]:</span>
+                <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">species_dict</span><span class="p">[</span><span class="n">label</span><span class="p">]</span><span class="o">.</span><span class="n">active</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
                     <span class="bp">self</span><span class="o">.</span><span class="n">species_dict</span><span class="p">[</span><span class="n">label</span><span class="p">]</span><span class="o">.</span><span class="n">active</span> <span class="o">=</span> <span class="n">parser</span><span class="o">.</span><span class="n">parse_active_space</span><span class="p">(</span>
-                        <span class="n">sp_path</span><span class="o">=</span><span class="n">prelim_path</span><span class="p">,</span>
+                        <span class="n">sp_path</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">output</span><span class="p">[</span><span class="n">label</span><span class="p">][</span><span class="s1">'paths'</span><span class="p">][</span><span class="s1">'sp'</span><span class="p">],</span>
                         <span class="n">species</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">species_dict</span><span class="p">[</span><span class="n">label</span><span class="p">])</span>
-                <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">lacks_active_space</span><span class="p">(</span><span class="n">label</span><span class="p">,</span> <span class="n">sp_level</span><span class="p">):</span>
-                    <span class="bp">self</span><span class="o">.</span><span class="n">fail_sp_with_no_active_space</span><span class="p">(</span><span class="n">label</span><span class="o">=</span><span class="n">label</span><span class="p">,</span> <span class="n">level</span><span class="o">=</span><span class="n">sp_level</span><span class="p">,</span> <span class="n">prelim_path</span><span class="o">=</span><span class="n">prelim_path</span><span class="p">)</span>
-                    <span class="bp">self</span><span class="o">.</span><span class="n">output</span><span class="p">[</span><span class="n">label</span><span class="p">][</span><span class="s1">'paths'</span><span class="p">][</span><span class="s1">'sp'</span><span class="p">]</span> <span class="o">=</span> <span class="s1">''</span>
-                    <span class="k">return</span>
             <span class="k">else</span><span class="p">:</span>
                 <span class="n">logger</span><span class="o">.</span><span class="n">info</span><span class="p">(</span><span class="sa">f</span><span class="s1">'Running a CCSD/cc-pVDZ job for </span><span class="si">{</span><span class="n">label</span><span class="si">}</span><span class="s1"> before the multireference job'</span><span class="p">)</span>
                 <span class="bp">self</span><span class="o">.</span><span class="n">run_job</span><span class="p">(</span><span class="n">label</span><span class="o">=</span><span class="n">label</span><span class="p">,</span>
                              <span class="n">xyz</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">species_dict</span><span class="p">[</span><span class="n">label</span><span class="p">]</span><span class="o">.</span><span class="n">get_xyz</span><span class="p">(</span><span class="n">generate</span><span class="o">=</span><span class="kc">False</span><span class="p">),</span>
-                             <span class="n">level_of_theory</span><span class="o">=</span><span class="n">prelim_level</span><span class="p">,</span>
+                             <span class="n">level_of_theory</span><span class="o">=</span><span class="s1">'ccsd/cc-pvdz'</span><span class="p">,</span>
                              <span class="n">job_type</span><span class="o">=</span><span class="s1">'sp'</span><span class="p">)</span>
                 <span class="k">return</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">species_dict</span><span class="p">[</span><span class="n">label</span><span class="p">]</span><span class="o">.</span><span class="n">is_monoatomic</span><span class="p">()</span> <span class="ow">and</span> <span class="s1">'dlpno'</span> <span class="ow">in</span> <span class="n">level</span><span class="o">.</span><span class="n">method</span> \
@@ -5393,8 +5304,7 @@
 <span class="sd">            label (str): The species label.</span>
 <span class="sd">            job (JobAdapter): The single point job object.</span>
 <span class="sd">        """</span>
-        <span class="n">sp_level</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">get_job_level</span><span class="p">(</span><span class="n">label</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">sp_level</span><span class="p">,</span> <span class="s1">'sp'</span><span class="p">)</span>
-        <span class="k">if</span> <span class="p">(</span><span class="s1">'mrci'</span> <span class="ow">in</span> <span class="n">sp_level</span><span class="o">.</span><span class="n">method</span> <span class="ow">or</span> <span class="s1">'rs2'</span> <span class="ow">in</span> <span class="n">sp_level</span><span class="o">.</span><span class="n">method</span><span class="p">)</span> <span class="ow">and</span> <span class="n">job</span><span class="o">.</span><span class="n">level</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> \
+        <span class="k">if</span> <span class="p">(</span><span class="s1">'mrci'</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">sp_level</span><span class="o">.</span><span class="n">method</span> <span class="ow">or</span> <span class="s1">'rs2'</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">sp_level</span><span class="o">.</span><span class="n">method</span><span class="p">)</span> <span class="ow">and</span> <span class="n">job</span><span class="o">.</span><span class="n">level</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> \
                 <span class="ow">and</span> <span class="s1">'mrci'</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">job</span><span class="o">.</span><span class="n">level</span><span class="o">.</span><span class="n">method</span> <span class="ow">and</span> <span class="s1">'rs2'</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">job</span><span class="o">.</span><span class="n">level</span><span class="o">.</span><span class="n">method</span> \
                 <span class="ow">and</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">is_solvation_scheme_sp</span><span class="p">(</span><span class="n">label</span><span class="p">):</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">output</span><span class="p">[</span><span class="n">label</span><span class="p">][</span><span class="s1">'paths'</span><span class="p">][</span><span class="s1">'sp'</span><span class="p">]</span> <span class="o">=</span> <span class="n">job</span><span class="o">.</span><span class="n">local_path_to_output_file</span>
