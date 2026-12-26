@@ -403,9 +403,9 @@ class ArkaneAdapter(StatmechAdapter, ABC):
                                                      ) or ''
 
         if not model_chemistry:
-            logger.warning(f'SP level {self.sp_level} is not recognized by Arkane. '
-                           f'Atom and bond energy corrections will be DISABLED for this Arkane run. '
-                           f'Thermo and kinetics results will lack these corrections.')
+            logger.warning(f"ARC found no complete entry for SP level {self.sp_level} in Arkane's data: "
+                           "atom energies, and a frequency scale factor when none is given. "
+                           "Atom and bond energy corrections will be DISABLED for this Arkane run.")
 
         freq_scale_factor = f'\nfrequencyScaleFactor = {self.freq_scale_factor}' \
             if self.freq_scale_factor is not None else ''
@@ -889,19 +889,22 @@ def _normalize_name(name: str | None) -> str | None:
     return name.replace('-', '').replace(' ', '').lower()
 
 
+ARKANE_METHOD_NAMES = {'gfn2': 'gfn2xtb'}
+
+
 def _split_method_year(method_norm: str) -> tuple:
     """
-    Split a normalized method into (base_method, year).
+    Split a normalized method into (base_method, year). A base method that Arkane's database names differently
+    is returned under Arkane's name, see ``ARKANE_METHOD_NAMES``.
 
     Examples:
         "dlpnoccsd(t)f122023" -> ("dlpnoccsd(t)f12", 2023)
         "dlpnoccsd(t)f12"     -> ("dlpnoccsd(t)f12", None)
+        "gfn2"                -> ("gfn2xtb", None)
     """
     m = re.match(r"^(.*?)(\d{4})$", method_norm)
-    if not m:
-        return method_norm, None
-    base, year_str = m.groups()
-    return base, int(year_str)
+    base, year_str = m.groups() if m else (method_norm, None)
+    return ARKANE_METHOD_NAMES.get(base, base), int(year_str) if year_str else None
 
 
 def _parse_lot_params(lot_str: str) -> dict:
@@ -924,17 +927,18 @@ def _iter_level_keys_from_section(file_path: str,
                                   section_end: str | None = None) -> list[str]:
     """
     Return all LevelOfTheory(...) key strings that appear as dictionary keys
-    in a given section of data.py.
+    in a given section of data.py, without any white space inside their quotes.
 
     These look like:
         "LevelOfTheory(method='...',basis='...',software='...')" : { ... }
+        "LevelOfTheory(method='...',software='...') " : { ... }
     """
     section = _extract_section(file_path, section_start, section_end)
     if section is None:
         return []
 
     # Match things like: "LevelOfTheory(...)" : { ... }
-    pattern = r'"(LevelOfTheory\([^"]*\))"\s*:'
+    pattern = r'"\s*(LevelOfTheory\([^"]*\))\s*"\s*:'
     return re.findall(pattern, section, flags=re.DOTALL)
 
 
