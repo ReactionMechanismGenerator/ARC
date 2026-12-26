@@ -915,6 +915,17 @@ class JobAdapter(ABC):
             self.submit_script_memory = math.ceil(total_submit_script_memory_mib / self.cpu_cores)
         self.set_input_file_memory()
 
+    def args_with_scan_res(self) -> dict:
+        """
+        Get the job args, with the scan resolution if the job was given one: its initializer moves it out of them.
+
+        Returns:
+            dict: The args, or a copy of them that has ``scan_res`` under ``'trsh'``.
+        """
+        if self.job_type != 'scan' or not getattr(self, 'scan_res_from_args', False):
+            return self.args
+        return {**self.args, 'trsh': {**self.args['trsh'], 'scan_res': self.scan_res}}
+
     def as_dict(self) -> dict:
         """
         A helper function for dumping this object as a dictionary, used for saving in the restart file.
@@ -929,7 +940,7 @@ class JobAdapter(ABC):
         job_dict['project'] = self.project
         job_dict['project_directory'] = self.project_directory
         job_dict['job_type'] = self.job_type
-        job_dict['args'] = self.args
+        job_dict['args'] = self.args_with_scan_res()
         if self.bath_gas is not None:
             job_dict['bath_gas'] = self.bath_gas
         if self.checkfile is not None:
@@ -980,6 +991,7 @@ class JobAdapter(ABC):
             job_dict['restricted_used'] = restricted_used
         if self.species is not None:
             job_dict['species_labels'] = [species.label for species in self.species]
+        job_dict['times_rerun'] = self.times_rerun
         if self.torsions is not None:
             job_dict['torsions'] = self.torsions
         if self.tsg is not None:

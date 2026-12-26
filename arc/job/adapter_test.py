@@ -394,16 +394,17 @@ class TestDirectedScanSurvivesTheRestartFile(unittest.TestCase):
         self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
         job = GaussianAdapter(execution_type='queue', job_type='opt', level=Level(method='b3lyp', basis='6-31g'),
                               project='test', project_directory=project_directory, queue='long_queue',
-                              attempted_queues=['short_queue', 'long_queue'],
+                              attempted_queues=['short_queue', 'long_queue'], times_rerun=1,
                               species=[ARCSpecies(label='spc1', smiles='CCO')], testing=True)
         job_dict = job.as_dict()
         rebuilt = GaussianAdapter(species=[ARCSpecies(label='spc1', smiles='CCO')], testing=True,
                                   **{key: value for key, value in job_dict.items()
                                      if key in ('execution_type', 'job_type', 'project', 'project_directory',
-                                                'queue', 'attempted_queues')},
+                                                'queue', 'attempted_queues', 'times_rerun')},
                                   level=Level(method='b3lyp', basis='6-31g'))
         self.assertEqual(rebuilt.queue, 'long_queue')
         self.assertEqual(rebuilt.attempted_queues, ['short_queue', 'long_queue'])
+        self.assertEqual(rebuilt.times_rerun, 1)
 
     def test_as_dict_omits_an_unset_queue(self):
         project_directory = tempfile.mkdtemp()

@@ -698,6 +698,7 @@ def trsh_scan_job(label: str,
             1. ``scan`` is not included in the ``scan_list``
             2. Freeze method includes an invalid internal coordinates.
             3. Freeze method does not provide any solution.
+            4. ARC cannot write frozen coordinates for the program that ran the scan.
 
         InputError: Invalid `methods` input.
 
@@ -785,7 +786,11 @@ def trsh_scan_job(label: str,
         # Convert to_freeze into an input block str
         to_freeze += already_frozen
         software = determine_ess(log_file_path=log_file)
-        scan_trsh = ics_to_scan_constraints(ics=to_freeze, software=software)
+        try:
+            scan_trsh = ics_to_scan_constraints(ics=to_freeze, software=software)
+        except NotImplementedError as e:
+            raise TrshError(f'Could not freeze coordinates in the rotor scan on {scan} of {label}: '
+                            f'ARC cannot write frozen coordinates for {software}.') from e
 
     else:
         # If 'freeze' is not included in the method
