@@ -1115,6 +1115,14 @@ class TestMeliusRunValidates(SchemaAssertionMixin, unittest.TestCase):
         melius['parameter_table'] = {'unit': 'kcal_mol', 'values': {'C-H': -0.17}}
         self.assert_invalid(document, "'parameter_table'")
 
+    def test_unparameterized_bonds_on_a_melius_correction_are_rejected(self):
+        """``unparameterized_bonds`` is Petersson-only, as ``parameter_table`` is."""
+        document = copy.deepcopy(self.document)
+        melius = next(correction for correction in document['species'][0]['energy_corrections']
+                      if correction['model'] == 'melius')
+        melius['unparameterized_bonds'] = ['C-C']
+        self.assert_invalid(document, "False schema does not allow ['C-C']")
+
 
 class TestSchemaRejectsInvalidDocuments(SchemaAssertionMixin, unittest.TestCase):
     """The schema must reject the mistakes it exists to catch.
@@ -1287,6 +1295,22 @@ class TestSchemaRejectsInvalidDocuments(SchemaAssertionMixin, unittest.TestCase)
                    if correction['correction_type'] == 'atom_energy')
         aec['parameter_table'] = {'unit': 'kcal_mol', 'values': {'C-H': -0.17}}
         self.assert_invalid(self.document, "'parameter_table'")
+
+    def test_unparameterized_bonds_on_an_atom_energy_correction_are_rejected(self):
+        """``unparameterized_bonds`` names bonds, so it has no place on an atom-energy record."""
+        aec = next(correction for correction in self.species['energy_corrections']
+                   if correction['correction_type'] == 'atom_energy')
+        aec['unparameterized_bonds'] = ['C-C']
+        self.assert_invalid(self.document, "False schema does not allow ['C-C']")
+
+    def test_empty_unparameterized_bonds_are_rejected(self):
+        """The key is omitted when every bond is parameterized, never written empty."""
+        bac = next(correction for correction in self.species['energy_corrections']
+                   if correction['correction_type'] == 'bond_additivity')
+        bac['unparameterized_bonds'] = ['C-C']
+        self.assert_valid(self.document)
+        bac['unparameterized_bonds'] = []
+        self.assert_invalid(self.document, "'unparameterized_bonds'")
 
     def test_records_naming_different_arkane_blocks_are_accepted(self):
         """The AEC and BAC sections are matched independently, so the keys may differ."""
@@ -1532,7 +1556,10 @@ class TestEnergyCorrectionFailuresValidate(SchemaAssertionMixin, unittest.TestCa
     def test_the_failure_is_recorded_on_its_species_only(self):
         """The failing species lists its row; a species with every correction computed has no key."""
         self.assertEqual(self.species['sBuOH']['energy_correction_failures'],
-                         [{'correction_type': 'atom_energy', 'scope': 'species', 'error': self.error}])
+                         [{'correction_type': 'atom_energy', 'scope': 'species', 'error': self.error},
+                          {'correction_type': 'bond_additivity', 'scope': 'species',
+                           'error': 'not applied: Arkane stops at the atom energy'}])
+        self.assertEqual(self.species['sBuOH']['energy_corrections'], [])
         self.assertNotIn('energy_correction_failures', self.species['nBuOH'])
 
     def test_a_failure_with_an_unknown_key_is_rejected(self):
@@ -1540,6 +1567,26 @@ class TestEnergyCorrectionFailuresValidate(SchemaAssertionMixin, unittest.TestCa
         document = copy.deepcopy(self.document)
         document['species'][0]['energy_correction_failures'][0]['traceback'] = 'Traceback ...'
         self.assert_invalid(document, 'traceback')
+
+    def test_a_failure_without_one_of_its_keys_is_rejected(self):
+        """Each of the three keys of a row is required."""
+        for key in ('correction_type', 'scope', 'error'):
+            with self.subTest(key=key):
+                document = copy.deepcopy(self.document)
+                del document['species'][0]['energy_correction_failures'][0][key]
+                self.assert_invalid(document, f"'{key}' is a required property")
+
+    def test_an_unknown_correction_type_is_rejected(self):
+        """The correction type is one of atom_energy or bond_additivity."""
+        document = copy.deepcopy(self.document)
+        document['species'][0]['energy_correction_failures'][0]['correction_type'] = 'spin_orbit'
+        self.assert_invalid(document, "'spin_orbit' is not one of")
+
+    def test_an_error_that_is_a_number_is_rejected(self):
+        """The error is a text."""
+        document = copy.deepcopy(self.document)
+        document['species'][0]['energy_correction_failures'][0]['error'] = 137
+        self.assert_invalid(document, "137 is not of type 'string'")
 
     def test_an_unknown_scope_is_rejected(self):
         """The scope is one of species or batch."""

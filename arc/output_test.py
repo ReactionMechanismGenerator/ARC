@@ -2674,6 +2674,7 @@ class TestWriteOutputYml(unittest.TestCase):
         spc.number_of_radicals = None
         spc.derived_stability_verdict = None
         spc.scf_references = dict()
+        spc.yml_path = None
         return spc
 
     @patch('arc.output._compute_point_groups', return_value={})
@@ -3063,8 +3064,13 @@ class TestWriteOutputYml(unittest.TestCase):
         self.assertIsNone(doc['freq_scale_factor_key'])
         self.assertIsNone(doc['freq_scale_factor_source'])
 
-    def _write_with_corrections(self, species_dict, species_corrections, project='corrections'):
-        """Write output.yml with the correction helper patched; return the document."""
+    def _write_with_corrections(self, species_dict, species_corrections, project='corrections', unconverged=()):
+        """Write output.yml with the correction helper patched, unless ``species_corrections`` is ``None``.
+
+        Return the document. The labels in ``unconverged`` did not converge.
+        """
+        compute = _compute_species_corrections if species_corrections is None \
+            else MagicMock(return_value=species_corrections)
         aec_key = "LevelOfTheory(method='wb97xd',basis='def2tzvp',software='gaussian')"
         corrections = EnergyCorrections(aec={'C': -37.8, 'H': -0.5}, bac={'C-H': -0.17},
                                         aec_key=aec_key, bac_key=aec_key)
@@ -3073,13 +3079,13 @@ class TestWriteOutputYml(unittest.TestCase):
              patch('arc.output._get_arkane_provenance', return_value=(None, None)), \
              patch('arc.output.get_git_commit', return_value=('', '')), \
              patch('arc.output._get_energy_corrections', return_value=corrections), \
-             patch('arc.output._compute_species_corrections', return_value=species_corrections):
+             patch('arc.output._compute_species_corrections', compute):
             write_output_yml(
                 project=project,
                 project_directory=self.tmp_dir,
                 species_dict=species_dict,
                 reactions=[],
-                output_dict={label: {'convergence': True, 'paths': {}, 'job_types': {}}
+                output_dict={label: {'convergence': label not in unconverged, 'paths': {}, 'job_types': {}}
                              for label in species_dict},
                 sp_level=level,
                 arkane_level_of_theory=level,
@@ -3099,10 +3105,35 @@ class TestWriteOutputYml(unittest.TestCase):
             )
         record = doc['species'][0]
         self.assertEqual(record['energy_correction_failures'],
-                         [{'correction_type': 'atom_energy', 'scope': 'species', 'error': error}])
-        self.assertEqual([r['correction_type'] for r in record['energy_corrections']],
-                         ['bond_additivity'])
-        self.assertTrue(any('CH4' in line and 'atom_energy' in line for line in logs.output))
+                         [{'correction_type': 'atom_energy', 'scope': 'species', 'error': error},
+                          {'correction_type': 'bond_additivity', 'scope': 'species',
+                           'error': 'not applied: Arkane stops at the atom energy'}])
+        self.assertEqual(record['energy_corrections'], [])
+        for correction_type in ('atom_energy', 'bond_additivity'):
+            self.assertTrue(any('CH4' in line and correction_type in line for line in logs.output))
+
+    def test_only_a_species_that_arkane_corrects_is_sent_to_the_helper(self):
+        """An unconverged species or TS, and one with an Arkane YAML file, are not sent and have empty lists."""
+        species_dict = {label: self._make_spc_mock(label) for label in ('CH4', 'NOT_CONVERGED', 'FROM_YML', 'TS0')}
+        species_dict['FROM_YML'].yml_path = 'FROM_YML.yml'
+        species_dict['TS0'].is_ts = True
+
+        def run_script(species_inputs, **kwargs):
+            return {entry['label']: {'aec': dict(self.AEC_BLOCK), 'bac_error': 'ValueError: no BAC'}
+                    for entry in species_inputs}
+
+        with patch('arc.output._spc_to_dict', side_effect=lambda spc, *args, **kwargs: {'label': spc.label}), \
+             patch('arc.output._run_species_corrections_script', side_effect=run_script) as mock_script:
+            doc = self._write_with_corrections(species_dict, None, unconverged=('NOT_CONVERGED', 'TS0'))
+        self.assertEqual([entry['label'] for entry in mock_script.call_args.kwargs['species_inputs']], ['CH4'])
+        records = {record['label']: record for record in doc['species'] + doc['transition_states']}
+        self.assertEqual(set(records), set(species_dict))
+        self.assertEqual([r['correction_type'] for r in records['CH4']['energy_corrections']], ['atom_energy'])
+        self.assertEqual(len(records['CH4']['energy_correction_failures']), 1)
+        for label in ('NOT_CONVERGED', 'FROM_YML', 'TS0'):
+            with self.subTest(label=label):
+                self.assertEqual(records[label]['energy_corrections'], [])
+                self.assertNotIn('energy_correction_failures', records[label])
 
     def test_no_failure_key_when_every_correction_is_computed(self):
         doc = self._write_with_corrections(
@@ -3347,10 +3378,11 @@ class TestBacIsAppliedTo(unittest.TestCase):
     """
 
     @staticmethod
-    def _spc(is_ts=False, compute_thermo=True):
+    def _spc(is_ts=False, compute_thermo=True, e0_only=False):
         spc = MagicMock()
         spc.is_ts = is_ts
         spc.compute_thermo = compute_thermo
+        spc.e0_only = e0_only
         return spc
 
     def test_an_ordinary_species_on_a_thermo_run_gets_a_bac(self):
@@ -3364,6 +3396,13 @@ class TestBacIsAppliedTo(unittest.TestCase):
 
     def test_a_species_excluded_from_thermo_gets_no_bac(self):
         self.assertFalse(_bac_is_applied_to(self._spc(compute_thermo=False), compute_thermo=True))
+
+    def test_an_e0_only_species_gets_a_bac_on_a_thermo_run_only(self):
+        """The thermo step corrects an ``e0_only`` species, as a fragment of a bond dissociation energy is."""
+        fragment = self._spc(compute_thermo=False, e0_only=True)
+        self.assertTrue(_bac_is_applied_to(fragment, compute_thermo=True))
+        self.assertFalse(_bac_is_applied_to(fragment, compute_thermo=False))
+        self.assertFalse(_bac_is_applied_to(self._spc(is_ts=True, e0_only=True), compute_thermo=True))
 
 
 class TestBuildAppliedCorrectionsForSpecies(unittest.TestCase):
@@ -3472,13 +3511,11 @@ class TestBuildAppliedCorrectionsForSpecies(unittest.TestCase):
         self.assertEqual(units['atom_energy'], 'hartree')
         self.assertEqual(units['bond_additivity'], 'kcal_mol')
 
-    def test_a_failed_aec_leaves_only_the_bac_in_the_applied_list(self):
-        # AEC failed (no 'aec' key), BAC succeeded → only BAC is applied; the
-        # failure itself is recorded by _build_energy_correction_failures.
+    def test_a_failed_aec_leaves_the_applied_list_empty(self):
+        """Arkane stops at a missing atom energy, so a computed BAC is not applied either. Both failures are
+        recorded by ``_build_energy_correction_failures()``."""
         sc = {'X': {'aec_error': 'KeyError: Cl', 'bac': self._pbac_block()}}
-        out = _build_energy_corrections_for_species('X', sc, self._lot(), 'p')
-        roles = [e['correction_type'] for e in out]
-        self.assertEqual(roles, ['bond_additivity'])
+        self.assertEqual(_build_energy_corrections_for_species('X', sc, self._lot(), 'p'), [])
 
     def test_no_data_returns_empty_list(self):
         out = _build_energy_corrections_for_species('X', {}, self._lot(), 'p')
@@ -3725,6 +3762,8 @@ class TestBuildEnergyCorrectionFailures(unittest.TestCase):
 
     AEC = {'value': -0.02, 'value_unit': 'hartree', 'components': []}
     BAC = {'value': -0.7, 'value_unit': 'kcal_mol', 'bac_type': 'p', 'components': []}
+    BAC_NOT_REACHED = {'correction_type': 'bond_additivity', 'scope': 'species',
+                       'error': 'not applied: Arkane stops at the atom energy'}
 
     def _failures(self, entry, bac_type='p'):
         sc = {'X': entry}
@@ -3732,10 +3771,14 @@ class TestBuildEnergyCorrectionFailures(unittest.TestCase):
         applied = _build_energy_corrections_for_species('X', sc, lot, bac_type)
         return _build_energy_correction_failures('X', sc, applied, bac_type)
 
-    def test_an_aec_error_is_one_species_row(self):
-        out = self._failures({'aec_error': 'KeyError: Cl', 'bac': self.BAC})
-        self.assertEqual(out, [{'correction_type': 'atom_energy', 'scope': 'species',
-                                'error': 'KeyError: Cl'}])
+    def test_an_aec_error_is_a_species_row_for_each_expected_correction(self):
+        """The bond correction is not reached, whether the helper computed it or raised for it."""
+        aec_row = {'correction_type': 'atom_energy', 'scope': 'species', 'error': 'KeyError: Cl'}
+        for bac in ({'bac': self.BAC}, {'bac_error': 'ValueError: no BAC'}):
+            with self.subTest(bac=bac):
+                entry = {'aec_error': 'KeyError: Cl', **bac}
+                self.assertEqual(self._failures(entry, 'p'), [aec_row, self.BAC_NOT_REACHED])
+                self.assertEqual(self._failures(entry, None), [aec_row])
 
     def test_a_bac_error_is_one_bond_additivity_row(self):
         out = self._failures({'aec': self.AEC, 'bac_error': 'ValueError: no BAC'}, 'p')
@@ -3764,7 +3807,8 @@ class TestBuildEnergyCorrectionFailures(unittest.TestCase):
     def test_a_null_value_without_an_error_gets_the_fallback_text(self):
         out = self._failures({'aec': {'value': None}, 'bac': self.BAC}, 'p')
         self.assertEqual(out, [{'correction_type': 'atom_energy', 'scope': 'species',
-                                'error': 'the helper returned no value for this correction'}])
+                                'error': 'the helper returned no value for this correction'},
+                               self.BAC_NOT_REACHED])
 
     def test_applied_and_failed_types_are_disjoint_and_cover_the_expected_set(self):
         entries = [{}, {'aec': self.AEC}, {'bac': self.BAC}, {'aec': self.AEC, 'bac': self.BAC},
@@ -3903,6 +3947,13 @@ class TestComputeSpeciesCorrections(unittest.TestCase):
             )
         self.assertEqual(out['CH4']['aec']['value'], -0.02)
         self.assertEqual(set(out['CH3']), {'batch_error'})
+
+    def test_the_text_for_a_missing_label_does_not_promise_a_stderr(self):
+        """An empty stderr is not logged, so the text says only where a stderr would be."""
+        with patch('arc.output.execute_command', return_value=('', '')), \
+             patch('arc.output.read_yaml_file', return_value=None):
+            out = _compute_species_corrections({'CH4': self._spc()}, self.AEC_KEY, 'p', self.tmp_dir)
+        self.assertIn('any stderr is in arc.log', out['CH4']['batch_error'])
 
     def test_a_species_not_sent_is_not_marked(self):
         no_geometry = self._spc('NOXYZ')
