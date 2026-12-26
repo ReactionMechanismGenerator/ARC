@@ -1194,11 +1194,13 @@ class TestKilledDuringASubmission(_FakeQueueTestCase):
         self.scan('local', **self.continuous())
         jobs = list(self.scheduler.job_dict['N2H4']['directed_scan'].values())
         geometry = parse_geometry(os.path.join(LOGS, 'N2H4_opt.out'))
-        species = ARCSpecies(label='N2H4', smiles=SMILES['N2H4'], xyz=geometry)
+        species = self.scheduler.species_dict['N2H4']
         for job in jobs:
             species.set_dihedral(scan=job.torsions[0], index=0, deg_abs=job.dihedrals[0], count=False, xyz=geometry,
                                  chk_rotor_list=False)
-            self.assertTrue(almost_equal_coords(job.xyz, species.initial_xyz, atol=0.01), job.dihedrals)
+            wanted = geometry if job is jobs[0] else species.initial_xyz
+            with self.subTest(angle=job.dihedrals[0]):
+                self.assertTrue(almost_equal_coords(job.xyz, wanted, atol=0.01))
         self.assertEqual(len({round(job.dihedrals[0]) for job in jobs}), 3)
 
     def scan_beside_nh2(self, *fates):
@@ -1277,14 +1279,16 @@ class TestKilledDuringASubmission(_FakeQueueTestCase):
 
     def test_a_directed_scan_whose_jobs_give_no_energy_fails_its_rotor(self):
         """The jobs ended well, but no log has an energy. A good scan about the same bond is processed after them."""
+        numbers = {('brute_force_sp', 1): 4, ('brute_force_sp', 2): 16, ('brute_force_sp_diagonal', 2): 4,
+                   ('cont_opt', 1): 3, ('cont_opt', 2): 12, ('cont_opt_diagonal', 2): 3}
         with self.assertLogs('arc', level='INFO') as logged:
-            *failed, good = self.process(('brute_force_sp', 1, [None] * 3), ('brute_force_sp', 2, [None] * 3),
-                                         ('cont_opt_diagonal', 2, [None] * 3), ('brute_force_opt', 1, [1.0, 5.0, 3.0]))
-        reasons = [f'0 of {number} points of the directed scan gave an energy' for number in (4, 16, 4)]
+            *failed, good = self.process(*[(*scan, [None] * 3) for scan in numbers],
+                                         ('brute_force_opt', 1, [1.0, 5.0, 3.0]))
+        reasons = [f'0 of {number} points of the directed scan gave an energy' for number in numbers.values()]
         self.assertEqual([(rotor['success'], rotor['invalidation_reason'], rotor['scan_path']) for rotor in failed],
                          [(False, reason, '') for reason in reasons])
         errors = [record.getMessage() for record in logged.records if record.levelno == logging.ERROR]
-        self.assertEqual([reason in error for reason, error in zip(reasons, errors, strict=True)], [True] * 3)
+        self.assertEqual([reason in error for reason, error in zip(reasons, errors, strict=True)], [True] * 6)
         self.assertIsNone(good['success'])
         self.assertEqual(self.rotor_files(), ['[1, 2].png', '[[1, 2]]_brute_force_opt.yml'])
 
@@ -1295,6 +1299,18 @@ class TestKilledDuringASubmission(_FakeQueueTestCase):
                          {'-120.00': '0.00', '0.00': None, '120.00': '2.00'})
         self.assertEqual((rotor['success'], self.rotor_files()),
                          (None, ['[1, 2].png', '[[1, 2]]_brute_force_sp.yml']))
+
+    def test_a_scan_of_two_torsions_with_too_few_points_has_no_figure(self):
+        """Only three points are there: one warning says why there is no figure, and ARC processes the next scan."""
+        with self.assertLogs('arc', level='INFO') as logged:
+            rotors = self.process(('brute_force_sp', 2, [1.0, 5.0, 3.0]), ('brute_force_opt', 1, [1.0, 5.0, 3.0]))
+        warnings = [record.getMessage() for record in logged.records if record.levelno == logging.WARNING]
+        self.assertEqual(len(warnings), 1, warnings)
+        for text in ('N2H4', '[[1, 2]]', 'is missing too many points'):
+            self.assertIn(text, warnings[0])
+        self.assertEqual([rotor['success'] for rotor in rotors], [None, None])
+        self.assertEqual(self.rotor_files(),
+                         ['[1, 2].png', '[[1, 2]]_brute_force_opt.yml', '[[1, 2]]_brute_force_sp.yml'])
 
     def ts_guess_record(self, kill_at=None):
         """

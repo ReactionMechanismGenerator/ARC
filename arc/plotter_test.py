@@ -391,6 +391,11 @@ H      -1.16115119    0.31478894   -0.81506145
         filtered_results_2 = plotter.clean_scan_results(results_2)
         self.assertEqual(filtered_results_2, correct_results)
 
+    def test_clean_scan_results_leaves_out_a_point_with_no_energy(self):
+        results = {(1, 1): {'energy': -2}, (1, 2): {'energy': 5}, (1, 3): {'energy': None}, (1, 4): {'energy': 3}}
+        self.assertEqual(plotter.clean_scan_results(results),
+                         {(1, 1): {'energy': 0}, (1, 2): {'energy': 7}, (1, 4): {'energy': 5}})
+
     def test_save_nd_rotor_yaml(self):
         """The file holds the energies and the geometries as text, and the given results stay as they were."""
         xyz = str_to_xyz('O 0.0 0.0 0.0\nH 0.0 0.0 0.97')

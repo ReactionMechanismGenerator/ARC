@@ -1272,6 +1272,26 @@ H      -1.67091600   -1.35164600   -0.93286400"""
         species_dict['ts_checks'] = {'IRC': None}
         self.assertEqual(ARCSpecies(species_dict=species_dict).ts_checks['warnings'], '')
 
+    def saved_scan(self):
+        """The dictionary of a species whose directed scan has a point with no energy, and the points in it."""
+        spc = ARCSpecies(label='OH', smiles='[OH]', xyz='O 0.0 0.0 0.0\nH 0.0 0.0 0.97')
+        spc.rotors_dict = {0: {'directed_scan': {(angle,): {'energy': energy, 'xyz': spc.get_xyz()}
+                                                 for angle, energy in (('0.00', None), ('120.00', -12.5))}}}
+        species_dict = spc.as_dict()
+        return species_dict, species_dict['rotors_dict'][0]['directed_scan']
+
+    def test_a_scan_point_with_no_energy_is_saved_and_read(self):
+        species_dict, saved = self.saved_scan()
+        read = ARCSpecies(species_dict=species_dict).rotors_dict[0]['directed_scan']
+        self.assertEqual([point['energy'] for point in read.values()], [None, -12.5])
+        self.assertEqual([point['energy'] for point in saved.values()], [None, '-12.5'])
+
+    def test_a_missing_energy_that_was_saved_as_text_is_read(self):
+        species_dict, saved = self.saved_scan()
+        saved[('0.00',)]['energy'] = 'None'
+        read = ARCSpecies(species_dict=species_dict).rotors_dict[0]['directed_scan']
+        self.assertIsNone(read[('0.00',)]['energy'])
+
     def test_from_dict(self):
         """Test Species.from_dict()"""
         species_dict = self.spc2.as_dict()
