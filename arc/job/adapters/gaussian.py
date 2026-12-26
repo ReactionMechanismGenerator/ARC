@@ -386,6 +386,10 @@ class GaussianAdapter(JobAdapter):
                 
             input_dict['job_type_1'] = f'irc=(CalcAll, {self.irc_direction}, maxpoints=50, stepsize=7)'
 
+        if integral_algorithm == 'Acc2E=14' \
+                and not any('Acc2E' in input_dict[key] for key in ['fine', 'job_type_1', 'job_type_2']):
+            input_dict['trsh'] = f"{input_dict['trsh']} int=(Acc2E=14)".strip()
+
         for constraint_tuple in self.constraints:
             constraint_type = constraint_type_dict[len(constraint_tuple[0])]
             constraint_atom_indices = ' '.join([str(atom_index) for atom_index in constraint_tuple[0]])
