@@ -1501,7 +1501,10 @@ class TestEnergyCorrectionFailuresValidate(SchemaAssertionMixin, unittest.TestCa
     def test_the_failure_is_recorded_on_its_species_only(self):
         """The failing species lists its row; a species with every correction computed has no key."""
         self.assertEqual(self.species['sBuOH']['energy_correction_failures'],
-                         [{'correction_type': 'atom_energy', 'scope': 'species', 'error': self.error}])
+                         [{'correction_type': 'atom_energy', 'scope': 'species', 'error': self.error},
+                          {'correction_type': 'bond_additivity', 'scope': 'species',
+                           'error': 'not applied: Arkane stops at the atom energy'}])
+        self.assertEqual(self.species['sBuOH']['energy_corrections'], [])
         self.assertNotIn('energy_correction_failures', self.species['nBuOH'])
 
     def test_a_failure_with_an_unknown_key_is_rejected(self):
