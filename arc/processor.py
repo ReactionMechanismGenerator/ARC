@@ -171,8 +171,9 @@ def process_arc_project(thermo_adapter: str,
             else:
                 unconverged_rxns.append(reaction)
                 logger.error(f'Could not compute a rate coefficient for {reaction.label}.')
-        if rxns_for_kinetics_lib:
-            plotter.save_kinetics_lib(rxn_list=rxns_for_kinetics_lib,
+        rxns_to_save = plotter.leave_out_failed_irc_rates(rxns_for_kinetics_lib, keep_failed_irc_rates)
+        if rxns_to_save:
+            plotter.save_kinetics_lib(rxn_list=rxns_to_save,
                                       path=libraries_path,
                                       name=project,
                                       lib_long_desc=lib_long_desc,

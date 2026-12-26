@@ -917,6 +917,33 @@ def ts_has_treated_rotors(ts_species) -> bool:
     return any(rotor.get('success') for rotor in rotors_dict.values())
 
 
+def leave_out_failed_irc_rates(rxn_list: list,
+                               keep_failed_irc_rates: bool = False,
+                               ) -> list:
+    """
+    Leave out the reactions whose rate must not enter the kinetics library because their TS failed its IRC check.
+    An error is logged for each reaction left out. A reaction without kinetics is not judged here and stays.
+
+    Args:
+        rxn_list (list): Entries are ARCReaction objects.
+        keep_failed_irc_rates (bool, optional): Whether to keep these reactions. Only ``True`` keeps them.
+
+    Returns:
+        list: The reactions that may be saved in the kinetics library.
+    """
+    rxns_to_save = list()
+    for rxn in rxn_list:
+        ts_validation = get_ts_validation_comment(rxn.ts_species)
+        if rxn.kinetics is None or ts_validation is None or keep_failed_irc_rates is True:
+            rxns_to_save.append(rxn)
+            continue
+        logger.error(f'The rate coefficient of reaction {rxn.label} was left out of the kinetics library '
+                     f'because its TS failed the IRC check. {ts_validation} It is still reported in '
+                     f'output.yml, where ts_checks.IRC of its TS is false. To write it to the library anyway, '
+                     f'marked as invalid, set keep_failed_irc_rates to True in the ARC input.')
+    return rxns_to_save
+
+
 def save_kinetics_lib(rxn_list: list,
                       path: str,
                       name: str,
@@ -948,6 +975,7 @@ shortDesc = ""
 longDesc = \"\"\"\n{lib_long_desc}\n\"\"\"\n
 """
     species_dict = dict()
+    rxn_list = leave_out_failed_irc_rates(rxn_list, keep_failed_irc_rates)
     if not len(rxn_list) or not any(rxn.kinetics for rxn in rxn_list):
         logger.warning('No reactions to save in the kinetics library.')
     for i, rxn in enumerate(rxn_list):
@@ -956,12 +984,6 @@ longDesc = \"\"\"\n{lib_long_desc}\n\"\"\"\n
                            f'kinetics library.')
             continue
         ts_validation = get_ts_validation_comment(rxn.ts_species)
-        if ts_validation is not None and not keep_failed_irc_rates:
-            logger.error(f'The rate coefficient of reaction {rxn.label} was left out of the kinetics library '
-                         f'because its TS failed the IRC check. {ts_validation} It is still reported in '
-                         f'output.yml. To write it to the library anyway, marked as invalid, set '
-                         f'keep_failed_irc_rates to True in the ARC input.')
-            continue
         for spc in rxn.r_species + rxn.p_species:
             if spc.label not in species_dict:
                 species_dict[spc.label] = spc.mol.to_adjacency_list()

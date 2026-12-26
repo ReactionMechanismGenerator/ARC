@@ -15,6 +15,7 @@ import shutil
 import time
 from IPython.display import display
 
+from arc.checks.common import get_ts_validation_comment
 from arc.common import (ARC_INPUT_SCHEMA_VERSION,
                         VERSION,
                         ARC_PATH,
@@ -782,6 +783,9 @@ class ARC(object):
             rxn_dict = dict()
             rxn_dict['label'] = reaction.label
             rxn_dict['success'] = self.output[reaction.ts_species.label]['convergence']
+            if rxn_dict['success'] and self.keep_failed_irc_rates is not True \
+                    and get_ts_validation_comment(reaction.ts_species) is not None:
+                rxn_dict['success'] = False
             content['reactions'].append(rxn_dict)
         save_yaml_file(path=path, content=content)
 
