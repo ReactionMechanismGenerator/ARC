@@ -11371,21 +11371,22 @@ class TestSchedulerListedTSState(unittest.TestCase):
                          project_directory=project_directory, testing=True,
                          job_types={job_type: False for job_type in initialize_job_types()})
 
-    def run_first_job(self, reaction, ts_dict):
+    def run_first_job(self, reaction, ts_dict, rxn=None):
         """
         Run the first optimization of a TS that is listed among the species of its reaction.
 
         Args:
             reaction (dict): The reaction, either ``triplet`` or ``anion``.
             ts_dict (dict): The keys of the TS dictionary other than ``label`` and ``is_ts``.
+            rxn (ARCReaction, optional): The reaction object, if not one that is made with its species.
 
         Returns:
             tuple[ARCSpecies, str, list]: The TS, the charge and multiplicity line of its input file, and the
                                           level and text of each log message on its charge or multiplicity.
         """
         wells = [ARCSpecies(label=label, smiles=smiles) for label, smiles in reaction['smiles'].items()]
-        rxn = ARCReaction(label=reaction['label'], multiplicity=reaction['multiplicity'], r_species=wells[:2],
-                          p_species=wells[2:], ts_label='TS0', ts_xyz_guess=[reaction['xyz']])
+        rxn = rxn or ARCReaction(label=reaction['label'], multiplicity=reaction['multiplicity'], r_species=wells[:2],
+                                 p_species=wells[2:], ts_label='TS0', ts_xyz_guess=[reaction['xyz']])
         ts = ARCSpecies(species_dict={'label': 'TS0', 'is_ts': True, **ts_dict})
         with patch.object(JobAdapter, 'execute'), self.assertLogs('arc', level='INFO') as logs:
             sched = self.build_scheduler(species_list=wells + [ts], rxn_list=[rxn])
@@ -11415,6 +11416,19 @@ class TestSchedulerListedTSState(unittest.TestCase):
     def test_a_listed_ts_takes_the_multiplicity_of_a_triplet_reaction(self):
         """Test that the first job of a TS listed with no multiplicity is a triplet in a triplet reaction"""
         self.check_a_ts_with_no_stated_value(self.triplet, '0 3')
+
+    def test_a_reaction_made_with_labels_only_gives_its_real_multiplicity(self):
+        """Test that a listed TS is a triplet if the reaction was written to a dictionary before it had its species"""
+        label, wells = self.triplet['label'], list(self.triplet['smiles'])
+        reaction_dict = {'label': label, 'reactants': wells[:2], 'products': wells[2:], 'ts_label': 'TS0'}
+        for made_with, kwargs in (('label', {'label': label, 'ts_label': 'TS0'}),
+                                  ('reactants and products', {'reaction_dict': reaction_dict})):
+            with self.subTest(made_with=made_with):
+                rxn = ARCReaction(**kwargs)
+                self.assertEqual(rxn.r_species + rxn.p_species, list())
+                rxn.as_dict()
+                state = self.run_first_job(self.triplet, {'xyz': self.triplet['xyz']}, rxn=rxn)[1]
+                self.assertEqual(state, '0 3')
 
     def test_a_listed_ts_takes_the_charge_of_an_anionic_reaction(self):
         """Test that the first job of a TS listed with no charge is an anion in a reaction of charge -1"""
