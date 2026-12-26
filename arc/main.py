@@ -599,10 +599,14 @@ class ARC(object):
     def _execute(self) -> dict:
         """
         Run the project: schedule every job, process the results and write the output.
+        The info YAML file of an earlier run is removed first, so that a run that breaks leaves none.
 
         Returns: dict
             Status dictionary indicating which species converged successfully.
         """
+        yaml_path = os.path.join(self.project_directory, f'{self.project}_info.yml')
+        if os.path.exists(yaml_path):
+            os.remove(yaml_path)
         logger.info('\n')
         for species in self.species:
             if not isinstance(species, ARCSpecies):
@@ -720,7 +724,7 @@ class ARC(object):
 
     def save_project_info_file(self):
         """
-        Save the project info text file, and remove the info YAML file of an earlier run.
+        Save the project info text file.
         This comes before the rates and the thermo are computed, since the RMG libraries take this text.
         """
         self.execution_time = time_lapse(t0=self.t0)
@@ -770,10 +774,6 @@ class ARC(object):
         with open(path, 'w') as f:
             f.write(str(txt))
         self.lib_long_desc = txt
-
-        yaml_path = os.path.join(self.project_directory, f'{self.project}_info.yml')
-        if os.path.exists(yaml_path):
-            os.remove(yaml_path)
 
     def save_project_info_yaml(self):
         """
