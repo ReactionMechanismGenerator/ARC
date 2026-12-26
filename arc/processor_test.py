@@ -16,6 +16,7 @@ from arc.checks.common import TS_IRC_FAILED_MARKER
 from arc.common import read_yaml_file
 from arc.reaction import ARCReaction
 from arc.species import ARCSpecies
+from arc.species.converter import str_to_xyz
 
 
 class TestProcessor(unittest.TestCase):
@@ -160,6 +161,45 @@ class TestProcessor(unittest.TestCase):
                                               compare_to_rmg=False, **kwargs)
             save_kinetics_lib.assert_called_once()
             self.assertIs(save_kinetics_lib.call_args.kwargs['keep_failed_irc_rates'], expected)
+
+    def test_no_library_is_written_when_every_rate_failed_its_irc(self):
+        """No empty library replaces the one of a previous session, and the RMG comparison keeps the reaction"""
+        ch3, h2 = ARCSpecies(label='CH3', smiles='[CH3]'), ARCSpecies(label='H2', smiles='[H][H]')
+        rxn = ARCReaction(r_species=[self.ch4, self.h], p_species=[ch3, h2])
+        rxn.ts_label = 'TS0'
+        rxn.ts_species = ARCSpecies(label='TS0', is_ts=True, xyz=str_to_xyz('C 0.0 0.0 0.0\nH 0.0 0.0 1.09'))
+        rxn.ts_species.final_xyz = rxn.ts_species.get_xyz()
+        rxn.ts_species.ts_checks = {'IRC': False}
+        output_dict = {label: {'convergence': True} for label in ['CH4', 'H', 'CH3', 'H2', 'TS0']}
+
+        def compute_rate():
+            rxn.kinetics = {'A': (5.0, 's^-1'), 'n': 1.0, 'Ea': (20.0, 'kJ/mol')}
+
+        for keep in (False, True):
+            with self.subTest(keep_failed_irc_rates=keep):
+                project_directory = tempfile.mkdtemp(prefix='arc_test_all_failed_irc_')
+                self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+                reactions_path = os.path.join(project_directory, 'output', 'RMG libraries', 'kinetics', 'reactions.py')
+                os.makedirs(os.path.dirname(reactions_path))
+                with open(reactions_path, 'w') as f:
+                    f.write('# a rate computed by a previous session\n')
+                with patch('arc.processor.statmech_factory') as factory, \
+                        patch('arc.processor.compare_rates') as compare_rates, \
+                        patch('arc.processor.compare_thermo'), patch('arc.processor.compare_transport'), \
+                        self.assertLogs('arc', level='ERROR') as logs:
+                    factory.return_value.compute_high_p_rate_coefficient.side_effect = compute_rate
+                    processor.process_arc_project(thermo_adapter='arkane', kinetics_adapter='arkane', project='all',
+                                                  project_directory=project_directory,
+                                                  species_dict={spc.label: spc for spc in [self.ch4, self.h, ch3, h2]},
+                                                  reactions=[rxn], output_dict=output_dict, compute_thermo=False,
+                                                  compare_to_rmg=True, keep_failed_irc_rates=keep)
+                self.assertEqual(sum(rxn.label in line for line in logs.output), 1)
+                self.assertEqual(compare_rates.call_args.kwargs['rxns_for_kinetics_lib'], [rxn])
+                if keep:
+                    with open(reactions_path, 'r') as f:
+                        self.assertIn(f'label = "{rxn.label}"', f.read())
+                else:
+                    self.assertFalse(os.path.isdir(os.path.dirname(reactions_path)))
 
 if __name__ == '__main__':
     unittest.main(testRunner=unittest.TextTestRunner(verbosity=2))

@@ -278,6 +278,17 @@ class TestSaveKineticsLibFailedIRC(unittest.TestCase):
         self.assertEqual(reactions.count(TS_IRC_FAILED_MARKER), 2)
         self.assertIn('propanal', dictionary)
 
+    def test_only_true_keeps_a_failed_irc_rate(self):
+        """Any other value of keep_failed_irc_rates leaves the failed-IRC rate out, a truthy string included."""
+        for keep in ('false', 'True', None):
+            with self.subTest(keep_failed_irc_rates=keep):
+                passing, failed = self.passing_rxn(), self.failed_rxn()
+                reactions, dictionary = self.save_and_read([passing, failed], f'keep_{keep}',
+                                                           keep_failed_irc_rates=keep)
+                self.assertIn(f'label = "{passing.label}"', reactions)
+                self.assertNotIn(failed.label, reactions)
+                self.assertNotIn('propanal', dictionary)
+
     def test_unconfirmed_irc_rate_is_written(self):
         """A TS whose IRC was not run or not confirmed (None) is written, without the marker."""
         unconfirmed = self.make_rxn('propanal', 'CCC=O', 'propenol', 'CC=CO', 'TS1', None)

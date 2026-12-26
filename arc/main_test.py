@@ -14,7 +14,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from arc.common import ARC_INPUT_SCHEMA_VERSION, VERSION, get_logger
+from arc.common import ARC_INPUT_SCHEMA_VERSION, VERSION, get_logger, read_yaml_file
 from arc.exceptions import InputError
 from arc.imports import settings
 from arc.job.adapters.gaussian import GaussianAdapter
@@ -725,6 +725,31 @@ class TestARC(unittest.TestCase):
         self.assertTrue(status_dict['spc1'])
         self.assertTrue(any('different SCF references' in record for record in captured.output))
         self.assertTrue(any('external_instability' in record for record in captured.output))
+
+    def test_the_info_file_agrees_with_the_kinetics_library_on_a_failed_irc(self):
+        """Test that a reaction whose rate the kinetics library leaves out is not reported as a success"""
+        arc0 = ARC(project='arc_test',
+                   project_directory=os.path.join(self.scratch_dir, 'arc_test_failed_irc'),
+                   job_types=self.job_types1,
+                   species=[ARCSpecies(label='spc1', smiles='CC', compute_thermo=False)],
+                   level_of_theory='ccsd(t)-f12/cc-pvdz-f12//b3lyp/6-311+g(3df,2p)',
+                   )
+        arc0.species = list()
+        info_path = os.path.join(arc0.project_directory, 'arc_test_info.yml')
+        for irc, keep, converged, success in [(False, False, True, False),
+                                              (False, 'false', True, False),
+                                              (False, True, True, True),
+                                              (None, False, True, True),
+                                              (None, True, True, True),
+                                              (True, False, True, True),
+                                              (False, True, False, False)]:
+            with self.subTest(irc=irc, keep_failed_irc_rates=keep, converged=converged):
+                ts_species = SimpleNamespace(label='TS0', ts_checks={'IRC': irc})
+                arc0.reactions = [SimpleNamespace(label='A <=> B', ts_species=ts_species)]
+                arc0.output = {'TS0': {'convergence': converged}}
+                arc0.keep_failed_irc_rates = keep
+                arc0.save_project_info_file()
+                self.assertIs(read_yaml_file(info_path)['reactions'][0]['success'], success)
 
 class TestExecuteReleasesPooledConnections(unittest.TestCase):
     """The SSH connections a run holds open must be released by the run, not by interpreter exit."""
