@@ -455,6 +455,7 @@ def get_active_space_fault(species: ARCSpecies | None, software: str) -> str | N
     Get the first reason for which the active space of a species cannot be used in a multireference single point.
     The active electrons are checked against the charge and the closed orbitals only for Molpro, if the atoms are known
     and none is after Ar, since a core potential can replace electrons of a heavier element.
+    For Molpro, the closed orbitals may not outnumber the occupied ones in any irreducible representation.
 
     Args:
         species (ARCSpecies | None): The species, ``None`` if it is not listed in the input.
@@ -472,6 +473,13 @@ def get_active_space_fault(species: ARCSpecies | None, software: str) -> str | N
     e_o = active['e_o']
     if not isinstance(e_o, (list, tuple)) or len(e_o) != 2 or any(type(n) is not int or n < 0 for n in e_o):
         return '"e_o" is not two whole numbers'
+    for key in ('occ', 'closed') if in_molpro else tuple():
+        if not isinstance(active[key], (list, tuple)) or any(type(n) is not int or n < 0 for n in active[key]):
+            return f'"{key}" is not a list of whole numbers, one for each irreducible representation'
+    pairs = itertools.zip_longest(active['occ'], active['closed'], fillvalue=0) if in_molpro else tuple()
+    for i, (occ, closed) in enumerate(pairs, start=1):
+        if closed > occ:
+            return f'"closed" has {closed} orbitals in irreducible representation {i}, but "occ" has {occ}'
     (electrons, orbitals), multiplicity = e_o, species.multiplicity
     left = sum(active['occ']) - sum(active['closed']) if in_molpro else orbitals
     if left != orbitals:
