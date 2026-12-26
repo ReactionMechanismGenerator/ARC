@@ -965,6 +965,8 @@ class Scheduler(object):
                                 ts_species.rxn_label = rxn.label
                             if ts_species.rxn_index is None:
                                 ts_species.rxn_index = rxn.index
+                            if ts_species.yml_path is None:
+                                ts_species.take_state_of_reaction(rxn.charge, rxn.multiplicity, rxn.label)
                             break
                 if ts_species is None:
                     raise SchedulerError(f'Could not identify a TS species for {rxn}')
@@ -989,6 +991,8 @@ class Scheduler(object):
             if species.label in self.unique_species_labels:
                 raise SpeciesError(f"Each species in 'species_list' has to have a unique label. "
                                    f"Label of species {species.label} is not unique.")
+            if species.is_ts and species.multiplicity is None and species.rxn_label is None:
+                raise SpeciesError(f'Specify the multiplicity of {species.label}: it has no reaction and no xyz.')
             if species.mol is None and not species.is_ts:
                 # we'll attempt to infer .mol for a TS after we attain xyz for it
                 # for a non-TS, this attribute should already be set by this point

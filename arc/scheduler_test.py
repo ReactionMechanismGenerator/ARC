@@ -32,7 +32,8 @@ from arc.checks.ts import check_ts
 from arc.common import (ARC_PATH, ARC_TESTING_PATH, almost_equal_coords_lists, initialize_job_types, read_yaml_file,
                         save_yaml_file)
 from arc.constants import E_h_kJmol
-from arc.exceptions import DependencyError, InputError, QueueQueryError, ReactionError, ServerError, SettingsError
+from arc.exceptions import (DependencyError, InputError, QueueQueryError, ReactionError, ServerError, SettingsError,
+                            SpeciesError)
 from arc.job.adapter import JobAdapter
 from arc.job.adapters.common import (adopted_reference_is_unrestricted, default_incore_adapters,
                                       derived_instability_breaks_spin_symmetry, is_restricted,
@@ -12089,6 +12090,200 @@ class TestSchedulerReactionChargeBalance(unittest.TestCase):
         rxn = ARCReaction(label='HO- + CH3OH <=> H2O + CH3O-')
         self.build_scheduler(rxn, species)
         self.assertEqual(rxn.charge, -1)
+
+
+class TestSchedulerListedTSState(unittest.TestCase):
+    """
+    Contains the charge and multiplicity of a TS that is listed among the species of the project.
+    """
+
+    triplet = {'label': 'HNO + O2 <=> NO + HO2',
+               'smiles': {'HNO': 'N=O', 'O2': '[O][O]', 'NO': '[N]=O', 'HO2': 'O[O]'},
+               'multiplicity': 3,
+               'xyz': """N 0.0 -1.36720300 0.15499300
+                         O 0.0 -1.10333100 -0.98685800
+                         H 0.0 -0.28110100 0.76732400
+                         O 0.0 0.97476200 0.91364300
+                         O 0.0 1.44007500 -0.27062400"""}
+    anion = {'label': 'OH- + CH4 <=> H2O + CH3-',
+             'smiles': {'OH-': '[OH-]', 'CH4': 'C', 'H2O': 'O', 'CH3-': '[CH3-]'},
+             'multiplicity': None,
+             'xyz': """C 0.0 0.0 0.0
+                       H 1.3 0.0 0.0
+                       O 2.5 0.0 0.0
+                       H 2.8 0.9 0.0
+                       H -0.4 1.0 0.0
+                       H -0.4 -0.5 0.87
+                       H -0.4 -0.5 -0.87"""}
+
+    def build_scheduler(self, species_list, rxn_list):
+        """
+        Build a testing Scheduler that spawns no job of its own.
+
+        Args:
+            species_list (list): The species list.
+            rxn_list (list): The reaction list.
+
+        Returns:
+            Scheduler: The constructed (testing) scheduler.
+        """
+        project_directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        level = Level(repr='b3lyp/6-31g(d,p)')
+        return Scheduler(project='listed_ts', ess_settings={'gaussian': ['local']}, species_list=species_list,
+                         rxn_list=rxn_list, opt_level=level, sp_level=level, freq_level=level,
+                         project_directory=project_directory, testing=True,
+                         job_types={job_type: False for job_type in initialize_job_types()})
+
+    def run_first_job(self, reaction, ts_dict):
+        """
+        Run the first optimization of a TS that is listed among the species of its reaction.
+
+        Args:
+            reaction (dict): The reaction, either ``triplet`` or ``anion``.
+            ts_dict (dict): The keys of the TS dictionary other than ``label`` and ``is_ts``.
+
+        Returns:
+            tuple[ARCSpecies, str, list]: The TS, the charge and multiplicity line of its input file, and the
+                                          level and text of each log message on its charge or multiplicity.
+        """
+        wells = [ARCSpecies(label=label, smiles=smiles) for label, smiles in reaction['smiles'].items()]
+        rxn = ARCReaction(label=reaction['label'], multiplicity=reaction['multiplicity'], r_species=wells[:2],
+                          p_species=wells[2:], ts_label='TS0', ts_xyz_guess=[reaction['xyz']])
+        ts = ARCSpecies(species_dict={'label': 'TS0', 'is_ts': True, **ts_dict})
+        with patch.object(JobAdapter, 'execute'), self.assertLogs('arc', level='INFO') as logs:
+            sched = self.build_scheduler(species_list=wells + [ts], rxn_list=[rxn])
+            sched.run_job(label='TS0', job_type='opt', level_of_theory=sched.opt_level,
+                          xyz=ts.ts_guesses[0].get_xyz())
+        job = next(iter(sched.job_dict['TS0']['opt'].values()))
+        with open(os.path.join(job.local_path, 'input.gjf')) as f:
+            state = re.search(r'^-?\d+ \d+$', f.read(), re.MULTILINE).group()
+        messages = [(record.levelno, record.getMessage()) for record in logs.records
+                    if re.search(r'TS0.*(charge|multiplicity)', record.getMessage())]
+        return ts, state, messages
+
+    def check_a_ts_with_no_stated_value(self, reaction, expected_state):
+        """
+        Check that a TS listed with its label only, or with its geometry, runs at the state of its reaction.
+
+        Args:
+            reaction (dict): The reaction, either ``triplet`` or ``anion``.
+            expected_state (str): The expected charge and multiplicity line of the input file.
+        """
+        for ts_dict in (dict(), {'xyz': reaction['xyz']}):
+            with self.subTest(listed_with=list(ts_dict)):
+                _, state, messages = self.run_first_job(reaction, ts_dict)
+                self.assertEqual(state, expected_state)
+                self.assertEqual([levelno for levelno, _ in messages], [logging.INFO])
+
+    def test_a_listed_ts_takes_the_multiplicity_of_a_triplet_reaction(self):
+        """Test that the first job of a TS listed with no multiplicity is a triplet in a triplet reaction"""
+        self.check_a_ts_with_no_stated_value(self.triplet, '0 3')
+
+    def test_a_listed_ts_takes_the_charge_of_an_anionic_reaction(self):
+        """Test that the first job of a TS listed with no charge is an anion in a reaction of charge -1"""
+        self.check_a_ts_with_no_stated_value(self.anion, '-1 1')
+
+    def test_a_stated_value_that_agrees_with_the_reaction_is_kept_silently(self):
+        """Test that a TS whose stated values agree with its reaction runs at them with no message"""
+        for reaction, stated, expected_state in ((self.triplet, {'multiplicity': 3}, '0 3'),
+                                                 (self.anion, {'charge': -1, 'multiplicity': 1}, '-1 1')):
+            with self.subTest(reaction=reaction['label']):
+                _, state, messages = self.run_first_job(reaction, {'xyz': reaction['xyz'], **stated})
+                self.assertEqual(state, expected_state)
+                self.assertEqual(messages, list())
+
+    def check_the_stated_singlet_holds(self, ts_dict):
+        """
+        Check that a TS that states a multiplicity of 1 in the triplet reaction runs at it, with one warning.
+
+        Args:
+            ts_dict (dict): The keys of the TS dictionary other than ``label`` and ``is_ts``.
+        """
+        _, state, messages = self.run_first_job(self.triplet, ts_dict)
+        self.assertEqual(state, '0 1')
+        self.assertEqual([levelno for levelno, _ in messages], [logging.WARNING])
+        self.assertRegex(messages[0][1], r'multiplicity of 1\b.*multiplicity of 3\b')
+
+    def test_a_stated_multiplicity_that_differs_holds_with_a_warning(self):
+        """Test that a stated multiplicity that differs from the reaction's holds, and that ARC warns once"""
+        self.check_the_stated_singlet_holds({'xyz': self.triplet['xyz'], 'multiplicity': 1})
+
+    def test_a_stated_charge_that_differs_stops_arc(self):
+        """Test that a stated charge that differs from the reaction's, 0 included, is refused"""
+        for reaction, charge, reaction_charge in ((self.anion, 0, -1), (self.triplet, 1, 0)):
+            with self.subTest(reaction=reaction['label']):
+                with self.assertRaises(SpeciesError) as cm:
+                    self.run_first_job(reaction, {'xyz': reaction['xyz'], 'charge': charge, 'multiplicity': 2})
+                self.assertRegex(str(cm.exception), rf'TS0.*charge of {charge}\b.*charge of {reaction_charge}\b')
+                self.assertIn(reaction['label'], str(cm.exception))
+
+    def test_a_ts_loaded_from_an_arkane_yaml_file_keeps_its_state(self):
+        """Test that the state of a TS with a ``yml_path`` is not compared with that of its reaction"""
+        def build(yml_path):
+            """Build a Scheduler of the anionic reaction with a TS of charge 0, return it with the TS"""
+            wells = [ARCSpecies(label=label, smiles=smiles) for label, smiles in self.anion['smiles'].items()]
+            rxn = ARCReaction(label=self.anion['label'], r_species=wells[:2], p_species=wells[2:], ts_label='TS0')
+            ts = ARCSpecies(label='TS0', is_ts=True, xyz=self.anion['xyz'], charge=0, multiplicity=2)
+            ts.yml_path = yml_path
+            return self.build_scheduler(species_list=wells + [ts], rxn_list=[rxn]), ts
+
+        with self.subTest(yml_path='TS0.yml'):
+            with self.assertLogs('arc', level='INFO') as logs:
+                sched, ts = build(yml_path='TS0.yml')
+            self.assertEqual((ts.charge, ts.multiplicity), (0, 2))
+            self.assertIn('Loaded from an Arkane YAML file', sched.output['TS0']['info'])
+            self.assertEqual([record.getMessage() for record in logs.records if record.levelno >= logging.INFO
+                              and re.search(r'TS0.*(charge|multiplicity)', record.getMessage())], list())
+        with self.subTest(yml_path=None):
+            with self.assertRaisesRegex(SpeciesError, r'TS0.*charge of 0\b.*charge of -1\b'):
+                build(yml_path=None)
+
+    def test_a_restart_keeps_what_was_not_stated(self):
+        """Test that a restarted TS runs at the same state, and still knows which values were not stated"""
+        for reaction, stated, expected_state, deduced_state in (
+                (self.triplet, dict(), '0 3', ['charge', 'multiplicity']),
+                (self.anion, dict(), '-1 1', ['charge', 'multiplicity']),
+                (self.triplet, {'charge': 0}, '0 3', ['multiplicity'])):
+            with self.subTest(reaction=reaction['label'], stated=stated):
+                ts = self.run_first_job(reaction, {'xyz': reaction['xyz'], **stated})[0]
+                restarted_ts, state, messages = self.run_first_job(reaction, ts.as_dict())
+                self.assertEqual(state, expected_state)
+                self.assertEqual(messages, list())
+                self.assertEqual(restarted_ts.deduced_state, deduced_state)
+
+    def get_older_restart_dict(self, reaction):
+        """
+        Get the dictionary that an ARC version with no ``deduced_state`` writes for a TS listed with its geometry.
+
+        Args:
+            reaction (dict): The reaction, either ``triplet`` or ``anion``.
+
+        Returns:
+            dict: The TS dictionary, with the multiplicity deduced for a neutral TS and with no charge.
+        """
+        ts_dict = ARCSpecies(species_dict={'label': 'TS0', 'is_ts': True, 'xyz': reaction['xyz']}).as_dict()
+        ts_dict.pop('deduced_state', None)
+        self.assertNotIn('charge', ts_dict)
+        return ts_dict
+
+    def test_an_older_restart_file_of_a_triplet_reaction(self):
+        """Test that the multiplicity in a restart file with no ``deduced_state`` holds, with a warning"""
+        self.check_the_stated_singlet_holds(self.get_older_restart_dict(self.triplet))
+
+    def test_an_older_restart_file_of_an_anionic_reaction(self):
+        """Test that a restart file whose multiplicity does not fit the reaction charge stops ARC with a way on"""
+        ts_dict = self.get_older_restart_dict(self.anion)
+        self.assertEqual(ts_dict['multiplicity'], 2)
+        with self.assertRaises(SpeciesError) as cm:
+            self.run_first_job(self.anion, ts_dict)
+        self.assertRegex(str(cm.exception), r"Impossible multiplicity for species TS0.*Correct the 'charge' or the "
+                                            r"'multiplicity' of TS0.*if TS0 has run already, clear its results")
+
+    def test_a_listed_ts_with_no_source_of_a_multiplicity_is_refused(self):
+        """Test that a TS with no reaction, no geometry and no multiplicity stops ARC before its first job"""
+        with self.assertRaisesRegex(SpeciesError, 'multiplicity of TS0'):
+            self.build_scheduler([ARCSpecies(species_dict={'label': 'TS0', 'is_ts': True})], list())
 
 
 class TestSpawnTsJobsCrestQueueJob(unittest.TestCase):

@@ -130,8 +130,10 @@ Identity and structure:
 
 Charge, spin, and TS metadata:
 
-* ``charge`` - integer charge.
-* ``multiplicity`` - spin multiplicity.
+* ``charge`` - integer charge. A TS of a reaction takes the reaction's charge if it is not given, and a
+  charge that differs from the reaction's stops ARC.
+* ``multiplicity`` - spin multiplicity. A TS of a reaction takes the reaction's multiplicity if it is not
+  given, and one that differs from the reaction's is used with a warning.
 * ``number_of_radicals`` - radical count override.
 * ``is_ts`` - whether this species is a transition state.
 * ``ts_number`` - TS index.
