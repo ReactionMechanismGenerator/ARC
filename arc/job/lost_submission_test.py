@@ -651,6 +651,31 @@ class TestAnswersOfAllSchedulers(unittest.TestCase):
         self.each(check, ('Slurm', '#SBATCH --chdir=/scratch/u'), ('Slurm', '#SBATCH -D /scratch/u'),
                   ('HTCondor', 'InitialDir = /scratch/u'))
 
+    def test_a_job_of_another_run_does_not_hide_the_job(self):
+        """The two jobs have one name, and the script sets the work folder."""
+        def check(family, restart, order):
+            jobs = {'90': ('a12', '/other'), '101': ('a12', '/r/job')}
+            self.assertEqual(self.look(family, {job_id: jobs[job_id] for job_id in order}, restart=restart,
+                                       script=['initialdir = /r/job']), ('running', '101'))
+
+        self.each(check, ('HTCondor', ('90', '101')), ('HTCondor', ('101', '90')))
+
+    def test_a_job_of_another_run_alone_can_be_the_job(self):
+        def check(family, restart):
+            message = self.warned(family, {'90': ('a12', '/other')}, restart=restart, script=['initialdir = /r/job'])
+            self.assertIn('job 90 works in /other, and the submit script in /r/job ', message)
+
+        self.each(check, ('HTCondor', ))
+
+    def test_two_jobs_that_match_are_named_and_a_job_of_another_run_is_not(self):
+        def check(family, restart):
+            jobs = {'90': ('a12', '/other'), '101': ('a12', '/r/job'), '102': ('a12', '/r/job')}
+            message = self.warned(family, jobs, restart=restart, script=['initialdir = /r/job'])
+            self.assertIn('jobs 101, 102 all match', message)
+            self.assertNotIn('90', message)
+
+        self.each(check, ('HTCondor', ))
+
     def test_a_job_with_several_folders_is_mine_only_if_one_of_them_is(self):
         def check(family, restart, name):
             self.assertIsNone(self.look(family, {'7': ('a12', '/p/0', '/p/1')}, name=name, restart=restart))
