@@ -1559,6 +1559,7 @@ def get_aec_method_mismatch(composite_method: 'Level | None', sp_level: 'Level |
         arkane_level (Level, optional): The level whose atom energies Arkane uses.
         species (ARCSpecies, optional): If given, only a species whose thermo ARC computed can have a mismatch.
         get_job_level (Callable, optional): ``Scheduler.get_job_level()``, for the adaptive level of ``species``.
+            Not used with no heavy atom: no adaptive range has such a species, and the given level stays.
 
     Returns:
         dict | None: ``{'sp_method': <method>, 'aec_method': <method>}``, or ``None``.
@@ -1566,7 +1567,7 @@ def get_aec_method_mismatch(composite_method: 'Level | None', sp_level: 'Level |
     if species is not None and (species.is_ts or species.yml_path or getattr(species.thermo, 'H298', None) is None):
         return None
     energy_level, job_type = (composite_method, 'composite') if composite_method else (sp_level, 'sp')
-    if species is not None and get_job_level is not None:
+    if species and get_job_level and (species.adaptive_lot_n_heavy or species.number_of_heavy_atoms):
         energy_level = get_job_level(species.label, energy_level, job_type)
     methods = [level.method for level in (energy_level, arkane_level) if level is not None]
     run_as = {_split_method_year(_normalize_name(METHODS_RUN_AS.get(method, method)))[0] for method in methods}

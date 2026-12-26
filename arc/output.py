@@ -14,7 +14,7 @@ import math
 import os
 import re
 import tempfile
-from typing import Any, NamedTuple
+from typing import Any, Callable, NamedTuple
 import uuid
 
 import yaml
@@ -133,7 +133,7 @@ def write_output_yml(
     t0: float | None = None,
     ts_adapters: list[str] | None = None,
     ts_adapters_source: str | None = None,
-    get_job_level=None,
+    get_job_level: Callable | None = None,
 ) -> None:
     """
     Write the consolidated output.yml to <project_directory>/output/output.yml.

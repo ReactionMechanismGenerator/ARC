@@ -1335,11 +1335,15 @@ class TestThermoWarnings(unittest.TestCase):
                            {'atom_range': [3, 'inf'], 'levels': {'sp': 'wb97xd/def2qzvp'}}]
         for run, methods in [({'sp_level': 'wb97xd/def2qzvp'}, {'C2H6': 'b3lyp', 'C3H8': None}),
                              ({'sp_level': 'b3lyp/def2qzvp'}, {'C2H6': 'b3lyp', 'C3H8': None}),
-                             ({'composite_method': 'cbs-qb3'}, {'C2H6': 'g4', 'C3H8': 'cbs-qb3'})]:
-            species = [ARCSpecies(label='C2H6', smiles='CC'), ARCSpecies(label='C3H8', smiles='CCC')]
+                             ({'composite_method': 'cbs-qb3'}, {'C2H6': 'g4', 'C3H8': 'cbs-qb3'}),
+                             ({'sp_level': 'b3lyp/def2qzvp'}, {'H2': 'b3lyp', 'C3H8': None}),
+                             ({'sp_level': 'wb97xd/def2qzvp'}, {'H2_rxn': 'b3lyp', 'C3H8': None})]:
+            smiles = {'H2': '[H][H]', 'H2_rxn': '[H][H]', 'C2H6': 'CC', 'C3H8': 'CCC'}
+            species = [ARCSpecies(label=label, smiles=smiles[label],
+                                  adaptive_lot_n_heavy=1 if label == 'H2_rxn' else None) for label in methods]
             arc_object, _ = self.start(arkane_level_of_theory='wb97xd/def2tzvp', species=species, **run,
                                        adaptive_levels=adaptive_levels, ess_settings={'gaussian': ['local']})
-            with self.subTest(run=run), patch('arc.main.Scheduler', side_effect=finish_the_jobs), \
+            with self.subTest(run=run, species=[*methods]), patch('arc.main.Scheduler', side_effect=finish_the_jobs), \
                     patch('arc.main.process_arc_project'), \
                     patch('arc.output._get_arkane_provenance', return_value=(None, None)), \
                     patch('arc.output._get_energy_corrections', return_value=EnergyCorrections(*[None] * 4)), \
