@@ -988,6 +988,24 @@ def get_bonds_from_dmat(
     return sorted(bonds)
 
 
+def is_ring_bond(mol: 'Molecule',
+                 atom_1: 'Atom',
+                 atom_2: 'Atom',
+                 ) -> bool:
+    """
+    Check whether two atoms are bonded and their bond is in a ring.
+
+    Args:
+        mol (Molecule): The molecule (or a graph with the same bond methods, e.g., a labeled reactant structure).
+        atom_1 (Atom): The first atom.
+        atom_2 (Atom): The second atom.
+
+    Returns:
+        bool: Whether the atoms are bonded within a ring.
+    """
+    return mol.has_bond(atom_1, atom_2) and mol.is_bond_in_cycle(mol.get_bond(atom_1, atom_2))
+
+
 def determine_top_group_indices(mol: Molecule, atom1: Atom, atom2: Atom, index: int = 1) -> tuple[list, bool]:
     """
     Determine the indices of a "top group" in a molecule.

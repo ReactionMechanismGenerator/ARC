@@ -542,6 +542,25 @@ def get_lp_vector(label: str,
     return unit_vector([x, y, z])
 
 
+def get_signed_volume(v1: list[float],
+                      v2: list[float],
+                      v3: list[float],
+                      ) -> float:
+    """
+    Calculate the signed volume of the parallelepiped spanned by three vectors (the scalar triple product
+    v1 . (v2 x v3)). Its sign gives the handedness of the three vectors.
+
+    Args:
+        v1 (list): Vector 1.
+        v2 (list): Vector 2.
+        v3 (list): Vector 3.
+
+    Returns:
+        float: The signed volume.
+    """
+    return float(np.dot(v1, np.cross(v2, v3)))
+
+
 def get_vector_length(v: list[float]) -> float:
     """
     Get the length of an ND vector
