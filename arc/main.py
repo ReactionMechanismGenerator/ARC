@@ -15,6 +15,7 @@ import shutil
 import time
 from IPython.display import display
 
+from arc.checks.common import get_ts_validation_comment
 from arc.common import (ARC_INPUT_SCHEMA_VERSION,
                         VERSION,
                         ARC_PATH,
@@ -149,6 +150,9 @@ class ARC(object):
         ts_adapters (list, optional): Entries represent different TS adapters.
         report_e_elect (bool, optional): Whether to report electronic energy. Default is ``False``.
         skip_nmd (bool, optional): Whether to skip normal mode displacement check. Default is ``False``.
+        keep_failed_irc_rates (bool, optional): Whether to write a rate whose TS failed its IRC check to the kinetics
+                                                library, marked as invalid. Default is ``False``, leave it out.
+                                                It acts on the export only, and only ``True`` keeps the rate.
         schema_version (int, optional): The input schema version read from a restart file.
                                         Accepted for restart compatibility and ignored.
         arc_version (str, optional): The ARC version that wrote a restart file.
@@ -221,6 +225,8 @@ class ARC(object):
         ts_adapters (list): Entries represent different TS adapters.
         report_e_elect (bool): Whether to report electronic energy.
         skip_nmd (bool): Whether to skip normal mode displacement check.
+        keep_failed_irc_rates (bool): Whether to write a rate whose TS failed its IRC check to the kinetics library.
+                                      It acts on the export only, and only ``True`` keeps the rate.
 
     """
 
@@ -276,6 +282,7 @@ class ARC(object):
                  verbose=logging.INFO,
                  report_e_elect: bool | None = False,
                  skip_nmd: bool | None = False,
+                 keep_failed_irc_rates: bool | None = False,
                  schema_version: int | None = None,
                  arc_version: str | None = None,
                  ):
@@ -336,6 +343,7 @@ class ARC(object):
         self.ts_adapters = ts_adapters
         self.report_e_elect = report_e_elect
         self.skip_nmd = skip_nmd
+        self.keep_failed_irc_rates = keep_failed_irc_rates
         registered_job_adapters = get_registered_job_adapters()
         for ts_adapter in self.ts_adapters or list():
             if ts_adapter.lower() not in registered_job_adapters.keys():
@@ -552,6 +560,8 @@ class ARC(object):
             restart_dict['report_e_elect'] = self.report_e_elect
         if self.skip_nmd:
             restart_dict['skip_nmd'] = self.skip_nmd
+        if self.keep_failed_irc_rates:
+            restart_dict['keep_failed_irc_rates'] = self.keep_failed_irc_rates
         return restart_dict
 
     def write_input_file(self, path=None):
@@ -671,6 +681,7 @@ class ARC(object):
                             sp_level=self.arkane_level_of_theory,
                             freq_level=self.freq_level,
                             skip_nmd=self.skip_nmd,
+                            keep_failed_irc_rates=self.keep_failed_irc_rates,
                             )
 
         # Determine whether the user supplied the scale factor explicitly, or ARC looked it up.
@@ -775,6 +786,9 @@ class ARC(object):
             rxn_dict = dict()
             rxn_dict['label'] = reaction.label
             rxn_dict['success'] = self.output[reaction.ts_species.label]['convergence']
+            if rxn_dict['success'] and self.keep_failed_irc_rates is not True \
+                    and get_ts_validation_comment(reaction.ts_species) is not None:
+                rxn_dict['success'] = False
             content['reactions'].append(rxn_dict)
         save_yaml_file(path=path, content=content)
 

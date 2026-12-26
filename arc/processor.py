@@ -76,6 +76,7 @@ def process_arc_project(thermo_adapter: str,
                         lib_long_desc: str = '',
                         compare_to_rmg: bool = True,
                         skip_nmd: bool = False,
+                        keep_failed_irc_rates: bool = False,
                         ) -> None:
     """
     Process an ARC project, generate thermo and rate coefficients using statistical mechanics (statmech).
@@ -104,6 +105,9 @@ def process_arc_project(thermo_adapter: str,
         compare_to_rmg (bool, optional): If ``True``, ARC's calculations will be compared against estimations
                                          from RMG's database.
         skip_nmd (bool, optional): Whether to skip the normal mode displacement check analysis. Defaults to ``False``.
+        keep_failed_irc_rates (bool, optional): Whether to write a rate whose TS failed its IRC check to the
+                                                kinetics library, marked as invalid. Defaults to ``False``.
+                                                It acts on the export only, and only ``True`` keeps the rate.
     """
     T_min = T_min or (300, 'K')
     T_max = T_max or (3000, 'K')
@@ -168,13 +172,15 @@ def process_arc_project(thermo_adapter: str,
             else:
                 unconverged_rxns.append(reaction)
                 logger.error(f'Could not compute a rate coefficient for {reaction.label}.')
-        if rxns_for_kinetics_lib:
-            plotter.save_kinetics_lib(rxn_list=rxns_for_kinetics_lib,
+        rxns_to_save = plotter.leave_out_failed_irc_rates(rxns_for_kinetics_lib, keep_failed_irc_rates)
+        if rxns_to_save:
+            plotter.save_kinetics_lib(rxn_list=rxns_to_save,
                                       path=libraries_path,
                                       name=project,
                                       lib_long_desc=lib_long_desc,
                                       T_min=T_min[0],
                                       T_max=T_max[0],
+                                      keep_failed_irc_rates=keep_failed_irc_rates,
                                       )
         elif os.path.isdir(os.path.join(libraries_path, 'kinetics')):
             # A previous session's library may hold rates this session discarded.

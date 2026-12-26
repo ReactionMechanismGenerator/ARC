@@ -76,6 +76,12 @@ Job selection and resources:
 * ``trsh_rotors`` - troubleshoot failed rotor scans. Default: ``true``.
 * ``skip_nmd`` - skip normal-mode-displacement checks.
 * ``report_e_elect`` - report electronic energy.
+* ``keep_failed_irc_rates`` - write a rate whose TS failed its IRC check to the RMG kinetics library,
+  marked as invalid. Default: ``false``: such a rate is left out of the library, stays in
+  ``output.yml``, and its reaction is reported as failed in ``<project>_info.yml``. The option acts
+  on the export only: ARC computes no rate for a TS that did not converge, with or without it. It
+  matters when a project of an older ARC version is restarted: that version could keep a TS that had
+  failed its IRC check, and a restart does not run a converged TS again.
 
 Software and statmech:
 

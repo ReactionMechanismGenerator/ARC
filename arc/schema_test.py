@@ -463,6 +463,27 @@ class TestARCInput(TmpDirTestCase):
         validated = validate_input_dict(copy.deepcopy(restart_dict))
         self.assertIsNone(validated['e_confs'])
 
+    def test_keep_failed_irc_rates_defaults_to_false_and_round_trips_through_arcs_own_restart(self):
+        """Test that keep_failed_irc_rates is off by default, strict, and survives ARC's restart file."""
+        tmp_dir = self.make_tmp_dir()
+        self.assertIs(ARCInput(project='p').keep_failed_irc_rates, False)
+        self.assertIs(ARCInput(project='p', keep_failed_irc_rates=True).keep_failed_irc_rates, True)
+        with self.assertRaises(ValidationError):
+            ARCInput(project='p', keep_failed_irc_rates='yes')
+
+        default_arc = ARC(project='keep_default', project_directory=os.path.join(tmp_dir, 'default'))
+        self.assertIs(default_arc.keep_failed_irc_rates, False)
+        self.assertNotIn('keep_failed_irc_rates', default_arc.as_dict())
+
+        arc_object = ARC(project='keep_round_trip', keep_failed_irc_rates=True,
+                         project_directory=os.path.join(tmp_dir, 'first'))
+        restart_dict = arc_object.as_dict()
+        self.assertIs(restart_dict['keep_failed_irc_rates'], True)
+        validated = validate_input_dict(copy.deepcopy(restart_dict))
+        self.assertIs(validated['keep_failed_irc_rates'], True)
+        validated['project_directory'] = os.path.join(tmp_dir, 'second')
+        self.assertIs(ARC(**validated).keep_failed_irc_rates, True)
+
     def test_specific_job_type_must_be_a_known_job_type(self):
         """Test that specific_job_type is validated against the job-type vocabulary at load time.
 

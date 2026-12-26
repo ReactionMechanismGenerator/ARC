@@ -374,6 +374,7 @@ class ARCInput(BaseModel):
     job_memory: Annotated[int, Field(gt=0, strict=True)] | None = None
     job_types: JobTypes | None = None
     keep_checks: Flag = False
+    keep_failed_irc_rates: Flag | None = False
     kinetics_adapter: StatmechEnum = 'arkane'
     level_of_theory: str | None = ''
     max_job_time: NonNegativeNumber | None = None
