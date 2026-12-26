@@ -67,6 +67,28 @@ from arc.species.species import (REACTIVE_RING_INVALIDATION_REASON,
                                  )
 from arc.species.vectors import set_vector_length
 
+BIRAD_SINGLET_DOUBLY_CATIONIC_ADJLIST = """1  C u0 p0 c0 {2,D} {9,S} {10,S}
+2  C u0 p0 c0 {1,D} {3,S} {11,S}
+3  C u0 p0 c+1 {2,S} {4,S} {12,S}
+4  C u0 p0 c0 {3,S} {5,S} {13,S} {14,S}
+5  C u0 p0 c0 {4,S} {6,S} {15,S} {16,S}
+6  C u0 p0 c0 {5,S} {7,D} {17,S}
+7  C u0 p0 c0 {6,D} {8,S} {18,S}
+8  C u0 p0 c+1 {7,S} {19,S} {20,S}
+9  H u0 p0 c0 {1,S}
+10 H u0 p0 c0 {1,S}
+11 H u0 p0 c0 {2,S}
+12 H u0 p0 c0 {3,S}
+13 H u0 p0 c0 {4,S}
+14 H u0 p0 c0 {4,S}
+15 H u0 p0 c0 {5,S}
+16 H u0 p0 c0 {5,S}
+17 H u0 p0 c0 {6,S}
+18 H u0 p0 c0 {7,S}
+19 H u0 p0 c0 {8,S}
+20 H u0 p0 c0 {8,S}
+"""
+
 
 T3_EXTENSION = {'key': 12, 'qm_label': 's12_CH3', 'rmg_label': {0: '[CH3](15)'}, 'thermo_method': 'GAV',
                 'thermo_source': None, 'thermo_comment': '', 't3_status': 'pending', 'created_at_iteration': 1,
@@ -1128,6 +1150,7 @@ H      -1.67091600   -1.35164600   -0.93286400"""
         spc_dict = self.spc3.as_dict()
         expected_dict = {'number_of_rotors': 0,
                          'multiplicity': 1,
+                         'charge': 0,
                          'mol': {'atom_order': spc_dict['mol']['atom_order'],
                                  'atoms': spc_dict['mol']['atoms'],
                                  'multiplicity': 1, 'props': {}},
@@ -1144,6 +1167,40 @@ H      -1.67091600   -1.35164600   -0.93286400"""
         self.assertEqual(spc_dict['mol']['atoms'][0]['element']['number'], 6)
         self.assertEqual(spc_dict['mol']['atoms'][0]['element']['isotope'], -1)
         self.assertEqual(spc_dict['mol']['atoms'][0]['atomtype'], 'Cs')
+
+    def test_as_dict_emits_charge(self):
+        """Test that as_dict() writes the charge, zero included, and from_dict() restores it"""
+        neutral_dict = ARCSpecies(label='ethane', smiles='CC').as_dict()
+        self.assertEqual(neutral_dict['charge'], 0)
+
+        cation_dict = ARCSpecies(label='NH4+', smiles='[NH4+]').as_dict()
+        self.assertEqual(cation_dict['charge'], 1)
+        self.assertEqual(ARCSpecies(species_dict=cation_dict).charge, 1)
+
+        birad = ARCSpecies(label='birad', adjlist=BIRAD_SINGLET_DOUBLY_CATIONIC_ADJLIST,
+                           charge=0, multiplicity=1, number_of_radicals=2)
+        birad_dict = birad.as_dict()
+        self.assertIn('adjlist', birad_dict)
+        self.assertEqual(birad_dict['charge'], 0)
+        restored = ARCSpecies(species_dict=birad_dict)
+        self.assertEqual(restored.charge, 0)
+        self.assertEqual(restored.multiplicity, 1)
+        self.assertEqual(restored.number_of_radicals, 2)
+
+    def test_from_dict_legacy_restart_keeps_zero_charge(self):
+        """Test that from_dict() restores charge 0 from a dict with a charged 'mol' and no 'charge' key"""
+        birad = ARCSpecies(label='birad', adjlist=BIRAD_SINGLET_DOUBLY_CATIONIC_ADJLIST,
+                           charge=0, multiplicity=1, number_of_radicals=2)
+        legacy_dict = birad.as_dict()
+        del legacy_dict['charge']
+        self.assertIn('adjlist', legacy_dict)
+        self.assertIn('mol', legacy_dict)
+        restored = ARCSpecies(species_dict=legacy_dict)
+        self.assertEqual(restored.charge, 0)
+        self.assertEqual(restored.multiplicity, 1)
+
+        cation_dict = ARCSpecies(label='NH4+', smiles='[NH4+]').as_dict()
+        self.assertEqual(ARCSpecies(species_dict=cation_dict).charge, 1)
 
     def test_thermo_at_own_level_round_trip(self):
         """Test that thermo_at_own_level and adaptive_lot_n_heavy round-trip through as_dict/from_dict"""
@@ -1271,6 +1328,131 @@ H      -1.67091600   -1.35164600   -0.93286400"""
         species_dict = ts.as_dict()
         species_dict['ts_checks'] = {'IRC': None}
         self.assertEqual(ARCSpecies(species_dict=species_dict).ts_checks['warnings'], '')
+
+    def test_from_dict_inchi_only_radical_multiplicity(self):
+        """An InChI-only methyl radical takes its doublet spin from the graph."""
+        species = ARCSpecies(species_dict={'label': 'methyl', 'inchi': 'InChI=1S/CH3/h1H3'})
+        self.assertEqual(species.multiplicity, 2)
+        self.assertEqual(species.mol.multiplicity, 2)
+        self.assertEqual(species.mol.copy(deep=True).to_smiles(), '[CH3]')
+
+    def test_from_dict_inchi_with_xyz_preserves_diatomic_ground_state(self):
+        """An InChI without spin information must not force O2 or S2 into a singlet."""
+        for element, distance in [('O', 1.2), ('S', 1.9)]:
+            with self.subTest(element=element):
+                species = ARCSpecies(species_dict={
+                    'label': f'{element}2',
+                    'inchi': f'InChI=1S/{element}2/c1-2',
+                    'xyz': f'{element} 0 0 0\n{element} 0 0 {distance}',
+                })
+                self.assertEqual(species.multiplicity, 3)
+                self.assertEqual(species.mol.multiplicity, 3)
+                self.assertEqual(species.mol.copy(deep=True).to_smiles(), f'[{element}][{element}]')
+
+    def test_from_dict_reads_multiplicity_from_the_given_structure(self):
+        """Test that from_dict() and the keyword constructor give the same multiplicity and charge.
+
+        The triplet 'C[C]C#N' is given with coordinates that perceive as the singlet 'C[C][C][N]'.
+        A declared multiplicity is kept.
+        """
+        xyz = """C       1.83783800   -0.00006500   -0.00024000
+                 C       0.39175700    0.00019900    0.00069900
+                 C      -0.89358800    0.00004200    0.00009600
+                 N      -2.10264600   -0.00008000   -0.00026000
+                 H       2.23488200    0.14322800    1.01178500
+                 H       2.23365500   -0.94854900   -0.38246700
+                 H       2.23394500    0.80482700   -0.63082500"""
+        kwargs_spc = ARCSpecies(label='CCCN_triplet', smiles='C[C]C#N', xyz=xyz)
+        dict_spc = ARCSpecies(species_dict={'label': 'CCCN_triplet', 'smiles': 'C[C]C#N', 'xyz': xyz})
+        self.assertEqual(kwargs_spc.multiplicity, 3)
+        self.assertEqual(dict_spc.multiplicity, kwargs_spc.multiplicity)
+        self.assertEqual(dict_spc.charge, kwargs_spc.charge)
+        self.assertEqual(kwargs_spc.mol.multiplicity, 3)
+        self.assertTrue(dict_spc.mol.is_isomorphic(kwargs_spc.mol))
+        self.assertEqual(dict_spc.bond_corrections, kwargs_spc.bond_corrections)
+
+        explicit = ARCSpecies(species_dict={'label': 'CCCN_triplet', 'smiles': 'C[C]C#N',
+                                            'xyz': xyz, 'multiplicity': 3})
+        self.assertEqual(explicit.multiplicity, 3)
+
+    def test_from_dict_reads_charge_from_the_given_structure(self):
+        """Test that from_dict() reads a missing charge off a given SMILES, as the keyword constructor does.
+
+        A declared charge is kept. A dict whose only structure is a charged 'mol', as a round-trip
+        through as_dict() leaves it, and no 'charge' key gives charge 0.
+        """
+        xyz = """N      0.00000000    0.00000000    0.11476900
+                 H      0.00000000    0.93800000   -0.26800000
+                 H      0.81200000   -0.46900000   -0.26800000
+                 H     -0.81200000   -0.46900000   -0.26800000
+                 H      0.00000000    0.00000000    1.12000000"""
+        kwargs_spc = ARCSpecies(label='NH4+', smiles='[NH4+]', xyz=xyz)
+        dict_spc = ARCSpecies(species_dict={'label': 'NH4+', 'smiles': '[NH4+]', 'xyz': xyz})
+        self.assertEqual(kwargs_spc.charge, 1)
+        self.assertEqual(dict_spc.charge, kwargs_spc.charge)
+        self.assertEqual(dict_spc.multiplicity, kwargs_spc.multiplicity)
+        self.assertEqual(kwargs_spc.mol.get_net_charge(), 1)
+        self.assertTrue(dict_spc.mol.is_isomorphic(kwargs_spc.mol))
+
+        explicit = ARCSpecies(species_dict={'label': 'NH4+', 'smiles': '[NH4+]', 'xyz': xyz, 'charge': 1})
+        self.assertEqual(explicit.charge, 1)
+
+        round_tripped = ARCSpecies(species_dict={'label': 'birad', 'multiplicity': 1,
+                                                 'mol': BIRAD_SINGLET_DOUBLY_CATIONIC_ADJLIST})
+        self.assertEqual(round_tripped.mol.get_net_charge(), 2)
+        self.assertEqual(round_tripped.charge, 0)
+        round_tripped_with_smiles = ARCSpecies(species_dict={'label': 'birad', 'multiplicity': 1,
+                                                             'smiles': 'C=C[CH+]CCC=C[CH2+]',
+                                                             'mol': BIRAD_SINGLET_DOUBLY_CATIONIC_ADJLIST})
+        self.assertEqual(round_tripped_with_smiles.charge, 0)
+
+    def test_from_dict_agrees_with_the_keyword_constructor_on_charge_multiplicity_and_graph(self):
+        """Test that a radical, a cation, an anion and a triplet agree across both constructors"""
+        cases = {'C[CH2]': (0, 2, """C      -0.62874193   -0.01764871   -0.01600551
+                                     C       0.85417016    0.02441594   -0.02309852
+                                     H      -1.03617140    0.86260672   -0.52099220
+                                     H      -1.00245202   -0.03830336    1.01113819
+                                     H      -0.98598689   -0.90948550   -0.53836862
+                                     H       1.37315707    0.97263085    0.05281568
+                                     H       1.42602501   -0.89421593    0.03451098"""),
+                 'C[NH3+]': (1, 1, """C       0.75102756    0.04139479    0.03822800
+                                      N      -0.72049753   -0.03971204   -0.03667399
+                                      H       1.15717100   -0.89545706   -0.34775701
+                                      H       1.07024309    0.88853996   -0.57175144
+                                      H       1.02462414    0.18616137    1.08504023
+                                      H      -1.08149928   -0.82412751    0.52208577
+                                      H      -1.03945651   -0.17681261   -1.00482222
+                                      H      -1.16161247    0.82001311    0.31565065"""),
+                 'C[O-]': (-1, 1, """C       0.03816358   -0.00216860   -0.00345282
+                                    O       1.35522551   -0.07700925   -0.12261303
+                                    H      -0.37787377   -0.00430208    1.01835989
+                                    H      -0.45759160    0.88923479   -0.42395209
+                                    H      -0.55792372   -0.80575486   -0.46834195"""),
+                 '[CH2]': (0, 3, """C      -0.00000000   -0.00000000    0.00000000
+                                   H      -1.06487480   -0.01632971    0.00000000
+                                   H       1.06487480    0.01632971    0.00000000"""),
+                 }
+        for smiles, (charge, multiplicity, xyz) in cases.items():
+            kwargs_spc = ARCSpecies(label='spc', smiles=smiles, xyz=xyz)
+            dict_spc = ARCSpecies(species_dict={'label': 'spc', 'smiles': smiles, 'xyz': xyz})
+            for spc in [kwargs_spc, dict_spc]:
+                self.assertEqual(spc.charge, charge, msg=smiles)
+                self.assertEqual(spc.multiplicity, multiplicity, msg=smiles)
+                self.assertEqual(spc.mol.get_net_charge(), charge, msg=smiles)
+                self.assertEqual(spc.mol.multiplicity, multiplicity, msg=smiles)
+            self.assertTrue(dict_spc.mol.is_isomorphic(kwargs_spc.mol), msg=smiles)
+
+    def test_from_dict_reads_a_ts_charge_from_the_given_structure(self):
+        """Test that a charged TS dict with no charge or multiplicity agrees with the keyword constructor"""
+        xyz = """N      0.00000000    0.00000000    0.11476900
+                 H      0.00000000    0.93800000   -0.26800000
+                 H      0.81200000   -0.46900000   -0.26800000
+                 H     -0.81200000   -0.46900000   -0.26800000
+                 H      0.00000000    0.00000000    1.12000000"""
+        kwargs_ts = ARCSpecies(label='TS0', is_ts=True, smiles='[NH4+]', xyz=xyz)
+        dict_ts = ARCSpecies(species_dict={'label': 'TS0', 'is_ts': True, 'smiles': '[NH4+]', 'xyz': xyz})
+        self.assertEqual((kwargs_ts.charge, kwargs_ts.multiplicity), (1, 1))
+        self.assertEqual((dict_ts.charge, dict_ts.multiplicity), (kwargs_ts.charge, kwargs_ts.multiplicity))
 
     def test_from_dict(self):
         """Test Species.from_dict()"""
@@ -4676,6 +4858,47 @@ class TestTSGuessPermutedFold(unittest.TestCase):
         ts = self.cluster([make_opt_tsg(0, 'rits', reflect_xyz(xyz), 0.0),
                            make_opt_tsg(1, 'heuristics', xyz, 0.0)])
         self.assertEqual([tsg.method_sources for tsg in ts.ts_guesses], [['rits', 'heuristics']])
+
+
+class TestSkippedMethods(unittest.TestCase):
+    """
+    Contains unit tests for the skipped_methods record of a TS species.
+    """
+
+    def test_a_new_ts_has_no_skipped_methods(self):
+        """A new TS species starts with an empty skipped_methods record."""
+        self.assertEqual(ARCSpecies(label='TS0', is_ts=True).skipped_methods, dict())
+        self.assertNotIn('skipped_methods', ARCSpecies(label='TS0', is_ts=True).as_dict())
+
+    def test_skipped_methods_round_trip(self):
+        """skipped_methods survives as_dict() and from_dict(), apart from unsuccessful_methods."""
+        ts = ARCSpecies(label='TS1', is_ts=True)
+        ts.skipped_methods = {'autotst': 'AUTOTST_PYTHON is not set', 'kinbot': 'KINBOT_PYTHON is not set'}
+        ts.unsuccessful_methods = ['gcn']
+        species_dict = ts.as_dict()
+        self.assertEqual(species_dict['skipped_methods'], ts.skipped_methods)
+        restored = ARCSpecies(species_dict=species_dict)
+        self.assertEqual(restored.skipped_methods, ts.skipped_methods)
+        self.assertEqual(restored.unsuccessful_methods, ['gcn'])
+
+    def test_an_old_record_with_a_skip_in_unsuccessful_methods_loads_unchanged(self):
+        """A record written before skipped_methods existed is not re-judged on restart."""
+        species_dict = ARCSpecies(label='TS2', is_ts=True).as_dict()
+        species_dict['unsuccessful_methods'] = ['autotst']
+        restored = ARCSpecies(species_dict=species_dict)
+        self.assertEqual(restored.unsuccessful_methods, ['autotst'])
+        self.assertEqual(restored.skipped_methods, dict())
+
+    def test_ts_report_lists_skipped_methods_apart(self):
+        """The TS report names skipped adapters and their causes under their own heading."""
+        ts = ARCSpecies(label='TS3', is_ts=True)
+        ts.chosen_ts_method = 'linear'
+        ts.successful_methods = ['linear']
+        ts.skipped_methods = {'autotst': 'AUTOTST_PYTHON is not set'}
+        ts.make_ts_report()
+        self.assertIn('skipped because their engine is not available', ts.ts_report)
+        self.assertIn('autotst (AUTOTST_PYTHON is not set)', ts.ts_report)
+        self.assertNotIn('unsuccessfully', ts.ts_report)
 
 
 class TestTsAdapterFailuresPersistence(unittest.TestCase):

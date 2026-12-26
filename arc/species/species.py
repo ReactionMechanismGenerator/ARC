@@ -322,6 +322,8 @@ class ARCSpecies(object):
         ts_guesses (list): A list of TSGuess objects for each of the specified methods.
         successful_methods (list): Methods used to generate a TS guess that successfully generated an XYZ guess.
         unsuccessful_methods (list): Methods used to generate a TS guess that were unsuccessfully.
+        skipped_methods (dict): TS adapters that did not run because their engine is not available, keyed by
+                                adapter, with the cause as value. Never also in ``unsuccessful_methods``.
         ts_adapter_failures (list[dict]): TS adapters that raised an exception for this TS, each recorded
                                           by its ``adapter``, ``exception_type`` and one-line ``message``.
         chosen_ts (int): The TSGuess index corresponding to the chosen TS conformer used for optimization.
@@ -517,6 +519,7 @@ class ARCSpecies(object):
             self.rxn_index = rxn_index
             self.successful_methods = list()
             self.unsuccessful_methods = list()
+            self.skipped_methods = dict()
             self.ts_adapter_failures = list()
             self.chosen_ts_method = None
             self.chosen_ts_list = list()
@@ -827,8 +830,7 @@ class ARCSpecies(object):
         species_dict['multiplicity'] = self.multiplicity
         if self.multi_species is not None:
             species_dict['multi_species'] = self.multi_species
-        if self.charge != 0:
-            species_dict['charge'] = self.charge
+        species_dict['charge'] = self.charge
         if not self.compute_thermo and not self.is_ts:
             species_dict['compute_thermo'] = self.compute_thermo
         if self.thermo_at_own_level:
@@ -874,6 +876,8 @@ class ARCSpecies(object):
                 species_dict['successful_methods'] = self.successful_methods
             if len(self.unsuccessful_methods):
                 species_dict['unsuccessful_methods'] = self.unsuccessful_methods
+            if self.skipped_methods:
+                species_dict['skipped_methods'] = self.skipped_methods
             if len(self.ts_adapter_failures):
                 species_dict['ts_adapter_failures'] = self.ts_adapter_failures
             if self.chosen_ts_method is not None:
@@ -989,6 +993,15 @@ class ARCSpecies(object):
 
         The 2D graph is taken from the dictionary as-is whenever it was serialized by ``as_dict()``
         (see ``dict_repr_is_authoritative()``), and is otherwise perceived from the coordinates.
+
+        For a non-TS species, a missing multiplicity is read from a given ``mol``, ``adjlist`` or
+        ``smiles`` before perceiving the coordinates. An InChI does not specify spin, so its graph
+        does not constrain perception; multiplicity comes from the perceived graph, or from the
+        InChI graph if there are no coordinates. With no given structure it comes from perception.
+        For a TS with coordinates, a missing multiplicity is determined from the coordinates even
+        when a 2D structure is given; without coordinates it comes from the given structure.
+        For both TS and non-TS species, a missing charge is read from a given ``adjlist``, ``inchi``
+        or ``smiles`` when the dictionary has no ``mol`` key, and is 0 otherwise.
         """
         species_dict = lift_legacy_extension_keys(species_dict)
         try:
@@ -1037,6 +1050,8 @@ class ARCSpecies(object):
                 if 'successful_methods' in species_dict else list()
             self.unsuccessful_methods = species_dict['unsuccessful_methods'] \
                 if 'unsuccessful_methods' in species_dict else list()
+            self.skipped_methods = dict(species_dict['skipped_methods']) \
+                if isinstance(species_dict.get('skipped_methods'), dict) else dict()
             self.ts_adapter_failures = species_dict.get('ts_adapter_failures', list())
             self.chosen_ts_method = species_dict['chosen_ts_method'] if 'chosen_ts_method' in species_dict else None
             self.chosen_ts = species_dict['chosen_ts'] if 'chosen_ts' in species_dict else None
@@ -1050,7 +1065,12 @@ class ARCSpecies(object):
             self.process_xyz(species_dict['xyz'])
         self.multiplicity = species_dict['multiplicity'] if 'multiplicity' in species_dict else None
         self.multi_species = species_dict['multi_species'] if 'multi_species' in species_dict else None
-        self.charge = species_dict['charge'] if 'charge' in species_dict else 0
+        if 'charge' in species_dict:
+            self.charge = species_dict['charge']
+        elif 'mol' not in species_dict and any(key in species_dict for key in ('smiles', 'inchi', 'adjlist')):
+            self.charge = None
+        else:
+            self.charge = 0
         self.compute_thermo = species_dict['compute_thermo'] if 'compute_thermo' in species_dict else not self.is_ts
         self.thermo_at_own_level = species_dict['thermo_at_own_level'] if 'thermo_at_own_level' in species_dict else False
         self.adaptive_lot_n_heavy = species_dict['adaptive_lot_n_heavy'] if 'adaptive_lot_n_heavy' in species_dict else None
@@ -1089,6 +1109,7 @@ class ARCSpecies(object):
         check_smiles(smiles=smiles, label=self.label)
         inchi = species_dict['inchi'] if 'inchi' in species_dict else None
         adjlist = species_dict['adjlist'] if 'adjlist' in species_dict else None
+        mol_from_inchi = self.mol is None and adjlist is None and inchi is not None
         if self.mol is None:
             if adjlist is not None:
                 self.mol = Molecule().from_adjacency_list(adjlist=adjlist, raise_atomtype_exception=False,
@@ -1097,6 +1118,12 @@ class ARCSpecies(object):
                 self.mol = rmg_mol_from_inchi(inchi)
             elif smiles is not None:
                 self.mol = Molecule(smiles=smiles)
+        structure_multiplicity = self.mol.multiplicity if self.mol is not None and not mol_from_inchi else None
+        structure_charge = self.mol.get_net_charge() if self.mol is not None else None
+        if not self.is_ts and self.multiplicity is None and structure_multiplicity is not None:
+            self.multiplicity = structure_multiplicity
+        if self.charge is None and structure_charge is not None:
+            self.charge = structure_charge
         if not dict_repr_is_authoritative(species_dict, mol=self.mol) \
                 and (self.final_xyz or self.initial_xyz or self.most_stable_conformer
                      or self.conformers or self.ts_guesses):
@@ -1112,9 +1139,10 @@ class ARCSpecies(object):
                     logger.debug(f'TS species {self.label}: using xyz-based multiplicity '
                                  f'{self.multiplicity} (ignored mol.multiplicity)')
                 else:
-                    self.multiplicity = self.mol.multiplicity
+                    self.multiplicity = structure_multiplicity if structure_multiplicity is not None \
+                        else self.mol.multiplicity
             if self.charge is None:
-                self.charge = self.mol.get_net_charge()
+                self.charge = structure_charge if structure_charge is not None else self.mol.get_net_charge()
         if 'conformers' in species_dict:
             self.conformers = [str_to_xyz(conf) for conf in species_dict['conformers']]
             self.conformer_energies = species_dict['conformer_energies'] if 'conformer_energies' in species_dict \
@@ -1931,6 +1959,9 @@ class ARCSpecies(object):
                 self.ts_report += '\nMethods that were unsuccessfully in generating a TS guess:\n'
                 for unsuccessful_method in self.unsuccessful_methods:
                     self.ts_report += unsuccessful_method + ','
+            if self.skipped_methods:
+                self.ts_report += '\nMethods skipped because their engine is not available:\n'
+                self.ts_report += ', '.join(f'{method} ({cause})' for method, cause in self.skipped_methods.items())
             if not self.ts_guesses_exhausted:
                 self.ts_report += f'\nThe method that generated the best TS guess and its output used for the ' \
                                   f'optimization: {self.chosen_ts_method}\n'
