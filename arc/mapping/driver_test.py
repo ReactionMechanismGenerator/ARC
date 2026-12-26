@@ -7,8 +7,10 @@ This module contains unit tests of the arc.mapping.driver module
 
 import os
 import unittest
+import unittest.mock as mock
 
 from arc.common import ARC_PATH, logger
+from arc.imports import settings
 from arc.family import get_reaction_family_products
 from arc.mapping.driver import *
 from arc.reaction import ARCReaction
@@ -16,6 +18,11 @@ from arc.mapping.engine import check_atom_map, label_species_atoms, map_pairs
 from arc.species.species import ARCSpecies
 
 from itertools import permutations
+
+
+def sorted_bonds(bonds: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """A list of bonds as a sorted list of sorted index pairs."""
+    return sorted(tuple(sorted(bond)) for bond in bonds)
 
 
 class TestMappingDriver(unittest.TestCase):
@@ -859,6 +866,50 @@ class TestMappingDriver(unittest.TestCase):
         self.assertIn(rxn_4.atom_map[:5], [[0, 1, 2, 8, 7], [0, 1, 2, 7, 8]])
         self.assertIn(tuple(rxn_4.atom_map[5: 8]), list(permutations([3, 4, 5])))
         self.assertEqual(rxn_4.atom_map[8:], [6, 9])
+
+    def test_a_pinned_family_found_only_in_reverse_sets_the_map(self):
+        """Test that a reaction mapped through its flipped copy keeps the family named for it, so the atom map follows
+        that family's recipe. R_Addition_MultipleBond_Disprop is outside 'default' and matches this reaction only in
+        reverse, while Disproportionation, which 'default' includes, matches it too."""
+        def build_rxn(family=None):
+            return ARCReaction(r_species=[ARCSpecies(label='A', smiles='[Li]OC(=O)OCC'), ARCSpecies(label='B', smiles='C=C')],
+                               p_species=[ARCSpecies(label='C', smiles='[Li]OC(=O)OC[CH2]'),
+                                          ARCSpecies(label='D', smiles='C[CH2]')],
+                               family=family)
+        with mock.patch.dict(settings, {'rmg_family_set': 'default'}):
+            pinned = build_rxn(family='R_Addition_MultipleBond_Disprop')
+            self.assertTrue(all(pd['discovered_in_reverse'] for pd in pinned.product_dicts))
+            flipped = prepare_flipped_reaction(pinned)
+            self.assertEqual(flipped.family, 'R_Addition_MultipleBond_Disprop')
+            self.assertEqual(flipped.family_source, 'input')
+            self.assertEqual({(pd['family'], pd['discovered_in_reverse']) for pd in flipped.product_dicts},
+                             {('R_Addition_MultipleBond_Disprop', False)})
+            recipe_formed, recipe_broken, _ = flipped.get_reactive_bonds_from_family()
+            flipped.atom_map = map_reaction(flipped)
+            map_formed, map_broken = flipped.get_formed_and_broken_bonds()
+            self.assertEqual((sorted_bonds(map_formed), sorted_bonds(map_broken)),
+                             (sorted_bonds(recipe_formed), sorted_bonds(recipe_broken)))
+            pinned_formed, pinned_broken = pinned.get_formed_and_broken_bonds()
+            self.assertEqual((sorted_bonds(pinned_formed), sorted_bonds(pinned_broken)), ([(3, 13)], [(4, 5)]))
+            unpinned = build_rxn()
+            self.assertEqual(unpinned.family, 'Disproportionation')
+            self.assertNotEqual(unpinned.atom_map, pinned.atom_map)
+
+    def test_prepare_flipped_reaction_with_a_named_family_that_does_not_match(self):
+        """Test that no flipped reaction is returned, rather than one with another family, when the family named for
+        the reaction does not match it flipped."""
+        rxn = ARCReaction(r_species=[ARCSpecies(label='C2H5Cl', smiles='CCCl')],
+                          p_species=[ARCSpecies(label='C2H4', smiles='C=C'), ARCSpecies(label='HCl', smiles='Cl')])
+        rxn.family = 'H_Abstraction'
+        self.assertIsNone(prepare_flipped_reaction(rxn))
+
+    def test_map_reaction_with_a_named_family_that_matches_in_neither_direction(self):
+        """Test that mapping returns None, without raising, when the flipped copy of a reaction whose named family
+        matches it in neither direction is not made."""
+        rxn = ARCReaction(r_species=[ARCSpecies(label='C2H5Cl', smiles='CCCl')],
+                          p_species=[ARCSpecies(label='C2H4', smiles='C=C'), ARCSpecies(label='HCl', smiles='Cl')])
+        rxn.family = 'H_Abstraction'
+        self.assertIsNone(map_reaction(rxn, flip=True))
 
     def test_prepare_flipped_reaction_seeds_a_forward_template(self):
         """Test that the flipped reaction is given a family that matches it in the forward direction.
