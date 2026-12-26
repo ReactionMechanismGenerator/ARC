@@ -54,6 +54,7 @@ from arc.exceptions import (DependencyError,
                             TrshError,
                             )
 from arc.imports import local_settings_keys, repo_default_ts_adapters, settings
+from arc.job.adapter import CHECKED_INCORE_ADAPTERS
 from arc.job.adapters.common import (adopted_reference_is_unrestricted,
                                      all_families_ts_adapters,
                                      default_incore_adapters,
@@ -2157,7 +2158,7 @@ class Scheduler(object):
                     return False
 
         RETRY_COUNT, RETRY_SLEEP_SECONDS = 5, 10
-        i = 0 if job.execution_type == 'incore' and job.job_adapter in ('xtb', 'torchani', 'openbabel') else RETRY_COUNT
+        i = 0 if job.execution_type == 'incore' and job.job_adapter in CHECKED_INCORE_ADAPTERS else RETRY_COUNT
         while i and not os.path.isfile(job.local_path_to_output_file):
             i -= 1
             time.sleep(RETRY_SLEEP_SECONDS)

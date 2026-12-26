@@ -19,6 +19,27 @@ from arc.parser.factory import register_ess_adapter
 from arc.parser.parser import _get_lines_from_file, parse_geometry
 
 
+def parse_scan_log_energies(path: str) -> list[float]:
+    """
+    Parse each energy of an xTB scan log file. A line whose energy is not a number is skipped.
+
+    Args:
+        path (str): The path to the ``xtbscan.log`` file.
+
+    Returns:
+        list[float]: The energies in Hartree, in the order of the file.
+    """
+    energies = list()
+    for line in _get_lines_from_file(path):
+        parts = line.lower().split()
+        if 'energy:' in parts:
+            try:
+                energies.append(float(parts[parts.index('energy:') + 1]))
+            except (ValueError, IndexError):
+                continue
+    return energies
+
+
 class XTBParser(ESSAdapter, ABC):
     """
     A class for parsing xTB log files.
@@ -352,19 +373,7 @@ class XTBParser(ESSAdapter, ABC):
             logger.warning(f'xTB scan log file {scan_path} not found.')
             return None, None
 
-        lines = _get_lines_from_file(scan_path)
-        energies = []
-
-        for line in lines:
-            if 'energy:' in line.lower():
-                try:
-                    parts = line.lower().split()
-                    idx = parts.index('energy:')
-                    energy = float(parts[idx + 1])
-                    energies.append(energy * 2625.49962)  # Convert Hartree to kJ/mol
-                except (ValueError, IndexError):
-                    continue
-
+        energies = [energy * 2625.49962 for energy in parse_scan_log_energies(scan_path)]
         if not energies:
             logger.warning(f'No energies found in xTB scan log file {scan_path}.')
             return None, None
