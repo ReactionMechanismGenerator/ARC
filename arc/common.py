@@ -731,36 +731,6 @@ def count_species_directories(species: list[dict] | None, project_directory: str
     return counts
 
 
-def globalize_path(string: str,
-                   project_directory: str,
-                   ) -> str:
-    """
-    Rebase an absolute file path on the current project path.
-    Useful when restarting an ARC project in a different folder or on a different machine.
-
-    Args:
-        string (str): A string containing a path to rebase.
-        project_directory (str): The current project directory to rebase upon.
-
-    Returns: str
-        A string with the rebased path.
-    """
-    new_directory = project_directory.rstrip('/') or project_directory
-    if any(f'/calcs/{folder}/' in string for folder in ('Species', 'TSs', 'TS_guesses')) \
-            and new_directory + '/' not in string:
-        splits = string.split('/calcs/')
-        prefix = splits[0].split('/')[0]
-        new_string = prefix + project_directory
-        new_string += '/' if new_string[-1] != '/' else ''
-        new_string += 'calcs/' + splits[-1]
-        return new_string
-    if 'project_directory: ' in string:
-        splits = string.split()
-        old_dir = splits[-1]
-        string = string.replace(old_dir, project_directory)
-    return string
-
-
 def delete_check_files(project_directory: str):
     """
     Delete local ESS checkfiles. They usually take up lots of space and are not needed after ARC terminates.

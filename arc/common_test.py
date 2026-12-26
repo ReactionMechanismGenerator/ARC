@@ -1072,28 +1072,6 @@ class TestCommon(unittest.TestCase):
                       content['output']['spc']['paths']['freq'])
         self.assertNotIn('gpfs/workspace/users/user', content['output']['spc']['paths']['freq'])
 
-        path = '/home/user/runs/ARC/ARC_Project/calcs/Species/H/sp_a4339/output.out'
-        new_path = common.globalize_path(path, project_directory)
-        self.assertIn(os.path.join(project_directory, 'calcs', 'Species', 'H', 'sp_a4339', 'output.out'), new_path)
-
-    def test_globalize_path(self):
-        """Test rebasing a single path to the current ARC project"""
-        project_directory = 'project/directory/'
-        for string in ['/gpfs/workspace/users/user/runs/ARC/Soup/R_Add_HCN/calcs/Species/HCN/sp_a38230/output.out',
-                       '/gpfs/workspace/users/user/runs/ARC/Soup/R_Add_HCN/calcs/TSs/HCN/sp_a38230/output.out']:
-            globalized_string = common.globalize_path(string=string, project_directory=project_directory)
-            self.assertIn('project/directory/calcs/', globalized_string)
-            self.assertIn('/HCN/sp_a38230/output.out', globalized_string)
-            self.assertFalse('/gpfs/workspace/users/user' in globalized_string)
-
-        string = 'some non-path string'
-        globalized_string = common.globalize_path(string=string, project_directory='')
-        self.assertEqual(globalized_string, string)
-
-        string = '    project_directory: /storage/ce_dana/alongd/runs/ARC/debug_jm/D'
-        globalized_string = common.globalize_path(string=string, project_directory='~/Code/runs/run_1/')
-        self.assertEqual(globalized_string, '    project_directory: ~/Code/runs/run_1/')
-
     def test_find_old_project_directory(self):
         """Test finding the project directory a restart file was written in"""
         self.assertIsNone(common.find_old_project_directory({'output': {'freq': '/tmp/x/output.out'}}, '/new'))

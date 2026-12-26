@@ -22,12 +22,13 @@ from arc.common import (ARC_INPUT_SCHEMA_VERSION,
                         check_ess_settings,
                         delete_check_files,
                         get_logger,
-                        globalize_path,
                         initialize_job_types,
                         initialize_log,
                         log_footer,
+                        replace_left_path,
                         save_yaml_file,
                         time_lapse,
+                        warn_of_replaced_paths,
                         )
 from arc.exceptions import InputError, SettingsError, SpeciesError
 from arc.imports import settings
@@ -1318,6 +1319,7 @@ class ARC(object):
         Standardize the paths in the output dictionary.
         """
         if self.output is not None and self.output:
+            replaced = list()
             for label, spc_output in self.output.items():
                 if 'paths' in spc_output:
                     for key, val in spc_output['paths'].items():
@@ -1328,10 +1330,10 @@ class ARC(object):
                                     self.output[label]['paths'][key] = os.path.join(ARC_PATH, val)
                                 elif os.path.isfile(os.path.join(ARC_PATH, 'Projects', val)):
                                     self.output[label]['paths'][key] = os.path.join(ARC_PATH, 'Projects', val)
-                                elif os.path.isfile(os.path.join(globalize_path(
-                                        string=val, project_directory=self.project_directory))):
-                                    self.output[label]['paths'][key] = globalize_path(
-                                        string=val, project_directory=self.project_directory)
+                                else:
+                                    self.output[label]['paths'][key] = replace_left_path(
+                                        path=val, project_directory=self.project_directory, replaced=replaced)
+            warn_of_replaced_paths(replaced=replaced, project_directory=self.project_directory)
             logger.debug(f'output dictionary successfully parsed:\n{self.output}')
         elif self.output is None:
             self.output = dict()
