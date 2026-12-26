@@ -695,7 +695,14 @@ class TestSecondConformerCrash(_FakeQueueTestCase):
         species = sched.species_dict['N2H4']
         xyz = parse_geometry(os.path.join(LOGS, 'N2H4_opt.out'))
         other = dict(xyz, coords=tuple(tuple(1.01 * x for x in atom) for atom in xyz['coords']))
-        species.conformers, species.conformer_energies = [xyz, other], [None, -5.0]
+        species.conformers, species.conformer_energies, species.conformer_records = list(), list(), list()
+        species.append_conformer(xyz)
+        species.append_conformer(other, energy=-5.0, kind='ff')
+        if kind == 'conf_sp':
+            sched.job_types['conf_sp'], sched.conformer_sp_level = True, sched.opt_level
+            sched.conformer_opt_level = Level(method='wb97xd', basis='def2svp', software=software)
+            for i, geometry in enumerate((xyz, other)):
+                species.set_conformer_energy(i, 'opt', energy=-5.0, level=sched.conformer_opt_level, xyz=geometry)
         sched.output['N2H4']['convergence'] = None
         sched.output['N2H4']['conformers'] = ''
         sched.job_types['opt'] = False

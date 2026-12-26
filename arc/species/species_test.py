@@ -5,7 +5,10 @@
 This module contains unit tests of the arc.species.species module
 """
 
+import ast
+import copy
 import datetime
+import logging
 import math
 import os
 import shutil
@@ -4306,6 +4309,245 @@ H      -1.47626400   -0.10694600   -1.88883800"""
                 ARCSpecies(species_dict={'label': 'H', 'smiles': '[H]', 'qm_label': 'a', 'extensions': bad})
             with self.assertRaises(InputError):
                 lift_legacy_extension_keys({'label': 'H', 'qm_label': 'a', 'extensions': bad})
+
+
+class TestConformerEnergyRecord(unittest.TestCase):
+    """
+    Each stored conformer energy has a record of its kind and level, and only one method writes it.
+    """
+
+    STORED = ('conformers', 'conformer_energies', 'conformer_records')
+    WRITERS = ('set_conformer_energy', 'append_conformer')
+    MUTATORS = ('append', 'extend', 'insert', 'pop', 'remove', 'clear', 'sort', 'reverse', '__setitem__')
+
+    def old_restart_dict(self, energies):
+        """
+        A species as an ARC version with no conformer records saved it.
+
+        Args:
+            energies (list): The energies of its three conformers.
+
+        Returns:
+            dict: The species dictionary.
+        """
+        xyz = str_to_xyz('O 0.0 0.0 0.0\nH 0.76 0.59 0.0\nH -0.76 0.59 0.0')
+        xyzs = [dict(xyz, coords=tuple(tuple(factor * x for x in atom) for atom in xyz['coords']))
+                for factor in (1.0, 1.01, 1.02)]
+        species_dict = ARCSpecies(label='water', smiles='O', xyz=xyzs).as_dict()
+        self.assertEqual(len(species_dict['conformers']), 3)
+        species_dict.pop('conformer_records', None)
+        species_dict['conformer_energies'] = energies
+        return species_dict
+
+    def test_unequal_conformer_lists_log_once_and_clear(self):
+        """
+        A restart file with three conformers and two energies does not say which conformer has which energy. All
+        energies are cleared with one ERROR line, and the species that is saved next loads with no further line.
+        """
+        with self.assertLogs('arc', level='DEBUG') as logged:
+            species = ARCSpecies(species_dict=self.old_restart_dict(energies=[-10.0, -20.0]))
+            logging.getLogger('arc').debug('loaded')
+        self.assertEqual(species.conformer_energies, [None, None, None])
+        errors = [record.getMessage() for record in logged.records if record.levelno >= logging.ERROR]
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn('water', errors[0])
+        self.assertEqual([record['kind'] for record in species.conformer_records], [None, None, None])
+        with self.assertLogs('arc', level='DEBUG') as logged:
+            again = ARCSpecies(species_dict=species.as_dict())
+            logging.getLogger('arc').debug('loaded')
+        self.assertEqual(again.conformer_energies, [None, None, None])
+        self.assertEqual([record for record in logged.records if record.levelno >= logging.ERROR], list())
+
+    def test_unknown_kind_is_never_written(self):
+        """
+        An energy from a restart file with no records is of the kind 'unknown' until the Scheduler clears it.
+        ``as_dict()`` does not save that kind, and says so in one ERROR line.
+        """
+        species = ARCSpecies(species_dict=self.old_restart_dict(energies=[-10.0, -20.0, None]))
+        self.assertEqual([record['kind'] for record in species.conformer_records], ['unknown', 'unknown', None])
+        with self.assertLogs('arc', level='DEBUG') as logged:
+            species_dict = species.as_dict()
+            logging.getLogger('arc').debug('saved')
+        self.assertNotIn('unknown', [record['kind'] for record in species_dict.get('conformer_records', list())])
+        errors = [record.getMessage() for record in logged.records if record.levelno >= logging.ERROR]
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn('water', errors[0])
+
+    def test_set_conformer_energy(self):
+        """
+        The writer stores an energy with its kind and level, and an optimization with its geometry too. A single
+        point leaves the geometry and the optimization level, and so does a cleared energy. A result with a missing
+        part clears the energy. A bad index writes nothing and logs one ERROR line.
+        """
+        old_xyz, new_xyz = str_to_xyz('H 0.0 0.0 0.0\nH 0.0 0.0 0.7'), str_to_xyz('H 0.0 0.0 0.0\nH 0.0 0.0 0.8')
+        opt_level, sp_level = Level(repr='wb97xd/def2svp'), Level(repr='wb97xd/def2tzvp')
+        species = ARCSpecies(label='H2', smiles='[H][H]', xyz=[old_xyz, old_xyz])
+        blank = {'kind': None, 'level': None, 'opt_level': None}
+        self.assertEqual(species.conformer_records, [blank, blank])
+        steps = [(('ff',), dict(energy=5.0), (5.0, old_xyz, ('ff', None, None))),
+                 (('opt',), dict(energy=-1.0, level=opt_level), (None, old_xyz, (None, None, None))),
+                 (('opt',), dict(energy=-1.0, level=opt_level.as_dict(), xyz=new_xyz),
+                  (-1.0, new_xyz, ('opt', 'wb97xd/def2svp', 'wb97xd/def2svp'))),
+                 (('sp',), dict(energy=-2.0, level=sp_level, xyz=old_xyz),
+                  (-2.0, new_xyz, ('sp', 'wb97xd/def2tzvp', 'wb97xd/def2svp'))),
+                 (('sp',), dict(energy=None, level=sp_level), (None, new_xyz, (None, None, 'wb97xd/def2svp'))),
+                 (('user',), dict(energy=0.0), (0.0, new_xyz, ('user', None, 'wb97xd/def2svp'))),
+                 ((None,), dict(), (None, new_xyz, (None, None, 'wb97xd/def2svp')))]
+        for step, (args, kwargs, (energy, xyz, record)) in enumerate(steps):
+            with self.subTest(step=step, kind=args[0]):
+                self.assertTrue(species.set_conformer_energy(1, *args, **kwargs))
+                self.assertEqual(species.conformer_energies, [None, energy])
+                self.assertEqual(species.conformers, [old_xyz, xyz])
+                self.assertEqual(species.conformer_records, [blank, dict(zip(('kind', 'level', 'opt_level'), record))])
+        for i in (-1, 2):
+            with self.subTest(i=i), self.assertLogs('arc', level='ERROR') as logged:
+                self.assertFalse(species.set_conformer_energy(i, 'ff', energy=1.0))
+                self.assertEqual(len(logged.records), 1)
+                self.assertEqual(species.conformer_energies, [None, None])
+
+    def test_energy_that_is_not_finite_clears_the_entry(self):
+        """A nan or an infinite energy, of a user's file or of a job, is not stored, and one WARNING names its conformer."""
+        xyz = str_to_xyz('H 0.0 0.0 0.0\nH 0.0 0.0 0.7')
+        for energy in (math.nan, math.inf, -math.inf):
+            with self.subTest(energy=energy):
+                species = ARCSpecies(label='H2', smiles='[H][H]')
+                species.append_conformer(xyz, -1.0, 'user')
+                with self.assertLogs('arc', level=logging.WARNING) as logged:
+                    species.set_conformer_energy(0, 'opt', energy=energy, level='wb97xd/def2svp', xyz=xyz)
+                    species.append_conformer(xyz, energy, 'user')
+                self.assertEqual(species.conformer_energies, [None, None])
+                self.assertEqual([record['kind'] for record in species.conformer_records], [None, None])
+                self.assertEqual([record.levelno for record in logged.records], [logging.WARNING] * 2)
+                for i, record in enumerate(logged.records):
+                    self.assertIn(f'conformer {i} of H2', record.getMessage())
+
+    def test_writer_changes_nothing_when_it_raises(self):
+        """A level that cannot be read raises, and the energy, the record and the geometry stay as they were."""
+        xyz, new_xyz = str_to_xyz('H 0.0 0.0 0.0\nH 0.0 0.0 0.7'), str_to_xyz('H 0.0 0.0 0.0\nH 0.0 0.0 0.8')
+        species = ARCSpecies(label='H2', smiles='[H][H]')
+        species.append_conformer(xyz, 5.0, 'ff')
+        for kind in ('opt', 'sp'):
+            with self.subTest(kind=kind):
+                with self.assertRaises(ValueError):
+                    species.set_conformer_energy(0, kind, energy=-1.0, level='not a level', xyz=new_xyz)
+                self.assertEqual((species.conformers, species.conformer_energies), ([xyz], [5.0]))
+                self.assertEqual(species.conformer_records, [{'kind': 'ff', 'level': None, 'opt_level': None}])
+
+    def test_conformer_records_are_saved_and_loaded(self):
+        """A saved species holds a copy of the records of its conformers, and loads them as they were."""
+        xyz = str_to_xyz('H 0.0 0.0 0.0\nH 0.0 0.0 0.7')
+        species = ARCSpecies(label='H2', smiles='[H][H]')
+        for kind, energy in (('ff', 1.0), ('user', 2.0), (None, None)):
+            species.append_conformer(xyz, energy, kind)
+        species.set_conformer_energy(0, 'opt', energy=-1.0, level=Level(repr='wb97xd/def2svp'), xyz=xyz)
+        self.assertEqual(species.conformer_energies, [-1.0, 2.0, None])
+        self.assertEqual([record['kind'] for record in species.conformer_records], ['opt', 'user', None])
+        species_dict = species.as_dict()
+        self.assertEqual(species_dict['conformer_records'], species.conformer_records)
+        loaded = ARCSpecies(species_dict=species_dict)
+        self.assertEqual(loaded.conformer_records, species.conformer_records)
+        self.assertEqual(loaded.conformer_energies, species.conformer_energies)
+        loaded.set_conformer_energy(0, None)
+        self.assertEqual(species_dict['conformer_records'], species.conformer_records)
+
+    def test_old_restart_files_load(self):
+        """
+        The restart files of an older ARC hold conformer energies with no records. Each species of them loads, and
+        each energy that it has is of the kind 'unknown'.
+        """
+        count = 0
+        for folder in ('1_restart_thermo', '2_restart_rate', '3_restart_bde'):
+            restart_dict = read_yaml_file(os.path.join(ARC_TESTING_PATH, 'restart', folder, 'restart.yml'))
+            for species_dict in restart_dict['species']:
+                if 'conformer_energies' not in species_dict:
+                    continue
+                with self.subTest(folder=folder, species=species_dict['label']):
+                    self.assertNotIn('conformer_records', species_dict)
+                    species = ARCSpecies(species_dict=copy.deepcopy(species_dict))
+                    self.assertEqual(species.conformer_energies, species_dict['conformer_energies'])
+                    self.assertEqual(species.conformer_records,
+                                     [{'kind': None if energy is None else 'unknown', 'level': None, 'opt_level': None}
+                                      for energy in species_dict['conformer_energies']])
+                    count += 1
+        self.assertGreaterEqual(count, 3)
+
+    def stored_attribute(self, node, aliases):
+        """
+        The conformer attribute that an expression stands for.
+
+        Args:
+            node (ast.AST): The expression.
+            aliases (dict): The conformer attribute that each local name of the function stands for.
+
+        Returns:
+            str | None: The attribute name, ``None`` if the expression stands for something else.
+        """
+        if isinstance(node, ast.Attribute) and node.attr in self.STORED:
+            return node.attr
+        return aliases.get(node.id) if isinstance(node, ast.Name) else None
+
+    def conformer_writes(self, function):
+        """
+        Find the statements of a function that write the conformers of a species, their energies, or their records.
+        A local name that is only ever bound to these lists is followed. Binding an attribute to an empty list writes
+        no energy and is not reported.
+
+        Args:
+            function (ast.FunctionDef): The function.
+
+        Returns:
+            list: The line number and the attribute name of each write.
+        """
+        nodes, writes = list(ast.walk(function)), list()
+        bound = [node.id for node in nodes if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)]
+        aliased = [(target.id, self.stored_attribute(node.value, dict()))
+                   for node in nodes if isinstance(node, ast.Assign) and self.stored_attribute(node.value, dict())
+                   for target in node.targets if isinstance(target, ast.Name)]
+        names = [name for name, _ in aliased]
+        aliases = {name: attribute for name, attribute in aliased if names.count(name) == bound.count(name)}
+        for node in nodes:
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in self.MUTATORS:
+                writes.append((node.lineno, self.stored_attribute(node.func.value, aliases)))
+            if not isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign, ast.Delete)):
+                continue
+            value = getattr(node, 'value', None)
+            is_empty = isinstance(value, ast.List) and not value.elts \
+                or isinstance(value, ast.Call) and isinstance(value.func, ast.Name) and value.func.id == 'list' \
+                and not value.args
+            targets = node.targets if isinstance(node, (ast.Assign, ast.Delete)) else [node.target]
+            for target in targets:
+                for item in target.elts if isinstance(target, (ast.Tuple, ast.List)) else [target]:
+                    if isinstance(item, ast.Subscript):
+                        writes.append((node.lineno, self.stored_attribute(item.value, aliases)))
+                    elif isinstance(item, ast.Attribute) and not is_empty:
+                        writes.append((node.lineno, self.stored_attribute(item, aliases)))
+        return sorted({(line, attribute) for line, attribute in writes if attribute is not None})
+
+    def test_conformer_energies_are_written_only_by_the_one_writer(self):
+        """
+        No product code writes a conformer, its energy, or its record outside of the two writers of ``ARCSpecies``.
+        ``ARCSpecies.from_dict()`` may fill the lists only if it fills the records as well.
+        """
+        sites = list()
+        for folder, _, file_names in os.walk(os.path.join(ARC_PATH, 'arc')):
+            for file_name in file_names:
+                if not file_name.endswith('.py') or file_name.endswith('_test.py'):
+                    continue
+                path = os.path.join(folder, file_name)
+                with open(path) as f:
+                    tree = ast.parse(f.read())
+                relative_path = os.path.relpath(path, ARC_PATH)
+                for function in [node for node in ast.walk(tree)
+                                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))]:
+                    writes = self.conformer_writes(function)
+                    if relative_path == os.path.join('arc', 'species', 'species.py') \
+                            and (function.name in self.WRITERS or function.name == 'from_dict'
+                                 and 'conformer_records' in {attribute for _, attribute in writes}):
+                        continue
+                    sites.extend((relative_path, line, attribute) for line, attribute in writes)
+        sites = [f'{path}:{line} ({attribute})' for path, line, attribute in sorted(set(sites))]
+        self.assertEqual(len(sites), 0, 'conformers written outside of the writer:\n' + '\n'.join(sites))
+
 
 class TestTSGuess(unittest.TestCase):
     """

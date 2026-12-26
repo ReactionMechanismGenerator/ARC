@@ -121,7 +121,7 @@ class PipePlanner:
         Returns:
             set[int]: Conformer indices that were piped (all or empty).
         """
-        level = self.sched.conformer_opt_level
+        level = self.sched.conformer_level(label, 'conf_opt')
         n_conformers = len(self.sched.species_dict[label].conformers)
         submitted = self._try_pipe_job(
             run_id=f'{label}_conf_opt',
@@ -149,11 +149,9 @@ class PipePlanner:
         """
         if not conformer_indices:
             return set()
-        if not self.sched.job_types.get('conf_sp') or self.sched.conformer_sp_level is None:
+        if not self.sched.conformer_sp_stage_is_on(label):
             return set()
-        if self.sched.conformer_sp_level == self.sched.conformer_opt_level:
-            return set()
-        level = self.sched.conformer_sp_level
+        level = self.sched.conformer_level(label, 'conf_sp')
         candidate_set = set(conformer_indices)
         submitted = self._try_pipe_job(
             run_id=f'{label}_conf_sp',
@@ -264,6 +262,7 @@ class PipePlanner:
     def try_pipe_irc(self, labels_and_directions: list[tuple[str, str]]) -> set[tuple[str, str]]:
         """
         Batch IRC jobs through pipe mode.
+        Nothing calls this in ARC 2.0.0, since an IRC that ran in a pipe is not checked, see #1211.
 
         Returns:
             set[tuple[str, str]]: ``(label, direction)`` pairs that were piped (all or empty).
@@ -296,6 +295,7 @@ class PipePlanner:
     def try_pipe_rotor_scans_1d(self, label: str, rotor_indices: list[int]) -> set[int]:
         """
         Batch 1D rotor scan jobs through pipe mode.
+        Nothing calls this in ARC 2.0.0, since a scan that ran in a pipe is not checked, see #1211.
 
         The scan resolution carried in the task payload follows the same precedence the scheduler
         applies to ESS scans in ``set_scan_resolution()``: the run-level ``rotor_scan_resolution``

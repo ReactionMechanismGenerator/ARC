@@ -35,6 +35,7 @@ logger = get_logger()
 pipe_settings = settings['pipe_settings']
 
 SPECIES_LEAF_FAMILIES = ('species_sp', 'species_freq')
+CONFORMER_FAMILIES = ('conf_opt', 'conf_sp')
 SUBMIT_FALLBACK_DELAY = 600
 
 
@@ -312,7 +313,9 @@ class PipeCoordinator:
         as individual jobs and mark each handed task CANCELLED. A task the Scheduler did not take
         stays PENDING and the run is kept for another pass, up to ``2 * max_attempts`` passes,
         after which the run is forgotten and marked FAILED. A task handed over is never handed
-        again, even if marking it CANCELLED failed.
+        again, even if marking it CANCELLED failed. The entry of a conformer whose task was not handed
+        is cleared, and if no conformer task was handed, no job is left to end the species, so the
+        post-ingestion step does.
         """
         pipe = self.active_pipes[pipe_key]
         attempts = self._submit_failures[pipe_key][0]
@@ -333,8 +336,10 @@ class PipeCoordinator:
         left = len(pending)
         for spec, state in pending:
             try:
-                if self._eject_to_scheduler(pipe, spec, state):
+                owned = self._eject_to_scheduler(pipe, spec, state)
+                if owned:
                     handed.add(spec.task_id)
+                if owned is not False:
                     left -= 1
                     update_task_state(pipe.pipe_root, spec.task_id, TaskState.CANCELLED, ended_at=time.time())
             except Exception as e:
@@ -350,6 +355,12 @@ class PipeCoordinator:
             pipe._save_run_metadata()
         except Exception as e:
             logger.debug(f'Pipe run {pipe.run_id}: best-effort FAILED persist failed: {e}')
+        for spec in pipe.tasks:
+            if spec.task_id not in handed:
+                self._clear_conformer_entry(pipe, spec, no_answer=spec.task_family != 'conf_sp' or
+                    self.sched.may_run_conformer_sp(spec.owner_key, spec.ingestion_metadata['conformer_index'], check_busy=False))
+        if not handed and pipe.tasks[0].task_family in CONFORMER_FAMILIES:
+            self._post_ingest_pipe_run(pipe)
 
     def register_pipe_run_from_dir(self, pipe_root: str) -> PipeRun:
         """Reconstruct and register an existing pipe run from disk."""
@@ -365,10 +376,12 @@ class PipeCoordinator:
         terminal runs, and removes completed/failed runs from the registry.
 
         Tolerates up to 3 consecutive reconciliation failures per run before
-        marking it as FAILED and removing it.
+        marking it as FAILED and removing it. A run that the ingestion of another run emptied is skipped.
         """
         max_consecutive_failures = 3
         for pipe_key in list(self.active_pipes.keys()):
+            if pipe_key not in self.active_pipes:
+                continue
             pipe = self.active_pipes[pipe_key]
             if pipe_key in self._submit_failures:
                 attempts, first_failure = self._submit_failures[pipe_key]
@@ -398,6 +411,11 @@ class PipeCoordinator:
                     except Exception as e:
                         logger.debug(f'Pipe run {run_id}: best-effort FAILED persist failed: {e}')
                     self._forget_pipe(pipe_key)
+                    for spec in pipe.tasks:
+                        self._clear_conformer_entry(pipe, spec, no_answer=True)
+                    if pipe.tasks[0].task_family in CONFORMER_FAMILIES:
+                        logger.error(f'Species {pipe.tasks[0].owner_key}: its conformer run was lost; '
+                                     f'no conformer is selected.')
                 continue
             self._pipe_poll_failures.pop(pipe_key, None)
             summary = ', '.join(f'{state}: {n}' for state, n in sorted(counts.items()) if n > 0)
@@ -419,16 +437,56 @@ class PipeCoordinator:
     def _forget_pipe(self, pipe_key: str) -> None:
         """
         Remove a pipe run from the registry together with its poll-failure count and its last
-        logged summary.
+        logged summary. A run that is already forgotten is accepted.
 
         Args:
             pipe_key: The run's key in ``active_pipes`` (its ``pipe_root``).
         """
-        del self.active_pipes[pipe_key]
+        self.active_pipes.pop(pipe_key, None)
         self._submit_failures.pop(pipe_key, None)
         self._handed_tasks.pop(pipe_key, None)
         self._pipe_poll_failures.pop(pipe_key, None)
         self._last_pipe_summary.pop(pipe_key, None)
+
+    def drop_species_tasks(self, label: str) -> None:
+        """
+        Take the tasks of a species whose jobs are deleted out of every active run, so that no result of them is read.
+        The job array and the state files are left as they are. A run with no task left is forgotten.
+
+        Args:
+            label (str): The species label.
+        """
+        for pipe_key, pipe in list(self.active_pipes.items()):
+            kept = [spec for spec in pipe.tasks if spec.owner_key != label]
+            if len(kept) == len(pipe.tasks):
+                continue
+            logger.warning(f'Pipe run {pipe.run_id} (job {pipe.scheduler_job_id}): not taking the results of '
+                           f'{len(pipe.tasks) - len(kept)} task(s) of {label}, whose jobs were deleted.')
+            pipe.tasks = kept
+            if not kept:
+                self._forget_pipe(pipe_key)
+
+    def _clear_conformer_entry(self, pipe: PipeRun, spec: TaskSpec, no_answer: bool = False) -> None:
+        """
+        Clear the energy of the conformer of a conf_opt or conf_sp task that ended with no value, as a failed single
+        job does. The expected energy of a conf_sp is not the failed task's, and it is kept.
+
+        Args:
+            pipe (PipeRun): The owning pipe run.
+            spec (TaskSpec): The task's specification.
+            no_answer (bool, optional): ``True``, which blocks the selection, if the task was given up and not handed over,
+                its state or its run could not be read, or it did not end. ``False`` if it failed for good, gave no output
+                or did not converge, its hand-over from FAILED_ESS was refused, or it is not owed: these have an answer.
+        """
+        species, i = self.sched.species_dict.get(spec.owner_key), (spec.ingestion_metadata or {}).get('conformer_index')
+        if spec.task_family not in CONFORMER_FAMILIES or species is None or i is None or spec.task_family == 'conf_sp' \
+                and species.conformer_records[i:i + 1] == [self.sched.expected_energy(spec.owner_key)]:
+            return
+        species.set_conformer_energy(i, None)
+        if no_answer:
+            self.sched._conformers_without_answer.setdefault(spec.owner_key, set()).add(i)
+        logger.warning(f'Pipe run {pipe.run_id}, task {spec.task_id}: {spec.owner_key} conformer {i} is not part of '
+                       f'the selection because its {spec.task_family} task gave no {"answer" if no_answer else "result"}.')
 
     def ingest_pipe_results(self, pipe: PipeRun) -> None:
         """
@@ -442,16 +500,21 @@ class PipeCoordinator:
         Ejected tasks will complete through the Scheduler's normal
         pipeline, and the Scheduler's main loop will trigger the
         next workflow steps when all conformer jobs are done.
+        A task is skipped if an earlier task of the run led to the deletion of the jobs of its species. The conformer
+        of a CANCELLED task is not cleared: ``_hand_to_scheduler()`` cancelled the task, so a single job owns it.
         """
         # Write a task summary mapping tasks to workers and outcomes.
         self._write_task_summary(pipe)
         ejected_count = 0
         for spec in pipe.tasks:
+            if spec not in pipe.tasks:
+                continue
             try:
                 state = read_task_state(pipe.pipe_root, spec.task_id)
             except (FileNotFoundError, ValueError, KeyError):
                 logger.error(f'Pipe run {pipe.run_id}, task {spec.task_id}: '
                              f'could not read state, skipping.')
+                self._clear_conformer_entry(pipe, spec, no_answer=True)
                 continue
             if state.status == TaskState.COMPLETED.value:
                 ingest_completed_task(pipe.run_id, pipe.pipe_root, spec, state,
@@ -459,15 +522,21 @@ class PipeCoordinator:
                 if spec.task_family in SPECIES_LEAF_FAMILIES:
                     self._finalize_species_leaf_task(pipe, spec, state)
             elif state.status == TaskState.FAILED_ESS.value:
-                self._eject_to_scheduler(pipe, spec, state)
-                ejected_count += 1
+                if self._eject_to_scheduler(pipe, spec, state):
+                    ejected_count += 1
+                else:
+                    self._clear_conformer_entry(pipe, spec)
             elif state.status == TaskState.FAILED_TERMINAL.value:
                 logger.error(f'Pipe run {pipe.run_id}, task {spec.task_id}: '
                              f'failed terminally (failure_class={state.failure_class}). '
                              f'Manual troubleshooting required.')
+                self._clear_conformer_entry(pipe, spec)
             elif state.status == TaskState.CANCELLED.value:
                 logger.warning(f'Pipe run {pipe.run_id}, task {spec.task_id}: '
                                f'was cancelled.')
+            else:
+                logger.error(f'Pipe run {pipe.run_id}, task {spec.task_id}: did not end (status={state.status}).')
+                self._clear_conformer_entry(pipe, spec, no_answer=True)
         if ejected_count > 0:
             logger.info(f'Pipe run {pipe.run_id}: {ejected_count} task(s) ejected to Scheduler '
                         f'for troubleshooting. Deferring post-ingestion workflow.')
@@ -582,17 +651,24 @@ class PipeCoordinator:
                 self.sched.run_composite_job(label)
 
     def _post_ingest_conf_opt(self, label: str) -> None:
-        """After all conformer opt tasks, pick the best conformer and run opt."""
+        """After all conformer opt tasks, queue the conf_sp jobs, if any, or pick the best conformer and run opt."""
         logger.info(f'\nConformer opt jobs for {label} successfully terminated (pipe mode).\n')
+        species = self.sched.species_dict[label]
+        is_ts = species.is_ts
+        owed_conf_sp = {i for i in range(len(species.conformers)) if self.sched.may_run_conformer_sp(label, i)}
+        if owed_conf_sp:
+            self.sched._pending_pipe_conf_sp.setdefault(label, set()).update(owed_conf_sp)
+            return
         try:
-            if self.sched.species_dict[label].is_ts:
+            if is_ts:
                 self.sched.determine_most_likely_ts_conformer(label)
-            else:
+            elif not self.sched.conformer_is_busy(label):
                 self.sched.determine_most_stable_conformer(label, sp_flag=False)
         except Exception:
             logger.error(f'Failed to determine most stable conformer for {label}.', exc_info=True)
             return
-        if self.sched.species_dict[label].initial_xyz is not None:
+        if self.sched.species_dict[label].initial_xyz is not None \
+                and (is_ts or self.sched.may_select_conformer(label)):
             if not self.sched.composite_method:
                 self.sched.run_opt_job(label, fine=self.sched.fine_only)
             else:
@@ -601,19 +677,21 @@ class PipeCoordinator:
     def _post_ingest_conf_sp(self, label: str) -> None:
         """After all conformer SP tasks, pick the best conformer and run opt."""
         logger.info(f'\nConformer SP jobs for {label} successfully terminated (pipe mode).\n')
+        if self.sched.conformer_is_busy(label):
+            return
         try:
             self.sched.determine_most_stable_conformer(label, sp_flag=True)
         except Exception:
             logger.error(f'Failed to determine most stable conformer for {label}.', exc_info=True)
             return
-        if self.sched.species_dict[label].initial_xyz is not None:
+        if self.sched.species_dict[label].initial_xyz is not None and self.sched.may_select_conformer(label):
             if not self.sched.composite_method:
                 self.sched.run_opt_job(label, fine=self.sched.fine_only)
             else:
                 self.sched.run_composite_job(label)
 
     def _eject_to_scheduler(self, pipe: 'PipeRun', spec: TaskSpec,
-                            state: 'TaskStateRecord') -> bool:
+                            state: 'TaskStateRecord') -> bool | None:
         """
         Eject a failed pipe task to the Scheduler as an individual job.
 
@@ -621,8 +699,8 @@ class PipeCoordinator:
         the Scheduler's existing ``troubleshoot_ess()`` pipeline handles it.
 
         Returns:
-            bool: Whether the Scheduler owns the task, i.e. ``run_job()`` returned or the job
-                  was registered in ``running_jobs`` before it raised.
+            bool | None: Whether the Scheduler owns the task, i.e. ``run_job()`` returned or the job
+                         was registered in ``running_jobs`` before it raised. ``None`` if no job is needed.
         """
         label = spec.owner_key
         if label not in self.sched.species_dict:
@@ -648,6 +726,11 @@ class PipeCoordinator:
             return False
         payload = spec.input_payload or {}
         meta = spec.ingestion_metadata or {}
+        if job_type == 'conf_sp' \
+                and not self.sched.may_run_conformer_sp(label, meta.get('conformer_index'), check_busy=False):
+            logger.warning(f'Pipe run {pipe.run_id}, task {spec.task_id}: not running it as an individual job, '
+                           f'the conformer is not owed a single point.')
+            return None
         kwargs = {
             'job_type': job_type,
             'label': label,

@@ -20,6 +20,9 @@ The ``xyz`` field of an ``ARCSpecies`` can be:
 * a path to a supported ESS input or output file;
 * a path to ARC conformer files generated before or after optimization.
 
+The energies in a conformer file rank the conformers of a species only if ``conf_opt`` is off; otherwise ARC
+optimizes the conformers and ranks them by the computed energies.
+
 Example:
 
 .. code-block:: yaml
@@ -766,6 +769,7 @@ Enable it in ``~/.arc/settings.py`` only after your normal scheduler submission
 works. ARC considers pipe mode for eligible batches once ``min_tasks`` is met.
 Transition-state guess generation is not currently wired through pipe mode, so
 do not rely on pipe mode for TS-guess orchestration.
+1D rotor scans and IRC jobs run as single jobs also in pipe mode.
 
 Troubleshooting Controls
 ------------------------

@@ -733,44 +733,34 @@ def ingest_completed_task(pipe_run_id: str, pipe_root: str, spec: TaskSpec,
 
 
 def _ingest_conf_opt(run_id, pipe_root, spec, state, species_dict, label, conformer_index):
-    """Ingest a completed conf_opt task: update geometry and opt-level energy."""
+    """Ingest a completed conf_opt task: update geometry and opt-level energy, or clear the energy without a result."""
     attempt_dir = get_task_attempt_dir(pipe_root, spec.task_id, state.attempt_index)
-    species = species_dict[label]
+    species, xyz, e_elect = species_dict[label], None, None
     try:
         output_file = find_output_file(attempt_dir, spec.engine, spec.task_id)
-        if output_file is None:
-            return
-        if not check_ess_convergence(run_id, spec, output_file, label):
-            return
-        xyz = parser.parse_geometry(log_file_path=output_file)
-        e_elect = parser.parse_e_elect(log_file_path=output_file)
+        if output_file is not None and check_ess_convergence(run_id, spec, output_file, label):
+            xyz = parser.parse_geometry(log_file_path=output_file)
+            e_elect = parser.parse_e_elect(log_file_path=output_file)
+        species.set_conformer_energy(conformer_index, 'opt', energy=e_elect, level=spec.level, xyz=xyz)
     except Exception as e:
         logger.error(f'Pipe run {run_id}, task {spec.task_id}: '
-                     f'parsing failed for {attempt_dir}: {type(e).__name__}: {e}')
-        return
-    if conformer_index < len(species.conformers) and xyz is not None:
-        species.conformers[conformer_index] = xyz
-    if conformer_index < len(species.conformer_energies) and e_elect is not None:
-        species.conformer_energies[conformer_index] = e_elect
+                     f'ingestion failed for {attempt_dir}: {type(e).__name__}: {e}')
+        species.set_conformer_energy(conformer_index, None)
 
 
 def _ingest_conf_sp(run_id, pipe_root, spec, state, species_dict, label, conformer_index):
-    """Ingest a completed conf_sp task: update energy only."""
+    """Ingest a completed conf_sp task: update energy only, or clear it without a result."""
     attempt_dir = get_task_attempt_dir(pipe_root, spec.task_id, state.attempt_index)
-    species = species_dict[label]
+    species, e_elect = species_dict[label], None
     try:
         output_file = find_output_file(attempt_dir, spec.engine, spec.task_id)
-        if output_file is None:
-            return
-        if not check_ess_convergence(run_id, spec, output_file, label):
-            return
-        e_elect = parser.parse_e_elect(log_file_path=output_file)
+        if output_file is not None and check_ess_convergence(run_id, spec, output_file, label):
+            e_elect = parser.parse_e_elect(log_file_path=output_file)
+        species.set_conformer_energy(conformer_index, 'sp', energy=e_elect, level=spec.level)
     except Exception as e:
         logger.error(f'Pipe run {run_id}, task {spec.task_id}: '
-                     f'parsing failed for {attempt_dir}: {type(e).__name__}: {e}')
-        return
-    if conformer_index < len(species.conformer_energies) and e_elect is not None:
-        species.conformer_energies[conformer_index] = e_elect
+                     f'ingestion failed for {attempt_dir}: {type(e).__name__}: {e}')
+        species.set_conformer_energy(conformer_index, None)
 
 
 def _ingest_ts_guess_batch(run_id, pipe_root, spec, state, species_dict, label):
@@ -875,6 +865,7 @@ def _ingest_species_freq(run_id, pipe_root, spec, state, species_dict, label, ou
 
 
 def _ingest_irc(run_id, pipe_root, spec, state, species_dict, label, output):
+    """Store the path of a completed IRC, and do not check the IRC, see #1211. Not used: ARC 2.0.0 pipes no IRC."""
     if label not in species_dict:
         logger.warning(f'Pipe run {run_id}, task {spec.task_id}: '
                        f'TS species "{label}" not in species_dict, skipping.')
@@ -897,6 +888,7 @@ def _ingest_irc(run_id, pipe_root, spec, state, species_dict, label, output):
 
 
 def _ingest_rotor_scan_1d(run_id, pipe_root, spec, state, species_dict, label):
+    """Store the path of a completed scan, and do not check the scan, see #1211. Not used: ARC 2.0.0 pipes no scan."""
     if label not in species_dict:
         logger.warning(f'Pipe run {run_id}, task {spec.task_id}: '
                        f'species "{label}" not in species_dict, skipping.')

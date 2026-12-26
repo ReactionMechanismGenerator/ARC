@@ -5,6 +5,7 @@
 This module contains unit tests for the pipe-mode methods of the arc.scheduler module
 """
 
+import logging
 import os
 import shutil
 import tempfile
@@ -13,14 +14,17 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from arc.imports import settings
+from arc.job.adapter import JobAdapter
+from arc.job.pipe.pipe_coordinator import PipeCoordinator
 from arc.job.pipe.pipe_state import (
     PipeRunState,
     TaskState,
     TaskSpec,
+    TaskStateRecord,
     get_task_attempt_dir,
     update_task_state,
 )
-from arc.job.pipe.pipe_run import PipeRun
+from arc.job.pipe.pipe_run import PipeRun, ingest_completed_task
 from arc.level import Level
 from arc.scheduler import Scheduler
 from arc.species.species import ARCSpecies
@@ -55,8 +59,8 @@ def _make_scheduler(project_directory):
     # support lives on a separate branch — see pipe_coordinator.py:70-76).
     ess_settings = {'gaussian': ['local'], 'molpro': ['local'], 'qchem': ['local']}
     spc = ARCSpecies(label='H2O', smiles='O')
-    spc.conformers = [None] * 5
-    spc.conformer_energies = [None] * 5
+    for _ in range(5):
+        spc.append_conformer(None)
     return Scheduler(
         project='pipe_test',
         ess_settings=ess_settings,
@@ -75,13 +79,13 @@ def _make_scheduler(project_directory):
     )
 
 
-def _complete_task(pipe_root, task_id):
-    """Drive a task through the full lifecycle to COMPLETED."""
+def _complete_task(pipe_root, task_id, status=TaskState.COMPLETED):
+    """Drive a task through the full lifecycle to COMPLETED, or to another terminal status."""
     now = time.time()
     update_task_state(pipe_root, task_id, new_status=TaskState.CLAIMED,
                       claimed_by='w', claim_token='tok', claimed_at=now, lease_expires_at=now + 300)
     update_task_state(pipe_root, task_id, new_status=TaskState.RUNNING, started_at=now)
-    update_task_state(pipe_root, task_id, new_status=TaskState.COMPLETED, ended_at=now)
+    update_task_state(pipe_root, task_id, new_status=status, ended_at=now)
 
 
 def _patch_successful_submission(test_case):
@@ -507,6 +511,103 @@ class TestIngestPipeResults(unittest.TestCase):
         species = self.sched.species_dict['H2O']
         self.assertEqual(species.conformers[0], mock_xyz)
         self.assertIsNone(species.conformers[3])
+
+
+class TestConformerTaskTerminalStates(unittest.TestCase):
+    """A pipe conformer task that ends with no value clears its entry, whatever its terminal state is."""
+
+    def end_task(self, status=None, family='conf_opt', kind='ff', output='input.log', converged=True,
+                 parsed=OSError('not read'), level=None, run_job=OSError('not submitted'), end=None):
+        """
+        Store an energy of conformer 0, end its pipe task, and have the coordinator handle the run.
+
+        Args:
+            status (TaskState, optional): The terminal status of the task. ``None`` leaves it PENDING.
+            family (str, optional): The task family.
+            kind (str, optional): The kind of the energy that is stored before the task ends.
+            output (str, optional): The path of the output file.
+            converged (bool, optional): Whether the output converged.
+            parsed (Exception | float, optional): What the energy parser raises or returns.
+            level (dict, optional): The level of the task.
+            run_job (Exception | None, optional): What ``Scheduler.run_job()`` raises.
+            end (Callable, optional): Ends the run. The results are ingested without it.
+
+        Returns:
+            tuple: The energy that conformer 0 has at the end, the number of post-ingestion steps, and whether
+                   conformer 0 is marked as one without an answer.
+        """
+        tmpdir = tempfile.mkdtemp(prefix='pipe_terminal_test_')
+        self.addCleanup(shutil.rmtree, tmpdir, ignore_errors=True)
+        sched = _make_scheduler(tmpdir)
+        sched.job_types['conf_sp'], sched.conformer_sp_level = True, Level(repr=default_levels_of_theory['sp'])
+        species, coordinator = sched.species_dict['H2O'], sched.pipe_coordinator
+        if kind != 'ff':
+            species.set_conformer_energy(0, 'opt', energy=-5.0, level=sched.conformer_opt_level, xyz=species.get_xyz())
+        if kind != 'opt':
+            species.set_conformer_energy(0, kind, energy=-5.0, level=sched.conformer_sp_level)
+        pipe = coordinator.submit_pipe_run('run', [_make_task_spec('t_0', task_family=family, level=level)])
+        if status is not None:
+            _complete_task(pipe.pipe_root, 't_0', status)
+        with patch.object(sched, 'run_job', side_effect=[run_job]), \
+                patch.object(coordinator, '_post_ingest_pipe_run') as post_ingest, \
+                patch('arc.job.pipe.pipe_run.find_output_file', return_value=output), \
+                patch('arc.job.pipe.pipe_run.check_ess_convergence', return_value=converged), \
+                patch('arc.job.pipe.pipe_run.parser.parse_geometry', return_value=species.get_xyz()), \
+                patch('arc.job.pipe.pipe_run.parser.parse_e_elect', side_effect=[parsed]):
+            (end or PipeCoordinator.ingest_pipe_results)(coordinator, pipe)
+        marked = getattr(sched, '_conformers_without_answer', dict()) == {'H2O': {0}}
+        return species.conformer_energies[0], post_ingest.call_count, marked
+
+    def test_every_terminal_state(self):
+        """Each terminal state clears the entry, unless a single job owns the conformer or its value is the expected one."""
+        def lose_state(coordinator, pipe):
+            os.remove(os.path.join(pipe.pipe_root, 'tasks', 't_0', 'state.json'))
+            coordinator.ingest_pipe_results(pipe)
+
+        def give_up_submission(coordinator, pipe):
+            coordinator._submit_failures[pipe.pipe_root] = (9, 0.0)
+            coordinator._post_ingest_pipe_run.side_effect = \
+                lambda run: self.assertFalse(coordinator.sched.conformer_is_busy('H2O'))
+            coordinator.poll_pipes()
+
+        def lose_run(coordinator, pipe):
+            with patch.object(pipe, 'reconcile', side_effect=OSError('not read')), \
+                    self.assertLogs('arc', level=logging.ERROR) as logged:
+                for _ in range(3):
+                    coordinator.poll_pipes()
+            self.assertEqual(len([record for record in logged.records if record.levelno == logging.ERROR and
+                                  'H2O: its conformer run was lost; no conformer is selected' in record.getMessage()]), 1)
+
+        def restore_failed_run(coordinator, pipe):
+            pipe.status = PipeRunState.FAILED
+            coordinator.poll_pipes()
+
+        _patch_successful_submission(self)
+        sp_after_opt, known_sp = dict(family='conf_sp', kind='opt'), dict(family='conf_sp', kind='sp')
+        cases = {'2 no output, conf_opt': (dict(status=TaskState.COMPLETED, output=None), (None, 1)),
+                 '2 no output, conf_sp': (dict(status=TaskState.COMPLETED, output=None, **sp_after_opt), (None, 1)),
+                 '3 not converged, conf_opt': (dict(status=TaskState.COMPLETED, converged=False), (None, 1)),
+                 '3 not converged, conf_sp': (dict(status=TaskState.COMPLETED, converged=False, **sp_after_opt), (None, 1)),
+                 '4 not parsed, conf_opt': (dict(status=TaskState.COMPLETED), (None, 1)),
+                 '4 not parsed, conf_sp': (dict(status=TaskState.COMPLETED, **sp_after_opt), (None, 1)),
+                 '4 the writer raises': (dict(status=TaskState.COMPLETED, parsed=-7.0, level={'basis': 'mock'}), (None, 1)),
+                 '6 taken by the Scheduler': (dict(status=TaskState.FAILED_ESS, run_job=None), (-5.0, 0)),
+                 '7 not owed': (dict(status=TaskState.FAILED_ESS, family='conf_sp'), (None, 1)),
+                 '7 not owed, known': (dict(status=TaskState.FAILED_ESS, **known_sp), (-5.0, 1)),
+                 '8 not taken': (dict(status=TaskState.FAILED_ESS), (None, 1)),
+                 '9 failed for good': (dict(status=TaskState.FAILED_TERMINAL), (None, 1)),
+                 '10 cancelled': (dict(status=TaskState.CANCELLED), (-5.0, 1)),
+                 '11 state not read': (dict(end=lose_state), (None, 1)),
+                 '12 never submitted': (dict(end=give_up_submission), (None, 1)),
+                 '12 never submitted, handed': (dict(end=give_up_submission, run_job=None), (-5.0, 0)),
+                 '12 never submitted, known': (dict(end=give_up_submission, **known_sp), (-5.0, 1)),
+                 '12 never submitted, not owed': (dict(end=give_up_submission, family='conf_sp'), (None, 1)),
+                 '13 run not read': (dict(end=lose_run), (None, 0)),
+                 '14 not terminal': (dict(end=restore_failed_run), (None, 1))}
+        without_answer = ('11 state not read', '12 never submitted', '13 run not read', '14 not terminal')
+        for row, (kwargs, expected) in cases.items():
+            with self.subTest(row=row):
+                self.assertEqual(self.end_task(**kwargs), (*expected, row in without_answer))
 
 
 class TestConfSpIngestion(unittest.TestCase):
@@ -1394,13 +1495,13 @@ class TestFlushPendingPipeIrc(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
-    def test_flush_falls_back_for_unhandled(self):
-        """Unhandled (label, direction) pairs fall back to run_irc_job."""
+    def test_flush_starts_a_single_job_for_each_direction(self):
+        """Both directions start a single job, whatever the planner would take."""
         self.sched._pending_pipe_irc = {('ts_A', 'forward'), ('ts_A', 'reverse')}
         with patch.object(self.sched.pipe_planner, 'try_pipe_irc', return_value={('ts_A', 'forward')}):
             with patch.object(self.sched, 'run_irc_job') as mock_irc:
                 self.sched._flush_pending_pipe_irc()
-        mock_irc.assert_called_once_with(label='ts_A', irc_direction='reverse')
+        self.assertEqual([c.kwargs['irc_direction'] for c in mock_irc.call_args_list], ['forward', 'reverse'])
 
     def test_flush_clears_pending(self):
         """Pending set is cleared after flush."""
@@ -1417,6 +1518,14 @@ class TestFlushPendingPipeConfSp(unittest.TestCase):
     def setUp(self):
         self.tmpdir = tempfile.mkdtemp(prefix='pipe_flush_csp_')
         self.sched = _make_scheduler(self.tmpdir)
+        self.sched.job_types['conf_sp'] = True
+        self.sched.conformer_sp_level = Level(repr=default_levels_of_theory['sp'])
+        spc = self.sched.species_dict['H2O']
+        while len(spc.conformers) < 8:
+            spc.append_conformer(None)
+        for i in range(8):
+            spc.set_conformer_energy(i, 'opt', energy=float(i), level=self.sched.conformer_opt_level,
+                                     xyz=spc.get_xyz())
 
     def tearDown(self):
         shutil.rmtree(self.tmpdir, ignore_errors=True)
@@ -1460,6 +1569,243 @@ class TestFlushPendingPipeConfSp(unittest.TestCase):
             with patch.object(self.sched, 'run_sp_job') as mock_sp:
                 self.sched._flush_pending_pipe_conf_sp()
         mock_sp.assert_not_called()  # {3,4} - {3,4,99} = empty
+
+
+class TestConformerJobLevel(unittest.TestCase):
+    """A conformer job runs at the same level whether it is a pipe task or a job of its own."""
+
+    LABEL, N_CONFORMERS = 'H2O', 10
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix='pipe_conf_level_')
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        _patch_successful_submission(self)
+        for target, name in ((JobAdapter, 'execute'), (Scheduler, 'check_max_simultaneous_jobs_limit')):
+            patcher = patch.object(target, name)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.adaptive = {'conf_opt': Level(method='b3lyp', basis='def2svp', software='gaussian'),
+                         'conf_sp': Level(method='b3lyp', basis='def2tzvp', software='gaussian')}
+
+    def make_scheduler(self, name):
+        """
+        A Scheduler of one species with user geometries, whose adaptive levels name both conformer job types.
+
+        Args:
+            name (str): The project folder name.
+
+        Returns:
+            Scheduler: The scheduler, before any job. It ran no main loop, and submits jobs as in a real run.
+        """
+        xyzs = [{'symbols': ('O', 'H', 'H'), 'isotopes': (16, 1, 1),
+                 'coords': ((0.0, 0.0, 0.0), (0.76 + 0.001 * i, 0.59, 0.0), (-0.76 - 0.001 * i, 0.59, 0.0))}
+                for i in range(self.N_CONFORMERS)]
+        level = Level(method='wb97xd', basis='def2svp', software='gaussian')
+        sched = Scheduler(project='pipe_test', ess_settings={'gaussian': ['local']},
+                          species_list=[ARCSpecies(label=self.LABEL, smiles='O', xyz=xyzs)],
+                          project_directory=os.path.join(self.tmpdir, name),
+                          conformer_opt_level=level,
+                          conformer_sp_level=Level(method='wb97xd', basis='def2tzvp', software='gaussian'),
+                          opt_level=level, freq_level=level, sp_level=level, scan_level=level, ts_guess_level=level,
+                          orbitals_level=level, testing=True,
+                          job_types={job_type: job_type in ('conf_opt', 'conf_sp', 'opt') for job_type in
+                                     ('conf_opt', 'conf_sp', 'opt', 'fine', 'freq', 'sp', 'rotors', 'orbitals',
+                                      'onedmin', 'irc', 'bde')},
+                          adaptive_levels={(1, 'inf'): {(job_type,): adaptive_level
+                                                        for job_type, adaptive_level in self.adaptive.items()}})
+        sched.testing = False
+        return sched
+
+    def levels_that_run(self, pipe):
+        """
+        Submit the conf_opt jobs, store their results, and submit the conf_sp jobs, all through the product code.
+
+        Args:
+            pipe (bool): Whether pipe mode is enabled.
+
+        Returns:
+            dict: Keys are job types, values are the sets of levels the jobs run at.
+        """
+        sched = self.make_scheduler('pipe' if pipe else 'single')
+        xyz, levels = sched.species_dict[self.LABEL].conformers[0], dict()
+        with patch.dict('arc.job.pipe.pipe_coordinator.pipe_settings', {'enabled': pipe}), \
+                patch('arc.parser.parser.parse_geometry', return_value=xyz), \
+                patch('arc.parser.parser.parse_e_elect', return_value=-200000.0), \
+                patch('arc.job.pipe.pipe_run.find_output_file', return_value='input.log'), \
+                patch('arc.job.pipe.pipe_run.check_ess_convergence', return_value=True):
+            sched.process_conformers(self.LABEL)
+            for job_type in ('conf_opt', 'conf_sp'):
+                if job_type == 'conf_sp':
+                    sched._pending_pipe_conf_sp[self.LABEL] = set(range(self.N_CONFORMERS))
+                    sched._flush_pending_pipe_conf_sp()
+                runs = list(sched.active_pipes.items())
+                self.assertEqual(len(runs), 1 if pipe else 0)
+                if pipe:
+                    run_key, run = runs[0]
+                    self.assertEqual(len(run.tasks), self.N_CONFORMERS)
+                    levels[job_type] = {Level(repr=spec.level).simple() for spec in run.tasks}
+                    for spec in run.tasks:
+                        ingest_completed_task(run.run_id, run.pipe_root, spec,
+                                              TaskStateRecord(status=TaskState.COMPLETED.value, attempt_index=0),
+                                              sched.species_dict, sched.output)
+                    sched.pipe_coordinator._forget_pipe(run_key)
+                else:
+                    jobs = sched.job_dict[self.LABEL][job_type]
+                    self.assertEqual(len(jobs), self.N_CONFORMERS)
+                    levels[job_type] = {job.level.simple() for job in jobs.values()}
+                    sched.running_jobs[self.LABEL].clear()
+                    for i, job in jobs.items():
+                        job.job_status = ['done', {'status': 'done', 'keywords': list(), 'error': '', 'line': ''}]
+                        sched.parse_conformer(job=job, label=self.LABEL, i=i)
+        return levels
+
+    def test_piped_and_single_conformer_jobs_get_one_level(self):
+        """With adaptive levels for both conformer job types, piped and single jobs run at the adaptive level."""
+        single, piped = self.levels_that_run(pipe=False), self.levels_that_run(pipe=True)
+        for job_type, level in self.adaptive.items():
+            with self.subTest(job_type=job_type):
+                self.assertEqual(single[job_type], {level.simple()})
+                self.assertEqual(piped[job_type], single[job_type])
+
+
+class TestJobsNotPiped(unittest.TestCase):
+    """A job whose result the pipe does not check runs as a single job, which the main loop checks."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix='pipe_not_piped_')
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        _patch_successful_submission(self)
+        for patcher in (patch.object(JobAdapter, 'execute', JobAdapter.write_initiated_job_to_csv_file),
+                        patch.object(Scheduler, 'check_max_simultaneous_jobs_limit'),
+                        patch.object(Scheduler, 'run_conformer_jobs'), patch.object(Scheduler, 'get_server_job_ids')):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.sched = _make_scheduler(self.tmpdir)
+
+    def end_job(self, job, label, job_name):
+        """Take a job off the running jobs, as Scheduler.end_job() does for a job that ended well."""
+        self.sched.running_jobs[label].remove(job_name)
+        return True
+
+    def check_scans(self, n_carbons, n_rotors, is_ts):
+        """Run the 1D scans of an alkane through run_scan_jobs() and the main loop."""
+        species = ARCSpecies(label='H2O', smiles='C' * n_carbons)
+        species.determine_rotors()
+        species.final_xyz, species.is_ts = species.get_xyz(), is_ts
+        for rotor in species.rotors_dict.values():
+            rotor['directed_scan_type'] = 'ess'
+        self.sched.species_dict['H2O'], self.sched.job_types['rotors'] = species, True
+        self.sched.run_scan_jobs('H2O')
+        jobs = self.sched.job_dict['H2O'].get('scan', dict())
+        n_piped = sum(len(pipe.tasks) for pipe in self.sched.active_pipes.values())
+        self.assertEqual({'single': len(jobs), 'piped': n_piped}, {'single': n_rotors, 'piped': 0})
+        self.assertEqual(sorted(job.rotor_index for job in jobs.values()), list(range(n_rotors)))
+        with patch.object(self.sched, 'end_job', side_effect=self.end_job), \
+                patch.object(self.sched, 'check_scan_job') as check_scan_job:
+            self.sched.schedule_jobs()
+        self.assertEqual(sorted(call.kwargs['job'].job_name for call in check_scan_job.call_args_list), sorted(jobs))
+
+    def test_twelve_scans_of_a_well_are_single_jobs(self):
+        """The 12 scans of a well are above the pipe threshold, and each is a single job that is checked once."""
+        self.check_scans(n_carbons=13, n_rotors=12, is_ts=False)
+
+    def test_twelve_scans_of_a_ts_are_single_jobs(self):
+        """The 12 scans of a TS are above the pipe threshold, and each is a single job that is checked once."""
+        self.check_scans(n_carbons=13, n_rotors=12, is_ts=True)
+
+    def test_five_scans_are_single_jobs(self):
+        """Scans below the pipe threshold are single jobs."""
+        self.check_scans(n_carbons=6, n_rotors=5, is_ts=False)
+
+    def add_species(self, label, **kwargs):
+        """Add a species, with a geometry and an output entry, to the scheduler."""
+        species = ARCSpecies(label=label, smiles='O', **kwargs)
+        species.final_xyz = species.get_xyz()
+        self.sched.species_dict[label] = species
+        self.sched.species_list.append(species)
+        self.sched.unique_species_labels.append(label)
+        self.sched.initialize_output_dict(label=label)
+        self.sched.job_dict[label] = dict()
+        return species
+
+    def verdict_warnings(self):
+        """Run the main loop to its end, and get the warnings it logs on a TS with no IRC verdict."""
+        with self.assertLogs('arc', level='INFO') as logs, \
+                patch.object(self.sched, 'end_job', side_effect=self.end_job):
+            logging.getLogger('arc').info('The run starts.')
+            self.sched.schedule_jobs()
+        return [record.getMessage() for record in logs.records
+                if record.levelno == logging.WARNING and 'no IRC verdict' in record.getMessage()]
+
+    def test_ten_irc_tasks_are_single_jobs(self):
+        """Ten IRC tasks pending in one pass are above the pipe threshold, and each is a single job."""
+        self.sched.irc_level = Level(method='wb97xd', basis='def2-tzvp')
+        pending = [(f'TS{i}', direction) for i in range(5) for direction in ('forward', 'reverse')]
+        for i in range(5):
+            self.add_species(f'TS{i}', is_ts=True)
+        self.sched._pending_pipe_irc = set(pending)
+        self.sched.flush_pending_pipe_batches()
+        singles = [(label, job.irc_direction) for label, jobs in self.sched.job_dict.items()
+                   for job in jobs.get('irc', dict()).values()]
+        n_piped = sum(len(pipe.tasks) for pipe in self.sched.active_pipes.values())
+        self.assertEqual({'single': sorted(singles), 'piped': n_piped}, {'single': pending, 'piped': 0})
+
+    def test_a_converged_ts_with_no_irc_verdict_is_named(self):
+        """Each run warns once, the output holds the text once, and a verdict that comes later removes it."""
+        ts, self.sched.job_types['irc'] = self.add_species('TS0', is_ts=True), True
+        output = self.sched.output['TS0']
+        output['convergence'], output['warnings'] = True, 'Another warning; '
+        for _ in range(2):
+            warnings = self.verdict_warnings()
+            self.assertEqual(len(warnings), 1)
+            self.assertIn('TS0', warnings[0])
+            self.assertEqual(output['warnings'], f'Another warning; {warnings[0]}; ')
+        ts.ts_checks['IRC'] = True
+        self.assertEqual(self.verdict_warnings(), list())
+        self.assertEqual(output['warnings'], 'Another warning; ')
+
+    def test_a_restored_ts_entry_with_no_warnings_key_is_named(self):
+        """The output entry of a TS from a restart file can lack the 'warnings' key. The TS is named as any other."""
+        self.add_species('TS0', is_ts=True)
+        output, self.sched.job_types['irc'] = self.sched.output['TS0'], True
+        output['convergence'] = True
+        del output['warnings']
+        warnings = self.verdict_warnings()
+        self.assertEqual(len(warnings), 1)
+        self.assertEqual(output['warnings'], f'{warnings[0]}; ')
+
+    def test_no_warning_on_a_ts_that_misses_no_irc_verdict(self):
+        """A TS with a verdict, with no IRC asked, from an Arkane YAML file, or not converged is not named."""
+        ts = self.add_species('TS0', is_ts=True)
+        for verdict, irc, yml_path, convergence in ((True, True, None, True), (None, False, None, True),
+                                                    (None, True, 'TS0.yml', True), (None, True, None, False)):
+            with self.subTest(verdict=verdict, irc=irc, yml_path=yml_path, convergence=convergence):
+                ts.ts_checks['IRC'], self.sched.job_types['irc'], ts.yml_path = verdict, irc, yml_path
+                self.sched.output['TS0']['convergence'] = convergence
+                self.assertEqual(self.verdict_warnings(), list())
+                self.assertEqual(self.sched.output['TS0']['warnings'], '')
+
+    def test_no_warning_if_the_irc_verdict_comes_after_the_ts_converged(self):
+        """A TS that converges while its IRC species are being optimized is not named, since its verdict comes."""
+        self.sched.job_types['irc'] = True
+        ts = self.add_species('TS0', is_ts=True)
+        output, convergence = self.sched.output['TS0'], list()
+        output['job_types'] = {job_type: True for job_type in output['job_types']}
+        output['paths']['irc'], ts.irc_label = ['irc_f.out', 'irc_r.out'], 'IRC_TS0_1 IRC_TS0_2'
+        self.sched.running_jobs['TS0'] = list()
+        for label in ts.irc_label.split():
+            self.add_species(label, irc_label='TS0')
+            self.sched.run_opt_job(label, fine=False)
+
+        def parse_opt_geo(label, job):
+            convergence.append(output['convergence'])
+            self.sched.output[label]['paths']['geo'] = 'geo.out'
+            self.sched.check_irc_species(label=label)
+
+        with patch.object(self.sched, 'parse_opt_geo', side_effect=parse_opt_geo), \
+                patch('arc.scheduler.check_irc_species_and_rxn', side_effect=lambda **_: ts.ts_checks.update(IRC=True)):
+            self.assertEqual(self.verdict_warnings(), list())
+        self.assertEqual((convergence, ts.ts_checks['IRC'], output['warnings']), ([True, True], True, ''))
 
 
 class TestDeterministicEssError(unittest.TestCase):

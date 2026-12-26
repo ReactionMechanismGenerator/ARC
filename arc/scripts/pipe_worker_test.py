@@ -11,6 +11,7 @@ import shutil
 import tempfile
 import time
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from arc.job.pipe.pipe_state import (
@@ -321,6 +322,123 @@ class TestRunTask(unittest.TestCase):
             run_task(self.tmpdir, 'io_fail', state, 'test-worker', token)
         final = read_task_state(self.tmpdir, 'io_fail')
         self.assertIn(final.status, ('FAILED_RETRYABLE', 'FAILED_TERMINAL'))
+
+
+class TestIncoreJobStatus(unittest.TestCase):
+    """The status that the adapter gave its incore job decides, beside the output file, how the task ends."""
+
+    ERROR = 'Missing or non-finite energy'
+    ERRORED = {'status': 'errored', 'keywords': ['Incore'], 'error': ERROR, 'line': ERROR}
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix='pipe_incore_status_test_')
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        patcher = patch('arc.job.adapter.local_arc_path', self.tmpdir)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def run_worker(self, task_id, engine='openbabel'):
+        """
+        Claim and run one single-point task.
+
+        Args:
+            task_id (str): The task ID.
+            engine (str, optional): The job adapter.
+
+        Returns: tuple[TaskStateRecord, dict, str]
+            The final state record, the content of result.json, and the content of worker.log.
+        """
+        spec = _make_h2o_spec(task_id, task_family='species_sp')
+        spec.engine, spec.level = engine, {'method': 'mmff94s', 'software': engine}
+        initialize_task(self.tmpdir, spec)
+        claimed_id, state, token = claim_task(self.tmpdir, 'test-worker')
+        self.assertEqual(claimed_id, task_id)
+        run_task(self.tmpdir, task_id, state, 'test-worker', token)
+        attempt_dir = get_task_attempt_dir(self.tmpdir, task_id, 0)
+        with open(os.path.join(attempt_dir, 'result.json')) as f:
+            result = json.load(f)
+        with open(os.path.join(attempt_dir, 'worker.log')) as f:
+            log = f.read()
+        return read_task_state(self.tmpdir, task_id), result, log
+
+    def run_stand_in(self, task_id, ess_status, output, engine='openbabel', file_name='output.yml'):
+        """
+        Run a task whose adapter is a stand-in that writes an output and leaves a job status.
+
+        Args:
+            task_id (str): The task ID.
+            ess_status (dict): What the adapter leaves in ``job_status[1]``.
+            output (str): The content of the output file, ``None`` for no file.
+            engine (str, optional): The job adapter to stand in for.
+            file_name (str, optional): The name of the output file.
+
+        Returns: tuple[TaskStateRecord, dict, str]
+            The final state record, the content of result.json, and the content of worker.log.
+        """
+        def factory(project_directory, **kwargs):
+            local_path = os.path.join(project_directory, 'calcs', 'Species', 'H2O', 'sp_a1')
+            os.makedirs(local_path)
+            job = SimpleNamespace(local_path=local_path,
+                                  local_path_to_output_file=os.path.join(local_path, file_name),
+                                  job_status=['initializing', {}])
+
+            def execute():
+                if output is not None:
+                    with open(job.local_path_to_output_file, 'w') as f:
+                        f.write(output)
+                job.job_status = ['done', dict(ess_status)]
+
+            job.execute = execute
+            return job
+
+        with patch('arc.scripts.pipe_worker.job_factory', new=factory):
+            return self.run_worker(task_id, engine=engine)
+
+    def test_errored_job_is_not_completed(self):
+        """An output file that exists does not hide that the adapter marked the job errored."""
+        state, result, log = self.run_stand_in('errored', self.ERRORED, 'sp: .nan\n')
+        self.assertNotEqual(state.status, 'COMPLETED')
+        self.assertEqual(state.status, 'FAILED_ESS')
+        self.assertEqual(result['status'], 'FAILED')
+        self.assertEqual(result['failure_class'], 'ess_error')
+        self.assertEqual(result['parser_summary'], self.ERRORED)
+        self.assertIn(self.ERROR, log)
+
+    def test_errored_job_without_a_result_is_retried(self):
+        """An empty or a missing output can be a fault of the node, so another attempt follows."""
+        for task_id, output in (('empty', ''), ('missing', None)):
+            with self.subTest(output=output):
+                state, result, log = self.run_stand_in(task_id, self.ERRORED, output, engine='xtb',
+                                                       file_name='output.out')
+                self.assertEqual(state.status, 'FAILED_RETRYABLE')
+                self.assertEqual(result['status'], 'FAILED')
+                self.assertIn(self.ERROR if output is not None else 'produced no output file', log)
+
+    def test_job_that_is_not_errored_is_completed(self):
+        """A job that is done, and one whose adapter never states how it ended, are not refused."""
+        for task_id, ess_status in (('done', {'status': 'done', 'keywords': [], 'error': '', 'line': ''}),
+                                    ('initial', {'status': 'initializing', 'keywords': [], 'error': '', 'line': ''}),
+                                    ('silent', {})):
+            with self.subTest(ess_status=ess_status):
+                state, result, _ = self.run_stand_in(task_id, ess_status, 'sp: 1.5\n')
+                self.assertEqual(state.status, 'COMPLETED')
+                self.assertEqual(result['status'], 'COMPLETED')
+
+    def test_open_babel_adapter(self):
+        """The real Open Babel adapter, with only its program replaced: a finite energy passes and a nan does not."""
+        for task_id, output, expected in (('good', 'sp: 1.5\n', 'COMPLETED'), ('nan', 'sp: .nan\n', 'FAILED_ESS')):
+            def program(command, output=output):
+                with open(os.path.join(command[-1], 'output.yml'), 'w') as f:
+                    f.write(output)
+                return SimpleNamespace(returncode=0, stdout='', stderr='')
+
+            with self.subTest(output=output), \
+                    patch('arc.job.adapters.obabel.subprocess', new=SimpleNamespace(run=program)):
+                state, result, log = self.run_worker(task_id)
+                self.assertEqual(state.status, expected)
+                if expected != 'COMPLETED':
+                    self.assertEqual(result['parser_summary']['error'], self.ERROR)
+                    self.assertIn(self.ERROR, log)
 
 
 class TestWorkerLoop(unittest.TestCase):
