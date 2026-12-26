@@ -27,7 +27,7 @@ from arc.checks.ts import check_ts
 from arc.common import (ARC_PATH, ARC_TESTING_PATH, almost_equal_coords_lists, initialize_job_types, read_yaml_file,
                         save_yaml_file)
 from arc.constants import E_h_kJmol
-from arc.exceptions import DependencyError, ReactionError
+from arc.exceptions import DependencyError, InputError, ReactionError
 from arc.job.adapter import JobAdapter
 from arc.job.adapters.common import (adopted_reference_is_unrestricted, default_incore_adapters,
                                       derived_instability_breaks_spin_symmetry, is_restricted,
@@ -8887,6 +8887,110 @@ class TestTsGuessPathProvenance(unittest.TestCase):
             _ts_guess_path_provenance(guess),
             ('gsm', '/run/stringfile.xyz0000'),
         )
+
+
+class TestDirectedScanPairs(unittest.TestCase):
+    """
+    Contains unit tests for the check of directed scan types against the programs that run them.
+    """
+    @classmethod
+    def setUpClass(cls):
+        """A method that is run before all unit tests in this class."""
+        cls.levels = {software: Level(method='wb97xd', basis='def2tzvp', software=software)
+                      for software in ('gaussian', 'orca', 'molpro', 'cfour', 'pyscf', 'qchem', 'terachem')}
+        cls.levels.update({'ase': Level(method='uma'), 'xtb': Level(method='gfn2')})
+
+    def start(self, software, *scan_types, rotors=True, yml_path=None, **kwargs):
+        """
+        Start a testing Scheduler with run_job patched, with one species of ethanol for each directed scan type.
+
+        Args:
+            software (str): The program of the scan level.
+            scan_types (str): The directed scan type of each species, which is also the end of its label.
+            rotors (bool, optional): Whether rotor scans are asked for.
+            yml_path (str, optional): The Arkane YAML file that each species is read from, in place of ethanol.
+
+        Returns:
+            MagicMock: The patched run_job.
+        """
+        project_directory = tempfile.mkdtemp(prefix='arc_test_directed_scan_pairs_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        species = [ARCSpecies(label=f'spc_{scan_type}', smiles=None if yml_path else 'CCO', yml_path=yml_path,
+                              directed_rotors={scan_type: ['all']}) for scan_type in scan_types]
+        with patch.object(Scheduler, 'run_job') as run_job:
+            Scheduler(project='directed_scan_pairs', ess_settings={software: ['server1']}, testing=True,
+                      species_list=[ARCSpecies(label='H', smiles='[H]')] + species,
+                      opt_level=self.levels['gaussian'], freq_level=self.levels['gaussian'],
+                      sp_level=Level(repr='b3lyp/6-311+g(d,p)'), scan_level=self.levels[software],
+                      project_directory=project_directory, job_types={**initialize_job_types(), 'rotors': rotors},
+                      **kwargs)
+        return run_job
+
+    def refuse(self, software, *scan_types, **kwargs):
+        """
+        Start a testing Scheduler that has to refuse a directed scan before it submits any job.
+
+        Args:
+            software (str): The program of the scan level.
+            scan_types (str): The directed scan type of each species.
+
+        Returns:
+            str: The message of the error, which is also logged.
+        """
+        with patch.object(Scheduler, 'run_sp_job') as run_sp_job, self.assertLogs('arc', level='ERROR') as captured, \
+                self.assertRaises(InputError) as context:
+            self.start(software, *scan_types, **kwargs)
+        run_sp_job.assert_not_called()
+        message = str(context.exception)
+        self.assertIn(message, [record.getMessage() for record in captured.records])
+        return message
+
+    def test_a_pair_that_works_starts(self):
+        """A directed scan type starts with each program that runs it, and its diagonal type follows it."""
+        pairs = [(software, 'brute_force_sp') for software in ('gaussian', 'orca', 'molpro', 'cfour', 'pyscf')]
+        pairs += [(software, scan_type) for software in ('gaussian', 'ase')
+                  for scan_type in ('cont_opt', 'brute_force_opt', 'cont_opt_diagonal')]
+        pairs += [('orca', 'brute_force_sp_diagonal'), ('qchem', 'ess'), ('ase', 'ess')]
+        for software, scan_type in pairs:
+            with self.subTest(software=software, directed_scan_type=scan_type):
+                self.assertEqual([call.kwargs['label'] for call in self.start(software, scan_type).call_args_list],
+                                 ['H'])
+
+    def test_a_pair_that_does_not_work_is_refused(self):
+        """A directed scan type is refused with each program that does not run it, xTB included."""
+        pairs = [(software, 'cont_opt') for software in ('orca', 'molpro', 'cfour', 'pyscf', 'qchem', 'xtb')]
+        pairs += [(software, 'brute_force_sp') for software in ('ase', 'qchem', 'terachem', 'xtb')]
+        pairs += [('orca', 'brute_force_opt_diagonal'), ('ase', 'brute_force_sp_diagonal')]
+        for software, scan_type in pairs:
+            with self.subTest(software=software, directed_scan_type=scan_type):
+                message = self.refuse(software, scan_type)
+                self.assertRegex(message, rf'\bspc_{scan_type}\b.*\b{scan_type}\b.*\b{software}\b')
+
+    def test_every_wrong_pair_stands_in_one_message(self):
+        """One message names each species with a wrong pair, and no species with a right one."""
+        message = self.refuse('orca', 'cont_opt', 'brute_force_sp', 'brute_force_opt')
+        self.assertIn('spc_cont_opt', message)
+        self.assertIn('spc_brute_force_opt', message)
+        self.assertNotIn('spc_brute_force_sp', message)
+
+    def test_an_adaptive_level_decides_the_program(self):
+        """The program of a scan point is that of the adaptive level, where one is given for directed scans."""
+        adaptive_levels = {(0, 'inf'): {('directed_scan',): self.levels['orca']}}
+        self.assertRegex(self.refuse('gaussian', 'cont_opt', adaptive_levels=adaptive_levels), r'\borca\b')
+        self.start('ase', 'brute_force_sp', adaptive_levels=adaptive_levels)
+
+    def test_a_species_that_runs_no_directed_scan_is_not_checked(self):
+        """A wrong pair does not stop ARC without rotor scans, nor for a converged or an Arkane YAML species."""
+        self.start('orca', 'cont_opt', rotors=False)
+        self.start('orca', 'cont_opt', yml_path=os.path.join(ARC_TESTING_PATH, 'yml_testing', 'N4H6.yml'))
+        converged = {'paths': {'geo': ''}, 'job_types': {'sp': True, 'composite': False}, 'restart': '',
+                     'errors': '', 'info': '', 'convergence': True}
+        self.start('orca', 'cont_opt', output={'H': copy.deepcopy(converged), 'spc_cont_opt': converged})
+
+    def test_a_species_with_unknown_atoms_has_no_adaptive_level_to_check(self):
+        """ARC starts with adaptive levels and a species whose heavy atoms are not known yet, e.g., a TS."""
+        with patch.object(ARCSpecies, 'number_of_heavy_atoms', None):
+            self.start('orca', 'cont_opt', adaptive_levels={(0, 'inf'): dict()})
 
 
 class TestScanSoftwareStamp(unittest.TestCase):

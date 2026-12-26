@@ -26,7 +26,7 @@ from arc.job.adapters.orca import (MULTIREFERENCE_METHOD_TOKENS,
 from arc.level import Level
 from arc.settings.settings import input_filenames, output_filenames
 from arc.species import ARCSpecies
-from arc.species.converter import str_to_xyz
+from arc.species.converter import modify_coords, str_to_xyz, xyz_to_str
 from arc.species.vectors import calculate_dihedral_angle
 
 
@@ -704,6 +704,18 @@ end
             content = self._input_file(self._torsional_job(job_type=job_type, checkfile=self._checkfile()))
             self.assertNotIn('MORead', content, msg=f'a {job_type} job emitted MORead')
             self.assertNotIn('moinp', content, msg=f'a {job_type} job emitted moinp')
+
+    def test_a_scan_point_without_optimization_is_a_single_point(self):
+        """The input of a scan point holds the geometry of the job, not that of the species, and no optimization."""
+        species = ARCSpecies(label='HOOH', xyz=self.torsional_xyz)
+        xyz = modify_coords(coords=species.get_xyz(), indices=[0, 1, 2, 3], new_value=60.0,
+                            modification_type='groups', mol=species.mol)
+        content = self._input_file(self._job(job_type='directed_scan', species=[species], xyz=xyz,
+                                             directed_scan_type='brute_force_sp', torsions=[[0, 1, 2, 3]],
+                                             dihedrals=[60.0]))
+        self.assertIn(xyz_to_str(xyz), content)
+        self.assertNotIn(xyz_to_str(species.get_xyz()), content)
+        self.assertNotRegex(content, r'(?i)opt|%geom')
 
     def test_a_monatomic_species_reads_no_guess(self):
         """Test that a species of one atom is excluded, as it is in Gaussian"""

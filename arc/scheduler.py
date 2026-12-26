@@ -47,6 +47,8 @@ from arc.job.adapters.common import (adopted_reference_is_unrestricted,
                                       all_families_ts_adapters,
                                       default_incore_adapters,
                                       derived_reference_is_unrestricted,
+                                      DIRECTED_SCAN_KINDS_BY_ESS,
+                                      get_directed_scan_kind,
                                       job_scf_reference_is_restricted,
                                       level_admits_a_broken_symmetry_reference,
                                       REFERENCE_CHANGE_AVAILABLE_KEY,
@@ -754,6 +756,7 @@ class Scheduler(object):
                 rxn.check_done_opt_r_n_p()
             logger.info('\n\n')
 
+        self.check_directed_rotors()
         for species in self.species_list:
             if not isinstance(species, ARCSpecies):
                 raise SpeciesError(f"Each species in 'species_list' must be an ARCSpecies object. "
@@ -886,6 +889,44 @@ class Scheduler(object):
         self.timer = True
         if not self.testing:
             self.schedule_jobs()
+
+    def check_directed_rotors(self) -> None:
+        """
+        Check that the program of each directed rotor scan runs its type (see ``DIRECTED_SCAN_KINDS_BY_ESS``).
+        The ``ess`` type is not checked, nor is a species that runs no scan: one that has converged, or one that is
+        loaded from an Arkane YAML file. A TS whose atoms are not known yet has no adaptive level to check.
+
+        Raises:
+            InputError: If a directed scan type does not work with its program. The message names all such scans.
+        """
+        if not self.job_types['rotors']:
+            return
+        wrong_scans = list()
+        for species in self.species_list:
+            if species.yml_path is not None:
+                continue
+            if self.output[species.label]['convergence']:
+                continue
+            if self.adaptive_levels is not None and species.adaptive_lot_n_heavy is None \
+                    and species.number_of_heavy_atoms is None:
+                continue
+            for scan_type in species.directed_rotors:
+                kind = get_directed_scan_kind(scan_type)
+                if kind == 'ess':
+                    continue
+                level = self.get_job_level(label=species.label, level_of_theory=self.scan_level,
+                                           job_type='directed_scan')
+                software = self.deduce_job_adapter(level=Level(repr=level), job_type='directed_scan')
+                if kind not in DIRECTED_SCAN_KINDS_BY_ESS.get(software, tuple()):
+                    wrong_scans.append(f'{species.label}: {scan_type} with {software}')
+        if wrong_scans:
+            works = '\n'.join(f'{ess}: {", ".join(kinds)}' for ess, kinds in DIRECTED_SCAN_KINDS_BY_ESS.items())
+            message = '\n'.join(['ARC does not run these directed rotor scans, since the program does not support '
+                                 'the scan type:', *wrong_scans,
+                                 'The supported scan types by program (sp: brute_force_sp; opt: brute_force_opt and '
+                                 'cont_opt; each also with _diagonal):', works])
+            logger.error(message)
+            raise InputError(message)
 
     def rotor_scans_pending_on_restart(self, species: ARCSpecies, include_failed: bool = True) -> bool:
         """

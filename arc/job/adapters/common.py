@@ -120,6 +120,13 @@ adapters_that_do_not_require_a_level_arg = ['xtb', 'torchani', 'ase']
 default_incore_adapters = ['autotst', 'gcn', 'goflow', 'heuristics', 'kinbot', 'linear', 'openbabel',
                            'psi4', 'rits', 'torchani', 'xtb', 'xtb_gsm']
 
+DIRECTED_SCAN_KINDS_BY_ESS = {'gaussian': ('sp', 'opt'),
+                              'orca': ('sp',),
+                              'molpro': ('sp',),
+                              'cfour': ('sp',),
+                              'pyscf': ('sp',),
+                              'ase': ('opt',)}
+
 
 def _initialize_adapter(obj: JobAdapter,
                         is_ts: bool,
