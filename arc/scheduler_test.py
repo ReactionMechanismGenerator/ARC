@@ -36,7 +36,7 @@ from arc.checks.common import (IRC_CAUSE_COMPARISON_INCONCLUSIVE, IRC_CAUSE_ENDP
 from arc.checks.nmd_test import make_c2h5cl_rxn
 from arc.checks.ts import check_ts
 from arc.common import (ARC_PATH, ARC_TESTING_PATH, almost_equal_coords_lists, initialize_job_types, read_yaml_file,
-                        save_yaml_file)
+                        save_yaml_file, signed_angular_diff)
 from arc.constants import E_h_kJmol
 from arc.exceptions import (DependencyError, InputError, JobError, QueueQueryError, ReactionError, ServerError,
                             SettingsError)
@@ -13154,6 +13154,196 @@ class TestSaveBeforeSubmit(_FakeClusterTestCase):
                 self.assertEqual(list(restarted.job_dict[self.SCANNED]['scan']), [name for name, _ in jobs])
                 self.assertEqual(submitted_scans(), jobs)
                 self.assertEqual(len(self.cluster.submitted), 2)
+
+
+class TestGeometryDuringABruteForceScan(_FakeClusterTestCase):
+    """
+    The geometry of a species stays the same while its rotors are scanned by brute force, also over a restart.
+
+    The species has two torsions, which stand at the angles ``START``.
+    """
+
+    SCANNED = 'nC3H7'
+    START = [155.0, 35.0]
+    JOB_TYPES = dict(_FakeClusterTestCase.JOB_TYPES, opt=False, freq=False, sp=False, rotors=True)
+    new_cluster = TestLostSubmissionInTheMainLoop.new_cluster
+
+    def species(self, scan_type='brute_force_sp', pivots='all', conformers=1):
+        """
+        Make the species, with its start geometry in ``initial_xyz``.
+
+        Args:
+            scan_type (str, optional): The type of the directed scans.
+            pivots (str | list, optional): The rotors to scan: ``'all'`` one by one, or ``['all']`` together.
+            conformers (int, optional): The number of conformers. The first one of two has another geometry.
+
+        Returns:
+            ARCSpecies: The species.
+        """
+        xyz = parser.parse_geometry(os.path.join(ARC_TESTING_PATH, 'opt', 'nC3H7.out'))
+        species = ARCSpecies(label=self.SCANNED, smiles='[CH2]CC', xyz=xyz, directed_rotors={scan_type: [pivots]})
+        species.determine_rotors()
+        self.torsions = [torsion for rotor in species.rotors_dict.values() for torsion in rotor['torsion']]
+        species.initial_xyz = xyz
+        for torsion, angle in zip(self.torsions, self.START, strict=True):
+            species.set_dihedral(scan=torsion, index=0, deg_abs=angle, count=False, xyz=species.initial_xyz,
+                                 chk_rotor_list=False)
+        self.assertEqual(self.angles(species.initial_xyz), self.START)
+        species.conformers = [xyz, species.initial_xyz][2 - conformers:]
+        species.conformer_energies = [None] * conformers
+        return species
+
+    def angles(self, xyz):
+        """The angles of the two torsions in a geometry."""
+        return [round(calculate_dihedral_angle(coords=xyz, torsion=torsion), 2) for torsion in self.torsions]
+
+    @staticmethod
+    def points(dihedrals):
+        """The scan points, each a list of angles, in one notation."""
+        return [tuple(round(angle % 360, 1) for angle in point) for point in dihedrals]
+
+    def count_submissions(self):
+        """The number of scan points that the queue accepted."""
+        return sum(folder.startswith('directed_scan') for folder, _ in self.cluster.submitted)
+
+    def kill(self, species, kill_at):
+        """
+        Start ARC, and kill it when the queue accepts a point of the first scan.
+
+        Args:
+            species (ARCSpecies): The species to scan.
+            kill_at (int): The number of the point, from 1.
+
+        Returns:
+            dict: The restart file, as it was saved before the submission of this point.
+        """
+        self.new_cluster()
+        submit = self.cluster.submit
+
+        def killed_submit(*args, **kwargs):
+            answer = submit(*args, **kwargs)
+            if self.count_submissions() == kill_at:
+                raise _KilledDuringSubmission
+            return answer
+
+        with patch.object(self.cluster, 'submit', side_effect=killed_submit), \
+                self.assertRaises(_KilledDuringSubmission):
+            self.scheduler(extra_species=[species])
+        return read_yaml_file(os.path.join(self.project_directory, 'restart.yml'))
+
+    def restart(self, saved):
+        """
+        Restart ARC, which submits the other points.
+
+        Args:
+            saved (dict): The restart file.
+
+        Returns:
+            tuple[ARCSpecies, list[JobAdapter]]: The species, and the jobs of all points of both sessions.
+        """
+        species, = [ARCSpecies(species_dict=spc) for spc in saved['species'] if spc['label'] == self.SCANNED]
+        restarted = self.scheduler(restart_dict=saved, extra_species=[species])
+        restarted.submit_unsubmitted_jobs()
+        jobs = list(restarted.job_dict[self.SCANNED]['directed_scan'].values())
+        self.assertEqual(len(jobs), self.count_submissions())
+        self.assertIsNone(species.final_xyz)
+        return species, jobs
+
+    def check_second_scan(self, kill_at, conformers=1):
+        """The first rotor stands at its start angle while the second one is scanned, after a kill in its own scan."""
+        species, jobs = self.restart(self.kill(self.species(conformers=conformers), kill_at))
+        first, second = [[job for job in jobs if job.rotor_index == index] for index in range(2)]
+        self.assertEqual(sorted(self.points(job.dihedrals for job in first)),
+                         sorted(((155.0 + 8 * i) % 360, ) for i in range(45)))
+        self.assertEqual(len(second), 46)
+        self.assertEqual({self.angles(job.xyz)[0] for job in second}, {155.0})
+        self.assertEqual(self.angles(species.initial_xyz), self.START)
+
+    def test_the_next_rotor_is_scanned_from_the_start_geometry_after_a_restart(self):
+        for kill_at in (1, 3):
+            with self.subTest(kill_at=kill_at):
+                self.check_second_scan(kill_at)
+
+    def test_a_restart_that_starts_from_the_saved_geometry_scans_from_the_start_geometry(self):
+        """A restart takes the saved ``initial_xyz`` if the species has not exactly one conformer."""
+        for conformers in (0, 2):
+            with self.subTest(conformers=conformers):
+                self.check_second_scan(kill_at=3, conformers=conformers)
+
+    def test_the_restart_file_saved_at_a_submission_holds_the_start_geometry(self):
+        saved = self.kill(self.species(), kill_at=3)
+        xyz, = [spc['initial_xyz'] for spc in saved['species'] if spc['label'] == self.SCANNED]
+        self.assertEqual(self.angles(str_to_xyz(xyz)), self.START)
+
+    def test_both_rotors_of_one_scan_stand_at_their_start_angles_after_a_restart(self):
+        """The product submits the angle of a full turn again, so two of its nine points have two jobs."""
+        for scan_type, step, jobs_count, points_count in (('brute_force_sp_diagonal', 8, 45, 45),
+                                                          ('brute_force_sp', 120, 11, 9)):
+            with self.subTest(scan_type=scan_type), patch('arc.scheduler.rotor_scan_resolution', step):
+                saved = self.kill(self.species(scan_type, ['all']), kill_at=3)
+                known = self.points(job['dihedrals'] for job in saved['running_jobs'][self.SCANNED]
+                                    if job['job_type'] == 'directed_scan')
+                species, jobs = self.restart(saved)
+                points = self.points(job.dihedrals for job in jobs)
+                self.assertEqual((len(points), len(set(points))), (jobs_count, points_count))
+                self.assertEqual([points.count(point) for point in known], [1, 1, 1])
+                self.assertEqual(self.angles(species.initial_xyz), self.START)
+
+    def scan_optimized(self, species):
+        """
+        Scan the rotors of an optimized species.
+
+        Args:
+            species (ARCSpecies): The species, with a ``final_xyz`` that differs from its ``initial_xyz``.
+
+        Returns:
+            list[dict]: The arguments of each job.
+        """
+        self.assertNotEqual(species.initial_xyz, species.final_xyz)
+        self.JOB_TYPES = dict(type(self).JOB_TYPES, opt=True)
+        sched = self.scheduler(extra_species=[species])
+        with patch.object(sched, 'run_job') as run_job:
+            sched.run_scan_jobs(species.label)
+        return [call.kwargs for call in run_job.call_args_list]
+
+    def test_a_torsion_with_a_linear_segment_is_scanned_from_the_optimized_geometry(self):
+        """No point of such a torsion can be turned."""
+        final_xyz = str_to_xyz("""C  0.000  0.000 -1.460
+                                  C  0.000  0.000  0.000
+                                  C  0.005  0.000  1.210
+                                  H  1.020  0.000 -1.840
+                                  H -0.510  0.883 -1.840
+                                  H -0.510 -0.883 -1.840
+                                  H  0.000  0.000  2.270""")
+        species = ARCSpecies(label='propyne', smiles='CC#C', xyz=final_xyz)
+        species.final_xyz = final_xyz
+        species.initial_xyz = dict(final_xyz, coords=tuple((x + 1, y, z) for x, y, z in final_xyz['coords']))
+        species.conformers = [species.initial_xyz]
+        species.number_of_rotors = 1
+        species.rotors_dict = {0: {'pivots': [[1, 2]], 'torsion': [[3, 0, 1, 2]], 'scan': [[4, 1, 2, 3]],
+                                   'directed_scan_type': 'brute_force_sp', 'directed_scan': dict(), 'scan_path': '',
+                                   'number_of_running_jobs': 0, 'success': None, 'invalidation_reason': ''}}
+        self.assertEqual([call['xyz'] == final_xyz for call in self.scan_optimized(species)], [True] * 46)
+
+    def test_each_job_of_a_scan_gets_the_geometry_of_its_point(self):
+        """A torsion that is not scanned keeps its start angle."""
+        for scan_type, pivots, step, count in (('brute_force_sp', 'all', 8, 2 * 46),
+                                               ('brute_force_sp', ['all'], 60, 7 * 7),
+                                               ('brute_force_sp_diagonal', ['all'], 8, 46)):
+            with self.subTest(scan_type=scan_type, pivots=pivots), \
+                    patch('arc.scheduler.rotor_scan_resolution', step):
+                species = self.species(scan_type, pivots, conformers=0)
+                species.final_xyz = species.initial_xyz
+                species.initial_xyz = parser.parse_geometry(os.path.join(ARC_TESTING_PATH, 'opt', 'nC3H7.out'))
+                calls = self.scan_optimized(species)
+                self.assertEqual(len(calls), count)
+                for call in calls:
+                    expected = dict(zip(map(tuple, self.torsions), self.START, strict=True))
+                    expected.update(zip(map(tuple, call['torsions']), call['dihedrals'], strict=True))
+                    self.assertEqual(len(expected), 2)
+                    for torsion, angle in expected.items():
+                        found = calculate_dihedral_angle(coords=call['xyz'], torsion=list(torsion))
+                        self.assertAlmostEqual(signed_angular_diff(found, angle), 0, delta=0.01)
 
 
 class TestTsGuessPathProvenance(unittest.TestCase):
