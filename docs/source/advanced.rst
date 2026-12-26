@@ -411,12 +411,18 @@ filesystem paths, shell commands, and queue names.
 Multireference Methods (MRCI)
 -----------------------------
 
-To request a multireference calculation such as MRCI, specify any of the
-following on ``sp_level``. A "simple" MRCI computation:
+A multireference calculation such as MRCI needs a level on ``sp_level`` and an active
+space for each species. ARC does not choose the space, since the energy depends on it.
+A "simple" MRCI computation:
 
 .. code-block:: yaml
 
    sp_level: MRCI/cc-pVTZ
+
+   species:
+     - label: HNO
+       smiles: 'N=O'
+       active: {e_o: [12, 9], occ: [9, 2], closed: [2, 0]}
 
 Explicitly correlated (F12) calculations improve basis-set convergence and are
 only available through Molpro:
@@ -426,6 +432,11 @@ only available through Molpro:
    sp_level:
      method: MRCI-F12
      basis: cc-pVTZ-F12
+
+   species:
+     - label: HNO
+       smiles: 'N=O'
+       active: {e_o: [12, 9], occ: [9, 2], closed: [2, 0]}
 
 You can also specify a chain of jobs (supported in Molpro and Orca) so that the
 MRCI calculation uses the orbitals of the previous job. For example, to perform an
@@ -438,37 +449,55 @@ MRCI calculation on CASSCF orbitals:
      basis: aug-cc-pVTZ
      software: molpro
 
+   species:
+     - label: O2
+       smiles: '[O][O]'
+       active: {e_o: [6, 4], occ: [3, 1, 1, 0, 2, 1, 1, 0], closed: [3, 0, 0, 0, 2, 0, 0, 0]}
+
 This chain, separated by underscores, performs an HF calculation (by default, no
 need to specify), an MP2 calculation, then a CASSCF calculation, and finally an
-MRCI calculation on the CASSCF orbitals. Requesting an MRCI job causes ARC to first
-automatically spawn a Molpro CCSD/cc-pVDZ job to identify the active space for the
-MRCI calculation. If the subsequent job is spawned in Orca, the active space is
-used; if it is spawned in Molpro, ARC writes the ``occ`` and ``closed`` orbitals of that
-space into the input, and leaves a space with no ``occ``, as for the H atom, to Molpro's
-default. A species with no active space gets an error and no such job, and so does a species
-whose space holds one configuration. The space that ARC finds for a closed shell species does,
-so for now it is refused unless the species in the input gives another space, by orbitals per
-irreducible representation (Molpro) and by electrons and orbitals (Orca). For HNO in Cs, with
-all valence orbitals: ``active: {occ: [9, 2], closed: [2, 0], e_o: [12, 9]}``.
-By the default settings, ``MRCI``, ``MRCI-F12`` and ``CCSD`` jobs with
-no ``software`` run in Molpro; a chain with ``CASSCF`` and no ``software`` goes to CFOUR
-and is refused. In Orca a multireference single point needs a chain with ``casscf`` before
-``mrci``; ``MRCI`` alone runs in Molpro.
+MRCI calculation on the CASSCF orbitals. By the default settings, ``MRCI`` and
+``MRCI-F12`` jobs with no ``software`` run in Molpro; a chain with ``CASSCF`` and no
+``software`` goes to CFOUR and is refused. In Orca a multireference single point needs a
+chain with ``casscf`` before ``mrci``; ``MRCI`` alone runs in Molpro.
 
-ARC extracts active-space parameters from the Molpro CCSD output file to guide the
-subsequent calculation:
+The ``active`` argument of a species has these keys:
 
-* **Active electrons** are obtained by subtracting the net charge and the core
-  electrons (estimated as 2 per heavy atom) from the total nuclear charge:
+* ``e_o``: the number of active electrons and the number of active orbitals. Orca needs
+  only this key.
+* ``occ`` (Molpro): the occupied orbitals of each irreducible representation, closed and
+  active together.
+* ``closed`` (Molpro): the closed orbitals of each irreducible representation.
 
-  .. math:: N_{active} = Z_{total} - Q_{net} - (2 \times N_{heavy})
+The run stops at the start, and names each species with its reason, if a space is missing
+or cannot be. A TS is listed under ``species`` with ``is_ts``, ``multiplicity`` and
+``active``, also when its coordinates stand in the reaction. An Orca method with ``mrci``
+takes its space from ``active``, not from a ``%casscf`` block in ``args``. The fragments of
+a ``bde`` calculation are made during the run, so ``bdes`` cannot be combined with a
+multireference level.
 
-* **Active orbitals** are determined by summing the counts of "closed-shell" and
-  "active" orbitals reported in the output.
+What to know about the space:
 
-The active-space routine returns a dictionary containing the ``'e_o'`` tuple
-(electrons, orbitals) alongside lists of occupied (``'occ'``) and closed-shell
-(``'closed'``) orbitals per irreducible representation.
+* In Molpro the electrons of ``e_o`` are used for ARC's checks only; the program takes
+  them from the charge and ``closed``. With an element after Ar, ARC does not check them.
+* ``occ`` and ``closed`` hold only in the point group that Molpro finds. A geometry a
+  little off a plane gives C1.
+* ARC names no state symmetry; Molpro's multireference steps take the state of the
+  Hartree-Fock step. For an open-shell species whose candidates for the open orbital lie
+  close (for example a TS), the job can end normally in another state. Read the state
+  label in the output.
+* Read the natural occupation of each active orbital in the output. Above about 1.98 or
+  under about 0.02, an orbital does no work in the space.
+* ARC warns if a space is one determinant: the electrons of one spin fill all of the active
+  orbitals or none, and those of the other spin leave at most one electron or one hole.
+  The multireference step is then a single-reference CI. This can be right for a species
+  that holds its share of a balanced space, such as an H atom with 1 electron in 1 orbital.
+
+``examples/Reactions/MRCI/input.yml`` shows the input of a reaction, HNO + O2 <=> NO + HO2.
+Its space holds 10 electrons in 8 orbitals for the reactants, the products and the TS. It is
+an example of the input; its energies are not yet computed. MRCI is not size-consistent, so
+the barrier from separate reactants can be off by some kJ/mol. For a rate to cite, compute
+both reactants in one job, far apart, with the same space.
 
 Solvation
 ---------

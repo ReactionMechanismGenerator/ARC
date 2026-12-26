@@ -8412,11 +8412,26 @@ H      -0.38158795    1.01273118   -0.02607927""")),
                                  served)
 
     def test_the_mrci_example_is_served(self):
-        """The sp level of ARC's MRCI example names Molpro and is in a form that ARC can write"""
-        example = read_yaml_file(os.path.join(ARC_PATH, 'examples', 'Reactions', 'MRCI', 'input.yml'))
+        """The sp level of ARC's MRCI example is served, and its species and its TS have right active spaces"""
+        folder = os.path.join(ARC_PATH, 'examples', 'Reactions', 'MRCI')
+        example = read_yaml_file(os.path.join(folder, 'input.yml'))
         sp_level = Level(repr=example['sp_level'])
         self.assertEqual((sp_level.method, sp_level.software), ('mp2_casscf_mrci', 'molpro'))
         self.assertTrue(is_multireference_form_served(sp_level.method, sp_level.software, 'sp'))
+        species_list = [ARCSpecies(species_dict=species_dict) for species_dict in example['species']]
+        reaction_dict = example['reactions'][0]
+        reaction_dict['xyz'] = [os.path.join(folder, path) for path in reaction_dict['xyz']]
+        rxn = ARCReaction(reaction_dict=reaction_dict, species_list=species_list)
+        rxn.index = 0
+        with patch('arc.scheduler.Scheduler.run_job'), self.assertLogs('arc', level='INFO') as cm:
+            sched, error, _ = self._start_at_levels(sp_level=sp_level, species_list=species_list, rxn_list=[rxn])
+        self.assertIsNone(error)
+        self.assertEqual([r.getMessage() for r in cm.records if 'determinant' in r.getMessage()], list())
+        self.assertEqual(list(sched.species_dict), ['HNO', 'O2', 'NO', 'HO2', 'TS0'])
+        ts = sched.species_dict['TS0']
+        self.assertIs(rxn.ts_species, ts)
+        self.assertEqual((ts.multiplicity, len(ts.ts_guesses)), (3, 1))
+        self.assertEqual(ts.ts_guesses[0].initial_xyz['symbols'], ('N', 'O', 'H', 'O', 'O'))
 
     def test_check_directed_scan_job_skips_isomorphism_for_ts(self):
         """check_directed_scan_job must not call check_xyz_isomorphism for a TS; is_isomorphic is recorded as True."""

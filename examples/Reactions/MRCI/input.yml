@@ -18,14 +18,23 @@ compute_thermo: false
 species:
   - label: HNO
     smiles: 'N=O'
+    active: {e_o: [4, 4], occ: [8, 2], closed: [6, 0]}
   - label: O2
     smiles: '[O][O]'
+    active: {e_o: [6, 4], occ: [3, 1, 1, 0, 2, 1, 1, 0], closed: [3, 0, 0, 0, 2, 0, 0, 0]}
   - label: 'NO'
     smiles: '[N]=O'
+    active: {e_o: [5, 4], occ: [5, 2, 2, 0], closed: [5, 0, 0, 0]}
   - label: HO2
     smiles: 'O[O]'
+    active: {e_o: [5, 4], occ: [8, 2], closed: [6, 0]}
+  - label: TS0
+    is_ts: true
+    multiplicity: 3
+    active: {e_o: [10, 8], occ: [15, 4], closed: [11, 0]}
 
 reactions:
   - label: HNO + O2 <=> NO + HO2
+    ts_label: TS0
     multiplicity: 3
     xyz: ['TS0.xyz']
