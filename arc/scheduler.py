@@ -798,6 +798,8 @@ class Scheduler(object):
         server_job_ids (list): A list of relevant job IDs currently running on the server.
         output (dict): Output dictionary with status per job type and final QM file paths for all species.
         output_multi_spc (dict): Output dictionary with status per job type of multi-species clusters.
+                                 The species key ``multi_species`` is refused in this version of ARC, see
+                                 https://github.com/ReactionMechanismGenerator/ARC/issues/1202
         ess_settings (dict): A dictionary of available ESS and a corresponding server list.
         restart_dict (dict): A restart dictionary parsed from a YAML restart file.
         project_directory (str): Folder path for the project: the input file path or ARC/Projects/project-name.
@@ -927,6 +929,17 @@ class Scheduler(object):
 
         self.servers = list()
         self.species_dict, self.rxn_dict = dict(), dict()
+        groups = {str(species.multi_species) for species in self.species_list
+                  if getattr(species, 'multi_species', None) is not None}
+        if groups:
+            message = f'Got species with the multi_species key, in these groups: {str(sorted(groups))[1:-1]}. ' \
+                      f'multi_species does not complete in this version of ARC. Remove the key, and the species ' \
+                      f'run as single jobs. A project that already ran with this key cannot go on from its restart ' \
+                      f'file: cancel its jobs that are still queued or running, remove the key in the input file, ' \
+                      f'and run the input in a new project folder. The feature is tracked in ' \
+                      f'https://github.com/ReactionMechanismGenerator/ARC/issues/1202'
+            logger.error(message)
+            raise InputError(message)
         for species in self.species_list:
             self.species_dict[species.label] = species
         for rxn in self.rxn_list:
