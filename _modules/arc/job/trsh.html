@@ -145,6 +145,10 @@
     <span class="n">settings</span><span class="p">[</span><span class="s1">'rotor_scan_resolution'</span><span class="p">],</span> <span class="n">settings</span><span class="p">[</span><span class="s1">'servers'</span><span class="p">],</span> <span class="n">settings</span><span class="p">[</span><span class="s1">'submit_filenames'</span><span class="p">],</span> \
     <span class="n">settings</span><span class="p">[</span><span class="s1">'default_job_settings'</span><span class="p">]</span>
 
+<span class="c1"># Job types the Gaussian adapter writes as a plain optimisation; a scan uses modredundant, which Gaussian cannot combine with cartesian.</span>
+<span class="n">GAUSSIAN_CARTESIAN_JOB_TYPES</span> <span class="o">=</span> <span class="p">{</span><span class="s1">'opt'</span><span class="p">,</span> <span class="s1">'conf_opt'</span><span class="p">,</span> <span class="s1">'optfreq'</span><span class="p">,</span> <span class="s1">'composite'</span><span class="p">}</span>
+<span class="c1"># Job types whose Gaussian route carries an opt keyword, so earlier opt remedies may be appended to it.</span>
+<span class="n">GAUSSIAN_OPT_KEYWORD_JOB_TYPES</span> <span class="o">=</span> <span class="n">GAUSSIAN_CARTESIAN_JOB_TYPES</span> <span class="o">|</span> <span class="p">{</span><span class="s1">'scan'</span><span class="p">}</span>
 
 <div class="viewcode-block" id="determine_ess_status">
 <a class="viewcode-back" href="../../../api/trsh.html#arc.job.trsh.determine_ess_status">[docs]</a>
@@ -1077,7 +1081,7 @@
 
         <span class="c1"># Check if InternalCoordinateError is in the keyword or opt=(cartesian)</span>
         <span class="n">ess_trsh_methods</span><span class="p">,</span> <span class="n">trsh_keyword</span><span class="p">,</span> <span class="n">couldnt_trsh</span> <span class="o">=</span> <span class="n">trsh_keyword_cartesian</span><span class="p">(</span><span class="n">job_status</span><span class="p">,</span> <span class="n">ess_trsh_methods</span><span class="p">,</span> <span class="n">job_type</span><span class="p">,</span> <span class="n">trsh_keyword</span><span class="p">,</span><span class="n">couldnt_trsh</span><span class="p">)</span>
-        <span class="k">if</span> <span class="s1">'cartesian'</span> <span class="ow">in</span> <span class="n">ess_trsh_methods</span><span class="p">:</span>
+        <span class="k">if</span> <span class="s1">'opt=(cartesian)'</span> <span class="ow">in</span> <span class="n">trsh_keyword</span><span class="p">:</span>
             <span class="n">logger_info</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="s1">'using opt=cartesian'</span><span class="p">)</span>
         <span class="n">ess_trsh_methods</span><span class="p">,</span> <span class="n">trsh_keyword</span><span class="p">,</span> <span class="n">couldnt_trsh</span> <span class="o">=</span> <span class="n">trsh_keyword_intaccuracy</span><span class="p">(</span><span class="n">ess_trsh_methods</span><span class="p">,</span> <span class="n">trsh_keyword</span><span class="p">,</span> <span class="n">couldnt_trsh</span><span class="p">)</span>
         <span class="k">if</span> <span class="s1">'int=(Acc2E=14)'</span> <span class="ow">in</span> <span class="n">ess_trsh_methods</span><span class="p">:</span>
@@ -1110,7 +1114,7 @@
 
         <span class="c1"># Troubleshoot by increasing opt max cycles</span>
         <span class="c1">#P opt=(calcfc,maxstep=5,tight,maxcycle=200) guess=mix wb97xd/def2tzvp integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000) scf=(direct,tight,maxcycle=512) iop(3/33=1)</span>
-        <span class="n">ess_trsh_methods</span><span class="p">,</span> <span class="n">trsh_keyword</span><span class="p">,</span> <span class="n">couldnt_trsh</span> <span class="o">=</span> <span class="n">trsh_keyword_opt_maxcycles</span><span class="p">(</span><span class="n">job_status</span><span class="p">,</span> <span class="n">ess_trsh_methods</span><span class="p">,</span> <span class="n">trsh_keyword</span><span class="p">,</span> <span class="n">couldnt_trsh</span><span class="p">)</span>
+        <span class="n">ess_trsh_methods</span><span class="p">,</span> <span class="n">trsh_keyword</span><span class="p">,</span> <span class="n">couldnt_trsh</span> <span class="o">=</span> <span class="n">trsh_keyword_opt_maxcycles</span><span class="p">(</span><span class="n">job_status</span><span class="p">,</span> <span class="n">ess_trsh_methods</span><span class="p">,</span> <span class="n">trsh_keyword</span><span class="p">,</span> <span class="n">couldnt_trsh</span><span class="p">,</span> <span class="n">job_type</span><span class="p">)</span>
         <span class="c1"># print out any words that beging with 'opt='</span>
         <span class="n">opt_list</span> <span class="o">=</span> <span class="p">[</span><span class="n">i</span> <span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="n">ess_trsh_methods</span> <span class="k">if</span> <span class="n">i</span><span class="o">.</span><span class="n">startswith</span><span class="p">(</span><span class="s1">'opt='</span><span class="p">)]</span>
         <span class="k">if</span> <span class="n">opt_list</span><span class="p">:</span>
@@ -2027,13 +2031,14 @@
 <span class="w">    </span><span class="sd">"""</span>
 <span class="sd">    Check if the job requires change of cartesian coordinate</span>
 <span class="sd">    """</span>
+    <span class="k">if</span> <span class="n">job_type</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">GAUSSIAN_CARTESIAN_JOB_TYPES</span><span class="p">:</span>
+        <span class="k">return</span> <span class="n">ess_trsh_methods</span><span class="p">,</span> <span class="n">trsh_keyword</span><span class="p">,</span> <span class="n">couldnt_trsh</span>
     <span class="k">if</span> <span class="s1">'InternalCoordinateError'</span> <span class="ow">in</span> <span class="n">job_status</span><span class="p">[</span><span class="s1">'keywords'</span><span class="p">]</span> \
                 <span class="ow">and</span> <span class="s1">'cartesian'</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">ess_trsh_methods</span><span class="p">:</span>
         <span class="n">ess_trsh_methods</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="s1">'cartesian'</span><span class="p">)</span>
         <span class="n">trsh_keyword</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="s1">'opt=(cartesian)'</span><span class="p">)</span>
         <span class="n">couldnt_trsh</span> <span class="o">=</span> <span class="kc">False</span>
-    <span class="k">elif</span> <span class="s1">'cartesian'</span> <span class="ow">in</span> <span class="n">ess_trsh_methods</span> <span class="ow">and</span> \
-            <span class="n">job_type</span> <span class="o">==</span> <span class="s1">'opt'</span> <span class="ow">and</span> <span class="s1">'cartesian'</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">trsh_keyword</span><span class="p">:</span>
+    <span class="k">elif</span> <span class="s1">'cartesian'</span> <span class="ow">in</span> <span class="n">ess_trsh_methods</span> <span class="ow">and</span> <span class="s1">'cartesian'</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">trsh_keyword</span><span class="p">:</span>
         <span class="n">trsh_keyword</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="s1">'opt=(cartesian)'</span><span class="p">)</span>
         <span class="n">couldnt_trsh</span> <span class="o">=</span> <span class="kc">False</span>
 
@@ -2121,7 +2126,8 @@
 
 <div class="viewcode-block" id="trsh_keyword_opt_maxcycles">
 <a class="viewcode-back" href="../../../api/trsh.html#arc.job.trsh.trsh_keyword_opt_maxcycles">[docs]</a>
-<span class="k">def</span><span class="w"> </span><span class="nf">trsh_keyword_opt_maxcycles</span><span class="p">(</span><span class="n">job_status</span><span class="p">,</span> <span class="n">ess_trsh_methods</span><span class="p">,</span> <span class="n">trsh_keyword</span><span class="p">,</span> <span class="n">couldnt_trsh</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">list</span><span class="p">,</span> <span class="nb">list</span><span class="p">,</span> <span class="nb">bool</span><span class="p">]:</span>
+<span class="k">def</span><span class="w"> </span><span class="nf">trsh_keyword_opt_maxcycles</span><span class="p">(</span><span class="n">job_status</span><span class="p">,</span> <span class="n">ess_trsh_methods</span><span class="p">,</span> <span class="n">trsh_keyword</span><span class="p">,</span> <span class="n">couldnt_trsh</span><span class="p">,</span>
+                               <span class="n">job_type</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">list</span><span class="p">,</span> <span class="nb">list</span><span class="p">,</span> <span class="nb">bool</span><span class="p">]:</span>
 <span class="w">    </span><span class="sd">"""</span>
 <span class="sd">    Check if the job requires change of opt(maxcycle=200)</span>
 <span class="sd">    """</span>
@@ -2149,10 +2155,16 @@
         <span class="k">if</span> <span class="n">opt_list</span><span class="p">:</span>
 
             <span class="n">filtered_methods</span> <span class="o">=</span> <span class="n">prioritize_opt_methods</span><span class="p">(</span><span class="n">opt_list</span><span class="p">)</span>
+            <span class="k">if</span> <span class="n">job_type</span> <span class="ow">in</span> <span class="n">GAUSSIAN_CARTESIAN_JOB_TYPES</span> <span class="ow">and</span> <span class="s1">'opt=(cartesian)'</span> <span class="ow">in</span> <span class="n">trsh_keyword</span> \
+                    <span class="ow">and</span> <span class="s1">'cartesian'</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">filtered_methods</span><span class="p">:</span>
+                <span class="n">filtered_methods</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="s1">'cartesian'</span><span class="p">)</span>
 
             <span class="n">new_opt_keyword</span> <span class="o">=</span> <span class="s1">'opt=('</span> <span class="o">+</span> <span class="s1">','</span><span class="o">.</span><span class="n">join</span><span class="p">(</span><span class="n">filtered_methods</span><span class="p">)</span> <span class="o">+</span> <span class="s1">')'</span>
 
-            <span class="n">trsh_keyword</span> <span class="o">=</span> <span class="p">[</span><span class="n">kw</span> <span class="k">if</span> <span class="ow">not</span> <span class="n">kw</span><span class="o">.</span><span class="n">startswith</span><span class="p">(</span><span class="s1">'opt'</span><span class="p">)</span> <span class="k">else</span> <span class="n">new_opt_keyword</span> <span class="k">for</span> <span class="n">kw</span> <span class="ow">in</span> <span class="n">trsh_keyword</span><span class="p">]</span>
+            <span class="k">if</span> <span class="nb">any</span><span class="p">(</span><span class="n">kw</span><span class="o">.</span><span class="n">startswith</span><span class="p">(</span><span class="s1">'opt'</span><span class="p">)</span> <span class="k">for</span> <span class="n">kw</span> <span class="ow">in</span> <span class="n">trsh_keyword</span><span class="p">):</span>
+                <span class="n">trsh_keyword</span> <span class="o">=</span> <span class="p">[</span><span class="n">kw</span> <span class="k">if</span> <span class="ow">not</span> <span class="n">kw</span><span class="o">.</span><span class="n">startswith</span><span class="p">(</span><span class="s1">'opt'</span><span class="p">)</span> <span class="k">else</span> <span class="n">new_opt_keyword</span> <span class="k">for</span> <span class="n">kw</span> <span class="ow">in</span> <span class="n">trsh_keyword</span><span class="p">]</span>
+            <span class="k">elif</span> <span class="n">job_type</span> <span class="ow">in</span> <span class="n">GAUSSIAN_OPT_KEYWORD_JOB_TYPES</span><span class="p">:</span>
+                <span class="n">trsh_keyword</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">new_opt_keyword</span><span class="p">)</span>
     
     <span class="k">return</span> <span class="n">ess_trsh_methods</span><span class="p">,</span> <span class="n">trsh_keyword</span><span class="p">,</span> <span class="n">couldnt_trsh</span></div>
 

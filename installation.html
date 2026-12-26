@@ -135,10 +135,13 @@ conda<span class="w"> </span>activate<span class="w"> </span>arc_env
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>make<span class="w"> </span>compile
 </pre></div>
 </div>
-<p>Run the unit tests when you want to verify the installation:</p>
-<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>make<span class="w"> </span><span class="nb">test</span>
+<p>To verify the installation, run the unit tests after <code class="docutils literal notranslate"><span class="pre">make</span> <span class="pre">install-rmg</span></code>, which
+installs the RMG database that they need:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>make<span class="w"> </span>install-rmg
+make<span class="w"> </span><span class="nb">test</span>
 </pre></div>
 </div>
+<p>The tests of optional programs that are not installed are skipped.</p>
 <p>If you only need the Docker image, see <a class="reference internal" href="docker.html#docker"><span class="std std-ref">Docker image</span></a>.</p>
 </section>
 <section id="core-requirements">
@@ -364,6 +367,7 @@ are present in <code class="docutils literal notranslate"><span class="pre">~/.a
 <h2>Verify the Install<a class="headerlink" href="#verify-the-install" title="Link to this heading"></a></h2>
 <p>After activating <code class="docutils literal notranslate"><span class="pre">arc_env</span></code>:</p>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>make<span class="w"> </span>compile
+make<span class="w"> </span>install-rmg
 make<span class="w"> </span><span class="nb">test</span>
 </pre></div>
 </div>
