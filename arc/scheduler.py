@@ -893,8 +893,9 @@ class Scheduler(object):
     def check_directed_rotors(self) -> None:
         """
         Check that the program of each directed rotor scan runs its type (see ``DIRECTED_SCAN_KINDS_BY_ESS``).
-        The ``ess`` type is not checked, nor is a species that runs no scan: one that has converged, or one that is
-        loaded from an Arkane YAML file. A TS whose atoms are not known yet has no adaptive level to check.
+        The ``ess`` type is not checked, nor is a species that runs no scan: one that is loaded from an Arkane YAML
+        file, one whose ``rotors_dict`` is ``None``, or a converged one, unless a restart still owes it a scan that
+        never ran. A TS whose atoms are not known yet has no adaptive level to check.
 
         Raises:
             InputError: If a directed scan type does not work with its program. The message names all such scans.
@@ -903,9 +904,10 @@ class Scheduler(object):
             return
         wrong_scans = list()
         for species in self.species_list:
-            if species.yml_path is not None:
+            if species.yml_path is not None or species.rotors_dict is None:
                 continue
-            if self.output[species.label]['convergence']:
+            if self.output[species.label]['convergence'] \
+                    and not self.rotor_scans_pending_on_restart(species, include_failed=False):
                 continue
             if self.adaptive_levels is not None and species.adaptive_lot_n_heavy is None \
                     and species.number_of_heavy_atoms is None:

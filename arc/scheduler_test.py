@@ -9022,6 +9022,44 @@ class TestDirectedScanPairs(unittest.TestCase):
         with patch.object(ARCSpecies, 'number_of_heavy_atoms', None):
             self.start('orca', 'cont_opt', adaptive_levels={(0, 'inf'): dict()})
 
+    def test_a_species_marked_for_no_rotor_scans_is_not_checked(self):
+        """A wrong pair does not stop ARC for a species whose rotors_dict is None, since it runs no scan."""
+        run_job = self.start('orca', 'cont_opt', prepare=lambda spc: setattr(spc, 'rotors_dict', None))
+        self.assertEqual([call.kwargs['label'] for call in run_job.call_args_list], ['H'])
+
+    def restart_converged(self, method, success, scan_path):
+        """
+        Restart ARC with a wrong pair on a converged species, next to a hydrogen atom that has not run yet.
+
+        Args:
+            method (Callable): Either ``self.start`` or ``self.refuse``.
+            success (bool | None): The result of each rotor of the species.
+            scan_path (str): The path to the scan of each rotor of the species.
+
+        Returns:
+            MagicMock | str: What ``method`` returns.
+        """
+        def prepare(spc):
+            """Give the species its rotors, with the result and the path."""
+            spc.determine_rotors()
+            self.assertEqual(len(spc.rotors_dict), 2)
+            for rotor in spc.rotors_dict.values():
+                rotor.update({'success': success, 'scan_path': scan_path})
+
+        output = {label: {'paths': {'geo': geo}, 'job_types': {'sp': converged, 'composite': False}, 'restart': '',
+                          'errors': '', 'info': '', 'convergence': converged}
+                  for label, geo, converged in (('H', '', None), ('spc_cont_opt', 'geo.log', True))}
+        return method('orca', 'cont_opt', prepare=prepare, output=output)
+
+    def test_a_converged_species_that_owes_a_scan_is_checked(self):
+        """A wrong pair on a converged species stops ARC if a rotor was never scanned, since the restart scans it."""
+        self.assertIn('spc_cont_opt', self.restart_converged(self.refuse, success=None, scan_path=''))
+
+    def test_a_converged_species_that_owes_no_scan_is_not_checked(self):
+        """A wrong pair on a converged species does not stop ARC if each of its rotors has a scan."""
+        run_job = self.restart_converged(self.start, success=True, scan_path=__file__)
+        self.assertEqual([call.kwargs['label'] for call in run_job.call_args_list], ['H'])
+
     def test_a_scan_point_holds_the_angles_that_it_reports(self):
         """The input of each scan point has the angles of its dihedrals in the geometry, and holds these torsions."""
         def prepare(spc):
