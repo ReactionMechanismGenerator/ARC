@@ -20,7 +20,6 @@ from arc.common import (almost_equal_coords,
                         get_single_bond_length,
                         is_angle_linear,
                         is_multiplicity_parity_valid,
-                        is_xyz_linear,
                         read_yaml_file,
                         timedelta_from_str,
                         sort_atoms_in_descending_label_order,
@@ -2317,7 +2316,7 @@ class ARCSpecies(object):
             shape_index = 0
             comment += '; The molecule is monoatomic'
         else:
-            if is_xyz_linear(self.get_xyz()):
+            if self.is_linear:
                 shape_index = 1
                 comment += '; The molecule is linear'
             else:
