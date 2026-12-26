@@ -13,7 +13,7 @@ import shlex
 import tempfile
 import time
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import DEFAULT, MagicMock, patch
 import os
 import re
 import shutil
@@ -13359,6 +13359,14 @@ class TestSaveBeforeSubmit(_FakeClusterTestCase):
         os.rename(self.job_list_path(), f'{self.job_list_path()}.old')
         self.assertEqual(self.run_kind(sched, 'opt').job_num, 2)
 
+    def test_a_long_job_list_does_not_lower_the_number_of_a_new_job(self):
+        """The count of the lines in the user's list of jobs starts again at 100,000 lines."""
+        sched = self.scheduler()
+        with open(self.job_list_path(), 'w') as f:
+            f.writelines(['job_num,project\n'] + ['1,another_project\n'] * 100005)
+        os.makedirs(os.path.join(self.project_directory, 'calcs', 'Species', self.LABEL, 'opt_a100007'))
+        self.assertEqual(self.run_kind(sched, 'opt').job_num, 100008)
+
     @staticmethod
     def one_name_for_every_job(server):
         """
@@ -13625,6 +13633,280 @@ class TestSaveBeforeSubmit(_FakeClusterTestCase):
                                                      for file_ in job.files_to_upload + job.files_to_download])
                 if server != 'local':
                     self.assertNotIn('submissions.txt', os.listdir(job.remote_path))
+
+
+class TestFolderOfATSSearch(_FakeClusterTestCase):
+    """Two TS search adapters do not share a folder if the first one raises after a submission that may be queued."""
+
+    UNKNOWN = 'submission_unknown'
+    run_kind = TestLostSubmissionInTheMainLoop.run_kind
+    new_cluster = TestLostSubmissionInTheMainLoop.new_cluster
+
+    def spawn_two_adapters(self, server, lost, parked=False):
+        """
+        Let two TS adapters submit a Gaussian job each. The disk is full for a moment, and the first adapter raises.
+
+        Args:
+            server (str): The server name.
+            lost (bool): Whether the first adapter raises after a submission that got no answer, or else before it
+                         submits.
+            parked (bool): Whether it raises when ARC saves the restart file with the lost job set aside, which is the
+                           save after the one before the submission.
+
+        Returns:
+            Scheduler: The session.
+        """
+        self.new_cluster()
+        sched = self.scheduler(server)
+        rxn, = self.run_kind(sched, 'tsg').reactions
+        self.new_cluster(['lost'] if lost else [])
+        self.cluster.failing_listings = 3 if lost else 0
+        sched.job_dict[self.LABEL].clear()
+        sched.running_jobs[self.LABEL].clear()
+        rxn.ts_label, rxn.done_opt_r_n_p = self.LABEL, True
+        sched.rxn_list, sched.ts_adapters = [rxn], ['crest', 'xtb_gsm']
+        run_job = sched.run_job
+
+        def run_gaussian_job(job_type, job_adapter, **kwargs):
+            run_job(label=self.LABEL, xyz=sched.species_dict[self.LABEL].get_xyz(), job_type='opt',
+                    level_of_theory=sched.opt_level, job_adapter='gaussian', **kwargs)
+
+        target, method = (JobAdapter, 'write_initiated_job_to_csv_file') if lost \
+            else (sched, 'save_before_queue_submission')
+        effects = [OSError('No space left on device'), None, None]
+        if parked:
+            target, method, effects = sched, 'save_restart_dict', [DEFAULT, effects[0]] + [DEFAULT] * 20
+        with patch.object(sched, 'run_job', side_effect=run_gaussian_job), \
+                patch.object(sched, 'ts_adapter_admission', return_value='admitted'), \
+                patch('arc.scheduler.ts_adapter_unavailable_reason', return_value=None), \
+                patch.object(target, method, side_effect=effects, wraps=getattr(target, method)):
+            Scheduler.spawn_ts_jobs(sched)
+        return sched
+
+    def saved_jobs(self, sched):
+        """The TS search jobs in the restart file: the server status and the job ID of each name."""
+        return {job['job_name']: (job['job_status'][0], job['job_id'])
+                for job in read_yaml_file(sched.restart_path)['running_jobs'][self.LABEL]}
+
+    def test_an_adapter_does_not_use_the_folder_of_one_that_raised_after_a_lost_submission(self):
+        for server in ('local', 'server2'):
+            with self.subTest(server=server):
+                sched = self.spawn_two_adapters(server, lost=True)
+                folders = [os.path.basename(job['folder']) for job in self.cluster.jobs.values()]
+                self.assertEqual((folders, self.saved_jobs(sched)),
+                                 (['tsg0', 'tsg1'], {'tsg0': (self.UNKNOWN, None), 'tsg1': ('running', '102')}))
+
+    def test_an_adapter_uses_the_folder_of_one_that_raised_before_it_submitted(self):
+        for server in ('local', 'server2'):
+            with self.subTest(server=server):
+                sched = self.spawn_two_adapters(server, lost=False)
+                folders = [os.path.basename(job['folder']) for job in self.cluster.jobs.values()]
+                self.assertEqual((folders, self.saved_jobs(sched)), (['tsg0'], {'tsg0': ('running', '101')}))
+
+    def test_a_lost_job_is_in_one_list_if_the_save_that_sets_it_aside_fails(self):
+        for server in ('local', 'server2'):
+            with self.subTest(server=server):
+                sched = self.spawn_two_adapters(server, lost=True, parked=True)
+                self.assertEqual(sorted(sched.unfinished_job_names(self.LABEL)), ['tsg0', 'tsg1'])
+                self.assertEqual(self.saved_jobs(sched), {'tsg0': (self.UNKNOWN, None), 'tsg1': ('running', '102')})
+                sched.rxn_list[0].ts_label = 'TS0'
+                restarted = self.scheduler(server, read_yaml_file(sched.restart_path), rxn_list=sched.rxn_list)
+                restarted.submit_unsubmitted_jobs()
+                self.assertEqual(restarted.job_dict[self.LABEL]['tsg'][0].job_id, '101')
+                self.assertEqual(sorted(restarted.running_jobs[self.LABEL]), ['tsg0', 'tsg1'])
+                self.assertEqual(len(self.cluster.submitted), 2)
+
+    def test_the_search_ends_after_an_adapter_raised_after_a_lost_submission(self):
+        """The queue answers again: the job is tracked by its ID if it is there, and the search ends if it is not."""
+        for server in ('local', 'server2'):
+            for in_queue in (True, False):
+                with self.subTest(server=server, in_queue=in_queue):
+                    sched = self.spawn_two_adapters(server, lost=True)
+                    self.cluster.most_copies = 0
+                    if not in_queue:
+                        del self.cluster.jobs['101']
+                    finish, first_ids = self.cluster.finish, list()
+
+                    def observe_and_finish():
+                        first_ids.append(sched.job_dict[self.LABEL]['tsg'][0].job_id)
+                        finish()
+
+                    with patch.object(self.cluster, 'finish', side_effect=observe_and_finish), \
+                            patch.object(sched, 'run_conformer_jobs') as run_conformer_jobs:
+                        sched.schedule_jobs()
+                    submitted = [name for name, _ in self.cluster.submitted]
+                    self.assertEqual(sched.unfinished_job_names(self.LABEL), list())
+                    run_conformer_jobs.assert_called_with(labels=[self.LABEL])
+                    self.assertLessEqual(self.cluster.most_copies, 1, submitted)
+                    self.assertEqual((first_ids[0], submitted), ('101', ['tsg0', 'tsg1']) if in_queue
+                                     else ('103', ['tsg0', 'tsg1', 'tsg0']))
+
+
+class TestLatestOptJob(_FakeClusterTestCase):
+    """The latest optimization of a species is the one that was submitted last."""
+
+    run_kind = TestLostSubmissionInTheMainLoop.run_kind
+    new_cluster = TestLostSubmissionInTheMainLoop.new_cluster
+    EARLY, LATE = '2026-12-25 10:00:00.700000', '2026-12-25 11:00:00.200000'
+
+    def restart_with_two_opt_jobs(self, server, *changes):
+        """
+        Restart ARC from a file that lists two opt jobs, which both crashed while ARC was down.
+
+        Args:
+            server (str): The server name.
+            changes: What the file lists for the job with the lower number, and for the one with the higher number.
+
+        Returns:
+            tuple[Scheduler, list[JobAdapter]]: The new session, and the two jobs in the order of their numbers.
+        """
+        self.new_cluster()
+        sched = self.scheduler(server)
+        for _ in changes:
+            self.run_kind(sched, 'opt')
+        restart = read_yaml_file(sched.restart_path)
+        for entry, change in zip(restart['running_jobs'][self.LABEL], changes):
+            del entry['initial_time']
+            entry.update(change)
+        save_yaml_file(sched.restart_path, restart)
+        restarted = self.scheduler(server, read_yaml_file(sched.restart_path))
+        restarted.running_jobs[self.LABEL].clear()
+        restarted.output[self.LABEL]['paths']['geo'] = 'geo.log'
+        jobs = list(restarted.job_dict[self.LABEL]['opt'].values())
+        self.assertLess(*[int(job.job_name.split('_a')[1]) for job in jobs])
+        for job in jobs:
+            job.job_status = ['done', {'status': 'errored', 'keywords': list(), 'error': '', 'line': ''}]
+        return restarted, jobs
+
+    def check_the_latest(self, expected, *changes):
+        """
+        Check which job is troubleshot, and which one gives the single point energy.
+
+        Args:
+            expected (int): 0 for the job with the lower number, 1 for the one with the higher number.
+            changes: See ``restart_with_two_opt_jobs()``.
+        """
+        for server in ('local', 'server2'):
+            with self.subTest(server=server, changes=changes):
+                sched, jobs = self.restart_with_two_opt_jobs(server, *changes)
+                with patch.object(sched, 'troubleshoot_ess') as troubleshoot_ess, \
+                        patch.object(sched, 'post_sp_actions') as post_sp_actions:
+                    sched.troubleshoot_opt_jobs(self.LABEL)
+                    sched.run_sp_job(self.LABEL, level=sched.opt_level)
+                latest = [mock.call_args.kwargs['job'].job_name for mock in (troubleshoot_ess, post_sp_actions)]
+                self.assertEqual(latest, [jobs[expected].job_name] * 2)
+
+    def test_a_fine_job_that_was_submitted_last_is_the_latest_although_its_number_is_lower(self):
+        self.check_the_latest(0, {'initial_time': self.LATE, 'fine': True}, {'initial_time': self.EARLY})
+
+    def test_a_coarse_job_that_was_submitted_after_a_fine_one_is_the_latest(self):
+        self.check_the_latest(1, {'initial_time': self.EARLY, 'fine': True}, {'initial_time': self.LATE})
+
+    def test_the_number_decides_without_a_time_and_between_equal_times(self):
+        for first, second in (({'initial_time': self.LATE}, {}), ({}, {'initial_time': self.EARLY}), ({}, {}),
+                              ({'initial_time': self.EARLY}, {'initial_time': self.EARLY.replace('.7', '.1')})):
+            self.check_the_latest(1, first, second)
+
+    def test_the_coarse_geometry_is_used_if_the_fine_job_of_a_lower_number_cannot_be_troubleshot(self):
+        for server in ('local', 'server2'):
+            with self.subTest(server=server):
+                fine = {'initial_time': self.LATE, 'fine': True, 'ess_trsh_methods': ['all_attempted']}
+                sched, (_, coarse) = self.restart_with_two_opt_jobs(server, fine, {'initial_time': self.EARLY})
+                coarse.job_status[1]['status'] = 'done'
+                with patch.object(sched, 'parse_opt_geo') as parse_opt_geo, patch.object(sched, 'run_job') as run_job:
+                    sched.troubleshoot_opt_jobs(self.LABEL)
+                parse_opt_geo.assert_called_once_with(label=self.LABEL, job=coarse)
+                run_job.assert_not_called()
+
+    def go_back_to_the_coarse_job(self, server):
+        """
+        Let ARC accept the geometry of a coarse opt job, after the fine one that was submitted later failed.
+
+        Args:
+            server (str): The server name.
+
+        Returns:
+            tuple[Scheduler, JobAdapter, JobAdapter]: The session, the coarse job, and the fine job.
+        """
+        fine = {'initial_time': self.LATE, 'fine': True, 'ess_trsh_methods': ['all_attempted']}
+        sched, (coarse, fine_job) = self.restart_with_two_opt_jobs(server, {'initial_time': self.EARLY}, fine)
+        coarse.job_status[1]['status'] = 'done'
+        shutil.copyfile(os.path.join(ARC_TESTING_PATH, 'methylamine_conformer_0.out'), coarse.local_path_to_output_file)
+        sched.parse_opt_geo.side_effect = lambda **kwargs: Scheduler.parse_opt_geo(sched, **kwargs)
+        sched.troubleshoot_opt_jobs(self.LABEL)
+        self.assertEqual(sched.output[self.LABEL]['paths']['geo'], coarse.local_path_to_output_file)
+        return sched, coarse, fine_job
+
+    def test_the_energy_is_read_from_the_optimization_whose_geometry_was_accepted(self):
+        for server in ('local', 'server2'):
+            with self.subTest(server=server):
+                sched, coarse, _ = self.go_back_to_the_coarse_job(server)
+                path = coarse.local_path_to_output_file
+                os.rename(path, os.path.join(coarse.local_path, 'program.out'))
+                with patch.dict('arc.job.local.output_filenames', {'gaussian': 'program.out'}), \
+                        patch.object(sched, 'post_sp_actions') as post_sp_actions:
+                    sched.run_sp_job(self.LABEL, level=sched.opt_level)
+                used = post_sp_actions.call_args.kwargs
+                self.assertEqual((used['job'].job_name, used['sp_path']), (coarse.job_name, path))
+                self.assertTrue(os.path.isfile(path))
+
+    def test_the_last_optimization_is_used_with_a_warning_if_none_gave_the_accepted_geometry(self):
+        for server in ('local', 'server2'):
+            with self.subTest(server=server):
+                sched, _, fine = self.go_back_to_the_coarse_job(server)
+                sched.output[self.LABEL]['paths']['geo'] = '/elsewhere/opt.log'
+                with patch.object(sched, 'post_sp_actions') as post_sp_actions, \
+                        self.assertLogs('arc', level='WARNING') as logged:
+                    sched.run_sp_job(self.LABEL, level=sched.opt_level)
+                self.assertIs(post_sp_actions.call_args.kwargs['job'], fine)
+                warning, = [record.getMessage() for record in logged.records if record.levelno == logging.WARNING]
+                for text in (self.LABEL, '/elsewhere/opt.log', fine.local_path_to_output_file):
+                    self.assertIn(text, warning)
+
+    def test_a_species_of_a_group_does_not_get_an_energy_from_the_shared_optimization_log(self):
+        """The shared log holds two optimizations, and the energy that is read from it is the one of the last."""
+        folder = os.path.join(ARC_TESTING_PATH, 'restart', '2_restart_rate', 'calcs', 'Species')
+        smiles = {'NH': '[NH]', 'N2H4': 'NN'}
+        logs = {label: os.path.join(folder, f'{label}_opt.out') for label in smiles}
+        energies = {label: parser.parse_e_elect(path) for label, path in logs.items()}
+        self.assertEqual(len({None, *energies.values()}), 3)
+        shared_log = os.path.join(self.project_directory, 'shared.log')
+        with open(shared_log, 'w') as shared:
+            for path in logs.values():
+                with open(path) as log:
+                    shared.write(log.read())
+        for restarted in (False, True):
+            with self.subTest(restarted=restarted):
+                sched = self.scheduler(extra_species=[
+                    ARCSpecies(label=label, smiles=smiles[label], xyz=parser.parse_geometry(path))
+                    for label, path in logs.items()])
+                sched.sp_level, errors = sched.opt_level, dict.fromkeys(logs, '')
+                sched.output_multi_spc['pair'] = dict()
+                for label in logs:
+                    sched.species_dict[label].multi_species = 'pair'
+                for label in logs:
+                    with patch.object(sched, 'run_job'):
+                        Scheduler.run_opt_job(sched, label)
+                    self.assertEqual(sched.job_dict[label]['opt'], dict())
+                    if restarted:
+                        del sched.job_dict[label]['opt']
+                    sched.output[label]['paths']['geo'] = shared_log
+                    try:
+                        sched.run_sp_job(label)
+                    except SchedulerError as e:
+                        errors[label] = str(e)
+                self.assertEqual({label: sched.species_dict[label].e_elect for label in logs}, dict.fromkeys(logs),
+                                 f'The logs alone give {energies}')
+                for label, error in errors.items():
+                    self.assertIn(f'{label} shares its optimization job with others (multi_species pair)', error)
+
+    def test_a_species_without_an_opt_job_gets_its_energy_from_its_accepted_geometry(self):
+        sched = self.scheduler()
+        sched.job_dict[self.LABEL].pop('opt', None)
+        sched.output[self.LABEL]['paths']['geo'] = 'geo.log'
+        with patch.object(sched, 'post_sp_actions') as post_sp_actions:
+            sched.run_sp_job(self.LABEL, level=sched.opt_level)
+        post_sp_actions.assert_called_once_with(label=self.LABEL, sp_path='geo.log', level=sched.opt_level)
 
 
 class TestOneEntryPerJob(_FakeClusterTestCase):

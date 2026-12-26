@@ -2779,11 +2779,16 @@ class Scheduler(object):
         """
         Spawn a single point job using 'final_xyz' for species or a TS represented by 'label'.
         If the method is MRCI, first spawn a simple CCSD(T) job, and use orbital determination to run the MRCI job.
+        If the optimization was done at this level, its output gives the energy and no job is spawned. The species has
+        no opt job in ``job_dict`` after a restart: then the path of the accepted geometry is used.
 
         Args:
             label (str): The species label.
             level (Level): An alternative level of theory to run at. If ``None``, self.sp_level will be used.
             conformer (int): The conformer number.
+
+        Raises:
+            SchedulerError: If the energy is to come from an optimization output that several species share.
         """
         level = level or self.sp_level
         if self.job_types['conf_sp'] and conformer is not None and self.conformer_sp_level != self.conformer_opt_level:
@@ -2794,21 +2799,26 @@ class Scheduler(object):
                          conformer=conformer)
             return
         if self.sp_reuses_opt_output(label, level):
+            if self.species_dict[label].multi_species:
+                raise SchedulerError(f'Species {label} shares its optimization job with others (multi_species '
+                                     f'{self.species_dict[label].multi_species}), so its single point energy cannot '
+                                     f'be read from that output.')
             logger.info(f'Not running an sp job for {label} at {level} since the optimization was done at the '
                         f'same level of theory. Using the optimization output to parse the sp energy.')
-            recent_opt_job_name, recent_opt_job = 'opt_a0', None
-            if 'opt' in self.job_dict[label].keys():
-                for opt_job_name, opt_job in self.job_dict[label]['opt'].items():
-                    if int(opt_job_name.split('_a')[-1]) > int(recent_opt_job_name.split('_a')[-1]):
-                        recent_opt_job_name, recent_opt_job = opt_job_name, opt_job
-                if recent_opt_job is not None:
-                    recent_opt_job.rename_output_file()
+            if self.job_dict[label].get('opt'):
+                opt_jobs = in_submission_order(self.job_dict[label]['opt'])
+                geo_path = self.output[label]['paths']['geo']
+                recent_opt_job = next((job for job in opt_jobs if job.local_path_to_output_file == geo_path), None)
+                if recent_opt_job is None:
+                    recent_opt_job = opt_jobs[-1]
+                    logger.warning(f'No opt job of {label} has the output of its accepted geometry, {geo_path}. '
+                                   f'Reading the sp energy from the last, {recent_opt_job.local_path_to_output_file}.')
+                recent_opt_job.rename_output_file()
                 self.post_sp_actions(label=label,
                                      sp_path=os.path.join(recent_opt_job.local_path_to_output_file),
                                      level=level,
                                      job=recent_opt_job,
                                      )
-            # If opt is not in the job dictionary, the likely explanation is this job has been restarted
             elif 'geo' in self.output[label]['paths']:  # Then just use this path directly
                 self.post_sp_actions(label=label,
                                      sp_path=self.output[label]['paths']['geo'],
@@ -3886,7 +3896,9 @@ class Scheduler(object):
         Don't spawn TS jobs if the multiplicity of the reaction could not be determined.
 
         A TS-search adapter that runs as a queue job is submitted here and tracked as a running ``tsg`` job; its
-        guesses are ingested when it completes, and the TS conformer jobs wait for it.
+        guesses are ingested when it completes, and the TS conformer jobs wait for it. If its adapter raised after a
+        submission that gave no job ID, the main loop looks for it in the queue, and submits it only if it is not there;
+        if it was set aside already (``stranded_jobs``), a restart does so.
 
         While the TS-search adapters of a TS are being launched, its label is in ``tsg_spawn_in_progress``,
         so :meth:`save_restart_dict` saves it with ``tsg_spawned`` unset; the restart file is saved once
@@ -3959,6 +3971,10 @@ class Scheduler(object):
                                 if not submitted:
                                     self._roll_back_failed_tsg_job(rxn=rxn, method=method, tsg_index=tsg_index)
                                     continue
+                                job = self.job_dict[rxn.ts_label]['tsg'][tsg_index]
+                                if job.job_status[0] == SUBMISSION_UNKNOWN \
+                                        and job.job_name not in self.stranded_jobs.get(rxn.ts_label, list()):
+                                    self.defer_job_on_unreadable_queue(label=rxn.ts_label, job=job)
                             tsg_index += 1
                     if unavailable:
                         self.save_restart_dict()
@@ -4022,7 +4038,7 @@ class Scheduler(object):
 
     def _tsg_job_was_submitted(self, rxn: ARCReaction, tsg_index: int) -> bool:
         """
-        Whether a TS guess job reached a server queue (it is not incore and has a job ID).
+        Whether a TS guess job reached a server queue, or may have reached it (see ``may_be_in_queue()``).
 
         Args:
             rxn (ARCReaction): The reaction of the job.
@@ -4032,8 +4048,7 @@ class Scheduler(object):
             bool: Whether the job was submitted.
         """
         job = self.job_dict.get(rxn.ts_label, dict()).get('tsg', dict()).get(tsg_index)
-        return job is not None and getattr(job, 'execution_type', 'incore') != 'incore' \
-            and getattr(job, 'job_id', None) is not None
+        return job is not None and may_be_in_queue(job)
 
     def _roll_back_failed_tsg_job(self, rxn: ARCReaction, method: str, tsg_index: int) -> None:
         """
@@ -7238,14 +7253,7 @@ class Scheduler(object):
                            f'"trsh_ess_jobs" to "True".')
             return None
 
-        previous_job_num, latest_job_num = -1, -1
-        job = None
-        for job_name in self.job_dict[label]['opt'].keys():  # get the latest Job object for the species / TS
-            job_name_int = int(job_name[5:])
-            if job_name_int > latest_job_num:
-                previous_job_num = latest_job_num
-                latest_job_num = job_name_int
-                job = self.job_dict[label]['opt'][job_name]
+        *earlier_jobs, job = in_submission_order(self.job_dict[label]['opt'])
         if job.job_name in self.running_jobs.get(label, []) or job.job_name in self.stranded_jobs.get(label, []) \
                 or job.job_status[0] in ('running', SUBMISSION_UNKNOWN):
             logger.info(f'Leaving running or parked opt job {job.job_name} of {label} alone.')
@@ -7270,8 +7278,8 @@ class Scheduler(object):
             else:
                 trsh_opt = True
                 # job passed on the server, but failed in ESS calculation
-                if previous_job_num >= 0 and job.fine:
-                    previous_job = self.job_dict[label]['opt']['opt_a' + str(previous_job_num)]
+                if earlier_jobs and job.fine:
+                    previous_job = earlier_jobs[-1]
                     if not previous_job.fine and previous_job.job_status[0] == 'done' \
                             and previous_job.job_status[1]['status'] == 'done' \
                                 and 'all_attempted' in job.ess_trsh_methods:
@@ -8194,6 +8202,13 @@ def may_be_in_queue(job: JobAdapter) -> bool:
         bool: Whether the job may be in a queue. ``False`` for an incore job and for one that was never submitted.
     """
     return job.execution_type != 'incore' and (job.job_id is not None or job.job_status[0] == SUBMISSION_UNKNOWN)
+
+
+def in_submission_order(jobs: dict[str, JobAdapter]) -> list[JobAdapter]:
+    """Sort named jobs by their submission time in seconds, then by number; by number alone if a job has no time."""
+    timed = all(getattr(job, 'initial_time', None) for job in jobs.values())
+    return [jobs[name] for name in sorted(jobs, key=lambda name: (
+        jobs[name].initial_time.replace(microsecond=0) if timed else 0, int(name.split('_a')[-1])))]
 
 
 def outage_record(now: float) -> dict:
