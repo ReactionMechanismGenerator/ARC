@@ -2124,8 +2124,7 @@ def _statmech_to_dict(spc,
     Returns:
         dict: The statmech sub-section.
     """
-    # Use the cached private attribute to avoid triggering a geometry re-read
-    is_linear = spc._is_linear
+    is_linear = spc.is_linear if spc.get_xyz(generate=False) is not None else None
 
     if spc.is_monoatomic() is True:
         rotor_kind = 'atom'
