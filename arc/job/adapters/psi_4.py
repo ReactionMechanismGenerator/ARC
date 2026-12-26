@@ -247,7 +247,7 @@ class Psi4Adapter(JobAdapter):
         self.xyz = xyz or self.species[0].get_xyz()
         self.times_rerun = times_rerun
 
-        if self.job_num is None or self.job_name is None or self.job_server_name:
+        if self.job_num is None or self.job_name is None or self.job_server_name is None:
             self._set_job_number()
 
         self.args = set_job_args(args=self.args, level=self.level, job_name=self.job_name)

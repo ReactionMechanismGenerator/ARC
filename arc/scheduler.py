@@ -53,6 +53,7 @@ from arc.exceptions import (DependencyError,
                             TrshError,
                             )
 from arc.imports import local_settings_keys, repo_default_ts_adapters, settings
+from arc.job.adapter import raise_highest_job_number
 from arc.job.adapters.common import (adopted_reference_is_unrestricted,
                                      all_families_ts_adapters,
                                      default_incore_adapters,
@@ -6752,7 +6753,7 @@ class Scheduler(object):
 
         The job is not submitted. It moves from ``running_jobs`` to ``stranded_jobs`` and stays in restart.yml with
         no job ID, and a restart submits it (see ``submit_unsubmitted_jobs()``). A new job gets its row in
-        initiated_jobs.csv with no job ID and is marked ``restarted``; a restored job already has its row.
+        initiated_jobs.csv with no job ID and is marked ``restarted``; a restored job gets no row here.
 
         Args:
             label (str): The species label.
@@ -7653,14 +7654,13 @@ class Scheduler(object):
         """
         Make Job objects for jobs which were running in the previous session.
         Important for the restart feature so long jobs won't run twice.
+        The numbers of all entries in the restart file stay taken: one that is not restored may still be queued, and the
+        folder of a conformer or TS guess job does not show its number.
 
         Rebuilding a job adapter re-composes its input file, which recomputes the SCF reference
         from the species' state as it is now. The reference the queued job actually ran with is
         therefore restored onto the rebuilt adapter from the restart file, so that a job which was
         submitted before a stability verdict was adopted still reports the reference it declared.
-
-        A job without a row in initiated_jobs.csv, since ARC stopped before it wrote one, gets its row here. Otherwise
-        the next new job would take its number and name.
         """
         jobs = self.restart_dict['running_jobs']
         if not jobs or not any([job for job in jobs.values()]):
@@ -7669,6 +7669,9 @@ class Scheduler(object):
             logger.debug('It seems that there are no running jobs specified in the ARC restart file. '
                          'Assuming all jobs have finished.')
         else:
+            raise_highest_job_number(self.project_directory, [
+                name for entries in jobs.values() for entry in entries or []
+                for name in (f"a{entry.get('job_num')}", entry.get('job_server_name') or '')])
             for spc_label in jobs.keys():
                 if spc_label not in self.species_dict:
                     # An entry left by a species that is no longer in the project. Creating a
@@ -7715,8 +7718,9 @@ class Scheduler(object):
                     job = job_factory(**job_description)
                     job._submission_ignored_job_ids = tuple(ignored_ids)
                     job._before_queue_submit = lambda job=job, label=spc_label: self.save_before_queue_submission(label, job)
-                    if job.job_server_name == f'a{job.job_num}':
-                        job.write_initiated_job_to_csv_file()
+                    job.make_job_list()
+                    if job.job_id and job.submits_to_queue():
+                        job.record_submission()
                     if isinstance(restricted_used, (bool, list)):
                         job.restricted_used = restricted_used
                     unsubmitted = job.execution_type != 'incore' and job.job_id is None \
