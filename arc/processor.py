@@ -107,6 +107,7 @@ def process_arc_project(thermo_adapter: str,
         skip_nmd (bool, optional): Whether to skip the normal mode displacement check analysis. Defaults to ``False``.
         keep_failed_irc_rates (bool, optional): Whether to write a rate whose TS failed its IRC check to the
                                                 kinetics library, marked as invalid. Defaults to ``False``.
+                                                It acts on the export only, and only ``True`` keeps the rate.
     """
     T_min = T_min or (300, 'K')
     T_max = T_max or (3000, 'K')

@@ -965,6 +965,7 @@ def save_kinetics_lib(rxn_list: list,
         T_max (float, optional): The maximum temperature for the kinetics fit.
         keep_failed_irc_rates (bool, optional): Whether to write a rate whose TS failed its IRC check,
                                                 marked as invalid. Default: ``False``, leave it out.
+                                                It acts on the export only, and only ``True`` keeps the rate.
     """
     reactions_txt = f"""
 #!/usr/bin/env python

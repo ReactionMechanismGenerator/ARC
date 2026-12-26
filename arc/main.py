@@ -152,6 +152,7 @@ class ARC(object):
         skip_nmd (bool, optional): Whether to skip normal mode displacement check. Default is ``False``.
         keep_failed_irc_rates (bool, optional): Whether to write a rate whose TS failed its IRC check to the kinetics
                                                 library, marked as invalid. Default is ``False``, leave it out.
+                                                It acts on the export only, and only ``True`` keeps the rate.
         schema_version (int, optional): The input schema version read from a restart file.
                                         Accepted for restart compatibility and ignored.
         arc_version (str, optional): The ARC version that wrote a restart file.
@@ -225,6 +226,7 @@ class ARC(object):
         report_e_elect (bool): Whether to report electronic energy.
         skip_nmd (bool): Whether to skip normal mode displacement check.
         keep_failed_irc_rates (bool): Whether to write a rate whose TS failed its IRC check to the kinetics library.
+                                      It acts on the export only, and only ``True`` keeps the rate.
 
     """
 
