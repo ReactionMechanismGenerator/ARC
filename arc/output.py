@@ -133,6 +133,7 @@ def write_output_yml(
     t0: float | None = None,
     ts_adapters: list[str] | None = None,
     ts_adapters_source: str | None = None,
+    get_job_level=None,
 ) -> None:
     """
     Write the consolidated output.yml to <project_directory>/output/output.yml.
@@ -163,6 +164,7 @@ def write_output_yml(
         ts_adapters (list, optional): The TS adapters the run used. Not recorded when ``None``.
         ts_adapters_source (str, optional): Where ``ts_adapters`` came from: 'repo default',
             '~/.arc/settings.py', or 'input file'. Without a known source ``ts_adapters`` is not recorded.
+        get_job_level (Callable, optional): ``Scheduler.get_job_level()``, for the adaptive level of a species.
     """
     doc: dict[str, Any] = {}
 
@@ -229,7 +231,7 @@ def write_output_yml(
                          irc_requested=irc_requested, software_by_job=software_by_job,
                          freq_level=freq_level or opt_level)
         d['aec_method_mismatch'] = get_aec_method_mismatch(
-            composite_method, sp_level, arkane_level_of_theory, species=spc) if d.get('converged') else None
+            composite_method, sp_level, arkane_level_of_theory, spc, get_job_level) if d.get('converged') else None
         spc_bac_type = bac_type if _bac_is_applied_to(spc, compute_thermo) else None
         applied = _build_energy_corrections_for_species(
             spc.label, species_corrections, arkane_level_of_theory, spc_bac_type,

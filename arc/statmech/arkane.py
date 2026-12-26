@@ -7,7 +7,7 @@ import os
 import re
 import shutil
 from abc import ABC
-from typing import TYPE_CHECKING
+from typing import Callable, TYPE_CHECKING
 
 from mako.template import Template
 
@@ -1547,7 +1547,8 @@ def _split_method_year(method_norm: str) -> tuple:
 
 
 def get_aec_method_mismatch(composite_method: 'Level | None', sp_level: 'Level | None',
-                            arkane_level: 'Level | None', species: 'ARCSpecies | None' = None) -> dict | None:
+                            arkane_level: 'Level | None', species: 'ARCSpecies | None' = None,
+                            get_job_level: Callable | None = None) -> dict | None:
     """
     Return the method of the energies and the method of the atom energies if they differ.
     A year, another spelling, another basis set or a name in ``METHODS_RUN_AS`` makes no difference.
@@ -1557,13 +1558,17 @@ def get_aec_method_mismatch(composite_method: 'Level | None', sp_level: 'Level |
         sp_level (Level, optional): The single point level. It gives the energies if there is no composite method.
         arkane_level (Level, optional): The level whose atom energies Arkane uses.
         species (ARCSpecies, optional): If given, only a species whose thermo ARC computed can have a mismatch.
+        get_job_level (Callable, optional): ``Scheduler.get_job_level()``, for the adaptive level of ``species``.
 
     Returns:
         dict | None: ``{'sp_method': <method>, 'aec_method': <method>}``, or ``None``.
     """
     if species is not None and (species.is_ts or species.yml_path or getattr(species.thermo, 'H298', None) is None):
         return None
-    methods = [level.method for level in (composite_method or sp_level, arkane_level) if level is not None]
+    energy_level, job_type = (composite_method, 'composite') if composite_method else (sp_level, 'sp')
+    if species is not None and get_job_level is not None:
+        energy_level = get_job_level(species.label, energy_level, job_type)
+    methods = [level.method for level in (energy_level, arkane_level) if level is not None]
     run_as = {_split_method_year(_normalize_name(METHODS_RUN_AS.get(method, method)))[0] for method in methods}
     return dict(zip(('sp_method', 'aec_method'), methods)) if len(run_as) == 2 else None
 

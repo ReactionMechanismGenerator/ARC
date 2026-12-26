@@ -22,6 +22,7 @@ from arc.job.adapters.gaussian import GaussianAdapter
 from arc.job.ssh import SSHClient
 from arc.level import Level
 from arc.main import ARC, process_adaptive_levels, ts_adapter_failure_lines
+from arc.output import EnergyCorrections
 from arc.reaction import ARCReaction
 from arc.scheduler import Scheduler
 from arc.settings.settings import default_levels_of_theory as repo_default_levels_of_theory
@@ -841,7 +842,7 @@ class TestOutputYmlNebLevel(unittest.TestCase):
         scheduler = SimpleNamespace(ts_adapters=['heuristics', 'orca_neb'], ts_adapters_source='repo default',
                                     output=dict(), species_dict=dict(), rxn_list=list(), remote_project_paths=dict(),
                                     cleanable_remote_project_paths=lambda: dict(),
-                                    keeps_local_check_files=lambda: False)
+                                    keeps_local_check_files=lambda: False, get_job_level=None)
         neb_settings = dict(settings, orca_neb_settings={'level': 'wb97xd/def2svp'})
         with patch('arc.main.Scheduler', return_value=scheduler), \
                 patch('arc.processor.settings', neb_settings), \
@@ -1321,6 +1322,35 @@ class TestThermoWarnings(unittest.TestCase):
         output = {'spc1': {'convergence': True, 'statmech_failure': None}, 'spc2': {'convergence': True}}
         status, warnings = self.summarize(output, species=[ARCSpecies(label='spc1', smiles='CC')])
         self.assertEqual((status, warnings), ({'spc1': True, 'spc2': True}, []))
+
+    def test_adaptive_levels_compare_the_level_of_each_species(self):
+        """Test that output.yml and the summary use the level of each species, whatever the level of the run is"""
+        def finish_the_jobs(**kwargs) -> Scheduler:
+            scheduler = Scheduler(**kwargs, testing=True)
+            for spc in scheduler.species_list:
+                spc.thermo.H298, scheduler.output[spc.label]['convergence'] = 7777.0, True
+            return scheduler
+
+        adaptive_levels = [{'atom_range': [1, 2], 'levels': {'sp': 'b3lyp/def2qzvp', 'composite': 'g4'}},
+                           {'atom_range': [3, 'inf'], 'levels': {'sp': 'wb97xd/def2qzvp'}}]
+        for run, methods in [({'sp_level': 'wb97xd/def2qzvp'}, {'C2H6': 'b3lyp', 'C3H8': None}),
+                             ({'sp_level': 'b3lyp/def2qzvp'}, {'C2H6': 'b3lyp', 'C3H8': None}),
+                             ({'composite_method': 'cbs-qb3'}, {'C2H6': 'g4', 'C3H8': 'cbs-qb3'})]:
+            species = [ARCSpecies(label='C2H6', smiles='CC'), ARCSpecies(label='C3H8', smiles='CCC')]
+            arc_object, _ = self.start(arkane_level_of_theory='wb97xd/def2tzvp', species=species, **run,
+                                       adaptive_levels=adaptive_levels, ess_settings={'gaussian': ['local']})
+            with self.subTest(run=run), patch('arc.main.Scheduler', side_effect=finish_the_jobs), \
+                    patch('arc.main.process_arc_project'), \
+                    patch('arc.output._get_arkane_provenance', return_value=(None, None)), \
+                    patch('arc.output._get_energy_corrections', return_value=EnergyCorrections(*[None] * 4)), \
+                    patch('arc.output._compute_species_corrections', return_value={}), \
+                    self.assertLogs('arc', level=logging.INFO) as logs:
+                arc_object.execute()
+                doc = read_yaml_file(os.path.join(self.project_directory, 'output', 'output.yml'))
+                fields = {spc['label']: spc['aec_method_mismatch'] for spc in doc['species']}
+                named = [log.getMessage().split()[3] for log in logs.records if 'not an enthalpy' in log.getMessage()]
+                expected = {spc: name and {'sp_method': name, 'aec_method': 'wb97xd'} for spc, name in methods.items()}
+                self.assertEqual((fields, named), (expected, [spc for spc, name in methods.items() if name]))
 
 
 if __name__ == '__main__':

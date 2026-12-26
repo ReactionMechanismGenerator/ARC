@@ -719,6 +719,7 @@ class ARC(object):
                 t0=self.t0,
                 ts_adapters=self.scheduler.ts_adapters,
                 ts_adapters_source=self.scheduler.ts_adapters_source,
+                get_job_level=self.scheduler.get_job_level,
             )
         except Exception as e:
             logger.error(f'Could not write output.yml: {e}')
@@ -827,7 +828,8 @@ class ARC(object):
                 if failure is not None:
                     logger.warning(f'  The last Arkane step of {label} ({failure["step"]}) failed: {failure["cause"]}')
                 mismatch = get_aec_method_mismatch(self.composite_method, self.sp_level, self.arkane_level_of_theory,
-                                                   species=species[label]) if label in species else None
+                                                   species[label], self.scheduler and self.scheduler.get_job_level
+                                                   ) if label in species else None
                 if mismatch is not None:
                     logger.warning(f'  The enthalpy of {label} is not an enthalpy of formation: its energy is of '
                                    f'{mismatch["sp_method"]}, its atom energies are of {mismatch["aec_method"]}')
