@@ -263,6 +263,39 @@ H      -1.82570782    0.42754384   -0.56130718"""
                                 job_types=self.job_types2,
                                 )
 
+    def test_run_conformer_jobs_cheap_force_field_hands_over_a_conformer(self):
+        """Test that the 'cheap' force field path leaves its geometry where process_conformers() looks for it.
+
+        A graph-only species reaches this path once check_atom_balance() stopped seeding coordinates
+        onto reaction species. process_conformers() only spawns jobs while the geometry is still
+        unknown, so the geometry must arrive as a conformer rather than as initial_xyz; assigning
+        initial_xyz here instead silences that method and a species whose 'opt' job type is off
+        never gets its freq/sp/rotor jobs. The job spawning itself is not asserted here because it
+        requires testing=False, which submits jobs to a server.
+        """
+        spc = ARCSpecies(label='propane_cheap', smiles='CCC')
+        spc.force_field = 'cheap'
+        self.assertIsNone(spc.get_xyz(generate=False))
+        sched = Scheduler(project='project_test_cheap_ff', ess_settings=self.ess_settings,
+                          species_list=[spc], composite_method=None,
+                          conformer_opt_level=Level(repr=default_levels_of_theory['conformer']),
+                          opt_level=Level(repr=default_levels_of_theory['opt']),
+                          freq_level=Level(repr=default_levels_of_theory['freq']),
+                          sp_level=Level(repr=default_levels_of_theory['sp']),
+                          scan_level=Level(repr=default_levels_of_theory['scan']),
+                          ts_guess_level=Level(repr=default_levels_of_theory['ts_guesses']),
+                          project_directory=os.path.join(ARC_PATH, 'Projects', 'project_test_cheap_ff'),
+                          testing=True, job_types={'conf_opt': False, 'conf_sp': False, 'opt': False, 'freq': True,
+                                                   'sp': True, 'rotors': False, 'irc': False, 'fine': False},
+                          orbitals_level=default_levels_of_theory['orbitals'], adaptive_levels=None,
+                          )
+        sched.run_conformer_jobs(labels=['propane_cheap'])
+        self.assertEqual(len(sched.species_dict['propane_cheap'].conformers), 1)
+        self.assertIsNone(sched.species_dict['propane_cheap'].initial_xyz)
+        self.assertEqual(sorted(sched.species_dict['propane_cheap'].conformers[0]['symbols']),
+                         sorted(('C', 'C', 'C') + ('H',) * 8))
+        shutil.rmtree(os.path.join(ARC_PATH, 'Projects', 'project_test_cheap_ff'), ignore_errors=True)
+
     def test_conformers(self):
         """Test the parse_conformer_energy() and determine_most_stable_conformer() methods"""
         label = 'methylamine'
@@ -5482,6 +5515,7 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         self.addCleanup(self.sched1.output[label]['paths'].__setitem__, 'geo',
                         self.sched1.output[label]['paths'].get('geo'))
         opt_job = self._reference_job('opt', True)
+        opt_job.level = self.sched1.opt_level
         opt_job.local_path_to_output_file = os.path.join(ARC_TESTING_PATH, 'restart', '2_restart_rate',
                                                           'calcs', 'Species', 'NH2_freq.out')
         opt_job.rename_output_file = MagicMock()
@@ -6399,7 +6433,7 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         def execute(job):
             """Number the job instead of submitting it. Its row in the csv file gives the next job a new number"""
             job.job_id = 5000 + job.job_num
-            job._write_initiated_job_to_csv_file()
+            job.write_initiated_job_to_csv_file()
 
         def get_server_job_ids(sched, **kwargs):
             """List the single point that ends last for as long as another one runs"""
@@ -6409,9 +6443,10 @@ H      -0.38158795    1.01273118   -0.02607927""")),
                                     if len(running) > 1 and job.level.method == last_level.method]
 
         def determine_job_status(job):
-            """End the job with a stored output file"""
+            """End the job with a stored output file. The query of its status was answered"""
             job.job_status = ['done', {'status': 'done', 'keywords': list(), 'error': '', 'line': ''}]
             job.local_path_to_output_file = sp_paths[job.level.method]
+            return True
 
         with patch('arc.job.adapter.local_arc_path', project_directory), \
                 patch.object(JobAdapter, 'execute', autospec=True, side_effect=execute), \
@@ -9845,6 +9880,291 @@ class TestSchedulerAdaptiveReactionLevels(unittest.TestCase):
         collider = ARCSpecies(label='CH4_TS0', smiles='O')
         with self.assertRaises(SchedulerError):
             self.build_scheduler(rxn, r + p + [collider], 'adaptive_collision')
+
+    def build_sp_reuse_scheduler(self, adaptive_levels, name):
+        """
+        Build a testing Scheduler for CH4 whose configured sp level equals its opt level, with an opt job that made
+        its geometry.
+
+        Args:
+            adaptive_levels (dict): The adaptive levels of theory.
+            name (str): A unique project name.
+
+        Returns:
+            Scheduler: The constructed (testing) scheduler.
+        """
+        project_directory = os.path.join(ARC_PATH, 'Projects', f'{name}_delete')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        level = Level(repr='b3lyp/6-31g(d,p)')
+        sched = Scheduler(project=name,
+                          ess_settings=self.ess_settings,
+                          species_list=[ARCSpecies(label='CH4', smiles='C')],
+                          opt_level=level,
+                          sp_level=level,
+                          freq_level=level,
+                          adaptive_levels=adaptive_levels,
+                          project_directory=project_directory,
+                          job_types=initialize_job_types(),
+                          testing=True)
+        sched.output['CH4']['paths']['geo'] = os.path.join(ARC_TESTING_PATH, 'freq', 'CHO_neg_freq.out')
+        sched.job_dict['CH4']['opt'] = {'opt_a1': SimpleNamespace(
+            level=sched.get_job_level('CH4', sched.opt_level, 'opt'),
+            local_path_to_output_file=sched.output['CH4']['paths']['geo'],
+            rename_output_file=lambda: None)}
+        return sched
+
+    def test_sp_not_reused_when_adaptive_sp_level_differs(self):
+        """Test that the opt output is not reused as the sp when adaptive levels give the sp its own level.
+
+        ``run_job()`` applies that level itself, so the job runs at the level ``get_job_level()`` resolves to."""
+        sp_level = Level(repr='ccsd(t)-f12/cc-pvtz-f12')
+        sched = self.build_sp_reuse_scheduler({(1, 'inf'): {('sp',): sp_level}}, 'adaptive_sp_differs')
+        self.assertFalse(sched.sp_reuses_opt_output('CH4'))
+        with patch.object(sched, 'run_job') as run_job, patch.object(sched, 'post_sp_actions') as post_sp_actions:
+            sched.run_sp_job(label='CH4')
+        post_sp_actions.assert_not_called()
+        run_job.assert_called_once()
+        self.assertEqual(run_job.call_args.kwargs['job_type'], 'sp')
+        self.assertEqual(sched.get_job_level('CH4', run_job.call_args.kwargs['level_of_theory'], 'sp'), sp_level)
+
+    def test_sp_reused_when_adaptive_levels_keep_sp_and_opt_equal(self):
+        """Test that the opt output is still reused as the sp when adaptive levels keep the sp and opt levels equal"""
+        level = Level(repr='wb97xd/def2tzvp')
+        sched = self.build_sp_reuse_scheduler({(1, 'inf'): {('opt', 'freq', 'sp'): level}}, 'adaptive_sp_equal')
+        self.assertTrue(sched.sp_reuses_opt_output('CH4'))
+        with patch.object(sched, 'run_job') as run_job, patch.object(sched, 'post_sp_actions') as post_sp_actions:
+            sched.run_sp_job(label='CH4')
+        run_job.assert_not_called()
+        post_sp_actions.assert_called_once()
+
+
+class TestSpEnergyFromTheOptOutput(unittest.TestCase):
+    """The sp energy is read from an optimization only if that job made the geometry and ran at the sp level."""
+
+    label = 'iC3H7'
+    opt_log = os.path.join(ARC_TESTING_PATH, 'opt', 'iC3H7.out')
+    opt_log_energy = -307146.9602811004
+    pople_level = {'method': 'b3lyp', 'basis': '6-31g(d,p)', 'software': 'gaussian'}
+
+    def setUp(self):
+        """
+        A method that is run before each unit test. Jobs are built and numbered under a temporary folder, not executed.
+        """
+        self.folder = tempfile.mkdtemp(prefix='sp_from_opt_')
+        self.addCleanup(shutil.rmtree, self.folder, ignore_errors=True)
+        number_jobs_in_folder = patch('arc.job.adapter.local_arc_path', self.folder)
+        number_jobs_in_folder.start()
+        self.addCleanup(number_jobs_in_folder.stop)
+        execute = patch.object(JobAdapter, 'execute', autospec=True,
+                               side_effect=JobAdapter.write_initiated_job_to_csv_file)
+        execute.start()
+        self.addCleanup(execute.stop)
+
+    def build_scheduler(self, level, restart_dict=None, species=None, sp_level=None, scan_level=None, **job_types):
+        """
+        Build a testing Scheduler for iC3H7 with one level for the opt and the sp, unless an sp level is given.
+
+        Args:
+            level (dict): The level of theory.
+            restart_dict (dict, optional): The restart dictionary.
+            species (ARCSpecies, optional): The species, if not a new one.
+            sp_level (dict, optional): The sp level, if it differs.
+            scan_level (dict, optional): The rotor scan level.
+            job_types (bool): The job types that differ from an opt followed by an sp.
+
+        Returns:
+            Scheduler: The constructed (testing) scheduler.
+        """
+        types = {'conf_opt': False, 'opt': True, 'fine': False, 'freq': False, 'irc': False, 'rotors': False,
+                 'sp': True}
+        return Scheduler(project='sp_from_opt',
+                         ess_settings={ess: ['local'] for ess in ('gaussian', 'molpro', 'orca', 'xtb')},
+                         species_list=[species or ARCSpecies(label=self.label, smiles='C[CH]C',
+                                                             xyz=parser.parse_geometry(self.opt_log))],
+                         opt_level=Level(repr=level),
+                         sp_level=Level(repr=sp_level or level),
+                         freq_level=Level(repr=level),
+                         scan_level=Level(repr=scan_level) if scan_level else None,
+                         project_directory=self.folder,
+                         restart_dict=restart_dict,
+                         job_types=initialize_job_types({**types, **job_types}),
+                         testing=True)
+
+    def finish_opt(self, sched, job):
+        """
+        Give an opt job a converged output file and let the scheduler parse it.
+
+        Args:
+            sched (Scheduler): The scheduler.
+            job (JobAdapter): The opt job.
+        """
+        shutil.copyfile(self.opt_log, job.local_path_to_output_file)
+        job.rename_output_file()
+        job.job_status = ['done', {'status': 'done', 'keywords': list(), 'error': '', 'line': ''}]
+        sched.running_jobs[self.label].remove(job.job_name)
+        sched.parse_opt_geo(label=self.label, job=job)
+
+    def assert_sp_job_runs(self, sched, method):
+        """
+        Assert that one sp job was spawned, and that no energy was stored without it.
+
+        Args:
+            sched (Scheduler): The scheduler.
+            method (str): The method of the sp job.
+        """
+        self.assertIsNone(sched.species_dict[self.label].e_elect)
+        self.assertEqual(sched.output[self.label]['paths']['sp'], '')
+        self.assertFalse(sched.output[self.label]['job_types']['sp'])
+        self.assertEqual([job.level.method for job in sched.job_dict[self.label]['sp'].values()], [method])
+
+    def assert_energy_is_from(self, sched, job):
+        """
+        Assert that the sp energy was read from an opt job, and that no sp job was spawned.
+
+        Args:
+            sched (Scheduler): The scheduler.
+            job (JobAdapter): The opt job.
+        """
+        self.assertNotIn('sp', sched.job_dict[self.label])
+        self.assertEqual(sched.output[self.label]['paths']['sp'], job.local_path_to_output_file)
+        self.assertAlmostEqual(sched.species_dict[self.label].e_elect, self.opt_log_energy, places=4)
+
+    def test_an_sp_only_restart_runs_the_sp(self):
+        """Test that a geometry optimized in an earlier run does not supply the energy of a new sp level"""
+        for method, active in (('ccsd(t)', None), ('mrci', {'e_o': (7, 4), 'occ': [13], 'closed': [9]})):
+            with self.subTest(method=method):
+                output = self.build_scheduler(self.pople_level).output
+                output[self.label]['paths']['geo'] = self.opt_log
+                species = ARCSpecies(label=self.label, smiles='C[CH]C', xyz=parser.parse_geometry(self.opt_log),
+                                     active=active)
+                with self.assertLogs('arc', level='INFO') as captured:
+                    sched = self.build_scheduler({'method': method, 'basis': 'cc-pvtz', 'software': 'molpro'},
+                                                 restart_dict={'output': output}, opt=False, species=species)
+                self.assert_sp_job_runs(sched, method=method)
+                messages = [record.getMessage() for record in captured.records if record.levelno == logging.INFO]
+                self.assertEqual(messages.count(f'Running an sp job for {self.label} at {sched.sp_level}: its geometry '
+                                                f'is not from an optimization of this session at this level.'), 1)
+                self.assertNotIn('since the optimization was done at the same level of theory', ' '.join(messages))
+
+    def test_an_sp_only_restart_from_a_restart_file_runs_the_sp(self):
+        """Test that a species read from the restart file of an opt run gets an sp job at the new sp level"""
+        first = self.build_scheduler(self.pople_level, restart_dict=dict(), sp=False)
+        first.run_opt_job(self.label)
+        self.finish_opt(first, *first.job_dict[self.label]['opt'].values())
+        restart_dict = read_yaml_file(first.restart_path)
+        self.assertTrue(restart_dict['output'][self.label]['paths']['geo'])
+        sched = self.build_scheduler({'method': 'ccsd(t)', 'basis': 'cc-pvtz', 'software': 'molpro'},
+                                     restart_dict=restart_dict, opt=False,
+                                     species=ARCSpecies(species_dict=restart_dict['species'][0]))
+        self.assert_sp_job_runs(sched, method='ccsd(t)')
+
+    def test_rotor_scans_without_an_opt_leave_one_sp_job(self):
+        """Test that a species with a geometry gets one sp job, at the sp level, beside its rotor scans"""
+        output = self.build_scheduler(self.pople_level).output
+        output[self.label]['paths']['geo'] = self.opt_log
+        for scan_method in ('b3lyp', 'wb97xd'):
+            with self.subTest(scan_method=scan_method):
+                scan_level = dict(self.pople_level, method=scan_method)
+                sched = self.build_scheduler(self.pople_level, restart_dict={'output': copy.deepcopy(output)},
+                                             sp_level={'method': 'ccsd(t)', 'basis': 'cc-pvtz', 'software': 'molpro'},
+                                             scan_level=scan_level, opt=False, rotors=True)
+                scans = sched.job_dict[self.label]['scan'].values()
+                self.assertEqual({job.level.method for job in scans}, {scan_method})
+                self.assert_sp_job_runs(sched, method='ccsd(t)')
+
+    def test_rotor_scans_with_the_sp_off_leave_no_sp_job(self):
+        """Test that with the sp off, rotor scans never bring an sp job or an energy, and the species converges"""
+        sched = self.build_scheduler(self.pople_level, scan_level=self.pople_level, opt=False, rotors=True, sp=False)
+        self.assertTrue(sched.job_dict[self.label]['scan'])
+        self.assertFalse(sched.job_dict[self.label].get('sp'))
+        self.assertIsNone(sched.species_dict[self.label].e_elect)
+        sched.output[self.label]['job_types']['rotors'] = True
+        sched.check_all_done(self.label)
+        self.assertTrue(sched.output[self.label]['convergence'])
+
+    def test_an_opt_of_this_session_at_the_sp_level_supplies_the_energy(self):
+        """Test that one level for the opt and the sp takes one job, whichever program runs it"""
+        for method, basis, software in (('wb97xd', 'def2-tzvp', 'gaussian'),
+                                        ('wb97xd', 'def2tzvp', 'gaussian'),
+                                        ('b3lyp', '6-31g(d,p)', 'gaussian'),
+                                        ('wb97x-d3', 'def2-tzvp', 'orca'),
+                                        ('ccsd(t)-f12', 'cc-pvtz-f12', 'molpro'),
+                                        ('gfn2', None, 'xtb')):
+            with self.subTest(method=method, basis=basis, software=software):
+                level = {'method': method, 'basis': basis, 'software': software}
+                sched = self.build_scheduler(level)
+                sched.run_opt_job(self.label)
+                job, = sched.job_dict[self.label]['opt'].values()
+                shutil.copyfile(self.opt_log, job.local_path_to_output_file)
+                sched.output[self.label]['paths']['geo'] = job.local_path_to_output_file
+                with patch.object(sched, 'post_sp_actions') as post_sp_actions, \
+                        self.assertLogs('arc', level='INFO') as captured:
+                    sched.run_sp_job(self.label)
+                self.assertNotIn('sp', sched.job_dict[self.label])
+                post_sp_actions.assert_called_once()
+                self.assertIs(post_sp_actions.call_args.kwargs['job'], job)
+                self.assertEqual(post_sp_actions.call_args.kwargs['sp_path'], job.local_path_to_output_file)
+                self.assertEqual(sched.sp_level, Level(repr=level))
+                self.assertIn('since the optimization was done at the same level of theory',
+                              ' '.join(r.getMessage() for r in captured.records if r.levelno == logging.INFO))
+
+    def test_a_parsed_opt_supplies_the_energy(self):
+        """Test that the geometry path that the scheduler itself writes leads back to the opt job"""
+        sched = self.build_scheduler({'method': 'wb97xd', 'basis': 'def2-tzvp', 'software': 'gaussian'})
+        sched.run_opt_job(self.label)
+        job, = sched.job_dict[self.label]['opt'].values()
+        self.finish_opt(sched, job)
+        sched.run_sp_job(self.label)
+        self.assert_energy_is_from(sched, job)
+
+    def test_the_fine_opt_supplies_the_energy(self):
+        """Test that the energy is read from the fine opt, which made the geometry, and not from the coarse one"""
+        sched = self.build_scheduler({'method': 'wb97xd', 'basis': 'def2-tzvp', 'software': 'gaussian'}, fine=True)
+        sched.run_opt_job(self.label)
+        coarse, = sched.job_dict[self.label]['opt'].values()
+        self.finish_opt(sched, coarse)
+        _, fine = sched.job_dict[self.label]['opt'].values()
+        self.assertTrue(fine.fine)
+        self.finish_opt(sched, fine)
+        sched.run_sp_job(self.label)
+        self.assert_energy_is_from(sched, fine)
+
+    def test_an_opt_restored_at_another_level_does_not_supply_the_energy(self):
+        """Test that an opt that was running at a restart is not taken for a job at the new sp level"""
+        first = self.build_scheduler({'method': 'wb97xd', 'basis': 'def2svp', 'software': 'gaussian'})
+        first.run_opt_job(self.label)
+        old_job, = first.job_dict[self.label]['opt'].values()
+        sched = self.build_scheduler(self.pople_level, restart_dict={'running_jobs': {self.label: [old_job.as_dict()]}})
+        job, = sched.job_dict[self.label]['opt'].values()
+        self.assertEqual(job.level.simple(), 'wb97xd/def2svp')
+        self.finish_opt(sched, job)
+        self.assertEqual(sched.output[self.label]['paths']['geo'], job.local_path_to_output_file)
+        sched.run_sp_job(self.label)
+        self.assert_sp_job_runs(sched, method='b3lyp')
+
+    def test_a_restored_gaussian_opt_holds_the_gaussian_basis_name(self):
+        """Test that an opt job restored with a def2-TZVP level carries the basis name that Gaussian uses"""
+        level = {'method': 'wb97xd', 'basis': 'def2-TZVP', 'software': 'gaussian'}
+        first = self.build_scheduler(level)
+        first.run_opt_job(self.label)
+        old_job, = first.job_dict[self.label]['opt'].values()
+        job_description = dict(old_job.as_dict(), level=level)
+        sched = self.build_scheduler(level, restart_dict={'running_jobs': {self.label: [job_description]}})
+        job, = sched.job_dict[self.label]['opt'].values()
+        self.assertEqual(job.level.basis, 'def2tzvp')
+
+    def test_an_opt_that_did_not_make_the_geometry_does_not_supply_the_energy(self):
+        """Test that the energy is read from the opt job that made the geometry, and not from a later one"""
+        sched = self.build_scheduler(self.pople_level)
+        sched.run_opt_job(self.label)
+        sched.run_opt_job(self.label)
+        geo_job, later_job = sched.job_dict[self.label]['opt'].values()
+        for job in (geo_job, later_job):
+            shutil.copyfile(self.opt_log, job.local_path_to_output_file)
+        sched.output[self.label]['paths']['geo'] = geo_job.local_path_to_output_file
+        with patch.object(sched, 'post_sp_actions') as post_sp_actions:
+            sched.run_sp_job(self.label)
+        self.assertIs(post_sp_actions.call_args.kwargs['job'], geo_job)
 
 
 class TestGetServerJobIds(unittest.TestCase):

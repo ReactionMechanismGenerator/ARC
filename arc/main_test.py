@@ -14,13 +14,14 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from arc.common import ARC_INPUT_SCHEMA_VERSION, VERSION, get_logger
+from arc.common import ARC_INPUT_SCHEMA_VERSION, ARC_TESTING_PATH, VERSION, get_logger
 from arc.exceptions import InputError
 from arc.imports import settings
 from arc.job.adapters.gaussian import GaussianAdapter
 from arc.job.ssh import SSHClient
 from arc.level import Level
 from arc.main import ARC, process_adaptive_levels, ts_adapter_failure_lines
+from arc.parser.parser import parse_geometry
 from arc.scheduler import Scheduler
 from arc.settings.settings import default_levels_of_theory as repo_default_levels_of_theory
 from arc.species.species import ARCSpecies
@@ -1014,6 +1015,95 @@ class TestCheckFileCleanup(unittest.TestCase):
                 arc_logger.removeHandler(handler)
         shutil.rmtree(self.remote_root, ignore_errors=True)
         shutil.rmtree(os.path.dirname(self.project_directory), ignore_errors=True)
+
+
+class TestSpOnlyProject(unittest.TestCase):
+    """A project that asks only for an sp takes no energy from the optimization of an earlier run."""
+
+    label = 'iC3H7'
+    opt_log = os.path.join(ARC_TESTING_PATH, 'opt', 'iC3H7.out')
+
+    def setUp(self):
+        """
+        A method that is run before each unit test. The run neither processes results nor reads the known hosts.
+        """
+        self.folder = tempfile.mkdtemp(prefix='sp_only_')
+        self.addCleanup(shutil.rmtree, self.folder, ignore_errors=True)
+        self.addCleanup(self.close_log_file)
+        for name in ('process_arc_project', 'write_output_yml', 'check_servers_known_hosts'):
+            patcher = patch(f'arc.main.{name}')
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def close_log_file():
+        """Detach ARC's log file handler before the directory it writes into is removed."""
+        arc_logger = get_logger()
+        for handler in arc_logger.handlers[:]:
+            if isinstance(handler, logging.FileHandler):
+                handler.close()
+                arc_logger.removeHandler(handler)
+
+    def execute_sp_only_project(self, level, active=None, opt_level=None):
+        """
+        Execute a project that asks only for the sp of a species that an earlier run optimized. No job is submitted.
+
+        Args:
+            level (str): The level of theory.
+            active (dict, optional): The active space of the species.
+            opt_level (str, optional): The recorded level of the optimization of the species.
+
+        Returns:
+            tuple[ARC, list]: The project, and the label, type and method of each job it asked for.
+        """
+        output = {'paths': {'geo': self.opt_log, 'freq': '', 'sp': '', 'composite': ''},
+                  'job_types': {'opt': True, 'fine': True, 'freq': False, 'sp': False, 'composite': False},
+                  'convergence': None, 'conformers': '', 'isomorphism': '', 'restart': '', 'errors': '',
+                  'warnings': '', 'info': ''}
+        arc0 = ARC(project='sp_only',
+                   project_directory=tempfile.mkdtemp(dir=self.folder),
+                   species=[ARCSpecies(label=self.label, smiles='C[CH]C', xyz=parse_geometry(self.opt_log),
+                                       active=active)],
+                   output={self.label: output},
+                   ess_settings={'molpro': ['local']},
+                   level_of_theory=level,
+                   specific_job_type='sp',
+                   compute_thermo=False,
+                   compute_rates=False)
+        arc0.species[0].opt_level = opt_level
+        with patch.object(Scheduler, 'run_job') as run_job:
+            arc0.execute()
+        return arc0, [(call.kwargs['label'], call.kwargs['job_type'], Level(repr=call.kwargs['level_of_theory']).method)
+                      for call in run_job.call_args_list]
+
+    def test_an_sp_only_project_asks_for_the_sp_job(self):
+        """Test that the sp is asked for, with no CCSD job before MRCI, and that the old log's energy is not stored"""
+        for level, active, method in (('ccsd(t)/cc-pvtz', None, 'ccsd(t)'),
+                                      ('mrci/cc-pvtz', {'e_o': (7, 4), 'occ': [13], 'closed': [9]}, 'mrci')):
+            with self.subTest(level=level):
+                arc0, jobs = self.execute_sp_only_project(level=level, active=active)
+                self.assertIsNone(arc0.scheduler.species_dict[self.label].e_elect)
+                self.assertEqual(jobs, [(self.label, 'sp', method)])
+                self.assertEqual(arc0.output[self.label]['paths']['sp'], '')
+                self.assertFalse(arc0.output[self.label]['convergence'])
+
+    def test_output_yml_names_the_level_at_which_the_optimization_ran(self):
+        """Test that the opt level given to output.yml is the configured one only if the optimizations are at it"""
+        configured, other = 'ccsd(t)/cc-pvtz', 'b3lyp/6-31g(d)'
+        for ran in (other, None):
+            with self.subTest(opt=False, ran=ran), patch('arc.main.write_output_yml') as write_output_yml:
+                arc0, _ = self.execute_sp_only_project(level=configured, opt_level=ran)
+                written = write_output_yml.call_args.kwargs['opt_level']
+                self.assertIsNone(written, str(written))
+        for opt, ran, composite, is_named in ((False, [configured], None, True),
+                                              (True, [None], None, True),
+                                              (True, [configured, other], None, False),
+                                              (True, [None], Level(repr='cbs-qb3'), False)):
+            with self.subTest(opt=opt, ran=ran, composite=str(composite)):
+                arc0.job_types['opt'], arc0.composite_method = opt, composite
+                arc0.scheduler = SimpleNamespace(
+                    species_dict={f'species_{i}': SimpleNamespace(opt_level=level) for i, level in enumerate(ran)})
+                self.assertIs(arc0.get_performed_opt_level(), arc0.opt_level if is_named else None)
 
 
 class TestTsAdapterFailureLines(unittest.TestCase):
