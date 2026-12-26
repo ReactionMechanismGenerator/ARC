@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, List, Optional, Tuple, Union
 
 from arc.common import get_logger, read_yaml_file, save_yaml_file, torsions_to_scans
 from arc.job.adapter import JobAdapter
-from arc.job.adapters.common import _initialize_adapter
+from arc.job.adapters.common import _initialize_adapter, determine_directed_scan_constraints
 from arc.job.factory import register_job_adapter
 from arc.imports import ase_submit, settings
 from arc.settings.settings import ARC_PYTHON, UMA_LATEST_MODEL, find_executable
@@ -225,20 +225,10 @@ class ASEAdapter(JobAdapter):
         """
         Determine the internal coordinate constraints to apply.
 
-        A directed rotor scan is spawned by the Scheduler as one constrained optimization per
-        dihedral point, but ``Scheduler.run_job()`` always passes ``constraints=None`` and hands the
-        adapter ``torsions`` + ``dihedrals`` instead. Without translating those into a constraint the
-        "scan" is an unconstrained optimization repeated at every point, and every point relaxes back
-        to the same minimum, giving a flat V(phi). Torsions are 0-indexed; ARC constraints are
-        1-indexed (as in the xTB and Gaussian adapters).
-
         Returns:
             List[Tuple[List[int], float]]: The constraints, as (1-indexed atom indices, value) pairs.
         """
-        if self.constraints or self.job_type != 'directed_scan' or not self.torsions or not self.dihedrals:
-            return self.constraints
-        return [([index + 1 for index in torsion], dihedral)
-                for torsion, dihedral in zip(self.torsions, self.dihedrals)]
+        return determine_directed_scan_constraints(self)
 
     def write_input_file(self) -> None:
         """

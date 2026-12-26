@@ -695,6 +695,14 @@ that contains only two pivots results in a 1D scan, while a list entry with N pi
 considers all of them and results in an ND scan (if ``_diagonal`` is not specified).
 Note that indices are 1-indexed.
 
+Not every program runs every type. The program is that of the scan's level of theory:
+
+- Gaussian: the ``sp`` and the ``opt`` types
+- ORCA, Molpro, CFOUR, and PySCF: the ``sp`` types
+- ASE: the ``opt`` types
+
+ARC stops at the start with an error for any other combination. It does not check ``ess``.
+
 ARC generates geometries using the ``rotor_scan_resolution`` argument in
 ``settings.py``. An ``'all'`` string entry is also allowed in the value list,
 triggering a directed internal-rotation scan for all torsions in the molecule. If

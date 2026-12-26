@@ -120,6 +120,13 @@ adapters_that_do_not_require_a_level_arg = ['xtb', 'torchani', 'ase']
 default_incore_adapters = ['autotst', 'gcn', 'goflow', 'heuristics', 'kinbot', 'linear', 'openbabel',
                            'psi4', 'rits', 'torchani', 'xtb', 'xtb_gsm']
 
+DIRECTED_SCAN_KINDS_BY_ESS = {'gaussian': ('sp', 'opt'),
+                              'orca': ('sp',),
+                              'molpro': ('sp',),
+                              'cfour': ('sp',),
+                              'pyscf': ('sp',),
+                              'ase': ('opt',)}
+
 
 def _initialize_adapter(obj: JobAdapter,
                         is_ts: bool,
@@ -1007,6 +1014,36 @@ def combine_parameters(input_dict: dict, terms: list) -> tuple[dict, list]:
     parameters.sort()
 
     return input_dict_copy, parameters
+
+
+def get_directed_scan_kind(directed_scan_type: str | None) -> str | None:
+    """
+    Get the kind of calculation that a directed scan type asks for at each point. A diagonal type has the same kind.
+
+    Args:
+        directed_scan_type (str | None): The directed scan type, e.g., ``'brute_force_sp_diagonal'``.
+
+    Returns:
+        str | None: ``'sp'``, ``'opt'``, or ``'ess'``. ``None`` if there is no type.
+    """
+    return directed_scan_type.removesuffix('_diagonal').split('_')[-1] if directed_scan_type else None
+
+
+def determine_directed_scan_constraints(obj: JobAdapter) -> list[tuple[list[int], float]]:
+    """
+    Determine the constraints of a job. The Scheduler gives a point of a directed scan ``torsions`` and ``dihedrals``
+    and no constraints; each torsion is then held at its dihedral, so that the point does not relax to the minimum.
+    Torsions are 0-indexed, constraints are 1-indexed.
+
+    Args:
+        obj (JobAdapter): The job adapter object.
+
+    Returns:
+        list[tuple[list[int], float]]: The constraints, as (1-indexed atom indices, value) pairs.
+    """
+    if obj.constraints or obj.job_type != 'directed_scan' or not obj.torsions or not obj.dihedrals:
+        return obj.constraints
+    return [([index + 1 for index in torsion], dihedral) for torsion, dihedral in zip(obj.torsions, obj.dihedrals)]
 
 
 def order_product_guess_by_atom_map(xyz: dict,

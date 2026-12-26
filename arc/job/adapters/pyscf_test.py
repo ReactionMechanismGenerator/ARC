@@ -19,11 +19,12 @@ from unittest.mock import patch
 
 import numpy as np
 
-from arc.common import read_yaml_file, save_yaml_file
+from arc.common import almost_equal_coords, read_yaml_file, save_yaml_file
 from arc.job.adapters.pyscf_adapter import PySCFAdapter
 from arc.level import Level
 from arc.parser.adapters.yaml import CARTESIAN_CONVENTION, YAMLParser
 from arc.settings.settings import PYSCF_PYTHON
+from arc.species.converter import modify_coords
 from arc.species.species import ARCSpecies
 
 HAS_PYSCF = importlib.util.find_spec('pyscf') is not None
@@ -175,6 +176,24 @@ class TestPySCFAdapter(unittest.TestCase):
         self.assertEqual(data['settings']['method'], 'wb97m-v')
         self.assertEqual(data['settings']['basis'], 'def2tzvp')
         self.assertEqual(data['xyz']['symbols'], ('O', 'H'))
+
+    def test_a_scan_point_without_optimization_holds_the_geometry_of_the_job(self):
+        """The input of a scan point holds the geometry of the job, not of the species, and no constraint."""
+        species = ARCSpecies(label='HOOH', xyz="""H       0.86000   -0.03000    0.62000
+                                                  O       0.10000    0.00000    0.00000
+                                                  O      -1.10000    0.00000    0.00000
+                                                  H      -1.30000    0.94000    0.00000""")
+        xyz = modify_coords(coords=species.get_xyz(), indices=[0, 1, 2, 3], new_value=60.0,
+                            modification_type='groups', mol=species.mol)
+        job = PySCFAdapter(execution_type='incore', job_type='directed_scan', project='test_point', testing=True,
+                           project_directory=os.path.join(self.project_directory, 'test_point'),
+                           level=Level(repr='wb97m-v/def2tzvp'), directed_scan_type='brute_force_sp',
+                           torsions=[[0, 1, 2, 3]], dihedrals=[60.0], species=[species], xyz=xyz)
+        job.write_input_file()
+        data = read_yaml_file(os.path.join(job.local_path, 'input.yml'))
+        self.assertEqual((data['job_type'], data['constraints']), ('directed_scan', list()))
+        self.assertTrue(almost_equal_coords(data['xyz'], xyz))
+        self.assertFalse(almost_equal_coords(data['xyz'], species.get_xyz()))
 
     def test_write_submit_script(self):
         """Test writing the submission script for the queue fallback path."""

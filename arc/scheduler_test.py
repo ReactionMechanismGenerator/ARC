@@ -24,15 +24,16 @@ from arc.checks.common import (IRC_CAUSE_COMPARISON_INCONCLUSIVE, IRC_CAUSE_ENDP
                                IRC_CAUSE_JOB_FAILED, IRC_JOB_FAILED_WARNING, TS_IRC_NOT_CONFIRMED_MARKER,
                                get_ts_validation_comment)
 from arc.checks.ts import check_ts
-from arc.common import (ARC_PATH, ARC_TESTING_PATH, almost_equal_coords_lists, initialize_job_types, read_yaml_file,
-                        save_yaml_file)
+from arc.common import (ARC_PATH, ARC_TESTING_PATH, almost_equal_coords_lists, get_angle_in_180_range,
+                        initialize_job_types, read_yaml_file, save_yaml_file)
 from arc.constants import E_h_kJmol
-from arc.exceptions import DependencyError, ReactionError
+from arc.exceptions import DependencyError, InputError, ReactionError
 from arc.job.adapter import JobAdapter
 from arc.job.adapters.common import (adopted_reference_is_unrestricted, default_incore_adapters,
                                       derived_instability_breaks_spin_symmetry, is_restricted,
                                       REFERENCE_AGNOSTIC_METHOD_TYPES, REFERENCE_CHANGE_AVAILABLE_KEY,
                                       ts_adapters_by_rmg_family, ts_adapters_for_unknown_unimolecular)
+from arc.job.adapters.gaussian import GaussianAdapter
 from arc.job.adapters.ts.crest import engine_unavailable_reason as crest_engine_unavailable_reason
 from arc.job.factory import job_factory
 from arc.job.pipe.pipe_coordinator import PipeCoordinator
@@ -57,6 +58,7 @@ from arc.imports import settings
 from arc.reaction import ARCReaction
 from arc.species.converter import str_to_xyz, xyz_to_str
 from arc.species.species import ARCSpecies, TSGuess
+from arc.species.vectors import calculate_dihedral_angle
 
 
 default_levels_of_theory = settings['default_levels_of_theory']
@@ -6776,6 +6778,30 @@ H      -0.38158795    1.01273118   -0.02607927""")),
                                      level_of_theory=Level(repr='wb97xd/def2tzvp'))
         self.assertIn('ESS troubleshooting attempts exhausted', self.sched1.output[label]['errors'])
 
+    def test_a_failed_scan_point_runs_again_on_its_own_geometry(self):
+        """
+        A failed point of a directed scan runs again on the geometry of the point.
+        A failed single point of a species runs again on the geometry of the species.
+        """
+        label, species_xyz = 'methylamine', self.spc1.get_xyz()
+        self.spc1.final_xyz = species_xyz
+        point_xyz = {**species_xyz, 'coords': species_xyz['coords'][:-1] + ((1.3, -0.7, 0.4),)}
+        scan = {'directed_scan_type': 'brute_force_sp', 'torsions': [[2, 0, 1, 5]], 'dihedrals': [120.0],
+                'rotor_index': 0}
+        cases = (('directed_scan', scan, point_xyz, 211), ('sp', dict(), species_xyz, 212))
+        for job_type, arguments, wanted_xyz, job_num in cases:
+            with self.subTest(job_type=job_type):
+                job = job_factory(job_adapter='gaussian', project='project_test', ess_settings=self.ess_settings,
+                                  species=[self.spc1], xyz=point_xyz, job_type=job_type, job_num=job_num,
+                                  level=Level(repr={'method': 'wb97xd', 'basis': 'def2tzvp'}),
+                                  project_directory=self.project_directory, **arguments)
+                job.job_status = ['done', {'status': 'errored', 'keywords': ['SCF'], 'error': '', 'line': ''}]
+                with patch.object(self.sched1, 'run_job') as run_job:
+                    self.sched1.troubleshoot_ess(label=label, job=job, level_of_theory=job.level)
+                run_job.assert_called_once()
+                self.assertEqual(run_job.call_args.kwargs['job_type'], job_type)
+                self.assertEqual(run_job.call_args.kwargs['xyz'], wanted_xyz)
+
     def test_troubleshoot_ess_under_max_attempts(self):
         """Test that troubleshoot_ess does not block when under the max_ess_trsh limit."""
         label = 'methylamine'
@@ -8887,6 +8913,188 @@ class TestTsGuessPathProvenance(unittest.TestCase):
             _ts_guess_path_provenance(guess),
             ('gsm', '/run/stringfile.xyz0000'),
         )
+
+
+class TestDirectedScanPairs(unittest.TestCase):
+    """
+    Contains unit tests for the check of directed scan types against the programs that run them.
+    """
+    @classmethod
+    def setUpClass(cls):
+        """A method that is run before all unit tests in this class."""
+        cls.levels = {software: Level(method='wb97xd', basis='def2tzvp', software=software)
+                      for software in ('gaussian', 'orca', 'molpro', 'cfour', 'pyscf', 'qchem', 'terachem')}
+        cls.levels.update({'ase': Level(method='uma'), 'xtb': Level(method='gfn2')})
+
+    def start(self, software, *scan_types, rotors=True, yml_path=None, prepare=None, **kwargs):
+        """
+        Start a testing Scheduler with run_job patched, with one species of ethanol for each directed scan type.
+        The Scheduler is kept in ``self.scheduler``.
+
+        Args:
+            software (str): The program of the scan level.
+            scan_types (str): The directed scan type of each species, which is also the end of its label.
+            rotors (bool, optional): Whether rotor scans are asked for.
+            yml_path (str, optional): The Arkane YAML file that each species is read from, in place of ethanol.
+            prepare (Callable, optional): A function that changes each of these species before the start.
+
+        Returns:
+            MagicMock: The patched run_job.
+        """
+        project_directory = tempfile.mkdtemp(prefix='arc_test_directed_scan_pairs_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        species = [ARCSpecies(label=f'spc_{scan_type}', smiles=None if yml_path else 'CCO', yml_path=yml_path,
+                              directed_rotors={scan_type: ['all']}) for scan_type in scan_types]
+        for spc in species if prepare is not None else list():
+            prepare(spc)
+        with patch.object(Scheduler, 'run_job') as run_job:
+            self.scheduler = Scheduler(
+                project='directed_scan_pairs', ess_settings={software: ['server1']}, testing=True,
+                species_list=[ARCSpecies(label='H', smiles='[H]')] + species,
+                opt_level=self.levels['gaussian'], freq_level=self.levels['gaussian'],
+                sp_level=Level(repr='b3lyp/6-311+g(d,p)'), scan_level=self.levels[software],
+                project_directory=project_directory, job_types={**initialize_job_types(), 'rotors': rotors}, **kwargs)
+        return run_job
+
+    def refuse(self, software, *scan_types, **kwargs):
+        """
+        Start a testing Scheduler that has to refuse a directed scan before it submits any job.
+
+        Args:
+            software (str): The program of the scan level.
+            scan_types (str): The directed scan type of each species.
+
+        Returns:
+            str: The message of the error, which is also logged.
+        """
+        with patch.object(Scheduler, 'run_sp_job') as run_sp_job, self.assertLogs('arc', level='ERROR') as captured, \
+                self.assertRaises(InputError) as context:
+            self.start(software, *scan_types, **kwargs)
+        run_sp_job.assert_not_called()
+        message = str(context.exception)
+        self.assertIn(message, [record.getMessage() for record in captured.records])
+        return message
+
+    def test_a_pair_that_works_starts(self):
+        """A directed scan type starts with each program that runs it, and its diagonal type follows it."""
+        pairs = [(software, 'brute_force_sp') for software in ('gaussian', 'orca', 'molpro', 'cfour', 'pyscf')]
+        pairs += [(software, scan_type) for software in ('gaussian', 'ase')
+                  for scan_type in ('cont_opt', 'brute_force_opt', 'cont_opt_diagonal')]
+        pairs += [('orca', 'brute_force_sp_diagonal'), ('qchem', 'ess'), ('ase', 'ess')]
+        for software, scan_type in pairs:
+            with self.subTest(software=software, directed_scan_type=scan_type):
+                self.assertEqual([call.kwargs['label'] for call in self.start(software, scan_type).call_args_list],
+                                 ['H'])
+
+    def test_a_pair_that_does_not_work_is_refused(self):
+        """A directed scan type is refused with each program that does not run it, xTB included."""
+        pairs = [(software, 'cont_opt') for software in ('orca', 'molpro', 'cfour', 'pyscf', 'qchem', 'xtb')]
+        pairs += [(software, 'brute_force_sp') for software in ('ase', 'qchem', 'terachem', 'xtb')]
+        pairs += [('orca', 'brute_force_opt_diagonal'), ('ase', 'brute_force_sp_diagonal')]
+        for software, scan_type in pairs:
+            with self.subTest(software=software, directed_scan_type=scan_type):
+                message = self.refuse(software, scan_type)
+                self.assertRegex(message, rf'\bspc_{scan_type}\b.*\b{scan_type}\b.*\b{software}\b')
+
+    def test_every_wrong_pair_stands_in_one_message(self):
+        """One message names each species with a wrong pair, and no species with a right one."""
+        message = self.refuse('orca', 'cont_opt', 'brute_force_sp', 'brute_force_opt')
+        self.assertIn('spc_cont_opt', message)
+        self.assertIn('spc_brute_force_opt', message)
+        self.assertNotIn('spc_brute_force_sp', message)
+
+    def test_an_adaptive_level_decides_the_program(self):
+        """The program of a scan point is that of the adaptive level, where one is given for directed scans."""
+        adaptive_levels = {(0, 'inf'): {('directed_scan',): self.levels['orca']}}
+        self.assertRegex(self.refuse('gaussian', 'cont_opt', adaptive_levels=adaptive_levels), r'\borca\b')
+        self.start('ase', 'brute_force_sp', adaptive_levels=adaptive_levels)
+
+    def test_a_species_that_runs_no_directed_scan_is_not_checked(self):
+        """A wrong pair does not stop ARC without rotor scans, nor for a converged or an Arkane YAML species."""
+        self.start('orca', 'cont_opt', rotors=False)
+        self.start('orca', 'cont_opt', yml_path=os.path.join(ARC_TESTING_PATH, 'yml_testing', 'N4H6.yml'))
+        converged = {'paths': {'geo': ''}, 'job_types': {'sp': True, 'composite': False}, 'restart': '',
+                     'errors': '', 'info': '', 'convergence': True}
+        self.start('orca', 'cont_opt', output={'H': copy.deepcopy(converged), 'spc_cont_opt': converged})
+
+    def test_a_species_with_unknown_atoms_has_no_adaptive_level_to_check(self):
+        """ARC starts with adaptive levels and a species whose heavy atoms are not known yet, e.g., a TS."""
+        with patch.object(ARCSpecies, 'number_of_heavy_atoms', None):
+            self.start('orca', 'cont_opt', adaptive_levels={(0, 'inf'): dict()})
+
+    def test_a_species_marked_for_no_rotor_scans_is_not_checked(self):
+        """A wrong pair does not stop ARC for a species whose rotors_dict is None, since it runs no scan."""
+        run_job = self.start('orca', 'cont_opt', prepare=lambda spc: setattr(spc, 'rotors_dict', None))
+        self.assertEqual([call.kwargs['label'] for call in run_job.call_args_list], ['H'])
+
+    def restart_converged(self, method, success, scan_path):
+        """
+        Restart ARC with a wrong pair on a converged species, next to a hydrogen atom that has not run yet.
+
+        Args:
+            method (Callable): Either ``self.start`` or ``self.refuse``.
+            success (bool | None): The result of each rotor of the species.
+            scan_path (str): The path to the scan of each rotor of the species.
+
+        Returns:
+            MagicMock | str: What ``method`` returns.
+        """
+        def prepare(spc):
+            """Give the species its rotors, with the result and the path."""
+            spc.determine_rotors()
+            self.assertEqual(len(spc.rotors_dict), 2)
+            for rotor in spc.rotors_dict.values():
+                rotor.update({'success': success, 'scan_path': scan_path})
+
+        output = {label: {'paths': {'geo': geo}, 'job_types': {'sp': converged, 'composite': False}, 'restart': '',
+                          'errors': '', 'info': '', 'convergence': converged}
+                  for label, geo, converged in (('H', '', None), ('spc_cont_opt', 'geo.log', True))}
+        return method('orca', 'cont_opt', prepare=prepare, output=output)
+
+    def test_a_converged_species_that_owes_a_scan_is_checked(self):
+        """A wrong pair on a converged species stops ARC if a rotor was never scanned, since the restart scans it."""
+        self.assertIn('spc_cont_opt', self.restart_converged(self.refuse, success=None, scan_path=''))
+
+    def test_a_converged_species_that_owes_no_scan_is_not_checked(self):
+        """A wrong pair on a converged species does not stop ARC if each of its rotors has a scan."""
+        run_job = self.restart_converged(self.start, success=True, scan_path=__file__)
+        self.assertEqual([call.kwargs['label'] for call in run_job.call_args_list], ['H'])
+
+    def test_a_scan_point_holds_the_angles_that_it_reports(self):
+        """The input of each scan point has the angles of its dihedrals in the geometry, and holds these torsions."""
+        def prepare(spc):
+            """Join the two rotors of the species to one scan of two dimensions."""
+            spc.final_xyz = spc.get_xyz()
+            spc.directed_rotors = {scan_type: [['all']] for scan_type in spc.directed_rotors}
+            spc.determine_rotors()
+
+        for scan_type, number_of_points in (('brute_force_opt', 16), ('cont_opt', 2)):
+            self.start('gaussian', scan_type, prepare=prepare)
+            spc = self.scheduler.species_dict[f'spc_{scan_type}']
+            with patch('arc.scheduler.rotor_scan_resolution', 120), \
+                    patch.object(self.scheduler, 'run_job') as run_job:
+                self.scheduler.spawn_directed_scan_jobs(spc.label, rotor_index=0)
+                if scan_type == 'cont_opt':
+                    self.scheduler.spawn_directed_scan_jobs(spc.label, rotor_index=0, xyz=spc.final_xyz)
+            self.assertEqual(run_job.call_count, number_of_points)
+            for i, call in enumerate(run_job.call_args_list):
+                arguments = dict(call.kwargs)
+                self.assertEqual(arguments.pop('label'), spc.label)
+                torsions, dihedrals = arguments['torsions'], arguments['dihedrals']
+                with self.subTest(directed_scan_type=scan_type, point=i, dihedrals=dihedrals):
+                    job = GaussianAdapter(project='test', project_directory=self.scheduler.project_directory,
+                                          job_name=f'point_{i}', job_num=i, level=arguments.pop('level_of_theory'),
+                                          species=[spc], testing=True, **arguments)
+                    job.write_input_file()
+                    with open(os.path.join(job.local_path, 'input.gjf'), 'r') as f:
+                        deck = f.read()
+                    xyz = str_to_xyz(deck.split('\n0 1\n')[1].split('\n\n')[0])
+                    self.assertEqual((len(torsions), len(dihedrals)), (2, 2))
+                    for torsion, dihedral in zip(torsions, dihedrals):
+                        angle = calculate_dihedral_angle(coords=xyz['coords'], torsion=torsion)
+                        self.assertAlmostEqual(get_angle_in_180_range(angle - dihedral, round_to=None), 0, delta=0.01)
+                    self.assertEqual([line for line in deck.splitlines() if line.startswith('D ')],
+                                     [f'D {" ".join(str(index + 1) for index in torsion)} F' for torsion in torsions])
 
 
 class TestScanSoftwareStamp(unittest.TestCase):
