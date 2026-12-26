@@ -8,6 +8,7 @@ This module contains unit tests for the arc.scheduler module
 import contextlib
 import copy
 import csv
+import itertools
 import logging
 import shlex
 import tempfile
@@ -15011,6 +15012,235 @@ class TestSpawnTsJobsCrestQueueJob(unittest.TestCase):
         with patch.object(Scheduler, 'run_ts_conformer_jobs') as mock_run_ts_conformer_jobs:
             sched.run_conformer_jobs(labels=[rxn.ts_label])
         mock_run_ts_conformer_jobs.assert_not_called()
+
+
+class TestJobKilledAtALimit(unittest.TestCase):
+    """A job PBS killed at a limit, from the files on disk through end_job() and troubleshoot_ess()."""
+
+    LABEL = 'methylamine'
+    LEVELS = {'gaussian': 'wb97xd/def2tzvp', 'orca': 'dlpno-ccsd(t)/def2-tzvp', 'molpro': 'ccsd(t)/cc-pvtz',
+              'qchem': 'wb97x-v/def2-tzvp'}
+    MEMORY_LINE = '=>> PBS: job killed: mem 36045000kb exceeded limit 34406400kb'
+    UNKNOWN_LINE = '=>> PBS: job killed: ncpus 37.94 exceeded limit 36 (sum)'
+    NODE_MEMORY = 64
+
+    def setUp(self):
+        self.project_directory = tempfile.mkdtemp(prefix='arc_test_kill_')
+        self.addCleanup(shutil.rmtree, self.project_directory, ignore_errors=True)
+        server = {'cluster_soft': 'PBS', 'un': 'tester', 'cpus': 8, 'memory': self.NODE_MEMORY,
+                  'queues': {'testq': '240:00:00'}}
+        submit_scripts = {'local': {adapter: '{memory}' for adapter in self.LEVELS}}
+        self.submitted = list()
+        for patcher in (patch.dict(settings['servers'], {'local': server}),
+                        patch.dict(settings['submit_filenames'], {'PBS': 'submit.sh'}),
+                        patch('arc.job.adapter.submit_scripts', submit_scripts),
+                        patch('arc.job.adapter.submit_job', side_effect=self.submit),
+                        patch('arc.job.adapter.check_job_status', return_value='done'),
+                        patch('arc.job.adapter.local_arc_path', self.project_directory),
+                        patch('arc.job.trsh.execute_command', return_value=([], [])),
+                        patch('arc.scheduler.Scheduler.check_max_simultaneous_jobs_limit', return_value=SUBMIT),
+                        patch('time.sleep')):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def submit(self, path, **kwargs):
+        """Stand in for the submission: it keeps the submit script of each job that was sent."""
+        with open(os.path.join(path, 'submit.sh')) as f:
+            self.submitted.append(f.read())
+        return 'running', str(100 + len(self.submitted))
+
+    def scheduler(self, restart_dict=None) -> Scheduler:
+        """A Scheduler of one species that starts no job by itself."""
+        return Scheduler(project='killed', ess_settings={adapter: ['local'] for adapter in self.LEVELS},
+                         species_list=[ARCSpecies(label=self.LABEL, smiles='CN', xyz=TestQueueOutageBound.XYZ)],
+                         conformer_opt_level=Level(repr=default_levels_of_theory['conformer']),
+                         opt_level=Level(repr=default_levels_of_theory['opt']),
+                         freq_level=Level(repr=default_levels_of_theory['freq']),
+                         sp_level=Level(repr=default_levels_of_theory['sp']),
+                         scan_level=Level(repr=default_levels_of_theory['scan']),
+                         project_directory=self.project_directory, testing=True,
+                         job_types=dict(_FakeClusterTestCase.JOB_TYPES), dont_gen_confs=[self.LABEL],
+                         restart_dict=restart_dict if restart_dict is not None else dict())
+
+    def run_sp(self, sched, adapter='gaussian', memory=None):
+        """Send one single point job."""
+        sched.run_job(label=self.LABEL, xyz=sched.species_dict[self.LABEL].get_xyz(), job_type='sp', memory=memory,
+                      level_of_theory=Level(repr=self.LEVELS[adapter]), job_adapter=adapter)
+        return self.latest(sched)
+
+    def latest(self, sched):
+        """The last single point job."""
+        return list(sched.job_dict[self.LABEL]['sp'].values())[-1]
+
+    def end(self, sched, job, line, output='cut short\n'):
+        """Leave the files of a killed job, and let the Scheduler end it as its main loop does."""
+        for path, content in ((os.path.join(job.local_path, 'err.txt'), f'{line}\n'),
+                              (job.local_path_to_output_file, output)):
+            if content is not None:
+                with open(path, 'w') as f:
+                    f.write(content)
+        if sched.end_job(job=job, label=self.LABEL, job_name=job.job_name):
+            sched.check_sp_job(label=self.LABEL, job=job)
+
+    def assert_failed(self, sched, logged, line):
+        """The species has no job left, and the log and the species' errors hold the kill line."""
+        self.assertEqual(sched.running_jobs[self.LABEL], list())
+        self.assertIn(line.lower(), sched.output[self.LABEL]['errors'])
+        self.assertTrue(any(line.lower() in record.getMessage() for record in logged.records
+                            if record.levelno == logging.ERROR), logged.output)
+
+    def assert_requests_fit_the_node(self):
+        """No submitted job asks for more memory than the node has."""
+        for request in self.submitted:
+            self.assertLessEqual(int(request), self.NODE_MEMORY * 1024)
+
+    def test_a_memory_kill_is_sent_again_with_more_memory(self):
+        """Twice the 40 GB is above the node memory cap, so that Gaussian job is sent again at exactly the cap.
+        An earlier rerun for a missing output does not use up the one for the memory."""
+        for (adapter, memory), output in itertools.product((('gaussian', 10), ('gaussian', 40), ('orca', 10),
+                                                            ('molpro', 10)), ('cut short\n', None)):
+            with self.subTest(adapter=adapter, memory=memory, output=output):
+                self.submitted.clear()
+                sched = self.scheduler()
+                job = self.run_sp(sched, adapter=adapter, memory=memory)
+                if output is None:
+                    job.ess_trsh_methods.append('restart_due_to_file_not_found')
+                with self.assertLogs('arc', level='INFO') as logged:
+                    self.end(sched, job, self.MEMORY_LINE, output=output)
+                self.assertEqual(len(self.submitted), 2)
+                self.assertGreater(int(self.submitted[1]), int(self.submitted[0]))
+                self.assert_requests_fit_the_node()
+                self.assertEqual(sched.running_jobs[self.LABEL], [self.latest(sched).job_name])
+                self.assertGreater(self.latest(sched).job_memory_gb, memory)
+                self.assertTrue(any(self.MEMORY_LINE.lower() in message for message in logged.output))
+
+    def test_a_memory_kill_just_below_the_node_memory_cap_is_not_sent_again(self):
+        """The job already asked for as much as a capped job does."""
+        for adapter in self.LEVELS:
+            with self.subTest(adapter=adapter):
+                self.submitted.clear()
+                sched = self.scheduler()
+                job = self.run_sp(sched, adapter=adapter, memory=0.94 * self.NODE_MEMORY)
+                with self.assertLogs('arc', level='INFO') as logged:
+                    self.end(sched, job, self.MEMORY_LINE)
+                self.assertEqual(len(self.submitted), 1)
+                self.assert_requests_fit_the_node()
+                self.assert_failed(sched, logged, self.MEMORY_LINE)
+
+    def test_a_memory_kill_at_the_node_memory_cap_is_not_sent_again(self):
+        for adapter in self.LEVELS:
+            for output in ('cut short\n', None):
+                with self.subTest(adapter=adapter, output=output):
+                    self.submitted.clear()
+                    sched = self.scheduler()
+                    job = self.run_sp(sched, adapter=adapter, memory=10 * self.NODE_MEMORY)
+                    self.assertAlmostEqual(job.job_memory_gb, 0.95 * self.NODE_MEMORY)
+                    with self.assertLogs('arc', level='INFO') as logged:
+                        self.end(sched, job, self.MEMORY_LINE, output=output)
+                    self.assertEqual(len(self.submitted), 1)
+                    self.assert_failed(sched, logged, self.MEMORY_LINE)
+
+    def test_repeated_memory_kills_end(self):
+        """Each job asks for more than the one before, until none can."""
+        for adapter in self.LEVELS:
+            with self.subTest(adapter=adapter):
+                self.submitted.clear()
+                sched = self.scheduler()
+                job = self.run_sp(sched, adapter=adapter, memory=10)
+                with self.assertLogs('arc', level='INFO') as logged:
+                    for _ in range(10):
+                        self.end(sched, job, self.MEMORY_LINE)
+                        if not sched.running_jobs[self.LABEL]:
+                            break
+                        job = self.latest(sched)
+                requests = [int(request) for request in self.submitted]
+                self.assertEqual(requests, sorted(set(requests)))
+                self.assert_requests_fit_the_node()
+                self.assert_failed(sched, logged, self.MEMORY_LINE)
+
+    def test_a_killed_conformer_job_without_an_output_leaves_its_successor_running(self):
+        """The next job of a conformer has the name of the killed one."""
+        sched = self.scheduler()
+        sched.species_dict[self.LABEL].conformers = [sched.species_dict[self.LABEL].get_xyz()]
+        sched.run_job(label=self.LABEL, xyz=sched.species_dict[self.LABEL].get_xyz(), job_type='conf_opt', memory=10,
+                      conformer=0, level_of_theory=Level(repr=self.LEVELS['gaussian']), job_adapter='gaussian')
+        killed = sched.job_dict[self.LABEL]['conf_opt'][0]
+        with open(os.path.join(killed.local_path, 'err.txt'), 'w') as f:
+            f.write(self.MEMORY_LINE)
+        self.assertFalse(sched.end_job(job=killed, label=self.LABEL, job_name='conf_opt_0'))
+        self.assertEqual(len(self.submitted), 2)
+        self.assertEqual(sched.running_jobs[self.LABEL], ['conf_opt_0'])
+        self.assertGreater(sched.job_dict[self.LABEL]['conf_opt'][0].job_memory_gb, 10)
+
+    def test_a_job_killed_at_an_unknown_limit_is_sent_again_once_then_fails(self):
+        for adapter in self.LEVELS:
+            for outputs in (('cut short\n', 'cut short\n'), (None, None), (None, 'cut short\n'), ('cut short\n', None)):
+                with self.subTest(adapter=adapter, outputs=outputs):
+                    self.submitted.clear()
+                    sched = self.scheduler()
+                    self.run_sp(sched, adapter=adapter)
+                    self.end_until_none_is_left(sched, outputs)
+
+    def end_until_none_is_left(self, sched, outputs):
+        """End each job as killed at an unknown limit, and check that the first is sent again and the second fails."""
+        with self.assertLogs('arc', level='INFO') as logged:
+            for i in range(10):
+                if not sched.running_jobs[self.LABEL]:
+                    break
+                job = sched.job_dict[self.LABEL]['sp'][sched.running_jobs[self.LABEL][0]]
+                self.end(sched, job, self.UNKNOWN_LINE, output=outputs[i] if i < len(outputs) else 'cut short\n')
+        self.assertEqual(len(self.submitted), 2)
+        self.assertEqual(len(set(self.submitted)), 1)
+        self.assertEqual(sum('Sending it again once' in message and self.UNKNOWN_LINE.lower() in message
+                             for message in logged.output), 1, logged.output)
+        self.assert_failed(sched, logged, self.UNKNOWN_LINE)
+
+    def test_the_bound_of_an_unknown_limit_holds_over_a_restart(self):
+        """The job that was sent again is read from the restart file, and is not sent a third time."""
+        sched = self.scheduler()
+        self.end(sched, self.run_sp(sched), self.UNKNOWN_LINE)
+        self.assertEqual(len(self.submitted), 2)
+        sched = self.scheduler(restart_dict=read_yaml_file(os.path.join(self.project_directory, 'restart.yml')))
+        self.assertEqual(len(sched.running_jobs[self.LABEL]), 1)
+        with self.assertLogs('arc', level='INFO') as logged:
+            self.end(sched, self.latest(sched), self.UNKNOWN_LINE)
+        self.assertEqual(len(self.submitted), 2)
+        self.assert_failed(sched, logged, self.UNKNOWN_LINE)
+
+    def test_a_conformer_killed_at_an_unknown_limit_records_the_kill(self):
+        """parse_conformer() troubleshoots a job once, which must not hide the second kill."""
+        sched = self.scheduler()
+        xyz = sched.species_dict[self.LABEL].get_xyz()
+        sched.species_dict[self.LABEL].conformers = [xyz]
+        sched.run_job(label=self.LABEL, xyz=xyz, job_type='conf_opt', conformer=0, job_adapter='gaussian',
+                      level_of_theory=Level(repr=self.LEVELS['gaussian']))
+        with self.assertLogs('arc', level='INFO') as logged:
+            for _ in range(2):
+                job = sched.job_dict[self.LABEL]['conf_opt'][0]
+                for name, content in (('err.txt', self.UNKNOWN_LINE), ('input.log', 'cut short\n')):
+                    with open(os.path.join(job.local_path, name), 'w') as f:
+                        f.write(content)
+                self.assertTrue(sched.end_job(job=job, label=self.LABEL, job_name='conf_opt_0'))
+                sched.parse_conformer(job=job, label=self.LABEL, i=0)
+        self.assertEqual(len(self.submitted), 2)
+        self.assert_failed(sched, logged, self.UNKNOWN_LINE)
+
+    def test_a_killed_ts_search_or_irc_job_without_an_output_is_not_sent_again(self):
+        """These jobs have no troubleshooting that could give them more memory."""
+        for kwargs in (dict(tsg=0), dict(irc_direction='forward')):
+            with self.subTest(**kwargs):
+                sched = self.scheduler()
+                job = self.run_sp(sched)
+                for key, value in kwargs.items():
+                    setattr(job, key, value)
+                if 'irc_direction' in kwargs:
+                    job.job_type = 'irc'
+                self.submitted.clear()
+                with self.assertLogs('arc', level='INFO') as logged:
+                    self.end(sched, job, self.MEMORY_LINE, output=None)
+                self.assertEqual(self.submitted, list())
+                self.assertEqual(job.job_status[0], 'errored')
+                self.assert_failed(sched, logged, self.MEMORY_LINE)
 
 
 if __name__ == '__main__':

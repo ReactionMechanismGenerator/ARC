@@ -9,6 +9,7 @@ A multiprocess job could be executed "incore" (taking no advantage of potential 
 or be submitted to the queue, in which case a powerful "pipe" (similar to job arrays) will be created.
 """
 
+import copy
 import csv
 import datetime
 import itertools
@@ -67,6 +68,8 @@ constraint_type_dict = {2: 'B', 3: 'A', 4: 'D'}
 MEMORY_GB_TO_MIB = 1024
 DEFAULT_JOB_MEMORY_OVERHEAD = 1.10
 CAPPED_JOB_MEMORY_OVERHEAD = 1.05
+
+PBS_KILL_PATTERN = re.compile(r'job killed:\s+(\w+)\s+\S+\s+exceeded limit\s+(\S+)')
 
 
 class JobEnum(str, Enum):
@@ -173,6 +176,7 @@ class JobAdapter(ABC):
 
     check_file_name = 'check.chk'
     guess_file_name = 'check.chk'
+    warned_about_odd_bytes = False
 
     @abstractmethod
     def write_input_file(self) -> None:
@@ -810,6 +814,8 @@ class JobAdapter(ABC):
         """
         Set cpu and memory based on ESS and cluster software.
         This is not an abstract method and should not be overwritten.
+        A job just below the memory cap asks for no more than a job that was cut to it: with the default overhead, its
+        request would exceed the node.
         """
         max_cpu = servers[self.server].get('cpus', None) if self.server is not None else 8  # Max cpus per node on server
         # Set to 8 if user did not specify cpu in settings and in ARC input file.
@@ -819,15 +825,16 @@ class JobAdapter(ABC):
         self.cpu_cores = self.cpu_cores or job_cpu_cores
         max_mem = servers[self.server].get('memory', None) if self.server is not None else 32.0  # Max memory per node in GB.
         job_max_server_node_memory_allocation = default_job_settings.get('job_max_server_node_memory_allocation', 0.95)
+        capped_request_mib = max_mem * job_max_server_node_memory_allocation * MEMORY_GB_TO_MIB \
+            * CAPPED_JOB_MEMORY_OVERHEAD if max_mem is not None else math.inf
         if max_mem is not None and self.job_memory_gb > max_mem * job_max_server_node_memory_allocation:
             logger.warning(f'The memory for job {self.job_name} using {self.job_adapter} ({self.job_memory_gb} GB) '
                            f'exceeds {100 * job_max_server_node_memory_allocation}% of the the maximum node memory on '
                            f'{self.server}. Setting it to {job_max_server_node_memory_allocation * max_mem:.2f} GB.')
             self.job_memory_gb = job_max_server_node_memory_allocation * max_mem
-            total_submit_script_memory_mib = math.ceil(self.job_memory_gb * MEMORY_GB_TO_MIB * CAPPED_JOB_MEMORY_OVERHEAD)
             self.job_status[1]['keywords'].append('max_total_job_memory')  # Useful info when troubleshooting.
-        else:
-            total_submit_script_memory_mib = math.ceil(self.job_memory_gb * MEMORY_GB_TO_MIB * DEFAULT_JOB_MEMORY_OVERHEAD)
+        total_submit_script_memory_mib = math.ceil(min(self.job_memory_gb * MEMORY_GB_TO_MIB * DEFAULT_JOB_MEMORY_OVERHEAD,
+                                                       capped_request_mib))
         self.submit_script_memory_mib = total_submit_script_memory_mib
         # Determine amount of memory in submit script based on cluster job scheduling system.
         cluster_software = servers[self.server].get('cluster_soft').lower() if self.server is not None else None
@@ -844,6 +851,22 @@ class JobAdapter(ABC):
             # we divide ARC's total MiB budget across the requested cores.
             self.submit_script_memory = math.ceil(total_submit_script_memory_mib / self.cpu_cores)
         self.set_input_file_memory()
+
+    def requests_more_memory(self, memory_gb: float) -> bool:
+        """
+        Check whether this job, sent again with another job memory, would ask its server for more memory.
+
+        Args:
+            memory_gb (float): The job memory in GB to send the job with.
+
+        Returns:
+            bool: ``True`` if both the job memory, after the node memory cap, and the submitted request would grow.
+        """
+        trial = copy.copy(self)
+        trial.job_memory_gb, trial.job_status = memory_gb, ['initializing', {'keywords': list()}]
+        trial.set_cpu_and_mem()
+        return trial.job_memory_gb > self.job_memory_gb \
+            and trial.submit_script_memory_mib > self.submit_script_memory_mib
 
     def as_dict(self) -> dict:
         """
@@ -961,6 +984,7 @@ class JobAdapter(ABC):
 
         When the server's queue cannot be read, the job keeps the status it had, so the next poll checks it again,
         and the error is kept in ``last_queue_query_error`` for the scheduler's outage record.
+        PBS reports a kill as, e.g., ``=>> pbs: job killed: walltime 10837 exceeded limit 10800``.
 
         Returns:
             bool: ``False`` if the queue could not be read and the status is unknown, ``True`` otherwise.
@@ -999,10 +1023,26 @@ class JobAdapter(ABC):
                         self.job_status[1]['line'] = line
                         break
                     elif 'job killed' in line and 'exceeded limit' in line and cluster_soft == 'pbs':
-                        # =>> PBS: job killed: walltime 10837 exceeded limit 10800
+                        kill = PBS_KILL_PATTERN.search(line)
+                        resource, limit = kill.groups() if kill is not None else ('', '')
+                        if resource in ['mem', 'vmem', 'pmem', 'pvmem']:
+                            logger.warning(f'Looks like the job was killed on {self.server} due to its memory limit. '
+                                           f'Got: {line}')
+                            self.job_status[1].update({'status': 'errored', 'keywords': ['Memory'],
+                                                       'error': 'Insufficient job memory.', 'line': line})
+                            break
+                        if resource not in ['walltime', 'cput'] or re.fullmatch('[0-9]+', limit) is None:
+                            logger.warning(f'Looks like job {self.job_name} was killed on {self.server} at a limit. '
+                                           f'ARC does not know this limit. Got: {line}')
+                            if self.job_status[1]['status'] != 'errored' \
+                                    or not set(self.job_status[1]['keywords']) - {'Unknown', 'NoOutput'}:
+                                self.job_status[1].update({
+                                    'status': 'errored', 'keywords': ['Unknown'], 'line': line,
+                                    'error': 'Job killed by the server at a limit that ARC does not know.'})
+                            break
                         logger.warning(f'Looks like the job was killed on {self.server} due to time limit. '
                                        f'Got: {line}')
-                        time_limit = int(line.split('limit')[1].split()[0])/3600
+                        time_limit = int(limit)/3600
                         new_max_job_time = self.max_job_time - time_limit if self.max_job_time > time_limit else 1
                         logger.warning(f'Setting max job time to {new_max_job_time} (was {time_limit})')
                         self.max_job_time = new_max_job_time
@@ -1051,12 +1091,21 @@ class JobAdapter(ABC):
                                            f'flags with stdout and stderr of out.txt and err.txt, respectively '
                                            f'(e.g., "#SBATCH -o out.txt"). Error message:')
                             logger.warning(e)
+            odd_bytes = list()
             for local_file_path in filter(None, [local_file_path_1, local_file_path_2, local_file_path_3]):
                 if os.path.isfile(local_file_path):
-                    with open(local_file_path, 'r') as f:
-                        lines = f.readlines()
-                    content += ''.join([line for line in lines])
-                    content += '\n'
+                    with open(local_file_path, 'rb') as f:
+                        raw = f.read()
+                    try:
+                        text = raw.decode('utf-8')
+                    except UnicodeDecodeError as e:
+                        text = raw.decode('utf-8', errors='replace')
+                        odd_bytes.append(f'0x{raw[e.start]:02x} at position {e.start} of {local_file_path}')
+                    content += text.replace('\r\n', '\n').replace('\r', '\n') + '\n'
+            if odd_bytes and not self.warned_about_odd_bytes:
+                self.warned_about_odd_bytes = True
+                logger.warning(f'The scheduler text of job {self.job_name} has bytes that are not UTF-8, which ARC '
+                               f'replaces. The first in each file: {", ".join(odd_bytes)}.')
         else:
             raise ValueError(f'Unrecognized cluster software: {cluster_soft}')
         if content:

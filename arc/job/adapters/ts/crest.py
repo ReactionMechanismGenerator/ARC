@@ -571,15 +571,16 @@ class CrestAdapter(JobAdapter):
         """
         Determine the job's status, see :meth:`arc.job.adapter.JobAdapter.determine_job_status`.
 
-        The geometries a job wrote are ingested before the queue's time-limit message is read, so a job the queue
-        killed at its walltime is a finished one: the time limit is neither lowered nor reported as an error that
-        would have the Scheduler rerun the job.
+        The geometries a job wrote are ingested before the queue's message is read, so a job the queue killed at its
+        walltime, its memory or another limit is a finished one: the time limit is not lowered, and the kill is not
+        reported as an error that would have the Scheduler rerun the job.
         """
         max_job_time = self.max_job_time
         result = super().determine_job_status()
-        if self.job_status[1]['keywords'] == ['ServerTimeLimit']:
-            logger.warning(f'The CREST job {self.job_name} reached the walltime of its queue. The geometries it '
-                           f'had written were already ingested, so it is not rerun.')
+        if self.job_status[1]['keywords'] in (['ServerTimeLimit'], ['Memory'], ['Unknown']):
+            logger.warning(f'The CREST job {self.job_name} was killed at a limit of its queue. The geometries it '
+                           f'had written were already ingested, so it is not rerun. '
+                           f'Got: {self.job_status[1]["line"]}')
             self.max_job_time = max_job_time
             self.job_status[1].update({'status': 'done', 'keywords': list(), 'error': '', 'line': ''})
         return result
