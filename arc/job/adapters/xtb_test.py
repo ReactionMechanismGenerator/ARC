@@ -14,7 +14,10 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from arc.common import ARC_TESTING_PATH, almost_equal_coords, read_yaml_file
+from rdkit import Chem
+
+from arc.common import (ARC_TESTING_PATH, almost_equal_coords, get_angle_in_180_range, read_yaml_file,
+                        signed_angular_diff)
 from arc.exceptions import InputError
 from arc.job.adapters.xtb_adapter import xTBAdapter
 from arc.level import Level
@@ -22,6 +25,8 @@ from arc.output import write_output_yml
 from arc.parser.parser import parse_e_elect, parse_frequencies, parse_geometry
 from arc.settings.settings import input_filenames, output_filenames
 from arc.species import ARCSpecies
+from arc.species.converter import modify_coords, str_to_xyz
+from arc.species.vectors import calculate_dihedral_angle
 
 C3H7_TS_XYZ = """C       -1.317288   -0.260819   -0.032638
 C       -0.041481    0.531329    0.023478
@@ -461,6 +466,49 @@ $end"""
         """Test running a 1D scan calculation using xTB."""
         self.job_8.execute()
         self.assertTrue(os.path.isfile(os.path.join(self.job_8.local_path, 'xtbscan.log')))
+
+    def test_a_job_runs_on_the_geometry_that_it_was_given(self):
+        """
+        The structure in the input of an xTB job is the geometry that the job was given.
+        This holds also when the species has several conformers, or a final geometry that is not that of the job.
+        """
+        first = str_to_xyz("""O       1.19051468    0.74721872    0.55745278
+C       0.42396685   -0.33421819    0.04897215
+C      -0.98542075    0.14578863   -0.22414249
+H       2.08706846    0.40878057    0.72232827
+H       0.41841326   -1.14061638    0.78839856
+H       0.89171403   -0.69551584   -0.87175392
+H      -0.97955985    0.96896352   -0.94625607
+H      -1.44657152    0.52976777    0.69182626
+H      -1.60463449   -0.66494303   -0.61804700""")
+        torsion = [3, 0, 1, 2]
+        angle = calculate_dihedral_angle(coords=first, torsion=torsion)
+        turned = modify_coords(coords=first, indices=torsion, new_value=angle + 120, modification_type='groups',
+                               mol=ARCSpecies(label='ethanol', smiles='OCC').mol)
+        step = signed_angular_diff(calculate_dihedral_angle(coords=turned, torsion=torsion), angle)
+        self.assertAlmostEqual(step, 120, delta=0.1)
+        scan_point = {'directed_scan_type': 'brute_force_sp', 'rotor_index': 0, 'torsions': [torsion],
+                      'dihedrals': [get_angle_in_180_range(angle + 120)]}
+        cases = (('conf_opt', first, {'conformer': 0}), ('conf_opt', turned, {'conformer': 1}),
+                 ('conf_sp', turned, {'conformer': 1}), ('directed_scan', turned, scan_point))
+        for i, (job_type, xyz, arguments) in enumerate(cases):
+            with self.subTest(job_type=job_type, conformer=arguments.get('conformer')):
+                species = ARCSpecies(label='ethanol', smiles='OCC')
+                species.conformers = [first, turned]
+                species.final_xyz = first if job_type == 'directed_scan' else None
+                self.assertIsNone(species.initial_xyz)
+                job = xTBAdapter(project='test_geometry', job_type=job_type, level=Level(method='gfn2'),
+                                 project_directory=os.path.join(self.scratch_dir, f'test_geometry_{i}'),
+                                 args={'keyword': {}, 'block': {}}, constraints=None, execution_type='incore',
+                                 species=[species], xyz=xyz, testing=True, **arguments)
+                job.write_input_file()
+                mol = Chem.SDMolSupplier(job.sdf_path, removeHs=False)[0]
+                self.assertEqual(tuple(atom.GetSymbol() for atom in mol.GetAtoms()), xyz['symbols'])
+                wanted, found = (calculate_dihedral_angle(coords=coords, torsion=torsion)
+                                 for coords in (xyz, mol.GetConformer().GetPositions().tolist()))
+                self.assertLessEqual(abs(signed_angular_diff(found, wanted)), 1,
+                                     msg=f'The torsion in mol.sdf is {found:.1f} degrees, not {wanted:.1f}, for a '
+                                         f'{job_type} job. In the first conformer it is {angle:.1f} degrees.')
 
 
 if __name__ == '__main__':

@@ -21,6 +21,7 @@ import sys
 from types import SimpleNamespace
 
 import numpy as np
+from rdkit import Chem
 
 import arc.job.adapters.ts.autotst_ts as autotst_ts
 import arc.job.adapters.ts.gcn_ts as gcn_ts
@@ -76,7 +77,7 @@ from arc.reaction import ARCReaction
 from arc.species.conformers_test import (C2H5_XYZ, C2H6_XYZ, CH3_XYZ, CH4_XYZ, NC3H7OO_XYZ, QOOH_XYZ, TS0_XYZ,
                                          TS1_XYZ)
 from arc.species.conformers import find_internal_rotors
-from arc.species.converter import str_to_xyz, xyz_to_str
+from arc.species.converter import modify_coords, str_to_xyz, xyz_to_str
 from arc.species.species import REACTIVE_RING_INVALIDATION_REASON, ARCSpecies, TSGuess
 from arc.species.vectors import calculate_dihedral_angle
 from arc.statmech.arkane import ROTOR_FALLBACK_SCAN_FAILED
@@ -9053,6 +9054,50 @@ H      -0.896103000000    1.309294000000   -0.927615000000""")
         self.assertEqual(sched.remote_project_paths, {'server1': 'runs/ARC_Projects/a_project',
                                                       'server2': 'runs/ARC_Projects/a_project'})
 
+    def test_the_lowest_xtb_conformer_is_picked_in_any_order_of_the_list(self):
+        """
+        The conformer with the lower xTB energy becomes the initial geometry, whichever comes first in the list.
+        Real xTB runs optimize the anti and a gauche conformer of ethanol. Without xTB this fails in CI, and is
+        skipped elsewhere.
+        """
+        if settings['XTB'] is None:
+            in_ci = os.environ.get('CI', '').strip().lower() not in ('', '0', 'false', 'no')
+            (self.fail if in_ci else self.skipTest)('xtb is not installed in xtb_env')
+        anti = str_to_xyz("""O       1.19051468    0.74721872    0.55745278
+C       0.42396685   -0.33421819    0.04897215
+C      -0.98542075    0.14578863   -0.22414249
+H       2.08706846    0.40878057    0.72232827
+H       0.41841326   -1.14061638    0.78839856
+H       0.89171403   -0.69551584   -0.87175392
+H      -0.97955985    0.96896352   -0.94625607
+H      -1.44657152    0.52976777    0.69182626
+H      -1.60463449   -0.66494303   -0.61804700""")
+        label, level, torsion, picked = 'ethanol', Level(method='gfn2'), [3, 0, 1, 2], list()
+        gauche = modify_coords(coords=anti, indices=torsion, modification_type='groups',
+                               new_value=calculate_dihedral_angle(coords=anti, torsion=torsion) + 120,
+                               mol=ARCSpecies(label=label, smiles='OCC').mol)
+        for conformers in ((anti, gauche), (gauche, anti)):
+            species = ARCSpecies(label=label, smiles='OCC')
+            species.conformers, species.conformer_energies = list(conformers), [None, None]
+            run = {'project': 'xtb_conformers', 'ess_settings': {'xtb': ['local']}, 'testing': True,
+                   'project_directory': self.make_project_directory('arc_project_xtb_conformers')}
+            with patch('arc.scheduler.Scheduler.run_job'):
+                sched = Scheduler(species_list=[species], conformer_opt_level=level, opt_level=level, freq_level=level,
+                                  sp_level=level, job_types=self.job_types1, **run)
+            jobs = [job_factory(job_adapter='xtb', job_type='conf_opt', level=level, execution_type='incore',
+                                species=[species], conformer=i, xyz=xyz, **run) for i, xyz in enumerate(conformers)]
+            for i, job in enumerate(jobs):
+                job.execute()
+                self.assertEqual(job.job_status[1]['status'], 'done', msg=str(job.job_status))
+                sched.parse_conformer(job=job, label=label, i=i)
+            energies = species.conformer_energies
+            self.assertGreater(abs(energies[0] - energies[1]), 0.05, msg=f'Got equal energies (kJ/mol): {energies}')
+            sched.determine_most_stable_conformer(label)
+            self.assertEqual(species.initial_xyz, species.conformers[energies.index(min(energies))])
+            angle = calculate_dihedral_angle(coords=species.initial_xyz, torsion=torsion)
+            picked.append(min(angle, 360 - angle))
+        self.assertAlmostEqual(picked[0], picked[1], delta=5)
+
 
 class StubJob(object):
     """
@@ -13689,6 +13734,16 @@ class TestChangeConformerReopt(unittest.TestCase):
         opt_job = list(sched.job_dict['cc_opt']['opt'].values())[-1]
         self.assertAlmostEqual(abs(self.dihedral(opt_job.xyz)), 60.0, delta=0.5)
         self.assertAlmostEqual(abs(self.dihedral(sched.species_dict['cc_opt'].initial_xyz)), 60.0, delta=0.5)
+
+    def test_change_conformer_reopt_in_xtb_starts_from_new_xyz(self):
+        """The input file of the xTB opt job built after a 'change conformer' holds the new conformer."""
+        sched = self.make_sched('cc_xtb')
+        sched.opt_level, sched.ess_settings = Level(method='gfn2'), {**self.ess_settings, 'xtb': ['local']}
+        self.change_conformer(sched, 'cc_xtb', self.new_xyz(sched, 'cc_xtb'))
+        opt_job = list(sched.job_dict['cc_xtb']['opt'].values())[-1]
+        self.assertEqual(opt_job.job_adapter, 'xtb')
+        mol = Chem.SDMolSupplier(opt_job.sdf_path, removeHs=False)[0]
+        self.assertAlmostEqual(abs(self.dihedral(mol.GetConformer().GetPositions().tolist())), 60.0, delta=0.5)
 
     def test_change_conformer_composite_starts_from_new_xyz(self):
         """The composite job built after a 'change conformer' gets the new conformer as its input geometry."""
