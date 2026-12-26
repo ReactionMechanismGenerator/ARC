@@ -108,6 +108,14 @@ class ReactionError(Exception):
     pass
 
 
+class RecipeError(Exception):
+    """
+    An exception class for a malformed reaction family recipe.
+    Deliberately not a ValueError or a KeyError, so family-matching handlers that skip a family do not swallow it.
+    """
+    pass
+
+
 class ResonanceError(Exception):
     """
     An exception class for exceptional behavior that occurs while working with reactions.
@@ -141,6 +149,27 @@ class ServerError(Exception):
     An exception class for exceptional behavior that occurs while working with servers.
     """
     pass
+
+
+class QueueQueryError(ServerError):
+    """
+    An exception raised when a server's queue status command keeps failing, so which jobs run there is unknown.
+
+    Args:
+        message (str): The error message.
+        server (str, optional): The server whose queue could not be read.
+        output (str, optional): The stderr, then the stdout, of the last attempt, joined into one line.
+        exit_status (int, optional): The exit status of the last attempt, ``None`` where none was returned.
+    """
+
+    def __init__(self,
+                 message: str,
+                 server: str | None = None,
+                 output: str = '',
+                 exit_status: int | None = None,
+                 ):
+        super().__init__(message)
+        self.server, self.output, self.exit_status = server, output, exit_status
 
 
 class SettingsError(Exception):

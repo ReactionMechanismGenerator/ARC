@@ -14,6 +14,7 @@ import numpy as np
 from ase.data import atomic_masses, atomic_numbers
 
 from arc.common import almost_equal_coords, almost_equal_lists, read_yaml_file
+from arc.imports import settings
 from arc.job.adapters.torch_ani import TorchANIAdapter
 from arc.settings.settings import tani_default_options_dict
 from arc.species import ARCSpecies
@@ -124,12 +125,14 @@ class TestTorchANIAdapter(unittest.TestCase):
                                      project_directory=os.path.join(cls.tmpdir, 'job_ts'),
                                      species=[ARCSpecies(label='ts', xyz=ts_xyz, is_ts=True)],)
 
+    @unittest.skipUnless(settings['TANI_PYTHON'], 'TorchANI is not installed (make install-torchani)')
     def test_run_sp(self):
         """Test the run_sp() method"""
         self.assertIsNone(self.job_8.sp)
         self.job_8.execute()
         self.assertAlmostEqual(self.job_8.sp, -406925.6663602, places=3)
 
+    @unittest.skipUnless(settings['TANI_PYTHON'], 'TorchANI is not installed (make install-torchani)')
     def test_run_force(self):
         """Test the run_force() method."""
         self.job_9.execute()
@@ -145,6 +148,7 @@ class TestTorchANIAdapter(unittest.TestCase):
                                             [-0.015924058854579926, 2.8890790417790413e-05, 0.0006994777359068394]],
                                            rtol=1e-3, atol=1e-5))
 
+    @unittest.skipUnless(settings['TANI_PYTHON'], 'TorchANI is not installed (make install-torchani)')
     def test_run_opt(self):
         """Test the run_opt() method."""
         self.assertIsNone(self.job_2.opt_xyz)
@@ -162,6 +166,7 @@ class TestTorchANIAdapter(unittest.TestCase):
         self.job_4.execute()
         self.assertEqual(self.job_4.opt_xyz['symbols'], ('C', 'C', 'O', 'H', 'H', 'H', 'H', 'H', 'H'))
 
+    @unittest.skipUnless(settings['TANI_PYTHON'], 'TorchANI is not installed (make install-torchani)')
     def test_run_vibrational_analysis(self):
         """Test the run_vibrational_analysis() method.
 
@@ -193,6 +198,7 @@ class TestTorchANIAdapter(unittest.TestCase):
                         msg=f'sum(m*|d|^2) is {reduced_masses}, while the file reports '
                             f'reduced masses of {results["reduced_masses"]}')
 
+    @unittest.skipUnless(settings['TANI_PYTHON'], 'TorchANI is not installed (make install-torchani)')
     def test_run_freq(self):
         """Test the run_freq() method."""
         self.assertIsNone(self.job_6.freqs)

@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 from arc.common import get_logger
 from arc.imports import settings
 from arc.level import Level
+from arc.species.converter import order_xyz_by_atom_map
 
 if TYPE_CHECKING:
     from arc.job.adapter import JobAdapter
@@ -89,10 +90,10 @@ ts_adapters_by_rmg_family = {'1+2_Cycloaddition': ['kinbot', 'goflow', 'rits', '
                              'R_Addition_MultipleBond': ['autotst', 'kinbot', 'goflow', 'rits', 'linear'],
                              'Retroene': ['kinbot', 'goflow', 'rits', 'linear'],
                              'Singlet_Carbene_Intra_Disproportionation': ['gcn', 'xtb_gsm', 'orca_neb', 'goflow', 'rits', 'linear'],
-                             'XY_Addition_MultipleBond': ['goflow', 'rits', 'linear'],
+                             'XY_Addition_MultipleBond': ['crest', 'goflow', 'rits', 'linear'],
                              'XY_elimination_hydroxyl': ['goflow', 'rits', 'linear'],
-                             'carbonyl_based_hydrolysis': ['heuristics'],
-                             'ether_hydrolysis': ['heuristics'],
+                             'carbonyl_based_hydrolysis': ['heuristics', 'crest'],
+                             'ether_hydrolysis': ['heuristics', 'crest'],
                              'halocarbene_recombination': ['goflow', 'rits', 'linear'],
                              'halocarbene_recombination_double': ['goflow', 'rits', 'linear'],
                              'intra_H_migration': ['autotst', 'gcn', 'kinbot', 'xtb_gsm', 'orca_neb', 'goflow', 'rits', 'linear'],
@@ -104,7 +105,7 @@ ts_adapters_by_rmg_family = {'1+2_Cycloaddition': ['kinbot', 'goflow', 'rits', '
                              'intra_substitutionS_cyclization': ['goflow', 'rits', 'linear'],
                              'intra_substitutionS_isomerization': ['gcn', 'xtb_gsm', 'orca_neb', 'goflow', 'rits', 'linear'],
                              'lone_electron_pair_bond': ['goflow', 'rits', 'linear'],
-                             'nitrile_hydrolysis': ['heuristics']
+                             'nitrile_hydrolysis': ['heuristics', 'crest']
                              }
 
 all_families_ts_adapters = []
@@ -116,7 +117,7 @@ ts_adapters_for_unknown_unimolecular = ['goflow', 'rits', 'linear']
 adapters_that_do_not_require_a_level_arg = ['xtb', 'torchani', 'ase']
 
 # Default is "queue", "pipe" will be called whenever needed. So just list 'incore'.
-default_incore_adapters = ['autotst', 'crest', 'gcn', 'goflow', 'heuristics', 'kinbot', 'linear', 'openbabel',
+default_incore_adapters = ['autotst', 'gcn', 'goflow', 'heuristics', 'kinbot', 'linear', 'openbabel',
                            'psi4', 'rits', 'torchani', 'xtb', 'xtb_gsm']
 
 
@@ -1006,3 +1007,30 @@ def combine_parameters(input_dict: dict, terms: list) -> tuple[dict, list]:
     parameters.sort()
 
     return input_dict_copy, parameters
+
+
+def order_product_guess_by_atom_map(xyz: dict,
+                                    atom_map: list | None,
+                                    label: str,
+                                    ) -> dict | None:
+    """
+    Reorder a TS guess from the atom order of the reaction's single product to the reactant atom order.
+
+    Args:
+        xyz (dict): The TS guess, in the atom order of the reaction's single product.
+        atom_map (list): The reaction's atom map, ``atom_map[reactant_index] = product_index``.
+        label (str): The reaction label, for the warnings.
+
+    Returns:
+        dict | None: The TS guess in reactant atom order, or ``None`` if it cannot be reordered.
+    """
+    if atom_map is None:
+        logger.warning(f'Cannot reorder a TS guess of reaction {label} to the reactant atom order, '
+                       f'since the reaction has no atom map. Discarding this guess.')
+        return None
+    try:
+        return order_xyz_by_atom_map(xyz=xyz, atom_map=atom_map)
+    except ValueError as e:
+        logger.warning(f'Cannot reorder a TS guess of reaction {label} to the reactant atom order: {e} '
+                       f'Discarding this guess.')
+        return None

@@ -27,15 +27,21 @@ respective implementations under
 """
 
 import math
+import os
 import shutil
 import tempfile
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import PropertyMock, patch
 
 import numpy as np
 import pytest
 
-from arc.common import almost_equal_coords, get_single_bond_length
+from arc.checks.nmd import analyze_ts_normal_mode_displacement
+from arc.common import ARC_TESTING_PATH, almost_equal_coords, get_single_bond_length, read_yaml_file
+from arc.exceptions import RecipeError
+from arc.family.family import REACTION_FAMILY_CACHE
+from arc.imports import settings
 from arc.job.adapters.ts.linear import (GuessRecord,
                                         LinearAdapter,
                                         build_ring_scission_ts,
@@ -74,8 +80,8 @@ from arc.job.adapters.ts.linear_utils.postprocess import (FAMILY_POSTPROCESSORS,
 from arc.mapping.driver import map_rxn
 from arc.molecule import Molecule
 from arc.reaction import ARCReaction
-from arc.species.converter import compare_zmats, order_mol_by_atom_map, order_xyz_by_atom_map, str_to_xyz, xyz_to_str, zmat_from_xyz
-from arc.species.species import ARCSpecies, colliding_atoms
+from arc.species.converter import compare_zmats, order_mol_by_atom_map, order_xyz_by_atom_map, str_to_xyz, xyz_from_data, xyz_to_str, zmat_from_xyz
+from arc.species.species import ARCSpecies, TSGuess, colliding_atoms
 
 
 def _angle_deg(p1: np.ndarray, vertex: np.ndarray, p2: np.ndarray) -> float:
@@ -245,6 +251,50 @@ def _make_rxn_2() -> ARCReaction:
                                                     H      -1.41423043    0.87863077    0.42354512
                                                     H       1.02430791    0.21530309    0.12674144
                                                     H       0.27058353   -0.73979548    1.43184405""")])
+
+
+def _make_korcek_step2_rxn(family: str | None = None) -> ARCReaction:
+    """
+    Construct a fresh OC1CC(C)OO1 <=> CC(C)=O + OC=O reaction. No family of the default RMG family set
+    matches it, and the wider 'all' set matches Korcek_step2.
+
+    Args:
+        family (str, optional): A family to preset on the reaction.
+
+    Returns:
+        ARCReaction: The dissociation reaction.
+    """
+    r = ARCSpecies(label='R', smiles='OC1CC(C)OO1', xyz="""O       2.24879740   -0.60288879   -0.61333491
+C       1.57371209    0.04810206    0.45127457
+C       0.22294576   -0.58878552    0.64811736
+C      -0.61576351    0.24712755   -0.27994372
+C      -2.09858764    0.18320384    0.02866078
+O      -0.12479259    1.56634922   -0.03969215
+O       1.33454248    1.41337976    0.10504694
+H       3.11409720   -0.16350527   -0.66741772
+H       2.18959683   -0.01025467    1.35388451
+H      -0.09844973   -0.43616204    1.68554384
+H       0.18774256   -1.65691471    0.41684740
+H      -0.43624076   -0.00498099   -1.33176411
+H      -2.30557569    0.51236113    1.05290855
+H      -2.48665452   -0.83141064   -0.10098054
+H      -2.65275729    0.85777810   -0.63272727""")
+    p1 = ARCSpecies(label='P1', smiles='CC(C)=O', xyz="""C       1.27586049   -0.20311519   -0.02275731
+C       0.00452324    0.57012170   -0.24664672
+C      -1.27830828   -0.10541516    0.15623466
+O       0.01347981    1.69903580   -0.73503936
+H       1.24624439   -1.13132851   -0.59865800
+H       1.38830626   -0.42276962    1.04177383
+H       2.13211808    0.39115663   -0.35359592
+H      -1.25777130   -0.32155350    1.22720667
+H      -1.38833773   -1.04508735   -0.39212641
+H      -2.12451706    0.54376791   -0.08169526""")
+    p2 = ARCSpecies(label='P2', smiles='OC=O', xyz="""O       0.80871183   -0.54502054   -0.13494187
+C      -0.41707829   -0.03415895    0.05655464
+O      -0.60811294    1.16486843    0.13270033
+H       1.39322951    0.24033937   -0.18369670
+H      -1.17675011   -0.82602831    0.12938360""")
+    return ARCReaction(r_species=[r], p_species=[p1, p2], family=family)
 
 
 class TestLinearAdapter(unittest.TestCase):
@@ -1093,6 +1143,34 @@ H      -1.17675011   -0.82602831    0.12938360""")
         self.assertIsNone(rxn._family,
                           msg='Expected the wider family-set scan to be skipped, but a family was recovered.')
         self.assertTrue(cache.get('wider_scan_empty'))
+
+    def test_interpolate_addition_wider_scan_keeps_preset_family(self):
+        """The all-family-set retry never adopts the product dicts of a family other than a preset one."""
+        family = '1,2_Insertion_carbene'
+        unavailable = {(family, True): RecipeError('malformed recipe'), (family, False): RecipeError('malformed recipe')}
+        for case, cache_patch in (('available but unmatched', {}), ('unavailable', unavailable)):
+            with self.subTest(case=case), patch.dict(REACTION_FAMILY_CACHE, cache_patch):
+                rxn = _make_korcek_step2_rxn(family=family)
+                self.assertEqual(rxn.product_dicts, [])
+                interpolate_addition(rxn, weight=0.5, map_cache={})
+                self.assertEqual(rxn.family, family)
+                self.assertEqual(rxn.family_source, 'input')
+                self.assertEqual([pd['family'] for pd in rxn.product_dicts], [])
+
+    def test_interpolate_addition_wider_scan_records_family_selection(self):
+        """A family chosen by the all-family-set retry records what a first pass over that set would."""
+        rxn = _make_korcek_step2_rxn()
+        self.assertEqual(rxn.product_dicts, [])
+        self.assertIsNone(rxn.family)
+        interpolate_addition(rxn, weight=0.5, map_cache={})
+        with patch.dict(settings, {'rmg_family_set': 'all'}):
+            reference = _make_korcek_step2_rxn()
+            expected = (reference.family, reference.family_source, reference.family_tie,
+                        reference.family_candidates, reference.n_family_candidates)
+        self.assertEqual(expected[:2], ('Korcek_step2', 'rule'))
+        self.assertEqual((rxn.family, rxn.family_source, rxn.family_tie,
+                          rxn.family_candidates, rxn.n_family_candidates), expected)
+        self.assertEqual({pd['family'] for pd in rxn.product_dicts}, {'Korcek_step2'})
 
     # -----------------------------------------------------------------------
     # Tests for specific RMG families ***
@@ -5243,6 +5321,65 @@ H       0.94413319   -0.68860760   -0.83098698"""
         self.assertEqual(rxn_1.ts_species.ts_guesses[0].initial_xyz['symbols'],
                          ('C', 'C', 'C', 'C', 'C', 'H', 'H', 'H', 'H', 'H', 'H'))
 
+    def test_linear_duplicate_credits_linear_in_method_sources(self):
+        """A Linear guess that matches an existing guess adds its Linear label to that guess's method_sources."""
+        rxn_1 = _make_rxn_1()
+        project_directory = tempfile.mkdtemp(prefix='arc_linear_test_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        kwargs = dict(job_type='tsg', reactions=[rxn_1], testing=True, project='test',
+                      project_directory=project_directory)
+        LinearAdapter(**kwargs).execute_incore()
+        n_guesses = len(rxn_1.ts_species.ts_guesses)
+        self.assertGreater(n_guesses, 0)
+        for tsg in rxn_1.ts_species.ts_guesses:
+            tsg.method, tsg.method_sources = 'GoFlow', ['goflow']
+        LinearAdapter(**kwargs).execute_incore()
+        self.assertEqual(len(rxn_1.ts_species.ts_guesses), n_guesses)
+        for tsg in rxn_1.ts_species.ts_guesses:
+            self.assertEqual(tsg.method_sources[0], 'goflow')
+            self.assertTrue(any(source.startswith('linear (w=') for source in tsg.method_sources[1:]))
+
+    def test_linear_skips_earlier_guess_without_coordinates(self):
+        """An earlier failed guess with no coordinates does not stop Linear from adding its guesses."""
+        rxn_1 = _make_rxn_1()
+        project_directory = tempfile.mkdtemp(prefix='arc_linear_test_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        rxn_1.ts_species = ARCSpecies(label='TS', is_ts=True, multiplicity=rxn_1.multiplicity, charge=rxn_1.charge)
+        rxn_1.ts_species.ts_guesses.append(TSGuess(method='RitS', index=0, success=False))
+        LinearAdapter(job_type='tsg', reactions=[rxn_1], testing=True, project='test',
+                      project_directory=project_directory).execute_incore()
+        self.assertGreater(len([tsg for tsg in rxn_1.ts_species.ts_guesses if tsg.success]), 0)
+
+    def test_linear_skips_successful_earlier_guess_without_coordinates(self):
+        """An earlier successful guess with no coordinates does not stop Linear from adding its guesses."""
+        rxn_1 = _make_rxn_1()
+        project_directory = tempfile.mkdtemp(prefix='arc_linear_test_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        rxn_1.ts_species = ARCSpecies(label='TS', is_ts=True, multiplicity=rxn_1.multiplicity, charge=rxn_1.charge)
+        rxn_1.ts_species.ts_guesses.append(TSGuess(method='RitS', index=0, success=True))
+        LinearAdapter(job_type='tsg', reactions=[rxn_1], testing=True, project='test',
+                      project_directory=project_directory).execute_incore()
+        self.assertGreater(len([tsg for tsg in rxn_1.ts_species.ts_guesses if tsg.initial_xyz is not None]), 0)
+
+    def test_linear_failed_guess_does_not_absorb_new_guess(self):
+        """A failed earlier guess that kept its coordinates does not absorb a successful Linear guess."""
+        rxn_1 = _make_rxn_1()
+        project_directory = tempfile.mkdtemp(prefix='arc_linear_test_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        kwargs = dict(job_type='tsg', reactions=[rxn_1], testing=True, project='test',
+                      project_directory=project_directory)
+        LinearAdapter(**kwargs).execute_incore()
+        n_guesses = len(rxn_1.ts_species.ts_guesses)
+        for tsg in rxn_1.ts_species.ts_guesses:
+            tsg.success, tsg.method, tsg.method_sources = False, 'RitS', ['rits']
+        LinearAdapter(**kwargs).execute_incore()
+        self.assertEqual(len([tsg for tsg in rxn_1.ts_species.ts_guesses if tsg.success]), n_guesses)
+        failed_guesses = [tsg for tsg in rxn_1.ts_species.ts_guesses if not tsg.success]
+        self.assertEqual(len(failed_guesses), n_guesses)
+        for tsg in failed_guesses:
+            with self.subTest(index=tsg.index):
+                self.assertEqual(tsg.method_sources, ['rits'])
+
     def test_linear_adapter_2(self):
         """Test the LinearAdapter class for intra_NO2_ONO_conversion"""
         rxn_2 = _make_rxn_2()
@@ -5967,6 +6104,26 @@ H       0.97222065   -1.40727159   -1.00427440"""
         self.assertEqual(rxn._family, 'intra_NO2_ONO_conversion')
         self.assertIsNone(rxn._product_dicts)
 
+    def test_execute_incore_restores_family_selection_after_wider_scan(self):
+        """execute_incore() restores the family selection that the all-family-set retry records."""
+        rxn = _make_korcek_step2_rxn()
+        self.assertEqual(rxn.product_dicts, [])
+        before = (rxn._family, rxn._family_source, rxn._family_tie, rxn._family_candidates, rxn._n_family_candidates)
+        project_directory = tempfile.mkdtemp(prefix='arc_linear_test_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        adapter = LinearAdapter(job_type='tsg',
+                                reactions=[rxn],
+                                testing=True,
+                                project='test',
+                                project_directory=project_directory,
+                                )
+        with patch('arc.job.adapters.ts.linear.interpolate', wraps=interpolate) as wrapped:
+            adapter.execute()
+        self.assertTrue(wrapped.called)
+        self.assertEqual((rxn._family, rxn._family_source, rxn._family_tie, rxn._family_candidates,
+                          rxn._n_family_candidates), before)
+        self.assertEqual(rxn._product_dicts, [])
+
     def test_interpolate_addition_symmetric_dissociation(self):
         """Test that a symmetric dissociation (C2H6 <=> CH3 + CH3) is classified as a dissociation."""
         c2h6 = ARCSpecies(label='C2H6', smiles='CC',
@@ -6275,6 +6432,180 @@ class TestPostprocessIsomerizationRecords(unittest.TestCase):
         )
         self.assertEqual(len(out), 1)
         self.assertIs(out[0], rec)
+
+
+def _species_from_fixture(entry: dict) -> ARCSpecies:
+    """
+    Build an ARCSpecies from a fixture entry.
+
+    Args:
+        entry (dict): A species entry with ``label``, ``smiles``, ``multiplicity``, ``symbols`` and ``coords``.
+
+    Returns:
+        ARCSpecies: The species.
+    """
+    xyz = {'symbols': tuple(entry['symbols']), 'isotopes': None, 'coords': tuple(tuple(c) for c in entry['coords'])}
+    return ARCSpecies(label=entry['label'], smiles=entry['smiles'], multiplicity=entry['multiplicity'], xyz=xyz)
+
+
+def _reaction_from_fixture(entry: dict) -> ARCReaction:
+    """
+    Build an ARCReaction from a fixture entry, with the atom map of the original run.
+
+    Args:
+        entry (dict): A reaction entry with ``reactants``, ``products``, ``family`` and ``atom_map``.
+
+    Returns:
+        ARCReaction: The reaction.
+    """
+    r_species = [_species_from_fixture(spc) for spc in entry['reactants']]
+    p_species = [_species_from_fixture(spc) for spc in entry['products']]
+    rxn = ARCReaction(r_species=r_species, p_species=p_species)
+    rxn.family = entry['family']
+    rxn.atom_map = list(entry['atom_map'])
+    return rxn
+
+
+def _stretched_reactant_bonds(rxn: ARCReaction, xyz: dict) -> list[tuple[int, int]]:
+    """
+    Get the reactant bonds that are neither broken in the reaction nor kept at a bonded length in ``xyz``.
+
+    A bond is counted as stretched above 1.3 times its single-bond length, or 1.5 times if it involves an H atom.
+
+    Args:
+        rxn (ARCReaction): The reaction.
+        xyz (dict): A TS guess, read in reactant atom order.
+
+    Returns:
+        list[tuple[int, int]]: The stretched reactant bonds.
+    """
+    r_symbols = rxn.get_reactants_xyz(return_format='dict')['symbols']
+    r_bonds, _ = rxn.get_bonds(r_bonds_only=True)
+    _, broken = rxn.get_formed_and_broken_bonds()
+    broken = {tuple(sorted(bond)) for bond in broken}
+    stretched = list()
+    for i, j in r_bonds:
+        if tuple(sorted((i, j))) in broken:
+            continue
+        limit = 1.5 if 'H' in (r_symbols[i], r_symbols[j]) else 1.3
+        distance = float(np.linalg.norm(np.array(xyz['coords'][i]) - np.array(xyz['coords'][j])))
+        if distance / get_single_bond_length(r_symbols[i], r_symbols[j]) > limit:
+            stretched.append((i, j))
+    return stretched
+
+
+class TestTSGuessReactantOrder(unittest.TestCase):
+    """
+    Contains tests of the atom order of the TS guesses LinearAdapter returns.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        """
+        A method that is run before all unit tests in this class.
+        """
+        cls.fixture = read_yaml_file(os.path.join(ARC_TESTING_PATH, 'reactions', 'ts_guess_reactant_order.yml'))
+
+    def run_linear(self, rxn: ARCReaction) -> list:
+        """
+        Run LinearAdapter incore on a reaction.
+
+        Args:
+            rxn (ARCReaction): The reaction.
+
+        Returns:
+            list: The TS guesses of the reaction.
+        """
+        project_directory = tempfile.mkdtemp(prefix='arc_linear_test_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        LinearAdapter(job_type='tsg', reactions=[rxn], testing=True, project='test',
+                      project_directory=project_directory).execute()
+        return rxn.ts_species.ts_guesses
+
+    def nmd_on_freq_geometry(self, rxn: ARCReaction, freq: dict, order: list[int] | None) -> bool | None:
+        """
+        Run the NMD check on a frequency geometry and its imaginary mode, optionally reordered first.
+
+        Args:
+            rxn (ARCReaction): The reaction.
+            freq (dict): The fixture entry with ``symbols``, ``coords``, ``imaginary_frequency`` and ``imaginary_mode``.
+            order (list[int], optional): ``new[i] = old[order[i]]`` for the geometry and the mode.
+
+        Returns:
+            bool | None: The NMD verdict.
+        """
+        xyz = xyz_from_data(coords=freq['coords'], symbols=freq['symbols'])
+        mode = np.array(freq['imaginary_mode'], dtype=float)
+        if order is not None:
+            xyz = order_xyz_by_atom_map(xyz=xyz, atom_map=order)
+            mode = mode[order, :]
+        rxn.ts_species = ARCSpecies(label='TS', is_ts=True, multiplicity=rxn.multiplicity, charge=rxn.charge)
+        job = SimpleNamespace(local_path_to_output_file='freq.log')
+        with patch('arc.checks.nmd.get_ts_xyz_in_normal_mode_frame', return_value=xyz), \
+                patch('arc.checks.nmd.parser.get_normal_mode_displacement',
+                      return_value=(np.array([freq['imaginary_frequency']]), np.array([mode]))):
+            return analyze_ts_normal_mode_displacement(reaction=rxn, job=job)
+
+    def test_addition_guesses_in_reactant_order(self):
+        """
+        Test that Linear returns B + C <=> A guesses in reactant atom order.
+
+        The guesses are built from the unimolecular product. Each leaves the adapter with the reactants' element
+        sequence and keeps every non-reacting reactant bond. On the run's frequency geometry, the NMD verdict is
+        None in product order and True after reordering by the same atom map.
+        """
+        for key in ('ts4', 'ts7'):
+            entry = self.fixture[key]
+            rxn = _reaction_from_fixture(entry)
+            r_symbols = rxn.get_reactants_xyz(return_format='dict')['symbols']
+            guesses = [tsg for tsg in self.run_linear(rxn) if tsg.success]
+            self.assertGreater(len(guesses), 0, key)
+            for tsg in guesses:
+                self.assertEqual(tsg.initial_xyz['symbols'], r_symbols, f'{key}: {tsg.method}')
+                self.assertEqual(_stretched_reactant_bonds(rxn, tsg.initial_xyz), [], f'{key}: {tsg.method}')
+            self.assertIsNone(self.nmd_on_freq_geometry(_reaction_from_fixture(entry), entry['freq'], None), key)
+            self.assertTrue(self.nmd_on_freq_geometry(_reaction_from_fixture(entry), entry['freq'],
+                                                      entry['atom_map']), key)
+
+    def test_reactant_order_guess_unchanged(self):
+        """
+        Test that Linear stores an A <=> B + C guess exactly as interpolate() built it, with no reordering.
+
+        The unimolecular species is the reactant here.
+        """
+        entry = self.fixture['ts4']
+        reverse_entry = {'reactants': entry['products'], 'products': entry['reactants'],
+                         'family': entry['family'], 'atom_map': [0, 4, 5, 1, 2, 3]}
+        expected = [xyz_to_str(xyz) for xyz in interpolate(rxn=_reaction_from_fixture(reverse_entry), weight=0.5)]
+        self.assertGreater(len(expected), 0)
+        rxn = _reaction_from_fixture(reverse_entry)
+        with patch('arc.job.adapters.ts.linear.get_weight_grid', return_value=[0.5]):
+            stored = [xyz_to_str(tsg.initial_xyz) for tsg in self.run_linear(rxn) if tsg.success]
+        self.assertEqual(stored, expected)
+
+    def test_addition_without_atom_map_stores_no_guess(self):
+        """Test that Linear stores no B + C <=> A guess, and warns, when the reaction has no atom map to reorder it."""
+        rxn = _reaction_from_fixture(self.fixture['ts4'])
+        with patch.object(ARCReaction, 'atom_map', new_callable=PropertyMock, return_value=None), \
+                self.assertLogs(logger='arc', level='WARNING') as cm:
+            project_directory = tempfile.mkdtemp(prefix='arc_linear_test_')
+            self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+            LinearAdapter(job_type='tsg', reactions=[rxn], testing=True, project='test',
+                          project_directory=project_directory).execute()
+        self.assertTrue(rxn.ts_species is None or not rxn.ts_species.ts_guesses)
+        self.assertTrue(any('reactant atom order' in line for line in cm.output))
+
+    def test_addition_atom_map_error_is_isolated(self):
+        """Test that an error raised while atom mapping a B + C <=> A reaction is logged, and stores no guess."""
+        rxn = _reaction_from_fixture(self.fixture['ts4'])
+        with patch.object(ARCReaction, 'atom_map', new_callable=PropertyMock, side_effect=RuntimeError('map crash')), \
+                self.assertLogs(logger='arc', level='ERROR') as cm:
+            project_directory = tempfile.mkdtemp(prefix='arc_linear_test_')
+            self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+            LinearAdapter(job_type='tsg', reactions=[rxn], testing=True, project='test',
+                          project_directory=project_directory).execute()
+        self.assertTrue(rxn.ts_species is None or not rxn.ts_species.ts_guesses)
+        self.assertTrue(any('could not atom map' in line and 'map crash' in line for line in cm.output))
 
 
 if __name__ == '__main__':

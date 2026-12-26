@@ -7,8 +7,8 @@
 DEVTOOLS_DIR := devtools
 
 .PHONY: all help clean test test-unittests test-functional test-all \
-        install-all install-ci install-rmg install-rmgdb install-autotst install-gcn \
-        install-gcn-cpu install-kinbot install-sella install-xtb install-torchani install-uma install-ob \
+        install-all install-ci install-rmg install-autotst install-gcn \
+        install-gcn-cpu install-kinbot install-sella install-xtb install-crest install-torchani install-uma install-ob \
         install-goflow install-rits lite check-env compile
 
 
@@ -28,13 +28,13 @@ help:
 	@echo "  install          Install all external dependencies"
 	@echo "  install-ci       Install all external dependencies for CI (no clean)"
 	@echo "  install-rmg      Install RMG (default: packaged, override via RMG_ARGS=...)"
-	@echo "  install-rmgdb    Install RMG-database"
 	@echo "  install-autotst  Install AutoTST"
 	@echo "  install-gcn      Install TS-GCN (GPU)"
 	@echo "  install-gcn-cpu  Install TS-GCN (CPU)"
 	@echo "  install-kinbot   Install KinBot"
 	@echo "  install-sella    Install Sella"
 	@echo "  install-xtb      Install xTB"
+	@echo "  install-crest    Install CREST"
 	@echo "  install-torchani Install TorchANI"
 	@echo "  install-uma      Install UMA (fairchem MLIP, gated model; users only, not CI)"
 	@echo "  install-ob       Install OpenBabel"
@@ -78,9 +78,6 @@ install-lite:
 install-rmg:
 	bash $(DEVTOOLS_DIR)/install_rmg.sh $(RMG_ARGS)
 
-install-rmgdb:
-	bash $(DEVTOOLS_DIR)/install_rmgdb.sh
-
 install-autotst:
 	bash $(DEVTOOLS_DIR)/install_autotst.sh
 
@@ -98,6 +95,9 @@ install-sella:
 
 install-xtb:
 	bash $(DEVTOOLS_DIR)/install_xtb.sh
+
+install-crest:
+	bash $(DEVTOOLS_DIR)/install_crest.sh
 
 install-torchani:
 	bash $(DEVTOOLS_DIR)/install_torchani.sh

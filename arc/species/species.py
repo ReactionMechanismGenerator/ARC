@@ -3,6 +3,7 @@ A module for representing stationary points (chemical species and transition sta
 If the species is a transition state (TS), its ``ts_guesses`` attribute will have one or more ``TSGuess`` objects.
 """
 
+import copy
 import datetime
 import numpy as np
 import os
@@ -33,6 +34,8 @@ from arc.molecule.resonance import generate_aromatic_resonance_structure, genera
 from arc.parser.parser import (parse_1d_scan_energies,
                                parse_dipole_moment,
                                parse_geometry,
+                               parse_neb_ts_failure,
+                               parse_neb_ts_geometry,
                                parse_polarizability,
                                process_conformers_file,
                                )
@@ -60,6 +63,11 @@ from arc.species.vectors import calculate_angle, calculate_distance, calculate_d
 logger = get_logger()
 
 valid_chars, minimum_barrier = settings['valid_chars'], settings['minimum_barrier']
+
+# Frozen: keys T3 wrote flat into species dicts before it nested them under ``extensions['t3']``.
+# Never add to this list; new downstream metadata belongs in ``extensions`` only.
+LEGACY_FLAT_EXTENSION_KEYS = {'t3': ('key', 'qm_label', 'rmg_label', 'thermo_method', 'thermo_source',
+                                     'thermo_comment', 't3_status', 'created_at_iteration', 'reasons')}
 
 
 class ARCSpecies(object):
@@ -118,14 +126,22 @@ class ARCSpecies(object):
             reaction-consistent (coarser) level and no copy is made.
         include_in_thermo_lib (bool, optional): Whether to include in the output RMG library.
         e0_only (bool, optional): Whether to only run statmech (w/o thermo) to compute E0.
+        extensions (dict, optional): Data owned by a downstream tool, keyed by the tool's name (e.g., ``'t3'``).
+                                     ARC does not read it, and writes it back to the restart file verbatim.
         species_dict (dict, optional): A dictionary to create this object from (used when restarting ARC).
         yml_path (str, optional): Path to an Arkane YAML file representing a species (for loading the object).
         ts_number (int, optional): An auto-generated number associating the TS ARCSpecies object with the corresponding
                                    :ref:`ARCReaction <reaction>` object.
         rxn_label (str, optional): The reaction string (relevant for TSs).
         rxn_index (int, optional): The reaction index which is the respective key to the Scheduler rxn_dict.
-        external_symmetry (int, optional): The external symmetry of the species (not including rotor symmetries).
-        optical_isomers (int, optional): Whether (=2) or not (=1) the species has chiral center/s.
+        external_symmetry (int, optional): The external symmetry number of the species (not including rotor
+                                           symmetries). When given it is passed to Arkane, otherwise Arkane derives it
+                                           from the point group of the optimized conformer.
+        optical_isomers (int, optional): The number of optical isomers (1 or 2) Arkane multiplies the partition
+                                         function by. When given it is passed to Arkane, otherwise Arkane derives it
+                                         from the point group of the optimized conformer (2 for a chiral point group).
+                                         A mirror-image conformer reached by a scanned hindered rotor is already
+                                         counted by that rotor's full-period potential.
         run_time (timedelta | int | float, optional): Overall species execution time,
                                                      an ``int``/``float`` is interpreted as seconds.
         checkfile (str, optional): The local path to the latest checkfile by Gaussian for the species.
@@ -268,12 +284,15 @@ class ARCSpecies(object):
             ``None`` means use the species' own heavy-atom count.
         include_in_thermo_lib (bool): Whether to include in the output RMG library.
         e0_only (bool): Whether to only run statmech (w/o thermo) to compute E0.
+        extensions (dict): Data owned by a downstream tool, keyed by the tool's name, kept verbatim.
         thermo (ThermoData): The thermo data calculated by ARC with 'H298' in kJ/mol and 'S298' in J/mol*K.
         rmg_thermo (ThermoData): The thermo data estimated by RMG with 'H298' in kJ/mol and 'S298' in J/mol*K for comparison.
         long_thermo_description (str): A description for the species entry in the thermo library outputted.
         ts_guesses (list): A list of TSGuess objects for each of the specified methods.
         successful_methods (list): Methods used to generate a TS guess that successfully generated an XYZ guess.
         unsuccessful_methods (list): Methods used to generate a TS guess that were unsuccessfully.
+        ts_adapter_failures (list[dict]): TS adapters that raised an exception for this TS, each recorded
+                                          by its ``adapter``, ``exception_type`` and one-line ``message``.
         chosen_ts (int): The TSGuess index corresponding to the chosen TS conformer used for optimization.
         chosen_ts_list (list[int]): The TSGuess index corresponding to the TS guesses that were tried out.
         chosen_ts_method (str): The TS method that was actually used for optimization.
@@ -293,8 +312,18 @@ class ARCSpecies(object):
         yml_path (str): Path to an Arkane YAML file representing a species (for loading the object).
         keep_mol (bool): Label to prevent the generation of a new Molecule object.
         checkfile (str): The local path to the latest checkfile by Gaussian for the species.
-        external_symmetry (int): The external symmetry of the species (not including rotor symmetries).
-        optical_isomers (int): Whether (=2) or not (=1) the species has chiral center/s.
+        external_symmetry (int): The external symmetry number of the species (not including rotor symmetries). When
+                                 given it is passed to Arkane, otherwise Arkane derives it from the point group of the
+                                 optimized conformer.
+        optical_isomers (int): The number of optical isomers (1 or 2) Arkane multiplies the partition function by.
+                               When given it is passed to Arkane, otherwise Arkane derives it from the point group of
+                               the optimized conformer (2 for a chiral point group). A mirror-image conformer reached
+                               by a scanned hindered rotor is already counted by that rotor's full-period potential.
+        statmech_derived (set[str]): The names of the attributes among ``external_symmetry`` and
+                                     ``optical_isomers`` whose current values were adopted from Arkane (its
+                                     output, or the Arkane YAML file at ``yml_path``) rather than given by the
+                                     user. Such a value is replaced by every later Arkane run, is not passed to
+                                     Arkane, and is not saved by ``as_dict()``.
         transport_data (TransportData): A placeholder for updating transport properties after Lennard-Jones
                                         calculation (using OneDMin).
         force_field (str): The force field to be used for conformer screening. The default is MMFF94s.
@@ -348,6 +377,7 @@ class ARCSpecies(object):
                  consider_all_diastereomers: bool = True,
                  directed_rotors: dict | None = None,
                  e0_only: bool = False,
+                 extensions: dict[str, dict] | None = None,
                  external_symmetry: int | None = None,
                  fragments: list[list[int]] | None = None,
                  force_field: str = 'MMFF94s',
@@ -404,6 +434,7 @@ class ARCSpecies(object):
         self.checkfile = checkfile
         self.transport_data = TransportData()
         self.yml_path = yml_path
+        self.extensions = check_extensions(extensions)
         self.keep_mol = keep_mol
         self.fragments = fragments
         self.original_label = None
@@ -411,6 +442,7 @@ class ARCSpecies(object):
         self.rxn_zone_atom_indices = None
         self.ts_checks = dict()
         self.derived_stability_verdict = None
+        self.statmech_derived = set()
         self.scf_references = dict()
         self.stability_analysis_ran = False
         self.stability_pending_opt_job = None
@@ -449,6 +481,7 @@ class ARCSpecies(object):
             self.rxn_index = rxn_index
             self.successful_methods = list()
             self.unsuccessful_methods = list()
+            self.ts_adapter_failures = list()
             self.chosen_ts_method = None
             self.chosen_ts_list = list()
             self.compute_thermo = compute_thermo if compute_thermo is not None else not self.is_ts
@@ -583,7 +616,7 @@ class ARCSpecies(object):
 
         self.set_mol_list()
         if self.is_ts and not any(value is not None for key, value in self.ts_checks.items() if key != 'warnings'):
-            self.populate_ts_checks()
+            self.populate_ts_checks(keep_warnings=True)
         self._set_final_xyz_for_monoatomic()
 
     def __str__(self) -> str:
@@ -733,7 +766,8 @@ class ARCSpecies(object):
                                              different object instances.
 
         Returns:
-            dict: The dictionary representation of the object instance.
+            dict: The dictionary representation of the object instance. An ``external_symmetry`` or
+                  ``optical_isomers`` value adopted from Arkane (listed in ``statmech_derived``) is omitted.
         """
         species_dict = dict()
         if self.force_field != 'MMFF94s':
@@ -759,13 +793,13 @@ class ARCSpecies(object):
         if not self.include_in_thermo_lib:
             species_dict['include_in_thermo_lib'] = self.include_in_thermo_lib
         species_dict['number_of_rotors'] = self.number_of_rotors
-        if self.external_symmetry is not None:
+        if self.external_symmetry is not None and 'external_symmetry' not in self.statmech_derived:
             species_dict['external_symmetry'] = self.external_symmetry
         if self.adjlist:
             species_dict['adjlist'] = '\n'.join(line.strip() for line in self.adjlist.splitlines() if line.strip())
         if self.irc_label is not None:
             species_dict['irc_label'] = self.irc_label
-        if self.optical_isomers is not None:
+        if self.optical_isomers is not None and 'optical_isomers' not in self.statmech_derived:
             species_dict['optical_isomers'] = self.optical_isomers
         if self.neg_freqs_trshed:
             species_dict['neg_freqs_trshed'] = self.neg_freqs_trshed.tolist() \
@@ -795,6 +829,8 @@ class ARCSpecies(object):
                 species_dict['successful_methods'] = self.successful_methods
             if len(self.unsuccessful_methods):
                 species_dict['unsuccessful_methods'] = self.unsuccessful_methods
+            if len(self.ts_adapter_failures):
+                species_dict['ts_adapter_failures'] = self.ts_adapter_failures
             if self.chosen_ts_method is not None:
                 species_dict['chosen_ts_method'] = self.chosen_ts_method
             if self.chosen_ts is not None:
@@ -821,6 +857,8 @@ class ARCSpecies(object):
             species_dict['tsg_spawned'] = self.tsg_spawned
         if self.yml_path is not None:
             species_dict['yml_path'] = self.yml_path
+        if self.extensions:
+            species_dict['extensions'] = copy.deepcopy(self.extensions)
         if self.run_time is not None:
             species_dict['run_time'] = self.run_time.total_seconds()
         if self.number_of_radicals is not None:
@@ -902,12 +940,17 @@ class ARCSpecies(object):
 
     def from_dict(self, species_dict):
         """
-        A helper function for loading this object from a dictionary in a YAML file for restarting ARC
+        A helper function for loading this object from a dictionary in a YAML file for restarting ARC.
+
+        The 2D graph is taken from the dictionary as-is whenever it was serialized by ``as_dict()``
+        (see ``dict_repr_is_authoritative()``), and is otherwise perceived from the coordinates.
         """
+        species_dict = lift_legacy_extension_keys(species_dict)
         try:
             self.label = species_dict['label']
         except KeyError:
             raise InputError('All species must have a label')
+        self.extensions = copy.deepcopy(check_extensions(species_dict.get('extensions'))) or None
         self.run_time = process_run_time(species_dict.get('run_time'))
         self.original_label = species_dict['original_label'] if 'original_label' in species_dict else None
         self.t1 = species_dict['t1'] if 't1' in species_dict else None
@@ -949,6 +992,7 @@ class ARCSpecies(object):
                 if 'successful_methods' in species_dict else list()
             self.unsuccessful_methods = species_dict['unsuccessful_methods'] \
                 if 'unsuccessful_methods' in species_dict else list()
+            self.ts_adapter_failures = species_dict.get('ts_adapter_failures', list())
             self.chosen_ts_method = species_dict['chosen_ts_method'] if 'chosen_ts_method' in species_dict else None
             self.chosen_ts = species_dict['chosen_ts'] if 'chosen_ts' in species_dict else None
             self.rxn_zone_atom_indices = species_dict['rxn_zone_atom_indices'] \
@@ -1008,9 +1052,9 @@ class ARCSpecies(object):
                 self.mol = rmg_mol_from_inchi(inchi)
             elif smiles is not None:
                 self.mol = Molecule(smiles=smiles)
-        # Perceive molecule from xyz coordinates. This also populates the .mol attribute of the Species.
-        # It overrides self.mol generated from adjlist or smiles so xyz and mol will have the same atom order.
-        if self.final_xyz or self.initial_xyz or self.most_stable_conformer or self.conformers or self.ts_guesses:
+        if not dict_repr_is_authoritative(species_dict, mol=self.mol) \
+                and (self.final_xyz or self.initial_xyz or self.most_stable_conformer
+                     or self.conformers or self.ts_guesses):
             self.mol_from_xyz(get_cheap=False)
         if self.mol is not None:
             if 'bond_corrections' not in species_dict and not self.is_ts:
@@ -1107,15 +1151,13 @@ class ARCSpecies(object):
             self.charge = self.mol.get_net_charge()
         if self.multiplicity is None:
             self.multiplicity = yml_content['conformer']['spin_multiplicity']
-        if self.external_symmetry is None and 'conformer' in yml_content and 'modes' in yml_content['conformer']:
-            for mode in yml_content['conformer']['modes']:
-                if mode['class'] == 'NonlinearRotor' or mode['class'] == 'LinearRotor':
-                    self.external_symmetry = mode.get('symmetry', None)
-        if self.optical_isomers is None:
-            self.optical_isomers = yml_content['conformer']['optical_isomers']
-        if self.external_symmetry is None and 'modes' in yml_content['conformer']:
-            for mode in yml_content['conformer']['modes']:
-                self.external_symmetry = mode.get('symmetry', None)
+        source = f'the Arkane YAML file {self.yml_path}'
+        for mode in yml_content['conformer'].get('modes', list()):
+            if mode['class'] in ['NonlinearRotor', 'LinearRotor'] and mode.get('symmetry') is not None:
+                adopt_arkane_statmech_value(self, 'external_symmetry', mode['symmetry'], source=source)
+        if yml_content['conformer'].get('optical_isomers') is not None:
+            adopt_arkane_statmech_value(self, 'optical_isomers', yml_content['conformer']['optical_isomers'],
+                                        source=source)
         if self.initial_xyz is not None:
             self.mol_from_xyz()
         if self.e0 is None:
@@ -1865,7 +1907,15 @@ class ARCSpecies(object):
 
     def process_completed_tsg_queue_jobs(self, path: str):
         """
-        Process YAML files which are the output of running a TS guess job in the queue.
+        Process the output of a TS guess job that ran in the queue, and add the resulting TS guesses.
+
+        A ``.yml``/``.yaml`` file holds a list of TSGuess dictionaries; each guess with a usable
+        geometry is added. A ``.log`` file is an ORCA NEB-TS (orca_neb) output. If the NEB did not
+        converge, a failed, coordinate-less ``orca_neb`` guess is added with the cause in ``errors``.
+        After NEB convergence the last complete climbing-image or TS optimization geometry is
+        retained as a successful guess, including an interrupted TS optimization. If no usable
+        post-convergence geometry exists, a failed, coordinate-less guess is added with the cause
+        in ``errors``. The guesses are then clustered.
 
         Args:
             path (str): The path to the output file.
@@ -1873,21 +1923,27 @@ class ARCSpecies(object):
         if not isinstance(path, str) or not os.path.isfile(path):
             return None
         if path.endswith('.log'):
-            xyz = parse_geometry(path)
+            failure = parse_neb_ts_failure(path)
+            if parse_neb_ts_failure(path, require_finished=False) is not None:
+                tsg = TSGuess(method='orca_neb', success=False, log_path=path)
+                tsg.errors = failure
+                self.append_ts_guess(tsg)
+                logger.warning(f'The orca_neb TS-guess job at {path} is a failed guess: {failure}')
+                self.cluster_tsgs()
+                return None
+            xyz = parse_neb_ts_geometry(path)
+            usable = xyz is not None and not colliding_atoms(xyz)
             tsg = TSGuess(method='orca_neb',
-                          success=True,
-                          xyz=xyz,
+                          success=usable,
+                          xyz=xyz if usable else None,
                           log_path=path,
                           )
-            if tsg.initial_xyz is not None and not colliding_atoms(tsg.initial_xyz):
-                self.append_ts_guess(tsg)
-            else:
-                # The queue TS-search job produced no usable geometry (nothing parseable, or
-                # colliding atoms). Mark it failed and do NOT add it as a clusterable guess: a
-                # coordinate-less "successful" guess would break equivalent-guess clustering.
-                tsg.success = False
+            tsg.errors = failure or ''
+            if not usable:
+                tsg.errors += ('; ' if tsg.errors else '') + 'no usable post-convergence geometry'
                 logger.warning(f"The queue TS-guess job at {path} produced no usable geometry; "
-                               f"marking this '{tsg.method}' guess as failed and not clustering it.")
+                               f"marking this '{tsg.method}' guess as failed.")
+            self.append_ts_guess(tsg)
         elif path.endswith('.yml') or path.endswith('.yaml'):
             yml_path = path
             tsg_list = read_yaml_file(yml_path)
@@ -2395,12 +2451,20 @@ class ARCSpecies(object):
                     raise SpeciesError(f'Could not figure out which atom should gain a radical '
                                        f'due to scission in {self.label}')
 
-    def populate_ts_checks(self):
-        """Populate (or restart) the .ts_checks attribute with default (``None``) values."""
+    def populate_ts_checks(self, keep_warnings: bool = False):
+        """
+        Populate (or restart) the .ts_checks attribute with default (``None``) values.
+
+        Args:
+            keep_warnings (bool, optional): Whether to keep an existing ``warnings`` string, as when the TS is
+                                            restored, instead of resetting it to an empty string, as when a new
+                                            TS guess replaces the previous one.
+        """
         if self.is_ts:
+            warnings = self.ts_checks.get('warnings') if keep_warnings and isinstance(self.ts_checks, dict) else None
             keys = ['E0', 'e_elect', 'IRC', 'freq', 'NMD']
             self.ts_checks = {key: None for key in keys}
-            self.ts_checks['warnings'] = ''
+            self.ts_checks['warnings'] = warnings if isinstance(warnings, str) else ''
 
     def get_symmetry_number(self):
         """
@@ -2678,6 +2742,31 @@ class TSGuess(object):
             if method not in normalized:
                 normalized.append(method)
         return normalized
+
+    def add_method_source(self, method: str) -> None:
+        """
+        Record that another method produced this guess's geometry.
+
+        The method is added to ``method_sources`` in the normalized form (lowercase, unique, in order
+        of addition) that ``ARCSpecies.cluster_tsgs`` uses when it folds two guesses.
+
+        Args:
+            method (str): The name of the method, e.g., ``'GoFlow'`` or ``'Linear (w=0.35, 1)'``.
+        """
+        self.method_sources = self._normalize_method_sources((self.method_sources or []) + [method])
+
+    def other_method_sources(self) -> list[str]:
+        """
+        List the sources of this guess that its ``method`` name does not already name.
+
+        A guess may carry other sources in its ``method`` name as ``'<method> and <Adapter>'``, so each part of
+        ``method`` split on ``' and '`` counts as named. The comparison is case-insensitive.
+
+        Returns:
+            list[str]: The other sources, in ``method_sources`` order.
+        """
+        named = {part.strip().lower() for part in (self.method or '').split(' and ')}
+        return [source for source in self.method_sources or [] if source.lower() not in named]
 
     def as_dict(self, for_report: bool = False) -> dict:
         """
@@ -3024,6 +3113,88 @@ class TransportData(object):
                                 self.polarizability, self.rotrelaxcollnum, self.comment))
 
 
+def adopt_arkane_statmech_value(species: ARCSpecies,
+                                attribute: str,
+                                value: int,
+                                source: str,
+                                ) -> None:
+    """
+    Set a statmech attribute of a species to a value Arkane determined, unless the user gave it.
+
+    A value the user gave is left unchanged, and a warning is logged if ``source`` reports a
+    different one. Otherwise the attribute takes the value and is recorded in
+    ``species.statmech_derived``, so it is not passed to a later Arkane run and is replaced by the
+    next value adopted from Arkane.
+
+    Args:
+        species (ARCSpecies): The species to update.
+        attribute (str): Either ``'external_symmetry'`` or ``'optical_isomers'``.
+        value (int): The value Arkane determined.
+        source (str): Where the value was read, used in the warning (e.g., ``"Arkane's output"``).
+    """
+    user_value = getattr(species, attribute)
+    if user_value is not None and attribute not in species.statmech_derived:
+        if user_value != value:
+            logger.warning(f'Species {species.label} has a user-given {attribute} of {user_value}, but {source} '
+                           f'reports {value}, so Arkane computed its statmech with {value}. '
+                           f'The reported {attribute} remains the user-given {user_value}.')
+        return
+    setattr(species, attribute, value)
+    species.statmech_derived.add(attribute)
+
+
+def check_extensions(extensions: dict | None) -> dict | None:
+    """
+    Check that an ``extensions`` block maps tool names to dictionaries.
+
+    Args:
+        extensions (dict | None): The block to check.
+
+    Raises:
+        InputError: If the block is neither ``None`` nor a dict of string keys to dict values.
+
+    Returns:
+        dict | None: The block, unchanged.
+    """
+    if extensions is None:
+        return None
+    if not isinstance(extensions, dict) \
+            or not all(isinstance(tool, str) and isinstance(block, dict) for tool, block in extensions.items()):
+        raise InputError(f'extensions must map tool names to dictionaries, got: {extensions!r}')
+    return extensions
+
+
+def lift_legacy_extension_keys(species_dict: dict) -> dict:
+    """
+    Move the flat legacy downstream keys listed in ``LEGACY_FLAT_EXTENSION_KEYS`` into ``extensions``.
+
+    Args:
+        species_dict (dict): A species dictionary. It is not modified.
+
+    Raises:
+        InputError: If a flat key and the same key in ``extensions`` carry different values.
+
+    Returns:
+        dict: A copy of the dictionary with the legacy keys moved, or the original if it has none.
+    """
+    if not any(key in species_dict for keys in LEGACY_FLAT_EXTENSION_KEYS.values() for key in keys):
+        return species_dict
+    species_dict = dict(species_dict)
+    extensions = copy.deepcopy(check_extensions(species_dict.get('extensions')) or dict())
+    for tool, keys in LEGACY_FLAT_EXTENSION_KEYS.items():
+        for key in keys:
+            if key not in species_dict:
+                continue
+            value = species_dict.pop(key)
+            tool_block = extensions.setdefault(tool, dict())
+            if key in tool_block and tool_block[key] != value:
+                raise InputError(f"Species {species_dict.get('label')} carries '{key}' both flat ({value}) and in "
+                                 f"extensions['{tool}'] ({tool_block[key]}) with different values.")
+            tool_block[key] = value
+    species_dict['extensions'] = extensions
+    return species_dict
+
+
 def process_run_time(run_time: datetime.timedelta | int | float | None,
                      ) -> datetime.timedelta | None:
     """
@@ -3064,6 +3235,15 @@ def determine_occ(xyz, charge):
             atom = Atom(element=str(line.split()[0]))
             electrons += atom.number
     electrons -= charge
+
+
+#: Below this barrier the second symmetry criterion (the 10%-of-the-highest-peak test) does not
+#: apply -- a shallow scan's peak spread is noise, not asymmetry. In **kJ/mol**, which is what
+#: ``parse_1d_scan_energies`` returns and what ``determine_rotor_symmetry`` is documented to take.
+#: This was previously written inline as the bare literal ``2000``, i.e. 2 kJ/mol expressed in
+#: J/mol, so ``max_e > 2000`` was false for every realistic torsional barrier and the criterion
+#: never ran.
+SYMMETRY_SECOND_CRITERION_MIN_BARRIER = 2.0  # kJ/mol
 
 
 def determine_rotor_symmetry(label: str,
@@ -3112,9 +3292,11 @@ def determine_rotor_symmetry(label: str,
 
     symmetry = None
     max_e = max(energies)
-    if max_e > 2000:
+    if max_e > SYMMETRY_SECOND_CRITERION_MIN_BARRIER:
         tol = 0.10 * max_e  # tolerance for the second criterion
     else:
+        # The second criterion does not apply to a barrier this shallow, so make the tolerance
+        # unreachable rather than let a tiny ripple decide the symmetry.
         tol = max_e
     min_e = energies[0]
     for i, e in enumerate(energies):
@@ -3194,8 +3376,15 @@ def cyclic_index_i_plus_1(i: int,
 
 
 def cyclic_index_i_minus_1(i: int) -> int:
-    """A helper function for cyclic indexing rotor scans"""
-    return i - 1 if i - 1 > 0 else -1
+    """A helper function for cyclic indexing rotor scans
+
+    ``i - 1`` is already the correct cyclic predecessor for every ``i >= 0``: at ``i = 0`` Python's
+    negative indexing makes ``-1`` the last element, which is what a cyclic scan wants. The former
+    ``i - 1 if i - 1 > 0 else -1`` used a strict ``>``, so ``i = 1`` also returned ``-1`` and
+    element 1 was compared against the *last* scan point instead of element 0 -- which can invent a
+    spurious peak or valley at the start of a scan and trip the "peaks != valleys" guard.
+    """
+    return i - 1
 
 
 def determine_rotor_type(rotor_path: str) -> str:
@@ -3477,6 +3666,30 @@ def split_mol(mol: Molecule) -> tuple[list[Molecule], list[list[int]]]:
         molecules.append(Molecule(atoms=[mol.atoms[index] for index in frag_indices]))
         fragments.append(frag_indices)
     return molecules, fragments
+
+
+def dict_repr_is_authoritative(species_dict: dict,
+                               mol: Molecule | None = None,
+                               ) -> bool:
+    """
+    Check whether the 2D graph of a species dictionary supersedes a graph perceived from the coordinates.
+
+    It does when the dictionary carries a ``rmg_mol_to_dict_repr()`` mapping under the 'mol' key,
+    which is written by ``ARCSpecies.as_dict()`` and stores the connectivity, the bond orders,
+    the formal charges, the radical counts and the atom order of an existing object instance.
+    It does not for a structure given as SMILES, InChI, or an adjacency list (including an
+    adjacency list stored under the 'mol' key). It also does not when the atom IDs of ``mol``
+    are not unique, which is how a mapping that ``rmg_mol_from_dict_repr()`` could not decode
+    into a molecule presents itself.
+
+    Args:
+        species_dict (dict): The dictionary representation of an ARCSpecies object instance.
+        mol (Molecule, optional): The graph read from ``species_dict``, if any.
+
+    Returns:
+        bool: Whether the dictionary's 2D graph supersedes a graph perceived from the coordinates.
+    """
+    return isinstance(species_dict.get('mol'), dict) and mol is not None and mol.atom_ids_valid()
 
 
 def rmg_mol_from_dict_repr(representation: dict,

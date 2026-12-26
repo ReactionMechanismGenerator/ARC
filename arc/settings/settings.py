@@ -116,9 +116,12 @@ global_ess_settings = {
 supported_ess = ['cfour', 'gaussian', 'mockter', 'molpro', 'orca', 'qchem', 'terachem', 'onedmin', 'xtb', 'torchani', 'openbabel', 'ase', 'pyscf']
 
 # TS methods to try when appropriate for a reaction (other than user guesses which are always allowed):
-# Note: 'goflow' and 'rits' are intentionally NOT in the default — their envs
-# (goflow_env / rits_env + pretrained checkpoints) are heavyweight, so users
-# opt in explicitly via ``ts_adapters: ['goflow', ...]`` in their input.yml.
+# An adapter runs only if it is both registered for the reaction's family in
+# ts_adapters_by_rmg_family (arc/job/adapters/common.py) and listed here.
+# 'heuristics' is in this default list, and it is registered for H_Abstraction,
+# carbonyl_based_hydrolysis, ether_hydrolysis and nitrile_hydrolysis, so it runs by default for
+# those families. The XY_Addition_MultipleBond seed builder is reached only through 'crest',
+# so it never runs unless CREST is requested.
 ts_adapters = ['heuristics', 'linear', 'AutoTST', 'GCN', 'xtb_gsm', 'orca_neb']
 
 # List here job types to execute by default
@@ -155,6 +158,16 @@ levels_ess = {
     # PySCF is opt-in: request it explicitly (e.g. Level(..., software='pyscf')).
 }
 
+# Status commands. Exit status 0 is an answer, also for an empty queue; any other exit status is an unreadable queue.
+# Exit status 127 (command not installed) raises a SettingsError if the server's queue has not answered once in this
+# run; on the local machine it reads as no jobs while ARC tracks no local queue job and the local server sets no
+# `max_simultaneous_jobs`. A pipeline exits with its last command's status, e.g., `grep` exits with 1 on no match.
+# While a server's queue is unreadable, ARC keeps the jobs it tracks there running, and puts off new submissions there
+# if the server sets `max_simultaneous_jobs`.
+# After `queue_outage_limit_hrs` hours (default 4, e.g. `queue_outage_limit_hrs = 12` in ~/.arc/settings.py), ARC stops
+# polling that server and leaves its jobs in restart.yml for a restart.
+# A status command attempt that does not answer within `queue_query_timeout` seconds (default 120) is stopped and
+# counts as a failed attempt.
 check_status_command = {'OGE': 'export SGE_ROOT=/opt/sge; /opt/sge/bin/lx24-amd64/qstat -u $USER',
                         'Slurm': '/usr/bin/squeue -u $USER',
                         'PBS': '/usr/local/bin/qstat -u $USER',
@@ -207,6 +220,7 @@ input_filenames = {'ase': 'input.yml',
 
 output_filenames = {'ase': 'output.yml',
                     'cfour': 'output.out',
+                    'crest': 'output.yml',
                     'gaussian': 'input.log',
                     'gcn': 'output.yml',
                     'goflow': 'output.yml',
@@ -235,7 +249,17 @@ default_levels_of_theory = {'conformer': 'wb97xd/def2svp',  # it's recommended t
                             'irc': 'wb97xd/def2tzvp',  # should be the same level as opt
                             'orbitals': 'wb97x-d3/def2tzvp',  # save orbitals for visualization
                             'scan_for_composite': 'B3LYP/CBSB7',  # This is the frequency level of CBS-QB3
-                            'freq_for_composite': 'B3LYP/CBSB7',  # This is the frequency level of CBS-QB3
+                            # Keyed by composite method. Each composite protocol prescribes its own
+                            # frequency level, and data/freq_scale_factors.yml stores that protocol's
+                            # own ZPE scale factor x 1.014 (see the 'note' fields there). Pairing a
+                            # composite with another protocol's frequency level therefore applies a
+                            # factor fitted against a different basis -- silently, in a job that
+                            # converges and terminates normally. A composite absent from this mapping
+                            # raises rather than defaulting; set `freq_level` explicitly to override.
+                            'freq_for_composite': {'cbs-qb3': 'B3LYP/CBSB7',
+                                                   'cbs-qb3-paraskevas': 'B3LYP/CBSB7',
+                                                   'g4': 'B3LYP/6-31G(2df,p)',  # G4's prescribed level
+                                                   },
                             'irc_for_composite': 'B3LYP/CBSB7',  # This is the frequency level of CBS-QB3
                             'orbitals_for_composite': 'B3LYP/CBSB7',  # This is the frequency level of CBS-QB3
                             }
@@ -369,6 +393,8 @@ pipe_settings = {
     'enabled': False,          # Set to True to enable pipe mode (it is off by default, use it for large compute campaigns).
     'min_tasks': 10,           # Minimum batch size to trigger pipe mode.
     'max_workers': 100,        # Upper bound on array worker slots per PipeRun.
+    'max_queued_jobs': None,   # The per-user job limit of the queue, if you know it (e.g., 40). None lets ARC read it from
+                               # the scheduler and, whatever it reads, shrink a job array the queue refuses.
     'run_locally': False,      # Run the pipe array as a local pool of worker processes instead of
                                # submitting it to a queue. Use on a workstation with no queueing
                                # system (e.g., to parallelize local PySCF jobs).
@@ -376,7 +402,7 @@ pipe_settings = {
                                # budget (the 'local' server's 'cpus') and available memory. Set an
                                # int to override; note an explicit value wins outright and can exceed
                                # the CPU budget, so total cores may pass servers['local']['cpus'].
-    'max_attempts': 3,         # Retry budget per task before terminal failure.
+    'max_attempts': 3,         # Retry budget per task before terminal failure; also the submission attempts of a pipe job array.
     'lease_duration_hrs': 1,   # Worker lease duration in hours (default 1h).
     'env_setup': {},           # Engine-specific shell setup commands, e.g.,
                                # {'gaussian': 'source /usr/local/g09/setup.sh',
@@ -588,3 +614,14 @@ for path in rmg_db_candidates:
     if path and os.path.isdir(path):
         RMG_DB_PATH = path
         break
+
+# CREST (an opt-in TS-search wrapper, see docs/source/TS_search.rst).
+# CREST_PATH is the crest executable, CREST_ENV_PATH a shell line that activates the environment
+# providing it (either one is sufficient). Leave both as None to have ARC locate CREST when it is
+# first used: it then looks for versioned standalone builds under CREST_STANDALONE_DIR (or the
+# ARC_CREST_STANDALONE_DIR environment variable), then in the common conda/mamba 'crest_env'
+# locations under the home directory, and finally on PATH.
+CREST_PATH = None
+CREST_ENV_PATH = None
+CREST_STANDALONE_DIR = None
+
