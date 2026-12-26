@@ -1293,7 +1293,8 @@ class TestThermoWarnings(unittest.TestCase):
         for method, level in [('b97d3/def2tzvp', 'b97d32023/def2tzvp'), ('wb97xd/def2tzvp', 'wB97X-D/def2-TZVP'),
                               ('wb97xd/def2tzvp', {'method': 'wb97xd', 'basis': 'def2tzvp', 'year': 2023}),
                               ('wb97xd/def2tzvp', 'wb97xd/6-311+g(d,p)'), ('wb97xd/def2tzvp', None),
-                              ('cbs-qb3', 'cbs-qb3-paraskevas'), ('cbs-qb3-paraskevas', 'cbs-qb3')]:
+                              ('cbs-qb3', 'cbs-qb3-paraskevas'), ('cbs-qb3-paraskevas', 'cbs-qb3'),
+                              ('gfn2', 'gfn2-xtb'), ('gfn2-xtb', 'gfn2')]:
             with self.subTest(method=method, level=level):
                 _, warnings = self.start(level_of_theory=method, arkane_level_of_theory=level)
                 self.assertEqual(warnings, [])

@@ -4998,7 +4998,8 @@ class TestAecMethodMismatchInOutputYml(unittest.TestCase):
                 ('no thermo', make_ic3h7(), {}), ('no thermo object', no_object, {}), ('yml_path', from_file, {}),
                 ('TS', ts, {}), ('one method', spc, {'aec': 'gfn2'}), ('no Arkane level', spc, {'aec': None}),
                 ('not converged', spc, {'convergence': False}), ('run as', spc, {'sp': 'cbs-qb3-paraskevas'}),
-                ('no sp level', spc, {'sp': None}), ('swapped', spc, {'sp': 'cbs-qb3', 'aec': 'cbs-qb3-paraskevas'})]:
+                ('no sp level', spc, {'sp': None}), ('swapped', spc, {'sp': 'cbs-qb3', 'aec': 'cbs-qb3-paraskevas'}),
+                ('two names of one method', spc, {'sp': 'gfn2', 'aec': 'gfn2-xtb'})]:
             with self.subTest(name=name):
                 self.assertIsNone(self.write(species, **kwargs).get('aec_method_mismatch', 'no key'))
 
