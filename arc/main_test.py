@@ -1044,13 +1044,14 @@ class TestSpOnlyProject(unittest.TestCase):
                 handler.close()
                 arc_logger.removeHandler(handler)
 
-    def execute_sp_only_project(self, level, active):
+    def execute_sp_only_project(self, level, active=None, opt_level=None):
         """
         Execute a project that asks only for the sp of a species that an earlier run optimized. No job is submitted.
 
         Args:
             level (str): The level of theory.
             active (dict, optional): The active space of the species.
+            opt_level (str, optional): The recorded level of the optimization of the species.
 
         Returns:
             tuple[ARC, list]: The project, and the label, type and method of each job it asked for.
@@ -1069,6 +1070,7 @@ class TestSpOnlyProject(unittest.TestCase):
                    specific_job_type='sp',
                    compute_thermo=False,
                    compute_rates=False)
+        arc0.species[0].opt_level = opt_level
         with patch.object(Scheduler, 'run_job') as run_job:
             arc0.execute()
         return arc0, [(call.kwargs['label'], call.kwargs['job_type'], Level(repr=call.kwargs['level_of_theory']).method)
@@ -1084,6 +1086,24 @@ class TestSpOnlyProject(unittest.TestCase):
                 self.assertEqual(jobs, [(self.label, 'sp', method)])
                 self.assertEqual(arc0.output[self.label]['paths']['sp'], '')
                 self.assertFalse(arc0.output[self.label]['convergence'])
+
+    def test_output_yml_names_the_level_at_which_the_optimization_ran(self):
+        """Test that the opt level given to output.yml is the configured one only if the optimizations are at it"""
+        configured, other = 'ccsd(t)/cc-pvtz', 'b3lyp/6-31g(d)'
+        for ran in (other, None):
+            with self.subTest(opt=False, ran=ran), patch('arc.main.write_output_yml') as write_output_yml:
+                arc0, _ = self.execute_sp_only_project(level=configured, opt_level=ran)
+                written = write_output_yml.call_args.kwargs['opt_level']
+                self.assertIsNone(written, str(written))
+        for opt, ran, composite, is_named in ((False, [configured], None, True),
+                                              (True, [None], None, True),
+                                              (True, [configured, other], None, False),
+                                              (True, [None], Level(repr='cbs-qb3'), False)):
+            with self.subTest(opt=opt, ran=ran, composite=str(composite)):
+                arc0.job_types['opt'], arc0.composite_method = opt, composite
+                arc0.scheduler = SimpleNamespace(
+                    species_dict={f'species_{i}': SimpleNamespace(opt_level=level) for i, level in enumerate(ran)})
+                self.assertIs(arc0.get_performed_opt_level(), arc0.opt_level if is_named else None)
 
 
 class TestTsAdapterFailureLines(unittest.TestCase):

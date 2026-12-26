@@ -688,7 +688,7 @@ class ARC(object):
                 species_dict=self.scheduler.species_dict,
                 reactions=self.scheduler.rxn_list,
                 output_dict=self.output,
-                opt_level=self.opt_level,
+                opt_level=self.get_performed_opt_level(),
                 freq_level=self.freq_level,
                 sp_level=self.sp_level,
                 neb_level=neb_level,
@@ -707,6 +707,18 @@ class ARC(object):
         status_dict = self.summary()
         log_footer(execution_time=self.execution_time)
         return status_dict
+
+    def get_performed_opt_level(self) -> Level | None:
+        """
+        Get the configured opt level if all recorded optimizations ran at it, or if one is requested and none recorded.
+
+        Returns:
+            Level | None: The level, or ``None`` if it is not known. It is always ``None`` for a composite method.
+        """
+        if self.composite_method is not None or self.opt_level is None:
+            return None
+        ran = {species.opt_level for species in self.scheduler.species_dict.values()} - {None}
+        return self.opt_level if ran == {self.opt_level.simple()} or not ran and self.job_types['opt'] else None
 
     def save_project_info_file(self):
         """
