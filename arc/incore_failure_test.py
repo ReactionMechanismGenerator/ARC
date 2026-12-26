@@ -738,20 +738,20 @@ class TestTorchANIFrequencies(_ProbeTestCase):
         turned = (np.cross(axes, np.array(xyz['coords'])).reshape(3, -1) @ hessian).reshape(3, -1, 3)
         return -np.cross(turned, axes).sum(axis=0) / 2
 
-    def write_both(self, xyz, hessian, forces=None):
+    @contextlib.contextmanager
+    def torchani_stand_in(self, xyz, hessian, forces=None):
         """
-        Let each script compute and write the frequencies of a Hessian.
-        The atoms have no calculator, so the fallback of ``ase_script`` to a Hessian by ASE cannot give a result.
+        Give the two scripts a Hessian and forces in the place of the ones of TorchANI.
 
         Args:
             xyz (dict): The geometry of the Hessian.
             hessian (np.ndarray): The Hessian in eV/A^2.
             forces (np.ndarray, optional): The forces in eV/A. The default is zero, as at a stationary point.
 
-        Returns:
-            dict[str, str]: The text of the output file of each script.
+        Yields:
+            module: ``tani_script``, which can be imported only here.
         """
-        masses, texts = Atoms(xyz['symbols']).get_masses(), dict()
+        masses = Atoms(xyz['symbols']).get_masses()
         gradient = -(np.zeros((len(masses), 3)) if forces is None else forces)[None] / self.HARTREE
         torch = MagicMock()
         torch.autograd.grad = lambda *args, **kwargs: (gradient.view(_Tensor),)
@@ -761,8 +761,27 @@ class TestTorchANIFrequencies(_ProbeTestCase):
                                          vibrational_analysis=torchani_analysis)
         with patch.dict(sys.modules, {'torch': torch, 'torchani': torchani, 'torchani.ase': torchani.ase}), \
                 patch.object(sys, 'path', [SCRIPTS_PATH] + sys.path):
-            tani_script = importlib.import_module('tani_script')
-            atoms = Atoms(xyz['symbols'], xyz['coords'])
+            yield importlib.import_module('tani_script')
+
+    def run_main(self, script, xyz, fmax=0.001, calculator='torchani'):
+        """Run a script on the input file of a frequency job, as ARC does. Returns the content of its output file."""
+        save_yaml_file(os.path.join(self.root, 'input.yml'),
+                       {'job_type': 'freq', 'xyz': xyz, 'model': 'ani2x', 'device': 'cpu', 'fmax': fmax,
+                        'settings': {'calculator': calculator, 'fmax': fmax}})
+        with patch.object(sys, 'argv', ['script', '--yml_path', self.root]), contextlib.chdir(self.root):
+            script.main()
+        return read_yaml_file(os.path.join(self.root, 'output.yml'))
+
+    def write_both(self, xyz, hessian, forces=None):
+        """
+        Let each script compute and write the frequencies of a Hessian. See ``torchani_stand_in()`` for the arguments.
+        The atoms have no calculator, so the fallback of ``ase_script`` to a Hessian by ASE cannot give a result.
+
+        Returns:
+            dict[str, str]: The text of the output file of each script.
+        """
+        texts, atoms = dict(), Atoms(xyz['symbols'], xyz['coords'])
+        with self.torchani_stand_in(xyz, hessian, forces) as tani_script:
             results = {'tani_script': tani_script.run_vibrational_analysis(xyz=xyz, device='cpu', model=MagicMock()),
                        'ase_script': dict(ase_script.run_vibrational_analysis(atoms, {'calculator': 'torchani'}), xyz=xyz)}
         for name, content in results.items():
@@ -845,14 +864,19 @@ class TestTorchANIFrequencies(_ProbeTestCase):
         self.assert_vibrations(*self.harmonic_co2(170))
 
     def test_a_linear_molecule_that_was_relaxed_from_a_bend_keeps_both_bends(self):
-        """An optimization ends near the line, not on it: there are 4 vibrations, and the bend is there twice."""
-        start = self.harmonic_co2(178)[0]
-        xyz, hessian = self.relax(start['symbols'], start['coords'], calculator=LinearCO2(), fmax=0.001)
-        angle = Atoms(xyz['symbols'], xyz['coords']).get_angle(0, 1, 2)
-        self.assertLess(angle, 180)
-        self.assertGreater(angle, 179.9)
+        """
+        An optimization ends near the line, not on it: there are 4 vibrations, and the bend is there twice.
+        The second one meets its looser criterion at its start, 0.25 degrees off the line.
+        """
         bend, *stretches = self.harmonic_co2(180)[2]
-        self.assert_vibrations(xyz, hessian, [bend, bend, *stretches])
+        for start_angle, fmax, low, high in ((178, 0.001, 179.9, 180), (179.75, 0.05, 179.74, 179.76)):
+            with self.subTest(start_angle=start_angle):
+                start = self.harmonic_co2(start_angle)[0]
+                xyz, hessian = self.relax(start['symbols'], start['coords'], calculator=LinearCO2(), fmax=fmax)
+                angle = Atoms(xyz['symbols'], xyz['coords']).get_angle(0, 1, 2)
+                self.assertLess(angle, high)
+                self.assertGreater(angle, low)
+                self.assert_vibrations(xyz, hessian, [bend, bend, *stretches])
 
     def test_the_fallback_checks_the_forces(self):
         """If TorchANI raises, a Hessian by ASE is analyzed only at a stationary point, whatever is constrained."""
@@ -946,16 +970,47 @@ class TestTorchANIFrequencies(_ProbeTestCase):
                     self.assertIs('not a stationary point' in output, not passes)
                     self.assertIs('freqs:' in output, passes)
 
+    def test_the_limit_of_the_force_follows_the_job(self):
+        """The ``fmax`` of the job is the limit if it is larger than the default one, and the error names the limit."""
+        xyz, hessian = self.relax('OHH', WATER['coords'])
+        for force, fmax, limit in ((0.08, 0.1, None), (0.08, 0.01, '0.05 eV/A'), (0.12, 0.1, '0.1 eV/A')):
+            forces = np.zeros((3, 3))
+            forces[1] = [0, 0.6 * force, 0.8 * force]
+            with self.torchani_stand_in(xyz, hessian, forces) as tani_script:
+                for script in (tani_script, ase_script):
+                    with self.subTest(force=force, fmax=fmax, script=script.__name__):
+                        results = self.run_main(script, xyz, fmax=fmax)
+                        self.assertEqual(len(results.get('freqs', [])), 0 if limit else 3, results.get('error'))
+                        if limit:
+                            self.assertIn(f'{force:.3f} eV/A, and the limit is {limit}', results['error'])
+
+    def test_another_calculator_gets_a_warning_of_its_forces(self):
+        """The frequencies of EMT are never refused. One warning gives the force and the limit, or "not checked"."""
+        relaxed = self.relax('OHH', WATER['coords'])[0]
+        force = np.linalg.norm(Atoms('OHH', WATER['coords'], calculator=EMT()).get_forces(), axis=1).max()
+        for name, xyz, parts in (('not relaxed', WATER, ('not a stationary point', f'{force:.3f} eV/A', '0.05 eV/A')),
+                                 ('relaxed', relaxed, ()), ('no forces', relaxed, ('not checked', 'no such property'))):
+            with self.subTest(name), patch.object(Atoms, 'get_forces', side_effect=ValueError('no such property')) \
+                    if name == 'no forces' else contextlib.nullcontext():
+                results = self.run_main(ase_script, xyz, calculator='emt')
+                self.assertNotIn('error', results)
+                self.assertEqual(len(results['freqs']), 3)
+                self.assertEqual(len(results.get('warnings', [])), 1 if parts else 0, results.get('warnings'))
+                for part in parts:
+                    self.assertIn(part, results['warnings'][0])
+
 
 class TestRestartOfAFinishedProject(_ProbeTestCase):
     """
-    A restart of a project that finished before the TorchANI files held the vibrations only.
+    A restart of a project that finished before the frequency files held the vibrations only.
 
     The Scheduler and the processor are the real ones. The Arkane run is replaced.
     """
 
     KINDS = ('opt', 'freq', 'sp')
     ZERO_MODES = [.1, .2, .3, 1.1, 2.3, 3.4]
+    OLD_ASE = [136.0, 138.4, 142.4, 236.5, 2384.8, 3700.0]
+    REOPENED = 'spc is not taken as converged any more'
     AMMONIA = str_to_xyz('N 0 0 .1\nH .94 0 -.27\nH -.47 .81 -.27\nH -.47 -.81 -.27')
 
     def finish(self, species=('O', WATER), freqs=None):
@@ -986,11 +1041,38 @@ class TestRestartOfAFinishedProject(_ProbeTestCase):
         saved['species'][0]['e0'] = self.species.e0
         return saved
 
-    def age(self, saved, freqs):
-        """Give a finished project the frequencies, the file and the E0 of an old one."""
+    def age(self, saved, freqs, **keys):
+        """Give a finished project the frequencies, the file (with these keys too) and the E0 of an old one."""
         saved['species'][0].update(freqs=freqs, e0=-123.0)
         content = read_yaml_file(saved['output']['spc']['paths']['freq'])
-        save_yaml_file(saved['output']['spc']['paths']['freq'], dict(content, freqs=freqs, schema_version=2))
+        save_yaml_file(saved['output']['spc']['paths']['freq'], dict(content, freqs=freqs, schema_version=2, **keys))
+
+    def finish_given_geometry(self, kinds=('freq', 'sp'), species=('O', WATER)):
+        """Run a new project with no optimization to its end. Returns the content of its restart file."""
+        self.new_project()
+        self.planned = {'freq': ani_freq(ANI_FREQS), 'sp': 'sp: -200000.0\n'}
+        self.run_arc('torchani', kinds, species=species, outputs=self.planned)
+        self.assert_started(*kinds)
+        self.assertIs(self.output['convergence'], True)
+        return read_yaml_file(self.scheduler.restart_path)
+
+    @staticmethod
+    def forget(saved, *kinds):
+        """Take the results of job types out of a restart file."""
+        for kind in kinds:
+            saved['output']['spc']['paths'][kind], saved['output']['spc']['job_types'][kind] = '', False
+        if 'freq' in kinds:
+            del saved['species'][0]['freqs']
+
+    def add_scanned_rotor(self, saved):
+        """Put a rotor with a good scan into a restart file."""
+        rotor = {'pivots': [1, 2], 'torsion': [1, 0, 2, 1], 'scan': [2, 1, 3, 2], 'top': [3],
+                 'success': True, 'invalidation_reason': '', 'scan_path': self.output['paths']['sp']}
+        saved['species'][0].update(rotors_dict={0: rotor}, number_of_rotors=1)
+
+    def assert_started(self, *kinds):
+        """The types of the jobs that started, in order."""
+        self.assertEqual([name.split('_')[0] for name in self.started], list(kinds))
 
     def restart(self, saved, kinds=KINDS):
         self.run_arc('torchani', kinds, species=('O', WATER), outputs=self.planned, restart=saved)
@@ -1017,9 +1099,9 @@ class TestRestartOfAFinishedProject(_ProbeTestCase):
                                 reactions=[], output_dict=self.scheduler.output, sp_level=self.level,
                                 compute_rates=False, compare_to_rmg=False)
 
-    def assert_nothing_ran(self, freqs):
+    def assert_nothing_ran(self, freqs, complaints=()):
         self.assertEqual(self.started, [])
-        self.assert_goes_on()
+        self.assert_goes_on(complaints)
         self.assertEqual(self.species.freqs, freqs)
 
     def test_frequencies_with_zero_modes_are_computed_again(self):
@@ -1124,17 +1206,157 @@ class TestRestartOfAFinishedProject(_ProbeTestCase):
                 f.write(text)
 
     def test_as_many_good_values_as_coordinates_are_kept(self):
-        """Some parsers add up the frequency blocks of a file: two blocks of four atoms have ``3n`` good values."""
+        """
+        Some parsers add up the frequency blocks of a file: two blocks of four atoms have ``3n`` good values.
+        One warning says that their meaning is not known if the file cannot be read.
+        """
         freqs = [1000., 1600., 1601., 3300., 3400., 3401.]
-        for text, name in (('a log file\n', 'output.log'), ('a log file\n', 'output.yml'), ('- a list\n', 'output.yml'),
-                           ('freqs: [\n', 'output.yml'), (None, 'output.yml'), ('schema_version: 3\n', 'output.yml')):
+        for text, name, count in (('a log file\n', 'output.log', 0), ('a log file\n', 'output.yml', 1),
+                                  ('- a list\n', 'output.yml', 1), ('freqs: [\n', 'output.yml', 1),
+                                  (None, 'output.yml', 1), ('schema_version: 3\n', 'output.yml', 0)):
             with self.subTest(text=text, name=name):
                 self.new_project()
                 saved = self.finish(species=('N', self.AMMONIA), freqs=freqs)
                 saved['species'][0]['freqs'] = freqs * 2
                 self.replace_file(saved, text, name)
                 self.restart(saved)
-                self.assert_nothing_ran(freqs * 2)
+                self.assert_nothing_ran(freqs * 2, ['cannot be read, so their meaning is not known'] * count)
+
+    def test_an_old_file_is_computed_again(self):
+        """Whatever the number of its values is, and also if the restart file has no frequencies."""
+        for name, freqs in (('the ASE script', self.OLD_ASE), ('the right number', ANI_FREQS),
+                            ('not stored', self.ZERO_MODES + ANI_FREQS)):
+            with self.subTest(name):
+                self.new_project()
+                saved = self.finish()
+                self.age(saved, freqs)
+                if name == 'not stored':
+                    del saved['species'][0]['freqs']
+                self.restart(saved)
+                self.assert_started('freq')
+                self.assert_goes_on(['older version of ARC'])
+                self.assertEqual(self.species.freqs, ANI_FREQS)
+
+    def test_only_what_is_missing_runs(self):
+        """At a given geometry, a job starts only if its result is missing and it does not run already."""
+        for name, kinds, started, count in (
+                ('old', ('freq', 'sp'), ['freq'], 1), ('old, scans done', ('freq', 'sp', 'rotors'), ['freq'], 1),
+                ('old, freq off', ('sp',), [], 1), ('nothing done', ('freq', 'sp'), ['freq', 'sp'], 0),
+                ('sp runs', ('freq', 'sp'), ['freq'], 0), ('PySCF', ('freq', 'sp'), [], 0)):
+            with self.subTest(name):
+                saved = self.finish_given_geometry()
+                sp_job = next(iter(self.scheduler.job_dict['spc']['sp'].values())).as_dict()
+                if name in ('nothing done', 'sp runs'):
+                    self.forget(saved, 'freq', 'sp')
+                    saved['output']['spc']['convergence'] = None
+                    saved['running_jobs'] = {'spc': [sp_job]} if name == 'sp runs' else dict()
+                else:
+                    self.age(saved, ANI_FREQS, **({'adapter': 'pyscf'} if name == 'PySCF' else {}))
+                if name == 'old, scans done':
+                    self.add_scanned_rotor(saved)
+                self.restart(saved, kinds)
+                self.assert_started(*started)
+                self.assertIs(self.output['convergence'], True)
+                self.assertEqual(len(self.complaints), count, self.complaints)
+                self.assertTrue(all('older version of ARC' in line for line in self.complaints), self.complaints)
+                self.assertEqual(self.species.freqs, ANI_FREQS)
+                self.assertEqual(self.species.e_elect, -200000.0)
+
+    def test_dropped_frequencies_come_back(self):
+        """A restart with no frequency job drops the values, and the next one, which has it, runs this job alone."""
+        saved = self.finish()
+        self.age(saved, self.OLD_ASE)
+        self.restart(saved, kinds=('opt', 'sp'))
+        self.assert_started()
+        self.assertIsNone(self.species.freqs)
+        self.assertEqual(len(self.complaints), 1, self.complaints)
+        self.assertIn('were dropped', self.output['warnings'])
+        self.restart(read_yaml_file(self.scheduler.restart_path))
+        self.assert_started('freq')
+        self.assert_goes_on()
+        self.assertEqual(self.species.freqs, ANI_FREQS)
+
+    def test_a_first_frequency_job_of_a_finished_project(self):
+        """A project ended with no frequency job. A restart that asks for one says so in one line, and runs it."""
+        self.finish()
+        self.new_project()
+        self.run_arc('torchani', ('opt', 'sp'), species=('O', WATER), outputs=self.planned)
+        self.restart(read_yaml_file(self.scheduler.restart_path))
+        self.assert_started('freq')
+        self.assert_goes_on()
+        self.assertEqual(len([line for line in self.log if self.REOPENED in line]), 1, self.log)
+        self.assertEqual(self.species.freqs, ANI_FREQS)
+
+    def assert_stays_converged(self):
+        """The restart starts no job, and takes the species as converged from its start."""
+        self.assert_started()
+        self.assertIs(self.output['convergence'], True)
+        self.assertFalse(any(self.REOPENED in line for line in self.log), self.log)
+
+    def test_a_first_frequency_job_after_scans_alone(self):
+        """A good scan shows that ARC computed the species, also if no other job is done."""
+        saved = self.finish_given_geometry()
+        self.forget(saved, 'freq', 'sp')
+        self.add_scanned_rotor(saved)
+        self.restart(saved, kinds=('freq', 'rotors'))
+        self.assertIs(self.output['job_types']['opt'], False)
+        self.assert_started('freq')
+        self.assertIs(self.output['convergence'], True)
+        self.assertEqual(len([line for line in self.log if self.REOPENED in line]), 1, self.log)
+        self.assertEqual(self.species.freqs, ANI_FREQS)
+
+    def test_a_species_with_no_job_done_stays_converged(self):
+        """The flags of the rotors and of the bond energies are set from the start, and show no job."""
+        saved = self.finish_given_geometry()
+        self.forget(saved, 'freq', 'sp')
+        self.restart(saved)
+        self.assert_stays_converged()
+
+    def test_an_atom_stays_converged_without_a_frequency_job(self):
+        """An atom has no vibrations."""
+        saved = self.finish_given_geometry(kinds=('sp',), species=('[H]', str_to_xyz('H 0 0 0')))
+        self.restart(saved, kinds=('freq', 'sp'))
+        self.assert_stays_converged()
+
+    def test_a_species_with_an_irc_label_stays_converged_without_a_frequency_job(self):
+        """A restart runs no frequency job for it."""
+        saved = self.finish_given_geometry()
+        self.forget(saved, 'freq')
+        saved['species'][0]['irc_label'] = 'TS0'
+        self.restart(saved, kinds=('freq', 'sp'))
+        self.assert_stays_converged()
+
+    def test_a_multi_species_group_stays_converged_without_a_frequency_job(self):
+        """A restart cannot run the frequency job of a group again."""
+        saved = self.finish_given_geometry()
+        self.forget(saved, 'freq')
+        saved['species'][0]['multi_species'], saved['output_multi_spc'] = 'group', {'group': {}}
+        self.restart(saved, kinds=('freq', 'sp'))
+        self.assert_stays_converged()
+
+    def test_old_frequencies_that_no_job_can_compute_again(self):
+        """They stay if their number is right, with one warning that promises no job."""
+        for key, value in (('multi_species', 'group'), ('irc_label', 'TS0')):
+            with self.subTest(key):
+                saved = self.finish_given_geometry()
+                self.age(saved, ANI_FREQS)
+                saved['species'][0][key], saved['output_multi_spc'] = value, {'group': {}}
+                self.restart(saved, kinds=('freq', 'sp'))
+                self.assert_stays_converged()
+                self.assertEqual(self.species.freqs, ANI_FREQS)
+                self.assertEqual(len(self.complaints), 1, self.complaints)
+                self.assertIn('older version of ARC', self.complaints[0])
+                self.assertNotIn('again', self.complaints[0])
+
+    def test_a_rerun_that_fails(self):
+        """The species is not converged, and does not get its old frequencies back."""
+        saved = self.finish()
+        self.age(saved, self.OLD_ASE)
+        self.planned['freq'] = 'error: The geometry is not a stationary point at this level\n'
+        self.restart(saved)
+        self.assert_started('freq')
+        self.assert_failed('Could not troubleshoot freq for spc!')
+        self.assertIsNone(self.species.freqs)
 
     def test_good_frequencies_are_kept(self):
         """A restart of a project with good frequencies starts nothing."""
@@ -1427,7 +1649,8 @@ class TestLinearity(_ProbeTestCase):
                 (11, self.FAR, 4, False, self.MISFIT.format(4, 'not linear')),
                 (13, self.NEAR, 5, True, self.MISFIT.format(5, 'linear')),
                 (13, self.FAR, 5, False, self.MISFIT.format(5, 'not linear')),
-                ('3N', self.NEAR, 9, True, None), ('3N', self.FAR, 9, False, None),
+                ('3N', self.NEAR, 9, True, self.MISFIT.format(9, 'linear')),
+                ('3N', self.FAR, 9, False, self.MISFIT.format(9, 'not linear')),
                 ('pair', 'pair', 1, True, None), ('pair', 'pair', 2, True, self.MISFIT.format(2, 'linear')),
                 ('atom', 'atom', 0, False, None)):
             with self.subTest(row=row, bend=bend, count=count):

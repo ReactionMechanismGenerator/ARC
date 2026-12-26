@@ -18,7 +18,8 @@ from ase.calculators.emt import EMT
 from ase.optimize import BFGS
 from ase.vibrations import Vibrations
 
-from arc.common import ARC_TESTING_PATH, read_yaml_file, save_yaml_file
+from arc.common import ARC_TESTING_PATH, is_xyz_linear, read_yaml_file, save_yaml_file
+from arc.common_test import BENDS, bent_hcn
 from arc.constants import bohr_to_angstrom
 from arc.job.adapters.ase_adapter import ASEAdapter, servers, submit_filenames
 from arc.parser.adapters.gaussian import GaussianParser
@@ -360,6 +361,14 @@ class TestASEAdapter(unittest.TestCase):
         # 4. Non-linear triatomic (H2O)
         h2o = Atoms('H2O', positions=[(0.0, 0.0, 0.0), (0.0, 0.75, 0.58), (0.0, -0.75, 0.58)])
         self.assertFalse(is_linear(h2o))
+
+    def test_is_linear_agrees_with_arc(self):
+        """Test that the script, which cannot import ARC, has the limit of ``is_xyz_linear()`` for a bend"""
+        for bend, linear in BENDS:
+            with self.subTest(bend=bend):
+                xyz = bent_hcn(bend)
+                self.assertIs(is_linear(Atoms(xyz['symbols'], xyz['coords'])), linear)
+                self.assertIs(is_xyz_linear(xyz), linear)
 
     def test_numpy_vibrational_analysis(self):
         """Test fallback numpy vibrational analysis directly. CO2 is placed along the stretch of its Hessian"""

@@ -18,6 +18,7 @@ import arc.parser.parser as parser
 from ase.data import atomic_masses, atomic_numbers
 
 from arc.common import ARC_TESTING_PATH, almost_equal_coords, get_element_mass, read_yaml_file, save_yaml_file
+from arc.common_test import bent_hcn
 from arc.constants import E_h_kJmol
 from arc.parser.adapters.gaussian import GaussianParser, parse_ic_info, parse_ic_values
 from arc.parser.adapters.orca import OrcaParser, SPIN_SYMMETRY_BREAKING_S_SQUARED
@@ -386,7 +387,10 @@ class TestParser(unittest.TestCase):
         self.assertEqual(stamped_parser.normal_mode_convention, CARTESIAN_CONVENTION)
 
     def test_parse_frequencies_warns_of_a_file_with_translations_and_rotations(self):
-        """Test the one warning for a file of an old schema version with 3n frequencies, which are returned as they are."""
+        """
+        Test the one warning for an old file whose frequencies are not as many as the vibrations of its geometry or,
+        with no geometry, of its number of atoms. The frequencies are returned as they are.
+        """
         scratch_dir = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, scratch_dir, ignore_errors=True)
         path = os.path.join(scratch_dir, 'output.yml')
@@ -397,7 +401,11 @@ class TestParser(unittest.TestCase):
                                     ({'modes': modes}, old, 1),
                                     ({'schema_version': 2, 'xyz': xyz}, new, 0), ({'modes': modes[:3]}, new, 0),
                                     ({'schema_version': 3, 'xyz': xyz}, new, 0), ({'schema_version': 3, 'xyz': xyz}, old, 0),
-                                    ({}, old, 0)):
+                                    ({}, old, 0),
+                                    ({'schema_version': 2, 'xyz': xyz}, old[3:], 1), ({'modes': modes[:6]}, old[3:], 1),
+                                    ({'schema_version': 2, 'xyz': xyz}, old[5:], 1), ({'modes': modes[:4]}, old[5:], 0),
+                                    ({'schema_version': 2, 'xyz': bent_hcn(2.0)}, old[5:], 0),
+                                    ({'schema_version': 2, 'xyz': xyz, 'adapter': 'pyscf'}, old, 0)):
             with self.subTest(keys=list(extra), version=extra.get('schema_version'), count=len(freqs)):
                 save_yaml_file(path=path, content={**extra, 'freqs': freqs})
                 with self.assertLogs('arc', level='DEBUG') as captured:
