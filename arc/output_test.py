@@ -104,6 +104,17 @@ class TestLevelToDict(unittest.TestCase):
         round_tripped = yaml.safe_load(yaml.dump({'level': result}))
         self.assertEqual(round_tripped['level']['solvation_scheme_level']['basis'], '6-31g')
 
+    def test_solvation_scheme_level_keeps_all_its_fields(self):
+        """A nested solvation scheme level has the same fields as a top-level one, without the internal ones."""
+        scheme_level = Level(method='b3lyp', basis='6-31g', software='gaussian', compatible_ess=['gaussian', 'orca'],
+                             args={'keyword': {'general': 'scf=(xqc)'}})
+        level = Level(method='wb97xd', basis='def2tzvp', software='gaussian',
+                      solvent='water', solvation_method='smd', solvation_scheme_level=scheme_level)
+        self.assertEqual(_level_to_dict(level)['solvation_scheme_level'],
+                         {'method': 'b3lyp', 'basis': '6-31g', 'method_type': 'dft', 'software': 'gaussian',
+                          'args': {'keyword': {'general': 'scf=(xqc)'}, 'block': dict()}})
+        self.assertEqual(scheme_level.compatible_ess, ['gaussian', 'orca'])
+
 
 class TestMakeRelPath(unittest.TestCase):
     """Tests for _make_rel_path."""

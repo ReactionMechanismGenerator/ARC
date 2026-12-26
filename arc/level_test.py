@@ -9,6 +9,8 @@ import os
 import unittest
 from unittest import mock
 
+import yaml
+
 from arc.common import ARC_PATH, read_yaml_file
 from arc.level import (Level,
                        assign_frequency_scale_factor,
@@ -165,6 +167,24 @@ class TestLevel(unittest.TestCase):
 
         empty_args = Level(method='wb97xd', basis='def2tzvp')
         self.assertNotIn('args', empty_args.as_dict())
+
+    def test_as_dict_with_a_solvation_scheme_level(self):
+        """Test that as_dict() holds plain types only when there is a nested level, and that it rebuilds the level."""
+        level = Level(method='dlpno-ccsd(t)', basis='def2-tzvp', auxiliary_basis='def2-tzvp/c',
+                      solvation_method='smd', solvent='water',
+                      args={'keyword': {'general': 'tightscf'}},
+                      solvation_scheme_level=Level(method='wb97xd', basis='def2tzvp',
+                                                   args={'keyword': {'opt': 'opt=(verytight)'},
+                                                         'block': {'1': 'extra block'}}))
+        level_dict = level.as_dict()
+        self.assertEqual(yaml.safe_load(yaml.safe_dump(level_dict)), level_dict)
+        self.assertEqual(level_dict['solvation_scheme_level'], level.solvation_scheme_level.as_dict())
+
+        for rebuilt in (Level(repr=level_dict), Level(repr=level), level.copy()):
+            self.assertEqual(rebuilt, level)
+            self.assertIsInstance(rebuilt.solvation_scheme_level, Level)
+            self.assertEqual(rebuilt.solvation_scheme_level, level.solvation_scheme_level)
+            self.assertEqual(rebuilt.solvation_scheme_level.args, level.solvation_scheme_level.args)
 
     def test_keyword_args_order_does_not_affect_equality(self):
         """Test that levels whose keyword args differ only in key order are equal, and whose block args do are not"""
