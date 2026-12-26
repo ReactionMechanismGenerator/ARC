@@ -6427,7 +6427,7 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         def execute(job):
             """Number the job instead of submitting it. Its row in the csv file gives the next job a new number"""
             job.job_id = 5000 + job.job_num
-            job._write_initiated_job_to_csv_file()
+            job.write_initiated_job_to_csv_file()
 
         def get_server_job_ids(sched, **kwargs):
             """List the single point that ends last for as long as another one runs"""
