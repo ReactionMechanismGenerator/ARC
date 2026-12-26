@@ -1,0 +1,36 @@
+ARC execution initiated on Mon Jan  1 09:00:00 2024
+
+###############################################################
+#                                                             #
+#                 Automatic Rate Calculator                   #
+#                            ARC                              #
+#                                                             #
+###############################################################
+
+Starting project arc_rxn_restart
+
+
+Considering species: NH2
+Considering species: N2H3
+Considering species: NH
+Considering species: N2H4
+Considering transition state: TS0
+
+Running job opt_a101 for NH2
+Running job opt_a102 for N2H3
+Ending job opt_a101 for NH2 (run time: 0:01:12)
+Ending job opt_a102 for N2H3 (run time: 0:03:40)
+Species NH2 converged
+Species N2H3 converged
+Species NH converged
+Species N2H4 converged
+TS TS0 converged
+
+All jobs for species NH2 successfully converged.
+All jobs for species N2H3 successfully converged.
+All jobs for species NH successfully converged.
+All jobs for species N2H4 successfully converged.
+All jobs for species TS0 successfully converged.
+
+Total execution time: 00:42:17
+ARC execution terminated on Mon Jan  1 09:42:17 2024
