@@ -13863,18 +13863,50 @@ class TestLatestOptJob(_FakeClusterTestCase):
                 for text in (self.LABEL, '/elsewhere/opt.log', fine.local_path_to_output_file):
                     self.assertIn(text, warning)
 
-    def test_the_accepted_geometry_gives_the_energy_of_a_species_whose_opt_job_has_another_label(self):
-        for server in ('local', 'server2'):
-            with self.subTest(server=server):
-                sched = self.scheduler(server)
-                sched.species_dict[self.LABEL].multi_species, sched.output_multi_spc['pair'] = 'pair', dict()
-                with patch.object(sched, 'run_job'):
-                    Scheduler.run_opt_job(sched, self.LABEL)
-                self.assertEqual(sched.job_dict[self.LABEL]['opt'], dict())
-                sched.output[self.LABEL]['paths']['geo'] = 'geo.log'
-                with patch.object(sched, 'post_sp_actions') as post_sp_actions:
-                    sched.run_sp_job(self.LABEL, level=sched.opt_level)
-                post_sp_actions.assert_called_once_with(label=self.LABEL, sp_path='geo.log', level=sched.opt_level)
+    def test_a_species_of_a_group_does_not_get_an_energy_from_the_shared_optimization_log(self):
+        """The shared log holds two optimizations, and the energy that is read from it is the one of the last."""
+        folder = os.path.join(ARC_TESTING_PATH, 'restart', '2_restart_rate', 'calcs', 'Species')
+        smiles = {'NH': '[NH]', 'N2H4': 'NN'}
+        logs = {label: os.path.join(folder, f'{label}_opt.out') for label in smiles}
+        energies = {label: parser.parse_e_elect(path) for label, path in logs.items()}
+        self.assertEqual(len({None, *energies.values()}), 3)
+        shared_log = os.path.join(self.project_directory, 'shared.log')
+        with open(shared_log, 'w') as shared:
+            for path in logs.values():
+                with open(path) as log:
+                    shared.write(log.read())
+        for restarted in (False, True):
+            with self.subTest(restarted=restarted):
+                sched = self.scheduler(extra_species=[
+                    ARCSpecies(label=label, smiles=smiles[label], xyz=parser.parse_geometry(path))
+                    for label, path in logs.items()])
+                sched.sp_level, errors = sched.opt_level, dict.fromkeys(logs, '')
+                sched.output_multi_spc['pair'] = dict()
+                for label in logs:
+                    sched.species_dict[label].multi_species = 'pair'
+                for label in logs:
+                    with patch.object(sched, 'run_job'):
+                        Scheduler.run_opt_job(sched, label)
+                    self.assertEqual(sched.job_dict[label]['opt'], dict())
+                    if restarted:
+                        del sched.job_dict[label]['opt']
+                    sched.output[label]['paths']['geo'] = shared_log
+                    try:
+                        sched.run_sp_job(label)
+                    except SchedulerError as e:
+                        errors[label] = str(e)
+                self.assertEqual({label: sched.species_dict[label].e_elect for label in logs}, dict.fromkeys(logs),
+                                 f'The logs alone give {energies}')
+                for label, error in errors.items():
+                    self.assertIn(f'{label} shares its optimization job with others (multi_species pair)', error)
+
+    def test_a_species_without_an_opt_job_gets_its_energy_from_its_accepted_geometry(self):
+        sched = self.scheduler()
+        sched.job_dict[self.LABEL].pop('opt', None)
+        sched.output[self.LABEL]['paths']['geo'] = 'geo.log'
+        with patch.object(sched, 'post_sp_actions') as post_sp_actions:
+            sched.run_sp_job(self.LABEL, level=sched.opt_level)
+        post_sp_actions.assert_called_once_with(label=self.LABEL, sp_path='geo.log', level=sched.opt_level)
 
 
 class TestOneEntryPerJob(_FakeClusterTestCase):

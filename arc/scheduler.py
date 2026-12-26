@@ -2780,13 +2780,15 @@ class Scheduler(object):
         Spawn a single point job using 'final_xyz' for species or a TS represented by 'label'.
         If the method is MRCI, first spawn a simple CCSD(T) job, and use orbital determination to run the MRCI job.
         If the optimization was done at this level, its output gives the energy and no job is spawned. The species has
-        no opt job in ``job_dict`` after a restart, or if a job of several species ran under their shared label: then
-        the path of the accepted geometry is used.
+        no opt job in ``job_dict`` after a restart: then the path of the accepted geometry is used.
 
         Args:
             label (str): The species label.
             level (Level): An alternative level of theory to run at. If ``None``, self.sp_level will be used.
             conformer (int): The conformer number.
+
+        Raises:
+            SchedulerError: If the energy is to come from an optimization output that several species share.
         """
         level = level or self.sp_level
         if self.job_types['conf_sp'] and conformer is not None and self.conformer_sp_level != self.conformer_opt_level:
@@ -2797,6 +2799,10 @@ class Scheduler(object):
                          conformer=conformer)
             return
         if self.sp_reuses_opt_output(label, level):
+            if self.species_dict[label].multi_species:
+                raise SchedulerError(f'Species {label} shares its optimization job with others (multi_species '
+                                     f'{self.species_dict[label].multi_species}), so its single point energy cannot '
+                                     f'be read from that output.')
             logger.info(f'Not running an sp job for {label} at {level} since the optimization was done at the '
                         f'same level of theory. Using the optimization output to parse the sp energy.')
             if self.job_dict[label].get('opt'):
