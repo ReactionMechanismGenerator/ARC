@@ -104,7 +104,8 @@ def ani_freq(freqs):
 
 def xtb_optfreq(xyz, freqs, linear=None):
     """
-    The lines that ARC reads from the output of xTB 6.3.3 for ``--ohess``, in their real form and order.
+    The lines that ARC reads from an xTB output, written for the tests in the form and order of a run of xTB 6.3.3
+    with ``--ohess`` that ends normally. For a linear molecule it ends so only if its symmetry search is skipped.
     ``linear`` is what the thermo table says about the shape, ``None`` for a log without that line.
     """
     stated = '' if linear is None else f'          :  linear?{str(linear).lower():>34}      :\n'
@@ -864,6 +865,18 @@ class TestLinearity(_ProbeTestCase):
                     self.assertIs(self.species.is_linear, linear)
                 self.assertEqual([line for line in self.complaints if 'frequency job' in line],
                                  [warning] if warning else [])
+
+    def test_a_linear_xtb_job_that_aborted_after_its_frequencies_is_refused(self):
+        """The real CO2 log of xTB 6.5.1 holds all four frequencies, but the program aborted before its end line."""
+        with open(os.path.join(ARC_TESTING_PATH, 'freq', 'CO2_xtb.out')) as f:
+            text = f.read()
+        species = ('O=C=O', str_to_xyz('O 0 0 -1.16\nC 0 0 0\nO 0 0 1.16'))
+        for exit_code, reason in ((134, 'Program exited with code 134'), (0, 'xTB did not finish normally')):
+            with self.subTest(exit_code=exit_code):
+                self.new_project()
+                self.run_arc('xtb', ('freq',), species=species, outputs={'freq': text}, exit_code=exit_code)
+                self.assert_bad()
+                self.assertTrue(any(reason in line for line in self.complaints))
 
     def test_the_last_statement_of_a_log_counts(self):
         """The optimizer states the shape of the start near the top of a log. The thermo table states the final one."""
@@ -2062,7 +2075,10 @@ class TestMovedOutputs(_ProbeTestCase):
                 self.assertIs(self.output['convergence'], True)
 
     def test_written_linear_xtb_frequency_control(self):
-        """Written CO2 output, not an installed-xTB run: four modes are 3N-5."""
+        """
+        Written CO2 output, not an installed-xTB run: four modes are 3N-5. Its end line is written by hand too, since
+        for a linear molecule xTB 6.3.3 aborts before that line unless its symmetry search is skipped.
+        """
         xyz = str_to_xyz('O 0 0 -1.16\nC 0 0 0\nO 0 0 1.16')
         written = (' x T B version 6.3.3\n eigval : 0.0 0.0 0.0 0.0 0.0 650.0 651.0 1300.0 2400.0\n'
                    ' finished run on written fixture\n')
