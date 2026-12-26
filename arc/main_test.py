@@ -21,8 +21,9 @@ from arc.job.adapters.gaussian import GaussianAdapter
 from arc.job.ssh import SSHClient
 from arc.level import Level
 from arc.main import ARC, process_adaptive_levels, ts_adapter_failure_lines
+from arc.reaction import ARCReaction
 from arc.settings.settings import default_levels_of_theory as repo_default_levels_of_theory
-from arc.species.species import ARCSpecies
+from arc.species.species import ARCSpecies, ThermoData
 
 servers = settings['servers']
 
@@ -750,6 +751,129 @@ class TestARC(unittest.TestCase):
                 arc0.keep_failed_irc_rates = keep
                 arc0.save_project_info_file()
                 self.assertIs(read_yaml_file(info_path)['reactions'][0]['success'], success)
+
+    def make_finished_project(self, sub_dir: str) -> ARC:
+        """
+        Make a project whose jobs all converged, before its rate and its thermo are computed.
+
+        Args:
+            sub_dir (str): The project directory under the test's temporary directory.
+
+        Returns:
+            ARC: The ARC object, with the species spc1 and spc2, the TS TS0 and the reaction between them.
+        """
+        species = [ARCSpecies(label='spc1', smiles='CCC=O'), ARCSpecies(label='spc2', smiles='CC=CO')]
+        arc0 = ARC(project='arc_test',
+                   project_directory=os.path.join(self.scratch_dir, sub_dir),
+                   job_types=self.job_types1,
+                   species=species,
+                   level_of_theory='ccsd(t)-f12/cc-pvdz-f12//b3lyp/6-311+g(3df,2p)',
+                   )
+        rxn = ARCReaction(r_species=[species[0]], p_species=[species[1]])
+        rxn.ts_species = ARCSpecies(label='TS0', is_ts=True)
+        arc0.species, arc0.reactions = species + [rxn.ts_species], [rxn]
+        arc0.output = {spc.label: {'convergence': True, 'job_types': dict()} for spc in arc0.species}
+        return arc0
+
+    @staticmethod
+    def execute_with_stand_ins(arc0: ARC, process_side_effect) -> None:
+        """
+        Run ``_execute()`` with stand-ins for the Scheduler, the rate and thermo step and the output.yml writer.
+
+        Args:
+            arc0 (ARC): The ARC object to run.
+            process_side_effect (Callable | Exception): The side effect of the stand-in of the rate and thermo step.
+        """
+        scheduler = SchedulerStub(remote_project_paths=dict())
+        scheduler.output, scheduler.rxn_list = arc0.output, arc0.reactions
+        scheduler.species_dict = {spc.label: spc for spc in arc0.species}
+        with patch('arc.main.Scheduler', return_value=scheduler), patch('arc.main.write_output_yml'), \
+                patch('arc.main.process_arc_project', side_effect=process_side_effect):
+            arc0._execute()
+
+    @staticmethod
+    def write_and_read_success(arc0: ARC) -> dict:
+        """
+        Write the info YAML file of a project and read it back.
+
+        Args:
+            arc0 (ARC): The ARC object.
+
+        Returns:
+            dict: Keys are species and reaction labels, values are the reported ``success``.
+        """
+        arc0.save_project_info_file()
+        content = read_yaml_file(os.path.join(arc0.project_directory, 'arc_test_info.yml'))
+        return {entry['label']: entry['success'] for entry in content['species'] + content['reactions']}
+
+    def test_a_run_that_breaks_in_the_rate_step_leaves_no_info_yaml(self):
+        """Test that neither an old nor a new info YAML file is there after a run that broke in the rate step"""
+        arc0 = self.make_finished_project('arc_test_broken_rate_step')
+        info_path = os.path.join(arc0.project_directory, 'arc_test_info.yml')
+        with open(info_path, 'w') as f:
+            f.write('reactions: []\nspecies: []\n')
+        with self.assertRaisesRegex(ValueError, 'the rate step broke'):
+            self.execute_with_stand_ins(arc0, ValueError('the rate step broke'))
+        self.assertFalse(os.path.isfile(info_path))
+        self.assertTrue(os.path.isfile(os.path.join(arc0.project_directory, 'arc_test.info')))
+
+    def test_the_info_yaml_is_written_after_the_rates(self):
+        """Test that the info YAML file appears after the rate and thermo step and reports what the step computed"""
+        arc0 = self.make_finished_project('arc_test_info_after_rates')
+        info_path = os.path.join(arc0.project_directory, 'arc_test_info.yml')
+        there_at_the_call = list()
+
+        def compute(**kwargs):
+            there_at_the_call.append(os.path.isfile(info_path))
+            kwargs['reactions'][0].kinetics = {'A': (5.0, 's^-1'), 'n': 1.0, 'Ea': (20.0, 'kJ/mol')}
+            for label in ['spc1', 'spc2']:
+                kwargs['species_dict'][label].thermo.H298 = (-100.0, 'kJ/mol')
+
+        self.execute_with_stand_ins(arc0, compute)
+        self.assertEqual(there_at_the_call, [False])
+        content = read_yaml_file(info_path)
+        self.assertEqual([entry['success'] for entry in content['species'] + content['reactions']], [True] * 3)
+
+    def test_success_of_a_reaction_needs_its_rate(self):
+        """Test that a reaction without the rate that the run was asked for is not reported as a success"""
+        arc0 = self.make_finished_project('arc_test_success_reaction')
+        rxn, rate = arc0.reactions[0], {'A': (5.0, 's^-1'), 'n': 1.0, 'Ea': (20.0, 'kJ/mol')}
+        for kinetics, compute_rates, converged, success in [(rate, True, True, True),
+                                                            (None, True, True, False),
+                                                            (None, False, True, True),
+                                                            (None, True, False, False)]:
+            with self.subTest(kinetics=kinetics, compute_rates=compute_rates, converged=converged):
+                rxn.kinetics, arc0.compute_rates = kinetics, compute_rates
+                arc0.output['TS0']['convergence'] = converged
+                self.assertIs(self.write_and_read_success(arc0)[rxn.label], success)
+
+    def test_success_of_a_species_needs_its_thermo(self):
+        """Test that a species without the thermo that the run was asked for is not reported as a success"""
+        arc0 = self.make_finished_project('arc_test_success_species')
+        spc, there = arc0.species[0], ThermoData(H298=(-100.0, 'kJ/mol'))
+        for case, thermo, run_thermo, spc_thermo, e0_only, converged, success in [
+                ('thermo', there, True, True, False, True, True),
+                ('no thermo', ThermoData(), True, True, False, True, False),
+                ('no thermo, off in the run', ThermoData(), False, True, False, True, True),
+                ('no thermo, off in the species', ThermoData(), True, False, False, True, True),
+                ('no thermo, E0 only', ThermoData(), True, True, True, True, True),
+                ('thermo is None', None, True, True, False, True, False),
+                ('not converged', ThermoData(), True, True, False, False, False)]:
+            with self.subTest(case=case):
+                spc.thermo, spc.compute_thermo, spc.e0_only = thermo, spc_thermo, e0_only
+                arc0.compute_thermo = run_thermo
+                arc0.output[spc.label]['convergence'] = converged
+                self.assertIs(self.write_and_read_success(arc0)[spc.label], success)
+
+    def test_the_text_file_marks_a_ts_that_failed_its_irc(self):
+        """Test that the text file marks a converged TS whose IRC verdict is False, and no other converged TS"""
+        arc0 = self.make_finished_project('arc_test_text_file_irc')
+        for irc, mark in [(False, ' (Failed its IRC check!)'), (None, ''), (True, '')]:
+            with self.subTest(irc=irc):
+                arc0.reactions[0].ts_species.ts_checks['IRC'] = irc
+                arc0.save_project_info_file()
+                with open(os.path.join(arc0.project_directory, 'arc_test.info'), 'r') as f:
+                    self.assertIn(f'TS TS0{mark} (run time', f.read())
 
 class TestExecuteReleasesPooledConnections(unittest.TestCase):
     """The SSH connections a run holds open must be released by the run, not by interpreter exit."""

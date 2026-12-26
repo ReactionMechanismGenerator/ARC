@@ -186,7 +186,7 @@ class TestProcessor(unittest.TestCase):
                 with patch('arc.processor.statmech_factory') as factory, \
                         patch('arc.processor.compare_rates') as compare_rates, \
                         patch('arc.processor.compare_thermo'), patch('arc.processor.compare_transport'), \
-                        self.assertLogs('arc', level='ERROR') as logs:
+                        self.assertLogs('arc', level='WARNING') as logs:
                     factory.return_value.compute_high_p_rate_coefficient.side_effect = compute_rate
                     processor.process_arc_project(thermo_adapter='arkane', kinetics_adapter='arkane', project='all',
                                                   project_directory=project_directory,
@@ -200,6 +200,9 @@ class TestProcessor(unittest.TestCase):
                         self.assertIn(f'label = "{rxn.label}"', f.read())
                 else:
                     self.assertFalse(os.path.isdir(os.path.dirname(reactions_path)))
+                    cause = 'Every rate coefficient was left out for the failed IRC check of its TS'
+                    self.assertEqual(sum(cause in line for line in logs.output), 1)
+                    self.assertFalse(any('No rate coefficient survived' in line for line in logs.output))
 
 if __name__ == '__main__':
     unittest.main(testRunner=unittest.TextTestRunner(verbosity=2))
