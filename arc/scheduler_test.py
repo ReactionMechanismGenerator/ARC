@@ -8247,6 +8247,32 @@ H      -0.38158795    1.01273118   -0.02607927""")),
                     species, sp_level=Level(method='casscf_mrci', basis='cc-pvtz', software=software))[0]
                 self.assertIn(f': spc: {reason}. ARC does not choose', str(error))
 
+    def test_start_refuses_more_closed_than_occupied_orbitals_in_a_representation(self):
+        """Each representation is compared, though the sums fit. A list counts as 0 where it ends"""
+        for occ, closed, reason in [
+                ([10, 1], [5, 2], '"closed" has 2 orbitals in irreducible representation 2, but "occ" has 1'),
+                ([11], [6, 1], '"closed" has 1 orbitals in irreducible representation 2, but "occ" has 0'),
+                ([9, 2], [7], None)]:
+            with self.subTest(occ=occ, closed=closed):
+                species = ARCSpecies(label='spc', smiles='CN', multiplicity=1,
+                                     active={'e_o': [4, 4], 'occ': occ, 'closed': closed})
+                error = self._start_only_sp(species, sp_level=self._MRCI)[0]
+                if reason is None:
+                    self.assertIsNone(error)
+                else:
+                    self.assertIn(f': spc: {reason}. ARC does not choose', str(error))
+
+    def test_start_refuses_occ_and_closed_that_are_no_lists_of_whole_numbers(self):
+        """A plain number, a string, a float and a number below 0 are refused, and the key is named"""
+        for occ, closed, key in [(11, [6, 1], 'occ'), ([9, 2], 7, 'closed'), (['9', '2'], [6, 1], 'occ'),
+                                 ([9, 2], [6.0, 1], 'closed'), ([9, 2], [8, -1], 'closed')]:
+            with self.subTest(occ=occ, closed=closed):
+                species = ARCSpecies(label='spc', smiles='CN', multiplicity=1,
+                                     active={'e_o': [4, 4], 'occ': occ, 'closed': closed})
+                error = self._start_only_sp(species, sp_level=self._MRCI)[0]
+                self.assertIn(f': spc: "{key}" is not a list of whole numbers, one for each irreducible '
+                              f'representation. ARC does not choose', str(error))
+
     def test_start_checks_the_active_electrons_against_the_charge(self):
         """The charge counts, and nothing is checked for a species with an element after Ar"""
         dianion, bromide = {'smiles': '[C-]#[C-]', 'charge': -2}, {'smiles': 'CBr'}
