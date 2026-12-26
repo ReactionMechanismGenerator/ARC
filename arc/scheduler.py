@@ -1161,13 +1161,18 @@ class Scheduler(object):
         self._flush_pending_pipe_conf_sp()
 
     def _flush_pending_pipe_sp(self) -> None:
-        """Flush pending species SP jobs through planner or fallback."""
+        """
+        Flush pending species SP jobs through planner or fallback. The planner builds every task at
+        ``self.sp_level``, so a species whose adaptive sp level differs runs on its own.
+        """
         if not self._pending_pipe_sp:
             return
         pending = set(self._pending_pipe_sp)
         self._pending_pipe_sp.clear()
         reusing_opt = {label for label in pending if self.sp_reuses_opt_output(label)}
-        piped = self.pipe_planner.try_pipe_species_sp(sorted(pending - reusing_opt))
+        adaptive_sp = {label for label in pending - reusing_opt
+                       if self.get_job_level(label, self.sp_level, 'sp') != self.sp_level}
+        piped = self.pipe_planner.try_pipe_species_sp(sorted(pending - reusing_opt - adaptive_sp))
         for label in sorted(pending - piped):
             self.run_sp_job(label)
 
@@ -2428,8 +2433,9 @@ class Scheduler(object):
         """
         Whether the sp energy of a species is parsed from its optimization output, so that no sp job is needed.
 
-        This holds when the sp level equals the optimization level, the method is not composite, the species
-        is not an xtb TS, and the optimization geometry path is known.
+        This holds when the sp level equals the optimization level, both as configured and as the levels the jobs
+        actually run at (adaptive levels may differ), the method is not composite, the species is not an xtb TS,
+        and the optimization geometry path is known.
 
         Args:
             label (str): The species label.
@@ -2439,7 +2445,9 @@ class Scheduler(object):
             bool: ``True`` if the optimization output serves as the sp output.
         """
         level = level or self.sp_level
-        return bool(level == self.opt_level and not self.composite_method
+        return bool(level == self.opt_level
+                    and self.get_job_level(label, level, 'sp') == self.get_job_level(label, self.opt_level, 'opt')
+                    and not self.composite_method
                     and not (level.software == 'xtb' and self.species_dict[label].is_ts)
                     and 'paths' in self.output[label] and 'geo' in self.output[label]['paths']
                     and self.output[label]['paths']['geo'])
