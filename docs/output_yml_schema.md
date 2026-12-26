@@ -48,7 +48,7 @@ output.yml
 │   └── path, schema_name, schema_version, document_id
 │
 ├── species: []
-│   └── label, original_label, charge, multiplicity, converged
+│   └── label, original_label, charge, multiplicity, converged, statmech_failure?
 │       ├── smiles?, inchi?, inchi_key?, formula?
 │       ├── xyz?
 │       ├── conformers, conformer_energies   (both omitted when none were screened)
@@ -152,7 +152,7 @@ only the fields it knows keeps working. Validate against the schema file of the 
 
 | Field | Type | Description |
 |---|---|---|
-| `schema_version` | `str` | Output contract version. `1.1` adds the optional `parser_evidence` descriptor, renames the thermo block's `cp_data` to `thermo_points` (widened from Cp-only to Cp/H/S/G per temperature; there is no `cp_data` alias), renames the AEC `parameter_table` to `reference_atom_energies`, adds `imaginary_frequencies_cm1`, the per-correction `matched_arkane_key` and `freq_scale_factor_key`, adds `ess_software` so each `ess_versions` banner can be paired with the program that actually produced it, adds `arkane_version`, read together with `arkane_git_commit` from one install so the run carries an Arkane software identity even where there is no git repository to report a commit from, adds `freq_hessian_method`, whose three tokens are TCKDB's `HessianMethod` vocabulary and record the provenance of the frequency method ARC requested, adds the optional `statmech.rejected_torsions`, `statmech.ring_check_dropped_bonds`, `statmech.harmonic_fallback_torsions`, `statmech.n_harmonic_fallback_torsions`, `statmech.n_ring_torsions` and `statmech.optical_isomers_cause`, adds the TS-only `ts_checks` and the reaction's optional `ts_validation_caution`, adds `kinetics.T0_k` and the constraints' `target_value_units`, adds the thermo block's `standard_state_pressure_pa`, which names the standard state its entropy, free energy and NASA fit belong to, adds the `rotor_scans` block, whose samples carry `angle_degrees` — the **absolute** dihedral measured on each sample's own geometry, never a displacement — and whose `requested_step_size` is signed, so a reversed scan records its direction instead of losing the whole requested grid, adds the reactions' `ts_adapter_failures`, adds the optional per-species `energy_correction_failures`, and adds the optional `unparameterized_bonds` of a Petersson `bond_additivity` record. An optional addition does not change `schema_version`; a rename or a removal does. Emitted from a single constant shared with the evidence sidecar's `output_schema_version`, so the two cannot drift |
+| `schema_version` | `str` | Output contract version. `1.1` adds the optional `parser_evidence` descriptor, renames the thermo block's `cp_data` to `thermo_points` (widened from Cp-only to Cp/H/S/G per temperature; there is no `cp_data` alias), renames the AEC `parameter_table` to `reference_atom_energies`, adds `imaginary_frequencies_cm1`, the per-correction `matched_arkane_key` and `freq_scale_factor_key`, adds `ess_software` so each `ess_versions` banner can be paired with the program that actually produced it, adds `arkane_version`, read together with `arkane_git_commit` from one install so the run carries an Arkane software identity even where there is no git repository to report a commit from, adds `freq_hessian_method`, whose three tokens are TCKDB's `HessianMethod` vocabulary and record the provenance of the frequency method ARC requested, adds the optional `statmech.rejected_torsions`, `statmech.ring_check_dropped_bonds`, `statmech.harmonic_fallback_torsions`, `statmech.n_harmonic_fallback_torsions`, `statmech.n_ring_torsions` and `statmech.optical_isomers_cause`, adds the TS-only `ts_checks` and the reaction's optional `ts_validation_caution`, adds `kinetics.T0_k` and the constraints' `target_value_units`, adds the thermo block's `standard_state_pressure_pa`, which names the standard state its entropy, free energy and NASA fit belong to, adds the `rotor_scans` block, whose samples carry `angle_degrees` — the **absolute** dihedral measured on each sample's own geometry, never a displacement — and whose `requested_step_size` is signed, so a reversed scan records its direction instead of losing the whole requested grid, adds the reactions' `ts_adapter_failures`, adds the optional per-species `energy_correction_failures`, adds the optional `unparameterized_bonds` of a Petersson `bond_additivity` record, and adds `statmech_failure`, which marks a record whose last Arkane step failed. An optional addition does not change `schema_version`; a rename or a removal does. Emitted from a single constant shared with the evidence sidecar's `output_schema_version`, so the two cannot drift |
 | `project` | `str` | ARC project name |
 | `arc_version` | `str` | ARC version string |
 | `arc_git_commit` | `str?` | ARC repo HEAD commit hash |
@@ -358,6 +358,7 @@ one-based-index, calculation-DAG, or payload nesting conversion.
 | `charge` | `int` | Molecular charge |
 | `multiplicity` | `int?` | Spin multiplicity |
 | `converged` | `bool` | Whether all requested jobs converged |
+| `statmech_failure` | `dict?` | `null` unless the last Arkane step that ran for this record failed or produced no result for it. Then `{step, cause}`: `step` is `thermo`, `e0` (an E0-only step: the TS energy check, or an `e0_only` species) or `kinetics`; `cause` is one line, at most 200 characters, with each absolute path cut to its file name. An E0 from an earlier step is never kept: `statmech.e0_kj_mol` of such a record is `null` unless this step itself gave an E0 before it failed. A failed `thermo` step leaves `thermo: null`. This is how a failed thermo step differs from thermo that was not requested, which also reads `thermo: null` but has `statmech_failure: null`. If Arkane worked and ARC could not read its thermo, both are `null` too, and the log has the error. `statmech_failure` describes the Arkane steps of the run that wrote the file. `converged` does not change |
 | `is_ts` | `false` | Always `false` for species |
 | `conformer_verified` | `bool?` | `true` once every rotor was scanned and checked and no lower conformer is pending or unresolved; `false` when a rotor scan found a lower conformer ARC could not reach (re-optimization returned to the previous geometry, or troubleshooting was exhausted or not applied); `null` when nothing checked it (e.g., no scanned rotors). A `false` entry is left out of the RMG libraries unless `allow_not_verified_in_libraries` is set |
 | `conformer_verified_cause` | `str?` | Why `conformer_verified` is `false`, including the energy gap; `null` otherwise |
@@ -641,7 +642,9 @@ A species or TS that did not converge, or that was loaded from an Arkane YAML fi
 corrected and has an empty list. Read the run-level `bac_type` as the request and this list
 as the outcome. One known limit: a converged species or TS that no Arkane run took, for
 example a reactant whose TS did not converge on a run without thermo, still has its
-`atom_energy` record.
+`atom_energy` record. Beside a `statmech_failure` whose `step` is `thermo`, this
+list says what ARC gave to the step that failed, and the record has no thermochemistry
+from it.
 
 | Field | Type | Description |
 |---|---|---|

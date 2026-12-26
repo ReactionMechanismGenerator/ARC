@@ -5,9 +5,11 @@
 This module contains unit tests for ARC's statmech.arkane module
 """
 
+import logging
 import math
 import os
 import re
+import shlex
 import shutil
 import tempfile
 import unittest
@@ -28,6 +30,11 @@ from arc.species.species import USER_OPTICAL_ISOMERS_CAUSE
 from arc.statmech.adapter import StatmechEnum
 from arc.statmech.arkane import ArkaneAdapter
 from arc.statmech.arkane import (
+    STATMECH_FAILURE_CAUSE_MAX_LENGTH,
+    STATMECH_FAILURE_KEY,
+    arkane_output_has_result,
+    format_statmech_failure_cause,
+    normalize_statmech_failure,
     HARMONIC_FALLBACK_MESSAGE_PREFIX,
     ROTOR_FALLBACK_REACTIVE_RING,
     ROTOR_FALLBACK_RING,
@@ -58,6 +65,7 @@ from arc.statmech.arkane import (
     parse_e0,
     parse_reaction_kinetics,
     parse_thermo_data_block,
+    read_arkane_output,
     record_harmonic_fallback_warnings,
     run_arkane,
     warn_of_yml_optical_isomers,
@@ -1257,6 +1265,34 @@ class TestRunArkaneOutputPySignal(unittest.TestCase):
     def test_missing_statmech_dir_returns_false_pre_flight(self):
         self.assertFalse(run_arkane('/nonexistent/dir'))
 
+    # ---- output.py present but holding no result: failure ----
+
+    def _run_with_output(self, content, kind=None, stderr_lines=None):
+        fake = FakeArkaneRun([content], stderr=stderr_lines or list())
+        with patch('arc.statmech.arkane.execute_command', side_effect=fake):
+            with self.assertLogs('arc', level='DEBUG') as logs:
+                result = self._run_arkane(self.tmp, kind=kind)
+        return result, logs.output
+
+    def test_empty_output_py_returns_false_without_proceeding(self):
+        """An empty output.py (Arkane failed after opening it) is a failure, not a run to proceed with."""
+        result, logs = self._run_with_output('', stderr_lines=ARKANE_FAILURE_STDERR)
+        self.assertFalse(result)
+        self.assertFalse(any('(proceeding)' in line for line in logs), logs)
+        self.assertTrue(any('is empty' in line and 'UnboundLocalError' in line for line in logs), logs)
+
+    def test_output_py_without_a_result_of_the_kind_returns_false(self):
+        conformer = arkane_conformer_block('A', 1.0)
+        self.assertFalse(self._run_with_output(conformer, kind='thermo')[0])
+        self.assertTrue(self._run_with_output(conformer, kind='e0')[0])
+        self.assertFalse(self._run_with_output(conformer, kind='kinetics')[0])
+        self.assertTrue(self._run_with_output(conformer + arkane_thermo_block('A'), kind='thermo')[0])
+        self.assertTrue(self._run_with_output(conformer + arkane_kinetics_block('R <=> P'), kind='kinetics')[0])
+
+    def test_unknown_kind_raises(self):
+        with self.assertRaises(ValueError):
+            run_arkane(self.tmp, kind='rates')
+
 
 class TestClassifyArkaneStderr(unittest.TestCase):
     """Direct tests of the stderr-noise filter, independent of run_arkane."""
@@ -1994,6 +2030,519 @@ class TestArkaneOpticalIsomers(unittest.TestCase):
                 output = f.read()
             self.assertIsNotNone(re.search(rf'optical_isomers = {expected},', output), output)
             self.assertEqual(spc.optical_isomers, expected)
+
+
+# Arkane's stderr when its `symmetry` call fails and it writes an empty output.py, as in the reproduction.
+ARKANE_FAILURE_STDERR = ['Traceback (most recent call last):',
+                         '  File "/opt/envs/rmg_env/lib/arkane/statmech.py", line 410, in load',
+                         "UnboundLocalError: local variable 'optical_isomers' referenced before assignment"]
+IC3H7_OPT_PATH = os.path.join(ARC_TESTING_PATH, 'opt', 'iC3H7.out')
+IC3H7_FREQ_PATH = os.path.join(ARC_TESTING_PATH, 'freq', 'iC3H7.out')
+
+
+def arkane_conformer_block(label: str, e0: float) -> str:
+    """Return an Arkane output.py ``conformer`` block for ``label`` with the given E0 in kJ/mol."""
+    return f"conformer(\n    label = '{label}',\n    E0 = ({e0}, 'kJ/mol'),\n    spin_multiplicity = 2,\n" \
+           f"    optical_isomers = 1,\n)\n\n"
+
+
+def arkane_thermo_block(label: str) -> str:
+    """Return an Arkane output.py ``thermo`` block for ``label``, in the NASA form Arkane writes."""
+    return f"thermo(\n    label = '{label}',\n    thermo = NASA(\n        polynomials = [\n" \
+           f"            NASAPolynomial(coeffs=[3.5, 0.0002, -1e-06, 1.6e-09, -6.4e-13, 2675.7, 1.48], " \
+           f"Tmin=(10, 'K'), Tmax=(974, 'K')),\n        ],\n        Tmin = (10, 'K'), Tmax = (3000, 'K'),\n" \
+           f"        E0 = (22.2, 'kJ/mol'), Cp0 = (29.1, 'J/(mol*K)'), CpInf = (37.4, 'J/(mol*K)'),\n    ),\n)\n\n"
+
+
+def arkane_kinetics_block(label: str) -> str:
+    """Return an Arkane output.py ``kinetics`` block for the reaction ``label``."""
+    return f"kinetics(\n    label = '{label}',\n    kinetics = Arrhenius(A=(1e+10, 'cm^3/(mol*s)'), n=0.5, " \
+           f"Ea=(40.0, 'kJ/mol'), T0=(1, 'K')),\n)\n\n"
+
+
+class FakeArkaneRun:
+    """
+    A replacement for ``arc.statmech.arkane.execute_command`` that stands in for the Arkane subprocess:
+    each Arkane call writes the next entry of ``outputs`` as output.py (``None``: no file) and ``stderr`` as
+    stderr.log in the step directory. Any other command (e.g., the thermo-saving script) does nothing.
+    """
+
+    def __init__(self, outputs: list, stderr: list | None = None):
+        self.outputs = list(outputs)
+        self.stderr = stderr if stderr is not None else list()
+        self.arkane_dirs = list()
+
+    def __call__(self, command, **kwargs):
+        if 'arkane input.py' not in command:
+            return list(), list()
+        statmech_dir = next(shlex.split(line)[1] for line in command.splitlines() if line.startswith('cd '))
+        self.arkane_dirs.append(statmech_dir)
+        content = self.outputs.pop(0)
+        if content is not None:
+            with open(os.path.join(statmech_dir, 'output.py'), 'w') as f:
+                f.write(content)
+        with open(os.path.join(statmech_dir, 'stderr.log'), 'w') as f:
+            f.write('\n'.join(self.stderr) + ('\n' if self.stderr else ''))
+        return list(), list(self.stderr)
+
+
+def ic3h7_output_entry() -> dict:
+    """Return a Scheduler output dictionary entry for iC3H7 with ARC's test logs."""
+    return {'convergence': True,
+            'paths': {'freq': IC3H7_FREQ_PATH, 'sp': IC3H7_OPT_PATH, 'opt': IC3H7_OPT_PATH, 'composite': ''},
+            'job_types': {'opt': True, 'freq': True, 'sp': True}}
+
+
+def make_ic3h7(label: str = 'iC3H7', e0: float | None = None) -> ARCSpecies:
+    """Return an iC3H7 species; with an E0, it is rebuilt from a dictionary as a restart restores it."""
+    spc = ARCSpecies(label=label, smiles='C[CH]C')
+    spc.e_elect = 150.1
+    if e0 is not None:
+        spc.e0 = e0
+        spc = ARCSpecies(species_dict=spc.as_dict())
+        assert spc.e0 == e0
+    return spc
+
+
+def add_old_thermo(spc: ARCSpecies) -> ARCSpecies:
+    """Give ``spc`` the thermo of an earlier step (H298 of 7777.0 kJ/mol), and return it."""
+    spc.thermo.H298, spc.thermo.S298, spc.thermo.data = 7777.0, 777.0, 'OLD'
+    return spc
+
+
+# The rate coefficient of an earlier kinetics step.
+OLD_RATE = {'A': (7.0e+07, 's^-1'), 'n': 0.7, 'Ea': (77.0, 'kJ/mol'), 'T0': (1, 'K'),
+            'Tmin': (300, 'K'), 'Tmax': (3000, 'K')}
+
+
+def make_ic3h7_reaction(index: int, kinetics: dict | None = None) -> ARCReaction:
+    """Return reaction R<index> <=> P<index> whose TS TS<index> is built from ARC's test logs."""
+    rxn = ARCReaction(r_species=[make_ic3h7(f'R{index}')], p_species=[make_ic3h7(f'P{index}')], kinetics=kinetics)
+    rxn.ts_species = ARCSpecies(label=f'TS{index}', is_ts=True, xyz=parse_geometry(IC3H7_FREQ_PATH))
+    rxn.ts_species.e_elect = 200.0
+    rxn.ts_label = f'TS{index}'
+    return rxn
+
+
+def get_mark_steps(output_dict: dict, labels: list) -> list:
+    """Return the step of the ``statmech_failure`` mark of each label, ``None`` for a label without a mark."""
+    return [(output_dict[label].get(STATMECH_FAILURE_KEY) or dict()).get('step') for label in labels]
+
+
+class TestArkaneFailedStep(unittest.TestCase):
+    """
+    A failed Arkane step must leave no older E0 on the records it ran for, and must mark them.
+    Arkane is made to fail as in the reproduction: it writes an empty output.py and a traceback on stderr.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix='arkane-failed-step-')
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def make_adapter(self, species: list, output_dict: dict, reactions: list | None = None) -> ArkaneAdapter:
+        return ArkaneAdapter(output_directory=os.path.join(self.tmp, 'output'),
+                             calcs_directory=os.path.join(self.tmp, 'calcs'),
+                             output_dict=output_dict, bac_type=None, species=species, reactions=reactions,
+                             sp_level=Level('gfn2'), freq_level=Level('gfn2'), freq_scale_factor=1.0)
+
+    def run_thermo(self, species: list, output_dict: dict, outputs: list, e0_only: bool = False):
+        fake = FakeArkaneRun(outputs, stderr=ARKANE_FAILURE_STDERR)
+        with patch('arc.statmech.arkane.execute_command', side_effect=fake):
+            with self.assertLogs('arc', level='DEBUG') as cm:
+                self.make_adapter(species, output_dict).compute_thermo(e0_only=e0_only)
+        return cm.records
+
+    def test_fresh_failure_case_b(self):
+        """Case B: a fresh species whose thermo step fails gets no E0 and a thermo failure mark."""
+        spc = make_ic3h7()
+        output_dict = {'iC3H7': ic3h7_output_entry()}
+        records = self.run_thermo([spc], output_dict, outputs=[''])
+        self.assertIsNone(spc.e0)
+        self.assertIsNone(spc.thermo.H298)
+        mark = output_dict['iC3H7'][STATMECH_FAILURE_KEY]
+        self.assertEqual(mark['step'], 'thermo')
+        self.assertIn('output.py is empty', mark['cause'])
+        self.assertIn('UnboundLocalError', mark['cause'])
+        self.assertFalse(any('(proceeding)' in record.getMessage() for record in records), records)
+
+    def test_restart_failure_case_c(self):
+        """Case C: a species restored with an E0 whose thermo step fails does not keep the restored E0."""
+        spc = make_ic3h7(e0=67556500.0)
+        output_dict = {'iC3H7': ic3h7_output_entry()}
+        self.run_thermo([spc], output_dict, outputs=[''])
+        self.assertIsNone(spc.e0)
+        self.assertEqual(output_dict['iC3H7'][STATMECH_FAILURE_KEY]['step'], 'thermo')
+
+    def test_success_sets_e0_from_the_parse_and_clears_an_old_mark(self):
+        """A successful step sets E0 from its own output.py and clears a mark left by an earlier step."""
+        spc = make_ic3h7(e0=67556500.0)
+        output_dict = {'iC3H7': ic3h7_output_entry()}
+        output_dict['iC3H7'][STATMECH_FAILURE_KEY] = {'step': 'e0', 'cause': 'an earlier failure'}
+        self.run_thermo([spc], output_dict,
+                        outputs=[arkane_conformer_block('iC3H7', 12.5) + arkane_thermo_block('iC3H7')])
+        self.assertAlmostEqual(spc.e0, 12.5)
+        self.assertIsNone(output_dict['iC3H7'][STATMECH_FAILURE_KEY])
+
+    def test_partial_output_marks_only_the_missing_record(self):
+        """T7: in one step, a record with a result gets its E0; a record without one gets None and a mark."""
+        spc_x, spc_y = make_ic3h7('X', e0=10.0), make_ic3h7('Y', e0=20.0)
+        output_dict = {'X': ic3h7_output_entry(), 'Y': ic3h7_output_entry()}
+        self.run_thermo([spc_x, spc_y], output_dict,
+                        outputs=[arkane_conformer_block('X', 11.0) + arkane_thermo_block('X')])
+        self.assertAlmostEqual(spc_x.e0, 11.0)
+        self.assertIsNone(output_dict['X'][STATMECH_FAILURE_KEY])
+        self.assertIsNone(spc_y.e0)
+        self.assertEqual(output_dict['Y'][STATMECH_FAILURE_KEY],
+                         {'step': 'thermo', 'cause': 'Arkane output.py has no thermo result for Y'})
+
+    def test_record_in_no_step_keeps_its_restored_e0(self):
+        """Point 2: a restored record that no step runs for keeps its E0, and gets no mark."""
+        spc_run, spc_kept = make_ic3h7('X', e0=10.0), make_ic3h7('Y', e0=20.0)
+        output_dict = {'X': ic3h7_output_entry(), 'Y': ic3h7_output_entry()}
+        self.run_thermo([spc_run], output_dict, outputs=[''])
+        self.assertIsNone(spc_run.e0)
+        self.assertEqual(spc_kept.e0, 20.0)
+        self.assertNotIn(STATMECH_FAILURE_KEY, output_dict['Y'])
+
+    def test_e0_only_step_needs_no_thermo_block(self):
+        """An E0-only step succeeds on conformer blocks alone, and fails on an empty output.py."""
+        spc = make_ic3h7()
+        output_dict = {'iC3H7': ic3h7_output_entry()}
+        self.run_thermo([spc], output_dict, outputs=[arkane_conformer_block('iC3H7', 7.0)], e0_only=True)
+        self.assertAlmostEqual(spc.e0, 7.0)
+        self.assertIsNone(output_dict['iC3H7'][STATMECH_FAILURE_KEY])
+        self.run_thermo([spc], output_dict, outputs=[''], e0_only=True)
+        self.assertIsNone(spc.e0)
+        self.assertEqual(output_dict['iC3H7'][STATMECH_FAILURE_KEY]['step'], 'e0')
+
+    def test_a_failed_thermo_step_leaves_no_old_thermo(self):
+        """
+        One thermo step of a good and a cut species fails as with real Arkane: with the good species first, output.py
+        holds only its conformer block; with the cut species first, it is empty. Neither keeps an older E0 or thermo.
+        """
+        for labels, output in [(('good', 'cut'), arkane_conformer_block('good', 11.0)), (('cut', 'good'), '')]:
+            with self.subTest(labels=labels):
+                species = [add_old_thermo(make_ic3h7(label, e0=9999.0)) for label in labels]
+                output_dict = {label: ic3h7_output_entry() for label in labels}
+                self.run_thermo(species, output_dict, outputs=[output])
+                for spc in species:
+                    self.assertEqual(output_dict[spc.label][STATMECH_FAILURE_KEY]['step'], 'thermo')
+                    self.assertIsNone(spc.e0)
+                    self.assertEqual((spc.thermo.H298, spc.thermo.S298, spc.thermo.data), (None, None, None))
+
+    def test_a_record_missing_from_a_thermo_step_keeps_no_old_thermo(self):
+        """A thermo step with a result for X only marks Y, which does not keep its older thermo."""
+        species = [add_old_thermo(make_ic3h7(label)) for label in ('X', 'Y')]
+        output_dict = {'X': ic3h7_output_entry(), 'Y': ic3h7_output_entry()}
+        self.run_thermo(species, output_dict, outputs=[arkane_conformer_block('X', 11.0) + arkane_thermo_block('X')])
+        self.assertIsNone(output_dict['X'][STATMECH_FAILURE_KEY])
+        self.assertEqual(output_dict['Y'][STATMECH_FAILURE_KEY]['step'], 'thermo')
+        self.assertIsNone(species[1].thermo.H298)
+
+    def test_a_thermo_step_that_works_replaces_the_old_thermo_with_real_arkane(self):
+        """Real Arkane, no stub: after a thermo step that works, the species has the thermo of this step."""
+        spc = add_old_thermo(ARCSpecies(yml_path=os.path.join(ARC_TESTING_PATH, 'yml_testing', 'N4H6.yml')))
+        output_dict = {'N4H6': {'convergence': True, 'paths': dict(), 'job_types': dict()}}
+        self.make_adapter([spc], output_dict).compute_thermo()
+        self.assertIsNone(output_dict['N4H6'][STATMECH_FAILURE_KEY])
+        self.assertAlmostEqual(spc.thermo.H298, 288.9, delta=1.0)
+        self.assertLess(spc.thermo.S298, 500.0)
+        self.assertIn('NASA', spc.thermo.data)
+
+    def test_an_e0_only_or_a_kinetics_step_keeps_the_old_thermo(self):
+        """An E0-only step, one that fails and one that works, and a failed kinetics step do not touch the thermo."""
+        for output, mark_step in [('', 'e0'), (arkane_conformer_block('X', 7.0), None)]:
+            with self.subTest(mark_step=mark_step):
+                spc = add_old_thermo(make_ic3h7('X'))
+                output_dict = {'X': ic3h7_output_entry()}
+                self.run_thermo([spc], output_dict, outputs=[output], e0_only=True)
+                self.assertEqual((output_dict['X'][STATMECH_FAILURE_KEY] or dict()).get('step'), mark_step)
+                self.assertEqual((spc.thermo.H298, spc.thermo.S298, spc.thermo.data), (7777.0, 777.0, 'OLD'))
+        rxn = self.make_reaction(0)
+        wells = [add_old_thermo(spc) for spc in rxn.r_species + rxn.p_species]
+        self.run_kinetics([rxn], {label: ic3h7_output_entry() for label in ['R0', 'P0', 'TS0']}, outputs=[''])
+        self.assertEqual([spc.thermo.H298 for spc in wells], [7777.0, 7777.0])
+
+    def test_ts_e0_on_a_failed_kinetics_step(self):
+        """T4: a TS with an older E0 whose kinetics step fails gets no E0, a kinetics mark, and no rate."""
+        rxn = ARCReaction(r_species=[make_ic3h7('R')], p_species=[make_ic3h7('P')])
+        rxn.ts_species = ARCSpecies(label='TS0', is_ts=True, xyz=parse_geometry(IC3H7_FREQ_PATH))
+        rxn.ts_species.e_elect = 200.0
+        rxn.ts_species.e0 = 555.0
+        rxn.ts_label = 'TS0'
+        output_dict = {label: ic3h7_output_entry() for label in ['R', 'P', 'TS0']}
+        adapter = self.make_adapter(rxn.r_species + rxn.p_species, output_dict, reactions=[rxn])
+        fake = FakeArkaneRun([''], stderr=ARKANE_FAILURE_STDERR)
+        with patch('arc.statmech.arkane.execute_command', side_effect=fake), \
+                patch('arc.statmech.arkane.get_ts_validation_comment', return_value=None):
+            with self.assertLogs('arc', level='DEBUG') as cm:
+                adapter.compute_high_p_rate_coefficient(require_ts_convergence=False)
+        self.assertEqual(len(fake.arkane_dirs), 1)
+        self.assertIsNone(rxn.ts_species.e0)
+        self.assertIsNone(rxn.kinetics)
+        self.assertEqual(output_dict['TS0'][STATMECH_FAILURE_KEY]['step'], 'kinetics')
+        self.assertEqual(get_mark_steps(output_dict, ['R', 'P']), ['kinetics', 'kinetics'])
+        self.assertFalse(any('(proceeding)' in line for line in cm.output), cm.output)
+
+    make_reaction = staticmethod(make_ic3h7_reaction)
+
+    def run_kinetics(self, reactions: list, output_dict: dict, outputs: list,
+                     require_ts_convergence: bool = False) -> list:
+        species = [spc for rxn in reactions for spc in rxn.r_species + rxn.p_species]
+        adapter = self.make_adapter(species, output_dict, reactions=reactions)
+        fake = FakeArkaneRun(outputs, stderr=ARKANE_FAILURE_STDERR)
+        with patch('arc.statmech.arkane.execute_command', side_effect=fake), \
+                patch('arc.statmech.arkane.get_ts_validation_comment', return_value=None), \
+                patch('arc.statmech.arkane.plotter.log_kinetics'):
+            with self.assertLogs('arc', level='DEBUG') as cm:
+                adapter.compute_high_p_rate_coefficient(require_ts_convergence=require_ts_convergence)
+        self.assertEqual(len(fake.arkane_dirs), 1)
+        return cm.records
+
+    def test_a_thermo_step_leaves_a_species_without_compute_thermo_alone(self):
+        """A species with ``compute_thermo=False`` is not in the step: it keeps its E0 and thermo and gets no mark."""
+        for output, step, e0 in [(arkane_conformer_block('X', 11.0) + arkane_thermo_block('X'), None, 11.0),
+                                 ('', 'thermo', None)]:
+            spc_x, spc_y = [add_old_thermo(make_ic3h7(label, e0=20.0)) for label in ('X', 'Y')]
+            spc_y.compute_thermo = False
+            output_dict = {'X': ic3h7_output_entry(), 'Y': ic3h7_output_entry()}
+            self.run_thermo([spc_x, spc_y], output_dict, outputs=[output])
+            self.assertEqual((spc_x.e0, spc_x.thermo.H298), (e0, None))
+            with self.subTest(check='E0 and thermo', step=step):
+                self.assertEqual((spc_y.e0, spc_y.thermo.H298, spc_y.thermo.S298, spc_y.thermo.data),
+                                 (20.0, 7777.0, 777.0, 'OLD'))
+            with self.subTest(check='mark', step=step):
+                self.assertEqual(get_mark_steps(output_dict, ['X', 'Y']), [step, None])
+        with self.subTest(check='an E0-only step has all species'):
+            self.run_thermo([spc_y], output_dict, outputs=[''], e0_only=True)
+            self.assertEqual((spc_y.e0, spc_y.thermo.H298), (None, 7777.0))
+            self.assertEqual(get_mark_steps(output_dict, ['Y']), ['e0'])
+
+    def test_a_failed_kinetics_step_leaves_no_old_rate(self):
+        """A kinetics step that fails as a whole leaves no older rate on the reaction."""
+        rxn = self.make_reaction(0, kinetics=dict(OLD_RATE))
+        self.run_kinetics([rxn], {label: ic3h7_output_entry() for label in ['R0', 'P0', 'TS0']}, outputs=[''])
+        self.assertIsNone(rxn.kinetics)
+
+    def test_a_reaction_missing_from_a_kinetics_step_keeps_no_old_rate(self):
+        """A step with a rate for one of two reactions, the other in the step or left out for its unconverged TS."""
+        for converged in (True, False):
+            with self.subTest(converged=converged):
+                rxn_0, rxn_1 = [self.make_reaction(index, kinetics=dict(OLD_RATE)) for index in (0, 1)]
+                output_dict = {label: ic3h7_output_entry() for label in ['R0', 'P0', 'TS0', 'R1', 'P1', 'TS1']}
+                output_dict['TS1']['convergence'] = converged
+                self.run_kinetics([rxn_0, rxn_1], output_dict, require_ts_convergence=True,
+                                  outputs=[arkane_conformer_block('TS0', 300.0) + arkane_conformer_block('TS1', 310.0)
+                                           + arkane_kinetics_block(rxn_0.label)])
+                self.assertEqual(rxn_0.kinetics['A'], (1e+10, 'cm^3/(mol*s)'))
+                self.assertIsNone(rxn_1.kinetics)
+
+    def test_a_cut_thermo_block_is_no_result(self):
+        """Real Arkane text that ends inside its last thermo block: P1 has no result, R1 and R2 have one."""
+        with open(os.path.join(ARC_TESTING_PATH, 'statmech', 'thermo_aa', 'output.py')) as f:
+            content = f.read().rstrip()
+        first, last = content.index('\nthermo('), content.rindex('\nthermo(')
+        for end in (content.index('NASA(', last) + 5, content.rindex('NASAPolynomial(') + 30, len(content) - 1):
+            with self.subTest(check='whole run', end=content[end - 20:end]):
+                self.assertFalse(arkane_output_has_result(content[:first] + content[last:end], kind='thermo'))
+            with self.subTest(check='per record', end=content[end - 20:end]):
+                species = [ARCSpecies(label=label, smiles=smiles)
+                           for label, smiles in [('R1', '[OH]'), ('R2', '[OH]'), ('P1', 'O')]]
+                output_dict = {spc.label: ic3h7_output_entry() for spc in species}
+                self.run_thermo(species, output_dict, outputs=[content[:end]])
+                self.assertEqual(get_mark_steps(output_dict, ['R1', 'R2', 'P1']), [None, None, 'thermo'])
+
+    def test_a_cut_kinetics_block_is_no_result(self):
+        """
+        Text that ends inside its last kinetics block: TS1 is marked and its reaction has no rate, TS0 has its result.
+        A parenthesis in the comment string neither closes a cut block nor keeps a whole one open.
+        The text is written like Arkane's output; it is not from a real run.
+        """
+        text = TestArkaneOutputParsing.kinetics_output_content
+        text = text[text.index('kinetics('):].rstrip()
+        conformers = arkane_conformer_block('TS0', 300.0) + arkane_conformer_block('TS1', 310.0)
+        rxns = [self.make_reaction(index) for index in (0, 1)]
+        block_0, block_1 = [text.replace('nitroethane <=> ethyl_nitrite', rxn.label) for rxn in rxns]
+        closing = block_1.replace('Fitted to', 'Fitted :)) to')
+        for cut in (block_1[:block_1.index('Arrhenius(') + 10], closing[:closing.index(':))') + 6],
+                    closing[:closing.rindex("',") + 2], block_1[:-1]):
+            with self.subTest(check='whole run', cut=cut[-20:]):
+                self.assertFalse(arkane_output_has_result(conformers + cut, kind='kinetics'))
+            rxns = [self.make_reaction(index) for index in (0, 1)]
+            output_dict = {label: ic3h7_output_entry() for label in ['R0', 'P0', 'TS0', 'R1', 'P1', 'TS1']}
+            self.run_kinetics(rxns, output_dict, outputs=[f'{conformers}{block_0}\n\n{cut}'])
+            self.assertEqual(rxns[0].kinetics['A'], (5.0, 's^-1'))
+            with self.subTest(check='per record', cut=cut[-20:]):
+                self.assertEqual(get_mark_steps(output_dict, ['TS0', 'TS1']), [None, 'kinetics'])
+            with self.subTest(check='rate', cut=cut[-20:]):
+                self.assertIsNone(rxns[1].kinetics)
+        for comment in ('Fitted :)) to', 'Fitted :(( to'):
+            with self.subTest(check='whole block', comment=comment):
+                whole, rxn = conformers + block_1.replace('Fitted to', comment), self.make_reaction(1)
+                self.assertTrue(arkane_output_has_result(whole, kind='kinetics', label='TS1', reaction_label=rxn.label))
+                parse_reaction_kinetics(rxn, whole)
+                self.assertEqual((rxn.kinetics or dict()).get('A'), (5.0, 's^-1'))
+
+    def test_a_reaction_without_its_kinetics_block_is_marked_and_keeps_its_ts_e0(self):
+        """In a two-reaction kinetics run, only the TS of a reaction without a kinetics block is marked; all E0 stay."""
+        rxn_0, rxn_1 = self.make_reaction(0), self.make_reaction(1)
+        output_dict = {label: ic3h7_output_entry() for label in ['R0', 'P0', 'TS0', 'R1', 'P1', 'TS1']}
+        content = ''.join(arkane_conformer_block(label, e0) for label, e0 in
+                          [('R0', 9.0), ('P0', 10.0), ('TS0', 300.0), ('R1', 11.0), ('P1', 12.0), ('TS1', 310.0)]) \
+            + arkane_kinetics_block(rxn_0.label)
+        self.run_kinetics([rxn_0, rxn_1], output_dict, outputs=[content])
+        self.assertAlmostEqual(rxn_0.ts_species.e0, 300.0)
+        self.assertIsNone(output_dict['TS0'][STATMECH_FAILURE_KEY])
+        self.assertAlmostEqual(rxn_1.ts_species.e0, 310.0)
+        self.assertEqual(output_dict['TS1'][STATMECH_FAILURE_KEY],
+                         {'step': 'kinetics', 'cause': f'Arkane output.py has no kinetics block for reaction {rxn_1.label}'})
+        self.assertEqual((rxn_1.r_species[0].e0, rxn_1.p_species[0].e0), (11.0, 12.0))
+        self.assertEqual(get_mark_steps(output_dict, ['R0', 'P0', 'R1', 'P1']), [None] * 4)
+
+    def test_a_failed_step_logs_one_line_naming_its_records(self):
+        """A whole-run failure logs one ERROR naming each marked record once, for thermo, E0-only and kinetics steps."""
+        for e0_only, kind in [(False, 'thermo'), (True, 'e0')]:
+            spc_x, spc_y = make_ic3h7('X'), make_ic3h7('Y')
+            records = self.run_thermo([spc_x, spc_y], {'X': ic3h7_output_entry(), 'Y': ic3h7_output_entry()},
+                                      outputs=[''], e0_only=e0_only)
+            matches = [r for r in records if f'The Arkane {kind} step produced no result' in r.getMessage()]
+            self.assertEqual(len(matches), 1, records)
+            self.assertEqual(matches[0].levelno, logging.ERROR)
+            self.assertTrue(matches[0].getMessage().endswith('no E0 is set for: X, Y.'), matches[0].getMessage())
+        rxn_0, rxn_1 = self.make_reaction(0), self.make_reaction(1)
+        rxn_1.r_species = rxn_0.r_species
+        output_dict = {label: ic3h7_output_entry() for label in ['R0', 'P0', 'TS0', 'P1', 'TS1']}
+        records = self.run_kinetics([rxn_0, rxn_1], output_dict, outputs=[''])
+        matches = [r for r in records if 'produced no result' in r.getMessage()]
+        self.assertEqual(len(matches), 1, records)
+        self.assertEqual(matches[0].levelno, logging.ERROR)
+        self.assertTrue(matches[0].getMessage().endswith(
+            'The Arkane kinetics step produced no result; no E0 is set for: R0, P0, TS0, P1, TS1.'),
+            matches[0].getMessage())
+
+    def test_a_species_loaded_from_an_arkane_yml_file_keeps_its_e0_with_real_arkane(self):
+        """
+        Real Arkane, no stub: a species with a ``yml_path`` gets no ARC species file, Arkane loads it from the YAML
+        file and writes its conformer block, so the thermo and E0-only steps set its E0 and do not mark it.
+        """
+        for e0_only in (False, True):
+            spc = ARCSpecies(yml_path=os.path.join(ARC_TESTING_PATH, 'yml_testing', 'N4H6.yml'))
+            self.assertAlmostEqual(spc.e0, 273.2465, places=3)
+            output_dict = {'N4H6': {'convergence': True, 'paths': dict(), 'job_types': dict()}}
+            calcs = os.path.join(self.tmp, f'yml_{e0_only}')
+            ArkaneAdapter(output_directory=os.path.join(calcs, 'output'), calcs_directory=calcs,
+                          output_dict=output_dict, bac_type=None, species=[spc], sp_level=Level('gfn2'),
+                          freq_scale_factor=1.0).compute_thermo(e0_only=e0_only, skip_rotors=e0_only)
+            self.assertAlmostEqual(spc.e0, 273.247, places=3)
+            self.assertIsNone(output_dict['N4H6'][STATMECH_FAILURE_KEY])
+
+    def test_a_kinetics_step_sets_the_e0_of_its_wells_with_real_arkane(self):
+        """
+        Real Arkane, no stub. NH2 + N2H3 <=> NH + N2H4: an E0-only step without rotors, as in the TS check, and the
+        kinetics step with a rotor of N2H3 give the same E0. The wells of the second reaction have a ``yml_path`` and
+        keep the E0 of their file; its TS has the logs of the first one.
+        """
+        restart, yml = os.path.join(ARC_TESTING_PATH, 'restart'), os.path.join(ARC_TESTING_PATH, 'yml_testing')
+        n2h3_calcs = os.path.join(restart, '1_restart_thermo', 'calcs')
+        records, output_dict = dict(), dict()
+        for label, smiles, multiplicity in [('NH2', '[NH2]', 2), ('N2H3', 'N[NH]', 2), ('NH', '[NH]', 3),
+                                            ('N2H4', 'NN', 1), ('TS', None, 3), ('TS_yml', None, 3)]:
+            log = os.path.join(restart, '2_restart_rate', 'calcs', f'Species/{label}' if smiles else 'TSs/TS')
+            freq = os.path.join(n2h3_calcs, 'freq_a19038.out') if label == 'N2H3' else f'{log}_freq.out'
+            records[label] = ARCSpecies(label=label, smiles=smiles, multiplicity=multiplicity, is_ts=smiles is None,
+                                        xyz=parse_geometry(freq))
+            output_dict[label] = {'convergence': True, 'paths': {'freq': freq, 'sp': f'{log}_opt.out', 'composite': ''}}
+        records['N2H3'].rotors_dict = {0: {
+            'pivots': [1, 2], 'torsion': [2, 0, 1, 4], 'scan': [3, 1, 2, 5], 'top': [2, 5], 'success': True,
+            'symmetry': 1, 'scan_path': os.path.join(n2h3_calcs, 'scan_a19040.out'), 'dimensions': 1}}
+        check = self.make_adapter(list(records.values()), output_dict)
+        for label in ('HNNO', 'NH3O', 'H2NO', 'NH2NO'):
+            records[label] = ARCSpecies(yml_path=os.path.join(yml, 'HNNO+NH3O=H2NO+NH2NO', f'{label}.yml'))
+            output_dict[label] = {'convergence': True, 'paths': dict()}
+        rxns = [ARCReaction(r_species=[records[label] for label in labels[:2]],
+                            p_species=[records[label] for label in labels[2:]])
+                for labels in (['NH2', 'N2H3', 'NH', 'N2H4'], ['HNNO', 'NH3O', 'H2NO', 'NH2NO'])]
+        rxns[0].ts_species, rxns[1].ts_species = records['TS'], records['TS_yml']
+        step = self.make_adapter([spc for spc in records.values() if not spc.is_ts], output_dict, reactions=rxns)
+        check.sp_level = step.sp_level = Level(method='wb97xd', basis='def2tzvp', software='gaussian')
+        check.compute_thermo(e0_only=True, skip_rotors=True)
+        wanted = {label: spc.e0 for label, spc in records.items()}
+        for spc in records.values():
+            spc.e0 = 9999.0
+        step.compute_high_p_rate_coefficient()
+        self.assertNotIn(None, [rxn.kinetics for rxn in rxns])
+        for subdir, has_rotor in [('thermo', False), ('kinetics', True)]:
+            content = read_arkane_output(os.path.join(self.tmp, 'calcs', 'statmech', subdir))
+            self.assertIs('HinderedRotor' in _extract_conformer_block('N2H3', content), has_rotor)
+        for label, spc in records.items():
+            self.assertAlmostEqual(spc.e0, wanted[label], delta=0.01, msg=label)
+        self.assertEqual(get_mark_steps(output_dict, list(records)), [None] * len(records))
+
+    def test_mark_is_skipped_for_a_label_without_an_output_entry(self):
+        """A record with no Scheduler output entry is not given a partial entry."""
+        spc = make_ic3h7()
+        output_dict = {'iC3H7': ic3h7_output_entry()}
+        adapter = self.make_adapter([spc], output_dict)
+        adapter.set_statmech_failure('other', {'step': 'thermo', 'cause': 'x'})
+        self.assertNotIn('other', output_dict)
+
+
+class TestArkaneOutputHasResult(unittest.TestCase):
+    """The one definition of a parsed Arkane result, per step kind (point 5)."""
+
+    def test_kinds(self):
+        conformer = arkane_conformer_block('A', 1.0)
+        thermo = conformer + arkane_thermo_block('A')
+        kinetics = conformer + arkane_kinetics_block('R <=> P')
+        for content, kind, label, expected in [
+                ('', 'e0', None, False), ('  \n', 'thermo', None, False),
+                (conformer, 'e0', None, True), (conformer, 'e0', 'A', True), (conformer, 'e0', 'B', False),
+                (conformer, 'thermo', None, False), (thermo, 'thermo', None, True), (thermo, 'thermo', 'A', True),
+                (thermo, 'thermo', 'B', False), (conformer, 'kinetics', None, False),
+                (kinetics, 'kinetics', None, True), (kinetics, 'kinetics', 'A', True)]:
+            self.assertEqual(arkane_output_has_result(content, kind=kind, label=label), expected,
+                             (kind, label, content[:30]))
+        for label, reaction_label, expected in [('A', 'R <=> P', True), ('A', 'R2 <=> P2', False),
+                                                ('B', 'R <=> P', False), (None, 'R <=> P', True)]:
+            self.assertEqual(arkane_output_has_result(kinetics, kind='kinetics', label=label,
+                                                      reaction_label=reaction_label), expected, (label, reaction_label))
+
+    def test_a_real_arkane_thermo_output(self):
+        """Arkane writes its thermo as NASA polynomials, not ThermoData; that is a thermo result."""
+        with open(os.path.join(ARC_TESTING_PATH, 'statmech', 'thermo_aa', 'output.py')) as f:
+            content = f.read()
+        self.assertTrue(arkane_output_has_result(content, kind='thermo'))
+        self.assertTrue(arkane_output_has_result(content, kind='thermo', label='P1'))
+        self.assertTrue(arkane_output_has_result(content, kind='e0', label='R2'))
+        self.assertFalse(arkane_output_has_result(content, kind='thermo', label='X'))
+        self.assertFalse(arkane_output_has_result(content, kind='kinetics'))
+
+    def test_unknown_kind_raises(self):
+        with self.assertRaises(ValueError):
+            arkane_output_has_result('x', kind='rates')
+
+
+class TestStatmechFailureMark(unittest.TestCase):
+    """The mark that output.yml carries: a closed set of steps and a bounded, path-free cause."""
+
+    def test_cause_is_one_bounded_line_without_paths(self):
+        cause = format_statmech_failure_cause('File "/home/user/envs/rmg_env/lib/arkane/statmech.py", line 4\n'
+                                              "in ~/runs/x/input.py: H298 in kJ/mol " + 'x' * 400)
+        self.assertNotIn('\n', cause)
+        self.assertNotIn('/home', cause)
+        self.assertNotIn('~/', cause)
+        self.assertIn('"statmech.py"', cause)
+        self.assertIn('input.py', cause)
+        self.assertIn('kJ/mol', cause)
+        self.assertEqual(len(cause), STATMECH_FAILURE_CAUSE_MAX_LENGTH)
+
+    def test_normalize(self):
+        self.assertIsNone(normalize_statmech_failure(None))
+        self.assertEqual(normalize_statmech_failure({'step': 'e0', 'cause': 'a\nb'}), {'step': 'e0', 'cause': 'a b'})
+        with self.assertLogs('arc', level='WARNING'):
+            self.assertIsNone(normalize_statmech_failure({'step': 'rates', 'cause': 'x'}))
+        with self.assertLogs('arc', level='WARNING'):
+            self.assertIsNone(normalize_statmech_failure('failed'))
 
 
 if __name__ == '__main__':

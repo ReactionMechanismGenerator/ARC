@@ -60,7 +60,7 @@ from arc.statmech.arkane import (
     MBAC_SECTION_START, MBAC_SECTION_END,
     PBAC_SECTION_START, PBAC_SECTION_END,
     count_harmonic_fallback_torsions, find_best_across_files, get_harmonic_fallback_torsions,
-    get_qm_corrections_files,
+    get_qm_corrections_files, normalize_statmech_failure, STATMECH_FAILURE_KEY,
 )
 from arc.parser_evidence import (
     EVIDENCE_FILENAME,
@@ -241,8 +241,8 @@ def write_output_yml(
         if failures:
             d['energy_correction_failures'] = failures
             for failure in failures:
-                logger.warning(f"Could not compute the {failure['correction_type']} correction of "
-                               f"{spc.label} for output.yml ({failure['scope']} failure): {failure['error']}")
+                logger.warning(f"output.yml has no {failure['correction_type']} correction for "
+                               f"{spc.label} ({failure['scope']} failure): {failure['error']}")
         if spc.is_ts:
             doc['transition_states'].append(d)
         else:
@@ -1793,6 +1793,7 @@ def _spc_to_dict(spc, output_dict: dict, project_directory: str,
         'charge': spc.charge,
         'multiplicity': spc.multiplicity,
         'converged': converged,
+        'statmech_failure': normalize_statmech_failure(entry.get(STATMECH_FAILURE_KEY)),
         'is_ts': spc.is_ts,
     }
 
