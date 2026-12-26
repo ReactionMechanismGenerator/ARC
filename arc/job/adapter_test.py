@@ -13,7 +13,7 @@ import tempfile
 import time
 import shutil
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import paramiko
 
@@ -354,6 +354,17 @@ class TestJobAdapter(unittest.TestCase):
         # We do not do assert equal because a user may have different queues from the settings.py originally during cls
         self.assertIn('short_queue', self.job_6.attempted_queues)
         self.assertIn('middle_queue', self.job_6.attempted_queues)
+
+
+class TestNameOfALostSubmission(unittest.TestCase):
+    def test_a_restart_reads_a_quoted_name_whole(self):
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.dict('arc.job.adapter.servers', {'local': {'cluster_soft': 'Slurm'}}), \
+                patch('arc.job.adapter.recover_submission', return_value=None) as recover:
+            with open(os.path.join(folder, 'submit.sl'), 'w') as f:
+                f.write('#SBATCH --job-name="arc job"\n')
+            JobAdapter.recover_submission(MagicMock(server='local', local_path=folder))
+        self.assertEqual(recover.call_args.kwargs['expected_name'], 'arc job')
 
 
 class TestDirectedScanSurvivesTheRestartFile(unittest.TestCase):
@@ -725,6 +736,31 @@ class TestSSHConnectionSharing(unittest.TestCase):
         # One SSHClient created (the pool's first borrow), one borrow.
         self.assertEqual(self._stub_pool.opens, 1)
         self.assertEqual(self._stub_pool.borrows, 1)
+
+    def test_queue_checkpoint_precedes_upload_and_submission(self):
+        adapter = _MinimalAdapter(server='server2')
+        events = []
+        adapter._before_queue_submit = lambda: events.append('save')
+        with patch.object(adapter, 'upload_files', side_effect=lambda: events.append('upload')), \
+                patch.object(adapter, 'execute_queue', side_effect=lambda: events.append('submit')):
+            adapter.execute()
+        self.assertEqual(events, ['save', 'upload', 'submit'])
+
+    def test_local_execution_does_not_checkpoint_a_queue_submission(self):
+        for name in ('autotst', 'heuristics', 'kinbot', 'linear', 'openbabel', 'pyscf', 'torchani'):
+            with self.subTest(adapter=name):
+                adapter = _MinimalAdapter(server='local')
+                adapter.job_adapter = name
+                adapter._before_queue_submit = MagicMock()
+                with patch.object(adapter, 'upload_files'), patch.object(adapter, 'execute_queue'):
+                    adapter.execute()
+                adapter._before_queue_submit.assert_not_called()
+
+    def test_incore_execution_does_not_checkpoint_a_queue_submission(self):
+        adapter = _MinimalAdapter(server='local', execution_type='incore')
+        adapter._before_queue_submit = MagicMock()
+        adapter.execute()
+        adapter._before_queue_submit.assert_not_called()
 
     def test_remote_queue_clears_shared_ssh_after_dispatch(self):
         """``self._shared_ssh`` is None after execute() returns."""

@@ -6,6 +6,7 @@ This module contains unit tests for the arc.job.pipe_run module
 """
 
 import json
+import logging
 import os
 import re
 import shutil
@@ -13,6 +14,7 @@ import sys
 import tempfile
 import time
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 import arc.job.local as local_module
@@ -21,6 +23,7 @@ from arc.job.ssh import SUBMISSION_CAP_WAIT_SECONDS
 from arc.job.adapters.mockter import MockAdapter
 from arc.job.pipe.pipe_state import (TaskState, TaskStateRecord, PipeRunState, TaskSpec, get_task_attempt_dir,
                                      read_task_state, update_task_state)
+from arc.job.pipe.pipe_coordinator import PipeCoordinator
 from arc.job.pipe.pipe_run import (PipeRun, build_rotor_scan_1d_tasks, local_cpu_budget,
                                    local_worker_limit, worker_cpu_cores)
 import arc.parser.parser as parser
@@ -452,6 +455,183 @@ class TestPipeRunQueueLimit(unittest.TestCase):
         run.submit_to_scheduler()
         self.assertEqual(run.array_size, 2)
         self.assertEqual(run._count_task_states().get('PENDING', 0), 10)
+
+
+class TestPipeRunSubmitProgramThatCannotRun(unittest.TestCase):
+    """A job array is not kept as unconfirmed if the shell could not run the submit program."""
+
+    def test_the_array_counts_as_a_failed_submission(self):
+        """The program is looked for by its base name before the submission, so the shell may still not find it."""
+        for case in ('not found', 'not executable'):
+            with self.subTest(case=case):
+                tmpdir = tempfile.mkdtemp(prefix='pipe_run_missing_submit_')
+                self.addCleanup(shutil.rmtree, tmpdir, ignore_errors=True)
+                program = os.path.join(tmpdir, 'qsub')
+                if case == 'not executable':
+                    with open(program, 'w') as f:
+                        f.write('#!/bin/sh\n')
+                    os.chmod(program, 0o600)
+                sched = SimpleNamespace(server_job_ids=list(), project_directory=tmpdir, species_dict=dict())
+                coordinator = PipeCoordinator(sched)
+                with mock.patch.dict(pipe_run_module.settings['submit_command'], {'PBS': program}), \
+                        mock.patch.dict(local_module.check_status_command, {'PBS': os.path.join(tmpdir, 'qstat')}), \
+                        mock.patch.dict(local_module.servers, {'local': {'cluster_soft': 'PBS', 'un': 'tester'}}), \
+                        mock.patch.object(pipe_run_module, 'discover_job_allowance', return_value=None), \
+                        mock.patch('shutil.which', return_value='/usr/bin/qsub'), \
+                        mock.patch('time.sleep'):
+                    pipe = coordinator.submit_pipe_run(run_id='missing', cluster_software='pbs',
+                                                       tasks=[_make_spec(f't_{i}') for i in range(3)])
+                self.assertFalse(pipe.submission_unconfirmed)
+                self.assertIsNone(pipe.scheduler_job_id)
+                self.assertEqual(sched.server_job_ids, list())
+                self.assertEqual(coordinator._submit_failures[pipe.pipe_root][0], 1)
+
+
+class TestPipeRunLostSubmission(unittest.TestCase):
+    """A job array whose submission gave no job ID is looked for, and never submitted while it may be in the queue."""
+
+    UNKNOWN = ('submission_unknown', None)
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix='pipe_run_lost_submission_')
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        self.submit = mock.Mock(return_value=self.UNKNOWN)
+        self.recover = mock.Mock(return_value=self.UNKNOWN)
+        for patcher in (mock.patch('arc.job.local.submit_job', self.submit),
+                        mock.patch('arc.job.local.recover_submission', self.recover),
+                        mock.patch.object(pipe_run_module, 'discover_job_allowance', return_value=None),
+                        mock.patch.dict(pipe_run_module.settings['submit_command'], {'PBS': sys.executable})):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.sched = SimpleNamespace(server_job_ids=list(), project_directory=self.tmpdir, species_dict=dict())
+        self.coordinator = PipeCoordinator(self.sched)
+        with self.assertLogs('arc', level='DEBUG') as logged:
+            self.pipe = self.coordinator.submit_pipe_run(run_id='lost', cluster_software='pbs',
+                                                         tasks=[_make_spec(f't_{i}') for i in range(3)])
+        self.errors = [record.getMessage() for record in logged.records if record.levelno >= logging.ERROR]
+
+    def poll(self, seconds_later):
+        """Poll the active pipes some time after the last submission or look."""
+        self.pipe.submitted_at -= seconds_later
+        with mock.patch.object(self.coordinator, '_hand_to_scheduler') as hand_to_scheduler:
+            self.coordinator.poll_pipes()
+        hand_to_scheduler.assert_not_called()
+
+    def start_a_worker(self):
+        now = time.time()
+        update_task_state(self.pipe.pipe_root, 't_0', new_status=TaskState.CLAIMED, claimed_by='w',
+                          claim_token='tok', claimed_at=now, lease_expires_at=now + 300)
+
+    def test_an_array_that_may_be_in_the_queue_is_kept_and_reported(self):
+        self.assertEqual(len(self.errors), 1)
+        for expected in ('pipe_lost', self.pipe.pipe_root, 'Look in the queue'):
+            self.assertIn(expected, self.errors[0])
+        self.assertIn(self.pipe.pipe_root, self.coordinator.active_pipes)
+        self.assertEqual(self.coordinator._submit_failures, dict())
+
+    def test_the_report_gives_the_name_of_the_array_only_where_the_submit_template_sets_it(self):
+        for cluster_software, named in (('slurm', True), ('pbs', True), ('oge', True), ('htcondor', False)):
+            with self.subTest(cluster_software=cluster_software):
+                self.pipe.cluster_software, self.pipe.scheduler_job_id = cluster_software, None
+                with self.assertLogs('arc', level='ERROR') as logged:
+                    self.pipe._check_confirmed(*self.UNKNOWN)
+                message = logged.records[0].getMessage()
+                self.assertEqual('an array named pipe_lost' in message, named)
+                self.assertIn(f'that was submitted from {self.pipe.pipe_root}', message)
+
+    def test_the_array_is_looked_for_until_the_queue_answers(self):
+        """Many unanswered looks neither submit the array nor hand its tasks over; an answer gives its ID."""
+        with self.assertNoLogs('arc', level='ERROR'):
+            for _ in range(6):
+                self.poll(200)
+        self.assertEqual(self.recover.call_count, 6)
+        self.recover.return_value = ('running', '4242[]')
+        self.poll(200)
+        self.assertEqual(self.pipe.scheduler_job_id, '4242[]')
+        self.poll(200)
+        self.assertEqual(self.recover.call_count, 7)
+        self.submit.assert_called_once()
+        self.assertEqual(self.pipe._count_task_states()['PENDING'], 3)
+
+    def test_the_queue_is_not_asked_on_every_pass(self):
+        self.poll(5)
+        self.recover.assert_not_called()
+
+    def test_an_array_that_is_not_in_the_queue_is_submitted_again(self):
+        self.recover.return_value = None
+        self.submit.return_value = ('running', '77[]')
+        self.poll(200)
+        self.assertEqual(self.submit.call_count, 2)
+        self.assertEqual(self.pipe.scheduler_job_id, '77[]')
+
+    def test_an_array_that_is_not_in_the_queue_and_is_refused_counts_as_a_failed_submission(self):
+        """The run's tasks are then handed to the Scheduler after the usual number of failures."""
+        self.recover.return_value = None
+        self.submit.return_value = (None, None)
+        self.poll(200)
+        self.assertEqual(self.submit.call_count, 2)
+        self.assertIsNone(self.pipe.scheduler_job_id)
+        self.assertEqual(self.coordinator._submit_failures[self.pipe.pipe_root][0], 1)
+
+    def test_an_array_whose_workers_started_is_not_looked_for(self):
+        self.start_a_worker()
+        self.poll(200)
+        self.recover.assert_not_called()
+        self.submit.assert_called_once()
+
+    def test_an_earlier_array_of_the_run_is_not_taken_for_a_new_one(self):
+        self.recover.return_value = ('running', '4242[]')
+        self.poll(200)
+        self.submit.return_value = self.UNKNOWN
+        self.coordinator._submit(self.pipe)
+        self.assertEqual(self.submit.call_args.kwargs['ignored_job_ids'], ('4242[]',))
+        self.poll(200)
+        self.assertEqual(self.recover.call_args.kwargs['ignored_job_ids'], ('4242[]',))
+
+    def warnings_of_a_look(self, clock, minutes_later):
+        """Poll the active pipes with the clock moved forward, and return the warnings this logs."""
+        clock.return_value += minutes_later * 60
+        looks = self.recover.call_count
+        with self.assertLogs('arc', level='DEBUG') as logged:
+            self.coordinator.poll_pipes()
+        self.assertEqual(self.recover.call_count, looks + 1)
+        return [record.getMessage() for record in logged.records if record.levelno >= logging.WARNING]
+
+    def assert_one_warning(self, warnings, duration):
+        self.assertEqual(len(warnings), 1, warnings)
+        self.assertIn('pipe_lost ', warnings[0])
+        self.assertIn(f' for {duration}.', warnings[0])
+
+    def test_each_look_reports_the_array_and_how_long_the_queue_is_silent(self):
+        with mock.patch('time.time', return_value=self.pipe.submitted_at) as clock:
+            self.assert_one_warning(self.warnings_of_a_look(clock, 3), '3 min')
+            self.assert_one_warning(self.warnings_of_a_look(clock, 62), '1 h 5 min')
+            self.recover.return_value = ('running', '4242[]')
+            self.assert_one_warning(self.warnings_of_a_look(clock, 3), '1 h 8 min')
+            self.recover.return_value = self.UNKNOWN
+            self.coordinator._submit(self.pipe)
+            self.assert_one_warning(self.warnings_of_a_look(clock, 4), '4 min')
+
+    def test_the_silence_is_counted_across_a_restart(self):
+        """A run.json that does not hold the time of the first loss is counted from its last submission or look."""
+        run_path = os.path.join(self.pipe.pipe_root, 'run.json')
+        with mock.patch('time.time', return_value=self.pipe.submitted_at) as clock:
+            self.warnings_of_a_look(clock, 10)
+            self.coordinator.active_pipes[self.pipe.pipe_root] = PipeRun.from_dir(self.pipe.pipe_root)
+            self.assert_one_warning(self.warnings_of_a_look(clock, 5), '15 min')
+            with open(run_path) as f:
+                data = json.load(f)
+            data.pop('unconfirmed_since')
+            with open(run_path, 'w') as f:
+                json.dump(data, f)
+            self.coordinator.active_pipes[self.pipe.pipe_root] = PipeRun.from_dir(self.pipe.pipe_root)
+            self.assert_one_warning(self.warnings_of_a_look(clock, 3), '3 min')
+
+    def test_a_look_for_the_workers_of_retried_tasks_reports_the_silence(self):
+        for i in range(3):
+            update_task_state(self.pipe.pipe_root, f't_{i}', attempt_index=1)
+        with mock.patch('time.time', return_value=self.pipe.submitted_at) as clock:
+            self.assert_one_warning(self.warnings_of_a_look(clock, 60), '60 min')
 
 
 class TestPipeRunReconcile(unittest.TestCase):

@@ -3,6 +3,13 @@ ARC's settings
 
 You may keep a short version of this file in a local ".arc" folder under your home folder.
 Any definitions made to the local file will take precedence over this file.
+
+After a submission that gave no job ID, ARC looks for the job with the server's ``check_status_command``, by its name
+and its folder, before it submits the job again. It asks for the folder with the program of the same path and prefix
+(``scontrol show job``, ``qstat -f``, ``qstat -j``, or ``condor_q -long -attributes Iwd,JobName``). A job that is not in
+the queue is looked for a second time after ``lost_submission_wait`` seconds (default 10, e.g.
+``lost_submission_wait = 60`` in ~/.arc/settings.py). Set a longer wait where a new job takes longer to show in the
+queue: a job that shows only after the second look is submitted twice.
 """
 
 import glob

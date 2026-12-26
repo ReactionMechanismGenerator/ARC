@@ -14,6 +14,7 @@ import datetime
 import itertools
 import math
 import os
+import re
 import shutil
 import time
 from abc import ABC, abstractmethod
@@ -31,9 +32,11 @@ from arc.job.local import (change_mode,
                            check_job_status,
                            delete_job,
                            get_last_modified_time,
+                           recover_submission,
                            rename_output,
                            submit_job,
                            )
+from arc.job.lost_submission import DIALECTS, SUBMISSION_UNKNOWN
 from arc.job.trsh import trsh_job_on_server, trsh_job_queue
 from arc.job.ssh import SSHClient, queue_query_connection
 from arc.job.ssh_pool import borrow_ssh_client, get_default_pool
@@ -234,6 +237,7 @@ class JobAdapter(ABC):
 
         A 'queue' execution type assumes a single job (if more are given, only the first one will be executed),
         and submits that single job to the server queue. The server could be either remote (accessed via SSH) or local.
+        The scheduler saves its restart file first, except for an adapter whose queue method runs the job locally.
 
         A 'pipe' execution type assumes an array of jobs and submits several ARC instances (workers)
         with an HDF5 file that contains specific directions.
@@ -252,6 +256,11 @@ class JobAdapter(ABC):
         leverage available short of full remote-pipe support.
         """
         execution_type = JobExecutionTypeEnum(self.execution_type)
+        if execution_type == JobExecutionTypeEnum.queue and self.job_adapter not in (
+                'autotst', 'heuristics', 'kinbot', 'linear', 'openbabel', 'pyscf', 'torchani'):
+            checkpoint = getattr(self, '_before_queue_submit', None)
+            if checkpoint is not None:
+                checkpoint()
         use_shared_ssh = (
             execution_type == JobExecutionTypeEnum.queue
             and self.server is not None
@@ -271,6 +280,8 @@ class JobAdapter(ABC):
                     self._shared_ssh = None
         else:
             self._dispatch_execution(execution_type)
+        if self.job_status[0] != SUBMISSION_UNKNOWN:
+            self._submission_ignored_job_ids = ()
         if not self.restarted:
             self.write_initiated_job_to_csv_file()
 
@@ -320,6 +331,7 @@ class JobAdapter(ABC):
         """
         Execute a job to the server's queue.
         The server could be either "local" or remote.
+        A job that is submitted again has the ID of its deleted copy, which is ignored: the queue may still list it.
 
         ``ssh`` is an explicitly-passed shared connection. When ``None``
         we route through :meth:`_open_or_borrow_ssh` which prefers
@@ -327,16 +339,45 @@ class JobAdapter(ABC):
         process-global pool, then opens fresh.
         """
         self._log_job_execution()
+        ignored_ids = tuple(getattr(self, '_submission_ignored_job_ids', ())) + ((str(self.job_id),) if self.job_id else ())
+        earlier = {'ignored_job_ids': ignored_ids} if ignored_ids else dict()
         # Submit to queue, differentiate between local (same machine using its queue) and remote servers.
         if self.server != 'local':
             if ssh is not None:
-                self.job_status[0], self.job_id = ssh.submit_job(remote_path=self.remote_path)
+                self.job_status[0], self.job_id = ssh.submit_job(remote_path=self.remote_path, **earlier)
             else:
                 with self._open_or_borrow_ssh() as borrowed:
-                    self.job_status[0], self.job_id = borrowed.submit_job(remote_path=self.remote_path)
+                    self.job_status[0], self.job_id = borrowed.submit_job(remote_path=self.remote_path, **earlier)
         else:
             # submit to the local queue
-            self.job_status[0], self.job_id = submit_job(path=self.local_path)
+            self.job_status[0], self.job_id = submit_job(path=self.local_path, **earlier)
+
+    def recover_submission(self) -> None:
+        """
+        Look in the queue for this job, whose submission gave no job ID and no usable answer from the queue.
+
+        Sets the job's status to ``'running'`` with its job ID if it is in the queue, to ``'initializing'`` if it is
+        not, so that it may be submitted again, and leaves it as ``SUBMISSION_UNKNOWN`` if there is still no answer.
+        """
+        cluster_soft = servers[self.server]['cluster_soft']
+        try:
+            with open(os.path.join(self.local_path, submit_filenames[cluster_soft])) as script:
+                names = set(re.findall(DIALECTS[cluster_soft.lower()].directive, script.read(), re.MULTILINE))
+            expected_name = names.pop().strip('"\'') if len(names) == 1 else None
+        except OSError as e:
+            expected_name = self.job_server_name
+            logger.warning(f'Using saved queue name {expected_name} for {self.job_name}: {e}')
+        earlier = {'ignored_job_ids': tuple(getattr(self, '_submission_ignored_job_ids', ()))}
+        try:
+            if self.server != 'local':
+                with queue_query_connection(self.server), self._open_or_borrow_ssh() as ssh:
+                    recovered = ssh.recover_submission(remote_path=self.remote_path, expected_name=expected_name, **earlier)
+            else:
+                recovered = recover_submission(path=self.local_path, expected_name=expected_name, **earlier)
+        except QueueQueryError as e:
+            logger.warning(f'Could not look for job {self.job_name} on {self.server}. Got: {e}')
+            recovered = SUBMISSION_UNKNOWN, None
+        self.job_status[0], self.job_id = recovered or ('initializing', None)
 
     def set_job_shell_file_to_upload(self) -> dict:
         """
@@ -848,6 +889,8 @@ class JobAdapter(ABC):
         job_dict['job_num'] = self.job_num
         job_dict['job_server_name'] = self.job_server_name
         job_dict['job_status'] = self.job_status
+        if getattr(self, '_submission_ignored_job_ids', ()):
+            job_dict['submission_ignored_job_ids'] = list(self._submission_ignored_job_ids)
         job_dict['level'] = self.level.as_dict() if self.level is not None else None
         job_dict['max_job_time'] = self.max_job_time
         if self.queue is not None:
@@ -1191,10 +1234,14 @@ class JobAdapter(ABC):
                 'make_x': make_x,
                 }
 
-    def troubleshoot_server(self):
+    def troubleshoot_server(self) -> bool:
         """
-        Troubleshoot server errors.
+        Troubleshoot server errors and return whether a submission is confirmed running.
         """
+        if self.execution_type == 'incore':
+            self.execute()
+            self.determine_job_status()
+            return self.job_status[1]['status'] == 'done'
         node, run_job = trsh_job_on_server(server=self.server,
                                            job_name=self.job_name,
                                            job_id=self.job_id,
@@ -1207,6 +1254,8 @@ class JobAdapter(ABC):
         if run_job:
             # resubmit job
             self.execute()
+            return self.job_status[0] == 'running'
+        return False
 
     def troubleshoot_queue(self) -> bool:
         """Troubleshoot queue errors.

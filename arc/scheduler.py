@@ -38,12 +38,14 @@ from arc.common import (ARC_PATH,
                         read_yaml_file,
                         safe_copy_file,
                         save_yaml_file,
+                        signed_angular_diff,
                         sort_two_lists_by_the_first,
                         torsions_to_scans,
                         )
 from arc.constants import E_h_kJmol
 from arc.exceptions import (DependencyError,
                             InputError,
+                            JobError,
                             QueueQueryError,
                             SchedulerError,
                             SettingsError,
@@ -66,6 +68,7 @@ from arc.job.adapters.common import (adopted_reference_is_unrestricted,
 from arc.job.adapters.ts.availability import ts_adapter_unavailable_reason
 from arc.job.factory import job_factory
 from arc.job.local import check_running_jobs_ids
+from arc.job.lost_submission import SUBMISSION_UNKNOWN
 from arc.job.pipe.pipe_coordinator import PipeCoordinator
 from arc.job.pipe.pipe_planner import PipePlanner
 from arc.job.pipe.pipe_run import rotor_scan_1d_task_id
@@ -211,6 +214,8 @@ QUEUE_OUTAGE_WARNING_INTERVAL = 600
 UNREADABLE_QUEUE_ERROR = 'The queue on {server} was unreadable past the outage limit, ' \
                          'jobs {job_names} were left running for a restart; '
 HELD_BACK_JOB_ERROR = 'Job {job_name} was not submitted to {server}, whose queue was unreadable; '
+UNKNOWN_SUBMISSION_ERROR = 'Job {job_name} may be in the queue on {server} as {server_name}, submitted from ' \
+                           '{folder}: ARC has no job ID for it and could not tell from the queue whether it is there; '
 SUBMIT, DEFER, REFUSE = 'submit', 'defer', 'refuse'
 QUEUE_COMMANDS = ('squeue', 'qstat', 'condor_q')
 SHELL_OPERATOR_CHARS = ';|&'
@@ -1192,6 +1197,7 @@ class Scheduler(object):
         e.g., jobs restored from a restart file whose rotor the reactive-ring check rejected after the restart.
         Each such job is removed from ``running_jobs``, ``unsubmitted_jobs`` and ``job_dict``, and a queue job with
         a job ID is deleted from the server. A delete command that fails is logged as a warning.
+        A job whose submission is unknown is looked for in the queue first (see ``delete_stranded_job()``).
 
         Args:
             label (str): The TS label.
@@ -1209,7 +1215,9 @@ class Scheduler(object):
                             f"lies in the reactive ring of the TS.")
                 self.unsubmitted_jobs = [(queued_label, queued) for queued_label, queued in self.unsubmitted_jobs
                                          if queued is not job]
-                if job.execution_type != 'incore' and job.job_id is not None:
+                if job.job_status[0] == SUBMISSION_UNKNOWN:
+                    self.delete_stranded_job(label=label, job=job)
+                elif job.execution_type != 'incore' and job.job_id is not None:
                     try:
                         job.delete()
                     except Exception as e:
@@ -1601,13 +1609,15 @@ class Scheduler(object):
                             if 'brute_force' in job.directed_scan_type:
                                 # Just terminated a brute_force directed scan job.
                                 # Are there additional jobs of the same type currently running for this species?
-                                self.species_dict[label].rotors_dict[job.rotor_index]['number_of_running_jobs'] -= 1
+                                self.species_dict[label].rotors_dict[job.rotor_index]['number_of_running_jobs'] = \
+                                    self.count_unfinished_scan_points(label=label, rotor_index=job.rotor_index)
                                 if not self.species_dict[label].rotors_dict[job.rotor_index]['number_of_running_jobs']:
                                     # All brute force scan jobs for these pivots terminated.
                                     logger.info(f'\nAll brute force directed scan jobs for species {label} between '
                                                 f'pivots {job.pivots} successfully terminated.\n')
                                     self.process_directed_scans(label, pivots=job.pivots)
-                            shutil.rmtree(job.local_path, ignore_errors=True)
+                            if job_name not in self.unfinished_job_names(label):
+                                shutil.rmtree(job.local_path, ignore_errors=True)
                             self.timer = False
                             break
                     elif 'scan' in job_name and 'directed' not in job_name:
@@ -1890,6 +1900,7 @@ class Scheduler(object):
                           )
         label = label or reactions[0].ts_species.label
         label = species[0].multi_species if run_multi_species else label
+        job._before_queue_submit = lambda: self.save_before_queue_submission(label, job)
         if label not in self.job_dict.keys():
             self.job_dict[label] = dict()
         if conformer is None and tsg is None:
@@ -1929,9 +1940,52 @@ class Scheduler(object):
             if admission == DEFER:
                 self.defer_job_on_unreadable_queue(label=label, job=job)
                 return
-        job.execute()
+        if not self.execute_job(label=label, job=job):
+            return
         self.warn_on_collapsible_unrestricted_reference(label=label, job=job)
-        self.save_restart_dict()
+        self.save_restart_dict(force=getattr(job, '_queue_submission_checkpointed', False))
+
+    def save_before_queue_submission(self, label: str, job: JobAdapter) -> None:
+        """Save an uncertain submission before upload, restoring live state even if saving fails."""
+        status, job_id = job.job_status, job.job_id
+        if job_id:
+            job._submission_ignored_job_ids = tuple(getattr(job, '_submission_ignored_job_ids', ())) + (str(job_id),)
+        tracked = self.running_jobs.setdefault(label, [])
+        added = job.job_name not in self.unfinished_job_names(label)
+        if added:
+            tracked.append(job.job_name)
+        job.job_status, job.job_id = [SUBMISSION_UNKNOWN, status[1]], None
+        try:
+            self.save_restart_dict(force=True)
+            job._queue_submission_checkpointed = True
+        finally:
+            job.job_status, job.job_id = status, job_id
+            if added:
+                tracked.remove(job.job_name)
+
+    def execute_job(self, label: str, job: JobAdapter) -> bool:
+        """
+        Execute a job, and stop it if it may be in the queue without ARC knowing its job ID.
+        An adapter may raise a ``JobError`` on such a submission, which is then not raised again.
+
+        Args:
+            label (str): The species label.
+            job (JobAdapter): The job.
+
+        Returns:
+            bool: ``False`` if the job was stopped (see ``park_unknown_submission()``), ``True`` otherwise.
+        """
+        try:
+            job.execute()
+        except JobError:
+            if job.job_status[0] != SUBMISSION_UNKNOWN:
+                raise
+            if not job.restarted:
+                job.write_initiated_job_to_csv_file()
+        if job.job_status[0] != SUBMISSION_UNKNOWN:
+            return True
+        self.park_unknown_submission(label=label, job=job)
+        return False
 
     def set_scan_resolution(self, args: dict, job_type: str) -> dict:
         """
@@ -2501,7 +2555,7 @@ class Scheduler(object):
             elif self.species_dict[label].is_ts \
                     and self.species_dict[label].tsg_spawned \
                     and not self.species_dict[label].ts_conf_spawned \
-                    and not any(job_name.startswith('tsg') for job_name in self.running_jobs.get(label, list())) \
+                    and not any(job_name.startswith('tsg') for job_name in self.unfinished_job_names(label)) \
                     and all([tsg.success is not None for tsg in self.species_dict[label].ts_guesses]) \
                     and any([tsg.success for tsg in self.species_dict[label].ts_guesses]):
                 # This is a TS Species for which all TSGs were spawned, but conformers haven't been spawned,
@@ -2562,8 +2616,7 @@ class Scheduler(object):
             for held in (self.deferred_jobs, self.stranded_jobs):
                 for job_name in [name for name in held.get(label, list()) if 'conf_opt' in name]:
                     job = conf_opt_jobs.pop(get_i_from_job_name(job_name), None)
-                    if held is self.stranded_jobs and job is not None and job.job_id is not None \
-                            and job.execution_type != 'incore':
+                    if held is self.stranded_jobs and job is not None and may_be_in_queue(job):
                         self.delete_stranded_job(label=label, job=job)
                     held[label].remove(job_name)
                     self.unsubmitted_jobs = [(job_label, queued) for job_label, queued in self.unsubmitted_jobs
@@ -2596,15 +2649,15 @@ class Scheduler(object):
                 chosen_tsg.energy = 0.0
                 self.species_dict[label].initial_xyz = chosen_tsg.initial_xyz
                 self.species_dict[label].mol_from_xyz(get_cheap=False)
-                if not self.composite_method:
-                    self.run_opt_job(label, fine=self.fine_only)
-                else:
-                    self.run_composite_job(label)
                 self.species_dict[label].chosen_ts_method = chosen_tsg.method
                 self.species_dict[label].successful_methods = [chosen_tsg.method]
                 paths_key, log_path = _ts_guess_path_provenance(chosen_tsg)
                 if paths_key and log_path:
                     self.output[label]['paths'][paths_key] = log_path
+                if not self.composite_method:
+                    self.run_opt_job(label, fine=self.fine_only)
+                else:
+                    self.run_composite_job(label)
 
     def run_opt_job(self, label: str, fine: bool = False):
         """
@@ -2841,7 +2894,8 @@ class Scheduler(object):
                     # Check that this job isn't already running on the server (from a restarted project).
                     for directed_scan_job in self.job_dict[label]['directed_scan'].values():
                         if directed_scan_job.torsions == nested_torsions(torsions) \
-                                and directed_scan_job.job_name in self.unfinished_job_names(label):
+                                and directed_scan_job.job_name in self.unfinished_job_names(label) \
+                                and not ('brute' in directed_scan_type and directed_scan_job.rotor_index == i):
                             break
                     else:
                         if 'cont' in directed_scan_type:
@@ -4001,6 +4055,11 @@ class Scheduler(object):
         'brute_force_sp_diagonal', 'brute_force_opt_diagonal', or 'cont_opt_diagonal'.
         Here we treat ``cont`` and ``brute_force`` separately, and also consider the ``diagonal`` keyword.
         The differentiation between ``sp`` and ``opt`` is done in the Job module.
+        While a ``brute_force`` scan of this rotor is unfinished, e.g., if ARC was stopped during its submission, only
+        its missing points are submitted (see ``get_known_scan_points()``). Otherwise the whole scan is submitted, and
+        results of an earlier scan of the rotor are dropped, since they can belong to another geometry.
+        The geometry of the species is the same before, during and after a ``brute_force`` scan: only the jobs get the
+        turned geometries, and the restart file saved at each submission holds the one that the scan starts from.
 
         Args:
             label (str): The species label.
@@ -4048,50 +4107,30 @@ class Scheduler(object):
                                                                                     index=0))
                 dihedrals[tuple(torsion)] = [get_angle_in_180_range(original_dihedral + i * increment) for i in
                                              range(int(360 / increment) + 1)]
+            known_points = self.get_known_scan_points(label=label, rotor_index=rotor_index)
+            if not known_points:
+                self.species_dict[label].rotors_dict[rotor_index]['directed_scan'] = dict()
             modified_xyz = xyz
+            self.species_dict[label].initial_xyz = xyz
             if 'diagonal' not in directed_scan_type:
                 # increment dihedrals one by one (resulting in an ND scan)
-                all_dihedral_combinations = list(itertools.product(*[dihedrals[tuple(torsion)] for torsion in torsions]))
-                for dihedral_tuple in all_dihedral_combinations:
-                    for torsion, dihedral in zip(torsions, dihedral_tuple):
-                        self.species_dict[label].set_dihedral(scan=torsion,
-                                                              index=0,
-                                                              deg_abs=dihedral,
-                                                              count=False,
-                                                              xyz=modified_xyz)
-                        modified_xyz = self.species_dict[label].initial_xyz
-                    self.species_dict[label].rotors_dict[rotor_index]['number_of_running_jobs'] += 1
-                    self.run_job(label=label,
-                                 xyz=modified_xyz,
-                                 level_of_theory=self.scan_level,
-                                 job_type='directed_scan',
-                                 directed_scan_type=directed_scan_type,
-                                 torsions=torsions,
-                                 dihedrals=list(dihedral_tuple),
-                                 rotor_index=rotor_index,
-                                 )
+                points = list(itertools.product(*[dihedrals[tuple(torsion)] for torsion in torsions]))
             else:
                 # increment all dihedrals at once (resulting in a unique 1D scan along several changing dimensions)
-                for i in range(len(dihedrals[tuple(torsions[0])])):
-                    for torsion in torsions:
-                        dihedral = dihedrals[tuple(torsion)][i]
-                        self.species_dict[label].set_dihedral(scan=torsion,
-                                                              index=0,
-                                                              deg_abs=dihedral,
-                                                              count=False,
-                                                              xyz=modified_xyz)
-                        modified_xyz = self.species_dict[label].initial_xyz
-                    dihedrals = [dihedrals[tuple(torsion)][i] for torsion in torsions]
-                    self.species_dict[label].rotors_dict[rotor_index]['number_of_running_jobs'] += 1
-                    self.run_job(label=label,
-                                 xyz=modified_xyz,
-                                 level_of_theory=self.scan_level,
-                                 job_type='directed_scan',
-                                 directed_scan_type=directed_scan_type,
-                                 torsions=torsions,
-                                 dihedrals=dihedrals,
-                                 rotor_index=rotor_index,
-                                 )
+                points = list(zip(*[dihedrals[tuple(torsion)] for torsion in torsions]))
+            for point in points:
+                if any(all(abs(signed_angular_diff(*angles)) <= 0.02 for angles in zip(point, known_point))
+                       for known_point in known_points):
+                    continue
+                for torsion, dihedral in zip(torsions, point):
+                    self.species_dict[label].set_dihedral(scan=torsion, index=0, deg_abs=dihedral, count=False,
+                                                          xyz=modified_xyz)
+                    modified_xyz = self.species_dict[label].initial_xyz
+                self.species_dict[label].initial_xyz = xyz
+                self.species_dict[label].rotors_dict[rotor_index]['number_of_running_jobs'] += 1
+                self.run_job(label=label, xyz=modified_xyz, level_of_theory=self.scan_level, job_type='directed_scan',
+                             directed_scan_type=directed_scan_type, torsions=torsions, dihedrals=list(point),
+                             rotor_index=rotor_index)
 
         elif 'cont' in directed_scan_type:
             # spawn jobs one by one
@@ -4226,10 +4265,10 @@ class Scheduler(object):
                         label=label,
                         original_dihedral=self.species_dict[label].rotors_dict[rotor_dict_index]['original_dihedrals'],
                     )
-                elif len(results['scans']) == 2:
+                elif len(results['scans']) == 2 and 'diagonal' not in rotor_dict['directed_scan_type']:
                     plotter.plot_2d_rotor_scan(results=results, path=rotor_path)
                 else:
-                    logger.debug('Not plotting ND rotors with N > 2')
+                    logger.debug('Not plotting ND rotors with N > 2, nor a diagonal scan of several torsions')
 
     def process_conformers(self, label):
         """
@@ -5742,15 +5781,15 @@ class Scheduler(object):
 
         A job that ``end_job()`` ended is passed to ``spawn_post_irc_jobs()``, and so is a job the server reports
         as ``errored``, for which ``end_job()`` does not return ``True``. A job ``end_job()`` reran is left alone,
-        whatever its server status: ``end_job()`` reran it if it added a new job of the TS to ``running_jobs``.
+        whatever its server status: ``end_job()`` reran it if it added a new unfinished job of the TS.
 
         Args:
             label (str): The TS species label.
             job (JobAdapter): The IRC job object.
         """
-        jobs_before = set(self.running_jobs.get(label, list()))
+        jobs_before = set(self.unfinished_job_names(label))
         successful_server_termination = self.end_job(job=job, label=label, job_name=job.job_name)
-        if set(self.running_jobs.get(label, list())) - jobs_before:
+        if set(self.unfinished_job_names(label)) - jobs_before:
             return
         if successful_server_termination or job.job_status[0] == 'errored':
             self.spawn_post_irc_jobs(label=label, job=job)
@@ -6363,8 +6402,9 @@ class Scheduler(object):
             label (str): The species label.
         """
         if self.stranded_jobs.get(label):
-            logger.info(f'Not judging the convergence of {label}: its jobs {self.stranded_jobs[label]} were left on an '
-                        f'unreadable queue, and a restart picks them up.')
+            logger.info(f'Not judging the convergence of {label}: ARC stopped following its jobs '
+                        f'{self.stranded_jobs[label]}, since the queue gave no answer or no clear one about them, and '
+                        f'a restart picks them up.')
             self.save_restart_dict()
             return
         if self.deferred_jobs.get(label):
@@ -6619,6 +6659,45 @@ class Scheduler(object):
         return list(self.running_jobs.get(label, list())) + list(self.stranded_jobs.get(label, list())) \
             + list(self.deferred_jobs.get(label, list()))
 
+    def count_unfinished_scan_points(self, label: str, rotor_index: int) -> int:
+        """
+        Count the jobs of a brute-force directed scan that have not finished.
+
+        A point that was run again counts until its rerun ends, and so does one held back or left on an unreadable
+        queue (see ``unfinished_job_names()``).
+
+        Args:
+            label (str): The species label.
+            rotor_index (int): The rotor's index in ``species.rotors_dict``.
+
+        Returns:
+            int: The number of unfinished points.
+        """
+        unfinished = self.unfinished_job_names(label)
+        return sum(job.job_name in unfinished and job.rotor_index == rotor_index
+                   and 'brute_force' in job.directed_scan_type
+                   for job in self.job_dict[label]['directed_scan'].values())
+
+    def get_known_scan_points(self, label: str, rotor_index: int) -> list[list[float]]:
+        """
+        Get the points of an unfinished brute-force directed scan that must not be submitted again.
+        A point that failed for good has no result, so each restart submits it once more while the scan is unfinished.
+
+        Args:
+            label (str): The species label.
+            rotor_index (int): The rotor's index in ``species.rotors_dict``.
+
+        Returns:
+            list[list[float]]: The angles of each point with a result or an unfinished job. Empty if no job is left.
+        """
+        if not self.count_unfinished_scan_points(label=label, rotor_index=rotor_index):
+            return list()
+        unfinished = self.unfinished_job_names(label)
+        return [[float(angle) for angle in key]
+                for key in self.species_dict[label].rotors_dict[rotor_index]['directed_scan']] \
+            + [job.dihedrals for job in self.job_dict[label]['directed_scan'].values()
+               if job.job_name in unfinished and job.rotor_index == rotor_index]
+
     def keeps_local_check_files(self) -> bool:
         """
         Whether the local check files are kept after the run.
@@ -6645,13 +6724,16 @@ class Scheduler(object):
         Get the remote project paths whose check files may be deleted once the run ends.
 
         A server whose queue was unreadable past the outage limit still runs the jobs ARC left there for a restart,
-        so its check files are kept.
+        so its check files are kept, and so are those of a server that may run a job whose submission is unknown.
 
         Returns:
             dict: Keys are server names, values are the respective remote paths of the project's directory.
         """
+        unknown = {job.server for label, job_names in self.stranded_jobs.items()
+                   for jobs in self.job_dict.get(label, dict()).values() for job in jobs.values()
+                   if getattr(job, 'job_name', None) in job_names and job.job_status[0] == SUBMISSION_UNKNOWN}
         return {server: path for server, path in self.remote_project_paths.items()
-                if server not in self.unreadable_queue_servers}
+                if server not in self.unreadable_queue_servers and server not in unknown}
 
     def refuse_job_on_unreadable_queue(self, label: str, job: JobAdapter):
         """
@@ -6668,16 +6750,50 @@ class Scheduler(object):
         if not job.restarted:
             job.write_initiated_job_to_csv_file()
             job.restarted = True
-        for tracked in (self.running_jobs, self.deferred_jobs):
-            if job.job_name in tracked.get(label, list()):
-                tracked[label].remove(job.job_name)
-        self.stranded_jobs.setdefault(label, list()).append(job.job_name)
+        self.strand_job(label=label, job=job)
         logger.error(f'Did not submit job {job.job_name} of {label} to {job.server}: its queue has been unreadable '
                      f'past the outage limit, so ARC could not track the job. Nothing was submitted; the job stays '
                      f'in {self.restart_path} and a restart submits it: {self.restart_command()}')
         if label in self.output:
             self.output[label]['errors'] += HELD_BACK_JOB_ERROR.format(job_name=job.job_name, server=job.server)
         self.save_restart_dict()
+
+    def park_unknown_submission(self, label: str, job: JobAdapter):
+        """
+        Stop a job that may be in the queue: ARC has no job ID for it, and the queue gave no usable answer.
+
+        The job is not submitted again, since a second copy may write the same files. It moves to ``stranded_jobs``
+        and stays in restart.yml with the status ``SUBMISSION_UNKNOWN``, and a restart looks for it in the queue
+        before it submits it (see ``submit_unsubmitted_jobs()``).
+
+        Args:
+            label (str): The species label.
+            job (JobAdapter): The job.
+        """
+        self.strand_job(label=label, job=job)
+        folder = job.local_path if job.server == 'local' else job.remote_path
+        logger.error(f'Stopped job {job.job_name} of {label}: ARC has no job ID for it on {job.server} and cannot '
+                     f'tell from the queue whether it is there. ARC does not submit it again. '
+                     f'Look in the queue on {job.server} for a job named {job.job_server_name} that was submitted '
+                     f'from {folder}. A restart looks for it first, and submits it only if it is not in the queue: '
+                     f'{self.restart_command()}')
+        if label in self.output:
+            self.output[label]['errors'] += UNKNOWN_SUBMISSION_ERROR.format(
+                job_name=job.job_name, server=job.server, server_name=job.job_server_name, folder=folder)
+        self.save_restart_dict()
+
+    def strand_job(self, label: str, job: JobAdapter):
+        """
+        Move a job from ``running_jobs`` or ``deferred_jobs`` to ``stranded_jobs``.
+
+        Args:
+            label (str): The species label.
+            job (JobAdapter): The job.
+        """
+        for tracked in (self.running_jobs, self.deferred_jobs):
+            if job.job_name in tracked.get(label, list()):
+                tracked[label].remove(job.job_name)
+        self.stranded_jobs.setdefault(label, list()).append(job.job_name)
 
     def record_job_query_failure(self, job: JobAdapter):
         """
@@ -6809,6 +6925,9 @@ class Scheduler(object):
         its queue stays unreadable, or held back for a restart once the outage limit passes. A submitted job moves
         to ``running_jobs`` and gets one more row in initiated_jobs.csv, now with its job ID. A job of a species
         marked unconverged meanwhile is dropped, not submitted, since the main loop no longer tracks that species.
+
+        A restored job whose submission is unknown (see ``park_unknown_submission()``) is looked for in the queue
+        first. It is tracked if it is there, submitted if it is not, and held back again if there is no answer.
         """
         pending, self.unsubmitted_jobs = self.unsubmitted_jobs, list()
         dropped = False
@@ -6819,6 +6938,8 @@ class Scheduler(object):
                         tracked[label].remove(job.job_name)
                 if label in self.deferred_jobs and not self.deferred_jobs[label]:
                     del self.deferred_jobs[label]
+                if job.job_status[0] == SUBMISSION_UNKNOWN:
+                    self.delete_stranded_job(label=label, job=job)
                 logger.info(f'Dropped job {job.job_name} of {label}, which was held back: {label} did not converge.')
                 dropped = True
                 continue
@@ -6827,7 +6948,12 @@ class Scheduler(object):
                     self.servers.append(job.server)
                 if job.remote_project_path and not self.remote_project_paths.get(job.server):
                     self.remote_project_paths[job.server] = job.remote_project_path
-            admission = self.check_max_simultaneous_jobs_limit(job.server)
+            if job.job_status[0] == SUBMISSION_UNKNOWN:
+                job.recover_submission()
+                if job.job_status[0] == SUBMISSION_UNKNOWN:
+                    self.park_unknown_submission(label=label, job=job)
+                    continue
+            admission = self.check_max_simultaneous_jobs_limit(job.server) if job.job_id is None else SUBMIT
             if admission == REFUSE:
                 self.refuse_job_on_unreadable_queue(label=label, job=job)
                 continue
@@ -6840,8 +6966,10 @@ class Scheduler(object):
                     del self.deferred_jobs[label]
             if job.job_name not in self.running_jobs.get(label, list()):
                 self.running_jobs.setdefault(label, list()).append(job.job_name)
-            logger.info(f'Submitting job {job.job_name} of {label}, which was held back.')
-            job.execute()
+            if job.job_id is None:
+                logger.info(f'Submitting job {job.job_name} of {label}, which was held back.')
+                if not self.execute_job(label=label, job=job):
+                    continue
             job.write_initiated_job_to_csv_file()
             self.warn_on_collapsible_unrestricted_reference(label=label, job=job)
             self.save_restart_dict()
@@ -7106,6 +7234,10 @@ class Scheduler(object):
                 previous_job_num = latest_job_num
                 latest_job_num = job_name_int
                 job = self.job_dict[label]['opt'][job_name]
+        if job.job_name in self.running_jobs.get(label, []) or job.job_name in self.stranded_jobs.get(label, []) \
+                or job.job_status[0] in ('running', SUBMISSION_UNKNOWN):
+            logger.info(f'Leaving running or parked opt job {job.job_name} of {label} alone.')
+            return
         if job.job_status[0] == 'done':
             if job.job_status[1]['status'] == 'done':
                 if job.fine:
@@ -7189,6 +7321,7 @@ class Scheduler(object):
                          ):
         """
         Troubleshoot issues related to the electronic structure software, such as conversion.
+        A job sent to another node counts as not rerun, since ``parse_conformer()`` troubleshoots only such a job.
 
         Args:
             label (str): The species label.
@@ -7230,9 +7363,16 @@ class Scheduler(object):
 
         if 'Unknown' in job.job_status[1]['keywords'] and 'change_node' not in job.ess_trsh_methods:
             job.ess_trsh_methods.append('change_node')
-            job.troubleshoot_server()
-            if job.job_name not in self.running_jobs[label]:
-                self.running_jobs[label].append(job.job_name)  # mark as a running job
+            job.times_rerun = 0
+            submitted = job.troubleshoot_server()
+            if job.job_status[0] == SUBMISSION_UNKNOWN:
+                self.park_unknown_submission(label=label, job=job)
+                return None
+            if submitted:
+                if job.job_name not in self.running_jobs.setdefault(label, []):
+                    self.running_jobs[label].append(job.job_name)
+                self.save_restart_dict()
+                return
         if job.job_adapter == 'gaussian':
             if self.species_dict[label].checkfile is None:
                 self.species_dict[label].checkfile = job.checkfile
@@ -7394,24 +7534,36 @@ class Scheduler(object):
 
     def delete_stranded_job(self, label: str, job: JobAdapter):
         """
-        Delete a submitted job that was left on a queue which stayed unreadable past the outage limit.
+        Delete a submitted job that ARC no longer needs: one left on a queue which stayed unreadable past the outage
+        limit, or one whose submission is unknown.
 
         A failure to delete the job does not stop the caller. A delete command that did not fail is reported as sent,
         not as confirmed. Either way one warning names the job, its ID and its server, says whether the delete
         command failed or was only sent, and that the job may still be running there.
+        A job whose submission is unknown is looked for in the queue first, and nothing is deleted if it is not there.
 
         Args:
             label (str): The species label.
             job (JobAdapter): The stranded job.
         """
+        if job.job_status[0] == SUBMISSION_UNKNOWN:
+            job.recover_submission()
+            if job.job_status[0] == SUBMISSION_UNKNOWN:
+                logger.warning(f'Stopped tracking job {job.job_name} of {label}, whose submission to {job.server} gave '
+                               f'no job ID. ARC could not find out whether it is in the queue as '
+                               f'{job.job_server_name}, so it did not delete it. It may still be running there.')
+                return
+            if job.job_id is None:
+                logger.info(f'Stopped tracking job {job.job_name} of {label}, which is not in the queue.')
+                return
         try:
             job.delete()
         except Exception as e:
             outcome = f'the delete command failed: {e}'
         else:
             outcome = 'ARC sent the delete command but cannot confirm that the job ended'
-        logger.warning(f'Stopped tracking job {job.job_name} ({job.job_id}) of {label} on {job.server}, which was '
-                       f'left on a queue that could not be read; {outcome}. It may still be running there.')
+        logger.warning(f'Stopped tracking job {job.job_name} ({job.job_id}) of {label} on {job.server}: {outcome}. '
+                       f'It may still be running there.')
 
     def delete_all_species_jobs(self, label: str):
         """
@@ -7441,7 +7593,7 @@ class Scheduler(object):
                         and job.execution_type != 'incore':
                     logger.info(f'Deleted job {job_name}')
                     job.delete()
-                elif job.job_name in stranded and job.execution_type != 'incore' and job.job_id is not None:
+                elif job.job_name in stranded and may_be_in_queue(job):
                     self.delete_stranded_job(label=label, job=job)
         self.running_jobs[label] = list()
         self.deferred_jobs.pop(label, None)
@@ -7494,6 +7646,9 @@ class Scheduler(object):
         from the species' state as it is now. The reference the queued job actually ran with is
         therefore restored onto the rebuilt adapter from the restart file, so that a job which was
         submitted before a stability verdict was adopted still reports the reference it declared.
+
+        A job without a row in initiated_jobs.csv, since ARC stopped before it wrote one, gets its row here. Otherwise
+        the next new job would take its number and name.
         """
         jobs = self.restart_dict['running_jobs']
         if not jobs or not any([job for job in jobs.values()]):
@@ -7544,11 +7699,16 @@ class Scheduler(object):
                     if 'reaction_indices' in job_description:
                         del job_description['reaction_indices']
                     restricted_used = job_description.pop('restricted_used', None)
+                    ignored_ids = job_description.pop('submission_ignored_job_ids', ())
                     job = job_factory(**job_description)
+                    job._submission_ignored_job_ids = tuple(ignored_ids)
+                    job._before_queue_submit = lambda job=job, label=spc_label: self.save_before_queue_submission(label, job)
+                    if job.job_server_name == f'a{job.job_num}':
+                        job.write_initiated_job_to_csv_file()
                     if isinstance(restricted_used, (bool, list)):
                         job.restricted_used = restricted_used
                     unsubmitted = job.execution_type != 'incore' and job.job_id is None \
-                        and job.job_status[0] == 'initializing'
+                        and job.job_status[0] in ['initializing', SUBMISSION_UNKNOWN]
                     if unsubmitted:
                         self.unsubmitted_jobs.append((spc_label, job))
                     if spc_label not in self.job_dict.keys():
@@ -7597,14 +7757,15 @@ class Scheduler(object):
                 content += '\n\n'
                 logger.info(content)
 
-    def save_restart_dict(self):
+    def save_restart_dict(self, force: bool = False):
         """
         Update the restart_dict and save the restart.yml file.
 
         A TS whose label is in ``tsg_spawn_in_progress`` is saved with ``tsg_spawned`` unset, so a restart
         launches the TS-search adapters that had not been launched, see :meth:`spawn_ts_jobs`.
+        ``force`` allows queue submissions during initialization to save before and after execution.
         """
-        if self.save_restart and self.restart_dict is not None:
+        if (self.save_restart or force) and self.restart_dict is not None:
             logger.debug('Creating a restart file...')
             self.restart_dict['output'] = self.output
             self.restart_dict['output_multi_spc'] = self.output_multi_spc
@@ -7976,6 +8137,19 @@ def tracked_queue_job_ids(job_dict: dict,
     return [job_id for _, _, job_id in tracked_queue_jobs(job_dict, running_jobs, server)]
 
 
+def may_be_in_queue(job: JobAdapter) -> bool:
+    """
+    Whether a job was submitted to a queue, or may have been (see ``Scheduler.park_unknown_submission()``).
+
+    Args:
+        job (JobAdapter): The job.
+
+    Returns:
+        bool: Whether the job may be in a queue. ``False`` for an incore job and for one that was never submitted.
+    """
+    return job.execution_type != 'incore' and (job.job_id is not None or job.job_status[0] == SUBMISSION_UNKNOWN)
+
+
 def outage_record(now: float) -> dict:
     """
     Start the record of a server's queue outage.
@@ -7999,9 +8173,10 @@ def strip_unreadable_queue_errors(errors: str) -> str:
         errors (str): The species' ``errors`` entry in the output dict.
 
     Returns:
-        str: The errors without those of ``UNREADABLE_QUEUE_ERROR`` and ``HELD_BACK_JOB_ERROR``.
+        str: The errors without those of ``UNREADABLE_QUEUE_ERROR``, ``HELD_BACK_JOB_ERROR`` and
+             ``UNKNOWN_SUBMISSION_ERROR``.
     """
-    for template in (UNREADABLE_QUEUE_ERROR, HELD_BACK_JOB_ERROR):
+    for template in (UNREADABLE_QUEUE_ERROR, HELD_BACK_JOB_ERROR, UNKNOWN_SUBMISSION_ERROR):
         pattern = re.sub(r'\\\{\w+\\\}', '[^;]+?', re.escape(template))
         errors = re.sub(pattern, '', errors)
     return errors

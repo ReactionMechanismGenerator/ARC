@@ -300,11 +300,13 @@ class CFourAdapter(JobAdapter):
         Execute a job to the server's queue.
         """
         self._log_job_execution()
+        ignored_ids = tuple(getattr(self, '_submission_ignored_job_ids', ()))
+        earlier = {'ignored_job_ids': ignored_ids} if ignored_ids else {}
         if self.server != 'local':
             with self._open_or_borrow_ssh() as ssh:
-                self.job_status[0], self.job_id = ssh.submit_job(remote_path=self.remote_path)
+                self.job_status[0], self.job_id = ssh.submit_job(remote_path=self.remote_path, **earlier)
         else:
-            self.job_status[0], self.job_id = submit_job(path=self.local_path)
+            self.job_status[0], self.job_id = submit_job(path=self.local_path, **earlier)
 
 
 register_job_adapter('cfour', CFourAdapter)
