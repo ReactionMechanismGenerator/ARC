@@ -153,7 +153,8 @@ class ARC(object):
         skip_nmd (bool, optional): Whether to skip normal mode displacement check. Default is ``False``.
         allow_not_verified_in_libraries (bool, optional): Whether to write not verified species and reactions
                                                           (e.g., ``conformer_verified`` is ``False``) to the RMG
-                                                          libraries, with the cause in their comment.
+                                                          libraries, with the cause in their comment. Also for
+                                                          thermo with atom energies of another method.
                                                           Default is ``False``.
         schema_version (int, optional): The input schema version read from a restart file.
                                         Accepted for restart compatibility and ignored.
@@ -689,6 +690,9 @@ class ARC(object):
                             freq_level=self.freq_level,
                             skip_nmd=self.skip_nmd,
                             allow_not_verified_in_libraries=self.allow_not_verified_in_libraries,
+                            get_aec_mismatch=lambda spc: get_aec_method_mismatch(
+                                self.composite_method, self.sp_level, self.arkane_level_of_theory, spc,
+                                self.scheduler.get_job_level),
                             )
 
         # Determine whether the user supplied the scale factor explicitly, or ARC looked it up.

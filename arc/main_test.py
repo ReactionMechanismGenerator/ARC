@@ -1344,7 +1344,7 @@ class TestThermoWarnings(unittest.TestCase):
             arc_object, _ = self.start(arkane_level_of_theory='wb97xd/def2tzvp', species=species, **run,
                                        adaptive_levels=adaptive_levels, ess_settings={'gaussian': ['local']})
             with self.subTest(run=run, species=[*methods]), patch('arc.main.Scheduler', side_effect=finish_the_jobs), \
-                    patch('arc.main.process_arc_project'), \
+                    patch('arc.main.process_arc_project') as process, \
                     patch('arc.output._get_arkane_provenance', return_value=(None, None)), \
                     patch('arc.output._get_energy_corrections', return_value=EnergyCorrections(*[None] * 4)), \
                     patch('arc.output._compute_species_corrections', return_value={}), \
@@ -1355,6 +1355,9 @@ class TestThermoWarnings(unittest.TestCase):
                 named = [log.getMessage().split()[3] for log in logs.records if 'not an enthalpy' in log.getMessage()]
                 expected = {spc: name and {'sp_method': name, 'aec_method': 'wb97xd'} for spc, name in methods.items()}
                 self.assertEqual((fields, named), (expected, [spc for spc, name in methods.items() if name]))
+                given = process.call_args.kwargs
+                mismatches = {label: given['get_aec_mismatch'](spc) for label, spc in given['species_dict'].items()}
+                self.assertEqual(mismatches, expected)
 
 
 if __name__ == '__main__':

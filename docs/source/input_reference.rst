@@ -81,6 +81,7 @@ Job selection and resources:
 * ``skip_nmd`` - skip normal-mode-displacement checks.
 * ``allow_not_verified_in_libraries`` - write not verified species and reactions (``conformer_verified: false``
   in ``output.yml``) to the RMG libraries, with the cause in their comment. Default ``False``: they are left out.
+  The same holds in the thermo library for a species with ``aec_method_mismatch`` in ``output.yml``.
 * ``report_e_elect`` - report electronic energy.
 
 Software and statmech:

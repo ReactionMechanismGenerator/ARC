@@ -5,6 +5,7 @@ Processor module for computing thermodynamic properties and rate coefficients us
 import datetime
 import os
 import shutil
+from typing import Callable
 
 import arc.plotter as plotter
 from arc.checks.common import get_ts_validation_comment
@@ -121,37 +122,55 @@ def gate_not_verified_library_entries(items: list,
 def select_thermo_lib_species(species: list,
                               output_dict: dict,
                               allow_not_verified: bool = False,
+                              aec_mismatches: dict[str, dict | None] | None = None,
                               ) -> tuple[list, dict[str, str]]:
     """
-    Select the species to write to the RMG thermo library: species with thermo that pass the not-verified gate,
-    one per molecular identity. A verified species is preferred over an isomorphic not verified one.
+    Select the species to write to the RMG thermo library: species with thermo that pass the not-verified gate and
+    have atom energies of the method of their energy, one per molecular identity.
+    A species with no comment is preferred over an isomorphic one with a comment.
 
     Args:
         species (list): ARCSpecies objects with computed thermo.
         output_dict (dict): The Scheduler output dictionary.
-        allow_not_verified (bool, optional): Whether to keep not verified species (with their causes).
+        allow_not_verified (bool, optional): Whether to keep the species that are left out otherwise, with a comment.
+        aec_mismatches (dict, optional): Keys are labels, values are as ``get_aec_method_mismatch()`` returns them.
 
     Returns:
         tuple[list, dict[str, str]]:
             - The species to write.
-            - Keys are labels of not verified species that are written, values are the text for their comment.
+            - Keys are labels of written species that need a comment, values are the text for it.
     """
-    candidates, not_verified = gate_not_verified_library_entries(
-        items=[spc for spc in species
-               if spc.thermo is not None and spc.thermo.data and spc.include_in_thermo_lib],
-        output_dict=output_dict, allow_not_verified=allow_not_verified)
+    items, marks = list(), dict()
+    for spc in species:
+        if spc.thermo is None or not spc.thermo.data or not spc.include_in_thermo_lib:
+            continue
+        mismatch = (aec_mismatches or dict()).get(spc.label)
+        if mismatch is not None:
+            text = f'The energy is of {mismatch["sp_method"]}, the atom energies are of {mismatch["aec_method"]}: ' \
+                   f'H298 is not an enthalpy of formation.'
+            if not allow_not_verified:
+                logger.warning(f'Not writing {spc.label} to the RMG thermo library. {text} '
+                               f'Set allow_not_verified_in_libraries to True to write it with this comment.')
+                continue
+            logger.warning(f'Writing {spc.label} to the RMG thermo library '
+                           f'(allow_not_verified_in_libraries is True). {text}')
+            marks[spc.label] = f'ATOM ENERGIES OF ANOTHER METHOD: {text}'
+        items.append(spc)
+    candidates, comments = gate_not_verified_library_entries(
+        items=items, output_dict=output_dict, allow_not_verified=allow_not_verified)
+    comments.update({label: f'{mark} {comments.get(label, "")}'.strip() for label, mark in marks.items()})
     selected = list()
-    for spc in sorted(candidates, key=lambda candidate: candidate.label in not_verified):
+    for spc in sorted(candidates, key=lambda candidate: candidate.label in comments):
         if not _thermo_lib_has_isomorph(spc, selected):
             selected.append(spc)
-    return selected, {label: text for label, text in not_verified.items()
+    return selected, {label: text for label, text in comments.items()
                       if label in [spc.label for spc in selected]}
 
 
 def remove_gated_out_library(libraries_path: str, library: str, gated_out: bool) -> None:
     """
     Remove a library left from an earlier run, with a warning, when this run computed entries for it but can write none:
-    the computation gave no result, or the not-verified gate left the results out.
+    the computation gave no result, or all results were left out.
 
     Args:
         libraries_path (str): The path of the RMG libraries directory.
@@ -207,6 +226,7 @@ def process_arc_project(thermo_adapter: str,
                         compare_to_rmg: bool = True,
                         skip_nmd: bool = False,
                         allow_not_verified_in_libraries: bool = False,
+                        get_aec_mismatch: Callable | None = None,
                         ) -> None:
     """
     Process an ARC project, generate thermo and rate coefficients using statistical mechanics (statmech).
@@ -238,6 +258,8 @@ def process_arc_project(thermo_adapter: str,
         allow_not_verified_in_libraries (bool, optional): Whether to write not verified species and reactions to the
                                                           RMG libraries, with the cause in their comment.
                                                           Defaults to ``False``.
+        get_aec_mismatch (Callable, optional): Takes a species with computed thermo, returns its mismatch or ``None``.
+                                               A mismatch is treated as not verified, in the thermo library only.
     """
     T_min = T_min or (300, 'K')
     T_max = T_max or (3000, 'K')
@@ -365,7 +387,8 @@ def process_arc_project(thermo_adapter: str,
             species_for_thermo_lib.append(spc)
         plotter.augment_arkane_yml_file_with_mol_repr(spc, output_directory)
     thermo_lib_species, spc_not_verified = select_thermo_lib_species(
-        species=converged_species, output_dict=output_dict, allow_not_verified=allow_not_verified_in_libraries)
+        species=converged_species, output_dict=output_dict, allow_not_verified=allow_not_verified_in_libraries,
+        aec_mismatches={spc.label: get_aec_mismatch(spc) for spc in converged_species} if get_aec_mismatch else None)
     if thermo_lib_species:
         plotter.save_thermo_lib(species_list=thermo_lib_species,
                                 path=libraries_path,
