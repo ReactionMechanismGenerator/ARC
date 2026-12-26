@@ -5,6 +5,7 @@
 This module contains unit tests for the plotter functions
 """
 
+import copy
 import os
 import shutil
 import subprocess
@@ -15,7 +16,7 @@ from unittest.mock import patch
 import arc.plotter as plotter
 from arc.common import ARC_TESTING_PATH, read_yaml_file, safe_copy_file
 from arc.reaction import ARCReaction
-from arc.species.converter import str_to_xyz
+from arc.species.converter import str_to_xyz, xyz_to_str
 from arc.species.species import ARCSpecies
 
 
@@ -389,6 +390,19 @@ H      -1.16115119    0.31478894   -0.81506145
                      (1, 5): {'energy': 1100}}
         filtered_results_2 = plotter.clean_scan_results(results_2)
         self.assertEqual(filtered_results_2, correct_results)
+
+    def test_save_nd_rotor_yaml(self):
+        """The file holds the energies and the geometries as text, and the given results stay as they were."""
+        xyz = str_to_xyz('O 0.0 0.0 0.0\nH 0.0 0.0 0.97')
+        results = {'directed_scan_type': 'brute_force_sp', 'scans': [[3, 1, 2, 5]], 'directed_scan': {
+            (angle,): {'energy': energy, 'xyz': xyz, 'is_isomorphic': True, 'trsh': []}
+            for angle, energy in (('0.00', 0.0), ('120.00', 7.126))}}
+        given, path = copy.deepcopy(results), os.path.join(self.scratch_dir, 'rotors', 'scan.yml')
+        plotter.save_nd_rotor_yaml(results, path=path)
+        points = {(angle,): {'energy': energy, 'xyz': xyz_to_str(xyz), 'is_isomorphic': True, 'trsh': []}
+                  for angle, energy in (('0.00', '0.00'), ('120.00', '7.13'))}
+        self.assertEqual(read_yaml_file(path), {**given, 'directed_scan': points})
+        self.assertEqual(results, given)
 
     def assert_1d_plot_after(self, plot_2d):
         """

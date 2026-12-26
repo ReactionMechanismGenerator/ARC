@@ -29,6 +29,7 @@ from arc.job.ssh_pool import reset_default_pool, set_default_pool
 from arc.level import Level
 from arc.parser.parser import parse_e_elect, parse_geometry
 from arc.scheduler import Scheduler
+from arc.species.converter import str_to_xyz
 from arc.species.species import ARCSpecies, TSGuess
 
 
@@ -924,9 +925,9 @@ class TestKilledDuringASubmission(_FakeQueueTestCase):
     that submission. The restart must do all the work that a run with no kill does.
     """
 
-    def start(self, server, species, kill_at=None, plan=None, on_pass=None, **kwargs):
+    def start(self, server, species, kill_at=None, plan=None, on_pass=None, others=(), **kwargs):
         """
-        Run ARC on one species, from a restart.yml that holds only the species.
+        Run ARC on one species, and on others if given, from a restart.yml that holds only the species.
 
         Args:
             server (str): The server.
@@ -934,10 +935,12 @@ class TestKilledDuringASubmission(_FakeQueueTestCase):
             kill_at (int, optional): The number of the accepted job at which ARC is killed. ``None`` runs to the end.
             plan (dict, optional): The fates of the submissions (see ``_Queue``).
             on_pass (Callable, optional): What to do at each sleep of the main loop.
+            others (tuple, optional): More species of the run.
         """
         self.new_run(plan=plan)
         self.on_pass = on_pass
-        save_yaml_file(os.path.join(self.project_directory, 'restart.yml'), {'species': [species.as_dict()]})
+        save_yaml_file(os.path.join(self.project_directory, 'restart.yml'),
+                       {'species': [spc.as_dict() for spc in (species, *others)]})
         if kill_at is not None:
             self.kill_after(accepted=kill_at, when='at once')
         self.run_arc(server, restart=True, expect=_Killed if kill_at is not None else None, **kwargs)
@@ -1166,6 +1169,132 @@ class TestKilledDuringASubmission(_FakeQueueTestCase):
         """No job is left, and the result of the first point is lost: the restart runs all three points."""
         points = self.scan('local', killed_at_point=1, at_its_end=True, **self.continuous())
         self.assertEqual((points, self.scan_submissions()), ([3], 1 + 3))
+
+    def assert_species_is_not_turned(self, **kwargs):
+        """The restart file has one initial geometry at the first point, which is not turned, and at the second one."""
+        geometries = list()
+
+        def read_geometry():
+            species = read_yaml_file(os.path.join(self.project_directory, 'restart.yml'))['species'][0]
+            geometries.append(str_to_xyz(species['initial_xyz']))
+
+        for point in (1, 2):
+            self.scan('local', killed_at_point=point, before_restart=read_geometry, **kwargs)
+        self.assertTrue(almost_equal_coords(*geometries), 'the second point turned the species')
+
+    def test_a_continuous_scan_keeps_the_geometry_of_the_species(self):
+        self.assert_species_is_not_turned(**self.continuous())
+
+    def test_a_continuous_diagonal_scan_keeps_the_geometry_of_the_species(self):
+        with self.two_torsions() as torsions:
+            self.assert_species_is_not_turned(scan_types=('cont_opt_diagonal',), **torsions)
+
+    def test_a_continuous_scan_submits_the_geometry_of_each_angle(self):
+        """The first job gets the optimized geometry, and each later job gets it turned to the angle of its point."""
+        self.scan('local', **self.continuous())
+        jobs = list(self.scheduler.job_dict['N2H4']['directed_scan'].values())
+        geometry = parse_geometry(os.path.join(LOGS, 'N2H4_opt.out'))
+        species = ARCSpecies(label='N2H4', smiles=SMILES['N2H4'], xyz=geometry)
+        for job in jobs:
+            species.set_dihedral(scan=job.torsions[0], index=0, deg_abs=job.dihedrals[0], count=False, xyz=geometry,
+                                 chk_rotor_list=False)
+            self.assertTrue(almost_equal_coords(job.xyz, species.initial_xyz, atol=0.01), job.dihedrals)
+        self.assertEqual(len({round(job.dihedrals[0]) for job in jobs}), 3)
+
+    def scan_beside_nh2(self, *fates):
+        """
+        Scan N2H4 at four angles, the first one twice, while the optimization of NH2 stays in the queue.
+
+        Args:
+            fates (tuple): The results of the first scan jobs (see ``_Queue``). A job with no log is sent once more.
+
+        Returns:
+            tuple: The number of points at each call of ``process_directed_scans()``, and what ARC reports of NH2.
+        """
+        nh2 = ARCSpecies(label='NH2', smiles=SMILES['NH2'], xyz=parse_geometry(os.path.join(LOGS, 'NH2_opt.out')))
+        with patch('arc.scheduler.rotor_scan_resolution', 120):
+            points = self.scan('local', others=(nh2,), plan={'directed_scan': [(result, 1) for result in fates],
+                                                             'NH2': [('good', 12)]})
+        self.assert_converged('NH2')
+        output = self.scheduler.output['NH2']
+        return points, (output['convergence'], output['job_types'], self.scheduler.species_dict['NH2'].final_xyz)
+
+    def rotor_files(self):
+        """The names of the files that ARC wrote for the scans of N2H4."""
+        folder = os.path.join(self.project_directory, 'output', 'Species', 'N2H4', 'rotors')
+        return sorted(os.listdir(folder)) if os.path.isdir(folder) else list()
+
+    def test_a_directed_scan_with_no_result_fails_its_rotor_only(self):
+        """Every point fails for good: the rotor has a reason, one error gives it, and NH2 ends as without the fault."""
+        _, wanted = self.scan_beside_nh2()
+        self.assertEqual(len(self.rotor_files()), 2)
+        points, nh2 = self.scan_beside_nh2(*['none'] * 8)
+        rotor = self.scheduler.species_dict['N2H4'].rotors_dict[0]
+        reason = '0 of 4 points of the directed scan gave an energy'
+        self.assertEqual((points, self.scan_submissions(), nh2), ([0], 8, wanted))
+        self.assertEqual((rotor['success'], rotor['invalidation_reason'], rotor['scan_path']), (False, reason, ''))
+        errors = [error for error in self.errors if 'N2H4' in error]
+        self.assertEqual(len(errors), 1, errors)
+        self.assertTrue(reason in errors[0] and str(rotor['pivots']) in errors[0], errors)
+        self.assertEqual(self.rotor_files(), [])
+
+    def test_a_directed_scan_with_some_results_is_processed_with_them(self):
+        """Two of the four points fail for good: the scan file holds the other two, and nothing counts the lost ones."""
+        points, _ = self.scan_beside_nh2('none', 'none', 'good', 'good', 'none', 'none')
+        rotor = self.scheduler.species_dict['N2H4'].rotors_dict[0]
+        self.assertEqual((points, self.scan_submissions()), ([2], 6))
+        self.assertEqual((rotor['success'], rotor['invalidation_reason']), (None, ''))
+        self.assertEqual(set(read_yaml_file(rotor['scan_path'])['directed_scan']), set(rotor['directed_scan']))
+        self.assertEqual([name.rsplit('.', 1)[1] for name in self.rotor_files()], ['png', 'yml'])
+
+    def test_a_restart_does_not_repeat_a_directed_scan_with_no_result(self):
+        self.scan_beside_nh2(*['none'] * 8)
+        species = self.restart_arc('local', also=('rotors',)).species_dict['N2H4']
+        self.assertEqual(self.scan_submissions(), 8)
+        self.assertIs(self.scheduler.rotor_scans_pending_on_restart(species), False)
+
+    def process(self, *scans):
+        """
+        Process scans about the bond of N2H4, with a point at each of three angles.
+
+        Args:
+            scans (tuple): Per scan, its type, its number of torsions, and the energies of its points.
+
+        Returns:
+            list: The rotor of each scan.
+        """
+        xyz = self.run_arc('local').species_dict['N2H4'].get_xyz()
+        self.scheduler.species_dict['N2H4'].rotors_dict = rotors = {
+            i: {'pivots': [[1, 2]], 'torsion': [[2, 0, 1, 4]] * torsions, 'scan': [[3, 1, 2, 5]] * torsions,
+                'directed_scan_type': scan_type, 'original_dihedrals': [], 'success': None, 'invalidation_reason': '',
+                'scan_path': '', 'directed_scan': {
+                    (angle,) * torsions: {'energy': energy, 'xyz': xyz, 'is_isomorphic': True, 'trsh': []}
+                    for angle, energy in zip(('-120.00', '0.00', '120.00'), energies, strict=True)}}
+            for i, (scan_type, torsions, energies) in enumerate(scans)}
+        with patch('arc.scheduler.rotor_scan_resolution', 120):
+            self.scheduler.process_directed_scans('N2H4', pivots=[[1, 2]])
+        return list(rotors.values())
+
+    def test_a_directed_scan_whose_jobs_give_no_energy_fails_its_rotor(self):
+        """The jobs ended well, but no log has an energy. A good scan about the same bond is processed after them."""
+        with self.assertLogs('arc', level='INFO') as logged:
+            *failed, good = self.process(('brute_force_sp', 1, [None] * 3), ('brute_force_sp', 2, [None] * 3),
+                                         ('cont_opt_diagonal', 2, [None] * 3), ('brute_force_opt', 1, [1.0, 5.0, 3.0]))
+        reasons = [f'0 of {number} points of the directed scan gave an energy' for number in (4, 16, 4)]
+        self.assertEqual([(rotor['success'], rotor['invalidation_reason'], rotor['scan_path']) for rotor in failed],
+                         [(False, reason, '') for reason in reasons])
+        errors = [record.getMessage() for record in logged.records if record.levelno == logging.ERROR]
+        self.assertEqual([reason in error for reason, error in zip(reasons, errors, strict=True)], [True] * 3)
+        self.assertIsNone(good['success'])
+        self.assertEqual(self.rotor_files(), ['[1, 2].png', '[[1, 2]]_brute_force_opt.yml'])
+
+    def test_a_point_with_no_energy_is_a_gap_in_the_scan(self):
+        rotor, = self.process(('brute_force_sp', 1, [1.0, None, 3.0]))
+        points = read_yaml_file(rotor['scan_path'])['directed_scan']
+        self.assertEqual({angle: point['energy'] for (angle,), point in points.items()},
+                         {'-120.00': '0.00', '0.00': None, '120.00': '2.00'})
+        self.assertEqual((rotor['success'], self.rotor_files()),
+                         (None, ['[1, 2].png', '[[1, 2]]_brute_force_sp.yml']))
 
     def ts_guess_record(self, kill_at=None):
         """
