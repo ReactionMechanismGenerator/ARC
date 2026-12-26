@@ -1570,8 +1570,11 @@ def get_aec_method_mismatch(composite_method: 'Level | None', sp_level: 'Level |
     if species and get_job_level and (species.adaptive_lot_n_heavy or species.number_of_heavy_atoms):
         energy_level = get_job_level(species.label, energy_level, job_type)
     methods = [level.method for level in (energy_level, arkane_level) if level is not None]
-    run_as = {_split_method_year(_normalize_name(METHODS_RUN_AS.get(method, method)))[0] for method in methods}
-    return dict(zip(('sp_method', 'aec_method'), methods)) if len(run_as) == 2 else None
+    base_names = {name: _split_method_year(_normalize_name(name))[0]
+                  for name in (*methods, *METHODS_RUN_AS.keys(), *METHODS_RUN_AS.values())}
+    run_as = {base_names[name]: base_names[method] for name, method in METHODS_RUN_AS.items()}
+    compared = {run_as.get(base_names[method], base_names[method]) for method in methods}
+    return dict(zip(('sp_method', 'aec_method'), methods)) if len(compared) == 2 else None
 
 
 def _parse_lot_params(lot_str: str) -> dict:
