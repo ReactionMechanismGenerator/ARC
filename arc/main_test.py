@@ -817,6 +817,18 @@ class TestARC(unittest.TestCase):
         self.assertFalse(os.path.isfile(info_path))
         self.assertTrue(os.path.isfile(os.path.join(arc0.project_directory, 'arc_test.info')))
 
+    def test_a_run_that_breaks_in_its_jobs_leaves_no_info_yaml(self):
+        """Test that the info YAML file of an earlier good run is gone after a run that broke while its jobs ran"""
+        arc0 = self.make_finished_project('arc_test_broken_jobs')
+        arc0.reactions[0].kinetics = {'A': (5.0, 's^-1'), 'n': 1.0, 'Ea': (20.0, 'kJ/mol')}
+        for species in arc0.species[:2]:
+            species.thermo.H298 = (-100.0, 'kJ/mol')
+        self.assertEqual(list(self.write_and_read_success(arc0).values()), [True] * 3)
+        with patch('arc.main.Scheduler', side_effect=ValueError('the job stage broke')):
+            with self.assertRaisesRegex(ValueError, 'the job stage broke'):
+                arc0._execute()
+        self.assertFalse(os.path.isfile(os.path.join(arc0.project_directory, 'arc_test_info.yml')))
+
     def test_the_info_yaml_is_written_after_the_rates(self):
         """Test that the info YAML file appears after the rate and thermo step and reports what the step computed"""
         arc0 = self.make_finished_project('arc_test_info_after_rates')
