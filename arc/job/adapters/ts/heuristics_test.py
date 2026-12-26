@@ -731,6 +731,58 @@ H      -3.45360689    0.15275707   -0.76116277""")
         self.assert_h_abs_reactive_core(xyz=rxn4.ts_species.ts_guesses[0].initial_xyz, a=0, h=1, b=5, msg='CH4 + H',
                                         forming=h2_bond)
 
+    def test_heuristics_duplicate_credits_heuristics_in_method_sources(self):
+        """A heuristics guess that matches an existing guess adds 'heuristics' to that guess's method_sources."""
+        rxn = ARCReaction(r_species=[self.h2, self.o], p_species=[self.h, self.oh])
+        kwargs = dict(job_type='tsg', reactions=[rxn], testing=True, project='test',
+                      project_directory=os.path.join(self.scratch_dir, 'heuristics'), dihedral_increment=10)
+        HeuristicsAdapter(**kwargs).execute_incore()
+        n_guesses = len(rxn.ts_species.ts_guesses)
+        self.assertGreater(n_guesses, 0)
+        for tsg in rxn.ts_species.ts_guesses:
+            tsg.method, tsg.method_sources = 'GoFlow', ['goflow']
+        HeuristicsAdapter(**kwargs).execute_incore()
+        self.assertEqual(len(rxn.ts_species.ts_guesses), n_guesses)
+        for tsg in rxn.ts_species.ts_guesses:
+            self.assertEqual(tsg.method_sources, ['goflow', 'heuristics'])
+
+    def test_heuristics_skips_earlier_guess_without_coordinates(self):
+        """An earlier failed guess with no coordinates does not stop Heuristics from adding its guesses."""
+        rxn = ARCReaction(r_species=[self.h2, self.o], p_species=[self.h, self.oh])
+        rxn.ts_species = ARCSpecies(label='TS', is_ts=True, multiplicity=rxn.multiplicity, charge=rxn.charge)
+        rxn.ts_species.ts_guesses.append(TSGuess(method='RitS', index=0, success=False))
+        HeuristicsAdapter(job_type='tsg', reactions=[rxn], testing=True, project='test',
+                          project_directory=os.path.join(self.scratch_dir, 'heuristics'),
+                          dihedral_increment=10).execute_incore()
+        self.assertEqual(len([tsg for tsg in rxn.ts_species.ts_guesses if tsg.success]), 2)
+
+    def test_heuristics_skips_successful_earlier_guess_without_coordinates(self):
+        """An earlier successful guess with no coordinates does not stop Heuristics from adding its guesses."""
+        rxn = ARCReaction(r_species=[self.h2, self.o], p_species=[self.h, self.oh])
+        rxn.ts_species = ARCSpecies(label='TS', is_ts=True, multiplicity=rxn.multiplicity, charge=rxn.charge)
+        rxn.ts_species.ts_guesses.append(TSGuess(method='RitS', index=0, success=True))
+        HeuristicsAdapter(job_type='tsg', reactions=[rxn], testing=True, project='test',
+                          project_directory=os.path.join(self.scratch_dir, 'heuristics'),
+                          dihedral_increment=10).execute_incore()
+        self.assertEqual(len([tsg for tsg in rxn.ts_species.ts_guesses if tsg.initial_xyz is not None]), 2)
+
+    def test_heuristics_failed_guess_does_not_absorb_new_guess(self):
+        """A failed earlier guess that kept its coordinates does not absorb a successful Heuristics guess."""
+        rxn = ARCReaction(r_species=[self.h2, self.o], p_species=[self.h, self.oh])
+        kwargs = dict(job_type='tsg', reactions=[rxn], testing=True, project='test',
+                      project_directory=os.path.join(self.scratch_dir, 'heuristics'), dihedral_increment=10)
+        HeuristicsAdapter(**kwargs).execute_incore()
+        n_guesses = len(rxn.ts_species.ts_guesses)
+        for tsg in rxn.ts_species.ts_guesses:
+            tsg.success, tsg.method, tsg.method_sources = False, 'RitS', ['rits']
+        HeuristicsAdapter(**kwargs).execute_incore()
+        self.assertEqual(len([tsg for tsg in rxn.ts_species.ts_guesses if tsg.success]), n_guesses)
+        failed_guesses = [tsg for tsg in rxn.ts_species.ts_guesses if not tsg.success]
+        self.assertEqual(len(failed_guesses), n_guesses)
+        for tsg in failed_guesses:
+            with self.subTest(index=tsg.index):
+                self.assertEqual(tsg.method_sources, ['rits'])
+
     def test_h_abstraction_with_empty_product_dicts(self):
         """
         Test that h_abstraction() does not raise and returns an empty list of TS guesses

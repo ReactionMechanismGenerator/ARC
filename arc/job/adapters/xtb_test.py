@@ -9,8 +9,10 @@ import os
 import shutil
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from arc.common import almost_equal_coords
+from arc.imports import settings
 from arc.job.adapters.xtb_adapter import xTBAdapter
 from arc.level import Level
 from arc.parser.parser import parse_e_elect, parse_frequencies, parse_geometry
@@ -30,6 +32,10 @@ class TestxTBAdapter(unittest.TestCase):
         cls.maxDiff = None
         cls.scratch_dir = tempfile.mkdtemp(prefix='arc_test_xtb_')
         cls.addClassCleanup(shutil.rmtree, cls.scratch_dir, ignore_errors=True)
+        # The jobs write their input files when they are created, also if xTB is not installed.
+        command_patch = patch('arc.job.adapters.xtb_adapter.XTB', settings['XTB'] or 'xtb')
+        command_patch.start()
+        cls.addClassCleanup(command_patch.stop)
         cls.job_1 = xTBAdapter(execution_type='queue',
                                job_type='sp',
                                project='test_1',
@@ -249,6 +255,7 @@ $end"""
         self.assertEqual(self.job_1.files_to_upload, job_1_files_to_upload)
         self.assertEqual(self.job_1.files_to_download, job_1_files_to_download)
 
+    @unittest.skipUnless(settings['XTB'], 'xTB is not installed (make install-xtb)')
     def test_sp(self):
         """Test running a single-point energy calculation using xTB."""
         self.job_5.execute_incore()
@@ -256,18 +263,21 @@ $end"""
         e_elect = parse_e_elect(self.job_5.local_path_to_output_file)
         self.assertAlmostEqual(e_elect, -28229.8803, places=2)
 
+    @unittest.skipUnless(settings['XTB'], 'xTB is not installed (make install-xtb)')
     def test_opt(self):
         """Test running a geometry optimization calculation using xTB."""
         self.job_2.execute_incore()
         self.assertEqual(parse_geometry(self.job_2.local_path_to_output_file)['symbols'],
                          ('C', 'C', 'O', 'H', 'H', 'H', 'H', 'H'))
 
+    @unittest.skipUnless(settings['SELLA_PYTHON'], 'Sella is not installed (make install-sella)')
     def test_opt_ts(self):
         """Test optimizing a TS using Sella."""
         self.assertIsNone(self.job_10.species[0].final_xyz)
         self.job_10.execute_incore()
         self.assertTrue(almost_equal_coords(self.job_10.species[0].final_xyz, self.ts_xyz))
 
+    @unittest.skipUnless(settings['XTB'], 'xTB is not installed (make install-xtb)')
     def test_freq(self):
         """Test running a vibrational frequency calculation using xTB."""
         self.job_6.execute_incore()
@@ -285,6 +295,7 @@ $end"""
         for freq, expected_freq in zip(parse_frequencies(self.job_12.local_path_to_output_file), expected_freqs):
             self.assertAlmostEqual(freq, expected_freq, places=0)
 
+    @unittest.skipUnless(settings['XTB'], 'xTB is not installed (make install-xtb)')
     def test_scan(self):
         """Test running a 1D scan calculation using xTB."""
         self.job_8.execute()
