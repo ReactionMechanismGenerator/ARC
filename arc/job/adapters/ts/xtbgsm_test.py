@@ -14,6 +14,7 @@ import unittest
 from unittest.mock import patch
 
 from arc.common import ARC_TESTING_PATH
+from arc.imports import settings
 from arc.job.adapter import JobAdapter
 from arc.job.adapters.ts.xtb_gsm import xTBGSMAdapter
 from arc.level import Level
@@ -247,6 +248,7 @@ H      -1.24880926   -0.46263779    0.00000000
         self.assertFalse(tsg.success)
         self.assertEqual(tsg.method.lower(), 'xtb-gsm')
 
+    @unittest.skipUnless(settings['XTB'], 'xTB is not installed (make install-xtb)')
     def test_execute_incore(self):
         """Test executing DE-GSM via xTB"""
         self.job_2.execute()
