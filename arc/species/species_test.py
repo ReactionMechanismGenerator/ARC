@@ -1001,6 +1001,35 @@ H      -1.67091600   -1.35164600   -0.93286400"""
         species_dict['ts_checks'] = {'IRC': None}
         self.assertEqual(ARCSpecies(species_dict=species_dict).ts_checks['warnings'], '')
 
+    def test_deduced_state_of_a_ts(self):
+        """Test which of the charge and multiplicity of a TS are recorded as not stated by the user"""
+        ts_dict = {'label': 'TS0', 'is_ts': True, 'xyz': 'O 0 0 0\nH 0 0 1\nH 0 1 0'}
+        both = ['charge', 'multiplicity']
+        for stated, deduced_state in ((dict(), both), ({'charge': 0}, ['multiplicity']),
+                                      ({'multiplicity': 1}, ['charge']), ({'charge': 0, 'multiplicity': 1}, list()),
+                                      ({'charge': None, 'multiplicity': None}, both)):
+            with self.subTest(stated=stated):
+                self.assertEqual(ARCSpecies(**ts_dict, **stated).deduced_state, deduced_state)
+                ts = ARCSpecies(species_dict={**ts_dict, **stated})
+                self.assertEqual(ts.deduced_state, deduced_state)
+                self.assertEqual(ts.as_dict().get('deduced_state', list()), deduced_state)
+                self.assertEqual(ts.as_dict().get('charge'), stated.get('charge'))
+        with self.subTest('values that the dictionary marks as deduced'):
+            ts = ARCSpecies(species_dict={**ts_dict, 'charge': 0, 'multiplicity': 1, 'deduced_state': both})
+            self.assertEqual(ts.deduced_state, both)
+            ts.take_state_of_reaction(charge=None, multiplicity=None, rxn_label='A <=> B')
+            self.assertEqual((ts.charge, ts.multiplicity), (0, 1))
+        with self.subTest('an Arkane YAML file'):
+            yml_path = os.path.join(ARC_TESTING_PATH, 'yml_testing', 'N4H6.yml')
+            self.assertEqual(ARCSpecies(label='TS0', is_ts=True, yml_path=yml_path).deduced_state, list())
+
+    def test_the_dictionary_of_a_species_that_is_no_ts_has_no_deduced_state(self):
+        """Test that neither ``deduced_state`` nor a charge of 0 is written for a species that is not a TS"""
+        for species in (ARCSpecies(label='OH', smiles='[OH]'),
+                        ARCSpecies(species_dict={'label': 'OH', 'smiles': '[OH]', 'charge': 0})):
+            self.assertNotIn('deduced_state', species.as_dict())
+            self.assertNotIn('charge', species.as_dict())
+
     def test_from_dict(self):
         """Test Species.from_dict()"""
         species_dict = self.spc2.as_dict()
