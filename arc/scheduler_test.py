@@ -8892,14 +8892,16 @@ class TestSpEnergyFromTheOptOutput(unittest.TestCase):
         execute.start()
         self.addCleanup(execute.stop)
 
-    def build_scheduler(self, level, restart_dict=None, species=None, **job_types):
+    def build_scheduler(self, level, restart_dict=None, species=None, sp_level=None, scan_level=None, **job_types):
         """
-        Build a testing Scheduler for iC3H7 with one level for the opt and the sp.
+        Build a testing Scheduler for iC3H7 with one level for the opt and the sp, unless an sp level is given.
 
         Args:
             level (dict): The level of theory.
             restart_dict (dict, optional): The restart dictionary.
             species (ARCSpecies, optional): The species, if not a new one.
+            sp_level (dict, optional): The sp level, if it differs.
+            scan_level (dict, optional): The rotor scan level.
             job_types (bool): The job types that differ from an opt followed by an sp.
 
         Returns:
@@ -8912,8 +8914,9 @@ class TestSpEnergyFromTheOptOutput(unittest.TestCase):
                          species_list=[species or ARCSpecies(label=self.label, smiles='C[CH]C',
                                                              xyz=parser.parse_geometry(self.opt_log))],
                          opt_level=Level(repr=level),
-                         sp_level=Level(repr=level),
+                         sp_level=Level(repr=sp_level or level),
                          freq_level=Level(repr=level),
+                         scan_level=Level(repr=scan_level) if scan_level else None,
                          project_directory=self.folder,
                          restart_dict=restart_dict,
                          job_types=initialize_job_types({**types, **job_types}),
@@ -8984,6 +8987,30 @@ class TestSpEnergyFromTheOptOutput(unittest.TestCase):
                                      restart_dict=restart_dict, opt=False,
                                      species=ARCSpecies(species_dict=restart_dict['species'][0]))
         self.assert_sp_job_runs(sched, method='ccsd(t)')
+
+    def test_rotor_scans_without_an_opt_leave_one_sp_job(self):
+        """Test that a species with a geometry gets one sp job, at the sp level, beside its rotor scans"""
+        output = self.build_scheduler(self.pople_level).output
+        output[self.label]['paths']['geo'] = self.opt_log
+        for scan_method in ('b3lyp', 'wb97xd'):
+            with self.subTest(scan_method=scan_method):
+                scan_level = dict(self.pople_level, method=scan_method)
+                sched = self.build_scheduler(self.pople_level, restart_dict={'output': copy.deepcopy(output)},
+                                             sp_level={'method': 'ccsd(t)', 'basis': 'cc-pvtz', 'software': 'molpro'},
+                                             scan_level=scan_level, opt=False, rotors=True)
+                scans = sched.job_dict[self.label]['scan'].values()
+                self.assertEqual({job.level.method for job in scans}, {scan_method})
+                self.assert_sp_job_runs(sched, method='ccsd(t)')
+
+    def test_rotor_scans_with_the_sp_off_leave_no_sp_job(self):
+        """Test that with the sp off, rotor scans never bring an sp job or an energy, and the species converges"""
+        sched = self.build_scheduler(self.pople_level, scan_level=self.pople_level, opt=False, rotors=True, sp=False)
+        self.assertTrue(sched.job_dict[self.label]['scan'])
+        self.assertFalse(sched.job_dict[self.label].get('sp'))
+        self.assertIsNone(sched.species_dict[self.label].e_elect)
+        sched.output[self.label]['job_types']['rotors'] = True
+        sched.check_all_done(self.label)
+        self.assertTrue(sched.output[self.label]['convergence'])
 
     def test_an_opt_of_this_session_at_the_sp_level_supplies_the_energy(self):
         """Test that one level for the opt and the sp takes one job, whichever program runs it"""
