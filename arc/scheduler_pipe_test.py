@@ -1348,7 +1348,7 @@ class TestFlushPendingPipeSp(unittest.TestCase):
         mock_sp.assert_called_once_with('spc_A')
 
     def test_flush_does_not_pipe_multireference_sp(self):
-        """An MRCI or RS2 sp is never batched, with or without an active space, since run_sp_job runs CCSD first."""
+        """An MRCI or RS2 sp is never batched, with or without an active space, and goes to run_sp_job on its own."""
         labels = [f'spc_{i:02d}' for i in range(10)]
         for label in labels:
             self.sched.species_dict[label] = ARCSpecies(label=label, smiles='O')

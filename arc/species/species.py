@@ -201,15 +201,12 @@ class ARCSpecies(object):
         fragments (list[list[int]] | None):
             Fragments represented by this species, i.e., as in a VdW well or a TS.
             Entries are atom index lists of all atoms in a fragment, each list represents a different fragment.
-        active (dict, optional): The active orbitals. Possible keys are:
-                                 'occ' (list[int]): The occupied orbitals.
-                                 'closed' (list[int]): The closed-shell orbitals.
+        active (dict, optional): The active space of a multireference sp. ARC does not choose one. Possible keys are:
+                                 'occ' (list[int]): The occupied orbitals per irrep, closed and active (Molpro).
+                                 'closed' (list[int]): The closed-shell orbitals per irrep (Molpro).
                                  'frozen' (list[int]): The frozen orbitals.
                                  'core' (list[int]): The core orbitals.
-                                 'e_o' (tuple[int, int]): The number of active electrons, determined by the total number
-                                 of electrons minus the core electrons (2 e's per heavy atom), and the number of active
-                                 orbitals, determined by the number of closed-shell orbitals and active orbitals
-                                 (w/o core orbitals).
+                                 'e_o' (list[int]): The numbers of active electrons and of active orbitals.
         irc_label (str, optional): The label of an original ``ARCSpecies`` object (a TS) for which an IRC job was spawned.
                                    The present species object instance represents a geometry optimization job of the IRC
                                    result in one direction.
@@ -351,7 +348,7 @@ class ARCSpecies(object):
         fragments (list[list[int]] | None):
             Fragments represented by this species, i.e., as in a VdW well or a TS.
             Entries are atom index lists of all atoms in a fragment, each list represents a different fragment.
-        active (dict): The active orbitals. See description in Args.
+        active (dict): The active space that the user gave. See description in Args.
         irc_label (str): The label of an original ``ARCSpecies`` object (a TS)  for which an IRC job was spawned.
                          The present species object instance represents a geometry optimization job of the IRC
                          result in one direction. If a species is a transition state, then this attribute contains the

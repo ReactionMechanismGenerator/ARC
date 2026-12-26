@@ -21,6 +21,7 @@ from types import SimpleNamespace
 import numpy as np
 
 import arc.parser.parser as parser
+import arc.scheduler as scheduler
 from arc.checks.common import (IRC_CAUSE_COMPARISON_INCONCLUSIVE, IRC_CAUSE_ENDPOINT_OPT_NOT_CONVERGED,
                                IRC_CAUSE_JOB_FAILED, IRC_JOB_FAILED_WARNING, TS_IRC_NOT_CONFIRMED_MARKER,
                                get_ts_validation_comment)
@@ -6184,14 +6185,11 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         main_path = os.path.join(ARC_TESTING_PATH, 'sp', 'mehylamine_CCSD(T).out')
         sol_path = os.path.join(ARC_TESTING_PATH, 'sp', 'TS_x118_sp_CCSD(T).out')
         no_sol_path = os.path.join(ARC_TESTING_PATH, 'sp', 'ONHO(T)_sp_CCSD(T).out')
-        active_by_path = {main_path: {'e_o': (14, 9)}, sol_path: {'e_o': (2, 2)}, no_sol_path: {'e_o': (4, 4)}}
         solvated_scheme_level = scheme_level.copy()
         solvated_scheme_level.solvation_method = sp_level.solvation_method
         solvated_scheme_level.solvent = sp_level.solvent
         with patch.object(sched, 'run_sp_job') as run_sp_job, \
-                patch.object(sched, 'check_spin_contamination') as spin_check, \
-                patch('arc.scheduler.parser.parse_active_space',
-                      side_effect=lambda sp_path, species: active_by_path[sp_path]):
+                patch.object(sched, 'check_spin_contamination') as spin_check:
             sched.post_sp_actions(label=label, sp_path=main_path, level=sp_level)
             self.assertEqual(run_sp_job.call_count, 2)
             main = (sched.species_dict[label].e_elect, sched.species_dict[label].t1,
@@ -6298,8 +6296,7 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         with patch.object(sched, 'run_sp_job') as run_sp_job, \
                 patch.object(sched, 'run_opt_job'), \
                 patch.object(sched, 'check_spin_contamination'), \
-                patch.object(sched, 'check_rxn_e0_by_spc', side_effect=sched.switch_ts) as e0_check, \
-                patch('arc.scheduler.parser.parse_active_space', return_value={}):
+                patch.object(sched, 'check_rxn_e0_by_spc', side_effect=sched.switch_ts) as e0_check:
             sched.post_sp_actions(label=label, sp_path=first_path, level=sp_level)
             self.assertEqual(e0_check.call_count, 1)
             self.assertEqual(sched.species_dict[label].chosen_ts, 1)
@@ -6571,7 +6568,7 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         sched = Scheduler(project=f'test_{name}',
                           ess_settings=self.ess_settings,
                           project_directory=self.make_project_directory(name),
-                          species_list=[ARCSpecies(label=label, smiles='CN')],
+                          species_list=[ARCSpecies(label=label, smiles='CN', active=self._METHYLAMINE_SPACE)],
                           freq_scale_factor=1.0,
                           opt_level=opt_level,
                           sp_level=sp_level,
@@ -6654,9 +6651,9 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         """Test that a solvated scheme level that equals the opt level stores the opt output as sp_sol"""
         self._assert_scheme_sp_reuses_the_opt_output(solvated=True)
 
-    def _run_mrci_precursor(self, name, scheme_level):
+    def _run_mrci_sp(self, name, scheme_level):
         """
-        Run an MRCI sp up to the return of its CCSD precursor, and assert that only the MRCI job follows it.
+        Ask for an MRCI sp, and assert that the MRCI job is the only one that runs, with no CCSD job before it.
 
         Args:
             name (str): The project directory name prefix.
@@ -6670,36 +6667,30 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         sp_level = Level(method='MRCI', basis='cc-pVTZ', software='molpro', **solvation)
         sched, label, run_levels = self._make_scheme_sp_scheduler(
             name=name, sp_level=sp_level, opt_level=Level(method='B3LYP', basis='6-31G(d,p)', software='gaussian'))
-        precursor_path = os.path.join(ARC_TESTING_PATH, 'sp', 'mehylamine_CCSD(T).out')
-        sched.species_dict[label].active = {'occ': [9, 2], 'closed': [4, 1]}
-
         sched.run_sp_job(label=label)
-        self.assertEqual([level.method for level in run_levels], ['ccsd'])
-        self._return_sp_job(sched, label, level=run_levels[0], path=precursor_path)
-
-        self.assertEqual([level.method for level in run_levels], ['ccsd', 'mrci'])
-        self.assertEqual(sched.output[label]['paths']['sp'], precursor_path)
+        self.assertEqual([level.method for level in run_levels], ['mrci'])
+        self.assertEqual(sched.output[label]['paths']['sp'], '')
         self.assertFalse(sched.output[label]['job_types']['sp'])
         self.assertIsNone(sched.species_dict[label].e_elect)
         return sched, label, sp_level, run_levels
 
     def _assert_scheme_sps_do_not_rerun_mrci(self, sol_first):
         """
-        Assert that the scheme sps of an MRCI sp are not taken for its CCSD precursor.
+        Assert that no CCSD job runs before an MRCI sp, and that its scheme sps do not lead to another MRCI job.
 
         Args:
             sol_first (bool): Whether the solvated scheme sp returns before the gas-phase one.
         """
         scheme_level = Level(method='wb97xd', basis='def2-TZVP', software='gaussian')
-        sched, label, sp_level, run_levels = self._run_mrci_precursor(
+        sched, label, sp_level, run_levels = self._run_mrci_sp(
             name=f'mrci_scheme_sp_{"sol" if sol_first else "no_sol"}_first', scheme_level=scheme_level)
         mrci_path = os.path.join(ARC_TESTING_PATH, 'sp', 'N_CCSD.out')  # stands in for an MRCI output
         sol_path = os.path.join(ARC_TESTING_PATH, 'sp', 'TS_x118_sp_CCSD(T).out')
         no_sol_path = os.path.join(ARC_TESTING_PATH, 'sp', 'ONHO(T)_sp_CCSD(T).out')
 
         self._return_sp_job(sched, label, level=sp_level, path=mrci_path)
-        self.assertEqual([level.method for level in run_levels], ['ccsd', 'mrci', 'wb97xd', 'wb97xd'])
-        scheme_sps = [(run_levels[2], sol_path), (run_levels[3], no_sol_path)]
+        self.assertEqual([level.method for level in run_levels], ['mrci', 'wb97xd', 'wb97xd'])
+        scheme_sps = [(run_levels[1], sol_path), (run_levels[2], no_sol_path)]
         self.assertEqual([level.solvation_method for level, _ in scheme_sps], ['smd', None])
         for level, path in (scheme_sps if sol_first else scheme_sps[::-1]):
             self._return_sp_job(sched, label, level=level, path=path)
@@ -6708,27 +6699,27 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         self.assertEqual(sched.output[label]['paths']['sp_sol'], sol_path)
         self.assertEqual(sched.output[label]['paths']['sp_no_sol'], no_sol_path)
         self.assertEqual(sched.species_dict[label].e_elect, parser.parse_e_elect(mrci_path))
-        self.assertEqual([level.method for level in run_levels], ['ccsd', 'mrci', 'wb97xd', 'wb97xd'])
+        self.assertEqual([level.method for level in run_levels], ['mrci', 'wb97xd', 'wb97xd'])
 
     def test_scheme_sps_do_not_rerun_an_mrci_sp_sol_first(self):
-        """Test that the solvated then the gas-phase scheme sp are not taken for the precursor of an MRCI sp"""
+        """Test that the solvated then the gas-phase scheme sp are not taken for the CCSD job of an earlier version"""
         self._assert_scheme_sps_do_not_rerun_mrci(sol_first=True)
 
     def test_scheme_sps_do_not_rerun_an_mrci_sp_no_sol_first(self):
-        """Test that the gas-phase then the solvated scheme sp are not taken for the precursor of an MRCI sp"""
+        """Test that the gas-phase then the solvated scheme sp are not taken for the CCSD job of an earlier version"""
         self._assert_scheme_sps_do_not_rerun_mrci(sol_first=False)
 
-    def test_the_ccsd_precursor_of_an_mrci_sp_with_a_scheme_level_is_followed_by_the_mrci_job(self):
-        """Test that a solvation scheme level leaves the CCSD precursor of an MRCI sp recognized"""
-        self._run_mrci_precursor(name='mrci_precursor_scheme',
-                                 scheme_level=Level(method='wb97xd', basis='def2-TZVP', software='gaussian'))
+    def test_an_mrci_sp_with_a_scheme_level_runs_no_ccsd_job(self):
+        """Test that an MRCI sp with a solvation scheme level runs the MRCI job, and no CCSD job before it"""
+        self._run_mrci_sp(name='mrci_sp_scheme',
+                          scheme_level=Level(method='wb97xd', basis='def2-TZVP', software='gaussian'))
 
-    def test_the_ccsd_precursor_of_an_mrci_sp_without_a_scheme_level_is_followed_by_the_mrci_job(self):
-        """Test that an MRCI sp without a solvation scheme level runs its precursor, then the MRCI job, and no more"""
-        sched, label, sp_level, run_levels = self._run_mrci_precursor(name='mrci_precursor', scheme_level=None)
+    def test_an_mrci_sp_without_a_scheme_level_runs_no_ccsd_job(self):
+        """Test that an MRCI sp without a solvation scheme level runs the MRCI job, and no more"""
+        sched, label, sp_level, run_levels = self._run_mrci_sp(name='mrci_sp', scheme_level=None)
         mrci_path = os.path.join(ARC_TESTING_PATH, 'sp', 'N_CCSD.out')  # stands in for an MRCI output
         self._return_sp_job(sched, label, level=sp_level, path=mrci_path)
-        self.assertEqual([level.method for level in run_levels], ['ccsd', 'mrci'])
+        self.assertEqual([level.method for level in run_levels], ['mrci'])
         self.assertEqual(sched.output[label]['paths']['sp'], mrci_path)
         self.assertEqual(sched.species_dict[label].e_elect, parser.parse_e_elect(mrci_path))
 
@@ -7742,99 +7733,6 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         self.assertEqual(o_level.cabs, 'cc-pvtz-f12-cabs')
 
     @patch('arc.scheduler.Scheduler.run_job')
-    def test_run_sp_job_mrci_without_active_space_fails_cleanly(self, mock_run_job):
-        """An MRCI sp whose CCSD prelim is not from Molpro (so no active space) spawns no MRCI job and fails the sp."""
-        label = 'methylamine'
-        mrci_level = Level(method='mp2_casscf_mrci', basis='aug-cc-pvtz', software='orca')
-        self.sched1.sp_level = mrci_level
-        self.sched1.job_dict[label]['sp'] = {'sp_a1': MagicMock()}
-        self.sched1.output[label]['paths']['sp'] = os.path.join(ARC_TESTING_PATH, 'trsh', 'orca',
-                                                                'orca_successful_sp.log')
-        self.assertIsNone(self.sched1.species_dict[label].active)
-
-        with self.assertLogs('arc', level='ERROR') as cm:
-            self.sched1.run_sp_job(label=label)
-        mock_run_job.assert_not_called()
-        self.assertIsNone(self.sched1.species_dict[label].active)
-        self.assertEqual(len(cm.output), 1)
-        self.assertIn(label, cm.output[0])
-        self.assertIn('active space', cm.output[0])
-        self.assertIn('active space', self.sched1.output[label]['errors'])
-        self.assertFalse(self.sched1.output[label]['job_types']['sp'])
-        self.assertIsNone(self.sched1.species_dict[label].e_elect)
-        errors = self.sched1.output[label]['errors']
-
-        with self.assertNoLogs('arc', level='ERROR'):
-            self.sched1.run_sp_job(label=label)
-        mock_run_job.assert_not_called()
-        self.assertEqual(self.sched1.output[label]['errors'], errors)
-
-        self.sched1.check_all_done(label)
-        self.assertFalse(self.sched1.output[label]['convergence'])
-
-    @patch('arc.scheduler.Scheduler.run_job')
-    def test_run_sp_job_mrci_conformer_sp_without_active_space_fails_cleanly(self, mock_run_job):
-        """An MRCI conformer sp with no active space spawns no conf_sp job and fails the species like the sp gate."""
-        label = 'methylamine'
-        species = self.sched1.species_dict[label]
-        mrci_level = Level(method='mp2_casscf_mrci', basis='aug-cc-pvtz', software='orca')
-        self.sched1.job_types['conf_sp'] = True
-        self.sched1.conformer_sp_level = mrci_level
-        species.conformers = [species.get_xyz(generate=False)]
-        species.conformer_energies = [-250000.0]
-        self.assertIsNone(species.active)
-
-        with self.assertLogs('arc', level='ERROR') as cm:
-            self.sched1.run_sp_job(label=label, level=mrci_level, conformer=0)
-        mock_run_job.assert_not_called()
-        self.assertEqual(len(cm.output), 1)
-        self.assertIn(label, cm.output[0])
-        self.assertIn('active space', cm.output[0])
-        self.assertIn('active space', self.sched1.output[label]['errors'])
-        self.assertIsNone(species.conformer_energies[0])
-        errors = self.sched1.output[label]['errors']
-
-        with self.assertNoLogs('arc', level='ERROR'):
-            self.sched1.run_sp_job(label=label, level=mrci_level, conformer=0)
-        mock_run_job.assert_not_called()
-        self.assertEqual(self.sched1.output[label]['errors'], errors)
-
-    def test_lacks_active_space_with_no_level(self):
-        """With no level there is no multireference sp, so a species with no active space does not lack one."""
-        label = 'methylamine'
-        self.assertIsNone(self.sched1.species_dict[label].active)
-        self.assertFalse(self.sched1.lacks_active_space(label, None))
-
-    @patch('arc.scheduler.Scheduler.run_job')
-    def test_flush_pending_pipe_conf_sp_keeps_the_no_active_space_gate(self, mock_run_job):
-        """Pipe mode does not plan an MRCI conformer sp with no active space; one with an active space is still piped."""
-        no_active, with_active = 'methylamine', 'C2H6'
-        self.sched1.job_types['conf_sp'] = True
-        self.sched1.conformer_sp_level = Level(method='mp2_casscf_mrci', basis='aug-cc-pvtz', software='orca')
-        for label in (no_active, with_active):
-            species = self.sched1.species_dict[label]
-            species.conformers = [species.get_xyz(generate=True)] * 2
-            species.conformer_energies = [-250000.0, -250001.0]
-        self.sched1.species_dict[with_active].active = {'occ': [5, 0, 2, 0, 5, 0, 2, 0], 'closed': [2, 0, 0, 0, 2, 0, 0, 0]}
-        self.assertIsNone(self.sched1.species_dict[no_active].active)
-        self.sched1._pending_pipe_conf_sp = {no_active: {0, 1}, with_active: {0, 1}}
-        try_pipe = MagicMock(side_effect=lambda label, indices: set(indices))
-
-        with patch.object(self.sched1.pipe_planner, 'try_pipe_conf_sp', try_pipe), \
-                self.assertLogs('arc', level='ERROR') as cm:
-            self.sched1._flush_pending_pipe_conf_sp()
-        try_pipe.assert_called_once_with(with_active, [0, 1])
-        mock_run_job.assert_not_called()
-        self.assertEqual(len(cm.output), 1)
-        self.assertIn(no_active, cm.output[0])
-        self.assertIn('active space', cm.output[0])
-        self.assertEqual(self.sched1.output[no_active]['errors'].count('active space'), 1)
-        self.assertEqual(self.sched1.species_dict[no_active].conformer_energies, [None, None])
-        self.assertNotIn('active space', self.sched1.output[with_active]['errors'])
-        self.assertEqual(self.sched1.species_dict[with_active].conformer_energies, [-250000.0, -250001.0])
-        self.assertFalse(self.sched1._pending_pipe_conf_sp)
-
-    @patch('arc.scheduler.Scheduler.run_job')
     def test_run_sp_job_conformer_gate_follows_adaptive_level(self, mock_run_job):
         """A conformer sp that adaptive levels run at DFT needs no active space, even if conformer_sp_level is MRCI."""
         label = 'methylamine'
@@ -7878,32 +7776,6 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         self.assertFalse(self.sched1._pending_pipe_conf_sp)
 
     @patch('arc.scheduler.Scheduler.run_job')
-    def test_run_sp_job_adaptive_mrci_sp_without_active_space_fails_cleanly(self, mock_run_job):
-        """An sp that adaptive levels run at MRCI, with no active space, spawns no job (not even the CCSD prelim,
-        which adaptive levels would also run at MRCI) and fails the sp of that species only."""
-        label = 'methylamine'
-        self.sched1.sp_level = Level(repr='b3lyp/6-31g(d)')
-        self.sched1.adaptive_levels = {(1, 'inf'): {('sp',): Level(method='mp2_casscf_mrci', basis='aug-cc-pvtz',
-                                                                    software='orca')}}
-        self.assertIsNone(self.sched1.species_dict[label].active)
-
-        with self.assertLogs('arc', level='ERROR') as cm:
-            self.sched1.run_sp_job(label=label)
-        mock_run_job.assert_not_called()
-        self.assertEqual(len(cm.output), 1)
-        self.assertIn('active space', cm.output[0])
-        self.assertIn('active space', self.sched1.output[label]['errors'])
-        self.assertFalse(species_has_sp(self.sched1.output[label]))
-        errors = self.sched1.output[label]['errors']
-
-        with self.assertNoLogs('arc', level='ERROR'):
-            self.sched1.run_sp_job(label=label)
-        mock_run_job.assert_not_called()
-        self.assertEqual(self.sched1.output[label]['errors'], errors)
-        for other in ['C2H6', 'CtripCO']:
-            self.assertNotIn('active space', self.sched1.output[other]['errors'])
-
-    @patch('arc.scheduler.Scheduler.run_job')
     def test_run_sp_job_adaptive_dft_sp_skips_the_mrci_branch(self, mock_run_job):
         """An sp that adaptive levels run at DFT needs no active space and no CCSD prelim, even if sp_level is MRCI."""
         label = 'methylamine'
@@ -7932,174 +7804,6 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         self.sched1.check_sp_job(label=label, job=job)
         mock_run_sp_job.assert_not_called()
         mock_post_sp.assert_called_once()
-
-    @patch('arc.scheduler.Scheduler.run_job')
-    def test_run_sp_job_mrci_ts_conformer_sp_without_active_space_clears_its_energy(self, mock_run_job):
-        """An MRCI conformer sp of a TS with no active space spawns no job and clears that TS guess energy only."""
-        label = 'methylamine'
-        species = self.sched1.species_dict[label]
-        mrci_level = Level(method='mp2_casscf_mrci', basis='aug-cc-pvtz', software='orca')
-        self.sched1.job_types['conf_sp'] = True
-        self.sched1.conformer_sp_level = mrci_level
-        species.is_ts = True
-        species.conformers = [species.get_xyz(generate=False)] * 2
-        species.ts_guesses = [TSGuess(index=i, method='heuristics', success=True, energy=-1.0 - i) for i in range(2)]
-        for i, tsg in enumerate(species.ts_guesses):
-            tsg.conformer_index = i
-
-        with self.assertLogs('arc', level='ERROR'):
-            self.sched1.run_sp_job(label=label, level=mrci_level, conformer=1)
-        mock_run_job.assert_not_called()
-        self.assertEqual(species.ts_guesses[0].energy, -1.0)
-        self.assertIsNone(species.ts_guesses[1].energy)
-
-    @patch('arc.scheduler.check_ts')
-    @patch('arc.scheduler.Scheduler.run_job')
-    def test_mrci_sp_gate_keeps_ccsd_prelim_out_of_the_sp_path(self, mock_run_job, mock_check_ts):
-        """A CCSD prelim whose MRCI sp cannot run is not the species' sp, so the TS E0 check does not read it."""
-        label = 'methylamine'
-        self.sched1.sp_level = Level(method='mp2_casscf_mrci', basis='aug-cc-pvtz', software='orca')
-        prelim_job = MagicMock()
-        prelim_job.level = Level(method='ccsd', basis='cc-pvdz')
-        prelim_job.local_path_to_output_file = os.path.join(ARC_TESTING_PATH, 'trsh', 'orca',
-                                                            'orca_successful_sp.log')
-        self.sched1.job_dict[label]['sp'] = {'sp_a1': prelim_job}
-        self.sched1.output[label]['paths']['freq'] = os.path.join(ARC_TESTING_PATH, 'freq', 'freq.out')
-        rxn = MagicMock()
-        rxn.reactants, rxn.products, rxn.ts_label = [label], list(), 'TS_not_in_output'
-        rxn.ts_species.ts_checks = {'E0': None}
-        self.sched1.rxn_list = [rxn]
-
-        self.sched1.output[label]['paths']['sp'] = prelim_job.local_path_to_output_file
-        self.sched1.check_rxn_e0_by_spc(label)
-        mock_check_ts.assert_called_once()
-        mock_check_ts.reset_mock()
-        self.sched1.output[label]['paths']['sp'] = ''
-
-        with self.assertLogs('arc', level='ERROR'):
-            self.sched1.check_sp_job(label=label, job=prelim_job)
-        mock_run_job.assert_not_called()
-        self.assertFalse(species_has_sp(self.sched1.output[label]))
-        self.sched1.check_rxn_e0_by_spc(label)
-        mock_check_ts.assert_not_called()
-
-        with self.assertNoLogs('arc', level='ERROR'):
-            self.sched1.run_sp_job(label=label)
-        self.assertFalse(species_has_sp(self.sched1.output[label]))
-
-    def _ask_for_multireference_sp(self, method, software, output='mehylamine_CCSD(T).out', **species_kwargs):
-        """
-        Take a species through its CCSD job, and ask twice for its multireference sp. Only ``run_job()`` is patched.
-
-        Args:
-            method (str): The multireference method.
-            software (str): The program of the multireference sp.
-            output (str, optional): The output file of the CCSD job.
-            **species_kwargs: The arguments of the species.
-
-        Returns:
-            tuple: The methods of the jobs after the CCSD job, the ERROR messages, and the output of the species.
-        """
-        self.spc1, self.job_types1['onedmin'] = ARCSpecies(label='spc', **species_kwargs), False
-        with patch('arc.scheduler.Scheduler.run_job') as mock_run_job, self.assertLogs('arc', level='INFO') as cm:
-            sched = self._start_at_levels(sp_level=Level(method=method, basis='cc-pvtz', software=software))[0]
-            sched.run_sp_job(label='spc')
-            self.assertEqual(mock_run_job.call_args.kwargs['level_of_theory'], 'ccsd/cc-pvdz')
-            mock_run_job.reset_mock()
-            sched.job_dict['spc']['sp'] = {'sp_a1': MagicMock()}
-            sched.output['spc']['paths']['sp'] = os.path.join(ARC_TESTING_PATH, 'sp', output)
-            for _ in range(2):
-                sched.run_sp_job(label='spc')
-        return [call.kwargs['level_of_theory'].method for call in mock_run_job.call_args_list], \
-            [r.getMessage() for r in cm.records if r.levelno >= logging.ERROR], sched.output['spc']
-
-    def _assert_one_configuration_is_refused(self, method, software, electrons, orbitals, **kwargs):
-        """Assert that the sp gets no job, but one ERROR and one entry with the counts and the way out."""
-        methods, messages, output = self._ask_for_multireference_sp(method, software, **kwargs)
-        self.assertEqual((methods, len(messages), output['errors'].count('Error: '), species_has_sp(output)),
-                         (list(), 1, 1, False))
-        for text in ('spc', f'the {method} sp', f'{electrons} electrons in {orbitals} orbitals', '"active" argument'):
-            self.assertIn(text, messages[0])
-            self.assertIn(text, output['errors'])
-
-    def test_a_closed_shell_species_gets_no_multireference_sp(self):
-        """The space that ARC parses for methylamine holds one configuration, in Molpro and in ORCA"""
-        for args in [('casscf_rs2c', 'molpro', 4, 2), ('mrci', 'molpro', 4, 2), ('casscf_mrci', 'orca', 14, 7)]:
-            self._assert_one_configuration_is_refused(*args, smiles='CN')
-
-    def test_an_open_shell_species_gets_its_multireference_sp(self):
-        """HO2 has more than one configuration, and the space of the H atom is left to Molpro"""
-        for smiles, output in [('[O]O', 'HO2_RS2C.out'), ('[H]', 'H_CCSD.out')]:
-            methods, messages, _ = self._ask_for_multireference_sp('casscf_rs2c', 'molpro', output, smiles=smiles)
-            self.assertEqual((methods, messages), (['casscf_rs2c'] * 2, list()), msg=smiles)
-
-    def test_a_given_space_of_one_configuration_is_refused(self):
-        """A space from a restart file, one from the user, and a count that cannot be are all judged"""
-        restart = ARCSpecies(label='spc', smiles='CN', active={'occ': [7, 2], 'closed': [5, 2], 'e_o': [14, 7]})
-        self._assert_one_configuration_is_refused('mrci', 'molpro', 4, 2, species_dict=restart.as_dict())
-        self._assert_one_configuration_is_refused('mrci', 'molpro', 6, 3, smiles='N', active=dict(occ=[5], closed=[2]))
-        self._assert_one_configuration_is_refused('casscf_mrci', 'orca', 16, 4, smiles='S', active={'e_o': (16, 4)})
-
-    def test_the_space_of_a_species_with_a_core_potential(self):
-        """Beyond Ar the total electron count is not used for Molpro, as a core potential replaces electrons"""
-        self._assert_one_configuration_is_refused('casscf_rs2c', 'molpro', 8, 4, smiles='Br', active={'e_o': (8, 4)})
-        methods, messages, _ = self._ask_for_multireference_sp(
-            'casscf_rs2c', 'molpro', smiles='[CH2]Br', active={'e_o': (13, 7), 'occ': [17], 'closed': [6]})
-        self.assertEqual((methods, messages), (['casscf_rs2c'] * 2, list()))
-
-    def test_a_restored_multireference_sp_is_judged_when_it_returns(self):
-        """One configuration: one entry, no energy, no new job. A right or an unknown space: the energy is stored"""
-        level, one = Level(method='casscf_rs2c', basis='cc-pvtz', software='molpro'), {'occ': [7, 2], 'closed': [5, 2]}
-        ccsd, rs2c = [os.path.join(ARC_TESTING_PATH, 'sp', name) for name in ('mehylamine_CCSD(T).out', 'HO2_RS2C.out')]
-        for smiles, active, status, path in [('[O]O', {'occ': [8, 2], 'closed': [5, 1]}, 'done', rs2c),
-                                             ('[O]O', None, 'done', rs2c), ('CN', one, 'done', ''),
-                                             ('CN', one, 'errored', ''), ('CN', one, 'done', ccsd)]:
-            self.spc1, stored = ARCSpecies(label='spc', smiles=smiles, active=active), path == rs2c
-            with self.subTest((active, status, path)), patch('arc.job.adapters.molpro.MolproAdapter.set_files'), \
-                    patch.multiple(Scheduler, run_job=MagicMock(), save_restart_dict=MagicMock()):
-                job = job_factory(job_adapter='molpro', project='test', project_directory=self.project_directory,
-                                  job_type='sp', level=level, species=[self.spc1], ess_settings=self.ess_settings)
-                sched = self._start_at_levels(sp_level=level, restart_dict={
-                    'output': dict(), 'running_jobs': {'spc': [job.as_dict()]}})[0]
-                job, output = sched.job_dict['spc']['sp'][job.job_name], sched.output['spc']
-                job.job_status = ['done', {'status': status, 'keywords': ['memory'], 'error': 'e', 'line': ''}]
-                job.local_path_to_output_file, output['paths']['sp'] = rs2c, ccsd
-                sched.is_solvation_scheme_sp = MagicMock(return_value=path == ccsd)
-                sched.check_sp_job(label='spc', job=job)
-                self.assertEqual((output['paths']['sp'], bool(self.spc1.e_elect), output['errors'].count('Error'),
-                                  sched.run_job.called, sched.save_restart_dict.called),
-                                 (path, stored, int(not stored), False, True))
-
-    def test_a_conformer_sp_with_one_configuration_is_not_piped(self):
-        """A conformer sp whose space holds one configuration is made neither in a pipe nor on its own"""
-        species = self.sched1.species_dict['methylamine']
-        species.conformers, species.conformer_energies, species.active = [species.get_xyz()], [-1.0], {'e_o': (14, 7)}
-        self.sched1.job_types['conf_sp'], self.sched1._pending_pipe_conf_sp = True, {'methylamine': {0}}
-        self.sched1.conformer_sp_level = Level(method='casscf_mrci', basis='cc-pvtz', software='orca')
-        with patch.object(self.sched1.pipe_planner, 'try_pipe_conf_sp', return_value={0}) as mock_pipe, \
-                patch.object(self.sched1, 'run_job') as mock_run_job:
-            self.sched1._flush_pending_pipe_conf_sp()
-        self.assertEqual((mock_pipe.call_count, mock_run_job.call_count, species.conformer_energies), (0, 0, [None]))
-
-    def test_the_counted_space_is_the_written_space(self):
-        """The numbers that are judged are those in the Molpro and in the ORCA input files"""
-        for smiles, output, total in [('CN', 'mehylamine_CCSD(T).out', 18), ('[O]O', 'HO2_RS2C.out', 17)]:
-            self.sched1.species_dict['spc'] = species = ARCSpecies(label='spc', smiles=smiles)
-            species.active = parser.parse_active_space(os.path.join(ARC_TESTING_PATH, 'sp', output), species)
-            for method, software in [('casscf_rs2c', 'molpro'), ('mrci', 'molpro'), ('casscf_mrci', 'orca')]:
-                with self.subTest(smiles=smiles, method=method), patch(f'arc.job.adapters.{software}.'
-                                                                       f'{software.capitalize()}Adapter.set_files'):
-                    level = Level(method=method, basis='cc-pvtz', software=software)
-                    job = job_factory(job_adapter=software, project='test', project_directory=self.project_directory,
-                                      job_type='sp', level=level, species=[species], ess_settings={software: ['local']})
-                    os.makedirs(job.local_path, exist_ok=True)
-                    job.write_input_file()
-                    with open(os.path.join(job.local_path, settings['input_filenames'][software])) as f:
-                        numbers = {key: sum(int(n) for n in value.split(',')) for key, value
-                                   in re.findall(r'^\s*(occ|closed|nel|norb)[, ]([\d,]+)', f.read(), re.MULTILINE)}
-                    written = (numbers['nel'], numbers['norb']) if software == 'orca' \
-                        else (total - 2 * numbers['closed'], numbers['occ'] - numbers['closed'])
-                    self.assertEqual(self.sched1.count_active_space('spc', level), written)
 
     def _start_at_levels(self, restart_dict=None, **levels):
         """
@@ -8146,11 +7850,12 @@ H      -0.38158795    1.01273118   -0.02607927""")),
 
     def _assert_allowed_at_start(self, **levels):
         """
-        Assert that a scheduler starts at the given levels and logs no ERROR record.
+        Assert that a scheduler starts at the given levels, with a right space for methylamine, and logs no ERROR.
 
         Args:
             **levels: The level arguments of the scheduler.
         """
+        self.spc1.active = self._METHYLAMINE_SPACE
         sched, error, messages = self._start_at_levels(**levels)
         self.assertIsNone(error)
         self.assertIsInstance(sched, Scheduler)
@@ -8190,14 +7895,14 @@ H      -0.38158795    1.01273118   -0.02607927""")),
                                     ('sp',): Level(method='casscf_rs2c', basis='cc-pvdz', software='molpro')},
                            (6, 'inf'): {('opt', 'freq'): Level(method='caspt2', basis='cc-pvtz', software='molpro'),
                                         ('sp',): dft_level}}
-        self.spc1.active = {'e_o': (12, 9)}
+        self.spc1.active = self._METHYLAMINE_SPACE
         self._assert_refused_at_start('caspt2/cc-pvtz (opt job in molpro)', 'caspt2/cc-pvtz (freq job in molpro)',
                                       adaptive_levels=adaptive_levels)
         self.assertNotIn('cc-pvdz', str(self._start_at_levels(adaptive_levels=adaptive_levels)[1]))
 
     def test_start_allows_an_adaptive_level_under_a_string_key(self):
         """An adaptive CASSCF_MRCI level in Molpro under the plain string key 'sp' is judged as an sp, and allowed"""
-        self.spc1.active = {'e_o': (12, 9)}
+        self.spc1.active = self._METHYLAMINE_SPACE
         self._assert_allowed_at_start(
             adaptive_levels={(1, 'inf'): {'sp': Level(method='casscf_mrci', basis='cc-pvtz', software='molpro')}})
 
@@ -8283,19 +7988,23 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         self._assert_allowed_at_start(sp_level=Level(method='mp2_casscf_mrci', basis='cc-pvtz', software='orca'))
 
     def test_start_needs_a_given_space_for_a_conformer_sp_and_an_adaptive_sp(self):
-        """ARC runs no CCSD job for these two, so each species of the run must hold an active space from the input"""
+        """Each species of the run, and the TS of each reaction, must hold an active space from the input"""
         level = Level(method='casscf_mrci', basis='cc-pvtz', software='molpro')
-        self.spc1.active, loaded = {'occ': [9, 2], 'closed': [2, 0]}, ARCSpecies(label='loaded', smiles='CC')
+        loaded = ARCSpecies(label='loaded', smiles='CC')
         loaded.yml_path = 'loaded.yml'
-        for entry, levels in [('conformer_sp_level casscf_mrci/cc-pvtz (conf_sp job in molpro).',
+        for entry, levels in [('conformer_sp_level casscf_mrci/cc-pvtz (conf_sp job in molpro)',
                                {'conformer_sp_level': level, 'job_types': dict(self.job_types1, conf_sp=True)}),
-                              ('adaptive_levels casscf_mrci/cc-pvtz (sp job in molpro).',
+                              ('adaptive_levels casscf_mrci/cc-pvtz (sp job in molpro)',
                                {'adaptive_levels': {(1, 'inf'): {('sp',): level}}})]:
             with self.subTest(entry=entry):
                 self._assert_allowed_at_start(**levels, species_list=[self.spc1, loaded])
-                for others in ({'species_list': [self.spc1, self.spc2]}, {'rxn_list': [SimpleNamespace(
-                        reactants=['methylamine'], products=['methylamine'], ts_label='TS0')]}):
-                    self._assert_refused_at_start(f'levels: {entry}', 'only if each species', **levels, **others)
+                for label, others in [('C2H6', {'species_list': [self.spc1, self.spc2]}),
+                                      ('TS0', {'rxn_list': [SimpleNamespace(
+                                          reactants=['methylamine'], products=['methylamine'], ts_label='TS0')]})]:
+                    error, messages = self._start_at_levels(**levels, **others)[1:]
+                    self.assertEqual(messages, [str(error)])
+                    self.assertIn(f'({entry}): {label}: no active space. ARC does not choose an active space',
+                                  str(error))
 
     def test_start_judges_a_level_only_if_a_job_can_run_at_it(self):
         """One MRCI level with only sp on starts, and is refused where an opt runs: by its key, or after another job"""
@@ -8303,10 +8012,12 @@ H      -0.38158795    1.01273118   -0.02607927""")),
                   level_of_theory='MRCI/cc-pVTZ', specific_job_type='sp', compute_thermo=False, calc_freq_factor=False)
         run = {'opt_level': arc.opt_level, 'sp_level': arc.sp_level, 'job_types': arc.job_types}
         with patch('arc.scheduler.Scheduler.run_job') as mock_run_job:
-            for species in (self.spc1, ARCSpecies(label='H', smiles='[H]')):
+            for species in (self.spc1, ARCSpecies(label='H', smiles='[H]',
+                                                  active={'e_o': [1, 1], 'occ': [1], 'closed': [0]})):
                 self._assert_allowed_at_start(**run, species_list=[species])
-        jobs = [call.kwargs['level_of_theory'] for call in mock_run_job.call_args_list]
-        self.assertEqual(jobs, ['ccsd/cc-pvdz'] * 2)
+        jobs = [Level(repr=call.kwargs['level_of_theory']).simple() for call in mock_run_job.call_args_list]
+        self.assertEqual(jobs, ['mrci/cc-pvtz'] * 2)
+        self.assertFalse(any('ccsd' in job for job in jobs))
         for change in ({'job_types': dict(arc.job_types, opt=True)}, {'job_types': dict(arc.job_types, conf_opt=True)},
                        {'species_list': [ARCSpecies(label='no_xyz', smiles='CC')]},
                        {'species_list': [self.spc1, ARCSpecies(label='TS0', is_ts=True, xyz=self.spc1.get_xyz())]},
@@ -8332,7 +8043,8 @@ H      -0.38158795    1.01273118   -0.02607927""")),
             dict: The arguments of the scheduler.
         """
         mrci, dft = Level(method='mrci', basis='cc-pvtz', software='molpro'), Level(repr='b3lyp/6-31g(d)')
-        species = ARCSpecies(label='methylamine', smiles='CN', xyz=[self.spc1.get_xyz()] * geometries)
+        species = ARCSpecies(label='methylamine', smiles='CN', xyz=[self.spc1.get_xyz()] * geometries,
+                             active=self._METHYLAMINE_SPACE)
         vars(species).update(attributes or dict())
         run = {'opt_level': mrci, 'sp_level': mrci, 'freq_level': dft, 'scan_level': dft, 'species_list': [species],
                'job_types': {key: key in on for key in initialize_job_types(specific_job_type='sp')}}
@@ -8372,11 +8084,11 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         for run in ({}, {'attributes': chosen, **listed}, {'attributes': {'final_xyz': self.spc1.get_xyz()}, **listed},
                     {'attributes': {'yml_path': 'loaded.yml'}, **listed}, {'on': ('sp', 'onedmin', 'orbitals')},
                     {'geometries': 1, 'note_in': 'restart_dict'}, {'attributes': chosen, 'note_in': 'restart_dict'},
-                    {'geometries': 1, 'running': {'job_type': 'sp'}, 'attributes': {'active': {'e_o': (12, 9)}}}):
+                    {'geometries': 1, 'running': {'job_type': 'sp'}}):
             with self.subTest(run=str(run)):
                 self._assert_allowed_at_start(**self._run_with_no_opt(**run))
         run = self._run_with_no_opt(opt_level=Level(repr='b3lyp/6-31g(d)'))
-        run['species_list'].append(ARCSpecies(label='TS0', is_ts=True))
+        run['species_list'].append(ARCSpecies(label='TS0', is_ts=True, active=self._METHYLAMINE_SPACE))
         self._assert_allowed_at_start(**{**run, 'conformer_opt_level': run['sp_level']})
 
     @patch('arc.scheduler.Scheduler.refuse_unserved_multireference_levels')
@@ -8450,9 +8162,7 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         reason = ('ARC serves a multireference method only when it writes its active space and reads the energy of its '
                   'last step. The served methods, as sp jobs, are in molpro: mrci, mrci-f12, '
                   'casscf_mrci, casscf_mrci-f12, mp2_casscf_mrci, mp2_casscf_mrci-f12, casscf_rs2c, mp2_casscf_rs2c; '
-                  'in orca: casscf_mrci, mp2_casscf_mrci. A conformer sp job or an adaptive sp job can run at them '
-                  'only if each species of the run has an active space in the input (its "active" argument), since '
-                  'ARC runs no CCSD job to find one for it. Use "software: molpro" with a casscf_mrci or a casscf_rs2c '
+                  'in orca: casscf_mrci, mp2_casscf_mrci. Use "software: molpro" with a casscf_mrci or a casscf_rs2c '
                   'single point.')
         cfour = ' If no software is given, the settings (levels_ess) choose CFOUR for a method that holds casscf.'
         for method, software, ending in [('casscf_rs2', 'molpro', ''),
@@ -8462,6 +8172,206 @@ H      -0.38158795    1.01273118   -0.02607927""")),
                 error = self._start_at_levels(sp_level=Level(method=method, basis='cc-pvtz', software=software))[1]
                 self.assertEqual(str(error), f'Cannot run at these multireference levels: sp_level {method}/cc-pvtz '
                                              f'(sp job in {software}). {reason}{ending}')
+
+    _METHYLAMINE_SPACE = {'e_o': [4, 4], 'occ': [9, 2], 'closed': [6, 1]}
+    _MRCI = Level(method='mrci', basis='cc-pvtz', software='molpro')
+
+    def _start_only_sp(self, *species, **kwargs):
+        """
+        Start a scheduler that has only sp jobs to run, with ``run_job()`` patched.
+
+        Args:
+            *species (ARCSpecies): The species of the run.
+            **kwargs: The arguments of ``_start_at_levels()``. A job type set in 'on' is on too.
+
+        Returns:
+            tuple: The text of the refusal (``None`` if the run starts), and the methods of the jobs asked for.
+        """
+        on = {'sp', 'conf_sp'} | kwargs.pop('on', set())
+        job_types = {job_type: job_type in on for job_type in set(self.job_types1) | on}
+        with patch('arc.scheduler.Scheduler.run_job') as mock_run_job:
+            error, messages = self._start_at_levels(species_list=list(species), job_types=job_types, **kwargs)[1:]
+        self.assertEqual(messages, list() if error is None else [str(error)])
+        return None if error is None else str(error), \
+            [Level(repr=call.kwargs['level_of_theory']).method for call in mock_run_job.call_args_list]
+
+    def test_start_refuses_a_multireference_level_with_no_active_space(self):
+        """A run with no active space stops before any job, whichever argument gives the level, in both programs"""
+        for method, software in [('mrci', 'molpro'), ('casscf_mrci', 'orca')]:
+            level = Level(method=method, basis='cc-pvtz', software=software)
+            scheme = Level(method='wb97xd', basis='def2tzvp', software='gaussian', solvation_method='smd',
+                           solvent='water', solvation_scheme_level=level)
+            for argument, levels in [('sp', {'sp_level': level}), ('conf_sp', {'conformer_sp_level': level}),
+                                     ('adaptive', {'adaptive_levels': {(1, 'inf'): {('sp',): level}}}),
+                                     ('scheme', {'sp_level': scheme})]:
+                with self.subTest(argument=argument, software=software):
+                    error, methods = self._start_only_sp(self.spc1, **levels)
+                    self.assertIsNotNone(error)
+                    self.assertEqual(methods, list())
+        with self.subTest('the whole text'):
+            self.assertEqual(self._start_only_sp(self.spc1, self.spc2, sp_level=self._MRCI)[0], (
+                'Cannot run the multireference single points of this run (sp_level mrci/cc-pvtz (sp job in molpro)): '
+                'methylamine: no active space; C2H6: no active space. ARC does not choose an active space, since the '
+                'energy depends on it. Give each species, and the TS of each reaction, an "active" argument under '
+                '"species": the active electrons and orbitals ("e_o"), and for Molpro also the occupied and the closed '
+                'orbitals of each irreducible representation ("occ", "closed"). List a TS with its multiplicity. For '
+                'example, HNO with all valence orbitals: active: {e_o: [12, 9], occ: [9, 2], closed: [2, 0]}.'))
+
+    def test_start_with_a_right_space_asks_for_the_multireference_job_first(self):
+        """No CCSD job goes before the multireference job, in Molpro and in Orca"""
+        for method, software, active in [('mrci', 'molpro', self._METHYLAMINE_SPACE),
+                                         ('casscf_mrci', 'orca', {'e_o': [4, 4]})]:
+            with self.subTest(software=software):
+                self.spc1.active = active
+                level = Level(method=method, basis='cc-pvtz', software=software)
+                self.assertEqual(self._start_only_sp(self.spc1, sp_level=level), (None, [method]))
+
+    def test_start_gives_the_reason_for_each_wrong_space(self):
+        """The first reason that holds is given, and each missing key is named"""
+        full = self._METHYLAMINE_SPACE
+        rows = [('molpro', 1, None, 'no active space')]
+        rows += [('molpro', 1, {k: v for k, v in full.items() if k != key}, f'"active" has no "{key}"') for key in full]
+        rows += [('orca', 1, {'occ': [9, 2], 'closed': [6, 1]}, '"active" has no "e_o"')]
+        rows += [('orca', 1, {'e_o': e_o}, '"e_o" is not two whole numbers')
+                 for e_o in ([4], [4, 4, 4], ['4', '4'], [4.0, 4], [-4, 4], [True, 4], 4)]
+        rows += [('molpro', 1, {**full, 'e_o': [3, 5]}, '"e_o" has 5 orbitals, but "occ" and "closed" leave 4'),
+                 ('molpro', 1, {**full, 'e_o': [3, 4]}, '3 electrons in 4 orbitals cannot have multiplicity 1'),
+                 ('molpro', 1, {**full, 'e_o': [10, 4]}, '10 electrons in 4 orbitals cannot have multiplicity 1'),
+                 ('orca', 5, {'e_o': [2, 4]}, '2 electrons in 4 orbitals cannot have multiplicity 5'),
+                 ('molpro', 1, {**full, 'e_o': [2, 4]},
+                  '"e_o" has 2 electrons, but the charge and "closed" leave 4')]
+        for software, multiplicity, active, reason in rows:
+            with self.subTest(software=software, active=active, reason=reason):
+                species = ARCSpecies(label='spc', smiles='CN', multiplicity=multiplicity, active=active)
+                error = self._start_only_sp(
+                    species, sp_level=Level(method='casscf_mrci', basis='cc-pvtz', software=software))[0]
+                self.assertIn(f': spc: {reason}. ARC does not choose', str(error))
+
+    def test_start_checks_the_active_electrons_against_the_charge(self):
+        """The charge counts, and nothing is checked for a species with an element after Ar"""
+        dianion, bromide = {'smiles': '[C-]#[C-]', 'charge': -2}, {'smiles': 'CBr'}
+        for kwargs, e_o, occ, closed, left in [({'smiles': 'CN'}, [4, 4], [9, 2], [6, 1], None),
+                                               ({'smiles': 'CN'}, [6, 4], [9, 2], [6, 1], 4),
+                                               (dianion, [10, 8], [10], [2], None), (dianion, [8, 8], [10], [2], 10),
+                                               (bromide, [4, 4], [10], [6], None)]:
+            with self.subTest(e_o=e_o, **kwargs):
+                species = ARCSpecies(label='spc', active={'e_o': e_o, 'occ': occ, 'closed': closed}, **kwargs)
+                error = self._start_only_sp(species, sp_level=self._MRCI)[0]
+                if left is None:
+                    self.assertIsNone(error)
+                else:
+                    self.assertIn(f': spc: "e_o" has {e_o[0]} electrons, but the charge and "closed" leave {left}. ARC',
+                                  str(error))
+
+    def test_is_one_determinant(self):
+        """A space is one determinant if one spin has no freedom and the other has at most one electron or one hole"""
+        for name, electrons, orbitals, multiplicity, expected in [
+                ('TS point 1', 11, 6, 2, True), ('HO2 with no empty orbital', 13, 7, 2, True), ('N', 5, 4, 4, True),
+                ('N p only', 3, 3, 4, True), ('O', 6, 4, 3, False), ('O p only', 4, 3, 3, True), ('C', 4, 4, 3, False),
+                ('H', 1, 1, 2, True), ('CH3NH2 with no empty orbital', 4, 2, 1, True), ('O2 pi* only', 2, 2, 3, True),
+                ('O2', 8, 6, 3, False), ('O2 all valence', 12, 8, 3, False), ('HO2 all valence', 13, 9, 2, False),
+                ('NO all valence', 11, 8, 2, False), ('OH all valence', 7, 5, 2, False), ('H2', 2, 2, 1, False),
+                ('CH2 triplet', 2, 2, 3, True), ('CH3 all valence', 7, 7, 2, False), ('allyl pi', 3, 3, 2, False),
+                ('two electrons in three orbitals, triplet', 2, 3, 3, True)]:
+            with self.subTest(name=name):
+                self.assertIs(scheduler.is_one_determinant(electrons, orbitals, multiplicity), expected)
+
+    def test_a_space_of_one_determinant_is_a_warning(self):
+        """CH3 with one electron in one orbital starts with one WARNING, and its multireference job is asked for"""
+        self.spc1.active = self._METHYLAMINE_SPACE
+        ch3 = ARCSpecies(label='CH3', smiles='[CH3]', active={'e_o': [1, 1], 'occ': [4, 1], 'closed': [3, 1]},
+                         xyz='C 0.0 0.0 0.0\nH 0.0 1.08 0.0\nH 0.935 -0.54 0.0\nH -0.935 -0.54 0.0')
+        with self.assertLogs('arc', level='WARNING') as cm:
+            self.assertEqual(self._start_only_sp(self.spc1, ch3, sp_level=self._MRCI), (None, ['mrci', 'mrci']))
+        self.assertEqual([record.getMessage() for record in cm.records
+                          if record.levelno == logging.WARNING and 'determinant' in record.getMessage()],
+                         ['CH3: 1 electrons in 1 orbitals with multiplicity 2 is one determinant; the multireference '
+                          'step of this species is a single-reference CI.'])
+
+    def test_a_casscf_block_from_the_user_does_not_excuse_an_mrci_method(self):
+        """ARC writes the active space of an Orca method with mrci from the species, so a %casscf block is refused"""
+        self.spc1.active = self._METHYLAMINE_SPACE
+        for method, software, is_refused in [('mrci', 'orca', True), ('casscf_mrci', 'orca', True),
+                                             ('casscf_mrci_nevpt2', 'orca', True), ('sc-nevpt2', 'orca', False),
+                                             ('sc-nevpt2', 'molpro', True)]:
+            with self.subTest(method=method, software=software):
+                error, methods = self._start_only_sp(self.spc1, sp_level=Level(repr={
+                    'method': method, 'basis': 'cc-pvtz', 'software': software,
+                    'args': {'block': {'space': '%casscf\n nel 4\n norb 4\nend'}}}))
+                self.assertEqual((error is not None, methods), (is_refused, list() if is_refused else [method]))
+                if is_refused:
+                    self.assertIn(f'levels: sp_level {method}/cc-pvtz (sp job in {software}).', error)
+                    self.assertIs('not from a %casscf block' in error, software == 'orca')
+
+    def test_start_asks_no_irc_endpoint_for_a_space(self):
+        """An IRC endpoint gets no sp job, so it needs no active space. A TS with an IRC label needs one"""
+        self.spc1.active, xyz = self._METHYLAMINE_SPACE, self.spc1.get_xyz()
+        endpoint = ARCSpecies(label='IRC_TS0_1', smiles='CN', xyz=xyz, irc_label='TS0')
+        ts = ARCSpecies(label='TS0', is_ts=True, xyz=xyz, multiplicity=1, irc_label='IRC_TS0_1 IRC_TS0_2')
+        adaptive = {'adaptive_levels': {(1, 'inf'): {('sp',): self._MRCI}}}
+        for levels in ({'sp_level': self._MRCI}, adaptive):
+            with self.subTest(levels=str(levels)):
+                self.assertIsNone(self._start_only_sp(self.spc1, endpoint, **levels)[0])
+        with self.subTest('a TS'):
+            self.assertIsNotNone(self._start_only_sp(self.spc1, ts, **adaptive)[0])
+
+    def test_start_refuses_bde_fragments_at_a_multireference_level(self):
+        """The fragments are made during the run, with no active space. With bde off, or at DFT, the run starts"""
+        species = ARCSpecies(label='spc', smiles='CN', bdes=[(1, 2)], active=self._METHYLAMINE_SPACE)
+        self.assertIsNone(self._start_only_sp(species, sp_level=self._MRCI)[0])
+        self.assertIsNone(self._start_only_sp(species, on={'bde'})[0])
+        self.assertIn(': spc: ARC makes its fragments during the run, with no active space. ARC does not choose',
+                      str(self._start_only_sp(species, on={'bde'}, sp_level=self._MRCI)[0]))
+
+    def test_start_refuses_a_reaction_whose_ts_is_not_listed(self):
+        """The TS is named, also by the label that ARC gives it. A listed TS with no multiplicity skips that check"""
+        self.spc1.active, level = self._METHYLAMINE_SPACE, self._MRCI
+        for ts_label in ('TS0', None):
+            with self.subTest(ts_label=ts_label):
+                rxn = ARCReaction(r_species=[self.spc1], p_species=[self.spc1], ts_label=ts_label)
+                rxn.index = 0
+                self.assertIn('molpro)): TS0: no active space. ARC does not choose',
+                              str(self._start_only_sp(self.spc1, sp_level=level, rxn_list=[rxn])[0]))
+        for multiplicity, reason in [(None, None), (1, '3 electrons in 4 orbitals cannot have multiplicity 1')]:
+            with self.subTest(multiplicity=multiplicity):
+                ts = ARCSpecies(label='TS0', is_ts=True, multiplicity=multiplicity,
+                                active={**self._METHYLAMINE_SPACE, 'e_o': [3, 4]})
+                self.assertIs(ts.multiplicity, multiplicity)
+                self.assertIn(str(reason), str(self._start_only_sp(self.spc1, ts, sp_level=level)[0]))
+
+    def test_a_finished_coupled_cluster_sp_stores_no_active_space(self):
+        """The active space of a species is only what the user gives"""
+        self.sched1.post_sp_actions(label='methylamine', level=Level(repr='ccsd(t)/cc-pvtz'),
+                                    sp_path=os.path.join(ARC_TESTING_PATH, 'sp', 'mehylamine_CCSD(T).out'))
+        self.assertAlmostEqual(self.spc1.e_elect, -251360.00924747565)
+        self.assertIsNone(self.spc1.active)
+
+    def test_a_running_ccsd_job_of_an_earlier_version_is_followed_by_the_multireference_job(self):
+        """The energy of a CCSD job from a restart file is not taken as that of the MRCI sp, and its path is not kept"""
+        self.spc1.active = self._METHYLAMINE_SPACE
+        with patch('arc.job.adapters.molpro.MolproAdapter.set_files'), \
+                patch.multiple(Scheduler, run_job=MagicMock(), save_restart_dict=MagicMock()):
+            job = job_factory(job_adapter='molpro', project='test', project_directory=self.project_directory,
+                              job_type='sp', level=Level(method='ccsd', basis='cc-pvdz', software='molpro'),
+                              species=[self.spc1], ess_settings=self.ess_settings)
+            sched = self._start_at_levels(sp_level=self._MRCI, restart_dict={
+                'output': dict(), 'running_jobs': {'methylamine': [job.as_dict()]}})[0]
+            job = sched.job_dict['methylamine']['sp'][job.job_name]
+            job.job_status = ['done', {'status': 'done', 'keywords': list(), 'error': '', 'line': ''}]
+            job.local_path_to_output_file = os.path.join(ARC_TESTING_PATH, 'sp', 'mehylamine_CCSD(T).out')
+            sched.check_sp_job(label='methylamine', job=job)
+            self.assertEqual([call.kwargs['level_of_theory'].method for call in sched.run_job.call_args_list], ['mrci'])
+        self.assertIsNone(self.spc1.e_elect)
+        self.assertEqual(sched.output['methylamine']['paths']['sp'], '')
+
+    def test_start_does_not_judge_the_level_of_a_job_that_is_off(self):
+        """A multireference freq or scan level is refused only if its jobs are on"""
+        for argument, job_type in [('freq_level', 'freq'), ('scan_level', 'rotors')]:
+            levels = {argument: Level(method='casscf', basis='cc-pvtz', software='molpro')}
+            with self.subTest(argument=argument):
+                self.assertIsNone(self._start_only_sp(self.spc1, **levels)[0])
+                self.assertIn(f'levels: {argument} casscf/cc-pvtz',
+                              str(self._start_only_sp(self.spc1, on={job_type}, **levels)[0]))
 
     def test_is_multireference_form_served(self):
         """The form is judged by the whole method, the program, and the job type"""
