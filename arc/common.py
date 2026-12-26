@@ -671,7 +671,8 @@ def find_old_project_directory(content: dict, project_directory: str) -> str | N
     """
     Find the project directory a restart file was written in: the absolute one that its running jobs state,
     otherwise the most common one among the paths in ``output``, or, if it has none, among the paths that ARC saved
-    in the species. A choice between several is logged as a warning.
+    in the species. If the project was moved, a choice between several is logged as a warning, and so is any other
+    project in ``output`` if the running jobs state one.
 
     Args:
         content (dict): The content of the restart file.
@@ -693,10 +694,10 @@ def find_old_project_directory(content: dict, project_directory: str) -> str | N
 
     map_strings(content.get('output'), infer)
     candidates = stated or inferred or count_species_directories(content.get('species'), project_directory)
-    if project_directory in candidates:
-        return project_directory
-    old, *others = [directory for directory, _ in candidates.most_common()] or [None]
-    if others and not stated:
+    old = project_directory if project_directory in candidates else next(iter(dict(candidates.most_common())), None)
+    others = [directory for directory, _ in (inferred if stated else candidates).most_common()
+              if directory not in (old, project_directory)]
+    if others and old != project_directory:
         logger.warning(f'The restart file has paths of several projects. Rebasing only the paths in "{old}" '
                        f'on "{project_directory}". Paths in {others} are not rebased by this step.')
     return old

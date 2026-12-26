@@ -1990,11 +1990,11 @@ class TestRebaseRestartPaths(unittest.TestCase):
         for text in [f'/old/q/{geo}', f'/old/q/{irc}', self.here]:
             self.assertIn(text, named[0])
 
-    def read_with_a_running_job(self, *projects: str) -> tuple[dict, list[str]]:
-        """Read a restart file with a running job in ``/old/p`` and a path of each given project in ``output``"""
+    def read_with_a_running_job(self, *projects: str, stated: str = '/old/p') -> tuple[dict, list[str]]:
+        """Read a restart file with a running job in the stated project and a path of each given one in ``output``"""
         content, warnings = self.read_with_warnings(
             {'output': {'x': [f'{project}/calcs/Species/x/opt_a1/output.out' for project in projects]},
-             'running_jobs': {'x': [{'job_name': 'sp_a2', 'project_directory': '/old/p'}]}})
+             'running_jobs': {'x': [{'job_name': 'sp_a2', 'project_directory': stated}]}})
         return content['output'], warnings
 
     def test_running_jobs_and_output_name_different_projects(self):
@@ -2008,6 +2008,12 @@ class TestRebaseRestartPaths(unittest.TestCase):
         """Test that no warning comes when ``output`` has only paths of the running jobs' project and of this one"""
         output, warnings = self.read_with_a_running_job('/old/p', self.here)
         self.assertEqual(output, {'x': [f'{self.here}/calcs/Species/x/opt_a1/output.out'] * 2})
+        self.assertEqual(warnings, [])
+
+    def test_running_jobs_name_this_project_and_output_another_one(self):
+        """Test that no warning comes when the project was not moved, though ``output`` has a path of another one"""
+        output, warnings = self.read_with_a_running_job('/old/q', stated=self.here)
+        self.assertEqual(output, {'x': ['/old/q/calcs/Species/x/opt_a1/output.out']})
         self.assertEqual(warnings, [])
 
 
