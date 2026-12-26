@@ -372,15 +372,15 @@ class JobAdapter(ABC):
         if self.job_type in ('freq', 'optfreq'):
             freqs = parser.parse_frequencies(path)
             linear = is_xyz_linear(xyz if self.job_type == 'optfreq' else self.xyz)
-            count = 3 * n if self.job_adapter == 'torchani' else max(0, 3 * n - (5 if linear else 6))
-            if freqs is None or len(freqs) != count:
+            if np.shape(freqs) != (max(0, 3 * n - (5 if linear else 6)),):
                 raise ValueError('Incomplete frequencies')
+            file_xyz = data.get('xyz') or dict()
             if self.job_adapter == 'torchani' and (
-                    'modes' not in data or 'schema_version' not in data
-                    or tuple((data.get('xyz') or dict()).get('symbols') or ()) != tuple(self.xyz['symbols'])):
+                    'schema_version' not in data or len(data.get('modes') or ()) != len(freqs)
+                    or tuple(file_xyz.get('symbols') or ()) != tuple(self.xyz['symbols'])
+                    or np.shape(file_xyz.get('coords')) != (n, 3) or not np.isfinite(file_xyz['coords']).all()):
                 raise ValueError('Incomplete frequency output')
-            dropped = self.count_zero_modes(data.get('opt_xyz')) if self.job_adapter == 'torchani' else 0
-            finite = np.isfinite(freqs[dropped:])
+            finite = np.isfinite(freqs)
             if not finite.all():
                 raise ValueError(f'{(~finite).sum()} of {len(finite)} kept frequencies are not finite (nan or inf)')
         elif self.job_type == 'scan':

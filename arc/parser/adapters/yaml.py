@@ -13,6 +13,7 @@ from arc.parser.factory import register_ess_adapter
 from arc.species.converter import str_to_xyz
 
 CARTESIAN_NORMAL_MODE_SCHEMA_VERSION = 2
+VIBRATIONS_ONLY_SCHEMA_VERSION = 3
 CARTESIAN_CONVENTION = 'cartesian_unit_norm'
 LEGACY_CONVENTION = 'legacy_mass_deweighted_unnormalized'
 MASS_WEIGHTED_MARGIN = 0.5
@@ -133,7 +134,8 @@ class YAMLParser(ESSAdapter, ABC):
 
     def parse_frequencies(self) -> np.ndarray | None:
         """
-        Parse the frequencies from a freq job output file.
+        Parse the frequencies from a freq job output file. A file from before schema version 2 may have no geometry,
+        and its modes then give the number of atoms.
 
         Returns: np.ndarray | None
             The parsed frequencies (in cm^-1).
@@ -141,6 +143,11 @@ class YAMLParser(ESSAdapter, ABC):
         freqs = self.data.get('freqs')
         if freqs is None:
             freqs = self.data.get('frequencies')
+        xyz, modes = self.data.get('opt_xyz') or self.data.get('xyz'), self.data.get('modes')
+        n_atoms = len(xyz.get('symbols') or ()) if isinstance(xyz, dict) else len(modes[0]) if modes else 0
+        if freqs and len(freqs) == 3 * n_atoms and self.get_schema_version() < VIBRATIONS_ONLY_SCHEMA_VERSION:
+            logger.warning(f'The {len(freqs)} frequencies in {self.log_file_path} include translations and rotations. '
+                           f'Discard them and run the frequency job again.')
         return np.array(freqs, dtype=np.float64) if freqs is not None else None
 
     def parse_normal_mode_displacement(self) -> tuple[np.ndarray | None, np.ndarray | None]:
