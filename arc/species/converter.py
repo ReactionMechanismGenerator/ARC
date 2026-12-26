@@ -463,6 +463,7 @@ def xyz_from_data(coords, numbers=None, symbols=None, isotopes=None) -> dict:
 
 def species_to_sdf_file(species: 'ARCSpecies',
                         path: str,
+                        xyz: dict | None = None,
                         ):
     """
     Write an SDF file with coordinates and connectivity information.
@@ -470,11 +471,13 @@ def species_to_sdf_file(species: 'ARCSpecies',
     Args:
         species (ARCSpecies): The ARCSpecies object instance.
         path (str): The full path to the .sdf file that will be saved.
+        xyz (dict, optional): The coordinates to write, ordered as the atoms of the species.
+                              If not given, those of the species are written.
     """
     if species.mol is None:
         species.mol_from_xyz()
     if species.mol is not None:
-        rdkit_mol = rdkit_conf_from_mol(species.mol, species.get_xyz())[1]
+        rdkit_mol = rdkit_conf_from_mol(species.mol, xyz if xyz is not None else species.get_xyz())[1]
         w = SDWriter(path)
         w.write(rdkit_mol)
         w.close()

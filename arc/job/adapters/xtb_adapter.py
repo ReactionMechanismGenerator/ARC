@@ -292,7 +292,7 @@ class xTBAdapter(JobAdapter):
         if self.species[0].mol is None:
             self.species[0].mol_from_xyz()
         if not self.is_opt_ts_job() and self.species[0].mol is not None:
-            species_to_sdf_file(species=self.species[0], path=self.sdf_path)
+            species_to_sdf_file(species=self.species[0], path=self.sdf_path, xyz=self.xyz)
             with open(os.path.join(self.local_path, input_filenames[self.job_adapter]), 'w') as f:
                 f.write(self.long_command)
 

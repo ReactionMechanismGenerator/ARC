@@ -7,6 +7,7 @@ This module contains unit tests of the arc.species.converter module
 
 import math
 import os
+import tempfile
 
 import numpy as np
 from scipy.spatial.transform import Rotation
@@ -929,6 +930,21 @@ M  END
 $$$$
 """
         self.assertEqual(sdf_content, expected_sdf)
+
+    def test_species_to_sdf_file_with_a_given_xyz(self):
+        """An SDF file holds the geometry that is given, else that of the species, which keeps its own geometry"""
+        spc = ARCSpecies(label='NCC', smiles='NCC')
+        own = spc.get_xyz()
+        given = {**own, 'coords': tuple((x + 1.0, -y, z) for x, y, z in own['coords'])}
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, 'mol.sdf')
+            for arguments, expected in (({'xyz': given}, given), ({}, own)):
+                with self.subTest(arguments=list(arguments)):
+                    converter.species_to_sdf_file(spc, path, **arguments)
+                    mol = Chem.SDMolSupplier(path, removeHs=False)[0]
+                    self.assertEqual(tuple(atom.GetSymbol() for atom in mol.GetAtoms()), own['symbols'])
+                    np.testing.assert_allclose(mol.GetConformer().GetPositions(), expected['coords'], atol=1e-4)
+                    self.assertEqual(spc.get_xyz(), own)
 
     def test_sort_xyz_using_indices(self):
         """Test the sort_xyz_using_indices() function."""
