@@ -51,6 +51,25 @@ class TestRestartPathsOfTwoProjects(unittest.TestCase):
         with open(path, 'w') as f:
             f.write(text)
 
+    def make_restart(self, geo_paths: dict[str, str], species: list[dict]) -> dict:
+        """
+        Make the content of a restart file.
+
+        Args:
+            geo_paths (dict[str, str]): The ``geo`` path in ``output`` by species label.
+            species (list[dict]): The species of the restart file.
+
+        Returns:
+            dict: The content, with no project directory.
+        """
+        job_types = ['conf_opt', 'conf_sp', 'opt', 'fine', 'freq', 'sp', 'rotors', 'orbitals', 'bde', 'onedmin',
+                     'irc', 'stability']
+        return {'project': 'restart_paths',
+                'ess_settings': {'gaussian': 'local'},
+                'job_types': {job_type: False for job_type in job_types},
+                'output': {label: {'paths': {'geo': geo}} for label, geo in geo_paths.items()},
+                'species': species}
+
     def read_restart(self, geo_paths: dict[str, str], species: list[dict]) -> dict:
         """
         Write a restart file in the current project folder and read it with that folder as the project directory.
@@ -62,15 +81,8 @@ class TestRestartPathsOfTwoProjects(unittest.TestCase):
         Returns:
             dict: The arguments for ARC.
         """
-        job_types = ['conf_opt', 'conf_sp', 'opt', 'fine', 'freq', 'sp', 'rotors', 'orbitals', 'bde', 'onedmin',
-                     'irc', 'stability']
         path = os.path.join(self.here, 'restart.yml')
-        save_yaml_file(path=path,
-                       content={'project': 'restart_paths',
-                                'ess_settings': {'gaussian': 'local'},
-                                'job_types': {job_type: False for job_type in job_types},
-                                'output': {label: {'paths': {'geo': geo}} for label, geo in geo_paths.items()},
-                                'species': species})
+        save_yaml_file(path=path, content=self.make_restart(geo_paths=geo_paths, species=species))
         content = read_yaml_file(path=path, project_directory=self.here)
         content.setdefault('project_directory', self.here)
         return content
@@ -124,6 +136,19 @@ class TestRestartPathsOfTwoProjects(unittest.TestCase):
                         f'After read_yaml_file(): {os.path.relpath(path_after_read, self.root)}. '
                         f'After ARC(): {os.path.relpath(path_after_arc, self.root)}. '
                         f'Warnings seen: {len(warnings)}.')
+
+    def test_missing_geo_is_replaced_with_a_warning_when_no_file_was_read(self):
+        """Test that ARC replaces a missing geo path in the arguments it is given, and one warning has the path"""
+        self.write_here(ETHANOL_GEO, 'the geometry of ethanol')
+        old = os.path.join(self.other, ETHANOL_GEO)
+        arguments = self.make_restart(geo_paths={'ethanol': old}, species=[{'label': 'ethanol', 'smiles': 'CCO'}])
+        logger = get_logger()
+        with patch.object(logger, 'handle', wraps=logger.handle) as handle:
+            arc_object = ARC(project_directory=self.here, **arguments)
+        self.assertEqual(arc_object.output['ethanol']['paths']['geo'], os.path.join(self.here, ETHANOL_GEO))
+        records = [call.args[0] for call in handle.call_args_list]
+        warnings = [record.getMessage() for record in records if record.levelno >= logging.WARNING]
+        self.assertEqual(len([warning for warning in warnings if old in warning]), 1)
 
 
 if __name__ == '__main__':

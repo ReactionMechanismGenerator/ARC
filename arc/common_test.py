@@ -1941,6 +1941,97 @@ class TestRebaseRestartPaths(unittest.TestCase):
         self.assertEqual(self.read_species(*species, geo='/old/p/calcs/Species/x/opt_a1/output.out'),
                          [species[0], {'checkfile': f'{self.here}/{path}'}])
 
+    def read_with_warnings(self, restart: dict) -> tuple[dict, list[str]]:
+        """Read a restart file with the given content, and return what was read and the text of each warning"""
+        logger = common.get_logger()
+        with patch.object(logger, 'handle', wraps=logger.handle) as handle:
+            content = self.read(common.to_yaml(restart))
+        records = [call.args[0] for call in handle.call_args_list]
+        return content, [record.getMessage() for record in records if record.levelno >= logging.WARNING]
+
+    def check_path_left_in_the_other_project(self, field: str, files_in: list[str], moves: bool):
+        """
+        Check a restart file with a path of the current project in ``output`` and one of the other in a species.
+
+        Args:
+            field (str): The field of the species that has the path of the other project.
+            files_in (list[str]): The project folders that have the file.
+            moves (bool): Whether the path must move, with one warning that has it in full. Else no warning may come.
+        """
+        place = f'calcs/Species/x/{field}_a1/output.out'
+
+        def species(project: str) -> dict:
+            path = f'{project}/{place}'
+            return {'log': {'derived_stability_verdict': {'log': path}},
+                    'log_path': {'ts_guesses': [{'log_path': path}]},
+                    'method_source_paths': {'ts_guesses': [{'method_source_paths': {'xtb_gsm': path}}]},
+                    'scan_path': {'rotors_dict': {0: {'scan_path': path}}}}.get(field, {field: path})
+
+        self.make_files(*[f'{project}/{place}' for project in files_in])
+        content, warnings = self.read_with_warnings(
+            {'output': {'x': {'paths': {'geo': f'{self.here}/calcs/Species/x/opt_a0/output.out'}}},
+             'species': [species(self.other)]})
+        self.assertEqual(content['species'], [species(self.here if moves else self.other)])
+        self.assertEqual([f'{self.other}/{place}' in warning for warning in warnings], [True] if moves else [])
+
+    def test_left_path_moves_when_its_file_is_only_here(self):
+        """Test that each path ARC saves in a species moves with a warning if its file is only in this project"""
+        for field in ['checkfile', 'log', 'log_path', 'method_source_paths', 'scan_path']:
+            with self.subTest(field=field):
+                self.check_path_left_in_the_other_project(field, files_in=[self.here], moves=True)
+
+    def test_left_path_stays_when_its_file_is_still_there(self):
+        """Test that a path of another project stays when its file is there, though this project has one as well"""
+        for field in ['checkfile', 'log', 'log_path', 'method_source_paths', 'scan_path']:
+            with self.subTest(field=field):
+                self.check_path_left_in_the_other_project(field, files_in=[self.here, self.other], moves=False)
+
+    def test_left_path_stays_when_its_file_is_nowhere(self):
+        """Test that a path of another project stays when neither project has its file"""
+        for field in ['checkfile', 'log', 'log_path', 'method_source_paths', 'scan_path']:
+            with self.subTest(field=field):
+                self.check_path_left_in_the_other_project(field, files_in=[], moves=False)
+
+    def test_left_path_that_a_user_gave_stays(self):
+        """Test that the path of a species file stays when its file is only in this project"""
+        self.check_path_left_in_the_other_project('yml_path', files_in=[self.here], moves=False)
+
+    def test_left_paths_of_a_second_old_project_in_output(self):
+        """Test that the paths of a second old project move if their files are here, and one warning has them all"""
+        geo, irc = 'calcs/Species/x/opt_a1/output.out', 'calcs/TSs/TS0/irc_a2/output.out'
+        self.make_files(f'{self.here}/{geo}', f'{self.here}/{irc}')
+
+        def output(second: str, first: str) -> dict:
+            return {'x': {'paths': {'geo': f'{second}/{geo}', 'irc': [f'{second}/{irc}']}},
+                    'y': {'paths': {key: f'{first}/calcs/Species/y/{key}/output.out' for key in ['geo', 'freq', 'sp']}}}
+
+        content, warnings = self.read_with_warnings({'output': output(second='/old/q', first='/old/p')})
+        self.assertEqual(content['output'], output(second=self.here, first=self.here))
+        named = [warning for warning in warnings if f'/old/q/{geo}' in warning or f'/old/q/{irc}' in warning]
+        self.assertEqual(len(named), 1)
+        for text in [f'/old/q/{geo}', f'/old/q/{irc}', self.here]:
+            self.assertIn(text, named[0])
+
+    def read_with_a_running_job(self, *projects: str) -> tuple[dict, list[str]]:
+        """Read a restart file with a running job in ``/old/p`` and a path of each given project in ``output``"""
+        content, warnings = self.read_with_warnings(
+            {'output': {'x': [f'{project}/calcs/Species/x/opt_a1/output.out' for project in projects]},
+             'running_jobs': {'x': [{'job_name': 'sp_a2', 'project_directory': '/old/p'}]}})
+        return content['output'], warnings
+
+    def test_running_jobs_and_output_name_different_projects(self):
+        """Test that the project of the running jobs decides, and one warning names it and the one in ``output``"""
+        output, warnings = self.read_with_a_running_job('/old/p', '/old/q')
+        self.assertEqual(output, {'x': [f'{self.here}/calcs/Species/x/opt_a1/output.out',
+                                        '/old/q/calcs/Species/x/opt_a1/output.out']})
+        self.assertEqual([('/old/p' in warning, '/old/q' in warning) for warning in warnings], [(True, True)])
+
+    def test_running_jobs_and_output_name_the_same_project(self):
+        """Test that no warning comes when ``output`` has only paths of the running jobs' project and of this one"""
+        output, warnings = self.read_with_a_running_job('/old/p', self.here)
+        self.assertEqual(output, {'x': [f'{self.here}/calcs/Species/x/opt_a1/output.out'] * 2})
+        self.assertEqual(warnings, [])
+
 
 if __name__ == '__main__':
     unittest.main(testRunner=unittest.TextTestRunner(verbosity=2))
