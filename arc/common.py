@@ -554,6 +554,8 @@ def rebase_restart_paths(content: dict | list, project_directory: str) -> dict |
     is returned as it is. In a restart file, each string value that is the old project directory or a path inside it
     is rebased, and the project directory of the file and of each running job becomes the current one.
     If the old project directory is the root folder, only paths in ``/calcs`` and ``/output`` are rebased.
+    Then, also in a project that was not moved, each path that ARC saved in ``output`` or in a species and that was
+    left in another project is replaced if its file is only in the current one (see ``replace_left_path``).
 
     Args:
         content (dict | list): The content of the file.
@@ -572,7 +574,79 @@ def rebase_restart_paths(content: dict | list, project_directory: str) -> dict |
     for entry in [content] + [job for jobs in (content.get('running_jobs') or dict()).values() for job in jobs]:
         if 'project_directory' in entry:
             entry['project_directory'] = new
+    replaced = list()
+
+    def replace(value: str) -> str:
+        return replace_left_path(value, new, replaced)
+
+    if content.get('output'):
+        content['output'] = map_strings(content['output'], replace)
+    if isinstance(content.get('species'), list):
+        content['species'] = [map_saved_species_paths(spc, replace) for spc in content['species']]
+    warn_of_replaced_paths(replaced, new)
     return content
+
+
+def replace_left_path(path: str, project_directory: str, replaced: list[str]) -> str:
+    """
+    Replace a path that was left in another project by the path at the same place in the current project,
+    if its file is missing there and the current project has one. Any other path is returned as it is.
+
+    Args:
+        path (str): The path, one that ARC saved and not one that a user gave.
+        project_directory (str): The current project directory.
+        replaced (list[str]): The paths that were replaced so far. The path is added to it if it is replaced.
+
+    Returns:
+        str: The path to use.
+    """
+    match = PROJECT_SUBFOLDER_PATH.match(path)
+    if match is None or os.path.isfile(path):
+        return path
+    local = project_directory.rstrip('/') + path[len(match.group(1)):]
+    if not os.path.isfile(local):
+        return path
+    replaced.append(path)
+    return local
+
+
+def warn_of_replaced_paths(replaced: list[str], project_directory: str):
+    """
+    Log one warning with all the paths that ``replace_left_path`` replaced, if there are any.
+
+    Args:
+        replaced (list[str]): The paths that were replaced, as they were before.
+        project_directory (str): The current project directory.
+    """
+    if replaced:
+        logger.warning(f'The files of the following paths are missing. Taking the files at the same places in the '
+                       f'current project "{project_directory}" instead:\n' + '\n'.join(dict.fromkeys(replaced)))
+
+
+def map_saved_species_paths(species: Any, function: Callable[[str], str]) -> Any:
+    """
+    Apply a function to each path that ARC saved in a species of a restart file, and not to those that a user gave.
+
+    Args:
+        species (Any): The species. If it is not a dictionary, it is returned as it is.
+        function (Callable[[str], str]): The function to apply.
+
+    Returns:
+        Any: A copy of the species with the results.
+    """
+    def apply(entry: Any, *fields: str) -> Any:
+        return {key: map_strings(val, function) if key in fields else val for key, val in entry.items()} \
+            if isinstance(entry, dict) else entry
+
+    species = apply(species, 'checkfile')
+    if isinstance(species, dict):
+        if 'derived_stability_verdict' in species:
+            species['derived_stability_verdict'] = apply(species['derived_stability_verdict'], 'log')
+        if isinstance(guesses := species.get('ts_guesses'), list):
+            species['ts_guesses'] = [apply(guess, 'log_path', 'method_source_paths') for guess in guesses]
+        if isinstance(rotors := species.get('rotors_dict'), dict):
+            species['rotors_dict'] = {key: apply(rotor, 'scan_path') for key, rotor in rotors.items()}
+    return species
 
 
 def map_strings(value: Any, function: Callable[[str], str]) -> Any:
@@ -623,8 +697,8 @@ def find_old_project_directory(content: dict, project_directory: str) -> str | N
         return project_directory
     old, *others = [directory for directory, _ in candidates.most_common()] or [None]
     if others and not stated:
-        logger.warning(f'The restart file has paths of several projects. Rebasing the paths in "{old}" '
-                       f'on "{project_directory}", and leaving the paths in {others} as they are.')
+        logger.warning(f'The restart file has paths of several projects. Rebasing only the paths in "{old}" '
+                       f'on "{project_directory}". Paths in {others} are not rebased by this step.')
     return old
 
 
@@ -643,10 +717,7 @@ def count_species_directories(species: list[dict] | None, project_directory: str
     """
     saved, files, counts = list(), dict(), Counter()
     for spc in species or list():
-        guesses, rotors = spc.get('ts_guesses') or list(), spc.get('rotors_dict') or dict()
-        map_strings([spc.get('checkfile'), (spc.get('derived_stability_verdict') or dict()).get('log'),
-                     [[guess.get('log_path'), guess.get('method_source_paths')] for guess in guesses],
-                     [rotor.get('scan_path') for rotor in rotors.values()]], saved.append)
+        map_saved_species_paths(spc, saved.append)
     for match in filter(None, map(PROJECT_SUBFOLDER_PATH.match, saved)):
         files.setdefault(match.group(1), set()).add(match.string)
     for directory, paths in files.items():
