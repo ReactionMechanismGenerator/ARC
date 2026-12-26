@@ -3003,7 +3003,9 @@ class TestWriteOutputYml(unittest.TestCase):
         destinations = []
 
         def recording_replace(source, destination):
-            destinations.append(os.path.basename(destination))
+            """Record each destination but a temporary one, which save_yaml_file() replaces before the final file."""
+            if not os.fspath(destination).endswith('.tmp'):
+                destinations.append(os.path.basename(destination))
             return real_replace(source, destination)
 
         with patch('os.replace', side_effect=recording_replace):

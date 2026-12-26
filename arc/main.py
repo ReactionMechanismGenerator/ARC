@@ -18,6 +18,7 @@ from IPython.display import display
 from arc.common import (ARC_INPUT_SCHEMA_VERSION,
                         VERSION,
                         ARC_PATH,
+                        absolute_project_directory,
                         check_ess_settings,
                         delete_check_files,
                         get_logger,
@@ -287,7 +288,7 @@ class ARC(object):
 
         self.__version__ = VERSION
         self.verbose = verbose
-        self.project_directory = project_directory if project_directory is not None \
+        self.project_directory = absolute_project_directory(project_directory, base=os.getcwd()) if project_directory \
             else os.path.join(ARC_PATH, 'Projects', self.project)
         os.makedirs(self.project_directory, exist_ok=True)
         self.output = output

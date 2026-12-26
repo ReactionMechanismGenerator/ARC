@@ -628,6 +628,17 @@ class TestSpecies(unittest.TestCase):
             Species(label='spc', smiles='CC', charge='neutral')
         self.assertIn('charge', str(cm.exception))
 
+    def test_bdes_accepts_the_bare_all_h_string(self):
+        """Test that bdes: all_h is accepted and normalized to the one-entry list form"""
+        self.assertIsNone(Species(label='spc', smiles='CC').bdes)
+        self.assertEqual(Species(label='spc', smiles='CC', bdes='all_h').bdes, ['all_h'])
+        self.assertEqual(Species(label='spc', smiles='CC', bdes=['all_h', [1, 2]]).bdes, ['all_h', [1, 2]])
+        dumped = ARCInput(project='bde_proj', species=[{'label': 'spc', 'smiles': 'CC', 'bdes': 'all_h'}]).as_input_dict()
+        self.assertEqual(dumped['species'][0]['bdes'], ['all_h'])
+        for bad in ['all', 'ALL_H', '']:
+            with self.assertRaises(ValidationError):
+                Species(label='spc', smiles='CC', bdes=bad)
+
     def test_strict_int_fields_reject_quoted_strings(self):
         """Test that int fields reject quoted numeric strings instead of laxly coercing them"""
         with self.assertRaises(ValidationError) as cm:

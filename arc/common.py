@@ -14,14 +14,16 @@ import os
 import pprint
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
+import uuid
 import warnings
 import yaml
-from collections import deque
+from collections import Counter, deque
 from typing import TYPE_CHECKING, Any
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 import numpy as np
 import pandas as pd
@@ -438,19 +440,20 @@ def read_yaml_file(path: str,
 
     Args:
         path (str): The YAML file path to read.
-        project_directory (str, optional): The current project directory to rebase upon.
+        project_directory (str, optional): The current project directory. If given, the paths of a restart file
+                                           are rebased on it (see ``rebase_restart_paths``).
 
     Returns: dict | list
         The content read from the file.
     """
-    if project_directory is not None:
-        path = globalize_paths(path, project_directory)
     if not isinstance(path, str):
         raise InputError(f'path must be a string, got {path} which is a {type(path)}')
     if not os.path.isfile(path):
         raise InputError(f'Could not find the YAML file {path}')
     with open(path, 'r') as f:
         content = yaml.load(stream=f, Loader=ARCYAMLLoader)
+    if project_directory is not None:
+        content = rebase_restart_paths(content, project_directory)
     return content
 
 
@@ -459,6 +462,12 @@ def save_yaml_file(path: str,
                    ) -> None:
     """
     Save a YAML file (usually an input / restart file, but also conformers file).
+
+    The content is written to a temporary file in the same directory, flushed and fsynced, and then
+    renamed onto ``path``, so a crash mid-write leaves either the old file or the new one, never a
+    truncated file. An existing file keeps its permission bits: its replacement is owner-only until it gets
+    them, before any content is written, so others can never read a private file. If ``path`` is a
+    symbolic link, the file it points to is replaced and the link stays.
 
     Args:
         path (str): The YAML file path to save.
@@ -469,8 +478,25 @@ def save_yaml_file(path: str,
     yaml_str = to_yaml(py_content=content)
     if '/' in path and os.path.dirname(path) and not os.path.exists(os.path.dirname(path)):
         os.makedirs(os.path.dirname(path))
-    with open(path, 'w') as f:
-        f.write(yaml_str)
+    path = os.path.realpath(path)
+    tmp_path = f'{path}.{uuid.uuid4().hex}.tmp'
+    mode = stat.S_IMODE(os.stat(path).st_mode) if os.path.isfile(path) else None
+    try:
+        if mode is None:
+            f = open(tmp_path, 'x')
+        else:
+            f = os.fdopen(os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w')
+        with f:
+            if mode is not None:
+                os.fchmod(f.fileno(), mode)
+            f.write(yaml_str)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
 
 
 def from_yaml(yaml_str: str) -> dict | list:
@@ -499,41 +525,139 @@ def to_yaml(py_content: list | dict) -> str:
     return yaml_str
 
 
-def globalize_paths(file_path: str,
-                    project_directory: str,
-                    ) -> str:
+def absolute_project_directory(project_directory: str, base: str) -> str:
     """
-    Rebase all file paths in the contents of the given file on the current project path.
-    Useful when restarting an ARC project in a different folder or on a different machine.
+    Get the absolute path of a project directory that a user stated. Symbolic links in it are kept.
 
     Args:
-        file_path (str): A path to the file to check.
-                         The contents of this file will be changed and saved as a different file.
+        project_directory (str): The stated project directory. It may be relative, or begin with ``~`` or ``~user``.
+        base (str): The directory that a relative project directory is counted from.
+
+    Returns:
+        str: The absolute project directory.
+    """
+    expanded = os.path.expanduser(project_directory)
+    if expanded.startswith('~'):
+        raise InputError(f'Could not find the home directory in the project directory "{project_directory}"')
+    return os.path.abspath(os.path.join(base, expanded))
+
+
+PROJECT_SUBFOLDER_PATH = re.compile(r'(?=/)(.*?)/(?:calcs/(?:Species|TSs|TS_guesses|batches)|output/(?:Species|rxns))/')
+
+
+def rebase_restart_paths(content: dict | list, project_directory: str) -> dict | list:
+    """
+    Rebase the paths in the content of a restart file on the current project directory.
+    Useful when restarting an ARC project in a different folder or on a different machine.
+
+    A restart file has a non-empty ``output`` or ``running_jobs``. Any other content, e.g., of a new input file,
+    is returned as it is. In a restart file, each string value that is the old project directory or a path inside it
+    is rebased, and the project directory of the file and of each running job becomes the current one.
+    If the old project directory is the root folder, only paths in ``/calcs`` and ``/output`` are rebased.
+
+    Args:
+        content (dict | list): The content of the file.
         project_directory (str): The current project directory to rebase upon.
 
-    Returns: str
-        A path to the respective file with rebased absolute file paths.
+    Returns:
+        dict | list: The content with the rebased paths.
     """
-    modified = False
-    new_lines = list()
-    if project_directory[-1] != '/':
-        project_directory += '/'
-    with open(file_path, 'r') as f:
-        lines = f.readlines()
-    for line in lines:
-        new_line = globalize_path(line, project_directory)
-        modified = modified or new_line != line
-        new_lines.append(new_line)
-    if modified:
-        base_name, file_name = os.path.split(file_path)
-        file_name_splits = file_name.split('.')
-        new_file_name = '.'.join(file_name_splits[:-1]) + '_globalized.' + str(file_name_splits[-1])
-        new_path = os.path.join(base_name, new_file_name)
-        with open(new_path, 'w') as f:
-            f.writelines(new_lines)
-        return new_path
-    else:
-        return file_path
+    if not isinstance(content, dict) or not (content.get('output') or content.get('running_jobs')):
+        return content
+    new = project_directory.rstrip('/')
+    old = find_old_project_directory(content, new)
+    if old is not None and old != new:
+        inside_old = re.compile(re.escape(old) + (r'(?:/|\Z)' if old else '/(?:calcs|output)/'))
+        content = map_strings(content, lambda value: new + value[len(old):] if inside_old.match(value) else value)
+    for entry in [content] + [job for jobs in (content.get('running_jobs') or dict()).values() for job in jobs]:
+        if 'project_directory' in entry:
+            entry['project_directory'] = new
+    return content
+
+
+def map_strings(value: Any, function: Callable[[str], str]) -> Any:
+    """
+    Apply a function to each string value in nested dictionaries, lists and tuples. Dictionary keys are not changed.
+
+    Args:
+        value (Any): The value to go through.
+        function (Callable[[str], str]): The function to apply.
+
+    Returns:
+        Any: A copy of the value with the results.
+    """
+    if isinstance(value, dict):
+        return {key: map_strings(val, function) for key, val in value.items()}
+    if isinstance(value, (list, tuple)):
+        return type(value)(map_strings(val, function) for val in value)
+    return function(value) if isinstance(value, str) else value
+
+
+def find_old_project_directory(content: dict, project_directory: str) -> str | None:
+    """
+    Find the project directory a restart file was written in: the absolute one that its running jobs state,
+    otherwise the most common one among the paths in ``output``, or, if it has none, among the paths that ARC saved
+    in the species. A choice between several is logged as a warning.
+
+    Args:
+        content (dict): The content of the restart file.
+        project_directory (str): The current project directory, returned if the running jobs state it, or if they
+                                 state none and the paths searched have it, since the project was not moved.
+
+    Returns:
+        str | None: The old project directory without a trailing slash, or ``None`` if none is found.
+    """
+    stated, inferred = Counter(), Counter()
+    for jobs in (content.get('running_jobs') or dict()).values():
+        stated.update(job['project_directory'].rstrip('/') for job in jobs
+                      if os.path.isabs(job.get('project_directory') or ''))
+
+    def infer(value: str) -> str:
+        if (match := PROJECT_SUBFOLDER_PATH.match(value)) is not None:
+            inferred[match.group(1)] += 1
+        return value
+
+    map_strings(content.get('output'), infer)
+    candidates = stated or inferred or count_species_directories(content.get('species'), project_directory)
+    if project_directory in candidates:
+        return project_directory
+    old, *others = [directory for directory, _ in candidates.most_common()] or [None]
+    if others and not stated:
+        logger.warning(f'The restart file has paths of several projects. Rebasing the paths in "{old}" '
+                       f'on "{project_directory}", and leaving the paths in {others} as they are.')
+    return old
+
+
+def count_species_directories(species: list[dict] | None, project_directory: str) -> Counter:
+    """
+    Count the files of each project directory among the paths that ARC saved in the species of a restart file.
+    Only files that are at the same place in the current project directory count, since a path that a user gave
+    can be in another project. If no directory counts, those whose files are all missing are logged in a warning.
+
+    Args:
+        species (list[dict] | None): The species in the restart file.
+        project_directory (str): The current project directory. It is always in the result if a path is in it.
+
+    Returns:
+        Counter: The number of files by project directory.
+    """
+    saved, files, counts = list(), dict(), Counter()
+    for spc in species or list():
+        guesses, rotors = spc.get('ts_guesses') or list(), spc.get('rotors_dict') or dict()
+        map_strings([spc.get('checkfile'), (spc.get('derived_stability_verdict') or dict()).get('log'),
+                     [[guess.get('log_path'), guess.get('method_source_paths')] for guess in guesses],
+                     [rotor.get('scan_path') for rotor in rotors.values()]], saved.append)
+    for match in filter(None, map(PROJECT_SUBFOLDER_PATH.match, saved)):
+        files.setdefault(match.group(1), set()).add(match.string)
+    for directory, paths in files.items():
+        found = [path for path in paths
+                 if os.path.isfile(project_directory + path[len(directory):])]
+        if found or directory == project_directory:
+            counts[directory] = len(found)
+    missing = [directory for directory, paths in files.items() if not any(map(os.path.isfile, paths))]
+    if missing and not counts:
+        logger.warning(f'Could not find the files of the old project in {missing}. Leaving their paths as they are.')
+    return counts
 
 
 def globalize_path(string: str,
@@ -550,7 +674,9 @@ def globalize_path(string: str,
     Returns: str
         A string with the rebased path.
     """
-    if '/calcs/Species/' in string or '/calcs/TSs/' in string and project_directory not in string:
+    new_directory = project_directory.rstrip('/') or project_directory
+    if any(f'/calcs/{folder}/' in string for folder in ('Species', 'TSs', 'TS_guesses')) \
+            and new_directory + '/' not in string:
         splits = string.split('/calcs/')
         prefix = splits[0].split('/')[0]
         new_string = prefix + project_directory

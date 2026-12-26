@@ -30,6 +30,13 @@ import uuid
 from enum import Enum
 
 
+class TaskOwnershipError(ValueError):
+    """
+    Raised when a worker writes to a task it no longer owns: the task was orphaned, reassigned or
+    finished, so its claim owner, claim token or status no longer match the writer's claim.
+    """
+
+
 class TaskState(str, Enum):
     """
     States for an individual task within a pipe run.
@@ -503,14 +510,19 @@ def update_task_state(pipe_root: str,
                       task_id: str,
                       new_status: TaskState | None = None,
                       lock_timeout: float = 30.0,
+                      expected_claimed_by: str | None = None,
+                      expected_claim_token: str | None = None,
+                      lease_expired_before: float | None = None,
                       **fields,
                       ) -> TaskStateRecord:
     """
     Atomically update a task's state record under a file lock.
 
     Acquires an exclusive lock on ``state.json.lock``, reads the current state,
-    validates any status transition and field invariants, applies updates, and
-    writes the result atomically (write to temp file, then rename).
+    checks the writer's ownership if asked to, validates any status transition and
+    field invariants, applies updates, and writes the result atomically (write to
+    temp file, then rename). Because the ownership check and the write happen under
+    the same lock, a worker whose task was reassigned cannot overwrite the new attempt.
 
     Args:
         pipe_root (str): Root directory of the pipe run.
@@ -518,6 +530,13 @@ def update_task_state(pipe_root: str,
         new_status (TaskState, optional): If provided, transition to this status
                                           (validated against allowed transitions).
         lock_timeout (float): Maximum seconds to wait for the lock.
+        expected_claimed_by (str, optional): If provided, the task must be claimed by this worker.
+        expected_claim_token (str, optional): If provided, the task must carry this claim token.
+                                              Giving either expectation also requires the task to be
+                                              CLAIMED or RUNNING.
+        lease_expired_before (float, optional): If provided (a Unix time), the task's lease must have expired
+                                                before it. Used to orphan a task: a lease that its worker
+                                                renewed after the caller read the state is left alone.
         **fields: Additional fields to update on the TaskStateRecord
                   (e.g., ``claimed_by='worker-3'``, ``lease_expires_at=1234567890.0``).
 
@@ -525,6 +544,8 @@ def update_task_state(pipe_root: str,
         TaskStateRecord: The updated state record.
 
     Raises:
+        TaskOwnershipError: If an ownership expectation is given and the task no longer meets it,
+                            or if ``lease_expired_before`` is given and the lease has not expired.
         ValueError: If the state transition or field invariants are invalid.
         TimeoutError: If the lock cannot be acquired within ``lock_timeout``.
     """
@@ -536,6 +557,12 @@ def update_task_state(pipe_root: str,
         _acquire_lock(lock_fd, lock_timeout)
         with open(state_path, 'r') as f:
             state = TaskStateRecord.from_dict(json.load(f))
+        if expected_claimed_by is not None or expected_claim_token is not None:
+            _check_ownership(state, task_id, expected_claimed_by, expected_claim_token)
+        if lease_expired_before is not None \
+                and (state.lease_expires_at is None or state.lease_expires_at >= lease_expired_before):
+            raise TaskOwnershipError(f'The lease of task {task_id} has not expired '
+                                     f'(lease_expires_at={state.lease_expires_at}).')
         if new_status is not None:
             current = TaskState(state.status)
             check_valid_transition(current, new_status)
@@ -554,6 +581,65 @@ def update_task_state(pipe_root: str,
     finally:
         fcntl.flock(lock_fd, fcntl.LOCK_UN)
         lock_fd.close()
+
+
+def renew_lease(pipe_root: str,
+                task_id: str,
+                worker_id: str,
+                claim_token: str,
+                lease_seconds: float,
+                lock_timeout: float = 30.0,
+                ) -> float:
+    """
+    Extend the lease of a task the caller still owns to ``lease_seconds`` from now.
+
+    The ownership check and the write happen under the task's lock (see ``update_task_state``),
+    so a lease is never renewed on a task that was orphaned, reassigned or finished.
+
+    Args:
+        pipe_root (str): Root directory of the pipe run.
+        task_id (str): The task identifier.
+        worker_id (str): The worker that holds the claim.
+        claim_token (str): The claim token the worker received at claim time.
+        lease_seconds (float): The new lease length, counted from now.
+        lock_timeout (float): Maximum seconds to wait for the lock.
+
+    Raises:
+        TaskOwnershipError: If the caller no longer owns the task.
+        TimeoutError: If the lock cannot be acquired within ``lock_timeout``.
+
+    Returns:
+        float: The new ``lease_expires_at`` timestamp.
+    """
+    state = update_task_state(pipe_root, task_id, lock_timeout=lock_timeout,
+                              expected_claimed_by=worker_id, expected_claim_token=claim_token,
+                              lease_expires_at=time.time() + lease_seconds)
+    return state.lease_expires_at
+
+
+def _check_ownership(state: TaskStateRecord,
+                     task_id: str,
+                     expected_claimed_by: str | None,
+                     expected_claim_token: str | None,
+                     ) -> None:
+    """
+    Check that a task state is still owned by the expected claim. Call only while holding the task's lock.
+
+    Args:
+        state (TaskStateRecord): The task state read under the lock.
+        task_id (str): The task identifier, for the error message.
+        expected_claimed_by (str | None): The worker that must hold the claim, if checked.
+        expected_claim_token (str | None): The claim token the task must carry, if checked.
+
+    Raises:
+        TaskOwnershipError: If the owner, the token or the status does not match.
+    """
+    if (expected_claimed_by is not None and state.claimed_by != expected_claimed_by) \
+            or (expected_claim_token is not None and state.claim_token != expected_claim_token):
+        raise TaskOwnershipError(f'Task {task_id} is no longer owned by {expected_claimed_by}/{expected_claim_token}: '
+                                 f'it is claimed by {state.claimed_by}/{state.claim_token} (status {state.status}).')
+    if TaskState(state.status) not in (TaskState.CLAIMED, TaskState.RUNNING):
+        raise TaskOwnershipError(f'Task {task_id} is {state.status}, not CLAIMED or RUNNING, so no worker owns it.')
 
 
 def _acquire_lock(lock_fd, timeout: float) -> None:

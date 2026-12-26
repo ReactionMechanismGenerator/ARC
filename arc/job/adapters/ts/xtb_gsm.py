@@ -29,6 +29,7 @@ from arc.job.local import change_mode, execute_command
 from arc.level import Level
 from arc.parser.parser import parse_trajectory
 from arc.species import TSGuess
+from arc.species.species import colliding_atoms
 from arc.species.converter import xyz_to_xyz_file_format
 
 if TYPE_CHECKING:
@@ -492,8 +493,10 @@ class xTBGSMAdapter(JobAdapter):
             traj = parse_trajectory(self.stringfile_path)
             tsg.initial_xyz = traj[int((len(traj) - 1) / 2) + 1]
             tsg.execution_time = self.final_time - self.initial_time
-            tsg.success = True
+            tsg.success = not colliding_atoms(tsg.initial_xyz)
             tsg.log_path = self.stringfile_path
+            if not tsg.success:
+                logger.info(f'Discarding the xTB-GSM TS guess of {self.reactions[0].label}: atoms collide.')
         self.reactions[0].ts_species.append_ts_guess(tsg)
 
     def cleanup_files(self):
