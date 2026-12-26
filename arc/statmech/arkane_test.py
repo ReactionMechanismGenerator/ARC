@@ -5,6 +5,7 @@
 This module contains unit tests for ARC's statmech.arkane module
 """
 
+import logging
 import math
 import os
 import re
@@ -28,6 +29,8 @@ from arc.species.species import USER_OPTICAL_ISOMERS_CAUSE
 from arc.statmech.adapter import StatmechEnum
 from arc.statmech.arkane import ArkaneAdapter
 from arc.statmech.arkane import (
+    AEC_SECTION_END,
+    AEC_SECTION_START,
     HARMONIC_FALLBACK_MESSAGE_PREFIX,
     ROTOR_FALLBACK_REACTIVE_RING,
     ROTOR_FALLBACK_RING,
@@ -45,6 +48,7 @@ from arc.statmech.arkane import (
     find_unphysical_frequencies,
     _find_best_level_key_for_sp_level,
     get_qm_corrections_files,
+    _iter_level_keys_from_section,
     _level_to_str,
     _normalize_name,
     _parse_lot_params,
@@ -66,6 +70,26 @@ from arc.statmech.arkane import (
     _parse_conformer_statmech,
     _summarize_arkane_stderr,
 )
+
+GFN2_KEY = "LevelOfTheory(method='gfn2-xTB',software='xtb')"
+
+
+def patch_arkane_data(directory: str, aec_keys: list[str]):
+    """
+    Patch ARC's lookup to read a small data file in place of the installed RMG database.
+
+    Args:
+        directory (str): The folder to write the data file in.
+        aec_keys (list[str]): The keys of its atom energies section, the only section with entries.
+
+    Returns:
+        The patch, to be used as a context manager.
+    """
+    path = os.path.join(directory, 'data.py')
+    with open(path, 'w') as f:
+        f.write('\n'.join(['atom_energies = {'] + [f'    "{key}": {{}},' for key in aec_keys]
+                          + ['}', 'pbac = {', '}', 'mbac = {', '}', 'freq_dict = {', '}']))
+    return unittest.mock.patch('arc.statmech.arkane.get_qm_corrections_files', return_value=[path])
 
 
 class TestEnumerationClasses(unittest.TestCase):
@@ -158,8 +182,16 @@ class TestArkaneAdapter(unittest.TestCase):
                 self.assertIn(f'sp_level={arkane.sp_level.simple()}', repr)
 
     def test_run_statmech_using_molecular_properties(self):
-        """Test running statmech using molecular properties."""
-        self.arkane_3.compute_thermo()
+        """
+        Test running statmech using molecular properties.
+
+        The expected E0 is by hand from the two logs: the last SCF Done of opt/iC3H7.out, -116.986089069 hartree
+        = -307146.9 kJ/mol, plus the zero-point correction of freq/iC3H7.out, 0.094453 hartree = 247.99 kJ/mol,
+        over 1.014 = 244.6 kJ/mol. Together -306902.4 kJ/mol; Arkane writes E0 with six digits.
+        The run has no atom corrections, since the data file that ARC reads here has no entry for the level.
+        """
+        with patch_arkane_data(self.tmpdir, []):
+            self.arkane_3.compute_thermo()
         plot_path = os.path.join(self.tmpdir, 'calcs_3', 'statmech', 'thermo', 'plots', 'iC3H7.pdf')
         if not os.path.isfile(plot_path):
             log_dir = os.path.dirname(os.path.dirname(plot_path))
@@ -175,7 +207,7 @@ class TestArkaneAdapter(unittest.TestCase):
                     stderr_text = f.read()
             self.fail(f'Arkane did not generate {plot_path}.\nstdout.log:\n{stdout_text}\nstderr.log:\n{stderr_text}')
         self.assertTrue(os.path.isfile(plot_path))
-        self.assertAlmostEqual(self.ic3h7.e0, 6.75565e+07)
+        self.assertAlmostEqual(self.ic3h7.e0, -306902.0)
 
     def test_parse_arkane_thermo_output_recovers_missing_thermo_container(self):
         """
@@ -241,6 +273,11 @@ class TestArkaneAdapter(unittest.TestCase):
         self.assertEqual(get_arkane_model_chemistry(sp_level=Level(method='CBS-QB3'),
                                                     freq_scale_factor=1.0),
                          "LevelOfTheory(method='cbsqb3',software='gaussian')")
+
+    def test_get_arkane_model_chemistry_gfn2(self):
+        """A ``gfn2`` level finds the GFN2-xTB atom energies in Arkane's data that has them."""
+        with patch_arkane_data(self.tmpdir, [f'{GFN2_KEY} ']):
+            self.assertEqual(get_arkane_model_chemistry(sp_level=Level('gfn2'), freq_scale_factor=1.0), GFN2_KEY)
 
     def test_get_arkane_model_chemistry_year_not_found(self):
         """Test warnings when a requested year is not found in the Arkane database."""
@@ -494,6 +531,61 @@ class TestArkaneAdapter(unittest.TestCase):
         self.assertIn('1 C u0 p1', content)              # correct singlet-carbene adjlist
         self.assertNotIn("SMILES('[CH2]')", content)     # must NOT use the lossy SMILES
         self.assertIn("structure=SMILES('O')", content)  # normal species unchanged
+
+    def test_level_unknown_to_arkane_disables_atom_corrections(self):
+        """A level that Arkane has no atom energies for must be rendered with the atom corrections off and
+        without an ``atomEnergies`` dictionary, and the user must be warned. The warning speaks of the Arkane run at
+        hand and has no word on thermo or kinetics results."""
+        adapter = ArkaneAdapter(output_directory=self.tmpdir, calcs_directory=self.tmpdir, output_dict={},
+                                species=[ARCSpecies(label='H2O', smiles='O')], sp_level=Level('torchani'))
+        with self.assertLogs('arc', level='WARNING') as cm:
+            content = adapter.render_arkane_input_template(statmech_dir=self.tmpdir)
+        self.assertNotIn('atomEnergies', content)
+        self.assertIn('useAtomCorrections = False', content.splitlines())
+        warnings = [record.getMessage() for record in cm.records
+                    if record.levelno == logging.WARNING and 'will be DISABLED' in record.getMessage()]
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("ARC found no complete entry for SP level torchani, software: torchani in Arkane's data: "
+                      "atom energies, and a frequency scale factor when none is given.", warnings[0])
+        self.assertNotRegex(warnings[0].lower(), 'thermo|kinetics')
+
+    def test_gfn2_level_is_rendered_with_arkane_atom_corrections(self):
+        """A ``gfn2`` level is rendered with the GFN2-xTB model chemistry of Arkane and with the atom corrections on,
+        without an ``atomEnergies`` dictionary and without a warning."""
+        adapter = ArkaneAdapter(output_directory=self.tmpdir, calcs_directory=self.tmpdir, output_dict={},
+                                species=[ARCSpecies(label='H2O', smiles='O')], sp_level=Level('gfn2'))
+        with patch_arkane_data(self.tmpdir, [f'{GFN2_KEY} ']), self.assertNoLogs('arc', level='WARNING'):
+            content = adapter.render_arkane_input_template(statmech_dir=self.tmpdir)
+        self.assertIn(f'modelChemistry = {GFN2_KEY}', content.splitlines())
+        self.assertIn('useAtomCorrections = True', content.splitlines())
+        self.assertNotIn('atomEnergies', content)
+
+    def test_gfn2_input_agrees_with_the_installed_database(self):
+        """With the installed RMG database, the input of a ``gfn2`` level follows ARC's lookup: with an entry the atom
+        corrections are on and no warning says that they are disabled; without one they are off and a warning names
+        the level."""
+        adapter = ArkaneAdapter(output_directory=self.tmpdir, calcs_directory=self.tmpdir, output_dict={},
+                                species=[ARCSpecies(label='H2O', smiles='O')], sp_level=Level('gfn2'))
+        found = get_arkane_model_chemistry(sp_level=adapter.sp_level,
+                                           freq_scale_factor=adapter.freq_scale_factor) is not None
+        case = f'the installed database has {"an" if found else "no"} entry that ARC finds for gfn2'
+        print(case)
+        with unittest.mock.patch('arc.statmech.arkane.logger.warning') as mock_warning:
+            content = adapter.render_arkane_input_template(statmech_dir=self.tmpdir)
+        disabled = [call.args[0] for call in mock_warning.call_args_list if 'will be DISABLED' in call.args[0]]
+        self.assertIn(f'useAtomCorrections = {found}', content.splitlines(), case)
+        self.assertEqual(len(disabled), 0 if found else 1, case)
+        self.assertTrue(all('SP level gfn2, software: xtb in' in message for message in disabled), case)
+
+    def test_level_unknown_to_arkane_disables_bond_corrections(self):
+        """A level that Arkane has no atom energies for is rendered with the bond corrections off, also when a BAC
+        type is given."""
+        adapter = ArkaneAdapter(output_directory=self.tmpdir, calcs_directory=self.tmpdir, output_dict={},
+                                bac_type='p', species=[ARCSpecies(label='H2O', smiles='O')],
+                                sp_level=Level('torchani'))
+        content = adapter.render_arkane_input_template(statmech_dir=self.tmpdir)
+        self.assertIn('useBondCorrections = False', content.splitlines())
+        self.assertNotIn('bondCorrectionType', content)
 
     def test_kinetics_input_declares_reaction_species_without_compute_thermo(self):
         """A reactant/product carrying ``compute_thermo=False`` must still be declared as a
@@ -1043,7 +1135,8 @@ conformer(
                                 species=[spc],
                                 sp_level=Level('gfn2'),
                                 )
-        adapter.compute_thermo()
+        with patch_arkane_data(self.tmpdir, []):
+            adapter.compute_thermo()
         output_path = os.path.join(calcs_directory, 'statmech', 'thermo', 'output.py')
         with open(output_path, 'r', encoding='utf-8') as f:
             block = _extract_conformer_block('iC3H7', f.read())
@@ -1161,6 +1254,25 @@ class TestCheckArkaneCorrections(unittest.TestCase):
             with self.assertLogs('arc', level='INFO') as cm:
                 result = check_arkane_bacs(sp_level=level, bac_type='p')
         self.assertTrue(result)
+
+    def test_key_with_white_space_inside_its_quotes(self):
+        """A key with white space inside its quotes is read without it, and a level with no entry finds nothing."""
+        path = self._make_data_file(aec_entries=[f'{GFN2_KEY} ', f' {GFN2_KEY}'])
+        self.assertEqual(_iter_level_keys_from_section(path, AEC_SECTION_START, AEC_SECTION_END),
+                         [GFN2_KEY, GFN2_KEY])
+        level = Level(method='B3LYP', basis='6-31G(d)', software='gaussian')
+        self.assertIsNone(_find_best_level_key_for_sp_level(level, path, AEC_SECTION_START, AEC_SECTION_END))
+
+    def test_gfn2_method_names(self):
+        """The names ``gfn2``, ``gfn2-xtb`` and ``GFN2-xTB`` all find the GFN2-xTB entry of Arkane, in the lookup of
+        the key and of the years; ``gfn1`` and ``gfnff`` find nothing."""
+        path = self._make_data_file(aec_entries=[f'{GFN2_KEY} '])
+        for method, key, years in (('gfn2', GFN2_KEY, [None]), ('gfn2-xtb', GFN2_KEY, [None]),
+                                   ('GFN2-xTB', GFN2_KEY, [None]), ('gfn1', None, []), ('gfnff', None, [])):
+            with self.subTest(method=method):
+                args = (Level(method=method, software='xtb'), path, AEC_SECTION_START, AEC_SECTION_END)
+                self.assertEqual(_find_best_level_key_for_sp_level(*args), key)
+                self.assertEqual(_available_years_for_level(*args), years)
 
 
 class TestRunArkaneOutputPySignal(unittest.TestCase):
