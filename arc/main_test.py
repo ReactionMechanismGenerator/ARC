@@ -14,13 +14,14 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from arc.common import ARC_INPUT_SCHEMA_VERSION, VERSION, get_logger
+from arc.common import ARC_INPUT_SCHEMA_VERSION, ARC_TESTING_PATH, VERSION, get_logger
 from arc.exceptions import InputError
 from arc.imports import settings
 from arc.job.adapters.gaussian import GaussianAdapter
 from arc.job.ssh import SSHClient
 from arc.level import Level
 from arc.main import ARC, process_adaptive_levels, ts_adapter_failure_lines
+from arc.parser.parser import parse_geometry
 from arc.scheduler import Scheduler
 from arc.settings.settings import default_levels_of_theory as repo_default_levels_of_theory
 from arc.species.species import ARCSpecies
@@ -1014,6 +1015,75 @@ class TestCheckFileCleanup(unittest.TestCase):
                 arc_logger.removeHandler(handler)
         shutil.rmtree(self.remote_root, ignore_errors=True)
         shutil.rmtree(os.path.dirname(self.project_directory), ignore_errors=True)
+
+
+class TestSpOnlyProject(unittest.TestCase):
+    """A project that asks only for an sp takes no energy from the optimization of an earlier run."""
+
+    label = 'iC3H7'
+    opt_log = os.path.join(ARC_TESTING_PATH, 'opt', 'iC3H7.out')
+
+    def setUp(self):
+        """
+        A method that is run before each unit test. The run neither processes results nor reads the known hosts.
+        """
+        self.folder = tempfile.mkdtemp(prefix='sp_only_')
+        self.addCleanup(shutil.rmtree, self.folder, ignore_errors=True)
+        self.addCleanup(self.close_log_file)
+        for name in ('process_arc_project', 'write_output_yml', 'check_servers_known_hosts'):
+            patcher = patch(f'arc.main.{name}')
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def close_log_file():
+        """Detach ARC's log file handler before the directory it writes into is removed."""
+        arc_logger = get_logger()
+        for handler in arc_logger.handlers[:]:
+            if isinstance(handler, logging.FileHandler):
+                handler.close()
+                arc_logger.removeHandler(handler)
+
+    def execute_sp_only_project(self, level, active):
+        """
+        Execute a project that asks only for the sp of a species that an earlier run optimized. No job is submitted.
+
+        Args:
+            level (str): The level of theory.
+            active (dict, optional): The active space of the species.
+
+        Returns:
+            tuple[ARC, list]: The project, and the label, type and method of each job it asked for.
+        """
+        output = {'paths': {'geo': self.opt_log, 'freq': '', 'sp': '', 'composite': ''},
+                  'job_types': {'opt': True, 'fine': True, 'freq': False, 'sp': False, 'composite': False},
+                  'convergence': None, 'conformers': '', 'isomorphism': '', 'restart': '', 'errors': '',
+                  'warnings': '', 'info': ''}
+        arc0 = ARC(project='sp_only',
+                   project_directory=tempfile.mkdtemp(dir=self.folder),
+                   species=[ARCSpecies(label=self.label, smiles='C[CH]C', xyz=parse_geometry(self.opt_log),
+                                       active=active)],
+                   output={self.label: output},
+                   ess_settings={'molpro': ['local']},
+                   level_of_theory=level,
+                   specific_job_type='sp',
+                   compute_thermo=False,
+                   compute_rates=False)
+        with patch.object(Scheduler, 'run_job') as run_job:
+            arc0.execute()
+        return arc0, [(call.kwargs['label'], call.kwargs['job_type'], Level(repr=call.kwargs['level_of_theory']).method)
+                      for call in run_job.call_args_list]
+
+    def test_an_sp_only_project_asks_for_the_sp_job(self):
+        """Test that the sp is asked for, after a CCSD job for MRCI, and that the energy of the old log is not stored"""
+        for level, active, method in (('ccsd(t)/cc-pvtz', None, 'ccsd(t)'),
+                                      ('mrci/cc-pvtz', {'e_o': (7, 4), 'occ': [13], 'closed': [9]}, 'ccsd')):
+            with self.subTest(level=level):
+                arc0, jobs = self.execute_sp_only_project(level=level, active=active)
+                self.assertIsNone(arc0.scheduler.species_dict[self.label].e_elect)
+                self.assertEqual(jobs, [(self.label, 'sp', method)])
+                self.assertEqual(arc0.output[self.label]['paths']['sp'], '')
+                self.assertFalse(arc0.output[self.label]['convergence'])
 
 
 class TestTsAdapterFailureLines(unittest.TestCase):
