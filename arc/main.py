@@ -652,6 +652,7 @@ class ARC(object):
                                    trsh_ess_jobs=self.trsh_ess_jobs,
                                    trsh_rotors=self.trsh_rotors,
                                    rotor_scan_resolution=self.rotor_scan_resolution,
+                                   freq_scale_factor=1.0 if self.freq_scale_factor is None else self.freq_scale_factor,
                                    fine_only=self.fine_only,
                                    ts_adapters=self.ts_adapters,
                                    report_e_elect=self.report_e_elect,

@@ -512,12 +512,17 @@ def compare_rates(rxns_for_kinetics_lib: list,
     shell_script = rmg_env_command(py_args=[KINETICS_SCRIPT_PATH, reactions_kinetics_path],
                                    env_vars={'RMG_DB_PATH': rmg_db_path, 'RMG_DATABASE': rmg_db_path},
                                    suffix=log_suffix)
-    o, e = execute_command(command=shell_script,
-                           shell=True,
-                           no_fail=True,
-                           executable='/bin/bash')
-    # print(f'output: {o}\nerror: {e}')
+    _, _, status = execute_command(command=shell_script,
+                                   shell=True,
+                                   no_fail=True,
+                                   executable='/bin/bash',
+                                   return_exit_status=True)
     reactions_list_w_rmg_kinetics = read_yaml_file(path=reactions_kinetics_path)
+    if status != 0 or any('kinetics' not in rxn for rxn in reactions_list_w_rmg_kinetics):
+        logger.error(f'The RMG script that gives rate coefficients for comparison failed (exit status: {status}). '
+                     f'Its error text is in {os.path.abspath("stderr.log")}')
+    elif reactions_list_w_rmg_kinetics and not any(rxn['kinetics'] for rxn in reactions_list_w_rmg_kinetics):
+        logger.info('RMG has no rate coefficient for the reactions of this project, nothing to compare with.')
     for original_rxn, rxn_w_rmg_kinetics in zip(rxns_for_kinetics_lib, reactions_list_w_rmg_kinetics):
         original_rxn.rmg_kinetics = original_rxn.rmg_kinetics or list()
         if 'kinetics' not in rxn_w_rmg_kinetics:
