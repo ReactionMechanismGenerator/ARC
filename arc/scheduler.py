@@ -2605,9 +2605,13 @@ class Scheduler(object):
         """
         Clear the conformer energies that come from a restart file with no conformer records. The present conformers
         become the geometries to optimize if the file has none from before the optimization.
+        A species that has a chosen geometry and will not rank its conformers again keeps its energies.
         """
         labels = list()
         for label, species in self.species_dict.items():
+            if (species.initial_xyz or species.final_xyz) and not self.has_running_conformer_jobs(label) \
+                    and self.get_exhausted_conformers_restart(label) != 'conformer':
+                continue
             for i, record in enumerate(species.conformer_records):
                 if record['kind'] == 'unknown':
                     species.set_conformer_energy(i, None)

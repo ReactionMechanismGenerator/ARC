@@ -16102,6 +16102,23 @@ class TestConformerEnergyRecord(queue_probe._FakeQueueTestCase):
             self.assertEqual(self.restart(self.WITH_SP, self.killed_while_conf_sp_0_runs(self.WITH_SP)), ['opt'])
             self.assert_conformers(1, [0.1, 0.0], ['sp', 'sp'])
 
+    def test_old_restart_file_of_a_converged_species_keeps_its_energies(self):
+        """The file has no records. ``restart.yml`` and ``output.yml`` keep the energies, which rank nothing."""
+        self.run_jobs(self.NO_SP, copy.deepcopy(self.COMPUTED_PREFERS_1))
+        energies, folder = self.species.conformer_energies, self.project_directory
+        self.scheduler.save_restart_dict()
+        restart_dict = read_yaml_file(os.path.join(folder, 'restart.yml'))
+        restart_dict['species'][0].pop('conformer_records')
+        self.assertEqual(self.restart(self.NO_SP, restart_dict), list())
+        self.scheduler.save_restart_dict()
+        write_output_yml(project='probe', project_directory=folder, species_dict=self.scheduler.species_dict,
+                         reactions=list(), output_dict=self.scheduler.output, compute_thermo=False)
+        for name in ('restart.yml', os.path.join('output', 'output.yml')):
+            with self.subTest(file=name):
+                species_dict = read_yaml_file(os.path.join(folder, name))['species'][0]
+                self.assertEqual(species_dict['conformer_energies'], energies)
+        self.assertEqual((self.selections(), self.scheduler.may_select_conformer('N2H4')), (list(), False))
+
 
 if __name__ == '__main__':
     unittest.main(testRunner=unittest.TextTestRunner(verbosity=2))
