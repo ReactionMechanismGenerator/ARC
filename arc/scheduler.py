@@ -6329,7 +6329,7 @@ class Scheduler(object):
                         allow_nonisomorphic_2d=self.allow_nonisomorphic_2d,
                         xyz=new_xyz)
                 if is_isomorphic:
-                    self.species_dict[label].final_xyz = new_xyz
+                    self.species_dict[label].initial_xyz = self.species_dict[label].final_xyz = new_xyz
                     self.species_dict[label].populate_ts_checks()
                     # Remove all completed rotor calculation information.
                     for rotor in self.species_dict[label].rotors_dict.values():

@@ -63,7 +63,7 @@ from arc.reaction import ARCReaction
 from arc.species.conformers_test import (C2H5_XYZ, C2H6_XYZ, CH3_XYZ, CH4_XYZ, NC3H7OO_XYZ, QOOH_XYZ, TS0_XYZ,
                                          TS1_XYZ)
 from arc.species.conformers import find_internal_rotors
-from arc.species.converter import str_to_xyz, xyz_to_str
+from arc.species.converter import compare_confs, str_to_xyz, xyz_to_str
 from arc.species.species import REACTIVE_RING_INVALIDATION_REASON, ARCSpecies, TSGuess
 
 
@@ -8480,7 +8480,7 @@ H      -0.38158795    1.01273118   -0.02607927""")),
                           ts_guess_level=Level(repr=default_levels_of_theory['ts_guesses']),
                           project_directory=project_directory, testing=True, job_types=self.job_types1)
         sched.trsh_ess_jobs, sched.trsh_rotors = True, True
-        ts_spc.final_xyz = first_xyz
+        ts_spc.initial_xyz = ts_spc.final_xyz = first_xyz
         ts_spc.rotors_dict = {0: {'pivots': [1, 2], 'scan': [3, 1, 2, 4], 'scan_path': '',
                                   'invalidation_reason': '', 'success': None, 'symmetry': None,
                                   'times_dihedral_set': 0, 'trsh_methods': [], 'trsh_counter': 0}}
@@ -8490,6 +8490,8 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         success, _ = sched.troubleshoot_scan_job(job=scan_job, methods={'change conformer': changed_xyz})
         self.assertTrue(success)
         self.assertEqual(ts_spc.final_xyz, changed_xyz)
+        mock_run_job.assert_called_once()
+        self.assertEqual(mock_run_job.call_args.kwargs['xyz'], changed_xyz)
         self.assertEqual(ts_spc.ts_checks,
                          {'E0': None, 'e_elect': None, 'IRC': None, 'freq': None, 'NMD': None, 'warnings': ''})
 
@@ -8504,6 +8506,54 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         mock_run_job.assert_called_once()
         self.assertEqual(mock_run_job.call_args.kwargs['job_type'], 'opt')
         self.assertEqual(mock_run_job.call_args.kwargs['xyz'], second_guess_xyz)
+
+    @patch('arc.scheduler.Scheduler.run_job')
+    def test_a_changed_conformer_is_the_one_that_is_optimized(self, mock_run_job):
+        """
+        The optimization after a change of conformer starts from the new conformer, not from the geometry the species
+        was first optimized from, for a species and for a TS, and so does its resubmission after a memory failure.
+        """
+        for is_ts in (False, True):
+            with self.subTest(is_ts=is_ts):
+                mock_run_job.reset_mock()
+                label = 'TS_HOOH' if is_ts else 'HOOH'
+                spc = ARCSpecies(label=label, smiles='OO', compute_thermo=False) if not is_ts \
+                    else ARCSpecies(label=label, is_ts=True, multiplicity=1, charge=0, compute_thermo=False,
+                                    xyz=ARCSpecies(label='HOOH', smiles='OO').get_xyz())
+                old_xyz = spc.get_xyz()
+                spc.set_dihedral(scan=[3, 1, 2, 4], deg_increment=60, count=False, chk_rotor_list=False, xyz=old_xyz)
+                new_xyz = spc.initial_xyz
+                self.assertFalse(compare_confs(old_xyz, new_xyz))
+                project_directory = tempfile.mkdtemp(prefix='test_changed_conformer_')
+                self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+                sched = Scheduler(project='test_changed_conformer', ess_settings=self.ess_settings, species_list=[spc],
+                                  opt_level=Level(repr=default_levels_of_theory['opt']),
+                                  freq_level=Level(repr=default_levels_of_theory['freq']),
+                                  sp_level=Level(repr=default_levels_of_theory['sp']),
+                                  project_directory=project_directory, testing=True, job_types=self.job_types1)
+                sched.trsh_ess_jobs, sched.trsh_rotors = True, True
+                spc.initial_xyz = spc.final_xyz = old_xyz
+                spc.rotors_dict = {0: {'pivots': [1, 2], 'scan': [3, 1, 2, 4], 'scan_path': '',
+                                       'invalidation_reason': '', 'success': None, 'symmetry': None,
+                                       'times_dihedral_set': 0, 'trsh_methods': [], 'trsh_counter': 0}}
+                scan_job = SimpleNamespace(species_label=label, rotor_index=0, torsions=[[3, 1, 2, 4]],
+                                           job_name='scan_a200')
+                success, _ = sched.troubleshoot_scan_job(job=scan_job, methods={'change conformer': new_xyz})
+                self.assertTrue(success)
+                mock_run_job.assert_called_once()
+                self.assertEqual(mock_run_job.call_args.kwargs['job_type'], 'opt')
+                self.assertEqual(mock_run_job.call_args.kwargs['xyz'], new_xyz)
+
+                opt_job = SimpleNamespace(job_adapter='gaussian', job_type='opt', job_name='opt_a201', server='server1',
+                                          job_status=['done', {'status': 'errored', 'keywords': ['Memory'],
+                                                               'error': 'Insufficient job memory.', 'line': 'l'}],
+                                          ess_trsh_methods=list(), fine=False, job_memory_gb=14, cpu_cores=8,
+                                          checkfile=None, torsions=None, dihedrals=None, directed_scan_type=None,
+                                          rotor_index=None, run_multi_species=False,
+                                          xyz=mock_run_job.call_args.kwargs['xyz'])
+                sched.troubleshoot_ess(label=label, job=opt_job, level_of_theory=Level(method='wb97xd', basis='def2tzvp'))
+                self.assertEqual(mock_run_job.call_count, 2)
+                self.assertEqual(mock_run_job.call_args.kwargs['xyz'], new_xyz)
 
     @patch('arc.scheduler.Scheduler.run_job')
     def test_troubleshoot_scan_job_skips_isomorphism_for_ts_non_conformer(self, mock_run_job):
