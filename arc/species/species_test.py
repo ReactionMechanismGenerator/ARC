@@ -4360,18 +4360,17 @@ class TestConformerEnergyRecord(unittest.TestCase):
 
     def test_unknown_kind_is_never_written(self):
         """
-        An energy from a restart file with no records is of the kind 'unknown' until the Scheduler clears it.
-        ``as_dict()`` does not save that kind, and says so in one ERROR line.
+        An energy from a restart file with no records is of the kind 'unknown'. ``as_dict()`` saves the energies
+        without the records, and logs no error.
         """
         species = ARCSpecies(species_dict=self.old_restart_dict(energies=[-10.0, -20.0, None]))
         self.assertEqual([record['kind'] for record in species.conformer_records], ['unknown', 'unknown', None])
         with self.assertLogs('arc', level='DEBUG') as logged:
             species_dict = species.as_dict()
             logging.getLogger('arc').debug('saved')
-        self.assertNotIn('unknown', [record['kind'] for record in species_dict.get('conformer_records', list())])
-        errors = [record.getMessage() for record in logged.records if record.levelno >= logging.ERROR]
-        self.assertEqual(len(errors), 1, errors)
-        self.assertIn('water', errors[0])
+        self.assertNotIn('conformer_records', species_dict)
+        self.assertEqual(species_dict['conformer_energies'], [-10.0, -20.0, None])
+        self.assertEqual([record.getMessage() for record in logged.records if record.levelno >= logging.ERROR], list())
 
     def test_set_conformer_energy(self):
         """

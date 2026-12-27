@@ -25,6 +25,7 @@ from arc.main import ARC, process_adaptive_levels, ts_adapter_failure_lines
 from arc.reaction import ARCReaction
 from arc.scheduler import Scheduler
 from arc.settings.settings import default_levels_of_theory as repo_default_levels_of_theory
+from arc.species.converter import str_to_xyz
 from arc.species.species import ARCSpecies
 
 servers = settings['servers']
@@ -678,6 +679,19 @@ class TestARC(unittest.TestCase):
         # An entry missing required keys.
         with self.assertRaises(InputError):
             process_adaptive_levels([{'levels': {'sp': 'wb97xd/def2tzvp'}}])
+
+    def test_old_restart_file_gives_no_error_about_the_conformer_records(self):
+        """The energies of an old restart file have no records. ``ARC()`` calls ``as_dict()``, which logs no error."""
+        species = ARCSpecies(label='H2', smiles='[H][H]')
+        species.append_conformer(str_to_xyz('H 0.0 0.0 0.0\nH 0.0 0.0 0.7'), -1.0, 'user')
+        species_dict = species.as_dict()
+        species_dict.pop('conformer_records')
+        arc = ARC(project='test_old_file', project_directory=os.path.join(self.scratch_dir, 'test_old_file'),
+                  species=[species_dict], level_of_theory='wb97xd/def2svp', bac_type=None, freq_scale_factor=1,
+                  compute_thermo=False)
+        with self.assertNoLogs('arc', level='ERROR'):
+            saved = arc.as_dict()['species'][0]
+        self.assertEqual((saved['conformer_energies'], 'conformer_records' in saved), ([-1.0], False))
 
     def test_process_level_of_theory(self):
         """

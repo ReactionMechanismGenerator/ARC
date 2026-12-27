@@ -968,9 +968,7 @@ class ARCSpecies(object):
             species_dict['conformer_energies'] = self.conformer_energies
             if self.conformer_opt_energies:
                 species_dict['conformer_opt_energies'] = dict(self.conformer_opt_energies)
-            if any(record['kind'] == 'unknown' for record in self.conformer_records):
-                logger.error(f'Not saving the conformer records of {self.label}: it has energies of an unknown kind.')
-            else:
+            if not any(record['kind'] == 'unknown' for record in self.conformer_records):
                 species_dict['conformer_records'] = [dict(record) for record in self.conformer_records]
         if self.conformers_before_opt is not None:
             species_dict['conformers_before_opt'] = [xyz_to_str(conf) for conf in self.conformers_before_opt]
