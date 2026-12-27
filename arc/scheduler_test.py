@@ -8347,8 +8347,8 @@ H      -0.38158795    1.01273118   -0.02607927""")),
             with self.subTest(entry=entry):
                 self._assert_allowed_at_start(**levels, species_list=[self.spc1, loaded])
                 for label, others in [('C2H6', {'species_list': [self.spc1, self.spc2]}),
-                                      ('TS0', {'rxn_list': [SimpleNamespace(
-                                          reactants=['methylamine'], products=['methylamine'], ts_label='TS0')]})]:
+                                      ('TS0', {'rxn_list': [ARCReaction(r_species=[self.spc1], p_species=[self.spc1],
+                                                                        ts_label='TS0', family='H_Abstraction')]})]:
                     error, messages = self._start_at_levels(**levels, **others)[1:]
                     self.assertEqual(messages, [str(error)])
                     self.assertIn(f'({entry}): {label}: no active space. ARC does not choose an active space',
@@ -8436,10 +8436,10 @@ H      -0.38158795    1.01273118   -0.02607927""")),
             with self.subTest(run=str(run)):
                 self._assert_allowed_at_start(**self._run_with_no_opt(**run))
         run = self._run_with_no_opt(opt_level=Level(repr='b3lyp/6-31g(d)'))
-        run['species_list'].append(ARCSpecies(label='TS0', is_ts=True, active=self._METHYLAMINE_SPACE))
+        run['species_list'].append(ARCSpecies(label='TS0', is_ts=True, multiplicity=1, active=self._METHYLAMINE_SPACE))
         self._assert_allowed_at_start(**{**run, 'conformer_opt_level': run['sp_level']})
 
-    @patch('arc.scheduler.Scheduler.refuse_unserved_multireference_levels')
+    @patch('arc.scheduler.Scheduler.refuse_unserved_multireference_levels', return_value=list())
     @patch('arc.scheduler.Scheduler.run_job')
     def test_an_opt_follows_conformer_jobs_with_opt_and_conf_opt_off(self, mock_run_job, _):
         """Given conformers, and a freq job with a negative frequency, lead to an opt job at the MRCI opt level"""
@@ -8696,22 +8696,150 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         self.assertIsNone(self._start_only_sp(species, on={'bde'})[0])
         self.assertIn(': spc: ARC makes its fragments during the run, with no active space. ARC does not choose',
                       str(self._start_only_sp(species, on={'bde'}, sp_level=self._MRCI)[0]))
+        adaptive = {(1, 1): {('sp',): self._MRCI}, (2, 'inf'): {('sp',): Level(repr='b3lyp/6-31g(d)')}}
+        self.assertIn(': spc: ARC makes its fragments', str(self._start_only_sp(
+            species, on={'bde'}, adaptive_levels=adaptive)[0]))
 
     def test_start_refuses_a_reaction_whose_ts_is_not_listed(self):
-        """The TS is named, also by the label that ARC gives it. A listed TS with no multiplicity skips that check"""
+        """The TS is named, also by the label that ARC gives it. A listed TS takes the multiplicity of the reaction"""
         self.spc1.active, level = self._METHYLAMINE_SPACE, self._MRCI
         for ts_label in ('TS0', None):
             with self.subTest(ts_label=ts_label):
-                rxn = ARCReaction(r_species=[self.spc1], p_species=[self.spc1], ts_label=ts_label)
+                rxn = ARCReaction(r_species=[self.spc1], p_species=[self.spc1], ts_label=ts_label,
+                                  family='H_Abstraction')
                 rxn.index = 0
                 self.assertIn('molpro)): TS0: no active space. ARC does not choose',
                               str(self._start_only_sp(self.spc1, sp_level=level, rxn_list=[rxn])[0]))
-        for multiplicity, reason in [(None, None), (1, '3 electrons in 4 orbitals cannot have multiplicity 1')]:
+        for multiplicity in (None, 1):
             with self.subTest(multiplicity=multiplicity):
+                rxn = ARCReaction(r_species=[self.spc1], p_species=[self.spc1], ts_label='TS0', family='H_Abstraction')
                 ts = ARCSpecies(label='TS0', is_ts=True, multiplicity=multiplicity,
                                 active={**self._METHYLAMINE_SPACE, 'e_o': [3, 4]})
                 self.assertIs(ts.multiplicity, multiplicity)
-                self.assertIn(str(reason), str(self._start_only_sp(self.spc1, ts, sp_level=level)[0]))
+                self.assertIn('molpro)): TS0: 3 electrons in 4 orbitals cannot have multiplicity 1. ARC does not',
+                              str(self._start_only_sp(self.spc1, ts, sp_level=level, rxn_list=[rxn])[0]))
+
+    def test_start_asks_a_species_for_the_space_of_its_own_level(self):
+        """With adaptive levels octane runs at another level, or in another program, than methylamine"""
+        dlpno = Level(method='dlpno-ccsd(t)', basis='def2-tzvp', auxiliary_basis='def2-tzvp/c', software='orca')
+        in_orca = Level(method='casscf_mrci', basis='cc-pvtz', software='orca')
+        space, no_occ = self._METHYLAMINE_SPACE, {'e_o': [4, 4], 'closed': [6, 1]}
+        for level, octane_space, active, reason in [
+                (dlpno, None, space, None), (in_orca, {'e_o': [4, 4]}, space, None),
+                (in_orca, {'e_o': [4, 4]}, no_occ, 'methylamine: "active" has no "occ"'),
+                (in_orca, {'occ': [9, 2]}, space, 'octane: "active" has no "e_o"')]:
+            with self.subTest(level=str(level), reason=reason):
+                self.spc1.active = active
+                octane = ARCSpecies(label='octane', smiles='CCCCCCCC', active=octane_space)
+                error = self._start_only_sp(self.spc1, octane, sp_level=self._MRCI, adaptive_levels={
+                    (1, 3): {('sp',): self._MRCI}, (4, 'inf'): {('sp',): level}})[0]
+                if reason is None:
+                    self.assertIsNone(error)
+                else:
+                    self.assertIn(f'): {reason}. ARC does not choose', str(error))
+
+    def test_start_judges_a_reaction_at_its_reaction_wide_level(self):
+        """Each well is at DFT alone, and at MRCI in the reaction of two heavy atoms. So is a TS with no coordinates"""
+        adaptive = {(1, 1): {('sp',): Level(repr='b3lyp/6-31g(d)')}, (2, 'inf'): {('sp',): self._MRCI}}
+        wells = [ARCSpecies(label=label, smiles=smiles)
+                 for label, smiles in (('CH4', 'C'), ('OH', '[OH]'), ('CH3', '[CH3]'), ('H2O', 'O'))]
+        self.assertIsNone(self._start_only_sp(*wells, adaptive_levels=adaptive)[0])
+        rxn = ARCReaction(r_species=wells[:2], p_species=wells[2:], ts_label='TS0', family='H_Abstraction')
+        error = str(self._start_only_sp(*wells, adaptive_levels=adaptive, rxn_list=[rxn])[0])
+        for label in ('CH4', 'OH', 'CH3', 'H2O', 'TS0'):
+            with self.subTest(label=label):
+                self.assertIn(f' {label}: no active space', error)
+
+    def test_start_judges_a_ts_of_unknown_size_with_no_adaptive_level(self):
+        """A TS with no coordinates and no reaction is judged at the sp level of the run"""
+        ts = ARCSpecies(label='TS0', is_ts=True, multiplicity=1)
+        adaptive = {(1, 'inf'): {('sp',): Level(repr='b3lyp/6-31g(d)')}}
+        self.assertIn('): TS0: no active space. ARC', str(self._start_only_sp(
+            self.spc1, ts, sp_level=self._MRCI, adaptive_levels=adaptive)[0]))
+
+    def test_start_asks_each_species_for_the_space_of_the_scheme_level(self):
+        """The solvation scheme level is the only multireference level, and it runs for each species"""
+        level = Level(method='wb97xd', basis='def2tzvp', software='gaussian', solvation_method='smd', solvent='water',
+                      solvation_scheme_level=self._MRCI)
+        self.assertIn('(solvation_scheme_level mrci/cc-pvtz (sp job in molpro)): methylamine: no active space; C2H6: '
+                      'no active space. ARC', str(self._start_only_sp(self.spc1, self.spc2, sp_level=level)[0]))
+
+    def test_start_names_a_wrong_level_before_a_wrong_space(self):
+        """With a level that is not served and a missing space, only the level is named"""
+        error = self._start_only_sp(self.spc1, sp_level=self._MRCI, conformer_sp_level=Level(
+            method='nevpt2', basis='cc-pvtz', software='orca'))[0]
+        self.assertIn('levels: conformer_sp_level nevpt2/cc-pvtz (conf_sp job in orca). ARC serves', str(error))
+        self.assertNotIn('no active space', str(error))
+
+    def _start_a_triplet_reaction(self, active, xyz_in=None, sp_level=None, **ts_attributes):
+        """
+        Start the sp jobs of HNO + O2 <=> NO + HO2, whose wells have right active spaces.
+
+        Args:
+            active (dict): The active space of the TS.
+            xyz_in (str, optional): Where the coordinates of the TS stand, either ``'reaction'`` or ``'ts'``.
+            sp_level (Level, optional): The sp level, MRCI in Molpro if it is not given.
+            **ts_attributes: More arguments of the TS.
+
+        Returns:
+            tuple: The text of the refusal (``None`` if the run starts), the methods of the jobs asked for, and the
+                   messages of the WARNING log records on the TS.
+        """
+        triplet = TestSchedulerListedTSState.triplet
+        spaces = {'HNO': {'e_o': [4, 4], 'occ': [8, 2], 'closed': [6, 0]},
+                  'O2': {'e_o': [6, 4], 'occ': [3, 1, 1, 0, 2, 1, 1, 0], 'closed': [3, 0, 0, 0, 2, 0, 0, 0]},
+                  'NO': {'e_o': [5, 4], 'occ': [5, 2, 2, 0], 'closed': [5, 0, 0, 0]},
+                  'HO2': {'e_o': [5, 4], 'occ': [8, 2], 'closed': [6, 0]}}
+        wells = [ARCSpecies(label=label, smiles=smiles, active=spaces[label])
+                 for label, smiles in triplet['smiles'].items()]
+        ts = ARCSpecies(label='TS0', is_ts=True, active=active, xyz=triplet['xyz'] if xyz_in == 'ts' else None,
+                        **ts_attributes)
+        rxn = ARCReaction(r_species=wells[:2], p_species=wells[2:], ts_label='TS0', multiplicity=3,
+                          ts_xyz_guess=[triplet['xyz']] if xyz_in == 'reaction' else None, family='H_Abstraction')
+        with self.assertLogs('arc', level='INFO') as cm:
+            error, methods = self._start_only_sp(*wells, ts, sp_level=sp_level or self._MRCI, rxn_list=[rxn])
+        return error, methods, [record.getMessage() for record in cm.records
+                                if record.levelno == logging.WARNING and record.getMessage().startswith('TS0')]
+
+    _TS_SPACE = {'e_o': [10, 8], 'occ': [15, 4], 'closed': [11, 0]}
+
+    def test_start_checks_the_electrons_of_a_ts_wherever_its_coordinates_stand(self):
+        """A TS space with one closed orbital too many stops the run before any job, and a right one starts it"""
+        for xyz_in in ('reaction', 'ts'):
+            with self.subTest(xyz_in=xyz_in):
+                error, methods, _ = self._start_a_triplet_reaction(
+                    {'e_o': [10, 8], 'occ': [16, 4], 'closed': [12, 0]}, xyz_in=xyz_in)
+                self.assertIn('TS0: "e_o" has 10 electrons, but the charge and "closed" leave 8. ARC', str(error))
+                self.assertEqual(methods, list())
+                self.assertEqual(self._start_a_triplet_reaction(self._TS_SPACE, xyz_in=xyz_in),
+                                 (None, ['mrci'], list()))
+
+    def test_start_checks_the_space_of_a_ts_against_the_multiplicity_it_runs_with(self):
+        """A listed TS takes the multiplicity of its triplet reaction, and keeps one that the user states"""
+        singlet_space = {'e_o': [2, 1], 'occ': [16], 'closed': [15]}
+        for xyz_in in (None, 'reaction', 'ts'):
+            with self.subTest(xyz_in=xyz_in):
+                self.assertIn('TS0: 2 electrons in 1 orbitals cannot have multiplicity 3. ARC',
+                              str(self._start_a_triplet_reaction(singlet_space, xyz_in=xyz_in)[0]))
+        error, methods, warnings = self._start_a_triplet_reaction(singlet_space, xyz_in='reaction', multiplicity=1)
+        self.assertEqual((error, methods), (None, ['mrci']))
+        self.assertEqual(len([w for w in warnings if 'multiplicity of 1, but its reaction' in w]), 1)
+
+    def test_start_warns_of_active_electrons_that_it_cannot_check(self):
+        """A TS with no coordinates, or a species with no multiplicity, starts with one warning, in Molpro only"""
+        text = 'TS0: ARC did not check the active electrons, since it does not know the atoms of this species yet.'
+        in_orca = Level(method='casscf_mrci', basis='cc-pvtz', software='orca')
+        for sp_level, expected in ((self._MRCI, [text]), (in_orca, list())):
+            with self.subTest(software=sp_level.software):
+                self.assertEqual(self._start_a_triplet_reaction(self._TS_SPACE, sp_level=sp_level),
+                                 (None, list(), expected))
+        bromide = ARCSpecies(label='bromide', smiles='CBr', active={'e_o': [4, 4], 'occ': [10], 'closed': [6]})
+        self.spc1.active, self.spc1.multiplicity = self._METHYLAMINE_SPACE, None
+        with self.assertLogs('arc', level='WARNING') as cm:
+            self.assertIsNone(self._start_only_sp(self.spc1, bromide, sp_level=self._MRCI)[0])
+        self.assertEqual([r.getMessage() for r in cm.records if 'did not check' in r.getMessage()],
+                         ['methylamine: ARC did not check the active electrons, since it does not know the '
+                          'multiplicity of this species yet.'])
 
     def test_a_finished_coupled_cluster_sp_stores_no_active_space(self):
         """The active space of a species is only what the user gives"""

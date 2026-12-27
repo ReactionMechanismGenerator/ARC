@@ -858,7 +858,7 @@ class Scheduler(object):
 
         self.servers = list()
         self.species_dict, self.rxn_dict = dict(), dict()
-        self.refuse_unserved_multireference_levels([
+        served_entries = self.refuse_unserved_multireference_levels([
             ('conformer_opt_level', conformer_opt_level, 'conf_opt'),
             ('conformer_sp_level', conformer_sp_level, 'conf_sp'), ('ts_guess_level', ts_guess_level, 'conf_opt'),
             ('opt_level', opt_level, 'opt'), ('freq_level', freq_level, 'freq'), ('scan_level', scan_level, 'scan'),
@@ -983,6 +983,7 @@ class Scheduler(object):
                 rxn.check_atom_balance()
                 rxn.check_done_opt_r_n_p()
             logger.info('\n\n')
+        self.refuse_unfit_active_spaces(served_entries)
 
         for species in self.species_list:
             if not isinstance(species, ARCSpecies):
@@ -1963,13 +1964,11 @@ class Scheduler(object):
             job_adapter = level.software
         return job_adapter.lower()
 
-    def refuse_unserved_multireference_levels(self, levels: list[tuple[str, Level | None, str]]):
+    def refuse_unserved_multireference_levels(self, levels: list[tuple[str, Level | None, str]]) -> list[str]:
         """
         Refuse to run if a job can run at a multireference level in a form that the input writer of its program (Molpro,
-        Orca or CFOUR) does not serve, or at a served one while a species has no fitting active space from the user. An
-        IRC endpoint and a species from a YAML file get no sp job, and need no space. The TS of each reaction needs
-        one, so it has to be listed. A space of one determinant only gets a warning, and so does an Orca level with a
-        %casscf block from the user, unless its method holds mrci, for which ARC writes that block from the species.
+        Orca or CFOUR) does not serve. An Orca level with a %casscf block from the user only gets a warning, unless its
+        method holds mrci, for which ARC writes that block from the active space of the species.
         The levels are copied, since deducing a program changes them. The opt and conformer opt levels are judged
         unless only sp, onedmin and orbitals jobs are on or running, and each species has its geometry, with no choice
         between conformers and no stability verdict open. With a TS, the opt level is always judged.
@@ -1978,8 +1977,11 @@ class Scheduler(object):
             levels (list[tuple[str, Level | None, str]]): The arguments, their levels and the job types that run at
                                                           them. The adaptive levels are added to them.
 
+        Returns:
+            list[str]: The served multireference levels, for which the active spaces are still to be judged.
+
         Raises:
-            InputError: If any level or active space is refused. The message is also logged as an error.
+            InputError: If any level is refused. The message is also logged as an error.
         """
         adaptive = [('adaptive_levels', level, job_type) for by_job_type in (self.adaptive_levels or dict()).values()
                     for job_types, level in by_job_type.items()
@@ -1997,7 +1999,7 @@ class Scheduler(object):
             and not any(spc.stability_pending_opt_job for spc in self.species_list)
         can_run = {**self.job_types, 'conformer_opt_level': not settled, 'ts_guess_level': has_ts,
                    'conf_opt': not settled or has_ts, 'opt': not settled or has_ts, 'scan': self.job_types['rotors']}
-        refused, given_blocks, served_entries, faults, messages, is_block_refused = [], [], [], [], [], False
+        refused, given_blocks, served_entries, is_block_refused = [], [], [], False
         for argument, level, job_type in levels + adaptive:
             if level is None or not can_run.get(argument, can_run.get(job_type, True)):
                 continue
@@ -2031,21 +2033,53 @@ class Scheduler(object):
             if is_block_refused:
                 message += ' An Orca level whose method holds mrci takes its active space from the "active" argument ' \
                            'of each species, not from a %casscf block.'
-            messages.append(message)
+            logger.error(message)
+            raise InputError(message)
+        return served_entries
+
+    def refuse_unfit_active_spaces(self, served_entries: list[str]):
+        """
+        Refuse to run if a species has no fitting active space from the user for a multireference single point that it
+        runs itself, at its own (adaptive) level. The reactions have to be set up before, since they give a TS its
+        state, coordinates and size. An IRC endpoint and a species from a YAML file get no sp job, and need no space.
+
+        Args:
+            served_entries (list[str]): The served multireference levels of the run, as named in the message.
+
+        Raises:
+            InputError: If any active space is refused. The message is also logged as an error.
+        """
+        faults, messages = [], []
         if served_entries:
-            software = 'molpro' if any('in molpro)' in entry for entry in served_entries) else 'orca'
-            asked = {spc.label: spc for spc in self.species_list}
             for rxn in self.rxn_list:
-                asked.setdefault(rxn.ts_label if rxn.ts_label is not None else f'TS{rxn.index}', None)
-            for label, spc in asked.items():
-                if spc is not None and (spc.yml_path or spc.irc_label is not None and not spc.is_ts):
+                if rxn.ts_species.number_of_heavy_atoms is None \
+                        and all(spc.number_of_heavy_atoms is not None for spc in rxn.r_species):
+                    rxn.ts_species.number_of_heavy_atoms = sum(
+                        spc.number_of_heavy_atoms * rxn.get_species_count(species=spc) for spc in rxn.r_species) or None
+            levels = [(self.sp_level, 'sp'), (getattr(self.sp_level, 'solvation_scheme_level', None), 'sp'),
+                      (self.conformer_sp_level, 'conf_sp')]
+            for label, spc in self.species_dict.items():
+                if spc.yml_path or spc.irc_label is not None and not spc.is_ts:
                     continue
-                fault = get_active_space_fault(species=spc, software=software)
-                if spc is not None and spc.bdes is not None and self.job_types.get('bde'):
+                is_sized = spc.adaptive_lot_n_heavy or spc.number_of_heavy_atoms
+                own_levels = [(self.get_job_level(label, level, job_type) if is_sized else level, job_type)
+                              for level, job_type in levels if self.job_types.get(job_type, True)]
+                own_levels = [(Level(repr=level), job_type) for level, job_type in own_levels if level is not None]
+                programs = [software for software in SERVED_MULTIREFERENCE_METHODS for level, job_type in own_levels
+                            if is_multireference_form_served(level.method, software, job_type)
+                            and self.deduce_job_adapter(level=level, job_type=job_type) == software]
+                fault = get_active_space_fault(species=spc, software=programs[0]) if programs else None
+                if spc.bdes is not None and self.job_types.get('bde'):
                     fault = 'ARC makes its fragments during the run, with no active space'
+                if fault is None and 'molpro' in programs:
+                    unknown = [name for name, value in (('multiplicity', spc.multiplicity),
+                                                        ('atoms', spc.get_number_of_electrons())) if value is None]
+                    if unknown:
+                        logger.warning(f'{label}: ARC did not check the active electrons, since it does not know the '
+                                       f'{" and the ".join(unknown)} of this species yet.')
                 if fault is not None:
                     faults.append(f'{label}: {fault}')
-                elif spc.multiplicity is not None and is_one_determinant(*spc.active['e_o'], spc.multiplicity):
+                elif programs and spc.multiplicity and is_one_determinant(*spc.active['e_o'], spc.multiplicity):
                     logger.warning(f'{label}: {spc.active["e_o"][0]} electrons in {spc.active["e_o"][1]} orbitals with '
                                    f'multiplicity {spc.multiplicity} is one determinant; the multireference step of '
                                    f'this species is a single-reference CI.')
