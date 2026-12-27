@@ -4939,7 +4939,10 @@ class Scheduler(object):
 
     def carry_stability_verdict_across_ts_switch(self, label: str):
         """
-        Reduce a TS's stability verdict to what still holds once its geometry is abandoned.
+        Reduce a species' stability verdict to what still holds once its geometry is abandoned.
+
+        The geometry is abandoned when a TS switches to its next guess, and when a rotor scan of a TS or of any
+        other species finds a lower conformer. In the second case the "next guess" below is that conformer.
 
         An adopted external instability is kept, and it is kept because carrying it is cheap rather
         than because it is known to transfer. Distinct saddles of one reaction do NOT always agree:
@@ -4971,7 +4974,7 @@ class Scheduler(object):
         for the guess it is carried to and the carried verdict is never contradicted by a later
         one. Its reference is already decided, and a fresh analysis of the unrestricted reference
         the next guess runs on measures a different question than the one that was adopted. The
-        guess the carried verdict was measured on is recorded alongside it.
+        guess the carried verdict was measured on is recorded alongside it, also when it is carried again.
 
         THE RELAXED CONSTRAINTS ARE CARRIED, unlike the rest of the detail, because they name the
         CLASS of the instability rather than its size at one geometry, and that class is what the
@@ -5006,7 +5009,7 @@ class Scheduler(object):
         from stays with it, so a carried decision still names the analysis that made it.
 
         Args:
-            label (str): The TS species label.
+            label (str): The species label.
 
         Returns:
             None
@@ -5028,20 +5031,20 @@ class Scheduler(object):
             species.stability_analysis_ran = False
             return
         if not adopted_reference_is_unrestricted(species):
-            logger.info(f'Dropping the wavefunction stability verdict of {label}, which was measured on the TS '
-                        f'guess being abandoned and does not decide the reference of the next one. The next '
-                        f'guess is measured in its turn.')
+            logger.info(f'Dropping the wavefunction stability verdict of {label}, which was measured on the '
+                        f'geometry being abandoned and does not decide the reference of the next one. The next '
+                        f'geometry is measured in its turn.')
             species.derived_stability_verdict = None
             species.stability_analysis_ran = False
             return
         species.derived_stability_verdict = {'verdict': verdict['verdict'],
                                              'restricted': verdict['restricted'],
                                              'relaxations': verdict.get('relaxations') or list(),
-                                             'measured_on_ts_guess': species.chosen_ts,
+                                             'measured_on_ts_guess': verdict.get('measured_on_ts_guess', species.chosen_ts),
                                              'log': verdict.get('log'),
                                              }
-        logger.info(f'Carrying the external instability found for {label} over to its next TS guess, without the '
-                    f'stability-matrix detail of the abandoned geometry: the next guess runs unrestricted from '
+        logger.info(f'Carrying the external instability found for {label} over to its next geometry, without the '
+                    f'stability-matrix detail of the abandoned one: the next geometry runs unrestricted from '
                     f'its first job.')
 
     def switch_ts(self, label: str):
@@ -6331,6 +6334,7 @@ class Scheduler(object):
                 if is_isomorphic:
                     self.species_dict[label].initial_xyz = self.species_dict[label].final_xyz = new_xyz
                     self.species_dict[label].populate_ts_checks()
+                    self.carry_stability_verdict_across_ts_switch(label=label)
                     # Remove all completed rotor calculation information.
                     for rotor in self.species_dict[label].rotors_dict.values():
                         # Don't initialize all parameters, e.g., `times_dihedral_set` needs to remain as is.

@@ -8507,6 +8507,53 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         self.assertEqual(mock_run_job.call_args.kwargs['job_type'], 'opt')
         self.assertEqual(mock_run_job.call_args.kwargs['xyz'], second_guess_xyz)
 
+    @patch('arc.scheduler.Scheduler.run_opt_job')
+    def test_a_changed_conformer_does_not_keep_the_stability_verdict_of_the_previous_one(self, mock_run_opt_job):
+        """
+        After a change of conformer, a verdict that does not decide the reference is dropped and the new conformer is
+        analyzed in its turn, while an instability adopted for a TS is carried. A refused change leaves the verdict.
+        """
+        label = 'C2H6'
+        sched, spc = self.sched1, self.sched1.species_dict['C2H6']
+        old_xyz = spc.get_xyz()
+        spc_copy = spc.copy()
+        spc_copy.set_dihedral(scan=[3, 1, 2, 6], deg_increment=60, count=False, chk_rotor_list=False, xyz=old_xyz)
+        new_xyz = spc_copy.initial_xyz
+        stable = {'verdict': 'stable', 'restricted': True, 'relaxations': [], 'log': 'stability_a5/output.out'}
+        unstable = {'verdict': 'external_instability', 'restricted': True, 'relaxations': ['RHF -> UHF'],
+                    'negative_eigenvectors': [], 'lowest_eigenvalue': -0.0642, 'log': 'stability_a5/output.out'}
+        carried = {'verdict': 'external_instability', 'restricted': True, 'relaxations': ['RHF -> UHF'],
+                   'measured_on_ts_guess': 3, 'log': 'stability_a5/output.out'}
+        for name in ['initial_xyz', 'final_xyz', 'rotors_dict', 'ts_checks', 'stability_analysis_ran']:
+            self.addCleanup(setattr, spc, name, getattr(spc, name))
+        for name in ['trsh_ess_jobs', 'trsh_rotors']:
+            self.addCleanup(setattr, sched, name, getattr(sched, name))
+        self.addCleanup(sched.output[label].pop, 'wavefunction_stability', None)
+        sched.trsh_ess_jobs, sched.trsh_rotors = True, True
+        for is_ts, verdict, refused, expected_verdict, expected_ran in [(True, stable, False, None, False),
+                                                                        (True, unstable, False, carried, True),
+                                                                        (True, {**carried, 'measured_on_ts_guess': 1},
+                                                                         False, {**carried, 'measured_on_ts_guess': 1},
+                                                                         True),
+                                                                        (False, stable, False, None, False),
+                                                                        (False, unstable, False, None, False),
+                                                                        (True, stable, True, stable, True)]:
+            with self.subTest(is_ts=is_ts, verdict=verdict['verdict'], refused=refused):
+                self._prepare_verdict_for_switch(dict(verdict), label=label)
+                spc.is_ts, spc.stability_analysis_ran = is_ts, True
+                spc.initial_xyz = spc.final_xyz = old_xyz
+                used = [{'change conformer': new_xyz}] if refused else []
+                spc.rotors_dict = {0: {'pivots': [1, 2], 'scan': [3, 1, 2, 6], 'scan_path': '',
+                                       'invalidation_reason': '', 'success': None, 'symmetry': None,
+                                       'times_dihedral_set': 0, 'trsh_methods': used, 'trsh_counter': 0}}
+                scan_job = SimpleNamespace(species_label=label, rotor_index=0, torsions=[[3, 1, 2, 6]],
+                                           job_name='scan_a200')
+                with patch.object(sched, 'delete_all_species_jobs'):
+                    success, _ = sched.troubleshoot_scan_job(job=scan_job, methods={'change conformer': new_xyz})
+                self.assertEqual(success, not refused)
+                self.assertEqual(spc.derived_stability_verdict, expected_verdict)
+                self.assertEqual(spc.stability_analysis_ran, expected_ran)
+
     @patch('arc.scheduler.Scheduler.run_job')
     def test_a_changed_conformer_is_the_one_that_is_optimized(self, mock_run_job):
         """

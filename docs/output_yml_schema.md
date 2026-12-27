@@ -581,7 +581,7 @@ log also holds belong to the followed solution the ESS relaxed into.
 | `n_analyses` | `int?` | Number of analyses the log holds (ORCA) |
 | `followed_to_stable` | `bool?` | Whether the ESS relaxed into a stable solution (ORCA) |
 | `s_squared_after_follow` | `float?` | `<S**2>` of the followed solution (ORCA) |
-| `measured_on_ts_guess` | `int?` | Index of the abandoned TS guess a carried-over verdict was measured on |
+| `measured_on_ts_guess` | `int?` | Index of the TS guess a carried-over verdict was measured on |
 | `log` | `str?` | Run-relative path of the stability analysis log |
 
 `scf_reference` reports which source decided the species' open-shell character and
@@ -593,7 +593,7 @@ which SCF references the sp and freq jobs actually ran with. It is always presen
 | `declared_number_of_radicals` | `int?` | The user's declaration, when there is one |
 | `verdict` | `str?` | The stability verdict the reference was derived from |
 | `verdict_restricted` | `bool?` | The reference that verdict was measured on |
-| `measured_on_ts_guess` | `int?` | Index of the abandoned TS guess the verdict was measured on |
+| `measured_on_ts_guess` | `int?` | Index of the TS guess the verdict was measured on |
 | `sp_reference` | `str?` | The SCF reference the sp job ran with |
 | `freq_reference` | `str?` | The SCF reference the freq job ran with |
 | `reference_mismatch` | `bool?` | Whether the two differ. `null` when either is unknown |
