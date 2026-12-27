@@ -2199,9 +2199,9 @@ class TestConformerSPSelection(queue_probe._FakeQueueTestCase):
         self.assertEqual(len(row['optimization_jobs']), 1)
         job = next(iter(self.scheduler.job_dict['N2H4']['opt'].values()))
         self.assertTrue(almost_equal_coords(job.xyz, self.species.conformers[1]))
-        self.assertEqual([line for line in row['warnings'] if 'single-point' in line],
-                         [f'Every conformer single-point job of N2H4 failed. Its conformers are ranked by the energies '
-                          f'of their optimizations, at the {level} level.'])
+        self.assertEqual([line for line in row['warnings'] if 'single point' in line],
+                         [f'All single point jobs of the conformers of N2H4 failed. Its conformers are ranked by their '
+                          f'optimization energies, at {level}.'])
         self.assertFalse(any('No conformer converged' in record.getMessage() for record in self.records))
         self.assertIs(row['output']['convergence'], True)
         self.assertEqual(row['running'], {})
