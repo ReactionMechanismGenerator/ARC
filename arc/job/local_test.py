@@ -10,24 +10,30 @@ import errno
 import os
 import shutil
 import subprocess
+import sys
+import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import patch
 
 import arc.job.local as local
-import arc.job.ssh as ssh
 from arc.common import ARC_PATH
-from arc.exceptions import ServerError
+from arc.exceptions import QueueQueryError, ServerError
+
+
+SOCKET_TIMEOUT = ['squeue: error: slurm_receive_msg: Socket timed out on send/recv operation',
+                  'slurm_load_jobs error: Socket timed out on send/recv operation']
+SLURM_LISTING = ['             JOBID PARTITION     NAME     USER ST       TIME  NODES NODELIST(REASON)',
+                 '              4242     short      a42     user  R       0:01      1 node01']
+
+REAL_SLEEP = time.sleep
 
 
 class TestLocal(unittest.TestCase):
     """
     Contains unit tests for the local module
     """
-
-    def setUp(self):
-        """A function that is run before every unit test in this class"""
-        ssh.reset_queue_query_history()
-        self.addCleanup(ssh.reset_queue_query_history)
 
     def test_execute_command(self):
         """Test executing a local command"""
@@ -119,13 +125,13 @@ class TestLocal(unittest.TestCase):
     def test_execute_command_return_code(self):
         """Test that execute_command() reports the exit status only when asked to"""
         self.assertEqual(len(local.execute_command('echo hello')), 2)
-        stdout, stderr, return_code = local.execute_command('echo hello', return_code=True)
+        stdout, stderr, exit_status = local.execute_command('echo hello', return_exit_status=True)
         self.assertEqual(stdout, ['hello'])
-        self.assertEqual(return_code, 0)
-        stdout, stderr, return_code = local.execute_command('exit 3', return_code=True)
-        self.assertEqual(return_code, 3)
-        stdout, stderr, return_code = local.execute_command('a_command_that_does_not_exist', return_code=True)
-        self.assertEqual(return_code, 127)
+        self.assertEqual(exit_status, 0)
+        stdout, stderr, exit_status = local.execute_command('exit 3', return_exit_status=True)
+        self.assertEqual(exit_status, 3)
+        stdout, stderr, exit_status = local.execute_command('a_command_that_does_not_exist', return_exit_status=True)
+        self.assertEqual(exit_status, 127)
         self.assertEqual(stdout, [])
         self.assertTrue(len(stderr))
 
@@ -149,7 +155,7 @@ class TestLocal(unittest.TestCase):
         side_effect = [OSError(errno.ENOMEM, 'Cannot allocate memory', '/bin/sh'), completed_process]
         with patch('arc.job.local.subprocess.run', side_effect=side_effect):
             with patch('time.sleep', return_value=None):
-                result = local.execute_command('echo hello', return_code=True)
+                result = local.execute_command('echo hello', return_exit_status=True)
         self.assertEqual(result, (['hello'], [], 3))
 
     def test_execute_command_gives_up_on_a_persistent_process_spawn_failure(self):
@@ -169,8 +175,18 @@ class TestLocal(unittest.TestCase):
         with patch('arc.job.local.subprocess.run', side_effect=error):
             with patch('time.sleep', return_value=None):
                 self.assertEqual(local.execute_command('echo hello', no_fail=True), (None, None))
-                self.assertEqual(local.execute_command('echo hello', no_fail=True, return_code=True),
+                self.assertEqual(local.execute_command('echo hello', no_fail=True, return_exit_status=True),
                                  (None, None, None))
+
+    def test_execute_command_with_a_timeout_raises_a_process_spawn_failure(self):
+        """Test that a command with a timeout, e.g., a queue query, raises a spawn failure without retrying"""
+        error = OSError(errno.ENOMEM, 'Cannot allocate memory', '/bin/sh')
+        with patch('arc.job.local.run_with_timeout', side_effect=error) as run_mock:
+            with patch('time.sleep', return_value=None) as sleep_mock:
+                with self.assertRaises(OSError):
+                    local.execute_command('echo hello', timeout=5)
+        self.assertEqual(run_mock.call_count, 1)
+        sleep_mock.assert_not_called()
 
     def test_execute_command_does_not_retry_a_non_transient_spawn_failure(self):
         """Test that an error which retrying cannot resolve is raised without retrying"""
@@ -180,54 +196,6 @@ class TestLocal(unittest.TestCase):
                 with self.assertRaises(FileNotFoundError):
                     local.execute_command('echo hello', executable='/bin/no_such_shell')
         self.assertEqual(run_mock.call_count, 1)
-
-    def test_check_job_status_of_a_failed_query(self):
-        """Test that a job is reported as running when the queue could not be queried"""
-        with patch('arc.job.local.execute_command', return_value=([], ['qstat: cannot connect to server'], 1)):
-            self.assertEqual(local.check_job_status(4556708), 'running')
-
-    def test_check_running_jobs_ids_of_a_failed_query(self):
-        """Test that a queue which could not be queried is not reported as an empty queue"""
-        with patch('arc.job.local.execute_command', return_value=([], ['qstat: cannot connect to server'], 1)):
-            self.assertIsNone(local.check_running_jobs_ids())
-
-    def test_check_running_jobs_ids_does_not_parse_a_partial_failed_query(self):
-        """Test that the output of a query which failed is not parsed"""
-        stdout = ['5231.0 R 10 7885 a20596 130', '5232.0 R 10 7885 a20597 130']
-        with patch('arc.job.local.execute_command', return_value=(stdout, ['qstat: cannot connect'], 1)):
-            self.assertIsNone(local.check_running_jobs_ids())
-
-    def test_check_running_jobs_ids_of_a_silently_failed_query(self):
-        """Test that a queue status command which failed without a diagnostic is not an empty queue"""
-        for return_code in (124, -9, 2):
-            ssh.reset_queue_query_history()
-            with patch('arc.job.local.execute_command', return_value=([], [], return_code)):
-                self.assertIsNone(local.check_running_jobs_ids(),
-                                  msg=f'A query which exited with {return_code} was read as an empty queue')
-
-    def test_check_running_jobs_ids_of_an_answered_query(self):
-        """Test that a query which answered is parsed, whether or not its exit status is zero"""
-        stdout = ['5231.0 R 10 7885 a20596 130', '5232.0 R 10 7885 a20597 130']
-        with patch('arc.job.local.execute_command', return_value=(stdout, [], 0)):
-            self.assertEqual(local.check_running_jobs_ids(), ['5231', '5232'])
-        with patch('arc.job.local.execute_command', return_value=([], [], 1)):
-            self.assertEqual(local.check_running_jobs_ids(), [])
-
-    def test_check_running_jobs_ids_gives_up_after_the_tolerance(self):
-        """Test that a queue which is unanswerable for longer than the tolerance stops the run"""
-        with patch('arc.job.local.execute_command', return_value=([], ['qstat: cannot connect to server'], 1)):
-            self.assertIsNone(local.check_running_jobs_ids())
-            ssh._queue_query_history['local']['failing_since'] = \
-                datetime.datetime.now() - ssh.QUEUE_QUERY_TOLERANCE - datetime.timedelta(minutes=1)
-            with self.assertRaises(ServerError):
-                local.check_running_jobs_ids()
-
-    def test_delete_job_does_not_claim_deletion_on_an_unanswerable_query(self):
-        """Test that a failed deletion is not reported as successful when the queue cannot be queried"""
-        with patch('arc.job.local.execute_command', return_value=([], ['qdel: request rejected'], 1)):
-            with self.assertLogs(logger='arc', level='ERROR') as cm:
-                local.delete_job(4556708)
-        self.assertTrue(any('unknown whether the job was deleted' in message for message in cm.output))
 
     def _submit_with_cap(self, cluster_soft, cap_stderr, success_stdout, n_refusals):
         """Submit through a scheduler that refuses ``n_refusals`` times, then accepts."""
@@ -405,6 +373,188 @@ class TestClusterSoftNormalisation(unittest.TestCase):
                 status, job_id = local.submit_job(path='.')
         self.assertEqual(status, 'running')
         self.assertEqual(job_id, self.SUBMIT_EXPECTED_ID['slurm'])
+
+    def test_check_job_status_does_not_read_a_socket_timeout_as_done(self):
+        """A queue that cannot be read leaves a running job's status unknown, not finished"""
+        with patch.dict(local.servers, {'local': {'cluster_soft': 'Slurm'}}), \
+                patch('arc.job.local.execute_command', return_value=([], SOCKET_TIMEOUT, 1)), \
+                patch('time.sleep'):
+            with self.assertRaises(ServerError):
+                local.check_job_status(4242)
+
+    def test_check_running_jobs_ids_does_not_read_a_socket_timeout_as_no_jobs(self):
+        """A queue that cannot be read raises QueueQueryError, not an empty job list"""
+        with patch.dict(local.servers, {'local': {'cluster_soft': 'Slurm'}}), \
+                patch('arc.job.local.execute_command', return_value=([], SOCKET_TIMEOUT, 1)), \
+                patch('time.sleep'):
+            with self.assertRaises(ServerError):
+                local.check_running_jobs_ids()
+
+    def test_check_running_jobs_ids_retries_a_failed_query(self):
+        """A query that fails once and then succeeds gives the true running list"""
+        with patch.dict(local.servers, {'local': {'cluster_soft': 'Slurm'}}), \
+                patch('arc.job.local.execute_command',
+                      side_effect=[([], SOCKET_TIMEOUT, 1), (SLURM_LISTING, [], 0)]) as mock_execute, \
+                patch('time.sleep'):
+            self.assertEqual(local.check_running_jobs_ids(), ['4242'])
+        self.assertEqual(mock_execute.call_count, 2)
+
+    def test_a_missing_queue_command_still_reads_as_no_jobs(self):
+        """A queue command that is not installed is not a transient failure, and is not retried"""
+        with patch.dict(local.servers, {'local': {'cluster_soft': 'Slurm'}}), \
+                patch('arc.job.local.execute_command',
+                      return_value=([], ['/bin/sh: 1: /usr/bin/squeue: not found'], 127)), \
+                patch('time.sleep') as mock_sleep:
+            self.assertEqual(local.check_running_jobs_ids(), list())
+        mock_sleep.assert_not_called()
+
+    def test_a_missing_queue_command_is_a_failure_when_asked(self):
+        with patch.dict(local.servers, {'local': {'cluster_soft': 'Slurm'}}), \
+                patch('arc.job.local.execute_command', return_value=([], ['squeue: not found'], 127)):
+            with self.assertRaises(QueueQueryError):
+                local.check_running_jobs_ids(missing_command_reads_empty=False)
+
+    def test_a_missing_queue_command_does_not_end_a_job_on_the_local_queue(self):
+        """A vanished queue command leaves the status of a job submitted with that queue unknown"""
+        with patch.dict(local.servers, {'local': {'cluster_soft': 'Slurm'}}), \
+                patch('arc.job.local.execute_command',
+                      return_value=([], ['/bin/sh: 1: /usr/bin/squeue: not found'], 127)), \
+                patch('time.sleep'):
+            with self.assertRaises(QueueQueryError) as cm:
+                local.check_job_status(4242)
+        self.assertEqual(cm.exception.exit_status, 127)
+
+    def test_delete_job_does_not_claim_a_job_ended_when_the_queue_cannot_be_read(self):
+        """A failed deletion followed by an unreadable queue is reported as unknown, not as ended"""
+        with patch.dict(local.servers, {'local': {'cluster_soft': 'Slurm'}}), \
+                patch('arc.job.local.execute_command',
+                      side_effect=[([], ['scancel: error: Socket timed out'])] + [([], SOCKET_TIMEOUT, 1)] * 3), \
+                patch('time.sleep'):
+            with self.assertLogs('arc', level='WARNING') as logs:
+                local.delete_job(4242)
+        self.assertTrue(any('could not verify' in line for line in logs.output))
+
+    def test_delete_job_does_not_claim_a_job_ended_when_the_queue_command_is_missing(self):
+        """A failed deletion is not confirmed by a missing queue command (exit 127)"""
+        with patch.dict(local.servers, {'local': {'cluster_soft': 'Slurm'}}), \
+                patch('arc.job.local.execute_command',
+                      side_effect=[([], ['scancel: error: Socket timed out'])]
+                      + [([], ['/bin/sh: 1: squeue: not found'], 127)] * 3), \
+                patch('time.sleep'):
+            with self.assertLogs('arc', level='INFO') as logs:
+                local.delete_job(4242)
+        self.assertTrue(any('could not verify' in line for line in logs.output))
+        self.assertFalse(any('no longer running' in line for line in logs.output))
+
+    def test_delete_all_local_arc_jobs_does_not_read_a_socket_timeout_as_an_empty_queue(self):
+        """Deleting every ARC job raises QueueQueryError when the queue could not be listed"""
+        with patch.dict(local.servers, {'local': {'cluster_soft': 'Slurm'}}), \
+                patch('arc.job.local.execute_command', return_value=([], SOCKET_TIMEOUT, 1)), \
+                patch('time.sleep'):
+            with self.assertRaises(ServerError):
+                local.delete_all_local_arc_jobs()
+
+
+class TestLocalQueueQueryExitStatus(unittest.TestCase):
+    """The local queue query is judged by the real exit status of the command, as ARC runs it."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.own_sleeps = list()
+        test_thread = threading.get_ident()
+
+        def sleep(*args):
+            caller = sys._getframe(1)
+            while caller.f_globals.get('__name__') == 'unittest.mock':
+                caller = caller.f_back
+            if threading.get_ident() == test_thread and caller.f_globals.get('__name__', '').startswith('arc.'):
+                self.own_sleeps.append(args)
+            else:
+                REAL_SLEEP(*args)
+
+        patcher = patch('time.sleep', side_effect=sleep)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _stub(self, stdout: str = '', stderr: str = '', exit_status: int = 0) -> str:
+        """Write a stand-in queue command and return the status command that runs it."""
+        path = os.path.join(self.tmp, 'squeue')
+        with open(path, 'w') as f:
+            f.write(f"#!/bin/sh\nprintf '{stdout}'\nprintf '{stderr}' >&2\nexit {exit_status}\n")
+        os.chmod(path, 0o700)
+        return f'{path} -u $USER'
+
+    def _query(self, cmd: str):
+        with patch.dict(local.servers, {'local': {'cluster_soft': 'Slurm'}}), \
+                patch.dict(local.check_status_command, {'Slurm': cmd}):
+            return local.check_running_jobs_ids()
+
+    def test_execute_command_returns_the_exit_status_when_asked(self):
+        self.assertEqual(local.execute_command(self._stub(stderr='warn\\n', exit_status=3), return_exit_status=True),
+                         ([], ['warn'], 3))
+        self.assertEqual(len(local.execute_command('true')), 2)
+
+    def test_an_empty_queue_with_a_banner_on_stderr_reads_as_no_jobs(self):
+        cmd = self._stub(stderr='lmod: warning: module foo is deprecated\\n', exit_status=0)
+        self.assertEqual(self._query(cmd), list())
+        self.assertEqual(self.own_sleeps, list())
+
+    def test_a_listing_with_a_banner_on_stderr_is_parsed(self):
+        cmd = self._stub(stdout='JOBID PARTITION NAME USER ST\\n  4242 short a42 user R\\n',
+                         stderr='Welcome to the cluster\\n', exit_status=0)
+        self.assertEqual(self._query(cmd), ['4242'])
+
+    def test_a_non_zero_exit_is_a_failure(self):
+        cmd = self._stub(stderr='slurm_load_jobs error: Socket timed out on send/recv operation\\n', exit_status=1)
+        with self.assertRaises(QueueQueryError) as cm:
+            self._query(cmd)
+        self.assertEqual(cm.exception.exit_status, 1)
+
+    def test_a_non_zero_exit_without_any_output_is_a_failure(self):
+        with self.assertRaises(QueueQueryError):
+            self._query(self._stub(exit_status=2))
+
+    def test_a_status_command_that_never_answers_is_a_failed_query(self):
+        """Each attempt is stopped after queue_query_timeout seconds"""
+        path = os.path.join(self.tmp, 'squeue')
+        with open(path, 'w') as f:
+            f.write('#!/bin/sh\ntrue\nsleep 60\n')
+        os.chmod(path, 0o700)
+        start = datetime.datetime.now()
+        with patch('arc.job.local.configured_queue_query_timeout', return_value=0.3):
+            with self.assertRaises(QueueQueryError) as cm:
+                self._query(f'{path} -u $USER')
+        self.assertLess((datetime.datetime.now() - start).total_seconds(), 10)
+        self.assertIn('0.3 seconds', cm.exception.output)
+
+    def test_execute_command_kills_a_command_that_runs_too_long(self):
+        marker = os.path.join(self.tmp, 'still_running')
+        with self.assertRaises(TimeoutError):
+            local.execute_command(f'true; sleep 1.5; touch {marker}', timeout=0.3)
+        REAL_SLEEP(2)
+        self.assertFalse(os.path.exists(marker))
+
+    def test_every_local_status_query_passes_the_timeout(self):
+        with patch.dict(local.servers, {'local': {'cluster_soft': 'Slurm'}}), \
+                patch('arc.job.local.configured_queue_query_timeout', return_value=42), \
+                patch('arc.job.local.execute_command', return_value=(SLURM_LISTING, [], 0)) as execute:
+            local.check_running_jobs_ids()
+            local.check_job_status(4242)
+            local.delete_all_local_arc_jobs(jobs=list())
+        self.assertEqual([c.kwargs.get('timeout') for c in execute.call_args_list], [42, 42, 42])
+
+    def test_other_commands_keep_no_timeout(self):
+        with patch('arc.job.local.subprocess.run') as run:
+            run.return_value.stdout, run.return_value.stderr, run.return_value.returncode = b'', b'', 0
+            local.execute_command('true')
+        self.assertNotIn('timeout', run.call_args.kwargs)
+
+    def test_a_missing_command_reads_as_no_jobs_by_its_exit_status(self):
+        """The shell's 127 decides; the message is not read"""
+        self.assertEqual(self._query(os.path.join(self.tmp, 'no_such_squeue') + ' -u $USER'), list())
+        self.assertEqual(self._query(self._stub(stderr='squeue: introuvable\\n', exit_status=127)), list())
+        self.assertEqual(self.own_sleeps, list())
 
 
 if __name__ == '__main__':

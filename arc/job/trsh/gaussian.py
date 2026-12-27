@@ -1000,7 +1000,7 @@ class GaussianTroubleshooter(ESSTroubleshooter):
             logger_info.append('removed QC')
 
         self.remedy_cartesian()
-        if 'cartesian' in self.ess_trsh_methods:
+        if 'cartesian' in self.opt_options:
             logger_info.append('using opt=cartesian')
         self.remedy_int_accuracy()
         if 'int=(Acc2E=14)' in self.ess_trsh_methods:

@@ -62,6 +62,8 @@ WB97XD3_ORCA = {'method': 'wb97xd3', 'basis': 'def2tzvp', 'software': 'orca'}
 WB97XD3 = {'method': 'wb97xd3', 'basis': 'def2tzvp'}
 EARLIER_1_4_DOCUMENT = os.path.join(ARC_TESTING_PATH, 'output_yml', 'schema_1.4_before_native_logs_ch3.yml')
 NATIVE_LOG_KEYS = ('ess_native_logs', 'conformer_ess_native_log')
+UNADDED_STATMECH_KEYS = ('optical_isomers_cause', 'ring_check_dropped_bonds', 'harmonic_fallback_torsions',
+                         'n_harmonic_fallback_torsions', 'n_ring_torsions')
 
 
 def fixture_path(shape: int) -> str:
@@ -216,6 +218,9 @@ class TestUpgradeOutputYml(unittest.TestCase):
         """The writer document as an upgrade of the ``shape`` fixture states it."""
         expected = copy.deepcopy(self.written)
         expected['upgraded_from'] = '1.3'
+        for record in expected['species'] + expected['transition_states']:
+            for key in UNADDED_STATMECH_KEYS:
+                del record['statmech'][key]
         for record in expected['reactions']:
             if shape < ESS_INPUT_OPTIONS:
                 record.update({'family_candidates': None, 'n_family_candidates': None, 'ts_adapter_failures': None,
@@ -962,6 +967,8 @@ class TestCompleteAnEarlier14Document(unittest.TestCase):
         upgrade_output_yml(project_directory, output_path)
         completed = read_yaml_file(output_path)
         record = completed['species'][0]
+        for key in UNADDED_STATMECH_KEYS:
+            self.assertNotIn(key, record['statmech'])
         self.assertIsNone(record['ess_native_logs'])
         self.assertEqual(record['conformer_ess_native_log'], [None] * len(record['conformers']))
         for key in NATIVE_LOG_KEYS:

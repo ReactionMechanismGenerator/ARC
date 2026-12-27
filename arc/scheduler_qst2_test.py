@@ -11,6 +11,9 @@ class TestQST2SchedulerCompletion(unittest.TestCase):
     def test_ingestion_requires_ess_success_and_is_idempotent(self):
         """An errored queue TSG is reported, never parsed, and the last completion advances once."""
         scheduler = Scheduler.__new__(Scheduler)
+        scheduler.stranded_jobs = dict()
+        scheduler.deferred_jobs = dict()
+        scheduler.save_restart = False
         scheduler.trsh_ess_jobs = False
         scheduler.running_jobs = {'TS0': ['tsg0', 'tsg1']}
         scheduler.run_conformer_jobs = MagicMock()
@@ -63,6 +66,9 @@ class TestQST2SchedulerCompletion(unittest.TestCase):
     def test_success_then_errored_qst2_ingests_once_and_advances_once(self):
         """A successful log finishing before the final errored QST2 job is retained exactly once."""
         scheduler = Scheduler.__new__(Scheduler)
+        scheduler.stranded_jobs = dict()
+        scheduler.deferred_jobs = dict()
+        scheduler.save_restart = False
         scheduler.trsh_ess_jobs = False
         scheduler.running_jobs = {'TS0': ['tsg0', 'tsg1']}
         scheduler.run_conformer_jobs = MagicMock()
@@ -112,6 +118,9 @@ class TestQST2SchedulerCompletion(unittest.TestCase):
     def test_yaml_tsg_ingestion_does_not_require_ess_done(self):
         """Worker-produced YAML remains ingestible after a successful server termination."""
         scheduler = Scheduler.__new__(Scheduler)
+        scheduler.stranded_jobs = dict()
+        scheduler.deferred_jobs = dict()
+        scheduler.save_restart = False
         scheduler.trsh_ess_jobs = False
         scheduler.running_jobs = {'TS0': ['tsg0']}
         scheduler.run_conformer_jobs = MagicMock()
@@ -144,6 +153,9 @@ class TestQST2SchedulerCompletion(unittest.TestCase):
         """An errored TS-guess job is offered to troubleshoot_ess, and only on its first run."""
         for times_rerun, expected_calls in ((0, 1), (1, 0)):
             scheduler = Scheduler.__new__(Scheduler)
+            scheduler.stranded_jobs = dict()
+            scheduler.deferred_jobs = dict()
+            scheduler.save_restart = False
             scheduler.trsh_ess_jobs = True
             scheduler.running_jobs = {'TS0': ['tsg0']}
             scheduler.run_conformer_jobs = MagicMock()
@@ -166,6 +178,9 @@ class TestQST2SchedulerCompletion(unittest.TestCase):
         counts = {}
         for adapter in ('orca_neb', 'qst2'):
             scheduler = Scheduler.__new__(Scheduler)
+            scheduler.stranded_jobs = dict()
+            scheduler.deferred_jobs = dict()
+            scheduler.save_restart = False
             scheduler.trsh_ess_jobs = False
             scheduler.running_jobs = {'TS0': ['tsg0']}
             scheduler.run_conformer_jobs = MagicMock()

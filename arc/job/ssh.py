@@ -14,29 +14,24 @@ import os
 import shlex
 import time
 from collections import Counter
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 from collections.abc import Callable
 
 import paramiko
 
-from arc.common import get_logger, join_stream_lines
-from arc.exceptions import InputError, ServerError, SettingsError
+from arc.common import get_logger
+from arc.exceptions import InputError, QueueQueryError, ServerError
 from arc.imports import settings
+from arc.job.queue_status import configured_queue_query_timeout, run_queue_query
 
 
 logger = get_logger()
 
-AMBIGUOUS_RETURN_CODE = 1
-COMMAND_NOT_FOUND_RETURN_CODE = 127
-COMMAND_NOT_FOUND_TOLERANCE = datetime.timedelta(minutes=10)
-QUEUE_QUERY_TOLERANCE = datetime.timedelta(hours=3)
-QUEUE_QUERY_WARNING_INTERVAL = datetime.timedelta(minutes=10)
-
 check_status_command, delete_command, list_available_nodes_command, servers, submit_command, submit_filenames = \
     settings['check_status_command'], settings['delete_command'], settings['list_available_nodes_command'], \
     settings['servers'], settings['submit_command'], settings['submit_filenames']
-
-_queue_query_history = dict()
 
 KNOWN_HOSTS_PATH = '~/.ssh/known_hosts'
 PLACEHOLDER_ADDRESS_SUFFIX = '.host.edu'
@@ -295,17 +290,27 @@ class SSHClient(object):
     def _send_command_to_server(self,
                                 command: str | list,
                                 remote_path: str = '',
-                                ) -> tuple[list, list]:
+                                return_exit_status: bool = False,
+                                timeout: float | None = None,
+                                ) -> tuple[list, list] | tuple[list, list, int | None]:
         """
         A wrapper for exec_command in paramiko.SSHClient. Send commands to the server.
 
         Args:
             command (str | list): A string or an array of string commands to send.
             remote_path (str | None): The directory path at which the command will be executed.
+            return_exit_status (bool, optional): Whether to also return the command's exit status.
+            timeout (float, optional): Seconds to wait for the channel to open, for each read, and for the exit
+                                       status. ``None`` waits for them.
 
-        Returns: tuple[list, list]:
+        Raises:
+            TimeoutError: If the command did not answer within ``timeout`` seconds. Its channel is closed first.
+
+        Returns: tuple[list, list] | tuple[list, list, int | None]:
             - A list of lines of standard output stream.
             - A list of lines of the standard error stream.
+            - The exit status, only if ``return_exit_status`` is ``True``. ``None`` if the channel did not open,
+              -1 if it closed without an exit status.
         """
         if isinstance(command, list):
             command = '; '.join(command)
@@ -320,17 +325,27 @@ class SSHClient(object):
                 raise InputError(
                     f'Cannot execute command at given remote_path({remote_path})')
         try:
-            _, stdout, stderr = self._ssh.exec_command(command)
+            _, stdout, stderr = self._ssh.exec_command(command, timeout=timeout)
         except Exception as e:  # SSHException: Timeout opening channel.
             logger.debug(f'ssh timed-out in the first trial. Got: {e}')
             try:  # try again
-                _, stdout, stderr = self._ssh.exec_command(command)
+                _, stdout, stderr = self._ssh.exec_command(command, timeout=timeout)
             except Exception as e:
                 logger.debug(f'ssh timed-out after two trials. Got: {e}')
+                if return_exit_status:
+                    return ['', ], ['ssh timed-out after two trials', ], None
                 return ['', ], ['ssh timed-out after two trials', ]
-        stdout = stdout.readlines()
-        stderr = stderr.readlines()
-        return stdout, stderr
+        try:
+            stdout_lines, stderr_lines = stdout.readlines(), stderr.readlines()
+            if not return_exit_status:
+                return stdout_lines, stderr_lines
+            if timeout is not None and not stdout.channel.status_event.wait(timeout):
+                raise TimeoutError(f'The command "{command}" on {self.server} gave no exit status '
+                                   f'within {timeout} seconds.')
+        except TimeoutError:
+            stdout.channel.close()
+            raise
+        return stdout_lines, stderr_lines, stdout.channel.recv_exit_status()
 
     @check_connections
     def upload_file(self,
@@ -452,19 +467,19 @@ class SSHClient(object):
         Args:
             job_id (int): The job's ID.
 
+        Raises:
+            QueueQueryError: If the queue status command keeps failing, so the job's status is unknown.
+
         Returns: str
-            Possible statuses: `before_submission`, `running`, `errored on node xx`,
-            `done`, and `errored: ...`
+            Possible statuses: `before_submission`, `running`, `errored on node xx`, and `done`.
         """
         cmd = check_status_command[get_canonical_cluster_soft(self.server)]
-        stdout, stderr = self._send_command_to_server(cmd)
         # Status line formats:
         # OGE: '540420 0.45326 xq1340b    user_name       r     10/26/2018 11:08:30 long1@node18.cluster'
         # SLURM: '14428     debug xq1371m2   user_name  R 50-04:04:46      1 node06'
-        if stderr:
-            logger.info('\n\n')
-            logger.error(f'Could not check status of job {job_id} due to {stderr}')
-            return f'errored: {stderr}'
+        stdout = run_queue_query(lambda: self._send_command_to_server(
+                                     cmd, return_exit_status=True, timeout=configured_queue_query_timeout()),
+                                 server=self.server)
         return check_job_status_in_stdout(job_id=job_id, stdout=stdout, server=self.server)
 
     def delete_job(self, job_id: int | str) -> None:
@@ -499,13 +514,18 @@ class SSHClient(object):
         """
         Check all jobs submitted by the user on a server.
 
+        Raises:
+            QueueQueryError: If the queue status command keeps failing, so which jobs run is unknown.
+
         Returns: list
             A list of job IDs.
         """
         running_job_ids = list()
         canonical_cluster_soft = get_canonical_cluster_soft(self.server)
         cmd = check_status_command[canonical_cluster_soft]
-        stdout = self._send_command_to_server(cmd)[0]
+        stdout = run_queue_query(lambda: self._send_command_to_server(
+                                     cmd, return_exit_status=True, timeout=configured_queue_query_timeout()),
+                                 server=self.server)
         i_dict = {'slurm': 0, 'oge': 1, 'pbs': 4, 'htcondor': -1}
         split_by_dict = {'slurm': ' ', 'oge': ' ', 'pbs': '.', 'htcondor': ' '}
         cluster_soft = canonical_cluster_soft.lower()
@@ -993,113 +1013,6 @@ class SSHClient(object):
                 f'Cannot create dir for the given path ({remote_path}).\nGot: {stderr}')
 
 
-def get_check_status_command(server: str) -> str | None:
-    """
-    Get the queue status command configured for a server.
-
-    Args:
-        server (str): The server name.
-
-    Returns:
-        str | None: The configured command, ``None`` if the server or its cluster software is unknown.
-    """
-    return check_status_command.get(servers.get(server, dict()).get('cluster_soft'))
-
-
-def queue_query_failed(return_code: int | None = None,
-                       stderr: list | str | None = None,
-                       ) -> bool:
-    """
-    Determine whether a queue status query failed to answer.
-
-    A query is considered to have failed if it exited with a non-zero status, with one exception:
-    an exit status of 1 with an empty standard error stream is treated as an authoritative answer.
-    An unknown exit status (``None``) is treated as an authoritative answer.
-
-    Args:
-        return_code (int, optional): The exit status of the queue status command, ``None`` if unknown.
-        stderr (list | str, optional): The standard error stream of the queue status command.
-
-    Returns:
-        bool: Whether the query failed to answer.
-    """
-    return return_code not in (None, 0) \
-        and (return_code != AMBIGUOUS_RETURN_CODE or bool(join_stream_lines(stderr)))
-
-
-def reset_queue_query_history(server: str | None = None) -> None:
-    """
-    Forget the recorded outcomes of previous queue status queries.
-
-    Args:
-        server (str, optional): The server to forget, all servers if ``None``.
-    """
-    if server is None:
-        _queue_query_history.clear()
-    else:
-        _queue_query_history.pop(server, None)
-
-
-def register_queue_query(failed: bool,
-                         server: str = 'local',
-                         return_code: int | None = None,
-                         stderr: list | str | None = None,
-                         ) -> None:
-    """
-    Record the outcome of a queue status query and decide whether ARC may keep waiting for the queue.
-
-    A query which answered clears the record of previous failures for that server. A query which
-    failed is tolerated until the server has been continuously unanswerable for
-    ``QUEUE_QUERY_TOLERANCE``, or, if its queue status command was never found and the server has
-    never answered, for ``COMMAND_NOT_FOUND_TOLERANCE``. While a server is unanswerable a warning
-    is logged at most once every ``QUEUE_QUERY_WARNING_INTERVAL``.
-
-    Args:
-        failed (bool): Whether the query failed to answer.
-        server (str, optional): The server name.
-        return_code (int, optional): The exit status of the queue status command.
-        stderr (list | str, optional): The standard error stream of the queue status command.
-
-    Raises:
-        SettingsError: If the configured queue status command has not been found for longer than
-                       ``COMMAND_NOT_FOUND_TOLERANCE`` and no query has ever been answered by this
-                       server in the present ARC session.
-        ServerError: If the server has been unanswerable for longer than ``QUEUE_QUERY_TOLERANCE``.
-    """
-    history = _queue_query_history.setdefault(server, {'failing_since': None,
-                                                       'consecutive_failures': 0,
-                                                       'ever_answered': False,
-                                                       'last_warned': None})
-    if not failed:
-        history.update({'failing_since': None, 'consecutive_failures': 0,
-                        'ever_answered': True, 'last_warned': None})
-        return
-    now = datetime.datetime.now()
-    error = join_stream_lines(stderr)
-    history['failing_since'] = history['failing_since'] or now
-    history['consecutive_failures'] += 1
-    unanswered_for = now - history['failing_since']
-    diagnosis = f'the queue status command exited with code {return_code}{": " + error if error else ""}'
-    if return_code == COMMAND_NOT_FOUND_RETURN_CODE and not history['ever_answered']:
-        diagnosis = (f'the queue status command configured for it was not found: '
-                     f'"{get_check_status_command(server)}".\nLocate it on the server (e.g., by running '
-                     f'"which qstat") and set check_status_command accordingly in arc/settings/settings.py '
-                     f'or in ~/.arc/settings.py.\nGot: {error}')
-        if unanswered_for > COMMAND_NOT_FOUND_TOLERANCE:
-            raise SettingsError(f'Could not query the queue on server "{server}" for {unanswered_for} '
-                                f'({history["consecutive_failures"]} consecutive queries), because {diagnosis}')
-    if unanswered_for > QUEUE_QUERY_TOLERANCE:
-        raise ServerError(f'The queue status command for server "{server}" has been failing for {unanswered_for} '
-                          f'({history["consecutive_failures"]} consecutive queries), the last error was: {error}.\n'
-                          f'ARC cannot tell which of its jobs are still running and is therefore stopping. '
-                          f'The submitted jobs were left on the server; restart ARC once the queue responds.')
-    if history['last_warned'] is None or now - history['last_warned'] > QUEUE_QUERY_WARNING_INTERVAL:
-        history['last_warned'] = now
-        logger.warning(f'Could not determine the queue status on server "{server}": {diagnosis}. '
-                       f'Assuming all jobs are still running. The server has been unanswerable for '
-                       f'{unanswered_for}, ARC will give up after {QUEUE_QUERY_TOLERANCE}.')
-
-
 def _addresses_worth_checking(server_dict: dict) -> dict[str, str]:
     """
     Return the address of every server whose host key is worth looking up.
@@ -1302,37 +1215,54 @@ def delete_check_files_on_servers(remote_project_paths: dict) -> None:
             logger.warning(f'Could not delete the check files under {remote_project_path} on {server}.\nGot: {e}')
 
 
+@contextmanager
+def queue_query_connection(server: str) -> Iterator[None]:
+    """
+    Read a failure to reach a server during a queue status query as a failed query.
+
+    A ``ServerError`` (e.g., connecting gave up or was refused), a paramiko ``SSHException`` or an ``OSError`` raised
+    in the block becomes a ``QueueQueryError`` for ``server`` with no exit status, whose output names the original
+    error. A ``QueueQueryError`` passes through unchanged.
+
+    Args:
+        server (str): The server name.
+
+    Raises:
+        QueueQueryError: If the block could not reach the server or its queue did not answer.
+    """
+    try:
+        yield
+    except QueueQueryError:
+        raise
+    except (ServerError, paramiko.SSHException, OSError) as e:
+        output = f'{type(e).__name__}: {e}'
+        raise QueueQueryError(f'Could not reach {server} to read its queue: {output}',
+                              server=server, output=output, exit_status=None) from e
+
+
 def check_job_status_in_stdout(job_id: int,
                                stdout: list | str,
                                server: str,
-                               return_code: int | None = None,
-                               stderr: list | str | None = None,
                                ) -> str:
     """
     A helper function for checking job status.
 
-    A query which ``queue_query_failed()`` considers to have failed reports the job as ``'running'``
-    and never as ``'done'``. When ``return_code`` is ``None`` the exit status is unknown and the
-    output is parsed as-is.
+    The job is found by its job ID field, the first field of a status line, with any ``.<suffix>`` dropped (e.g.,
+    ``7654321.zeus-m`` on PBS or ``5231.0`` on HTCondor). An ID that appears in another column does not match.
 
     Args:
         job_id (int): the job ID recognized by the server.
         stdout (list | str): The output of a queue status check.
         server (str): The server name.
-        return_code (int, optional): The exit status of the queue status command, if known.
-        stderr (list | str, optional): The standard error stream of the queue status command.
 
     Returns:
         str: The job status on the server ('running', 'done', or 'errored').
     """
-    if queue_query_failed(return_code=return_code, stderr=stderr):
-        logger.warning(f'Could not determine the status of job {job_id} on {server}, '
-                       f'assuming that it is still running.')
-        return 'running'
     if not isinstance(stdout, list):
         stdout = stdout.splitlines()
     for status_line in stdout:
-        if str(job_id) in status_line:
+        fields = status_line.split()
+        if fields and fields[0].split('.')[0] == str(job_id):
             break
     else:
         return 'done'

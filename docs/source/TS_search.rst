@@ -406,7 +406,7 @@ domain guard:
 - Molecularity: unimolecular reactions only (one side has a single species), the
   same scope as the Linear adapter. ``A + B <=> C`` qualifies; a 2↔2 reaction
   such as ``CH4 + OH <=> CH3 + H2O`` does not.
-- Elements: H, C, N, O, F
+- Elements: H, C, N, O
 - Reaction size: up to 100 atoms
 
 Accordingly, GoFlow is registered per family in ``ts_adapters_by_rmg_family`` —

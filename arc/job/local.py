@@ -9,14 +9,17 @@ import errno
 import os
 import re
 import shutil
+import signal
 import subprocess
 import time
+from collections.abc import Callable
 
 from arc.common import get_logger
-from arc.exceptions import ServerError
+from arc.exceptions import QueueQueryError, ServerError
 from arc.imports import settings
+from arc.job.queue_status import configured_queue_query_timeout, run_queue_query
 from arc.job.ssh import (SUBMISSION_CAP_WAIT_SECONDS, check_job_status_in_stdout, get_canonical_cluster_soft,
-                         queue_query_failed, register_queue_query, submission_cap_reached)
+                         submission_cap_reached)
 
 
 logger = get_logger()
@@ -33,7 +36,8 @@ def execute_command(command: str | list[str],
                     shell: bool = True,
                     no_fail: bool = False,
                     executable: str | None = None,
-                    return_code: bool = False,
+                    return_exit_status: bool = False,
+                    timeout: float | None = None,
                     ) -> tuple[list | None, list | None] | tuple[list | None, list | None, int | None]:
     """
     Execute a command.
@@ -43,10 +47,10 @@ def execute_command(command: str | list[str],
         so that the calling function can debug the situation.
 
         A non-zero exit status is not treated as an error, and is only reported to callers
-        that request ``return_code``.
+        that request ``return_exit_status``.
 
         A failure to spawn a process for the command, e.g., when the machine cannot allocate
-        memory or has no free process slots, is retried with an escalating delay.
+        memory or has no free process slots, is retried with an escalating delay, unless ``timeout`` is given.
 
     Args:
         command (str | list[str]): An array of string commands to send.
@@ -54,16 +58,19 @@ def execute_command(command: str | list[str],
         no_fail (bool, optional): If ``True`` then ARC will not crash if an error is encountered.
         executable (str, optional): Select a specific shell to run with, e.g., '/bin/bash'.
                                     Default shell of the subprocess command is '/bin/sh'.
-        return_code (bool, optional): Whether to also return the exit status of the command.
+        return_exit_status (bool, optional): Whether to also return the command's exit status.
+        timeout (float, optional): Seconds the command may run before it is killed. ``None`` waits for it.
 
     Raises:
+        TimeoutError: If the command ran longer than ``timeout`` seconds.
         ServerError: If a process for the command could not be spawned in ``max_times_to_try`` attempts
                      and ``no_fail`` is ``False``.
+        OSError: If a process for the command could not be spawned and ``timeout`` is given.
 
     Returns: tuple[list, list] | tuple[list, list, int]:
         - A list of lines of standard output stream.
         - A list of lines of the standard error stream.
-        - The exit status of the command, only if ``return_code`` is ``True``.
+        - The exit status, only if ``return_exit_status`` is ``True``.
     """
     error = None
     if not isinstance(command, list):
@@ -73,12 +80,12 @@ def execute_command(command: str | list[str],
     sleep_time = 60  # Seconds
     while i <= max_times_to_try:
         try:
-            if executable is None:
-                completed_process = subprocess.run(command, shell=shell, capture_output=True)
-            else:
+            if timeout is None:
                 completed_process = subprocess.run(command, shell=shell, capture_output=True, executable=executable)
+            else:
+                completed_process = run_with_timeout(command, shell=shell, executable=executable, timeout=timeout)
         except OSError as e:
-            if e.errno not in TRANSIENT_SPAWN_ERRNOS:
+            if e.errno not in TRANSIENT_SPAWN_ERRNOS or timeout is not None:
                 raise
             error = e
             _output_command_error_message(command, e, logger.error)
@@ -91,7 +98,7 @@ def execute_command(command: str | list[str],
             i += 1
             continue
         stdout, stderr = _format_stdout(completed_process.stdout), _format_stdout(completed_process.stderr)
-        if return_code:
+        if return_exit_status:
             return stdout, stderr, completed_process.returncode
         return stdout, stderr
     message = (f'Could not spawn a process for the command "{command}" in {max_times_to_try} attempts, got:\n{error}'
@@ -101,8 +108,39 @@ def execute_command(command: str | list[str],
                f'memory.')
     if no_fail:
         logger.warning(message)
-        return (None, None, None) if return_code else (None, None)
+        return (None, None, None) if return_exit_status else (None, None)
     raise ServerError(message)
+
+
+def run_with_timeout(command: list[str],
+                     shell: bool,
+                     executable: str | None,
+                     timeout: float,
+                     ) -> subprocess.CompletedProcess:
+    """
+    Run a command in its own process group, and kill the whole group if it runs too long.
+
+    Args:
+        command (list[str]): The command.
+        shell (bool): Whether to run the command through the shell.
+        executable (str | None): The shell to run it with, ``None`` for the default one.
+        timeout (float): Seconds the command may run.
+
+    Raises:
+        TimeoutError: If the command ran longer than ``timeout`` seconds. Its process group is killed first.
+
+    Returns:
+        subprocess.CompletedProcess: The finished command, with its stdout and stderr.
+    """
+    with subprocess.Popen(command, shell=shell, executable=executable, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, start_new_session=True) as process:
+        try:
+            stdout, stderr = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired as e:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.communicate()
+            raise TimeoutError(f'The command "{command}" did not finish within {timeout} seconds.') from e
+    return subprocess.CompletedProcess(process.args, process.returncode, stdout, stderr)
 
 
 def _output_command_error_message(command: list[str],
@@ -167,14 +205,16 @@ def check_job_status(job_id: int) -> str:
         3268.0 R 10 28161 a2726 18
         3269.0 R 10 28161 a2727 17
         3270.0 P 10 28161 a2728 23
+
+    Raises:
+        QueueQueryError: If the queue status command keeps failing, so the job's status is unknown.
     """
     server = 'local'
     cmd = check_status_command[get_canonical_cluster_soft(server)]
-    stdout, stderr, code = execute_command(cmd, return_code=True)
-    failed = queue_query_failed(return_code=code, stderr=stderr)
-    register_queue_query(failed=failed, server=server, return_code=code, stderr=stderr)
-    return check_job_status_in_stdout(job_id=job_id, stdout=stdout, server=server,
-                                      return_code=code, stderr=stderr)
+    stdout = run_queue_query(lambda: execute_command(cmd, return_exit_status=True,
+                                                     timeout=configured_queue_query_timeout()),
+                             server=server)
+    return check_job_status_in_stdout(job_id=job_id, stdout=stdout, server=server)
 
 
 def delete_job(job_id: int | str):
@@ -186,11 +226,12 @@ def delete_job(job_id: int | str):
     if not success:
         logger.warning(f'Detected possible error when trying to delete job {job_id}. Checking to see if the job is '
                        f'still running...')
-        running_jobs = check_running_jobs_ids()
-        if running_jobs is None:
-            logger.error(f'Job {job_id} was scheduled for deletion, but the deletion command appeared to have errored '
-                         f'and the queue could not be queried. It is unknown whether the job was deleted.')
-        elif job_id in running_jobs:
+        try:
+            running_jobs = check_running_jobs_ids(missing_command_reads_empty=False)
+        except QueueQueryError as e:
+            logger.warning(f'ARC could not verify whether job {job_id} is still running: {e}')
+            return
+        if job_id in running_jobs:
             logger.error(f'Job {job_id} was scheduled for deletion, but the deletion command has appeared to errored. '
                          f'The job is still running.')
             raise RuntimeError(f'Could not delete job {job_id}')
@@ -198,14 +239,22 @@ def delete_job(job_id: int | str):
             logger.info(f'Job {job_id} is no longer running.')
 
 
-def check_running_jobs_ids() -> list[str] | None:
+def check_running_jobs_ids(missing_command_reads_empty: bool = True,
+                           on_missing_command: Callable[[], None] | None = None,
+                           ) -> list[str]:
     """
     Check which jobs are still running on the server for this user.
-    The output of a query which failed is not parsed.
+
+    Args:
+        missing_command_reads_empty (bool, optional): Whether a missing queue command (exit status 127) reads as no
+                                                      jobs. Pass ``False`` while ARC tracks jobs on the local queue.
+        on_missing_command (Callable[[], None], optional): Called when a missing queue command was read as no jobs.
+
+    Raises:
+        QueueQueryError: If the queue status command keeps failing, so which jobs run is unknown.
 
     Returns:
-        list[str] | None: A list of job IDs, or ``None`` if the queue could not be queried, in which
-                          case the queue must not be assumed to be empty.
+        list[str]: List of job IDs.
     """
     if servers['local']['cluster_soft'].strip().lower() == 'local':
         # This machine has no queueing system, so there are no queue job IDs to report.
@@ -213,11 +262,11 @@ def check_running_jobs_ids() -> list[str] | None:
         return list()
     canonical_cluster_soft = get_canonical_cluster_soft('local')
     cmd = check_status_command[canonical_cluster_soft]
-    stdout, stderr, code = execute_command(cmd, return_code=True)
-    failed = queue_query_failed(return_code=code, stderr=stderr)
-    register_queue_query(failed=failed, server='local', return_code=code, stderr=stderr)
-    if failed:
-        return None
+    stdout = run_queue_query(lambda: execute_command(cmd, return_exit_status=True,
+                                                     timeout=configured_queue_query_timeout()),
+                             server='local',
+                             missing_command_reads_empty=missing_command_reads_empty,
+                             on_missing_command=on_missing_command)
     return parse_running_jobs_ids(stdout, cluster_soft=canonical_cluster_soft.lower())
 
 
@@ -438,13 +487,19 @@ def delete_all_local_arc_jobs(jobs: list[str | int] | None = None) -> None:
 
     Args:
         jobs (list[str | int], optional): Specific ARC job IDs to delete.
+
+    Raises:
+        QueueQueryError: If the queue status command keeps failing, so the jobs to delete are unknown.
     """
     server = 'local'
     if server in servers:
         print('\nDeleting all ARC jobs from local server...')
         canonical_cluster_soft = get_canonical_cluster_soft(server)
         cmd = check_status_command[canonical_cluster_soft]
-        stdout = execute_command(cmd, no_fail=True)[0]
+        stdout = run_queue_query(lambda: execute_command(cmd, no_fail=True, return_exit_status=True,
+                                                         timeout=configured_queue_query_timeout()),
+                                 server=server,
+                                 missing_command_reads_empty=True)
         for status_line in stdout:
             s = re.search(r' a\d+', status_line)
             if s is not None:

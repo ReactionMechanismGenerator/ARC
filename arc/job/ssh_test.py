@@ -6,13 +6,13 @@ This module contains unit tests of the arc.job.ssh module
 """
 
 import base64
-import datetime
 import hashlib
 import os
 import shlex
 import shutil
 import subprocess
 import tempfile
+import threading
 import unittest
 import warnings
 from unittest.mock import MagicMock, patch
@@ -20,7 +20,7 @@ from unittest.mock import MagicMock, patch
 import paramiko
 
 import arc.job.ssh as ssh
-from arc.exceptions import ServerError, SettingsError
+from arc.exceptions import QueueQueryError, ServerError
 
 
 class FakeHostKey(object):
@@ -51,11 +51,6 @@ class TestSSH(unittest.TestCase):
     Contains unit tests for the SSH module
     """
 
-    def setUp(self):
-        """A function that is run before every unit test in this class"""
-        ssh.reset_queue_query_history()
-        self.addCleanup(ssh.reset_queue_query_history)
-
     def test_check_job_status_in_stdout(self):
         """Test checking the job status in stdout"""
         # OGE
@@ -83,117 +78,27 @@ class TestSSH(unittest.TestCase):
         status1 = ssh.check_job_status_in_stdout(job_id=4000, stdout=stdout_2, server='local')
         self.assertEqual(status1, 'done')
 
-    def test_check_job_status_in_stdout_failed_query(self):
-        """Test that a queue status command which failed is not reported as a finished job"""
-        stdout = ['5231.0 R 10 7885 a20596 130']
-        self.assertEqual(ssh.check_job_status_in_stdout(job_id=4000, stdout=stdout, server='local'), 'done')
-        self.assertEqual(ssh.check_job_status_in_stdout(job_id=4000, stdout=stdout, server='local',
-                                                        return_code=0), 'done')
-        self.assertEqual(ssh.check_job_status_in_stdout(job_id=4000, stdout=[], server='local', return_code=2,
-                                                        stderr=['qstat: cannot connect to server']), 'running')
-        self.assertEqual(ssh.check_job_status_in_stdout(job_id=4000, stdout=[], server='local',
-                                                        return_code=ssh.COMMAND_NOT_FOUND_RETURN_CODE,
-                                                        stderr=['/usr/local/bin/qstat: not found']), 'running')
-        self.assertEqual(ssh.check_job_status_in_stdout(job_id=5231, stdout=stdout, server='local',
-                                                        return_code=0), 'running')
-
-    def test_queue_query_failed(self):
-        """Test identifying a queue status query which failed to answer"""
-        self.assertFalse(ssh.queue_query_failed())
-        self.assertFalse(ssh.queue_query_failed(return_code=0, stderr=[]))
-        self.assertFalse(ssh.queue_query_failed(return_code=0, stderr=['a warning was printed']))
-        self.assertFalse(ssh.queue_query_failed(return_code=1, stderr=[]))
-        self.assertFalse(ssh.queue_query_failed(return_code=1, stderr=['\n', '  ']))
-        self.assertTrue(ssh.queue_query_failed(return_code=1, stderr=['qstat: cannot connect to server']))
-        self.assertTrue(ssh.queue_query_failed(return_code=127, stderr='/usr/local/bin/qstat: not found'))
-
-    def test_queue_query_failed_without_a_diagnostic_on_stderr(self):
-        """Test identifying a queue status query which failed silently"""
-        self.assertTrue(ssh.queue_query_failed(return_code=124, stderr=[]))
-        self.assertTrue(ssh.queue_query_failed(return_code=-9, stderr=[]))
-        self.assertTrue(ssh.queue_query_failed(return_code=2, stderr=[]))
-        self.assertTrue(ssh.queue_query_failed(return_code=ssh.COMMAND_NOT_FOUND_RETURN_CODE, stderr=[]))
-        self.assertFalse(ssh.queue_query_failed(return_code=ssh.AMBIGUOUS_RETURN_CODE, stderr=[]))
-
-    def test_register_queue_query_tolerates_a_transient_outage(self):
-        """Test that a queue which has been failing for less than the tolerance is tolerated"""
-        stderr = ['qstat: cannot connect to server']
-        ssh.register_queue_query(failed=False, server='local', return_code=0)
-        for _ in range(5):
-            ssh.register_queue_query(failed=True, server='local', return_code=1, stderr=stderr)
-        history = ssh._queue_query_history['local']
-        self.assertEqual(history['consecutive_failures'], 5)
-        self.assertIsNotNone(history['failing_since'])
-        ssh.register_queue_query(failed=False, server='local', return_code=0)
-        self.assertEqual(ssh._queue_query_history['local']['consecutive_failures'], 0)
-        self.assertIsNone(ssh._queue_query_history['local']['failing_since'])
-
-    def test_register_queue_query_gives_up_after_the_tolerance(self):
-        """Test that a queue which has been failing for longer than the tolerance stops the run"""
-        stderr = ['qstat: cannot connect to server']
-        ssh.register_queue_query(failed=False, server='local', return_code=0)
-        ssh.register_queue_query(failed=True, server='local', return_code=1, stderr=stderr)
-        self.assertGreater(ssh.QUEUE_QUERY_TOLERANCE, datetime.timedelta(hours=2))
-        ssh._queue_query_history['local']['failing_since'] = \
-            datetime.datetime.now() - ssh.QUEUE_QUERY_TOLERANCE - datetime.timedelta(minutes=1)
-        with self.assertRaises(ServerError) as cm:
-            ssh.register_queue_query(failed=True, server='local', return_code=1, stderr=stderr)
-        self.assertIn('cannot tell which of its jobs are still running', str(cm.exception))
-
-    def test_register_queue_query_command_not_found(self):
-        """Test that a queue status command which was never found is reported as a settings error"""
-        stderr = ['/usr/local/bin/qstat: not found']
-        ssh.register_queue_query(failed=True, server='local', return_code=ssh.COMMAND_NOT_FOUND_RETURN_CODE,
-                                 stderr=stderr)
-        ssh._queue_query_history['local']['failing_since'] = \
-            datetime.datetime.now() - ssh.COMMAND_NOT_FOUND_TOLERANCE - datetime.timedelta(minutes=1)
-        with self.assertRaises(SettingsError) as cm:
-            ssh.register_queue_query(failed=True, server='local', return_code=ssh.COMMAND_NOT_FOUND_RETURN_CODE,
-                                     stderr=stderr)
-        self.assertIn('check_status_command', str(cm.exception))
-        self.assertIn('arc/settings/settings.py', str(cm.exception))
-        self.assertIn('~/.arc/settings.py', str(cm.exception))
-        self.assertIn(ssh.get_check_status_command('local'), str(cm.exception))
-
-    def test_register_queue_query_tolerates_a_transient_command_not_found(self):
-        """Test that a queue status command which was not found is tolerated for a short while"""
-        self.assertLess(ssh.COMMAND_NOT_FOUND_TOLERANCE, ssh.QUEUE_QUERY_TOLERANCE)
-        for _ in range(10):
-            ssh.register_queue_query(failed=True, server='local', return_code=ssh.COMMAND_NOT_FOUND_RETURN_CODE,
-                                     stderr=['/opt/sge/bin/lx24-amd64/qstat: No such file or directory'])
-        self.assertEqual(ssh._queue_query_history['local']['consecutive_failures'], 10)
-
-    def test_register_queue_query_does_not_repeat_the_warning(self):
-        """Test that a persistently failing queue is not warned about on every query"""
-        stderr = ['qstat: cannot connect to server']
-        with self.assertLogs(logger='arc', level='WARNING') as cm:
-            for _ in range(20):
-                ssh.register_queue_query(failed=True, server='local', return_code=2, stderr=stderr)
-        self.assertEqual(len(cm.output), 1)
-        ssh._queue_query_history['local']['last_warned'] = \
-            datetime.datetime.now() - ssh.QUEUE_QUERY_WARNING_INTERVAL - datetime.timedelta(minutes=1)
-        with self.assertLogs(logger='arc', level='WARNING') as cm:
-            ssh.register_queue_query(failed=True, server='local', return_code=2, stderr=stderr)
-        self.assertEqual(len(cm.output), 1)
-
-    def test_register_queue_query_command_not_found_after_the_queue_answered(self):
-        """Test that a command not found error is tolerated once the server has answered before"""
-        ssh.register_queue_query(failed=False, server='local', return_code=0)
-        ssh.register_queue_query(failed=True, server='local', return_code=ssh.COMMAND_NOT_FOUND_RETURN_CODE,
-                                 stderr=['/usr/local/bin/qstat: not found'])
-        self.assertEqual(ssh._queue_query_history['local']['consecutive_failures'], 1)
-
-    def test_register_queue_query_tracks_servers_separately(self):
-        """Test that an answering server does not clear the failures recorded for another server"""
-        ssh.register_queue_query(failed=True, server='server1', return_code=1, stderr=['qstat: cannot connect'])
-        ssh.register_queue_query(failed=False, server='local', return_code=0)
-        self.assertEqual(ssh._queue_query_history['server1']['consecutive_failures'], 1)
-        self.assertEqual(ssh._queue_query_history['local']['consecutive_failures'], 0)
-
-    def test_get_check_status_command(self):
-        """Test getting the configured queue status command without raising on an unknown server"""
-        self.assertIsNotNone(ssh.get_check_status_command('local'))
-        self.assertIsNone(ssh.get_check_status_command('a_server_that_is_not_configured'))
+    def test_the_job_id_is_matched_on_the_job_id_field_only(self):
+        """A job ID that appears inside another column of another job's status line does not read as that job"""
+        stdout = ['zeus-m:\n',
+                  "                                                            Req'd  Req'd   Elap\n",
+                  'Job ID          Username Queue    Jobname    SessID NDS TSK Memory Time  S Time\n',
+                  '--------------- -------- -------- ---------- ------ --- --- ------ ----- - -----\n',
+                  '7654321.zeus-m  user     alon_q   a12345     384521   1   8    8gb 24:00 R 01:10\n']
+        with patch.dict(ssh.servers, {'pbs_server': {'cluster_soft': 'PBS'}}):
+            self.assertEqual(ssh.check_job_status_in_stdout(job_id=8452, stdout=stdout, server='pbs_server'), 'done')
+            self.assertEqual(ssh.check_job_status_in_stdout(job_id=765432, stdout=stdout, server='pbs_server'),
+                             'done')
+            self.assertEqual(ssh.check_job_status_in_stdout(job_id=7654321, stdout=stdout, server='pbs_server'),
+                             'running')
+            self.assertEqual(ssh.check_job_status_in_stdout(job_id='7654321', stdout=stdout, server='pbs_server'),
+                             'running')
+        slurm = ['             JOBID PARTITION     NAME     USER ST       TIME  NODES NODELIST(REASON)\n',
+                 '             14428     short   a14428     user  R       0:01      1 node01\n']
+        with patch.dict(ssh.servers, {'slurm_server': {'cluster_soft': 'Slurm'}}):
+            self.assertEqual(ssh.check_job_status_in_stdout(job_id=1442, stdout=slurm, server='slurm_server'), 'done')
+            self.assertEqual(ssh.check_job_status_in_stdout(job_id=14428, stdout=slurm, server='slurm_server'),
+                             'running')
 
 
 
@@ -262,6 +167,206 @@ class TestSSHConnectHardening(unittest.TestCase):
             connect_side_effect=[paramiko.SSHException('first'), paramiko.SSHException('second')])
         self.assertIsInstance(raised, paramiko.SSHException)
         self.assertEqual(fake.connect.call_count, 2)
+
+
+SOCKET_TIMEOUT = ['squeue: error: slurm_receive_msg: Socket timed out on send/recv operation\n',
+                  'slurm_load_jobs error: Socket timed out on send/recv operation\n']
+SLURM_LISTING = ['             JOBID PARTITION     NAME     USER ST       TIME  NODES NODELIST(REASON)\n',
+                 '              4242     short      a42     user  R       0:01      1 node01\n']
+
+
+class TestQueueQueryFailure(unittest.TestCase):
+    """A queue status command that fails on the server is not an empty queue."""
+
+    SERVER = {'address': 'host.example.edu', 'un': 'user', 'cluster_soft': 'Slurm'}
+
+    def setUp(self):
+        patcher = patch.object(ssh, 'servers', {'srv': dict(self.SERVER)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        sleep = patch('time.sleep')
+        self.sleep = sleep.start()
+        self.addCleanup(sleep.stop)
+        self.client = ssh.SSHClient('srv')
+
+    def _replies(self, *replies):
+        """Stub the server boundary with a sequence of (stdout, stderr, exit status) replies."""
+        return patch.object(self.client, '_send_command_to_server', side_effect=list(replies))
+
+    def test_check_job_status_does_not_read_a_socket_timeout_as_finished(self):
+        """A running job whose queue did not answer raises QueueQueryError, not done or errored."""
+        with self._replies(*[([], SOCKET_TIMEOUT, 1)] * 3):
+            with self.assertRaises(ServerError):
+                self.client.check_job_status(4242)
+
+    def test_check_running_jobs_ids_does_not_read_a_socket_timeout_as_no_jobs(self):
+        """An unanswered queue raises QueueQueryError, not an empty job list."""
+        with self._replies(*[([], SOCKET_TIMEOUT, 1)] * 3):
+            with self.assertRaises(ServerError):
+                self.client.check_running_jobs_ids()
+
+    def test_an_ssh_channel_timeout_is_a_failed_query(self):
+        """ARC's own reply for a channel that would not open is a failure, not an empty queue."""
+        with self._replies(*[([''], ['ssh timed-out after two trials'], None)] * 3):
+            with self.assertRaises(ServerError):
+                self.client.check_running_jobs_ids()
+
+    def test_a_missing_queue_command_on_the_server_is_a_failed_query(self):
+        """A missing queue command on a remote server is a failure, not an empty queue."""
+        with self._replies(*[([], ['bash: squeue: command not found\n'], 127)] * 3):
+            with self.assertRaises(ServerError):
+                self.client.check_job_status(4242)
+
+    def test_check_running_jobs_ids_retries_a_failed_query(self):
+        """A query that fails once and then succeeds gives the true running list."""
+        with self._replies(([], SOCKET_TIMEOUT, 1), (SLURM_LISTING, [], 0)) as send:
+            self.assertEqual(self.client.check_running_jobs_ids(), ['4242'])
+        self.assertEqual(send.call_count, 2)
+
+    def test_stderr_warnings_beside_a_real_listing_are_parsed(self):
+        """A listing that came back with a warning on stderr still says the job runs."""
+        with self._replies((SLURM_LISTING, ['squeue: warning: deprecated option\n'], 0)):
+            self.assertEqual(self.client.check_job_status(4242), 'running')
+
+
+class _FakeChannel(object):
+    """The part of a paramiko channel ARC reads: the remote command's exit status."""
+
+    def __init__(self, exit_status: int | None):
+        self.exit_status, self.closed, self.status_event = exit_status, False, threading.Event()
+        if exit_status is not None:
+            self.status_event.set()
+
+    def recv_exit_status(self) -> int:
+        self.status_event.wait()
+        return self.exit_status
+
+    def close(self):
+        self.closed = True
+
+
+class _FakeStream(object):
+    """The part of a paramiko ChannelFile ARC reads."""
+
+    def __init__(self, lines: list | None, channel: _FakeChannel):
+        self.lines, self.channel = lines, channel
+
+    def readlines(self) -> list:
+        if self.lines is None:
+            raise TimeoutError('timed out')
+        return list(self.lines)
+
+
+class _FakeParamikoClient(object):
+    """A connected paramiko client whose every status command answers with one fixed reply."""
+
+    def __init__(self, stdout: list | None, stderr: list, exit_status: int | None, raises: bool = False,
+                 silent: bool = False):
+        self.reply, self.raises, self.silent = (stdout, stderr, exit_status), raises, silent
+        self.commands, self.timeouts, self.channels = list(), list(), list()
+
+    def exec_command(self, command: str, timeout: float | None = None):
+        if command == 'ls':
+            return None, _FakeStream([], _FakeChannel(0)), _FakeStream([], _FakeChannel(0))
+        self.commands.append(command)
+        self.timeouts.append(timeout)
+        if self.raises:
+            raise paramiko.SSHException('Timeout opening channel.')
+        stdout, stderr, exit_status = self.reply
+        channel = _FakeChannel(None if self.silent else -1 if exit_status is None else exit_status)
+        self.channels.append(channel)
+        return None, _FakeStream(stdout, channel), _FakeStream(stderr, channel)
+
+
+class TestQueueQueryExitStatusOverSSH(unittest.TestCase):
+    """The SSH path returns the remote exit status, and the queue rule is judged by it."""
+
+    SERVER = {'address': 'host.example.edu', 'un': 'user', 'cluster_soft': 'Slurm'}
+
+    def setUp(self):
+        patcher = patch.object(ssh, 'servers', {'srv': dict(self.SERVER)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        sleep = patch('time.sleep')
+        self.sleep = sleep.start()
+        self.addCleanup(sleep.stop)
+        self.client = ssh.SSHClient('srv')
+
+    def _connect(self, stdout: list | None, stderr: list, exit_status: int | None, raises: bool = False,
+                 silent: bool = False):
+        self.client._ssh = _FakeParamikoClient(stdout, stderr, exit_status, raises=raises, silent=silent)
+        return self.client._ssh
+
+    def test_a_command_whose_exit_status_never_arrives_times_out_and_closes_its_channel(self):
+        fake = self._connect([], [], None, silent=True)
+        with self.assertRaises(TimeoutError):
+            self.client._send_command_to_server('cmd', return_exit_status=True, timeout=0.1)
+        self.assertTrue(fake.channels[-1].closed)
+
+    def test_a_read_that_times_out_closes_its_channel(self):
+        fake = self._connect(None, [], 0)
+        with self.assertRaises(TimeoutError):
+            self.client._send_command_to_server('cmd', return_exit_status=True, timeout=0.1)
+        self.assertTrue(fake.channels[-1].closed)
+
+    def test_a_status_query_that_never_answers_is_a_failed_query(self):
+        fake = self._connect([], [], None, silent=True)
+        with patch('arc.job.ssh.configured_queue_query_timeout', return_value=0.05):
+            with self.assertRaises(QueueQueryError):
+                self.client.check_running_jobs_ids()
+        self.assertEqual(len(fake.channels), 3)
+        self.assertTrue(all(channel.closed for channel in fake.channels))
+
+    def test_both_status_queries_pass_the_timeout_and_other_commands_do_not(self):
+        fake = self._connect(SLURM_LISTING, [], 0)
+        with patch('arc.job.ssh.configured_queue_query_timeout', return_value=42):
+            self.client.check_running_jobs_ids()
+            self.client.check_job_status(4242)
+            self.client._send_command_to_server('cmd')
+        self.assertEqual(fake.timeouts, [42, 42, None])
+
+    def test_send_command_returns_the_exit_status_when_asked(self):
+        self._connect(['out\n'], ['err\n'], 3)
+        self.assertEqual(self.client._send_command_to_server('cmd', return_exit_status=True), (['out\n'], ['err\n'], 3))
+        self.assertEqual(self.client._send_command_to_server('cmd'), (['out\n'], ['err\n']))
+
+    def test_a_channel_closed_without_an_exit_status_is_a_failure(self):
+        """paramiko reports -1, e.g., for a killed command or a dropped connection, which is not an empty queue"""
+        self._connect([], [], None)
+        self.assertEqual(self.client._send_command_to_server('cmd', return_exit_status=True), ([], [], -1))
+        with self.assertRaises(QueueQueryError):
+            self.client.check_running_jobs_ids()
+
+    def test_an_unopened_channel_gives_no_exit_status(self):
+        self._connect([], [], 0, raises=True)
+        self.assertEqual(self.client._send_command_to_server('cmd', return_exit_status=True),
+                         ([''], ['ssh timed-out after two trials'], None))
+
+    def test_an_empty_queue_with_a_banner_on_stderr_reads_as_no_jobs(self):
+        self._connect([], ['Welcome to the cluster. Maintenance on Sunday.\n'], 0)
+        self.assertEqual(self.client.check_running_jobs_ids(), list())
+        self.sleep.assert_not_called()
+
+    def test_a_listing_with_a_banner_on_stderr_says_the_job_runs(self):
+        self._connect(SLURM_LISTING, ['lmod: warning: module foo is deprecated\n'], 0)
+        self.assertEqual(self.client.check_job_status(4242), 'running')
+
+    def test_a_non_zero_exit_is_a_failure(self):
+        fake = self._connect(SLURM_LISTING, list(), 1)
+        with self.assertRaises(QueueQueryError) as cm:
+            self.client.check_running_jobs_ids()
+        self.assertEqual(cm.exception.exit_status, 1)
+        self.assertEqual(len(fake.commands), 3)
+
+    def test_exit_127_on_the_server_is_a_failure_in_any_wording(self):
+        self._connect([], ['bash: squeue: introuvable\n'], 127)
+        with self.assertRaises(QueueQueryError):
+            self.client.check_job_status(4242)
+
+    def test_an_unopened_channel_is_a_failed_query(self):
+        self._connect([], [], 0, raises=True)
+        with self.assertRaises(QueueQueryError):
+            self.client.check_running_jobs_ids()
 
 
 class TestSSHOptionalKey(unittest.TestCase):
@@ -1266,7 +1371,12 @@ class TestClusterSoftNormalisation(unittest.TestCase):
             return ssh.SSHClient('srv')
 
     def _call(self, client, cluster_soft, method_name, sender_return, *args, **kwargs):
-        """Invoke a method on client with _send_command_to_server mocked to return sender_return."""
+        """
+        Invoke a method on client with _send_command_to_server mocked to return sender_return, followed by an
+        exit status of 0 for a queue status query.
+        """
+        if method_name == 'check_running_jobs_ids':
+            sender_return = (*sender_return, 0)
         sender = MagicMock(return_value=sender_return)
         with patch.object(ssh, 'servers', {'srv': self._server(cluster_soft)}), \
                 patch.object(client, '_send_command_to_server', sender):

@@ -444,6 +444,12 @@ class TestPollPipesJobGone(unittest.TestCase):
     def test_a_submitted_pipe_is_seen_in_the_queue_of_a_scheduler_with_no_other_job(self):
         """A pipe submitted by a Scheduler that has no other job is listed in the queue snapshot it takes."""
         sched = self.coord.sched
+        sched.job_dict, sched.running_jobs = dict(), dict()
+        sched.queue_query_failures, sched.unreadable_queue_servers = dict(), dict()
+        sched.answered_queue_servers = set()
+        sched.active_pipes = self.coord.active_pipes
+        sched.queue_clock = time.monotonic
+        sched.job_ids_in_query_cooldown.return_value = list()
         pipe = self.coord.submit_pipe_run('run_only', [_make_spec('t_only')])
         pipe.submitted_at = time.time() - 3600
         with patch('arc.scheduler.check_running_jobs_ids', return_value=['4242[0]']):
