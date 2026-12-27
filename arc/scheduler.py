@@ -4175,7 +4175,7 @@ class Scheduler(object):
                     self.process_directed_scans(label, rotor_dict['pivots'])
                     return
 
-            modified_xyz = xyz
+            modified_xyz, initial_xyz = xyz, self.species_dict[label].initial_xyz
             dihedrals = list()
             for index, (original_dihedral, torsion) in enumerate(zip(original_dihedrals, torsions)):
                 dihedral = original_dihedral + \
@@ -4194,6 +4194,7 @@ class Scheduler(object):
                                                       count=False,
                                                       xyz=modified_xyz)
                 modified_xyz = self.species_dict[label].initial_xyz
+            self.species_dict[label].initial_xyz = initial_xyz
 
             if 'diagonal' in directed_scan_type:
                 # increment ALL counters for a diagonal scan
