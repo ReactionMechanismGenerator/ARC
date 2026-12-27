@@ -138,13 +138,16 @@ class Level(object):
 
     def energy_key(self) -> str:
         """
-        Get the key of the levels whose energies can be compared: the string representation without the software,
-        its version, and the ``args``, which a troubleshooting rerun may change.
+        Get the key of the levels whose energies can be compared: the string representation without the software and
+        its version. The order of the ``args`` does not change it.
 
         Returns:
             str: The energy key.
         """
-        return self.string_representation(include_args=False, include_software=False)
+        level = copy.copy(self)
+        level.args = {key: dict(sorted(arg.items())) if isinstance(arg, dict) else arg
+                      for key, arg in sorted((self.args or dict()).items())}
+        return level.string_representation(include_software=False)
 
     def string_representation(self, include_args: bool = True, include_software: bool = True) -> str:
         """

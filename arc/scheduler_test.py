@@ -15974,6 +15974,11 @@ class TestConformerEnergyRecord(queue_probe._FakeQueueTestCase):
         self.assertEqual(species.initial_xyz, None if selected is None else species.conformers[selected])
         self.assertIs(self.output['convergence'], None if selected is None else True)
 
+    def run_jobs(self, kinds, plan, **kwargs):
+        """Run two conformers as single jobs with this plan."""
+        self.new_run(plan=plan)
+        self.run_scheduler(ARCSpecies(label='N2H4', smiles='NN'), kinds, **kwargs)
+
     def test_no_conformer_is_selected_if_all_single_points_failed(self):
         """Both conf_sp tasks fail, for good or again as single jobs. The optimization energies select no conformer."""
         for crash_state, jobs in ((TaskState.FAILED_TERMINAL, set()),
@@ -16047,6 +16052,26 @@ class TestConformerEnergyRecord(queue_probe._FakeQueueTestCase):
         self.run_scheduler(ARCSpecies(label='N2H4', smiles='NN'), ('conf_opt', 'conf_sp', 'opt'), trsh_ess_jobs=False)
         self.assertEqual(self.started(), ['conf_opt_0', 'conf_opt_1', 'conf_sp_1', 'opt'])
         self.assert_conformers(1, [None, 0.1], [None, 'sp'])
+
+    def test_args_changed_at_a_restart_run_both_single_points_again(self):
+        """A keyword is added to the ``args`` of the conf_sp level after conf_sp_1 ended: its old energy is dropped."""
+        self.new_run(plan={'conf_opt_0': [('high', 1)], 'conf_sp_0': [('high', 5), ('high', 1)]})
+        restart_dict = self.killed_while_conf_sp_0_runs(self.WITH_SP) | {'running_jobs': dict()}
+        level = Level(repr=self.sp_level.as_dict() | {'args': {'keyword': {'general': 'EmpiricalDispersion=GD3BJ'}}})
+        self.assertEqual(sorted(self.restart(self.WITH_SP, restart_dict, conformer_sp_level=level)),
+                         ['conf_sp_0', 'conf_sp_1', 'opt'])
+        self.assert_conformers(1, [0.1, 0.0], ['sp', 'sp'])
+
+    def test_troubleshooting_keeps_the_args_and_the_key_of_the_level(self):
+        """ARC troubleshoots a conf_opt twice. The ``args`` of the job change, and those of its level do not."""
+        level = Level(repr=self.opt_level.as_dict() | {'args': {'keyword': {'general': 'scf=(novaracc)'}}})
+        self.run_jobs(self.NO_SP, {'conf_opt_0': [('crash', 1), ('crash', 1), ('high', 1)]}, conformer_opt_level=level)
+        jobs = self.scheduler.job_dict['N2H4']['conf_opt']
+        self.assertEqual((self.started().count('conf_opt_0'), bool(jobs[0].args['trsh']), bool(jobs[1].args['trsh'])),
+                         (3, True, False))
+        self.assertEqual([job.level.args for job in jobs.values()], [level.args] * 2)
+        self.assertEqual({job.level.energy_key() for job in jobs.values()}, {level.energy_key()})
+        self.assertIn('novaracc', level.energy_key())
 
 
 if __name__ == '__main__':

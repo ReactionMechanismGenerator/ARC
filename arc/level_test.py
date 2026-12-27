@@ -373,19 +373,20 @@ class TestLevel(unittest.TestCase):
 
     def test_energy_key(self):
         """
-        Test that the energy key is the same for levels that differ only in the software, its version, or the args,
-        and differs for levels that differ in the method, the basis, or the solvation.
+        Test that the energy key is the same for levels that differ only in the software or its version, and differs
+        for levels that differ in the method, the basis, the args, or the solvation.
         """
         level = Level(method='wb97xd', basis='def2tzvp', software='gaussian')
         self.assertEqual(level.energy_key(), 'wb97xd/def2tzvp')
         for same in (Level(method='wb97xd', basis='def2tzvp', software='qchem'),
-                     Level(method='wb97xd', basis='def2tzvp', software='gaussian', software_version=16),
-                     Level(method='wb97xd', basis='def2tzvp', software='gaussian',
-                           args={'keyword': {'general': 'scf=(qc)'}, 'block': {'general': 'maxiter 500'}})):
+                     Level(method='wb97xd', basis='def2tzvp', software='gaussian', software_version=16)):
             self.assertNotEqual(same, level)
             self.assertEqual(same.energy_key(), level.energy_key())
         for other in (Level(method='b3lyp', basis='def2tzvp', software='gaussian'),
                       Level(method='wb97xd', basis='def2svp', software='gaussian'),
+                      Level(method='wb97xd', basis='def2tzvp', software='gaussian',
+                            args={'keyword': {'general': 'EmpiricalDispersion=GD3BJ'}}),
+                      Level(method='wb97xd', basis='def2tzvp', software='gaussian', args={'block': {'general': 'x 5'}}),
                       Level(method='wb97xd', basis='def2tzvp', software='gaussian',
                             solvation_method='smd', solvent='water')):
             self.assertNotEqual(other.energy_key(), level.energy_key())
@@ -395,6 +396,10 @@ class TestLevel(unittest.TestCase):
                    for software in ('gaussian', 'qchem')]
         self.assertNotEqual(schemes[0], schemes[1])
         self.assertEqual(schemes[0].energy_key(), schemes[1].energy_key())
+
+        blocks = {'scf': 'maxiter 500', 'basis': 'newgto'}
+        self.assertEqual(*(Level(method='hf', basis='sto-3g', software='orca', args={'block': args}).energy_key()
+                           for args in (blocks, dict(sorted(blocks.items())))))
 
     def test_get_freq_scale_factor_key(self):
         """Test the get_freq_scale_factor_key() function."""
