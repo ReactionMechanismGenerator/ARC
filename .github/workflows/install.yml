@@ -1,0 +1,122 @@
+name: Install
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '23 4 * * 1'
+  pull_request:
+    branches: [main]
+    paths:
+      - environment.yml
+      - Makefile
+      - devtools/**
+      - pyproject.toml
+      - setup.py
+      - utilities.py
+      - arc/**/*.pyx
+      - arc/**/*.pxd
+      - arc/**/*.c
+      - arc/constants.py
+      - arc/molecule/*.py
+      - '!arc/molecule/*_test.py'
+      - functional/restart_test.py
+      - arc/testing/restart/**
+      - docs/source/installation.rst
+      - .github/workflows/install.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  documented-install:
+    name: Documented install
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+
+    # The conda and make steps run the Quick Install of docs/source/installation.rst, in its order.
+    # The checkout stands for `git clone` and `cd ARC`. Do not repair the install here.
+    steps:
+      - name: Check out ARC
+        uses: actions/checkout@v6
+
+      # Red when the page and this job differ: correct the wrong one, and keep the list equal to the steps.
+      - name: Compare the page with this job
+        run: |
+          python3 - <<'EOF'
+          import re
+          import sys
+          from pathlib import Path
+
+          def bash_commands(text):
+              commands, block_indent = [], None
+              for line in filter(str.strip, text.splitlines()):
+                  indent = len(line) - len(line.lstrip())
+                  if block_indent is not None and indent > block_indent:
+                      commands.append(line.strip())
+                  else:
+                      block_indent = indent if re.fullmatch(r'\s*\.\. code-block::\s*bash\s*', line) else None
+              return commands
+
+          page = Path('docs/source/installation.rst').read_text(encoding='utf-8')
+          wanted = ['git clone https://github.com/ReactionMechanismGenerator/ARC.git', 'cd ARC',
+                    'conda env create -f environment.yml', 'conda activate arc_env', 'make compile',
+                    'make install-rmg', 'make test']
+          found = bash_commands(page.partition('\nCore Requirements\n---')[0])
+          print('This job:', *wanted, '\nThe page:', *found, sep='\n  ')
+          if found != wanted:
+              sys.exit('The install commands of the page are not the commands of this job.')
+          EOF
+
+      - name: Install Miniforge
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/miniforge.sh" \
+            https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-Linux-x86_64.sh
+          bash "$RUNNER_TEMP/miniforge.sh" -b -p "$RUNNER_TEMP/miniforge"
+
+      # Each step is a new shell that reads no start file, so each one sources conda.sh first.
+      - name: conda env create
+        run: |
+          source "$RUNNER_TEMP/miniforge/etc/profile.d/conda.sh"
+          conda env create -f environment.yml
+
+      - name: make compile
+        run: |
+          source "$RUNNER_TEMP/miniforge/etc/profile.d/conda.sh"
+          conda activate arc_env
+          make compile
+
+      - name: make install-rmg
+        run: |
+          source "$RUNNER_TEMP/miniforge/etc/profile.d/conda.sh"
+          conda activate arc_env
+          make install-rmg
+
+      # Not on the page: this is the proof of the RMG install. It restarts stored projects, so it needs no ESS.
+      - name: Prove the install (thermo and rates)
+        run: |
+          source "$RUNNER_TEMP/miniforge/etc/profile.d/conda.sh"
+          conda activate arc_env
+          python -m pytest functional/restart_test.py -q -k "thermo or rate"
+
+      # Runs when a step above is red too, because its output helps to read that failure.
+      - name: Show the result
+        if: ${{ !cancelled() }}
+        run: |
+          source "$RUNNER_TEMP/miniforge/etc/profile.d/conda.sh"
+          conda env list
+          conda activate arc_env
+          python -c "import arc; print(arc.__file__)"
+
+      # Last, because a red unit test ends the job: the RMG proof has run by then.
+      - name: make test
+        run: |
+          source "$RUNNER_TEMP/miniforge/etc/profile.d/conda.sh"
+          conda activate arc_env
+          make test
