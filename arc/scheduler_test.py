@@ -8579,6 +8579,8 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         full = self._METHYLAMINE_SPACE
         rows = [('molpro', 1, None, 'no active space')]
         rows += [('molpro', 1, {k: v for k, v in full.items() if k != key}, f'"active" has no "{key}"') for key in full]
+        rows += [(software, 1, active, '"active" is not a dictionary')
+                 for software in ('molpro', 'orca') for active in ([4, 4], '4,4', 4)]
         rows += [('orca', 1, {'occ': [9, 2], 'closed': [6, 1]}, '"active" has no "e_o"')]
         rows += [('orca', 1, {'e_o': e_o}, '"e_o" is not two whole numbers')
                  for e_o in ([4], [4, 4, 4], ['4', '4'], [4.0, 4], [-4, 4], [True, 4], 4)]
@@ -8594,6 +8596,19 @@ H      -0.38158795    1.01273118   -0.02607927""")),
                 error = self._start_only_sp(
                     species, sp_level=Level(method='casscf_mrci', basis='cc-pvtz', software=software))[0]
                 self.assertIn(f': spc: {reason}. ARC does not choose', str(error))
+
+    def test_the_refusal_of_a_space_from_a_restart_file_says_where_it_can_come_from(self):
+        """The space that an earlier version built for methylamine gets one more sentence only from a restart file"""
+        built = {'e_o': [14, 7], 'occ': [7, 2], 'closed': [5, 2]}
+        for restart_dict, active, is_told in ((None, built, False), ({'project': 'new'}, built, False),
+                                              ({'output': dict()}, built, True), ({'output': dict()}, None, False)):
+            with self.subTest(restart_dict=restart_dict, active=active):
+                self.spc1.active = active
+                error = self._start_only_sp(self.spc1, sp_level=self._MRCI, restart_dict=restart_dict)[0]
+                self.assertIn('methylamine: ' + ('no active space' if active is None else
+                                                 '"e_o" has 7 orbitals, but "occ" and "closed" leave 2'), error)
+                self.assertIs(error.endswith(' closed: [2, 0]}. An earlier version of ARC may have built and stored '
+                                             'this space, so give your own.'), is_told)
 
     def test_start_refuses_more_closed_than_occupied_orbitals_in_a_representation(self):
         """Each representation is compared, though the sums fit. A list counts as 0 where it ends"""

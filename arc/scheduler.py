@@ -578,6 +578,8 @@ def get_active_space_fault(species: ARCSpecies | None, software: str) -> str | N
     """
     if species is None or not species.active:
         return 'no active space'
+    if not isinstance(species.active, dict):
+        return '"active" is not a dictionary'
     active, in_molpro = species.active, software == 'molpro'
     for key in ('e_o', 'occ', 'closed') if in_molpro else ('e_o',):
         if not active.get(key):
@@ -2091,6 +2093,8 @@ class Scheduler(object):
                             f'and the closed orbitals of each irreducible representation ("occ", "closed"). List a TS '
                             f'with its multiplicity. For example, HNO with all valence orbitals: active: '
                             f'{{e_o: [12, 9], occ: [9, 2], closed: [2, 0]}}.')
+            if 'output' in (self.restart_dict or dict()) and not all(f.endswith('no active space') for f in faults):
+                messages.append('An earlier version of ARC may have built and stored this space, so give your own.')
         if messages:
             logger.error(' '.join(messages))
             raise InputError(' '.join(messages))
