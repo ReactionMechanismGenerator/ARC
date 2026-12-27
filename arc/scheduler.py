@@ -958,6 +958,10 @@ class Scheduler(object):
         self.scan_level = scan_level
         self.irc_level = irc_level
         self.orbitals_level = orbitals_level
+        if getattr(self.sp_level, 'solvation_scheme_level', None) is not None:
+            logger.warning(f'The sp level carries the solvation scheme level {self.sp_level.solvation_scheme_level}. '
+                           f'ARC computes its solvated and gas-phase single-point energies, but does not apply '
+                           f'them to thermo or kinetics.')
         self.unique_species_labels = list()
         self.stability_unimplemented_ess = set()
         self.unbreakable_reference_ess = set()
@@ -1110,10 +1114,9 @@ class Scheduler(object):
                         and species.irc_label is None:
                     if self.job_types['freq']:
                         self.run_freq_job(species.label)
-                    if self.job_types['sp']:
+                    if self.job_types['sp'] and not self.is_solvation_scheme_sp(species.label):
                         self.run_sp_job(species.label)
                     if self.job_types['rotors']:
-                        self.run_sp_job(species.label, level=self.scan_level)
                         if not self.job_types['opt']:
                             self.run_scan_jobs(species.label)
 
@@ -1159,6 +1162,9 @@ class Scheduler(object):
                         if self.rotor_scans_pending_on_restart(species):
                             # Additional restart-related checks are performed within run_scan_jobs().
                             self.run_scan_jobs(species.label)
+                if self.is_solvation_scheme_sp(species.label):
+                    # ARC may have stopped after the main sp was done and before both scheme sps were spawned
+                    self.spawn_solvation_scheme_sps(species.label)
             else:
                 # Species is loaded from an Arkane YAML file (no need to execute any job)
                 self.output[species.label]['convergence'] = True
@@ -1359,13 +1365,24 @@ class Scheduler(object):
         self._flush_pending_pipe_conf_sp()
 
     def _flush_pending_pipe_sp(self) -> None:
-        """Flush pending species SP jobs through planner or fallback."""
+        """
+        Flush pending species SP jobs through planner or fallback.
+
+        A batch runs at ``self.sp_level``, so a species with another adaptive sp level is submitted individually.
+        So is an MRCI or RS2 sp, since only ``run_sp_job()`` spawns the CCSD job that precedes it.
+        """
         if not self._pending_pipe_sp:
             return
         pending = set(self._pending_pipe_sp)
         self._pending_pipe_sp.clear()
-        reusing_opt = {label for label in pending if self.sp_reuses_opt_output(label)}
-        piped = self.pipe_planner.try_pipe_species_sp(sorted(pending - reusing_opt))
+        individual = set()
+        for label in pending:
+            level = self.get_job_level(label, self.sp_level, 'sp')
+            if self.sp_reuses_opt_output(label) or level != self.sp_level \
+                    or level is not None and ('mrci' in level.method or 'rs2' in level.method):
+                individual.add(label)
+        batch = sorted(pending - individual)
+        piped = self.pipe_planner.try_pipe_species_sp(batch) if batch else set()
         for label in sorted(pending - piped):
             self.run_sp_job(label)
 
@@ -1397,13 +1414,17 @@ class Scheduler(object):
         self._pending_pipe_conf_sp.clear()
         for label in sorted(pending):
             conformer_indices = pending[label]
-            try:
-                piped = self.pipe_planner.try_pipe_conf_sp(label, sorted(conformer_indices))
-            except Exception as e:
-                logger.warning(f'Could not route the conf_sp jobs of {label} to pipe mode '
-                               f'({exception_summary_line(e)}); '
-                               f'submitting them as individual jobs.')
+            conformer_sp_level = self.get_conformer_sp_level(label)
+            if conformer_sp_level != self.conformer_sp_level or self.lacks_active_space(label, conformer_sp_level):
                 piped = set()
+            else:
+                try:
+                    piped = self.pipe_planner.try_pipe_conf_sp(label, sorted(conformer_indices))
+                except Exception as e:
+                    logger.warning(f'Could not route the conf_sp jobs of {label} to pipe mode '
+                                   f'({exception_summary_line(e)}); '
+                                   f'submitting them as individual jobs.')
+                    piped = set()
             for i in sorted(conformer_indices - piped):
                 self.run_sp_job(label=label, level=self.conformer_sp_level, conformer=i)
 
@@ -2702,6 +2723,54 @@ class Scheduler(object):
                     and 'paths' in self.output[label] and 'geo' in self.output[label]['paths']
                     and self.output[label]['paths']['geo'])
 
+    def lacks_active_space(self, label: str, level: Level | None) -> bool:
+        """
+        Check whether a multireference (MRCI or RS2) sp of a species cannot run since no active space is known.
+
+        Args:
+            label (str): The species label.
+            level (Level, optional): The sp level of theory. ``None`` means no sp level is set.
+
+        Returns:
+            bool: ``True`` if the level is MRCI or RS2 and the species has no active space.
+        """
+        if level is None:
+            return False
+        return ('mrci' in level.method or 'rs2' in level.method) and self.species_dict[label].active is None
+
+    def get_conformer_sp_level(self, label: str) -> Level:
+        """
+        Get the level of theory the conformer sp jobs of a species run at, including adaptive levels.
+
+        Args:
+            label (str): The species label.
+
+        Returns:
+            Level: The conformer sp level of theory.
+        """
+        return self.get_job_level(label, self.conformer_sp_level, 'conf_sp')
+
+    def fail_sp_with_no_active_space(self,
+                                     label: str,
+                                     level: Level,
+                                     prelim_path: str | None = None,
+                                     ):
+        """
+        Record that the multireference sp of a species cannot run since no active space is known.
+        Logs one ERROR and adds one error entry per species, however often it is called.
+
+        Args:
+            label (str): The species label.
+            level (Level): The multireference sp level of theory.
+            prelim_path (str, optional): The CCSD prelim output no active space could be parsed from.
+        """
+        reason = f'Cannot run the {level.method} sp job of {label}: no active space is known'
+        if reason in self.output[label]['errors']:
+            return
+        source = f' (none could be parsed from the CCSD output {prelim_path})' if prelim_path else ''
+        logger.error(f'{reason}{source}. Not running the sp job of {label}.')
+        self.output[label]['errors'] += f'Error: {reason}; '
+
     def run_sp_job(self,
                    label: str,
                    level: Level | None = None,
@@ -2718,6 +2787,16 @@ class Scheduler(object):
         """
         level = level or self.sp_level
         if self.job_types['conf_sp'] and conformer is not None and self.conformer_sp_level != self.conformer_opt_level:
+            conformer_sp_level = self.get_conformer_sp_level(label)
+            if self.lacks_active_space(label, conformer_sp_level):
+                self.fail_sp_with_no_active_space(label=label, level=conformer_sp_level)
+                if self.species_dict[label].is_ts:
+                    for tsg in self.species_dict[label].ts_guesses:
+                        if tsg.conformer_index == conformer:
+                            tsg.energy = None
+                elif conformer < len(self.species_dict[label].conformer_energies):
+                    self.species_dict[label].conformer_energies[conformer] = None
+                return
             self.run_job(label=label,
                          xyz=self.species_dict[label].conformers[conformer],
                          level_of_theory=self.conformer_sp_level,
@@ -2753,17 +2832,24 @@ class Scheduler(object):
             self.job_dict[label]['sp'] = dict()
         if self.composite_method:
             raise SchedulerError(f'run_sp_job() was called for {label} which has a composite method level of theory')
-        if 'mrci' in level.method or 'rs2' in level.method:
-            if self.job_dict[label]['sp']:
-                if self.species_dict[label].active is None:
+        sp_level = self.get_job_level(label, level, 'sp')
+        if 'mrci' in sp_level.method or 'rs2' in sp_level.method:
+            prelim_level = 'ccsd/cc-pvdz'
+            if self.job_dict[label]['sp'] or self.get_job_level(label, prelim_level, 'sp') != prelim_level:
+                prelim_path = self.output[label]['paths']['sp'] if self.job_dict[label]['sp'] else ''
+                if self.species_dict[label].active is None and prelim_path:
                     self.species_dict[label].active = parser.parse_active_space(
-                        sp_path=self.output[label]['paths']['sp'],
+                        sp_path=prelim_path,
                         species=self.species_dict[label])
+                if self.lacks_active_space(label, sp_level):
+                    self.fail_sp_with_no_active_space(label=label, level=sp_level, prelim_path=prelim_path)
+                    self.output[label]['paths']['sp'] = ''
+                    return
             else:
                 logger.info(f'Running a CCSD/cc-pVDZ job for {label} before the multireference job')
                 self.run_job(label=label,
                              xyz=self.species_dict[label].get_xyz(generate=False),
-                             level_of_theory='ccsd/cc-pvdz',
+                             level_of_theory=prelim_level,
                              job_type='sp')
                 return
         if self.species_dict[label].is_monoatomic() and 'dlpno' in level.method \
@@ -5546,8 +5632,10 @@ class Scheduler(object):
             label (str): The species label.
             job (JobAdapter): The single point job object.
         """
-        if ('mrci' in self.sp_level.method or 'rs2' in self.sp_level.method) and job.level is not None \
-                and 'mrci' not in job.level.method and 'rs2' not in job.level.method:
+        sp_level = self.get_job_level(label, self.sp_level, 'sp')
+        if ('mrci' in sp_level.method or 'rs2' in sp_level.method) and job.level is not None \
+                and 'mrci' not in job.level.method and 'rs2' not in job.level.method \
+                and not self.is_solvation_scheme_sp(label):
             self.output[label]['paths']['sp'] = job.local_path_to_output_file
             self.run_sp_job(label)
         elif job.job_status[1]['status'] == 'done':
@@ -5596,9 +5684,15 @@ class Scheduler(object):
             level (Level, optional): The level of theory used for the sp job.
             job (JobAdapter, optional): The job whose log the electronic energy is read from.
         """
+        if self.is_solvation_scheme_sp(label):
+            # A scheme-level sp only stores its path; the species keeps its main-level sp results.
+            if level is not None and level.solvation_method is not None:
+                self.output[label]['paths']['sp_sol'] = sp_path
+            else:
+                self.output[label]['paths']['sp_no_sol'] = sp_path
+            return
         if job is not None:
             self.record_scf_reference(label=label, job=job, reference_key='sp')
-        original_sp_path = self.output[label]['paths']['sp'] if 'sp' in self.output[label]['paths'] else None
         self.output[label]['paths']['sp'] = sp_path
         if self.sp_level is not None and 'ccsd' in self.sp_level.method:
             self.species_dict[label].t1 = parser.parse_t1(self.output[label]['paths']['sp'])
@@ -5616,22 +5710,12 @@ class Scheduler(object):
             logger.info(f'Species {label} has a T1 diagnostic parameter of {self.species_dict[label].t1}{txt}')
             self.output[label]['info'] += f'T1 = {self.species_dict[label].t1}; '
 
-        if self.sp_level is not None and self.sp_level.solvation_scheme_level is not None:
-            # a complex solvation correction behavior was requested for the single-point energy value
-            if not self.output[label]['job_types']['sp']:
-                # this is the first "original" sp job, spawn two more at the sp_level.solvation_scheme_level level,
-                # with and without solvation corrections
-                solvation_sp_level = self.sp_level.solvation_scheme_level.copy()
-                solvation_sp_level.solvation_method = self.sp_level.solvation_method
-                solvation_sp_level.solvent = self.sp_level.solvent
-                self.run_sp_job(label=label, level=solvation_sp_level)
-                self.run_sp_job(label=label, level=self.sp_level.solvation_scheme_level)
-            else:
-                if level is not None and level.solvation_method is not None:
-                    self.output[label]['paths']['sp_sol'] = sp_path
-                else:
-                    self.output[label]['paths']['sp_no_sol'] = sp_path
-                self.output[label]['paths']['sp'] = original_sp_path  # restore the original path
+        has_scheme_level = getattr(self.sp_level, 'solvation_scheme_level', None) is not None
+        if has_scheme_level:
+            # Mark the main sp done before the E0 check: a TS switch there saves the restart file, and a restart
+            # spawns the missing scheme sps only of a species whose main sp is marked done. It must also precede
+            # the scheme sps: one that reuses the opt output returns within run_sp_job()
+            self.output[label]['job_types']['sp'] = True
 
         if species_has_freq(self.output[label], self.species_dict[label].yml_path):
             self.check_rxn_e0_by_spc(label)
@@ -5639,8 +5723,48 @@ class Scheduler(object):
         if self.report_e_elect:
             self.save_e_elect(label)
 
-        # set *at the end* to differentiate between sp jobs when using complex solvation corrections
-        self.output[label]['job_types']['sp'] = True
+        # only while this sp is still in force: a TS switch above clears it for the next guess
+        if self.output[label]['paths']['sp'] == sp_path:
+            self.output[label]['job_types']['sp'] = True
+            if has_scheme_level:
+                # last, since run_job() saves the restart file, and the E0 check is not repeated after a restart
+                self.spawn_solvation_scheme_sps(label)
+
+    def spawn_solvation_scheme_sps(self, label: str):
+        """
+        Spawn the two solvation-scheme sps of a species whose main sp is done: at the scheme level, with and
+        without solvation. A scheme sp that is done or running, as may be the case after a restart, is not spawned.
+
+        Args:
+            label (str): The species label.
+        """
+        scheme_level = self.sp_level.solvation_scheme_level
+        solvated_scheme_level = scheme_level.copy()
+        solvated_scheme_level.solvation_method = self.sp_level.solvation_method
+        solvated_scheme_level.solvent = self.sp_level.solvent
+        running = [job.level.solvation_method for job_name, job in self.job_dict[label].get('sp', dict()).items()
+                   if job_name in self.running_jobs.get(label, list())]
+        for path_key, level in [('sp_sol', solvated_scheme_level), ('sp_no_sol', scheme_level)]:
+            if not self.output[label]['paths'].get(path_key) and level.solvation_method not in running:
+                self.run_sp_job(label=label, level=level)
+
+    def is_solvation_scheme_sp(self, label: str) -> bool:
+        """
+        Whether an sp job that returned for a species is one of its two solvation-scheme sps.
+
+        With ``sp_level.solvation_scheme_level`` set, the main sp spawns two more sps at the scheme
+        level, one with and one without solvation. The main sp is the one that returns before
+        ``output[label]['job_types']['sp']`` is set, which ``post_sp_actions`` does before it spawns
+        the scheme sps.
+
+        Args:
+            label (str): The species label.
+
+        Returns:
+            bool: Whether the sp is a solvation-scheme sp.
+        """
+        return getattr(self.sp_level, 'solvation_scheme_level', None) is not None \
+            and bool(self.output[label]['job_types']['sp'])
 
     def spawn_post_irc_jobs(self,
                             label: str,
