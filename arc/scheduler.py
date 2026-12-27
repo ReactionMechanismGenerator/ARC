@@ -524,6 +524,7 @@ def is_conformer_isomorphism_trsh_exhausted(conformers_note: str | None) -> bool
 
 RESTARTABLE_GAUSSIAN_OPT_KEYWORDS = ('MaxOptCycles', 'InternalCoordinateError', 'ZMat', 'OptOrientation', 'SCF',
                                      'no_xqc', 'Unconverged')
+GEOMETRY_INDEPENDENT_GAUSSIAN_KEYWORDS = ('Memory', 'GaussianMemoryAllocation', 'DiskSpace', 'CheckFile')
 TS_GEOMETRY_JOB_TYPES = ('opt', 'optfreq', 'freq', 'composite')
 
 
@@ -6604,6 +6605,8 @@ class Scheduler(object):
             if restart_xyz is not None:
                 logger.info(f'Restarting {label} job {job.job_name} from a geometry of the failed job.')
                 xyz = restart_xyz
+            elif self.keeps_input_geometry(job=job):
+                xyz = job.xyz
             self.run_job(label=label,
                          xyz=xyz,
                          level_of_theory=level_of_theory,
@@ -6659,6 +6662,24 @@ class Scheduler(object):
                            f'Keeping the current TS guess, since it already passed the frequency validation.')
             return False
         return True
+
+    def keeps_input_geometry(self, job: JobAdapter) -> bool:
+        """
+        Check whether the job that replaces a failed Gaussian optimization starts from the failed job's input geometry.
+
+        It does if the failure has nothing to do with the geometry (``GEOMETRY_INDEPENDENT_GAUSSIAN_KEYWORDS``), such
+        as a lack of memory. The input geometry of a job that was itself restarted from a geometry of an earlier job
+        is further along than the geometry the species holds.
+
+        Args:
+            job (JobAdapter): The failed job.
+
+        Returns:
+            bool: Whether to start from ``job.xyz``.
+        """
+        return job.job_adapter == 'gaussian' and job.job_type in GAUSSIAN_CARTESIAN_JOB_TYPES \
+            and any(keyword in job.job_status[1]['keywords'] for keyword in GEOMETRY_INDEPENDENT_GAUSSIAN_KEYWORDS) \
+            and not job.run_multi_species and job.xyz is not None
 
     def get_restart_xyz(self, label: str, job: JobAdapter) -> dict | None:
         """

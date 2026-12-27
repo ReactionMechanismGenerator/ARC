@@ -11792,6 +11792,32 @@ class TestTroubleshootEssRestartAndTsGuess(unittest.TestCase):
         self.troubleshoot('opt', couldnt_trsh=False, restart_xyz=restart_xyz)
         self.assertEqual(self.sched.run_job.call_args.kwargs['xyz'], restart_xyz)
 
+    def test_a_failure_unrelated_to_the_geometry_keeps_the_geometry_of_the_job(self):
+        """
+        An optimization that was restarted from a later geometry and then ran out of memory is resubmitted from that
+        geometry, while a job that does not optimize, and a failure that depends on the geometry, use the species' one.
+        """
+        later_xyz = {'symbols': ('H',), 'isotopes': (1,), 'coords': ((0.0, 0.0, 0.5),)}
+        results = ([], list(), False, Level(method='wb97xd', basis='def2tzvp'), 'gaussian', 'opt', False, list(),
+                   28, None, 8, False)
+        cases = [(job_type, [keyword], 'gaussian', False, later_xyz)
+                 for job_type in ('opt', 'conf_opt', 'optfreq', 'composite')
+                 for keyword in ('Memory', 'GaussianMemoryAllocation', 'DiskSpace', 'CheckFile')]
+        cases += [(job_type, ['Memory'], 'gaussian', False, self.ts.initial_xyz)
+                  for job_type in ('sp', 'freq', 'scan', 'directed_scan', 'irc')]
+        cases += [('opt', ['InternalCoordinateError', 'GL103'], 'gaussian', False, self.ts.initial_xyz),
+                  ('opt', ['Memory'], 'orca', False, self.ts.initial_xyz),
+                  ('opt', ['Memory'], 'gaussian', True, self.ts.initial_xyz)]
+        for job_type, keywords, adapter, multi_species, expected_xyz in cases:
+            with self.subTest(job_type=job_type, keywords=keywords, adapter=adapter, multi_species=multi_species):
+                job = self.job(job_type)
+                job.job_adapter, job.run_multi_species, job.xyz = adapter, multi_species, later_xyz
+                job.job_status[1]['keywords'] = keywords
+                job.local_path_to_output_file = os.path.join(ARC_TESTING_PATH, 'no_such_log.out')
+                with patch('arc.scheduler.trsh_ess_job', return_value=results):
+                    self.troubleshoot_with(job)
+                self.assertEqual(self.sched.run_job.call_args.kwargs['xyz'], expected_xyz)
+
     def test_a_job_that_is_not_resubmitted_is_not_restarted(self):
         """No restart geometry is looked up, and none is logged as used, when troubleshooting gives up."""
         with patch.object(Scheduler, 'get_restart_xyz') as get_restart_xyz, \
