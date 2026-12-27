@@ -22,7 +22,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from arc.common import ARC_TESTING_PATH, almost_equal_coords, read_yaml_file, save_yaml_file
+from arc.common import ARC_TESTING_PATH, almost_equal_coords, read_yaml_file, save_yaml_file, signed_angular_diff
 from arc.imports import settings, submit_scripts
 from arc.job.ssh import SSHClient
 from arc.job.ssh_pool import reset_default_pool, set_default_pool
@@ -31,6 +31,7 @@ from arc.parser.parser import parse_e_elect, parse_geometry
 from arc.scheduler import Scheduler
 from arc.species.converter import str_to_xyz
 from arc.species.species import ARCSpecies, TSGuess
+from arc.species.vectors import calculate_dihedral_angle
 
 
 REAL_SLEEP = time.sleep
@@ -1188,6 +1189,46 @@ class TestKilledDuringASubmission(_FakeQueueTestCase):
     def test_a_continuous_diagonal_scan_keeps_the_geometry_of_the_species(self):
         with self.two_torsions() as torsions:
             self.assert_species_is_not_turned(scan_types=('cont_opt_diagonal',), **torsions)
+
+    def test_a_brute_force_scan_keeps_the_geometry_of_the_species(self):
+        self.assert_species_is_not_turned()
+
+    def test_a_diagonal_brute_force_scan_keeps_the_geometry_of_the_species(self):
+        with self.two_torsions() as torsions:
+            self.assert_species_is_not_turned(scan_types=('brute_force_sp_diagonal',), **torsions)
+
+    def scan_two_rotors_after_a_lost_point(self):
+        """
+        Scan the two rotors of a given geometry one by one, with no optimization. ARC is killed at the last point of the
+        first rotor, and the restart file lacks the second point, so the restart sends it, then the second rotor.
+
+        Returns:
+            tuple: The angle of the second point, and the angles of the first torsion in the given geometry, in the job
+                   of the second point, and in the first job of the second rotor.
+        """
+        with self.two_torsions():
+            given = parse_geometry(os.path.join(LOGS, 'nC3H7_opt.out'))
+            species = ARCSpecies(label='nC3H7', smiles=SMILES['nC3H7'], directed_rotors={'brute_force_sp': ['all']},
+                                 xyz=given)
+            self.start('local', species, kill_at=4, kind='rotors')
+            path = os.path.join(self.project_directory, 'restart.yml')
+            restart = read_yaml_file(path)
+            lost = restart['running_jobs']['nC3H7'].pop(1)
+            save_yaml_file(path, restart)
+            self.restart_arc('local', kind='rotors')
+        jobs = list(self.scheduler.job_dict['nC3H7']['directed_scan'].values())
+        self.assertEqual(([job.rotor_index for job in jobs], self.scan_submissions()), ([0] * 4 + [1] * 4, 4 + 1 + 4))
+        return lost['dihedrals'][0], *(calculate_dihedral_angle(coords=xyz, torsion=jobs[0].torsions[0])
+                                       for xyz in (given, jobs[3].xyz, jobs[4].xyz))
+
+    def test_the_next_rotor_is_scanned_at_the_given_geometry(self):
+        _, given, _, next_rotor = self.scan_two_rotors_after_a_lost_point()
+        self.assertAlmostEqual(signed_angular_diff(next_rotor, given), 0, delta=0.1)
+
+    def test_a_point_that_a_restart_sends_again_has_its_own_angle(self):
+        lost, given, sent_again, _ = self.scan_two_rotors_after_a_lost_point()
+        self.assertAlmostEqual(signed_angular_diff(sent_again, lost), 0, delta=0.1)
+        self.assertAlmostEqual(signed_angular_diff(sent_again, given), 120, delta=0.1)
 
     def test_a_continuous_scan_submits_the_geometry_of_each_angle(self):
         """The first job gets the optimized geometry, and each later job gets it turned to the angle of its point."""
