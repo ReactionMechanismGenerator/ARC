@@ -681,7 +681,7 @@ def trsh_gaussian_job(label: str,
 
     # Check if InternalCoordinateError is in the keyword or opt=(cartesian)
     ess_trsh_methods, trsh_keyword, couldnt_trsh = trsh_keyword_cartesian(job_status, ess_trsh_methods, job_type, trsh_keyword,couldnt_trsh)
-    if 'cartesian' in ess_trsh_methods:
+    if 'opt=(cartesian)' in trsh_keyword:
         logger_info.append('using opt=cartesian')
     ess_trsh_methods, trsh_keyword, couldnt_trsh = trsh_keyword_intaccuracy(ess_trsh_methods, trsh_keyword, couldnt_trsh)
     if 'int=(Acc2E=14)' in ess_trsh_methods:
