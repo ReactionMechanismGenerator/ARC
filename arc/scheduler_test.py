@@ -8541,7 +8541,7 @@ H      -0.38158795    1.01273118   -0.02607927""")),
             tuple: The text of the refusal (``None`` if the run starts), and the methods of the jobs asked for.
         """
         on = {'sp', 'conf_sp'} | kwargs.pop('on', set())
-        job_types = {job_type: job_type in on for job_type in set(self.job_types1) | on}
+        job_types = {job_type: job_type in on for job_type in {'onedmin', *self.job_types1} | on}
         with patch('arc.scheduler.Scheduler.run_job') as mock_run_job:
             error, messages = self._start_at_levels(species_list=list(species), job_types=job_types, **kwargs)[1:]
         self.assertEqual(messages, list() if error is None else [str(error)])
@@ -8777,6 +8777,32 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         adaptive = {(1, 'inf'): {('sp',): Level(repr='b3lyp/6-31g(d)')}}
         self.assertIn('): TS0: no active space. ARC', str(self._start_only_sp(
             self.spc1, ts, sp_level=self._MRCI, adaptive_levels=adaptive)[0]))
+
+    def test_start_judges_a_species_with_no_heavy_atom_at_its_adaptive_level(self):
+        """H, and a TS of H and H2, are judged at the level of the first range, at which the sp job of H runs too"""
+        dft = Level(method='b3lyp', basis='6-31g(d)', software='gaussian')
+        mrci_first = {(1, 3): {('sp',): self._MRCI}, (4, 'inf'): {('sp',): dft}}
+        with self.subTest(row='H at MRCI'):
+            self.assertIn('): H: no active space. ARC', str(self._start_only_sp(
+                ARCSpecies(label='H', smiles='[H]'), sp_level=dft, adaptive_levels=mrci_first)[0]))
+        with self.subTest(row='H at DFT'):
+            job = MagicMock(job_name='sp_a1', server=None, execution_type='incore')
+            with patch('arc.scheduler.job_factory', return_value=job) as mock_job_factory:
+                error = self._start_at_levels(
+                    species_list=[ARCSpecies(label='H', smiles='[H]')], sp_level=self._MRCI,
+                    adaptive_levels={(1, 3): {('sp',): dft}, (4, 'inf'): {('sp',): dft}},
+                    job_types={job_type: job_type == 'sp' for job_type in {'onedmin', *self.job_types1}})[1]
+            self.assertIsNone(error)
+            self.assertEqual([(call.kwargs['job_type'], call.kwargs['species'][0].label, call.kwargs['level'].simple())
+                              for call in mock_job_factory.call_args_list], [('sp', 'H', 'b3lyp/6-31g(d)')])
+        with self.subTest(row='a TS of H and H2'):
+            wells = [ARCSpecies(label='H', smiles='[H]', active={'e_o': [1, 1], 'occ': [1], 'closed': [0]}),
+                     ARCSpecies(label='H2', smiles='[H][H]', active={'e_o': [2, 2], 'occ': [2], 'closed': [0]})]
+            rxn = ARCReaction(r_species=wells, p_species=wells[::-1], ts_label='TS0', multiplicity=2,
+                              family='H_Abstraction')
+            self.assertIn('): TS0: no active space. ARC', str(self._start_only_sp(
+                *wells, ARCSpecies(label='TS0', is_ts=True), sp_level=dft, adaptive_levels=mrci_first,
+                rxn_list=[rxn])[0]))
 
     def test_start_asks_each_species_for_the_space_of_the_scheme_level(self):
         """The solvation scheme level is the only multireference level, and it runs for each species"""
@@ -9861,7 +9887,7 @@ class TestSchedulerAdaptiveReactionLevels(unittest.TestCase):
                                (2, 'inf'): {('opt', 'freq'): Level(repr='b3lyp/6-31g(d,p)'),
                                             ('sp',): Level(repr='b3lyp/6-311+g(d,p)')}}
 
-    def build_scheduler(self, rxn, species_list, name):
+    def build_scheduler(self, rxn, species_list, name, adaptive_levels=None):
         """
         Build a testing Scheduler for a single reaction under the class adaptive levels.
 
@@ -9869,6 +9895,7 @@ class TestSchedulerAdaptiveReactionLevels(unittest.TestCase):
             rxn (ARCReaction): The reaction.
             species_list (list): The species list.
             name (str): A unique project name.
+            adaptive_levels (dict, optional): Other adaptive levels than those of the class.
 
         Returns:
             Scheduler: The constructed (testing) scheduler.
@@ -9882,7 +9909,7 @@ class TestSchedulerAdaptiveReactionLevels(unittest.TestCase):
                          opt_level=Level(repr='b3lyp/6-31g(d,p)'),
                          sp_level=Level(repr='b3lyp/6-311+g(d,p)'),
                          freq_level=Level(repr='b3lyp/6-31g(d,p)'),
-                         adaptive_levels=self.adaptive_levels,
+                         adaptive_levels=adaptive_levels or self.adaptive_levels,
                          project_directory=project_directory,
                          job_types=initialize_job_types(),
                          testing=True)
@@ -9983,6 +10010,27 @@ class TestSchedulerAdaptiveReactionLevels(unittest.TestCase):
         self.assertEqual(rxn.label, 'nC3H7 <=> iC3H7')
         self.assertFalse(any('_TS' in label for label in sched.species_dict))
         self.assertIsNone(sched.species_dict['nC3H7'].adaptive_lot_n_heavy)
+
+    def test_a_species_with_no_heavy_atom_takes_the_first_range(self):
+        """H and H2 run at the level of the first range, and H gets no copy for a reaction in that range"""
+        small, large = 'ccsd(t)-f12/cc-pvtz-f12', 'wb97xd/def2tzvp'
+        adaptive_levels = {(1, 3): {('sp',): Level(repr=small)}, (4, 'inf'): {('sp',): Level(repr=large)}}
+        smiles = {'CH4': 'C', 'OH': '[OH]', 'CH3': '[CH3]', 'H2O': 'O', 'H': '[H]', 'H2': '[H][H]'}
+        scheds = list()
+        for i, label in enumerate(('CH4 + OH <=> CH3 + H2O', 'CH4 + H <=> CH3 + H2')):
+            species = {name: ARCSpecies(label=name, smiles=smiles[name], thermo_at_own_level=name == 'H')
+                       for name in smiles}
+            wells = [[species[name] for name in well.split(' + ')] for well in label.split(' <=> ')]
+            rxn = ARCReaction(label=label, r_species=wells[0], p_species=wells[1])
+            with patch('arc.scheduler.Scheduler.run_sp_job'):
+                scheds.append(self.build_scheduler(rxn, list(species.values()), f'adaptive_h_{i}', adaptive_levels))
+        for label in ('H', 'H2'):
+            with self.subTest(label=label):
+                self.assertIsNone(scheds[0].species_dict[label].adaptive_lot_n_heavy)
+                self.assertEqual(scheds[0].get_job_level(label, scheds[0].sp_level, 'sp').simple(), small)
+        with self.subTest(reaction='CH4 + H <=> CH3 + H2'):
+            self.assertEqual((scheds[1].rxn_list[0].label, [name for name in scheds[1].species_dict if '_TS' in name]),
+                             ('CH4 + H <=> CH3 + H2', list()))
 
     def test_spawn_job_uses_override(self):
         """Test that determine_adaptive_level is driven by adaptive_lot_n_heavy when set"""

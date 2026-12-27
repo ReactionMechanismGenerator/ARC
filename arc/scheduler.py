@@ -2058,13 +2058,13 @@ class Scheduler(object):
                 if rxn.ts_species.number_of_heavy_atoms is None \
                         and all(spc.number_of_heavy_atoms is not None for spc in rxn.r_species):
                     rxn.ts_species.number_of_heavy_atoms = sum(
-                        spc.number_of_heavy_atoms * rxn.get_species_count(species=spc) for spc in rxn.r_species) or None
+                        spc.number_of_heavy_atoms * rxn.get_species_count(species=spc) for spc in rxn.r_species)
             levels = [(self.sp_level, 'sp'), (getattr(self.sp_level, 'solvation_scheme_level', None), 'sp'),
                       (self.conformer_sp_level, 'conf_sp')]
             for label, spc in self.species_dict.items():
                 if spc.yml_path or spc.irc_label is not None and not spc.is_ts:
                     continue
-                is_sized = spc.adaptive_lot_n_heavy or spc.number_of_heavy_atoms
+                is_sized = spc.adaptive_lot_n_heavy is not None or spc.number_of_heavy_atoms is not None
                 own_levels = [(self.get_job_level(label, level, job_type) if is_sized else level, job_type)
                               for level, job_type in levels if self.job_types.get(job_type, True)]
                 own_levels = [(Level(repr=level), job_type) for level, job_type in own_levels if level is not None]
@@ -7141,8 +7141,9 @@ class Scheduler(object):
         Args:
             original_level_of_theory (Level): The level of theory for non-sp/opt/freq job types.
             job_type (str): The job type for which the level of theory is determined.
-            heavy_atoms (int): The number of heavy atoms in the species.
+            heavy_atoms (int): The number of heavy atoms in the species. The first range, from 1, also holds 0.
         """
+        heavy_atoms = max(heavy_atoms, 1)
         for atom_range, adaptive_level in self.adaptive_levels.items():
             if atom_range[1] == 'inf' and heavy_atoms >= atom_range[0] or atom_range[0] <= heavy_atoms <= atom_range[1]:
                 break
@@ -7160,11 +7161,12 @@ class Scheduler(object):
         Determine the adaptive levels atom range (the LOT grain) that a heavy-atom count falls into.
 
         Args:
-            heavy_atoms (int): The number of heavy atoms.
+            heavy_atoms (int): The number of heavy atoms. The first range, from 1, also holds 0.
 
         Returns:
             tuple | None: The ``(min, max)`` atom range key from ``self.adaptive_levels``, or ``None`` if not found.
         """
+        heavy_atoms = max(heavy_atoms, 1)
         for atom_range in self.adaptive_levels.keys():
             if (atom_range[1] == 'inf' and heavy_atoms >= atom_range[0]) \
                     or (atom_range[1] != 'inf' and atom_range[0] <= heavy_atoms <= atom_range[1]):
