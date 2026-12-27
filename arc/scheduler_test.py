@@ -8466,12 +8466,17 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         level = {'method': 'sc-nevpt2', 'basis': 'cc-pvtz', 'software': 'orca'}
         self._assert_refused_at_start('levels: sp_level sc-nevpt2/cc-pvtz (sp job in orca).', sp_level=level)
         level['args'] = {'block': {'space': '%CASSCF\n nel 4\n norb 4\nend'}}
-        with self.assertLogs('arc', level='WARNING') as cm:
-            self._assert_allowed_at_start(sp_level=Level(repr=level))
-        messages = [r.getMessage() for r in cm.records if r.levelno == logging.WARNING and '%casscf' in r.getMessage()]
-        self.assertEqual(len(messages), 1)
-        for text in ('sp_level sc-nevpt2/cc-pvtz', 'active space', 'no test of the energy'):
-            self.assertIn(text, messages[0])
+        other = {**level, 'method': 'nevpt2'}
+        for levels, is_tested in (({'sp_level': level}, True), ({'sp_level': other}, False),
+                                  ({'sp_level': level, 'freq_level': Level(repr=other)}, False)):
+            with self.subTest(levels=str(levels)), self.assertLogs('arc', level='WARNING') as cm:
+                self._assert_allowed_at_start(**{**levels, 'sp_level': Level(repr=levels['sp_level'])})
+            messages = [r.getMessage() for r in cm.records
+                        if r.levelno == logging.WARNING and '%casscf' in r.getMessage()]
+            self.assertEqual(len(messages), 1)
+            for text in (f'sp_level {levels["sp_level"]["method"]}/cc-pvtz', 'active space'):
+                self.assertIn(text, messages[0])
+            self.assertIs('no test of the energy' in messages[0], not is_tested)
 
     def test_start_names_the_argument_of_each_refused_level(self):
         """Two arguments with one refused level give two entries, and a TS guess level is judged only with a TS"""

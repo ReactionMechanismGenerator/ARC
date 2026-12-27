@@ -1418,6 +1418,13 @@ H      -1.69381305    0.40788834    0.90078104"""
         self.assertIsNotNone(e_elect)
         self.assertAlmostEqual(e_elect, -150.700151809954 * E_h_kJmol)
 
+    def test_parse_e_elect_orca_sc_nevpt2(self):
+        """Test parsing the SC-NEVPT2 energy, and not that of the CASSCF step before it, from an ORCA 6 output"""
+        e_elect = parser.parse_e_elect(os.path.join(ARC_TESTING_PATH, 'sp', 'O2_SC-NEVPT2_orca6.out'))
+        self.assertIsNotNone(e_elect)
+        self.assertAlmostEqual(e_elect, -150.088882655624 * E_h_kJmol)
+        self.assertNotAlmostEqual(e_elect, -149.751937026 * E_h_kJmol, places=0)
+
     def test_parse_e_elect_molpro_coupled_cluster(self):
         """Test parsing the electronic energy (given here in Hartree) from Molpro coupled cluster outputs"""
         for path, e_elect in [(('sp', 'H_CCSD.out'), -0.499278403420),

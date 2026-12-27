@@ -2020,8 +2020,9 @@ class Scheduler(object):
             if entry not in entries:
                 entries.append(entry)
         if given_blocks:
-            logger.warning(f'The active space of {", ".join(given_blocks)} is that of the %casscf block of the user. '
-                           f'ARC has no test of the energy that it reads from this output.')
+            is_tested = all(entry.split()[1].split('/')[0] == 'sc-nevpt2' for entry in given_blocks)
+            logger.warning(f'The active space of {", ".join(given_blocks)} is that of the %casscf block of the user.'
+                           + ('' if is_tested else ' ARC has no test of the energy that it reads from this output.'))
         if refused:
             served = '; '.join(f'in {software}: {", ".join(methods)}'
                                for software, methods in SERVED_MULTIREFERENCE_METHODS.items())
