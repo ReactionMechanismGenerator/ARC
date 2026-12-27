@@ -609,6 +609,19 @@ class TestConformerTaskTerminalStates(unittest.TestCase):
             with self.subTest(row=row):
                 self.assertEqual(self.end_task(**kwargs), (*expected, row in without_answer))
 
+    def test_a_busy_conformer_delays_the_selection(self):
+        """The end of a conf_opt or a conf_sp run selects no conformer while a single conformer job still runs."""
+        tmpdir = tempfile.mkdtemp(prefix='pipe_busy_test_')
+        self.addCleanup(shutil.rmtree, tmpdir, ignore_errors=True)
+        sched = _make_scheduler(tmpdir)
+        for post_ingest in (sched.pipe_coordinator._post_ingest_conf_opt, sched.pipe_coordinator._post_ingest_conf_sp):
+            for running in (['conf_opt_1'], list()):
+                with self.subTest(post_ingest=post_ingest.__name__, running=running), \
+                        patch.object(sched, 'determine_most_stable_conformer') as determine:
+                    sched.running_jobs['H2O'] = running
+                    post_ingest('H2O')
+                    self.assertEqual(determine.call_count, 0 if running else 1)
+
 
 class TestConfSpIngestion(unittest.TestCase):
     """Tests for conf_sp pipe ingestion."""

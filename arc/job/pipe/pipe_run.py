@@ -865,7 +865,7 @@ def _ingest_species_freq(run_id, pipe_root, spec, state, species_dict, label, ou
 
 
 def _ingest_irc(run_id, pipe_root, spec, state, species_dict, label, output):
-    """Store the path of a completed IRC, and do not check the IRC, see #1211. Not used: ARC 2.0.0 pipes no IRC."""
+    """Store the path of a completed IRC, and do not check the IRC."""
     if label not in species_dict:
         logger.warning(f'Pipe run {run_id}, task {spec.task_id}: '
                        f'TS species "{label}" not in species_dict, skipping.')
@@ -888,7 +888,7 @@ def _ingest_irc(run_id, pipe_root, spec, state, species_dict, label, output):
 
 
 def _ingest_rotor_scan_1d(run_id, pipe_root, spec, state, species_dict, label):
-    """Store the path of a completed scan, and do not check the scan, see #1211. Not used: ARC 2.0.0 pipes no scan."""
+    """Store the path of a completed scan, and do not check the scan."""
     if label not in species_dict:
         logger.warning(f'Pipe run {run_id}, task {spec.task_id}: '
                        f'species "{label}" not in species_dict, skipping.')

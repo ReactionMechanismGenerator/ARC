@@ -155,20 +155,6 @@ class TestHasPendingPipeWork(unittest.TestCase):
         self.assertFalse(Scheduler.has_pending_pipe_work(sched, 'a_label_no_pipe_holds'))
 
 
-class TestConformerSPStageIsOn(unittest.TestCase):
-    """Tests for Scheduler.conformer_sp_stage_is_on()."""
-
-    def test_conformer_sp_stage_is_on(self):
-        """The stage needs the conf_sp job type, a level for it, and a level other than that of the conf_opt jobs."""
-        opt, sp = Level(repr='wb97xd/def2svp'), Level(repr='wb97xd/def2tzvp')
-        for conf_sp, sp_level, is_on in ((True, sp, True), (False, sp, False), (True, Level(repr='wb97xd/def2svp'), False),
-                                         (True, None, False)):
-            with self.subTest(conf_sp=conf_sp, sp_level=str(sp_level)):
-                sched = SimpleNamespace(job_types={'conf_sp': conf_sp}, conformer_opt_level=opt,
-                                        conformer_sp_level=sp_level)
-                self.assertIs(Scheduler.conformer_sp_stage_is_on(sched), is_on)
-
-
 class TestScheduler(unittest.TestCase):
     """
     Contains unit tests for the Scheduler class

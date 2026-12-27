@@ -1352,19 +1352,16 @@ class Scheduler(object):
                 or any(label in {t.owner_key for t in p.tasks}
                        for p in self.active_pipes.values()))
 
-    def conformer_sp_stage_is_on(self, label: str | None = None) -> bool:
+    def conformer_sp_stage_is_on(self, label: str) -> bool:
         """
         Check whether conformers get a conf_sp job after their conf_opt job, at a level of its own.
 
         Args:
-            label (str, optional): The species whose jobs' levels are compared. ``None`` for the configured levels.
+            label (str): The species whose jobs' levels are compared.
 
         Returns:
             bool: Whether the conformer SP stage is on.
         """
-        if label is None:
-            return bool(self.job_types.get('conf_sp')) and self.conformer_sp_level is not None \
-                and self.conformer_sp_level != self.conformer_opt_level
         if not self.job_types.get('conf_sp') or self.get_job_level(
                 label=label, level_of_theory=self.conformer_sp_level, job_type='conf_sp') is None:
             return False

@@ -287,7 +287,7 @@ class ARCSpecies(object):
         number_of_rotors (int): The number of potential rotors to scan.
         rotors_dict (dict): A dictionary of rotors. structure given below.
         conformers (list): A list of selected conformers XYZs (dict format).
-        conformer_energies (list): A list of conformers E0 (in kJ/mol).
+        conformer_energies (list): The conformer energies, in kcal/mol for the kind 'ff' and in kJ/mol for the others.
         conformer_opt_energies (dict): The last energy (in kJ/mol) that a conf_opt job gave each conformer, by index.
         conformer_records (list): What each conformer energy is, as ``{'kind', 'level', 'opt_level'}``. ``kind`` is
                                   'ff', 'opt', 'sp', 'user', or ``None`` with no energy ('unknown': from a restart file
@@ -1349,7 +1349,7 @@ class ARCSpecies(object):
         Args:
             i (int): The conformer index.
             kind (str | None): The kind of the energy: 'ff', 'user', 'opt' or 'sp'. ``None`` clears the energy.
-            energy (float, optional): The energy in kJ/mol.
+            energy (float, optional): The energy, in kcal/mol for the kind 'ff' and in kJ/mol for the others.
             level (Level | dict | str, optional): The level that an 'opt' or 'sp' energy was computed at.
             xyz (dict, optional): The optimized geometry, only used for 'opt'.
 
@@ -1382,7 +1382,7 @@ class ARCSpecies(object):
 
         Args:
             xyz (dict): The geometry.
-            energy (float, optional): The energy in kJ/mol.
+            energy (float, optional): The energy, in kcal/mol for the kind 'ff' and in kJ/mol for 'user'.
             kind (str, optional): The kind of the energy, 'ff' or 'user'.
         """
         self.conformers.append(xyz)

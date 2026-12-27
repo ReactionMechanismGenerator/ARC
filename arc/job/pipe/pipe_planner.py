@@ -262,7 +262,6 @@ class PipePlanner:
     def try_pipe_irc(self, labels_and_directions: list[tuple[str, str]]) -> set[tuple[str, str]]:
         """
         Batch IRC jobs through pipe mode.
-        Nothing calls this in ARC 2.0.0, since an IRC that ran in a pipe is not checked, see #1211.
 
         Returns:
             set[tuple[str, str]]: ``(label, direction)`` pairs that were piped (all or empty).
@@ -295,7 +294,6 @@ class PipePlanner:
     def try_pipe_rotor_scans_1d(self, label: str, rotor_indices: list[int]) -> set[int]:
         """
         Batch 1D rotor scan jobs through pipe mode.
-        Nothing calls this in ARC 2.0.0, since a scan that ran in a pipe is not checked, see #1211.
 
         The scan resolution carried in the task payload follows the same precedence the scheduler
         applies to ESS scans in ``set_scan_resolution()``: the run-level ``rotor_scan_resolution``
