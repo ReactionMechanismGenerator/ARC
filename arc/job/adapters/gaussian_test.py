@@ -1598,6 +1598,64 @@ class TestGaussianAdapterAcc2E(unittest.TestCase):
         self.assertNotIn('ultrafine', routes[1])
 
 
+class TestGaussianAdapterGridRemedy(unittest.TestCase):
+    """
+    Contains unit tests showing that a recorded int=grid=300590 remedy is written in the route of every job type.
+    """
+
+    def render(self, job_type, fine, trsh_methods):
+        """
+        Write the input of a job whose troubleshooting recorded the given methods, and return its route line.
+
+        Args:
+            job_type (str): The job type.
+            fine (bool): Whether the job uses the fine grid.
+            trsh_methods (list[str]): The troubleshooting methods, also given as the troubleshooting keywords.
+
+        Returns:
+            str: The route line of the written input file.
+        """
+        project_directory = tempfile.mkdtemp(prefix='test_GaussianAdapterGridRemedy_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        level = Level(method='cbs-qb3') if job_type == 'composite' else Level(method='wb97xd', basis='def2tzvp')
+        species = ARCSpecies(label='ethanol', smiles='CCO')
+        kwargs = dict()
+        if job_type == 'scan':
+            species.determine_rotors()
+            kwargs['rotor_index'] = 0
+        elif job_type == 'directed_scan':
+            kwargs.update(torsions=[[0, 1, 2, 8]], dihedrals=[60.0], directed_scan_type='brute_force_opt')
+        elif job_type == 'irc':
+            kwargs['irc_direction'] = 'forward'
+        job = GaussianAdapter(execution_type='incore', job_type=job_type, level=level, project='test',
+                              project_directory=project_directory, species=[species], testing=True, fine=fine,
+                              ess_trsh_methods=list(trsh_methods), args={'trsh': {'trsh': list(trsh_methods)}}, **kwargs)
+        job.write_input_file()
+        with open(os.path.join(job.local_path, input_filenames[job.job_adapter]), 'r') as f:
+            return next(line for line in f if line.startswith('#'))
+
+    def test_the_grid_remedy_is_written_once_for_every_job_type(self):
+        """The remedy grid, and the Acc2E=14 remedy if there is one, are written once, in one integral keyword."""
+        for job_type in ('opt', 'conf_opt', 'optfreq', 'composite', 'freq', 'sp', 'conf_sp', 'stability', 'scan',
+                         'directed_scan', 'irc'):
+            for fine in (False, True):
+                for trsh_methods in (['int=grid=300590'], ['int=(Acc2E=14)', 'int=grid=300590']):
+                    with self.subTest(job_type=job_type, fine=fine, trsh_methods=trsh_methods):
+                        route = self.render(job_type=job_type, fine=fine, trsh_methods=trsh_methods)
+                        self.assertEqual(route.count('grid='), 1, msg=route)
+                        self.assertEqual(route.count('grid=300590'), 1, msg=route)
+                        self.assertEqual(len(re.findall(r'\bint(?:egral)?=', route)), 1, msg=route)
+                        self.assertEqual(route.count('Acc2E='), 1, msg=route)
+                        self.assertEqual(route.count('Acc2E=14'), len(trsh_methods) - 1, msg=route)
+
+    def test_a_directed_scan_without_an_integral_remedy_has_no_integral_keyword(self):
+        """A directed scan writes an integral keyword only for a remedy."""
+        self.assertNotIn('int', self.render(job_type='directed_scan', fine=False, trsh_methods=[]))
+        route = self.render(job_type='directed_scan', fine=False, trsh_methods=['int=(Acc2E=14)'])
+        self.assertIn('integral=(Acc2E=14)', route)
+        self.assertNotIn('grid=', route)
+
+
 class TestGaussianAdapterOptLadder(unittest.TestCase):
     """
     P3: the opt=() clause the adapter renders from the MaxOptCycles remedy ladder must carry a

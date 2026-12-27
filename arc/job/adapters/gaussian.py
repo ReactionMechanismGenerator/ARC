@@ -442,7 +442,7 @@ class GaussianAdapter(JobAdapter):
 
         elif self.job_type == 'stability':
             input_dict['job_type_1'] = f'{STABILITY_KEYWORD} ' \
-                                       f'integral=(grid=ultrafine, {integral_algorithm})'
+                                       f'integral=(grid={integration_grid}, {integral_algorithm})'
             if input_dict['trsh']:
                 input_dict['trsh'] += ' '
             input_dict['trsh'] += 'scf=(tight, direct)'
@@ -497,14 +497,10 @@ class GaussianAdapter(JobAdapter):
             force_constants = 'CalcAll' if analytic_hessian else 'CalcFC, GradientOnly'
             input_dict['job_type_1'] = f'irc=({force_constants}, {self.irc_direction}, maxpoints=50, stepsize=7)'
 
-        if (acc2e_requested or grid_remedy) and not input_dict['fine'] \
-                and self.job_type in (*GAUSSIAN_CARTESIAN_JOB_TYPES, 'irc'):
+        if (acc2e_requested or grid_remedy) \
+                and not any('integral=' in input_dict[key] for key in ['fine', 'job_type_1', 'job_type_2']):
             grid_part = f'grid={integration_grid}, ' if grid_remedy else ''
             input_dict['fine'] = f'integral=({grid_part}{integral_algorithm})'
-
-        if integral_algorithm == 'Acc2E=14' \
-                and not any('Acc2E' in input_dict[key] for key in ['fine', 'job_type_1', 'job_type_2']):
-            input_dict['trsh'] = f"{input_dict['trsh']} int=(Acc2E=14)".strip()
 
         for constraint_tuple in self.constraints:
             constraint_type = constraint_type_dict[len(constraint_tuple[0])]
