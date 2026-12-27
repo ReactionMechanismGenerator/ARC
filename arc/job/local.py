@@ -4,6 +4,7 @@ When transitioning to Python 3, use
 `subprocess.run() <https://docs.python.org/3/library/subprocess.html#subprocess.run>`_
 """
 
+import contextlib
 import datetime
 import os
 import re
@@ -102,30 +103,38 @@ def run_with_timeout(command: list[str],
                      shell: bool,
                      executable: str | None,
                      timeout: float,
+                     capture: bool = True,
                      ) -> subprocess.CompletedProcess:
     """
-    Run a command in its own process group, and kill the whole group if it runs too long.
+    Run a command in its own process group, and kill the whole group if it runs too long or if ARC is interrupted.
 
     Args:
         command (list[str]): The command.
         shell (bool): Whether to run the command through the shell.
         executable (str | None): The shell to run it with, ``None`` for the default one.
         timeout (float): Seconds the command may run.
+        capture (bool, optional): Whether to keep the command's stdout and stderr.
+                                  If ``False``, they go where ARC's own stdout and stderr go.
 
     Raises:
         TimeoutError: If the command ran longer than ``timeout`` seconds. Its process group is killed first.
+        BaseException: Anything else that ends the wait, e.g., a ``KeyboardInterrupt``, after the same kill.
 
     Returns:
-        subprocess.CompletedProcess: The finished command, with its stdout and stderr.
+        subprocess.CompletedProcess: The finished command. Its stdout and stderr are ``None`` without ``capture``.
     """
-    with subprocess.Popen(command, shell=shell, executable=executable, stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE, start_new_session=True) as process:
+    stream = subprocess.PIPE if capture else None
+    with subprocess.Popen(command, shell=shell, executable=executable, stdout=stream,
+                          stderr=stream, start_new_session=True) as process:
         try:
             stdout, stderr = process.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired as e:
-            os.killpg(process.pid, signal.SIGKILL)
+        except BaseException as e:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
             process.communicate()
-            raise TimeoutError(f'The command "{command}" did not finish within {timeout} seconds.') from e
+            if isinstance(e, subprocess.TimeoutExpired):
+                raise TimeoutError(f'The command "{command}" did not finish within {timeout} seconds.') from e
+            raise
     return subprocess.CompletedProcess(process.args, process.returncode, stdout, stderr)
 
 

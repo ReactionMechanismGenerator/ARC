@@ -26,7 +26,6 @@ import inspect
 import math
 import os
 import shutil
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -751,7 +750,7 @@ class TestRitSGracefulSkip(unittest.TestCase):
             project_directory=os.path.join(self.output_dir, 'bimolecular'),
         )
         with mock.patch('arc.job.adapters.ts.rits_ts._rits_environment_ready', return_value=True), \
-             mock.patch('arc.job.adapters.ts.rits_ts.subprocess.run') as run_mock:
+             mock.patch('arc.job.adapters.ts.rits_ts.run_with_timeout') as run_mock:
             adapter.execute_incore()
         run_mock.assert_not_called()
         if rxn.ts_species is not None:
@@ -759,7 +758,7 @@ class TestRitSGracefulSkip(unittest.TestCase):
 
     def test_subprocess_timeout_logged_and_skipped_gracefully(self):
         """When the subprocess hangs past the timeout, the adapter must log a
-        warning and return, not propagate the TimeoutExpired."""
+        warning and return, not propagate the TimeoutError."""
         rxn = _build_rxn_isomerization_propyl()
         adapter = RitSAdapter(
             job_type='tsg',
@@ -773,15 +772,15 @@ class TestRitSGracefulSkip(unittest.TestCase):
 
         def hanging_subprocess_run(cmd, **kwargs):
             seen_timeouts.append(kwargs.get('timeout'))
-            raise subprocess.TimeoutExpired(cmd=cmd, timeout=kwargs.get('timeout', 1))
+            raise TimeoutError(f'The command "{cmd}" did not finish.')
 
         with mock.patch('arc.job.adapters.ts.rits_ts._rits_environment_ready', return_value=True), \
              mock.patch('arc.job.adapters.ts.rits_ts.RITS_PYTHON', '/fake/python'), \
              mock.patch('arc.job.adapters.ts.rits_ts.RITS_REPO_PATH', '/fake/RitS'), \
              mock.patch('arc.job.adapters.ts.rits_ts.RITS_CKPT_PATH', '/fake/rits.ckpt'), \
-             mock.patch('arc.job.adapters.ts.rits_ts.subprocess.run',
+             mock.patch('arc.job.adapters.ts.rits_ts.run_with_timeout',
                         side_effect=hanging_subprocess_run):
-            # Must not raise — adapter swallows TimeoutExpired and returns.
+            # Must not raise — adapter swallows TimeoutError and returns.
             adapter.execute_incore()
         self.assertEqual(seen_timeouts, [1])
         self.assertEqual(len(rxn.ts_species.ts_guesses), 0)
@@ -835,7 +834,7 @@ class TestRitSInputYamlWritten(unittest.TestCase):
     def test_input_yml_contents(self):
         """A successful execute_incore should write input.yml with all required keys.
 
-        We mock subprocess.run so the test does not depend on rits_env actually
+        We mock run_with_timeout so the test does not depend on rits_env actually
         being installed."""
         rxn = _build_rxn_diels_alder()
         adapter = RitSAdapter(
@@ -847,7 +846,7 @@ class TestRitSInputYamlWritten(unittest.TestCase):
             args={'keyword': {'n_samples': 4}},
         )
 
-        # Pretend the env is fully ready, but make subprocess.run a no-op so we
+        # Pretend the env is fully ready, but make run_with_timeout a no-op so we
         # never actually invoke RitS — we only care about input.yml + the
         # mapped reactant.xyz / product.xyz files we wrote.
         fake_completed = mock.Mock(returncode=0)
@@ -855,7 +854,7 @@ class TestRitSInputYamlWritten(unittest.TestCase):
              mock.patch('arc.job.adapters.ts.rits_ts.RITS_PYTHON', '/fake/python'), \
              mock.patch('arc.job.adapters.ts.rits_ts.RITS_REPO_PATH', '/fake/RitS'), \
              mock.patch('arc.job.adapters.ts.rits_ts.RITS_CKPT_PATH', '/fake/rits.ckpt'), \
-             mock.patch('arc.job.adapters.ts.rits_ts.subprocess.run',
+             mock.patch('arc.job.adapters.ts.rits_ts.run_with_timeout',
                         return_value=fake_completed) as run_mock:
             adapter.execute_incore()
 
