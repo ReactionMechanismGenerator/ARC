@@ -58,6 +58,8 @@ from arc.output import (
 from arc.family.family import get_reaction_family
 from arc.reaction.reaction import ARCReaction
 from arc.species.species import ARCSpecies, TSGuess, ThermoData
+from arc.statmech.arkane import record_harmonic_fallback_warnings
+from arc.statmech.arkane_hessian_test import write_log_without_force_constants
 
 
 class TestLevelToDict(unittest.TestCase):
@@ -631,6 +633,45 @@ class TestHarmonicFallbackInStatmech(unittest.TestCase):
         self.assertEqual(result['harmonic_fallback_torsions'], [])
         self.assertEqual(result['n_harmonic_fallback_torsions'], 0)
         self.assertEqual(result['n_ring_torsions'], 0)
+
+    def test_rotors_without_force_constants(self):
+        """A rotor Arkane cannot use for lack of a force constant matrix is harmonic everywhere in the section."""
+        tmp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp_dir, ignore_errors=True)
+        source = os.path.join(ARC_TESTING_PATH, 'freq', 'iC3H7.out')
+        no_fc = write_log_without_force_constants(source, tmp_dir)
+        spc = self._species()
+        for rotor in spc.rotors_dict.values():
+            rotor['success'] = True
+        result = _statmech_to_dict(spc, tmp_dir, scan_keys=set(), freq_path=os.path.basename(no_fc))
+        self.assertEqual([e['cause'] for e in result['harmonic_fallback_torsions']],
+                         ['no force constant matrix'] * 2)
+        self.assertEqual(result['n_harmonic_fallback_torsions'], 2)
+        self.assertEqual([t['treatment'] for t in result['torsions']], ['harmonic'] * 2)
+        result = _statmech_to_dict(spc, tmp_dir, scan_keys=set(), freq_path=source)
+        self.assertEqual(result['harmonic_fallback_torsions'], [])
+        self.assertEqual([t['treatment'] for t in result['torsions']], ['hindered_rotor'] * 2)
+
+    def test_relative_project_directory_agrees_with_status(self):
+        """output.yml and the status warnings read the same log for each way its path may be held."""
+        tmp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp_dir, ignore_errors=True)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(tmp_dir)
+        os.makedirs(os.path.join('run', 'calcs'))
+        no_fc = write_log_without_force_constants(os.path.join(ARC_TESTING_PATH, 'freq', 'iC3H7.out'),
+                                                  os.path.join('run', 'calcs'))
+        for freq_path in (no_fc, os.path.abspath(no_fc), os.path.relpath(no_fc, 'run')):
+            with self.subTest(freq_path=freq_path):
+                spc = self._species()
+                for rotor in spc.rotors_dict.values():
+                    rotor['success'] = True
+                result = _statmech_to_dict(spc, 'run', scan_keys=set(), freq_path=freq_path)
+                self.assertEqual([e['cause'] for e in result['harmonic_fallback_torsions']],
+                                 ['no force constant matrix'] * 2)
+                status = {spc.label: {'convergence': True, 'warnings': '', 'paths': {'freq': freq_path, 'sp': ''}}}
+                record_harmonic_fallback_warnings(status, {spc.label: spc}, project_directory='run')
+                self.assertIn('no force constant matrix', status[spc.label]['warnings'])
 
     def test_failed_and_stopped_rotors(self):
         spc = self._species()

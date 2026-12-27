@@ -34,6 +34,7 @@ from arc.output import ArkaneProvenance, EnergyCorrections, write_output_yml
 from arc.reaction.reaction import ARCReaction
 from arc.species.species import ARCSpecies, ThermoData, TSGuess
 from arc.parser_evidence import OUTPUT_SCHEMA_VERSION
+from arc.statmech.arkane_hessian_test import write_log_without_force_constants
 
 
 OUTPUT_SCHEMA_PATH = os.path.join(ARC_PATH, 'arc', 'schemas', 'output_yml_schema.json')
@@ -960,6 +961,48 @@ class TestTSGraphFallbackValidates(SchemaAssertionMixin, unittest.TestCase):
         """The TS graph cause is a valid harmonic-fallback cause."""
         self.assertIn(([2, 3], 'TS graph contradicts the geometry'),
                       [(e['pivot_atoms'], e['cause']) for e in self.statmech['harmonic_fallback_torsions']])
+        self.assert_valid(self.document)
+
+
+class TestRotorsWithoutForceConstantsValidate(SchemaAssertionMixin, unittest.TestCase):
+    """A species whose treated rotors Arkane cannot use for lack of a force constant matrix."""
+
+    @classmethod
+    def setUpClass(cls):
+        """
+        Build the output document of such a species once for the class.
+        """
+        cls.schema = load_output_schema()
+        cls.validator = Draft202012Validator(cls.schema)
+        cls.tmp_dir = tempfile.mkdtemp()
+        cls.addClassCleanup(shutil.rmtree, cls.tmp_dir, ignore_errors=True)
+        spc = ARCSpecies(label='EtOH', smiles='CCO')
+        spc.determine_rotors()
+        for rotor in spc.rotors_dict.values():
+            rotor['success'] = True
+        spc.initial_xyz = spc.get_xyz()
+        spc.final_xyz = spc.get_xyz()
+        spc.e_elect = -405000.0
+        spc.e0 = -404800.0
+        spc.freqs = [300.0, 1200.0]
+        spc.optical_isomers = 1
+        spc.external_symmetry = 1
+        spc._is_linear = False
+        freq_path = write_log_without_force_constants(FREQ_LOG, cls.tmp_dir)
+        cls.document = build_output_document(
+            project_directory=cls.tmp_dir,
+            species_dict={'EtOH': spc},
+            output_dict={'EtOH': {'convergence': True, 'paths': {'freq': freq_path}, 'job_types': {'opt': True}}},
+        )
+        cls.statmech = cls.document['species'][0]['statmech']
+
+    def test_document_validates(self):
+        """The new cause and the harmonic treatment are valid, under an unchanged schema version."""
+        self.assertEqual({e['cause'] for e in self.statmech['harmonic_fallback_torsions']},
+                         {'no force constant matrix'})
+        self.assertEqual(self.statmech['n_harmonic_fallback_torsions'], 2)
+        self.assertEqual({t['treatment'] for t in self.statmech['torsions']}, {'harmonic'})
+        self.assertEqual(self.document['schema_version'], OUTPUT_SCHEMA_VERSION)
         self.assert_valid(self.document)
 
 
