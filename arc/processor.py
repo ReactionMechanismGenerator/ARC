@@ -377,7 +377,7 @@ def process_arc_project(thermo_adapter: str,
                                       T_max=T_max[0],
                                       not_verified=rxn_not_verified,
                                       )
-        elif os.path.isdir(os.path.join(libraries_path, 'kinetics')):
+        elif reactions and os.path.isdir(os.path.join(libraries_path, 'kinetics')):
             # A previous session's library may hold rates this session discarded.
             logger.warning('No rate coefficient survived; removing the kinetics library of a previous session.')
             remove_stale_library(libraries_path=libraries_path, library='kinetics')
