@@ -1082,6 +1082,13 @@ H      -1.67091600   -1.35164600   -0.93286400"""
             ARCSpecies(species_dict={**species_dict, 'multiplicity': 2})
         self.assertIn('Impossible multiplicity for species restart_spc', str(cm.exception))
 
+    def test_check_multiplicity_parity_ts_with_a_stated_charge(self):
+        """Test that the constructor alone refuses a TS whose multiplicity does not fit its stated charge"""
+        xyz = 'C 0.0 0.0 0.0\nH 1.3 0.0 0.0\nO 2.5 0.0 0.0\nH 2.8 0.9 0.0\n' \
+              'H -0.4 1.0 0.0\nH -0.4 -0.5 0.87\nH -0.4 -0.5 -0.87'
+        with self.assertRaisesRegex(SpeciesError, 'Impossible multiplicity for species TS0'):
+            ARCSpecies(species_dict={'label': 'TS0', 'is_ts': True, 'xyz': xyz, 'charge': 0, 'multiplicity': 1})
+
     def test_get_number_of_electrons(self):
         """Test the get_number_of_electrons() method (atomic number sum less the net charge)."""
         self.assertEqual(ARCSpecies(label='eth', smiles='C=C', compute_thermo=False).get_number_of_electrons(), 16)

@@ -11443,6 +11443,22 @@ class TestSchedulerListedTSState(unittest.TestCase):
                 self.assertEqual(state, expected_state)
                 self.assertEqual(messages, list())
 
+    def test_a_ts_that_states_one_value_takes_the_other_from_its_reaction(self):
+        """Test the first job and the messages of a TS listed with only one of its charge and multiplicity"""
+        for reaction, stated, expected_state, levels in ((self.anion, {'multiplicity': 1}, '-1 1', [logging.INFO]),
+                                                         (self.anion, {'charge': -1}, '-1 1', list()),
+                                                         (self.triplet, {'charge': 0}, '0 3', [logging.INFO])):
+            with self.subTest(reaction=reaction['label'], stated=stated):
+                _, state, messages = self.run_first_job(reaction, {'xyz': reaction['xyz'], **stated})
+                self.assertEqual(state, expected_state)
+                self.assertEqual([levelno for levelno, _ in messages], levels)
+
+    def test_a_ts_that_no_reaction_gives_a_charge_is_refused(self):
+        """Test that a TS with no reaction and no charge is refused if its multiplicity does not fit a charge of 0"""
+        with self.assertRaisesRegex(SpeciesError, 'Impossible multiplicity for species TS0'):
+            ts = ARCSpecies(species_dict={'label': 'TS0', 'is_ts': True, 'xyz': self.anion['xyz'], 'multiplicity': 1})
+            self.build_scheduler([ts], list())
+
     def check_the_stated_singlet_holds(self, ts_dict):
         """
         Check that a TS that states a multiplicity of 1 in the triplet reaction runs at it, with one warning.
@@ -11494,6 +11510,7 @@ class TestSchedulerListedTSState(unittest.TestCase):
         for reaction, stated, expected_state, deduced_state in (
                 (self.triplet, dict(), '0 3', ['charge', 'multiplicity']),
                 (self.anion, dict(), '-1 1', ['charge', 'multiplicity']),
+                (self.anion, {'multiplicity': 1}, '-1 1', ['charge']),
                 (self.triplet, {'charge': 0}, '0 3', ['multiplicity'])):
             with self.subTest(reaction=reaction['label'], stated=stated):
                 ts = self.run_first_job(reaction, {'xyz': reaction['xyz'], **stated})[0]
