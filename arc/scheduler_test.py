@@ -15255,6 +15255,8 @@ class TestConformerEnergyRecord(queue_probe._FakeQueueTestCase):
 
     FF_ENERGIES = (-320.0, -310.0)
     COMPUTED_PREFERS_1 = {'conf_opt_0': [('high', 1)], 'conf_opt_1': [('good', 1)]}
+    SP_FAILS = {f'conf_sp_{i}': [('crash', 1)] * 20 for i in range(2)}
+    NO_SP, WITH_SP = ('conf_opt', 'opt'), ('conf_opt', 'conf_sp', 'opt')
 
     def setUp(self):
         super().setUp()
@@ -15307,6 +15309,8 @@ class TestConformerEnergyRecord(queue_probe._FakeQueueTestCase):
         self.errors = [record.getMessage() for record in logged.records if record.levelno == logging.ERROR]
         self.drops = [text for text, record in zip(self.log, logged.records)
                       if record.levelno == logging.WARNING and 'whose jobs were deleted' in text]
+        self.fallbacks = [text for text, record in zip(self.log, logged.records)
+                          if record.levelno == logging.WARNING and 'optimization energies' in text]
         self.output = self.scheduler.output[species.label]
 
     def started(self):
@@ -15980,6 +15984,36 @@ class TestConformerEnergyRecord(queue_probe._FakeQueueTestCase):
                 self.assertEqual(set(self.started()), jobs)
                 self.assert_conformers(None, [None, None], [None, None])
                 self.assertIn('No conformer converged for species N2H4', self.output['errors'])
+
+    def kill(self):
+        """Save the restart file and kill ARC."""
+        self.scheduler.save_restart_dict()
+        raise queue_probe._Killed
+
+    def restart(self, kinds, restart_dict, **kwargs):
+        """Restart from a restart dictionary, and get the jobs that the restart starts."""
+        before, species = len(self.started()), ARCSpecies(species_dict=restart_dict['species'][0])
+        self.run_scheduler(species, kinds, restart_dict=restart_dict, **kwargs)
+        return self.started()[before:]
+
+    def test_restart_file_without_all_optimization_energies_goes_on(self):
+        """An older ARC saved no ``conformer_opt_energies``: the single points select, or nothing does if all fail."""
+        sp_ends = {'conf_sp_0': [('high', 1)] * 2}
+        for plan, saved, selected, energies, kind in ((sp_ends, dict(), 1, [0.1, 0.0], 'sp'),
+                                                      (self.SP_FAILS, dict(), None, [None] * 2, None),
+                                                      (self.SP_FAILS, {1: -1.0}, None, [None] * 2, None)):
+            with self.subTest(selected=selected, saved=saved):
+                self.new_run(plan=copy.deepcopy(self.COMPUTED_PREFERS_1 | plan))
+                self.on_pass = lambda: self.started()[2:] and self.kill()
+                self.run_scheduler(ARCSpecies(label='N2H4', smiles='NN'), self.WITH_SP, expect=queue_probe._Killed)
+                self.on_pass, path = None, os.path.join(self.project_directory, 'restart.yml')
+                restart_dict = read_yaml_file(path) | {'running_jobs': dict()}
+                restart_dict['species'][0].pop('conformer_opt_energies', None)
+                restart_dict['species'][0].update({'conformer_opt_energies': saved} if saved else dict())
+                self.assertEqual(set(self.restart(self.WITH_SP, restart_dict)),
+                                 {'conf_sp_0', 'conf_sp_1'} | ({'opt'} if kind else set()))
+                self.assert_conformers(selected, energies, [kind] * 2)
+                self.assertEqual(self.fallbacks, list())
 
     def test_conformer_whose_single_point_failed_twice_is_not_selected(self):
         """The conf_sp of conformer 0, the best by optimization, fails as a task and as a single job."""
