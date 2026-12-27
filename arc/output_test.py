@@ -3135,6 +3135,16 @@ class TestWriteOutputYml(unittest.TestCase):
                            'error': 'not applied: no Arkane step gave an E0 for this record'}
                           for correction_type in ('atom_energy', 'bond_additivity')])
 
+    def test_a_failed_corrections_script_is_named_also_without_an_e0(self):
+        """If the script failed for all species and the record has no E0, both rows name the failure of the script."""
+        spc, error = self._make_spc_mock(), 'get_species_corrections.py failed: boom'
+        spc.e0 = None
+        record = self._write_with_corrections({'CH4': spc}, {'CH4': {'batch_error': error}})['species'][0]
+        self.assertEqual(record['energy_corrections'], [])
+        self.assertEqual(record['energy_correction_failures'],
+                         [{'correction_type': correction_type, 'scope': 'batch', 'error': error}
+                          for correction_type in ('atom_energy', 'bond_additivity')])
+
     def test_an_e0_of_zero_is_an_e0(self):
         """The corrections of a species whose E0 is exactly 0.0 are listed."""
         record = self._write_ch4_with_e0(0.0)
