@@ -30,6 +30,7 @@ from arc.checks.ts import check_imaginary_frequencies, check_ts, check_irc_speci
 from arc.common import (ARC_PATH,
                         extremum_list,
                         get_angle_in_180_range,
+                        get_linearity,
                         get_logger,
                         get_number_with_ordinal_indicator,
                         get_single_bond_length,
@@ -85,6 +86,7 @@ from arc.job.trsh import (scan_quality_check,
                           trsh_scan_job,
                           )
 from arc.level import Level
+from arc.parser.adapters.yaml import YAMLParser
 from arc.reaction import check_unique_reaction_labels
 from arc.species.species import (ARCSpecies,
                                  are_coords_compliant_with_graph,
@@ -142,6 +144,7 @@ LOWEST_MAJOR_TS_FREQ, HIGHEST_MAJOR_TS_FREQ, default_job_settings, \
     settings['rotor_scan_resolution'], settings['servers']
 
 WRONG_FREQ_MESSAGE = 'wrong number of negative frequencies; '
+DROPPED_FREQS_MESSAGE = 'They were dropped. No frequency job is due, so E0 is not available for it. '
 
 CONFORMER_ISOMORPHISM_TRSH_NOTE = 'Troubleshooting conformer isomorphism at {level}; '
 CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED = 'Error: No conformer was found to be isomorphic with the 2D graph representation!; '
@@ -1082,6 +1085,8 @@ class Scheduler(object):
                     species.initial_xyz = species.conformers[0]
                 if species.label not in self.running_jobs:
                     self.running_jobs[species.label if not species.multi_species else species.multi_species] = list()
+                self.discard_old_frequencies(species)
+                self.reopen_for_frequencies(species)
                 if self.output[species.label]['convergence']:
                     # A converged species is scheduled no further, except for a rotor that was never scanned.
                     if restored_rotor_scans_owed:
@@ -1115,12 +1120,15 @@ class Scheduler(object):
                             self.run_onedmin_job(species.label)
                 elif species.get_xyz(generate=False) and not self.job_types['conf_opt'] and not self.job_types['opt'] \
                         and species.irc_label is None:
-                    if self.job_types['freq']:
+                    is_freq_due, is_sp_due = [self.job_types[kind] and not self.output[species.label]['job_types'][kind]
+                                              and kind not in self.job_dict[species.label] for kind in ('freq', 'sp')]
+                    if is_freq_due:
                         self.run_freq_job(species.label)
-                    if self.job_types['sp']:
+                    if is_sp_due:
                         self.run_sp_job(species.label)
+                        if self.job_types['rotors']:
+                            self.run_sp_job(species.label, level=self.scan_level)
                     if self.job_types['rotors']:
-                        self.run_sp_job(species.label, level=self.scan_level)
                         if not self.job_types['opt']:
                             self.run_scan_jobs(species.label)
 
@@ -1192,6 +1200,80 @@ class Scheduler(object):
         self.warn_on_piped_queue_commands()
         if not self.testing:
             self.schedule_jobs()
+
+    def discard_old_frequencies(self, species: ARCSpecies) -> None:
+        """
+        Discard restored frequencies that are not finite or are from an old file, and the E0 they gave, so that the freq
+        job runs again. If no freq job can run, old frequencies that are as many as the vibrations are kept, with a
+        warning, and for any others the log and the output of the species say that these values are missing.
+        The ``freq`` flag of a multi-species group keeps ``run_freq_job()`` from submitting the job of the group.
+
+        Args:
+            species (ARCSpecies): The species, as restored from the restart file.
+        """
+        output, freqs, is_old_file = self.output[species.label], species.freqs, False
+        is_excluded = bool(species.multi_species) or species.irc_label is not None
+        path = output['paths'].get('freq') or ''
+        is_readable = os.path.isfile(path)
+        try:
+            if is_readable and path.endswith(('.yml', '.yaml')):
+                freq_file = YAMLParser(path)
+                is_old_file = freq_file.is_old_frequency_file()
+                freqs = freqs or (freq_file.data.get('freqs') if is_old_file else None)
+        except Exception as e:
+            is_readable = False
+            logger.debug(f'Could not read the schema version of {path}: {e}')
+        if not freqs or species.number_of_atoms < 2:
+            return
+        n_missing = 3 * species.number_of_atoms - len(freqs)
+        message = f'The stored frequencies of {species.label} '
+        if not np.isfinite(freqs).all():
+            message += 'are not finite. '
+        elif is_old_file:
+            message += 'are from an older version of ARC, and can include translations and rotations. '
+            if (is_excluded or not self.job_types['freq']) \
+                    and n_missing == (5 if get_linearity(species.get_xyz(generate=False), len(freqs)) else 6):
+                logger.warning(message + 'They are kept, but one may be a rotation in place of a soft vibration.'
+                               + ('' if is_excluded else ' A restart with frequency jobs computes them again.'))
+                return
+        else:
+            if n_missing == 0 and not is_readable:
+                logger.warning(message + 'are kept, but their file cannot be read, so their meaning is not known.')
+            return
+        if species.multi_species:
+            message += 'The frequencies and E0 were dropped, and a multi-species job cannot compute them again ' \
+                       '(ARC issue #1202). '
+            logger.error(message)
+            output['errors'] += message
+            self.output_multi_spc.setdefault(species.multi_species, dict())['freq'] = True
+        elif self.job_types['freq'] and not is_excluded:
+            logger.warning(message + 'Its frequency job runs again.')
+        else:
+            message += DROPPED_FREQS_MESSAGE
+            logger.warning(message)
+            output['warnings'] += message
+        species.freqs, species.e0, species.is_linear = None, None, None
+        output['paths']['freq'], output['job_types']['freq'], output['convergence'] = '', False, None
+
+    def reopen_for_frequencies(self, species: ARCSpecies) -> None:
+        """
+        Take a restored species as not converged if a freq job is asked for now and was never done, so that it runs.
+        ARC must have computed it: a job type other than ``rotors`` and ``bde`` is done, or a rotor has a good scan.
+
+        Args:
+            species (ARCSpecies): The species, as restored from the restart file.
+        """
+        label, output = species.label, self.output[species.label]
+        if not self.job_types['freq'] or species.multi_species or species.irc_label is not None \
+                or output['job_types'].get('freq') or output['paths'].get('freq'):
+            return
+        output['warnings'] = re.sub(f'The stored frequencies of {re.escape(label)} .*?{DROPPED_FREQS_MESSAGE}', '',
+                                    output.get('warnings', ''))
+        if output['convergence'] and species.number_of_atoms > 1 \
+                and (any(done for kind, done in output['job_types'].items() if kind not in ['rotors', 'bde'])
+                     or any(rotor['success'] for rotor in (species.rotors_dict or dict()).values())):
+            logger.info(f'{label} is not taken as converged any more: its frequency job is due, and was not done.')
+            output['convergence'] = None
 
     def cancel_reactive_ring_scan_jobs(self, label: str) -> None:
         """
@@ -5304,7 +5386,6 @@ class Scheduler(object):
         """
         Determine again whether a species is linear, after its frequencies were stored.
         Warn if their number overruled the geometry, or if it does not fit the shape of the species.
-        Exactly 3N values still hold the translations and the rotations, and give no warning.
 
         Args:
             label (str): The species label.
@@ -5312,7 +5393,7 @@ class Scheduler(object):
         species = self.species_dict[label]
         species.is_linear = None
         linear, xyz, n_freqs = species.is_linear, species.get_xyz(), len(species.freqs)
-        if linear is None or len(xyz['symbols']) == 1 or n_freqs == 3 * len(xyz['symbols']):
+        if linear is None or len(xyz['symbols']) == 1:
             return
         if linear != is_xyz_linear(xyz):
             shape, count, place = ('linear', '3N-5', 'not within') if linear else ('bent', '3N-6', 'within')

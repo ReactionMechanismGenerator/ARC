@@ -359,7 +359,7 @@ class JobAdapter(ABC):
         ``opt``, ``conf_opt``, ``optfreq``, and ``directed_scan`` (not of xTB): the optimized geometry has the symbols
         of the job, and its coordinates are finite.
         ``freq`` and ``optfreq``: the number of frequencies fits the shape that the log of xTB states or, without such
-        a statement, the one that ``get_linearity()`` gives. TorchANI gives 3N values, with the modes and the geometry
+        a statement, the one that ``get_linearity()`` gives. TorchANI gives them with the modes and the geometry
         that belong to them. Each frequency that ARC keeps is finite.
         ``scan``: there is one finite energy for each step.
         Every job but ``freq``, ``scan``, ``force``, and ``fukui``: there is a finite energy.
@@ -396,15 +396,15 @@ class JobAdapter(ABC):
             stated = re.findall(r'linear\?\s+(true|false)', text) if self.job_adapter == 'xtb' and n > 2 else []
             if stated:
                 linear = stated[-1] == 'true'
-            count = 3 * n if self.job_adapter == 'torchani' else max(0, 3 * n - (5 if linear else 6))
-            if freqs is None or len(freqs) != count:
+            if np.shape(freqs) != (max(0, 3 * n - (5 if linear else 6)),):
                 raise ValueError('Incomplete frequencies')
+            file_xyz = data.get('xyz') or dict()
             if self.job_adapter == 'torchani' and (
-                    'modes' not in data or 'schema_version' not in data
-                    or tuple((data.get('xyz') or dict()).get('symbols') or ()) != tuple(self.xyz['symbols'])):
+                    'schema_version' not in data or len(data.get('modes') or ()) != len(freqs)
+                    or tuple(file_xyz.get('symbols') or ()) != tuple(self.xyz['symbols'])
+                    or np.shape(file_xyz.get('coords')) != (n, 3) or not np.isfinite(file_xyz['coords']).all()):
                 raise ValueError('Incomplete frequency output')
-            dropped = self.count_zero_modes(data.get('opt_xyz')) if self.job_adapter == 'torchani' else 0
-            finite = np.isfinite(freqs[dropped:])
+            finite = np.isfinite(freqs)
             if not finite.all():
                 raise ValueError(f'{(~finite).sum()} of {len(finite)} kept frequencies are not finite (nan or inf)')
         elif self.job_type == 'scan':
