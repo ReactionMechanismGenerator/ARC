@@ -52,13 +52,14 @@ class TestRestart(unittest.TestCase):
         os.makedirs(project_directory, exist_ok=True)
         return shutil.copy(os.path.join(restart_dir, 'restart.yml'), project_directory)
 
-    def restart_gfn2_project(self, well_e0: float | None, ts_e0_check: bool | None) -> ARC:
+    def restart_gfn2_project(self, well_e0: float | None, ts_e0_check: bool | None, compute_rates: bool = True) -> ARC:
         """
         Restart the project of ``2_restart_rate`` without thermo and with ``gfn2`` as the level that Arkane is given.
 
         Args:
             well_e0 (float | None): The E0 of each well in the restart file in kJ/mol, ``None`` for a file without E0.
             ts_e0_check (bool | None): The result of the E0 check of TS0 in the restart file.
+            compute_rates (bool, optional): Whether the project computes rates.
 
         Returns:
             ARC: The project as restored from its restart file.
@@ -69,7 +70,8 @@ class TestRestart(unittest.TestCase):
         restart_path = self.copy_restart_file(restart_dir, project_directory)
         shutil.copytree(os.path.join(restart_dir, 'calcs'), os.path.join(project_directory, 'calcs'))
         content = read_yaml_file(path=restart_path, project_directory=project_directory)
-        content.update(sp_level='gfn2', arkane_level_of_theory='gfn2', compute_thermo=False, compute_rates=True)
+        content.update(sp_level='gfn2', arkane_level_of_theory='gfn2')
+        content.update(compute_thermo=False, compute_rates=compute_rates)
         for species in content['species']:
             if species['is_ts']:
                 species['ts_checks']['E0'] = ts_e0_check
@@ -249,6 +251,17 @@ class TestRestart(unittest.TestCase):
             values.append({record['label']: record['statmech']['e0_kj_mol']
                            for record in output['species'] + output['transition_states']})
         self.check_e0_values(restarted=values[0], control=values[1])
+
+    def test_restart_older_well_e0_without_an_arkane_step(self):
+        """A well keeps the E0 of the restart file, with no ``statmech_failure``, when the run has no Arkane step."""
+        arc1 = self.restart_gfn2_project(well_e0=OLD_WELL_E0, ts_e0_check=True, compute_rates=False)
+        arc1.execute()
+        self.assertFalse(any(arc1.scheduler.job_dict.values()))
+        self.assertFalse(os.path.exists(os.path.join(arc1.project_directory, 'calcs', 'statmech')))
+        output = read_yaml_file(os.path.join(arc1.project_directory, 'output', 'output.yml'))
+        self.assertEqual({record['label']: (record['statmech']['e0_kj_mol'], record['statmech_failure'])
+                          for record in output['species']},
+                         {label: (OLD_WELL_E0, None) for label in ('NH2', 'N2H3', 'NH', 'N2H4')})
 
     def test_restart_rate_2(self):
         """Test restarting ARC and attaining a reaction rate coefficient"""

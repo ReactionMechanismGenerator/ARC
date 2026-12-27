@@ -1525,7 +1525,7 @@ def _normalize_name(name: str | None) -> str | None:
     return name.replace('-', '').replace(' ', '').lower()
 
 
-ARKANE_METHOD_NAMES = {'gfn2': 'gfn2xtb'}
+ARKANE_METHOD_NAMES = {'gfn2': 'gfn2xtb', 'xtb': 'gfn2xtb'}
 
 
 def _split_method_year(method_norm: str) -> tuple:
@@ -1537,6 +1537,7 @@ def _split_method_year(method_norm: str) -> tuple:
         "dlpnoccsd(t)f122023" -> ("dlpnoccsd(t)f12", 2023)
         "dlpnoccsd(t)f12"     -> ("dlpnoccsd(t)f12", None)
         "gfn2"                -> ("gfn2xtb", None)
+        "xtb"                 -> ("gfn2xtb", None)
     """
     m = re.match(r"^(.*?)(\d{4})$", method_norm)
     base, year_str = m.groups() if m else (method_norm, None)
