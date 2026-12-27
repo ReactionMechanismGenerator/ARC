@@ -1446,6 +1446,20 @@ class Scheduler(object):
         logger.warning(f'All single point jobs of the conformers of {label} failed. Its conformers are ranked by their '
                        f'optimization energies, at {level.simple()}.')
 
+    def report_conformers_without_answer(self, label: str) -> None:
+        """
+        Write one error of a species that names its conformers with no answer, in place of an earlier one.
+        If the species already has the same error, it is logged as information.
+
+        Args:
+            label (str): The species label.
+        """
+        message = f'Not selecting a conformer of {label}: conformers ' \
+                  f'{sorted(self._conformers_without_answer[label])} gave no answer. A restart starts their jobs.'
+        (logger.info if message in self.output[label]['errors'] else logger.error)(message)
+        earlier = rf'Not selecting a conformer of {re.escape(label)}: conformers \[[^]]*\] gave no answer\. [^.]*\. '
+        self.output[label]['errors'] = re.sub(earlier, '', self.output[label]['errors']) + f'{message} '
+
     def conformer_is_busy(self, label: str, i: int | None = None) -> bool:
         """
         Check whether a conformer has a job that has not finished, a conf_sp that waits for a pipe, or a task in a
@@ -4615,6 +4629,9 @@ class Scheduler(object):
         if self.species_dict[label].is_ts:
             raise SchedulerError('The determine_most_stable_conformer() method does not deal with transition '
                                  'state guesses.')
+        if label in self._conformers_without_answer:
+            self.report_conformers_without_answer(label)
+            return
         self.rank_by_optimization_energies(label)
         if not self.may_select_conformer(label, check_busy=False):
             expected = self.expected_energy(label)
@@ -4622,8 +4639,6 @@ class Scheduler(object):
                      for record in self.species_dict[label].conformer_records if record['kind'] is not None}
             message = f'Not selecting a conformer of {label}: its energies are {", ".join(sorted(found))}; ' \
                       f'ARC expects {expected["kind"]} at {expected["level"]}.'
-            if indices := sorted(self._conformers_without_answer.get(label, set())):
-                message = f'Not selecting a conformer of {label}: conformers {indices} gave no answer. A restart starts their jobs.'
             logger.error(message)
             self.output[label]['errors'] += f'{message} '
             return

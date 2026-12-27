@@ -16137,6 +16137,28 @@ class TestConformerEnergyRecord(queue_probe._FakeQueueTestCase):
                 self.assertEqual(species_dict['conformer_energies'], energies)
         self.assertEqual((self.selections(), self.scheduler.may_select_conformer('N2H4')), (list(), False))
 
+    def test_lost_conformers_give_one_error_of_the_species(self):
+        """Only task 0 is handed over, and ends before or after its run is given up, or three polls of the run fail."""
+        eject = PipeCoordinator._eject_to_scheduler
+        for family, kinds in (('conf_opt', self.NO_SP), ('conf_sp', self.WITH_SP)):
+            for passes, indices in ((1, [1]), (30, [1]), (None, [0, 1])):
+                def submit(run):
+                    """Complete the run of the other stage. Refuse the run that is handed over, or lose it."""
+                    if run.tasks[0].task_family != family:
+                        return self.complete_pipe(run)
+                    if passes is None:
+                        run.reconcile = MagicMock(side_effect=OSError('not read'))
+                    return ('submitted', '4242[]') if passes is None else ('errored', None)
+
+                with self.subTest(family=family, passes=passes), \
+                        patch('arc.job.pipe.pipe_coordinator.SUBMIT_FALLBACK_DELAY', 0), \
+                        patch.object(PipeCoordinator, '_eject_to_scheduler', new=lambda *args: args[
+                            2].ingestion_metadata['conformer_index'] == 0 and eject(*args)):
+                    self.run_jobs(kinds, {f'{family}_0': [('good', passes)]}, submit_pipe=submit)
+                    self.assertEqual(self.output['errors'].count('gave no answer'), 1, self.output['errors'])
+                    self.assertIn(f'conformer of N2H4: conformers {indices} gave no answer', self.output['errors'])
+                    self.assertEqual((self.output['convergence'], self.selections()), (None, list()))
+
 
 if __name__ == '__main__':
     unittest.main(testRunner=unittest.TextTestRunner(verbosity=2))

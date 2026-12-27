@@ -361,6 +361,8 @@ class PipeCoordinator:
                     self.sched.may_run_conformer_sp(spec.owner_key, spec.ingestion_metadata['conformer_index'], check_busy=False))
         if not handed and pipe.tasks[0].task_family in CONFORMER_FAMILIES:
             self._post_ingest_pipe_run(pipe)
+        elif pipe.tasks[0].owner_key in self.sched._conformers_without_answer:
+            self.sched.report_conformers_without_answer(pipe.tasks[0].owner_key)
 
     def register_pipe_run_from_dir(self, pipe_root: str) -> PipeRun:
         """Reconstruct and register an existing pipe run from disk."""
@@ -416,6 +418,8 @@ class PipeCoordinator:
                     if pipe.tasks[0].task_family in CONFORMER_FAMILIES:
                         logger.error(f'Species {pipe.tasks[0].owner_key}: its conformer run was lost; '
                                      f'no conformer is selected.')
+                    if pipe.tasks[0].owner_key in self.sched._conformers_without_answer:
+                        self.sched.report_conformers_without_answer(pipe.tasks[0].owner_key)
                 continue
             self._pipe_poll_failures.pop(pipe_key, None)
             summary = ', '.join(f'{state}: {n}' for state, n in sorted(counts.items()) if n > 0)
