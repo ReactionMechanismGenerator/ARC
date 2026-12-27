@@ -3135,6 +3135,16 @@ class TestWriteOutputYml(unittest.TestCase):
                            'error': 'not applied: no Arkane step gave an E0 for this record'}
                           for correction_type in ('atom_energy', 'bond_additivity')])
 
+    def test_a_failed_corrections_script_is_named_also_without_an_e0(self):
+        """If the script failed for all species and the record has no E0, both rows name the failure of the script."""
+        spc, error = self._make_spc_mock(), 'get_species_corrections.py failed: boom'
+        spc.e0 = None
+        record = self._write_with_corrections({'CH4': spc}, {'CH4': {'batch_error': error}})['species'][0]
+        self.assertEqual(record['energy_corrections'], [])
+        self.assertEqual(record['energy_correction_failures'],
+                         [{'correction_type': correction_type, 'scope': 'batch', 'error': error}
+                          for correction_type in ('atom_energy', 'bond_additivity')])
+
     def test_an_e0_of_zero_is_an_e0(self):
         """The corrections of a species whose E0 is exactly 0.0 are listed."""
         record = self._write_ch4_with_e0(0.0)
@@ -5023,6 +5033,47 @@ class TestStatmechFailureInOutputYml(unittest.TestCase):
         with self.assertLogs('arc', level='WARNING'):
             entries = self.write([spc], output_dict)
         self.assertIsNone(entries['M']['statmech_failure'])
+
+
+class TestAecMethodMismatchInOutputYml(unittest.TestCase):
+    """The record of a species whose atom energies are of another method than its energy says so in output.yml."""
+
+    @patch('arc.output._compute_point_groups', return_value={})
+    @patch('arc.output._compute_species_corrections', return_value={})
+    @patch('arc.output._get_energy_corrections', return_value=EnergyCorrections(None, None, None, None))
+    @patch('arc.output._get_arkane_provenance', return_value=(None, None))
+    @patch('arc.output.get_git_commit', return_value=('', ''))
+    def write(self, spc: ARCSpecies, *mocks, convergence=True, sp='gfn2', aec='cbs-qb3', composite=None) -> dict:
+        """Return the record of a species, by default at gfn2 with atom energies of CBS-QB3."""
+        sp, aec, composite = [Level(method) if method else None for method in (sp, aec, composite)]
+        with tempfile.TemporaryDirectory(prefix='aec-method-mismatch-') as tmp_dir:
+            write_output_yml(project='p', project_directory=tmp_dir, species_dict={spc.label: spc}, reactions=[],
+                             output_dict={spc.label: {**ic3h7_output_entry(), 'convergence': convergence}},
+                             sp_level=sp, arkane_level_of_theory=aec, composite_method=composite)
+            doc = read_yaml_file(os.path.join(tmp_dir, 'output', 'output.yml'))
+        return (doc['species'] + doc['transition_states'])[0]
+
+    def test_a_record_with_thermo_names_both_methods(self):
+        """The method of the energy is the composite method, or else the one of the single point level."""
+        spc = add_old_thermo(make_ic3h7())
+        for method, levels in {'gfn2': dict(), 'g4': {'composite': 'g4'}}.items():
+            with self.subTest(method=method):
+                self.assertEqual(self.write(spc, **levels).get('aec_method_mismatch'),
+                                 {'sp_method': method, 'aec_method': 'cbs-qb3'})
+
+    def test_a_record_with_nothing_to_say_has_null(self):
+        """The key is null with no thermo, for a species from an Arkane file, for a TS, and with one method or none."""
+        no_object, from_file = make_ic3h7(), add_old_thermo(make_ic3h7())
+        no_object.thermo, from_file.yml_path = None, 'iC3H7.yml'
+        spc, ts = add_old_thermo(make_ic3h7()), add_old_thermo(make_ic3h7_reaction(0).ts_species)
+        for name, species, kwargs in [
+                ('no thermo', make_ic3h7(), {}), ('no thermo object', no_object, {}), ('yml_path', from_file, {}),
+                ('TS', ts, {}), ('one method', spc, {'aec': 'gfn2'}), ('no Arkane level', spc, {'aec': None}),
+                ('not converged', spc, {'convergence': False}), ('run as', spc, {'sp': 'cbs-qb3-paraskevas'}),
+                ('no sp level', spc, {'sp': None}), ('swapped', spc, {'sp': 'cbs-qb3', 'aec': 'cbs-qb3-paraskevas'}),
+                ('two names of one method', spc, {'sp': 'gfn2', 'aec': 'gfn2-xtb'})]:
+            with self.subTest(name=name):
+                self.assertIsNone(self.write(species, **kwargs).get('aec_method_mismatch', 'no key'))
 
 
 class TestStatmechFailureAcrossARestart(unittest.TestCase):

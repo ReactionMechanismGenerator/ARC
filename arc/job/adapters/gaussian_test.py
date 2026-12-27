@@ -767,6 +767,19 @@ O       0.00000000    0.00000000    1.00000000
 """
         self.assertEqual(content_opt_uff, job_opt_uff_expected_input_file)
 
+    def test_the_first_input_file_names_the_method_that_gaussian_runs(self):
+        """Test the input file that is written when a job is made, for a mapped method and for two that are not"""
+        text = ('%chk=check.chk\n%mem=14193mb\n%NProcShared=8\n\n#P opt=(calcfc)  {}   IOp(2/9=2000) '
+                'IOp(1/12=5,3/44=0)  \n\nspc1\n\n0 3\nO       0.00000000    0.00000000    1.00000000\n\n\n')
+        for method, run_as in [('cbs-qb3-paraskevas', 'cbs-qb3'), ('cbs-qb3', 'cbs-qb3'), ('g4', 'g4')]:
+            with self.subTest(method=method):
+                job = GaussianAdapter(execution_type='incore', job_type='composite', level=Level(method=method),
+                                      project='test', project_directory=self.project_directory, testing=True,
+                                      species=[ARCSpecies(label='spc1', xyz=['O 0 0 1'], multiplicity=3)],
+                                      args={'keyword': {'general': 'IOp(1/12=5,3/44=0)'}})
+                with open(os.path.join(job.local_path, input_filenames[job.job_adapter]), 'r') as f:
+                    self.assertEqual((f.read(), job.level.method), (text.format(run_as), run_as))
+
     def test_set_files(self):
         """Test setting files"""
         job_3_files_to_upload = [{'file_name': 'submit.sub',

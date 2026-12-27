@@ -59,6 +59,14 @@
         "null"
       ]
     },
+    "rmg_database_folder_check": {
+      "description": "Whether the settings of RMG's environment hold the RMG database folder that ARC reads. ARC always writes this key. It is not in 'required', since a file that an earlier ARC wrote has none. Prose reference: docs/output_yml_schema.md.",
+      "enum": [
+        "same",
+        "different",
+        "not known"
+      ]
+    },
     "datetime_started": {
       "type": [
         "string",
@@ -1543,6 +1551,7 @@
         "ess_versions",
         "ess_software",
         "thermo",
+        "aec_method_mismatch",
         "statmech",
         "rotor_scans",
         "energy_corrections"
@@ -1894,6 +1903,28 @@
             }
           ]
         },
+        "aec_method_mismatch": {
+          "description": "Null unless the record has thermo that ARC computed with atom energies of another method than its energy.",
+          "type": [
+            "object",
+            "null"
+          ],
+          "required": [
+            "sp_method",
+            "aec_method"
+          ],
+          "properties": {
+            "sp_method": {
+              "description": "The method of the energy: the composite method, or else the one of the single point level.",
+              "type": "string"
+            },
+            "aec_method": {
+              "description": "The method of the atom energies, from arkane_level_of_theory.",
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
         "statmech": {
           "oneOf": [
             {
@@ -1973,6 +2004,10 @@
         },
         "thermo": {
           "description": "Always null for transition states.",
+          "type": "null"
+        },
+        "aec_method_mismatch": {
+          "description": "Always null for transition states, which have no thermo.",
           "type": "null"
         },
         "chosen_ts_method": {

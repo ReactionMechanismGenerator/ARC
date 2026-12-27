@@ -7,7 +7,7 @@ import os
 import re
 import shutil
 from abc import ABC
-from typing import TYPE_CHECKING
+from typing import Callable, TYPE_CHECKING
 
 from mako.template import Template
 
@@ -16,6 +16,7 @@ from arc.checks.common import get_ts_validation_comment
 from arc.common import ARC_PATH, get_logger, is_str_float, read_yaml_file
 from arc.exceptions import AtomTypeError, InputError
 from arc.imports import incore_commands, settings
+from arc.level import METHODS_RUN_AS
 from arc.molecule.converter import to_rdkit_mol
 from arc.molecule.molecule import Molecule
 from arc.molecule.resonance import generate_resonance_structures_safely
@@ -1543,6 +1544,37 @@ def _split_method_year(method_norm: str) -> tuple:
         return method_norm, None
     base, year_str = m.groups()
     return base, int(year_str)
+
+
+def get_aec_method_mismatch(composite_method: 'Level | None', sp_level: 'Level | None',
+                            arkane_level: 'Level | None', species: 'ARCSpecies | None' = None,
+                            get_job_level: Callable | None = None) -> dict | None:
+    """
+    Return the method of the energies and the method of the atom energies if they differ.
+    A year, another spelling, another basis set or a name in ``METHODS_RUN_AS`` makes no difference.
+
+    Args:
+        composite_method (Level, optional): The composite method. It gives the energies if there is one.
+        sp_level (Level, optional): The single point level. It gives the energies if there is no composite method.
+        arkane_level (Level, optional): The level whose atom energies Arkane uses.
+        species (ARCSpecies, optional): If given, only a species whose thermo ARC computed can have a mismatch.
+        get_job_level (Callable, optional): ``Scheduler.get_job_level()``, for the adaptive level of ``species``.
+            Not used with no heavy atom: no adaptive range has such a species, and the given level stays.
+
+    Returns:
+        dict | None: ``{'sp_method': <method>, 'aec_method': <method>}``, or ``None``.
+    """
+    if species is not None and (species.is_ts or species.yml_path or getattr(species.thermo, 'H298', None) is None):
+        return None
+    energy_level, job_type = (composite_method, 'composite') if composite_method else (sp_level, 'sp')
+    if species and get_job_level and (species.adaptive_lot_n_heavy or species.number_of_heavy_atoms):
+        energy_level = get_job_level(species.label, energy_level, job_type)
+    methods = [level.method for level in (energy_level, arkane_level) if level is not None]
+    base_names = {name: _split_method_year(_normalize_name(name))[0]
+                  for name in (*methods, *METHODS_RUN_AS.keys(), *METHODS_RUN_AS.values())}
+    run_as = {base_names[name]: base_names[method] for name, method in METHODS_RUN_AS.items()}
+    compared = {run_as.get(base_names[method], base_names[method]) for method in methods}
+    return dict(zip(('sp_method', 'aec_method'), methods)) if len(compared) == 2 else None
 
 
 def _parse_lot_params(lot_str: str) -> dict:

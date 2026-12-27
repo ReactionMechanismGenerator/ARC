@@ -5,6 +5,7 @@ Processor module for computing thermodynamic properties and rate coefficients us
 import datetime
 import os
 import shutil
+from typing import Callable
 
 import arc.plotter as plotter
 from arc.checks.common import get_ts_validation_comment
@@ -21,6 +22,7 @@ logger = get_logger()
 
 THERMO_SCRIPT_PATH = os.path.join(ARC_PATH, 'arc', 'scripts', 'rmg_thermo.py')
 KINETICS_SCRIPT_PATH = os.path.join(ARC_PATH, 'arc', 'scripts', 'rmg_kinetics.py')
+DATABASE_FOLDER_SCRIPT_PATH = os.path.join(ARC_PATH, 'arc', 'scripts', 'rmg_database_folder.py')
 EA_UNIT_CONVERSION = {'J/mol': 1, 'kJ/mol': 1e+3, 'cal/mol': 4.184, 'kcal/mol': 4.184e+3}
 
 
@@ -32,6 +34,47 @@ def resolve_neb_level(ts_adapters: list) -> Level | None:
         if neb_level_repr:
             return Level(repr=neb_level_repr)
     return None
+
+
+def check_rmg_database_folder() -> str:
+    """
+    Check whether the settings of RMG's environment hold the database folder that ARC reads.
+    The root of a database and its ``input`` folder count as one folder. A check that fails never stops the run.
+
+    Returns:
+        str: ``'same'``, ``'different'`` or ``'not known'``. The last two come with one warning.
+    """
+    arc_folder = settings.get('RMG_DB_PATH')
+    rmg_folder, cause = None, 'RMG_DB_PATH is not set'
+    if arc_folder:
+        command = rmg_env_command(py_args=[DATABASE_FOLDER_SCRIPT_PATH],
+                                  env_vars={'RMG_DB_PATH': arc_folder, 'RMG_DATABASE': arc_folder})
+        try:
+            stdout, _, status = execute_command(command=command, shell=True, no_fail=True, executable='/bin/bash',
+                                                return_exit_status=True, timeout=120)
+        except TimeoutError:
+            cause = "RMG's environment gave no answer in 120 s"
+        except (OSError, ValueError) as e:
+            cause = f"the question to RMG's environment failed with {type(e).__name__}"
+        else:
+            lines = [line.strip() for line in stdout or list() if line.strip()]
+            if status != 0:
+                cause = f"the script in RMG's environment ended with the exit status {status}"
+            elif not lines or not os.path.isabs(lines[-1]):
+                cause = "RMG's environment gave no absolute path"
+            else:
+                rmg_folder = lines[-1]
+    if rmg_folder is None:
+        logger.warning(f"Could not compare the database folder of ARC with the one of RMG's environment: {cause}.")
+        return 'not known'
+    arc_paths, rmg_paths = ({os.path.realpath(folder), os.path.realpath(os.path.join(folder, 'input'))}
+                            for folder in (arc_folder, rmg_folder))
+    if arc_paths & rmg_paths:
+        return 'same'
+    logger.warning(f"ARC and RMG's environment use two database folders, so the results come from both:\n"
+                   f"The reaction families and the choice of the energy corrections come from ARC's: {arc_folder}\n"
+                   f"What RMG's environment gives (RMG's thermo and rates, and Arkane) comes from: {rmg_folder}")
+    return 'different'
 
 
 def _thermo_lib_has_isomorph(spc: 'ARCSpecies', species_list: list) -> bool:
@@ -121,37 +164,55 @@ def gate_not_verified_library_entries(items: list,
 def select_thermo_lib_species(species: list,
                               output_dict: dict,
                               allow_not_verified: bool = False,
+                              aec_mismatches: dict[str, dict | None] | None = None,
                               ) -> tuple[list, dict[str, str]]:
     """
-    Select the species to write to the RMG thermo library: species with thermo that pass the not-verified gate,
-    one per molecular identity. A verified species is preferred over an isomorphic not verified one.
+    Select the species to write to the RMG thermo library: species with thermo that pass the not-verified gate and
+    have atom energies of the method of their energy, one per molecular identity.
+    A species with no comment is preferred over an isomorphic one with a comment.
 
     Args:
         species (list): ARCSpecies objects with computed thermo.
         output_dict (dict): The Scheduler output dictionary.
-        allow_not_verified (bool, optional): Whether to keep not verified species (with their causes).
+        allow_not_verified (bool, optional): Whether to keep the species that are left out otherwise, with a comment.
+        aec_mismatches (dict, optional): Keys are labels, values are as ``get_aec_method_mismatch()`` returns them.
 
     Returns:
         tuple[list, dict[str, str]]:
             - The species to write.
-            - Keys are labels of not verified species that are written, values are the text for their comment.
+            - Keys are labels of written species that need a comment, values are the text for it.
     """
-    candidates, not_verified = gate_not_verified_library_entries(
-        items=[spc for spc in species
-               if spc.thermo is not None and spc.thermo.data and spc.include_in_thermo_lib],
-        output_dict=output_dict, allow_not_verified=allow_not_verified)
+    items, marks = list(), dict()
+    for spc in species:
+        if spc.thermo is None or not spc.thermo.data or not spc.include_in_thermo_lib:
+            continue
+        mismatch = (aec_mismatches or dict()).get(spc.label)
+        if mismatch is not None:
+            text = f'The energy is of {mismatch["sp_method"]}, the atom energies are of {mismatch["aec_method"]}: ' \
+                   f'H298 is not an enthalpy of formation.'
+            if not allow_not_verified:
+                logger.warning(f'Not writing {spc.label} to the RMG thermo library. {text} '
+                               f'Set allow_not_verified_in_libraries to True to write it with this comment.')
+                continue
+            logger.warning(f'Writing {spc.label} to the RMG thermo library '
+                           f'(allow_not_verified_in_libraries is True). {text}')
+            marks[spc.label] = f'ATOM ENERGIES OF ANOTHER METHOD: {text}'
+        items.append(spc)
+    candidates, comments = gate_not_verified_library_entries(
+        items=items, output_dict=output_dict, allow_not_verified=allow_not_verified)
+    comments.update({label: f'{mark} {comments.get(label, "")}'.strip() for label, mark in marks.items()})
     selected = list()
-    for spc in sorted(candidates, key=lambda candidate: candidate.label in not_verified):
+    for spc in sorted(candidates, key=lambda candidate: candidate.label in comments):
         if not _thermo_lib_has_isomorph(spc, selected):
             selected.append(spc)
-    return selected, {label: text for label, text in not_verified.items()
+    return selected, {label: text for label, text in comments.items()
                       if label in [spc.label for spc in selected]}
 
 
 def remove_gated_out_library(libraries_path: str, library: str, gated_out: bool) -> None:
     """
     Remove a library left from an earlier run, with a warning, when this run computed entries for it but can write none:
-    the computation gave no result, or the not-verified gate left the results out.
+    the computation gave no result, or all results were left out.
 
     Args:
         libraries_path (str): The path of the RMG libraries directory.
@@ -207,6 +268,7 @@ def process_arc_project(thermo_adapter: str,
                         compare_to_rmg: bool = True,
                         skip_nmd: bool = False,
                         allow_not_verified_in_libraries: bool = False,
+                        get_aec_mismatch: Callable | None = None,
                         ) -> None:
     """
     Process an ARC project, generate thermo and rate coefficients using statistical mechanics (statmech).
@@ -238,6 +300,8 @@ def process_arc_project(thermo_adapter: str,
         allow_not_verified_in_libraries (bool, optional): Whether to write not verified species and reactions to the
                                                           RMG libraries, with the cause in their comment.
                                                           Defaults to ``False``.
+        get_aec_mismatch (Callable, optional): Takes a species with computed thermo, returns its mismatch or ``None``.
+                                               A mismatch is treated as not verified, in the thermo library only.
     """
     T_min = T_min or (300, 'K')
     T_max = T_max or (3000, 'K')
@@ -313,7 +377,7 @@ def process_arc_project(thermo_adapter: str,
                                       T_max=T_max[0],
                                       not_verified=rxn_not_verified,
                                       )
-        elif os.path.isdir(os.path.join(libraries_path, 'kinetics')):
+        elif reactions and os.path.isdir(os.path.join(libraries_path, 'kinetics')):
             # A previous session's library may hold rates this session discarded.
             logger.warning('No rate coefficient survived; removing the kinetics library of a previous session.')
             remove_stale_library(libraries_path=libraries_path, library='kinetics')
@@ -365,7 +429,8 @@ def process_arc_project(thermo_adapter: str,
             species_for_thermo_lib.append(spc)
         plotter.augment_arkane_yml_file_with_mol_repr(spc, output_directory)
     thermo_lib_species, spc_not_verified = select_thermo_lib_species(
-        species=converged_species, output_dict=output_dict, allow_not_verified=allow_not_verified_in_libraries)
+        species=converged_species, output_dict=output_dict, allow_not_verified=allow_not_verified_in_libraries,
+        aec_mismatches={spc.label: get_aec_mismatch(spc) for spc in converged_species} if get_aec_mismatch else None)
     if thermo_lib_species:
         plotter.save_thermo_lib(species_list=thermo_lib_species,
                                 path=libraries_path,
@@ -489,12 +554,17 @@ def compare_rates(rxns_for_kinetics_lib: list,
     shell_script = rmg_env_command(py_args=[KINETICS_SCRIPT_PATH, reactions_kinetics_path],
                                    env_vars={'RMG_DB_PATH': rmg_db_path, 'RMG_DATABASE': rmg_db_path},
                                    suffix=log_suffix)
-    o, e = execute_command(command=shell_script,
-                           shell=True,
-                           no_fail=True,
-                           executable='/bin/bash')
-    # print(f'output: {o}\nerror: {e}')
+    _, _, status = execute_command(command=shell_script,
+                                   shell=True,
+                                   no_fail=True,
+                                   executable='/bin/bash',
+                                   return_exit_status=True)
     reactions_list_w_rmg_kinetics = read_yaml_file(path=reactions_kinetics_path)
+    if status != 0 or any('kinetics' not in rxn for rxn in reactions_list_w_rmg_kinetics):
+        logger.error(f'The RMG script that gives rate coefficients for comparison failed (exit status: {status}). '
+                     f'Its error text is in {os.path.abspath("stderr.log")}')
+    elif reactions_list_w_rmg_kinetics and not any(rxn['kinetics'] for rxn in reactions_list_w_rmg_kinetics):
+        logger.info('RMG has no rate coefficient for the reactions of this project, nothing to compare with.')
     for original_rxn, rxn_w_rmg_kinetics in zip(rxns_for_kinetics_lib, reactions_list_w_rmg_kinetics):
         original_rxn.rmg_kinetics = original_rxn.rmg_kinetics or list()
         if 'kinetics' not in rxn_w_rmg_kinetics:

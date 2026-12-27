@@ -1921,7 +1921,7 @@ H       1.27889520   -0.81548721   -0.12940984"""
                     self.assertFalse(sched.output[label]['convergence'])
                     self.assertEqual(sched.output[label]['conformers'].count(CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED), 1)
                     arc_stub = SimpleNamespace(project='project_test_conformers', output=sched.output,
-                                               job_types=sched.job_types, reactions=list())
+                                               job_types=sched.job_types, reactions=list(), species=sched.species_list)
                     with self.assertLogs('arc', level='INFO') as summary_logs:
                         status = ARC.summary(arc_stub)
                     self.assertIs(status[label], False)

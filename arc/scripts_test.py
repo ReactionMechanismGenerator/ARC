@@ -287,6 +287,20 @@ class TestRmgScriptsOutputFlag(unittest.TestCase):
         self.assertIn('s298', out[0])
         self.assertIn('comment', out[0])
 
+
+@unittest.skipUnless(RMG_ENV, 'rmg_env not available')
+class TestRmgDatabaseFolder(unittest.TestCase):
+    """Test the rmg_database_folder.py script."""
+
+    def test_the_script_prints_a_folder_that_exists(self):
+        """The last line of the output is the absolute path of a folder."""
+        result = _run_rmg_env([os.path.join(ARC_PATH, 'arc', 'scripts', 'rmg_database_folder.py')])
+        self.assertEqual(result.returncode, 0, f'Script failed: {result.stderr}')
+        folder = result.stdout.splitlines()[-1]
+        self.assertTrue(os.path.isabs(folder), folder)
+        self.assertTrue(os.path.isdir(folder), folder)
+
+
 @unittest.skipUnless(RMG_ENV, 'rmg_env not available')
 class TestSaveArkaneThermoOutputPyFallback(unittest.TestCase):
     """
