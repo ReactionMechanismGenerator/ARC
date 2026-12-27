@@ -199,7 +199,8 @@ class SubmissionLookup(object):
 
         Raises:
             QueueQueryError: If the queue did not answer, a job in it shows no folder, several jobs match, too many
-                             jobs can be this one, or a job of this name works in a folder that its script may set.
+                             jobs can be this one, or no job matches and a job of this name works in a folder that its
+                             script may set.
 
         Returns:
             str | None: The job ID, or ``None`` if the job is not in the queue.
@@ -211,7 +212,7 @@ class SubmissionLookup(object):
         if len(candidates) > MAX_ASKED_JOBS:
             raise self.no_answer(f'the list holds {len(rows)} jobs, {len(candidates)} of them can be this one, and ARC '
                                  f'asks at most {MAX_ASKED_JOBS} for their folder')
-        matches = list()
+        matches, possible = list(), None
         for job_id in candidates:
             try:
                 shown_folders, name, shows_script = self.read_details(job_id)
@@ -226,10 +227,12 @@ class SubmissionLookup(object):
                 if name_fits:
                     matches.append(job_id)
             elif name_fits and self.sets_folder and not shows_script:
-                raise self.no_answer(f'job {job_id} works in {", ".join(sorted(shown_folders))}, and the submit script '
-                                     f'in {self.path} sets the folder to work in, so this can be the job')
+                possible = possible or (f'job {job_id} works in {", ".join(sorted(shown_folders))}, and the submit '
+                                        f'script in {self.path} sets the folder to work in, so this can be the job')
         if len(matches) > 1:
             raise self.no_answer(f'jobs {", ".join(matches)} all match')
+        if possible and not matches:
+            raise self.no_answer(possible)
         return matches[0] if matches else None
 
     def list_queue(self) -> tuple[dict[str, list[list[str]]], bool]:

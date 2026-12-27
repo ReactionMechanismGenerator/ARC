@@ -4064,6 +4064,8 @@ class Scheduler(object):
         results of an earlier scan of the rotor are dropped, since they can belong to another geometry.
         The counter of a ``cont`` scan moves to the next point before a job is submitted, because the restart file is
         saved during the submission. A restart that finds the job then goes on with the next point.
+        The geometry of the species is the same before, during and after a ``brute_force`` scan: only the jobs get the
+        turned geometries, and the restart file saved at each submission holds the one that the scan starts from.
 
         Args:
             label (str): The species label.
@@ -4114,7 +4116,8 @@ class Scheduler(object):
             known_points = self.get_known_scan_points(label=label, rotor_index=rotor_index)
             if not known_points:
                 self.species_dict[label].rotors_dict[rotor_index]['directed_scan'] = dict()
-            modified_xyz, initial_xyz = xyz, self.species_dict[label].initial_xyz
+            modified_xyz = xyz
+            self.species_dict[label].initial_xyz = xyz
             if 'diagonal' not in directed_scan_type:
                 # increment dihedrals one by one (resulting in an ND scan)
                 points = list(itertools.product(*[dihedrals[tuple(torsion)] for torsion in torsions]))
@@ -4129,7 +4132,7 @@ class Scheduler(object):
                     self.species_dict[label].set_dihedral(scan=torsion, index=0, deg_abs=dihedral, count=False,
                                                           xyz=modified_xyz)
                     modified_xyz = self.species_dict[label].initial_xyz
-                self.species_dict[label].initial_xyz = initial_xyz
+                self.species_dict[label].initial_xyz = xyz
                 self.species_dict[label].rotors_dict[rotor_index]['number_of_running_jobs'] += 1
                 self.run_job(label=label, xyz=modified_xyz, level_of_theory=self.scan_level, job_type='directed_scan',
                              directed_scan_type=directed_scan_type, torsions=torsions, dihedrals=list(point),
