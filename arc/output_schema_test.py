@@ -1191,6 +1191,14 @@ class TestSchemaRejectsInvalidDocuments(SchemaAssertionMixin, unittest.TestCase)
         self.assertEqual(self.species.pop('aec_method_mismatch')['aec_method'], 'cbs-qb3')
         self.assert_invalid(self.document, "'aec_method_mismatch' is a required property")
 
+    def test_the_check_of_the_database_folder_is_one_of_three_words_or_absent(self):
+        """ARC always writes rmg_database_folder_check. A file of an earlier ARC has no such key, and is valid."""
+        self.assertEqual(self.document['rmg_database_folder_check'], 'not known')
+        self.document['rmg_database_folder_check'] = 'elsewhere'
+        self.assert_invalid(self.document, "'elsewhere' is not one of")
+        del self.document['rmg_database_folder_check']
+        self.assert_valid(self.document)
+
     def test_an_unknown_ts_adapters_source_is_rejected(self):
         """The ts_adapters source vocabulary is closed."""
         self.document['ts_adapters'] = {'adapters': ['linear'], 'source': 'somewhere'}

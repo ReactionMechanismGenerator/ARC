@@ -31,6 +31,13 @@ from arc.species.species import ARCSpecies
 servers = settings['servers']
 
 
+def setUpModule():
+    """Give each run in this module an answer on the database folder, so that no RMG child starts."""
+    patcher = patch('arc.main.check_rmg_database_folder', return_value='same')
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
+
+
 class TestARC(unittest.TestCase):
     """
     Contains unit tests for the ARC class
@@ -1362,7 +1369,7 @@ class TestThermoWarnings(unittest.TestCase):
 
 
 class TestFactorOfTheTSEnergyCheck(unittest.TestCase):
-    """The TS energy check of the Scheduler uses the frequency scale factor of the project."""
+    """A run gives its scale factor to the TS energy check, and the check of the database folder to output.yml."""
 
     def setUp(self):
         self.project_directory = tempfile.mkdtemp(prefix='arc_test_ts_energy_check_')
@@ -1427,6 +1434,15 @@ class TestFactorOfTheTSEnergyCheck(unittest.TestCase):
         self.assertIsNone(arc_object.freq_scale_factor)
         self.run_without_results(arc_object)
         self.assertEqual(self.factors, [1.0])
+
+    def test_output_yml_has_the_check_of_the_database_folder(self):
+        """Test that a run checks the database folder once, and that output.yml has the word of the check"""
+        arc_object = self.make_arc(freq_scale_factor=0.988, job_types={'rotors': False},
+                                   compute_rates=False, compute_thermo=False)
+        with patch('arc.main.check_rmg_database_folder', return_value='different') as check:
+            doc = self.run_to_output_yml(arc_object)
+        check.assert_called_once_with()
+        self.assertEqual(doc['rmg_database_folder_check'], 'different')
 
 
 if __name__ == '__main__':

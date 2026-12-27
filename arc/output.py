@@ -134,6 +134,7 @@ def write_output_yml(
     ts_adapters: list[str] | None = None,
     ts_adapters_source: str | None = None,
     get_job_level: Callable | None = None,
+    rmg_database_folder_check: str = 'not known',
 ) -> None:
     """
     Write the consolidated output.yml to <project_directory>/output/output.yml.
@@ -165,6 +166,7 @@ def write_output_yml(
         ts_adapters_source (str, optional): Where ``ts_adapters`` came from: 'repo default',
             '~/.arc/settings.py', or 'input file'. Without a known source ``ts_adapters`` is not recorded.
         get_job_level (Callable, optional): ``Scheduler.get_job_level()``, for the adaptive level of a species.
+        rmg_database_folder_check (str, optional): What ``check_rmg_database_folder()`` returned.
     """
     doc: dict[str, Any] = {}
 
@@ -177,6 +179,7 @@ def write_output_yml(
     arkane_version, arkane_git_commit = _get_arkane_provenance(project_directory, t0)
     doc['arkane_version'] = arkane_version
     doc['arkane_git_commit'] = arkane_git_commit
+    doc['rmg_database_folder_check'] = rmg_database_folder_check
     doc['datetime_started'] = (
         datetime.datetime.fromtimestamp(t0).strftime('%Y-%m-%d %H:%M') if t0 is not None else None
     )

@@ -22,6 +22,7 @@ logger = get_logger()
 
 THERMO_SCRIPT_PATH = os.path.join(ARC_PATH, 'arc', 'scripts', 'rmg_thermo.py')
 KINETICS_SCRIPT_PATH = os.path.join(ARC_PATH, 'arc', 'scripts', 'rmg_kinetics.py')
+DATABASE_FOLDER_SCRIPT_PATH = os.path.join(ARC_PATH, 'arc', 'scripts', 'rmg_database_folder.py')
 EA_UNIT_CONVERSION = {'J/mol': 1, 'kJ/mol': 1e+3, 'cal/mol': 4.184, 'kcal/mol': 4.184e+3}
 
 
@@ -33,6 +34,47 @@ def resolve_neb_level(ts_adapters: list) -> Level | None:
         if neb_level_repr:
             return Level(repr=neb_level_repr)
     return None
+
+
+def check_rmg_database_folder() -> str:
+    """
+    Check whether the settings of RMG's environment hold the database folder that ARC reads.
+    The root of a database and its ``input`` folder count as one folder. A check that fails never stops the run.
+
+    Returns:
+        str: ``'same'``, ``'different'`` or ``'not known'``. The last two come with one warning.
+    """
+    arc_folder = settings.get('RMG_DB_PATH')
+    rmg_folder, cause = None, 'RMG_DB_PATH is not set'
+    if arc_folder:
+        command = rmg_env_command(py_args=[DATABASE_FOLDER_SCRIPT_PATH],
+                                  env_vars={'RMG_DB_PATH': arc_folder, 'RMG_DATABASE': arc_folder})
+        try:
+            stdout, _, status = execute_command(command=command, shell=True, no_fail=True, executable='/bin/bash',
+                                                return_exit_status=True, timeout=120)
+        except TimeoutError:
+            cause = "RMG's environment gave no answer in 120 s"
+        except (OSError, ValueError) as e:
+            cause = f"the question to RMG's environment failed with {type(e).__name__}"
+        else:
+            lines = [line.strip() for line in stdout or list() if line.strip()]
+            if status != 0:
+                cause = f"the script in RMG's environment ended with the exit status {status}"
+            elif not lines or not os.path.isabs(lines[-1]):
+                cause = "RMG's environment gave no absolute path"
+            else:
+                rmg_folder = lines[-1]
+    if rmg_folder is None:
+        logger.warning(f"Could not compare the database folder of ARC with the one of RMG's environment: {cause}.")
+        return 'not known'
+    arc_paths, rmg_paths = ({os.path.realpath(folder), os.path.realpath(os.path.join(folder, 'input'))}
+                            for folder in (arc_folder, rmg_folder))
+    if arc_paths & rmg_paths:
+        return 'same'
+    logger.warning(f"ARC and RMG's environment use two database folders, so the results come from both:\n"
+                   f"The reaction families and the choice of the energy corrections come from ARC's: {arc_folder}\n"
+                   f"What RMG's environment gives (RMG's thermo and rates, and Arkane) comes from: {rmg_folder}")
+    return 'different'
 
 
 def _thermo_lib_has_isomorph(spc: 'ARCSpecies', species_list: list) -> bool:

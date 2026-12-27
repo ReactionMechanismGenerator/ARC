@@ -28,6 +28,7 @@ output.yml
 ├── arc_git_commit?
 ├── arkane_version?
 ├── arkane_git_commit?
+├── rmg_database_folder_check
 ├── datetime_started?
 ├── datetime_completed
 │
@@ -159,9 +160,13 @@ only the fields it knows keeps working. Validate against the schema file of the 
 | `arc_git_commit` | `str?` | ARC repo HEAD commit hash |
 | `arkane_version` | `str?` | Version of the Arkane (RMG-Py) install ARC invoked for this run, whether or not that run produced corrections; `null` when it cannot be resolved |
 | `arkane_git_commit` | `str?` | RMG-Py (Arkane) repo HEAD commit hash, from the same install as `arkane_version` |
+| `rmg_database_folder_check` | `str` | Whether RMG's environment holds the database folder that ARC reads: `same`, `different` or `not known`. ARC always writes it; a file of an earlier ARC has none |
 | `datetime_started` | `str?` | Run start timestamp (`YYYY-MM-DD HH:MM`); `null` when ARC has no recorded start time |
 | `datetime_completed` | `str` | Completion timestamp (`YYYY-MM-DD HH:MM`) |
 | `parser_evidence` | `dict` | Descriptor for `parser_evidence.json`. **Omitted** (key absent, never `null`) unless the sidecar was written successfully |
+
+The word in `rmg_database_folder_check` is about the folder in RMG's settings in that
+environment; if it is `different`, both folders stand in the ARC log.
 
 The descriptor binds `output.yml` to the parser-neutral evidence sidecar with
 `path`, `schema_name`, `schema_version`, and a shared UUID4 `document_id`.

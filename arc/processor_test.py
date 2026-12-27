@@ -594,6 +594,68 @@ class TestStaleThermoLibrary(unittest.TestCase):
                          {'R0': (21.0, None), 'P0': (22.0, None), 'TS0': (None, 'kinetics')})
 
 
+class TestCheckRmgDatabaseFolder(unittest.TestCase):
+    """ARC compares its database folder with the one in the settings of RMG's environment."""
+
+    def setUp(self):
+        self.tmp_dir = tempfile.mkdtemp(prefix='arc_test_database_folder_')
+        self.addCleanup(shutil.rmtree, self.tmp_dir, ignore_errors=True)
+        self.folder, self.other = os.path.join(self.tmp_dir, 'database'), os.path.join(self.tmp_dir, 'other')
+        for folder in (self.folder, self.other):
+            os.makedirs(os.path.join(folder, 'input'))
+
+    def check(self, answer: tuple | Exception, arc_folder: str | None) -> tuple[str, list[str]]:
+        """
+        Run check_rmg_database_folder() with a stand-in for the RMG child.
+
+        Args:
+            answer (tuple | Exception): What execute_command() returns or raises.
+            arc_folder (str | None): ARC's ``RMG_DB_PATH``.
+
+        Returns:
+            tuple[str, list[str]]: The word, and the text of each record of level WARNING or above.
+        """
+        with patch.dict(processor.settings, {'RMG_DB_PATH': arc_folder}), \
+                patch('arc.processor.execute_command', side_effect=[answer]), \
+                self.assertLogs('arc', level=logging.DEBUG) as logs:
+            processor.logger.debug('check_rmg_database_folder() starts')
+            word = processor.check_rmg_database_folder()
+        return word, [record.getMessage() for record in logs.records if record.levelno >= logging.WARNING]
+
+    def test_equal_folders(self):
+        """Test that equal folders give no warning, also with other lines in the output before the path"""
+        self.assertEqual(self.check((['a greeting', self.folder, ''], [], 0), self.folder), ('same', []))
+
+    def test_two_spellings_of_one_folder(self):
+        """Test that a link to the folder and its input folder are the same folder, whichever side has them"""
+        link = os.path.join(self.tmp_dir, 'link')
+        os.symlink(self.folder, link)
+        for spelling in (link, os.path.join(self.folder, 'input'), os.path.join(link, 'input')):
+            with self.subTest(spelling=spelling):
+                self.assertEqual(self.check(([spelling], [], 0), self.folder), ('same', []))
+                self.assertEqual(self.check(([self.folder], [], 0), spelling), ('same', []))
+
+    def test_two_folders(self):
+        """Test that two folders give one warning, which names both"""
+        word, warnings = self.check(([self.other], [], 0), self.folder)
+        self.assertEqual((word, len(warnings)), ('different', 1))
+        self.assertIn(self.folder, warnings[0])
+        self.assertIn(self.other, warnings[0])
+
+    def test_no_answer(self):
+        """Test that each way to get no answer gives one warning and no exception"""
+        for case, answer, arc_folder in [('status 1', ([self.folder], [], 1), self.folder),
+                                         ('timeout', TimeoutError('too long'), self.folder),
+                                         ('no start', FileNotFoundError('/bin/bash'), self.folder),
+                                         ('no output', ([], [], 0), self.folder),
+                                         ('no absolute path', (['database/input'], [], 0), self.folder),
+                                         ('no RMG_DB_PATH', ([self.folder], [], 0), None)]:
+            with self.subTest(case=case):
+                word, warnings = self.check(answer, arc_folder)
+                self.assertEqual((word, len(warnings)), ('not known', 1))
+                self.assertIn('Could not compare', warnings[0])
+
+
 def make_stale_library(libraries_path: str, library: str, file_names: list[str]) -> str:
     """
     Write a library folder as a previous session would leave it.

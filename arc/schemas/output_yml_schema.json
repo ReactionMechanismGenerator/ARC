@@ -59,6 +59,14 @@
         "null"
       ]
     },
+    "rmg_database_folder_check": {
+      "description": "Whether the settings of RMG's environment hold the RMG database folder that ARC reads. ARC always writes this key. It is not in 'required', since a file that an earlier ARC wrote has none. Prose reference: docs/output_yml_schema.md.",
+      "enum": [
+        "same",
+        "different",
+        "not known"
+      ]
+    },
     "datetime_started": {
       "type": [
         "string",

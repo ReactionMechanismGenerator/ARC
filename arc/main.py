@@ -36,7 +36,7 @@ from arc.job.factory import get_registered_job_adapters
 from arc.job.ssh import check_servers_known_hosts, delete_check_files_on_servers
 from arc.job.ssh_pool import borrow_ssh_client, reset_default_pool
 from arc.output import write_output_yml
-from arc.processor import process_arc_project, resolve_neb_level
+from arc.processor import check_rmg_database_folder, process_arc_project, resolve_neb_level
 from arc.reaction import ARCReaction, check_unique_reaction_labels
 from arc.scheduler import Scheduler
 from arc.species.converter import str_to_xyz
@@ -624,6 +624,7 @@ class ARC(object):
         for rxn in self.reactions:
             if not isinstance(rxn, ARCReaction):
                 raise ValueError(f'All reactions be ARCReaction objects. Got {type(rxn)}')
+        rmg_database_folder_check = check_rmg_database_folder()
         self.scheduler = Scheduler(project=self.project,
                                    species_list=self.species,
                                    rxn_list=self.reactions,
@@ -725,6 +726,7 @@ class ARC(object):
                 ts_adapters=self.scheduler.ts_adapters,
                 ts_adapters_source=self.scheduler.ts_adapters_source,
                 get_job_level=self.scheduler.get_job_level,
+                rmg_database_folder_check=rmg_database_folder_check,
             )
         except Exception as e:
             logger.error(f'Could not write output.yml: {e}')
