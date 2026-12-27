@@ -11992,6 +11992,15 @@ class TestTroubleshootEssRestartAndTsGuess(unittest.TestCase):
             self.troubleshoot(job_type, couldnt_trsh=True)
         self.sched.switch_ts.assert_not_called()
 
+    def test_a_ts_kept_without_a_single_point_is_reported_as_one_that_will_not_converge(self):
+        """The warning for a failed single point states that the TS keeps its guess and what it will lack."""
+        for job_type in ('sp', 'scan', 'irc'):
+            with self.subTest(job_type=job_type), self.assertLogs('arc', level='WARNING') as captured:
+                self.troubleshoot(job_type, couldnt_trsh=True)
+                message = next(line for line in captured.output if 'Keeping the current TS guess' in line)
+                consequence = 'TS0 will not converge, and no rate coefficient will be computed for its reaction'
+                self.assertEqual(consequence in message, job_type == 'sp')
+
 
 if __name__ == '__main__':
     unittest.main(testRunner=unittest.TextTestRunner(verbosity=2))

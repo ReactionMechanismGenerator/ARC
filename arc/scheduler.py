@@ -6647,8 +6647,9 @@ class Scheduler(object):
         Check whether an unrecoverable ESS failure of a job should discard the current TS guess.
 
         Only a failure of a job that determines the TS geometry (``TS_GEOMETRY_JOB_TYPES``) discards the guess,
-        and only while the TS has not passed its frequency validation. A rotor scan, single point or IRC job
-        that fails for a TS that was already validated leaves the TS in place.
+        and only while the TS has not passed its frequency validation. A failure of any other job, such as a rotor
+        scan, a single point or an IRC, leaves the TS in place whether or not the TS was validated. A TS left without
+        a single point energy does not converge, and no rate coefficient is computed for its reaction.
 
         Args:
             label (str): The TS species label.
@@ -6659,7 +6660,9 @@ class Scheduler(object):
         """
         if job.job_type not in TS_GEOMETRY_JOB_TYPES:
             logger.warning(f'Could not troubleshoot {job.job_type} job {job.job_name} of TS {label}. '
-                           f'Keeping the current TS guess, since this job does not determine its geometry.')
+                           f'Keeping the current TS guess, since this job does not determine its geometry.'
+                           + (f' Without a single point energy {label} will not converge, and no rate coefficient '
+                              f'will be computed for its reaction.' if job.job_type == 'sp' else ''))
             return False
         if self.species_dict[label].ts_checks.get('freq'):
             logger.warning(f'Could not troubleshoot {job.job_type} job {job.job_name} of TS {label}. '
