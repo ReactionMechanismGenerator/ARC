@@ -5,16 +5,19 @@
 This module contains unit tests for the arc.main module
 """
 
+import ast
 import logging
 import os
+import re
 import shutil
 import subprocess
 import tempfile
+import textwrap
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from arc.common import ARC_INPUT_SCHEMA_VERSION, VERSION, get_logger, read_yaml_file
+from arc.common import ARC_INPUT_SCHEMA_VERSION, ARC_PATH, VERSION, from_yaml, get_logger, read_yaml_file
 from arc.exceptions import InputError
 from arc.imports import settings
 from arc.job.adapters.common import ts_adapters_by_rmg_family
@@ -25,6 +28,7 @@ from arc.main import ARC, process_adaptive_levels, ts_adapter_failure_lines
 from arc.reaction import ARCReaction
 from arc.scheduler import Scheduler
 from arc.settings.settings import default_levels_of_theory as repo_default_levels_of_theory
+from arc.species.converter import str_to_xyz
 from arc.species.species import ARCSpecies
 
 servers = settings['servers']
@@ -679,6 +683,33 @@ class TestARC(unittest.TestCase):
         with self.assertRaises(InputError):
             process_adaptive_levels([{'levels': {'sp': 'wb97xd/def2tzvp'}}])
 
+    def test_documented_adaptive_levels_are_accepted(self):
+        """ARC takes the YAML and the Python example of the documentation, and both give the same levels."""
+        with open(os.path.join(ARC_PATH, 'docs', 'source', 'advanced.rst')) as f:
+            section = f.read().split('\nAdaptive Levels\n')[1].split('\nMemory, CPUs, and Wall Time\n')[0]
+        examples = {language: textwrap.dedent(text) for language, text in
+                    re.findall(r'\.\. code-block:: (\w+)\n\n((?:(?: {3}.*)?\n)+)', section)}
+        self.assertEqual(sorted(examples), ['python', 'yaml'])
+        from_input_file = process_adaptive_levels(from_yaml(examples['yaml'])['adaptive_levels'])
+        self.assertEqual(list(from_input_file), [(1, 5), (6, 15), (16, 'inf')])
+        self.assertEqual(from_input_file[(6, 15)][('opt', 'freq')].simple(), 'b3lyp/cbsb7')
+        self.assertEqual(from_input_file[(16, 'inf')][('sp',)].simple(), 'wb97xd/6-311+g(2d,2p)')
+        self.assertEqual(process_adaptive_levels(ast.literal_eval(examples['python'].split('=', 1)[1].strip())),
+                         from_input_file)
+
+    def test_old_restart_file_gives_no_error_about_the_conformer_records(self):
+        """The energies of an old restart file have no records. ``ARC()`` calls ``as_dict()``, which logs no error."""
+        species = ARCSpecies(label='H2', smiles='[H][H]')
+        species.append_conformer(str_to_xyz('H 0.0 0.0 0.0\nH 0.0 0.0 0.7'), -1.0, 'user')
+        species_dict = species.as_dict()
+        species_dict.pop('conformer_records')
+        arc = ARC(project='test_old_file', project_directory=os.path.join(self.scratch_dir, 'test_old_file'),
+                  species=[species_dict], level_of_theory='wb97xd/def2svp', bac_type=None, freq_scale_factor=1,
+                  compute_thermo=False)
+        with self.assertNoLogs('arc', level='ERROR'):
+            saved = arc.as_dict()['species'][0]
+        self.assertEqual((saved['conformer_energies'], 'conformer_records' in saved), ([-1.0], False))
+
     def test_process_level_of_theory(self):
         """
         Tests the process_level_of_theory function.
@@ -720,6 +751,28 @@ class TestARC(unittest.TestCase):
             self.assertIsInstance(arc.sp_level, Level)
             self.assertIsInstance(arc.opt_level, Level)
             self.assertIsInstance(arc.freq_level, Level)
+
+    def test_conf_sp_with_no_level_is_turned_off(self):
+        """If conf_sp is requested and no level is given for it anywhere, a warning says so and conf_sp is turned off.
+        ``ARC()`` drops the handlers of the logger, so the log is captured only after it."""
+        message = 'conf_sp is requested but no conformer_sp_level is given; the conformer SP stage is off.'
+        for sp_level, adaptive, is_on in ((None, None, False), ('wb97xd/def2tzvp', None, True), (None, 'sp', False),
+                                          (None, 'conf_sp', True), (None, 'sp conf_sp', True)):
+            with self.subTest(sp_level=sp_level, adaptive=adaptive):
+                arc = ARC(project='test_conf_sp', project_directory=os.path.join(self.scratch_dir, 'test_conf_sp'),
+                          level_of_theory='wb97xd/def2svp', conformer_sp_level=sp_level, bac_type=None,
+                          adaptive_levels=[{'atom_range': [1, 5], 'levels': {'sp': 'wb97xd/def2tzvp'}},
+                                           {'atom_range': [6, 'inf'], 'levels': {adaptive: 'wb97xd/def2tzvp'}}]
+                          if adaptive is not None else None,
+                          freq_scale_factor=1, compute_thermo=False, job_types={'conf_sp': True})
+                self.assertIs(arc.job_types['conf_sp'], is_on)
+                arc.job_types['conf_sp'] = True
+                with self.assertLogs('arc', level='DEBUG') as logged:
+                    arc.set_levels_of_theory()
+                self.assertEqual([record.getMessage() for record in logged.records
+                                  if record.levelno == logging.WARNING and 'conf_sp' in record.getMessage()],
+                                 list() if is_on else [message])
+                self.assertIs(arc.job_types['conf_sp'], is_on)
 
     def test_unknown_ts_adapter(self):
         """

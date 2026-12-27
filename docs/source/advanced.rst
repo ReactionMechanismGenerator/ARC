@@ -20,6 +20,9 @@ The ``xyz`` field of an ``ARCSpecies`` can be:
 * a path to a supported ESS input or output file;
 * a path to ARC conformer files generated before or after optimization.
 
+The energies in a conformer file rank the conformers of a species only if ``conf_opt`` is off; otherwise ARC
+optimizes the conformers and ranks them by the computed energies.
+
 Example:
 
 .. code-block:: yaml
@@ -484,49 +487,46 @@ format expected by the selected ESS.
 Adaptive Levels
 ---------------
 
-Use ``adaptive_levels`` to change methods by molecule size. ARC expects tuple
-keys for the heavy-atom ranges and tuple keys for grouped job types. In an
-``input.yml`` file, write tuple keys with YAML's ``!!python/tuple`` tag:
+Use ``adaptive_levels`` to change methods by molecule size. ARC takes a list of
+entries. The ``atom_range`` of an entry is a range of the number of heavy atoms,
+and its ``levels`` give a level of theory for each job type. Job types that share
+a level are written as one key, separated by a space:
 
 .. code-block:: yaml
 
    adaptive_levels:
-     ? !!python/tuple [1, 5]
-     :
-       ? !!python/tuple [opt, freq]
-       : wb97xd/6-311+g(2d,2p)
-       sp: ccsd(t)-f12/aug-cc-pvtz-f12
-     ? !!python/tuple [6, 15]
-     :
-       ? !!python/tuple [opt, freq]
-       : b3lyp/cbsb7
-       sp: dlpno-ccsd(t)/def2-tzvp
-     ? !!python/tuple [16, inf]
-     :
-       ? !!python/tuple [opt, freq]
-       : b3lyp/6-31g(d,p)
-       sp: wb97xd/6-311+g(2d,2p)
+     - atom_range: [1, 5]
+       levels:
+         opt freq: wb97xd/6-311+g(2d,2p)
+         sp: ccsd(t)-f12/aug-cc-pvtz-f12
+     - atom_range: [6, 15]
+       levels:
+         opt freq: b3lyp/cbsb7
+         sp: dlpno-ccsd(t)/def2-tzvp
+     - atom_range: [16, inf]
+       levels:
+         opt freq: b3lyp/6-31g(d,p)
+         sp: wb97xd/6-311+g(2d,2p)
 
-When using ARC from Python, pass regular Python tuples:
+When using ARC from Python, pass the same list:
 
 .. code-block:: python
 
-   adaptive_levels = {
-       (1, 5): {
-           ('opt', 'freq'): 'wb97xd/6-311+g(2d,2p)',
-           'sp': 'ccsd(t)-f12/aug-cc-pvtz-f12',
-       },
-       (6, 15): {
-           ('opt', 'freq'): 'b3lyp/cbsb7',
-           'sp': 'dlpno-ccsd(t)/def2-tzvp',
-       },
-       (16, 'inf'): {
-           ('opt', 'freq'): 'b3lyp/6-31g(d,p)',
-           'sp': 'wb97xd/6-311+g(2d,2p)',
-       },
-   }
+   adaptive_levels = [
+       {'atom_range': [1, 5],
+        'levels': {'opt freq': 'wb97xd/6-311+g(2d,2p)',
+                   'sp': 'ccsd(t)-f12/aug-cc-pvtz-f12'}},
+       {'atom_range': [6, 15],
+        'levels': {'opt freq': 'b3lyp/cbsb7',
+                   'sp': 'dlpno-ccsd(t)/def2-tzvp'}},
+       {'atom_range': [16, 'inf'],
+        'levels': {'opt freq': 'b3lyp/6-31g(d,p)',
+                   'sp': 'wb97xd/6-311+g(2d,2p)'}},
+   ]
 
-Cover the full heavy-atom range without gaps.
+The first range starts at 1, each range starts right after the one before it,
+and the last range ends at ``inf``. A species with no heavy atom (H or H2) gets
+the levels of the first range.
 
 Memory, CPUs, and Wall Time
 ---------------------------
@@ -766,6 +766,7 @@ Enable it in ``~/.arc/settings.py`` only after your normal scheduler submission
 works. ARC considers pipe mode for eligible batches once ``min_tasks`` is met.
 Transition-state guess generation is not currently wired through pipe mode, so
 do not rely on pipe mode for TS-guess orchestration.
+1D rotor scans and IRC jobs run as single jobs also in pipe mode.
 
 Troubleshooting Controls
 ------------------------

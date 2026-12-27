@@ -623,6 +623,19 @@ H       0.04768200    1.19305700   -0.88359100
 """
         self.assertEqual(content_multi, job_multi_expected_input_file)
 
+    def test_whole_input_file_for_cbs_qb3_paraskevas(self):
+        """The file that the constructor writes, and the file of a second write of the same job."""
+        job = GaussianAdapter(execution_type='incore', job_type='composite', level=Level(method='cbs-qb3-paraskevas'),
+                              project='test', project_directory=self.project_directory, testing=True,
+                              species=[ARCSpecies(label='spc1', xyz=['O 0 0 1'], multiplicity=3)],
+                              args={'keyword': {'general': 'IOp(1/12=5,3/44=0)'}})
+        for write in ('first', 'second'):
+            with self.subTest(write=write):
+                with open(os.path.join(job.local_path, input_filenames[job.job_adapter])) as f:
+                    self.assertEqual(f.read(), '%chk=check.chk\n%mem=14193mb\n%NProcShared=8\n\n'
+                                               '#P opt=(calcfc)  cbs-qb3   IOp(2/9=2000) IOp(1/12=5,3/44=0)  \n\n'
+                                               'spc1\n\n0 3\nO       0.00000000    0.00000000    1.00000000\n\n\n')
+                job.write_input_file()
 
     def test_write_input_file(self):
         """Test writing Gaussian input files"""

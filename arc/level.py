@@ -136,13 +136,28 @@ class Level(object):
         """
         return self.string_representation()
 
-    def string_representation(self, include_args: bool = True) -> str:
+    def energy_key(self) -> str:
+        """
+        Get the key of the levels whose energies can be compared: the string representation without the software and
+        its version. The order of the ``args`` does not change it, nor does writing the basis ``def2-x`` or ``def2x``.
+
+        Returns:
+            str: The energy key.
+        """
+        level = copy.copy(self)
+        level.basis = self.basis.lower().replace('def2-', 'def2') if self.basis is not None else None
+        level.args = {key: dict(sorted(arg.items())) if isinstance(arg, dict) else arg
+                      for key, arg in sorted((self.args or dict()).items())}
+        return level.string_representation(include_software=False)
+
+    def string_representation(self, include_args: bool = True, include_software: bool = True) -> str:
         """
         Return a humane-readable string representation of the object.
 
         Args:
             include_args (bool, optional): Whether to include the software-specific ``args``.
                                            Keyword args are listed in sorted key order, block args in the given order.
+            include_software (bool, optional): Whether to include the software and its version.
 
         Returns:
             str: The level of theory string representation.
@@ -163,8 +178,9 @@ class Level(object):
             if self.solvent is not None:
                 str_ += f', solvent: {self.solvent}'
             if self.solvation_scheme_level is not None:
-                str_ += f", solvation_scheme_level: '{str(self.solvation_scheme_level)}'"
-        if self.software is not None:
+                scheme = self.solvation_scheme_level
+                str_ += f", solvation_scheme_level: '{str(scheme) if include_software else scheme.energy_key()}'"
+        if include_software and self.software is not None:
             str_ += f', software: {self.software}'
             if self.software_version is not None:
                 str_ += f', software_version: {self.software_version}'

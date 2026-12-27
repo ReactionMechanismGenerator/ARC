@@ -371,6 +371,48 @@ class TestLevel(unittest.TestCase):
         self.assertNotEqual(Level(method='wb97xd', basis='def2tzvp', software_version=16),
                             Level(method='wb97xd', basis='def2tzvp'))
 
+    def test_energy_key(self):
+        """
+        Test that the energy key is the same for levels that differ only in the software or its version, and differs
+        for levels that differ in the method, the basis, the args, or the solvation.
+        """
+        level = Level(method='wb97xd', basis='def2tzvp', software='gaussian')
+        self.assertEqual(level.energy_key(), 'wb97xd/def2tzvp')
+        for same in (Level(method='wb97xd', basis='def2tzvp', software='qchem'),
+                     Level(method='wb97xd', basis='def2tzvp', software='gaussian', software_version=16)):
+            self.assertNotEqual(same, level)
+            self.assertEqual(same.energy_key(), level.energy_key())
+        for other in (Level(method='b3lyp', basis='def2tzvp', software='gaussian'),
+                      Level(method='wb97xd', basis='def2svp', software='gaussian'),
+                      Level(method='wb97xd', basis='def2tzvp', software='gaussian',
+                            args={'keyword': {'general': 'EmpiricalDispersion=GD3BJ'}}),
+                      Level(method='wb97xd', basis='def2tzvp', software='gaussian', args={'block': {'general': 'x 5'}}),
+                      Level(method='wb97xd', basis='def2tzvp', software='gaussian',
+                            solvation_method='smd', solvent='water')):
+            self.assertNotEqual(other.energy_key(), level.energy_key())
+        schemes = [Level(method='dlpno-ccsd(t)', basis='def2-tzvp', auxiliary_basis='def2-tzvp/c',
+                         solvation_method='smd', solvent='water',
+                         solvation_scheme_level={'method': 'wb97xd', 'basis': 'def2tzvp', 'software': software})
+                   for software in ('gaussian', 'qchem')]
+        self.assertNotEqual(schemes[0], schemes[1])
+        self.assertEqual(schemes[0].energy_key(), schemes[1].energy_key())
+
+        blocks = {'scf': 'maxiter 500', 'basis': 'newgto'}
+        self.assertEqual(*(Level(method='hf', basis='sto-3g', software='orca', args={'block': args}).energy_key()
+                           for args in (blocks, dict(sorted(blocks.items())))))
+
+    def test_energy_key_of_a_basis_with_a_hyphen(self):
+        """``def2-tzvp`` and ``def2tzvp`` have one key, in any case of letters, also in a solvation scheme level."""
+        level = Level(method='wb97xd', basis='def2tzvp', software='gaussian')
+        for basis in ('def2-tzvp', 'Def2-TZVP', 'DEF2TZVP'):
+            with self.subTest(basis=basis):
+                other = Level(method='wb97xd', software='gaussian')
+                other.basis = basis
+                self.assertEqual((other.energy_key(), other.basis), (level.energy_key(), basis))
+                schemes = [Level(method='ccsd(t)', basis='cc-pvtz', solvation_method='smd', solvent='water',
+                                 solvation_scheme_level=scheme) for scheme in (level, other)]
+                self.assertEqual(schemes[0].energy_key(), schemes[1].energy_key())
+
     def test_get_freq_scale_factor_key(self):
         """Test the get_freq_scale_factor_key() function."""
         key = 'wb97xd/def2tzvp, software: gaussian'
