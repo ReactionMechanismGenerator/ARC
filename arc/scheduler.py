@@ -2084,15 +2084,15 @@ class Scheduler(object):
                 elif programs and spc.multiplicity and is_one_determinant(*spc.active['e_o'], spc.multiplicity):
                     logger.warning(f'{label}: {spc.active["e_o"][0]} electrons in {spc.active["e_o"][1]} orbitals with '
                                    f'multiplicity {spc.multiplicity} is one determinant; the multireference step of '
-                                   f'this species is a single-reference CI.')
+                                   f'this species is a single-reference calculation.')
         if faults:
             messages.append(f'Cannot run the multireference single points of this run ({", ".join(served_entries)}): '
                             f'{"; ".join(faults)}. ARC does not choose an active space, since the energy depends on '
                             f'it. Give each species, and the TS of each reaction, an "active" argument under '
                             f'"species": the active electrons and orbitals ("e_o"), and for Molpro also the occupied '
-                            f'and the closed orbitals of each irreducible representation ("occ", "closed"). List a TS '
-                            f'with its multiplicity. For example, HNO with all valence orbitals: active: '
-                            f'{{e_o: [12, 9], occ: [9, 2], closed: [2, 0]}}.')
+                            f'and the closed orbitals of each irreducible representation ("occ", "closed"). A listed '
+                            f'TS with no multiplicity takes that of its reaction. For example, HNO with all valence '
+                            f'orbitals: active: {{e_o: [12, 9], occ: [9, 2], closed: [2, 0]}}.')
             if 'output' in (self.restart_dict or dict()) and not all(f.endswith('no active space') for f in faults):
                 messages.append('An earlier version of ARC may have built and stored this space, so give your own.')
         if messages:

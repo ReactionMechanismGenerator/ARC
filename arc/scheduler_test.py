@@ -8562,8 +8562,9 @@ H      -0.38158795    1.01273118   -0.02607927""")),
                 'methylamine: no active space; C2H6: no active space. ARC does not choose an active space, since the '
                 'energy depends on it. Give each species, and the TS of each reaction, an "active" argument under '
                 '"species": the active electrons and orbitals ("e_o"), and for Molpro also the occupied and the closed '
-                'orbitals of each irreducible representation ("occ", "closed"). List a TS with its multiplicity. For '
-                'example, HNO with all valence orbitals: active: {e_o: [12, 9], occ: [9, 2], closed: [2, 0]}.'))
+                'orbitals of each irreducible representation ("occ", "closed"). A listed TS with no multiplicity takes '
+                'that of its reaction. For example, HNO with all valence orbitals: active: {e_o: [12, 9], occ: [9, 2], '
+                'closed: [2, 0]}.'))
 
     def test_start_with_a_right_space_asks_for_the_multireference_job_first(self):
         """No CCSD job goes before the multireference job, in Molpro and in Orca"""
@@ -8675,7 +8676,7 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         self.assertEqual([record.getMessage() for record in cm.records
                           if record.levelno == logging.WARNING and 'determinant' in record.getMessage()],
                          ['CH3: 1 electrons in 1 orbitals with multiplicity 2 is one determinant; the multireference '
-                          'step of this species is a single-reference CI.'])
+                          'step of this species is a single-reference calculation.'])
 
     def test_a_casscf_block_from_the_user_does_not_excuse_an_mrci_method(self):
         """ARC writes the active space of an Orca method with mrci from the species, so a %casscf block is refused"""

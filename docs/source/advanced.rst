@@ -470,8 +470,9 @@ The ``active`` argument of a species has these keys:
 * ``closed`` (Molpro): the closed orbitals of each irreducible representation.
 
 The run stops at the start, and names each species with its reason, if a space is missing
-or cannot be. A TS is listed under ``species`` with ``is_ts``, ``multiplicity`` and
-``active``, also when its coordinates stand in the reaction. An Orca method with ``mrci``
+or cannot be. A TS is listed under ``species`` with ``is_ts`` and ``active``, also when
+its coordinates stand in the reaction. With no ``multiplicity`` it takes that of its
+reaction. An Orca method with ``mrci``
 takes its space from ``active``, not from a ``%casscf`` block in ``args``. The fragments of
 a ``bde`` calculation are made during the run, so ``bdes`` cannot be combined with a
 multireference level.
@@ -490,14 +491,14 @@ What to know about the space:
   under about 0.02, an orbital does no work in the space.
 * ARC warns if a space is one determinant: the electrons of one spin fill all of the active
   orbitals or none, and those of the other spin leave at most one electron or one hole.
-  The multireference step is then a single-reference CI. This can be right for a species
-  that holds its share of a balanced space, such as an H atom with 1 electron in 1 orbital.
+  The multireference step is then a single-reference calculation. This can be right for a
+  species that holds its share of a balanced space, like H with 1 electron in 1 orbital.
 
 ``examples/Reactions/MRCI/input.yml`` shows the input of a reaction, HNO + O2 <=> NO + HO2.
 Its space holds 10 electrons in 8 orbitals for the reactants, the products and the TS. It is
 an example of the input; its energies are not yet computed. MRCI is not size-consistent, so
-the barrier from separate reactants can be off by some kJ/mol. For a rate to cite, compute
-both reactants in one job, far apart, with the same space.
+a barrier from separate reactants is not usable: compute both reactants in one job, far
+apart, with the same space.
 
 Solvation
 ---------
