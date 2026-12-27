@@ -975,7 +975,8 @@ class ARCSpecies(object):
                             rotors_dict[index][key][dihedrals] = dict()
                             for result_key, result_val in result.items():
                                 if result_key == 'energy':
-                                    rotors_dict[index][key][dihedrals][result_key] = str(result_val)
+                                    rotors_dict[index][key][dihedrals][result_key] = str(result_val) \
+                                        if result_val is not None else None
                                 elif result_key == 'xyz':
                                     rotors_dict[index][key][dihedrals][result_key] = xyz_to_str(result_val) \
                                         if isinstance(result_val, dict) else result_val
@@ -1156,7 +1157,7 @@ class ARCSpecies(object):
                             for directed_scan_key, directed_scan_val in result.items():
                                 if directed_scan_key == 'energy':
                                     self.rotors_dict[index][key][dihedrals][directed_scan_key] = \
-                                        float(directed_scan_val)
+                                        float(directed_scan_val) if directed_scan_val not in (None, 'None') else None
                                 elif directed_scan_key == 'xyz':
                                     self.rotors_dict[index][key][dihedrals][directed_scan_key] = \
                                         str_to_xyz(directed_scan_val)

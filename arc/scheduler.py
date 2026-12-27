@@ -4230,6 +4230,16 @@ class Scheduler(object):
                 min_energy = extremum_list([directed_scan_dihedral['energy']
                                             for directed_scan_dihedral in rotor_dict['directed_scan'].values()],
                                            return_min=True)
+                scan_type = rotor_dict['directed_scan_type']
+                if min_energy is None and scan_type != 'ess':
+                    angles = int(360 / rotor_scan_resolution) + 1
+                    points = angles - 1 if 'cont' in scan_type else angles
+                    if 'diagonal' not in scan_type:
+                        points *= angles ** (len(rotor_dict['torsion']) - 1)
+                    reason = f'0 of {points} points of the directed scan gave an energy'
+                    rotor_dict['success'], rotor_dict['invalidation_reason'] = False, reason
+                    logger.error(f'Directed rotor scan for species {label} between pivots {pivots} failed: {reason}.')
+                    continue
                 trshed_points = 0
                 if rotor_dict['directed_scan_type'] == 'ess':
                     # parse the single output file
@@ -4263,7 +4273,11 @@ class Scheduler(object):
                         original_dihedral=self.species_dict[label].rotors_dict[rotor_dict_index]['original_dihedrals'],
                     )
                 elif len(results['scans']) == 2 and 'diagonal' not in rotor_dict['directed_scan_type']:
-                    plotter.plot_2d_rotor_scan(results=results, path=rotor_path)
+                    try:
+                        plotter.plot_2d_rotor_scan(results=results, path=rotor_path)
+                    except (IndexError, KeyError, ValueError) as e:
+                        logger.warning(f'Could not plot the directed rotor scan for species {label} between pivots '
+                                       f'{pivots}. Got {type(e).__name__}: {e}')
                 else:
                     logger.debug('Not plotting ND rotors with N > 2, nor a diagonal scan of several torsions')
 
