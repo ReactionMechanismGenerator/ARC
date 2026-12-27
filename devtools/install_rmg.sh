@@ -14,10 +14,16 @@ ENV_NAME="rmg_env"
 # package-mode pin: the only place these versions are set
 RMG_VERSION="${RMG_VERSION:-4.0.0}"
 RMG_PYTHON_VERSION="${RMG_PYTHON_VERSION:-3.11}"
+# Two builds of rmg 4.0.0 share one build number, and ARC's test of computed rates passes with this one only.
+# Remove RMG_BUILD with the next rmg version.
+RMG_BUILD=""
+if [[ "$RMG_VERSION $RMG_PYTHON_VERSION $(uname -sm)" == "4.0.0 3.11 Linux x86_64" ]]; then
+    RMG_BUILD="=py311h656b026_0"
+fi
 NUMDIFFTOOLS_MIN="0.9.41"   # the rmg channel's 0.9.39 calls np.finfo().machar, gone in numpy 1.26
 PKG_SPEC=(-c rmg -c conda-forge
     "python=${RMG_PYTHON_VERSION}" "conda-forge::numpy>=1.10.0,<2" "blas=*=openblas"
-    "conda-forge::numdifftools>=${NUMDIFFTOOLS_MIN}" "rmg=${RMG_VERSION}" "connie::symmetry")
+    "conda-forge::numdifftools>=${NUMDIFFTOOLS_MIN}" "rmg=${RMG_VERSION}${RMG_BUILD}" "connie::symmetry")
 
 TEMP=$(getopt -o pschS --long pip,conda,ssh,source,print-spec,help -- "$@")
 [[ $? -eq 0 ]] || { echo "Flag parsing failed"; exit 1; }
