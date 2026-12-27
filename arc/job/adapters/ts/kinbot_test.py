@@ -247,6 +247,7 @@ class TestKinBotAdapter(unittest.TestCase):
                 mock.patch.object(adapter, 'parse_kinbot_results'):
             adapter.execute_incore()
         self.assertEqual(list(write_mock.call_args.kwargs['species_to_explore']), ['F'])
+
     def ts13_reaction(self) -> ARCReaction:
         """
         Build the pentyl1 <=> pentyl2 reaction of the fixture, with the atom map of the original run.

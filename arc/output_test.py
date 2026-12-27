@@ -699,6 +699,19 @@ class TestHarmonicFallbackInStatmech(unittest.TestCase):
         self.assertEqual(result['n_harmonic_fallback_torsions'], 0)
         self.assertEqual(result['n_ring_torsions'], 0)
 
+    def test_rotors_arkane_dropped_are_harmonic_torsions_not_fallback_entries(self):
+        """The fallback list holds what ARC did not hand to Arkane; a rotor Arkane dropped is a harmonic torsion."""
+        spc = self._species()
+        for rotor in spc.rotors_dict.values():
+            rotor['success'] = True
+        spc.arkane_rotor_modes = list()
+        result = _statmech_to_dict(spc, '/tmp/project')
+        self.assertEqual(result['arkane_rotors_applied'], 0)
+        self.assertEqual(result['arkane_treatment'], 'rrho')
+        self.assertEqual([torsion['treatment'] for torsion in result['torsions']], ['harmonic', 'harmonic'])
+        self.assertEqual(result['harmonic_fallback_torsions'], [])
+        self.assertEqual(result['n_harmonic_fallback_torsions'], 0)
+
     def test_failed_and_stopped_rotors(self):
         spc = self._species()
         spc.rotors_dict[0]['success'] = False

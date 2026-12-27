@@ -875,7 +875,8 @@ def _ingest_ts_guess_batch(run_id, pipe_root, spec, state, species_dict, label):
     ts_species = species_dict[label]
     if output_file is not None and hasattr(ts_species, 'process_completed_tsg_queue_jobs'):
         try:
-            ts_species.process_completed_tsg_queue_jobs(path=output_file)
+            method = (spec.ingestion_metadata or dict()).get('method') or spec.engine
+            ts_species.process_completed_tsg_queue_jobs(path=output_file, method=method)
         except Exception as e:
             logger.error(f'Pipe run {run_id}, task {spec.task_id}: '
                          f'TSG processing failed: {type(e).__name__}: {e}')

@@ -1304,8 +1304,8 @@ class TestGaussianCartesianTrshRoute(unittest.TestCase):
 
         Returns:
             tuple[list, list, bool, str, str]: The troubleshooting methods after this round, the ``opt=`` keywords of
-                the troubleshooting remedies, whether troubleshooting failed, the route line of the written input, and the
-                troubleshooting log text.
+                the troubleshooting remedies, whether troubleshooting failed, the route line of the written input,
+                and the troubleshooting log text.
         """
         method = 'cbs-qb3' if job_type == 'composite' else 'wb97xd'
         basis = None if job_type == 'composite' else 'def2-TZVP'
@@ -1339,7 +1339,8 @@ class TestGaussianCartesianTrshRoute(unittest.TestCase):
         opt_keywords = [f'opt=({option})' for option in get_remedies(trsh_keyword).opt]
         return ess_trsh_methods, opt_keywords, couldnt_trsh, route, '\n'.join(captured.output)
 
-    def troubleshoot_and_write(self, name: str, keywords: list[str], ess_trsh_methods: list[str]) -> tuple[list, list[str]]:
+    def troubleshoot_and_write(self, name: str, keywords: list[str],
+                               ess_trsh_methods: list[str]) -> tuple[list, list[str]]:
         """
         Troubleshoot a failed Gaussian opt job and return the opt options of the route the adapter writes for the rerun.
 
@@ -1380,7 +1381,10 @@ class TestGaussianCartesianTrshRoute(unittest.TestCase):
 
 
     def test_cartesian_kept_for_every_optimising_job_type(self):
-        """A MaxOptCycles round after cartesian was added keeps cartesian in the route and the log of each optimising job type."""
+        """
+        A MaxOptCycles round after cartesian was added keeps cartesian in the route and the log of each optimising
+        job type.
+        """
         for job_type in ['conf_opt', 'optfreq', 'composite']:
             with self.subTest(job_type=job_type):
                 methods, trsh_keyword, _, route, log = self.troubleshoot_and_write_route(
@@ -1435,7 +1439,9 @@ class TestGaussianCartesianTrshRoute(unittest.TestCase):
         self.assertNotIn('opt=cartesian', log)
 
     def test_scan_with_a_recorded_cartesian_gets_no_cartesian(self):
-        """A scan whose recorded methods already hold cartesian (e.g., from an older restart) neither writes nor logs it."""
+        """
+        A scan whose recorded methods already hold cartesian (e.g., from an older restart) neither writes nor logs it.
+        """
         methods, trsh_keyword, _, route, log = self.troubleshoot_and_write_route(
             'scan_recorded', ['MaxOptCycles'], ['cartesian', 'opt=(maxcycle=200)'], job_type='scan')
         self.assertIn('opt=(recalcfc=5)', methods)

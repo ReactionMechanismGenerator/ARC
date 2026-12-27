@@ -2400,11 +2400,12 @@ class ARCSpecies(object):
 
         A ``.yml``/``.yaml`` file holds a list of TSGuess dictionaries; each guess with a usable
         geometry is added. A ``.log`` file from an adapter other than ``orca_neb`` gives a guess from its
-        last geometry. For an ORCA NEB-TS (``orca_neb``) ``.log`` file, if the NEB did not converge, a failed, coordinate-less ``orca_neb`` guess is added with the cause in ``errors``.
-        After NEB convergence the last complete climbing-image or TS optimization geometry is
-        retained as a successful guess, including an interrupted TS optimization. If no usable
-        geometry exists, a failed, coordinate-less guess is added with the cause
-        in ``errors``. The guesses are then clustered.
+        last geometry. For an ORCA NEB-TS (``orca_neb``) ``.log`` file, if the NEB did not converge, a
+        failed, coordinate-less ``orca_neb`` guess is added with the cause in ``errors``. After NEB
+        convergence the last complete climbing-image or TS optimization geometry is retained as a
+        successful guess, including an interrupted TS optimization. For any ``.log`` file, if no usable
+        geometry exists, a failed, coordinate-less guess is added with the cause in ``errors``. The
+        guesses are then clustered.
 
         Args:
             path (str): The path to the output file.

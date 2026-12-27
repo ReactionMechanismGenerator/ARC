@@ -829,12 +829,6 @@ class Scheduler(object):
         self.running_jobs_snapshot_path = os.path.join(self.project_directory, 'running_jobs.yml')
         self.report_time = time.time()  # init time for reporting status every 1 hr
         self._last_status_payload: dict | None = None
-        for jobs in self.job_dict.values():
-            for typed_jobs in jobs.values():
-                for job in typed_jobs.values() if isinstance(typed_jobs, dict) else list():
-                    if getattr(job, 'execution_type', 'incore') != 'incore' and job.server is not None \
-                            and job.server not in self.servers:
-                        self.servers.append(job.server)
         self.remote_project_paths = dict()
         self.composite_method = composite_method
         self.conformer_opt_level = conformer_opt_level
@@ -6094,14 +6088,16 @@ class Scheduler(object):
     def get_server_job_ids(self, specific_server: str | None = None):
         """
         Check job status on a specific server or on all active servers, get a list of relevant running job IDs.
+
         A server whose queue cannot be read reports the queue jobs ARC tracks there as still running, and it is not
         queried again for ``QUEUE_QUERY_COOLDOWN`` seconds after the failed query round ends. The outage is timed from
         the start of its first failed round, and warned about at most every ``QUEUE_OUTAGE_WARNING_INTERVAL`` seconds. A
         server past the outage limit is not queried at all (see ``strand_unreadable_queue_jobs()``).
 
-        A check of all servers skips a server where ARC tracks no queue job, except the local server while a pipe
-        run is active. A check of a specific server (the job limit check before a submission) queries it anyway. A check of all servers also lists as running each job
-        whose own status query failed less than ``QUEUE_QUERY_COOLDOWN`` seconds ago (see ``record_job_query_failure()``).
+        A check of all servers skips a server where ARC tracks no queue job, except the local server while a pipe run is
+        active. A check of a specific server (the job limit check before a submission) queries it anyway. A check of all
+        servers also lists as running each job whose own status query failed less than ``QUEUE_QUERY_COOLDOWN`` seconds
+        ago (see ``record_job_query_failure()``).
 
         A missing queue command (exit status 127) on a server whose queue has not answered once in this run stops ARC at
         once. Once a server has answered, a later 127 is an outage like any other failure. On the local machine a 127
@@ -7542,8 +7538,8 @@ class Scheduler(object):
                         self.job_dict[spc_label]['tsg'][int(job_description['tsg'])] = job
                     if not unsubmitted:
                         self.server_job_ids.append(job.job_id)
-                        if job.server is not None and job.execution_type != 'incore' and job.server not in self.servers:
-                            self.servers.append(job.server)
+                    if job.execution_type != 'incore' and job.server is not None and job.server not in self.servers:
+                        self.servers.append(job.server)
             if self.job_dict:
                 content = 'Restarting ARC, tracking the following jobs spawned in a previous session:'
                 for spc_label in self.job_dict.keys():
@@ -7940,7 +7936,6 @@ class Scheduler(object):
     def check_max_simultaneous_jobs_limit(self, server: str | None) -> Literal['submit', 'defer', 'refuse']:
         """
         Check if the number of running jobs on the server is not above the set server limit.
-        A server which could not be queried is treated as if it were at its limit.
 
         While the server's queue answers and is full, ARC waits for a slot. While the queue cannot be read, ARC does not
         wait: the job is put off and the main loop goes on. Once the queue has been unreadable past the outage limit,

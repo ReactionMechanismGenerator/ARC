@@ -1184,6 +1184,34 @@ class TestIngestConformerProvenance(unittest.TestCase):
         self.assertEqual(self.species.conformer_energy_sources[0], {'kind': 'force_field_kcal_mol', 'level': None})
 
 
+class TestIngestTSGuessBatch(unittest.TestCase):
+    """Test that a piped TS guess log is processed as the output of the adapter of its task."""
+
+    def ingest(self, ingestion_metadata):
+        """Ingest a Gaussian log as the output of a ``qst2`` ts_guess_batch_method task."""
+        directory = tempfile.mkdtemp(prefix='pipe_run_tsg_')
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        log_path = os.path.join(directory, 'input.log')
+        shutil.copy(os.path.join(ARC_TESTING_PATH, 'opt', 'TS_nC3H7-iC3H7.out'), log_path)
+        spec = _make_spec('t_tsg', task_family='ts_guess_batch_method', engine='qst2')
+        spec.ingestion_metadata = ingestion_metadata
+        state = TaskStateRecord(status=TaskState.COMPLETED.value, attempt_index=0)
+        species = ARCSpecies(label='TS0', is_ts=True, multiplicity=2, charge=0)
+        with unittest.mock.patch.object(pipe_run_module, 'find_output_file', return_value=log_path):
+            pipe_run_module._ingest_ts_guess_batch('run_0', directory, spec, state, {'TS0': species}, 'TS0')
+        return species.ts_guesses
+
+    def test_a_non_neb_log_gives_a_guess_of_its_own_method(self):
+        """Test that the guess is attributed to the task's method and keeps the geometry of the log"""
+        for ingestion_metadata in [{'tsg_index': 0, 'method': 'qst2'}, None]:
+            with self.subTest(ingestion_metadata=ingestion_metadata):
+                tsg_list = self.ingest(ingestion_metadata)
+                self.assertEqual(len(tsg_list), 1)
+                self.assertEqual(tsg_list[0].method, 'qst2')
+                self.assertTrue(tsg_list[0].success)
+                self.assertEqual(len(tsg_list[0].initial_xyz['symbols']), 10)
+
+
 class TestIngestRecordsLevels(unittest.TestCase):
     """Test that piped freq and IRC tasks record their level next to the log path they store."""
 
