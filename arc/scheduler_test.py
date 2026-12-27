@@ -8631,6 +8631,22 @@ H      -0.38158795    1.01273118   -0.02607927""")),
                 else:
                     self.assertIn(f': spc: {reason}. ARC does not choose', str(error))
 
+    def test_start_refuses_more_than_eight_representations_in_molpro(self):
+        """Nine entries are refused in Molpro, though the counts fit, and eight are not. Orca reads neither list"""
+        six, seven = [0] * 6, [0] * 7
+        for occ, closed, key in [([9, 2] + seven, [6, 1], 'occ'), ([9, 2], [6, 1] + seven, 'closed'),
+                                 ([9, 2] + six, [6, 1] + six, None)]:
+            for software in ('molpro', 'orca'):
+                with self.subTest(occ=occ, closed=closed, software=software):
+                    species = ARCSpecies(label='spc', smiles='CN', multiplicity=1,
+                                         active={'e_o': [4, 4], 'occ': occ, 'closed': closed})
+                    error = self._start_only_sp(
+                        species, sp_level=Level(method='casscf_mrci', basis='cc-pvtz', software=software))[0]
+                    if key is None or software == 'orca':
+                        self.assertIsNone(error)
+                    else:
+                        self.assertRegex(str(error), rf': spc: "{key}" has 9 entries\b.*\. ARC does not choose')
+
     def test_start_refuses_occ_and_closed_that_are_no_lists_of_whole_numbers(self):
         """A plain number, a string, a float and a number below 0 are refused, and the key is named"""
         for occ, closed, key in [(11, [6, 1], 'occ'), ([9, 2], 7, 'closed'), (['9', '2'], [6, 1], 'occ'),
@@ -9889,10 +9905,10 @@ class TestSchedulerAdaptiveReactionLevels(unittest.TestCase):
 
     def build_scheduler(self, rxn, species_list, name, adaptive_levels=None):
         """
-        Build a testing Scheduler for a single reaction under the class adaptive levels.
+        Build a testing Scheduler for a single reaction, or for a list of them, under the class adaptive levels.
 
         Args:
-            rxn (ARCReaction): The reaction.
+            rxn (ARCReaction | list): The reaction, or the reactions.
             species_list (list): The species list.
             name (str): A unique project name.
             adaptive_levels (dict, optional): Other adaptive levels than those of the class.
@@ -9905,7 +9921,7 @@ class TestSchedulerAdaptiveReactionLevels(unittest.TestCase):
         return Scheduler(project=name,
                          ess_settings=self.ess_settings,
                          species_list=species_list,
-                         rxn_list=[rxn],
+                         rxn_list=rxn if isinstance(rxn, list) else [rxn],
                          opt_level=Level(repr='b3lyp/6-31g(d,p)'),
                          sp_level=Level(repr='b3lyp/6-311+g(d,p)'),
                          freq_level=Level(repr='b3lyp/6-31g(d,p)'),
@@ -9999,6 +10015,80 @@ class TestSchedulerAdaptiveReactionLevels(unittest.TestCase):
         # Unshared rxn2 wells just took the rxn2 override, no copies.
         self.assertEqual(sched.species_dict['C3H8'].adaptive_lot_n_heavy, 4)
         self.assertEqual(sched.species_dict['nC3H7'].adaptive_lot_n_heavy, 4)
+
+    small, large = 'ccsd(t)-f12/cc-pvtz-f12', 'b3lyp/6-311+g(d,p)'
+    larger_first = (('OH + OH <=> H2O2', 'OH + H <=> H2O'),
+                    [('OH + OH <=> H2O2', {large}), ('H + OH_TS1 <=> H2O', {small})])
+    smaller_first = (('OH + H <=> H2O', 'OH + OH <=> H2O2'),
+                     [('H + OH <=> H2O', {small}), ('OH_TS1 + OH_TS1 <=> H2O2', {large})])
+
+    def start_two_reactions(self, labels, name, stored=None):
+        """
+        Start two reactions that share OH, under the class adaptive levels.
+
+        Args:
+            labels (tuple): The reaction labels. A reaction of OH with OH or with H has a listed TS with coordinates.
+            name (str): A unique project name.
+            stored (dict, optional): The ``adaptive_lot_n_heavy`` of species in a restart file, in which the lists of
+                                     the second reaction name the copy OH_TS1.
+
+        Returns:
+            tuple: The label of each reaction with the set of sp levels of its species, the copies that exist, the
+                   ``adaptive_lot_n_heavy`` of OH, and the species named in the warnings on different grains.
+        """
+        smiles = {'OH': '[OH]', 'H2O2': 'OO', 'H': '[H]', 'H2O': 'O', 'H2': '[H][H]', 'CH4': 'C', 'CH3': '[CH3]',
+                  'C3H8': 'CCC', 'nC3H7': '[CH2]CC'}
+        ts_xyz = {'OH + OH <=> H2O2': 'O 0.0 0.9 0.0\nO 0.0 -0.9 0.0\nH 0.9 1.1 0.0\nH -0.9 -1.1 0.0',
+                  'OH + H <=> H2O': 'O 0.0 0.0 0.0\nH 0.97 0.0 0.0\nH -0.5 1.6 0.0'}
+        species, rxns = dict(), list()
+        for i, label in enumerate(labels):
+            wells = [well.split(' + ') for well in label.split(' <=> ')]
+            for spc_label in wells[0] + wells[1]:
+                species.setdefault(spc_label, ARCSpecies(label=spc_label, smiles=smiles[spc_label]))
+            rxns.append(ARCReaction(label=label, r_species=[species[spc_label] for spc_label in wells[0]],
+                                    p_species=[species[spc_label] for spc_label in wells[1]], ts_label=f'TS{i}'))
+            rxns[i].index = i
+            if label in ts_xyz:
+                species[f'TS{i}'] = ARCSpecies(label=f'TS{i}', is_ts=True, xyz=ts_xyz[label])
+        if stored is not None:
+            species['OH_TS1'] = ARCSpecies(label='OH_TS1', smiles=smiles['OH'])
+            rxns[1].reactants = [label.replace('OH', 'OH_TS1') for label in rxns[1].reactants]
+            for label, n_heavy in stored.items():
+                species[label].adaptive_lot_n_heavy = n_heavy
+        with patch('arc.scheduler.Scheduler.run_sp_job'), patch.object(ARCSpecies, 'determine_rotors'), \
+                self.assertLogs('arc', level='INFO') as logs:
+            sched = self.build_scheduler(rxns, list(species.values()), name)
+        levels = [(rxn.label, {sched.get_job_level(spc.label, sched.sp_level, 'sp').simple()
+                               for spc in [*rxn.r_species, *rxn.p_species, rxn.ts_species]
+                               if spc.number_of_heavy_atoms is not None}) for rxn in rxns]
+        warned = [record.getMessage().split()[1] for record in logs.records if record.levelno == logging.WARNING
+                  and 'different adaptive level grains' in record.getMessage()]
+        return levels, [label for label in sched.species_dict if '_TS' in label], \
+            sched.species_dict['OH'].adaptive_lot_n_heavy, warned
+
+    def test_each_of_two_reactions_of_different_size_runs_at_one_level(self):
+        """The first reaction keeps OH and the second gets a copy, whichever is the larger, with one warning"""
+        for first, (labels, levels), n_heavy in (('larger', self.larger_first, 2),
+                                                 ('smaller', self.smaller_first, None)):
+            with self.subTest(first=first):
+                self.assertEqual(self.start_two_reactions(labels, f'adaptive_{first}_first'),
+                                 (levels, ['OH_TS1'], n_heavy, ['OH']))
+
+    def test_two_reactions_in_one_range_share_a_species(self):
+        """There is no copy and no warning if both reactions fall into the range of OH, or both into a higher one"""
+        for labels, level in [(('H + OH <=> H2O', 'H2 + OH <=> H + H2O'), self.small),
+                              (('CH4 + OH <=> CH3 + H2O', 'C3H8 + OH <=> H2O + nC3H7'), self.large)]:
+            with self.subTest(labels=labels):
+                levels, copies, _, warned = self.start_two_reactions(labels, 'adaptive_one_range')
+                self.assertEqual((levels, copies, warned), ([(label, {level}) for label in labels], list(), list()))
+
+    def test_a_restart_keeps_the_copy_and_the_levels_of_two_reactions(self):
+        """A restart file with the copy OH_TS1 gives no second copy, no warning, and the levels of the first run"""
+        for first, (labels, levels), stored in (('larger', self.larger_first, {'OH': 2, 'OH_TS1': 1}),
+                                                ('smaller', self.smaller_first, {'OH_TS1': 2})):
+            with self.subTest(first=first):
+                self.assertEqual(self.start_two_reactions(labels, f'adaptive_{first}_restart', stored=stored),
+                                 (levels, ['OH_TS1'], stored.get('OH'), list()))
 
     def test_unimolecular_no_copy(self):
         """Test that a reaction whose well shares the reaction's grain gets no copies"""
@@ -12329,6 +12419,17 @@ class TestSchedulerReactionChargeBalance(unittest.TestCase):
         self.build_scheduler(rxn, species)
         self.assertEqual(rxn.charge, -1)
 
+    def test_a_ts_that_arc_makes_has_the_atoms_of_all_its_reactants(self):
+        """A reactant that takes part twice is counted twice in the number of atoms of the TS"""
+        smiles = {'HO2': 'O[O]', 'H2O2': 'OO', 'O2': '[O][O]', 'OH': '[OH]', 'H2O': 'O', 'nC3H7': '[CH2]CC',
+                  'iC3H7': 'C[CH]C'}
+        for label, n_atoms in [('HO2 + HO2 <=> H2O2 + O2', 6), ('HO2 + OH <=> H2O + O2', 5), ('nC3H7 <=> iC3H7', 10)]:
+            with self.subTest(label=label):
+                rxn = ARCReaction(label=label)
+                self.build_scheduler(rxn, [ARCSpecies(label=name, smiles=smiles[name])
+                                           for name in rxn.reactants + rxn.products])
+                self.assertEqual(rxn.ts_species.number_of_atoms, n_atoms)
+
 
 class TestSchedulerListedTSState(unittest.TestCase):
     """
@@ -12354,13 +12455,14 @@ class TestSchedulerListedTSState(unittest.TestCase):
                        H -0.4 -0.5 0.87
                        H -0.4 -0.5 -0.87"""}
 
-    def build_scheduler(self, species_list, rxn_list):
+    def build_scheduler(self, species_list, rxn_list, on=tuple()):
         """
-        Build a testing Scheduler that spawns no job of its own.
+        Build a testing Scheduler that spawns no job of its own, unless a job type is on.
 
         Args:
             species_list (list): The species list.
             rxn_list (list): The reaction list.
+            on (tuple, optional): The job types that are on.
 
         Returns:
             Scheduler: The constructed (testing) scheduler.
@@ -12371,7 +12473,7 @@ class TestSchedulerListedTSState(unittest.TestCase):
         return Scheduler(project='listed_ts', ess_settings={'gaussian': ['local']}, species_list=species_list,
                          rxn_list=rxn_list, opt_level=level, sp_level=level, freq_level=level,
                          project_directory=project_directory, testing=True,
-                         job_types={job_type: False for job_type in initialize_job_types()})
+                         job_types={job_type: job_type in on for job_type in initialize_job_types()})
 
     def run_first_job(self, reaction, ts_dict, rxn=None):
         """
@@ -12536,6 +12638,60 @@ class TestSchedulerListedTSState(unittest.TestCase):
         """Test that a TS with no reaction, no geometry and no multiplicity stops ARC before its first job"""
         with self.assertRaisesRegex(SpeciesError, 'multiplicity of TS0'):
             self.build_scheduler([ARCSpecies(species_dict={'label': 'TS0', 'is_ts': True})], list())
+
+    _WATER_TS = {'label': 'TS0', 'is_ts': True, 'xyz': 'O 0.0 0.0 0.0\nH 0.97 0.0 0.0\nH -0.5 1.6 0.0'}
+
+    def start_two_reactions(self, multiplicities, *ts_dicts):
+        """
+        Start the sp jobs of OH + H <=> H2O and H2O <=> OH + H, with ``run_job()`` patched.
+
+        Args:
+            multiplicities (tuple): The multiplicity of each reaction.
+            *ts_dicts (dict): The dictionary of the TS that both reactions share, or of the TS of each.
+
+        Returns:
+            tuple: The TSs, the text of the ``SchedulerError`` (``None`` if the run starts), and the labels of the
+                   species whose jobs were asked for.
+        """
+        wells = [ARCSpecies(label=label, smiles=smiles)
+                 for label, smiles in (('OH', '[OH]'), ('H', '[H]'), ('H2O', 'O'))]
+        tss, error = [ARCSpecies(species_dict=ts_dict) for ts_dict in ts_dicts], None
+        rxns = [ARCReaction(label='OH + H <=> H2O', r_species=wells[:2], p_species=wells[2:],
+                            multiplicity=multiplicities[0], ts_label=tss[0].label),
+                ARCReaction(label='H2O <=> OH + H', r_species=wells[2:], p_species=wells[:2],
+                            multiplicity=multiplicities[1], ts_label=tss[-1].label)]
+        for i, rxn in enumerate(rxns):
+            rxn.index = i
+        with patch('arc.scheduler.Scheduler.run_job') as mock_run_job:
+            try:
+                self.build_scheduler(wells + tss, rxns, on=('sp',))
+            except SchedulerError as e:
+                error = str(e)
+        return tss, error, [call.kwargs['label'] for call in mock_run_job.call_args_list]
+
+    def test_two_reactions_of_different_states_cannot_share_a_ts(self):
+        """ARC stops before any job and names the TS and both reactions, also if the TS states a multiplicity"""
+        for stated in (dict(), {'multiplicity': 1}):
+            with self.subTest(stated=stated):
+                _, error, labels = self.start_two_reactions((1, 3), {**self._WATER_TS, **stated})
+                self.assertRegex(str(error), r'TS0\b.*OH \+ H <=> H2O \(charge 0, multiplicity 1\).*'
+                                             r'H2O <=> OH \+ H \(charge 0, multiplicity 3\).*TS label of its own')
+                self.assertEqual(labels, list())
+
+    def test_two_reactions_of_one_state_can_share_a_ts(self):
+        """The run starts with the sp jobs of H and of the TS, which has the multiplicity of both reactions"""
+        (ts,), error, labels = self.start_two_reactions((3, 3), self._WATER_TS)
+        self.assertEqual((ts.multiplicity, error, labels), (3, None, ['H', 'TS0']))
+
+    def test_a_restart_keeps_the_state_of_the_ts_of_each_reaction(self):
+        """Two TSs with no stated multiplicity keep the index and the state of their reactions in a restart"""
+        ts_dicts = [self._WATER_TS, {**self._WATER_TS, 'label': 'TS1'}]
+        for run in ('first', 'restart'):
+            with self.subTest(run=run):
+                tss, error, _ = self.start_two_reactions((1, 3), *ts_dicts)
+                self.assertIsNone(error)
+                self.assertEqual([(ts.rxn_index, ts.multiplicity) for ts in tss], [(0, 1), (1, 3)])
+                ts_dicts = [ts.as_dict() for ts in tss]
 
 
 class TestSpawnTsJobsCrestQueueJob(unittest.TestCase):
