@@ -7188,6 +7188,9 @@ class Scheduler(object):
         also created for a no-copy participant that is shared across reactions landing on different grains, since a
         single per-species override cannot keep both reactions internally consistent.
 
+        The label of the reaction tells how often each species takes part. After a restart the wells already name the
+        copies, while the label still names their originals, so a copy is then counted by the label of its original.
+
         This runs once during setup, before the reactions are processed, so each reaction is defined with its copies
         from the start (its label, reactants, and products are kept mutually consistent for ``check_attributes`` and
         restart).
@@ -7200,7 +7203,10 @@ class Scheduler(object):
                 logger.warning(f'Could not determine reaction-wide adaptive levels for {rxn.label}, '
                                f'using per-species levels.')
                 continue
-            reaction_n_heavy = sum(spc.number_of_heavy_atoms for spc in reactant_species)
+            counts = [[rxn.get_species_count(label=label, well=well)
+                       or rxn.get_species_count(label=label.removesuffix(f'_TS{rxn_index}'), well=well)
+                       for label in labels] for well, labels in enumerate((rxn.reactants, rxn.products))]
+            reaction_n_heavy = sum(spc.number_of_heavy_atoms * n for spc, n in zip(reactant_species, counts[0]))
             reaction_range = self._adaptive_atom_range(reaction_n_heavy)
             for participants in (rxn.reactants, rxn.products):
                 for pos, label in enumerate(participants):
@@ -7234,7 +7240,8 @@ class Scheduler(object):
                         self.species_dict[copy_label] = copy_spc
                         self.initialize_output_dict(copy_label)
                     participants[pos] = copy_label
-            rxn.label = rxn.arrow.join([rxn.plus.join(rxn.reactants), rxn.plus.join(rxn.products)])
+            rxn.label = rxn.arrow.join(rxn.plus.join(label for label, n in zip(labels, ns) for _ in range(n))
+                                       for labels, ns in zip((rxn.reactants, rxn.products), counts))
 
     def initialize_output_dict(self, label: str | None = None):
         """

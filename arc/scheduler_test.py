@@ -10032,6 +10032,41 @@ class TestSchedulerAdaptiveReactionLevels(unittest.TestCase):
             self.assertEqual((scheds[1].rxn_list[0].label, [name for name in scheds[1].species_dict if '_TS' in name]),
                              ('CH4 + H <=> CH3 + H2', list()))
 
+    def test_a_species_that_takes_part_twice_is_counted_twice(self):
+        """The label keeps a species as often as it takes part, and the level is that of all the heavy atoms"""
+        small, large = 'ccsd(t)-f12/cc-pvtz-f12', 'wb97xd/def2tzvp'
+        adaptive_levels = {(1, 3): {('sp',): Level(repr=small)}, (4, 'inf'): {('sp',): Level(repr=large)}}
+        smiles = {'HO2': 'O[O]', 'H2O2': 'OO', 'O2': '[O][O]', 'vinyl_alcohol': 'C=CO', 'acetaldehyde': 'CC=O',
+                  'CH4': 'C', 'OH': '[OH]', 'CH3': '[CH3]', 'H2O': 'O'}
+        self.maxDiff = None
+        for i, (label, is_own, n_heavy, level) in enumerate([
+                ('HO2 + HO2 <=> H2O2 + O2', False, 4, large), ('H2O2 + O2 <=> HO2 + HO2', False, 4, large),
+                ('vinyl_alcohol + vinyl_alcohol <=> acetaldehyde + acetaldehyde', False, 6, large),
+                ('HO2 + HO2 <=> H2O2 + O2', True, 4, large), ('CH4 + OH <=> CH3 + H2O', False, None, small)]):
+            with self.subTest(label=label, thermo_at_own_level=is_own):
+                wells = [well.split(' + ') for well in label.split(' <=> ')]
+                species = {name: ARCSpecies(label=name, smiles=smiles[name], thermo_at_own_level=is_own)
+                           for name in wells[0] + wells[1]}
+                rxn = ARCReaction(label=label, r_species=[species[name] for name in wells[0]],
+                                  p_species=[species[name] for name in wells[1]])
+                sched = self.build_scheduler(rxn, list(species.values()), f'adaptive_twice_{i}', adaptive_levels)
+                wanted = [[f'{name}_TS0' if is_own else name for name in well] for well in wells]
+                found = [[spc.label for spc in well] for well in rxn.get_reactants_and_products(return_copies=False)]
+                self.assertEqual(
+                    (rxn.label, found, {name: (sched.species_dict[name].adaptive_lot_n_heavy, sched.get_job_level(
+                        name, sched.sp_level, 'sp').simple()) for name in sum(found, list())}),
+                    (' <=> '.join(' + '.join(well) for well in wanted), wanted,
+                     {name: (n_heavy, level) for name in sum(wanted, list())}))
+        with self.subTest('a restart file has the copies in the lists, and the first label'):
+            names = ['HO2', 'H2O2', 'O2']
+            species = [ARCSpecies(label=name, smiles=smiles[name], thermo_at_own_level=True) for name in names]
+            copies = [ARCSpecies(label=f'{name}_TS0', smiles=smiles[name], adaptive_lot_n_heavy=4) for name in names]
+            rxn = ARCReaction(label='HO2 + HO2 <=> H2O2 + O2', r_species=species[:1] * 2, p_species=species[1:])
+            rxn.reactants, rxn.products = ['HO2_TS0'], ['H2O2_TS0', 'O2_TS0']
+            sched = self.build_scheduler(rxn, species + copies, 'adaptive_twice_restart', adaptive_levels)
+            self.assertEqual((rxn.label, list(sched.species_dict)[:6]), (
+                'HO2_TS0 + HO2_TS0 <=> H2O2_TS0 + O2_TS0', [*names, *(f'{name}_TS0' for name in names)]))
+
     def test_spawn_job_uses_override(self):
         """Test that determine_adaptive_level is driven by adaptive_lot_n_heavy when set"""
         spc = ARCSpecies(label='CH4', smiles='C')
