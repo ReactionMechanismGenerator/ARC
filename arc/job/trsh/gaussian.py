@@ -794,14 +794,15 @@ def trsh_gaussian_job(label: str,
             else:
                 couldnt_trsh = True
                 output_errors.append(
-                    f'Error: Could not troubleshoot {job_type} for {label}! Gaussian exhausted memory even after ARC '
-                    f'reached the configured node-memory cap ({max_mem_allocation:.2f} GB total allocation) while '
-                    f'still reserving scheduler headroom. Use a higher-memory node or lower the job cost; '
+                    f'Error: Could not troubleshoot {job_type} for {label}! Gaussian exhausted the memory of a '
+                    f'{memory_gb:.2f} GB job, and no job within the configured node-memory cap '
+                    f'({max_mem_allocation:.2f} GB total allocation) would give it more while still reserving '
+                    f'scheduler headroom. Use a higher-memory node or lower the job cost; '
                 )
                 logger.error(
-                    f'Could not troubleshoot {job_type} job in {software} for {label}. ARC already reached the '
-                    f'configured node-memory cap ({max_mem_allocation:.2f} GB total allocation) and still preserved '
-                    f'Gaussian headroom.'
+                    f'Could not troubleshoot {job_type} job in {software} for {label}. No job within the configured '
+                    f'node-memory cap ({max_mem_allocation:.2f} GB total allocation) would give Gaussian more memory '
+                    f'than this {memory_gb:.2f} GB job did while still preserving its headroom.'
                 )
 
     if attempted_ess_trsh_methods:

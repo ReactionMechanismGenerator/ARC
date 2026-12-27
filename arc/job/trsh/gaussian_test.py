@@ -831,6 +831,24 @@ class TestTrsh(unittest.TestCase):
                             self.assertTrue(out[11])
                             self.assertEqual(out[1].count('memory'), methods.count('memory'))
 
+    def test_trsh_ess_job_gaussian_memory_refusal_states_the_memory_of_the_job(self):
+        """
+        A job at the node cap, or so close below it that a capped job would get no larger %mem, is refused. The error
+        and the log state the memory the job had and the cap, and do not state that the job reached the cap.
+        """
+        label, level = 'lbl', {'method': 'wb97xd', 'basis': 'def2tzvp'}
+        status = {'keywords': ['Memory'], 'error': 'Insufficient job memory.'}
+        cap = settings['servers']['server2']['memory'] * \
+            settings['default_job_settings']['job_max_server_node_memory_allocation']
+        for memory_gb in (cap * 0.98, cap):
+            with self.subTest(memory_gb=memory_gb), self.assertLogs(get_logger(), level='ERROR') as captured:
+                out = trsh.trsh_ess_job(label, level, 'server2', status, 'opt', 'gaussian', False, memory_gb, 2, 8, [])
+                self.assertTrue(out[11])
+                for message in (''.join(out[0]), captured.output[0]):
+                    self.assertIn(f'{memory_gb:.2f} GB job', message)
+                    self.assertIn(f'node-memory cap ({cap:.2f} GB total allocation)', message)
+                    self.assertNotIn('reached', message)
+
     def test_trsh_ess_job_gaussian_memory_ladder_terminates_within_the_node(self):
         """
         Each memory round gives a job with a larger %mem than the previous one and a submit script that requests no
