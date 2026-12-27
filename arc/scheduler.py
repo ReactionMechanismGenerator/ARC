@@ -6264,7 +6264,8 @@ class Scheduler(object):
         Using the following methods:
         1. freeze: freezing specific internal coordinates or all torsions other than the scan's pivots
         2. inc_res: increasing the scan resolution.
-        3. change conformer: changing to a conformer with a lower energy
+        3. change conformer: changing to a conformer with a lower energy. The ``ts_checks`` of a TS are reset,
+           since they describe the geometry that is replaced.
 
         Args:
             job (JobAdapter): The scan Job object.
@@ -6328,6 +6329,7 @@ class Scheduler(object):
                         xyz=new_xyz)
                 if is_isomorphic:
                     self.species_dict[label].final_xyz = new_xyz
+                    self.species_dict[label].populate_ts_checks()
                     # Remove all completed rotor calculation information.
                     for rotor in self.species_dict[label].rotors_dict.values():
                         # Don't initialize all parameters, e.g., `times_dihedral_set` needs to remain as is.

@@ -8454,6 +8454,58 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         mock_run_opt.assert_called_once()
 
     @patch('arc.scheduler.Scheduler.run_job')
+    def test_a_changed_ts_conformer_is_not_covered_by_the_checks_of_the_previous_geometry(self, mock_run_job):
+        """
+        A validated TS whose rotor scan found a lower conformer has its checks reset, so if the optimization of the
+        new conformer fails for good, the next TS guess is optimized.
+        """
+        label = 'TS_changed'
+        xyzs = [str_to_xyz(f"""N       0.91779059    0.51946178    0.00000000
+        H       1.81402049    1.03819414    0.00000000
+        H       0.00000000    0.00000000    0.00000000
+        H       0.91779059    1.22790192    {z}""") for z in (0.72426890, 0.90000000, 1.30000000)]
+        first_xyz, changed_xyz, second_guess_xyz = xyzs
+        ts_spc = ARCSpecies(label=label, is_ts=True, xyz=first_xyz, multiplicity=1, charge=0, compute_thermo=False)
+        ts_spc.ts_guesses = [TSGuess(index=index, method='heuristics', success=True, energy=100.0 + index, xyz=xyz,
+                                     execution_time='0:00:01') for index, xyz in enumerate([first_xyz, second_guess_xyz])]
+        for tsg, xyz in zip(ts_spc.ts_guesses, [first_xyz, second_guess_xyz]):
+            tsg.opt_xyz = xyz
+        ts_spc.chosen_ts, ts_spc.chosen_ts_list, ts_spc.ts_guesses_exhausted = 0, [0], False
+        project_directory = tempfile.mkdtemp(prefix='test_changed_ts_conformer_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        sched = Scheduler(project='test_changed_ts_conformer', ess_settings=self.ess_settings, species_list=[ts_spc],
+                          opt_level=Level(repr=default_levels_of_theory['opt']),
+                          freq_level=Level(repr=default_levels_of_theory['freq']),
+                          sp_level=Level(repr=default_levels_of_theory['sp']),
+                          ts_guess_level=Level(repr=default_levels_of_theory['ts_guesses']),
+                          project_directory=project_directory, testing=True, job_types=self.job_types1)
+        sched.trsh_ess_jobs, sched.trsh_rotors = True, True
+        ts_spc.final_xyz = first_xyz
+        ts_spc.rotors_dict = {0: {'pivots': [1, 2], 'scan': [3, 1, 2, 4], 'scan_path': '',
+                                  'invalidation_reason': '', 'success': None, 'symmetry': None,
+                                  'times_dihedral_set': 0, 'trsh_methods': [], 'trsh_counter': 0}}
+        ts_spc.ts_checks = {'E0': True, 'e_elect': True, 'IRC': True, 'freq': True, 'NMD': True, 'warnings': 'old; '}
+
+        scan_job = SimpleNamespace(species_label=label, rotor_index=0, torsions=[[3, 1, 2, 4]], job_name='scan_a200')
+        success, _ = sched.troubleshoot_scan_job(job=scan_job, methods={'change conformer': changed_xyz})
+        self.assertTrue(success)
+        self.assertEqual(ts_spc.final_xyz, changed_xyz)
+        self.assertEqual(ts_spc.ts_checks,
+                         {'E0': None, 'e_elect': None, 'IRC': None, 'freq': None, 'NMD': None, 'warnings': ''})
+
+        mock_run_job.reset_mock()
+        opt_job = SimpleNamespace(job_adapter='gaussian', job_type='opt', job_name='opt_a201', server='server1',
+                                  job_status=['done', {'status': 'errored', 'keywords': ['Syntax'], 'error': 'e',
+                                                       'line': 'l'}],
+                                  ess_trsh_methods=list(), fine=False, job_memory_gb=14, cpu_cores=8, checkfile=None,
+                                  torsions=None, dihedrals=None, directed_scan_type=None, rotor_index=None)
+        sched.troubleshoot_ess(label=label, job=opt_job, level_of_theory=Level(method='wb97xd', basis='def2tzvp'))
+        self.assertEqual(ts_spc.chosen_ts, 1)
+        mock_run_job.assert_called_once()
+        self.assertEqual(mock_run_job.call_args.kwargs['job_type'], 'opt')
+        self.assertEqual(mock_run_job.call_args.kwargs['xyz'], second_guess_xyz)
+
+    @patch('arc.scheduler.Scheduler.run_job')
     def test_troubleshoot_scan_job_skips_isomorphism_for_ts_non_conformer(self, mock_run_job):
         """troubleshoot_scan_job must not call check_xyz_isomorphism for a TS in the non-'change conformer' branch."""
         ts_xyz = str_to_xyz("""N       0.91779059    0.51946178    0.00000000
