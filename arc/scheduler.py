@@ -890,14 +890,17 @@ class Scheduler(object):
             logger.info('\n\n')
 
         for species in self.species_list:
+            if species.is_ts and species.multiplicity is None and species.rxn_label is None:
+                raise SpeciesError(f'Specify the multiplicity of {species.label}: it has no reaction and no xyz.')
+            if 'charge' in species.deduced_state:
+                species.check_multiplicity_parity()
+        for species in self.species_list:
             if not isinstance(species, ARCSpecies):
                 raise SpeciesError(f"Each species in 'species_list' must be an ARCSpecies object. "
                                    f"Got type {type(species)} for {species.label}")
             if species.label in self.unique_species_labels:
                 raise SpeciesError(f"Each species in 'species_list' has to have a unique label. "
                                    f"Label of species {species.label} is not unique.")
-            if species.is_ts and species.multiplicity is None and species.rxn_label is None:
-                raise SpeciesError(f'Specify the multiplicity of {species.label}: it has no reaction and no xyz.')
             if species.mol is None and not species.is_ts:
                 # we'll attempt to infer .mol for a TS after we attain xyz for it
                 # for a non-TS, this attribute should already be set by this point
@@ -6834,6 +6837,8 @@ class Scheduler(object):
                             break
                     else:
                         raise SchedulerError(f'Could not find species {spc_label} in the restart file')
+                    if 'charge' in species.deduced_state:
+                        species.check_multiplicity_parity()
                     job_description['species'] = [self.species_dict[label] for label in job_description['species_labels']] \
                         if 'species_labels' in job_description else None
                     if 'species_labels' in job_description:
