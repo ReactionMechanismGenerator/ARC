@@ -4114,7 +4114,7 @@ class Scheduler(object):
             known_points = self.get_known_scan_points(label=label, rotor_index=rotor_index)
             if not known_points:
                 self.species_dict[label].rotors_dict[rotor_index]['directed_scan'] = dict()
-            modified_xyz = xyz
+            modified_xyz, initial_xyz = xyz, self.species_dict[label].initial_xyz
             if 'diagonal' not in directed_scan_type:
                 # increment dihedrals one by one (resulting in an ND scan)
                 points = list(itertools.product(*[dihedrals[tuple(torsion)] for torsion in torsions]))
@@ -4129,6 +4129,7 @@ class Scheduler(object):
                     self.species_dict[label].set_dihedral(scan=torsion, index=0, deg_abs=dihedral, count=False,
                                                           xyz=modified_xyz)
                     modified_xyz = self.species_dict[label].initial_xyz
+                self.species_dict[label].initial_xyz = initial_xyz
                 self.species_dict[label].rotors_dict[rotor_index]['number_of_running_jobs'] += 1
                 self.run_job(label=label, xyz=modified_xyz, level_of_theory=self.scan_level, job_type='directed_scan',
                              directed_scan_type=directed_scan_type, torsions=torsions, dihedrals=list(point),
