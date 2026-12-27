@@ -16073,6 +16073,23 @@ class TestConformerEnergyRecord(queue_probe._FakeQueueTestCase):
         self.assertEqual({job.level.energy_key() for job in jobs.values()}, {level.energy_key()})
         self.assertIn('novaracc', level.energy_key())
 
+    def test_basis_with_a_hyphen_is_ranked(self):
+        """The levels are ``def2-svp`` and ``def2-tzvp``: single jobs, a pipe with a task handed over, and a restart."""
+        self.opt_level, self.sp_level = (Level(method='wb97xd', basis=basis, software='gaussian')
+                                         for basis in ('def2-svp', 'def2-tzvp'))
+        for kinds, kind, conf_opt in ((self.NO_SP, 'opt', ('high', 'crash')), (self.WITH_SP, 'sp', ('high', 'good'))):
+            with self.subTest('single jobs', kinds=kinds):
+                self.run_jobs(kinds, copy.deepcopy(self.COMPUTED_PREFERS_1) | {'conf_sp_0': [('high', 1)]})
+                self.assert_conformers(1, [0.1, 0.0], [kind] * 2)
+            with self.subTest('pipe', kinds=kinds):
+                self.run_pipes(kinds, conf_opt=conf_opt, conf_sp=('high', 'crash'))
+                self.assertEqual(self.started(), [f'conf_{kind}_1', 'opt'])
+                self.assert_conformers(1, [0.1, 0.0], [kind] * 2)
+        with self.subTest('restart'):
+            self.new_run(plan={'conf_opt_0': [('high', 1)], 'conf_sp_0': [('high', 5)]})
+            self.assertEqual(self.restart(self.WITH_SP, self.killed_while_conf_sp_0_runs(self.WITH_SP)), ['opt'])
+            self.assert_conformers(1, [0.1, 0.0], ['sp', 'sp'])
+
 
 if __name__ == '__main__':
     unittest.main(testRunner=unittest.TextTestRunner(verbosity=2))

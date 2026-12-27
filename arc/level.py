@@ -139,12 +139,13 @@ class Level(object):
     def energy_key(self) -> str:
         """
         Get the key of the levels whose energies can be compared: the string representation without the software and
-        its version. The order of the ``args`` does not change it.
+        its version. The order of the ``args`` does not change it, nor does writing the basis ``def2-x`` or ``def2x``.
 
         Returns:
             str: The energy key.
         """
         level = copy.copy(self)
+        level.basis = self.basis.lower().replace('def2-', 'def2') if self.basis is not None else None
         level.args = {key: dict(sorted(arg.items())) if isinstance(arg, dict) else arg
                       for key, arg in sorted((self.args or dict()).items())}
         return level.string_representation(include_software=False)

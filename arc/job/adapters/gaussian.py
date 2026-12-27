@@ -277,7 +277,7 @@ class GaussianAdapter(JobAdapter):
 
         if self.level.method == 'cbs-qb3-paraskevas':
             # convert cbs-qb3-paraskevas to cbs-qb3
-            self.level.method = 'cbs-qb3'
+            input_dict['method'] = 'cbs-qb3'
 
         # Job type specific options
         max_c = 100

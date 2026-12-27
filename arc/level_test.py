@@ -401,6 +401,18 @@ class TestLevel(unittest.TestCase):
         self.assertEqual(*(Level(method='hf', basis='sto-3g', software='orca', args={'block': args}).energy_key()
                            for args in (blocks, dict(sorted(blocks.items())))))
 
+    def test_energy_key_of_a_basis_with_a_hyphen(self):
+        """``def2-tzvp`` and ``def2tzvp`` have one key, in any case of letters, also in a solvation scheme level."""
+        level = Level(method='wb97xd', basis='def2tzvp', software='gaussian')
+        for basis in ('def2-tzvp', 'Def2-TZVP', 'DEF2TZVP'):
+            with self.subTest(basis=basis):
+                other = Level(method='wb97xd', software='gaussian')
+                other.basis = basis
+                self.assertEqual((other.energy_key(), other.basis), (level.energy_key(), basis))
+                schemes = [Level(method='ccsd(t)', basis='cc-pvtz', solvation_method='smd', solvent='water',
+                                 solvation_scheme_level=scheme) for scheme in (level, other)]
+                self.assertEqual(schemes[0].energy_key(), schemes[1].energy_key())
+
     def test_get_freq_scale_factor_key(self):
         """Test the get_freq_scale_factor_key() function."""
         key = 'wb97xd/def2tzvp, software: gaussian'
