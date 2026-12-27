@@ -740,19 +740,37 @@ class TestTrsh(unittest.TestCase):
         self.assertFalse(out[11])
         self.assertEqual(out[8], 8)
 
+    def create_gaussian_job(self, server, job_memory_gb, ess_trsh_methods):
+        """
+        Create a queue job, whose memory ``set_cpu_and_mem()`` sets.
+
+        Args:
+            server (str): The server name.
+            job_memory_gb (float): The queue memory in GB.
+            ess_trsh_methods (list[str]): The troubleshooting methods tried.
+
+        Returns:
+            GaussianAdapter: The job.
+        """
+        project_directory = tempfile.mkdtemp(prefix='test_trsh_memory_cap_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        return GaussianAdapter(execution_type='queue', job_type='opt', level=Level(method='wb97xd', basis='def2tzvp'),
+                               project='test', project_directory=project_directory, server=server,
+                               job_memory_gb=job_memory_gb,
+                               species=[ARCSpecies(label='H2O', xyz=['O 0.0 0.0 0.0\nH 0.0 0.0 0.97\nH 0.94 0.0 -0.24'])],
+                               testing=True, ess_trsh_methods=list(ess_trsh_methods))
+
     def test_trsh_ess_job_gaussian_memory_request_covered_by_the_cap(self):
         """
-        A request whose whole-GB queue memory is above the node cap, but which the %mem of a job at the cap
-        covers, is raised to the cap, and the %mem the adapter writes for that memory covers the request.
+        The largest request that the %mem of a capped job covers is raised to the node cap. The job the adapter
+        creates at the cap covers the request and asks the scheduler for no more memory than the node has.
         """
         label, level = 'lbl', {'method': 'wb97xd', 'basis': 'def2tzvp'}
-        cap = settings['servers']['server2']['memory'] * \
-            settings['default_job_settings']['job_max_server_node_memory_allocation']
+        node_memory_gb = settings['servers']['server2']['memory']
+        cap = node_memory_gb * settings['default_job_settings']['job_max_server_node_memory_allocation']
         headroom = settings['gaussian_memory_headroom_fractions'][0]
-        covered_mib = math.floor(submit_script_memory_mib(cap) * headroom)
-        needed_mw = covered_mib // 8
+        needed_mw = math.floor(submit_script_memory_mib(cap, capped=True) * headroom) // 8
         status = {'keywords': ['Memory'], 'error': f'Gaussian requires at least %mem={needed_mw}MW to complete this step.'}
-        self.assertGreater(trsh.get_gaussian_requested_memory_gb(status['error'], []), cap)
         self.assertEqual(trsh.get_gaussian_requested_memory_gb(status['error'], [], cap), cap)
 
         out = trsh.trsh_ess_job(label, level, 'server2', status, 'opt', 'gaussian', False, 4, 2, 8, [])
@@ -760,90 +778,103 @@ class TestTrsh(unittest.TestCase):
         self.assertIn('memory', out[1])
         self.assertEqual(out[8], cap)
 
-        project_directory = tempfile.mkdtemp(prefix='test_trsh_memory_cap_')
-        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
-        job = GaussianAdapter(execution_type='queue', job_type='opt', level=Level(**level), project='test',
-                              project_directory=project_directory, server='server2', job_memory_gb=out[8],
-                              species=[ARCSpecies(label='H2O', xyz=['O 0.0 0.0 0.0\nH 0.0 0.0 0.97\nH 0.94 0.0 -0.24'])],
-                              testing=True, ess_trsh_methods=list(out[1]))
+        job = self.create_gaussian_job(server='server2', job_memory_gb=out[8], ess_trsh_methods=out[1])
         job.set_cpu_and_mem()
-        self.assertNotIn('max_total_job_memory', job.job_status[1]['keywords'])
+        self.assertIn('max_total_job_memory', job.job_status[1]['keywords'])
         self.assertEqual(job.job_memory_gb, cap)
+        self.assertLessEqual(job.submit_script_memory_mib, node_memory_gb * 1024)
+        self.assertEqual(job.input_file_memory, trsh.get_gaussian_input_memory_mib(cap, cap, out[1]))
         self.assertGreaterEqual(job.input_file_memory, needed_mw * 8)
 
     def test_requested_memory_on_a_64_gb_node(self):
-        """A 7700 MW request on a node capped at 60.8 GB is whole-GB 61 GB, and 60.8 GB covers it."""
-        error = 'Gaussian requires at least %mem=7700MW to complete this step.'
-        headroom = settings['gaussian_memory_headroom_fractions'][0]
-        self.assertEqual(headroom, 0.9)
-        self.assertEqual(trsh.get_gaussian_requested_memory_gb(error, []), 61)
-        self.assertEqual(trsh.get_gaussian_requested_memory_gb(error, [], 60.8), 60.8)
-        self.assertGreaterEqual(math.floor(submit_script_memory_mib(60.8) * headroom), 7700 * 8)
-        self.assertEqual(trsh.get_gaussian_requested_memory_gb(error, [], 64 * 0.95), 60.8)
-        self.assertEqual(trsh.get_gaussian_requested_memory_gb(error, [], 61), 61)
-        self.assertEqual(trsh.get_gaussian_requested_memory_gb(error, [], 60), 61)
+        """On a node capped at 60.8 GB, a request of up to 7354 MW gives 60.8 GB, and a larger one is above the cap."""
+        def error(needed_mw):
+            return f'Gaussian requires at least %mem={needed_mw}MW to complete this step.'
+        self.assertEqual(settings['gaussian_memory_headroom_fractions'][0], 0.9)
+        self.assertEqual(trsh.get_gaussian_input_memory_mib(60.8, 60.8, []), 58835)
+        self.assertEqual(trsh.get_gaussian_requested_memory_gb(error(7354), []), 59)
+        for cap in (60.8, 64 * 0.95):
+            self.assertEqual(trsh.get_gaussian_requested_memory_gb(error(7000), [], cap), 56)
+            self.assertEqual(trsh.get_gaussian_requested_memory_gb(error(7354), [], cap), 60.8)
+            self.assertEqual(trsh.get_gaussian_requested_memory_gb(error(7355), [], cap), 61)
+            self.assertEqual(trsh.get_gaussian_requested_memory_gb(error(7700), [], cap), 64)
         self.assertIsNone(trsh.get_gaussian_requested_memory_gb('no request here', [], 60.8))
 
-    def test_trsh_ess_job_gaussian_memory_request_of_a_capped_job_is_resubmitted_at_the_cap(self):
+    def test_cap_gaussian_memory_gb(self):
+        """A memory whose submit script would request more than that of a capped job is replaced by the cap."""
+        for memory_gb, expected in [(28, 28), (58, 58), (59, 60.8), (60, 60.8), (60.8, 60.8), (122, 60.8)]:
+            with self.subTest(memory_gb=memory_gb):
+                self.assertEqual(trsh.cap_gaussian_memory_gb(memory_gb, 60.8), expected)
+
+    def test_trsh_ess_job_gaussian_memory_of_a_capped_job_is_not_resubmitted(self):
         """
-        A job the adapter capped at the node memory, which ran with the capped overhead, is resubmitted at exactly
-        the cap, never below the memory it failed with, when Gaussian's request fits there with the default
-        overhead, whether or not an earlier memory remedy is on record.
+        A job that ran at the node cap, whether it requested the cap or more, is not resubmitted for more memory,
+        whether Gaussian names the memory it needs and whether or not an earlier memory remedy is on record.
         """
         label, level = 'lbl', {'method': 'wb97xd', 'basis': 'def2tzvp'}
         cap = settings['servers']['server2']['memory'] * \
             settings['default_job_settings']['job_max_server_node_memory_allocation']
-        headroom = settings['gaussian_memory_headroom_fractions'][0]
-        capped_mib = math.floor(submit_script_memory_mib(cap, capped=True) * headroom)
-        covered_mib = math.floor(submit_script_memory_mib(cap) * headroom)
-        project_directory = tempfile.mkdtemp(prefix='test_trsh_memory_capped_')
-        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
-        failed_job = GaussianAdapter(
-            execution_type='queue', job_type='opt', level=Level(**level), project='test',
-            project_directory=project_directory, server='server2', job_memory_gb=244,
-            species=[ARCSpecies(label='H2O', xyz=['O 0.0 0.0 0.0\nH 0.0 0.0 0.97\nH 0.94 0.0 -0.24'])],
-            testing=True)
-        self.assertEqual(failed_job.job_memory_gb, cap)
-        self.assertEqual(failed_job.input_file_memory, capped_mib)
-        for needed_mw in (capped_mib // 8 + 1, covered_mib // 8):
-            self.assertGreater(needed_mw * 8, capped_mib)
-            status = {'keywords': ['Memory'],
-                      'error': f'Gaussian requires at least %mem={needed_mw}MW to complete this step.'}
-            for failed_memory_gb in (failed_job.job_memory_gb, 244):
-                for methods in ([], ['memory'], ['memory', 'trsh_attempt']):
-                    out = trsh.trsh_ess_job(label, level, 'server2', status, 'opt', 'gaussian', False,
-                                            failed_memory_gb, 2, 8, list(methods))
-                    self.assertFalse(out[11], (needed_mw, failed_memory_gb, methods))
-                    self.assertIn('memory', out[1])
-                    self.assertEqual(out[8], cap)
-                    next_job = GaussianAdapter(
-                        execution_type='queue', job_type='opt', level=Level(**level), project='test',
-                        project_directory=project_directory, server='server2', job_memory_gb=out[8],
-                        species=[ARCSpecies(label='H2O', xyz=['O 0.0 0.0 0.0\nH 0.0 0.0 0.97\nH 0.94 0.0 -0.24'])],
-                        testing=True, ess_trsh_methods=list(out[1]))
-                    self.assertGreaterEqual(next_job.input_file_memory, needed_mw * 8)
-                    self.assertGreater(next_job.input_file_memory, capped_mib)
+        for job_memory_gb in (cap, 244):
+            failed_job = self.create_gaussian_job(server='server2', job_memory_gb=job_memory_gb, ess_trsh_methods=[])
+            self.assertEqual(failed_job.job_memory_gb, cap)
+            capped_mib = failed_job.input_file_memory
+            default_overhead_mw = math.floor(
+                submit_script_memory_mib(cap) * settings['gaussian_memory_headroom_fractions'][0]) // 8
+            errors = [f'Gaussian requires at least %mem={needed_mw}MW to complete this step.'
+                      for needed_mw in (capped_mib // 8, capped_mib // 8 + 1, default_overhead_mw)]
+            for error in errors + ['Insufficient job memory.']:
+                for failed_memory_gb in (failed_job.job_memory_gb, job_memory_gb):
+                    for methods in ([], ['memory'], ['memory', 'trsh_attempt']):
+                        with self.subTest(error=error, failed_memory_gb=failed_memory_gb, methods=methods):
+                            out = trsh.trsh_ess_job(label, level, 'server2', {'keywords': ['Memory'], 'error': error},
+                                                    'opt', 'gaussian', False, failed_memory_gb, 2, 8, list(methods))
+                            self.assertTrue(out[11])
+                            self.assertEqual(out[1].count('memory'), methods.count('memory'))
+
+    def test_trsh_ess_job_gaussian_memory_ladder_terminates_within_the_node(self):
+        """
+        Each memory round gives a job with a larger %mem than the previous one and a submit script that requests no
+        more than the node has, until the job at the cap fails and the ladder ends.
+        """
+        label, level = 'lbl', {'method': 'wb97xd', 'basis': 'def2tzvp'}
+        node_memory_gb = settings['servers']['server2']['memory']
+        cap = node_memory_gb * settings['default_job_settings']['job_max_server_node_memory_allocation']
+        for first_memory_gb in (14, 60, 120):
+            with self.subTest(first_memory_gb=first_memory_gb):
+                job = self.create_gaussian_job(server='server2', job_memory_gb=first_memory_gb, ess_trsh_methods=[])
+                for _ in range(10):
+                    out = trsh.trsh_ess_job(label, level, 'server2',
+                                            {'keywords': ['Memory'], 'error': 'Insufficient job memory.'}, 'opt',
+                                            'gaussian', False, job.job_memory_gb, 2, 8, list(job.ess_trsh_methods))
+                    if out[11]:
+                        break
+                    next_job = self.create_gaussian_job(server='server2', job_memory_gb=out[8], ess_trsh_methods=out[1])
+                    self.assertGreater(next_job.input_file_memory, job.input_file_memory)
+                    self.assertLessEqual(next_job.submit_script_memory_mib, node_memory_gb * 1024)
+                    job = next_job
+                self.assertTrue(out[11])
+                self.assertEqual(job.job_memory_gb, cap)
 
     def test_gaussian_memory_raises_input_memory(self):
-        """The %mem of the next job is compared with that of the failed job under the overhead each one ran with."""
+        """The %mem of the next job is compared with that of the failed job under the overhead each one gets."""
         cap = 60.8
         self.assertTrue(trsh.gaussian_memory_raises_input_memory(14, 28, cap, []))
         self.assertFalse(trsh.gaussian_memory_raises_input_memory(28, 14, cap, []))
         self.assertFalse(trsh.gaussian_memory_raises_input_memory(14, 14, cap, []))
-        self.assertTrue(trsh.gaussian_memory_raises_input_memory(cap, cap, cap, []))
-        self.assertTrue(trsh.gaussian_memory_raises_input_memory(64, cap, cap, []))
-        self.assertTrue(trsh.gaussian_memory_raises_input_memory(cap, cap, cap, ['memory']))
-        self.assertFalse(trsh.gaussian_memory_raises_input_memory(cap, 64, cap, ['memory']))
-        self.assertFalse(trsh.gaussian_memory_raises_input_memory(cap, 64, cap, []))
         self.assertTrue(trsh.gaussian_memory_raises_input_memory(30, cap, cap, ['memory']))
+        self.assertTrue(trsh.gaussian_memory_raises_input_memory(58, cap, cap, []))
+        self.assertFalse(trsh.gaussian_memory_raises_input_memory(60, cap, cap, []))
+        for methods in ([], ['memory']):
+            for memory_gb in (cap, 64):
+                for new_memory_gb in (cap, 64):
+                    self.assertFalse(trsh.gaussian_memory_raises_input_memory(memory_gb, new_memory_gb, cap, methods))
 
     def test_trsh_ess_job_gaussian_memory_request_beyond_the_cap_is_refused(self):
         """A request one megaword beyond what the %mem of a job at the node cap covers is refused."""
         label, level = 'lbl', {'method': 'wb97xd', 'basis': 'def2tzvp'}
         cap = settings['servers']['server2']['memory'] * \
             settings['default_job_settings']['job_max_server_node_memory_allocation']
-        headroom = settings['gaussian_memory_headroom_fractions'][0]
-        needed_mw = math.floor(submit_script_memory_mib(cap) * headroom) // 8 + 1
+        needed_mw = trsh.get_gaussian_input_memory_mib(cap, cap, []) // 8 + 1
         status = {'keywords': ['Memory'], 'error': f'Gaussian requires at least %mem={needed_mw}MW to complete this step.'}
         self.assertGreater(trsh.get_gaussian_requested_memory_gb(status['error'], [], cap), cap)
         out = trsh.trsh_ess_job(label, level, 'server2', status, 'opt', 'gaussian', False, 4, 2, 8, [])
