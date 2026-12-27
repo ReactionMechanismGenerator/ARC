@@ -27,6 +27,7 @@ import math
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 import unittest.mock as mock
@@ -43,6 +44,7 @@ from arc.job.adapters.ts.rits_ts import (DEFAULT_N_SAMPLES,
                                          process_rits_tsg,
                                          write_xyz_file,
                                          )
+from arc.job.local_test import child_has_ended, write_program_with_a_child
 from arc.plotter import save_geo
 from arc.reaction import ARCReaction
 from arc.species.converter import str_to_xyz, compare_confs
@@ -782,6 +784,26 @@ class TestRitSGracefulSkip(unittest.TestCase):
             # Must not raise — adapter swallows TimeoutExpired and returns.
             adapter.execute_incore()
         self.assertEqual(seen_timeouts, [1])
+        self.assertEqual(len(rxn.ts_species.ts_guesses), 0)
+
+    def test_a_timeout_ends_the_programs_that_the_script_started(self):
+        """No program of RitS runs on after the time limit"""
+        rxn = _build_rxn_isomerization_propyl()
+        folder = tempfile.mkdtemp(dir=self.output_dir)
+        adapter = RitSAdapter(job_type='tsg',
+                              reactions=[rxn],
+                              testing=True,
+                              project='test_rits',
+                              project_directory=os.path.join(folder, 'project'))
+        adapter.rits_subprocess_timeout = 5
+        with mock.patch('arc.job.adapters.ts.rits_ts._rits_environment_ready', return_value=True), \
+             mock.patch('arc.job.adapters.ts.rits_ts.RITS_PYTHON', sys.executable), \
+             mock.patch('arc.job.adapters.ts.rits_ts.RITS_SCRIPT_PATH', write_program_with_a_child(folder)), \
+             mock.patch('arc.job.adapters.ts.rits_ts.RITS_REPO_PATH', '/fake/RitS'), \
+             mock.patch('arc.job.adapters.ts.rits_ts.RITS_CKPT_PATH', '/fake/rits.ckpt'):
+            adapter.execute_incore()
+        self.assertTrue(os.path.isfile(os.path.join(folder, 'ready')))
+        self.assertTrue(child_has_ended(folder))
         self.assertEqual(len(rxn.ts_species.ts_guesses), 0)
 
     def test_missing_checkpoint_logs_and_returns(self):

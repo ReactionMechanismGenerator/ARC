@@ -51,6 +51,7 @@ from arc.job.adapters.ts.goflow_ts import (
     build_atom_mapped_smiles,
     process_goflow_tsg,
 )
+from arc.job.local_test import child_has_ended, write_program_with_a_child
 from arc.reaction import ARCReaction
 from arc.settings import settings as settings_mod
 from arc.species.converter import str_to_xyz, xyz_to_str
@@ -811,6 +812,28 @@ class TestExecuteIncoreWithMockedSubprocess(unittest.TestCase):
             # Must not raise — adapter swallows TimeoutExpired and continues.
             adapter.execute_incore()
         # No TSGuess appended (subprocess never wrote output.yml).
+        self.assertEqual(len(self.rxn.ts_species.ts_guesses), 0)
+
+    def test_a_timeout_ends_the_programs_that_the_script_started(self):
+        """No program of GoFlow runs on after the time limit"""
+        adapter = GoFlowAdapter(project='goflow_timeout',
+                                project_directory=os.path.join(self.tmpdir, 'project'),
+                                job_type='tsg',
+                                reactions=[self.rxn],
+                                testing=False)
+        adapter.goflow_subprocess_timeout = 5
+        script = write_program_with_a_child(self.tmpdir)
+        with unittest.mock.patch('arc.job.adapters.ts.goflow_ts._goflow_environment_ready', return_value=True), \
+             unittest.mock.patch('arc.job.adapters.ts.goflow_ts._within_goflow_supported_domain',
+                                 return_value=(True, '')), \
+             unittest.mock.patch('arc.job.adapters.ts.goflow_ts.GOFLOW_PYTHON', sys.executable), \
+             unittest.mock.patch('arc.job.adapters.ts.goflow_ts.GOFLOW_SCRIPT_PATH', script), \
+             unittest.mock.patch('arc.job.adapters.ts.goflow_ts.GOFLOW_REPO_PATH', self.tmpdir), \
+             unittest.mock.patch('arc.job.adapters.ts.goflow_ts.GOFLOW_CKPT_PATH', '/dev/null'), \
+             unittest.mock.patch('arc.job.adapters.ts.goflow_ts.GOFLOW_FEAT_DICT_PATH', '/dev/null'):
+            adapter.execute_incore()
+        self.assertTrue(os.path.isfile(os.path.join(self.tmpdir, 'ready')))
+        self.assertTrue(child_has_ended(self.tmpdir))
         self.assertEqual(len(self.rxn.ts_species.ts_guesses), 0)
 
 

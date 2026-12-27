@@ -6,6 +6,7 @@ This module contains unit tests of the arc.job.local module
 """
 
 import datetime
+import fcntl
 import os
 import shutil
 import sys
@@ -26,6 +27,50 @@ SLURM_LISTING = ['             JOBID PARTITION     NAME     USER ST       TIME  
                  '              4242     short      a42     user  R       0:01      1 node01']
 
 REAL_SLEEP = time.sleep
+
+
+def write_program_with_a_child(folder: str) -> str:
+    """
+    Write a Python program that starts a second program and waits for it.
+    The second program locks the file ``lock``, then makes the file ``ready``, then sleeps for 60 seconds.
+
+    Args:
+        folder (str): The existing folder for the program and for the two files.
+
+    Returns:
+        str: The path to the program.
+    """
+    child = '\n'.join(['import fcntl, time',
+                       f'lock = open({os.path.join(folder, "lock")!r}, "w")',
+                       'fcntl.flock(lock, fcntl.LOCK_EX)',
+                       f'open({os.path.join(folder, "ready")!r}, "w").close()',
+                       'time.sleep(60)'])
+    path = os.path.join(folder, 'program_with_a_child.py')
+    with open(path, 'w') as f:
+        f.write(f'import subprocess, sys\nsubprocess.run([sys.executable, "-c", {child!r}])\n')
+    return path
+
+
+def child_has_ended(folder: str) -> bool:
+    """
+    Check whether the second program of ``write_program_with_a_child()`` ends within 10 seconds.
+    The system frees the lock of a program that is gone.
+
+    Args:
+        folder (str): The folder that the program was written into.
+
+    Returns:
+        bool: Whether the lock is free.
+    """
+    deadline = time.monotonic() + 10
+    with open(os.path.join(folder, 'lock')) as lock:
+        while time.monotonic() < deadline:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return True
+            except BlockingIOError:
+                REAL_SLEEP(0.1)
+    return False
 
 
 class TestLocal(unittest.TestCase):
@@ -371,6 +416,32 @@ class TestLocalQueueQueryExitStatus(unittest.TestCase):
             local.execute_command(f'true; sleep 1.5; touch {marker}', timeout=0.3)
         REAL_SLEEP(2)
         self.assertFalse(os.path.exists(marker))
+
+    def test_run_with_timeout_ends_the_group_when_it_is_interrupted(self):
+        """An interrupt ends every program of the command, and is raised again"""
+        ready, communicate, calls = os.path.join(self.tmp, 'ready'), local.subprocess.Popen.communicate, list()
+
+        def interrupted_communicate(process, *args, **kwargs):
+            calls.append(process)
+            if len(calls) > 1:
+                return communicate(process, *args, **kwargs)
+            deadline = time.monotonic() + 10
+            while not os.path.isfile(ready) and time.monotonic() < deadline:
+                REAL_SLEEP(0.1)
+            raise KeyboardInterrupt
+
+        command = [sys.executable, write_program_with_a_child(self.tmp)]
+        with patch('arc.job.local.subprocess.Popen.communicate', new=interrupted_communicate):
+            with self.assertRaises(KeyboardInterrupt):
+                local.run_with_timeout(command, shell=False, executable=None, timeout=30)
+        self.assertTrue(os.path.isfile(ready))
+        self.assertTrue(child_has_ended(self.tmp))
+
+    def test_run_with_timeout_leaves_the_output_alone_when_asked(self):
+        """The output of the command is not kept when capture is False"""
+        completed = local.run_with_timeout([sys.executable, '-c', 'raise SystemExit(3)'], shell=False,
+                                           executable=None, timeout=30, capture=False)
+        self.assertEqual((completed.returncode, completed.stdout, completed.stderr), (3, None, None))
 
     def test_every_local_status_query_passes_the_timeout(self):
         with patch.dict(local.servers, {'local': {'cluster_soft': 'Slurm'}}), \
