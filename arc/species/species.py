@@ -248,6 +248,8 @@ class ARCSpecies(object):
         multi_species: (str, optional): The multi-species set this species belongs to. Used for running a set of species
                                         simultaneously in a single ESS input file. A species marked as multi_species
                                         will only have one conformer considered (n_confs set to 1).
+                                        This key is refused in this version of ARC, see
+                                        https://github.com/ReactionMechanismGenerator/ARC/issues/1202
 
     Attributes:
         label (str): The species' label.
@@ -397,7 +399,8 @@ class ARCSpecies(object):
                          labels of the two corresponding "IRC species", separated by a blank space.
         project_directory (str): The path to the project directory.
         multi_species: (str): The multi-species set this species belongs to. Used for running a set of species
-                              simultaneously in a single ESS input file.
+                              simultaneously in a single ESS input file. This key is refused in this version of ARC,
+                              see https://github.com/ReactionMechanismGenerator/ARC/issues/1202
         symmetry_number (int): The external symmetry number of the species, calculated from mol_list.
         index (int): An optional index for the species.
     """
