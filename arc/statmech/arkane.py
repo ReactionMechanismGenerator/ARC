@@ -22,6 +22,7 @@ from arc.molecule.resonance import generate_resonance_structures_safely
 from arc.job.env_run import rmg_env_command
 from arc.job.local import execute_command
 from arc.statmech.adapter import StatmechAdapter
+from arc.statmech.arkane_hessian import check_arkane_hessian
 from arc.statmech.factory import register_statmech_adapter
 
 from arc.species.conformers import find_internal_rotors
@@ -57,6 +58,7 @@ ROTOR_FALLBACK_REACTIVE_RING = 'reactive ring'
 ROTOR_FALLBACK_TS_GRAPH = 'TS graph contradicts the geometry'
 ROTOR_FALLBACK_USER_CHOICE = 'user choice'
 ROTOR_FALLBACK_BDE_FRAGMENT = 'not scanned (BDE fragment)'
+ROTOR_FALLBACK_NO_HESSIAN = 'no force constant matrix'
 RING_FALLBACK_CAUSES = (ROTOR_FALLBACK_RING, ROTOR_FALLBACK_REACTIVE_RING)
 TS_REACTION_ZONE_CODE = 'pivTS'
 HARMONIC_FALLBACK_MESSAGE_PREFIX = 'Harmonic-fallback torsions (not treated as hindered rotors): '
@@ -510,8 +512,9 @@ class ArkaneAdapter(StatmechAdapter, ABC):
         Generate input file for a single species.
 
         The species' multiplicity is written under both ``spinMultiplicity`` and ``spin_multiplicity``,
-        and is omitted when it is ``None``. ``externalSymmetry`` and ``opticalIsomers`` are written only
-        for values the user gave.
+        and is omitted when it is ``None``. ``externalSymmetry`` is written only for a value the user gave.
+        ``opticalIsomers`` is the user's value or the one ARC decides, omitted when it cannot be determined.
+        No rotors are written when Arkane gets no force constant matrix from the frequency log.
 
         Args:
             species (ARCSpecies): The species object to generate the file for.
@@ -525,7 +528,10 @@ class ArkaneAdapter(StatmechAdapter, ABC):
             os.remove(file_path)
         rotors = [rotor for rotor in species.rotors_dict.values() if rotor['success']] if species.rotors_dict else list()
         use_rotors = not skip_rotors and bool(rotors)
-        fallback = get_harmonic_fallback_torsions(species, skip_rotors=skip_rotors)
+        paths = self.output_dict[species.label]['paths']
+        freq_path = get_arkane_freq_path(paths)
+        fallback = get_harmonic_fallback_torsions(species, skip_rotors=skip_rotors, freq_path=freq_path)
+        use_rotors = use_rotors and all(entry['cause'] != ROTOR_FALLBACK_NO_HESSIAN for entry in fallback)
         if fallback and not skip_rotors:
             logger.info(format_harmonic_fallback_message(species.label, fallback))
         optical_isomers = get_optical_isomers(species, rotors=rotors if use_rotors else list(), reaction=reaction,
@@ -533,8 +539,8 @@ class ArkaneAdapter(StatmechAdapter, ABC):
         content = Template(species_input_template).render(
             linear=species.is_linear,
             spin_multiplicity=species.multiplicity,
-            sp_path=self.output_dict[species.label]['paths']['composite'] or self.output_dict[species.label]['paths']['sp'],
-            freq_path=self.output_dict[species.label]['paths']['freq'] or self.output_dict[species.label]['paths']['sp'],
+            sp_path=paths['composite'] or paths['sp'],
+            freq_path=freq_path,
             optical_isomers=optical_isomers,
             optical_isomers_cause=species.optical_isomers_cause,
             use_hindered_rotors=use_rotors,
@@ -812,10 +818,48 @@ def _ring_torsions(mol: Molecule) -> list[dict]:
     return sorted(torsions, key=lambda torsion: torsion['pivots'])
 
 
-def get_harmonic_fallback_torsions(species: 'ARCSpecies', skip_rotors: bool = False) -> list[dict]:
+def get_arkane_freq_path(paths: dict) -> str:
+    """
+    Get the log Arkane reads the frequencies of a species from.
+
+    Args:
+        paths (dict): The ``paths`` of the species in the output dictionary.
+
+    Returns:
+        str: The frequency log, the single point log if there is none, ``''`` if there is neither.
+    """
+    return paths.get('freq') or paths.get('sp') or ''
+
+
+def resolve_arkane_freq_path(freq_path: str, project_directory: str | None) -> str:
+    """
+    Get the path under which a frequency log can be opened.
+
+    Args:
+        freq_path (str): The path of the log: absolute, relative to the working directory, or relative to the project
+                         directory.
+        project_directory (str | None): The project directory.
+
+    Returns:
+        str: ``freq_path`` if it is a file or there is nothing to join, otherwise ``freq_path`` under the project
+             directory.
+    """
+    if not freq_path or not project_directory or os.path.isfile(freq_path):
+        return freq_path
+    return os.path.join(project_directory, freq_path)
+
+
+def get_harmonic_fallback_torsions(species: 'ARCSpecies',
+                                   skip_rotors: bool = False,
+                                   freq_path: str | None = None,
+                                   ) -> list[dict]:
     """
     List every torsion of a species or TS that Arkane does not treat as a hindered rotor, with its cause.
     Arkane receives only the rotors whose ``success`` is truthy; each torsion listed here stays a harmonic mode.
+    If Arkane gets no force constant matrix from ``freq_path``, it cannot use those rotors either, so they are listed
+    and a warning naming the species and the log is logged. If Arkane stops with an error on the log, the rotors are
+    taken as used and a warning naming the species, the log and why Arkane stops is logged. If this cannot be
+    determined, the rotors are taken as used and a warning saying so is logged.
     Species loaded from an Arkane YAML file and IRC endpoint species are never scanned, and get no entries.
     The rotors of a species without stored rotors are "not scanned (BDE fragment)" for a bond-dissociation fragment
     (``e0_only`` and no ``compute_thermo``), and "user choice" otherwise.
@@ -823,22 +867,41 @@ def get_harmonic_fallback_torsions(species: 'ARCSpecies', skip_rotors: bool = Fa
     Args:
         species (ARCSpecies): The species or TS.
         skip_rotors (bool, optional): Whether rotors are skipped for this Arkane run altogether.
+        freq_path (str, optional): The log Arkane reads the frequencies from, not checked if ``None``.
 
     Returns:
         list[dict]: Entries with ``pivots``, ``scan``, ``cause`` (a ``ROTOR_FALLBACK_*`` label), and ``reason``
-                    (the recorded invalidation reason, ``''`` if none).
+                    (why Arkane gets no matrix, or the recorded invalidation reason, ``''`` if none).
     """
     if species.yml_path or (not species.is_ts and species.irc_label):
         return list()
     rotors_dict, mol = species.rotors_dict, species.mol
     fallback = list()
     if rotors_dict:
+        hessian = None
+        if freq_path is not None and not skip_rotors and any(rotor.get('success') for rotor in rotors_dict.values()):
+            hessian = check_arkane_hessian(freq_path)
+            if hessian.stops:
+                logger.warning(f'Arkane stops with an error on the frequency log of {species.label}, "{freq_path}": '
+                               f'{hessian.reason}.')
+            elif hessian.usable is None:
+                logger.warning(f'Could not check whether Arkane gets a force constant matrix for {species.label} from '
+                               f'its frequency log "{freq_path}": {hessian.reason}. Its hindered rotors are taken '
+                               f'as used.')
+            elif not hessian.usable:
+                logger.warning(f'Arkane gets no force constant matrix for {species.label} from its frequency log '
+                               f'"{freq_path}": {hessian.reason}. Its hindered rotors cannot be used and are not '
+                               f'counted by ARC.')
         for rotor in rotors_dict.values():
             if rotor.get('success') and not skip_rotors:
-                continue
-            cause = ROTOR_FALLBACK_USER_CHOICE if skip_rotors else _classify_rotor_fallback(rotor)
+                if hessian is None or hessian.usable is not False:
+                    continue
+                cause, reason = ROTOR_FALLBACK_NO_HESSIAN, hessian.reason
+            else:
+                cause = ROTOR_FALLBACK_USER_CHOICE if skip_rotors else _classify_rotor_fallback(rotor)
+                reason = ' '.join(str(rotor.get('invalidation_reason') or '').split())
             fallback.append({'pivots': rotor.get('pivots'), 'scan': rotor.get('scan'), 'cause': cause,
-                             'reason': ' '.join(str(rotor.get('invalidation_reason') or '').split())})
+                             'reason': reason})
     elif mol is not None:
         cause = ROTOR_FALLBACK_BDE_FRAGMENT \
             if species.e0_only and not species.compute_thermo else ROTOR_FALLBACK_USER_CHOICE
@@ -935,7 +998,10 @@ def format_harmonic_fallback_message(label: str, fallback: list[dict]) -> str:
     return f'{HARMONIC_FALLBACK_MESSAGE_PREFIX}{label}: {body}{HARMONIC_FALLBACK_MESSAGE_SUFFIX}'
 
 
-def record_harmonic_fallback_warnings(output_dict: dict, species_dict: dict) -> None:
+def record_harmonic_fallback_warnings(output_dict: dict,
+                                      species_dict: dict,
+                                      project_directory: str | None = None,
+                                      ) -> None:
     """
     Write the harmonic-fallback torsions of every converged species and TS into its status ``warnings``,
     replacing any such warning recorded earlier (e.g., before a restart), and log them.
@@ -943,6 +1009,7 @@ def record_harmonic_fallback_warnings(output_dict: dict, species_dict: dict) -> 
     Args:
         output_dict (dict): The scheduler's output (status) dictionary, keyed by label.
         species_dict (dict): ARCSpecies objects keyed by label.
+        project_directory (str, optional): The project directory, for log paths given relative to it.
     """
     pattern = re.compile(re.escape(HARMONIC_FALLBACK_MESSAGE_PREFIX) + '.*?'
                          + re.escape(HARMONIC_FALLBACK_MESSAGE_SUFFIX), re.DOTALL)
@@ -952,7 +1019,9 @@ def record_harmonic_fallback_warnings(output_dict: dict, species_dict: dict) -> 
             continue
         warnings = pattern.sub('', entry.get('warnings') or '')
         if entry.get('convergence'):
-            fallback = get_harmonic_fallback_torsions(species)
+            freq_path = resolve_arkane_freq_path(get_arkane_freq_path(entry.get('paths') or dict()),
+                                                 project_directory) or None
+            fallback = get_harmonic_fallback_torsions(species, freq_path=freq_path)
             if fallback:
                 message = format_harmonic_fallback_message(label, fallback)
                 logger.warning(message)

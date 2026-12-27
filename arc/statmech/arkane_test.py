@@ -13,7 +13,6 @@ import tempfile
 import unittest
 import unittest.mock
 from types import SimpleNamespace
-from unittest.mock import patch
 
 from arc.checks.common import TS_IRC_FAILED_MARKER
 from arc.common import ARC_TESTING_PATH, read_yaml_file, save_yaml_file
@@ -27,6 +26,12 @@ from arc.species.conformers_test import NC3H7OO_XYZ, QOOH_XYZ, TS0_XYZ
 from arc.species.species import USER_OPTICAL_ISOMERS_CAUSE
 from arc.statmech.adapter import StatmechEnum
 from arc.statmech.arkane import ArkaneAdapter
+from arc.statmech.arkane_hessian_test import (
+    complete_log,
+    write_gaussian_log,
+    write_log_without_force_constants,
+    write_xtb_log_with_zero_point_energy,
+)
 from arc.statmech.arkane import (
     HARMONIC_FALLBACK_MESSAGE_PREFIX,
     ROTOR_FALLBACK_REACTIVE_RING,
@@ -38,6 +43,7 @@ from arc.statmech.arkane import (
     ROTOR_FALLBACK_TS_REACTION_ZONE,
     ROTOR_FALLBACK_USER_CHOICE,
     ROTOR_FALLBACK_BDE_FRAGMENT,
+    ROTOR_FALLBACK_NO_HESSIAN,
     _all_available_years,
     _available_years_for_level,
     _extract_section,
@@ -1417,6 +1423,41 @@ class TestHarmonicFallbackTorsions(unittest.TestCase):
         self.assertEqual(ROTOR_FALLBACK_SCAN_FAILED, 'scan failed')
         self.assertEqual(ROTOR_FALLBACK_SCAN_STOPPED, 'scan stopped (lower conformer found)')
 
+    def test_rotors_without_force_constants(self):
+        """
+        Test that a treated rotor Arkane cannot use is listed with the missing matrix, that a failed rotor keeps its
+        own cause, and that status.yml carries the warning once.
+        """
+        spc = self._ethanol(label='EtOH_no_fc')
+        spc.rotors_dict[1].update({'success': True, 'invalidation_reason': '', 'trsh_methods': list()})
+        freq_path = write_log_without_force_constants(os.path.join(ARC_TESTING_PATH, 'freq', 'iC3H7.out'), self.tmpdir)
+        fallback = get_harmonic_fallback_torsions(spc, freq_path=freq_path)
+        self.assertEqual([(e['pivots'], e['cause']) for e in fallback],
+                         [([1, 2], ROTOR_FALLBACK_SCAN_FAILED), ([2, 3], ROTOR_FALLBACK_NO_HESSIAN)])
+        self.assertTrue(fallback[1]['reason'])
+        self.assertEqual(count_harmonic_fallback_torsions(fallback), (2, 0))
+        output = {spc.label: {'convergence': True, 'warnings': '', 'paths': {'freq': freq_path, 'sp': ''}}}
+        for _ in range(2):
+            record_harmonic_fallback_warnings(output, {spc.label: spc})
+        self.assertEqual(output[spc.label]['warnings'].count(ROTOR_FALLBACK_NO_HESSIAN), 1)
+
+    def test_warning_for_a_log_arkane_stops_on(self):
+        """Test that the warning for a log Arkane stops on does not claim a harmonic treatment by Arkane."""
+        spc = self._ethanol(label='EtOH_orca')
+        spc.rotors_dict[1].update({'success': True, 'invalidation_reason': '', 'trsh_methods': list()})
+        freq_path = os.path.join(tempfile.mkdtemp(dir=self.tmpdir), 'freq.log')
+        with open(freq_path, 'w') as f:
+            f.write(complete_log('orca'))
+        with self.assertLogs('arc', level='WARNING') as logs:
+            fallback = get_harmonic_fallback_torsions(spc, freq_path=freq_path)
+        self.assertNotIn(ROTOR_FALLBACK_NO_HESSIAN, [entry['cause'] for entry in fallback])
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn('EtOH_orca', logs.output[0])
+        self.assertIn(freq_path, logs.output[0])
+        self.assertIn('Arkane stops with an error', logs.output[0])
+        self.assertNotIn('Arkane ignores', logs.output[0])
+        self.assertNotIn('harmonic', logs.output[0])
+
     def test_pending_rotor_is_not_completed(self):
         """Test that a rotor still pending without a conformer change is listed as not completed."""
         spc = ARCSpecies(label='EtOH_pending', smiles='CCO')
@@ -1586,7 +1627,7 @@ class TestHarmonicFallbackTorsions(unittest.TestCase):
         fails or gives no structure."""
         for result in [None, list()]:
             with self.subTest(result=result), \
-                    patch('arc.statmech.arkane.generate_resonance_structures_safely', return_value=result):
+                    unittest.mock.patch('arc.statmech.arkane.generate_resonance_structures_safely', return_value=result):
                 for smiles, expected in [('C=C1C=CC=C[CH]1', 4), ('c1ccccc1', 0), ('C1CCCCC1', 6), ('C1=CCCCC1', 5)]:
                     spc = ARCSpecies(label='no_resonance', smiles=smiles)
                     ring = [e for e in get_harmonic_fallback_torsions(spc) if e['cause'] == ROTOR_FALLBACK_RING]
@@ -1777,6 +1818,8 @@ class TestArkaneOpticalIsomers(unittest.TestCase):
         cls.h2o2_paths = {'paths': {'freq': cls.h2o2_freq, 'sp': os.path.join(h2o2_dir, 'sp_a19032.out'),
                                     'opt': cls.h2o2_freq, 'composite': ''}}
         cls.h2o2_scan = os.path.join(h2o2_dir, 'scan_a19034.out')
+        cls.h2o2_no_fc = write_log_without_force_constants(cls.h2o2_freq, cls.tmpdir)
+        cls.nc3h7_no_fc = write_log_without_force_constants(cls.freq_path, cls.tmpdir)
 
     def make_nc3h7(self, rotor_success: bool | None = None, **kwargs) -> ARCSpecies:
         """
@@ -1815,8 +1858,22 @@ class TestArkaneOpticalIsomers(unittest.TestCase):
                                    'invalidation_reason': '', 'dimensions': 1}}
         return spc
 
+    @staticmethod
+    def log_paths(freq: str, sp: str = '') -> dict:
+        """
+        Make the output dict entry of a species with the given frequency and single point logs.
+
+        Args:
+            freq (str): The frequency log path.
+            sp (str, optional): The single point log path, the frequency log if empty and ``freq`` is not.
+
+        Returns:
+            dict: The entry.
+        """
+        return {'paths': {'freq': freq, 'sp': sp or freq, 'opt': freq, 'composite': ''}}
+
     def generate(self, species: ARCSpecies, reactions: list | None = None, ts: bool = False,
-                 skip_rotors: bool = True) -> str:
+                 skip_rotors: bool = True, paths: dict | None = None) -> str:
         """
         Generate the Arkane species (or TS) file for a species.
 
@@ -1825,13 +1882,15 @@ class TestArkaneOpticalIsomers(unittest.TestCase):
             reactions (list, optional): The reactions of the adapter.
             ts (bool, optional): Whether ``species`` is a TS.
             skip_rotors (bool, optional): Whether to skip the rotors.
+            paths (dict, optional): The output dict entry of the species, the n-propyl logs if ``None``.
 
         Returns:
             str: The content of the file.
         """
         statmech_dir = tempfile.mkdtemp(dir=self.tmpdir)
         adapter = ArkaneAdapter(output_directory=statmech_dir, calcs_directory=statmech_dir,
-                                output_dict={species.label: self.paths}, bac_type=None, sp_level=Level('gfn2'),
+                                output_dict={species.label: paths or self.paths}, bac_type=None,
+                                sp_level=Level('gfn2'),
                                 species=[species], reactions=reactions)
         if ts:
             adapter.generate_ts_files(statmech_dir=statmech_dir, skip_rotors=skip_rotors)
@@ -1975,17 +2034,247 @@ class TestArkaneOpticalIsomers(unittest.TestCase):
         self.assertIn(f'# opticalIsomers: {cause}\n', content)
         self.assertTrue(any(f'Optical isomers of nC3H7: 1 ({cause})' in line for line in cm.output))
 
+    def assert_rotors_dropped(self, content: str, n: int = 2):
+        """
+        Assert that a species file holds no rotors block and writes ``n`` with the missing matrix as the cause.
+
+        Args:
+            content (str): The content of the file.
+            n (int, optional): The expected number of optical isomers.
+        """
+        local_context = self.arkane_local_context(content)
+        self.assertEqual(local_context['opticalIsomers'], n)
+        self.assertNotIn('rotors', local_context)
+        self.assertRegex(content, rf'# Harmonic fallback: pivots .*: {ROTOR_FALLBACK_NO_HESSIAN} \(')
+
+    def test_no_force_constants_drops_the_rotors(self):
+        """
+        Test that a rotor Arkane cannot use for lack of a force constant matrix does not reduce n, is listed with its
+        cause, is left out of the file, and is warned about once with the species and the log.
+        """
+        xtb_log = write_xtb_log_with_zero_point_energy(self.tmpdir)
+        sp_log = self.h2o2_paths['paths']['sp']
+        for paths, log in [(self.log_paths(self.h2o2_no_fc, sp_log), self.h2o2_no_fc),
+                           (self.log_paths(xtb_log), xtb_log)]:
+            with self.subTest(log=log):
+                spc = self.make_h2o2(rotor=True)
+                with self.assertLogs('arc', level='WARNING') as cm:
+                    content = self.generate(spc, skip_rotors=False, paths=paths)
+                self.assert_rotors_dropped(content)
+                self.assertIn(f'O1-O2 torsion harmonic: {ROTOR_FALLBACK_NO_HESSIAN}', spc.optical_isomers_cause)
+                self.assertEqual(len([line for line in cm.output if 'H2O2' in line and log in line]), 1)
+
+    def test_force_constants_keep_the_rotors(self):
+        """Test that H2O2 with a force constant matrix keeps its rotor and n = 1, without a warning"""
+        with self.assertNoLogs('arc', level='WARNING'):
+            content = self.generate(self.make_h2o2(rotor=True), skip_rotors=False, paths=self.h2o2_paths)
+        local_context = self.arkane_local_context(content)
+        self.assertEqual(local_context['opticalIsomers'], 1)
+        self.assertEqual(len(local_context['rotors']), 1)
+        self.assertNotIn('Harmonic fallback', content)
+
+    def test_no_force_constants_and_a_radical(self):
+        """Test that the treated rotor of n-propyl does not reduce n without a force constant matrix"""
+        content = self.generate(self.make_nc3h7(rotor_success=True), skip_rotors=False,
+                                paths=self.log_paths(self.nc3h7_no_fc))
+        self.assert_rotors_dropped(content)
+
+    def test_no_force_constants_achiral_and_stereocenter(self):
+        """Test that without a matrix an achiral species stays 1 and a stereocenter stays 2"""
+        for label, smiles, expected in [('ethane', 'CC', 1), ('butanol', 'CC[C@H](C)O', 2)]:
+            with self.subTest(label=label):
+                spc = ARCSpecies(label=label, smiles=smiles, xyz=ARCSpecies(label=label, smiles=smiles).get_xyz())
+                spc.determine_rotors()
+                for rotor in spc.rotors_dict.values():
+                    rotor['success'], rotor['scan_path'] = True, self.freq_path
+                content = self.generate(spc, skip_rotors=False, paths=self.log_paths(self.h2o2_no_fc))
+                self.assert_rotors_dropped(content, n=expected)
+
+    def test_no_force_constants_keeps_a_user_value(self):
+        """Test that a user value is written unchanged when the rotors are dropped"""
+        spc = self.make_h2o2(rotor=True)
+        spc.optical_isomers = 1
+        content = self.generate(spc, skip_rotors=False, paths=self.log_paths(self.h2o2_no_fc))
+        self.assertEqual(self.arkane_local_context(content)['opticalIsomers'], 1)
+        self.assertIn(f'# opticalIsomers: {USER_OPTICAL_ISOMERS_CAUSE}', content)
+
+    def test_no_check_without_treated_rotors(self):
+        """Test that no warning about the log is logged when no rotor is treated or rotors are skipped"""
+        for rotor, skip_rotors in [(False, False), (True, True)]:
+            with self.subTest(rotor=rotor, skip_rotors=skip_rotors):
+                with self.assertNoLogs('arc', level='WARNING'):
+                    content = self.generate(self.make_h2o2(rotor=rotor), skip_rotors=skip_rotors,
+                                            paths=self.log_paths(self.h2o2_no_fc))
+                self.assertNotIn(ROTOR_FALLBACK_NO_HESSIAN, content)
+
+    def test_undetermined_log_keeps_the_rotors_and_warns(self):
+        """Test that a missing or unidentified log leaves the rotors and n as with a matrix, with a warning"""
+        for log in (os.path.join(self.tmpdir, 'absent.out'), os.path.join(ARC_TESTING_PATH, 'freq', 'output.yml')):
+            with self.subTest(log=log):
+                with self.assertLogs('arc', level='WARNING') as cm:
+                    content = self.generate(self.make_h2o2(rotor=True), skip_rotors=False, paths=self.log_paths(log))
+                local_context = self.arkane_local_context(content)
+                self.assertEqual(local_context['opticalIsomers'], 1)
+                self.assertEqual(len(local_context['rotors']), 1)
+                self.assertEqual(len([line for line in cm.output if 'H2O2' in line and log in line]), 1)
+
+    def make_h2o2_ts(self) -> ARCSpecies:
+        """
+        Make a TS with the geometry and the treated O-O rotor of H2O2, chiral unless its rotor reaches the mirror image.
+
+        Returns:
+            ARCSpecies: The TS.
+        """
+        ts = ARCSpecies(label='TS_H2O2', is_ts=True, multiplicity=1, xyz=parse_geometry(self.h2o2_freq))
+        ts.rotors_dict = self.make_h2o2(rotor=True).rotors_dict
+        return ts
+
+    def test_ts_and_reactant_follow_their_own_logs(self):
+        """
+        Test that a TS whose treated rotor reaches its mirror image follows the same rule as a well, and that a
+        reactant and a TS are each decided by their own frequency log.
+        """
+        for ts_log, ts_n, reactant_log, reactant_n in [(self.h2o2_freq, 1, self.h2o2_no_fc, 2),
+                                                       (self.h2o2_no_fc, 2, self.h2o2_freq, 1)]:
+            with self.subTest(ts_n=ts_n, reactant_n=reactant_n):
+                reactant, ts = self.make_h2o2(rotor=True), self.make_h2o2_ts()
+                statmech_dir = tempfile.mkdtemp(dir=self.tmpdir)
+                adapter = ArkaneAdapter(output_directory=statmech_dir, calcs_directory=statmech_dir, bac_type=None,
+                                        output_dict={'H2O2': self.log_paths(reactant_log),
+                                                     'TS_H2O2': self.log_paths(ts_log)},
+                                        species=[reactant], sp_level=Level('gfn2'))
+                adapter.generate_species_file(reactant, statmech_dir, skip_rotors=False)
+                adapter.generate_species_file(ts, statmech_dir, skip_rotors=False)
+                self.assertEqual((reactant.optical_isomers, ts.optical_isomers), (reactant_n, ts_n))
+
+    def test_ring_twist_ts_stays_2_without_force_constants(self):
+        """Test that the ring-twist TS of the nC3H7OO <=> QOOH 1,5 H-shift gets 2 with or without a matrix"""
+        rxn = ARCReaction(r_species=[ARCSpecies(label='nC3H7OO', smiles='CCCO[O]', xyz=NC3H7OO_XYZ)],
+                          p_species=[ARCSpecies(label='QOOH_1_5', smiles='[CH2]CCOO', xyz=QOOH_XYZ)])
+        rxn.ts_species = ARCSpecies(label='TS0', is_ts=True, xyz=TS0_XYZ)
+        for log in (self.freq_path, self.h2o2_no_fc):
+            with self.subTest(log=log):
+                content = self.generate(rxn.ts_species, reactions=[rxn], ts=True, skip_rotors=False,
+                                        paths=self.log_paths(log))
+                self.assertEqual(self.arkane_local_context(content)['opticalIsomers'], 2)
+
+    def assert_rotor_kept_for_log_arkane_stops_on(self, freq_path: str, why: str):
+        """
+        Assert that a frequency log Arkane stops on leaves the H2O2 species file with its rotor, and is logged.
+
+        Args:
+            freq_path (str): The frequency log.
+            why (str): A part of the logged reason.
+        """
+        spc = self.make_h2o2(rotor=True)
+        paths = self.log_paths(freq_path, self.h2o2_paths['paths']['sp'])
+        with self.assertLogs('arc', level='WARNING') as logs:
+            content = self.generate(spc, skip_rotors=False, paths=paths)
+        context = self.arkane_local_context(content)
+        self.assertEqual(len(context['rotors']), 1)
+        self.assertEqual(context['opticalIsomers'], 1)
+        self.assertNotIn(ROTOR_FALLBACK_NO_HESSIAN, content)
+        self.assertNotIn(ROTOR_FALLBACK_NO_HESSIAN, spc.optical_isomers_cause)
+        messages = [line for line in logs.output if 'Arkane stops with an error' in line]
+        self.assertEqual(len(messages), 1)
+        for part in ('H2O2', freq_path, why):
+            self.assertIn(part, messages[0])
+        self.assertNotIn('harmonic', ' '.join(logs.output))
+        self.assertEqual(get_harmonic_fallback_torsions(spc, freq_path=freq_path), [])
+
+    def write_orca_log(self, hess_files: tuple) -> str:
+        """
+        Write a minimal ORCA log into a new directory, with ``.hess`` files beside it.
+
+        Args:
+            hess_files (tuple): The names of the ``.hess`` files.
+
+        Returns:
+            str: The path of the log.
+        """
+        directory = tempfile.mkdtemp(dir=self.tmpdir)
+        for name in ('freq.log',) + hess_files:
+            with open(os.path.join(directory, name), 'w') as f:
+                f.write(f'{complete_log("orca")}$hessian\n')
+        return os.path.join(directory, 'freq.log')
+
+    def test_orca_log_without_a_hess_file(self):
+        """Test that an ORCA log without a .hess file keeps the rotor"""
+        self.assert_rotor_kept_for_log_arkane_stops_on(self.write_orca_log(()), '0 .hess files')
+
+    def test_orca_log_with_two_hess_files(self):
+        """Test that an ORCA log with two .hess files keeps the rotor"""
+        self.assert_rotor_kept_for_log_arkane_stops_on(self.write_orca_log(('a.hess', 'b.hess')), '2 .hess files')
+
+    def test_gaussian_log_without_input_orientation(self):
+        """Test that a Gaussian log without an input orientation keeps the rotor"""
+        path = write_gaussian_log(os.path.join(self.tmpdir, 'no_atoms.out'), 0, '#P freq')
+        self.assert_rotor_kept_for_log_arkane_stops_on(path, 'no input orientation')
+
+    def test_gaussian_large_optimization_without_iop(self):
+        """Test that a Gaussian optimization of more than 13 atoms without iop(2/9=2000) keeps the rotor"""
+        path = write_gaussian_log(os.path.join(self.tmpdir, 'large_opt.out'), 14, '#P opt freq')
+        self.assert_rotor_kept_for_log_arkane_stops_on(path, 'iop(2/9=2000)')
+
+    def test_gaussian_log_with_an_error_termination(self):
+        """Test that a Gaussian log without a matrix that ends in an error keeps the rotor"""
+        path = write_gaussian_log(os.path.join(self.tmpdir, 'error.out'), 4, '#P freq', matrix=False,
+                                  end=' Error termination via Lnk1e in /g16/l502.exe')
+        self.assert_rotor_kept_for_log_arkane_stops_on(path, 'did not terminate normally or reports an error')
+
+    def test_sp_log_given_as_the_frequency_log(self):
+        """Test that a single point log without a zero-point energy keeps the rotor"""
+        self.assert_rotor_kept_for_log_arkane_stops_on(self.h2o2_paths['paths']['sp'], 'no zero-point energy')
+
+    def test_xtb_hess_log(self):
+        """Test that an xTB ``--hess`` log, which holds no geometry, keeps the rotor"""
+        path = os.path.join(ARC_TESTING_PATH, 'statmech', 'iC3H7_xtb', 'freq_a1597', 'output.out')
+        self.assert_rotor_kept_for_log_arkane_stops_on(path, 'no geometry')
+
+    def test_xtb_log_without_zero_point_energy(self):
+        """Test that an xTB log without a zero-point energy keeps the rotor"""
+        path = os.path.join(ARC_TESTING_PATH, 'freq', 'CO2_xtb.out')
+        self.assert_rotor_kept_for_log_arkane_stops_on(path, 'no zero-point energy')
+
+    def test_terachem_log_without_geometry(self):
+        """Test that a TeraChem log without a geometry Arkane can read keeps the rotor"""
+        path = os.path.join(ARC_TESTING_PATH, 'freq', 'CH2O_freq_terachem.dat')
+        self.assert_rotor_kept_for_log_arkane_stops_on(path, 'no geometry')
+
+    def test_gaussian_log_with_a_matrix_and_an_error_termination(self):
+        """Test that a Gaussian log with a matrix that ends in an error keeps the rotor and is logged"""
+        path = write_gaussian_log(os.path.join(self.tmpdir, 'matrix_error.out'), 4, '#P freq',
+                                  end=' Error termination via Lnk1e in /g16/l502.exe')
+        self.assert_rotor_kept_for_log_arkane_stops_on(path, 'did not terminate normally or reports an error')
+
+    def test_no_force_constants_after_skipped_rotors_and_restart(self):
+        """Test that a skipped-rotors run leaks nothing, and that a restored species re-derives n"""
+        paths = self.log_paths(self.h2o2_no_fc)
+        spc = self.make_h2o2(rotor=True)
+        self.generate(spc, skip_rotors=True, paths=paths)
+        self.assertIn('user choice', spc.optical_isomers_cause)
+        self.generate(spc, skip_rotors=False, paths=paths)
+        self.assertIn(ROTOR_FALLBACK_NO_HESSIAN, spc.optical_isomers_cause)
+        self.assertNotIn('optical_isomers', spc.as_dict())
+        restored = ARCSpecies(species_dict=spc.as_dict())
+        content = self.generate(restored, skip_rotors=False, paths=self.h2o2_paths)
+        self.assertEqual(self.arkane_local_context(content)['opticalIsomers'], 1)
+
     def test_arkane_reads_the_optical_isomers(self):
         """
         Test that Arkane itself uses the written value: H2O2 (C2, chiral) gets optical_isomers = 1 in Arkane's
-        output.py when its converged O-O rotor is treated, and 2 when the rotors are skipped.
+        output.py when its converged O-O rotor is treated, and 2 when the rotors are skipped or the frequency log has
+        no force constant matrix.
         """
-        for rotor, skip_rotors, expected in [(True, False, 1), (False, True, 2)]:
+        no_fc_paths = self.log_paths(self.h2o2_no_fc, self.h2o2_paths['paths']['sp'])
+        for name, rotor, skip_rotors, paths, expected in [('treated', True, False, self.h2o2_paths, 1),
+                                                          ('skipped', False, True, self.h2o2_paths, 2),
+                                                          ('no_matrix', True, False, no_fc_paths, 2)]:
             spc = self.make_h2o2(rotor=rotor)
             spc.e_elect = 150.1
-            calcs_dir = os.path.join(self.tmpdir, f'calcs_arkane_{expected}')
-            adapter = ArkaneAdapter(output_directory=os.path.join(self.tmpdir, f'output_arkane_{expected}'),
-                                    calcs_directory=calcs_dir, output_dict={'H2O2': self.h2o2_paths}, bac_type=None,
+            calcs_dir = os.path.join(self.tmpdir, f'calcs_arkane_{name}')
+            adapter = ArkaneAdapter(output_directory=os.path.join(self.tmpdir, f'output_arkane_{name}'),
+                                    calcs_directory=calcs_dir, output_dict={'H2O2': paths}, bac_type=None,
                                     species=[spc], sp_level=Level('gfn2'))
             adapter.compute_thermo(skip_rotors=skip_rotors)
             output_path = os.path.join(calcs_dir, 'statmech', 'thermo', 'output.py')
