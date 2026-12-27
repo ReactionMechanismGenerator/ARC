@@ -2251,8 +2251,13 @@ class TestArkaneFailedStep(unittest.TestCase):
         self.assertIn('NASA', spc.thermo.data)
 
     def write_after_a_real_thermo_step(self, species: list, output_dict: dict, level: Level, bac_type: str) -> dict:
-        """Run a thermo step with real Arkane, write output.yml, no stub in both, and return its species by label."""
+        """
+        Run a thermo step with real Arkane, write output.yml, no stub in both, and return its species by label.
+        Each species has a ``final_xyz``, as after an optimization: ARC computes no correction without a geometry.
+        """
         self.maxDiff = None
+        for spc in species:
+            spc.final_xyz = spc.conformers[0]
         adapter = self.make_adapter(species, output_dict)
         adapter.sp_level, adapter.bac_type = level, bac_type
         adapter.compute_thermo()
