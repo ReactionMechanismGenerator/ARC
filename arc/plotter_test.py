@@ -124,7 +124,7 @@ class TestSaveKineticsLibRotorNote(unittest.TestCase):
         self.tmpdir = tempfile.mkdtemp(prefix='test_kinetics_lib_rotors_')
         self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
 
-    def save_and_read(self, rotors_dict, long_thermo_description='', saves=1):
+    def save_and_read(self, rotors_dict, long_thermo_description='', saves=1, ts_without_arkane_rotors=None):
         """Save a one-reaction library whose TS carries ``rotors_dict`` and return its reactions.py text.
 
         ``saves`` repeats the export on the SAME reaction object, which is what an ARC run does across
@@ -140,7 +140,8 @@ class TestSaveKineticsLibRotorNote(unittest.TestCase):
         rxn.ts_species.long_thermo_description = long_thermo_description
         rxn.kinetics = {'A': (5.0, 's^-1'), 'n': 1.0, 'Ea': (20.0, 'kJ/mol')}
         for _ in range(saves):
-            plotter.save_kinetics_lib(rxn_list=[rxn], path=self.tmpdir, name='test', lib_long_desc='')
+            plotter.save_kinetics_lib(rxn_list=[rxn], path=self.tmpdir, name='test', lib_long_desc='',
+                                      ts_without_arkane_rotors=ts_without_arkane_rotors)
         with open(os.path.join(self.tmpdir, 'kinetics', 'reactions.py'), 'r') as f:
             return f.read()
 
@@ -148,6 +149,12 @@ class TestSaveKineticsLibRotorNote(unittest.TestCase):
         """A TS with a successfully treated rotor must not be described as having none."""
         content = self.save_and_read(rotors_dict={0: {'pivots': [1, 2], 'success': True}})
         self.assertNotIn('No rotors considered for this TS.', content)
+
+    def test_successful_rotor_arkane_cannot_use_is_reported_as_absent(self):
+        """A successful rotor of a TS listed as one whose rotors Arkane cannot use counts as untreated."""
+        content = self.save_and_read(rotors_dict={0: {'pivots': [1, 2], 'success': True}},
+                                     ts_without_arkane_rotors={'TS0'})
+        self.assertIn('No rotors considered for this TS.', content)
 
     def test_untreated_rotors_are_reported_even_if_the_description_mentions_rotors(self):
         """Rotors that were rejected or never completed count as untreated, whatever the free text says."""

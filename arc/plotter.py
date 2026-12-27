@@ -897,24 +897,25 @@ def save_transport_lib(species_list, path, name, lib_long_desc=''):
 NO_TS_ROTORS_NOTE = 'No rotors considered for this TS.'
 
 
-def ts_has_treated_rotors(ts_species) -> bool:
+def ts_has_treated_rotors(ts_species, arkane_uses_rotors: bool = True) -> bool:
     """
     Whether any of a TS's torsions was actually treated as a rotor in the statmech stage.
 
-    Mirrors the filter the statmech adapter applies (``arc/statmech/arkane.py``, which keeps only
-    rotors whose ``success`` is truthy), so the library's description matches the model it was
-    generated from. Both ``False`` (the scan ran and was rejected) and ``None`` (the scan never
-    completed) mean untreated, and are indistinguishable downstream.
+    A rotor is treated if its ``success`` is truthy and Arkane can use the rotors of the TS, as in
+    ``arc/statmech/arkane.py``. Both ``False`` (the scan ran and was rejected) and ``None`` (the scan never
+    completed) mean untreated.
 
     Args:
         ts_species (ARCSpecies): The TS species to inspect.
+        arkane_uses_rotors (bool, optional): Whether Arkane can use the rotors of the TS; it cannot if it gets
+                                             no force constant matrix from the frequency log.
 
     Returns:
         bool: True when at least one rotor was treated, False when the TS entered as a pure
         rigid-rotor harmonic oscillator.
     """
     rotors_dict = getattr(ts_species, 'rotors_dict', None) or dict()
-    return any(rotor.get('success') for rotor in rotors_dict.values())
+    return arkane_uses_rotors and any(rotor.get('success') for rotor in rotors_dict.values())
 
 
 def save_kinetics_lib(rxn_list: list,
@@ -923,6 +924,7 @@ def save_kinetics_lib(rxn_list: list,
                       lib_long_desc: str,
                       T_min: float = 300,
                       T_max: float = 3000,
+                      ts_without_arkane_rotors: set[str] | None = None,
                       ) -> None:
     """
     Save a valid RMG kinetics library of all reactions in `rxn_list` in the supplied `path`.
@@ -934,6 +936,7 @@ def save_kinetics_lib(rxn_list: list,
         lib_long_desc (str): A multiline string with level of theory description.
         T_min (float, optional): The minimum temperature for the kinetics fit.
         T_max (float, optional): The maximum temperature for the kinetics fit.
+        ts_without_arkane_rotors (set[str], optional): Labels of the TSs whose rotors Arkane cannot use.
     """
     reactions_txt = f"""
 #!/usr/bin/env python
@@ -966,7 +969,8 @@ longDesc = \"\"\"\n{lib_long_desc}\n\"\"\"\n
         # once per export and keep asserting "no rotors" after a rotor had since been treated.
         rxn.ts_species.long_thermo_description = rxn.ts_species.long_thermo_description.replace(
             f'\n{NO_TS_ROTORS_NOTE}', '').replace(NO_TS_ROTORS_NOTE, '')
-        if not ts_has_treated_rotors(rxn.ts_species):
+        arkane_uses_rotors = rxn.ts_species.label not in (ts_without_arkane_rotors or set())
+        if not ts_has_treated_rotors(rxn.ts_species, arkane_uses_rotors=arkane_uses_rotors):
             rxn.ts_species.long_thermo_description += f'\n{NO_TS_ROTORS_NOTE}'
         long_desc = f'{rxn.ts_species.ts_report}\n\n' \
                     f'TS external symmetry: {rxn.ts_species.external_symmetry}, ' \

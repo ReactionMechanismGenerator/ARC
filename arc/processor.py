@@ -12,6 +12,8 @@ from arc.imports import settings
 from arc.level import Level
 from arc.job.env_run import rmg_env_command
 from arc.job.local import execute_command
+from arc.statmech.arkane import get_arkane_freq_path
+from arc.statmech.arkane_hessian import check_arkane_hessian
 from arc.statmech.factory import statmech_factory
 
 
@@ -169,12 +171,17 @@ def process_arc_project(thermo_adapter: str,
                 unconverged_rxns.append(reaction)
                 logger.error(f'Could not compute a rate coefficient for {reaction.label}.')
         if rxns_for_kinetics_lib:
+            ts_without_arkane_rotors = {
+                rxn.ts_species.label for rxn in rxns_for_kinetics_lib
+                if check_arkane_hessian(get_arkane_freq_path(
+                    output_dict[rxn.ts_label].get('paths') or dict())).usable is False}
             plotter.save_kinetics_lib(rxn_list=rxns_for_kinetics_lib,
                                       path=libraries_path,
                                       name=project,
                                       lib_long_desc=lib_long_desc,
                                       T_min=T_min[0],
                                       T_max=T_max[0],
+                                      ts_without_arkane_rotors=ts_without_arkane_rotors,
                                       )
         elif os.path.isdir(os.path.join(libraries_path, 'kinetics')):
             # A previous session's library may hold rates this session discarded.
