@@ -371,7 +371,10 @@ class TestASEAdapter(unittest.TestCase):
                 self.assertIs(is_xyz_linear(xyz), linear)
 
     def test_numpy_vibrational_analysis(self):
-        """Test fallback numpy vibrational analysis directly. CO2 is placed along the stretch of its Hessian"""
+        """
+        Test fallback numpy vibrational analysis directly. CO2 is placed along the stretch of its Hessian.
+        Translations and rotations are projected out by the geometry: six for the bent molecule, five for CO2.
+        """
         masses = np.array([16.0, 1.0, 1.0])
         positions = np.array([[0.0, 0.0, 0.0], [0.76, 0.59, 0.0], [-0.76, 0.59, 0.0]])
         n_atoms = len(masses)
@@ -387,7 +390,6 @@ class TestASEAdapter(unittest.TestCase):
         self.assertIn('force_constants', results)
         self.assertIn('reduced_masses', results)
         print(results['freqs'])
-        # nonlinear (len > 2), filters out first 6 modes
         self.assertEqual(len(results['freqs']), 3)
         self.assertEqual(len(results['modes']), 3)
         self.assertEqual(len(results['force_constants']), 3)

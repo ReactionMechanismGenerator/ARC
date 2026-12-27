@@ -9,7 +9,6 @@ import os
 import shutil
 import tempfile
 import unittest
-import warnings
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -208,8 +207,7 @@ class TestTorchANIAdapter(unittest.TestCase):
         """
         Test that the file holds the vibrations only, with the frequencies that TorchANI's own analysis gives.
 
-        The geometry is a minimum. The difference between the two analyses is reported as a warning, which pytest lists
-        for a test that passes. Nothing is asserted on it before its first value is known.
+        The geometry is a minimum. No frequency differs by more than 5 cm^-1 between the two analyses.
         """
         self.assertIsNone(self.job_7.freqs)
         self.job_7.execute()
@@ -224,9 +222,7 @@ class TestTorchANIAdapter(unittest.TestCase):
                 self.assertGreater(min(freqs), 0)
                 expected = self.analyze_with_torchani(job.local_path_to_output_file)
                 self.assertEqual(len(expected), num_modes + 6)
-                difference = np.abs(np.array(freqs) - np.array(expected[6:])).max()
-                warnings.warn(f'{job.job_type}: the largest difference from torchani.utils.vibrational_analysis() is '
-                              f'{difference} cm^-1, and the largest frequency is {freqs[-1]} cm^-1')
+                np.testing.assert_allclose(freqs, expected[6:], rtol=0, atol=5)
 
     def test_run_freq_at_a_geometry_that_is_not_stationary(self):
         """Test that a frequency job at the geometry of ``job_4``, which is not relaxed, ends with an error that names it."""

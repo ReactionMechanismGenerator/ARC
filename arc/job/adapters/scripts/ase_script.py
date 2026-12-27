@@ -502,7 +502,7 @@ def numpy_vibrational_analysis(masses: np.ndarray, hessian: np.ndarray, position
         fmax: The ``fmax`` of the job in eV/A, see ``check_forces()``.
 
     Returns:
-        dict: Containing freqs, modes, force_constants, reduced_masses.
+        dict: Containing schema_version, freqs, modes, force_constants, reduced_masses and hessian, or only ``error``.
     """
     if forces is not None and (error := check_forces(forces, fmax)):
         return {'error': error}

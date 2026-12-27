@@ -2,7 +2,7 @@
 # encoding: utf-8
 
 """
-A standalone script to run TorhANI,
+A standalone script that computes an energy, forces, an optimized geometry or frequencies with TorchANI,
 should be run under the tani environment, for which ``devtools/tani_environment.yml`` pins Python 3.10.
 ``ase_script.py`` needs Python 3.10 or later: the future-import defers only the annotations of this script.
 """
