@@ -6427,7 +6427,7 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         def execute(job):
             """Number the job instead of submitting it. Its row in the csv file gives the next job a new number"""
             job.job_id = 5000 + job.job_num
-            job._write_initiated_job_to_csv_file()
+            job.write_initiated_job_to_csv_file()
 
         def get_server_job_ids(sched, **kwargs):
             """List the single point that ends last for as long as another one runs"""
@@ -6437,9 +6437,10 @@ H      -0.38158795    1.01273118   -0.02607927""")),
                                     if len(running) > 1 and job.level.method == last_level.method]
 
         def determine_job_status(job):
-            """End the job with a stored output file"""
+            """End the job with a stored output file. The query of its status was answered"""
             job.job_status = ['done', {'status': 'done', 'keywords': list(), 'error': '', 'line': ''}]
             job.local_path_to_output_file = sp_paths[job.level.method]
+            return True
 
         with patch('arc.job.adapter.local_arc_path', project_directory), \
                 patch.object(JobAdapter, 'execute', autospec=True, side_effect=execute), \
