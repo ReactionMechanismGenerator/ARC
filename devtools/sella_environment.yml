@@ -13,3 +13,4 @@ dependencies:
   - pip
   - pip:
       - sella
+      - numpy>=1.26,<2.0

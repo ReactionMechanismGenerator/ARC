@@ -17,6 +17,7 @@ import textwrap
 
 import pytest
 
+from arc.common import read_yaml_file
 from arc.install_rmg_test import GETOPT_DIR, requires_gnu_getopt
 
 
@@ -405,3 +406,14 @@ def test_install_gcn_rejects_unsupported_cuda_flag(stub_dir: str):
     assert result.returncode == 1
     assert 'unsupported --cuda version: 12.4' in result.stderr
     assert pip_calls == []
+
+
+def test_sella_environment_pip_step_keeps_the_numpy_bound():
+    """The pip list of the Sella environment has the same numpy entry as its conda list."""
+    conda_list = read_yaml_file(os.path.join(DEVTOOLS, 'sella_environment.yml'))['dependencies']
+    pip_list = next(entry['pip'] for entry in conda_list if isinstance(entry, dict))
+    conda_numpy, pip_numpy = ([entry.replace(' ', '') for entry in entries
+                               if isinstance(entry, str) and entry.startswith('numpy')]
+                              for entries in (conda_list, pip_list))
+    assert len(conda_numpy) == 1
+    assert pip_numpy == conda_numpy
