@@ -15991,17 +15991,6 @@ class TestConformerEnergyRecord(queue_probe._FakeQueueTestCase):
         self.new_run(plan=plan)
         self.run_scheduler(ARCSpecies(label='N2H4', smiles='NN'), kinds, **kwargs)
 
-    def test_no_conformer_is_selected_if_all_single_points_failed(self):
-        """Both conf_sp tasks fail, for good or again as single jobs. The optimization energies select no conformer."""
-        for crash_state, jobs in ((TaskState.FAILED_TERMINAL, set()),
-                                  (TaskState.FAILED_ESS, {'conf_sp_0', 'conf_sp_1'})):
-            with self.subTest(crash_state=crash_state.value):
-                self.run_pipes(('conf_opt', 'conf_sp', 'opt'), crash_state, conf_sp=('crash', 'crash'),
-                               plan={f'conf_sp_{i}': [('crash', 1)] * 20 for i in range(2)})
-                self.assertEqual(set(self.started()), jobs)
-                self.assert_conformers(None, [None, None], [None, None])
-                self.assertIn('No conformer converged for species N2H4', self.output['errors'])
-
     def kill(self):
         """Save the restart file and kill ARC."""
         self.scheduler.save_restart_dict()
@@ -16012,6 +16001,35 @@ class TestConformerEnergyRecord(queue_probe._FakeQueueTestCase):
         before, species = len(self.started()), ARCSpecies(species_dict=restart_dict['species'][0])
         self.run_scheduler(species, kinds, restart_dict=restart_dict, **kwargs)
         return self.started()[before:]
+
+    def assert_ranked_by_optimization(self, selected, energies):
+        """The optimization energies select this conformer, and one WARNING names the species and the level."""
+        self.assert_conformers(selected, energies, ['opt', 'opt'])
+        self.assertEqual(len(self.fallbacks), 1, self.fallbacks)
+        for text in ('N2H4', 'single point', self.opt_level.simple()):
+            self.assertIn(text, self.fallbacks[0])
+
+    def test_optimization_energies_select_if_all_single_points_failed_in_a_pipe(self):
+        """Both conf_sp tasks fail, for good or again as single jobs. The optimization energies select conformer 0."""
+        for crash_state, jobs in ((TaskState.FAILED_TERMINAL, {'opt'}),
+                                  (TaskState.FAILED_ESS, {'conf_sp_0', 'conf_sp_1', 'opt'})):
+            with self.subTest(crash_state=crash_state.value):
+                self.run_pipes(self.WITH_SP, crash_state, conf_sp=('crash', 'crash'), plan=copy.deepcopy(self.SP_FAILS))
+                self.assertEqual(set(self.started()), jobs)
+                self.assert_ranked_by_optimization(0, [0.0, 0.1])
+
+    def test_optimization_energies_select_if_all_single_points_failed(self):
+        """Nine jobs run: two conf_opt, three of each conf_sp, and the opt. A restart between the stages is the same."""
+        self.run_jobs(self.WITH_SP, copy.deepcopy(self.COMPUTED_PREFERS_1 | self.SP_FAILS))
+        self.assertEqual((len(self.started()), self.started().count('conf_opt_0')), (9, 1), self.started())
+        self.assert_ranked_by_optimization(1, [0.1, 0.0])
+        self.new_run(plan=copy.deepcopy(self.COMPUTED_PREFERS_1 | self.SP_FAILS))
+        self.on_pass = lambda: self.started()[2:] and self.kill()
+        self.run_scheduler(ARCSpecies(label='N2H4', smiles='NN'), self.WITH_SP, expect=queue_probe._Killed)
+        self.on_pass, path = None, os.path.join(self.project_directory, 'restart.yml')
+        self.assertEqual(set(self.restart(self.WITH_SP, read_yaml_file(path) | {'running_jobs': dict()})),
+                         {'conf_sp_0', 'conf_sp_1', 'opt'})
+        self.assert_ranked_by_optimization(1, [0.1, 0.0])
 
     def test_restart_file_without_all_optimization_energies_goes_on(self):
         """An older ARC saved no ``conformer_opt_energies``: the single points select, or nothing does if all fail."""
@@ -16036,7 +16054,7 @@ class TestConformerEnergyRecord(queue_probe._FakeQueueTestCase):
         """The conf_sp of conformer 0, the best by optimization, fails as a task and as a single job."""
         self.run_pipes(('conf_opt', 'conf_sp', 'opt'), conf_sp=('crash', 'high'),
                        plan={'conf_sp_0': [('crash', 1)] * 20})
-        self.assertEqual(set(self.started()), {'conf_sp_0', 'opt'})
+        self.assertEqual((set(self.started()), self.fallbacks), ({'conf_sp_0', 'opt'}, list()))
         self.assert_conformers(1, [None, 0.1], [None, 'sp'])
 
     def test_handed_over_optimization_is_ranked_by_its_optimization_energy(self):

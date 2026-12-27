@@ -288,6 +288,7 @@ class ARCSpecies(object):
         rotors_dict (dict): A dictionary of rotors. structure given below.
         conformers (list): A list of selected conformers XYZs (dict format).
         conformer_energies (list): A list of conformers E0 (in kJ/mol).
+        conformer_opt_energies (dict): The last energy (in kJ/mol) that a conf_opt job gave each conformer, by index.
         conformer_records (list): What each conformer energy is, as ``{'kind', 'level', 'opt_level'}``. ``kind`` is
                                   'ff', 'opt', 'sp', 'user', or ``None`` with no energy ('unknown': from a restart file
                                   with no records). ``level`` is the energy key of the level of an 'opt' or 'sp' energy,
@@ -456,6 +457,7 @@ class ARCSpecies(object):
         self.recent_md_conformer = None
         self.conformer_energies = list()
         self.conformer_records = list()
+        self.conformer_opt_energies = dict()
         self.initial_xyz = None
         self.thermo = ThermoData()
         self.rmg_thermo = ThermoData()
@@ -964,6 +966,8 @@ class ARCSpecies(object):
         if self.conformers:
             species_dict['conformers'] = [xyz_to_str(conf) for conf in self.conformers]
             species_dict['conformer_energies'] = self.conformer_energies
+            if self.conformer_opt_energies:
+                species_dict['conformer_opt_energies'] = dict(self.conformer_opt_energies)
             if any(record['kind'] == 'unknown' for record in self.conformer_records):
                 logger.error(f'Not saving the conformer records of {self.label}: it has energies of an unknown kind.')
             else:
@@ -1143,6 +1147,7 @@ class ARCSpecies(object):
                 records = [{'kind': None if energy is None else 'unknown', 'level': None, 'opt_level': None}
                            for energy in self.conformer_energies]
             self.conformer_records = [dict(record) for record in records]
+            self.conformer_opt_energies = dict(species_dict.get('conformer_opt_energies') or dict())
             if not len(self.conformers) == len(self.conformer_energies) == len(self.conformer_records):
                 logger.error(f'Clearing the conformer energies of {self.label}: the numbers of its conformers, their '
                              f'energies and their records differ.')
@@ -1370,6 +1375,7 @@ class ARCSpecies(object):
         record['kind'], record['level'] = kind, level_key
         if kind == 'opt':
             self.conformers[i], record['opt_level'] = xyz, record['level']
+            self.conformer_opt_energies[i] = energy
         return True
 
     def append_conformer(self, xyz: dict, energy: float | None = None, kind: str | None = None) -> None:

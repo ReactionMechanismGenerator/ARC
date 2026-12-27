@@ -1186,6 +1186,7 @@ class Scheduler(object):
         self._pending_pipe_irc: set = set()         # (label, direction) tuples
         self._pending_pipe_conf_sp: dict = dict()   # {label: set of conformer indices}
         self._conformers_without_answer: dict = dict()
+        self._ranked_by_optimization: set = set()
 
         self.save_restart = True
         self.timer = True
@@ -1407,6 +1408,7 @@ class Scheduler(object):
         """
         Get the record that every conformer energy of a species has once its conformers can be ranked. The energies of
         a user's file are ranked only if conf_opt jobs are off.
+        After ``rank_by_optimization_energies()`` it is the record of a conf_opt job, also in the conformer SP stage.
 
         Args:
             label (str): The species label (not a TS).
@@ -1419,9 +1421,30 @@ class Scheduler(object):
         if kinds == {'user'} and not self.job_types['conf_opt'] and not sp_stage_applies:
             return {'kind': 'user', 'level': None, 'opt_level': None}
         opt_key = self.conformer_level(label, 'conf_opt').energy_key()
-        if sp_stage_applies:
+        if sp_stage_applies and label not in self._ranked_by_optimization:
             return {'kind': 'sp', 'level': self.conformer_level(label, 'conf_sp').energy_key(), 'opt_level': opt_key}
         return {'kind': 'opt', 'level': opt_key, 'opt_level': opt_key}
+
+    def rank_by_optimization_energies(self, label: str) -> None:
+        """
+        Rank the conformers of a species by the energies of their conf_opt jobs, if the conformer SP stage applies and
+        all its conf_sp jobs ended with no energy. The energy of each optimized conformer must be known.
+
+        Args:
+            label (str): The species label.
+        """
+        species, level = self.species_dict[label], self.conformer_level(label, 'conf_opt')
+        energies = {i: species.conformer_opt_energies.get(i) for i, record in enumerate(species.conformer_records)
+                    if record['opt_level'] == level.energy_key()}
+        if not self.sp_stage_applies(label) or self.conformer_is_busy(label) \
+                or not energies or None in energies.values() \
+                or any(energy is not None for energy in species.conformer_energies):
+            return
+        self._ranked_by_optimization.add(label)
+        for i, energy in energies.items():
+            species.set_conformer_energy(i, 'opt', energy=energy, level=level, xyz=species.conformers[i])
+        logger.warning(f'All single point jobs of the conformers of {label} failed. Its conformers are ranked by their '
+                       f'optimization energies, at {level.simple()}.')
 
     def conformer_is_busy(self, label: str, i: int | None = None) -> bool:
         """
@@ -4592,6 +4615,7 @@ class Scheduler(object):
         if self.species_dict[label].is_ts:
             raise SchedulerError('The determine_most_stable_conformer() method does not deal with transition '
                                  'state guesses.')
+        self.rank_by_optimization_energies(label)
         if not self.may_select_conformer(label, check_busy=False):
             expected = self.expected_energy(label)
             found = {record['kind'] + (f' at {record["level"]}' if record['level'] else '')
@@ -7238,6 +7262,7 @@ class Scheduler(object):
             self.species_dict[label].conformer_energies = list()
             self.species_dict[label].conformer_records = list()
             self._conformers_without_answer.pop(label, None)
+            self._ranked_by_optimization.discard(label)
             for xyz in confs:
                 self.species_dict[label].append_conformer(xyz)
             self.species_dict[label].conformers_before_opt = tuple(confs)
@@ -7701,6 +7726,7 @@ class Scheduler(object):
                 self.species_dict[label].initial_xyz = None
         else:
             logger.info(f'Troubleshooting conformer job in {job_adapter} using {level_of_theory} for species {label}')
+            self._ranked_by_optimization.discard(label)
             species = self.species_dict[label]
             xyzs = species.conformers_before_opt if species.conformers_before_opt is not None else species.conformers
 
