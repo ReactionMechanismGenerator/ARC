@@ -13,8 +13,11 @@ import warnings
 
 from arc.molecule.molecule import Molecule
 
-from arc.common import ARC_PATH, read_yaml_file
+from arc.common import ARC_PATH, read_yaml_file, save_yaml_file
 from arc.main import ARC
+from arc.scheduler import Scheduler
+
+OLD_WELL_E0 = 50000000.0
 
 
 class TestRestart(unittest.TestCase):
@@ -48,6 +51,49 @@ class TestRestart(unittest.TestCase):
         """Copy a fixture restart.yml into the project directory and return the copy's path."""
         os.makedirs(project_directory, exist_ok=True)
         return shutil.copy(os.path.join(restart_dir, 'restart.yml'), project_directory)
+
+    def restart_gfn2_project(self, well_e0: float | None, ts_e0_check: bool | None) -> ARC:
+        """
+        Restart the project of ``2_restart_rate`` without thermo and with ``gfn2`` as the level that Arkane is given.
+
+        Args:
+            well_e0 (float | None): The E0 of each well in the restart file in kJ/mol, ``None`` for a file without E0.
+            ts_e0_check (bool | None): The result of the E0 check of TS0 in the restart file.
+
+        Returns:
+            ARC: The project as restored from its restart file.
+        """
+        restart_dir = os.path.join(ARC_PATH, 'arc', 'testing', 'restart', '2_restart_rate')
+        project = 'arc_project_for_testing_delete_after_usage_restart_gfn2'
+        project_directory = self.make_project_directory(project)
+        restart_path = self.copy_restart_file(restart_dir, project_directory)
+        shutil.copytree(os.path.join(restart_dir, 'calcs'), os.path.join(project_directory, 'calcs'))
+        content = read_yaml_file(path=restart_path, project_directory=project_directory)
+        content.update(sp_level='gfn2', arkane_level_of_theory='gfn2', compute_thermo=False, compute_rates=True)
+        for species in content['species']:
+            if species['is_ts']:
+                species['ts_checks']['E0'] = ts_e0_check
+            elif well_e0 is not None:
+                species['e0'] = well_e0
+        save_yaml_file(path=restart_path, content=content)
+        input_dict = read_yaml_file(path=restart_path, project_directory=project_directory)
+        input_dict['project'], input_dict['project_directory'] = project, project_directory
+        return ARC(**input_dict)
+
+    def check_e0_values(self, restarted: dict[str, float | None], control: dict[str, float | None]) -> None:
+        """
+        Check that no record has the older E0 of a well, and that each record has the E0 of the control.
+
+        Args:
+            restarted (dict[str, float | None]): The E0 of each record of the project whose wells have an older E0.
+            control (dict[str, float | None]): The E0 of each record of the project without an older E0.
+        """
+        self.assertEqual(set(restarted), {'NH2', 'N2H3', 'NH', 'N2H4', 'TS0'})
+        for label, e0 in restarted.items():
+            with self.subTest(label=label):
+                self.assertNotEqual(e0, OLD_WELL_E0, f'restarted: {restarted}, control: {control}')
+                self.assertIsNotNone(control[label])
+                self.assertAlmostEqual(e0, control[label], delta=0.01)
 
     def test_restart_thermo(self):
         """
@@ -171,6 +217,38 @@ class TestRestart(unittest.TestCase):
                     got_rate = True
                     break
         self.assertTrue(got_rate)
+
+    def test_restart_older_well_e0_ts_check(self):
+        """The TS energy check gives each well of a restarted project an E0 on the scale of its TS."""
+        values = list()
+        for well_e0 in (OLD_WELL_E0, None):
+            arc1 = self.restart_gfn2_project(well_e0=well_e0, ts_e0_check=None)
+            scheduler = Scheduler(project=arc1.project, ess_settings=arc1.ess_settings, species_list=arc1.species,
+                                  rxn_list=arc1.reactions, project_directory=arc1.project_directory,
+                                  opt_level=arc1.opt_level, freq_level=arc1.freq_level, sp_level=arc1.sp_level,
+                                  job_types=arc1.job_types, restart_dict=arc1.restart_dict, testing=True)
+            for label, spc in scheduler.species_dict.items():
+                geometry_path = os.path.join(arc1.project_directory, 'output', 'rxns' if spc.is_ts else 'Species',
+                                             label, 'geometry')
+                os.makedirs(geometry_path, exist_ok=True)
+                shutil.copy(scheduler.output[label]['paths']['freq'], os.path.join(geometry_path, 'freq.out'))
+            scheduler.check_rxn_e0_by_spc('TS0')
+            self.assertTrue(scheduler.species_dict['TS0'].ts_checks['E0'])
+            self.assertFalse(any(scheduler.job_dict.values()))
+            values.append({label: spc.e0 for label, spc in scheduler.species_dict.items()})
+        self.check_e0_values(restarted=values[0], control=values[1])
+
+    def test_restart_older_well_e0_kinetics(self):
+        """The kinetics step gives each well of a restarted project an E0 on the scale of its TS."""
+        values = list()
+        for well_e0 in (OLD_WELL_E0, None):
+            arc1 = self.restart_gfn2_project(well_e0=well_e0, ts_e0_check=True)
+            arc1.execute()
+            self.assertFalse(any(arc1.scheduler.job_dict.values()))
+            output = read_yaml_file(os.path.join(arc1.project_directory, 'output', 'output.yml'))
+            values.append({record['label']: record['statmech']['e0_kj_mol']
+                           for record in output['species'] + output['transition_states']})
+        self.check_e0_values(restarted=values[0], control=values[1])
 
     def test_restart_rate_2(self):
         """Test restarting ARC and attaining a reaction rate coefficient"""
