@@ -8947,14 +8947,20 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         rxn = ARCReaction(reaction_dict=reaction_dict, species_list=species_list)
         rxn.index = 0
         with patch('arc.scheduler.Scheduler.run_job'), self.assertLogs('arc', level='INFO') as cm:
-            sched, error, _ = self._start_at_levels(sp_level=sp_level, species_list=species_list, rxn_list=[rxn])
+            sched, error, _ = self._start_at_levels(sp_level=sp_level, species_list=species_list, rxn_list=[rxn],
+                                                    job_types={**self.job_types1, 'onedmin': False})
         self.assertIsNone(error)
-        self.assertEqual([r.getMessage() for r in cm.records if 'determinant' in r.getMessage()], list())
-        self.assertEqual(list(sched.species_dict), ['HNO', 'O2', 'NO', 'HO2', 'TS0'])
+        self.assertEqual([r.getMessage() for r in cm.records if 'determinant' in r.getMessage()],
+                         ['H: 1 electrons in 1 orbitals with multiplicity 2 is one determinant; the multireference '
+                          'step of this species is a single-reference calculation.'])
+        self.assertEqual(list(sched.species_dict), ['OH', 'H2', 'H2O', 'H', 'TS0'])
+        spaces = {label: species.active for label, species in sched.species_dict.items()}
+        for side in (('OH', 'H2'), ('H2O', 'H'), ('TS0',)):
+            self.assertEqual([sum(spaces[label]['e_o'][i] for label in side) for i in (0, 1)], [9, 7])
         ts = sched.species_dict['TS0']
         self.assertIs(rxn.ts_species, ts)
-        self.assertEqual((ts.multiplicity, len(ts.ts_guesses)), (3, 1))
-        self.assertEqual(ts.ts_guesses[0].initial_xyz['symbols'], ('N', 'O', 'H', 'O', 'O'))
+        self.assertEqual((ts.multiplicity, len(ts.ts_guesses)), (2, 1))
+        self.assertEqual(ts.ts_guesses[0].initial_xyz['symbols'], ('O', 'H', 'H', 'H'))
 
     def test_check_directed_scan_job_skips_isomorphism_for_ts(self):
         """check_directed_scan_job must not call check_xyz_isomorphism for a TS; is_isomorphic is recorded as True."""

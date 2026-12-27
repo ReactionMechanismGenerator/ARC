@@ -481,8 +481,9 @@ What to know about the space:
 
 * In Molpro the electrons of ``e_o`` are used for ARC's checks only; the program takes
   them from the charge and ``closed``. With an element after Ar, ARC does not check them.
-* ``occ`` and ``closed`` hold only in the point group that Molpro finds. A geometry a
-  little off a plane gives C1.
+* ``occ`` and ``closed`` hold only for the axes of the coordinates that Molpro gets, since
+  it keeps these axes. A planar geometry that is turned a little off them gives C1. Read
+  "Point group" in the output.
 * ARC names no state symmetry; Molpro's multireference steps take the state of the
   Hartree-Fock step. For an open-shell species whose candidates for the open orbital lie
   close (for example a TS), the job can end normally in another state. Read the state
@@ -494,11 +495,16 @@ What to know about the space:
   The multireference step is then a single-reference calculation. This can be right for a
   species that holds its share of a balanced space, like H with 1 electron in 1 orbital.
 
-``examples/Reactions/MRCI/input.yml`` shows the input of a reaction, HNO + O2 <=> NO + HO2.
-Its space holds 10 electrons in 8 orbitals for the reactants, the products and the TS. It is
-an example of the input; its energies are not yet computed. MRCI is not size-consistent, so
-a barrier from separate reactants is not usable: compute both reactants in one job, far
-apart, with the same space.
+Equal counts of electrons and orbitals on both sides of a reaction are not equal orbitals.
+Use the whole valence space, or show by the occupations that the orbitals are the same.
+
+``examples/Reactions/MRCI/input.yml`` shows the input of a reaction, OH + H2 <=> H2O + H.
+Its space is the whole valence space, 9 electrons in 7 orbitals, for the reactants, the
+products and the TS. Molpro itself was not run for this example. The numbers of water rest
+on C2 along z and the molecule in the yz plane, as in the standard orientation of Gaussian;
+in the xz plane ``occ`` is ``[4, 2, 1, 0]``. Read "Point group" and the orbital table of the
+output before you trust the numbers. MRCI is not size-consistent, so a barrier from separate
+reactants is not usable: compute both reactants in one job, far apart, with the same space.
 
 Solvation
 ---------

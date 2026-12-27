@@ -16,25 +16,25 @@ job_memory: 50
 compute_thermo: false
 
 species:
-  - label: HNO
-    smiles: 'N=O'
-    active: {e_o: [4, 4], occ: [8, 2], closed: [6, 0]}
-  - label: O2
-    smiles: '[O][O]'
-    active: {e_o: [6, 4], occ: [3, 1, 1, 0, 2, 1, 1, 0], closed: [3, 0, 0, 0, 2, 0, 0, 0]}
-  - label: 'NO'
-    smiles: '[N]=O'
-    active: {e_o: [5, 4], occ: [5, 2, 2, 0], closed: [5, 0, 0, 0]}
-  - label: HO2
-    smiles: 'O[O]'
-    active: {e_o: [5, 4], occ: [8, 2], closed: [6, 0]}
+  - label: OH
+    smiles: '[OH]'
+    active: {e_o: [7, 5], occ: [4, 1, 1, 0], closed: [1, 0, 0, 0]}
+  - label: H2
+    smiles: '[H][H]'
+    active: {e_o: [2, 2], occ: [1, 0, 0, 0, 1, 0, 0, 0], closed: [0, 0, 0, 0, 0, 0, 0, 0]}
+  - label: H2O
+    smiles: 'O'
+    active: {e_o: [8, 6], occ: [4, 1, 2, 0], closed: [1, 0, 0, 0]}
+  - label: H
+    smiles: '[H]'
+    active: {e_o: [1, 1], occ: [1, 0, 0, 0, 0, 0, 0, 0], closed: [0, 0, 0, 0, 0, 0, 0, 0]}
   - label: TS0
     is_ts: true
-    multiplicity: 3
-    active: {e_o: [10, 8], occ: [15, 4], closed: [11, 0]}
+    multiplicity: 2
+    active: {e_o: [9, 7], occ: [7, 1], closed: [1, 0]}
 
 reactions:
-  - label: HNO + O2 <=> NO + HO2
+  - label: OH + H2 <=> H2O + H
     ts_label: TS0
-    multiplicity: 3
+    multiplicity: 2
     xyz: ['TS0.xyz']
