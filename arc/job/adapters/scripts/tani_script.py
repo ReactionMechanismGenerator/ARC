@@ -148,7 +148,7 @@ def run_opt(xyz,
 def run_vibrational_analysis(xyz: dict = None,
                              opt_xyz: dict = None,
                              device: str = None,
-                             model: Calculator = None):
+                             model: Calculator = None, fmax: float = 0.0):
     """
     Compute the Hessian matrix along with vibrational frequencies (cm^-1),
     normal mode displacements, force constants (mDyne/A), and reduced masses (AMU).
@@ -172,7 +172,7 @@ def run_vibrational_analysis(xyz: dict = None,
     energies = model.double()((species, coordinates)).energies
     forces = -torch.autograd.grad(energies.sum(), coordinates, create_graph=True)[0]
     hessian = torchani.utils.hessian(coordinates, forces=forces)
-    return dict(analyze_torchani_hessian(atoms, masses, hessian, forces), xyz=xyz)
+    return dict(analyze_torchani_hessian(atoms, masses, hessian, forces, fmax), xyz=xyz)
 
 
 def hartree_to_si(e: float,
@@ -372,7 +372,7 @@ def main():
         save_output_file(path = str(args.yml_path), key="sp", val=sp)
 
     if job_type in ['freq', 'optfreq']:
-        freqs = run_vibrational_analysis(xyz=xyz, opt_xyz=opt_xyz, device=device, model=model)
+        freqs = run_vibrational_analysis(xyz=xyz, opt_xyz=opt_xyz, device=device, model=model, fmax=input_dict["fmax"])
         save_output_file(path = str(args.yml_path), content_dict=freqs)
     
     if job_type == 'scan':

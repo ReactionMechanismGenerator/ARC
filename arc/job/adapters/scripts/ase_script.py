@@ -468,8 +468,25 @@ def is_linear(atoms: Atoms) -> bool:
     return True
 
 
+def check_forces(forces: np.ndarray, fmax: float) -> str | None:
+    """
+    Check that a geometry is a stationary point. The limit is the larger of ``STATIONARY_MAX_FORCE`` and ``fmax``.
+
+    Args:
+        forces (np.ndarray): The forces on the atoms in eV/A.
+        fmax (float): The largest force that the job accepts for an optimized geometry, in eV/A.
+
+    Returns:
+        str | None: What is wrong, or None if the geometry is a stationary point.
+    """
+    max_force, limit = np.linalg.norm(forces, axis=1).max(), max(STATIONARY_MAX_FORCE, fmax)
+    return None if max_force <= limit else \
+        f'The geometry is not a stationary point at this level: the largest force on an atom is ' \
+        f'{max_force:.3f} eV/A, and the limit is {limit} eV/A. Optimize it at this level first.'
+
+
 def numpy_vibrational_analysis(masses: np.ndarray, hessian: np.ndarray, positions: np.ndarray, is_linear: bool = False,
-                               forces: np.ndarray = None):
+                               forces: np.ndarray = None, fmax: float = 0.0):
     """
     Computing vibrational wavenumbers, modes, reduced masses, and force constants from Hessian.
     NumPy implementation following physical constants and ASE units.
@@ -482,16 +499,13 @@ def numpy_vibrational_analysis(masses: np.ndarray, hessian: np.ndarray, position
         positions: (n_atoms, 3) array of the geometry of the Hessian in Angstrom.
         is_linear: Whether the molecule is linear, so that it has one rotation less.
         forces: (n_atoms, 3) array in eV/A. If given, only an error is returned unless the geometry is a stationary point.
-                The limit is ``STATIONARY_MAX_FORCE`` in eV/A, the default ``fmax`` of the ASE optimizers.
+        fmax: The ``fmax`` of the job in eV/A, see ``check_forces()``.
 
     Returns:
         dict: Containing freqs, modes, force_constants, reduced_masses.
     """
-    max_force = 0.0 if forces is None else np.linalg.norm(forces, axis=1).max()
-    if not max_force <= STATIONARY_MAX_FORCE:
-        return {'error': f'The geometry is not a stationary point at this level: the largest force on an atom is '
-                         f'{max_force:.3f} eV/A, and the limit is {STATIONARY_MAX_FORCE} eV/A. '
-                         f'Optimize it at this level first.'}
+    if forces is not None and (error := check_forces(forces, fmax)):
+        return {'error': error}
     # 1. Mass-weighted Hessian
     # inv_sqrt_mass: (3*n_atoms,)
     inv_sqrt_mass = (1.0 / np.sqrt(masses)).repeat(3)
@@ -556,7 +570,7 @@ def numpy_vibrational_analysis(masses: np.ndarray, hessian: np.ndarray, position
     }
 
 
-def analyze_torchani_hessian(atoms: Atoms, masses, hessian, forces) -> dict:
+def analyze_torchani_hessian(atoms: Atoms, masses, hessian, forces, fmax: float = 0.0) -> dict:
     """
     Run ``numpy_vibrational_analysis()`` on the output of TorchANI.
 
@@ -565,13 +579,14 @@ def analyze_torchani_hessian(atoms: Atoms, masses, hessian, forces) -> dict:
         masses: (1, n_atoms) tensor of atomic masses in AMU.
         hessian: (1, 3*n_atoms, 3*n_atoms) tensor in Hartree/A^2.
         forces: (1, n_atoms, 3) tensor of the forces on the atoms in Hartree/A.
+        fmax (float, optional): The ``fmax`` of the job in eV/A.
 
     Returns:
         dict: The results for the output file, or only an error. The Hessian is the one that was given.
     """
     masses, hessian = masses.cpu().numpy(), hessian.cpu().numpy()
     results = numpy_vibrational_analysis(masses[0], hessian[0] * HARTREE_TO_EV, atoms.get_positions(), is_linear(atoms),
-                                         forces.detach().cpu().numpy()[0] * HARTREE_TO_EV)
+                                         forces.detach().cpu().numpy()[0] * HARTREE_TO_EV, fmax)
     if 'error' in results:
         return results
     results['hessian'] = hessian.tolist()
@@ -581,8 +596,9 @@ def analyze_torchani_hessian(atoms: Atoms, masses, hessian, forces) -> dict:
 def run_vibrational_analysis(atoms: Atoms, settings: dict):
     """
     Perform vibrational analysis and return frequencies, modes, and other properties.
+    TorchANI gives an error at a geometry that is not a stationary point, and any other calculator a warning.
     """
-    forces = None
+    forces, warning, fmax = None, None, float(settings.get('fmax') or 0.0)
     if settings.get('calculator', '').lower() == 'torchani':
         try:
             import torch
@@ -602,13 +618,18 @@ def run_vibrational_analysis(atoms: Atoms, settings: dict):
             energies = model.double()((species, coordinates)).energies
             forces = -torch.autograd.grad(energies.sum(), coordinates, create_graph=True)[0]
             hessian = torchani.utils.hessian(coordinates, forces=forces)
-            return analyze_torchani_hessian(atoms, masses, hessian, forces)
+            return analyze_torchani_hessian(atoms, masses, hessian, forces, fmax)
         except Exception as exc:
             print(f'TorchANI vibrational analysis failed, falling back to ASE: {exc}')
             try:
                 forces = atoms.get_forces(apply_constraint=False)
             except Exception as force_exc:
                 return {'error': f'The forces are not available, so the geometry cannot be checked: {force_exc}'}
+    else:
+        try:
+            warning = check_forces(atoms.get_forces(apply_constraint=False), fmax)
+        except Exception as exc:
+            warning = f'The forces are not available, so the geometry of the frequency job was not checked: {exc}'
 
     vib = Vibrations(atoms, name='vib_tmp', nfree=4)
     vib.run()
@@ -623,7 +644,8 @@ def run_vibrational_analysis(atoms: Atoms, settings: dict):
     masses = atoms.get_masses()
     vib.clean()
     is_lin = is_linear(atoms)
-    return numpy_vibrational_analysis(masses, hessian, atoms.get_positions(), is_linear=is_lin, forces=forces)
+    results = numpy_vibrational_analysis(masses, hessian, atoms.get_positions(), is_lin, forces, fmax)
+    return results if warning is None else dict(results, warnings=[warning])
 
 
 def main():
