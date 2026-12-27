@@ -26,6 +26,7 @@ from arc.job.pipe.pipe_state import (
 from arc.scripts.pipe_worker import (claim_task, run_task, main, logger as worker_logger,
                                      _get_family_extra_kwargs)
 from arc.species import ARCSpecies
+from arc.species.converter import str_to_xyz
 
 
 def _make_h2o_spec(task_id='sp_h2o', task_family='conf_opt'):
@@ -439,6 +440,29 @@ class TestIncoreJobStatus(unittest.TestCase):
                 if expected != 'COMPLETED':
                     self.assertEqual(result['parser_summary']['error'], self.ERROR)
                     self.assertIn(self.ERROR, log)
+
+    def test_a_ts_optimization_with_a_failed_exit_code_is_not_completed(self):
+        """The real xTB adapter, with only its TS runner replaced: a whole output.yml does not hide the exit code."""
+        xyz = str_to_xyz('O 0.0 0.0 0.0\nH 0.76 0.59 0.0\nH -0.76 0.59 0.0')
+        ts = ARCSpecies(label='H2O', is_ts=True, xyz=xyz, multiplicity=1, charge=0)
+        for task_id, exit_code in (('good', 0), ('failed', 1)):
+            def runner(command, exit_code=exit_code, **kwargs):
+                with open(os.path.join(command[0][len('cd '):], 'output.yml'), 'w') as f:
+                    json.dump({'coords': xyz['coords'], 'sp': -137.97}, f)
+                    f.write('\n')
+                return [], [], exit_code
+
+            with self.subTest(exit_code=exit_code), patch('arc.job.adapters.xtb_adapter.execute_command', new=runner):
+                spec = _make_h2o_spec(task_id, task_family='ts_opt')
+                spec.engine, spec.level = 'xtb', {'method': 'gfn2', 'software': 'xtb'}
+                spec.input_payload = {'species_dicts': [ts.as_dict()], 'xyz': xyz}
+                initialize_task(self.tmpdir, spec)
+                claimed_id, state, token = claim_task(self.tmpdir, 'test-worker')
+                self.assertEqual(claimed_id, task_id)
+                run_task(self.tmpdir, task_id, state, 'test-worker', token)
+                self.assertEqual(read_task_state(self.tmpdir, task_id).status == 'COMPLETED', exit_code == 0)
+                with open(os.path.join(get_task_attempt_dir(self.tmpdir, task_id, 0), 'worker.log')) as f:
+                    self.assertEqual('Program exited with code 1' in f.read(), exit_code == 1)
 
 
 class TestWorkerLoop(unittest.TestCase):

@@ -25,9 +25,11 @@ from arc.common import (ARC_PATH,
                         almost_equal_coords,
                         almost_equal_coords_lists,
                         check_that_all_entries_are_in_list,
+                        is_xyz_linear,
                         read_yaml_file,
                         save_yaml_file,
                         )
+from arc.common_test import bent_hcn
 from arc.species.conformers import find_internal_rotors
 from arc.species.converter import check_xyz_dict
 from arc.exceptions import InputError, SpeciesError
@@ -2540,6 +2542,18 @@ H       1.32129900    0.71837500    0.38017700
                                                            'level of theory; Polarizability was calculated at the '
                                                            'cbs-qb3 level of theory; Rotational Relaxation Collision '
                                                            'Number was not determined, default value is 2')
+
+    def test_set_transport_data_of_a_nearly_linear_species(self):
+        """The number of the frequencies makes a species linear, although its geometry is 2 degrees off the line."""
+        xyz = bent_hcn(2.0)
+        spc = ARCSpecies(label='HCN', smiles='C#N', xyz=xyz)
+        spc.final_xyz, spc.freqs = xyz, [712.6, 712.7, 2089.4, 3311.5]
+        self.assertIs(is_xyz_linear(spc.get_xyz()), False)
+        spc.set_transport_data(lj_path=os.path.join(ARC_TESTING_PATH, 'NH3_oneDMin.dat'),
+                               opt_path=os.path.join(ARC_TESTING_PATH, 'composite', 'SO2OO_CBS-QB3.log'),
+                               bath_gas='N2', opt_level=Level(repr='CBS-QB3'))
+        self.assertEqual(spc.transport_data.shapeIndex, 1)
+        self.assertIn('; The molecule is linear', spc.transport_data.comment)
 
     def test_xyz_from_dict(self):
         """Test correctly assigning xyz from a dictionary for a polyatomic species"""
