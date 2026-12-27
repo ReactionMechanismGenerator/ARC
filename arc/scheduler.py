@@ -1385,18 +1385,19 @@ class Scheduler(object):
         return not species.is_ts and species.number_of_atoms > 1 and len(species.conformers) > 1 \
             and self.conformer_sp_stage_is_on(label)
 
-    def conformer_level(self, label: str, job_type: str) -> Level:
+    def conformer_level(self, label: str, job_type: str | None = None) -> Level:
         """
         Get the level that a conformer job of a species runs at, in a pipe or not. For a conf_opt it is the last
         conformer isomorphism troubleshooting level that a job is tagged with or that is noted, if there is one.
 
         Args:
             label (str): The species label.
-            job_type (str): 'conf_opt' or 'conf_sp'.
+            job_type (str, optional): 'conf_opt' or 'conf_sp'. ``None`` for the jobs whose energies rank the conformers.
 
         Returns:
             Level: The level of theory.
         """
+        job_type = job_type or ('conf_sp' if self.expected_energy(label)['kind'] == 'sp' else 'conf_opt')
         history = get_conformer_isomorphism_trsh_history(self.output[label].get('conformers'))
         tagged = get_conformer_trsh_levels(self.job_dict.get(label, dict()).get('conf_opt', dict()).values())
         if job_type == 'conf_opt' and (tagged or history):
@@ -4670,14 +4671,13 @@ class Scheduler(object):
             plotter.save_conformers_file(project_directory=self.project_directory,
                                          label=label,
                                          xyzs=self.species_dict[label].conformers,
-                                         level_of_theory=self.conformer_level(
-                                             label, 'conf_sp' if self.sp_stage_applies(label) else 'conf_opt'),
+                                         level_of_theory=self.conformer_level(label),
                                          multiplicity=self.species_dict[label].multiplicity,
                                          charge=self.species_dict[label].charge,
                                          is_ts=False,
                                          energies=self.species_dict[label].conformer_energies,
                                          before_optimization=False,
-                                         sp_flag=sp_flag,
+                                         sp_flag=self.expected_energy(label)['kind'] == 'sp',
                                          )  # after optimization
             # Run isomorphism checks if a 2D representation is available
             if self.species_dict[label].mol is not None:
@@ -4732,9 +4732,9 @@ class Scheduler(object):
                                     self.output[label]['conformers'] += f'Conformer {i} was found to be the lowest ' \
                                                                         f'energy isomorphic conformer; '
                                 conformer_xyz = xyz
-                            if 'Conformers optimized and compared' not in self.output[label]['conformers']:
-                                self.output[label]['conformers'] += \
-                                    f'Conformers optimized and compared at {self.conformer_opt_level.simple()}; '
+                            note = f'Conformers optimized and compared at {self.conformer_level(label).simple()}; '
+                            if note not in self.output[label]['conformers']:
+                                self.output[label]['conformers'] += note
                             break
                         else:
                             if i == 0:

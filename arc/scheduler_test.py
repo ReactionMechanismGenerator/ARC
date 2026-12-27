@@ -16171,6 +16171,19 @@ class TestConformerEnergyRecord(queue_probe._FakeQueueTestCase):
                 self.scheduler.check_all_done('N2H4')
                 self.assertEqual(self.species.run_time, datetime.timedelta(hours=len(kinds)))
 
+    def test_note_and_conformers_file_name_the_level_that_ranked(self):
+        """The level is the adaptive conf_opt one, the conf_sp one, or conf_opt again if all single points failed."""
+        adaptive = {(1, 'inf'): {('conf_opt',): Level(method='b3lyp', basis='6-31g(d)', software='gaussian')}}
+        for kinds, plan, level in ((self.NO_SP, dict(), 'optimized at the b3lyp/6-31g(d)'),
+                                   (self.WITH_SP, dict(), 'single point calculation at the wb97xd/def2tzvp'),
+                                   (self.WITH_SP, self.SP_FAILS, 'optimized at the b3lyp/6-31g(d)')):
+            with self.subTest(kinds=kinds, all_sp_failed=bool(plan)):
+                self.run_jobs(kinds, copy.deepcopy(self.COMPUTED_PREFERS_1 | plan), adaptive_levels=adaptive)
+                self.assertIn(f'Conformers optimized and compared at {level.split()[-1]}; ', self.output['conformers'])
+                with open(os.path.join(self.project_directory, 'output/Species/N2H4/geometry/conformers',
+                                       'conformers_after_optimization.txt')) as f:
+                    self.assertIn(f'{level} level:', f.readline())
+
 
 if __name__ == '__main__':
     unittest.main(testRunner=unittest.TextTestRunner(verbosity=2))
