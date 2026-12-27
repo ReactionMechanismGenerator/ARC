@@ -73,8 +73,8 @@ from arc.statmech.arkane import (
     AEC_SECTION_START, AEC_SECTION_END,
     MBAC_SECTION_START, MBAC_SECTION_END,
     PBAC_SECTION_START, PBAC_SECTION_END,
-    find_best_across_files, get_arkane_treatment, get_file_sha256,
-    get_qm_corrections_files,
+    count_harmonic_fallback_torsions, find_best_across_files, get_arkane_treatment, get_file_sha256,
+    get_harmonic_fallback_torsions, get_qm_corrections_files,
 )
 from arc.parser_evidence import (
     EVIDENCE_FILENAME,
@@ -3648,10 +3648,20 @@ def _statmech_to_dict(spc,
                       rotors_requested: bool | None = None,
                       multiple_bonds: Callable[[], set[tuple[int, int]] | None] | None = None,
                       ) -> dict:
-    """Build the statmech sub-section for a non-monoatomic converged species/TS.
+    """
+    Build the statmech sub-section for a non-monoatomic converged species/TS, including its torsions,
+    its rejected torsions, and every torsion left as a harmonic mode.
 
-    ``scan_keys`` is forwarded unchanged to :func:`_get_torsions`, ``rotors_requested`` to
-    :func:`_get_rotor_scans_enabled`, and ``multiple_bonds`` to the three torsion list builders.
+    Args:
+        spc (ARCSpecies): The species or TS.
+        project_directory (str): The project directory.
+        point_group (str, optional): The point group of the species.
+        scan_keys (set[str], optional): Forwarded unchanged to :func:`_get_torsions`.
+        rotors_requested (bool, optional): Forwarded unchanged to :func:`_get_rotor_scans_enabled`.
+        multiple_bonds (Callable, optional): Forwarded unchanged to the three torsion list builders.
+
+    Returns:
+        dict: The statmech sub-section.
     """
     # Use the cached private attribute to avoid triggering a geometry re-read
     is_linear = spc._is_linear
@@ -3664,6 +3674,8 @@ def _statmech_to_dict(spc,
         # Exclude the imaginary mode (most negative frequency)
         freqs = [f for f in freqs if f >= 0]
 
+    fallback = get_harmonic_fallback_torsions(spc)
+    n_fallback, n_ring = count_harmonic_fallback_torsions(fallback)
     return {
         'e0_kj_mol': spc.e0,
         'e0_atom_corrections_applied': getattr(spc, 'e0_atom_corrections_applied', None),
@@ -3673,6 +3685,7 @@ def _statmech_to_dict(spc,
         'spin_multiplicity': spc.multiplicity,
         'optical_isomers': spc.optical_isomers,
         'optical_isomers_source': _get_statmech_value_source(spc, 'optical_isomers'),
+        'optical_isomers_cause': spc.optical_isomers_cause,
         'is_linear': is_linear,
         'external_symmetry': spc.external_symmetry,
         'external_symmetry_source': _get_statmech_value_source(spc, 'external_symmetry'),
@@ -3683,6 +3696,11 @@ def _statmech_to_dict(spc,
         'torsions': _get_torsions(spc, project_directory, scan_keys=scan_keys, multiple_bonds=multiple_bonds),
         'rejected_torsions': _get_rejected_torsions(spc, project_directory, multiple_bonds=multiple_bonds),
         'unresolved_torsions': _get_unresolved_torsions(spc, project_directory, multiple_bonds=multiple_bonds),
+        'ring_check_dropped_bonds': _get_ring_check_dropped_bonds(spc),
+        'harmonic_fallback_torsions': [{'pivot_atoms': entry['pivots'], 'atom_indices': entry['scan'],
+                                        'cause': entry['cause'], 'reason': entry['reason']} for entry in fallback],
+        'n_harmonic_fallback_torsions': n_fallback,
+        'n_ring_torsions': n_ring,
     }
 
 
@@ -3695,8 +3713,8 @@ def _get_statmech_value_source(spc, attribute: str) -> str | None:
 
     Returns:
         str | None: ``'derived'`` when the attribute is in ``spc.statmech_derived`` (the value was adopted from
-            Arkane's output or from the Arkane YAML file at ``yml_path``), ``'user'`` for any other value, and
-            ``None`` when the value is ``None``.
+            Arkane's output or from the Arkane YAML file at ``yml_path``, or is an ``optical_isomers`` ARC decided
+            for the Arkane input), ``'user'`` for any other value, and ``None`` when the value is ``None``.
     """
     if getattr(spc, attribute) is None:
         return None
@@ -3818,6 +3836,24 @@ def _is_delocalised_rotor(pivots, multiple_bonds: set[tuple[int, int]] | None) -
     if any(len(pair) != 2 or not all(isinstance(index, int) for index in pair) for pair in pairs):
         return None
     return any(tuple(sorted(pair)) in multiple_bonds for pair in pairs)
+
+
+def _get_ring_check_dropped_bonds(spc) -> list[dict]:
+    """
+    Get the TS 2D-graph bonds that the reactive ring check of a TS dropped, as recorded on its rotors.
+
+    Args:
+        spc (ARCSpecies): The species or TS.
+
+    Returns:
+        list[dict]: The dropped bonds, each with 1-indexed ``atoms``, ``distance_angstrom`` and ``ratio``,
+            sorted by atoms.
+    """
+    dropped = dict()
+    for rotor in (spc.rotors_dict or dict()).values():
+        for bond in rotor.get('ring_check_dropped_bonds') or list():
+            dropped[tuple(bond['atoms'])] = dict(bond)
+    return [dropped[atoms] for atoms in sorted(dropped)]
 
 
 def _get_torsions(spc,

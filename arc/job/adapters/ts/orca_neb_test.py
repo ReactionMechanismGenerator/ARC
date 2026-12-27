@@ -5,6 +5,7 @@
 This module contains unit tests for the arc.job.adapters.ts.orca_neb module.
 """
 
+import math
 import os
 import shutil
 import tempfile
@@ -13,11 +14,13 @@ import unittest
 import unittest.mock
 import pytest
 
+from arc.common import ARC_TESTING_PATH, almost_equal_coords
 from arc.exceptions import SettingsError
 from arc.job.adapters.ts.orca_neb import OrcaNEBAdapter
 from arc.level import Level
 from arc.output import _get_neb_succeeded
 from arc.reaction import ARCReaction
+from arc.species.converter import str_to_xyz
 from arc.species.species import ARCSpecies
 
 
@@ -246,8 +249,8 @@ class TestOrcaNEB(unittest.TestCase):
 
     def test_task_3_neb_succeeded_follows_the_convergence_line_of_the_log(self):
         """
-        Task 3: A converged NEB log is exported as a successful NEB, and the same log cut before the convergence
-        banner is not, although both give the in-core guess a geometry.
+        Task 3: A converged NEB log is exported as a successful NEB and gives the in-core guess a geometry, and the
+        same log cut before the convergence banner does neither.
         """
         converged_path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(__file__)))),
                                       'testing', 'neb', 'neb_res.out')
@@ -267,9 +270,80 @@ class TestOrcaNEB(unittest.TestCase):
             with unittest.mock.patch.object(self.job, 'local_path_to_output_file', path):
                 self.job.process_run()
             self.assertEqual(len(ts_species.ts_guesses), 1)
-            self.assertIsNotNone(ts_species.ts_guesses[0].initial_xyz)
+            self.assertIs(ts_species.ts_guesses[0].success, expected)
+            self.assertIs(ts_species.ts_guesses[0].initial_xyz is not None, expected)
             self.assertEqual(ts_species.ts_guesses[0].log_path, path)
             self.assertIs(_get_neb_succeeded(ts_species), expected)
+
+    def test_neb_incore_interruption_before_first_ts_cycle(self):
+        """Incore processing retains the climbing image rather than the product minimum."""
+        path = os.path.join(ARC_TESTING_PATH, 'neb', 'killed', 'neb_killed_before_ts_cycle.log')
+        shutil.copy(path, self.job.local_path_to_output_file)
+        self.job.reactions[0].ts_species.ts_guesses = []
+        self.job.initial_time = datetime.datetime(2026, 2, 16, 10)
+        self.job.final_time = datetime.datetime(2026, 2, 16, 11)
+        self.job.process_run()
+        tsg, = self.job.reactions[0].ts_species.ts_guesses
+        expected = str_to_xyz("""C -1.418476 -0.060465 0.002272
+                                 C -0.021913 0.550356 -0.045914
+                                 C 1.243473 -0.318881 -0.019816
+                                 H -0.842487 0.646685 0.981788
+                                 H -1.502985 -1.119285 0.256347
+                                 H -2.222036 0.406717 -0.573499
+                                 H 0.041176 1.524310 -0.543710
+                                 H 1.439351 -0.747827 0.977821
+                                 H 2.122621 0.278796 -0.304938
+                                 H 1.161276 -1.160406 -0.730350""")
+        self.assertTrue(tsg.success)
+        self.assertTrue(almost_equal_coords(tsg.initial_xyz, expected))
+        coords = tsg.initial_xyz['coords']
+        self.assertAlmostEqual(math.dist(coords[0], coords[3]), 1.338, places=2)
+        self.assertAlmostEqual(math.dist(coords[1], coords[3]), 1.319, places=2)
+        self.assertGreater(abs(math.dist(coords[0], coords[3]) - 2.16), 0.5)
+        self.assertIn('during the TS optimization', tsg.errors)
+        self.assertEqual(tsg.execution_time, datetime.timedelta(hours=1))
+
+    def test_neb_incore_without_post_convergence_geometry(self):
+        """Incore processing records a failure when only endpoint or stale geometry exists."""
+        path = os.path.join(ARC_TESTING_PATH, 'neb', 'killed', 'neb_killed_before_ts_cycle.log')
+        with open(path) as f:
+            log = f.read()
+        before_saddle = log.split('  SADDLE POINT (ANGSTROEM)')[0]
+        partial_saddle = before_saddle + '  SADDLE POINT (ANGSTROEM)\n-----\nC -1.418476 -0.060465 0.002272\n'
+        no_coordinates = '* O   R   C   A *\nTHE NEB OPTIMIZATION HAS CONVERGED\n'
+        for content in (before_saddle, partial_saddle, partial_saddle + '\n', log + before_saddle, no_coordinates):
+            with self.subTest(tail=content[-80:]):
+                with open(self.job.local_path_to_output_file, 'w') as f:
+                    f.write(content)
+                self.job.reactions[0].ts_species.ts_guesses = []
+                self.job.initial_time = datetime.datetime(2026, 2, 16, 10)
+                self.job.final_time = datetime.datetime(2026, 2, 16, 11)
+                self.job.process_run()
+                tsg, = self.job.reactions[0].ts_species.ts_guesses
+                self.assertFalse(tsg.success)
+                self.assertIsNone(tsg.initial_xyz)
+                self.assertIn('geometry', tsg.errors)
+                self.assertIn('during the TS optimization', tsg.errors)
+
+    def test_process_killed_neb_runs(self):
+        """Incore processing rejects endpoint minima and retains post-NEB TS guesses."""
+        for name, usable in [('neb_killed_preopt_reactant.log', False),
+                             ('neb_killed_preopt_product.log', False),
+                             ('neb_killed_neb_iterations.log', False),
+                             ('neb_killed_ts_opt.log', True),
+                             ('neb_killed_after_ts_opt.log', True)]:
+            with self.subTest(name=name):
+                shutil.copy(os.path.join(ARC_TESTING_PATH, 'neb', 'killed', name),
+                            self.job.local_path_to_output_file)
+                self.job.reactions[0].ts_species.ts_guesses = []
+                self.job.initial_time = datetime.datetime(2026, 2, 16, 10)
+                self.job.final_time = datetime.datetime(2026, 2, 16, 11)
+                self.job.process_run()
+                tsg, = self.job.reactions[0].ts_species.ts_guesses
+                self.assertIs(tsg.success, usable)
+                self.assertEqual(tsg.initial_xyz is not None, usable)
+                self.assertIn('orca_neb did not finish:', tsg.errors)
+                self.assertEqual(tsg.execution_time, datetime.timedelta(hours=1))
 
     @classmethod
     def tearDownClass(cls):

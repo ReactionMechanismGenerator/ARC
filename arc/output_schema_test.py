@@ -33,8 +33,10 @@ from arc.level import Level
 from arc.output import ArkaneProvenance, EnergyCorrections, write_output_yml
 from arc.parser.adapters.molpro import MOLPRO_E_ELECT_METHODS, MolproParser
 from arc.reaction.reaction import ARCReaction
-from arc.species.species import ARCSpecies, ThermoData, TSGuess, adopt_arkane_statmech_value
+from arc.species.species import (USER_OPTICAL_ISOMERS_CAUSE, ARCSpecies, ThermoData, TSGuess,
+                                adopt_arkane_statmech_value)
 from arc.parser_evidence import OUTPUT_SCHEMA_VERSION
+from arc.statmech.arkane import ArkaneAdapter
 
 
 OUTPUT_SCHEMA_PATH = os.path.join(ARC_PATH, 'arc', 'schemas', 'output_yml_schema.json')
@@ -151,6 +153,7 @@ def make_rich_species() -> ARCSpecies:
     spc.e0 = -105136.6
     spc.freqs = [1300.0, 1500.0, 3000.0]
     spc.optical_isomers = 1
+    spc.optical_isomers_cause = None
     spc.external_symmetry = 1
     spc._is_linear = False
     spc.conformers = [spc.get_xyz(), spc.get_xyz()]
@@ -202,6 +205,7 @@ def make_directed_rotor_species() -> ARCSpecies:
     spc.e0 = -105136.6
     spc.freqs = [1300.0, 1500.0, 3000.0]
     spc.optical_isomers = 1
+    spc.optical_isomers_cause = None
     spc.external_symmetry = 1
     spc._is_linear = False
     spc.rotors_dict = {
@@ -224,6 +228,7 @@ def make_transition_state() -> ARCSpecies:
     ts.e0 = -104900.0
     ts.freqs = [-1235.4, -18.2, 1300.0, 1500.0]
     ts.optical_isomers = 1
+    ts.optical_isomers_cause = None
     ts.external_symmetry = 1
     ts._is_linear = False
     ts.e0_atom_corrections_applied = True
@@ -676,6 +681,7 @@ class TestOrcaRotorScanValidates(SchemaAssertionMixin, unittest.TestCase):
         spc.e0 = -539300.0
         spc.freqs = [640.0, 1265.0, 3590.0]
         spc.optical_isomers = 1
+        spc.optical_isomers_cause = None
         spc.external_symmetry = 1
         spc._is_linear = False
         spc.rotors_dict = {
@@ -697,6 +703,13 @@ class TestOrcaRotorScanValidates(SchemaAssertionMixin, unittest.TestCase):
     def test_document_validates(self):
         """The whole document satisfies the schema."""
         self.assert_valid(self.document)
+
+    def test_all_rotors_treated_has_no_harmonic_fallback(self):
+        """A species whose every rotor was treated reports a zero harmonic-fallback count."""
+        statmech = self.document['species'][0]['statmech']
+        self.assertEqual(statmech['harmonic_fallback_torsions'], [])
+        self.assertEqual(statmech['n_harmonic_fallback_torsions'], 0)
+        self.assertEqual(statmech['n_ring_torsions'], 0)
 
     def test_relative_energies_are_relative_and_in_kj_mol(self):
         """The published curve is zeroed and in kJ/mol, not raw Hartree.
@@ -949,6 +962,7 @@ class TestOnlyRejectedRotorsValidate(SchemaAssertionMixin, unittest.TestCase):
         spc.e0 = -105136.6
         spc.freqs = [1300.0, 1500.0]
         spc.optical_isomers = 1
+        spc.optical_isomers_cause = None
         spc.external_symmetry = 1
         spc._is_linear = False
         spc.rotors_dict = {
@@ -983,6 +997,16 @@ class TestOnlyRejectedRotorsValidate(SchemaAssertionMixin, unittest.TestCase):
         """A genuine rejection (``success is False``) with no recorded reason still carries the empty string as-is."""
         rejected = {entry['rotor_index']: entry for entry in self.species['statmech']['rejected_torsions']}
         self.assertEqual(rejected[1]['invalidation_reason'], '')
+
+    def test_harmonic_fallback_lists_failed_and_pending_rotors(self):
+        """Every rotor left harmonic is listed with its cause, and the count includes the pending one."""
+        statmech = self.species['statmech']
+        self.assertEqual([(e['pivot_atoms'], e['cause'], e['reason']) for e in statmech['harmonic_fallback_torsions']],
+                         [([2, 3], 'scan failed', 'rotor set too many (5) times'),
+                          ([3, 4], 'scan failed', ''),
+                          ([4, 5], 'scan not completed', '')])
+        self.assertEqual(statmech['n_harmonic_fallback_torsions'], 3)
+        self.assertEqual(statmech['n_ring_torsions'], 0)
 
     def test_pending_rotor_is_not_published_as_a_rejection(self):
         """``success is None`` means pending/never-attempted, not rejected -- it must not appear here."""
@@ -1210,7 +1234,9 @@ class TestSchema14AddsOnlyTheRingAndRotorKeys(unittest.TestCase):
     ``delocalised``, ``sp_energy_method_taken``, ``ess_native_logs`` and ``conformer_ess_native_log`` existed, plus
     ``is_cyclic`` on species records, ``internal_rotors``, ``sp_energy_method_taken`` and ``ess_native_logs`` on
     species and TS records, ``conformer_ess_native_log`` on those with conformers, ``delocalised`` on each statmech
-    rotor, and the new ``schema_version``.
+    rotor, the new ``schema_version``, and ``optical_isomers_cause``,
+    ``ring_check_dropped_bonds``, ``harmonic_fallback_torsions``, ``n_harmonic_fallback_torsions`` and
+    ``n_ring_torsions`` on each statmech.
 
     The earlier documents were written from the same fixtures. The run-time header values (``arc_git_commit``,
     ``arc_version``, ``datetime_completed`` and the evidence ``document_id``) are nulled in both.
@@ -1245,7 +1271,7 @@ class TestSchema14AddsOnlyTheRingAndRotorKeys(unittest.TestCase):
         """
         Strip the new keys from ``document``, compare it to the earlier document ``name``, and return the stripped
         keys of each species and TS record, the ``delocalised`` marks of its statmech rotors listed under
-        ``delocalised_marks``.
+        ``delocalised_marks`` and the causes of its harmonic-fallback torsions under ``fallback_causes``.
         """
         expected = read_yaml_file(os.path.join(DOCUMENTS_WITHOUT_RING_AND_ROTOR_KEYS,
                                                f'without_ring_and_rotor_keys_{name}.yml'))
@@ -1262,6 +1288,12 @@ class TestSchema14AddsOnlyTheRingAndRotorKeys(unittest.TestCase):
             stripped['delocalised_marks'] = [entry.pop('delocalised')
                                              for key in ('torsions', 'rejected_torsions', 'unresolved_torsions')
                                              for entry in statmech.get(key) or list()]
+            self.assertIsNone(statmech.pop('optical_isomers_cause'))
+            self.assertEqual(statmech.pop('ring_check_dropped_bonds'), list())
+            fallback = statmech.pop('harmonic_fallback_torsions')
+            stripped['fallback_causes'] = [entry['cause'] for entry in fallback]
+            self.assertEqual(statmech.pop('n_harmonic_fallback_torsions'), len(fallback))
+            self.assertEqual(statmech.pop('n_ring_torsions'), 0)
             added.append(stripped)
         self.assert_equal_documents(self.without_run_time_values(document), expected)
         return added
@@ -1283,15 +1315,20 @@ class TestSchema14AddsOnlyTheRingAndRotorKeys(unittest.TestCase):
                                 'failed': None, 'not_run': None}
         self.assertEqual(added, [
             {'is_cyclic': False, 'internal_rotors': no_rotor, 'sp_energy_method_taken': None,
-             'ess_native_logs': None, 'conformer_ess_native_log': [None], 'delocalised_marks': []},
+             'ess_native_logs': None, 'conformer_ess_native_log': [None], 'delocalised_marks': [],
+             'fallback_causes': []},
             {'is_cyclic': False, 'internal_rotors': one_unrecorded_rotor, 'sp_energy_method_taken': None,
-             'ess_native_logs': None, 'conformer_ess_native_log': [None], 'delocalised_marks': []},
+             'ess_native_logs': None, 'conformer_ess_native_log': [None], 'delocalised_marks': [],
+             'fallback_causes': ['user choice']},
             {'is_cyclic': False, 'internal_rotors': no_rotor, 'sp_energy_method_taken': None,
-             'ess_native_logs': None, 'conformer_ess_native_log': [None], 'delocalised_marks': []},
+             'ess_native_logs': None, 'conformer_ess_native_log': [None], 'delocalised_marks': [],
+             'fallback_causes': []},
             {'is_cyclic': False, 'internal_rotors': one_unrecorded_rotor, 'sp_energy_method_taken': None,
-             'ess_native_logs': None, 'conformer_ess_native_log': [None], 'delocalised_marks': []},
+             'ess_native_logs': None, 'conformer_ess_native_log': [None], 'delocalised_marks': [],
+             'fallback_causes': ['user choice']},
             {'internal_rotors': not_searched, 'sp_energy_method_taken': None, 'ess_native_logs': None,
-             'delocalised_marks': []},
+             'delocalised_marks': [],
+             'fallback_causes': ['user choice']},
         ])
 
     def test_the_rotor_reporting_fixture_differs_only_by_the_new_keys(self):
@@ -1312,16 +1349,82 @@ class TestSchema14AddsOnlyTheRingAndRotorKeys(unittest.TestCase):
              'internal_rotors': {'searched': True, 'identified': 3, 'delocalised': 0, 'succeeded': 1, 'failed': 1,
                                  'not_run': 1},
              'sp_energy_method_taken': None,
-             'ess_native_logs': None, 'delocalised_marks': [False, False, False]},
+             'ess_native_logs': None, 'delocalised_marks': [False, False, False],
+             'fallback_causes': ['scan failed', 'scan not completed']},
             {'is_cyclic': False, 'internal_rotors': unrecorded, 'sp_energy_method_taken': None,
-             'ess_native_logs': None, 'delocalised_marks': []},
+             'ess_native_logs': None, 'delocalised_marks': [],
+             'fallback_causes': []},
             {'is_cyclic': False, 'internal_rotors': unrecorded, 'sp_energy_method_taken': None,
-             'ess_native_logs': None, 'delocalised_marks': []},
+             'ess_native_logs': None, 'delocalised_marks': [],
+             'fallback_causes': ['user choice', 'user choice']},
             {'internal_rotors': {'searched': False, 'identified': None, 'delocalised': None, 'succeeded': None,
                                  'failed': None, 'not_run': None},
              'sp_energy_method_taken': None,
-             'ess_native_logs': None, 'delocalised_marks': [None]},
+             'ess_native_logs': None, 'delocalised_marks': [None], 'fallback_causes': ['scan not completed']},
         ])
+
+
+class TestDerivedOpticalIsomersValidate(SchemaAssertionMixin, unittest.TestCase):
+    """The optical isomers ARC decides for an Arkane input, as ``output.yml`` states them."""
+
+    @classmethod
+    def setUpClass(cls):
+        """Load the schema and make a scratch directory once for the class."""
+        cls.schema = load_output_schema()
+        cls.validator = Draft202012Validator(cls.schema)
+        cls.tmp_dir = tempfile.mkdtemp()
+        cls.addClassCleanup(shutil.rmtree, cls.tmp_dir, ignore_errors=True)
+
+    def make_species(self, **kwargs) -> ARCSpecies:
+        """A converged chiral 2-butanol."""
+        spc = ARCSpecies(label='sBuOH', smiles='CC[C@H](O)C', **kwargs)
+        spc.final_xyz = spc.get_xyz()
+        spc.e_elect, spc.e0, spc.freqs = -105236.6, -105136.6, [1300.0, 1500.0]
+        spc._is_linear = False
+        return spc
+
+    def arkane_file(self, spc: ARCSpecies) -> str:
+        """Write the Arkane species file of ``spc`` and return its content."""
+        adapter = ArkaneAdapter(output_directory=self.tmp_dir, calcs_directory=self.tmp_dir,
+                                output_dict={spc.label: {'paths': {'freq': '/path/freq.out', 'sp': '/path/sp.out',
+                                                                   'composite': ''}}},
+                                species=[spc])
+        adapter.generate_species_file(spc, self.tmp_dir, skip_rotors=True)
+        with open(spc.arkane_file, 'r', encoding='utf-8') as f:
+            return f.read()
+
+    def statmech(self, spc: ARCSpecies) -> dict:
+        """The statmech block of the validated output document of ``spc``."""
+        document = build_output_document(
+            project_directory=self.tmp_dir, species_dict={spc.label: spc},
+            output_dict={spc.label: {'convergence': True, 'paths': {}, 'job_types': {'opt': True}}})
+        self.assert_valid(document)
+        return document['species'][0]['statmech']
+
+    def test_a_value_arc_decided_is_derived_and_is_the_one_in_the_arkane_file(self):
+        """A number ARC decides is exported as derived, with its cause, and survives a restart as not user-given."""
+        spc = self.make_species()
+        content = self.arkane_file(spc)
+        statmech = self.statmech(spc)
+        self.assertEqual((statmech['optical_isomers'], statmech['optical_isomers_source']), (2, 'derived'))
+        self.assertIn('stereocentre', statmech['optical_isomers_cause'])
+        self.assertIn('\nopticalIsomers = 2\n', content)
+        restart = spc.as_dict()
+        self.assertNotIn('optical_isomers', restart)
+        restored = ARCSpecies(species_dict=restart)
+        self.assertFalse(restored.has_user_optical_isomers())
+        self.assertIsNone(restored.optical_isomers)
+
+    def test_a_user_value_stays_user_given_through_the_arkane_file_and_a_restart(self):
+        """A user-given number is written to the Arkane file and exported as user-given, also after a restart."""
+        spc = ARCSpecies(species_dict=self.make_species(optical_isomers=1).as_dict())
+        spc.final_xyz = spc.final_xyz or spc.get_xyz()
+        spc._is_linear = False
+        content = self.arkane_file(spc)
+        statmech = self.statmech(spc)
+        self.assertEqual((statmech['optical_isomers'], statmech['optical_isomers_source'],
+                          statmech['optical_isomers_cause']), (1, 'user', USER_OPTICAL_ISOMERS_CAUSE))
+        self.assertIn('\nopticalIsomers = 1\n', content)
 
 
 class TestStatmechValueSourcesValidate(SchemaAssertionMixin, unittest.TestCase):
@@ -1399,6 +1502,84 @@ class TestStatmechValueSourcesValidate(SchemaAssertionMixin, unittest.TestCase):
                 records = {record['label']: record for record in document['species']}
                 records[label]['statmech'][key] = value
                 self.assert_invalid(document, key)
+
+
+class TestTSGraphFallbackValidates(SchemaAssertionMixin, unittest.TestCase):
+    """A TS rotor left harmonic because the TS graph contradicts the TS geometry carries its own cause."""
+
+    @classmethod
+    def setUpClass(cls):
+        """
+        Build the output document of a TS with one such rotor once for the class.
+        """
+        cls.schema = load_output_schema()
+        cls.validator = Draft202012Validator(cls.schema)
+        cls.tmp_dir = tempfile.mkdtemp()
+        cls.addClassCleanup(shutil.rmtree, cls.tmp_dir, ignore_errors=True)
+        spc = ARCSpecies(label='TSgraph', smiles='CCO')
+        spc.initial_xyz = spc.get_xyz()
+        spc.final_xyz = spc.get_xyz()
+        spc.e_elect = -105236.6
+        spc.e0 = -105136.6
+        spc.freqs = [1300.0, 1500.0]
+        spc.optical_isomers = 1
+        spc.external_symmetry = 1
+        spc._is_linear = False
+        spc.rotors_dict = {0: {'success': False, 'scan': [1, 2, 3, 4], 'pivots': [2, 3], 'dimensions': 1,
+                               'invalidation_reason': 'TS graph contradicts the geometry (code: ts graph). '}}
+        cls.document = build_output_document(
+            project_directory=cls.tmp_dir,
+            species_dict={'TSgraph': spc},
+            output_dict={'TSgraph': {'convergence': True, 'paths': {}, 'job_types': {'opt': True}}},
+        )
+        cls.statmech = cls.document['species'][0]['statmech']
+
+    def test_document_validates(self):
+        """The TS graph cause is a valid harmonic-fallback cause."""
+        self.assertIn(([2, 3], 'TS graph contradicts the geometry'),
+                      [(e['pivot_atoms'], e['cause']) for e in self.statmech['harmonic_fallback_torsions']])
+        self.assert_valid(self.document)
+
+
+class TestRingTorsionWithoutDihedralValidates(SchemaAssertionMixin, unittest.TestCase):
+    """Dioxirane: its O-O ring bond has no dihedral with four distinct atoms, so its entry carries a null scan."""
+
+    @classmethod
+    def setUpClass(cls):
+        """
+        Build the output document of a converged dioxirane once for the class.
+        """
+        cls.schema = load_output_schema()
+        cls.validator = Draft202012Validator(cls.schema)
+        cls.tmp_dir = tempfile.mkdtemp()
+        cls.addClassCleanup(shutil.rmtree, cls.tmp_dir, ignore_errors=True)
+        spc = ARCSpecies(label='dioxirane', smiles='C1OO1')
+        spc.initial_xyz = spc.get_xyz()
+        spc.final_xyz = spc.get_xyz()
+        spc.e_elect = -500000.0
+        spc.e0 = -499900.0
+        spc.freqs = [800.0, 1200.0]
+        spc.optical_isomers = 1
+        spc.external_symmetry = 2
+        spc._is_linear = False
+        cls.document = build_output_document(
+            project_directory=cls.tmp_dir,
+            species_dict={'dioxirane': spc},
+            output_dict={'dioxirane': {'convergence': True, 'paths': {}, 'job_types': {'opt': True}}},
+        )
+        cls.statmech = cls.document['species'][0]['statmech']
+
+    def test_document_validates(self):
+        """The null atom_indices of the O-O ring torsion is valid."""
+        self.assertIn(None, [e['atom_indices'] for e in self.statmech['harmonic_fallback_torsions']])
+        self.assert_valid(self.document)
+
+    def test_ring_entry_is_kept_with_a_null_scan(self):
+        """The O-O ring torsion is listed, with no dihedral rather than one that repeats an atom."""
+        ring = {tuple(e['pivot_atoms']): e['atom_indices'] for e in self.statmech['harmonic_fallback_torsions']}
+        self.assertEqual(sorted(ring), [(1, 2), (1, 3), (2, 3)])
+        self.assertIsNone(ring[(2, 3)])
+        self.assertEqual(self.statmech['n_ring_torsions'], 3)
 
 
 class TestMeliusRunValidates(SchemaAssertionMixin, unittest.TestCase):
