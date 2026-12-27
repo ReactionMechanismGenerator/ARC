@@ -12683,6 +12683,12 @@ class TestSchedulerListedTSState(unittest.TestCase):
         (ts,), error, labels = self.start_two_reactions((3, 3), self._WATER_TS)
         self.assertEqual((ts.multiplicity, error, labels), (3, None, ['H', 'TS0']))
 
+    def test_a_stored_index_of_a_reaction_with_another_ts_does_not_stop_arc(self):
+        """The index of TS0 in an edited restart file is that of the reaction of TS1, which has another state"""
+        tss, error, _ = self.start_two_reactions(
+            (1, 3), {**self._WATER_TS, 'rxn_index': 1}, {**self._WATER_TS, 'label': 'TS1'})
+        self.assertEqual((error, [ts.multiplicity for ts in tss]), (None, [1, 3]))
+
     def test_a_restart_keeps_the_state_of_the_ts_of_each_reaction(self):
         """Two TSs with no stated multiplicity keep the index and the state of their reactions in a restart"""
         ts_dicts = [self._WATER_TS, {**self._WATER_TS, 'label': 'TS1'}]

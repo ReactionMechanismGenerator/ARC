@@ -971,6 +971,14 @@ class Scheduler(object):
                                 ts_species.rxn_label = rxn.label
                             if ts_species.rxn_index is None:
                                 ts_species.rxn_index = rxn.index
+                            other = self.rxn_dict.get(ts_species.rxn_index, rxn)
+                            if other.index != rxn.index and other.ts_label == rxn.ts_label \
+                                    and (other.charge, other.multiplicity) != (rxn.charge, rxn.multiplicity):
+                                raise SchedulerError(
+                                    f'{rxn.ts_label} is the TS of two reactions of different states: {other.label} '
+                                    f'(charge {other.charge}, multiplicity {other.multiplicity}) and {rxn.label} '
+                                    f'(charge {rxn.charge}, multiplicity {rxn.multiplicity}). Give each reaction a TS '
+                                    f'label of its own.')
                             if ts_species.yml_path is None:
                                 ts_species.take_state_of_reaction(rxn.charge, rxn.multiplicity, rxn.label)
                             break
