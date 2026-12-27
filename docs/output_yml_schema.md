@@ -629,10 +629,13 @@ that signal is absent.
 
 ### Energy Corrections
 
-`energy_corrections` is always present and is always a list — possibly empty when no
-correction was expected or none could be computed. An `atom_energy` record can stand
-alone, but with no `atom_energy` record there is no `bond_additivity` one: Arkane stops at
-a missing atom energy, before the bond correction.
+`energy_corrections` is always present and is always a list. A correction is listed only
+if the record has the E0 that an Arkane step gave it. Without that E0 the list is empty,
+and `energy_correction_failures` says why. The list is also empty when no correction was
+expected or none could be computed. Where a bond correction was expected, an `atom_energy`
+record alone means that the record has an E0, and that ARC could not compute the bond
+correction for its own record. With no `atom_energy` record there is no `bond_additivity`
+one: Arkane stops at a missing atom energy, before the bond correction.
 
 Every record here is a correction ARC **applied** to this species, never one it merely
 configured. A `bond_additivity` record therefore appears only where the thermo statmech
@@ -640,11 +643,7 @@ run — the only Arkane run that applies a BAC — actually covered the species:
 `compute_thermo` or `e0_only`, on a run that computes thermo, and never a transition state.
 A species or TS that did not converge, or that was loaded from an Arkane YAML file, is not
 corrected and has an empty list. Read the run-level `bac_type` as the request and this list
-as the outcome. One known limit: a converged species or TS that no Arkane run took, for
-example a reactant whose TS did not converge on a run without thermo, still has its
-`atom_energy` record. Beside a `statmech_failure` whose `step` is `thermo`, this
-list says what ARC gave to the step that failed, and the record has no thermochemistry
-from it.
+as the outcome.
 
 | Field | Type | Description |
 |---|---|---|
@@ -675,15 +674,23 @@ species or TS that are missing from `energy_corrections`. **Omitted** (key absen
 converged species or TS that was not loaded from an Arkane YAML file, once an atom-energy
 key matched; a bond-additivity correction is expected where the run applies one (see
 above), so a TS carries only `atom_energy` rows. The two lists are disjoint: a correction
-type in neither list was not expected for this record. A row says ARC could not compute
-the correction for its own record; it does not claim that Arkane failed to apply it. The
-one exception is a `bond_additivity` row with the error
-`not applied: Arkane stops at the atom energy`. Each row is closed:
+type in neither list was not expected for this record. A row whose error starts with
+`not applied:` says that Arkane did not apply the correction. Any other row says that ARC
+could not compute the correction for its own record. The three `not applied:` texts are:
+
+- `not applied: the Arkane <step> step gave no E0 for this record`: the step is the one in
+  `statmech_failure` of the same record, which also has the cause.
+- `not applied: no Arkane step gave an E0 for this record`: the record has no E0 and no
+  `statmech_failure`, for example a reactant whose TS did not converge on a run without thermo.
+- `not applied: Arkane stops at the atom energy`: a `bond_additivity` row of a record for
+  which ARC has no value of the atom correction.
+
+Each row is closed:
 
 | Field | Type | Description |
 |---|---|---|
 | `correction_type` | `str` | `"atom_energy"` or `"bond_additivity"` |
-| `scope` | `str` | `"species"`: the correction is missing for this species: the helper raised, or it returned no value, or Arkane stops before this correction. `"batch"`: the helper gave no result for this species: it failed as a whole, or this species is missing from its output. Any stderr is in `arc.log` |
+| `scope` | `str` | `"species"`: the correction is missing for this species: the helper raised, or it returned no value, or Arkane stops before this correction, or the record has no E0. `"batch"`: the helper gave no result for this species: it failed as a whole, or this species is missing from its output. Any stderr is in `arc.log` |
 | `error` | `str` | The last line of the helper's exception, or a text of ARC, which can have more than one line |
 
 ### Rotor Scans
