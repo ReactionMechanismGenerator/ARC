@@ -7195,6 +7195,7 @@ class Scheduler(object):
         from the start (its label, reactants, and products are kept mutually consistent for ``check_attributes`` and
         restart).
         """
+        used_at_own_range = set()
         for rxn_i, rxn in enumerate(self.rxn_list):
             rxn_index = rxn.index if rxn.index is not None else rxn_i
             reactant_species = [self.species_dict[label] for label in rxn.reactants if label in self.species_dict]
@@ -7211,12 +7212,15 @@ class Scheduler(object):
             for participants in (rxn.reactants, rxn.products):
                 for pos, label in enumerate(participants):
                     spc = self.species_dict.get(label)
-                    if spc is None or spc.number_of_heavy_atoms is None \
-                            or self._adaptive_atom_range(spc.number_of_heavy_atoms) == reaction_range:
+                    if spc is None or spc.number_of_heavy_atoms is None:
+                        continue
+                    n_heavy = spc.adaptive_lot_n_heavy
+                    if n_heavy is None and self._adaptive_atom_range(spc.number_of_heavy_atoms) == reaction_range:
+                        used_at_own_range.add(label)
                         continue
                     if not spc.thermo_at_own_level:
-                        if spc.adaptive_lot_n_heavy is None \
-                                or self._adaptive_atom_range(spc.adaptive_lot_n_heavy) == reaction_range:
+                        if (label not in used_at_own_range if n_heavy is None
+                                else self._adaptive_atom_range(n_heavy) == reaction_range):
                             spc.adaptive_lot_n_heavy = reaction_n_heavy
                             continue
                         logger.warning(f'Species {label} participates in reactions on different adaptive level '
