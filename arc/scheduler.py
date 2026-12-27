@@ -524,7 +524,7 @@ def is_conformer_isomorphism_trsh_exhausted(conformers_note: str | None) -> bool
 
 RESTARTABLE_GAUSSIAN_OPT_KEYWORDS = ('MaxOptCycles', 'InternalCoordinateError', 'ZMat', 'OptOrientation', 'SCF',
                                      'no_xqc', 'Unconverged')
-GEOMETRY_INDEPENDENT_GAUSSIAN_KEYWORDS = ('Memory', 'GaussianMemoryAllocation', 'DiskSpace', 'CheckFile')
+GEOMETRY_INDEPENDENT_GAUSSIAN_KEYWORDS = ('Memory', 'GaussianMemoryAllocation', 'CheckFile')
 TS_GEOMETRY_JOB_TYPES = ('opt', 'optfreq', 'freq', 'composite')
 
 

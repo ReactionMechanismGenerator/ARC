@@ -11899,7 +11899,7 @@ class TestTroubleshootEssRestartAndTsGuess(unittest.TestCase):
                    28, None, 8, False)
         cases = [(job_type, [keyword], 'gaussian', False, later_xyz)
                  for job_type in ('opt', 'conf_opt', 'optfreq', 'composite')
-                 for keyword in ('Memory', 'GaussianMemoryAllocation', 'DiskSpace', 'CheckFile')]
+                 for keyword in ('Memory', 'GaussianMemoryAllocation', 'CheckFile')]
         cases += [(job_type, ['Memory'], 'gaussian', False, self.ts.initial_xyz)
                   for job_type in ('sp', 'freq', 'scan', 'irc')]
         cases += [('opt', ['InternalCoordinateError', 'GL103'], 'gaussian', False, self.ts.initial_xyz),
@@ -11914,6 +11914,28 @@ class TestTroubleshootEssRestartAndTsGuess(unittest.TestCase):
                 with patch('arc.scheduler.trsh_ess_job', return_value=results):
                     self.troubleshoot_with(job)
                 self.assertEqual(self.sched.run_job.call_args.kwargs['xyz'], expected_xyz)
+
+    def test_a_job_without_a_geometry_is_resubmitted_from_the_geometry_of_the_species(self):
+        """A job that holds no input geometry is resubmitted from the geometry of the species."""
+        job = self.job('opt')
+        job.job_adapter, job.run_multi_species, job.xyz = 'gaussian', False, None
+        job.job_status[1]['keywords'] = ['Memory']
+        results = ([], list(), False, Level(method='wb97xd', basis='def2tzvp'), 'gaussian', 'opt', False, list(),
+                   28, None, 8, False)
+        with patch('arc.scheduler.trsh_ess_job', return_value=results):
+            self.troubleshoot_with(job)
+        self.assertEqual(self.sched.run_job.call_args.kwargs['xyz'], self.ts.initial_xyz)
+
+    def test_a_disk_space_failure_is_not_resubmitted(self):
+        """A job that ran out of disk space is not resubmitted, whichever job type and ESS it is."""
+        for adapter in ('gaussian', 'orca', 'qchem', 'molpro'):
+            for job_type in ('opt', 'conf_opt', 'optfreq', 'composite', 'sp', 'freq', 'directed_scan'):
+                with self.subTest(adapter=adapter, job_type=job_type):
+                    job = self.job(job_type)
+                    job.job_adapter = adapter
+                    job.job_status[1]['keywords'] = ['DiskSpace']
+                    self.troubleshoot_with(job)
+                    self.sched.run_job.assert_not_called()
 
     def test_a_failed_directed_scan_point_is_resubmitted_at_its_own_dihedral(self):
         """
