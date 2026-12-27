@@ -956,7 +956,8 @@ class Scheduler(object):
                         ts_number=rxn.index,
                         preserve_param_in_scan=rxn.preserve_param_in_scan,
                     )
-                    ts_species.number_of_atoms = sum(reactant.number_of_atoms for reactant in rxn.r_species)
+                    ts_species.number_of_atoms = sum(
+                        reactant.number_of_atoms for reactant in rxn.get_reactants_and_products(return_copies=False)[0])
                     self.species_list.append(ts_species)
                     self.species_dict[ts_species.label] = ts_species
                     self.initialize_output_dict(ts_species.label)
