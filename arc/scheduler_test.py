@@ -15863,9 +15863,21 @@ class TestConformerEnergyRecord(queue_probe._FakeQueueTestCase):
         return results
 
     def test_sp_stage_is_on_if_only_the_adaptive_levels_differ(self):
-        """The configured conformer levels are equal and the adaptive ones are not: the conf_sp jobs run."""
-        self.assertEqual(self.run_with_adaptive_levels(self.opt_level, self.sp_level),
-                         [({('sp', self.sp_level.energy_key())}, True)] * 2)
+        """The adaptive levels differ. The configured ones are equal, or give none for conf_sp: the conf_sp jobs run."""
+        for conformer_sp_level in (self.opt_level, None):
+            with self.subTest(conformer_sp_level=str(conformer_sp_level)):
+                self.assertEqual(self.run_with_adaptive_levels(conformer_sp_level, self.sp_level),
+                                 [({('sp', self.sp_level.energy_key())}, True)] * 2)
+
+    def test_sp_stage_is_on_only_in_the_atom_ranges_with_a_level(self):
+        """Only one atom range gives a conf_sp level. N2H4, with two heavy atoms, is in that range or in the other."""
+        for first, stage in ((1, ['conf_sp_0', 'conf_sp_1']), (2, list())):
+            with self.subTest(first_range=(1, first)):
+                self.run_jobs(self.WITH_SP, copy.deepcopy(self.COMPUTED_PREFERS_1), conformer_sp_level=None,
+                              adaptive_levels={(1, first): {('conf_opt',): self.opt_level},
+                                               (first + 1, 'inf'): {('sp', 'conf_sp'): self.sp_level}})
+                self.assertEqual(self.started(), ['conf_opt_0', 'conf_opt_1'] + stage + ['opt'])
+                self.assertIs(self.output['convergence'], True)
 
     def test_sp_stage_is_off_if_only_the_configured_levels_differ(self):
         """The configured conformer levels are different and the adaptive ones are equal: no conf_sp job runs."""

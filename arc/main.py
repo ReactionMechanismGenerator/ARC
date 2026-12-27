@@ -1081,7 +1081,8 @@ class ARC(object):
         if self.conformer_sp_level is not None:
             self.conformer_sp_level = Level(repr=self.conformer_sp_level)
             logger.info(f'Conformers sp: {self.conformer_sp_level}')
-        elif self.job_types['conf_sp']:
+        elif self.job_types['conf_sp'] and not any('conf_sp' in job_types for levels in
+                                                   (self.adaptive_levels or dict()).values() for job_types in levels):
             logger.warning('conf_sp is requested but no conformer_sp_level is given; the conformer SP stage is off.')
             self.job_types['conf_sp'] = False
 

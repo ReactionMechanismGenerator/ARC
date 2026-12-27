@@ -1361,10 +1361,12 @@ class Scheduler(object):
         Returns:
             bool: Whether the conformer SP stage is on.
         """
-        if not self.job_types.get('conf_sp') or self.conformer_sp_level is None:
-            return False
         if label is None:
-            return self.conformer_sp_level != self.conformer_opt_level
+            return bool(self.job_types.get('conf_sp')) and self.conformer_sp_level is not None \
+                and self.conformer_sp_level != self.conformer_opt_level
+        if not self.job_types.get('conf_sp') or self.get_job_level(
+                label=label, level_of_theory=self.conformer_sp_level, job_type='conf_sp') is None:
+            return False
         return self.conformer_level(label, 'conf_sp') != self.conformer_level(label, 'conf_opt')
 
     def sp_stage_applies(self, label: str) -> bool:
