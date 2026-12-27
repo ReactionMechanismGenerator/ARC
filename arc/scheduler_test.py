@@ -8,6 +8,7 @@ This module contains unit tests for the arc.scheduler module
 import contextlib
 import copy
 import csv
+import datetime
 import logging
 import shlex
 import tempfile
@@ -16158,6 +16159,17 @@ class TestConformerEnergyRecord(queue_probe._FakeQueueTestCase):
                     self.assertEqual(self.output['errors'].count('gave no answer'), 1, self.output['errors'])
                     self.assertIn(f'conformer of N2H4: conformers {indices} gave no answer', self.output['errors'])
                     self.assertEqual((self.output['convergence'], self.selections()), (None, list()))
+
+    def test_run_time_counts_the_conformer_optimizations(self):
+        """Each job takes an hour. The conf_opt jobs run side by side, and so do the conf_sp jobs."""
+        for kinds in (self.NO_SP, self.WITH_SP):
+            with self.subTest(kinds=kinds):
+                self.run_jobs(kinds, copy.deepcopy(self.COMPUTED_PREFERS_1))
+                for job in [job for jobs in self.scheduler.job_dict['N2H4'].values() for job in jobs.values()]:
+                    job.run_time = datetime.timedelta(hours=1)
+                self.species.run_time = None
+                self.scheduler.check_all_done('N2H4')
+                self.assertEqual(self.species.run_time, datetime.timedelta(hours=len(kinds)))
 
 
 if __name__ == '__main__':

@@ -6684,8 +6684,8 @@ class Scheduler(object):
             conf_time = extremum_list([job.run_time for job in self.job_dict[label]['conf_opt'].values()],
                                       return_min=False) \
                 if 'conf_opt' in self.job_dict[label].keys() else zero_delta
-            conf_time = (conf_time or zero_delta) + (extremum_list(
-                [job.run_time for job in self.job_dict[label]['conf_sp'].values()], return_min=False) or zero_delta) \
+            conf_sp_time = extremum_list([job.run_time for job in self.job_dict[label]['conf_sp'].values()],
+                                         return_min=False) \
                 if 'conf_sp' in self.job_dict[label].keys() else zero_delta
             tsg_time = extremum_list([job.run_time for job in self.job_dict[label]['tsg'].values()], return_min=False) \
                 if 'tsg' in self.job_dict[label].keys() else zero_delta
@@ -6700,6 +6700,7 @@ class Scheduler(object):
                         for job_type in self.job_dict[label].keys()]) else zero_delta
             self.species_dict[label].run_time = self.species_dict[label].run_time \
                                                 or (conf_time or zero_delta) + \
+                                                (conf_sp_time or zero_delta) + \
                                                 (tsg_time or zero_delta) + \
                                                 (opt_time or zero_delta) + \
                                                 (comp_time or zero_delta) + \
