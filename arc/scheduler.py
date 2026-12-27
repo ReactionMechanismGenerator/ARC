@@ -6669,11 +6669,14 @@ class Scheduler(object):
 
     def keeps_input_geometry(self, job: JobAdapter) -> bool:
         """
-        Check whether the job that replaces a failed Gaussian optimization starts from the failed job's input geometry.
+        Check whether the job that replaces a failed job starts from the failed job's input geometry.
 
-        It does if the failure has nothing to do with the geometry (``GEOMETRY_INDEPENDENT_GAUSSIAN_KEYWORDS``), such
-        as a lack of memory. The input geometry of a job that was itself restarted from a geometry of an earlier job
-        is further along than the geometry the species holds.
+        A directed scan job does after any failure and in any ESS. Its input geometry has the dihedral angles of its
+        scan point, which its energy is recorded under, and the geometry the species holds does not.
+
+        A Gaussian optimization does if the failure has nothing to do with the geometry
+        (``GEOMETRY_INDEPENDENT_GAUSSIAN_KEYWORDS``), such as a lack of memory. The input geometry of a job that was
+        itself restarted from a geometry of an earlier job is further along than the geometry the species holds.
 
         Args:
             job (JobAdapter): The failed job.
@@ -6681,6 +6684,8 @@ class Scheduler(object):
         Returns:
             bool: Whether to start from ``job.xyz``.
         """
+        if job.job_type == 'directed_scan':
+            return job.xyz is not None
         return job.job_adapter == 'gaussian' and job.job_type in GAUSSIAN_CARTESIAN_JOB_TYPES \
             and any(keyword in job.job_status[1]['keywords'] for keyword in GEOMETRY_INDEPENDENT_GAUSSIAN_KEYWORDS) \
             and not job.run_multi_species and job.xyz is not None

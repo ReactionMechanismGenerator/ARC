@@ -11901,7 +11901,7 @@ class TestTroubleshootEssRestartAndTsGuess(unittest.TestCase):
                  for job_type in ('opt', 'conf_opt', 'optfreq', 'composite')
                  for keyword in ('Memory', 'GaussianMemoryAllocation', 'DiskSpace', 'CheckFile')]
         cases += [(job_type, ['Memory'], 'gaussian', False, self.ts.initial_xyz)
-                  for job_type in ('sp', 'freq', 'scan', 'directed_scan', 'irc')]
+                  for job_type in ('sp', 'freq', 'scan', 'irc')]
         cases += [('opt', ['InternalCoordinateError', 'GL103'], 'gaussian', False, self.ts.initial_xyz),
                   ('opt', ['Memory'], 'orca', False, self.ts.initial_xyz),
                   ('opt', ['Memory'], 'gaussian', True, self.ts.initial_xyz)]
@@ -11913,6 +11913,30 @@ class TestTroubleshootEssRestartAndTsGuess(unittest.TestCase):
                 job.local_path_to_output_file = os.path.join(ARC_TESTING_PATH, 'no_such_log.out')
                 with patch('arc.scheduler.trsh_ess_job', return_value=results):
                     self.troubleshoot_with(job)
+                self.assertEqual(self.sched.run_job.call_args.kwargs['xyz'], expected_xyz)
+
+    def test_a_failed_directed_scan_point_is_resubmitted_at_its_own_dihedral(self):
+        """
+        A directed scan point is resubmitted from its own input geometry, which has the scanned dihedral, after any
+        failure and in any ESS, and from the geometry of the species only if the job holds none.
+        """
+        rotated_xyz = {'symbols': ('H',), 'isotopes': (1,), 'coords': ((0.0, 0.0, 0.5),)}
+        results = ([], list(), False, Level(method='wb97xd', basis='def2tzvp'), 'gaussian', 'directed_scan', False,
+                   list(), 28, None, 8, False)
+        for adapter, keywords, job_xyz, expected_xyz in [
+                ('gaussian', ['Memory'], rotated_xyz, rotated_xyz),
+                ('gaussian', ['InaccurateQuadrature', 'GL502'], rotated_xyz, rotated_xyz),
+                ('gaussian', ['InternalCoordinateError', 'GL103'], rotated_xyz, rotated_xyz),
+                ('orca', ['Memory'], rotated_xyz, rotated_xyz),
+                ('qchem', ['SCF'], rotated_xyz, rotated_xyz),
+                ('gaussian', ['Memory'], None, self.ts.initial_xyz)]:
+            with self.subTest(adapter=adapter, keywords=keywords, job_xyz=job_xyz):
+                job = self.job('directed_scan')
+                job.job_adapter, job.run_multi_species, job.xyz = adapter, False, job_xyz
+                job.job_status[1]['keywords'], job.dihedrals = keywords, [-120.0]
+                with patch('arc.scheduler.trsh_ess_job', return_value=results):
+                    self.troubleshoot_with(job)
+                self.assertEqual(self.sched.run_job.call_args.kwargs['dihedrals'], [-120.0])
                 self.assertEqual(self.sched.run_job.call_args.kwargs['xyz'], expected_xyz)
 
     def test_a_job_that_is_not_resubmitted_is_not_restarted(self):
