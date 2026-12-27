@@ -13431,6 +13431,62 @@ class TestGeometryDuringABruteForceScan(_FakeClusterTestCase):
                         found = calculate_dihedral_angle(coords=call['xyz'], torsion=list(torsion))
                         self.assertAlmostEqual(signed_angular_diff(found, angle), 0, delta=0.01)
 
+    def submit_scan(self, scan_type):
+        """
+        Submit the jobs of a scan of an optimized species, with 120 degrees between the points.
+
+        Args:
+            scan_type (str): The type of the directed scan. A continuous scan of the first rotor gets its second point.
+
+        Returns:
+            tuple[Scheduler, ARCSpecies, list[JobAdapter]]: The scheduler, the species, and the jobs.
+        """
+        species = self.species(scan_type, conformers=0)
+        species.final_xyz = species.initial_xyz
+        species.initial_xyz = parser.parse_geometry(os.path.join(ARC_TESTING_PATH, 'opt', 'nC3H7.out'))
+        self.JOB_TYPES = dict(type(self).JOB_TYPES, opt=True)
+        sched = self.scheduler(extra_species=[species])
+        with patch('arc.scheduler.rotor_scan_resolution', 120):
+            sched.run_scan_jobs(self.SCANNED)
+            if 'cont' in scan_type:
+                sched.spawn_directed_scan_jobs(self.SCANNED, rotor_index=0, xyz=species.initial_xyz)
+        jobs = sched.job_dict[self.SCANNED]['scan' if scan_type == 'ess' else 'directed_scan']
+        return sched, species, list(jobs.values())
+
+    def resubmit(self, sched, job):
+        """Let a job run out of memory, and get the arguments of the job that replaces it."""
+        job.job_status[1].update(status='errored', keywords=['Memory'], error='Insufficient job memory.', line='')
+        with patch.object(sched, 'run_job') as run_job:
+            sched.troubleshoot_ess(label=self.SCANNED, job=job, level_of_theory=job.level)
+        run_job.assert_called_once()
+        return run_job.call_args.kwargs
+
+    def check_failed_point(self, sched, species, job):
+        """The second point of the first rotor fails, and its new job has its geometry, which stands at its angle."""
+        self.assertEqual(self.angles(species.final_xyz), self.START)
+        self.assertAlmostEqual(signed_angular_diff(job.dihedrals[0], self.START[0]), 120, delta=0.01)
+        new_job = self.resubmit(sched, job)
+        found = calculate_dihedral_angle(coords=new_job['xyz'], torsion=self.torsions[0])
+        self.assertAlmostEqual(signed_angular_diff(found, job.dihedrals[0]), 0, delta=0.01)
+        self.assertEqual((new_job['xyz'], new_job['dihedrals']), (job.xyz, job.dihedrals))
+
+    def test_a_failed_point_of_a_brute_force_scan_is_sent_again_at_its_own_geometry(self):
+        sched, species, jobs = self.submit_scan('brute_force_sp')
+        self.check_failed_point(sched, species, jobs[1])
+
+    def test_a_failed_point_of_a_continuous_scan_is_sent_again_at_its_own_geometry(self):
+        sched, species, jobs = self.submit_scan('cont_opt')
+        self.check_failed_point(sched, species, jobs[-1])
+
+    def test_other_failed_scan_jobs_are_sent_again_at_the_geometry_of_the_species(self):
+        """A directed scan job without a geometry, and a scan that the ESS turns by itself."""
+        for scan_type in ('brute_force_sp', 'ess'):
+            with self.subTest(scan_type=scan_type):
+                sched, species, jobs = self.submit_scan(scan_type)
+                jobs[1].xyz = None if scan_type == 'brute_force_sp' else species.initial_xyz
+                self.assertNotEqual(jobs[1].xyz, species.final_xyz)
+                self.assertEqual(self.resubmit(sched, jobs[1])['xyz'], species.final_xyz)
+
 
 class TestTsGuessPathProvenance(unittest.TestCase):
     """Tests method-specific routing of TS path-search artifacts."""

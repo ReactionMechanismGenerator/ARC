@@ -7423,6 +7423,8 @@ class Scheduler(object):
         job.ess_trsh_methods = ess_trsh_methods
 
         if not couldnt_trsh:
+            if self.keeps_input_geometry(job=job):
+                xyz = job.xyz
             self.run_job(label=label,
                          xyz=xyz,
                          level_of_theory=level_of_theory,
@@ -7464,6 +7466,21 @@ class Scheduler(object):
                            f'Abandoning this conformer; waiting for others to finish.')
 
         self.save_restart_dict()
+
+    def keeps_input_geometry(self, job: JobAdapter) -> bool:
+        """
+        Check whether the job that replaces a failed job starts from the failed job's input geometry.
+
+        A directed scan job does after any failure and in any ESS. Its input geometry has the dihedral angles of its
+        scan point, which its energy is recorded under, and the geometry the species holds does not.
+
+        Args:
+            job (JobAdapter): The failed job.
+
+        Returns:
+            bool: Whether to start from ``job.xyz``.
+        """
+        return job.job_type == 'directed_scan' and job.xyz is not None
 
     def troubleshoot_conformer_isomorphism(self, label: str):
         """
