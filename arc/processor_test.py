@@ -206,6 +206,32 @@ class TestProcessor(unittest.TestCase):
             self.run_stale_kinetics_project(project_directory)
         rename.assert_called_once()
 
+    def test_process_arc_project_without_reactions_keeps_the_kinetics_library(self):
+        """A run with no reactions leaves the kinetics library of a previous session as it is"""
+        def read_library() -> dict[str, bytes]:
+            contents = dict()
+            for folder, _, file_names in os.walk(lib_path):
+                for file_name in file_names:
+                    with open(os.path.join(folder, file_name), 'rb') as f:
+                        contents[file_name] = f.read()
+            return contents
+
+        project_directory = tempfile.mkdtemp(prefix='arc_test_no_reactions_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        lib_path = make_stale_library(os.path.join(project_directory, 'output', 'RMG libraries'), 'kinetics',
+                                      ['reactions.py', 'dictionary.txt'])
+        before = read_library()
+        self.assertEqual(sorted(before), ['dictionary.txt', 'reactions.py'])
+        with self.assertLogs('arc', level=logging.DEBUG) as logs:
+            processor.logger.debug('process_arc_project() starts')
+            processor.process_arc_project(thermo_adapter='arkane', kinetics_adapter='arkane', project='species_only',
+                                          project_directory=project_directory, species_dict={'CH4': self.ch4},
+                                          reactions=list(), output_dict={'CH4': {'convergence': False}},
+                                          compute_thermo=False, compare_to_rmg=False)
+        warnings = [record.getMessage() for record in logs.records
+                    if record.levelno == logging.WARNING and 'kinetics library' in record.getMessage()]
+        self.assertEqual((read_library(), warnings), (before, list()))
+
 class TestNotVerifiedGate(unittest.TestCase):
     """
     Contains unit tests for the not-verified gate in front of the RMG libraries.
