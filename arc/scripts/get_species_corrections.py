@@ -53,8 +53,8 @@ Output YAML::
               contribution_value: -0.694
 
 Per-species failure (e.g. missing parameters for that level of theory) is
-reported by omitting the failing block (``aec``, ``bac``, or both) from
-that species' output; the species entry is still present.
+reported by replacing the failing block with ``aec_error`` or ``bac_error``,
+the last line of the exception; the species entry is still present.
 """
 
 import re

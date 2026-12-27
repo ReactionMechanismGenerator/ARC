@@ -9,8 +9,9 @@ import numpy as np
 from typing import TYPE_CHECKING
 
 from arc.parser import parser
-from arc.checks.common import get_index_of_abs_largest_neg_freq, is_ts_check_exempt, record_ts_check_warning
-from arc.checks.nmd import DEFAULT_AMPLITUDE, analyze_ts_normal_mode_displacement
+from arc.checks.common import (NMD_NEAR_MISS_KEY, get_index_of_abs_largest_neg_freq, is_ts_check_exempt,
+                               record_ts_check_warning, remove_nmd_accepted_on_irc_warning)
+from arc.checks.nmd import DEFAULT_AMPLITUDE, evaluate_ts_normal_mode_displacement
 from arc.common import (ARC_PATH,
                         convert_list_index_0_to_1,
                         extremum_list,
@@ -86,9 +87,8 @@ def check_ts(reaction: ARCReaction,
                                       sp_level=sp_level,
                                       freq_scale_factor=freq_scale_factor)
             if rxn_copy is not None:
+                clear_e0_not_computed(reaction=reaction, rxn_copy=rxn_copy, species_dict=species_dict)
                 reaction.copy_e0_values(rxn_copy)
-                if rxn_copy.ts_species.e0 is not None:
-                    reaction.ts_species.e0 = rxn_copy.ts_species.e0
                 check_rxn_e0(reaction=rxn_copy, verbose=verbose)
                 reaction.ts_species.ts_checks['E0'] = rxn_copy.ts_species.ts_checks['E0']
                 if reaction.ts_species.ts_checks['E0'] is None:
@@ -145,7 +145,7 @@ def ts_passed_checks(species: ARCSpecies,
     """
     exemptions = exemptions or list()
     for check, value in species.ts_checks.items():
-        if check in exemptions or (check in ['IRC', 'NMD'] and value is None):
+        if check in exemptions or check == NMD_NEAR_MISS_KEY or (check in ['IRC', 'NMD'] and value is None):
             continue
         if not value and not is_ts_check_exempt(check, species.ts_checks):
             if verbose:
@@ -255,6 +255,33 @@ def compute_rxn_e0(reaction: ARCReaction,
     return rxn_copy
 
 
+def clear_e0_not_computed(reaction: ARCReaction,
+                          rxn_copy: ARCReaction,
+                          species_dict: dict | None = None,
+                          ) -> None:
+    """
+    Clear the E0 of each well and TS of ``reaction`` for which the E0-only statmech run of ``compute_rxn_e0()``
+    ran but produced no E0, so an older E0 does not stay on the record after a failed run.
+
+    Args:
+        reaction (ARCReaction): The reaction whose records are updated.
+        rxn_copy (ARCReaction): The copy returned by ``compute_rxn_e0()``.
+        species_dict (dict, optional): The Scheduler species dictionary, whose records are cleared as well.
+    """
+    failed_labels = {spc.label for spc in rxn_copy.r_species + rxn_copy.p_species + [rxn_copy.ts_species]
+                     if spc.e0 is None}
+    if not failed_labels:
+        return
+    records = reaction.r_species + reaction.p_species + [reaction.ts_species]
+    if species_dict is not None:
+        records += [species_dict[label] for label in failed_labels if label in species_dict]
+    for record in records:
+        if record.label in failed_labels and record.e0 is not None:
+            logger.warning(f'Clearing the E0 of {record.label}: the E0-only statmech run of reaction '
+                           f'{reaction.label} produced no E0 for it.')
+            record.e0 = None
+
+
 def check_rxn_e0(reaction: ARCReaction,
                  verbose: bool = True,
                  ):
@@ -327,6 +354,10 @@ def check_normal_mode_displacement(reaction: ARCReaction,
     Check the normal mode displacement by identifying bonds that break and form
     and comparing them to the expected RMG template, if available.
 
+    Sets ``ts_checks['NMD']`` to the verdict. When a failed TS is a near miss (see
+    ``nmd.evaluate_ts_normal_mode_displacement()``), its record is stored under ``ts_checks[NMD_NEAR_MISS_KEY]``;
+    otherwise that key is removed. Any IRC acceptance warning is removed from ``ts_checks['warnings']``.
+
     Args:
         reaction (ARCReaction): The reaction for which the TS is checked.
         job (JobAdapter): The frequency job object instance.
@@ -338,10 +369,14 @@ def check_normal_mode_displacement(reaction: ARCReaction,
                                         leave no amplitude to probe.
     """
     amplitude = DEFAULT_AMPLITUDE if amplitude is None else amplitude
-    reaction.ts_species.ts_checks['NMD'] = analyze_ts_normal_mode_displacement(reaction=reaction,
-                                                                               job=job,
-                                                                               amplitude=amplitude,
-                                                                               )
+    verdict, near_miss = evaluate_ts_normal_mode_displacement(reaction=reaction, job=job, amplitude=amplitude)
+    reaction.ts_species.ts_checks['NMD'] = verdict
+    reaction.ts_species.ts_checks['warnings'] = \
+        remove_nmd_accepted_on_irc_warning(reaction.ts_species.ts_checks.get('warnings') or '')
+    if near_miss is not None:
+        reaction.ts_species.ts_checks[NMD_NEAR_MISS_KEY] = near_miss
+    else:
+        reaction.ts_species.ts_checks.pop(NMD_NEAR_MISS_KEY, None)
 
 
 def determine_changing_bond(bond: tuple[int, ...],

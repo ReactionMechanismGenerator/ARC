@@ -5,16 +5,24 @@
 This module contains unit tests for the arc.processor module
 """
 
+import logging
 import os
 import shutil
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import arc.processor as processor
 from arc.checks.common import TS_IRC_FAILED_MARKER
-from arc.common import read_yaml_file
+from arc.common import read_yaml_file, save_yaml_file
+from arc.level import Level
 from arc.reaction import ARCReaction
 from arc.species import ARCSpecies
+from arc.statmech.arkane import STATMECH_FAILURE_KEY
+from arc.statmech.arkane_test import (
+    ARKANE_FAILURE_STDERR, FakeArkaneRun, arkane_conformer_block, arkane_kinetics_block, arkane_thermo_block,
+    get_mark_steps, ic3h7_output_entry, make_ic3h7, make_ic3h7_reaction
+)
 
 
 class TestProcessor(unittest.TestCase):
@@ -113,28 +121,371 @@ class TestProcessor(unittest.TestCase):
                                       compare_to_rmg=False)
         self.assertFalse(os.path.isdir(lib_path))
 
-    def test_process_arc_project_logs_a_stale_kinetics_library_it_cannot_remove(self):
-        """A stale kinetics library that cannot be removed is reported, not dropped silently"""
-        project_directory = tempfile.mkdtemp(prefix='arc_test_stuck_kinetics_lib_')
-        lib_path = os.path.join(project_directory, 'output', 'RMG libraries', 'kinetics')
-        locked = os.path.join(lib_path, 'locked')
-        os.makedirs(locked)
-        with open(os.path.join(locked, 'reactions.py'), 'w') as f:
-            f.write('# a rate computed by a previous session\n')
-        os.chmod(locked, 0o500)
-        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
-        self.addCleanup(os.chmod, locked, 0o700)
+    def run_stale_kinetics_project(self, project_directory):
+        """Run process_arc_project so that no rate coefficient survives, with a stale kinetics library in place"""
         ch3, h2 = ARCSpecies(label='CH3', smiles='[CH3]'), ARCSpecies(label='H2', smiles='[H][H]')
         rxn = ARCReaction(r_species=[self.ch4, self.h], p_species=[ch3, h2])
         rxn.ts_label = 'TS0'
         output_dict = {label: {'convergence': label != 'TS0'} for label in ['CH4', 'H', 'CH3', 'H2', 'TS0']}
-        with self.assertLogs('arc', level='ERROR') as logs:
-            processor.process_arc_project(thermo_adapter='arkane', kinetics_adapter='arkane', project='stuck',
-                                          project_directory=project_directory,
-                                          species_dict={spc.label: spc for spc in [self.ch4, self.h, ch3, h2]},
-                                          reactions=[rxn], output_dict=output_dict, compute_thermo=False,
-                                          compare_to_rmg=False)
-        self.assertTrue(any('Could not remove the stale kinetics library' in line for line in logs.output))
+        processor.process_arc_project(thermo_adapter='arkane', kinetics_adapter='arkane', project='stuck',
+                                      project_directory=project_directory,
+                                      species_dict={spc.label: spc for spc in [self.ch4, self.h, ch3, h2]},
+                                      reactions=[rxn], output_dict=output_dict, compute_thermo=False,
+                                      compare_to_rmg=False)
+
+    def test_process_arc_project_moves_a_partly_removed_kinetics_library_aside(self):
+        """A stale kinetics library whose removal fails part-way leaves nothing at the path T3 reads"""
+        project_directory = tempfile.mkdtemp(prefix='arc_test_stuck_kinetics_lib_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        libraries_path = os.path.join(project_directory, 'output', 'RMG libraries')
+        lib_path = make_stale_library(libraries_path, 'kinetics', ['reactions.py', 'dictionary.txt'])
+        with patch('arc.processor.shutil.rmtree', side_effect=remove_one_file_then_fail), \
+                self.assertLogs('arc', level='ERROR') as logs:
+            self.run_stale_kinetics_project(project_directory)
+        self.assertFalse(os.path.exists(lib_path))
+        stale = [name for name in os.listdir(libraries_path) if name.startswith('kinetics.stale-')]
+        self.assertEqual(len(stale), 1)
+        self.assertTrue(any('kinetics' in line and lib_path in line for line in logs.output))
+
+    def test_process_arc_project_fails_when_the_kinetics_library_cannot_be_moved(self):
+        """A stale kinetics library that can be neither removed nor moved ends the run failed"""
+        project_directory = tempfile.mkdtemp(prefix='arc_test_stuck_kinetics_lib_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        make_stale_library(os.path.join(project_directory, 'output', 'RMG libraries'), 'kinetics', ['reactions.py'])
+        with patch('arc.processor.shutil.rmtree', side_effect=OSError('rmtree failed')), \
+                patch('arc.processor.os.rename', side_effect=OSError('rename failed')) as rename, \
+                self.assertRaisesRegex(OSError, 'rename failed'):
+            self.run_stale_kinetics_project(project_directory)
+        rename.assert_called_once()
+
+class TestNotVerifiedGate(unittest.TestCase):
+    """
+    Contains unit tests for the not-verified gate in front of the RMG libraries.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        """
+        A method that is run before all unit tests in this class.
+        """
+        cls.oh = ARCSpecies(label='OH', smiles='[OH]')
+        cls.h2 = ARCSpecies(label='H2', smiles='[H][H]')
+        cls.h2o = ARCSpecies(label='H2O', smiles='O')
+        cls.h = ARCSpecies(label='H', smiles='[H]')
+        cls.rxn = ARCReaction(r_species=[cls.oh, cls.h2], p_species=[cls.h2o, cls.h])
+        cls.rxn.ts_label = 'TS0'
+        cls.cause = 'Rotor scan of torsion [1, 2, 3, 4] of OH still finds a conformer 3.20 kJ/mol lower.'
+
+    def output_dict(self, flagged: str | None = None) -> dict:
+        """
+        Make an output dictionary in which one label, if any, is not verified.
+
+        Args:
+            flagged (str, optional): The label whose conformer_verified is False.
+
+        Returns:
+            dict: The output dictionary.
+        """
+        output = {label: {'conformer_verified': True, 'conformer_verified_cause': ''}
+                  for label in ['OH', 'H2', 'H2O', 'H', 'TS0']}
+        if flagged is not None:
+            output[flagged] = {'conformer_verified': False, 'conformer_verified_cause': self.cause}
+        return output
+
+    def test_not_verified_causes(self):
+        """not_verified_causes() returns a cause only for a False conformer_verified."""
+        self.assertEqual(processor.not_verified_causes('X', dict()), list())
+        self.assertEqual(processor.not_verified_causes('OH', self.output_dict()), list())
+        self.assertEqual(processor.not_verified_causes('OH', {'OH': {'conformer_verified': None}}), list())
+        self.assertEqual(processor.not_verified_causes('OH', self.output_dict('OH')), [self.cause])
+        self.assertEqual(processor.not_verified_causes('OH', {'OH': {'conformer_verified': False}}),
+                         ['OH is not verified to be at the lowest conformer found'])
+
+    def test_gate_leaves_out_a_flagged_species_by_default(self):
+        """A not verified species is left out of the thermo library by default."""
+        kept, comments = processor.gate_not_verified_library_entries(items=[self.oh, self.h2o],
+                                                                     output_dict=self.output_dict('OH'))
+        self.assertEqual(kept, [self.h2o])
+        self.assertEqual(comments, dict())
+
+    def test_gate_includes_a_flagged_species_with_opt_in(self):
+        """With the opt-in, a not verified species is kept and its comment states the cause and gap."""
+        kept, comments = processor.gate_not_verified_library_entries(items=[self.oh, self.h2o],
+                                                                     output_dict=self.output_dict('OH'),
+                                                                     allow_not_verified=True)
+        self.assertEqual(kept, [self.oh, self.h2o])
+        self.assertEqual(list(comments.keys()), ['OH'])
+        self.assertTrue(comments['OH'].startswith('NOT VERIFIED: '))
+        self.assertIn('3.20 kJ/mol lower', comments['OH'])
+
+    def test_gate_leaves_out_a_reaction_with_a_flagged_ts(self):
+        """A reaction whose TS is not verified is left out of the kinetics library."""
+        kept, _ = processor.gate_not_verified_library_entries(items=[self.rxn], output_dict=self.output_dict('TS0'))
+        self.assertEqual(kept, list())
+        kept, _ = processor.gate_not_verified_library_entries(items=[self.rxn], output_dict=self.output_dict())
+        self.assertEqual(kept, [self.rxn])
+
+    def test_gate_leaves_out_a_reaction_with_a_flagged_product(self):
+        """A reaction whose reactant or product is not verified is left out, and kept with the opt-in."""
+        for label in ['OH', 'H']:
+            kept, _ = processor.gate_not_verified_library_entries(items=[self.rxn],
+                                                                  output_dict=self.output_dict(label))
+            self.assertEqual(kept, list())
+        kept, comments = processor.gate_not_verified_library_entries(items=[self.rxn],
+                                                                     output_dict=self.output_dict('H'),
+                                                                     allow_not_verified=True)
+        self.assertEqual(kept, [self.rxn])
+        self.assertIn('3.20 kJ/mol lower', comments[self.rxn.label])
+
+    def test_gate_leaves_out_an_unjudged_conformer_change(self):
+        """A species that ends the run with an unjudged conformer change is left out, and so are its reactions."""
+        output = self.output_dict()
+        output['OH'] = {'conformer_verified': None, 'conformer_verified_cause': '', 'conformer_change_pending': 1}
+        self.assertEqual(processor.not_verified_causes('OH', output), ['OH: conformer change not judged'])
+        oh = ARCSpecies(label='OH', smiles='[OH]')
+        oh.thermo.data = 'NASA()'
+        selected, comments = processor.select_thermo_lib_species(species=[oh], output_dict=output)
+        self.assertEqual(selected, list())
+        self.assertEqual(comments, dict())
+        kept, _ = processor.gate_not_verified_library_entries(items=[self.rxn], output_dict=output)
+        self.assertEqual(kept, list())
+
+    def test_gate_includes_an_unjudged_conformer_change_with_opt_in(self):
+        """With the opt-in, a species with an unjudged conformer change is kept, and its comment states why."""
+        output = self.output_dict()
+        output['OH'] = {'conformer_verified': None, 'conformer_verified_cause': '', 'conformer_change_pending': 2}
+        oh = ARCSpecies(label='OH', smiles='[OH]')
+        oh.thermo.data = 'NASA()'
+        selected, comments = processor.select_thermo_lib_species(species=[oh], output_dict=output,
+                                                                 allow_not_verified=True)
+        self.assertEqual(selected, [oh])
+        self.assertEqual(comments['OH'], 'NOT VERIFIED: OH: conformer change not judged')
+        kept, comments = processor.gate_not_verified_library_entries(items=[self.rxn], output_dict=output,
+                                                                     allow_not_verified=True)
+        self.assertEqual(kept, [self.rxn])
+        self.assertIn('conformer change not judged', comments[self.rxn.label])
+
+    def test_gate_passes_an_unverified_species_with_no_pending_change(self):
+        """conformer_verified None with no pending conformer change still passes the gate."""
+        output = self.output_dict()
+        for pending in [dict(), {'conformer_change_pending': 0}]:
+            output['OH'] = {'conformer_verified': None, 'conformer_verified_cause': '', **pending}
+            self.assertEqual(processor.not_verified_causes('OH', output), list())
+            oh = ARCSpecies(label='OH', smiles='[OH]')
+            oh.thermo.data = 'NASA()'
+            selected, _ = processor.select_thermo_lib_species(species=[oh], output_dict=output)
+            self.assertEqual(selected, [oh])
+
+    def test_select_thermo_lib_species_prefers_the_verified_isomorph(self):
+        """A not verified species does not displace an isomorphic verified one from the thermo library."""
+        oh_1, oh_2 = ARCSpecies(label='OH_1', smiles='[OH]'), ARCSpecies(label='OH_2', smiles='[OH]')
+        for spc in [oh_1, oh_2, self.h2o]:
+            spc.thermo.data = 'NASA()'
+        output = {'OH_1': {'conformer_verified': False, 'conformer_verified_cause': self.cause},
+                  'OH_2': {'conformer_verified': True}}
+        selected, comments = processor.select_thermo_lib_species(species=[oh_1, oh_2], output_dict=output)
+        self.assertEqual(selected, [oh_2])
+        selected, comments = processor.select_thermo_lib_species(species=[oh_1, oh_2], output_dict=output,
+                                                                 allow_not_verified=True)
+        self.assertEqual(selected, [oh_2])
+        self.assertEqual(comments, dict())
+        selected, comments = processor.select_thermo_lib_species(species=[oh_1, self.h2o], output_dict=output,
+                                                                 allow_not_verified=True)
+        self.assertEqual(selected, [self.h2o, oh_1])
+        self.assertIn('OH_1', comments)
+        oh_2.include_in_thermo_lib = False
+        selected, _ = processor.select_thermo_lib_species(species=[oh_1, oh_2], output_dict=output,
+                                                          allow_not_verified=True)
+        self.assertEqual(selected, [oh_1])
+
+
+    def test_remove_gated_out_library(self):
+        """A library left from an earlier run is removed only when this run's entries were all gated out."""
+        libraries_path = tempfile.mkdtemp(prefix='arc_test_gated_out_libraries_')
+        lib_path = os.path.join(libraries_path, 'thermo')
+        self.addCleanup(shutil.rmtree, libraries_path, ignore_errors=True)
+        processor.remove_gated_out_library(libraries_path=libraries_path, library='thermo', gated_out=True)
+        self.assertFalse(os.path.isdir(lib_path))
+        os.makedirs(lib_path)
+        processor.remove_gated_out_library(libraries_path=libraries_path, library='thermo', gated_out=False)
+        self.assertTrue(os.path.isdir(lib_path))
+        processor.remove_gated_out_library(libraries_path=libraries_path, library='kinetics', gated_out=True)
+        self.assertTrue(os.path.isdir(lib_path))
+        processor.remove_gated_out_library(libraries_path=libraries_path, library='thermo', gated_out=True)
+        self.assertFalse(os.path.isdir(lib_path))
+
+    def test_remove_gated_out_library_moves_a_partly_removed_thermo_library_aside(self):
+        """A stale thermo library whose removal fails part-way leaves nothing at the path T3 reads"""
+        libraries_path = tempfile.mkdtemp(prefix='arc_test_stuck_thermo_lib_')
+        self.addCleanup(shutil.rmtree, libraries_path, ignore_errors=True)
+        lib_path = make_stale_library(libraries_path, 'thermo', ['stuck.py', 'species_dictionary.txt'])
+        with patch('arc.processor.shutil.rmtree', side_effect=remove_one_file_then_fail), \
+                self.assertLogs('arc', level='ERROR') as logs:
+            processor.remove_gated_out_library(libraries_path=libraries_path, library='thermo', gated_out=True)
+        self.assertFalse(os.path.exists(lib_path))
+        stale = [name for name in os.listdir(libraries_path) if name.startswith('thermo.stale-')]
+        self.assertEqual(len(stale), 1)
+        self.assertTrue(any('thermo' in line and lib_path in line for line in logs.output))
+
+    def test_remove_gated_out_library_fails_when_the_thermo_library_cannot_be_moved(self):
+        """A stale thermo library that can be neither removed nor moved ends the run failed"""
+        libraries_path = tempfile.mkdtemp(prefix='arc_test_stuck_thermo_lib_')
+        self.addCleanup(shutil.rmtree, libraries_path, ignore_errors=True)
+        make_stale_library(libraries_path, 'thermo', ['stuck.py'])
+        with patch('arc.processor.shutil.rmtree', side_effect=OSError('rmtree failed')), \
+                patch('arc.processor.os.rename', side_effect=OSError('rename failed')) as rename, \
+                self.assertRaisesRegex(OSError, 'rename failed'):
+            processor.remove_gated_out_library(libraries_path=libraries_path, library='thermo', gated_out=True)
+        rename.assert_called_once()
+
+
+class TestStaleThermoLibrary(unittest.TestCase):
+    """
+    The thermo library of a previous session, after a session whose thermo step gives nothing to write.
+    """
+
+    def run_project(self, species: list, outputs: list, thermo: dict | None = None, converged: bool = True,
+                    compute_thermo: bool = True, reactions: list | tuple = ()) -> tuple[str, dict, list]:
+        """
+        Run ``process_arc_project()`` with a stand-in for Arkane and an old thermo library in place.
+
+        Args:
+            species (list): The ARCSpecies objects of the project.
+            outputs (list): The output.py content of each expected Arkane run.
+            thermo (dict, optional): What the thermo-saving script writes, ``None`` if it writes nothing.
+            converged (bool, optional): Whether the species converged.
+            compute_thermo (bool, optional): Whether the project computes thermo.
+            reactions (list, optional): The ARCReaction objects of the project.
+
+        Returns:
+            tuple[str, dict, list]: The library path, the output dictionary, and the texts of the removal warnings.
+        """
+        project_directory = tempfile.mkdtemp(prefix='arc_test_stale_thermo_lib_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        lib_path = make_stale_library(os.path.join(project_directory, 'output', 'RMG libraries'), 'thermo', ['old.py'])
+        output_dict = {spc.label: {**ic3h7_output_entry(), 'convergence': converged} for spc in species}
+        arkane = FakeArkaneRun(outputs, stderr=ARKANE_FAILURE_STDERR)
+
+        def execute(command, **kwargs):
+            if thermo is not None and 'save_arkane_thermo.py' in command:
+                save_yaml_file(os.path.join(arkane.arkane_dirs[-1], 'thermo.yaml'), thermo)
+            return arkane(command, **kwargs)
+
+        with patch('arc.statmech.arkane.execute_command', side_effect=execute), \
+                patch('arc.processor.plotter.save_kinetics_lib'), patch('arc.statmech.arkane.plotter.log_kinetics'), \
+                self.assertLogs('arc', level='DEBUG') as logs:
+            logging.getLogger('arc').debug('assertLogs needs one record')
+            processor.process_arc_project(thermo_adapter='arkane', kinetics_adapter='arkane', project='new',
+                                          project_directory=project_directory, output_dict=output_dict,
+                                          species_dict={spc.label: spc for spc in species}, sp_level=Level('gfn2'),
+                                          compute_thermo=compute_thermo, compare_to_rmg=False, reactions=reactions)
+        self.assertEqual(len(arkane.arkane_dirs), len(outputs))
+        return lib_path, output_dict, [record.getMessage() for record in logs.records
+                                       if record.levelno == logging.WARNING
+                                       and 'removing the thermo library' in record.getMessage()]
+
+    def test_a_failed_thermo_step_removes_the_old_library(self):
+        """The thermo step fails for every species: the old thermo library is removed with a warning"""
+        lib_path, output_dict, warnings = self.run_project([make_ic3h7('A'), make_ic3h7('B')], outputs=[''])
+        self.assertEqual([output_dict[label][STATMECH_FAILURE_KEY]['step'] for label in 'AB'], ['thermo', 'thermo'])
+        self.assertFalse(os.path.exists(lib_path))
+        self.assertEqual(len(warnings), 1)
+
+    def test_a_thermo_script_without_a_result_removes_the_old_library(self):
+        """Arkane works, but the script that reads its thermo gives nothing: the old thermo library is removed"""
+        lib_path, output_dict, warnings = self.run_project(
+            [make_ic3h7('A')], outputs=[arkane_conformer_block('A', 11.0) + arkane_thermo_block('A')])
+        self.assertIsNone(output_dict['A'][STATMECH_FAILURE_KEY])
+        self.assertFalse(os.path.exists(lib_path))
+        self.assertEqual(len(warnings), 1)
+
+    def test_a_partly_failed_thermo_step_writes_the_library_of_this_session(self):
+        """The thermo step fails for one of two species: the new library holds the other one only"""
+        failed = ARCSpecies(label='failed', smiles='CCC')
+        failed.e_elect = 150.1
+        lib_path, output_dict, warnings = self.run_project(
+            [make_ic3h7('good'), failed], outputs=[arkane_conformer_block('good', 11.0) + arkane_thermo_block('good')],
+            thermo={'good': {'H298': 90.0, 'S298': 290.0, 'data': 'NASA()'}})
+        self.assertEqual(output_dict['failed'][STATMECH_FAILURE_KEY]['step'], 'thermo')
+        self.assertEqual(sorted(os.listdir(lib_path)), ['new.py', 'species_dictionary.txt'])
+        with open(os.path.join(lib_path, 'new.py')) as f:
+            content = f.read()
+        self.assertIn('label = "good"', content)
+        self.assertNotIn('failed', content)
+        self.assertEqual(warnings, list())
+
+    def test_the_old_library_stays_without_a_thermo_step_for_it(self):
+        """No thermo step ran for a species meant for the library: the old thermo library stays"""
+        not_for_lib, e0_only = make_ic3h7('A'), make_ic3h7('A')
+        not_for_lib.include_in_thermo_lib, e0_only.e0_only = False, True
+        for case, kwargs in {'not converged': dict(species=[make_ic3h7('A')], outputs=[], converged=False),
+                             'thermo off': dict(species=[make_ic3h7('A')], outputs=[], compute_thermo=False),
+                             'E0 only': dict(species=[e0_only], outputs=['']),
+                             'not for the library': dict(species=[not_for_lib], outputs=[''])}.items():
+            with self.subTest(case=case):
+                lib_path, _, warnings = self.run_project(**kwargs)
+                self.assertEqual(os.listdir(lib_path), ['old.py'])
+                self.assertEqual(warnings, list())
+
+    def run_rate_step(self, outputs: list, compute_thermo: bool = False) -> dict:
+        """Process R0 <=> P0, each record with an older E0, and return the E0 and the mark's step of each record."""
+        rxn = make_ic3h7_reaction(0)
+        rxn.family = 'intra_H_migration'
+        records = rxn.r_species + rxn.p_species + [rxn.ts_species]
+        for spc in records:
+            spc.e0 = 9999.0
+        _, output_dict, _ = self.run_project(records, outputs, compute_thermo=compute_thermo, reactions=[rxn])
+        return {spc.label: (spc.e0, *get_mark_steps(output_dict, [spc.label])) for spc in records}
+
+    def test_a_failed_kinetics_step_leaves_no_older_e0(self):
+        """With thermo off, a kinetics step that fails clears and marks its wells and its TS."""
+        self.assertEqual(self.run_rate_step(outputs=['']),
+                         {'R0': (None, 'kinetics'), 'P0': (None, 'kinetics'), 'TS0': (None, 'kinetics')})
+
+    def test_a_kinetics_step_that_works_sets_the_e0_of_its_records(self):
+        """With thermo off, the wells and the TS have the E0 of the output.py of the kinetics step, and no mark."""
+        output = ''.join(arkane_conformer_block(label, e0) for label, e0 in [('R0', 11.0), ('P0', 12.0), ('TS0', 99.0)])
+        self.assertEqual(self.run_rate_step(outputs=[output + arkane_kinetics_block('R0 <=> P0')]),
+                         {'R0': (11.0, None), 'P0': (12.0, None), 'TS0': (99.0, None)})
+
+    def test_a_thermo_step_after_a_failed_kinetics_step_sets_the_e0_of_the_wells(self):
+        """The thermo step that follows a failed kinetics step works: only the TS keeps the mark."""
+        output = ''.join(arkane_conformer_block(label, e0) + arkane_thermo_block(label)
+                         for label, e0 in [('R0', 21.0), ('P0', 22.0)])
+        self.assertEqual(self.run_rate_step(outputs=['', output], compute_thermo=True),
+                         {'R0': (21.0, None), 'P0': (22.0, None), 'TS0': (None, 'kinetics')})
+
+
+def make_stale_library(libraries_path: str, library: str, file_names: list[str]) -> str:
+    """
+    Write a library folder as a previous session would leave it.
+
+    Args:
+        libraries_path (str): The path of the RMG libraries directory.
+        library (str): The library directory name.
+        file_names (list[str]): The files to write in it.
+
+    Returns:
+        str: The library path.
+    """
+    lib_path = os.path.join(libraries_path, library)
+    os.makedirs(lib_path)
+    for file_name in file_names:
+        with open(os.path.join(lib_path, file_name), 'w') as f:
+            f.write('# written by a previous session\n')
+    return lib_path
+
+
+def remove_one_file_then_fail(path: str) -> None:
+    """
+    Stand in for ``shutil.rmtree`` that removes one file and then fails, as a removal that stops part-way.
+
+    Args:
+        path (str): The directory to remove.
+    """
+    os.remove(os.path.join(path, sorted(os.listdir(path))[0]))
+    raise OSError(f'Permission denied: {path}')
+
 
 if __name__ == '__main__':
     unittest.main(testRunner=unittest.TextTestRunner(verbosity=2))

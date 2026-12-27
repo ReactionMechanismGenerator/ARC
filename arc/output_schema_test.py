@@ -15,6 +15,7 @@ anything.
 
 import copy
 import json
+import logging
 import os
 import shutil
 import tempfile
@@ -27,13 +28,14 @@ from jsonschema.validators import validator_for
 
 from arc.checks.common import (IRC_JOB_FAILED_WARNING, IRC_NOT_CONFIRMED_CAUSES, TS_IRC_NOT_CONFIRMED_MARKER,
                                get_ts_validation_caution)
-from arc.common import ARC_PATH, ARC_TESTING_PATH, read_yaml_file
+from arc.common import ARC_PATH, ARC_TESTING_PATH, get_logger, read_yaml_file
 from arc.constants import E_h_kJmol
 from arc.level import Level
 from arc.output import ArkaneProvenance, EnergyCorrections, write_output_yml
 from arc.reaction.reaction import ARCReaction
 from arc.species.species import ARCSpecies, ThermoData, TSGuess
 from arc.parser_evidence import OUTPUT_SCHEMA_VERSION
+from arc.statmech.arkane import ARKANE_STEP_KINDS, STATMECH_FAILURE_CAUSE_MAX_LENGTH
 
 
 OUTPUT_SCHEMA_PATH = os.path.join(ARC_PATH, 'arc', 'schemas', 'output_yml_schema.json')
@@ -210,6 +212,7 @@ def make_transition_state() -> ARCSpecies:
     ts.chosen_ts = 0
     ts.chosen_ts_method = 'xtb_gsm'
     ts.successful_methods = ['xtb_gsm']
+    ts.skipped_methods = {'kinbot': 'KINBOT_PYTHON is not set'}
     guess = TSGuess(method='xtb_gsm', xyz=ts.get_xyz())
     guess.index = 0
     guess.method_sources = ['xtb_gsm']
@@ -401,6 +404,12 @@ class TestOutputSchemaIsWellFormed(unittest.TestCase):
         self.assertEqual(self.schema['properties']['schema_version']['const'],
                          OUTPUT_SCHEMA_VERSION)
 
+    def test_statmech_failure_matches_the_producer_constants(self):
+        """The schema's step vocabulary and cause bound are the ones ARC writes with."""
+        definition = self.schema['$defs']['statmech_failure']['properties']
+        self.assertEqual(definition['step']['enum'], list(ARKANE_STEP_KINDS))
+        self.assertEqual(definition['cause']['maxLength'], STATMECH_FAILURE_CAUSE_MAX_LENGTH)
+
     def test_every_ref_resolves(self):
         """No $ref may point at a missing $defs entry."""
         defined = set(self.schema['$defs'])
@@ -501,7 +510,10 @@ class TestRichDocumentValidates(SchemaAssertionMixin, unittest.TestCase):
             output_dict={
                 'sBuOH': {'convergence': True,
                           'paths': {'geo': opt_log, 'freq': FREQ_LOG, 'sp': OPT_LOG},
-                          'job_types': {'opt': True}},
+                          'job_types': {'opt': True},
+                          'conformer_change_pending': 1,
+                          'statmech_failure': {'step': 'thermo',
+                                               'cause': 'Arkane output.py is empty: UnboundLocalError: x'}},
                 'TS0': {'convergence': True,
                         'paths': {'geo': OPT_LOG, 'freq': FREQ_LOG, 'sp': OPT_LOG,
                                   'irc': [OPT_LOG, OPT_LOG],
@@ -518,16 +530,27 @@ class TestRichDocumentValidates(SchemaAssertionMixin, unittest.TestCase):
             freq_scale_factor=0.975,
             bac_type='p',
             t0=1700000000.0,
+            ts_adapters=['heuristics', 'linear', 'xtb_gsm'],
+            ts_adapters_source='~/.arc/settings.py',
         )
 
     def test_document_validates(self):
         """The whole document satisfies the schema."""
         self.assert_valid(self.document)
 
+    def test_the_run_records_its_ts_adapters_and_skipped_methods(self):
+        """The run-level ts_adapters record and the TS's skipped adapters reach the document."""
+        self.assertEqual(self.document['ts_adapters'],
+                         {'adapters': ['heuristics', 'linear', 'xtb_gsm'], 'source': '~/.arc/settings.py'})
+        ts = self.document['transition_states'][0]
+        self.assertEqual(ts['skipped_ts_methods'], {'kinbot': 'KINBOT_PYTHON is not set'})
+        self.assertEqual(ts['successful_ts_methods'], ['xtb_gsm'])
+
     def test_the_rich_shapes_are_actually_present(self):
         """Guard the guard: a document missing these would validate vacuously."""
         species = self.document['species'][0]
         self.assertEqual(species['label'], 'sBuOH')
+        self.assertEqual(species['conformer_change_pending'], 1)
         self.assertIn('conformers', species)
         self.assertIn('conformer_energies', species)
         self.assertTrue(species['rotor_scans'])
@@ -562,6 +585,13 @@ class TestRichDocumentValidates(SchemaAssertionMixin, unittest.TestCase):
         """The header pair is whatever ``_get_arkane_provenance`` returned, so it is deterministic."""
         self.assertEqual(self.document['arkane_version'], ARKANE_PROVENANCE.version)
         self.assertEqual(self.document['arkane_git_commit'], ARKANE_PROVENANCE.git_commit)
+
+    def test_the_statmech_failure_mark_is_published(self):
+        """A marked record carries its mark; an unmarked one carries an explicit null."""
+        self.assertEqual(self.document['species'][0]['statmech_failure'],
+                         {'step': 'thermo', 'cause': 'Arkane output.py is empty: UnboundLocalError: x'})
+        self.assertIn('statmech_failure', self.document['transition_states'][0])
+        self.assertIsNone(self.document['transition_states'][0]['statmech_failure'])
 
     def test_species_record_carries_no_transition_state_fields(self):
         """``unevaluatedProperties: false`` is what enforces this; prove it holds."""
@@ -736,9 +766,22 @@ class TestSparseDocumentValidates(SchemaAssertionMixin, unittest.TestCase):
         """A run with no levels, no reactions, and no results still validates."""
         self.assert_valid(self.document)
 
+    def test_ts_adapters_without_a_known_source_is_left_out_with_a_warning(self):
+        """The writer leaves out a ts_adapters record the schema would reject, and still writes the rest."""
+        for source in (None, 'somewhere'):
+            with self.subTest(source=source), self.assertLogs(logger=get_logger(), level=logging.WARNING) as captured:
+                document = build_output_document(project_directory=self.tmp_dir,
+                                                 species_dict={'Ar': ARCSpecies(label='Ar', smiles='[Ar]')},
+                                                 output_dict={'Ar': {'convergence': True, 'paths': {}, 'job_types': {}}},
+                                                 ts_adapters=['linear'], ts_adapters_source=source)
+                self.assertNotIn('ts_adapters', document)
+                self.assertTrue(any('ts_adapters_source' in line for line in captured.output))
+                self.assert_valid(document)
+
     def test_omitted_and_null_fields_are_as_the_contract_states(self):
-        """``neb_level`` is absent; the per-species result fields are null."""
+        """``neb_level`` and ``ts_adapters`` are absent; the per-species result fields are null."""
         self.assertNotIn('neb_level', self.document)
+        self.assertNotIn('ts_adapters', self.document)
         self.assertIsNone(self.document['opt_level'])
         by_label = {entry['label']: entry for entry in self.document['species']}
         self.assertIsNone(by_label['failed']['statmech'])
@@ -1072,6 +1115,14 @@ class TestMeliusRunValidates(SchemaAssertionMixin, unittest.TestCase):
         melius['parameter_table'] = {'unit': 'kcal_mol', 'values': {'C-H': -0.17}}
         self.assert_invalid(document, "'parameter_table'")
 
+    def test_unparameterized_bonds_on_a_melius_correction_are_rejected(self):
+        """``unparameterized_bonds`` is Petersson-only, as ``parameter_table`` is."""
+        document = copy.deepcopy(self.document)
+        melius = next(correction for correction in document['species'][0]['energy_corrections']
+                      if correction['model'] == 'melius')
+        melius['unparameterized_bonds'] = ['C-C']
+        self.assert_invalid(document, "False schema does not allow ['C-C']")
+
 
 class TestSchemaRejectsInvalidDocuments(SchemaAssertionMixin, unittest.TestCase):
     """The schema must reject the mistakes it exists to catch.
@@ -1115,6 +1166,31 @@ class TestSchemaRejectsInvalidDocuments(SchemaAssertionMixin, unittest.TestCase)
     def test_baseline_document_is_valid(self):
         """Every negative case below is only meaningful if the baseline passes."""
         self.assert_valid(self.document)
+
+    def test_a_statmech_failure_with_an_unknown_step_is_rejected(self):
+        """The statmech_failure step vocabulary is closed."""
+        self.species['statmech_failure'] = {'step': 'rates', 'cause': 'x'}
+        self.assert_invalid(self.document, 'rates')
+
+    def test_a_statmech_failure_cause_over_the_bound_is_rejected(self):
+        """The statmech_failure cause is bounded."""
+        self.species['statmech_failure'] = {'step': 'thermo', 'cause': 'x' * 201}
+        self.assert_invalid(self.document, 'statmech_failure')
+
+    def test_a_record_without_statmech_failure_is_rejected(self):
+        """statmech_failure is always emitted, null when no step failed."""
+        del self.ts['statmech_failure']
+        self.assert_invalid(self.document, 'statmech_failure')
+
+    def test_an_unknown_ts_adapters_source_is_rejected(self):
+        """The ts_adapters source vocabulary is closed."""
+        self.document['ts_adapters'] = {'adapters': ['linear'], 'source': 'somewhere'}
+        self.assert_invalid(self.document, 'somewhere')
+
+    def test_a_skipped_ts_method_without_a_cause_is_rejected(self):
+        """A skipped adapter always names why it was skipped."""
+        self.ts['skipped_ts_methods'] = {'kinbot': None}
+        self.assert_invalid(self.document, 'kinbot')
 
     def test_zero_based_scan_index_is_rejected(self):
         """``index_base`` is pinned to 1: a 0 would silently shift every atom."""
@@ -1219,6 +1295,22 @@ class TestSchemaRejectsInvalidDocuments(SchemaAssertionMixin, unittest.TestCase)
                    if correction['correction_type'] == 'atom_energy')
         aec['parameter_table'] = {'unit': 'kcal_mol', 'values': {'C-H': -0.17}}
         self.assert_invalid(self.document, "'parameter_table'")
+
+    def test_unparameterized_bonds_on_an_atom_energy_correction_are_rejected(self):
+        """``unparameterized_bonds`` names bonds, so it has no place on an atom-energy record."""
+        aec = next(correction for correction in self.species['energy_corrections']
+                   if correction['correction_type'] == 'atom_energy')
+        aec['unparameterized_bonds'] = ['C-C']
+        self.assert_invalid(self.document, "False schema does not allow ['C-C']")
+
+    def test_empty_unparameterized_bonds_are_rejected(self):
+        """The key is omitted when every bond is parameterized, never written empty."""
+        bac = next(correction for correction in self.species['energy_corrections']
+                   if correction['correction_type'] == 'bond_additivity')
+        bac['unparameterized_bonds'] = ['C-C']
+        self.assert_valid(self.document)
+        bac['unparameterized_bonds'] = []
+        self.assert_invalid(self.document, "'unparameterized_bonds'")
 
     def test_records_naming_different_arkane_blocks_are_accepted(self):
         """The AEC and BAC sections are matched independently, so the keys may differ."""
@@ -1428,6 +1520,110 @@ class TestTsAdapterFailuresValidate(SchemaAssertionMixin, unittest.TestCase):
         del document['reactions'][0]['ts_adapter_failures'][0]['exception_type']
         self.assert_invalid(document, 'exception_type')
 
+
+
+class TestEnergyCorrectionFailuresValidate(SchemaAssertionMixin, unittest.TestCase):
+    """A correction the helper could not compute is recorded on its own species or TS record."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.schema = load_output_schema()
+        cls.validator = Draft202012Validator(cls.schema)
+        cls.tmp_dir = tempfile.mkdtemp()
+        cls.addClassCleanup(shutil.rmtree, cls.tmp_dir, ignore_errors=True)
+        cls.error = 'AtomEnergyCorrectionError: An energy correction for element "O" is unavailable'
+        corrections = make_species_corrections()
+        healthy = copy.deepcopy(corrections['sBuOH'])
+        failing = {'aec_error': cls.error, 'bac': corrections['sBuOH']['bac']}
+        cls.document = build_output_document(
+            project_directory=cls.tmp_dir,
+            species_dict={'sBuOH': make_rich_species(), 'nBuOH': make_directed_rotor_species(),
+                          'TS0': make_transition_state()},
+            output_dict={label: {'convergence': True, 'paths': {}, 'job_types': {}}
+                         for label in ('sBuOH', 'nBuOH', 'TS0')},
+            species_corrections={'sBuOH': failing, 'nBuOH': healthy,
+                                 'TS0': {'batch_error': 'get_species_corrections.py failed: boom'}},
+            arkane_level_of_theory=Level(method='cbs-qb3', software='gaussian'),
+            bac_type='p',
+        )
+        cls.species = {record['label']: record for record in cls.document['species']}
+
+    def test_document_validates(self):
+        """The document, carrying failure rows, passes the schema."""
+        self.assertIn('energy_correction_failures', self.species['sBuOH'])
+        self.assert_valid(self.document)
+
+    def test_the_failure_is_recorded_on_its_species_only(self):
+        """The failing species lists its row; a species with every correction computed has no key."""
+        self.assertEqual(self.species['sBuOH']['energy_correction_failures'],
+                         [{'correction_type': 'atom_energy', 'scope': 'species', 'error': self.error},
+                          {'correction_type': 'bond_additivity', 'scope': 'species',
+                           'error': 'not applied: Arkane stops at the atom energy'}])
+        self.assertEqual(self.species['sBuOH']['energy_corrections'], [])
+        self.assertNotIn('energy_correction_failures', self.species['nBuOH'])
+
+    def test_a_failure_with_an_unknown_key_is_rejected(self):
+        """A row is closed: a stray key fails the schema."""
+        document = copy.deepcopy(self.document)
+        document['species'][0]['energy_correction_failures'][0]['traceback'] = 'Traceback ...'
+        self.assert_invalid(document, 'traceback')
+
+    def test_a_failure_without_one_of_its_keys_is_rejected(self):
+        """Each of the three keys of a row is required."""
+        for key in ('correction_type', 'scope', 'error'):
+            with self.subTest(key=key):
+                document = copy.deepcopy(self.document)
+                del document['species'][0]['energy_correction_failures'][0][key]
+                self.assert_invalid(document, f"'{key}' is a required property")
+
+    def test_an_unknown_correction_type_is_rejected(self):
+        """The correction type is one of atom_energy or bond_additivity."""
+        document = copy.deepcopy(self.document)
+        document['species'][0]['energy_correction_failures'][0]['correction_type'] = 'spin_orbit'
+        self.assert_invalid(document, "'spin_orbit' is not one of")
+
+    def test_an_error_that_is_a_number_is_rejected(self):
+        """The error is a text."""
+        document = copy.deepcopy(self.document)
+        document['species'][0]['energy_correction_failures'][0]['error'] = 137
+        self.assert_invalid(document, "137 is not of type 'string'")
+
+    def test_an_unknown_scope_is_rejected(self):
+        """The scope is one of species or batch."""
+        document = copy.deepcopy(self.document)
+        document['species'][0]['energy_correction_failures'][0]['scope'] = 'reaction'
+        self.assert_invalid(document, 'reaction')
+
+    def test_an_empty_failure_list_is_rejected(self):
+        """The key is omitted when there is no failure, never written empty."""
+        document = copy.deepcopy(self.document)
+        for record in document['species']:
+            if 'energy_correction_failures' in record:
+                record['energy_correction_failures'] = []
+        self.assert_invalid(document, 'energy_correction_failures')
+
+    def test_a_transition_state_carrying_a_failure_validates(self):
+        """A TS gets an AEC row only, here from a batch failure."""
+        self.assertEqual(self.document['transition_states'][0]['energy_correction_failures'],
+                         [{'correction_type': 'atom_energy', 'scope': 'batch',
+                           'error': 'get_species_corrections.py failed: boom'}])
+        self.assert_valid(self.document)
+
+
+    def test_a_partial_bac_names_its_unparameterized_bond(self):
+        """A bond with no Petersson parameter is named on the BAC record, not listed as a failure."""
+        corrections = make_species_corrections()
+        corrections['sBuOH']['bac']['components'][1].update(parameter_value=None, contribution_value=None)
+        document = build_output_document(
+            project_directory=tempfile.mkdtemp(dir=self.tmp_dir), species_dict={'sBuOH': make_rich_species()},
+            output_dict={'sBuOH': {'convergence': True, 'paths': {}, 'job_types': {}}},
+            species_corrections=corrections, arkane_level_of_theory=Level(method='cbs-qb3', software='gaussian'),
+            bac_type='p')
+        record = document['species'][0]
+        bac = next(r for r in record['energy_corrections'] if r['correction_type'] == 'bond_additivity')
+        self.assertEqual(bac['unparameterized_bonds'], ['C-C'])
+        self.assertNotIn('energy_correction_failures', record)
+        self.assert_valid(document)
 
 if __name__ == '__main__':
     unittest.main(testRunner=unittest.TextTestRunner(verbosity=2))

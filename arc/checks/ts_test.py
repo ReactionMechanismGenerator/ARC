@@ -5,6 +5,7 @@
 This module contains unit tests for the arc.checks.ts module
 """
 
+import copy
 import unittest
 import os
 import shutil
@@ -14,7 +15,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 import arc.checks.ts as ts
-from arc.common import ARC_PATH, ARC_TESTING_PATH, almost_equal_lists
+from arc.common import ARC_PATH, ARC_TESTING_PATH, almost_equal_lists, read_yaml_file, save_yaml_file
 from arc.exceptions import ReactionError
 from arc.job.factory import job_factory
 from arc.level import Level
@@ -22,6 +23,11 @@ from arc.parser.parser import parse_normal_mode_displacement, parse_geometry
 from arc.reaction import ARCReaction
 from arc.species.converter import xyz_from_data
 from arc.species.species import ARCSpecies, TSGuess
+from arc.checks.common import NMD_ACCEPTED_ON_IRC_WARNING, NMD_NEAR_MISS_KEY
+from arc.checks.nmd_test import make_c2h5cl_rxn
+from arc.output import write_output_yml
+from arc.statmech.arkane import STATMECH_FAILURE_KEY, ArkaneAdapter
+from arc.statmech.arkane_test import ARKANE_FAILURE_STDERR, FakeArkaneRun, arkane_conformer_block
 
 
 class TestTSChecks(unittest.TestCase):
@@ -506,9 +512,33 @@ class TestTSChecks(unittest.TestCase):
                         verbose=False,
                         )
         self.assertIs(rxn.ts_species.ts_checks['E0'], True)
-        self.assertAlmostEqual(rxn.r_species[0].e0, 500.0)
-        self.assertAlmostEqual(rxn.p_species[0].e0, 500.0)
+        self.assertAlmostEqual(rxn.r_species[0].e0, 100.0)
+        self.assertAlmostEqual(rxn.p_species[0].e0, 90.0)
         self.assertAlmostEqual(rxn.ts_species.e0, 200.0)
+
+    def test_check_ts_energy_replaces_the_e0_of_wells_restored_by_a_restart(self):
+        """Wells restored with the E0 of an earlier session take, as the TS does, the E0 of the one new run."""
+        rxn = self._rxn_8_with_preset_e0(well_e0=500.0)
+        rxn.r_species = [ARCSpecies(species_dict=spc.as_dict()) for spc in rxn.r_species]
+        rxn.p_species = [ARCSpecies(species_dict=spc.as_dict()) for spc in rxn.p_species]
+        records = rxn.r_species + rxn.p_species + [rxn.ts_species]
+        self.assertEqual([spc.e0 for spc in records], [500.0, 500.0, None])
+        project_directory = self._make_project_with_freq_files(['nC3H7', 'iC3H7', 'TS8'],
+                                                               self.species_dict_8, self.output_dict_8)
+        factory = self._fake_statmech_factory({'nC3H7': 100.0, 'iC3H7': 90.0, 'TS8': 200.0}, list())
+        with patch.object(ts, 'statmech_factory', side_effect=factory):
+            ts.check_ts(reaction=rxn, checks=['energy'], species_dict={spc.label: spc for spc in records},
+                        project_directory=project_directory, kinetics_adapter='arkane', output=self.output_dict_8,
+                        sp_level=Level(repr='cbs-qb3'), freq_scale_factor=1.0, verbose=False)
+        self.assertEqual([spc.e0 for spc in records], [100.0, 90.0, 200.0])
+        self.assertIs(rxn.ts_species.ts_checks['E0'], True)
+
+    def test_copy_e0_values_replaces_the_older_values(self):
+        """An E0 of the other reaction replaces the older one, also an E0 of 0.0 and one that is missing."""
+        rxn, other_rxn = self._rxn_8_with_preset_e0(ts_e0=999.0), self._rxn_8_with_preset_e0(ts_e0=200.0)
+        other_rxn.r_species[0].e0, other_rxn.p_species[0].e0 = 0.0, None
+        rxn.copy_e0_values(other_rxn)
+        self.assertEqual([spc.e0 for spc in rxn.r_species + rxn.p_species + [rxn.ts_species]], [0.0, None, 200.0])
 
     def test_check_ts_energy_does_not_compare_preset_e0_values_when_they_cannot_be_recomputed(self):
         """Test that preset E0 values are never compared if the consistent E0 values cannot be computed."""
@@ -530,6 +560,80 @@ class TestTSChecks(unittest.TestCase):
         factory.assert_not_called()
         self.assertIsNone(rxn.ts_species.ts_checks['E0'])
         self.assertTrue(any('left undetermined' in str(call.args[0]) for call in warning.call_args_list))
+
+    def _check_rxn_8_energy_with_arkane(self, rxn, outputs, output_dict):
+        """Run the TS energy check of ``rxn`` with ARC's Arkane adapter, Arkane itself replaced by ``outputs``."""
+        project_directory = self._make_project_with_freq_files(['nC3H7', 'iC3H7', 'TS8'],
+                                                               self.species_dict_8, self.output_dict_8)
+        species_dict = {spc.label: spc for spc in rxn.r_species + rxn.p_species + [rxn.ts_species]}
+        fake = FakeArkaneRun(outputs, stderr=ARKANE_FAILURE_STDERR)
+        with patch('arc.statmech.arkane.execute_command', side_effect=fake):
+            ts.check_ts(reaction=rxn, checks=['energy'], species_dict=species_dict,
+                        project_directory=project_directory, kinetics_adapter='arkane', output=output_dict,
+                        sp_level=Level(repr='cbs-qb3'), freq_scale_factor=1.0, verbose=False)
+        self.assertEqual(len(fake.arkane_dirs), 1)
+        return project_directory
+
+    def test_check_ts_energy_clears_older_e0_values_when_the_e0_run_fails(self):
+        """A failed E0-only run of the TS check leaves no older E0 on the real records, and marks them."""
+        rxn = self._rxn_8_with_preset_e0(well_e0=500.0, ts_e0=999.0)
+        output_dict = copy.deepcopy(self.output_dict_8)
+        self._check_rxn_8_energy_with_arkane(rxn, outputs=[''], output_dict=output_dict)
+        self.assertIsNone(rxn.r_species[0].e0)
+        self.assertIsNone(rxn.p_species[0].e0)
+        self.assertIsNone(rxn.ts_species.e0)
+        self.assertIsNone(rxn.ts_species.ts_checks['E0'])
+        for label in ['nC3H7', 'iC3H7', 'TS8']:
+            self.assertEqual(output_dict[label][STATMECH_FAILURE_KEY]['step'], 'e0')
+
+    def test_a_ts_check_mark_survives_restart_yml(self):
+        """
+        The TS check runs during the Scheduler run, so its mark is in the output dictionary the Scheduler saves to
+        restart.yml: a restarted session with no step for these records still publishes the mark and no E0.
+        """
+        rxn = self._rxn_8_with_preset_e0(well_e0=500.0, ts_e0=999.0)
+        output_dict = copy.deepcopy(self.output_dict_8)
+        project_directory = self._check_rxn_8_energy_with_arkane(rxn, outputs=[''], output_dict=output_dict)
+        records = rxn.r_species + rxn.p_species + [rxn.ts_species]
+        restart_path = os.path.join(project_directory, 'restart.yml')
+        save_yaml_file(path=restart_path, content={'output': output_dict,
+                                                   'species': [spc.as_dict() for spc in records]})
+        restart = read_yaml_file(restart_path)
+        restored = {spc_dict['label']: ARCSpecies(species_dict=spc_dict) for spc_dict in restart['species']}
+        with patch('arc.output._compute_point_groups', return_value={}), \
+                patch('arc.output._get_arkane_provenance', return_value=(None, None)), \
+                patch('arc.output.get_git_commit', return_value=('', '')):
+            write_output_yml(project='restart', project_directory=project_directory, species_dict=restored,
+                             reactions=[], output_dict=restart['output'], sp_level=Level(repr='cbs-qb3'),
+                             freq_scale_factor=1.0, bac_type=None, compute_thermo=False, irc_requested=False)
+        doc = read_yaml_file(os.path.join(project_directory, 'output', 'output.yml'))
+        entries = {entry['label']: entry for entry in doc['species'] + doc['transition_states']}
+        self.assertEqual(sorted(entries), ['TS8', 'iC3H7', 'nC3H7'])
+        for label, entry in entries.items():
+            self.assertEqual(entry['statmech_failure']['step'], 'e0', label)
+            self.assertIsNone(entry['statmech']['e0_kj_mol'], label)
+
+    def test_ts_check_e0_then_a_failed_thermo_step_leaves_no_e0(self):
+        """In one session: the TS check sets the wells' E0, then a failed thermo step for the wells clears it."""
+        rxn = self._rxn_8_with_preset_e0(well_e0=None, ts_e0=None)
+        output_dict = copy.deepcopy(self.output_dict_8)
+        e0_output = ''.join(arkane_conformer_block(label, e0)
+                            for label, e0 in [('nC3H7', 100.0), ('iC3H7', 90.0), ('TS8', 200.0)])
+        project_directory = self._check_rxn_8_energy_with_arkane(rxn, outputs=[e0_output], output_dict=output_dict)
+        self.assertAlmostEqual(rxn.r_species[0].e0, 100.0)
+        self.assertAlmostEqual(rxn.p_species[0].e0, 90.0)
+        self.assertIs(rxn.ts_species.ts_checks['E0'], True)
+        wells = rxn.r_species + rxn.p_species
+        adapter = ArkaneAdapter(output_directory=os.path.join(project_directory, 'output'),
+                                calcs_directory=os.path.join(project_directory, 'calcs'),
+                                output_dict=output_dict, bac_type=None, species=wells,
+                                sp_level=Level(repr='cbs-qb3'), freq_scale_factor=1.0)
+        with patch('arc.statmech.arkane.execute_command',
+                   side_effect=FakeArkaneRun([''], stderr=ARKANE_FAILURE_STDERR)):
+            adapter.compute_thermo()
+        for well in wells:
+            self.assertIsNone(well.e0)
+            self.assertEqual(output_dict[well.label][STATMECH_FAILURE_KEY]['step'], 'thermo')
 
     def test_check_ts_energy_does_not_compare_preset_e0_values_when_statmech_yields_nothing(self):
         """Test that an empty statmech result leaves the E0 check undetermined instead of failing it."""
@@ -741,9 +845,9 @@ class TestTSChecks(unittest.TestCase):
 
         def record_amplitude(reaction, job, amplitude):
             forwarded.append(amplitude)
-            return None
+            return None, None
 
-        with patch('arc.checks.ts.analyze_ts_normal_mode_displacement', side_effect=record_amplitude):
+        with patch('arc.checks.ts.evaluate_ts_normal_mode_displacement', side_effect=record_amplitude):
             for requested in requested_amplitudes:
                 rxn = self.make_c3h7_intra_h_rxn()
                 rxn.ts_species.populate_ts_checks()
@@ -773,11 +877,11 @@ class TestTSChecks(unittest.TestCase):
         self.assertIsNone(rxn.ts_species.ts_checks['NMD'])
 
         def fail_the_check(reaction, job, amplitude):
-            return False
+            return False, None
 
         rxn = self.make_c3h7_intra_h_rxn()
         rxn.ts_species.populate_ts_checks()
-        with patch('arc.checks.ts.analyze_ts_normal_mode_displacement', side_effect=fail_the_check):
+        with patch('arc.checks.ts.evaluate_ts_normal_mode_displacement', side_effect=fail_the_check):
             ts.check_ts(reaction=rxn, job=self.job1, checks=['NMD'], skip_nmd=True)
         self.assertIs(rxn.ts_species.ts_checks['NMD'], True)
 
@@ -802,6 +906,47 @@ class TestTSChecks(unittest.TestCase):
             ts.invalidate_rotors_with_both_pivots_in_a_reactive_zone(rxn, self.job1)
         self.assertEqual([key for key, rotor in rxn.ts_species.rotors_dict.items()
                           if 'pivTS' in rotor['invalidation_reason']], list())
+
+    def test_check_normal_mode_displacement_stores_a_near_miss_record_beside_a_false_verdict(self):
+        """Test that a near-miss NMD failure keeps NMD False and stores the record, and that a re-check clears it."""
+        self.job1.local_path_to_output_file = os.path.join(ARC_TESTING_PATH, 'freq',
+                                                           'TS_C2H5Cl_guess7_near_miss.log')
+        rxn = make_c2h5cl_rxn()
+        rxn.ts_species = ARCSpecies(label='TS', is_ts=True, xyz=self.job1.local_path_to_output_file)
+        rxn.ts_species.populate_ts_checks()
+        ts.check_normal_mode_displacement(reaction=rxn, job=self.job1)
+        self.assertIs(rxn.ts_species.ts_checks['NMD'], False)
+        record = rxn.ts_species.ts_checks[NMD_NEAR_MISS_KEY]
+        self.assertEqual([bond['symbols'] for bond in record['sub_gate_bonds']], ['C-Cl'])
+
+        with patch('arc.checks.ts.evaluate_ts_normal_mode_displacement', return_value=(False, None)):
+            ts.check_normal_mode_displacement(reaction=rxn, job=self.job1)
+        self.assertIs(rxn.ts_species.ts_checks['NMD'], False)
+        self.assertNotIn(NMD_NEAR_MISS_KEY, rxn.ts_species.ts_checks)
+
+    def test_check_normal_mode_displacement_drops_a_previous_irc_acceptance_warning(self):
+        """Test that re-evaluating NMD drops the IRC acceptance warning of the previous evaluation and keeps the
+        other warnings, whatever the new verdict."""
+        rxn = make_c2h5cl_rxn()
+        rxn.ts_species = ARCSpecies(label='TS', is_ts=True, xyz=os.path.join(ARC_TESTING_PATH, 'freq',
+                                                                             'TS_C2H5Cl_four_centre_near_miss.log'))
+        record = {'amplitude': 0.9, 'sub_gate_bonds': [{'atoms': [1, 2], 'symbols': 'C-Cl', 'percent': 4.55}]}
+        for result in [(True, None), (False, None), (False, record)]:
+            rxn.ts_species.populate_ts_checks()
+            rxn.ts_species.ts_checks['warnings'] = f'Other; {NMD_ACCEPTED_ON_IRC_WARNING}C-Cl (1, 2) 4.55%; '
+            with patch('arc.checks.ts.evaluate_ts_normal_mode_displacement', return_value=result):
+                ts.check_normal_mode_displacement(reaction=rxn, job=self.job1)
+            self.assertEqual(rxn.ts_species.ts_checks['warnings'], 'Other; ', msg=f'{result}')
+
+    def test_ts_passed_checks_ignores_the_near_miss_record(self):
+        """Test that the near-miss record is not treated as a TS check by ts_passed_checks()."""
+        spc = ARCSpecies(label='TS', is_ts=True)
+        spc.populate_ts_checks()
+        for key in ['E0', 'e_elect', 'IRC', 'freq', 'NMD']:
+            spc.ts_checks[key] = True
+        for record in [None, {}, {'sub_gate_bonds': []}]:
+            spc.ts_checks[NMD_NEAR_MISS_KEY] = record
+            self.assertTrue(ts.ts_passed_checks(spc, exemptions=['warnings']), msg=f'record {record}')
 
     def test_ts_passed_checks_nmd(self):
         """Test that ts_passed_checks() treats the three-valued NMD check correctly."""
