@@ -214,8 +214,7 @@ class xTBAdapter(JobAdapter):
     def write_input_file(self) -> None:
         """
         Write the input file to execute the job on the server.
-        Frequency jobs skip the symmetry search of xTB, which can abort the program for a linear species.
-        ARC does not use the result of this search.
+        The input of a frequency job switches off the symmetry search of xTB.
         """
         directives, block = '', ''
         uhf = self.species[0].number_of_radicals or self.multiplicity - 1

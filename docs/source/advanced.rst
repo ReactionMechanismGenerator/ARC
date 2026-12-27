@@ -43,7 +43,9 @@ ARC recognizes these current job type keys:
 * ``conf_sp`` - conformer single-point jobs;
 * ``opt`` - geometry optimization;
 * ``fine`` - fine-grid optimization;
-* ``freq`` - frequency calculation;
+* ``freq`` - frequency calculation. With xTB the symmetry search of the program is switched off, so
+  the entropy and the free energy in xTB's own thermo table are computed with a symmetry number
+  of 1. ARC does not use them;
 * ``sp`` - single-point energy;
 * ``rotors`` - rotor scans;
 * ``irc`` - intrinsic reaction coordinate;
@@ -591,10 +593,6 @@ Use ``ess_settings`` to override global software routing for a project:
 
 The order matters when a list is supplied; ARC tries the listed servers in
 priority order.
-
-ARC's xTB frequency jobs skip the symmetry search of xTB. The entropy and the free
-energy that xTB prints in its own thermo table are therefore computed with a
-symmetry number of 1, and they are not ARC's result.
 
 Current supported ESS keys include ``cfour``, ``gaussian``, ``mockter``,
 ``molpro``, ``orca``, ``qchem``, ``terachem``, ``onedmin``, ``xtb``,
