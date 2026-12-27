@@ -11,6 +11,7 @@ import re
 import shutil
 import tempfile
 import unittest
+from typing import Callable
 from unittest.mock import patch
 
 import arc.processor as processor
@@ -89,6 +90,52 @@ class TestProcessor(unittest.TestCase):
         content = read_yaml_file(path=kinetics_yml_path)
         self.assertIn(TS_IRC_FAILED_MARKER, content[0]['ts_validation'])
         self.assertNotIn('ts_validation', content[1])
+
+    def compare_rates_with_a_stand_in(self, child: Callable) -> tuple[list, list]:
+        """
+        Run compare_rates() on one reaction, with a stand-in for the RMG child.
+
+        Args:
+            child (Callable): Takes the path of the file that the child reads and writes, and returns the lines of the
+                              child's stderr and its exit status.
+
+        Returns:
+            tuple[list, list]: What compare_rates() returned, and the log records.
+        """
+        rxn = ARCReaction(r_species=[self.ch4, self.h], p_species=[ARCSpecies(label='CH3', smiles='[CH3]'),
+                                                                   ARCSpecies(label='H2', smiles='[H][H]')])
+        rxn.ts_species = ARCSpecies(label='TS1', is_ts=True)
+        output_directory = tempfile.mkdtemp(dir=self.scratch_dir)
+
+        def execute_command(return_exit_status: bool = False, **_) -> tuple:
+            stderr, status = child(os.path.join(output_directory, 'RMG_kinetics.yml'))
+            return ([], stderr, status) if return_exit_status else ([], stderr)
+
+        with patch('arc.processor.execute_command', side_effect=execute_command), \
+                self.assertLogs('arc', level=logging.DEBUG) as logs:
+            processor.logger.debug('compare_rates() starts')
+            reactions = processor.compare_rates(rxns_for_kinetics_lib=[rxn], output_directory=output_directory)
+        return reactions, logs.records
+
+    def test_compare_rates_with_a_failed_child(self):
+        """Test that a child that fails gives one error, which names the file with the text of the child"""
+        reactions, records = self.compare_rates_with_a_stand_in(lambda path: (['ImportError: no rmgpy here'], 1))
+        errors = [record.getMessage() for record in records if record.levelno == logging.ERROR]
+        self.assertEqual(len(errors), 1)
+        self.assertIn(os.path.abspath('stderr.log'), errors[0])
+        self.assertFalse([record for record in records if 'ImportError' in record.getMessage()])
+        self.assertEqual(reactions, list())
+
+    def test_compare_rates_without_a_rate_in_rmg(self):
+        """Test that a child that finds no rate gives one info line, and no error"""
+        def child(path: str) -> tuple[list, int]:
+            save_yaml_file(path=path, content=[{**rxn, 'kinetics': list()} for rxn in read_yaml_file(path=path)])
+            return list(), 0
+
+        _, records = self.compare_rates_with_a_stand_in(child)
+        self.assertEqual([record.getMessage() for record in records if record.levelno == logging.ERROR], list())
+        infos = [record.getMessage() for record in records if record.levelno == logging.INFO]
+        self.assertEqual(len([info for info in infos if 'RMG has no rate' in info]), 1)
 
     def test_thermo_lib_has_isomorph_keeps_atom_order(self):
         """Test that _thermo_lib_has_isomorph() does not re-sort the atoms of the compared mols"""

@@ -1361,5 +1361,73 @@ class TestThermoWarnings(unittest.TestCase):
                 self.assertEqual(mismatches, expected)
 
 
+class TestFactorOfTheTSEnergyCheck(unittest.TestCase):
+    """The TS energy check of the Scheduler uses the frequency scale factor of the project."""
+
+    def setUp(self):
+        self.project_directory = tempfile.mkdtemp(prefix='arc_test_ts_energy_check_')
+        self.addCleanup(shutil.rmtree, self.project_directory, ignore_errors=True)
+        self.factors = list()
+
+    def make_arc(self, **kwargs) -> ARC:
+        """Return an ARC object with the reaction nC3H7 <=> iC3H7 and its TS."""
+        reactant, product = ARCSpecies(label='nC3H7', smiles='[CH2]CC'), ARCSpecies(label='iC3H7', smiles='C[CH]C')
+        ts = ARCSpecies(label='TS1', is_ts=True, xyz=product.get_xyz())
+        rxn = ARCReaction(r_species=[reactant], p_species=[product], ts_label='TS1')
+        with patch('arc.main.initialize_log'), patch('arc.main.check_arkane_aec'):
+            return ARC(project='p', project_directory=self.project_directory, species=[reactant, product, ts],
+                       reactions=[rxn], level_of_theory='wb97xd/def2tzvp', ess_settings={'gaussian': ['local']},
+                       bac_type=None, compare_to_rmg=False, **kwargs)
+
+    def check_the_ts(self, **kwargs) -> Scheduler:
+        """Stand in for a Scheduler that has finished the jobs: make a real one, and let it check the E0 of the TS."""
+        def keep_the_factor(reaction: ARCReaction, freq_scale_factor: float | None, **_) -> None:
+            self.factors.append(freq_scale_factor)
+            reaction.ts_species.e0 = None if freq_scale_factor is None else -100 * freq_scale_factor
+            reaction.ts_species.ts_checks['E0'] = True
+
+        scheduler = Scheduler(**kwargs, testing=True)
+        for output in scheduler.output.values():
+            output['convergence'], output['paths']['composite'] = True, 'composite.out'
+        with patch('arc.scheduler.check_ts', side_effect=keep_the_factor):
+            scheduler.check_rxn_e0_by_spc('TS1')
+        return scheduler
+
+    def run_without_results(self, arc_object: ARC) -> None:
+        """Run a project without the statmech step and without output.yml."""
+        with patch('arc.main.Scheduler', side_effect=self.check_the_ts), \
+                patch('arc.main.process_arc_project'), patch('arc.main.write_output_yml'):
+            arc_object.execute()
+
+    def run_to_output_yml(self, arc_object: ARC) -> dict:
+        """Run a project to its output.yml, and return the content of this file."""
+        with patch('arc.main.Scheduler', side_effect=self.check_the_ts), \
+                patch('arc.output._compute_point_groups', return_value={}), \
+                patch('arc.output._get_arkane_provenance', return_value=(None, None)), \
+                patch('arc.output._get_energy_corrections', return_value=EnergyCorrections(*[None] * 4)), \
+                patch('arc.output._compute_species_corrections', return_value={}):
+            arc_object.execute()
+        return read_yaml_file(os.path.join(self.project_directory, 'output', 'output.yml'))
+
+    def test_the_check_gets_the_factor_of_the_project(self):
+        """Test that check_ts() gets the factor of the ARC object"""
+        self.run_without_results(self.make_arc(freq_scale_factor=0.988, job_types={'rotors': False}))
+        self.assertEqual(self.factors, [0.988])
+
+    def test_output_yml_has_the_e0_of_the_check(self):
+        """Test that the E0 of the check stands in output.yml if neither rates nor thermo are computed"""
+        arc_object = self.make_arc(freq_scale_factor=0.988, job_types={'rotors': False},
+                                   compute_rates=False, compute_thermo=False)
+        ts = self.run_to_output_yml(arc_object)['transition_states'][0]
+        self.assertAlmostEqual(ts['statmech']['e0_kj_mol'], -98.8)
+
+    def test_a_project_without_a_factor(self):
+        """Test that check_ts() gets 1.0 if the ARC object has no factor, as in a run without frequencies"""
+        arc_object = self.make_arc(job_types={'rotors': False, 'freq': False})
+        self.assertIsNone(arc_object.freq_scale_factor)
+        self.run_without_results(arc_object)
+        self.assertEqual(self.factors, [1.0])
+
+
 if __name__ == '__main__':
     unittest.main(testRunner=unittest.TextTestRunner(verbosity=2))
