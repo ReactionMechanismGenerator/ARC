@@ -5,16 +5,19 @@
 This module contains unit tests for the arc.main module
 """
 
+import ast
 import logging
 import os
+import re
 import shutil
 import subprocess
 import tempfile
+import textwrap
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from arc.common import ARC_INPUT_SCHEMA_VERSION, VERSION, get_logger, read_yaml_file
+from arc.common import ARC_INPUT_SCHEMA_VERSION, ARC_PATH, VERSION, from_yaml, get_logger, read_yaml_file
 from arc.exceptions import InputError
 from arc.imports import settings
 from arc.job.adapters.common import ts_adapters_by_rmg_family
@@ -679,6 +682,20 @@ class TestARC(unittest.TestCase):
         # An entry missing required keys.
         with self.assertRaises(InputError):
             process_adaptive_levels([{'levels': {'sp': 'wb97xd/def2tzvp'}}])
+
+    def test_documented_adaptive_levels_are_accepted(self):
+        """ARC takes the YAML and the Python example of the documentation, and both give the same levels."""
+        with open(os.path.join(ARC_PATH, 'docs', 'source', 'advanced.rst')) as f:
+            section = f.read().split('\nAdaptive Levels\n')[1].split('\nMemory, CPUs, and Wall Time\n')[0]
+        examples = {language: textwrap.dedent(text) for language, text in
+                    re.findall(r'\.\. code-block:: (\w+)\n\n((?:(?: {3}.*)?\n)+)', section)}
+        self.assertEqual(sorted(examples), ['python', 'yaml'])
+        from_input_file = process_adaptive_levels(from_yaml(examples['yaml'])['adaptive_levels'])
+        self.assertEqual(list(from_input_file), [(1, 5), (6, 15), (16, 'inf')])
+        self.assertEqual(from_input_file[(6, 15)][('opt', 'freq')].simple(), 'b3lyp/cbsb7')
+        self.assertEqual(from_input_file[(16, 'inf')][('sp',)].simple(), 'wb97xd/6-311+g(2d,2p)')
+        self.assertEqual(process_adaptive_levels(ast.literal_eval(examples['python'].split('=', 1)[1].strip())),
+                         from_input_file)
 
     def test_old_restart_file_gives_no_error_about_the_conformer_records(self):
         """The energies of an old restart file have no records. ``ARC()`` calls ``as_dict()``, which logs no error."""
