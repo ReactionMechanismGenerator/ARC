@@ -444,6 +444,7 @@ def scan_convergence_warning(result: dict, fmax: float, branch_gap_tolerance: fl
 def is_linear(atoms: Atoms) -> bool:
     """
     Determine whether an Atoms object represents a linear molecule.
+    The limit is the one of ``is_xyz_linear()`` in ``arc/common.py``, which this script cannot import.
     """
     coordinates = atoms.get_positions()
     n_atoms = len(coordinates)
@@ -462,7 +463,7 @@ def is_linear(atoms: Atoms) -> bool:
         cos_angle = np.dot(v1, v2) / (norm1 * norm2)
         cos_angle = np.clip(cos_angle, -1.0, 1.0)
         angle = math.degrees(math.acos(cos_angle))
-        if not ((180.0 - 0.1 < angle <= 180.0) or (0.0 <= angle < 0.1)):
+        if not ((180.0 - 0.9 < angle <= 180.0) or (0.0 <= angle < 0.9)):
             return False
     return True
 

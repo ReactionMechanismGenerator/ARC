@@ -5346,7 +5346,6 @@ class Scheduler(object):
         """
         Determine again whether a species is linear, after its frequencies were stored.
         Warn if their number overruled the geometry, or if it does not fit the shape of the species.
-        Exactly 3N values still hold the translations and the rotations, and give no warning.
 
         Args:
             label (str): The species label.
@@ -5354,7 +5353,7 @@ class Scheduler(object):
         species = self.species_dict[label]
         species.is_linear = None
         linear, xyz, n_freqs = species.is_linear, species.get_xyz(), len(species.freqs)
-        if linear is None or len(xyz['symbols']) == 1 or n_freqs == 3 * len(xyz['symbols']):
+        if linear is None or len(xyz['symbols']) == 1:
             return
         if linear != is_xyz_linear(xyz):
             shape, count, place = ('linear', '3N-5', 'not within') if linear else ('bent', '3N-6', 'within')
