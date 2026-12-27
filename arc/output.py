@@ -235,13 +235,20 @@ def write_output_yml(
         d['aec_method_mismatch'] = get_aec_method_mismatch(
             composite_method, sp_level, arkane_level_of_theory, spc, get_job_level) if d.get('converged') else None
         spc_bac_type = bac_type if _bac_is_applied_to(spc, compute_thermo) else None
-        applied = _build_energy_corrections_for_species(
-            spc.label, species_corrections, arkane_level_of_theory, spc_bac_type,
-            aec_table=corrections.aec, bac_table=corrections.bac,
-            aec_key=corrections.aec_key, bac_key=corrections.bac_key,
-        )
+        applied, no_e0_reason = [], None
+        if spc.e0 is None:
+            mark = d.get('statmech_failure')
+            cause = f"the Arkane {mark['step']} step gave no E0" if mark else 'no Arkane step gave an E0'
+            no_e0_reason = f'not applied: {cause} for this record'
+        else:
+            applied = _build_energy_corrections_for_species(
+                spc.label, species_corrections, arkane_level_of_theory, spc_bac_type,
+                aec_table=corrections.aec, bac_table=corrections.bac,
+                aec_key=corrections.aec_key, bac_key=corrections.bac_key,
+            )
         d['energy_corrections'] = applied
-        failures = _build_energy_correction_failures(spc.label, species_corrections, applied, spc_bac_type)
+        failures = _build_energy_correction_failures(spc.label, species_corrections, applied, spc_bac_type,
+                                                     no_e0_reason=no_e0_reason)
         if failures:
             d['energy_correction_failures'] = failures
             for failure in failures:
@@ -1669,17 +1676,19 @@ def _build_energy_correction_failures(label: str,
                                       species_corrections: dict[str, dict],
                                       applied: list[dict],
                                       bac_type: str | None,
+                                      no_e0_reason: str | None = None,
                                       ) -> list[dict]:
     """
-    List the corrections ARC expected to record for ``label`` but could not compute, or that Arkane did not reach.
+    List the corrections ARC expected to record for ``label`` but could not compute, or that Arkane did not apply.
 
     An atom-energy correction is expected for every species sent to the helper (every
     label in ``species_corrections``); a bond-additivity correction is expected as well
     when ``bac_type`` is ``'p'`` or ``'m'``. ``bac_type`` must be the same gated value
     given to ``_build_energy_corrections_for_species``, so the applied and failed types
-    are disjoint and together equal the expected set. When the atom-energy correction
-    failed, the bond-additivity row says that Arkane stops before it, also in place of a
-    ``bac_error``; a ``batch_error`` stands on both rows.
+    are disjoint and together equal the expected set. When ARC has no value of the atom-energy
+    correction, the bond-additivity row says that Arkane stops before it, also in place of a
+    ``bac_error``; a ``batch_error`` stands on both rows. A record without an E0 has no applied
+    correction: ``no_e0_reason`` is the text of each row that has no error of the helper.
 
     A record for which no correction is expected by design gets no row: no atom-energy
     key matched for the run, or the run applies no BAC to it (a TS, or thermo off). A
@@ -1689,8 +1698,9 @@ def _build_energy_correction_failures(label: str,
     Args:
         label (str): The species or TS label.
         species_corrections (dict[str, dict]): The helper's per-label result.
-        applied (list[dict]): The records ``_build_energy_corrections_for_species`` built.
+        applied (list[dict]): The records ``_build_energy_corrections_for_species`` built, empty without an E0.
         bac_type (str | None): The BAC type applied to this species, or ``None``.
+        no_e0_reason (str, optional): Why the record has no E0, ``None`` if it has one.
 
     Returns:
         list[dict]: One ``{correction_type, scope, error}`` row per missing correction.
@@ -1706,10 +1716,12 @@ def _build_energy_correction_failures(label: str,
             continue
         if entry.get('batch_error') is not None:
             scope, error = 'batch', entry['batch_error']
-        elif correction_type == 'bond_additivity' and 'atom_energy' not in applied_types:
+        elif correction_type == 'bond_additivity' and (entry.get('aec') or {}).get('value') is None:
             scope, error = 'species', 'not applied: Arkane stops at the atom energy'
         elif entry.get(error_key) is not None:
             scope, error = 'species', entry[error_key]
+        elif no_e0_reason is not None:
+            scope, error = 'species', no_e0_reason
         else:
             scope, error = 'species', 'the helper returned no value for this correction'
         failures.append({'correction_type': correction_type, 'scope': scope, 'error': str(error)})

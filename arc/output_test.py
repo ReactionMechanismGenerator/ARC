@@ -62,7 +62,8 @@ from arc.processor import process_arc_project, select_thermo_lib_species
 from arc.species.species import ARCSpecies, TSGuess, ThermoData
 from arc.statmech.arkane import STATMECH_FAILURE_KEY, ArkaneAdapter
 from arc.statmech.arkane_test import (
-    ARKANE_FAILURE_STDERR, OLD_RATE, FakeArkaneRun, add_old_thermo, ic3h7_output_entry, make_ic3h7, make_ic3h7_reaction,
+    ARKANE_FAILURE_STDERR, OLD_RATE, FakeArkaneRun, add_old_thermo, arkane_conformer_block, arkane_kinetics_block,
+    ic3h7_output_entry, make_ic3h7, make_ic3h7_reaction,
 )
 
 
@@ -3064,10 +3065,11 @@ class TestWriteOutputYml(unittest.TestCase):
         self.assertIsNone(doc['freq_scale_factor_key'])
         self.assertIsNone(doc['freq_scale_factor_source'])
 
-    def _write_with_corrections(self, species_dict, species_corrections, project='corrections', unconverged=()):
+    def _write_with_corrections(self, species_dict, species_corrections, project='corrections', unconverged=(),
+                                output_dict=None):
         """Write output.yml with the correction helper patched, unless ``species_corrections`` is ``None``.
 
-        Return the document. The labels in ``unconverged`` did not converge.
+        Return the document. The labels in ``unconverged`` did not converge, if no ``output_dict`` is given.
         """
         compute = _compute_species_corrections if species_corrections is None \
             else MagicMock(return_value=species_corrections)
@@ -3085,8 +3087,9 @@ class TestWriteOutputYml(unittest.TestCase):
                 project_directory=self.tmp_dir,
                 species_dict=species_dict,
                 reactions=[],
-                output_dict={label: {'convergence': label not in unconverged, 'paths': {}, 'job_types': {}}
-                             for label in species_dict},
+                output_dict=output_dict or {
+                    label: {'convergence': label not in unconverged, 'paths': {}, 'job_types': {}}
+                    for label in species_dict},
                 sp_level=level,
                 arkane_level_of_theory=level,
                 bac_type='p',
@@ -3114,6 +3117,65 @@ class TestWriteOutputYml(unittest.TestCase):
         self.assertIn('output.yml has no bond_additivity correction for CH4 (species failure): '
                       'not applied: Arkane stops at the atom energy', messages)
         self.assertFalse([message for message in messages if 'Could not compute' in message])
+
+    def _write_ch4_with_e0(self, e0: float | None) -> dict:
+        """Return the output.yml record of a converged CH4 with this E0 and no mark; ARC computes both corrections."""
+        spc = self._make_spc_mock()
+        spc.e0 = e0
+        return self._write_with_corrections(
+            {'CH4': spc}, {'CH4': {'aec': dict(self.AEC_BLOCK), 'bac': dict(self.BAC_BLOCK)}})['species'][0]
+
+    def test_no_correction_is_listed_if_no_arkane_step_gave_an_e0(self):
+        """A converged species that no Arkane step took has no correction, and a row for each that was expected."""
+        record = self._write_ch4_with_e0(None)
+        self.assertIsNone(record['statmech_failure'])
+        self.assertEqual(record['energy_corrections'], [])
+        self.assertEqual(record['energy_correction_failures'],
+                         [{'correction_type': correction_type, 'scope': 'species',
+                           'error': 'not applied: no Arkane step gave an E0 for this record'}
+                          for correction_type in ('atom_energy', 'bond_additivity')])
+
+    def test_an_e0_of_zero_is_an_e0(self):
+        """The corrections of a species whose E0 is exactly 0.0 are listed."""
+        record = self._write_ch4_with_e0(0.0)
+        self.assertEqual(record['statmech']['e0_kj_mol'], 0.0)
+        self.assertEqual([correction['correction_type'] for correction in record['energy_corrections']],
+                         ['atom_energy', 'bond_additivity'])
+        self.assertNotIn('energy_correction_failures', record)
+
+    def _write_ts_after_a_kinetics_step(self, arkane_output: str) -> dict:
+        """Run a kinetics step in which Arkane writes ``arkane_output``, and return the output.yml record of its TS."""
+        rxn = make_ic3h7_reaction(0)
+        output_dict = {label: ic3h7_output_entry() for label in ('R0', 'P0', 'TS0')}
+        adapter = ArkaneAdapter(output_directory=os.path.join(self.tmp_dir, 'output'),
+                                calcs_directory=os.path.join(self.tmp_dir, 'calcs'), output_dict=output_dict,
+                                species=rxn.r_species + rxn.p_species, reactions=[rxn], sp_level=Level('gfn2'),
+                                freq_scale_factor=1.0)
+        with patch('arc.statmech.arkane.execute_command',
+                   side_effect=FakeArkaneRun([arkane_output], stderr=ARKANE_FAILURE_STDERR)):
+            adapter.compute_high_p_rate_coefficient()
+        doc = self._write_with_corrections({'TS0': rxn.ts_species}, {'TS0': {'aec': dict(self.AEC_BLOCK)}},
+                                           output_dict=output_dict)
+        self.assertEqual(doc['transition_states'][0]['statmech_failure']['step'], 'kinetics')
+        return doc['transition_states'][0]
+
+    def test_no_correction_of_a_ts_is_listed_after_a_failed_kinetics_step(self):
+        """A TS whose kinetics step gives no E0 has no correction, and one row that names the step."""
+        record = self._write_ts_after_a_kinetics_step('')
+        self.assertIsNone(record['statmech']['e0_kj_mol'])
+        self.assertEqual(record['energy_corrections'], [])
+        self.assertEqual(record['energy_correction_failures'],
+                         [{'correction_type': 'atom_energy', 'scope': 'species',
+                           'error': 'not applied: the Arkane kinetics step gave no E0 for this record'}])
+
+    def test_the_correction_of_a_ts_with_an_e0_and_no_rate_is_listed(self):
+        """A kinetics step that gives the E0 of the TS and no rate marks the TS, and its correction is listed."""
+        record = self._write_ts_after_a_kinetics_step(
+            arkane_conformer_block('TS0', 300.0) + arkane_kinetics_block('another reaction'))
+        self.assertEqual(record['statmech']['e0_kj_mol'], 300.0)
+        self.assertEqual([correction['correction_type'] for correction in record['energy_corrections']],
+                         ['atom_energy'])
+        self.assertNotIn('energy_correction_failures', record)
 
     def test_only_a_species_that_arkane_corrects_is_sent_to_the_helper(self):
         """An unconverged species or TS, and one with an Arkane YAML file, are not sent and have empty lists."""

@@ -823,7 +823,7 @@
       ]
     },
     "energy_correction_failure": {
-      "description": "One correction ARC expected to record that is missing from energy_corrections. It does not claim that Arkane failed to apply the correction, with one exception: a bond_additivity row with the error 'not applied: Arkane stops at the atom energy'.",
+      "description": "One correction ARC expected to record that is missing from energy_corrections. An error that starts with 'not applied:' says that Arkane did not apply the correction: 'not applied: the Arkane <step> step gave no E0 for this record', 'not applied: no Arkane step gave an E0 for this record', or 'not applied: Arkane stops at the atom energy'. Any other error says that ARC could not compute the correction for its own record.",
       "type": "object",
       "required": [
         "correction_type",
@@ -838,7 +838,7 @@
           ]
         },
         "scope": {
-          "description": "species: the correction is missing for this species: the helper raised, or it returned no value, or Arkane stops before this correction. batch: the helper gave no result for this species: it failed as a whole, or this species is missing from its output. Any stderr is in arc.log.",
+          "description": "species: the correction is missing for this species: the helper raised, or it returned no value, or Arkane stops before this correction, or the record has no E0. batch: the helper gave no result for this species: it failed as a whole, or this species is missing from its output. Any stderr is in arc.log.",
           "enum": [
             "species",
             "batch"

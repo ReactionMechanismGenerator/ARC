@@ -21,6 +21,7 @@ from arc.checks.common import TS_IRC_FAILED_MARKER
 from arc.common import ARC_TESTING_PATH, read_yaml_file, save_yaml_file
 from arc.exceptions import InputError
 from arc.level import Level
+from arc.output import write_output_yml
 from arc.parser.parser import parse_geometry
 from arc.reaction import ARCReaction
 from arc.species import ARCSpecies
@@ -2261,6 +2262,67 @@ class TestArkaneFailedStep(unittest.TestCase):
         self.assertAlmostEqual(spc.thermo.H298, 288.9, delta=1.0)
         self.assertLess(spc.thermo.S298, 500.0)
         self.assertIn('NASA', spc.thermo.data)
+
+    def write_after_a_real_thermo_step(self, species: list, output_dict: dict, level: Level, bac_type: str) -> dict:
+        """
+        Run a thermo step with real Arkane, write output.yml, no stub in both, and return its species by label.
+        Each species has a ``final_xyz``, as after an optimization: ARC computes no correction without a geometry.
+        """
+        self.maxDiff = None
+        for spc in species:
+            spc.final_xyz = spc.conformers[0]
+        adapter = self.make_adapter(species, output_dict)
+        adapter.sp_level, adapter.bac_type = level, bac_type
+        adapter.compute_thermo()
+        write_output_yml(project='real_arkane', project_directory=self.tmp, reactions=[], output_dict=output_dict,
+                         species_dict={spc.label: spc for spc in species}, sp_level=level,
+                         arkane_level_of_theory=level, freq_scale_factor=1.0, bac_type=bac_type)
+        doc = read_yaml_file(os.path.join(self.tmp, 'output', 'output.yml'))
+        return {entry['label']: entry for entry in doc['species']}
+
+    def write_ic3h7_at_cbs_qb3(self, bac_type: str) -> dict:
+        """Return the output.yml record of iC3H7 after a thermo step with real Arkane at CBS-QB3."""
+        spc = ARCSpecies(label='iC3H7', smiles='C[CH]C', xyz=parse_geometry(IC3H7_FREQ_PATH))
+        return self.write_after_a_real_thermo_step([spc], {'iC3H7': ic3h7_output_entry()},
+                                                   level=Level(method='cbs-qb3'), bac_type=bac_type)['iC3H7']
+
+    def test_no_correction_is_listed_if_real_arkane_stops_at_the_bond_correction(self):
+        """Arkane has no Melius parameters at CBS-QB3: it gives no E0, so also the atom correction is not listed."""
+        entry = self.write_ic3h7_at_cbs_qb3(bac_type='m')
+        rows = {row['correction_type']: row['error'] for row in entry.get('energy_correction_failures', [])}
+        self.assertIsNone(entry['statmech']['e0_kj_mol'])
+        self.assertEqual(entry['statmech_failure']['step'], 'thermo')
+        self.assertEqual(entry['energy_corrections'], [], rows)
+        self.assertEqual(sorted(rows), ['atom_energy', 'bond_additivity'])
+        self.assertEqual(rows['atom_energy'], 'not applied: the Arkane thermo step gave no E0 for this record')
+        self.assertIn('BondAdditivityCorrectionError', rows['bond_additivity'])
+
+    def test_both_corrections_are_listed_beside_the_e0_of_real_arkane(self):
+        """The control of the Melius case: with Petersson corrections Arkane gives the E0 at CBS-QB3."""
+        entry = self.write_ic3h7_at_cbs_qb3(bac_type='p')
+        self.assertIsNotNone(entry['statmech']['e0_kj_mol'], entry['statmech_failure'])
+        self.assertEqual([correction['correction_type'] for correction in entry['energy_corrections']],
+                         ['atom_energy', 'bond_additivity'])
+        self.assertNotIn('energy_correction_failures', entry)
+
+    def test_no_correction_is_listed_if_real_arkane_stops_at_another_species(self):
+        """Arkane has no atom energy of nitrogen at this level: it stops at NH2, and nC3H7 after it has no E0."""
+        nh2_log = os.path.join(ARC_TESTING_PATH, 'restart', '2_restart_rate', 'calcs', 'Species', 'NH2')
+        species, output_dict = list(), dict()
+        for label, smiles, freq, sp in [
+                ('NH2', '[NH2]', f'{nh2_log}_freq.out', f'{nh2_log}_opt.out'),
+                ('nC3H7', '[CH2]CC', os.path.join(ARC_TESTING_PATH, 'freq', 'nC3H7.out'),
+                 os.path.join(ARC_TESTING_PATH, 'opt', 'nC3H7.out'))]:
+            species.append(ARCSpecies(label=label, smiles=smiles, xyz=parse_geometry(freq)))
+            output_dict[label] = {'convergence': True, 'paths': {'freq': freq, 'sp': sp, 'composite': ''}}
+        entry = self.write_after_a_real_thermo_step(species, output_dict, level=Level(repr='b3lyp/6-31g(d,p)'),
+                                                    bac_type='p')['nC3H7']
+        rows = entry.get('energy_correction_failures', [])
+        self.assertIsNone(entry['statmech']['e0_kj_mol'])
+        self.assertEqual(entry['energy_corrections'], [], rows)
+        self.assertEqual(rows, [{'correction_type': correction_type, 'scope': 'species',
+                                 'error': 'not applied: the Arkane thermo step gave no E0 for this record'}
+                                for correction_type in ('atom_energy', 'bond_additivity')])
 
     def test_an_e0_only_or_a_kinetics_step_keeps_the_old_thermo(self):
         """An E0-only step, one that fails and one that works, and a failed kinetics step do not touch the thermo."""
