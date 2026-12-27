@@ -6,7 +6,7 @@ from abc import ABC
 
 import numpy as np
 import pandas as pd
-from arc.common import get_element_mass, is_str_float, logger, read_yaml_file
+from arc.common import get_element_mass, get_linearity, is_str_float, logger, read_yaml_file
 from arc.constants import E_h_kJmol, bohr_to_angstrom
 from arc.parser.adapter import ESSAdapter
 from arc.parser.factory import register_ess_adapter
@@ -105,6 +105,16 @@ class YAMLParser(ESSAdapter, ABC):
             return float(schema_version)
         return 0.0
 
+    def is_old_frequency_file(self) -> bool:
+        """
+        Determine whether the frequencies are from a version of ARC that did not project out translations and rotations.
+        They can hold such modes, and lack a soft vibration. The files of PySCF always had the vibrations only.
+
+        Returns: bool
+            Whether the file is an old one.
+        """
+        return self.get_schema_version() < VIBRATIONS_ONLY_SCHEMA_VERSION and self.data.get('adapter') != 'pyscf'
+
     def logfile_contains_errors(self) -> str | None:
         """
         Check if the YAML output file reports a failed in-core ESS job.
@@ -145,9 +155,12 @@ class YAMLParser(ESSAdapter, ABC):
             freqs = self.data.get('frequencies')
         xyz, modes = self.data.get('opt_xyz') or self.data.get('xyz'), self.data.get('modes')
         n_atoms = len(xyz.get('symbols') or ()) if isinstance(xyz, dict) else len(modes[0]) if modes else 0
-        if freqs and len(freqs) == 3 * n_atoms and self.get_schema_version() < VIBRATIONS_ONLY_SCHEMA_VERSION:
-            logger.warning(f'The {len(freqs)} frequencies in {self.log_file_path} include translations and rotations. '
-                           f'Discard them and run the frequency job again.')
+        if freqs and n_atoms and self.is_old_frequency_file():
+            fits = [5 if get_linearity(xyz, len(freqs)) else 6] if isinstance(xyz, dict) else [5, 6]
+            if 3 * n_atoms - len(freqs) not in fits:
+                logger.warning(f'The {len(freqs)} frequencies in {self.log_file_path} are not as many as the '
+                               f'vibrations, and can include translations and rotations. '
+                               f'Discard them and run the frequency job again.')
         return np.array(freqs, dtype=np.float64) if freqs is not None else None
 
     def parse_normal_mode_displacement(self) -> tuple[np.ndarray | None, np.ndarray | None]:
