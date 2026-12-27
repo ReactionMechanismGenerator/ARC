@@ -1603,7 +1603,7 @@ class TestGaussianAdapterGridRemedy(unittest.TestCase):
     Contains unit tests showing that a recorded int=grid=300590 remedy is written in the route of every job type.
     """
 
-    def render(self, job_type, fine, trsh_methods):
+    def render(self, job_type, fine, trsh_methods, keyword=None):
         """
         Write the input of a job whose troubleshooting recorded the given methods, and return its route line.
 
@@ -1611,6 +1611,7 @@ class TestGaussianAdapterGridRemedy(unittest.TestCase):
             job_type (str): The job type.
             fine (bool): Whether the job uses the fine grid.
             trsh_methods (list[str]): The troubleshooting methods, also given as the troubleshooting keywords.
+            keyword (str, optional): A route keyword given by the user.
 
         Returns:
             str: The route line of the written input file.
@@ -1629,7 +1630,9 @@ class TestGaussianAdapterGridRemedy(unittest.TestCase):
             kwargs['irc_direction'] = 'forward'
         job = GaussianAdapter(execution_type='incore', job_type=job_type, level=level, project='test',
                               project_directory=project_directory, species=[species], testing=True, fine=fine,
-                              ess_trsh_methods=list(trsh_methods), args={'trsh': {'trsh': list(trsh_methods)}}, **kwargs)
+                              ess_trsh_methods=list(trsh_methods),
+                              args={'trsh': {'trsh': list(trsh_methods)},
+                                    'keyword': {'general': keyword} if keyword else dict()}, **kwargs)
         job.write_input_file()
         with open(os.path.join(job.local_path, input_filenames[job.job_adapter]), 'r') as f:
             return next(line for line in f if line.startswith('#'))
@@ -1654,6 +1657,31 @@ class TestGaussianAdapterGridRemedy(unittest.TestCase):
         route = self.render(job_type='directed_scan', fine=False, trsh_methods=['int=(Acc2E=14)'])
         self.assertIn('integral=(Acc2E=14)', route)
         self.assertNotIn('grid=', route)
+
+    def test_the_remedies_of_a_directed_scan_are_merged_into_the_integral_keyword_of_the_user(self):
+        """
+        The route of a directed scan has one integral keyword. A remedy replaces the grid or the accuracy the user gave,
+        and the other options of the user are kept. Without a remedy the keyword of the user is written as given.
+        """
+        grid, acc2e = 'int=grid=300590', 'int=(Acc2E=14)'
+        for keyword, trsh_methods, expected in [
+                ('integral=(grid=superfinegrid)', [grid], {'grid=300590', 'Acc2E=12'}),
+                ('integral=(grid=superfinegrid)', [acc2e, grid], {'grid=300590', 'Acc2E=14'}),
+                ('int=superfine', [grid], {'grid=300590', 'Acc2E=12'}),
+                ('int=grid=99590', [grid], {'grid=300590', 'Acc2E=12'}),
+                ('int=grid=-96032', [grid], {'grid=300590', 'Acc2E=12'}),
+                ('Int(Grid=UltraFine, Acc2E=11)', [grid], {'grid=300590', 'Acc2E=11'}),
+                ('Integral=(SG1Grid,Acc2E=11,DKH2)', [acc2e, grid], {'grid=300590', 'Acc2E=14', 'DKH2'}),
+                ('integral=(grid=superfinegrid)', [acc2e], {'grid=superfinegrid', 'Acc2E=14'}),
+                ('integral=(grid=superfinegrid)', [], {'grid=superfinegrid'})]:
+            with self.subTest(keyword=keyword, trsh_methods=trsh_methods):
+                route = self.render(job_type='directed_scan', fine=False, trsh_methods=trsh_methods,
+                                    keyword=f'{keyword} pop=full')
+                clauses = re.findall(r'(?i)\bint(?:egral)?=?\((.*?)\)', route)
+                self.assertEqual(len(re.findall(r'(?i)\bint(?:egral)?[=(]', route)), 1, msg=route)
+                self.assertEqual(len(clauses), 1, msg=route)
+                self.assertEqual(sorted(option.strip() for option in clauses[0].split(',')), sorted(expected))
+                self.assertIn('pop=full', route)
 
 
 class TestGaussianAdapterOptLadder(unittest.TestCase):

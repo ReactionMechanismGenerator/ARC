@@ -501,6 +501,11 @@ class GaussianAdapter(JobAdapter):
                 and not any('integral=' in input_dict[key] for key in ['fine', 'job_type_1', 'job_type_2']):
             grid_part = f'grid={integration_grid}, ' if grid_remedy else ''
             input_dict['fine'] = f'integral=({grid_part}{integral_algorithm})'
+            if self.job_type == 'directed_scan':
+                input_dict['keywords'], input_dict['fine'] = merge_integral_remedies(
+                    keywords=input_dict['keywords'],
+                    grid=integration_grid if grid_remedy else None,
+                    accuracy=integral_algorithm if acc2e_requested else None)
 
         for constraint_tuple in self.constraints:
             constraint_type = constraint_type_dict[len(constraint_tuple[0])]
@@ -687,6 +692,34 @@ class GaussianAdapter(JobAdapter):
         Execute a job to the server's queue.
         """
         self.legacy_queue_execution()
+
+
+def merge_integral_remedies(keywords: str,
+                            grid: str | None = None,
+                            accuracy: str | None = None,
+                            ) -> tuple[str, str]:
+    """
+    Merge the integration grid and integral accuracy remedies with the ``integral`` keyword given by the user.
+
+    A remedy replaces the option of the same kind that the user gave, and all other options of the user are kept.
+    The accuracy is ``Acc2E=12`` if neither a remedy nor the user sets it.
+
+    Args:
+        keywords (str): The route keywords given by the user.
+        grid (str, optional): The grid of the grid remedy, e.g., ``300590``.
+        accuracy (str, optional): The option of the accuracy remedy, e.g., ``Acc2E=14``.
+
+    Returns:
+        tuple[str, str]: The user's keywords without an ``integral`` keyword, and the merged ``integral`` keyword.
+    """
+    terms = [r'(?i)\bint(?:egral)?=?\((.*?)\)', r'(?i)\bint(?:egral)?=([\w=-]+)']
+    remaining, options = combine_parameters({'keywords': keywords}, terms)
+    if grid is not None:
+        named_grid = r'(?i)grid=.*|(coarse|sg1|fine|ultrafine|superfine|pass0)(grid)?'
+        options = [f'grid={grid}'] + [option for option in options if not re.fullmatch(named_grid, option)]
+    if accuracy is not None or not any(option.lower().startswith('acc2e=') for option in options):
+        options = [option for option in options if not option.lower().startswith('acc2e=')] + [accuracy or 'Acc2E=12']
+    return remaining['keywords'], f"integral=({', '.join(options)})"
 
 
 register_job_adapter('gaussian', GaussianAdapter)
