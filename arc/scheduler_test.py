@@ -11352,13 +11352,15 @@ class TestSchedulerListedTSState(unittest.TestCase):
                        H -0.4 -0.5 0.87
                        H -0.4 -0.5 -0.87"""}
 
-    def build_scheduler(self, species_list, rxn_list):
+    def build_scheduler(self, species_list, rxn_list, restart_dict=None, sp=False):
         """
         Build a testing Scheduler that spawns no job of its own.
 
         Args:
             species_list (list): The species list.
             rxn_list (list): The reaction list.
+            restart_dict (dict, optional): The restart dictionary.
+            sp (bool, optional): Whether to spawn single point jobs, the one exception to the above.
 
         Returns:
             Scheduler: The constructed (testing) scheduler.
@@ -11368,8 +11370,8 @@ class TestSchedulerListedTSState(unittest.TestCase):
         level = Level(repr='b3lyp/6-31g(d,p)')
         return Scheduler(project='listed_ts', ess_settings={'gaussian': ['local']}, species_list=species_list,
                          rxn_list=rxn_list, opt_level=level, sp_level=level, freq_level=level,
-                         project_directory=project_directory, testing=True,
-                         job_types={job_type: False for job_type in initialize_job_types()})
+                         project_directory=project_directory, testing=True, restart_dict=restart_dict,
+                         job_types={job_type: sp and job_type == 'sp' for job_type in initialize_job_types()})
 
     def run_first_job(self, reaction, ts_dict, rxn=None):
         """
@@ -11551,6 +11553,43 @@ class TestSchedulerListedTSState(unittest.TestCase):
         """Test that a TS with no reaction, no geometry and no multiplicity stops ARC before its first job"""
         with self.assertRaisesRegex(SpeciesError, 'multiplicity of TS0'):
             self.build_scheduler([ARCSpecies(species_dict={'label': 'TS0', 'is_ts': True})], list())
+
+    def test_a_listed_ts_is_refused_before_the_first_job_is_submitted(self):
+        """Test that a refused TS stops ARC before it runs a job of a species that is listed before the TS"""
+        def build(*ts_dicts):
+            """Build a Scheduler that spawns the sp job of a hydrogen atom, with the given TSs listed after it"""
+            species = [ARCSpecies(species_dict={'label': 'TS0', 'is_ts': True, **ts_dict}) for ts_dict in ts_dicts]
+            self.build_scheduler([ARCSpecies(label='H', smiles='[H]')] + species, list(), sp=True)
+
+        with patch.object(JobAdapter, 'execute') as execute:
+            build()
+        execute.assert_called_once()
+        for ts_dict, message in ((dict(), 'Specify the multiplicity of TS0'),
+                                 ({'xyz': self.anion['xyz'], 'multiplicity': 1},
+                                  'Impossible multiplicity for species TS0')):
+            with self.subTest(message=message), patch.object(JobAdapter, 'execute') as execute:
+                with self.assertRaisesRegex(SpeciesError, message):
+                    build(ts_dict)
+                execute.assert_not_called()
+
+    def test_a_restart_restores_no_job_of_a_ts_at_an_impossible_state(self):
+        """Test that a TS with no charge is refused if a job of it is restored before its reaction gives the charge"""
+        def build(restart_dict=None, **stated):
+            """Build a Scheduler of the anionic reaction with a TS of multiplicity 1 and the stated values"""
+            wells = [ARCSpecies(label=label, smiles=smiles) for label, smiles in self.anion['smiles'].items()]
+            rxn = ARCReaction(label=self.anion['label'], r_species=wells[:2], p_species=wells[2:], ts_label='TS0')
+            ts = ARCSpecies(label='TS0', is_ts=True, xyz=self.anion['xyz'], multiplicity=1, **stated)
+            return self.build_scheduler(wells + [ts], [rxn], restart_dict=restart_dict)
+
+        with patch.object(JobAdapter, 'execute'):
+            sched = build(charge=-1)
+            sched.run_job(label='TS0', job_type='opt', level_of_theory=sched.opt_level,
+                          xyz=sched.species_dict['TS0'].ts_guesses[0].get_xyz())
+        restart_dict = {'running_jobs': {'TS0': [job.as_dict() for job in sched.job_dict['TS0']['opt'].values()]}}
+        restored = build(restart_dict=copy.deepcopy(restart_dict), charge=-1).unsubmitted_jobs
+        self.assertEqual([(label, job.job_id, job.charge) for label, job in restored], [('TS0', None, -1)])
+        with self.assertRaisesRegex(SpeciesError, 'Impossible multiplicity for species TS0'):
+            build(restart_dict=restart_dict)
 
 
 class TestSpawnTsJobsCrestQueueJob(unittest.TestCase):
