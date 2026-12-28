@@ -11486,6 +11486,31 @@ class TestSchedulerListedTSState(unittest.TestCase):
                 self.assertRegex(str(cm.exception), rf'TS0.*charge of {charge}\b.*charge of {reaction_charge}\b')
                 self.assertIn(reaction['label'], str(cm.exception))
 
+    def test_a_ts_listed_for_two_reactions_of_different_multiplicities_stops_arc(self):
+        """Test that two reactions of one listed TS must agree on its multiplicity, or ARC stops before any job"""
+        labels = self.triplet['label'], 'NO + HO2 <=> HNO + O2'
+
+        def build(multiplicity):
+            """Build a Scheduler of a triplet reaction and its reverse at the given multiplicity, return the TS"""
+            wells = [ARCSpecies(label=label, smiles=smiles) for label, smiles in self.triplet['smiles'].items()]
+            rxns = [ARCReaction(label=labels[0], multiplicity=3, r_species=wells[:2], p_species=wells[2:],
+                                ts_label='TS0'),
+                    ARCReaction(label=labels[1], multiplicity=multiplicity, r_species=wells[2:],
+                                p_species=wells[:2], ts_label='TS0')]
+            ts = ARCSpecies(species_dict={'label': 'TS0', 'is_ts': True})
+            self.build_scheduler(species_list=wells + [ts], rxn_list=rxns)
+            return ts
+
+        with self.subTest('different multiplicities'), patch.object(JobAdapter, 'execute') as execute:
+            with self.assertRaises(SpeciesError) as cm:
+                build(multiplicity=1)
+            self.assertRegex(str(cm.exception), rf'TS0.*{re.escape(labels[0])}.*multiplicity of 3\b.*'
+                                                rf'{re.escape(labels[1])}.*multiplicity of 1\b')
+            execute.assert_not_called()
+        with self.subTest('the same multiplicity'), patch.object(JobAdapter, 'execute'):
+            ts = build(multiplicity=3)
+            self.assertEqual((ts.charge, ts.multiplicity), (0, 3))
+
     def test_a_ts_loaded_from_an_arkane_yaml_file_keeps_its_state(self):
         """Test that the state of a TS with a ``yml_path`` is not compared with that of its reaction"""
         def build(yml_path):

@@ -1320,6 +1320,28 @@ H      -1.67091600   -1.35164600   -0.93286400"""
             yml_path = os.path.join(ARC_TESTING_PATH, 'yml_testing', 'N4H6.yml')
             self.assertEqual(ARCSpecies(label='TS0', is_ts=True, yml_path=yml_path).deduced_state, list())
 
+    def test_a_ts_takes_each_missing_value_once(self):
+        """Test that a second reaction may repeat a charge or multiplicity that a first one gave, but not change it"""
+        def get_ts(**stated):
+            """Get a TS with the given stated values that has the state of the reaction A <=> B"""
+            ts = ARCSpecies(label='TS0', is_ts=True, xyz='O 0 0 0\nH 0 0 1\nH 0 1 0', **stated)
+            ts.take_state_of_reaction(charge=0, multiplicity=1, rxn_label='A <=> B')
+            return ts
+
+        for stated, name, second_state, values in (({'multiplicity': 1}, 'charge', (2, 1), (0, 2)),
+                                                   ({'charge': 0}, 'multiplicity', (0, 3), (1, 3))):
+            with self.subTest(differs=name):
+                ts = get_ts(**stated)
+                with self.assertRaises(SpeciesError) as cm:
+                    ts.take_state_of_reaction(*second_state, rxn_label='C <=> D')
+                self.assertRegex(str(cm.exception), rf'TS0.*A <=> B.*{name} of {values[0]}\b.*'
+                                                    rf'C <=> D.*{name} of {values[1]}\b')
+                self.assertEqual((ts.charge, ts.multiplicity), (0, 1))
+        with self.subTest(differs=None):
+            ts = get_ts()
+            ts.take_state_of_reaction(charge=0, multiplicity=1, rxn_label='C <=> D')
+            self.assertEqual((ts.charge, ts.multiplicity), (0, 1))
+
     def test_the_dictionary_of_a_species_that_is_no_ts_has_no_deduced_state(self):
         """Test that neither ``deduced_state`` nor a charge of 0 is written for a species that is not a TS"""
         for species in (ARCSpecies(label='OH', smiles='[OH]'),

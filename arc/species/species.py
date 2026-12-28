@@ -257,6 +257,8 @@ class ARCSpecies(object):
         charge (int): The species' net charge. Assumed to be 0 if unspecified.
         deduced_state (list): Which of ``'charge'`` and ``'multiplicity'`` the user did not state for a TS, so that they
                               are taken from its reaction. Empty for a species that is not a TS.
+        state_sources (dict): The label of the reaction that gave each value in ``deduced_state``. Keys are
+                              ``'charge'`` and ``'multiplicity'``. Not written to the restart file.
         number_of_radicals (int): The number of radicals (inputted by the user, ARC won't attempt to determine it).
                                   Defaults to None. Important, e.g., if a Species is a bi-rad singlet, in which case
                                   the job should be unrestricted, but the multiplicity does not have the required
@@ -469,6 +471,7 @@ class ARCSpecies(object):
         self.optical_isomers_cause = None
         self.charge = charge
         self.deduced_state = list()
+        self.state_sources = dict()
         self.run_time = process_run_time(run_time)
         self.checkfile = checkfile
         self.transport_data = TransportData()
@@ -1947,8 +1950,18 @@ class ARCSpecies(object):
             rxn_label (str): The reaction label.
 
         Raises:
-            SpeciesError: If a stated charge differs, or if the multiplicity does not fit the electron count.
+            SpeciesError: If a stated charge differs, if another reaction gave this TS a different charge or
+                          multiplicity, or if the multiplicity does not fit the electron count.
         """
+        given = {name: value for name, value in (('charge', charge), ('multiplicity', multiplicity))
+                 if value is not None and name in self.deduced_state}
+        for name, value in given.items():
+            if name in self.state_sources and getattr(self, name) != value:
+                raise SpeciesError(f'{self.label} is the TS of two reactions of a different {name}: '
+                                   f'{self.state_sources[name]} has a {name} of {getattr(self, name)}, and '
+                                   f'{rxn_label} has a {name} of {value}. Give each reaction a TS of its own, '
+                                   f'by its ts_label.')
+        self.state_sources = {**dict.fromkeys(given, rxn_label), **self.state_sources}
         old_state = f'charge {self.charge}, multiplicity {self.multiplicity}'
         if charge is not None and 'charge' in self.deduced_state:
             self.charge = charge
