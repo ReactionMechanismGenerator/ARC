@@ -25,6 +25,8 @@ QUEUE_QUERY_RETRY_DELAYS = (5, 15)
 QUEUE_OUTAGE_LIMIT_HRS = 4
 QUEUE_QUERY_TIMEOUT = 120
 LOST_SUBMISSION_WAIT = 10
+SSH_CONNECT_LIMIT_HRS = 24
+SSH_CONNECT_MAX_WAIT_MIN = 15
 MISSING_COMMAND_EXIT_STATUS = 127
 
 
@@ -193,6 +195,29 @@ def configured_lost_submission_wait() -> float:
         float: The wait in seconds.
     """
     return _resolve_once('lost_submission_wait', lost_submission_wait)
+
+
+def configured_ssh_connect_limit() -> float:
+    """
+    Get the time ARC keeps trying to connect to a server, warning about a malformed setting only once.
+
+    Returns:
+        float: The ``ssh_connect_limit_hrs`` setting in seconds, or ``SSH_CONNECT_LIMIT_HRS`` where it is not usable.
+    """
+    return _resolve_once('ssh_connect_limit_hrs', lambda hours: positive_setting(
+        hours, 'ssh_connect_limit_hrs', SSH_CONNECT_LIMIT_HRS, 'hours', scale=3600.0))
+
+
+def configured_ssh_connect_max_wait() -> float:
+    """
+    Get the longest wait between two tries to connect to a server, warning about a malformed setting only once.
+
+    Returns:
+        float: The ``ssh_connect_max_wait_min`` setting in seconds, or ``SSH_CONNECT_MAX_WAIT_MIN`` where it is not
+               usable.
+    """
+    return _resolve_once('ssh_connect_max_wait_min', lambda minutes: positive_setting(
+        minutes, 'ssh_connect_max_wait_min', SSH_CONNECT_MAX_WAIT_MIN, 'minutes', scale=60.0))
 
 
 def _resolve_once(name: str, resolve: Callable[[object], float]) -> float:

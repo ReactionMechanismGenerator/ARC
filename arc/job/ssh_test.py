@@ -20,6 +20,7 @@ from unittest.mock import MagicMock, patch
 
 import paramiko
 
+import arc.job.queue_status as queue_status
 import arc.job.ssh as ssh
 from arc.exceptions import QueueQueryError, ServerError
 
@@ -45,6 +46,22 @@ class FakeHostKey(object):
     def get_fingerprint(self) -> bytes:
         """Return the MD5 digest of the key blob, which is what paramiko fingerprints with."""
         return hashlib.md5(self.blob).digest()
+
+
+class StandInClock(object):
+    """A stand-in for the ``time`` module in arc.job.ssh, whose time passes only by its own sleep()."""
+
+    def __init__(self):
+        self.now, self.slept = 0, list()
+
+    def monotonic(self) -> float:
+        """Return the time."""
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        """Let the time pass at once, and keep the number."""
+        self.now += seconds
+        self.slept.append(seconds)
 
 
 class TestSSH(unittest.TestCase):
@@ -1260,10 +1277,12 @@ class TestSSHClientConnect(unittest.TestCase):
         A method that is run before each unit test in this class.
         Count the connection trials instead of attempting to reach a server.
         """
-        self.trials, self.intervals = list(), list()
+        clock = StandInClock()
+        self.trials, self.intervals = list(), clock.slept
         for patcher in [patch.object(ssh, 'servers', {'srv': self.SERVER}),
-                        patch.object(ssh.SSHClient, '_connect', lambda ssh_client: self.fail_to_connect()),
-                        patch.object(ssh.time, 'sleep', lambda interval: self.intervals.append(interval))]:
+                        patch.object(ssh.SSHClient, '_connect',
+                                     lambda ssh_client, try_twice=True: self.fail_to_connect()),
+                        patch.object(ssh, 'time', clock)]:
             patcher.start()
             self.addCleanup(patcher.stop)
 
@@ -1293,9 +1312,9 @@ class TestSSHClientConnect(unittest.TestCase):
         self.assertEqual(len(self.trials), 3)
         self.assertEqual(len(self.intervals), 2)
 
-    def test_connect_defaults_to_the_long_haul(self):
-        """Test that the default number of connection trials, used while jobs are running, is unchanged"""
-        self.assertEqual(ssh.SSHClient('srv').connection_attempts, 1440)
+    def test_connect_has_no_number_of_rounds_by_default(self):
+        """Test that only the time limit ends the connection trials of a client that names no number"""
+        self.assertIsNone(ssh.SSHClient('srv').connection_attempts)
 
     def test_a_permanent_failure_raises_on_the_first_trial_however_many_are_allowed(self):
         """Test that the retry budget does not resurrect retrying of a failure that retrying cannot fix"""
@@ -1306,6 +1325,94 @@ class TestSSHClientConnect(unittest.TestCase):
                 ssh_client.connect()
         self.assertEqual(connect.call_count, 1)
         self.assertEqual(self.intervals, list())
+
+
+class TestGrowingWaitBetweenConnects(unittest.TestCase):
+    """The waits between the connects to a server that refuses them, and the time limit of connect()."""
+
+    SERVER = {'address': 'host.example.edu', 'un': 'user', 'key': '/dev/null', 'cluster_soft': 'PBS'}
+
+    def setUp(self):
+        """Refuse and count each round, on a clock that stands in for the real one, with neither setting set."""
+        self.clock, self.round_takes = StandInClock(), 0
+        self.real_connect, self.connect = ssh.SSHClient._connect, MagicMock(side_effect=self._refuse)
+        for patcher in [patch.object(ssh, 'servers', {'srv': self.SERVER}),
+                        patch.object(ssh.SSHClient, '_connect', self.connect),
+                        patch.object(ssh, 'time', self.clock),
+                        patch.dict('arc.job.queue_status._resolved_query_timeout', clear=True),
+                        patch.dict('arc.job.queue_status.settings')]:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        for name in ('ssh_connect_limit_hrs', 'ssh_connect_max_wait_min'):
+            queue_status.settings.pop(name, None)
+
+    def _refuse(self, try_twice=True):
+        """Fail a round as a server that refuses the connection does."""
+        self.clock.now += self.round_takes
+        raise paramiko.SSHException('refused')
+
+    def _give_up(self, client, **settings):
+        """Connect with ``settings`` until ARC gives up, and return the number of rounds."""
+        with patch.dict('arc.job.queue_status.settings', settings), self.assertRaises(ServerError):
+            client.connect()
+        return self.connect.call_count
+
+    def test_the_wait_grows_to_a_quarter_of_an_hour_for_a_day(self):
+        self.assertEqual(self._give_up(ssh.SSHClient('srv')), 100)
+        self.assertEqual(self.clock.slept, [60, 120, 240, 480] + [900] * 95)
+        self.assertEqual(self.clock.now, 86400)
+
+    def test_both_settings_are_used_and_the_last_wait_is_cut_to_the_limit(self):
+        self.clock.now = 5000
+        rounds = self._give_up(ssh.SSHClient('srv'), ssh_connect_limit_hrs=2, ssh_connect_max_wait_min=30)
+        self.assertEqual(rounds, 9)
+        self.assertEqual(self.clock.slept, [60, 120, 240, 480, 1800, 1800, 1800, 900])
+
+    def test_a_longest_wait_below_the_first_steps_cuts_them(self):
+        rounds = self._give_up(ssh.SSHClient('srv'), ssh_connect_limit_hrs=0.05, ssh_connect_max_wait_min=0.5)
+        self.assertEqual(rounds, 7)
+        self.assertEqual(self.clock.slept, [30] * 6)
+
+    def test_the_time_that_the_rounds_take_counts_too(self):
+        self.round_takes = 600
+        self.assertEqual(self._give_up(ssh.SSHClient('srv'), ssh_connect_limit_hrs=1), 5)
+        self.assertEqual(self.clock.slept, [60, 120, 240, 480])
+
+    def test_a_number_of_rounds_ends_the_tries_before_the_limit(self):
+        self.assertEqual(self._give_up(ssh.SSHClient('srv', connection_attempts=3)), 3)
+        self.assertEqual(self.clock.slept, [60, 120])
+
+    def test_a_single_round_has_no_wait(self):
+        self.assertEqual(self._give_up(ssh.SSHClient('srv', connection_attempts=1)), 1)
+        self.assertEqual(self.clock.slept, list())
+
+    def _connects_of_paramiko(self, connection_attempts):
+        """Return how often the real _connect() asks a refusing paramiko client to connect."""
+        fake = MagicMock()
+        fake.connect.side_effect = paramiko.SSHException('refused')
+        with patch.object(ssh.SSHClient, '_connect', self.real_connect), \
+                patch.object(ssh.paramiko, 'SSHClient', return_value=fake):
+            self._give_up(ssh.SSHClient('srv', connection_attempts=connection_attempts))
+        return fake.connect.call_count
+
+    def test_only_the_first_round_connects_a_second_time_at_once(self):
+        self.assertEqual(self._connects_of_paramiko(3), 4)
+
+    def test_a_single_round_connects_a_second_time_at_once(self):
+        self.assertEqual(self._connects_of_paramiko(1), 2)
+
+    def test_each_failed_round_is_one_info_record(self):
+        with patch('builtins.print') as printed, self.assertLogs('arc', level=logging.INFO) as logged:
+            self._give_up(ssh.SSHClient('srv', connection_attempts=3))
+        messages = [record.getMessage() for record in logged.records if record.levelno == logging.INFO]
+        self.assertEqual(len(messages), 3)
+        for number, message in enumerate(messages, start=1):
+            for text in ('srv', 'refused', f'round {number}'):
+                self.assertIn(text, message)
+        self.assertIn('next try is in 1 min', messages[0])
+        self.assertIn('next try is in 2 min', messages[1])
+        self.assertNotIn('next try', messages[2])
+        printed.assert_not_called()
 
 
 class TestDeleteCheckFilesOnServers(unittest.TestCase):

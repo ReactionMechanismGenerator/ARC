@@ -32,6 +32,7 @@ from collections.abc import Iterator
 from typing import Callable
 
 from arc.common import get_logger
+from arc.exceptions import ServerError
 from arc.job.ssh import SSHClient
 
 logger = get_logger()
@@ -256,9 +257,10 @@ def borrow_ssh_client(server: str) -> Iterator[SSHClient]:
 
     This is the single borrow path every SSH caller in ARC goes through, so that all of them
     share one connection per server for the lifetime of the run. Leasing from the pool is tried
-    first; if the lease itself fails -- the default pool was replaced by an object that cannot
-    lease, or the factory could not connect -- a one-shot client is opened and closed inline
-    instead, so a caller never loses its connection because the pool is unavailable.
+    first; if the lease itself fails -- e.g., the default pool was replaced by an object that
+    cannot lease -- a one-shot client is opened and closed inline instead, so a caller never loses
+    its connection because the pool is unavailable. A ``ServerError`` of the lease goes to the
+    caller: ARC gave up on the server, and a second client would start the same tries again.
 
     The fallback covers leasing only. Once a client has been yielded, an exception raised by the
     body of the ``with`` block propagates to the caller untouched.
@@ -275,6 +277,8 @@ def borrow_ssh_client(server: str) -> Iterator[SSHClient]:
     with ExitStack() as stack:
         try:
             client = stack.enter_context(get_default_pool().borrow(server))
+        except ServerError:
+            raise
         except Exception as e:
             logger.debug(f'Could not lease an SSHClient for {server} from the pool, opening a '
                          f'one-shot client instead. Got {type(e).__name__}: {e}', exc_info=True)

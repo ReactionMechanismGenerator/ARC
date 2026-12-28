@@ -96,9 +96,8 @@ Set ``key`` to the path of the private key:
 
 The path must exist and be readable **on the machine running ARC**, and it must
 name the private key, not the public ``.pub`` half and not ``known_hosts``.
-paramiko raises if it cannot read the file, and ARC then retries the connection for
-up to 24 hours, so a wrong path shows up as a run that appears to hang rather than
-as an immediate error.
+If there is no file at that path, ARC stops trying at once, with a ``ServerError``
+that names the path.
 
 ``~/.ssh/config`` is not read
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -446,17 +445,27 @@ file is at ``$HOME/.arc/settings.py`` and imports cleanly with
 ``python -c "import sys; sys.path.insert(0, '$HOME/.arc'); import settings"``.
 Inside a container, check the mount target is ``/home/mambauser/.arc``.
 
-**The run appears to hang while connecting.** ARC retries a failed connection every
-60 seconds, up to 1440 times, so a full 24 hours -- but only a transport-level one,
-such as a login node that is down or a ``key`` pointing at a missing file. The
-reason is reported on every attempt, but only every tenth attempt goes through the
-logger, at info level; the others are written straight to standard output, so look
-there as well as in the log if the run seems stuck.
+**The run appears to hang while connecting.** ARC retries a failed connection after
+1, 2, 4 and 8 minutes, and then every 15 minutes, until 24 hours have passed -- but
+only a transport-level one, such as a login node that is down or refuses the
+connection. Each failure is in the log, at info level, with its reason and the time to
+the next try. Two settings in ``~/.arc/settings.py`` change this, the longest wait
+between two tries in minutes (15 by default) and the time after which ARC gives up in
+hours (24 by default):
+
+.. code-block:: python
+
+   ssh_connect_max_wait_min = 30
+   ssh_connect_limit_hrs = 48
+
+Set a longer wait for a site that allows only a small number of connects an hour, since
+it may lock an account that connects more often.
 
 Failures that retrying cannot resolve are not retried at all: a rejected identity
-(a wrong username, or a key the server does not accept), a host key that contradicts
-``known_hosts``, and a rejected host key under ``strict_host_key_checking`` raise a
-``ServerError`` naming the cause on the first attempt.
+(a wrong username, or a key the server does not accept), a ``key`` that points to a
+missing file, a host key that contradicts ``known_hosts``, and a rejected host key
+under ``strict_host_key_checking`` raise a ``ServerError`` naming the cause on the
+first attempt.
 
 **Permission denied, or the forwarded agent is not usable.** Pass
 ``-e PUID=$(id -u) -e PGID=$(id -g)``. Without it the container user's UID does not
