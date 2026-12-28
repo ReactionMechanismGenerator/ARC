@@ -1977,6 +1977,37 @@ H      -1.67091600   -1.35164600   -0.93286400"""
             with self.subTest(name):
                 self.assertEqual(ARCSpecies(species_dict=species_dict).mol.multiplicity, 3)
 
+    def test_from_dict_takes_the_charge_of_the_structure(self):
+        """Test that a species read from a dictionary with no charge has the net charge of its structure"""
+        xyz = 'O 0.0 0.0 0.0\nH 0.0 0.0 0.96'
+        for keywords, charge, multiplicity in (({'smiles': '[O-][O-]'}, -2, 1),
+                                               ({'smiles': '[NH3+]CC[NH3+]'}, 2, 1),
+                                               ({'smiles': '[OH-]'}, -1, 1),
+                                               ({'smiles': '[OH-]', 'xyz': xyz}, -1, 1),
+                                               ({'smiles': '[O-][O-]', 'charge': -2}, -2, 1),
+                                               ({'smiles': '[NH3+]CC(=O)[O-]'}, 0, 1),
+                                               ({'smiles': 'C'}, 0, 1),
+                                               ({'xyz': xyz}, 0, 2),
+                                               ({'smiles': '[OH-]', 'charge': None}, -1, 1),
+                                               ({'smiles': '[OH-]', 'charge': None, 'xyz': xyz}, -1, 1)):
+            with self.subTest(**keywords):
+                spc = ARCSpecies(species_dict={'label': 'A', **keywords})
+                for species in (spc, spc.copy()):
+                    self.assertEqual((species.charge, species.multiplicity), (charge, multiplicity))
+
+    def test_from_dict_keeps_the_charge_of_a_saved_structure_and_of_a_ts(self):
+        """Test that a missing charge is 0 beside a 'mol' key and for a TS, and that an empty one is not"""
+        saved_dict = ARCSpecies(label='A', smiles='[O-][O-]').as_dict()
+        self.assertEqual(saved_dict.pop('charge'), -2)
+        ts_dict = {'label': 'TS0', 'is_ts': True, 'smiles': '[O-][O-]'}
+        for name, species_dict in (('saved', saved_dict), ('TS', ts_dict)):
+            with self.subTest(name, charge='missing'):
+                spc = ARCSpecies(species_dict=species_dict)
+                self.assertEqual(spc.charge, 0)
+                self.assertEqual('charge' in spc.deduced_state, spc.is_ts)
+            with self.subTest(name, charge='empty'):
+                self.assertEqual(ARCSpecies(species_dict={**species_dict, 'charge': None}).charge, -2)
+
     def test_label_atoms(self):
         """Test the label_atoms method"""
         spc_copy = self.spc6.copy()

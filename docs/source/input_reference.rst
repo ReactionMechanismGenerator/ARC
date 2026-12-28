@@ -131,7 +131,9 @@ Identity and structure:
 Charge, spin, and TS metadata:
 
 * ``charge`` - integer charge. A TS of a reaction takes the reaction's charge if it is not given, and a
-  charge that differs from the reaction's stops ARC.
+  charge that differs from the reaction's stops ARC. A species that is not a TS takes the net charge of its
+  ``smiles``, ``inchi`` or ``adjlist`` if it is not given; with coordinates only, or beside a ``mol``, it is
+  then 0.
 * ``multiplicity`` - spin multiplicity. A TS of a reaction takes the reaction's multiplicity if it is not
   given, and one that differs from the reaction's is used with a warning. A TS that serves two reactions of a
   different charge or multiplicity, and that does not state the value, stops ARC.

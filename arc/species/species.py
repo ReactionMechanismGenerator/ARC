@@ -1002,7 +1002,8 @@ class ARCSpecies(object):
         The 2D graph is taken from the dictionary as-is whenever it was serialized by ``as_dict()``
         (see ``dict_repr_is_authoritative()``), and is otherwise perceived from the coordinates.
         The graph of a SMILES or InChI takes a stated ``multiplicity`` if pairing electrons of one atom
-        reaches it (see ``reconcile_mol_multiplicity()``).
+        reaches it (see ``reconcile_mol_multiplicity()``). A missing ``charge`` is the net charge of the
+        structure, but 0 beside a 'mol' key and for a TS.
         """
         species_dict = lift_legacy_extension_keys(species_dict)
         try:
@@ -1064,7 +1065,7 @@ class ARCSpecies(object):
             self.process_xyz(species_dict['xyz'])
         self.multiplicity = species_dict['multiplicity'] if 'multiplicity' in species_dict else None
         self.multi_species = species_dict['multi_species'] if 'multi_species' in species_dict else None
-        self.charge = species_dict['charge'] if 'charge' in species_dict else 0
+        self.charge = species_dict.get('charge', 0 if self.is_ts or 'mol' in species_dict else None)
         if self.is_ts:
             self.deduced_state = [name for name in ('charge', 'multiplicity') if species_dict.get(name) is None
                                   or name in (species_dict.get('deduced_state') or list())]
@@ -1114,6 +1115,8 @@ class ARCSpecies(object):
                 self.mol = rmg_mol_from_inchi(inchi)
             elif smiles is not None:
                 self.mol = Molecule(smiles=smiles)
+        if self.charge is None:
+            self.charge = self.mol.get_net_charge() if self.mol is not None else 0
         if not dict_repr_is_authoritative(species_dict, mol=self.mol) \
                 and (self.final_xyz or self.initial_xyz or self.most_stable_conformer
                      or self.conformers or self.ts_guesses):
@@ -1133,8 +1136,6 @@ class ARCSpecies(object):
             elif not self.is_ts and self.number_of_radicals is None and (smiles is not None or inchi is not None) \
                     and 'mol' not in species_dict and not adjlist and self.mol.multiplicity != self.multiplicity:
                 self.reconcile_mol_multiplicity()
-            if self.charge is None:
-                self.charge = self.mol.get_net_charge()
         if 'conformers' in species_dict:
             self.conformers = [str_to_xyz(conf) for conf in species_dict['conformers']]
             self.conformer_energies = species_dict['conformer_energies'] if 'conformer_energies' in species_dict \
