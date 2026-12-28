@@ -102,9 +102,9 @@ def version_tuple(version: str) -> tuple:
 
 
 def write_stub_conda(stub_dir: str, python_version: str, rmg_version: str | None, list_fails: bool = False,
-                     env_list_fails: bool = False) -> str:
+                     env_list_fails: bool = False, env_exists: bool = True) -> str:
     """
-    Write a fake package manager that reports an existing rmg_env and logs install/create calls.
+    Write a fake package manager that reports its environments and logs install/create calls.
 
     The stub is written as ``micromamba``, ``mamba`` and ``conda``, so the script picks it whichever
     frontend it looks for first, and never reaches a real one later on PATH.
@@ -115,6 +115,7 @@ def write_stub_conda(stub_dir: str, python_version: str, rmg_version: str | None
         rmg_version (str | None): The rmg version the fake rmg_env reports, or ``None`` for no rmg package.
         list_fails (bool): Whether ``conda list`` should fail, as for an unreadable env.
         env_list_fails (bool): Whether ``conda env list`` should fail, as for a broken conda config.
+        env_exists (bool): Whether ``conda env list`` should list an rmg_env.
 
     Returns:
         str: The path of the call log the stub writes for install/create.
@@ -129,7 +130,7 @@ def write_stub_conda(stub_dir: str, python_version: str, rmg_version: str | None
                 exit 1
             elif [[ "$1" == env && "$2" == list ]]; then
                 echo "base      /fake/base"
-                echo "rmg_env   /fake/base/envs/rmg_env"
+                {'echo "rmg_env   /fake/base/envs/rmg_env"' if env_exists else ':'}
             elif [[ "$1" == list && "{str(list_fails).lower()}" == true ]]; then
                 echo "EnvironmentLocationNotFound: stub failure" >&2
                 exit 1
@@ -194,12 +195,38 @@ class TestInstallRmgSpec(unittest.TestCase):
                 self.assertEqual([t for t in tokens if t.startswith('rmg=')], ['rmg=4.0.0'])
 
     def test_no_build_is_named_for_other_versions(self):
-        """Test that an override of the rmg or the Python version leaves the build of rmg open."""
+        """Test that a version of rmg other than 4.0.0 leaves the build of rmg open."""
         path = write_stub_uname(self.tmp, 'Linux x86_64')
-        for rmg, python in [('9.9.9', '3.11'), ('3.3.0', '3.9'), ('4.0.0', '3.12')]:
+        for rmg, python in [('9.9.9', '3.11'), ('3.3.0', '3.9'), ('4.1', '3.11'), ('4.0.1', '3.11'), ('40.0', '3.11')]:
             with self.subTest(rmg=rmg, python=python):
                 tokens = print_spec({'RMG_VERSION': rmg, 'RMG_PYTHON_VERSION': python}, path=path)
                 self.assertEqual([t for t in tokens if t.startswith('rmg=')], [f'rmg={rmg}'])
+
+    def test_each_spelling_of_the_version_gets_the_named_build(self):
+        """Test that every spelling of rmg 4.0.0 and of Python 3.11 pins the named build on Linux x86_64."""
+        path = write_stub_uname(self.tmp, 'Linux x86_64')
+        for rmg, python in [('4', '3.11'), ('4.0', '3.11'), ('4.0.0', '3.11.18')]:
+            with self.subTest(rmg=rmg, python=python):
+                tokens = print_spec({'RMG_VERSION': rmg, 'RMG_PYTHON_VERSION': python}, path=path)
+                self.assertEqual([t for t in tokens if t.startswith('rmg=')], ['rmg=4.0.0=py311h656b026_0'])
+
+    def test_another_python_is_refused_for_the_named_build(self):
+        """Test that a Python other than 3.11 stops the script where the build is named, and only there."""
+        log = write_stub_conda(self.tmp, python_version='3.11.18', rmg_version='4.0.0', env_exists=False)
+        path = write_stub_uname(self.tmp, 'Linux x86_64')
+        for rmg, python, args in [('4.0.0', '3.10', ['--print-spec']), ('4.0.0', '3.12', ['--print-spec']),
+                                  ('4.0', '3.9', ['--print-spec']), ('4.0.0', '3.10', [])]:
+            with self.subTest(rmg=rmg, python=python, args=args):
+                result = run_script(args, extra_env={'RMG_VERSION': rmg, 'RMG_PYTHON_VERSION': python}, path=path)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                for text in ('py311h656b026_0', 'Python 3.11', python):
+                    self.assertIn(text, result.stderr)
+                self.assertEqual(result.stdout, '')
+                self.assertFalse(os.path.isfile(log), 'conda install/create must not run')
+        with self.subTest(platform='Darwin arm64'):
+            tokens = print_spec({'RMG_VERSION': '4.0.0', 'RMG_PYTHON_VERSION': '3.10'},
+                                path=write_stub_uname(self.tmp, 'Darwin arm64'))
+            self.assertEqual([t for t in tokens if t.startswith('rmg=')], ['rmg=4.0.0'])
 
     def test_package_spec_pins_python_311(self):
         """Test that the default spec pins Python 3.11."""
@@ -226,14 +253,15 @@ class TestInstallRmgSpec(unittest.TestCase):
         """Test that the package spec is defined in one place, so create and update cannot drift."""
         with open(SCRIPT) as f:
             text = f.read()
-        self.assertEqual(text.count('"rmg=${RMG_VERSION}${RMG_BUILD}"'), 1)
+        self.assertEqual(text.count('"rmg=${RMG_BUILD:-$RMG_VERSION}"'), 1)
         self.assertEqual(text.count('py311h656b026_0'), 1)
         self.assertEqual(len(re.findall(r'numdifftools', text)), 1)
 
     def test_plain_dotted_overrides_are_accepted(self):
         """Test that the override check passes every version spelling the installer can re-recognize."""
+        path = write_stub_uname(self.tmp, 'Darwin arm64')
         for version in ['4', '4.0', '4.0.0', '2026.1.0']:
-            tokens = print_spec({'RMG_VERSION': version, 'RMG_PYTHON_VERSION': '3.11'})
+            tokens = print_spec({'RMG_VERSION': version, 'RMG_PYTHON_VERSION': '3.11'}, path=path)
             self.assertEqual([t.split('=')[1] for t in tokens if t.startswith('rmg=')], [version])
 
     def test_rejects_override_syntax_it_cannot_recognize_later(self):
@@ -294,7 +322,7 @@ class TestInstallRmgSpec(unittest.TestCase):
 @requires_gnu_getopt
 class TestInstallRmgExistingEnv(unittest.TestCase):
     """
-    Contains unit tests for updating an existing rmg_env, using a stub conda.
+    Contains unit tests for updating an existing rmg_env or creating a new one, using a stub conda.
     """
 
     def setUp(self):
@@ -380,7 +408,7 @@ class TestInstallRmgExistingEnv(unittest.TestCase):
     def test_updates_env_matching_short_override(self):
         """Test that a short override such as RMG_VERSION=4.0 accepts the 4.0.0 it installed."""
         log = write_stub_conda(self.tmp, python_version='3.11.18', rmg_version='4.0.0')
-        result = run_script([], extra_env={'RMG_VERSION': '4.0'}, path=f'{self.tmp}:{BASE_PATH}')
+        result = run_script([], extra_env={'RMG_VERSION': '4.0'}, path=write_stub_uname(self.tmp, 'Darwin arm64'))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         with open(log) as f:
             self.assertIn('rmg=4.0 ', f.read())
@@ -404,6 +432,16 @@ class TestInstallRmgExistingEnv(unittest.TestCase):
         with open(log) as f:
             calls = f.read()
         self.assertTrue(calls.startswith('install -n rmg_env'), calls)
+        self.assertIn('rmg=4.0.0=py311h656b026_0', calls.split())
+
+    def test_a_new_install_names_the_build(self):
+        """Test that a new rmg_env on the default versions is created with the named build of rmg."""
+        log = write_stub_conda(self.tmp, python_version='3.11.18', rmg_version='4.0.0', env_exists=False)
+        result = run_script([], path=write_stub_uname(self.tmp, 'Linux x86_64'))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        with open(log) as f:
+            calls = f.read()
+        self.assertTrue(calls.startswith('create -n rmg_env'), calls)
         self.assertIn('rmg=4.0.0=py311h656b026_0', calls.split())
 
 
