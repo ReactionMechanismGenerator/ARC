@@ -1949,6 +1949,34 @@ H      -1.67091600   -1.35164600   -0.93286400"""
         spc = ARCSpecies(species_dict=species_dict)
         self.assertTrue(spc.is_ts)
 
+    def test_from_dict_gives_the_structure_of_the_stated_multiplicity(self):
+        """Test that a species read from a dictionary has the structure that the same keywords give"""
+        singlet_adjlist = '1 C u0 p1 c0 {2,S} {3,S}\n2 H u0 p0 c0 {1,S}\n3 H u0 p0 c0 {1,S}'
+        xyz = 'C 0.0 0.0 0.173\nH 0.0 0.862 -0.518\nH 0.0 -0.862 -0.518'
+        for keywords, multiplicity in (({'smiles': '[CH2]', 'multiplicity': 1}, 1),
+                                       ({'smiles': '[O]', 'multiplicity': 1}, 1),
+                                       ({'smiles': '[NH]', 'multiplicity': 1}, 1),
+                                       ({'inchi': 'InChI=1S/CH2/h1H2', 'multiplicity': 1}, 1),
+                                       ({'smiles': '[CH2]', 'multiplicity': 1, 'xyz': xyz}, 1),
+                                       ({'adjlist': singlet_adjlist, 'multiplicity': 1}, 1),
+                                       ({'smiles': '[CH2]', 'multiplicity': 3}, 3),
+                                       ({'smiles': '[CH2]'}, 3),
+                                       ({'smiles': '[O][O]', 'multiplicity': 1}, 3),
+                                       ({'smiles': '[CH2]', 'multiplicity': 1, 'number_of_radicals': 2}, 3)):
+            with self.subTest(**keywords):
+                spc = ARCSpecies(species_dict={'label': 'A', **keywords})
+                self.assertEqual((spc.mol.multiplicity, spc.mol_list[0].multiplicity), (multiplicity, multiplicity))
+                self.assertTrue(spc.mol.is_isomorphic(ARCSpecies(label='A', **keywords).mol))
+                self.assertEqual(spc.copy().mol.multiplicity, multiplicity)
+
+    def test_from_dict_keeps_a_saved_structure_and_that_of_a_ts(self):
+        """Test that a stated multiplicity changes neither a structure under the 'mol' key nor that of a TS"""
+        saved_dict = {**ARCSpecies(label='A', smiles='[CH2]').as_dict(), 'smiles': '[CH2]', 'multiplicity': 1}
+        ts_dict = {'label': 'TS0', 'is_ts': True, 'smiles': '[CH2]', 'multiplicity': 1}
+        for name, species_dict in (('saved', saved_dict), ('TS', ts_dict)):
+            with self.subTest(name):
+                self.assertEqual(ARCSpecies(species_dict=species_dict).mol.multiplicity, 3)
+
     def test_label_atoms(self):
         """Test the label_atoms method"""
         spc_copy = self.spc6.copy()

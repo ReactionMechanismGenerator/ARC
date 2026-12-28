@@ -135,6 +135,8 @@ Charge, spin, and TS metadata:
 * ``multiplicity`` - spin multiplicity. A TS of a reaction takes the reaction's multiplicity if it is not
   given, and one that differs from the reaction's is used with a warning. A TS that serves two reactions of a
   different charge or multiplicity, and that does not state the value, stops ARC.
+  A ``smiles`` or ``inchi`` with a multiplicity gives the structure of that state if its radicals sit on one
+  atom. For another singlet, for example singlet O2, the structure stays that of the triplet.
 * ``number_of_radicals`` - radical count override.
 * ``is_ts`` - whether this species is a transition state.
 * ``ts_number`` - TS index.

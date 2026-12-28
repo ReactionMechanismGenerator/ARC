@@ -1001,6 +1001,8 @@ class ARCSpecies(object):
 
         The 2D graph is taken from the dictionary as-is whenever it was serialized by ``as_dict()``
         (see ``dict_repr_is_authoritative()``), and is otherwise perceived from the coordinates.
+        The graph of a SMILES or InChI takes a stated ``multiplicity`` if pairing electrons of one atom
+        reaches it (see ``reconcile_mol_multiplicity()``).
         """
         species_dict = lift_legacy_extension_keys(species_dict)
         try:
@@ -1128,6 +1130,9 @@ class ARCSpecies(object):
                                  f'{self.multiplicity} (ignored mol.multiplicity)')
                 else:
                     self.multiplicity = self.mol.multiplicity
+            elif not self.is_ts and self.number_of_radicals is None and (smiles is not None or inchi is not None) \
+                    and 'mol' not in species_dict and not adjlist and self.mol.multiplicity != self.multiplicity:
+                self.reconcile_mol_multiplicity()
             if self.charge is None:
                 self.charge = self.mol.get_net_charge()
         if 'conformers' in species_dict:
