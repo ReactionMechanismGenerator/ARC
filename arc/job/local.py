@@ -11,6 +11,7 @@ import re
 import shutil
 import signal
 import subprocess
+import threading
 import time
 from collections.abc import Callable
 
@@ -106,7 +107,8 @@ def run_with_timeout(command: list[str],
                      capture: bool = True,
                      ) -> subprocess.CompletedProcess:
     """
-    Run a command in its own process group, and kill the whole group if it runs too long or if ARC is interrupted.
+    Run a command in its own process group, and kill the whole group if it runs too long, if a signal ends it, or if
+    ARC is interrupted. In the main thread, a TERM or HUP that ARC does not ignore kills the group, then acts on ARC.
 
     Args:
         command (list[str]): The command.
@@ -124,18 +126,48 @@ def run_with_timeout(command: list[str],
         subprocess.CompletedProcess: The finished command. Its stdout and stderr are ``None`` without ``capture``.
     """
     stream = subprocess.PIPE if capture else None
-    with subprocess.Popen(command, shell=shell, executable=executable, stdout=stream,
-                          stderr=stream, start_new_session=True) as process:
-        try:
-            stdout, stderr = process.communicate(timeout=timeout)
-        except BaseException as e:
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(process.pid, signal.SIGKILL)
-            process.communicate()
-            if isinstance(e, subprocess.TimeoutExpired):
-                raise TimeoutError(f'The command "{command}" did not finish within {timeout} seconds.') from e
-            raise
-    return subprocess.CompletedProcess(process.args, process.returncode, stdout, stderr)
+    process, early_signals, old_handlers = None, list(), dict()
+
+    def kill_group() -> None:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
+
+    def end_by_signal(signum: int, _) -> None:
+        if process is None:
+            early_signals.append(signum)
+            return
+        if process.returncode is None or process.returncode < 0:
+            kill_group()
+        signal.signal(signum, old_handlers[signum])
+        os.kill(os.getpid(), signum)
+
+    try:
+        if threading.current_thread() is threading.main_thread():
+            for signum in (signal.SIGTERM, signal.SIGHUP):
+                if signal.getsignal(signum) not in (signal.SIG_IGN, None):
+                    old_handlers[signum] = signal.getsignal(signum)
+                    signal.signal(signum, end_by_signal)
+        with subprocess.Popen(command, shell=shell, executable=executable, stdout=stream,
+                              stderr=stream, start_new_session=True) as process:
+            try:
+                for signum in early_signals:
+                    end_by_signal(signum, None)
+                stdout, stderr = process.communicate(timeout=timeout)
+            except BaseException as e:
+                kill_group()
+                process.communicate()
+                if isinstance(e, subprocess.TimeoutExpired):
+                    raise TimeoutError(f'The command "{command}" did not finish within {timeout} seconds.') from e
+                raise
+        if process.returncode < 0:
+            kill_group()
+        return subprocess.CompletedProcess(process.args, process.returncode, stdout, stderr)
+    finally:
+        for signum, old_handler in old_handlers.items():
+            if signal.getsignal(signum) is end_by_signal:
+                signal.signal(signum, old_handler)
+        for signum in early_signals if process is None else ():
+            os.kill(os.getpid(), signum)
 
 
 def _output_command_error_message(command: list[str],

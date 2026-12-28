@@ -779,10 +779,10 @@ class TestRitSGracefulSkip(unittest.TestCase):
              mock.patch('arc.job.adapters.ts.rits_ts.RITS_REPO_PATH', '/fake/RitS'), \
              mock.patch('arc.job.adapters.ts.rits_ts.RITS_CKPT_PATH', '/fake/rits.ckpt'), \
              mock.patch('arc.job.adapters.ts.rits_ts.run_with_timeout',
-                        side_effect=hanging_subprocess_run):
-            # Must not raise — adapter swallows TimeoutError and returns.
+                        side_effect=hanging_subprocess_run) as run_mock:
             adapter.execute_incore()
         self.assertEqual(seen_timeouts, [1])
+        self.assertIs(run_mock.call_args.kwargs.get('capture'), False)
         self.assertEqual(len(rxn.ts_species.ts_guesses), 0)
 
     def test_a_timeout_ends_the_programs_that_the_script_started(self):
@@ -846,9 +846,6 @@ class TestRitSInputYamlWritten(unittest.TestCase):
             args={'keyword': {'n_samples': 4}},
         )
 
-        # Pretend the env is fully ready, but make run_with_timeout a no-op so we
-        # never actually invoke RitS — we only care about input.yml + the
-        # mapped reactant.xyz / product.xyz files we wrote.
         fake_completed = mock.Mock(returncode=0)
         with mock.patch('arc.job.adapters.ts.rits_ts._rits_environment_ready', return_value=True), \
              mock.patch('arc.job.adapters.ts.rits_ts.RITS_PYTHON', '/fake/python'), \

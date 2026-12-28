@@ -808,9 +808,10 @@ class TestExecuteIncoreWithMockedSubprocess(unittest.TestCase):
              unittest.mock.patch('arc.job.adapters.ts.goflow_ts.GOFLOW_REPO_PATH', self.tmpdir), \
              unittest.mock.patch('arc.job.adapters.ts.goflow_ts.GOFLOW_CKPT_PATH', '/dev/null'), \
              unittest.mock.patch('arc.job.adapters.ts.goflow_ts.GOFLOW_FEAT_DICT_PATH', '/dev/null'), \
-             unittest.mock.patch('arc.job.adapters.ts.goflow_ts.run_with_timeout', side_effect=hanging_subprocess_run):
-            # Must not raise — adapter swallows TimeoutError and continues.
+             unittest.mock.patch('arc.job.adapters.ts.goflow_ts.run_with_timeout',
+                                 side_effect=hanging_subprocess_run) as run_mock:
             adapter.execute_incore()
+        self.assertIs(run_mock.call_args.kwargs.get('capture'), False)
         # No TSGuess appended (subprocess never wrote output.yml).
         self.assertEqual(len(self.rxn.ts_species.ts_guesses), 0)
 
