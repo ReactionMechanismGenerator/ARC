@@ -895,6 +895,14 @@ class Scheduler(object):
                     )
                 rxn.check_atom_balance()
                 rxn.check_done_opt_r_n_p()
+            for rxn in self.rxn_list:
+                ts_species = rxn.ts_species
+                if (ts_species.ts_guesses or ts_species.get_xyz(generate=False)) \
+                        and ts_species.yml_path is None and 'multiplicity' in ts_species.deduced_state \
+                        and 'multiplicity' not in ts_species.state_sources:
+                    raise SpeciesError(f'The multiplicity of the reaction {rxn.label} cannot be determined, and none '
+                                       f'was given for its TS {ts_species.label}. Give the multiplicity of '
+                                       f'{ts_species.label} or of the reaction.')
             logger.info('\n\n')
 
         for species in self.species_list:

@@ -11368,6 +11368,13 @@ class TestSchedulerListedTSState(unittest.TestCase):
               'xyz': """O 0.0 0.0 0.0
                         O 1.5 0.0 0.0
                         O 2.7 0.4 0.0"""}
+    nitrogen = {'label': 'N + O2 <=> NO + O',
+                'smiles': {'N': '[N]', 'O2': '[O][O]', 'NO': '[N]=O', 'O': '[O]'},
+                'states': {'N': (0, 4), 'O2': (0, 3), 'NO': (0, 2), 'O': (0, 3)},
+                'multiplicity': None,
+                'xyz': """N 0.0 0.0 0.0
+                          O 1.6 0.0 0.0
+                          O 2.4 1.0 0.0"""}
 
     def build_scheduler(self, species_list, rxn_list, restart_dict=None, sp=False):
         """
@@ -11797,6 +11804,81 @@ class TestSchedulerListedTSState(unittest.TestCase):
                 ts = sched.species_dict['TS0']
                 self.assertEqual((ts.charge, ts.multiplicity), (1, None))
                 saved_ts = [ARCSpecies(species_dict=ts.as_dict())]
+
+    def build_with_a_guess(self, reaction, ts_dict=None, multiplicity=None, reverse_multiplicity=None, **kwargs):
+        """
+        Build a testing Scheduler of a reaction whose TS has a geometry, given with a listed TS or with the reaction.
+
+        Args:
+            reaction (dict): The reaction, one of the dictionaries of this class.
+            ts_dict (dict, optional): The dictionary of the listed TS. If ``None``, ARC makes the TS.
+            multiplicity (int, optional): The multiplicity that the user gives to the reaction.
+            reverse_multiplicity (int, optional): The multiplicity of the reverse reaction, which has the same TS.
+                                                  If ``None``, there is no such reaction.
+            kwargs: Further arguments of ``build_scheduler()``.
+
+        Returns:
+            ARCSpecies: The TS.
+        """
+        wells, sides = self.get_wells(reaction), reaction['label'].split(' <=> ')
+        rxns = [ARCReaction(label=reaction['label'], multiplicity=multiplicity, r_species=wells[:2],
+                            p_species=wells[2:], ts_label='TS0',
+                            ts_xyz_guess=None if ts_dict else [reaction['xyz']])]
+        if reverse_multiplicity is not None:
+            rxns.append(ARCReaction(label=' <=> '.join(sides[::-1]), multiplicity=reverse_multiplicity,
+                                    r_species=wells[2:], p_species=wells[:2], ts_label='TS0'))
+        listed_ts = [ARCSpecies(species_dict=copy.deepcopy(ts_dict))] if ts_dict else list()
+        return self.build_scheduler(wells + listed_ts, rxns, **kwargs).species_dict['TS0']
+
+    def test_a_ts_whose_multiplicity_nobody_gave_stops_arc_before_any_job(self):
+        """Test that ARC asks for the multiplicity of a TS with a geometry, in the first start and in a restart"""
+        made_ts = ARCSpecies(label='TS0', is_ts=True, charge=0, rxn_label=self.nitrogen['label'])
+        made_ts.append_ts_guess(TSGuess(method='user guess 0', xyz=self.nitrogen['xyz'], success=True))
+        saved_ts = made_ts.as_dict()
+        self.assertEqual((saved_ts['multiplicity'], saved_ts['deduced_state'], len(saved_ts['ts_guesses'])),
+                         (None, {'multiplicity': None}, 1))
+        for ts_from, ts_dict in (('the reaction', None), ('the restart file', saved_ts),
+                                 ('the input file', {'label': 'TS0', 'is_ts': True, 'xyz': self.nitrogen['xyz']}),
+                                 ('the input file, as initial_xyz',
+                                  {'label': 'TS0', 'is_ts': True, 'initial_xyz': self.nitrogen['xyz']}),
+                                 ('the input file, as final_xyz',
+                                  {'label': 'TS0', 'is_ts': True, 'final_xyz': self.nitrogen['xyz']}),
+                                 ('the input file, as conformers',
+                                  {'label': 'TS0', 'is_ts': True, 'conformers': [self.nitrogen['xyz']]}),
+                                 ('the input file, as cheap_conformer',
+                                  {'label': 'TS0', 'is_ts': True, 'cheap_conformer': self.nitrogen['xyz']}),
+                                 ('a guess with an optimized geometry only',
+                                  {'label': 'TS0', 'is_ts': True, 'ts_guesses': [
+                                      {'method': 'gcn', 'success': True, 'opt_xyz': self.nitrogen['xyz']}]})):
+            with self.subTest(ts_from=ts_from), patch.object(JobAdapter, 'execute') as execute:
+                try:
+                    ts = self.build_with_a_guess(self.nitrogen, ts_dict, sp=ts_dict is not None)
+                    outcome = f'no error, {ts.charge} {ts.multiplicity}'
+                except SpeciesError as e:
+                    outcome = str(e)
+                self.assertEqual(outcome, 'The multiplicity of the reaction N + O2 <=> NO + O cannot be determined, '
+                                          'and none was given for its TS TS0. Give the multiplicity of TS0 or of the '
+                                          'reaction.')
+                execute.assert_not_called()
+
+    def test_a_ts_runs_if_its_multiplicity_is_given_with_it_or_with_one_of_its_reactions(self):
+        """Test that one given multiplicity is enough, that of the TS or of any reaction that it belongs to"""
+        listed_ts = {'label': 'TS0', 'is_ts': True, 'xyz': self.nitrogen['xyz']}
+        for given_with, ts_dict, kwargs, state in (
+                ('the TS', {**listed_ts, 'multiplicity': 4}, dict(), (0, 4)),
+                ('the reaction', None, {'multiplicity': 2}, (0, 2)),
+                ('the second reaction of a listed TS', listed_ts, {'reverse_multiplicity': 2}, (0, 2)),
+                ('the second reaction of a TS that ARC makes', None, {'reverse_multiplicity': 2}, (0, 2))):
+            with self.subTest(given_with=given_with), patch.object(JobAdapter, 'execute'):
+                ts = self.build_with_a_guess(self.nitrogen, ts_dict, **kwargs)
+                self.assertEqual((ts.charge, ts.multiplicity), state)
+
+    def test_a_ts_that_was_removed_from_the_restart_file_is_made_again(self):
+        """Test that ARC makes the TS of a reaction anew if the restart file has finished wells and no trace of it"""
+        with patch.object(JobAdapter, 'execute'):
+            ts = self.build_with_a_guess(self.dianion, multiplicity=1,
+                                         restart_dict={'output': self.get_finished_output(*self.dianion['smiles'])})
+        self.assertEqual((ts.charge, ts.multiplicity, len(ts.ts_guesses)), (-2, 1, 1))
 
     def test_a_listed_ts_with_no_source_of_a_multiplicity_is_refused(self):
         """Test that a TS with no reaction, no geometry and no multiplicity stops ARC before its first job"""

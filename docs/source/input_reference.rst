@@ -137,6 +137,8 @@ Charge, spin, and TS metadata:
 * ``multiplicity`` - spin multiplicity. A TS of a reaction takes the reaction's multiplicity if it is not
   given, and one that differs from the reaction's is used with a warning. A TS that serves two reactions of a
   different charge or multiplicity, and that does not state the value, stops ARC.
+  ARC also stops, before any job, if a TS has coordinates, here or as the ``ts_xyz_guess`` of its reaction, and
+  its multiplicity is neither given nor known from one of its reactions.
   A ``smiles`` or ``inchi`` with a multiplicity gives the structure of that state if its radicals sit on one
   atom. For another singlet, for example singlet O2, the structure stays that of the triplet.
   The rules of ``charge`` and ``multiplicity`` do not touch a TS with a ``yml_path``. The search for a TS guess

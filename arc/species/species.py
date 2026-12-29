@@ -1972,7 +1972,8 @@ class ARCSpecies(object):
     def get_way_to_clear_results(self) -> str:
         """Get the part of an error text that says how to clear the results of this TS"""
         return f"remove {self.label} from 'output' and 'running_jobs' in the restart file, and write its entry " \
-               f"under 'species' there again as in the input file, with its 'xyz'."
+               f"under 'species' there again as in the input file, with its 'xyz', or remove that entry too if " \
+               f"the input file has none for {self.label}."
 
     def check_edited_state(self):
         """
