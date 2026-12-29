@@ -11731,6 +11731,17 @@ class TestSchedulerListedTSState(unittest.TestCase):
                 ts = self.build_with_listed_ts(reaction, ts_dict, finished)[1]
                 self.assertEqual((ts.charge, ts.multiplicity), state)
 
+    def test_an_edited_charge_of_a_ts_in_no_reaction_must_fit_its_multiplicity(self):
+        """Test that ARC checks a charge that a user edits in the restart file also if no reaction names the TS"""
+        ts_dict = self.run_first_job(self.triplet, {'xyz': self.triplet['xyz']})[0].as_dict()
+        with patch.object(JobAdapter, 'execute') as execute:
+            with self.assertRaisesRegex(SpeciesError, r'Impossible multiplicity for species TS0'):
+                self.build_scheduler([ARCSpecies(species_dict={**ts_dict, 'charge': 1})], list())
+            execute.assert_not_called()
+            ts = ARCSpecies(species_dict={**ts_dict, 'charge': 2})
+            self.build_scheduler([ts], list())
+        self.assertEqual((ts.charge, ts.multiplicity, ts.edited_state), (2, 3, dict()))
+
     def test_a_ts_whose_results_were_cleared_starts_again(self):
         """Test that a TS with no ``output`` entry gets one, and starts from its coordinates at its reaction's state"""
         with patch.object(JobAdapter, 'execute'):
