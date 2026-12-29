@@ -78,7 +78,7 @@ class LeaseHeartbeat(threading.Thread):
 
     It renews the lease every ``interval`` seconds (a third of the lease by default) under the task's
     lock. It ends when it is stopped, or when the worker no longer owns the task, which sets ``lost``.
-    Use it as a context manager around all that the worker does with the task. The worker sets ``finishing``
+    The worker starts it before its first step with the task and stops it after the last, and sets ``finishing``
     right before it writes the final state: a renewal that finds the task no longer owned then ends with no
     warning, since the task is finished, or the write itself finds and logs the lost ownership.
     """
@@ -215,7 +215,8 @@ def run_task(pipe_root: str, task_id: str, state: TaskStateRecord,
     without exception. Saves ESS error diagnostics into result.json for
     downstream troubleshooting decisions. The lease is renewed in the background
     until the final state is written, and every state write checks this worker's
-    claim under the task's lock.
+    claim under the task's lock. A task whose renewal cannot start is not executed
+    and is marked failed.
     """
     attempt_dir = get_task_attempt_dir(pipe_root, task_id, state.attempt_index)
     os.makedirs(attempt_dir, exist_ok=True)
@@ -229,8 +230,11 @@ def run_task(pipe_root: str, task_id: str, state: TaskStateRecord,
         logger.warning(f'Task {task_id}: could not transition to RUNNING ({e}), skipping.')
         return
 
-    with LeaseHeartbeat(pipe_root, task_id, worker_id, claim_token) as heartbeat:
+    heartbeat = LeaseHeartbeat(pipe_root, task_id, worker_id, claim_token)
+    try:
         _run_owned_task(pipe_root, task_id, state, attempt_dir, started_at, owner, heartbeat)
+    finally:
+        heartbeat.stop()
 
 
 def _run_owned_task(pipe_root: str, task_id: str, state: TaskStateRecord, attempt_dir: str, started_at: float,
@@ -245,10 +249,11 @@ def _run_owned_task(pipe_root: str, task_id: str, state: TaskStateRecord, attemp
         attempt_dir (str): The directory of this attempt.
         started_at (float): The Unix time at which the attempt started.
         owner (dict[str, str]): The ownership that each state write expects.
-        heartbeat (LeaseHeartbeat): The running renewal of the lease.
+        heartbeat (LeaseHeartbeat): The renewal of the lease, which is started here and stopped by the caller.
     """
     scratch_dir = None
     try:
+        heartbeat.start()
         spec = read_task_spec(pipe_root, task_id)
         scratch_dir = tempfile.mkdtemp(prefix=f'pipe_{task_id}_')
         result = _make_result_template(task_id, state.attempt_index, started_at)

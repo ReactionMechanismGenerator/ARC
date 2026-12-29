@@ -9,6 +9,7 @@ import json
 import os
 import shutil
 import tempfile
+import threading
 import time
 import unittest
 from types import SimpleNamespace
@@ -531,6 +532,25 @@ class TestWorkerLoop(unittest.TestCase):
             initialize_task(self.tmpdir, _make_h2o_spec(f'task_log_{i}'))
         main(['--pipe_root', self.tmpdir, '--worker_id', 'worker-log'])
         self.assertLessEqual(len(worker_logger.handlers), 2)
+
+    def test_main_goes_on_with_the_next_task_when_a_lease_thread_cannot_start(self):
+        """A task whose lease renewal cannot start is marked failed, and the worker executes the next task."""
+        for task_id in ('thread_a', 'thread_b'):
+            initialize_task(self.tmpdir, _make_h2o_spec(task_id))
+        real_start = LeaseHeartbeat.start
+
+        def start(heartbeat):
+            if heartbeat.task_id == 'thread_a':
+                raise RuntimeError("can't start new thread")
+            real_start(heartbeat)
+
+        with patch.object(LeaseHeartbeat, 'start', start):
+            main(['--pipe_root', self.tmpdir, '--worker_id', 'worker-thread'])
+        failed = read_task_state(self.tmpdir, 'thread_a')
+        self.assertEqual((failed.status, failed.failure_class), ('FAILED_RETRYABLE', 'RuntimeError'))
+        self.assertEqual(read_task_state(self.tmpdir, 'thread_b').status, 'COMPLETED')
+        self.assertEqual([thread.name for thread in threading.enumerate()
+                          if thread.name.startswith('lease-heartbeat-')], [])
 
     def test_main_with_a_relative_root_renews_the_lease_while_the_task_runs(self):
         """The lease renewal finds the task although the task's execution changes the working directory."""
