@@ -4781,6 +4781,10 @@ class Scheduler(object):
         """
         A helper function for determining the number of negative frequencies. Also logs appropriate errors.
 
+        A TS guess with no usable frequencies (``vibfreqs`` is ``None``) cannot be confirmed: it is recorded as
+        tried, so that it is not selected again, and a different TS guess is looked for. If no guess was chosen
+        and the optimized one cannot be named, no guess is switched.
+
         Args:
             label (str): The species label.
             job (JobAdapter): The optimization job object.
@@ -4793,7 +4797,18 @@ class Scheduler(object):
         if vibfreqs is None:
             logger.error(f'Could not parse frequencies for {label} from the freq job output file '
                          f'{job.local_path_to_output_file}. Treating the freq job as unsuccessful.')
-            return False, False
+            if not self.species_dict[label].is_ts:
+                return False, False
+            chosen_tsg = self.get_chosen_tsg(label=label)
+            if chosen_tsg is None and self.species_dict[label].chosen_ts is None:
+                return False, False
+            refused_index = self.species_dict[label].chosen_ts if chosen_tsg is None else chosen_tsg.index
+            if chosen_tsg is not None and refused_index not in self.species_dict[label].chosen_ts_list:
+                self.species_dict[label].chosen_ts_list.append(refused_index)
+            logger.warning(f'No frequencies of TS guess {refused_index} of {label} could be used, so this guess cannot '
+                           f'be confirmed. Looking for another TS guess for {label}...')
+            self.switch_ts(label=label)
+            return False, True
         if len(vibfreqs) == 0 and not self.species_dict[label].is_ts and self.species_dict[label].number_of_atoms > 1:
             logger.error(f'The freq job for {label} yielded no frequencies, but {label} is a polyatomic non-TS '
                          f'species and should have vibrational modes. Treating the freq job as unsuccessful.')
