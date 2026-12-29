@@ -52,7 +52,7 @@ from arc.job.pipe.pipe_state import TaskState, initialize_task, update_task_stat
 from arc.job.ssh import SSHClient
 from arc.job.trsh import determine_ess_status
 from arc.level import Level, get_freq_level_for_composite_method
-from arc.output import write_output_yml
+from arc.output import _spc_to_dict, write_output_yml
 from arc.plotter import save_conformers_file
 from arc.scheduler import (COLLAPSED_REFERENCE_MESSAGE, CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED,
                            CONFORMER_ISOMORPHISM_TRSH_NOTE,
@@ -8586,6 +8586,7 @@ class TestSpawnTsJobsAdmission(unittest.TestCase):
         self.assertEqual(list(sched.job_dict[rxn.ts_label]['tsg'].keys()), [0])
         self.assertEqual(sched.job_dict[rxn.ts_label]['tsg'][0].job_adapter, 'linear')
 
+    @patch('arc.scheduler.ts_adapter_unavailable_reason', new=lambda *args, **kwargs: None)
     def test_a_restart_runs_the_ts_adapters_a_killed_session_never_delivered(self):
         """Killing ARC while it waits on an incore TS adapter must not cost that adapter or the ones after it.
 
@@ -9224,6 +9225,168 @@ class TestSpawnTsJobsAdmission(unittest.TestCase):
         self.assertEqual(sched.running_jobs[rxn_1.ts_label], ['tsg0'])
         self.assertEqual(sched.job_dict[rxn_1.ts_label]['tsg'][0].job_adapter, 'linear')
         self.assertFalse(sched.output[rxn_1.ts_label]['errors'])
+
+    def setup_given_geometry_scheduler(self, attribute: str, ts_adapters: list, project: str) -> tuple:
+        """
+        Set up a Scheduler over HOCHO <=> H2O + CO with every TS engine absent, whose TS has a geometry of its own.
+
+        Args:
+            attribute (str): The TS attribute that holds the geometry, ``'initial_xyz'`` or ``'final_xyz'``.
+            ts_adapters (list): The TS adapters to configure the Scheduler with.
+            project (str): The project name.
+
+        Returns:
+            tuple: The Scheduler and its ARCReaction.
+        """
+        rxn = ARCReaction(r_species=[ARCSpecies(label='HOCHO', smiles='OC=O')],
+                          p_species=[ARCSpecies(label='H2O', smiles='O'), ARCSpecies(label='CO', smiles='[C-]#[O+]')])
+        sched, _ = self.setup_absent_engine_scheduler(rxns=[rxn], ts_adapters=ts_adapters, project=project,
+                                                      absent_at_start=True)
+        setattr(rxn.ts_species, attribute, rxn.r_species[0].get_xyz())
+        return sched, rxn
+
+    def test_a_ts_with_its_own_geometry_stays_converged_when_no_adapter_can_run(self):
+        """Test that a converged TS given by initial_xyz or final_xyz is not ended for lack of a TS search adapter."""
+        cases = [(attribute, ts_adapters) for attribute in ('initial_xyz', 'final_xyz')
+                 for ts_adapters in (list(), ['kinbot'])]
+        for i, (attribute, ts_adapters) in enumerate(cases):
+            with self.subTest(attribute=attribute, ts_adapters=ts_adapters):
+                sched, rxn = self.setup_given_geometry_scheduler(
+                    attribute=attribute, ts_adapters=ts_adapters,
+                    project=f'arc_project_for_testing_delete_after_usage_tsg_25_{i}')
+                sched.output[rxn.ts_label]['convergence'] = True
+                with self.assertLogs('arc', level='WARNING') as captured:
+                    sched.spawn_ts_jobs()
+                self.assertEqual((sched.output[rxn.ts_label]['convergence'], sched.output[rxn.ts_label]['errors'],
+                                  rxn.ts_species.ts_guesses_exhausted), (True, '', False))
+                self.assertEqual([record.levelno for record in captured.records], [logging.WARNING])
+                message = captured.records[0].getMessage()
+                cause = 'KINBOT_PYTHON' if ts_adapters else 'none of the configured ts_adapters'
+                for token in [f'No TS search runs for reaction {rxn.label}', cause, 'goes on with the geometry']:
+                    self.assertIn(token, message)
+                self.assertNotIn('not converged', message)
+
+    def test_the_main_loop_follows_the_job_of_a_ts_with_its_own_geometry_when_no_adapter_can_run(self):
+        """Test that the running opt job of a TS given by initial_xyz is still looked at when no adapter can run."""
+        sched, rxn = self.setup_given_geometry_scheduler(
+            attribute='initial_xyz', ts_adapters=['kinbot'],
+            project='arc_project_for_testing_delete_after_usage_tsg_26')
+        for spc in rxn.r_species + rxn.p_species:
+            sched.output[spc.label]['convergence'] = True
+        job = StubJob(job_type='opt', job_adapter='gaussian', submitted_job_id=4321)
+        job.job_id = 4321
+        sched.job_dict[rxn.ts_label]['opt'] = {job.job_name: job}
+        sched.running_jobs = {rxn.ts_label: [job.job_name]}
+        sched.server_job_ids = list()
+        self.assertIsNone(sched.output[rxn.ts_label]['convergence'])
+        with patch.object(sched, 'get_server_job_ids'), \
+                patch.object(sched, 'end_job', side_effect=SimulatedKill('the job is looked at')) as end_job, \
+                self.assertRaises(SimulatedKill):
+            sched.schedule_jobs()
+        end_job.assert_called_once_with(job=job, label=rxn.ts_label, job_name=job.job_name)
+
+    def spawn_after_an_earlier_skip(self, project: str, kinbot_python: str | None, restored: bool = False) -> tuple:
+        """
+        Spawn the TS search of HOCHO <=> H2O + CO whose TS lists 'kinbot' as skipped in an earlier session.
+
+        Args:
+            project (str): The project name, also the project directory name.
+            kinbot_python (str): The python of the KinBot engine in this session, ``None`` if it is absent.
+            restored (bool, optional): Whether the job of 'kinbot' was restored from the earlier session.
+
+        Returns:
+            tuple: The Scheduler, its ARCReaction, and the TS adapters a job was created for.
+        """
+        sched, rxn, spawned = self.setup_hocho_scheduler(ts_adapters=['kinbot', 'linear'], project=project)
+        rxn.ts_species.skipped_methods = {'kinbot': 'an earlier cause'}
+        sched.restart_dict = dict()
+        if restored:
+            sched.job_dict[rxn.ts_label]['tsg'] = {0: StubJob(job_type='tsg', job_adapter='kinbot')}
+            sched.running_jobs[rxn.ts_label] = ['tsg0']
+        with patch.object(kinbot_ts, 'KINBOT_PYTHON', kinbot_python):
+            sched.spawn_ts_jobs()
+        return sched, rxn, [adapter for job_type, adapter in spawned if job_type == 'tsg']
+
+    def test_an_adapter_that_runs_after_a_restart_is_no_longer_listed_as_skipped(self):
+        """Test that an adapter skipped in an earlier session leaves the skipped list once it has a job."""
+        for i, (restored, launched) in enumerate([(False, ['kinbot', 'linear']), (True, ['linear'])]):
+            with self.subTest(restored=restored):
+                sched, rxn, adapters = self.spawn_after_an_earlier_skip(
+                    project=f'arc_project_for_testing_delete_after_usage_tsg_27_{i}', kinbot_python=__file__,
+                    restored=restored)
+                self.assertEqual(adapters, launched)
+                self.assertEqual(rxn.ts_species.skipped_methods, dict())
+                self.assertFalse(self.saved_ts_dict(sched, rxn.ts_label).get('skipped_methods'))
+
+    def test_an_adapter_still_missing_after_a_restart_is_listed_with_the_new_cause(self):
+        """Test that an adapter whose engine is still absent stays listed as skipped, with this session's cause."""
+        sched, rxn, adapters = self.spawn_after_an_earlier_skip(
+            project='arc_project_for_testing_delete_after_usage_tsg_28', kinbot_python=None)
+        self.assertEqual(adapters, ['linear'])
+        with patch.object(kinbot_ts, 'KINBOT_PYTHON', None):
+            self.assertEqual(rxn.ts_species.skipped_methods, {'kinbot': kinbot_ts.engine_unavailable_reason()})
+        self.assertEqual(self.saved_ts_dict(sched, rxn.ts_label)['skipped_methods'], rxn.ts_species.skipped_methods)
+
+    def test_the_output_file_lists_only_the_adapters_that_never_ran_as_skipped(self):
+        """Test that skipped_ts_methods of the output file is null once the adapter ran, else has the new cause."""
+        for i, kinbot_python in enumerate([__file__, None]):
+            with self.subTest(kinbot_python=kinbot_python):
+                sched, rxn, _ = self.spawn_after_an_earlier_skip(
+                    project=f'arc_project_for_testing_delete_after_usage_tsg_29_{i}', kinbot_python=kinbot_python)
+                skipped = _spc_to_dict(rxn.ts_species, sched.output, sched.project_directory)['skipped_ts_methods']
+                if kinbot_python is not None:
+                    self.assertIsNone(skipped)
+                else:
+                    self.assertEqual(list(skipped), ['kinbot'])
+                    self.assertIn('KINBOT_PYTHON', skipped['kinbot'])
+
+    def test_the_running_line_names_only_the_adapters_that_have_a_job(self):
+        """Test that the TS search line names an adapter that raised as running only if its job reached the queue."""
+        kinbot, linear = ('kinbot', 'HOCHO'), ('linear', 'HOCHO')
+        cases = [('one raised', [kinbot], dict(), "running ['linear']; raised an exception: ['kinbot']"),
+                 ('both raised', [kinbot, linear], dict(),
+                  "no TS search job runs; raised an exception: ['kinbot', 'linear']"),
+                 ('raised after its submission', [kinbot], {kinbot: 4321}, "running ['kinbot', 'linear']")]
+        for i, (description, raising, submitted, expected) in enumerate(cases):
+            with self.subTest(description=description):
+                sched, rxn, _, _ = self.setup_two_reaction_scheduler(
+                    project=f'arc_project_for_testing_delete_after_usage_tsg_30_{i}',
+                    raising={key: RuntimeError('the adapter failed') for key in raising}, submitted=submitted)
+                with self.assertLogs('arc', level='INFO') as captured:
+                    sched.spawn_ts_jobs()
+                start = f'TS search for reaction {rxn.label}: '
+                lines = [r.getMessage() for r in captured.records if r.getMessage().startswith(start)]
+                self.assertEqual(lines, [start + expected])
+
+    def test_the_start_block_names_what_repairs_an_unusable_crest(self):
+        """Test that a wrong server setting is named for CREST, and its installation only if an executable is absent."""
+        def no_paths(**kwargs):
+            """Find neither a crest executable nor its environment."""
+            return None, None
+
+        slurm = {'local': {'cluster_soft': 'Slurm'}}
+        cases = [('no local server', {'SERVERS': dict()}, 'servers'),
+                 ('an unusable cluster_soft', {'SERVERS': slurm}, 'cluster_soft'),
+                 ('no crest', {'CREST_PATH': None, 'get_crest_paths': no_paths}, 'make install-crest'),
+                 ('no xtb', {'find_xtb_executable': lambda path: None}, 'make install-crest')]
+        for i, (description, overrides, remedy) in enumerate(cases):
+            values = {'SERVERS': {'local': {'cluster_soft': 'PBS'}}, 'submit_scripts': {'local': dict()},
+                      'settings': {'submit_filenames': {'PBS': 'submit.sh'}}, 'CREST_PATH': '/usr/bin/crest',
+                      'CREST_ENV_PATH': None, 'find_xtb_executable': lambda path: '/usr/bin/xtb', **overrides}
+            rxn = ARCReaction(r_species=[ARCSpecies(label='CH4', smiles='C'), ARCSpecies(label='OH', smiles='[OH]')],
+                              p_species=[ARCSpecies(label='CH3', smiles='[CH3]'), ARCSpecies(label='H2O', smiles='O')])
+            with self.subTest(description=description), patch.multiple('arc.job.adapters.ts.crest', **values), \
+                    self.assertLogs('arc', level='WARNING') as captured:
+                sched, _ = self.setup_absent_engine_scheduler(
+                    rxns=[rxn], ts_adapters=['crest', 'heuristics'], absent_at_start=True,
+                    project=f'arc_project_for_testing_delete_after_usage_tsg_31_{i}')
+                blocks = [r.getMessage() for r in captured.records if 'not available on this machine' in r.getMessage()]
+                self.assertEqual(len(blocks), 1, msg=blocks)
+                before, reason, after = blocks[0].partition(sched.absent_ts_adapters['crest'])
+                self.assertIn("'crest'", before)
+                self.assertTrue(reason)
+                self.assertIn(remedy, after)
+                self.assertEqual('make install-crest' in after, remedy == 'make install-crest')
 
 
 class TestSchedulerTsAdaptersSource(unittest.TestCase):

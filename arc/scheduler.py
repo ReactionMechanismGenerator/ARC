@@ -60,6 +60,7 @@ from arc.job.adapters.common import (adopted_reference_is_unrestricted,
                                      ts_adapters_by_rmg_family,
                                      ts_adapters_for_unknown_unimolecular)
 from arc.job.adapters.ts.availability import ts_adapter_unavailable_reason
+from arc.job.adapters.ts.crest import setting_unavailable_reason as crest_setting_unavailable_reason
 from arc.job.factory import job_factory
 from arc.job.local import check_running_jobs_ids
 from arc.job.pipe.pipe_coordinator import PipeCoordinator
@@ -3566,7 +3567,10 @@ class Scheduler(object):
             lines = list()
             for adapter, reason in self.absent_ts_adapters.items():
                 targets = ts_adapter_install_targets.get(adapter)
-                if targets:
+                if adapter == 'crest' and crest_setting_unavailable_reason() is not None:
+                    install = "Correct the setting: CREST needs a 'local' server in servers, with a cluster_soft " \
+                              "that it can use"
+                elif targets:
                     install = f'Install: make {targets[0]}' + ''.join(f' (or make {target})' for target in targets[1:])
                 elif adapter == 'orca_neb':
                     install = "No make target: map 'orca' to a server that runs Orca in the ESS settings"
@@ -3611,7 +3615,11 @@ class Scheduler(object):
         so :meth:`save_restart_dict` saves it with ``tsg_spawned`` unset; the restart file is saved once
         all of them were launched. An adapter whose TS-search job is already in ``job_dict`` (restored
         from the restart file of an earlier session) is not launched again, and new TS-search jobs are
-        numbered after the restored ones.
+        numbered after the restored ones. An adapter that has a job, launched or restored, is not in the
+        ``skipped_methods`` of the TS.
+
+        If no adapter has a job and there is no TS guess, the TS search ends as not converged, unless the TS has a
+        geometry of its own (``initial_xyz``, ``final_xyz`` or an Arkane YAML file), which ARC goes on with.
         """
         for rxn in self.rxn_list:
             rxn.check_done_opt_r_n_p()
@@ -3627,6 +3635,9 @@ class Scheduler(object):
                     restored_methods = [str(job.job_adapter).lower() for job in restored_tsg_jobs.values()]
                     tsg_index = max(restored_tsg_jobs) + 1 if restored_tsg_jobs else 0
                     eligible_methods, unavailable = list(), dict()
+                    running, rolled_back = list(restored_methods), list()
+                    for method in restored_methods:
+                        rxn.ts_species.skipped_methods.pop(method, None)
                     family_known = rxn.family is not None and rxn.family in ts_adapters_by_rmg_family
                     for method in self.ts_adapters:
                         admission = self.ts_adapter_admission(method, rxn)
@@ -3648,6 +3659,7 @@ class Scheduler(object):
                                                    f'{unavailable_reason}.')
                                 rxn.ts_species.skipped_methods[method] = unavailable_reason
                                 continue
+                            rxn.ts_species.skipped_methods.pop(method, None)
                             try:
                                 self.run_job(job_type='tsg',
                                              job_adapter=method,
@@ -3676,14 +3688,17 @@ class Scheduler(object):
                                      'exception_type': type(e).__name__,
                                      'message': exception_summary_line(e)})
                                 if not submitted:
+                                    rolled_back.append(method)
                                     self._roll_back_failed_tsg_job(rxn=rxn, method=method, tsg_index=tsg_index)
                                     continue
+                            running.append(method)
                             tsg_index += 1
                     if unavailable:
                         self.save_restart_dict()
                     if eligible_methods:
-                        running = [method for method in eligible_methods if method not in unavailable]
-                        logger.info(f'TS search for reaction {rxn.label}: running {running}'
+                        logger.info(f'TS search for reaction {rxn.label}: '
+                                    + (f'running {running}' if running else 'no TS search job runs')
+                                    + (f'; raised an exception: {rolled_back}' if rolled_back else '')
                                     + (f'; skipped (engine absent): {list(unavailable)}' if unavailable else ''))
                     if not tsg_index and not rxn.ts_species.ts_guesses and rxn.ts_species.yml_path is None:
                         # No adapter ran and no user guess was given, and tsg_spawned is already
@@ -3708,12 +3723,17 @@ class Scheduler(object):
                                          f'and it did not qualify for {ts_adapters_for_unknown_unimolecular} '
                                          f'(is_unimolecular={rxn.is_unimolecular()}).')
                                       + ' Add an eligible adapter to ts_adapters')
-                        message = (f'Not spawning any TS search job for reaction {rxn.label}: {reason} '
-                                   f'(in the input file or in ~/.arc/settings.py) to compute this TS. '
-                                   f'No TS guess will be generated and this reaction will be reported '
-                                   f'as not converged.')
-                        logger.error(message)
-                        self.end_ts_search_without_guesses(label=rxn.ts_label, message=message)
+                        if rxn.ts_species.initial_xyz is not None or rxn.ts_species.final_xyz is not None:
+                            logger.warning(f'No TS search runs for reaction {rxn.label}: {reason} (in the input file '
+                                           f'or in ~/.arc/settings.py) to search for other TS geometries. '
+                                           f'ARC goes on with the geometry that was given for {rxn.ts_label}.')
+                        else:
+                            message = (f'Not spawning any TS search job for reaction {rxn.label}: {reason} '
+                                       f'(in the input file or in ~/.arc/settings.py) to compute this TS. '
+                                       f'No TS guess will be generated and this reaction will be reported '
+                                       f'as not converged.')
+                            logger.error(message)
+                            self.end_ts_search_without_guesses(label=rxn.ts_label, message=message)
                     elif not tsg_index and not all('user guess' in tsg.method for tsg in rxn.ts_species.ts_guesses):
                         # An adapter saved guesses and then raised, so its job was rolled back. No tracked
                         # job is left whose completion would start the TS conformer jobs, so start them here.
