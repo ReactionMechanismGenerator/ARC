@@ -444,6 +444,65 @@ class TestLeaseHeartbeat(unittest.TestCase):
             self.assertGreater(remaining, 0)
         self.assertEqual(read_task_state(self.tmpdir, 'hb_long').status, 'COMPLETED')
 
+    def _check_lease_during_a_slow_step(self, task_id, step, status, execution_error=None):
+        """
+        Run a task in which one step takes longer than the lease, and check that the lease is not over during the step.
+
+        Args:
+            task_id (str): The task identifier.
+            step (str): The name of the function of the worker that is slow.
+            status (str): The final status of the task.
+            execution_error (Exception, optional): The error that the execution raises. If not given, it is good.
+        """
+        state, token = self._claim(task_id, lease_seconds=0.6)
+        seen = list()
+
+        def slow_step(*args, **kwargs):
+            for _ in range(6):
+                time.sleep(0.25)
+                seen.append(read_task_state(self.tmpdir, task_id).lease_expires_at - time.time())
+
+        with patch('arc.scripts.pipe_worker._dispatch_execution', side_effect=execution_error), \
+                patch(f'arc.scripts.pipe_worker.{step}', side_effect=slow_step), \
+                patch.dict('arc.scripts.pipe_worker.pipe_settings', {'lease_duration_hrs': 0.6 / 3600}):
+            run_task(self.tmpdir, task_id, state, 'worker-A', token)
+        self.assertEqual(len(seen), 6)
+        self.assertGreater(min(seen), 0, f'the lease was over during {step}(): {seen}')
+        self.assertEqual(read_task_state(self.tmpdir, task_id).status, status)
+
+    def test_the_lease_is_renewed_while_the_output_is_read(self):
+        """A task whose output takes longer to read than its lease keeps an unexpired lease."""
+        self._check_lease_during_a_slow_step('hb_parse', '_parse_ess_error', 'COMPLETED')
+
+    def test_the_lease_is_renewed_while_the_result_is_written(self):
+        """A task whose result takes longer to write than its lease keeps an unexpired lease."""
+        self._check_lease_during_a_slow_step('hb_result', 'write_result_json', 'COMPLETED')
+
+    def test_the_lease_is_renewed_while_the_outputs_of_a_failed_task_are_copied(self):
+        """A task that raised keeps an unexpired lease while its outputs are copied."""
+        self._check_lease_during_a_slow_step('hb_failed', '_copy_outputs', 'FAILED_RETRYABLE',
+                                             execution_error=RuntimeError('execution failed'))
+
+    def test_a_renewal_after_the_final_state_logs_no_lost_ownership(self):
+        """A worker that finished its task does not log that it lost it when the lease is due once more."""
+        state, token = self._claim('hb_final', lease_seconds=60)
+
+        def update_and_wait(*args, **kwargs):
+            record = update_task_state(*args, **kwargs)
+            if kwargs.get('new_status') == TaskState.COMPLETED:
+                time.sleep(0.5)
+            return record
+
+        with patch('arc.scripts.pipe_worker._dispatch_execution'), \
+                patch('arc.scripts.pipe_worker.update_task_state', side_effect=update_and_wait), \
+                patch.dict('arc.scripts.pipe_worker.pipe_settings', {'lease_duration_hrs': 0.15 / 3600}):
+            run_task(self.tmpdir, 'hb_final', state, 'worker-A', token)
+        self.assertEqual(read_task_state(self.tmpdir, 'hb_final').status, 'COMPLETED')
+        with open(os.path.join(get_task_attempt_dir(self.tmpdir, 'hb_final', 0), 'worker.log')) as f:
+            log = f.read()
+        self.assertIn('completed successfully', log)
+        self.assertNotIn('ownership', log)
+
 
 class TestWorkerLoop(unittest.TestCase):
 
