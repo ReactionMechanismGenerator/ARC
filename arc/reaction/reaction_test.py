@@ -818,7 +818,7 @@ class TestARCReaction(unittest.TestCase):
                 rxn.product_dicts = None
                 _ = rxn.product_dicts
             warnings = [record.getMessage() for record in captured.records
-                        if record.levelname == 'WARNING' and 'identity reaction' in record.getMessage()]
+                        if record.levelno == logging.WARNING and 'identity reaction' in record.getMessage()]
             self.assertEqual(len(warnings), 1, warnings)
             self.assertIn(rxn.label, warnings[0])
             self.assertIn('do not discriminate the channel', warnings[0])
