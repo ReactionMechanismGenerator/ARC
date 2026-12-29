@@ -21,7 +21,7 @@ Implementation notes
 * The heavy ML stack (torch + torch-geometric + lightning + torchdiffeq)
   lives in its own conda env (``goflow_env``). This adapter never imports
   it directly — it shells out to ``arc/job/adapters/scripts/goflow_script.py``
-  via ``subprocess.run``, which loads the pretrained checkpoint and runs
+  via ``run_with_timeout``, which loads the pretrained checkpoint and runs
   the flow-matching ODE sampler.
 * GoFlow's input is **atom-mapped reactant + product SMILES** (every H must
   be an explicit, mapped atom). ARC builds them in :func:`build_atom_mapped_smiles`
@@ -47,7 +47,6 @@ Implementation notes
 
 import datetime
 import os
-import subprocess
 from typing import TYPE_CHECKING, List, Optional, Tuple, Union
 
 import numpy as np
@@ -58,6 +57,7 @@ from arc.imports import settings
 from arc.job.adapter import JobAdapter, SolvationSupport
 from arc.job.adapters.common import _initialize_adapter
 from arc.job.factory import register_job_adapter
+from arc.job.local import run_with_timeout
 from arc.plotter import save_geo
 from arc.species.converter import str_to_xyz, to_rdkit_mol, xyz_to_dmat, xyz_to_str
 from arc.species.species import ARCSpecies, TSGuess, colliding_atoms
@@ -378,8 +378,8 @@ class GoFlowAdapter(JobAdapter):
 
             cmd = [GOFLOW_PYTHON, GOFLOW_SCRIPT_PATH, '--yml_in_path', self.yml_in_path]
             try:
-                result = subprocess.run(cmd, check=False, timeout=timeout_s)
-            except subprocess.TimeoutExpired:
+                result = run_with_timeout(cmd, shell=False, executable=None, timeout=timeout_s, capture=False)
+            except TimeoutError:
                 logger.warning(f'GoFlow subprocess timed out after {timeout_s}s for {rxn.label}; '
                                f'skipping. Increase adapter.goflow_subprocess_timeout to extend.')
                 continue
@@ -619,6 +619,7 @@ def process_goflow_tsg(tsg_dict: dict,
                                  dmat1=ts_dmat, dmat2=other_dmat) < dmat_rmsd_tol:
             if 'goflow' not in other_tsg.method.lower():
                 other_tsg.method += ' and GoFlow'
+            other_tsg.add_method_source('GoFlow')
             return False
 
     method_index = int(tsg_dict.get('method_index', 0))
