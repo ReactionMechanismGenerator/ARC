@@ -11361,6 +11361,13 @@ class TestSchedulerListedTSState(unittest.TestCase):
                          H 2.3 0.3 0.0
                          O 3.4 0.5 0.0
                          H 3.9 -0.3 0.0"""}
+    cation = {'label': 'O+ + O2 <=> O2+ + O',
+              'smiles': {'O+': '[O+]', 'O2': '[O][O]', 'O2+': '[O][O+]', 'O': '[O]'},
+              'states': {'O+': (1, 4), 'O2': (0, 3), 'O2+': (1, 2), 'O': (0, 3)},
+              'multiplicity': None,
+              'xyz': """O 0.0 0.0 0.0
+                        O 1.5 0.0 0.0
+                        O 2.7 0.4 0.0"""}
 
     def build_scheduler(self, species_list, rxn_list, restart_dict=None, sp=False):
         """
@@ -11383,6 +11390,21 @@ class TestSchedulerListedTSState(unittest.TestCase):
                          project_directory=project_directory, testing=True, restart_dict=restart_dict,
                          job_types={job_type: sp and job_type == 'sp' for job_type in initialize_job_types()})
 
+    def get_wells(self, reaction):
+        """
+        Get new species objects of the reactants and products of a reaction.
+
+        Args:
+            reaction (dict): The reaction, one of the dictionaries of this class.
+
+        Returns:
+            list[ARCSpecies]: The species, at the charges and multiplicities in ``states`` if the reaction has it.
+        """
+        states = reaction.get('states', dict())
+        return [ARCSpecies(label=label, smiles=smiles, charge=states.get(label, (None, None))[0],
+                           multiplicity=states.get(label, (None, None))[1])
+                for label, smiles in reaction['smiles'].items()]
+
     def build_with_listed_ts(self, reaction, ts_dict, restart_dict=None):
         """
         Build a testing Scheduler of a reaction whose TS is listed among the species.
@@ -11395,7 +11417,7 @@ class TestSchedulerListedTSState(unittest.TestCase):
         Returns:
             tuple[Scheduler, ARCSpecies]: The scheduler and the TS.
         """
-        wells = [ARCSpecies(label=label, smiles=smiles) for label, smiles in reaction['smiles'].items()]
+        wells = self.get_wells(reaction)
         rxn = ARCReaction(label=reaction['label'], multiplicity=reaction['multiplicity'], r_species=wells[:2],
                           p_species=wells[2:], ts_label='TS0')
         ts = ARCSpecies(species_dict={'label': 'TS0', 'is_ts': True, **copy.deepcopy(ts_dict)})
@@ -11718,6 +11740,52 @@ class TestSchedulerListedTSState(unittest.TestCase):
         self.assertEqual([guess.get_xyz() for guess in ts.ts_guesses], [str_to_xyz(self.dianion['xyz'])])
         self.assertFalse(sched.output['TS0']['job_types']['opt'])
         self.assertTrue(sched.output['H2O']['job_types']['opt'])
+
+    def test_a_multiplicity_that_the_reactants_rule_out_is_refused(self):
+        """Test that a TS with no coordinates of its own is refused if its reactants have electrons of other parity"""
+        stated = {'charge': 0, 'multiplicity': 2}
+        for coordinates, build in (('in the reaction', self.run_first_job), ('none', self.build_with_listed_ts)):
+            with self.subTest(coordinates=coordinates), patch.object(JobAdapter, 'execute'):
+                with self.assertRaisesRegex(SpeciesError, 'Impossible multiplicity for species TS0.*32 electrons'):
+                    build(self.triplet, stated)
+
+    def test_a_multiplicity_that_the_reactants_allow_is_kept(self):
+        """Test that a TS with no coordinates of its own runs if its reactants have electrons of the same parity"""
+        ts, state, messages = self.run_first_job(self.triplet, {'charge': 0, 'multiplicity': 3})
+        self.assertEqual((ts.charge, ts.multiplicity, state, messages), (0, 3, '0 3', list()))
+        with self.subTest('a reactant that takes part twice'), patch.object(JobAdapter, 'execute'):
+            species = [ARCSpecies(label=label, smiles=smiles)
+                       for label, smiles in (('OH', '[OH]'), ('H2O', 'O'), ('O', '[O]'))]
+            ts = ARCSpecies(species_dict={'label': 'TS0', 'is_ts': True, 'charge': 0, 'multiplicity': 3})
+            self.build_scheduler(species + [ts], [ARCReaction(label='OH + OH <=> H2O + O', ts_label='TS0')])
+            self.assertEqual((ts.charge, ts.multiplicity), (0, 3))
+
+    def test_a_multiplicity_that_nobody_gave_is_not_called_requested(self):
+        """Test that ARC asks for a multiplicity if its own does not fit and the reaction's cannot be determined"""
+        with patch.object(JobAdapter, 'execute') as execute, self.assertRaises(SpeciesError) as cm:
+            self.build_with_listed_ts(self.cation, {'xyz': self.cation['xyz']})
+        execute.assert_not_called()
+        self.assertNotIn('requested', str(cm.exception))
+        for text in ('TS0', self.cation['label'], 'cannot be determined', 'worked out from the coordinates',
+                     'Give the multiplicity of TS0 or of the reaction'):
+            self.assertIn(text, str(cm.exception))
+
+    def test_a_stated_multiplicity_holds_if_that_of_the_reaction_is_unknown(self):
+        """Test that a TS runs at its stated multiplicity in a reaction whose multiplicity cannot be determined"""
+        with patch.object(JobAdapter, 'execute'):
+            ts = self.build_with_listed_ts(self.cation, {'xyz': self.cation['xyz'], 'multiplicity': 2})[1]
+        self.assertEqual((ts.charge, ts.multiplicity), (1, 2))
+
+    def test_a_ts_that_arc_makes_may_have_no_multiplicity(self):
+        """Test that ARC makes a TS of a reaction whose multiplicity cannot be determined, and restarts it"""
+        saved_ts = list()
+        for run in ('first', 'second'):
+            with self.subTest(run=run), patch.object(JobAdapter, 'execute'):
+                sched = self.build_scheduler(self.get_wells(self.cation) + saved_ts,
+                                             [ARCReaction(label=self.cation['label'], ts_label='TS0')])
+                ts = sched.species_dict['TS0']
+                self.assertEqual((ts.charge, ts.multiplicity), (1, None))
+                saved_ts = [ARCSpecies(species_dict=ts.as_dict())]
 
     def test_a_listed_ts_with_no_source_of_a_multiplicity_is_refused(self):
         """Test that a TS with no reaction, no geometry and no multiplicity stops ARC before its first job"""

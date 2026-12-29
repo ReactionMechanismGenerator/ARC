@@ -874,7 +874,11 @@ class Scheduler(object):
                             if ts_species.rxn_index is None:
                                 ts_species.rxn_index = rxn.index
                             if ts_species.yml_path is None:
+                                electrons = [reactant.get_number_of_electrons() for reactant
+                                             in rxn.get_reactants_and_products(return_copies=False)[0]]
+                                n_electrons = sum(electrons) if electrons and None not in electrons else None
                                 ts_species.take_state_of_reaction(rxn.charge, rxn.multiplicity, rxn.label,
+                                                                  n_electrons=n_electrons,
                                                                   has_results=self.has_ts_results(ts_species))
                             break
                 if ts_species is None:

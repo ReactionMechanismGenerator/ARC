@@ -1940,19 +1940,23 @@ class ARCSpecies(object):
             return count_electrons(symbols=xyz['symbols'], charge=charge, label=self.label)
         return None
 
-    def check_multiplicity_parity(self):
+    def check_multiplicity_parity(self, n_electrons: int | None = None):
         """
         Verify that the requested spin multiplicity is consistent with the electron count.
 
         Uses :func:`arc.common.is_multiplicity_parity_valid`. Does nothing when the multiplicity,
         the charge, or the electron count is not yet known.
 
+        Args:
+            n_electrons (int | None, optional): The number of electrons to use if the species has no atoms yet.
+
         Raises:
             SpeciesError: If the requested multiplicity is inconsistent with the electron count.
         """
         if self.multiplicity is None or self.charge is None:
             return
-        n_electrons = self.get_number_of_electrons()
+        own_n_electrons = self.get_number_of_electrons()
+        n_electrons = n_electrons if own_n_electrons is None else own_n_electrons
         if n_electrons is None or is_multiplicity_parity_valid(n_electrons=n_electrons, multiplicity=self.multiplicity):
             return
         valid = [m for m in (self.multiplicity - 1, self.multiplicity + 1) if m >= 1]
@@ -1984,12 +1988,8 @@ class ARCSpecies(object):
                                f'{new_state}. If the old state is right, put {old_state} back there. If the new one '
                                f'is right, clear the results: {self.get_way_to_clear_results()}')
 
-    def take_state_of_reaction(self,
-                               charge: int | None,
-                               multiplicity: int | None,
-                               rxn_label: str,
-                               has_results: bool = False,
-                               ):
+    def take_state_of_reaction(self, charge: int | None, multiplicity: int | None, rxn_label: str,
+                               n_electrons: int | None = None, has_results: bool = False):
         """
         Give this TS the charge and multiplicity of its reaction where the user did not state them.
 
@@ -1997,6 +1997,7 @@ class ARCSpecies(object):
             charge (int | None): The reaction charge.
             multiplicity (int | None): The reaction multiplicity.
             rxn_label (str): The reaction label.
+            n_electrons (int | None, optional): The number of electrons of the reactants, used if this TS has no atoms.
             has_results (bool, optional): Whether jobs of this TS have run, so that its state may not change.
 
         Raises:
@@ -2034,8 +2035,13 @@ class ARCSpecies(object):
         if new_state != old_state:
             logger.info(f'{self.label} takes the state of its reaction {rxn_label}: {new_state} (was {old_state}).')
         try:
-            self.check_multiplicity_parity()
+            self.check_multiplicity_parity(n_electrons=n_electrons)
         except SpeciesError as e:
+            if 'multiplicity' in self.deduced_state and 'multiplicity' not in self.state_sources:
+                raise SpeciesError(f'The multiplicity of the reaction {rxn_label} cannot be determined, and the value '
+                                   f'of {self.multiplicity} that ARC worked out from the coordinates of its TS '
+                                   f'{self.label} does not fit a charge of {self.charge}. Give the multiplicity of '
+                                   f'{self.label} or of the reaction.') from None
             raise SpeciesError(f"{e} Correct the 'charge' or the 'multiplicity' of {self.label} in the input or "
                                f"restart file (with no 'charge' there, it takes that of its reaction), and if "
                                f"{self.label} has run already, clear its results, which belong to another charge or "
