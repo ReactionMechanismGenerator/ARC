@@ -155,7 +155,9 @@ transition-state adapters, restarts, and troubleshooting.</p>
 <li><p><code class="docutils literal notranslate"><span class="pre">conf_sp</span></code> - conformer single-point jobs;</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">opt</span></code> - geometry optimization;</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">fine</span></code> - fine-grid optimization;</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">freq</span></code> - frequency calculation;</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">freq</span></code> - frequency calculation. With xTB the symmetry search of the program is switched off, so
+the entropy and the free energy in xTB’s own thermo table are computed with a symmetry number
+of 1. ARC does not use them;</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">sp</span></code> - single-point energy;</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">rotors</span></code> - rotor scans;</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">irc</span></code> - intrinsic reaction coordinate;</p></li>
