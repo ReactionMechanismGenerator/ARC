@@ -1601,11 +1601,19 @@ class Scheduler(object):
                                 break
                             if successful_server_termination:
                                 self.check_directed_scan_job(label=label, job=job)
-                                if 'cont' in job.directed_scan_type and job.job_status[1]['status'] == 'done':
+                            if 'cont' in job.directed_scan_type \
+                                    and not self.count_unfinished_scan_points(label, rotor_index=job.rotor_index):
+                                if successful_server_termination and job.job_status[1]['status'] == 'done':
                                     # This is a continuous restricted optimization, spawn the next job in the scan.
                                     xyz = parser.parse_geometry(log_file_path=job.local_path_to_output_file) \
                                         if not hasattr(job, 'opt_xyz') else job.opt_xyz
-                                    self.spawn_directed_scan_jobs(label=label, rotor_index=job.rotor_index, xyz=xyz)
+                                else:
+                                    angles = ', '.join(f'{dihedral:.2f}' for dihedral in job.dihedrals)
+                                    logger.error(f'The point at {angles} degrees of the directed scan of {label} '
+                                                 f'between pivots {job.pivots} failed. '
+                                                 f'The scan goes on without this point.')
+                                    xyz = job.xyz
+                                self.spawn_directed_scan_jobs(label=label, rotor_index=job.rotor_index, xyz=xyz)
                             if 'brute_force' in job.directed_scan_type:
                                 # Just terminated a brute_force directed scan job.
                                 # Are there additional jobs of the same type currently running for this species?
@@ -1615,7 +1623,7 @@ class Scheduler(object):
                                     # All brute force scan jobs for these pivots terminated.
                                     logger.info(f'\nAll brute force directed scan jobs for species {label} between '
                                                 f'pivots {job.pivots} successfully terminated.\n')
-                                    self.process_directed_scans(label, pivots=job.pivots)
+                                    self.process_directed_scans(label, job.rotor_index)
                             if job_name not in self.unfinished_job_names(label):
                                 shutil.rmtree(job.local_path, ignore_errors=True)
                             self.timer = False
@@ -2199,10 +2207,10 @@ class Scheduler(object):
                 elif label in self.output:
                     self.species_dict[label].checkfile = check_path
             if job.job_type == 'scan' or job.directed_scan_type == 'ess':
-                for rotors_dict in self.species_dict[label].rotors_dict.values():
-                    if rotors_dict['pivots'] in [job.pivots, job.pivots[0]]:
-                        rotors_dict['scan_path'] = job.local_path_to_output_file
-                        rotors_dict['scan_software'] = job.job_adapter
+                rotor = get_job_rotor(self.species_dict[label].rotors_dict, job)
+                if rotor is not None:
+                    rotor['scan_path'] = job.local_path_to_output_file
+                    rotor['scan_software'] = job.job_adapter
             self.save_restart_dict()
             return True
 
@@ -2894,24 +2902,11 @@ class Scheduler(object):
                     if 'directed_scan' not in self.job_dict[label].keys():
                         # We're spawning the first brute force scan jobs for this species.
                         self.job_dict[label]['directed_scan'] = dict()
-                    # Check that this job isn't already running on the server (from a restarted project).
-                    for directed_scan_job in self.job_dict[label]['directed_scan'].values():
-                        if directed_scan_job.torsions == nested_torsions(torsions) \
-                                and directed_scan_job.job_name in self.unfinished_job_names(label) \
-                                and not ('brute' in directed_scan_type and directed_scan_job.rotor_index == i):
-                            break
-                    else:
-                        if 'cont' in directed_scan_type:
-                            for directed_pivots, job in self.job_dict[label]['directed_scan'].items():
-                                if directed_pivots == rotor['pivots'] \
-                                        and self.job_dict[label]['directed_scan'][directed_pivots]:
-                                    # The previous job hasn't finished.
-                                    break
-                            else:
-                                rotor.update(cont_indices=list(), original_dihedrals=list(), directed_scan=dict())
-                                self.spawn_directed_scan_jobs(label, rotor_index=i)
-                        else:
-                            self.spawn_directed_scan_jobs(label, rotor_index=i)
+                    if 'cont' in directed_scan_type:
+                        if self.count_unfinished_scan_points(label=label, rotor_index=i):
+                            continue
+                        rotor.update(cont_indices=list(), original_dihedrals=list(), directed_scan=dict())
+                    self.spawn_directed_scan_jobs(label, rotor_index=i)
                 elif not self.rotor_scan_owed_to_a_pipe_run(self.species_dict[label], i) \
                         and not any(is_same_pivot(torsions, scan_torsion)
                                     and scan_job.job_name in self.unfinished_job_names(label)
@@ -4173,7 +4168,7 @@ class Scheduler(object):
                     # no more counters to increment, all done!
                     logger.info(f'Completed all jobs for the continuous directed rotor scan for species {label} '
                                 f'between pivots {rotor_dict["pivots"]}')
-                    self.process_directed_scans(label, rotor_dict['pivots'])
+                    self.process_directed_scans(label, rotor_index)
                     return
 
             modified_xyz = xyz
@@ -4207,17 +4202,18 @@ class Scheduler(object):
                          directed_scan_type=directed_scan_type, torsions=torsions, dihedrals=dihedrals,
                          rotor_index=rotor_index)
 
-    def process_directed_scans(self, label: str, pivots: list[int] | list[list[int]]):
+    def process_directed_scans(self, label: str, rotor_index: int):
         """
-        Process all directed rotors for a species and check the quality of the scan.
+        Process the directed scan of one rotor. Another rotor about the same bond is left alone.
 
         Args:
             label (str): The species label.
-            pivots (list[int] | list[list[int]]): The rotor pivots.
+            rotor_index (int): The rotor's index in ``species.rotors_dict``.
         """
         for rotor_dict_index in self.species_dict[label].rotors_dict.keys():
             rotor_dict = self.species_dict[label].rotors_dict[rotor_dict_index]  # avoid modifying the iterator
-            if rotor_dict['pivots'] == pivots:
+            pivots = rotor_dict['pivots']
+            if rotor_dict_index == rotor_index:
                 # identified a directed scan (either continuous or brute force, they're treated the same here)
                 dihedrals = [[float(dihedral) for dihedral in dihedral_string_tuple]
                              for dihedral_string_tuple in rotor_dict['directed_scan'].keys()]
@@ -6193,7 +6189,7 @@ class Scheduler(object):
                 log_file_path=job.local_path_to_output_file,
                 initial_angle=calculate_dihedral_angle(
                     coords=self.species_dict[label].get_xyz(),
-                    torsion=self.species_dict[label].rotors_dict[job.rotor_index]['torsion']))
+                    torsion=nested_torsions(self.species_dict[label].rotors_dict[job.rotor_index]['torsion'])[0]))
             self.species_dict[label].rotors_dict[job.rotor_index]['original_dihedrals'] = \
                 [calculate_dihedral_angle(coords=job.xyz, torsion=job.torsions[0], index=0, units='degs')]
             if energies is None:
@@ -6374,6 +6370,7 @@ class Scheduler(object):
     def check_directed_scan_job(self, label: str, job: JobAdapter):
         """
         Check that a directed scan job for a specific dihedral angle converged successfully, otherwise troubleshoot.
+        A result with no energy does not replace an earlier one that has an energy at the same angle.
 
         Args:
             label (str): The species label.
@@ -6385,11 +6382,13 @@ class Scheduler(object):
                 is_isomorphic = True
             else:
                 is_isomorphic = self.species_dict[label].check_xyz_isomorphism(xyz=xyz, verbose=False)
-            for rotor_dict in self.species_dict[label].rotors_dict.values():
-                if rotor_dict['pivots'] == job.pivots:
-                    key = tuple(f'{dihedral:.2f}' for dihedral in job.dihedrals)
-                    rotor_dict['directed_scan'][key] = {'energy': parser.parse_e_elect(
-                        log_file_path=job.local_path_to_output_file),
+            rotor_dict = get_job_rotor(self.species_dict[label].rotors_dict, job)
+            if rotor_dict is not None:
+                key = tuple(f'{dihedral:.2f}' for dihedral in job.dihedrals)
+                energy = parser.parse_e_elect(log_file_path=job.local_path_to_output_file)
+                if energy is not None or rotor_dict['directed_scan'].get(key, dict()).get('energy') is None:
+                    rotor_dict['directed_scan'][key] = {
+                        'energy': energy,
                         'xyz': xyz,
                         'is_isomorphic': is_isomorphic,
                         'trsh': job.ess_trsh_methods,
@@ -6667,7 +6666,7 @@ class Scheduler(object):
 
     def count_unfinished_scan_points(self, label: str, rotor_index: int) -> int:
         """
-        Count the jobs of a brute-force directed scan that have not finished.
+        Count the jobs of a rotor's directed scan that have not finished.
 
         A point that was run again counts until its rerun ends, and so does one held back or left on an unreadable
         queue (see ``unfinished_job_names()``).
@@ -6681,7 +6680,6 @@ class Scheduler(object):
         """
         unfinished = self.unfinished_job_names(label)
         return sum(job.job_name in unfinished and job.rotor_index == rotor_index
-                   and 'brute_force' in job.directed_scan_type
                    for job in self.job_dict[label]['directed_scan'].values())
 
     def get_known_scan_points(self, label: str, rotor_index: int) -> list[list[float]]:
@@ -7006,6 +7004,16 @@ class Scheduler(object):
                 if job.execution_type == 'incore' and job.job_status[0] == 'done':
                     self.completed_incore_jobs.append(job.job_id)
 
+    def reset_rotors(self, label: str):
+        """
+        Drop the outcome of each rotor scan of a species whose geometry changes, so that its rotors are scanned again.
+
+        Args:
+            label (str): The species label.
+        """
+        for rotor in (self.species_dict[label].rotors_dict or dict()).values():
+            rotor.update(scan_path='', invalidation_reason='', success=None, symmetry=None)
+
     def troubleshoot_negative_freq(self,
                                    label: str,
                                    job: JobAdapter,
@@ -7041,6 +7049,7 @@ class Scheduler(object):
                         f'negative frequency with perturbed conformers...')
             logger.info(f'conformers:')
             self.delete_all_species_jobs(label)
+            self.reset_rotors(label)
             conformers_note = self.output[label]['conformers']
             history = get_conformer_isomorphism_trsh_history(conformers_note)
             if history or is_conformer_isomorphism_trsh_exhausted(conformers_note):
@@ -7146,11 +7155,8 @@ class Scheduler(object):
                 self.output[label]['geo_e_elect'], self.output[label]['geo_level'] = None, None
                 self.output[label]['conformer_verified'] = None
                 self.output[label]['conformer_verified_cause'] = ''
+                self.reset_rotors(label)
                 for rotor in self.species_dict[label].rotors_dict.values():
-                    rotor['scan_path'] = ''
-                    rotor['invalidation_reason'] = ''
-                    rotor['success'] = None
-                    rotor['symmetry'] = None
                     if rotor['scan'] == torsions_to_scans(job.torsions)[0]:
                         rotor['times_dihedral_set'] += 1
                     rotor['trsh_methods'] = [trsh_method for trsh_method in rotor['trsh_methods']
@@ -7453,6 +7459,9 @@ class Scheduler(object):
             logger.warning(f'Could not troubleshoot scan job {job.job_name} of TS {label} '
                            f'(rotor {rotor["pivots"] if rotor is not None else job.rotor_index}). '
                            f'Leaving this rotor as a harmonic mode; not switching the TS guess.')
+        elif self.species_dict[label].is_ts and job.job_type == 'directed_scan':
+            logger.warning(f'Could not troubleshoot job {job.job_name}, a point of the directed scan of TS {label} '
+                           f'between pivots {job.pivots}. The scan goes on without this point, and the TS guess stays.')
         elif self.species_dict[label].is_ts and not self.species_dict[label].ts_guesses_exhausted \
                 and conformer is None:
             # Only switch TS guess when a full optimization fails, not when a single
@@ -8158,6 +8167,24 @@ def tracked_queue_job_ids(job_dict: dict,
         list: The job IDs. Incore jobs and jobs without an ID are left out.
     """
     return [job_id for _, _, job_id in tracked_queue_jobs(job_dict, running_jobs, server)]
+
+
+def get_job_rotor(rotors_dict: dict | None, job: JobAdapter) -> dict | None:
+    """
+    Get the rotor that a scan job belongs to, by the job's ``rotor_index``, since several rotors can share a bond.
+    Only if the index names no rotor of the species, the first rotor about the bond of the job is taken.
+
+    Args:
+        rotors_dict (dict | None): The rotors of the species.
+        job (JobAdapter): The scan job.
+
+    Returns:
+        dict | None: The rotor, ``None`` if there is none.
+    """
+    rotors, pivots = rotors_dict or dict(), job.pivots or list()
+    if job.rotor_index in rotors:
+        return rotors[job.rotor_index]
+    return next((rotor for rotor in rotors.values() if rotor['pivots'] in [pivots, *pivots[:1]]), None)
 
 
 def may_be_in_queue(job: JobAdapter) -> bool:

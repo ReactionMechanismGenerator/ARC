@@ -1160,7 +1160,7 @@ class ARCSpecies(object):
                                         float(directed_scan_val) if directed_scan_val not in (None, 'None') else None
                                 elif directed_scan_key == 'xyz':
                                     self.rotors_dict[index][key][dihedrals][directed_scan_key] = \
-                                        str_to_xyz(directed_scan_val)
+                                        str_to_xyz(directed_scan_val) if directed_scan_val is not None else None
                                 else:
                                     self.rotors_dict[index][key][dihedrals][directed_scan_key] = directed_scan_val
                     else:

@@ -31,7 +31,7 @@ from arc.parser.parser import parse_e_elect, parse_geometry
 from arc.scheduler import Scheduler
 from arc.species.converter import str_to_xyz
 from arc.species.species import ARCSpecies, TSGuess
-from arc.species.vectors import calculate_dihedral_angle
+from arc.species.vectors import calculate_dihedral_angle, calculate_distance
 
 
 REAL_SLEEP = time.sleep
@@ -963,14 +963,14 @@ class TestKilledDuringASubmission(_FakeQueueTestCase):
                                          jobs, ARC has not read its result, and the next point is not submitted.
 
         Returns:
-            list: The number of points that the scan holds, at each call of ``process_directed_scans()``.
+            list: The number of points that the processed scan holds, at each call of ``process_directed_scans()``.
         """
         points = list()
 
         def observe_processing(frame, event, arg):
             if event == 'call' and frame.f_code is Scheduler.process_directed_scans.__code__:
                 species = frame.f_locals['self'].species_dict[frame.f_locals['label']]
-                points.append(len(species.rotors_dict[0]['directed_scan']))
+                points.append(len(species.rotors_dict[frame.f_locals['rotor_index']]['directed_scan']))
             if event == 'call' and frame.f_code is Scheduler.check_directed_scan_job.__code__ and at_its_end \
                     and len(self.queue.accepted) == 1 + killed_at_point:
                 raise _Killed
@@ -1027,9 +1027,9 @@ class TestKilledDuringASubmission(_FakeQueueTestCase):
         points = self.scan('local', scan_types=('brute_force_sp_diagonal',))
         self.assertEqual((points, self.scan_submissions()), ([45], 46))
 
-    def test_two_scans_of_one_torsion_share_their_points(self):
+    def test_two_scans_of_one_torsion_have_their_own_points(self):
         points = self.scan('local', scan_types=('brute_force_sp', 'brute_force_opt'))
-        self.assertEqual((points, self.scan_submissions()), ([45], 46))
+        self.assertEqual((points, self.scan_submissions()), ([45, 45], 92))
 
     def test_a_diagonal_scan_killed_at_its_second_point_has_all_its_points(self):
         self.assert_scan_is_whole(killed_at_point=2, scan_types=('brute_force_sp_diagonal',))
@@ -1278,7 +1278,8 @@ class TestKilledDuringASubmission(_FakeQueueTestCase):
         self.assertEqual((rotor['success'], rotor['invalidation_reason'], rotor['scan_path']), (False, reason, ''))
         errors = [error for error in self.errors if 'N2H4' in error]
         self.assertEqual(len(errors), 1, errors)
-        self.assertTrue(reason in errors[0] and str(rotor['pivots']) in errors[0], errors)
+        self.assertIn(reason, errors[0])
+        self.assertIn(str(rotor['pivots']), errors[0])
         self.assertEqual(self.rotor_files(), [])
 
     def test_a_directed_scan_with_some_results_is_processed_with_them(self):
@@ -1315,7 +1316,8 @@ class TestKilledDuringASubmission(_FakeQueueTestCase):
                     for angle, energy in zip(('-120.00', '0.00', '120.00'), energies, strict=True)}}
             for i, (scan_type, torsions, energies) in enumerate(scans)}
         with patch('arc.scheduler.rotor_scan_resolution', 120):
-            self.scheduler.process_directed_scans('N2H4', pivots=[[1, 2]])
+            for i in rotors:
+                self.scheduler.process_directed_scans('N2H4', rotor_index=i)
         return list(rotors.values())
 
     def test_a_directed_scan_whose_jobs_give_no_energy_fails_its_rotor(self):
@@ -1352,6 +1354,188 @@ class TestKilledDuringASubmission(_FakeQueueTestCase):
         self.assertEqual([rotor['success'] for rotor in rotors], [None, None])
         self.assertEqual(self.rotor_files(),
                          ['[1, 2].png', '[[1, 2]]_brute_force_opt.yml', '[[1, 2]]_brute_force_sp.yml'])
+
+    @staticmethod
+    def fates(letters):
+        """Give the fates of scan jobs: G is a good job, N one with no log, H one of a high energy, C a crashed one."""
+        return [({'G': 'good', 'N': 'none', 'H': 'high', 'C': 'crash'}[letter], 1) for letter in letters]
+
+    def scan_with_fates(self, letters, scan_types=('cont_opt',), resolution=120, plan=None, **kwargs):
+        """
+        Scan N2H4 with a given fate of each scan job.
+
+        Args:
+            letters (str): The fates of the first scan jobs (see ``fates()``). The later ones end well.
+            scan_types (tuple, optional): The types of the directed scans of the rotor.
+            resolution (int, optional): The angle between two points.
+            plan (dict, optional): The fates of the other jobs (see ``_Queue``).
+
+        Returns:
+            list: The number of points that the processed scan holds, at each call of ``process_directed_scans()``.
+        """
+        plan = {'directed_scan': self.fates(letters), **(plan or dict())}
+        with patch('arc.scheduler.rotor_scan_resolution', resolution):
+            return self.scan('local', scan_types=scan_types, plan=plan, **kwargs)
+
+    def rotor(self, index=0):
+        """The rotor of N2H4 with a given index, as the run left it."""
+        return self.scheduler.species_dict['N2H4'].rotors_dict[index]
+
+    def scan_jobs(self):
+        """The scan jobs of N2H4 that ARC made, in turn."""
+        return list(self.scheduler.job_dict['N2H4']['directed_scan'].values())
+
+    def test_a_continuous_scan_goes_on_without_a_failed_point_and_a_restart_does_not_repeat_it(self):
+        points = self.scan_with_fates('GGGNNGG', resolution=60)
+        errors = [error for error in self.errors if 'without this point' in error]
+        with self.subTest('the scan'):
+            self.assertEqual((points, self.scan_submissions(), len(self.rotor_files())), ([5], 7, 2))
+        with self.subTest('the error'):
+            self.assertEqual(len(errors), 1, self.errors)
+            for text in ('N2H4', '[[1, 2]]', '150.27'):
+                self.assertIn(text, errors[0])
+        for restart in (1, 2):
+            with self.subTest(restart=restart), patch('arc.scheduler.rotor_scan_resolution', 60):
+                self.queue.plan['directed_scan'] = self.fates('GGGNN')
+                self.restart_arc('local', also=('rotors',))
+                self.assertEqual((self.scan_submissions(), len(self.rotor()['directed_scan'])), (7, 5))
+
+    def test_a_continuous_scan_ends_with_the_points_it_has(self):
+        """Each point that fails for good has one error. A scan with no point fails its rotor with a reason."""
+        for letters, submissions, points, failed in (('N' * 20, 6, 0, 3), ('NNGG', 4, 2, 1), ('GGNN', 4, 2, 1),
+                                                     ('G' + 'C' * 20, 7, 1, 2)):
+            with self.subTest(fates=letters):
+                processed = self.scan_with_fates(letters)
+                errors = [error for error in self.errors if 'without this point' in error]
+                self.assertEqual((processed, self.scan_submissions(), len(errors)), ([points], submissions, failed))
+                reason = '' if points else '0 of 3 points of the directed scan gave an energy'
+                self.assertEqual(self.rotor()['invalidation_reason'], reason)
+
+    def test_the_point_after_a_failed_one_starts_from_the_input_geometry_of_the_failed_one(self):
+        """The first point gives an expanded geometry, which the failed second point and the third one start from."""
+        self.scan_with_fates('HNNG')
+        n_n = [calculate_distance(coords=job.xyz, atoms=[0, 1]) for job in self.scan_jobs()]
+        self.assertEqual(len(n_n), 4)
+        self.assertAlmostEqual(n_n[3], n_n[1], places=4)
+        self.assertGreater(n_n[3], n_n[0] + 0.01)
+
+    def test_two_scans_of_one_bond_have_their_own_jobs_results_and_files(self):
+        points = self.scan_with_fates('GGGGGHG', scan_types=('brute_force_sp', 'cont_opt'))
+        self.assertEqual((points, self.scan_submissions()), ([3, 3], 7))
+        for index, (scan_type, wanted) in enumerate((('brute_force_sp', dict()), ('cont_opt', {'90.27': '262.55'}))):
+            with self.subTest(scan_type=scan_type):
+                rotor = self.rotor(index)
+                self.assertEqual(os.path.basename(rotor['scan_path']), f'[[1, 2]]_{scan_type}.yml')
+                in_file = {key: point['energy'] for (key,), point in
+                           read_yaml_file(rotor['scan_path'])['directed_scan'].items()}
+                self.assertEqual(len(in_file), 3)
+                self.assertEqual({key: energy for key, energy in in_file.items() if energy != '0.00'}, wanted)
+                self.assertEqual({key: f'{point["energy"]:.2f}' for (key,), point in rotor['directed_scan'].items()},
+                                 in_file)
+
+    def test_a_scan_by_the_ess_leaves_the_file_of_another_scan_of_its_bond(self):
+        self.scan_with_fates('GGGG', scan_types=('ess', 'brute_force_sp'))
+        by_type = {rotor['directed_scan_type']: rotor['scan_path'] for rotor in (self.rotor(0), self.rotor(1))}
+        self.assertEqual(os.path.basename(by_type['brute_force_sp']), '[[1, 2]]_brute_force_sp.yml')
+        self.assertNotEqual(by_type['ess'], by_type['brute_force_sp'])
+
+    def test_a_failed_scan_is_run_again_at_the_geometry_after_an_imaginary_frequency(self):
+        """No point of the first scan has a result, and its reason goes with the old geometry."""
+        points = self.scan_with_fates('N' * 8, scan_types=('brute_force_sp',), also=('rotors', 'freq'),
+                                      plan={'opt': [('good', 1), ('turned', 1)], 'freq': [('imaginary', 6)]})
+        self.assertEqual((self.rotor()['success'], self.rotor()['invalidation_reason']), (None, ''))
+        self.assert_only_new_points(points, old_jobs=8, new_jobs=4, cancelled=0, processed=(0, 3))
+
+    def test_a_whole_scan_is_run_again_at_the_geometry_after_an_imaginary_frequency(self):
+        for scan_type, jobs in (('cont_opt', 3), ('brute_force_opt', 4), ('brute_force_sp', 4)):
+            with self.subTest(scan_type=scan_type):
+                points = self.scan_with_fates('', scan_types=(scan_type,), also=('rotors', 'freq'),
+                                              plan={'opt': [('good', 1), ('turned', 1)], 'freq': [('imaginary', 9)]})
+                self.assert_only_new_points(points, old_jobs=jobs, new_jobs=jobs, cancelled=0, processed=(3, 3))
+
+    def test_an_ordinary_scan_is_run_again_at_the_geometry_after_an_imaginary_frequency(self):
+        species = ARCSpecies(label='N2H4', smiles='NN', xyz=parse_geometry(os.path.join(LOGS, 'N2H4_opt.out')))
+        self.start('local', species, also=('rotors', 'freq'),
+                   plan={'opt': [('good', 1), ('turned', 1)], 'freq': [('imaginary', 9)]})
+        self.assertEqual(len([job for job in self.queue.accepted if job.name.startswith('scan_')]), 2)
+
+    def scan_ts(self, scan_type, letters):
+        """
+        Optimize a TS from its one guess, which is chosen, and scan its rotor. The guess stays.
+
+        Args:
+            scan_type (str): The type of the directed scan.
+            letters (str): The fates of the first scan jobs (see ``fates()``).
+
+        Returns:
+            list: The warnings that name the guess.
+        """
+        xyz = parse_geometry(os.path.join(LOGS, 'N2H4_opt.out'))
+        ts = ARCSpecies(label='N2H4', is_ts=True, smiles='NN', xyz=xyz, directed_rotors={scan_type: ['all']})
+        guess, = ts.ts_guesses
+        guess.opt_xyz, guess.energy, guess.index = xyz, 0.0, 0
+        ts.chosen_ts, ts.chosen_ts_list, ts.ts_guesses_exhausted, ts.final_xyz = 0, [0], False, xyz
+        with patch('arc.scheduler.rotor_scan_resolution', 120):
+            self.start('local', ts, plan={'directed_scan': self.fates(letters)}, also=('rotors',))
+        ts = self.scheduler.species_dict['N2H4']
+        self.assertEqual((ts.chosen_ts, ts.ts_guesses_exhausted), (0, False))
+        return [warning for warning in self.warnings if 'without this point, and the TS guess stays' in warning]
+
+    def test_a_ts_whose_scan_has_no_result_keeps_its_guess(self):
+        """Each of the four points has one warning, and the rotor has the reason of a scan with no result."""
+        self.assertEqual(len(self.scan_ts('brute_force_sp', 'C' * 40)), 4)
+        self.assertIs(self.rotor()['success'], False)
+        self.assertEqual(self.rotor()['invalidation_reason'], '0 of 4 points of the directed scan gave an energy')
+
+    def test_a_ts_keeps_its_guess_and_its_scan_without_a_failed_point(self):
+        self.assertEqual(len(self.scan_ts('cont_opt', 'GCCCCCG')), 1)
+        self.assertEqual((len(self.rotor()['directed_scan']), self.scan_submissions()), (2, 7))
+        self.assertTrue(os.path.isfile(self.rotor()['scan_path']))
+        self.assert_converged()
+
+    def scan_with_an_unreadable_point(self, number, *names):
+        """
+        Scan N2H4 by single points, where some of ARC's parsers find nothing in the log of one scan job.
+
+        Args:
+            number (int): The number of the scan job.
+            names (tuple): The names of the parsers.
+
+        Returns:
+            dict: The point of this job.
+        """
+        def blind(parse):
+            def parse_other_jobs(log_file_path, *args, **kwargs):
+                jobs = [job.name for job in self.queue.accepted if job.name.startswith('directed_scan')]
+                if os.path.basename(os.path.dirname(log_file_path)) in jobs[number - 1:number]:
+                    return None
+                return parse(log_file_path, *args, **kwargs)
+            return parse_other_jobs
+
+        with contextlib.ExitStack() as patches:
+            for name, parse in (('parse_e_elect', parse_e_elect), ('parse_geometry', parse_geometry)):
+                if name in names:
+                    patches.enter_context(patch(f'arc.scheduler.parser.{name}', new=blind(parse)))
+            self.scan_with_fates('', scan_types=('brute_force_sp',))
+        self.angle = f'{self.scan_jobs()[number - 1].dihedrals[0]:.2f}'
+        return self.rotor()['directed_scan'][(self.angle,)]
+
+    def test_a_restart_loads_a_scan_point_with_no_geometry(self):
+        point = self.scan_with_an_unreadable_point(2, 'parse_e_elect', 'parse_geometry')
+        self.assertEqual((point['energy'], point['xyz']), (None, None))
+        self.restart_arc('local', also=('rotors',))
+        point = self.rotor()['directed_scan'][(self.angle,)]
+        self.assertEqual((point['energy'], point['xyz'], self.scan_submissions()), (None, None, 4))
+
+    def test_a_job_with_no_energy_does_not_replace_the_energy_of_its_angle(self):
+        """The fourth job has the angle of the first one."""
+        point = self.scan_with_an_unreadable_point(4, 'parse_e_elect')
+        self.assertEqual((self.angle, point['energy']), ('-29.73', 0.0))
+
+    def test_a_directed_scan_by_the_ess_whose_output_is_no_scan_fails_its_rotor(self):
+        self.assertEqual(self.scan_with_fates('', scan_types=('ess',)), [])
+        self.assertIs(self.rotor()['success'], False)
+        self.assertIn('Could not read energies', self.rotor()['invalidation_reason'])
 
     def ts_guess_record(self, kill_at=None):
         """
