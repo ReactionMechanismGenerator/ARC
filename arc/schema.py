@@ -161,7 +161,7 @@ class Species(BaseModel):
     conformers: list | None = None
     conformers_before_opt: list | None = None
     consider_all_diastereomers: Flag = True
-    deduced_state: list[str] | None = None
+    deduced_state: dict[str, StrictInt | None] | list[str] | None = None
     derived_stability_verdict: dict | None = None
     directed_rotors: dict | None = None
     e0: Number | None = None

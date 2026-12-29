@@ -924,8 +924,12 @@ class TestSchemaDrift(unittest.TestCase):
         """Test that a restarted TS still knows, after validation, which of its values the user did not state"""
         ts = ARCSpecies(species_dict={'label': 'TS0', 'is_ts': True, 'xyz': 'O 0 0 0\nH 0 0 1\nH 0 1 0'})
         validated = validate_input_dict({'project': 'listed_ts', 'species': [ts.as_dict()]})['species'][0]
-        self.assertEqual(validated['deduced_state'], ['charge', 'multiplicity'])
+        self.assertEqual(validated['deduced_state'], {'charge': 0, 'multiplicity': 1})
         self.assertEqual(ARCSpecies(species_dict=validated).deduced_state, ['charge', 'multiplicity'])
+        for deduced_state in (['charge', 'multiplicity'], {'charge': -1, 'multiplicity': None}):
+            validated = validate_input_dict({'project': 'listed_ts',
+                                             'species': [{**ts.as_dict(), 'deduced_state': deduced_state}]})
+            self.assertEqual(validated['species'][0]['deduced_state'], deduced_state)
 
     def test_reaction_as_dict_keys_are_modeled(self):
         """Drift guard: every key ARCReaction.as_dict() writes must be modeled by Reaction"""

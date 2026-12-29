@@ -11351,6 +11351,16 @@ class TestSchedulerListedTSState(unittest.TestCase):
                        H -0.4 1.0 0.0
                        H -0.4 -0.5 0.87
                        H -0.4 -0.5 -0.87"""}
+    dianion = {'label': 'CO3-2 + H2O <=> HCO3- + OH-',
+               'smiles': {'CO3-2': '[O-]C(=O)[O-]', 'H2O': 'O', 'HCO3-': 'OC(=O)[O-]', 'OH-': '[OH-]'},
+               'multiplicity': None,
+               'xyz': """C 0.0 0.0 0.0
+                         O 1.3 0.0 0.0
+                         O -0.65 1.126 0.0
+                         O -0.65 -1.126 0.0
+                         H 2.3 0.3 0.0
+                         O 3.4 0.5 0.0
+                         H 3.9 -0.3 0.0"""}
 
     def build_scheduler(self, species_list, rxn_list, restart_dict=None, sp=False):
         """
@@ -11372,6 +11382,24 @@ class TestSchedulerListedTSState(unittest.TestCase):
                          rxn_list=rxn_list, opt_level=level, sp_level=level, freq_level=level,
                          project_directory=project_directory, testing=True, restart_dict=restart_dict,
                          job_types={job_type: sp and job_type == 'sp' for job_type in initialize_job_types()})
+
+    def build_with_listed_ts(self, reaction, ts_dict, restart_dict=None):
+        """
+        Build a testing Scheduler of a reaction whose TS is listed among the species.
+
+        Args:
+            reaction (dict): The reaction, one of the dictionaries of this class.
+            ts_dict (dict): The keys of the TS dictionary other than ``label`` and ``is_ts``.
+            restart_dict (dict, optional): The restart dictionary.
+
+        Returns:
+            tuple[Scheduler, ARCSpecies]: The scheduler and the TS.
+        """
+        wells = [ARCSpecies(label=label, smiles=smiles) for label, smiles in reaction['smiles'].items()]
+        rxn = ARCReaction(label=reaction['label'], multiplicity=reaction['multiplicity'], r_species=wells[:2],
+                          p_species=wells[2:], ts_label='TS0')
+        ts = ARCSpecies(species_dict={'label': 'TS0', 'is_ts': True, **copy.deepcopy(ts_dict)})
+        return self.build_scheduler(wells + [ts], [rxn], restart_dict=copy.deepcopy(restart_dict)), ts
 
     def run_first_job(self, reaction, ts_dict, rxn=None):
         """
@@ -11490,25 +11518,26 @@ class TestSchedulerListedTSState(unittest.TestCase):
         """Test that two reactions of one listed TS must agree on its multiplicity, or ARC stops before any job"""
         labels = self.triplet['label'], 'NO + HO2 <=> HNO + O2'
 
-        def build(multiplicity):
-            """Build a Scheduler of a triplet reaction and its reverse at the given multiplicity, return the TS"""
+        def build(*multiplicities):
+            """Build a Scheduler of a reaction and its reverse at the given multiplicities, return the TS"""
             wells = [ARCSpecies(label=label, smiles=smiles) for label, smiles in self.triplet['smiles'].items()]
-            rxns = [ARCReaction(label=labels[0], multiplicity=3, r_species=wells[:2], p_species=wells[2:],
-                                ts_label='TS0'),
-                    ARCReaction(label=labels[1], multiplicity=multiplicity, r_species=wells[2:],
+            rxns = [ARCReaction(label=labels[0], multiplicity=multiplicities[0], r_species=wells[:2],
+                                p_species=wells[2:], ts_label='TS0'),
+                    ARCReaction(label=labels[1], multiplicity=multiplicities[1], r_species=wells[2:],
                                 p_species=wells[:2], ts_label='TS0')]
             ts = ARCSpecies(species_dict={'label': 'TS0', 'is_ts': True})
             self.build_scheduler(species_list=wells + [ts], rxn_list=rxns)
             return ts
 
-        with self.subTest('different multiplicities'), patch.object(JobAdapter, 'execute') as execute:
-            with self.assertRaises(SpeciesError) as cm:
-                build(multiplicity=1)
-            self.assertRegex(str(cm.exception), rf'TS0.*{re.escape(labels[0])}.*multiplicity of 3\b.*'
-                                                rf'{re.escape(labels[1])}.*multiplicity of 1\b')
-            execute.assert_not_called()
+        for first, last in ((3, 1), (1, 3)):
+            with self.subTest(first=first, last=last), patch.object(JobAdapter, 'execute') as execute:
+                with self.assertRaises(SpeciesError) as cm:
+                    build(first, last)
+                self.assertRegex(str(cm.exception), rf'TS0.*{re.escape(labels[0])}.*multiplicity of {first}\b.*'
+                                                    rf'{re.escape(labels[1])}.*multiplicity of {last}\b')
+                execute.assert_not_called()
         with self.subTest('the same multiplicity'), patch.object(JobAdapter, 'execute'):
-            ts = build(multiplicity=3)
+            ts = build(3, 3)
             self.assertEqual((ts.charge, ts.multiplicity), (0, 3))
 
     def test_a_ts_loaded_from_an_arkane_yaml_file_keeps_its_state(self):
@@ -11562,7 +11591,7 @@ class TestSchedulerListedTSState(unittest.TestCase):
         return ts_dict
 
     def test_an_older_restart_file_of_a_triplet_reaction(self):
-        """Test that the multiplicity in a restart file with no ``deduced_state`` holds, with a warning"""
+        """Test that a file with no ``deduced_state`` gives a warning if the reaction has another multiplicity"""
         self.check_the_stated_singlet_holds(self.get_older_restart_dict(self.triplet))
 
     def test_an_older_restart_file_of_an_anionic_reaction(self):
@@ -11572,7 +11601,123 @@ class TestSchedulerListedTSState(unittest.TestCase):
         with self.assertRaises(SpeciesError) as cm:
             self.run_first_job(self.anion, ts_dict)
         self.assertRegex(str(cm.exception), r"Impossible multiplicity for species TS0.*Correct the 'charge' or the "
-                                            r"'multiplicity' of TS0.*if TS0 has run already, clear its results")
+                                            r"'multiplicity' of TS0.*if TS0 has run already, clear its results.*"
+                                            r"'output'.*'running_jobs'.*'species'.*as in the input file.*'xyz'")
+
+    def test_a_value_that_is_edited_in_the_restart_file_counts_as_given(self):
+        """Test that ARC does not take a multiplicity or a charge that a user edits in the restart file for its own"""
+        ts_dict = self.run_first_job(self.triplet, {'xyz': self.triplet['xyz']})[0].as_dict()
+        with self.subTest(edited='multiplicity'):
+            self.check_the_stated_singlet_holds({**ts_dict, 'multiplicity': 1})
+        with self.subTest(edited='charge'):
+            with self.assertRaisesRegex(SpeciesError, r'TS0.*charge of 2\b.*charge of 0\b'):
+                self.run_first_job(self.triplet, {**ts_dict, 'charge': 2})
+        older_dict = {**ts_dict, 'deduced_state': ['charge', 'multiplicity']}
+        with self.subTest('a list of names', multiplicity=3):
+            ts, state, messages = self.run_first_job(self.triplet, older_dict)
+            self.assertEqual((state, messages, ts.deduced_state), ('0 3', list(), ['charge']))
+        with self.subTest('a list of names', multiplicity=1):
+            self.check_the_stated_singlet_holds({**older_dict, 'multiplicity': 1})
+
+    def get_finished_output(self, *labels):
+        """
+        Get the output dictionary of a run that finished the opt and freq jobs of each species.
+
+        Args:
+            labels (str): The species labels.
+
+        Returns:
+            dict: The ``output`` entry of the restart dictionary.
+        """
+        return {label: {'paths': {'geo': f'{label}_opt.log', 'freq': f'{label}_freq.log', 'sp': '', 'composite': ''},
+                        'job_types': {'opt': True, 'freq': True, 'sp': False, 'composite': False},
+                        'convergence': None, 'conformers': '', 'isomorphism': '', 'restart': '', 'errors': '',
+                        'warnings': '', 'info': ''} for label in labels}
+
+    def get_running_opt_job(self, ts_dict):
+        """
+        Get the restart dictionary of a run that stopped during the optimization of a TS that is in no reaction.
+
+        Args:
+            ts_dict (dict): The keys of the TS dictionary other than ``label`` and ``is_ts``.
+
+        Returns:
+            dict: The restart dictionary, with no results.
+        """
+        ts = ARCSpecies(species_dict={'label': 'TS0', 'is_ts': True, **copy.deepcopy(ts_dict)})
+        with patch.object(JobAdapter, 'execute'):
+            sched = self.build_scheduler([ts], list())
+            sched.run_job(label='TS0', job_type='opt', level_of_theory=sched.opt_level,
+                          xyz=ts.ts_guesses[0].get_xyz())
+        return {'running_jobs': {'TS0': [job.as_dict() for job in sched.job_dict['TS0']['opt'].values()]}}
+
+    def check_a_ts_with_results_stops_arc(self, reaction, ts_dict, restart_dict, *texts):
+        """
+        Check that ARC stops before any job, and that it says how to clear the results of the TS.
+
+        Args:
+            reaction (dict): The reaction, one of the dictionaries of this class.
+            ts_dict (dict): The keys of the TS dictionary other than ``label`` and ``is_ts``.
+            restart_dict (dict): The restart dictionary.
+            texts (str): What the error says beside the TS label and the way to clear the results.
+        """
+        with patch.object(JobAdapter, 'execute') as execute, self.assertRaises(SpeciesError) as cm:
+            self.build_with_listed_ts(reaction, ts_dict, restart_dict)
+        execute.assert_not_called()
+        for text in ('TS0', "'output'", "'running_jobs'", "'species'", "'xyz'") + texts:
+            self.assertIn(text, str(cm.exception))
+
+    def test_a_value_that_is_edited_after_jobs_had_run_stops_arc(self):
+        """Test that ARC refuses another multiplicity or charge in the restart file of a TS that has results"""
+        ts_dict = self.run_first_job(self.triplet, {'xyz': self.triplet['xyz']})[0].as_dict()
+        finished = {'output': self.get_finished_output(*self.triplet['smiles'], 'TS0')}
+        running = self.get_running_opt_job(ts_dict)
+        for results, restart_dict in (('finished jobs', finished), ('a running job', running)):
+            for name, old, new in (('multiplicity', 3, 1), ('multiplicity', 3, 2), ('charge', 0, 2), ('charge', 0, 1)):
+                with self.subTest(results=results, edited=name, new=new):
+                    self.check_a_ts_with_results_stops_arc(self.triplet, {**ts_dict, name: new}, restart_dict,
+                                                           f'{name} of {old}', f'{name} of {new}')
+
+    def test_a_reaction_does_not_change_the_state_of_a_ts_with_results(self):
+        """Test that ARC stops if a TS has results of one charge and its reaction has another charge"""
+        ts_dict = {'xyz': self.dianion['xyz'], 'multiplicity': 1}
+        saved_dict = ARCSpecies(species_dict={'label': 'TS0', 'is_ts': True, **ts_dict}).as_dict()
+        guess = saved_dict['ts_guesses'][0]
+        for results, ts_dict, restart_dict in (
+                ('finished jobs', ts_dict, {'output': self.get_finished_output(*self.dianion['smiles'], 'TS0')}),
+                ('a running job', ts_dict, self.get_running_opt_job(ts_dict)),
+                ('the energy of a guess', {**saved_dict, 'ts_guesses': [{**guess, 'energy': 0.0}]}, None),
+                ('the optimized geometry of a guess',
+                 {**saved_dict, 'ts_guesses': [{**guess, 'opt_xyz': guess['initial_xyz']}]}, None)):
+            with self.subTest(results=results):
+                self.check_a_ts_with_results_stops_arc(self.dianion, ts_dict, restart_dict, self.dianion['label'],
+                                                       'charge 0, multiplicity 1', 'charge -2, multiplicity 1')
+
+    def test_a_ts_with_results_goes_on_if_its_state_does_not_change(self):
+        """Test that a TS restarts if it has no results or if it has the state of its reaction already"""
+        finished = {'output': self.get_finished_output(*self.dianion['smiles'], 'TS0')}
+        for charge, restart_dict in ((dict(), None), ({'charge': -2}, finished)):
+            with self.subTest(charge=charge, results=bool(restart_dict)), patch.object(JobAdapter, 'execute'):
+                ts = self.build_with_listed_ts(
+                    self.dianion, {'xyz': self.dianion['xyz'], 'multiplicity': 1, **charge}, restart_dict)[1]
+                self.assertEqual((ts.charge, ts.multiplicity), (-2, 1))
+        for reaction, name, state in ((self.anion, 'charge', (-1, 1)), (self.triplet, 'multiplicity', (0, 3))):
+            ts_dict = self.run_first_job(reaction, {'xyz': reaction['xyz']})[0].as_dict()
+            del ts_dict[name]
+            finished = {'output': self.get_finished_output(*reaction['smiles'], 'TS0')}
+            with self.subTest(removed_from_the_restart_file=name), patch.object(JobAdapter, 'execute'):
+                ts = self.build_with_listed_ts(reaction, ts_dict, finished)[1]
+                self.assertEqual((ts.charge, ts.multiplicity), state)
+
+    def test_a_ts_whose_results_were_cleared_starts_again(self):
+        """Test that a TS with no ``output`` entry gets one, and starts from its coordinates at its reaction's state"""
+        with patch.object(JobAdapter, 'execute'):
+            sched, ts = self.build_with_listed_ts(self.dianion, {'xyz': self.dianion['xyz']},
+                                                  {'output': self.get_finished_output(*self.dianion['smiles'])})
+        self.assertEqual((ts.charge, ts.multiplicity), (-2, 1))
+        self.assertEqual([guess.get_xyz() for guess in ts.ts_guesses], [str_to_xyz(self.dianion['xyz'])])
+        self.assertFalse(sched.output['TS0']['job_types']['opt'])
+        self.assertTrue(sched.output['H2O']['job_types']['opt'])
 
     def test_a_listed_ts_with_no_source_of_a_multiplicity_is_refused(self):
         """Test that a TS with no reaction, no geometry and no multiplicity stops ARC before its first job"""

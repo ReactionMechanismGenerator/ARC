@@ -779,6 +779,9 @@ class Scheduler(object):
             if 'running_jobs' in self.restart_dict:
                 self.restore_running_jobs()
         self.initialize_output_dict()
+        for species in self.species_list:
+            if species.edited_state and self.has_ts_results(species):
+                species.check_edited_state()
         for species_output in self.output.values():
             if isinstance(species_output, dict):
                 species_output.pop('unreadable_queue', None)
@@ -871,7 +874,8 @@ class Scheduler(object):
                             if ts_species.rxn_index is None:
                                 ts_species.rxn_index = rxn.index
                             if ts_species.yml_path is None:
-                                ts_species.take_state_of_reaction(rxn.charge, rxn.multiplicity, rxn.label)
+                                ts_species.take_state_of_reaction(rxn.charge, rxn.multiplicity, rxn.label,
+                                                                  has_results=self.has_ts_results(ts_species))
                             break
                 if ts_species is None:
                     raise SchedulerError(f'Could not identify a TS species for {rxn}')
@@ -892,8 +896,9 @@ class Scheduler(object):
         for species in self.species_list:
             if species.is_ts and species.multiplicity is None and species.rxn_label is None:
                 raise SpeciesError(f'Specify the multiplicity of {species.label}: it has no reaction and no xyz.')
-            if 'charge' in species.deduced_state:
+            if 'charge' in species.deduced_state or species.edited_state:
                 species.check_multiplicity_parity()
+                species.edited_state = dict()
         for species in self.species_list:
             if not isinstance(species, ARCSpecies):
                 raise SpeciesError(f"Each species in 'species_list' must be an ARCSpecies object. "
@@ -6837,6 +6842,8 @@ class Scheduler(object):
                             break
                     else:
                         raise SchedulerError(f'Could not find species {spc_label} in the restart file')
+                    if spc_label in (job_description.get('species_labels') or list()):
+                        species.check_edited_state()
                     if 'charge' in species.deduced_state:
                         species.check_multiplicity_parity()
                     job_description['species'] = [self.species_dict[label] for label in job_description['species_labels']] \
@@ -7082,12 +7089,17 @@ class Scheduler(object):
         Initialize self.output.
         Do not initialize keys that will contain paths ('geo', 'freq', 'sp', 'composite'),
         their existence indicate the job was terminated for restarting purposes.
-        If ``label`` is not ``None``, will initialize for a specific species, otherwise will initialize for all species.
+        If ``label`` is not ``None``, will initialize for a specific species, otherwise will initialize for all species,
+        or, if ``self.output`` holds results already, only for the species that have no entry in it.
 
         Args:
             label (str, optional): A species label.
         """
-        if label is not None or not self._does_output_dict_contain_info():
+        if label is None and self._does_output_dict_contain_info():
+            for species in self.species_list:
+                if species.label not in self.output:
+                    self.initialize_output_dict(label=species.label)
+        else:
             for species in self.species_list:
                 if label is None or species.label == label:
                     if species.label not in self.output:
@@ -7125,6 +7137,27 @@ class Scheduler(object):
                                 self.output[species.label][key] = None
                             else:
                                 self.output[species.label][key] = ''
+
+    def has_ts_results(self, species: ARCSpecies) -> bool:
+        """
+        Determine whether jobs of a TS have run, or run now, so that its charge and multiplicity may not change.
+        A job under ``'tsg'`` does not count, since it searches for a TS guess and runs on the reaction.
+
+        Args:
+            species (ARCSpecies): The TS.
+
+        Returns:
+            bool: Whether the TS has a file path, a finished job type, a job of its own, or an optimized guess.
+        """
+        output = self.output.get(species.label) or dict()
+        if any((output.get('paths') or dict()).values()) \
+                or any(value is True for job_type, value in (output.get('job_types') or dict()).items()
+                       if job_type not in ['rotors', 'bde']):
+            return True
+        for job_type, jobs in self.job_dict.get(species.label, dict()).items():
+            if job_type != 'tsg' and any(species in (job.species or list()) for job in jobs.values()):
+                return True
+        return any(guess.energy is not None or guess.opt_xyz is not None for guess in species.ts_guesses)
 
     def _does_output_dict_contain_info(self):
         """

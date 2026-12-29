@@ -139,7 +139,9 @@ class ARCSpecies(object):
                                          (w/ or w/o energies), or an ESS log/input files.
         multiplicity (int, optional): The species' electron spin multiplicity. Can be determined from the
                                       adjlist/smiles/xyz (If unspecified, assumed to be either a singlet or a doublet).
+                                      A TS of a reaction takes a missing value from its reaction.
         charge (int, optional): The species' net charge. Assumed to be 0 if unspecified.
+                                A TS of a reaction takes a missing value from its reaction.
         smiles (str, optional): A `SMILES <https://en.wikipedia.org/wiki/Simplified_molecular-input_line-entry_system>`_
                                 representation for the species 2D graph.
         adjlist (str, optional): An `RMG adjacency list
@@ -254,9 +256,16 @@ class ARCSpecies(object):
         original_label (str): The species' label prior to modifications (removing forbidden characters).
         multiplicity (int): The species' electron spin multiplicity. Can be determined from the adjlist/smiles/xyz
                             (If unspecified, assumed to be either a singlet or a doublet).
+                            A TS of a reaction takes a missing value from its reaction.
         charge (int): The species' net charge. Assumed to be 0 if unspecified.
+                      A TS of a reaction takes a missing value from its reaction.
         deduced_state (list): Which of ``'charge'`` and ``'multiplicity'`` the user did not state for a TS, so that they
-                              are taken from its reaction. Empty for a species that is not a TS.
+                              are taken from its reaction. Empty for a species that is not a TS. The restart file
+                              holds a dictionary of these names and their values; a value that differs there from
+                              the TS's own was edited, and counts as given. In the older form, a list of names,
+                              every value that is present counts as given.
+        edited_state (dict): The values that ARC took for a TS and that were then edited in the restart file.
+                             Not written to the restart file.
         state_sources (dict): The label of the reaction that gave each value in ``deduced_state``. Keys are
                               ``'charge'`` and ``'multiplicity'``. Not written to the restart file.
         number_of_radicals (int): The number of radicals (inputted by the user, ARC won't attempt to determine it).
@@ -471,6 +480,7 @@ class ARCSpecies(object):
         self.optical_isomers_cause = None
         self.charge = charge
         self.deduced_state = list()
+        self.edited_state = dict()
         self.state_sources = dict()
         self.run_time = process_run_time(run_time)
         self.checkfile = checkfile
@@ -628,7 +638,7 @@ class ARCSpecies(object):
         if not isinstance(self.charge, int):
             raise SpeciesError(f'Charge for species {self.label} is not an integer. '
                                f'Got {self.charge} which is a {type(self.charge)}.')
-        if 'charge' not in self.deduced_state:
+        if 'charge' not in self.deduced_state and not self.edited_state:
             self.check_multiplicity_parity()
         if not self.is_ts and self.initial_xyz is None and self.final_xyz is None and self.mol is None \
                 and not self.conformers:
@@ -840,7 +850,7 @@ class ARCSpecies(object):
         if self.charge != 0 or self.is_ts and 'charge' not in self.deduced_state:
             species_dict['charge'] = self.charge
         if self.deduced_state:
-            species_dict['deduced_state'] = self.deduced_state.copy()
+            species_dict['deduced_state'] = {name: getattr(self, name) for name in self.deduced_state}
         if not self.compute_thermo and not self.is_ts:
             species_dict['compute_thermo'] = self.compute_thermo
         if self.thermo_at_own_level:
@@ -1067,8 +1077,17 @@ class ARCSpecies(object):
         self.multi_species = species_dict['multi_species'] if 'multi_species' in species_dict else None
         self.charge = species_dict.get('charge', 0 if self.is_ts or 'mol' in species_dict else None)
         if self.is_ts:
-            self.deduced_state = [name for name in ('charge', 'multiplicity') if species_dict.get(name) is None
-                                  or name in (species_dict.get('deduced_state') or list())]
+            taken = species_dict.get('deduced_state')
+            taken = taken if isinstance(taken, dict) else dict()
+            self.deduced_state, self.edited_state = list(), dict()
+            for name in ('charge', 'multiplicity'):
+                value = species_dict.get(name)
+                if value is None and taken.get(name) is not None:
+                    setattr(self, name, taken[name])
+                if value is None or name in taken and value == taken[name]:
+                    self.deduced_state.append(name)
+                elif name in taken:
+                    self.edited_state[name] = taken[name]
         self.compute_thermo = species_dict['compute_thermo'] if 'compute_thermo' in species_dict else not self.is_ts
         self.thermo_at_own_level = species_dict['thermo_at_own_level'] if 'thermo_at_own_level' in species_dict else False
         self.adaptive_lot_n_heavy = species_dict['adaptive_lot_n_heavy'] if 'adaptive_lot_n_heavy' in species_dict else None
@@ -1946,7 +1965,31 @@ class ARCSpecies(object):
                            f'{self.multiplicity} was requested. The nearest valid multiplicities are {valid}. '
                            f'Check the multiplicity (2S+1), the charge, and the composition of this species.')
 
-    def take_state_of_reaction(self, charge: int | None, multiplicity: int | None, rxn_label: str):
+    def get_way_to_clear_results(self) -> str:
+        """Get the part of an error text that says how to clear the results of this TS"""
+        return f"remove {self.label} from 'output' and 'running_jobs' in the restart file, and write its entry " \
+               f"under 'species' there again as in the input file, with its 'xyz'."
+
+    def check_edited_state(self):
+        """
+        Check that no value that ARC took for this TS was edited in the restart file. Only for a TS with results.
+
+        Raises:
+            SpeciesError: If the charge or the multiplicity was edited.
+        """
+        if self.edited_state:
+            old_state = ' and '.join(f'a {name} of {value}' for name, value in self.edited_state.items())
+            new_state = ' and '.join(f'a {name} of {getattr(self, name)}' for name in self.edited_state)
+            raise SpeciesError(f'{self.label} has results at {old_state}, but the restart file now gives it '
+                               f'{new_state}. If the old state is right, put {old_state} back there. If the new one '
+                               f'is right, clear the results: {self.get_way_to_clear_results()}')
+
+    def take_state_of_reaction(self,
+                               charge: int | None,
+                               multiplicity: int | None,
+                               rxn_label: str,
+                               has_results: bool = False,
+                               ):
         """
         Give this TS the charge and multiplicity of its reaction where the user did not state them.
 
@@ -1954,10 +1997,12 @@ class ARCSpecies(object):
             charge (int | None): The reaction charge.
             multiplicity (int | None): The reaction multiplicity.
             rxn_label (str): The reaction label.
+            has_results (bool, optional): Whether jobs of this TS have run, so that its state may not change.
 
         Raises:
             SpeciesError: If a stated charge differs, if another reaction gave this TS a different charge or
-                          multiplicity, or if the multiplicity does not fit the electron count.
+                          multiplicity, if the state of a TS with results would change, or if the multiplicity
+                          does not fit the electron count.
         """
         given = {name: value for name, value in (('charge', charge), ('multiplicity', multiplicity))
                  if value is not None and name in self.deduced_state}
@@ -1967,8 +2012,15 @@ class ARCSpecies(object):
                                    f'{self.state_sources[name]} has a {name} of {getattr(self, name)}, and '
                                    f'{rxn_label} has a {name} of {value}. Give each reaction a TS of its own, '
                                    f'by its ts_label.')
-        self.state_sources = {**dict.fromkeys(given, rxn_label), **self.state_sources}
         old_state = f'charge {self.charge}, multiplicity {self.multiplicity}'
+        new_state = f"charge {given.get('charge', self.charge)}, " \
+                    f"multiplicity {given.get('multiplicity', self.multiplicity)}"
+        if has_results and new_state != old_state:
+            raise SpeciesError(f'{self.label} has results at {old_state}, but its reaction {rxn_label} gives it '
+                               f'{new_state}. If the old state is right, correct the charge or the multiplicity of '
+                               f'the reaction and of its species. If the new one is right, clear the results: '
+                               f'{self.get_way_to_clear_results()}')
+        self.state_sources = {**dict.fromkeys(given, rxn_label), **self.state_sources}
         if charge is not None and 'charge' in self.deduced_state:
             self.charge = charge
         elif charge is not None and self.charge != charge:
@@ -1979,7 +2031,6 @@ class ARCSpecies(object):
         elif multiplicity is not None and self.multiplicity != multiplicity:
             logger.warning(f'{self.label} was given a multiplicity of {self.multiplicity}, but its reaction '
                            f'{rxn_label} has a multiplicity of {multiplicity}. ARC uses the given {self.multiplicity}.')
-        new_state = f'charge {self.charge}, multiplicity {self.multiplicity}'
         if new_state != old_state:
             logger.info(f'{self.label} takes the state of its reaction {rxn_label}: {new_state} (was {old_state}).')
         try:
@@ -1988,7 +2039,7 @@ class ARCSpecies(object):
             raise SpeciesError(f"{e} Correct the 'charge' or the 'multiplicity' of {self.label} in the input or "
                                f"restart file (with no 'charge' there, it takes that of its reaction), and if "
                                f"{self.label} has run already, clear its results, which belong to another charge or "
-                               f"multiplicity: remove it from 'species', 'output', and 'running_jobs' there.") from e
+                               f"multiplicity: {self.get_way_to_clear_results()}") from e
 
     def make_ts_report(self):
         """A helper function to write content into the .ts_report attribute"""

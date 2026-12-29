@@ -1309,13 +1309,25 @@ H      -1.67091600   -1.35164600   -0.93286400"""
                 self.assertEqual(ARCSpecies(**ts_dict, **stated).deduced_state, deduced_state)
                 ts = ARCSpecies(species_dict={**ts_dict, **stated})
                 self.assertEqual(ts.deduced_state, deduced_state)
-                self.assertEqual(ts.as_dict().get('deduced_state', list()), deduced_state)
+                self.assertEqual(ts.as_dict().get('deduced_state', dict()),
+                                 {name: {'charge': 0, 'multiplicity': 1}[name] for name in deduced_state})
                 self.assertEqual(ts.as_dict().get('charge'), stated.get('charge'))
+                self.assertEqual(ts.copy().deduced_state, deduced_state)
         with self.subTest('values that the dictionary marks as deduced'):
-            ts = ARCSpecies(species_dict={**ts_dict, 'charge': 0, 'multiplicity': 1, 'deduced_state': both})
+            ts = ARCSpecies(species_dict={**ts_dict, 'charge': 0, 'multiplicity': 1,
+                                          'deduced_state': {'charge': 0, 'multiplicity': 1}})
             self.assertEqual(ts.deduced_state, both)
             ts.take_state_of_reaction(charge=None, multiplicity=None, rxn_label='A <=> B')
             self.assertEqual((ts.charge, ts.multiplicity), (0, 1))
+        with self.subTest('values that differ from those that the dictionary marks as deduced'):
+            ts = ARCSpecies(species_dict={**ts_dict, 'charge': 0, 'multiplicity': 3,
+                                          'deduced_state': {'charge': 0, 'multiplicity': 1}})
+            self.assertEqual(ts.deduced_state, ['charge'])
+            self.assertEqual(ts.as_dict()['deduced_state'], {'charge': 0})
+        with self.subTest('a list of names, which says nothing about values'):
+            ts = ARCSpecies(species_dict={**ts_dict, 'charge': 0, 'multiplicity': 1, 'deduced_state': both})
+            self.assertEqual(ts.deduced_state, list())
+            self.assertNotIn('deduced_state', ts.as_dict())
         with self.subTest('an Arkane YAML file'):
             yml_path = os.path.join(ARC_TESTING_PATH, 'yml_testing', 'N4H6.yml')
             self.assertEqual(ARCSpecies(label='TS0', is_ts=True, yml_path=yml_path).deduced_state, list())

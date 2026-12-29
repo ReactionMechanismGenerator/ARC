@@ -139,6 +139,12 @@ Charge, spin, and TS metadata:
   different charge or multiplicity, and that does not state the value, stops ARC.
   A ``smiles`` or ``inchi`` with a multiplicity gives the structure of that state if its radicals sit on one
   atom. For another singlet, for example singlet O2, the structure stays that of the triplet.
+  The rules of ``charge`` and ``multiplicity`` do not touch a TS with a ``yml_path``. The search for a TS guess
+  runs at the charge and multiplicity of the reaction, and the TS's own jobs run at the given ones.
+* ``deduced_state`` - written by ARC for a TS, not set by the user: the ``charge`` and the ``multiplicity`` that
+  ARC took itself, with their values. A value that is edited in the restart file counts as given.
+  A TS with results keeps its state: ARC stops if the reaction would change it, or if a value was edited after
+  jobs had finished. In a restart file of an older ARC, which holds no values here, ARC cannot see such an edit.
 * ``number_of_radicals`` - radical count override.
 * ``is_ts`` - whether this species is a transition state.
 * ``ts_number`` - TS index.
