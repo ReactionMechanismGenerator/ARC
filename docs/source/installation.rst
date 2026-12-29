@@ -34,11 +34,15 @@ Compile ARC's Cython extensions:
 
    make compile
 
-Run the unit tests when you want to verify the installation:
+To verify the installation, run the unit tests after ``make install-rmg``, which
+installs the RMG database that they need:
 
 .. code-block:: bash
 
+   make install-rmg
    make test
+
+The tests of optional programs that are not installed are skipped.
 
 If you only need the Docker image, see :ref:`docker`.
 
@@ -304,6 +308,7 @@ After activating ``arc_env``:
 .. code-block:: bash
 
    make compile
+   make install-rmg
    make test
 
 For a smaller functional check, run a minimal YAML project from :ref:`examples`.
