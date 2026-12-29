@@ -1786,7 +1786,8 @@ def update_xyz(species: list[ARCSpecies]) -> list[ARCSpecies]:
     """
     new = list()
     for spc in species:
-        new_spc = ARCSpecies(label="copy", mol=spc.mol.copy(deep=True))
+        new_spc = ARCSpecies(label="copy", mol=spc.mol.copy(deep=True), charge=spc.charge,
+                             multiplicity=spc.multiplicity)
         xyz_1, xyz_2 = None, None
         try:
             xyz_1 = new_spc.get_xyz()
@@ -2207,7 +2208,8 @@ def copy_species_list_for_mapping(species: list["ARCSpecies"]) -> list["ARCSpeci
     """
     copies = list()
     for spc in species:
-        new_spc = ARCSpecies(label=spc.label, mol=spc.mol.copy(deep=True), xyz=spc.get_xyz(), keep_mol=True)
+        new_spc = ARCSpecies(label=spc.label, mol=spc.mol.copy(deep=True), xyz=spc.get_xyz(), keep_mol=True,
+                             charge=spc.charge, multiplicity=spc.multiplicity)
         copies.append(new_spc)
     for copy, spc in zip(copies, species):
         for atom1, atom2 in zip(copy.mol.atoms, spc.mol.atoms):

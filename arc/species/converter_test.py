@@ -823,6 +823,14 @@ H      3.654100    0.340300    0.057100"""
                           [0.6300326, -0.6300326, -0.6300326]])
         self.assertEqual(atom_nums, [6, 1, 1, 1, 1])
 
+    def test_get_stereo_smiles(self):
+        """Test getting a SMILES only if it specifies stereochemistry."""
+        self.assertEqual(converter.get_stereo_smiles('C[C@@H](O)CC'), 'C[C@@H](O)CC')
+        self.assertEqual(converter.get_stereo_smiles('C/C=C/C'), 'C/C=C/C')
+        self.assertEqual(converter.get_stereo_smiles('C\\C=C/C'), 'C\\C=C/C')
+        for smiles in ['CC(O)CC', '', None]:
+            self.assertIsNone(converter.get_stereo_smiles(smiles))
+
     def test_xyz_to_dmat(self):
         """Test converting xyz to dmat"""
         dmat1 = converter.xyz_to_dmat(xyz_dict=self.xyz1['dict'])

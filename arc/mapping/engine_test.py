@@ -2049,6 +2049,11 @@ class TestMappingEngine(unittest.TestCase):
             atoms = [atom.element.symbol for atom in new_spc.mol.atoms]
             for label1, label2 in zip(atoms, xyz):
                 self.assertEqual(label1, label2)
+        for smiles in ['C[N+](C)(C)C', '[OH-].O']:
+            spc = ARCSpecies(label='ion', smiles=smiles)
+            new_spc = engine.update_xyz([spc])[0]
+            self.assertEqual(new_spc.charge, spc.charge)
+            self.assertEqual(new_spc.multiplicity, spc.multiplicity)
 
     def test_r_cut_p_cut_isomorphic(self):
         """Test the r_cut_p_cut_isomorphic() function"""
@@ -2275,6 +2280,12 @@ class TestMappingEngine(unittest.TestCase):
             for atom1, atom2 in zip(s1.mol.atoms, s2.mol.atoms):
                 self.assertIsNot(atom1, atom2)
                 self.assertEqual(atom1.label, atom2.label)
+
+        ions = [ARCSpecies(label='TMA', smiles='C[N+](C)(C)C'), ARCSpecies(label='OH_H2O', smiles='[OH-].O')]
+        engine.label_species_atoms(ions)
+        for spc, spc_copy in zip(ions, engine.copy_species_list_for_mapping(ions)):
+            self.assertEqual(spc_copy.charge, spc.charge)
+            self.assertEqual(spc_copy.multiplicity, spc.multiplicity)
 
     def test_find_all_breaking_bonds(self):
         """tests the find_all_breaking_bonds() function"""
