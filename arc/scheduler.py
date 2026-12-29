@@ -1461,6 +1461,8 @@ class Scheduler(object):
             self.unlisted_job_running = False
             self.strand_unreadable_queue_jobs()
             self.submit_unsubmitted_jobs()
+            self.get_server_job_ids()
+            self.get_completed_incore_jobs()
             for label in self.unique_species_labels:
                 if label in self.output and self.output[label]['convergence'] is False:
                     # Skip unconverged species.
@@ -1468,8 +1470,6 @@ class Scheduler(object):
                         del self.running_jobs[label]
                     continue
                 # Look for completed jobs and decide what jobs to run next.
-                self.get_server_job_ids()  # updates ``self.server_job_ids``
-                self.get_completed_incore_jobs()  # updates ``self.completed_incore_jobs``
                 if label not in self.running_jobs.keys():
                     continue
                 job_list = self.running_jobs[label]
@@ -1949,6 +1949,8 @@ class Scheduler(object):
                 return
         if not self.execute_job(label=label, job=job):
             return
+        if job.execution_type == 'queue' and job.job_id:
+            self.server_job_ids.append(job.job_id)
         self.warn_on_collapsible_unrestricted_reference(label=label, job=job)
         self.save_restart_dict(force=getattr(job, '_queue_submission_checkpointed', False))
 
