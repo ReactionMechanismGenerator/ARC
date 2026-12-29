@@ -542,7 +542,49 @@ def absolute_project_directory(project_directory: str, base: str) -> str:
     return os.path.abspath(os.path.join(base, expanded))
 
 
-PROJECT_SUBFOLDER_PATH = re.compile(r'(?=/)(.*?)/(?:calcs/(?:Species|TSs|TS_guesses|batches)|output/(?:Species|rxns))/')
+PROJECT_SUBFOLDER = re.compile(r'/(?:calcs/(?:Species|TSs|TS_guesses|batches)|output/(?:Species|rxns))(?=/)')
+PIPE_RUN_FOLDER = re.compile(r'/calcs/(?:batches|(?:Species|TSs)/[^/]+/pipe_[^/]+)/')
+
+
+def is_inside(path: str, directory: str) -> bool:
+    """Whether a path is a directory or inside it. In the root folder, ``''``, only ``/calcs`` and ``/output`` count."""
+    return f'{path}/'.startswith(f'{directory}/') if directory else path.startswith(('/calcs/', '/output/'))
+
+
+def is_of_project(path: str, project_directory: str) -> bool:
+    """Whether one of the project subfolders comes directly after the project directory in a path."""
+    return path.startswith(project_directory) and bool(PROJECT_SUBFOLDER.match(path, len(project_directory)))
+
+
+def list_project_directories(path: str) -> list[str]:
+    """
+    List each folder that can be the project directory of a path, the outermost first. A folder in a pipe run
+    is not one of them, since each task of the run has a ``calcs`` folder of its own.
+    """
+    directories = [path[:match.start()] for match in PROJECT_SUBFOLDER.finditer(path)] if os.path.isabs(path) else []
+    return [directory for directory in directories if not PIPE_RUN_FOLDER.search(directory)]
+
+
+def find_project_directory(path: str, project_directory: str, stated: Sequence[str] = ()) -> str | None:
+    """
+    Find the project directory of a path that ARC saved.
+
+    Args:
+        path (str): The path.
+        project_directory (str): The current project directory. If it is not the one of the path, and there are
+                                 several to choose from, the outermost one counts for which it has the file.
+        stated (Sequence[str], optional): The project directories that running jobs state. They count before the files.
+
+    Returns:
+        str | None: The project directory, or ``None`` if the path has none or if it cannot be told.
+    """
+    if is_of_project(path, project_directory):
+        return project_directory
+    directories = list_project_directories(path)
+    if len(directories) > 1:
+        directories = [directory for directory in stated if is_inside(path, directory)] \
+            + [directory for directory in directories if os.path.isfile(project_directory + path[len(directory):])]
+    return next(iter(directories), None)
 
 
 def rebase_restart_paths(content: dict | list, project_directory: str) -> dict | list:
@@ -569,8 +611,8 @@ def rebase_restart_paths(content: dict | list, project_directory: str) -> dict |
     new = project_directory.rstrip('/')
     old = find_old_project_directory(content, new)
     if old is not None and old != new:
-        inside_old = re.compile(re.escape(old) + (r'(?:/|\Z)' if old else '/(?:calcs|output)/'))
-        content = map_strings(content, lambda value: new + value[len(old):] if inside_old.match(value) else value)
+        content = map_strings(content, lambda value: new + value[len(old):]
+                              if is_inside(value, old) and not is_of_project(value, new) else value)
     for entry in [content] + [job for jobs in (content.get('running_jobs') or dict()).values() for job in jobs]:
         if 'project_directory' in entry:
             entry['project_directory'] = new
@@ -600,14 +642,15 @@ def replace_left_path(path: str, project_directory: str, replaced: list[str]) ->
     Returns:
         str: The path to use.
     """
-    match = PROJECT_SUBFOLDER_PATH.match(path)
-    if match is None or os.path.isfile(path):
+    project_directory = project_directory.rstrip('/')
+    if is_of_project(path, project_directory) or os.path.isfile(path):
         return path
-    local = project_directory.rstrip('/') + path[len(match.group(1)):]
-    if not os.path.isfile(local):
-        return path
-    replaced.append(path)
-    return local
+    for directory in list_project_directories(path):
+        local = project_directory + path[len(directory):]
+        if os.path.isfile(local):
+            replaced.append(path)
+            return local
+    return path
 
 
 def warn_of_replaced_paths(replaced: list[str], project_directory: str):
@@ -682,17 +725,19 @@ def find_old_project_directory(content: dict, project_directory: str) -> str | N
     Returns:
         str | None: The old project directory without a trailing slash, or ``None`` if none is found.
     """
-    stated, inferred = Counter(), Counter()
+    stated, inferred, saved = Counter(), Counter(), list()
     for jobs in (content.get('running_jobs') or dict()).values():
         stated.update(job['project_directory'].rstrip('/') for job in jobs
                       if os.path.isabs(job.get('project_directory') or ''))
-
-    def infer(value: str) -> str:
-        if (match := PROJECT_SUBFOLDER_PATH.match(value)) is not None:
-            inferred[match.group(1)] += 1
-        return value
-
-    map_strings(content.get('output'), infer)
+    map_strings(content.get('output'), saved.append)
+    directories = [(path, find_project_directory(path, project_directory, list(stated))) for path in saved
+                   if list_project_directories(path)]
+    found = {directory for _, directory in directories if directory is not None}
+    for path, directory in directories:
+        if directory is None:
+            directory = max((entry for entry in found if is_inside(path, entry)), key=len, default=None)
+        if directory is not None:
+            inferred[directory] += 1
     candidates = stated or inferred or count_species_directories(content.get('species'), project_directory)
     old = project_directory if project_directory in candidates else next(iter(dict(candidates.most_common())), None)
     others = [directory for directory, _ in (inferred if stated else candidates).most_common()
@@ -719,8 +764,9 @@ def count_species_directories(species: list[dict] | None, project_directory: str
     saved, files, counts = list(), dict(), Counter()
     for spc in species or list():
         map_saved_species_paths(spc, saved.append)
-    for match in filter(None, map(PROJECT_SUBFOLDER_PATH.match, saved)):
-        files.setdefault(match.group(1), set()).add(match.string)
+    for path in filter(list_project_directories, saved):
+        directory = find_project_directory(path, project_directory)
+        files.setdefault(list_project_directories(path)[0] if directory is None else directory, set()).add(path)
     for directory, paths in files.items():
         found = [path for path in paths
                  if os.path.isfile(project_directory + path[len(directory):])]
