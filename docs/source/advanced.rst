@@ -464,6 +464,44 @@ The active-space routine returns a dictionary containing the ``'e_o'`` tuple
 (electrons, orbitals) alongside lists of occupied (``'occ'``) and closed-shell
 (``'closed'``) orbitals per irreducible representation.
 
+.. _molpro_energies:
+
+Which energy ARC reads from a Molpro output
+-------------------------------------------
+
+Some Molpro single-point outputs hold more than one energy. ARC reports one of them as the
+electronic energy of the species (``sp_energy_hartree`` in ``output.yml``):
+
+* **CCSD(T)-F12.** Molpro computes both an F12a and an F12b energy by default. ARC takes F12a for a
+  double or triple zeta basis set, and F12b for a quadruple zeta or larger one. It recognizes the
+  basis set by its name: ``VDZ`` or ``VTZ`` in the name, as in ``cc-pVTZ-F12``, gives F12a, and
+  ``VQZ``, ``V5Z`` and so on give F12b. A method that names its variant, e.g. ``CCSD(T)-F12b``, gives
+  that variant with any basis set.
+* **MRCI.** ARC takes the Davidson-corrected energy (relaxed reference) if the output has one, and
+  the MRCI energy otherwise.
+
+If the output does not hold the energy that these rules select, or if they select none, ARC does not
+take another one. It logs an error that names the species and the output, and ``sp_energy_hartree``
+is ``null``.
+
+Arkane, which reads the same output to compute E0, applies the same rules, except that it follows the
+basis set even if the method names the variant.
+
+Development versions of ARC between August 2025 and the 2.0.0 release could report the F12b energy
+with a double or triple zeta basis set, and the MRCI energy without the Davidson correction. (Earlier
+versions read these energies with Arkane.) Where they did, the energy is now lower:
+
+* For CCSD(T)-F12, by 8 to 51 kJ/mol in the five outputs we compared whose energy changed, all with a
+  triple zeta basis set.
+* For MRCI, by the size of the Davidson correction, 66.93 kJ/mol in the hydrazine output we compared.
+
+Do not combine old and new energies, e.g. in a reaction energy. A project that is restarted with a
+newer version keeps the single-point energies that it already read.
+
+If the single-point level equals the optimization level, ARC usually reads the energy from the
+optimization output. At a Molpro level it runs a separate single-point job instead, since a Molpro
+optimization output holds the full energy output of the starting geometry only.
+
 Solvation
 ---------
 

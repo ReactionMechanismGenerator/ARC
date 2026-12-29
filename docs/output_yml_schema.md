@@ -371,7 +371,7 @@ the species, so a consumer must use `.get()` rather than indexing.
 
 | Field | Type | Description |
 |---|---|---|
-| `sp_energy_hartree` | `float?` | Single-point electronic energy (Hartree), **as the ESS reported it** — no atom-energy or bond-additivity correction has been applied. The corrections are reported separately under `energy_corrections`, which is also where their sign and unit conventions are stated |
+| `sp_energy_hartree` | `float?` | Single-point electronic energy (Hartree), **as the ESS reported it** — no atom-energy or bond-additivity correction has been applied. The corrections are reported separately under `energy_corrections`, which is also where their sign and unit conventions are stated. For a Molpro CCSD(T)-F12 or MRCI output, `docs/source/advanced.rst` ("Which energy ARC reads from a Molpro output") states which of the printed energies this is |
 | `zpe_hartree` | `float?` | Zero-point energy (Hartree), **unscaled** — `freq_scale_factor` has *not* been applied, exactly as for `statmech.harmonic_frequencies_cm1`. It *has* been applied to `statmech.e0_kj_mol`, so `sp_energy_hartree + zpe_hartree` will not reproduce `e0_kj_mol`: the two differ by the applied energy corrections and by the unscaled ZPE excess `(1 - freq_scale_factor) * ZPE`. `null` for monoatomic |
 | `opt_converged` | `bool?` | Whether geometry optimization converged |
 
@@ -383,7 +383,7 @@ the species, so a consumer must use `.get()` rather than indexing.
 | `coarse_opt_n_steps` | `int?` | Number of coarse optimization steps |
 | `coarse_opt_final_energy_hartree` | `float?` | Final energy from coarse optimization |
 | `opt_n_steps` | `int?` | Number of (fine) optimization steps |
-| `opt_final_energy_hartree` | `float?` | Final energy from (fine) optimization |
+| `opt_final_energy_hartree` | `float?` | Final energy from (fine) optimization. For a Molpro CCSD(T)-F12 optimization this is the energy on the closing line of the output, the F12b value if Molpro computed both variants, so it can differ from `sp_energy_hartree` at the same level and geometry |
 
 **Optimization geometry provenance.** ARC's two-stage convention is
 `initial_xyz → coarse opt → coarse output → fine opt → xyz`. When no coarse stage
