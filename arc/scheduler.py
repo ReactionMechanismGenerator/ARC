@@ -77,6 +77,7 @@ from arc.species.species import (ARCSpecies,
                                  are_coords_compliant_with_graph,
                                  check_label,
                                  determine_rotor_symmetry,
+                                 is_reactive_ring_rejection,
                                  TSGuess)
 from arc.species.converter import (check_isomorphism,
                                    compare_confs,
@@ -909,9 +910,12 @@ class Scheduler(object):
                 # Evaluated before determine_rotors(), which adds never-scanned rotors to any species whose
                 # restored number_of_rotors is 0; asking afterwards would re-scan every converged species.
                 restored_rotor_scans_owed = self.rotor_scans_pending_on_restart(species, include_failed=False)
-                if self.job_types['rotors'] and not species.number_of_rotors and species.rotors_dict is not None:
+                if self.job_types['rotors'] and (not species.number_of_rotors or species.is_ts) \
+                        and species.rotors_dict is not None:
                     # if species.rotors_dict is None, it means the species is marked to not spawn rotor scans
-                    species.determine_rotors()
+                    species.determine_rotors(reaction=self.rxn_dict.get(species.rxn_index))
+                    if species.is_ts:
+                        self.cancel_reactive_ring_scan_jobs(label=species.label)
                 if not self.job_types['opt'] and species.final_xyz is not None:
                     # opt wasn't asked for, and it's not needed, declare it as converged
                     self.output[species.label]['job_types']['opt'] = True
@@ -944,7 +948,6 @@ class Scheduler(object):
                     if self.job_types['sp'] and not self.is_solvation_scheme_sp(species.label):
                         self.run_sp_job(species.label)
                     if self.job_types['rotors']:
-                        self.run_sp_job(species.label, level=self.scan_level)
                         if not self.job_types['opt']:
                             self.run_scan_jobs(species.label)
 
@@ -1019,6 +1022,38 @@ class Scheduler(object):
         self.warn_on_piped_queue_commands()
         if not self.testing:
             self.schedule_jobs()
+
+    def cancel_reactive_ring_scan_jobs(self, label: str) -> None:
+        """
+        Cancel the running scan and directed scan jobs of a TS whose rotor is a reactive-ring rejection,
+        e.g., jobs restored from a restart file whose rotor the reactive-ring check rejected after the restart.
+        Each such job is removed from ``running_jobs``, ``unsubmitted_jobs`` and ``job_dict``, and a queue job with
+        a job ID is deleted from the server. A delete command that fails is logged as a warning.
+
+        Args:
+            label (str): The TS label.
+        """
+        rotors_dict = self.species_dict[label].rotors_dict or dict()
+        for job_type in ['scan', 'directed_scan']:
+            jobs = self.job_dict.get(label, dict()).get(job_type, dict())
+            for job_name, job in list(jobs.items()):
+                if job_name not in self.running_jobs.get(label, list()):
+                    continue
+                rotor = rotors_dict.get(job.rotor_index)
+                if rotor is None or not is_reactive_ring_rejection(rotor):
+                    continue
+                logger.info(f"Cancelling job {job_name} of {label}: the torsion of rotor {rotor.get('pivots')} "
+                            f"lies in the reactive ring of the TS.")
+                self.unsubmitted_jobs = [(queued_label, queued) for queued_label, queued in self.unsubmitted_jobs
+                                         if queued is not job]
+                if job.execution_type != 'incore' and job.job_id is not None:
+                    try:
+                        job.delete()
+                    except Exception as e:
+                        logger.warning(f'Could not delete job {job_name} ({job.job_id}) of {label} on {job.server}: '
+                                       f'{e}. It may still be running there.')
+                self.running_jobs[label].remove(job_name)
+                del jobs[job_name]
 
     def rotor_scans_pending_on_restart(self, species: ARCSpecies, include_failed: bool = True) -> bool:
         """
@@ -1161,13 +1196,24 @@ class Scheduler(object):
         self._flush_pending_pipe_conf_sp()
 
     def _flush_pending_pipe_sp(self) -> None:
-        """Flush pending species SP jobs through planner or fallback."""
+        """
+        Flush pending species SP jobs through planner or fallback.
+
+        A batch runs at ``self.sp_level``, so a species with another adaptive sp level is submitted individually.
+        So is an MRCI or RS2 sp, since only ``run_sp_job()`` spawns the CCSD job that precedes it.
+        """
         if not self._pending_pipe_sp:
             return
         pending = set(self._pending_pipe_sp)
         self._pending_pipe_sp.clear()
-        reusing_opt = {label for label in pending if self.sp_reuses_opt_output(label)}
-        piped = self.pipe_planner.try_pipe_species_sp(sorted(pending - reusing_opt))
+        individual = set()
+        for label in pending:
+            level = self.get_job_level(label, self.sp_level, 'sp')
+            if self.sp_reuses_opt_output(label) or level != self.sp_level \
+                    or level is not None and ('mrci' in level.method or 'rs2' in level.method):
+                individual.add(label)
+        batch = sorted(pending - individual)
+        piped = self.pipe_planner.try_pipe_species_sp(batch) if batch else set()
         for label in sorted(pending - piped):
             self.run_sp_job(label)
 
@@ -1199,13 +1245,17 @@ class Scheduler(object):
         self._pending_pipe_conf_sp.clear()
         for label in sorted(pending):
             conformer_indices = pending[label]
-            try:
-                piped = self.pipe_planner.try_pipe_conf_sp(label, sorted(conformer_indices))
-            except Exception as e:
-                logger.warning(f'Could not route the conf_sp jobs of {label} to pipe mode '
-                               f'({exception_summary_line(e)}); '
-                               f'submitting them as individual jobs.')
+            conformer_sp_level = self.get_conformer_sp_level(label)
+            if conformer_sp_level != self.conformer_sp_level or self.lacks_active_space(label, conformer_sp_level):
                 piped = set()
+            else:
+                try:
+                    piped = self.pipe_planner.try_pipe_conf_sp(label, sorted(conformer_indices))
+                except Exception as e:
+                    logger.warning(f'Could not route the conf_sp jobs of {label} to pipe mode '
+                                   f'({exception_summary_line(e)}); '
+                                   f'submitting them as individual jobs.')
+                    piped = set()
             for i in sorted(conformer_indices - piped):
                 self.run_sp_job(label=label, level=self.conformer_sp_level, conformer=i)
 
@@ -1603,6 +1653,12 @@ class Scheduler(object):
             tsg (int, optional): TSGuess number if optimizing TS guesses.
             xyz (dict | list[dict], optional): The 3D coordinates for the species.
         """
+        if job_type in ['scan', 'directed_scan'] and isinstance(label, str) and rotor_index is not None:
+            rotor = (self.species_dict[label].rotors_dict or dict()).get(rotor_index)
+            if rotor is not None and is_reactive_ring_rejection(rotor):
+                logger.info(f"Not submitting a {job_type} job for rotor {rotor.get('pivots')} of {label}: "
+                            f"its torsion lies in the reactive ring of the TS.")
+                return
         max_job_time = max_job_time or self.max_job_time  # if it's None, set to default
         ess_trsh_methods = ess_trsh_methods if ess_trsh_methods is not None else list()
         species = None
@@ -2241,8 +2297,15 @@ class Scheduler(object):
                     log_info_printed = True
                 if self.species_dict[label].force_field == 'cheap':
                     # Just embed in RDKit and use MMFF94s for opt and energies.
-                    if self.species_dict[label].initial_xyz is None:
-                        self.species_dict[label].initial_xyz = self.species_dict[label].get_xyz()
+                    # The geometry is handed to process_conformers() as the single conformer rather
+                    # than assigned to initial_xyz here: that method only spawns jobs for a species
+                    # whose geometry is still unknown, so assigning initial_xyz first silences it
+                    # and a species reaching this branch with opt turned off never gets its
+                    # freq/sp/rotor jobs.
+                    if self.species_dict[label].initial_xyz is None and not self.species_dict[label].conformers:
+                        xyz = self.species_dict[label].get_xyz()
+                        if xyz is not None:
+                            self.species_dict[label].conformers = [xyz]
                 else:
                     # Run the combinatorial method w/o fitting a force field.
                     n_confs = self.n_confs if self.species_dict[label].multi_species is None else 1
@@ -2444,6 +2507,54 @@ class Scheduler(object):
                     and 'paths' in self.output[label] and 'geo' in self.output[label]['paths']
                     and self.output[label]['paths']['geo'])
 
+    def lacks_active_space(self, label: str, level: Level | None) -> bool:
+        """
+        Check whether a multireference (MRCI or RS2) sp of a species cannot run since no active space is known.
+
+        Args:
+            label (str): The species label.
+            level (Level, optional): The sp level of theory. ``None`` means no sp level is set.
+
+        Returns:
+            bool: ``True`` if the level is MRCI or RS2 and the species has no active space.
+        """
+        if level is None:
+            return False
+        return ('mrci' in level.method or 'rs2' in level.method) and self.species_dict[label].active is None
+
+    def get_conformer_sp_level(self, label: str) -> Level:
+        """
+        Get the level of theory the conformer sp jobs of a species run at, including adaptive levels.
+
+        Args:
+            label (str): The species label.
+
+        Returns:
+            Level: The conformer sp level of theory.
+        """
+        return self.get_job_level(label, self.conformer_sp_level, 'conf_sp')
+
+    def fail_sp_with_no_active_space(self,
+                                     label: str,
+                                     level: Level,
+                                     prelim_path: str | None = None,
+                                     ):
+        """
+        Record that the multireference sp of a species cannot run since no active space is known.
+        Logs one ERROR and adds one error entry per species, however often it is called.
+
+        Args:
+            label (str): The species label.
+            level (Level): The multireference sp level of theory.
+            prelim_path (str, optional): The CCSD prelim output no active space could be parsed from.
+        """
+        reason = f'Cannot run the {level.method} sp job of {label}: no active space is known'
+        if reason in self.output[label]['errors']:
+            return
+        source = f' (none could be parsed from the CCSD output {prelim_path})' if prelim_path else ''
+        logger.error(f'{reason}{source}. Not running the sp job of {label}.')
+        self.output[label]['errors'] += f'Error: {reason}; '
+
     def run_sp_job(self,
                    label: str,
                    level: Level | None = None,
@@ -2460,6 +2571,16 @@ class Scheduler(object):
         """
         level = level or self.sp_level
         if self.job_types['conf_sp'] and conformer is not None and self.conformer_sp_level != self.conformer_opt_level:
+            conformer_sp_level = self.get_conformer_sp_level(label)
+            if self.lacks_active_space(label, conformer_sp_level):
+                self.fail_sp_with_no_active_space(label=label, level=conformer_sp_level)
+                if self.species_dict[label].is_ts:
+                    for tsg in self.species_dict[label].ts_guesses:
+                        if tsg.conformer_index == conformer:
+                            tsg.energy = None
+                elif conformer < len(self.species_dict[label].conformer_energies):
+                    self.species_dict[label].conformer_energies[conformer] = None
+                return
             self.run_job(label=label,
                          xyz=self.species_dict[label].conformers[conformer],
                          level_of_theory=self.conformer_sp_level,
@@ -2495,17 +2616,24 @@ class Scheduler(object):
             self.job_dict[label]['sp'] = dict()
         if self.composite_method:
             raise SchedulerError(f'run_sp_job() was called for {label} which has a composite method level of theory')
-        if 'mrci' in level.method or 'rs2' in level.method:
-            if self.job_dict[label]['sp']:
-                if self.species_dict[label].active is None:
+        sp_level = self.get_job_level(label, level, 'sp')
+        if 'mrci' in sp_level.method or 'rs2' in sp_level.method:
+            prelim_level = 'ccsd/cc-pvdz'
+            if self.job_dict[label]['sp'] or self.get_job_level(label, prelim_level, 'sp') != prelim_level:
+                prelim_path = self.output[label]['paths']['sp'] if self.job_dict[label]['sp'] else ''
+                if self.species_dict[label].active is None and prelim_path:
                     self.species_dict[label].active = parser.parse_active_space(
-                        sp_path=self.output[label]['paths']['sp'],
+                        sp_path=prelim_path,
                         species=self.species_dict[label])
+                if self.lacks_active_space(label, sp_level):
+                    self.fail_sp_with_no_active_space(label=label, level=sp_level, prelim_path=prelim_path)
+                    self.output[label]['paths']['sp'] = ''
+                    return
             else:
                 logger.info(f'Running a CCSD/cc-pVDZ job for {label} before the multireference job')
                 self.run_job(label=label,
                              xyz=self.species_dict[label].get_xyz(generate=False),
-                             level_of_theory='ccsd/cc-pvdz',
+                             level_of_theory=prelim_level,
                              job_type='sp')
                 return
         if self.species_dict[label].is_monoatomic() and 'dlpno' in level.method \
@@ -2540,6 +2668,8 @@ class Scheduler(object):
         if self.job_types['rotors'] and isinstance(self.species_dict[label].rotors_dict, dict):
             ess_rotor_indices = []  # Collected for potential pipe batching below.
             for i, rotor in self.species_dict[label].rotors_dict.items():
+                if is_reactive_ring_rejection(rotor):
+                    continue
                 if rotor['scan_path'] and os.path.isfile(rotor['scan_path']):
                     continue
                 # Since this function is relevant for in multiple cases, all cases are listed for debugging
@@ -3448,8 +3578,7 @@ class Scheduler(object):
 
         # Spawn scan jobs.
         if self.job_types['rotors'] and self.species_dict[label].irc_label is None:
-            if not self.species_dict[label].rotors_dict:
-                self.species_dict[label].determine_rotors()
+            self.species_dict[label].determine_rotors(reaction=self.rxn_dict.get(self.species_dict[label].rxn_index))
             self.run_scan_jobs(label)
 
         # Spawn post sp actions if this is a composite job.
@@ -3660,6 +3789,11 @@ class Scheduler(object):
                         or if ``xyz`` wasn't given for a cont_opt job.
             SchedulerError: If the rotor scan resolution as defined in settings.py is illegal.
         """
+        if is_reactive_ring_rejection(self.species_dict[label].rotors_dict[rotor_index]):
+            logger.info(f"Not spawning directed scan jobs for rotor "
+                        f"{self.species_dict[label].rotors_dict[rotor_index]['pivots']} of {label}: "
+                        f"its torsion lies in the reactive ring of the TS.")
+            return
         increment = rotor_scan_resolution
         if divmod(360, increment)[1]:
             raise SchedulerError(f'The directed scan got an illegal scan resolution of {increment}')
@@ -4940,7 +5074,8 @@ class Scheduler(object):
             label (str): The species label.
             job (JobAdapter): The single point job object.
         """
-        if ('mrci' in self.sp_level.method or 'rs2' in self.sp_level.method) and job.level is not None \
+        sp_level = self.get_job_level(label, self.sp_level, 'sp')
+        if ('mrci' in sp_level.method or 'rs2' in sp_level.method) and job.level is not None \
                 and 'mrci' not in job.level.method and 'rs2' not in job.level.method \
                 and not self.is_solvation_scheme_sp(label):
             self.output[label]['paths']['sp'] = job.local_path_to_output_file
@@ -5321,6 +5456,11 @@ class Scheduler(object):
             label (str): The species label.
             job (JobAdapter): The rotor scan job object.
         """
+        rotor = self.species_dict[label].rotors_dict.get(job.rotor_index)
+        if rotor is not None and is_reactive_ring_rejection(rotor):
+            logger.info(f"Not using the scan of rotor {rotor.get('pivots')} of {label}: "
+                        f"its torsion lies in the reactive ring of the TS.")
+            return
         # An 'Internal coordinate error' cannot be handled by troubleshooting, so we don't even try.
         # It is usually related to bond or angle changes which mess up the internal coordinates during the scan.
         invalidate, actions, energies, angles = False, list(), list(), list()

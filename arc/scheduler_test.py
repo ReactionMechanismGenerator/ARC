@@ -60,8 +60,11 @@ from arc.scheduler import (COLLAPSED_REFERENCE_MESSAGE, CONFORMER_ISOMORPHISM_TR
                            species_has_sp, species_has_sp_and_freq, tsg_method_matches_adapter)
 from arc.imports import settings
 from arc.reaction import ARCReaction
+from arc.species.conformers_test import (C2H5_XYZ, C2H6_XYZ, CH3_XYZ, CH4_XYZ, NC3H7OO_XYZ, QOOH_XYZ, TS0_XYZ,
+                                         TS1_XYZ)
+from arc.species.conformers import find_internal_rotors
 from arc.species.converter import str_to_xyz, xyz_to_str
-from arc.species.species import ARCSpecies, TSGuess
+from arc.species.species import REACTIVE_RING_INVALIDATION_REASON, ARCSpecies, TSGuess
 
 
 default_levels_of_theory = settings['default_levels_of_theory']
@@ -254,6 +257,39 @@ H      -1.82570782    0.42754384   -0.56130718"""
                                 testing=True,
                                 job_types=self.job_types2,
                                 )
+
+    def test_run_conformer_jobs_cheap_force_field_hands_over_a_conformer(self):
+        """Test that the 'cheap' force field path leaves its geometry where process_conformers() looks for it.
+
+        A graph-only species reaches this path once check_atom_balance() stopped seeding coordinates
+        onto reaction species. process_conformers() only spawns jobs while the geometry is still
+        unknown, so the geometry must arrive as a conformer rather than as initial_xyz; assigning
+        initial_xyz here instead silences that method and a species whose 'opt' job type is off
+        never gets its freq/sp/rotor jobs. The job spawning itself is not asserted here because it
+        requires testing=False, which submits jobs to a server.
+        """
+        spc = ARCSpecies(label='propane_cheap', smiles='CCC')
+        spc.force_field = 'cheap'
+        self.assertIsNone(spc.get_xyz(generate=False))
+        sched = Scheduler(project='project_test_cheap_ff', ess_settings=self.ess_settings,
+                          species_list=[spc], composite_method=None,
+                          conformer_opt_level=Level(repr=default_levels_of_theory['conformer']),
+                          opt_level=Level(repr=default_levels_of_theory['opt']),
+                          freq_level=Level(repr=default_levels_of_theory['freq']),
+                          sp_level=Level(repr=default_levels_of_theory['sp']),
+                          scan_level=Level(repr=default_levels_of_theory['scan']),
+                          ts_guess_level=Level(repr=default_levels_of_theory['ts_guesses']),
+                          project_directory=os.path.join(ARC_PATH, 'Projects', 'project_test_cheap_ff'),
+                          testing=True, job_types={'conf_opt': False, 'conf_sp': False, 'opt': False, 'freq': True,
+                                                   'sp': True, 'rotors': False, 'irc': False, 'fine': False},
+                          orbitals_level=default_levels_of_theory['orbitals'], adaptive_levels=None,
+                          )
+        sched.run_conformer_jobs(labels=['propane_cheap'])
+        self.assertEqual(len(sched.species_dict['propane_cheap'].conformers), 1)
+        self.assertIsNone(sched.species_dict['propane_cheap'].initial_xyz)
+        self.assertEqual(sorted(sched.species_dict['propane_cheap'].conformers[0]['symbols']),
+                         sorted(('C', 'C', 'C') + ('H',) * 8))
+        shutil.rmtree(os.path.join(ARC_PATH, 'Projects', 'project_test_cheap_ff'), ignore_errors=True)
 
     def test_conformers(self):
         """Test the parse_conformer_energy() and determine_most_stable_conformer() methods"""
@@ -5752,6 +5788,154 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         self.sched1.output['C2H6']['paths']['sp'] = 'some/path/out.out'
         self.assertTrue(self.sched1._does_output_dict_contain_info())
 
+    def test_spawn_post_opt_jobs_skips_reactive_ring_rotors(self):
+        """Test that no scan job is spawned for a torsion in a TS reactive ring, while a non-ring TS rotor is scanned"""
+        cases = [(ARCReaction(r_species=[ARCSpecies(label='nC3H7OO', smiles='CCCO[O]', xyz=NC3H7OO_XYZ)],
+                              p_species=[ARCSpecies(label='QOOH', smiles='[CH2]CCOO', xyz=QOOH_XYZ)]), TS0_XYZ, []),
+                 (ARCReaction(r_species=[ARCSpecies(label='CH3', smiles='[CH3]', xyz=CH3_XYZ),
+                                         ARCSpecies(label='C2H6', smiles='CC', xyz=C2H6_XYZ)],
+                              p_species=[ARCSpecies(label='CH4', smiles='C', xyz=CH4_XYZ),
+                                         ARCSpecies(label='C2H5', smiles='C[CH2]', xyz=C2H5_XYZ)]), TS1_XYZ,
+                  [[6, 4, 5, 9]])]
+        job_types = initialize_job_types({'conf_opt': False, 'conf_sp': False, 'opt': True, 'fine': False,
+                                          'freq': False, 'sp': False, 'rotors': True, 'irc': False,
+                                          'orbitals': False, 'bde': False, 'lennard_jones': False})
+        project_directory = tempfile.mkdtemp(prefix='test_reactive_ring_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        for i, (rxn, ts_xyz, expected_torsions) in enumerate(cases):
+            sched = Scheduler(project=f'project_test_reactive_ring_{i}', ess_settings=self.ess_settings,
+                              species_list=rxn.r_species + rxn.p_species, rxn_list=[rxn],
+                              opt_level=Level(repr=default_levels_of_theory['opt']),
+                              scan_level=Level(repr=default_levels_of_theory['scan']),
+                              project_directory=project_directory, testing=True, job_types=job_types)
+            ts = sched.species_dict[rxn.ts_label]
+            self.assertIsNone(ts.mol)
+            ts.final_xyz = str_to_xyz(ts_xyz)
+            sched.job_dict[ts.label] = dict()
+            with patch.object(sched, 'run_stability_job', return_value=False), \
+                    patch.object(sched.pipe_planner, 'try_pipe_rotor_scans_1d', return_value=set()), \
+                    patch.object(sched, 'run_job') as run_job:
+                sched.spawn_post_opt_jobs(label=ts.label, job_name='opt_a1')
+            scan_torsions = [call.kwargs['torsions'] for call in run_job.call_args_list
+                             if call.kwargs.get('job_type') == 'scan']
+            self.assertEqual(scan_torsions, expected_torsions, rxn.label)
+            if not expected_torsions:
+                self.assertEqual(len(ts.rotors_dict), 3)
+                self.assertTrue(all('(code: reactive ring)' in rotor['invalidation_reason']
+                                    for rotor in ts.rotors_dict.values()))
+
+    def test_restart_rechecks_restored_ts_rotors(self):
+        """
+        Test that the unchecked rotors of a TS restored from a restart file, as written by a run before the check
+        existed, are checked for its reactive ring
+        """
+        rxn = ARCReaction(r_species=[ARCSpecies(label='nC3H7OO', smiles='CCCO[O]', xyz=NC3H7OO_XYZ)],
+                          p_species=[ARCSpecies(label='QOOH', smiles='[CH2]CCOO', xyz=QOOH_XYZ)])
+        rxn.ts_label = 'TS0'
+        ts = ARCSpecies(label='TS0', is_ts=True, xyz=TS0_XYZ)
+        ts.final_xyz = str_to_xyz(TS0_XYZ)
+        for i, rotor in enumerate(find_internal_rotors(ts.mol)):
+            ts.rotors_dict[i] = rotor
+        ts.number_of_rotors = len(ts.rotors_dict)
+        self.assertEqual(ts.number_of_rotors, 3)
+        job_types = initialize_job_types({'conf_opt': False, 'conf_sp': False, 'opt': True, 'fine': False,
+                                          'freq': False, 'sp': False, 'rotors': True, 'irc': False,
+                                          'orbitals': False, 'bde': False, 'lennard_jones': False})
+        project_directory = tempfile.mkdtemp(prefix='test_reactive_ring_restart_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        Scheduler(project='project_test_reactive_ring_restart', ess_settings=self.ess_settings,
+                  species_list=rxn.r_species + rxn.p_species + [ts], rxn_list=[rxn],
+                  opt_level=Level(repr=default_levels_of_theory['opt']),
+                  scan_level=Level(repr=default_levels_of_theory['scan']),
+                  project_directory=project_directory, testing=True, job_types=job_types)
+        for rotor in ts.rotors_dict.values():
+            self.assertIs(rotor['success'], False)
+            self.assertIn('(code: reactive ring)', rotor['invalidation_reason'])
+
+    def test_restart_cancels_the_scan_jobs_of_reactive_ring_rotors(self):
+        """Test that a restart cancels the running scan jobs of TS rotors the reactive-ring check rejects"""
+        rxn = ARCReaction(r_species=[ARCSpecies(label='nC3H7OO', smiles='CCCO[O]', xyz=NC3H7OO_XYZ)],
+                          p_species=[ARCSpecies(label='QOOH', smiles='[CH2]CCOO', xyz=QOOH_XYZ)])
+        rxn.ts_label = 'TS0'
+        ts = ARCSpecies(label='TS0', is_ts=True, xyz=TS0_XYZ)
+        ts.final_xyz = str_to_xyz(TS0_XYZ)
+        for i, rotor in enumerate(find_internal_rotors(ts.mol)):
+            ts.rotors_dict[i] = rotor
+        ts.number_of_rotors = len(ts.rotors_dict)
+        job_types = initialize_job_types({'conf_opt': False, 'conf_sp': False, 'opt': True, 'fine': False,
+                                          'freq': False, 'sp': False, 'rotors': True, 'irc': False,
+                                          'orbitals': False, 'bde': False, 'lennard_jones': False})
+        project_directory = tempfile.mkdtemp(prefix='test_reactive_ring_cancel_')
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        with patch.object(Scheduler, 'cancel_reactive_ring_scan_jobs') as cancel:
+            Scheduler(project='project_test_reactive_ring_cancel', ess_settings=self.ess_settings,
+                      species_list=rxn.r_species + rxn.p_species + [ts], rxn_list=[rxn],
+                      opt_level=Level(repr=default_levels_of_theory['opt']),
+                      scan_level=Level(repr=default_levels_of_theory['scan']),
+                      project_directory=project_directory, testing=True, job_types=job_types)
+        cancel.assert_called_once_with(label='TS0')
+
+    def test_cancel_reactive_ring_scan_jobs(self):
+        """Test that only the running scan jobs of reactive-ring rejections are cancelled, incore jobs without a delete"""
+        rejected = {'pivots': [2, 3], 'success': False, 'invalidation_reason': REACTIVE_RING_INVALIDATION_REASON}
+        kept = {'pivots': [3, 4], 'success': None, 'invalidation_reason': ''}
+        jobs = {'scan_a1': MagicMock(rotor_index=0, execution_type='queue'),
+                'scan_a2': MagicMock(rotor_index=1, execution_type='queue')}
+        directed_jobs = {'directed_scan_a3': MagicMock(rotor_index=0, execution_type='incore')}
+        sched = MagicMock()
+        sched.species_dict = {'TS0': SimpleNamespace(rotors_dict={0: rejected, 1: kept})}
+        sched.job_dict = {'TS0': {'scan': dict(jobs), 'directed_scan': dict(directed_jobs)}}
+        sched.running_jobs = {'TS0': ['scan_a1', 'scan_a2', 'directed_scan_a3']}
+
+        Scheduler.cancel_reactive_ring_scan_jobs(sched, label='TS0')
+
+        jobs['scan_a1'].delete.assert_called_once()
+        jobs['scan_a2'].delete.assert_not_called()
+        directed_jobs['directed_scan_a3'].delete.assert_not_called()
+        self.assertEqual(sched.running_jobs['TS0'], ['scan_a2'])
+        self.assertEqual(list(sched.job_dict['TS0']['scan']), ['scan_a2'])
+        self.assertEqual(sched.job_dict['TS0']['directed_scan'], dict())
+
+    def test_cancel_reactive_ring_scan_jobs_drops_an_unsubmitted_job(self):
+        """Test that a cancelled scan restored with no job ID leaves the unsubmitted jobs and is not deleted"""
+        rejected = {'pivots': [2, 3], 'success': False, 'invalidation_reason': REACTIVE_RING_INVALIDATION_REASON}
+        unsubmitted = MagicMock(rotor_index=0, execution_type='queue', job_id=None)
+        other = MagicMock(rotor_index=0, execution_type='queue', job_id=None)
+        sched = MagicMock()
+        sched.species_dict = {'TS0': SimpleNamespace(rotors_dict={0: rejected})}
+        sched.job_dict = {'TS0': {'scan': {'scan_a1': unsubmitted}}}
+        sched.running_jobs = {'TS0': ['scan_a1']}
+        sched.unsubmitted_jobs = [('TS0', unsubmitted), ('CH4', other)]
+
+        Scheduler.cancel_reactive_ring_scan_jobs(sched, label='TS0')
+
+        unsubmitted.delete.assert_not_called()
+        self.assertEqual(sched.unsubmitted_jobs, [('CH4', other)])
+        self.assertEqual(sched.running_jobs['TS0'], list())
+        self.assertEqual(sched.job_dict['TS0']['scan'], dict())
+
+    def test_cancel_reactive_ring_scan_jobs_goes_on_when_delete_fails(self):
+        """Test that a scan whose delete command fails is still cancelled, with a warning that names it"""
+        rejected = {'pivots': [2, 3], 'success': False, 'invalidation_reason': REACTIVE_RING_INVALIDATION_REASON}
+        job = MagicMock(rotor_index=0, execution_type='queue', job_id=4242, server='server1')
+        job.job_name = 'scan_a1'
+        job.delete.side_effect = OSError('connection refused')
+        sched = MagicMock()
+        sched.species_dict = {'TS0': SimpleNamespace(rotors_dict={0: rejected})}
+        sched.job_dict = {'TS0': {'scan': {'scan_a1': job}}}
+        sched.running_jobs = {'TS0': ['scan_a1']}
+        sched.unsubmitted_jobs = list()
+
+        with self.assertLogs('arc', level='WARNING') as logged:
+            Scheduler.cancel_reactive_ring_scan_jobs(sched, label='TS0')
+
+        job.delete.assert_called_once_with()
+        self.assertEqual(sched.running_jobs['TS0'], list())
+        self.assertEqual(sched.job_dict['TS0']['scan'], dict())
+        warning = ' '.join(logged.output)
+        for expected in ('scan_a1', '4242', 'server1', 'connection refused', 'may still be running'):
+            self.assertIn(expected, warning)
+
     def test_non_rotor(self):
         """Test that a 180 degree angle on either side of a torsion is not considered as a rotor."""
         self.sched1.species_dict['CtripCO'].rotors_dict = {
@@ -6221,6 +6405,94 @@ H      -0.38158795    1.01273118   -0.02607927""")),
                               sp_path=os.path.join(ARC_TESTING_PATH, 'sp', 'mehylamine_CCSD(T).out'))
         content = read_yaml_file(e_elect_summary_path)
         self.assertEqual(content, {'formaldehyde': -300621.95378630824, 'mehylamine': -251360.00924747565})
+
+    def _run_sp_and_rotors_of_a_given_geometry(self, sp_level, scan_level, sp_paths, last_level, sp):
+        """
+        Run an ARC session of a species with a given geometry and a rotor, for which at most ``sp`` and
+        ``rotors`` were requested. Only the queue is faked, and no rotor scan is spawned.
+
+        Args:
+            sp_level (Level): The sp level.
+            scan_level (Level): The scan level.
+            sp_paths (dict): The output file of a single point, by the method of its level.
+            last_level (Level): The level of the single point that leaves the queue last, if two were spawned.
+            sp (bool): Whether ``sp`` was requested.
+
+        Returns:
+            tuple[Scheduler, MagicMock]: The scheduler, once all jobs ended, and the stand-in of ``run_scan_jobs()``.
+        """
+        label = 'methylamine'
+        project_directory = self.make_project_directory('sp_and_rotors')
+
+        def execute(job):
+            """Number the job instead of submitting it. Its row in the csv file gives the next job a new number"""
+            job.job_id = 5000 + job.job_num
+            job.write_initiated_job_to_csv_file()
+
+        def get_server_job_ids(sched, **kwargs):
+            """List the single point that ends last for as long as another one runs"""
+            running = [job for job_name, job in sched.job_dict[label].get('sp', dict()).items()
+                       if job_name in sched.running_jobs[label]]
+            sched.server_job_ids = [job.job_id for job in running
+                                    if len(running) > 1 and job.level.method == last_level.method]
+
+        def determine_job_status(job):
+            """End the job with a stored output file. The query of its status was answered"""
+            job.job_status = ['done', {'status': 'done', 'keywords': list(), 'error': '', 'line': ''}]
+            job.local_path_to_output_file = sp_paths[job.level.method]
+            return True
+
+        with patch('arc.job.adapter.local_arc_path', project_directory), \
+                patch.object(JobAdapter, 'execute', autospec=True, side_effect=execute), \
+                patch.object(JobAdapter, 'determine_job_status', autospec=True, side_effect=determine_job_status), \
+                patch.object(Scheduler, 'get_server_job_ids', autospec=True, side_effect=get_server_job_ids), \
+                patch.object(Scheduler, 'run_scan_jobs', autospec=True) as run_scan_jobs, \
+                patch('arc.scheduler.time.sleep', side_effect=AssertionError('No job is left to wait for.')):
+            sched = Scheduler(project='test_sp_and_rotors',
+                              ess_settings=self.ess_settings,
+                              project_directory=project_directory,
+                              species_list=[ARCSpecies(label=label, smiles='CN', xyz=self._METHYLAMINE_XYZ)],
+                              sp_level=sp_level,
+                              scan_level=scan_level,
+                              job_types={'opt': False, 'fine': False, 'freq': False, 'sp': sp, 'rotors': True,
+                                         'conf_opt': False, 'conf_sp': False, 'irc': False, 'onedmin': False},
+                              testing=False,
+                              )
+        return sched, run_scan_jobs
+
+    def _assert_only_the_sp_level_is_run(self, scan_level_last=True, sp=True):
+        """
+        Assert that a species has one single point, at its sp level, or none if ``sp`` was not requested,
+        that it keeps the energy and the path of that single point, and that its rotor scans are spawned once.
+
+        Args:
+            scan_level_last (bool): Whether a single point at the scan level would end last.
+            sp (bool): Whether ``sp`` was requested.
+        """
+        sp_level = Level(method='CCSD(T)', basis='cc-pVTZ', software='molpro')
+        scan_level = Level(method='B3LYP', basis='6-31G(d,p)', software='gaussian')
+        sp_path = os.path.join(ARC_TESTING_PATH, 'sp', 'mehylamine_CCSD(T).out')
+        sp_paths = {sp_level.method: sp_path,
+                    scan_level.method: os.path.join(ARC_TESTING_PATH, 'methylamine_conformer_0.out')}
+        sched, run_scan_jobs = self._run_sp_and_rotors_of_a_given_geometry(
+            sp_level, scan_level, sp_paths, last_level=scan_level if scan_level_last else sp_level, sp=sp)
+        self.assertEqual((sched.species_dict['methylamine'].e_elect,
+                          sched.output['methylamine']['paths']['sp'],
+                          [job.level for job in sched.job_dict['methylamine'].get('sp', dict()).values()]),
+                         (-251360.00924747565, sp_path, [sp_level]) if sp else (None, '', []))
+        run_scan_jobs.assert_called_once_with(sched, 'methylamine')
+
+    def test_a_scan_level_sp_that_ends_last_does_not_replace_the_energy(self):
+        """Test that a species keeps its sp level energy if a single point at the scan level ends last"""
+        self._assert_only_the_sp_level_is_run(scan_level_last=True)
+
+    def test_a_scan_level_sp_that_ends_first_does_not_replace_the_energy(self):
+        """Test that a species keeps its sp level energy if a single point at the scan level ends first"""
+        self._assert_only_the_sp_level_is_run(scan_level_last=False)
+
+    def test_rotors_without_sp_run_no_single_point(self):
+        """Test that the rotor scans of a given geometry are spawned with no single point if sp was not requested"""
+        self._assert_only_the_sp_level_is_run(sp=False)
 
     def _run_main_and_scheme_sps(self, name, sol_first):
         """
@@ -7809,6 +8081,252 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         o_level = mock_run_job.call_args.kwargs['level_of_theory']
         self.assertEqual(o_level.method, 'dlpno-ccsd(t)-f12')
         self.assertEqual(o_level.cabs, 'cc-pvtz-f12-cabs')
+
+    @patch('arc.scheduler.Scheduler.run_job')
+    def test_run_sp_job_mrci_without_active_space_fails_cleanly(self, mock_run_job):
+        """An MRCI sp whose CCSD prelim is not from Molpro (so no active space) spawns no MRCI job and fails the sp."""
+        label = 'methylamine'
+        mrci_level = Level(method='mp2_casscf_mrci', basis='aug-cc-pvtz', software='orca')
+        self.sched1.sp_level = mrci_level
+        self.sched1.job_dict[label]['sp'] = {'sp_a1': MagicMock()}
+        self.sched1.output[label]['paths']['sp'] = os.path.join(ARC_TESTING_PATH, 'trsh', 'orca',
+                                                                'orca_successful_sp.log')
+        self.assertIsNone(self.sched1.species_dict[label].active)
+
+        with self.assertLogs('arc', level='ERROR') as cm:
+            self.sched1.run_sp_job(label=label)
+        mock_run_job.assert_not_called()
+        self.assertIsNone(self.sched1.species_dict[label].active)
+        self.assertEqual(len(cm.output), 1)
+        self.assertIn(label, cm.output[0])
+        self.assertIn('active space', cm.output[0])
+        self.assertIn('active space', self.sched1.output[label]['errors'])
+        self.assertFalse(self.sched1.output[label]['job_types']['sp'])
+        self.assertIsNone(self.sched1.species_dict[label].e_elect)
+        errors = self.sched1.output[label]['errors']
+
+        with self.assertNoLogs('arc', level='ERROR'):
+            self.sched1.run_sp_job(label=label)
+        mock_run_job.assert_not_called()
+        self.assertEqual(self.sched1.output[label]['errors'], errors)
+
+        self.sched1.check_all_done(label)
+        self.assertFalse(self.sched1.output[label]['convergence'])
+
+    @patch('arc.scheduler.Scheduler.run_job')
+    def test_run_sp_job_mrci_conformer_sp_without_active_space_fails_cleanly(self, mock_run_job):
+        """An MRCI conformer sp with no active space spawns no conf_sp job and fails the species like the sp gate."""
+        label = 'methylamine'
+        species = self.sched1.species_dict[label]
+        mrci_level = Level(method='mp2_casscf_mrci', basis='aug-cc-pvtz', software='orca')
+        self.sched1.job_types['conf_sp'] = True
+        self.sched1.conformer_sp_level = mrci_level
+        species.conformers = [species.get_xyz(generate=False)]
+        species.conformer_energies = [-250000.0]
+        self.assertIsNone(species.active)
+
+        with self.assertLogs('arc', level='ERROR') as cm:
+            self.sched1.run_sp_job(label=label, level=mrci_level, conformer=0)
+        mock_run_job.assert_not_called()
+        self.assertEqual(len(cm.output), 1)
+        self.assertIn(label, cm.output[0])
+        self.assertIn('active space', cm.output[0])
+        self.assertIn('active space', self.sched1.output[label]['errors'])
+        self.assertIsNone(species.conformer_energies[0])
+        errors = self.sched1.output[label]['errors']
+
+        with self.assertNoLogs('arc', level='ERROR'):
+            self.sched1.run_sp_job(label=label, level=mrci_level, conformer=0)
+        mock_run_job.assert_not_called()
+        self.assertEqual(self.sched1.output[label]['errors'], errors)
+
+    def test_lacks_active_space_with_no_level(self):
+        """With no level there is no multireference sp, so a species with no active space does not lack one."""
+        label = 'methylamine'
+        self.assertIsNone(self.sched1.species_dict[label].active)
+        self.assertFalse(self.sched1.lacks_active_space(label, None))
+
+    @patch('arc.scheduler.Scheduler.run_job')
+    def test_flush_pending_pipe_conf_sp_keeps_the_no_active_space_gate(self, mock_run_job):
+        """Pipe mode does not plan an MRCI conformer sp with no active space; one with an active space is still piped."""
+        no_active, with_active = 'methylamine', 'C2H6'
+        self.sched1.job_types['conf_sp'] = True
+        self.sched1.conformer_sp_level = Level(method='mp2_casscf_mrci', basis='aug-cc-pvtz', software='orca')
+        for label in (no_active, with_active):
+            species = self.sched1.species_dict[label]
+            species.conformers = [species.get_xyz(generate=True)] * 2
+            species.conformer_energies = [-250000.0, -250001.0]
+        self.sched1.species_dict[with_active].active = {'occ': [5, 0, 2, 0, 5, 0, 2, 0], 'closed': [2, 0, 0, 0, 2, 0, 0, 0]}
+        self.assertIsNone(self.sched1.species_dict[no_active].active)
+        self.sched1._pending_pipe_conf_sp = {no_active: {0, 1}, with_active: {0, 1}}
+        try_pipe = MagicMock(side_effect=lambda label, indices: set(indices))
+
+        with patch.object(self.sched1.pipe_planner, 'try_pipe_conf_sp', try_pipe), \
+                self.assertLogs('arc', level='ERROR') as cm:
+            self.sched1._flush_pending_pipe_conf_sp()
+        try_pipe.assert_called_once_with(with_active, [0, 1])
+        mock_run_job.assert_not_called()
+        self.assertEqual(len(cm.output), 1)
+        self.assertIn(no_active, cm.output[0])
+        self.assertIn('active space', cm.output[0])
+        self.assertEqual(self.sched1.output[no_active]['errors'].count('active space'), 1)
+        self.assertEqual(self.sched1.species_dict[no_active].conformer_energies, [None, None])
+        self.assertNotIn('active space', self.sched1.output[with_active]['errors'])
+        self.assertEqual(self.sched1.species_dict[with_active].conformer_energies, [-250000.0, -250001.0])
+        self.assertFalse(self.sched1._pending_pipe_conf_sp)
+
+    @patch('arc.scheduler.Scheduler.run_job')
+    def test_run_sp_job_conformer_gate_follows_adaptive_level(self, mock_run_job):
+        """A conformer sp that adaptive levels run at DFT needs no active space, even if conformer_sp_level is MRCI."""
+        label = 'methylamine'
+        species = self.sched1.species_dict[label]
+        mrci_level = Level(method='mp2_casscf_mrci', basis='aug-cc-pvtz', software='orca')
+        self.sched1.job_types['conf_sp'] = True
+        self.sched1.conformer_sp_level = mrci_level
+        self.sched1.adaptive_levels = {(1, 'inf'): {('conf_sp',): Level(repr='b3lyp/6-31g(d)')}}
+        species.conformers = [species.get_xyz(generate=False)]
+        species.conformer_energies = [-250000.0]
+        self.assertIsNone(species.active)
+
+        with self.assertNoLogs('arc', level='ERROR'):
+            self.sched1.run_sp_job(label=label, level=mrci_level, conformer=0)
+        mock_run_job.assert_called_once()
+        self.assertEqual(mock_run_job.call_args.kwargs['job_type'], 'conf_sp')
+        self.assertNotIn('active space', self.sched1.output[label]['errors'])
+        self.assertEqual(species.conformer_energies, [-250000.0])
+
+    @patch('arc.scheduler.Scheduler.run_sp_job')
+    def test_flush_pending_pipe_conf_sp_gate_follows_adaptive_level(self, mock_run_sp_job):
+        """A conformer sp that adaptive levels move off conformer_sp_level is not piped, since the pipe runs the
+        configured MRCI level; each conformer goes to run_sp_job, which runs it at the adaptive level."""
+        label = 'methylamine'
+        species = self.sched1.species_dict[label]
+        self.sched1.job_types['conf_sp'] = True
+        self.sched1.conformer_sp_level = Level(method='mp2_casscf_mrci', basis='aug-cc-pvtz', software='orca')
+        self.sched1.adaptive_levels = {(1, 'inf'): {('conf_sp',): Level(repr='b3lyp/6-31g(d)')}}
+        species.conformers = [species.get_xyz(generate=True)] * 2
+        species.conformer_energies = [-250000.0, -250001.0]
+        self.assertIsNone(species.active)
+        self.sched1._pending_pipe_conf_sp = {label: {0, 1}}
+        try_pipe = MagicMock(side_effect=lambda label, indices: set(indices))
+
+        with patch.object(self.sched1.pipe_planner, 'try_pipe_conf_sp', try_pipe), \
+                self.assertNoLogs('arc', level='ERROR'):
+            self.sched1._flush_pending_pipe_conf_sp()
+        try_pipe.assert_not_called()
+        self.assertEqual([c.kwargs['conformer'] for c in mock_run_sp_job.call_args_list], [0, 1])
+        self.assertNotIn('active space', self.sched1.output[label]['errors'])
+        self.assertFalse(self.sched1._pending_pipe_conf_sp)
+
+    @patch('arc.scheduler.Scheduler.run_job')
+    def test_run_sp_job_adaptive_mrci_sp_without_active_space_fails_cleanly(self, mock_run_job):
+        """An sp that adaptive levels run at MRCI, with no active space, spawns no job (not even the CCSD prelim,
+        which adaptive levels would also run at MRCI) and fails the sp of that species only."""
+        label = 'methylamine'
+        self.sched1.sp_level = Level(repr='b3lyp/6-31g(d)')
+        self.sched1.adaptive_levels = {(1, 'inf'): {('sp',): Level(method='mp2_casscf_mrci', basis='aug-cc-pvtz',
+                                                                    software='orca')}}
+        self.assertIsNone(self.sched1.species_dict[label].active)
+
+        with self.assertLogs('arc', level='ERROR') as cm:
+            self.sched1.run_sp_job(label=label)
+        mock_run_job.assert_not_called()
+        self.assertEqual(len(cm.output), 1)
+        self.assertIn('active space', cm.output[0])
+        self.assertIn('active space', self.sched1.output[label]['errors'])
+        self.assertFalse(species_has_sp(self.sched1.output[label]))
+        errors = self.sched1.output[label]['errors']
+
+        with self.assertNoLogs('arc', level='ERROR'):
+            self.sched1.run_sp_job(label=label)
+        mock_run_job.assert_not_called()
+        self.assertEqual(self.sched1.output[label]['errors'], errors)
+        for other in ['C2H6', 'CtripCO']:
+            self.assertNotIn('active space', self.sched1.output[other]['errors'])
+
+    @patch('arc.scheduler.Scheduler.run_job')
+    def test_run_sp_job_adaptive_dft_sp_skips_the_mrci_branch(self, mock_run_job):
+        """An sp that adaptive levels run at DFT needs no active space and no CCSD prelim, even if sp_level is MRCI."""
+        label = 'methylamine'
+        self.sched1.sp_level = Level(method='mp2_casscf_mrci', basis='aug-cc-pvtz', software='orca')
+        self.sched1.adaptive_levels = {(1, 'inf'): {('sp',): Level(repr='b3lyp/6-31g(d)')}}
+        self.assertIsNone(self.sched1.species_dict[label].active)
+
+        with self.assertNoLogs('arc', level='ERROR'):
+            self.sched1.run_sp_job(label=label)
+        mock_run_job.assert_called_once()
+        self.assertIs(mock_run_job.call_args.kwargs['level_of_theory'], self.sched1.sp_level)
+        self.assertNotIn('active space', self.sched1.output[label]['errors'])
+
+    @patch('arc.scheduler.Scheduler.post_sp_actions')
+    @patch('arc.scheduler.Scheduler.run_sp_job')
+    def test_check_sp_job_adaptive_dft_sp_is_the_sp_not_a_prelim(self, mock_run_sp_job, mock_post_sp):
+        """A done sp that adaptive levels ran at DFT is the species' sp, not a CCSD prelim of the configured MRCI."""
+        label = 'methylamine'
+        self.sched1.sp_level = Level(method='mp2_casscf_mrci', basis='aug-cc-pvtz', software='orca')
+        self.sched1.adaptive_levels = {(1, 'inf'): {('sp',): Level(repr='b3lyp/6-31g(d)')}}
+        job = MagicMock()
+        job.level = Level(repr='b3lyp/6-31g(d)')
+        job.job_status = ['done', {'status': 'done'}]
+        job.local_path_to_output_file = os.path.join(ARC_TESTING_PATH, 'trsh', 'orca', 'orca_successful_sp.log')
+
+        self.sched1.check_sp_job(label=label, job=job)
+        mock_run_sp_job.assert_not_called()
+        mock_post_sp.assert_called_once()
+
+    @patch('arc.scheduler.Scheduler.run_job')
+    def test_run_sp_job_mrci_ts_conformer_sp_without_active_space_clears_its_energy(self, mock_run_job):
+        """An MRCI conformer sp of a TS with no active space spawns no job and clears that TS guess energy only."""
+        label = 'methylamine'
+        species = self.sched1.species_dict[label]
+        mrci_level = Level(method='mp2_casscf_mrci', basis='aug-cc-pvtz', software='orca')
+        self.sched1.job_types['conf_sp'] = True
+        self.sched1.conformer_sp_level = mrci_level
+        species.is_ts = True
+        species.conformers = [species.get_xyz(generate=False)] * 2
+        species.ts_guesses = [TSGuess(index=i, method='heuristics', success=True, energy=-1.0 - i) for i in range(2)]
+        for i, tsg in enumerate(species.ts_guesses):
+            tsg.conformer_index = i
+
+        with self.assertLogs('arc', level='ERROR'):
+            self.sched1.run_sp_job(label=label, level=mrci_level, conformer=1)
+        mock_run_job.assert_not_called()
+        self.assertEqual(species.ts_guesses[0].energy, -1.0)
+        self.assertIsNone(species.ts_guesses[1].energy)
+
+    @patch('arc.scheduler.check_ts')
+    @patch('arc.scheduler.Scheduler.run_job')
+    def test_mrci_sp_gate_keeps_ccsd_prelim_out_of_the_sp_path(self, mock_run_job, mock_check_ts):
+        """A CCSD prelim whose MRCI sp cannot run is not the species' sp, so the TS E0 check does not read it."""
+        label = 'methylamine'
+        self.sched1.sp_level = Level(method='mp2_casscf_mrci', basis='aug-cc-pvtz', software='orca')
+        prelim_job = MagicMock()
+        prelim_job.level = Level(method='ccsd', basis='cc-pvdz')
+        prelim_job.local_path_to_output_file = os.path.join(ARC_TESTING_PATH, 'trsh', 'orca',
+                                                            'orca_successful_sp.log')
+        self.sched1.job_dict[label]['sp'] = {'sp_a1': prelim_job}
+        self.sched1.output[label]['paths']['freq'] = os.path.join(ARC_TESTING_PATH, 'freq', 'freq.out')
+        rxn = MagicMock()
+        rxn.reactants, rxn.products, rxn.ts_label = [label], list(), 'TS_not_in_output'
+        rxn.ts_species.ts_checks = {'E0': None}
+        self.sched1.rxn_list = [rxn]
+
+        self.sched1.output[label]['paths']['sp'] = prelim_job.local_path_to_output_file
+        self.sched1.check_rxn_e0_by_spc(label)
+        mock_check_ts.assert_called_once()
+        mock_check_ts.reset_mock()
+        self.sched1.output[label]['paths']['sp'] = ''
+
+        with self.assertLogs('arc', level='ERROR'):
+            self.sched1.check_sp_job(label=label, job=prelim_job)
+        mock_run_job.assert_not_called()
+        self.assertFalse(species_has_sp(self.sched1.output[label]))
+        self.sched1.check_rxn_e0_by_spc(label)
+        mock_check_ts.assert_not_called()
+
+        with self.assertNoLogs('arc', level='ERROR'):
+            self.sched1.run_sp_job(label=label)
+        self.assertFalse(species_has_sp(self.sched1.output[label]))
 
     def test_check_directed_scan_job_skips_isomorphism_for_ts(self):
         """check_directed_scan_job must not call check_xyz_isomorphism for a TS; is_isomorphic is recorded as True."""
@@ -10625,6 +11143,143 @@ class TestScanSoftwareStamp(unittest.TestCase):
         self.assertEqual(rotor['scan_software'], 'orca')
         self.assertEqual(rotor['scan_path'], '/fake/scan.out')
         self.assertFalse(rotor['success'])
+
+    def test_check_scan_job_keeps_a_reactive_ring_rejection(self):
+        """A good scan that finishes after the reactive-ring check rejected its rotor (e.g., restored on a restart)
+        does not make the rotor a hindered rotor again."""
+        from arc.scheduler import Scheduler
+
+        rotor = self._rotor()
+        rotor['success'], rotor['invalidation_reason'] = False, REACTIVE_RING_INVALIDATION_REASON
+        spc = MagicMock()
+        spc.rotors_dict = {0: rotor}
+        spc.get_xyz.return_value = {'coords': (), 'symbols': ()}
+        spc.final_xyz = None
+        spc.preserve_param_in_scan = None
+        spc.is_ts = True
+
+        sched = MagicMock()
+        sched.species_dict = {'TS0': spc}
+        sched.project_directory = '/fake/project'
+        sched.trsh_ess_jobs = False
+        sched.trsh_rotors = False
+
+        job = MagicMock()
+        job.job_status = [None, {'status': 'done', 'error': None}]
+        job.rotor_index = 0
+        job.local_path_to_output_file = '/fake/scan.out'
+        job.job_adapter = 'orca'
+        job.torsions = [[0, 1, 2, 3]]
+        job.xyz = {'coords': (), 'symbols': ()}
+        job.is_ts = True
+        job.species_label = 'TS0'
+
+        with patch('arc.scheduler.parser.parse_1d_scan_energies_from_specific_angle',
+                   return_value=([0.0, 1.0, 2.0, 3.0, 2.0, 1.0, 0.0], list(range(7)))), \
+             patch('arc.scheduler.parser.parse_1d_scan_coords', return_value=list()), \
+             patch('arc.scheduler.calculate_dihedral_angle', return_value=0.0), \
+             patch('arc.scheduler.scan_quality_check', return_value=(False, '', '', dict())), \
+             patch('arc.scheduler.determine_rotor_symmetry', return_value=(1, 3.0, 0.0)), \
+             patch('arc.scheduler.plotter.plot_1d_rotor_scan'):
+            Scheduler.check_scan_job(sched, label='TS0', job=job)
+
+        self.assertIs(rotor['success'], False)
+        self.assertEqual(rotor['invalidation_reason'], REACTIVE_RING_INVALIDATION_REASON)
+
+    def test_run_scan_jobs_does_not_rescan_a_reactive_ring_rejection(self):
+        """A rejected reactive-ring rotor whose previous scan file is missing (e.g., on a restart) is not scanned again."""
+        from arc.scheduler import Scheduler
+
+        rotor = self._rotor()
+        rotor.update({'success': False, 'invalidation_reason': REACTIVE_RING_INVALIDATION_REASON,
+                      'scan_path': '/missing/scan.out', 'torsion': [[0, 1, 2, 3]], 'directed_scan_type': 'ess'})
+        spc = MagicMock()
+        spc.rotors_dict = {0: rotor}
+        spc.multi_species = None
+        sched = MagicMock()
+        sched.job_types = {'rotors': True}
+        sched.species_dict = {'TS0': spc}
+        sched.job_dict = {'TS0': dict()}
+        sched.running_jobs = {'TS0': list()}
+        sched.pipe_planner.try_pipe_rotor_scans_1d.return_value = set()
+
+        Scheduler.run_scan_jobs(sched, label='TS0')
+
+        sched.run_job.assert_not_called()
+        sched.spawn_directed_scan_jobs.assert_not_called()
+        self.assertIs(rotor['success'], False)
+        self.assertEqual(rotor['scan_path'], '/missing/scan.out')
+
+    def test_continuous_scan_is_not_continued_for_a_reactive_ring_rejection(self):
+        """A restored continuous directed scan does not spawn its next point once its rotor is a reactive-ring rejection."""
+        from arc.scheduler import Scheduler
+
+        rotor = self._rotor()
+        rotor.update({'success': False, 'invalidation_reason': REACTIVE_RING_INVALIDATION_REASON,
+                      'directed_scan_type': 'cont_opt', 'directed_scan': dict(), 'original_dihedrals': [60.0],
+                      'cont_indices': list()})
+        spc = MagicMock()
+        spc.rotors_dict = {0: rotor}
+        sched = MagicMock()
+        sched.species_dict = {'TS0': spc}
+        sched.job_dict = {'TS0': {'directed_scan': dict()}}
+
+        Scheduler.spawn_directed_scan_jobs(sched, label='TS0', rotor_index=0,
+                                           xyz={'symbols': ('C', 'C', 'C', 'C'), 'isotopes': (12, 12, 12, 12),
+                                                'coords': ((0.0, 0.0, 0.0), (1.5, 0.0, 0.0),
+                                                           (2.0, 1.4, 0.0), (3.5, 1.4, 0.5))})
+
+        sched.run_job.assert_not_called()
+        self.assertIs(rotor['success'], False)
+
+    def test_end_job_does_not_resubmit_a_reactive_ring_rejection_on_insufficient_memory(self):
+        """A restored scan of a rejected reactive-ring rotor that fails for memory is not resubmitted by end_job(),
+        neither as a scan nor as a directed scan, and the job still leaves running_jobs."""
+        from arc.scheduler import Scheduler
+
+        output_file = tempfile.NamedTemporaryFile(suffix='.out', delete=False)
+        output_file.close()
+        self.addCleanup(os.remove, output_file.name)
+        for job_type, directed_scan_type in [('scan', 'ess'), ('directed_scan', 'brute_force_opt')]:
+            with self.subTest(job_type=job_type):
+                rotor = self._rotor()
+                rotor.update({'success': False, 'invalidation_reason': REACTIVE_RING_INVALIDATION_REASON,
+                              'directed_scan_type': directed_scan_type})
+                spc = MagicMock()
+                spc.rotors_dict = {0: rotor}
+                sched = MagicMock()
+                sched.species_dict = {'TS0': spc}
+                sched.output = {'TS0': dict()}
+                sched.running_jobs = {'TS0': ['scan_job']}
+                sched.adaptive_levels = None
+                sched.max_job_time = 120
+                sched.memory = 14
+                sched._run_a_job = lambda job, label, rerun=False: Scheduler._run_a_job(sched, job, label, rerun)
+                sched.run_job = lambda **kwargs: Scheduler.run_job(sched, **kwargs)
+
+                job = MagicMock()
+                job.job_status = ['errored', {'status': 'errored', 'keywords': ['memory'],
+                                              'error': 'Insufficient job memory.'}]
+                job.job_type = job_type
+                job.directed_scan_type = directed_scan_type
+                job.job_adapter = 'gaussian'
+                job.job_memory_gb = 14
+                job.rotor_index = 0
+                job.torsions = [[0, 1, 2, 3]]
+                job.level = Level(method='wb97xd', basis='def2tzvp')
+                job.args = dict()
+                job.local_path_to_output_file = output_file.name
+                job.execution_type = 'incore'
+                job.job_name = 'scan_job'
+
+                with patch('arc.scheduler.job_factory') as factory:
+                    result = Scheduler.end_job(sched, job=job, label='TS0', job_name='scan_job')
+
+                factory.assert_not_called()
+                self.assertFalse(result)
+                self.assertEqual(sched.running_jobs['TS0'], list())
+                self.assertIs(rotor['success'], False)
+                self.assertEqual(rotor['invalidation_reason'], REACTIVE_RING_INVALIDATION_REASON)
 
 
 class TestSchedulerReactionChargeBalance(unittest.TestCase):

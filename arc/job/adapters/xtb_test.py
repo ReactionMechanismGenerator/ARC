@@ -15,7 +15,8 @@ from arc.common import almost_equal_coords
 from arc.imports import settings
 from arc.job.adapters.xtb_adapter import xTBAdapter
 from arc.level import Level
-from arc.parser.parser import parse_e_elect, parse_frequencies, parse_geometry
+from arc.parser.parser import (parse_e_elect, parse_frequencies, parse_geometry, parse_normal_mode_displacement,
+                               parse_zpe_correction)
 from arc.settings.settings import input_filenames, output_filenames
 from arc.species import ARCSpecies
 
@@ -153,6 +154,13 @@ H      -0.20775137    1.01509427    0.05730382""")],
                                 project_directory=os.path.join(cls.scratch_dir, 'test_xTBAdapter_12'),
                                 species=[ARCSpecies(label='H2', smiles='[H][H]')],
                                 )
+        cls.job_13 = xTBAdapter(execution_type='incore',
+                                job_type='optfreq',
+                                project='test_13',
+                                level=Level(method='gfn2'),
+                                project_directory=os.path.join(cls.scratch_dir, 'test_xTBAdapter_13'),
+                                species=[ARCSpecies(label='CO2', smiles='O=C=O')],
+                                )
 
     def test_write_input_file(self):
         """Test writing Gaussian input files"""
@@ -201,6 +209,33 @@ $end"""
             content_9 = f.read()
         job_9_expected_input_file = 'mol.sdf --opt tight --gfn2 --alpb water --parallel --uhf 1 --chrg 0 > output.out\n'
         self.assertEqual(content_9.split('xtb ')[1], job_9_expected_input_file)
+
+    def test_only_frequency_jobs_skip_the_symmetry_search(self):
+        """
+        Test that the input of freq and optfreq jobs switches off the symmetry search of xTB,
+        and that the input of opt, sp, conf_opt, conf_sp and fukui jobs does not.
+        """
+        block = '$symmetry\n   maxat=1\n$end\n'
+        for job_type, expected_block in [('freq', block), ('optfreq', block), ('opt', None), ('sp', None),
+                                         ('conf_opt', None), ('conf_sp', None), ('fukui', None)]:
+            with self.subTest(job_type=job_type):
+                job = xTBAdapter(execution_type='incore',
+                                 job_type=job_type,
+                                 project='test_symmetry',
+                                 project_directory=os.path.join(self.scratch_dir, f'test_symmetry_{job_type}'),
+                                 species=[ARCSpecies(label='OH', smiles='[OH]')],
+                                 conformer=0 if job_type in ['conf_opt', 'conf_sp'] else None,
+                                 testing=True,
+                                 )
+                with open(os.path.join(job.local_path, input_filenames[job.job_adapter]), 'r') as f:
+                    command = f.read()
+                self.assertIn(' mol.sdf --', command)
+                block_path, content = os.path.join(job.local_path, 'input.in'), None
+                if os.path.isfile(block_path):
+                    with open(block_path, 'r') as f:
+                        content = f.read()
+                self.assertEqual(content, expected_block)
+                self.assertEqual(command.count(' --input input.in '), 0 if expected_block is None else 1)
 
     def test_add_constraints_to_block(self):
         """Test the add_constraints_to_block() method."""
@@ -294,6 +329,18 @@ $end"""
         expected_freqs = [4225.72]
         for freq, expected_freq in zip(parse_frequencies(self.job_12.local_path_to_output_file), expected_freqs):
             self.assertAlmostEqual(freq, expected_freq, places=0)
+
+    @unittest.skipUnless(settings['XTB'], 'xTB is not installed (make install-xtb)')
+    def test_optfreq_of_a_linear_molecule(self):
+        """Test that an xTB job of CO2 gives all four frequencies, the zero-point energy and all four normal modes."""
+        self.job_13.execute_incore()
+        self.assertEqual(len(parse_frequencies(self.job_13.local_path_to_output_file)), 4)
+        zpe = parse_zpe_correction(self.job_13.local_path_to_output_file)
+        self.assertIsNotNone(zpe, msg='The output file has no zero-point energy')
+        self.assertAlmostEqual(zpe, 31.2, delta=0.3)
+        freqs, modes = parse_normal_mode_displacement(self.job_13.local_path_to_output_file)
+        self.assertEqual(len(freqs), 4)
+        self.assertEqual(modes.shape, (4, 3, 3))
 
     @unittest.skipUnless(settings['XTB'], 'xTB is not installed (make install-xtb)')
     def test_scan(self):
