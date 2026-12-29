@@ -23,6 +23,7 @@ import arc.common as common
 import arc.species.converter as converter
 from arc.exceptions import InputError, SettingsError, SpeciesError
 from arc.imports import settings
+from arc.main import ARC
 from arc.molecule import Molecule
 from arc.output import write_output_yml
 from arc.settings import external_paths
@@ -2115,6 +2116,95 @@ class TestRebaseRestartPaths(unittest.TestCase):
         self.assertEqual([values[:2] for values in found], [[logs['geo'][1], logs['freq'][1]]] * 2)
         self.assertNotIn(None, found[0])
         self.assertEqual(found[0], found[1])
+
+
+class TestRestartWarningsInTheLog(unittest.TestCase):
+    """
+    Contains unit tests for the warnings on the paths of a restart file in the ``arc.log`` of its project.
+    No job type is requested, so no level of theory is looked up and no job can be spawned.
+    """
+
+    def setUp(self):
+        """
+        A method that is run before each unit test in this class.
+        """
+        self.root = tempfile.mkdtemp(prefix='arc_test_restart_log_')
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        self.here, self.next = os.path.join(self.root, 'here'), os.path.join(self.root, 'next')
+        self.geo = 'calcs/Species/ethanol/opt_a1/output.out'
+        self.other_geo = os.path.join(self.root, 'other', self.geo)
+        os.makedirs(self.here)
+
+    def read_restart(self, *paths: str) -> dict:
+        """
+        Write a restart file in the current project folder and read it with that folder as the project directory.
+
+        Args:
+            paths (str): The paths of the species in ``output``.
+
+        Returns:
+            dict: The arguments for ARC.
+        """
+        path = os.path.join(self.here, 'restart.yml')
+        common.save_yaml_file(path=path, content={'output': self.make_output(*paths)})
+        return common.read_yaml_file(path=path, project_directory=self.here)
+
+    def read_restart_with_a_path_of_the_other_project(self) -> dict:
+        """Read a restart file with a path of the current project, and one of the other that is replaced"""
+        self.make_geo_here()
+        return self.read_restart(self.other_geo, f'{self.here}/{self.geo}')
+
+    def make_geo_here(self):
+        """Write the geometry file of the species in the current project folder"""
+        path = os.path.join(self.here, self.geo)
+        os.makedirs(os.path.dirname(path))
+        with open(path, 'w') as f:
+            f.write('the geometry of ethanol')
+
+    @staticmethod
+    def make_output(*paths: str) -> dict:
+        """Make the ``output`` of a species that has the given paths"""
+        return {'ethanol': {'paths': dict(zip(('geo', 'freq', 'sp'), paths))}}
+
+    @staticmethod
+    def run_arc(project_directory: str, output: dict | None = None) -> str:
+        """Make an ARC object for a project, and return the text of the project's log"""
+        job_types = ['conf_opt', 'conf_sp', 'opt', 'fine', 'freq', 'sp', 'rotors', 'orbitals', 'bde', 'onedmin',
+                     'irc', 'stability']
+        ARC(project='restart_log', project_directory=project_directory, ess_settings={'gaussian': 'local'},
+            job_types={job_type: False for job_type in job_types}, output=output,
+            species=[{'label': 'ethanol', 'smiles': 'CCO'}])
+        with open(os.path.join(project_directory, 'arc.log'), 'r') as f:
+            return f.read()
+
+    def test_warning_of_the_reading_is_once_in_the_log(self):
+        """Test that a path that is replaced when the restart file is read is once in the log"""
+        content = self.read_restart_with_a_path_of_the_other_project()
+        self.assertEqual(self.run_arc(self.here, **content).count(self.other_geo), 1)
+
+    def test_warning_of_arc_is_once_in_the_log(self):
+        """Test that a path that ARC replaces in the arguments it is given is once in the log"""
+        self.make_geo_here()
+        log = self.run_arc(self.here, output=self.make_output(self.other_geo))
+        self.assertEqual(log.count(self.other_geo), 1)
+
+    def test_warning_on_several_projects_is_once_in_the_log(self):
+        """Test that the warning that names two old projects is once in the log"""
+        content = self.read_restart(f'/old/p/{self.geo}', f'/old/p/{self.geo}', f'/old/q/{self.geo}')
+        lines = self.run_arc(self.here, **content).splitlines()
+        self.assertEqual(len([line for line in lines if '"/old/p"' in line and "'/old/q'" in line]), 1)
+
+    def test_warning_is_not_in_the_log_of_another_project(self):
+        """Test that the log of a new project has no warning on a restart file that was read in another one"""
+        self.read_restart_with_a_path_of_the_other_project()
+        self.assertNotIn(self.other_geo, self.run_arc(self.next))
+
+    def test_warning_is_not_in_a_later_log(self):
+        """Test that a warning that a log has is not in the next log of the same project"""
+        content = self.read_restart_with_a_path_of_the_other_project()
+        self.run_arc(self.here, **content)
+        log = self.run_arc(self.here, output=self.make_output(f'{self.here}/{self.geo}'))
+        self.assertNotIn(self.other_geo, log)
 
 
 if __name__ == '__main__':

@@ -38,6 +38,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger('arc')
 logging.getLogger('matplotlib.font_manager').disabled = True
+restart_warnings: dict[str, list[str]] = dict()
 
 try:
     from rdkit import RDLogger
@@ -223,7 +224,8 @@ def initialize_log(log_file: str,
                    verbose: int = logging.INFO,
                    ) -> None:
     """
-    Set up a logger for ARC.
+    Set up a logger for ARC. The warnings on the restart file of this project that were on the terminal before
+    are written into the log file, and into no later one (see ``warn_of_restart_paths``).
 
     Args:
         log_file (str): The log file name.
@@ -268,6 +270,7 @@ def initialize_log(log_file: str,
     fh = logging.FileHandler(filename=log_file)
     fh.setLevel(verbose)
     fh.setFormatter(formatter)
+    fh.addFilter(lambda record: not getattr(record, 'terminal_only', False))
     logger.addHandler(fh)
     log_header(project=project)
 
@@ -280,6 +283,26 @@ def initialize_log(log_file: str,
     # Flush any import-time warnings that were queued before this file handler existed.
     for msg in external_paths.drain_deferred_warnings():
         logger.warning(msg)
+
+    if project_directory is not None:
+        for msg in restart_warnings.pop(os.path.realpath(project_directory), list()):
+            if logger.isEnabledFor(logging.WARNING):
+                fh.handle(logger.makeRecord(logger.name, logging.WARNING, __file__, 0, msg, None, None))
+
+
+def warn_of_restart_paths(message: str, project_directory: str):
+    """
+    Log a warning on the paths of a restart file on the terminal, and keep it for the log file of its project,
+    which is opened later (see ``initialize_log``).
+
+    Args:
+        message (str): The warning.
+        project_directory (str): The current project directory. An empty string is the root folder.
+    """
+    logger.warning(message, extra={'terminal_only': True})
+    messages = restart_warnings.setdefault(os.path.realpath(project_directory or '/'), list())
+    if message not in messages:
+        messages.append(message)
 
 
 def get_logger():
@@ -665,8 +688,9 @@ def warn_of_replaced_paths(replaced: list[str], project_directory: str):
         project_directory (str): The current project directory.
     """
     if replaced:
-        logger.warning(f'The files of the following paths are missing. Taking the files at the same places in the '
-                       f'current project "{project_directory}" instead:\n' + '\n'.join(dict.fromkeys(replaced)))
+        warn_of_restart_paths(f'The files of the following paths are missing. Taking the files at the same places in '
+                              f'the current project "{project_directory}" instead:\n'
+                              + '\n'.join(dict.fromkeys(replaced)), project_directory)
 
 
 def map_saved_species_paths(species: Any, function: Callable[[str], str]) -> Any:
@@ -746,8 +770,9 @@ def find_old_project_directory(content: dict, project_directory: str) -> str | N
     others = [directory for directory, _ in (inferred if stated else candidates).most_common()
               if directory not in (old, project_directory)]
     if others and old != project_directory:
-        logger.warning(f'The restart file has paths of several projects. Rebasing only the paths in "{old}" '
-                       f'on "{project_directory}". Paths in {others} are not rebased by this step.')
+        warn_of_restart_paths(f'The restart file has paths of several projects. Rebasing only the paths in "{old}" '
+                              f'on "{project_directory}". Paths in {others} are not rebased by this step.',
+                              project_directory)
     return old
 
 
@@ -777,7 +802,8 @@ def count_species_directories(species: list[dict] | None, project_directory: str
             counts[directory] = len(found)
     missing = [directory for directory, paths in files.items() if not any(map(os.path.isfile, paths))]
     if missing and not counts:
-        logger.warning(f'Could not find the files of the old project in {missing}. Leaving their paths as they are.')
+        warn_of_restart_paths(f'Could not find the files of the old project in {missing}. '
+                              f'Leaving their paths as they are.', project_directory)
     return counts
 
 
