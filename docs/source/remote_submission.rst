@@ -437,6 +437,21 @@ that is configured but not used in this particular run cannot abort it. Set
 Exit codes from the entrypoint follow ``sysexits.h``: 64 for a usage error, 66 for
 a missing input file, and 78 for a configuration error.
 
+How Often ARC Reads the Queue
+-----------------------------
+
+ARC reads the queue of each server where it has jobs once in each round of its main
+loop, however many species are open. When no job ended in a round, ARC pauses before
+the next one. The pause is ``queue_poll_interval``, in seconds, 30 by default. If the
+login node is busy, set a longer pause in your ``~/.arc/settings.py``:
+
+.. code-block:: python
+
+   queue_poll_interval = 180
+
+The pause is the same for all servers, so a longer one also makes ARC slower to see
+the end of local jobs and pipe runs.
+
 Troubleshooting
 ---------------
 

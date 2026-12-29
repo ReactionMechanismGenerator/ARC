@@ -73,7 +73,7 @@ from arc.job.pipe.pipe_coordinator import PipeCoordinator
 from arc.job.pipe.pipe_planner import PipePlanner
 from arc.job.pipe.pipe_run import rotor_scan_1d_task_id
 from arc.job.pipe.pipe_state import ROTOR_SCAN_1D_TASK_FAMILY, TaskState, read_task_state
-from arc.job.queue_status import MISSING_COMMAND_EXIT_STATUS, queue_outage_limit
+from arc.job.queue_status import MISSING_COMMAND_EXIT_STATUS, configured_queue_poll_interval, queue_outage_limit
 from arc.job.ssh import queue_query_connection
 from arc.job.ssh_pool import borrow_ssh_client
 from arc.job.trsh import (scan_quality_check,
@@ -1702,7 +1702,7 @@ class Scheduler(object):
             should_sleep = (self.timer or self.job_query_failed or self.unlisted_job_running) \
                 and (self.running_jobs or self.active_pipes or self.unsubmitted_jobs)
             if should_sleep:
-                time.sleep(30)  # wait 30 sec before bugging the servers again.
+                time.sleep(configured_queue_poll_interval())
             t = time.time() - self.report_time
             if t > 3600 and (self.running_jobs or self.active_pipes):
                 self.report_time = time.time()
@@ -1949,7 +1949,7 @@ class Scheduler(object):
                 return
         if not self.execute_job(label=label, job=job):
             return
-        if job.execution_type == 'queue' and job.job_id:
+        if job.execution_type != 'incore' and job.job_id:
             self.server_job_ids.append(job.job_id)
         self.warn_on_collapsible_unrestricted_reference(label=label, job=job)
         self.save_restart_dict(force=getattr(job, '_queue_submission_checkpointed', False))
@@ -7288,8 +7288,8 @@ class Scheduler(object):
                     self.troubleshoot_ess(label=label,
                                           job=job,
                                           level_of_theory=self.opt_level)
-        else:
-            job.troubleshoot_server()
+        elif job.troubleshoot_server() and job.job_id and job.execution_type != 'incore':
+            self.server_job_ids.append(job.job_id)
 
     def record_tsg_job_error(self,
                              label: str,
@@ -7382,6 +7382,8 @@ class Scheduler(object):
                 self.park_unknown_submission(label=label, job=job)
                 return None
             if submitted:
+                if job.job_id and job.execution_type != 'incore':
+                    self.server_job_ids.append(job.job_id)
                 if job.job_name not in self.running_jobs.setdefault(label, []):
                     self.running_jobs[label].append(job.job_name)
                 self.save_restart_dict()

@@ -25,6 +25,7 @@ QUEUE_QUERY_RETRY_DELAYS = (5, 15)
 QUEUE_OUTAGE_LIMIT_HRS = 4
 QUEUE_QUERY_TIMEOUT = 120
 LOST_SUBMISSION_WAIT = 10
+QUEUE_POLL_INTERVAL = 30
 MISSING_COMMAND_EXIT_STATUS = 127
 
 
@@ -193,6 +194,17 @@ def configured_lost_submission_wait() -> float:
         float: The wait in seconds.
     """
     return _resolve_once('lost_submission_wait', lost_submission_wait)
+
+
+def configured_queue_poll_interval() -> float:
+    """
+    Get the ``queue_poll_interval`` setting as ARC runs with it, warning about a malformed value only once.
+
+    Returns:
+        float: The pause between two rounds of the main loop in seconds.
+    """
+    return _resolve_once('queue_poll_interval', lambda seconds: float(
+        positive_setting(seconds, 'queue_poll_interval', QUEUE_POLL_INTERVAL, 'seconds')))
 
 
 def _resolve_once(name: str, resolve: Callable[[object], float]) -> float:
