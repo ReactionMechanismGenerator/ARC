@@ -9,6 +9,7 @@ import matplotlib
 matplotlib.use('Agg', force=False)
 import matplotlib.pyplot as plt
 
+import copy
 import numpy as np
 import os
 import shutil
@@ -1484,9 +1485,9 @@ def plot_2d_rotor_scan(results: dict,
     label = ' for ' + label if label else ''
     plt.title(f'2D scan energies (kJ/mol){label}')
     min_x = min_y = -180
-    plt.xlim = (min_x, min_x + 360)
+    plt.xlim(min_x, min_x + 360)
     plt.xticks(np.arange(min_x, min_x + 361, step=60))
-    plt.ylim = (min_y, min_y + 360)
+    plt.ylim(min_y, min_y + 360)
     plt.yticks(np.arange(min_y, min_y + 361, step=60))
 
     if mark_lowest_conformations:
@@ -1614,7 +1615,7 @@ def plot_2d_scan_bond_dihedral(results: dict,
     label = ' for ' + label if label else ''
     plt.title(f'2D scan energies (kJ/mol){label}')
     min_x = -180
-    plt.xlim = (min_x, min_x + 360)
+    plt.xlim(min_x, min_x + 360)
     plt.xticks(np.arange(min_x, min_x + 361, step=60))
 
     if original_dihedrals is not None:
@@ -1667,9 +1668,10 @@ def save_nd_rotor_yaml(results, path):
     if not os.path.isdir(os.path.dirname(path)):
         os.makedirs(os.path.dirname(path))
     modified_results = results.copy()  # don't dump floats into a YAML file, it's buggy
+    modified_results['directed_scan'] = copy.deepcopy(results['directed_scan'])
     for dihedral_tuple, dihedral_dict in results['directed_scan'].items():
         for key, val in dihedral_dict.items():
-            if key == 'energy' and not isinstance(val, str):
+            if key == 'energy' and val is not None and not isinstance(val, str):
                 modified_results['directed_scan'][dihedral_tuple][key] = f'{val:.2f}'
             elif key == 'xyz' and not isinstance(val, str):
                 modified_results['directed_scan'][dihedral_tuple][key] = xyz_to_str(val)
@@ -1688,7 +1690,7 @@ def clean_scan_results(results: dict) -> dict:
     Returns:
         dict: A filtered results dictionary.
     """
-    results_ = results.copy()
+    results_ = {key: val for key, val in results.items() if val['energy'] is not None}
     for val in results_.values():
         val['energy'] = float(val['energy'])
     min_val = min([val['energy'] for val in results_.values()])

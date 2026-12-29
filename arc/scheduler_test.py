@@ -6315,6 +6315,48 @@ H      -0.38158795    1.01273118   -0.02607927""")),
                          'not a torsional mode (angles = 0.20, 13.03 degrees)')
         self.assertFalse(self.sched1.species_dict['CtripCO'].rotors_dict[0]['success'])
 
+    def test_each_point_of_a_diagonal_continuous_scan_turns_every_torsion(self):
+        """
+        Each point of a diagonal continuous scan turns every torsion by one increment.
+        The first points of a continuous scan that is not diagonal turn the first torsion only.
+        The angles are measured in the geometries that the jobs get.
+        """
+        xyz = str_to_xyz("""O       1.19051468    0.74721872    0.55745278
+C       0.42396685   -0.33421819    0.04897215
+C      -0.98542075    0.14578863   -0.22414249
+H       2.08706846    0.40878057    0.72232827
+H       0.41841326   -1.14061638    0.78839856
+H       0.89171403   -0.69551584   -0.87175392
+H      -0.97955985    0.96896352   -0.94625607
+H      -1.44657152    0.52976777    0.69182626
+H      -1.60463449   -0.66494303   -0.61804700""")
+        torsions = [[0, 1, 2, 6], [3, 0, 1, 2]]
+        increment = settings['rotor_scan_resolution']
+        for scan_type, turns in (('cont_opt', (1, 0)), ('cont_opt_diagonal', (1, 1))):
+            species = ARCSpecies(label='ethanol', smiles='CCO', xyz=xyz)
+            species.final_xyz = xyz
+            species.rotors_dict = {
+                0: {'pivots': [[2, 3], [1, 2]], 'torsion': torsions, 'top': [[3, 7, 8, 9], [1, 4]],
+                    'scan': [[1, 2, 3, 7], [4, 1, 2, 3]], 'number_of_running_jobs': 0, 'success': None,
+                    'invalidation_reason': '', 'times_dihedral_set': 0, 'trsh_methods': [], 'scan_path': '',
+                    'directed_scan_type': scan_type, 'directed_scan': {}, 'dimensions': 2, 'original_dihedrals': [],
+                    'cont_indices': []}}
+            self.sched1.species_dict['ethanol'] = species
+            with patch.object(self.sched1, 'run_job') as run_job:
+                for _ in range(3):
+                    previous_xyz = run_job.call_args.kwargs['xyz'] if run_job.called else None
+                    self.sched1.spawn_directed_scan_jobs(label='ethanol', rotor_index=0, xyz=previous_xyz)
+            self.assertEqual(run_job.call_count, 3)
+            steps = [[signed_angular_diff(calculate_dihedral_angle(coords=call.kwargs['xyz'], torsion=torsion),
+                                          calculate_dihedral_angle(coords=xyz, torsion=torsion))
+                      for torsion in torsions] for call in run_job.call_args_list]
+            for point, measured in enumerate(steps):
+                wanted = [point * increment * turn for turn in turns]
+                with self.subTest(scan_type=scan_type, point=point):
+                    self.assertTrue(all(abs(signed_angular_diff(*pair)) <= 0.1 for pair in zip(measured, wanted)),
+                                    msg=f'Point {point} of a {scan_type} scan turned the torsions by {measured} '
+                                        f'degrees, not by {wanted}. The steps of all points: {steps}')
+
     def test_set_scan_resolution(self):
         """Test that set_scan_resolution() routes the run-level value only for scan jobs."""
         # Absent a run-level value (default None), args are untouched: the settings default applies.
@@ -13291,7 +13333,7 @@ class TestGeometryDuringABruteForceScan(_FakeClusterTestCase):
 
     def scan_optimized(self, species):
         """
-        Scan the rotors of an optimized species.
+        Scan the rotors of an optimized species. A continuous scan stops after its second point.
 
         Args:
             species (ARCSpecies): The species, with a ``final_xyz`` that differs from its ``initial_xyz``.
@@ -13304,10 +13346,21 @@ class TestGeometryDuringABruteForceScan(_FakeClusterTestCase):
         sched = self.scheduler(extra_species=[species])
         with patch.object(sched, 'run_job') as run_job:
             sched.run_scan_jobs(species.label)
+            if 'cont' in species.rotors_dict[0]['directed_scan_type']:
+                sched.spawn_directed_scan_jobs(species.label, rotor_index=0, xyz=run_job.call_args.kwargs['xyz'])
         return [call.kwargs for call in run_job.call_args_list]
 
-    def test_a_torsion_with_a_linear_segment_is_scanned_from_the_optimized_geometry(self):
-        """No point of such a torsion can be turned."""
+    @staticmethod
+    def linear_species(scan_type='brute_force_sp'):
+        """
+        Make an optimized species with one rotor, whose torsion contains a linear segment.
+
+        Args:
+            scan_type (str, optional): The type of the directed scan.
+
+        Returns:
+            ARCSpecies: The species, with an ``initial_xyz`` that differs from its ``final_xyz``.
+        """
         final_xyz = str_to_xyz("""C  0.000  0.000 -1.460
                                   C  0.000  0.000  0.000
                                   C  0.005  0.000  1.210
@@ -13321,9 +13374,42 @@ class TestGeometryDuringABruteForceScan(_FakeClusterTestCase):
         species.conformers = [species.initial_xyz]
         species.number_of_rotors = 1
         species.rotors_dict = {0: {'pivots': [[1, 2]], 'torsion': [[3, 0, 1, 2]], 'scan': [[4, 1, 2, 3]],
-                                   'directed_scan_type': 'brute_force_sp', 'directed_scan': dict(), 'scan_path': '',
-                                   'number_of_running_jobs': 0, 'success': None, 'invalidation_reason': ''}}
+                                   'directed_scan_type': scan_type, 'directed_scan': dict(), 'scan_path': '',
+                                   'number_of_running_jobs': 0, 'success': None, 'invalidation_reason': '',
+                                   'cont_indices': list(), 'original_dihedrals': list()}}
+        return species
+
+    def test_a_torsion_with_a_linear_segment_is_scanned_from_the_optimized_geometry(self):
+        """No point of such a torsion can be turned."""
+        species = self.linear_species()
+        final_xyz = species.final_xyz
         self.assertEqual([call['xyz'] == final_xyz for call in self.scan_optimized(species)], [True] * 46)
+
+    def test_a_continuous_scan_of_a_torsion_with_a_linear_segment_gets_the_optimized_geometry(self):
+        """The first job gets the geometry as it is. The second one is at the first point that asks for a turn."""
+        species = self.linear_species('cont_opt')
+        final_xyz = species.final_xyz
+        self.assertEqual([call['xyz'] == final_xyz for call in self.scan_optimized(species)], [True] * 2)
+
+    def test_a_continuous_scan_of_a_torsion_with_a_linear_segment_keeps_the_initial_geometry(self):
+        species = self.linear_species('cont_opt')
+        initial_xyz = species.initial_xyz
+        self.assertEqual(len(self.scan_optimized(species)), 2)
+        self.assertEqual(species.initial_xyz, initial_xyz)
+
+    def test_the_output_file_gives_the_input_of_the_optimization_after_a_brute_force_scan(self):
+        turned = self.species(conformers=0)
+        turned.final_xyz = turned.initial_xyz
+        turned.initial_xyz = parser.parse_geometry(os.path.join(ARC_TESTING_PATH, 'opt', 'nC3H7.out'))
+        for species in (self.linear_species(), turned):
+            with self.subTest(label=species.label), patch('arc.output._compute_point_groups', return_value=dict()), \
+                    patch('arc.output._get_arkane_provenance', return_value=(None, None)):
+                opt_input_xyz = xyz_to_str(species.initial_xyz)
+                self.scan_optimized(species)
+                write_output_yml(project='fake_cluster', project_directory=self.project_directory,
+                                 species_dict={species.label: species}, reactions=list(), output_dict=dict())
+                document = read_yaml_file(os.path.join(self.project_directory, 'output', 'output.yml'))
+                self.assertEqual([entry['opt_input_xyz'] for entry in document['species']], [opt_input_xyz])
 
     def test_each_job_of_a_scan_gets_the_geometry_of_its_point(self):
         """A torsion that is not scanned keeps its start angle."""
@@ -13344,6 +13430,62 @@ class TestGeometryDuringABruteForceScan(_FakeClusterTestCase):
                     for torsion, angle in expected.items():
                         found = calculate_dihedral_angle(coords=call['xyz'], torsion=list(torsion))
                         self.assertAlmostEqual(signed_angular_diff(found, angle), 0, delta=0.01)
+
+    def submit_scan(self, scan_type):
+        """
+        Submit the jobs of a scan of an optimized species, with 120 degrees between the points.
+
+        Args:
+            scan_type (str): The type of the directed scan. A continuous scan of the first rotor gets its second point.
+
+        Returns:
+            tuple[Scheduler, ARCSpecies, list[JobAdapter]]: The scheduler, the species, and the jobs.
+        """
+        species = self.species(scan_type, conformers=0)
+        species.final_xyz = species.initial_xyz
+        species.initial_xyz = parser.parse_geometry(os.path.join(ARC_TESTING_PATH, 'opt', 'nC3H7.out'))
+        self.JOB_TYPES = dict(type(self).JOB_TYPES, opt=True)
+        sched = self.scheduler(extra_species=[species])
+        with patch('arc.scheduler.rotor_scan_resolution', 120):
+            sched.run_scan_jobs(self.SCANNED)
+            if 'cont' in scan_type:
+                sched.spawn_directed_scan_jobs(self.SCANNED, rotor_index=0, xyz=species.initial_xyz)
+        jobs = sched.job_dict[self.SCANNED]['scan' if scan_type == 'ess' else 'directed_scan']
+        return sched, species, list(jobs.values())
+
+    def resubmit(self, sched, job):
+        """Let a job run out of memory, and get the arguments of the job that replaces it."""
+        job.job_status[1].update(status='errored', keywords=['Memory'], error='Insufficient job memory.', line='')
+        with patch.object(sched, 'run_job') as run_job:
+            sched.troubleshoot_ess(label=self.SCANNED, job=job, level_of_theory=job.level)
+        run_job.assert_called_once()
+        return run_job.call_args.kwargs
+
+    def check_failed_point(self, sched, species, job):
+        """The second point of the first rotor fails, and its new job has its geometry, which stands at its angle."""
+        self.assertEqual(self.angles(species.final_xyz), self.START)
+        self.assertAlmostEqual(signed_angular_diff(job.dihedrals[0], self.START[0]), 120, delta=0.01)
+        new_job = self.resubmit(sched, job)
+        found = calculate_dihedral_angle(coords=new_job['xyz'], torsion=self.torsions[0])
+        self.assertAlmostEqual(signed_angular_diff(found, job.dihedrals[0]), 0, delta=0.01)
+        self.assertEqual((new_job['xyz'], new_job['dihedrals']), (job.xyz, job.dihedrals))
+
+    def test_a_failed_point_of_a_brute_force_scan_is_sent_again_at_its_own_geometry(self):
+        sched, species, jobs = self.submit_scan('brute_force_sp')
+        self.check_failed_point(sched, species, jobs[1])
+
+    def test_a_failed_point_of_a_continuous_scan_is_sent_again_at_its_own_geometry(self):
+        sched, species, jobs = self.submit_scan('cont_opt')
+        self.check_failed_point(sched, species, jobs[-1])
+
+    def test_other_failed_scan_jobs_are_sent_again_at_the_geometry_of_the_species(self):
+        """A directed scan job without a geometry, and a scan that the ESS turns by itself."""
+        for scan_type in ('brute_force_sp', 'ess'):
+            with self.subTest(scan_type=scan_type):
+                sched, species, jobs = self.submit_scan(scan_type)
+                jobs[1].xyz = None if scan_type == 'brute_force_sp' else species.initial_xyz
+                self.assertNotEqual(jobs[1].xyz, species.final_xyz)
+                self.assertEqual(self.resubmit(sched, jobs[1])['xyz'], species.final_xyz)
 
 
 class TestTsGuessPathProvenance(unittest.TestCase):

@@ -65,7 +65,7 @@ from arc.species.species import (REACTIVE_RING_INVALIDATION_REASON,
                                  rmg_mol_to_dict_repr,
                                  split_mol,
                                  )
-from arc.species.vectors import set_vector_length
+from arc.species.vectors import calculate_dihedral_angle, set_vector_length
 
 
 T3_EXTENSION = {'key': 12, 'qm_label': 's12_CH3', 'rmg_label': {0: '[CH3](15)'}, 'thermo_method': 'GAV',
@@ -1272,6 +1272,26 @@ H      -1.67091600   -1.35164600   -0.93286400"""
         species_dict['ts_checks'] = {'IRC': None}
         self.assertEqual(ARCSpecies(species_dict=species_dict).ts_checks['warnings'], '')
 
+    def saved_scan(self):
+        """The dictionary of a species whose directed scan has a point with no energy, and the points in it."""
+        spc = ARCSpecies(label='OH', smiles='[OH]', xyz='O 0.0 0.0 0.0\nH 0.0 0.0 0.97')
+        spc.rotors_dict = {0: {'directed_scan': {(angle,): {'energy': energy, 'xyz': spc.get_xyz()}
+                                                 for angle, energy in (('0.00', None), ('120.00', -12.5))}}}
+        species_dict = spc.as_dict()
+        return species_dict, species_dict['rotors_dict'][0]['directed_scan']
+
+    def test_a_scan_point_with_no_energy_is_saved_and_read(self):
+        species_dict, saved = self.saved_scan()
+        read = ARCSpecies(species_dict=species_dict).rotors_dict[0]['directed_scan']
+        self.assertEqual([point['energy'] for point in read.values()], [None, -12.5])
+        self.assertEqual([point['energy'] for point in saved.values()], [None, '-12.5'])
+
+    def test_a_missing_energy_that_was_saved_as_text_is_read(self):
+        species_dict, saved = self.saved_scan()
+        saved[('0.00',)]['energy'] = 'None'
+        read = ARCSpecies(species_dict=species_dict).rotors_dict[0]['directed_scan']
+        self.assertIsNone(read[('0.00',)]['energy'])
+
     def test_from_dict(self):
         """Test Species.from_dict()"""
         species_dict = self.spc2.as_dict()
@@ -2091,6 +2111,31 @@ H      -1.67091600   -1.35164600   -0.93286400"""
         self.assertEqual(original_symbols, new_symbols)
         self.assertEqual(original_ids, new_ids)
         self.assertEqual(original_adjlist, new_adjlist)
+
+    def test_set_dihedral_without_saving(self):
+        """Test that the turned geometry is returned, or the given one if the torsion contains a linear segment."""
+        propyl_xyz = parse_geometry(os.path.join(ARC_TESTING_PATH, 'opt', 'nC3H7.out'))
+        propyne_xyz = str_to_xyz("""C  0.000  0.000 -1.460
+                                    C  0.000  0.000  0.000
+                                    C  0.005  0.000  1.210
+                                    H  1.020  0.000 -1.840
+                                    H -0.510  0.883 -1.840
+                                    H -0.510 -0.883 -1.840
+                                    H  0.000  0.000  2.270""")
+        propyl = ARCSpecies(label='nC3H7', smiles='[CH2]CC', xyz=propyl_xyz)
+        propyl.determine_rotors()
+        propyne = ARCSpecies(label='propyne', smiles='CC#C', xyz=propyne_xyz)
+        for species, xyz in ((propyl, propyl_xyz), (propyne, propyne_xyz)):
+            species.initial_xyz = dict(xyz, coords=tuple((x + 1, y, z) for x, y, z in xyz['coords']))
+        initial_xyzs = [propyl.initial_xyz, propyne.initial_xyz]
+
+        scan = propyl.rotors_dict[0]['scan']
+        self.assertNotAlmostEqual(calculate_dihedral_angle(coords=propyl_xyz, torsion=scan, index=1), 100, delta=1)
+        turned_xyz = propyl.set_dihedral(scan=scan, deg_abs=100, count=False, xyz=propyl_xyz, save=False)
+        self.assertAlmostEqual(calculate_dihedral_angle(coords=turned_xyz, torsion=scan, index=1), 100, places=2)
+        same_xyz = propyne.set_dihedral(scan=[4, 1, 2, 3], deg_abs=100, count=False, xyz=propyne_xyz, save=False)
+        self.assertEqual(same_xyz, propyne_xyz)
+        self.assertEqual([propyl.initial_xyz, propyne.initial_xyz], initial_xyzs)
 
     def test_determine_rotor_type(self):
         """Test that we correctly determine whether a rotor is FreeRotor or HinderedRotor"""

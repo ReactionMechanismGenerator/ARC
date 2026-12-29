@@ -975,7 +975,8 @@ class ARCSpecies(object):
                             rotors_dict[index][key][dihedrals] = dict()
                             for result_key, result_val in result.items():
                                 if result_key == 'energy':
-                                    rotors_dict[index][key][dihedrals][result_key] = str(result_val)
+                                    rotors_dict[index][key][dihedrals][result_key] = str(result_val) \
+                                        if result_val is not None else None
                                 elif result_key == 'xyz':
                                     rotors_dict[index][key][dihedrals][result_key] = xyz_to_str(result_val) \
                                         if isinstance(result_val, dict) else result_val
@@ -1156,10 +1157,10 @@ class ARCSpecies(object):
                             for directed_scan_key, directed_scan_val in result.items():
                                 if directed_scan_key == 'energy':
                                     self.rotors_dict[index][key][dihedrals][directed_scan_key] = \
-                                        float(directed_scan_val)
+                                        float(directed_scan_val) if directed_scan_val not in (None, 'None') else None
                                 elif directed_scan_key == 'xyz':
                                     self.rotors_dict[index][key][dihedrals][directed_scan_key] = \
-                                        str_to_xyz(directed_scan_val)
+                                        str_to_xyz(directed_scan_val) if directed_scan_val is not None else None
                                 else:
                                     self.rotors_dict[index][key][dihedrals][directed_scan_key] = directed_scan_val
                     else:
@@ -1697,11 +1698,13 @@ class ARCSpecies(object):
                      deg_abs: float | None = None,
                      count: bool = True,
                      xyz: dict | None = None,
-                     chk_rotor_list: bool = True):
+                     chk_rotor_list: bool = True,
+                     save: bool = True,
+                     ) -> dict:
         """
         Set the dihedral angle value of the torsion ``scan``.
         Either increment by a given value or set to an absolute value.
-        All bonded atoms are rotated as groups. The result is saved to ``self.initial_xyz``.
+        All bonded atoms are rotated as groups. The result is saved to ``self.initial_xyz`` if ``save`` is ``True``.
 
         Args:
             scan (list): The atom indices representing the dihedral.
@@ -1711,6 +1714,11 @@ class ARCSpecies(object):
             count (bool, optional): Whether to increment the rotor's times_dihedral_set parameter. `True` to increment.
             xyz (dict, optional): An alternative xyz to use instead of self.final_xyz.
             chk_rotor_list (bool, optional): Whether to check if the changing dihedral is in the rotor list.
+            save (bool, optional): Whether to save the result to ``self.initial_xyz``.
+
+        Returns:
+            dict: The geometry with the new dihedral angle, or the geometry as it was if the angle was not changed,
+                  e.g., since the torsion contains a linear segment.
 
         Raises:
             InputError: If both ``deg_increment`` and ``deg_abs`` are None.
@@ -1734,7 +1742,7 @@ class ARCSpecies(object):
         if is_angle_linear(calculate_angle(coords=xyz, atoms=torsion[:3], index=0)) \
                 or is_angle_linear(calculate_angle(coords=xyz, atoms=torsion[1:], index=0)):
             logger.warning(f'Cannot change a dihedral that contains a linear segment. Got torsion:{torsion}, xyz:\n{xyz}')
-            return None
+            return xyz
         mol = self.mol
         if mol is None:
             mol = perceive_molecule_from_xyz(xyz=xyz,
@@ -1757,7 +1765,7 @@ class ARCSpecies(object):
                                      f'{rotor["times_dihedral_set"]} times')
                     rotor['success'] = False
                     rotor['invalidation_reason'] = f'rotor set too many ({rotor["times_dihedral_set"]}) times'
-                    return
+                    return xyz
                 rotor['times_dihedral_set'] += 1
         if deg_increment == 0 and deg_abs is None:
             logger.warning(f'set_dihedral was called with zero increment for {self.label} with pivots {pivots}')
@@ -1768,7 +1776,10 @@ class ARCSpecies(object):
                                     modification_type='groups',
                                     mol=mol,
                                     )
-            self.initial_xyz = new_xyz
+            if save:
+                self.initial_xyz = new_xyz
+            return new_xyz
+        return xyz
 
     def reconcile_mol_multiplicity(self):
         """

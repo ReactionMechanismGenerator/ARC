@@ -5,6 +5,7 @@
 This module contains unit tests for the plotter functions
 """
 
+import copy
 import os
 import shutil
 import subprocess
@@ -15,7 +16,7 @@ from unittest.mock import patch
 import arc.plotter as plotter
 from arc.common import ARC_TESTING_PATH, read_yaml_file, safe_copy_file
 from arc.reaction import ARCReaction
-from arc.species.converter import str_to_xyz
+from arc.species.converter import str_to_xyz, xyz_to_str
 from arc.species.species import ARCSpecies
 
 
@@ -389,6 +390,48 @@ H      -1.16115119    0.31478894   -0.81506145
                      (1, 5): {'energy': 1100}}
         filtered_results_2 = plotter.clean_scan_results(results_2)
         self.assertEqual(filtered_results_2, correct_results)
+
+    def test_clean_scan_results_leaves_out_a_point_with_no_energy(self):
+        results = {(1, 1): {'energy': -2}, (1, 2): {'energy': 5}, (1, 3): {'energy': None}, (1, 4): {'energy': 3}}
+        self.assertEqual(plotter.clean_scan_results(results),
+                         {(1, 1): {'energy': 0}, (1, 2): {'energy': 7}, (1, 4): {'energy': 5}})
+
+    def test_save_nd_rotor_yaml(self):
+        """The file holds the energies and the geometries as text, and the given results stay as they were."""
+        xyz = str_to_xyz('O 0.0 0.0 0.0\nH 0.0 0.0 0.97')
+        results = {'directed_scan_type': 'brute_force_sp', 'scans': [[3, 1, 2, 5]], 'directed_scan': {
+            (angle,): {'energy': energy, 'xyz': xyz, 'is_isomorphic': True, 'trsh': []}
+            for angle, energy in (('0.00', 0.0), ('120.00', 7.126))}}
+        given, path = copy.deepcopy(results), os.path.join(self.scratch_dir, 'rotors', 'scan.yml')
+        plotter.save_nd_rotor_yaml(results, path=path)
+        points = {(angle,): {'energy': energy, 'xyz': xyz_to_str(xyz), 'is_isomorphic': True, 'trsh': []}
+                  for angle, energy in (('0.00', '0.00'), ('120.00', '7.13'))}
+        self.assertEqual(read_yaml_file(path), {**given, 'directed_scan': points})
+        self.assertEqual(results, given)
+
+    def assert_1d_plot_after(self, plot_2d):
+        """
+        Draw a 2D scan and then a 1D scan in one process, and check that both figures are saved.
+
+        Args:
+            plot_2d (Callable): The function that draws the 2D scan.
+        """
+        for name in ('xlim', 'ylim'):
+            self.addCleanup(setattr, plotter.plt, name, getattr(plotter.plt, name))
+        points = {(120.0 * i, 120.0 * j): {'energy': i + j} for i in range(-1, 2) for j in range(-1, 2)}
+        plot_2d(results={'directed_scan_type': 'cont_opt', 'scans': [[1, 2, 3, 4], [2, 3, 4, 5]],
+                         'directed_scan': points}, path=self.scratch_dir)
+        plotter.plot_1d_rotor_scan(angles=[-180, -60, 60, 180], energies=[0, 5, 5, 0], path=self.scratch_dir,
+                                   scan=[1, 2, 3, 4])
+        self.assertEqual(sorted(os.listdir(self.scratch_dir)),
+                         ['[2, 3].png', 'cont_opt_[[1, 2, 3, 4], [2, 3, 4, 5]].png'])
+        self.assertTrue(callable(plotter.plt.xlim) and callable(plotter.plt.ylim))
+
+    def test_a_1d_rotor_scan_is_plotted_after_a_2d_one(self):
+        self.assert_1d_plot_after(plotter.plot_2d_rotor_scan)
+
+    def test_a_1d_rotor_scan_is_plotted_after_a_scan_of_a_bond_and_a_dihedral(self):
+        self.assert_1d_plot_after(plotter.plot_2d_scan_bond_dihedral)
 
     def test_make_multi_species_output_file(self):
         """Test the make_multi_species_output_file function"""
