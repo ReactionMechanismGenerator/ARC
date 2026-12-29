@@ -1,0 +1,6 @@
+
+pbs-server1: 
+                                                            Req'd  Req'd   Elap
+Job ID          Username Queue    Jobname    SessID NDS TSK Memory Time  S Time
+--------------- -------- -------- ---------- ------ --- --- ------ ----- - -----
+5000101.pbs-se* user     example* arcprobe   15000*   1   1  1024m 00:10 R 00:00

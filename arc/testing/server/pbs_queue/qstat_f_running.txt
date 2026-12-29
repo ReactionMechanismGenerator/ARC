@@ -1,0 +1,56 @@
+Job Id: 5000101.pbs-server1
+    Job_Name = arcprobe
+    Job_Owner = user@front-node.host.somewhere.test
+    resources_used.cpupercent = 0
+    resources_used.cput = 00:00:00
+    resources_used.mem = 0kb
+    resources_used.ncpus = 1
+    resources_used.vmem = 0kb
+    resources_used.walltime = 00:00:00
+    job_state = R
+    queue = example1234
+    server = pbs-server1
+    Checkpoint = u
+    ctime = Fri Dec 25 05:45:12 2026
+    Error_Path = front-node.host.somewhere.test:/home/user/runs/job-folder-1/er
+	r.txt
+    exec_host = n001/19
+    exec_vnode = (n001:ncpus=1:mem=1048576kb)
+    Hold_Types = n
+    Join_Path = n
+    Keep_Files = n
+    Mail_Points = a
+    mtime = Fri Dec 25 05:45:15 2026
+    Output_Path = front-node.host.somewhere.test:/home/user/runs/job-folder-1/o
+	ut.txt
+    Priority = 0
+    qtime = Fri Dec 25 05:45:12 2026
+    Rerunable = True
+    Resource_List.mem = 1024mb
+    Resource_List.ncpus = 1
+    Resource_List.nodect = 1
+    Resource_List.place = free
+    Resource_List.select = 1:ncpus=1:mem=1024mb
+    Resource_List.walltime = 00:10:00
+    stime = Fri Dec 25 05:45:13 2026
+    session_id = 1000007
+    jobdir = /home/user
+    substate = 42
+    Variable_List = PBS_O_HOME=/home/user,PBS_O_LANG=en_US.UTF-8,
+	PBS_O_LOGNAME=user,
+	PBS_O_PATH=/xxxx/xxxx/.xxxxx/xxx:/xxx/xxxxx/xxxxx.x/xxx:/xxx/xxxxx/xx/
+	xxxxxxxx/xxxxxxxx/x.xx/xxx:/xxx/xxxxx/xxxxxxx-x.x.x-xxx/xxx:/xxxx/xxxx/
+	xxxxxxxxxx/xxx:/xxxx/xxxx/xxxxxxxxxx/xxxxxxxx:/xxx/xxxxx/xxx:/xxx/xxxxx
+	/xxxx/xxxx/xxxxxxx:/xxx/xxxxx/xxxxxx:/xxx/xxx:/xxx/xxxxx/xxxx:/xxx/xxxx
+	:/xxx/xxx/xxx:/xxx/xxxxx/xxxxxxx:/xxx/xxxxx/xxx/xxx:/xxx/xxxxx/xxx:/xxx
+	x/xxxx/xxxx/xxxxx/xxx/:/xxxx/xxxx/xxxx/xxxx/,PBS_O_SHELL=/bin/bash,
+	PBS_O_HOST=front-node.host.somewhere.test,
+	PBS_O_WORKDIR=/home/user/runs/job-folder-1,PBS_O_SYSTEM=Linux,
+	PBS_O_QUEUE=example1234
+    comment = Job run at Fri Dec 25 at 05:45 on (n001:ncpus=1:mem=1048576kb)
+    etime = Fri Dec 25 05:45:12 2026
+    run_count = 1
+    Submit_arguments = /home/user/runs/job-folder-1/probe.pbs
+    project = _pbs_project_default
+    Submit_Host = front-node.host.somewhere.test
+
