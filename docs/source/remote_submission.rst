@@ -201,8 +201,9 @@ Connection Gate
 Some cluster accounts allow only a fixed number of SSH connections per hour, shared by
 every machine that uses the account. ARC opens its connections itself through paramiko,
 so a limiter that wraps the ``ssh`` command never sees them, and on a transport error ARC
-retries once a minute for up to 24 hours. A server may therefore name an external command
-that ARC runs before every connection it opens, each retry included:
+retries after a growing wait, for up to 24 hours by default (see `Troubleshooting`_). A
+server may therefore name an external command that ARC runs before every connection it
+opens, each retry included:
 
 .. code-block:: python
 
@@ -231,9 +232,10 @@ before. The exit code of ``connect_gate`` decides the attempt:
      - ARC connects.
    * - ``75``
      - ARC does not connect now. The attempt counts as a failed one, and the next is made
-       after the usual one-minute interval, or later if the command printed a refill time:
-       either ``retry_after=<seconds>`` or a local time stamp ``YYYY-MM-DD HH:MM:SS``. The
-       wait is capped at one hour.
+       after the same growing wait, or later if the command printed a longer refill time:
+       either ``retry_after=<seconds>`` or a local time stamp ``YYYY-MM-DD HH:MM:SS``. A
+       refill time is capped at one hour, and no wait goes beyond the time after which ARC
+       gives up. What the command printed is in the log, with the failed attempt.
    * - any other, or the command cannot be run or times out
      - ARC refuses with a ``ServerError`` naming the command, without connecting and
        without retrying. A configured gate is never bypassed.
@@ -243,9 +245,10 @@ after a transport failure. They are best-effort: whatever they do is logged, nev
 raised. A permanent failure (a rejected key or a host key mismatch) is reported as before
 and runs neither.
 
-With a gate set, each attempt is a single connection: the immediate second try that ARC
-otherwise makes after a transport failure is left to the once-a-minute loop. A pooled
-connection that is reused takes no gate call; only opening a new one does.
+With a gate set, each attempt is a single connection: ARC does not make the immediate
+second try that otherwise follows the first transport failure, and connects again only
+after the growing wait. A pooled connection that is reused takes no gate call; only
+opening a new one does.
 
 Running in the Docker Image
 ---------------------------
@@ -513,7 +516,8 @@ hours (24 by default):
    ssh_connect_limit_hrs = 48
 
 Set a longer wait for a site that allows only a small number of connects an hour, since
-it may lock an account that connects more often.
+it may lock an account that connects more often. With a longest wait of 30 minutes, a
+server that refuses gets 7 connects in the first hour, or 6 where a gate is set.
 
 Failures that retrying cannot resolve are not retried at all: a rejected identity
 (a wrong username, or a key the server does not accept), a ``key`` that points to a

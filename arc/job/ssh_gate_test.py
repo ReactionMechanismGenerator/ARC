@@ -6,6 +6,7 @@ Unit tests for arc.job.ssh_gate, and for the gate as SSHClient.connect runs it.
 """
 
 import datetime
+import logging
 import os
 import shutil
 import subprocess
@@ -16,10 +17,12 @@ from unittest.mock import MagicMock, patch
 
 import paramiko
 
+import arc.job.queue_status as queue_status
 import arc.job.ssh as ssh
 import arc.job.ssh_gate as ssh_gate
 from arc.exceptions import ServerError
 from arc.job.ssh_pool import SSHConnectionPool
+from arc.job.ssh_test import StandInClock
 
 
 FAKE_GATE = """
@@ -177,18 +180,29 @@ class TestGateModule(GateTestCase):
 
 
 class TestGateInConnect(GateTestCase):
-    """The gate as SSHClient.connect runs it, with paramiko and time.sleep patched."""
+    """The gate as SSHClient.connect runs it, with paramiko and the clock of arc.job.ssh patched."""
 
     SERVER = {'address': 'host.example.edu', 'un': 'user', 'cluster_soft': 'PBS'}
 
     def setUp(self):
+        """
+        Stand in for paramiko and for the clock of arc.job.ssh alone, with neither connect setting set.
+
+        The real ``time`` module stays as it is, since ``subprocess`` may sleep while it waits for a gate.
+        """
         super().setUp()
         self.paramiko_client = MagicMock()
-        self.sleep = MagicMock()
+        self.clock = StandInClock()
+        self.sleep = MagicMock(side_effect=self.clock.sleep)
+        self.clock.sleep = self.sleep
         for patcher in (patch.object(ssh.paramiko, 'SSHClient', return_value=self.paramiko_client),
-                        patch.object(ssh.time, 'sleep', self.sleep)):
+                        patch.object(ssh, 'time', self.clock),
+                        patch.dict('arc.job.queue_status._resolved_query_timeout', clear=True),
+                        patch.dict('arc.job.queue_status.settings')):
             patcher.start()
             self.addCleanup(patcher.stop)
+        for name in ('ssh_connect_limit_hrs', 'ssh_connect_max_wait_min'):
+            queue_status.settings.pop(name, None)
 
     def configure(self, **settings):
         """
@@ -349,6 +363,62 @@ class TestGateInConnect(GateTestCase):
         self.assertEqual(pool.opens, 1)
         self.assertEqual(self.calls('gate'), 1)
         self.assertEqual(self.connects(), 1)
+
+    def give_up(self, **settings):
+        """
+        Connect until ARC gives up on the server.
+
+        Args:
+            settings: The connect settings to use, by their names in ARC's settings.
+
+        Returns: list[float]
+            The seconds of each wait.
+        """
+        with patch.dict('arc.job.queue_status.settings', settings), self.assertRaises(ServerError):
+            ssh.SSHClient('srv').connect()
+        return self.clock.slept
+
+    def test_a_gate_that_always_defers_is_asked_after_a_growing_wait_until_the_limit(self):
+        self.gated('75')
+        waits = self.give_up(ssh_connect_limit_hrs=1)
+        self.assertEqual(self.calls('gate'), 8)
+        self.assertEqual(self.connects(), 0)
+        self.assertEqual(self.calls('failure'), 0)
+        self.assertEqual(waits, [60, 120, 240, 480, 900, 900, 900])
+
+    def test_a_refusing_server_takes_one_gate_call_for_each_connect_until_the_limit(self):
+        self.gated('0')
+        self.paramiko_client.connect.side_effect = paramiko.SSHException('refused')
+        waits = self.give_up(ssh_connect_limit_hrs=1, ssh_connect_max_wait_min=30)
+        self.assertEqual(self.calls('gate'), 7)
+        self.assertEqual(self.connects(), 7)
+        self.assertEqual(self.calls('failure'), 7)
+        self.assertEqual(waits, [60, 120, 240, 480, 1800, 900])
+
+    def test_a_refill_time_beyond_the_limit_is_cut_to_what_is_left(self):
+        self.gated('75', output='retry_after=3600')
+        waits = self.give_up(ssh_connect_limit_hrs=0.5)
+        self.assertEqual(self.calls('gate'), 2)
+        self.assertEqual(waits, [1800])
+
+    def test_the_words_of_a_deferring_gate_are_in_the_record_of_the_round(self):
+        words = 'the budget file is missing'
+        self.gated('75,0', output=words)
+        with self.assertLogs('arc', level=logging.INFO) as logged:
+            ssh.SSHClient('srv', connection_attempts=3).connect()
+        messages = [record.getMessage() for record in logged.records if record.levelno == logging.INFO]
+        self.assertEqual(len([message for message in messages if words in message and 'srv' in message]), 1)
+        self.assertEqual(self.connects(), 1)
+
+    def test_the_gate_is_the_last_step_before_the_connect(self):
+        self.gated('0')
+        steps = MagicMock()
+        steps.attach_mock(self.paramiko_client, 'client')
+        with patch.object(ssh, 'acquire', steps.gate):
+            ssh.SSHClient('srv').connect()
+        self.assertEqual([step[0] for step in steps.mock_calls][:4],
+                         ['client.load_system_host_keys', 'client.set_missing_host_key_policy',
+                          'gate', 'client.connect'])
 
 
 if __name__ == '__main__':

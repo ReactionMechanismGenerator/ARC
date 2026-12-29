@@ -2,14 +2,15 @@
 An optional command that ARC runs before every SSH connection it opens to a server.
 
 A cluster account may allow only so many SSH connections per hour, shared by every host that uses
-it. ARC opens its connections itself through paramiko, and retries a failed one once a minute for
-up to a day, so a limiter that guards the ``ssh`` binary never sees them. A server that sets
-``connect_gate`` in its settings has that command run before each connection attempt, and its exit
-code decides whether the attempt goes ahead:
+it. ARC opens its connections itself through paramiko, and retries a failed one after a growing
+wait until a time limit, so a limiter that guards the ``ssh`` binary never sees them. A server that
+sets ``connect_gate`` in its settings has that command run before each connection attempt, and its
+exit code decides whether the attempt goes ahead:
 
 * 0: connect;
 * 75 (``EX_TEMPFAIL``): do not connect now. The attempt counts as a failed one, and the next is
-  made after the usual retry interval, or after the refill time the gate printed if that is later;
+  made after the growing wait, or after the refill time the gate printed if that is longer. What
+  the gate printed is in the log record of the attempt;
 * anything else, or a command that cannot be run: refuse with a :class:`ConnectGateError`. A
   configured gate is never bypassed.
 
@@ -51,15 +52,18 @@ class ConnectGateDeferred(Exception):
 
     Args:
         retry_after (float, optional): The number of seconds the gate asked to wait, if it printed one.
+        output (str, optional): What the gate printed. Its last 1000 characters are in the message.
 
     Attributes:
         retry_after (float | None): The number of seconds the gate asked to wait, if it printed one.
     """
 
-    def __init__(self, retry_after: float | None = None) -> None:
+    def __init__(self, retry_after: float | None = None, output: str = '') -> None:
         self.retry_after = retry_after
+        words = output.strip()[-1000:]
         super().__init__(f'The connection gate deferred the connection'
-                         f'{f" for {retry_after:.0f} s" if retry_after is not None else ""}.')
+                         f'{f" for {retry_after:.0f} s" if retry_after is not None else ""}.'
+                         f'{f" Its output was: {words}" if words else ""}')
 
 
 def is_an_argv(value: object) -> bool:
@@ -163,7 +167,7 @@ def acquire(server: str, command: list[str]) -> None:
         return
     output = f'{result.stdout or ""}\n{result.stderr or ""}'
     if result.returncode == GATE_DEFERRED_EXIT_CODE:
-        raise ConnectGateDeferred(parse_refill_seconds(output))
+        raise ConnectGateDeferred(parse_refill_seconds(output), output)
     raise ConnectGateError(f'The connection gate {command} of server {server} refused the connection '
                            f'with exit code {result.returncode}, so ARC does not connect. '
                            f'Its output was:\n{output.strip()[-1000:]}')

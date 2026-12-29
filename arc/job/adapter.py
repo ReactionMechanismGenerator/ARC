@@ -295,7 +295,8 @@ class JobAdapter(ABC):
            :func:`arc.job.ssh_pool.borrow_ssh_client` — the single borrow path every
            SSH caller in ARC shares, which keeps one client alive across jobs for the
            run's lifetime so the hot status-poll loop reuses connections, and which
-           falls back to a one-shot client when the lease itself fails.
+           falls back to a one-shot client when the lease itself fails. A ``ServerError`` of
+           the lease goes to the caller instead, since ARC gave up on that server.
 
         Exiting the context does not close a client obtained either way; the pool
         retains ownership, and the fallback closes only the client it opened itself.
