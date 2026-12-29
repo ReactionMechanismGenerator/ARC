@@ -1411,6 +1411,32 @@ class TestKilledDuringASubmission(_FakeQueueTestCase):
                 reason = '' if points else '0 of 3 points of the directed scan gave an energy'
                 self.assertEqual(self.rotor()['invalidation_reason'], reason)
 
+    def test_each_input_of_a_restarted_opt_scan_optimizes_at_the_angle_of_its_point(self):
+        """
+        ARC is killed when the second point is in the queue. The point that ends with no result is sent again, so its
+        angle stands twice. Each input is read when it is submitted, as ARC deletes the folder of a finished point.
+        """
+        submit, inputs = _Queue.submit, list()
+
+        def read_input(queue, folder, script_name):
+            if os.path.basename(folder).startswith('directed_scan'):
+                with open(os.path.join(folder, 'input.gjf')) as f:
+                    inputs.append(f.read())
+            return submit(queue, folder, script_name)
+
+        for scan_type, angles in (('brute_force_opt', (330.27, 90.27, 210.27, 90.27)),
+                                  ('cont_opt', (330.27, 90.27, 90.27, 210.27))):
+            inputs.clear()
+            with self.subTest(scan_type=scan_type), patch.object(_Queue, 'submit', new=read_input):
+                points = self.scan_with_fates('GNGG', scan_types=(scan_type,), killed_at_point=2)
+                self.assertEqual((points, len(inputs)), ([3], 4))
+                for text, angle in zip(inputs, angles, strict=True):
+                    self.assertIn('opt=(', text)
+                    self.assertEqual(re.findall(r'^D .*$', text, re.MULTILINE), ['D 3 1 2 4 F'])
+                    atoms = re.findall(r'^[A-Z][a-z]?(?: +-?\d+\.\d+){3}$', text, re.MULTILINE)
+                    dihedral = calculate_dihedral_angle(str_to_xyz('\n'.join(atoms)), torsion=[3, 1, 2, 4], index=1)
+                    self.assertAlmostEqual(signed_angular_diff(dihedral, angle), 0, delta=0.1)
+
     def test_the_point_after_a_failed_one_starts_from_the_input_geometry_of_the_failed_one(self):
         """The first point gives an expanded geometry, which the failed second point and the third one start from."""
         self.scan_with_fates('HNNG')
