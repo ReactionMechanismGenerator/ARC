@@ -248,6 +248,37 @@ H      -1.24880926   -0.46263779    0.00000000
         self.assertFalse(tsg.success)
         self.assertEqual(tsg.method.lower(), 'xtb-gsm')
 
+    def test_process_run_takes_the_middle_frame(self):
+        """The guess is the middle frame. A string that is too short or cut gives an unsuccessful guess"""
+        def write_frames(number: int) -> str:
+            return ''.join(f' 3\n 0.000000\n  N 0.000000 0.000000 0.000000\n'
+                           f'  O {1.2 + 0.01 * k:.6f} 0.000000 0.000000\n'
+                           f'  H -1.000000 0.000000 0.000000\n' for k in range(number))
+
+        strings = {f'{number} frames': write_frames(number) for number in (0, 1, 2, 3, 9, 15)}
+        strings['9 frames, the last with no H'] = write_frames(9).rsplit('  H', 1)[0]
+        middle = {'3 frames': 1.21, '9 frames': 1.24, '15 frames': 1.27}
+        for i, (name, string) in enumerate(strings.items()):
+            with self.subTest(string=name):
+                job = xTBGSMAdapter(project=f'test_gsm_middle_{i}', job_type='tsg', server='local',
+                                    project_directory=os.path.join(self.scratch_dir, f'test_gsm_middle_{i}'),
+                                    reactions=[ARCReaction(r_species=[ARCSpecies(label='HNO', smiles='N=O')],
+                                                           p_species=[ARCSpecies(label='HON', smiles='[N-]=[OH+]')])])
+                job.reactions[0].ts_species = ARCSpecies(label='TS', is_ts=True)
+                job.initial_time = datetime.datetime(2026, 1, 1, 0, 0, 0)
+                job.final_time = datetime.datetime(2026, 1, 1, 0, 1, 0)
+                os.makedirs(os.path.dirname(job.stringfile_path), exist_ok=True)
+                with open(job.stringfile_path, 'w') as f:
+                    f.write(string)
+                job.process_run()
+                guesses = job.reactions[0].ts_species.ts_guesses
+                self.assertEqual(len(guesses), 1)
+                self.assertEqual(bool(guesses[0].success), name in middle)
+                if name in middle:
+                    self.assertAlmostEqual(guesses[0].initial_xyz['coords'][1][0], middle[name])
+                else:
+                    self.assertIsNone(guesses[0].initial_xyz)
+
     @unittest.skipUnless(settings['XTB'], 'xTB is not installed (make install-xtb)')
     def test_execute_incore(self):
         """Test executing DE-GSM via xTB"""
