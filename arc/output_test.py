@@ -3599,6 +3599,12 @@ class TestRingAndRotorKeys(unittest.TestCase):
         self.assertEqual(self.delocalised_marks(record), {(1, 2): None})
         self.assertIn('Could not generate the resonance structures of allyl', '\n'.join(logs.output))
 
+    def test_a_memory_error_while_searching_the_rotors_propagates(self):
+        """A MemoryError is not turned into an unsearched species"""
+        spc = ARCSpecies(label='ethanol', smiles='CCO')
+        with patch.object(ARCSpecies, 'search_rotors', side_effect=MemoryError()), self.assertRaises(MemoryError):
+            self.record(spc)
+
     def test_a_rotor_free_ion_states_no_delocalisation(self):
         """Hydroxide and ammonium have no rotor, and no delocalised count; water and methane state 0"""
         for label, smiles, delocalised in (('hydroxide', '[OH-]', None), ('ammonium', '[NH4+]', None),

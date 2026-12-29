@@ -253,7 +253,6 @@ def write_output_yml(
 
     # ---- header ----------------------------------------------------------------
     doc['schema_version'] = OUTPUT_SCHEMA_VERSION
-    doc['upgraded_from'] = None
     arc_git, _ = get_git_commit(ARC_PATH)
     doc['project'] = project
     doc['arc_version'] = VERSION
@@ -3861,15 +3860,26 @@ def _get_internal_rotors(spc, multiple_bonds: Callable[[], set[tuple[int, int]] 
     of rotors :func:`_get_torsions`, :func:`_get_rejected_torsions` and :func:`_get_unresolved_torsions` are built
     from, and are ``None`` when the rotors counted are not in ``rotors_dict``.
 
+    ``searched`` is also ``False``, with every count ``None``, when the search raises an exception other than
+    ``MemoryError``: a warning naming the species is logged. A ``MemoryError`` is raised.
+
     Args:
         spc: The species or TS.
         multiple_bonds (Callable, optional): A callable from :func:`_resonance_multiple_bonds_once` for ``spc``.
             One is made when it is not given.
     """
+    not_searched = {'searched': False, 'identified': None, 'delocalised': None, 'succeeded': None, 'failed': None,
+                    'not_run': None}
     if spc.is_ts or spc.mol is None and not spc.mol_list:
-        return {'searched': False, 'identified': None, 'delocalised': None, 'succeeded': None, 'failed': None,
-                'not_run': None}
-    rotors = list(spc.rotors_dict.values()) if spc.rotors_dict else spc.search_rotors()
+        return not_searched
+    try:
+        rotors = list(spc.rotors_dict.values()) if spc.rotors_dict else spc.search_rotors()
+    except MemoryError:
+        raise
+    except Exception as e:
+        logger.warning(f'Could not search the rotors of {spc.label} ({type(e).__name__}: {e}); '
+                       f'its internal_rotors are reported as not searched.')
+        return not_searched
     bonds = (multiple_bonds or _resonance_multiple_bonds_once(spc))() if rotors else None
     marks = [_is_delocalised_rotor(rotor.get('pivots'), bonds) for rotor in rotors]
     recorded = bool(spc.rotors_dict) or not rotors

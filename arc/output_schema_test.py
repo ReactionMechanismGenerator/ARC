@@ -1136,6 +1136,34 @@ class TestRotorReportingValidates(SchemaAssertionMixin, unittest.TestCase):
         entry['source_log'] = 'calcs/scan.out'
         self.assert_valid(document)
 
+    def test_a_failing_rotor_search_states_no_search_and_keeps_the_document(self):
+        """
+        When the rotor search of one species raises, the document is written and valid, that species states no
+        search, every other record is as without the error, and a warning names the species.
+        """
+        search_rotors = ARCSpecies.search_rotors
+
+        def search_or_raise(spc):
+            if spc.label == 'IRC_TS0_1':
+                raise KeyError('atom')
+            return search_rotors(spc)
+
+        expected = self.build(rotors_requested=True)
+        with patch.object(ARCSpecies, 'search_rotors', autospec=True, side_effect=search_or_raise), \
+                self.assertLogs('arc', level='WARNING') as logs:
+            document = self.build(rotors_requested=True)
+        self.assert_valid(document)
+        self.assertIn('Could not search the rotors of IRC_TS0_1', '\n'.join(logs.output))
+        records = {record['label']: record for record in document['species'] + document['transition_states']}
+        expected_records = {record['label']: record
+                            for record in expected['species'] + expected['transition_states']}
+        self.assertEqual(records.keys(), expected_records.keys())
+        self.assertEqual(records['IRC_TS0_1'].pop('internal_rotors'),
+                         {'searched': False, 'identified': None, 'delocalised': None, 'succeeded': None,
+                          'failed': None, 'not_run': None})
+        self.assertEqual(expected_records['IRC_TS0_1'].pop('internal_rotors')['identified'], 2)
+        self.assertEqual(records, expected_records)
+
     def test_internal_rotors_counts_the_rotors_the_statmech_lists_hold(self):
         """
         The counts of a species with rotors are the lengths of its statmech rotor lists. An IRC endpoint and a species
@@ -1219,7 +1247,7 @@ class TestSchema14AddsOnlyTheRingAndRotorKeys(unittest.TestCase):
     ``delocalised``, ``sp_energy_method_taken``, ``ess_native_logs`` and ``conformer_ess_native_log`` existed, plus
     ``is_cyclic`` on species records, ``internal_rotors``, ``sp_energy_method_taken`` and ``ess_native_logs`` on
     species and TS records, ``conformer_ess_native_log`` on those with conformers, ``delocalised`` on each statmech
-    rotor, a null ``upgraded_from``, the new ``schema_version``, and ``optical_isomers_cause``,
+    rotor, the new ``schema_version``, and ``optical_isomers_cause``,
     ``ring_check_dropped_bonds``, ``harmonic_fallback_torsions``, ``n_harmonic_fallback_torsions`` and
     ``n_ring_torsions`` on each statmech.
 
@@ -1265,8 +1293,6 @@ class TestSchema14AddsOnlyTheRingAndRotorKeys(unittest.TestCase):
         self.assertEqual(document['schema_version'], '1.4')
         expected['schema_version'] = document['schema_version']
         self.assertEqual(document.pop('cost_metrics')['total_job_count'], 0)
-        self.assertNotIn('upgraded_from', expected)
-        self.assertIsNone(document.pop('upgraded_from'))
         added = list()
         for record in document['species'] + document['transition_states']:
             keys = ('internal_rotors', 'sp_energy_method_taken', 'ess_native_logs') if record['is_ts'] \
@@ -2330,21 +2356,16 @@ class TestSchemaRejectsInvalidDocuments(SchemaAssertionMixin, unittest.TestCase)
         self.document['schema_version'] = '1.0'
         self.assert_invalid(self.document, 'schema_version')
 
-    def test_the_upgrade_marker_states_only_an_upgrade_from_1_3(self):
-        """upgraded_from is required, and is null or the version an upgrade started from."""
-        self.assertIsNone(self.document['upgraded_from'])
-        document = copy.deepcopy(self.document)
-        document['upgraded_from'] = '1.3'
-        self.assert_valid(document)
-        for value in ('1.2', '1.4', 1.3):
+    def test_an_upgrade_marker_is_rejected(self):
+        """The header has no upgraded_from key, so a document holding one is rejected."""
+        self.assertNotIn('upgraded_from', self.document)
+        for value in (None, '1.3'):
             with self.subTest(value=value):
-                document['upgraded_from'] = value
-                self.assert_invalid(document, 'upgraded_from')
-        del document['upgraded_from']
-        self.assert_invalid(document, 'upgraded_from')
+                self.document['upgraded_from'] = value
+                self.assert_invalid(self.document, 'upgraded_from')
 
-    def test_an_unknown_value_source_is_allowed_only_in_an_upgraded_document(self):
-        """A null source beside a value, and null TS adapter failures, are rejected unless upgraded_from is set."""
+    def test_a_null_source_beside_a_value_is_rejected(self):
+        """An optical_isomers or external_symmetry value always states its source."""
         for record, key in ((self.species, 'optical_isomers'), (self.species, 'external_symmetry'),
                             (self.ts, 'optical_isomers'), (self.ts, 'external_symmetry')):
             with self.subTest(record=record['label'], key=key):
@@ -2354,30 +2375,6 @@ class TestSchemaRejectsInvalidDocuments(SchemaAssertionMixin, unittest.TestCase)
                 self.assertIsNotNone(statmech[key])
                 statmech[f'{key}_source'] = None
                 self.assert_invalid(document, f'{key}_source')
-                document['upgraded_from'] = '1.3'
-                self.assert_valid(document)
-        self.document['reactions'][0]['ts_adapter_failures'] = None
-        self.assert_invalid(self.document, 'ts_adapter_failures')
-        self.document['upgraded_from'] = '1.3'
-        self.assert_valid(self.document)
-
-    def test_an_unknown_identity_reaction_is_allowed_only_in_an_upgraded_document(self):
-        """A null identity_reaction is rejected unless upgraded_from is set, and a non-boolean one always is."""
-        self.assertIsInstance(self.document['reactions'][0]['identity_reaction'], bool)
-        self.assert_valid(self.document)
-        self.document['reactions'][0]['identity_reaction'] = None
-        self.assert_invalid(self.document, 'identity_reaction')
-        self.document['upgraded_from'] = '1.3'
-        self.assert_valid(self.document)
-        self.document['reactions'][0]['identity_reaction'] = 'unknown'
-        self.assert_invalid(self.document, 'identity_reaction')
-
-    def test_a_source_beside_a_null_value_is_rejected_in_an_upgraded_document_too(self):
-        """The rule that a null value has a null source holds in an upgraded document."""
-        self.document['upgraded_from'] = '1.3'
-        self.species['statmech']['optical_isomers'] = None
-        self.species['statmech']['optical_isomers_source'] = 'user'
-        self.assert_invalid(self.document, 'optical_isomers_source')
 
     def test_non_dihedral_scan_coordinate_is_rejected(self):
         """Only 1D dihedral rotor scans are emitted under ``rotor_scans``."""
