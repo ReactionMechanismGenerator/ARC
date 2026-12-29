@@ -45,7 +45,9 @@ ARC recognizes these current job type keys:
 * ``fine`` - fine-grid optimization;
 * ``freq`` - frequency calculation. With xTB the symmetry search of the program is switched off, so
   the entropy and the free energy in xTB's own thermo table are computed with a symmetry number
-  of 1. ARC does not use them;
+  of 1. ARC does not use them. For a linear species xTB can leave an imaginary mode out of its list
+  of frequencies: ARC compares the list with the ``hessian`` file of the job, and a job that lost
+  such a mode counts as failed;
 * ``sp`` - single-point energy;
 * ``rotors`` - rotor scans;
 * ``irc`` - intrinsic reaction coordinate;

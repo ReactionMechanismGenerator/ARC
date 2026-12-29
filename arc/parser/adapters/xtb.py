@@ -9,14 +9,17 @@ import numpy as np
 import os
 import pandas as pd
 
-from ase.data import atomic_masses
+from ase.data import atomic_masses, atomic_numbers as numbers_by_symbol
 
 from arc.common import is_str_float, is_str_int
-from arc.constants import E_h_kJmol, bohr_to_angstrom
+from arc.constants import E_h, E_h_kJmol, a0, amu, bohr_to_angstrom, c
 from arc.species.converter import str_to_xyz, xyz_from_data, logger
 from arc.parser.adapter import ESSAdapter
 from arc.parser.factory import register_ess_adapter
 from arc.parser.parser import _get_lines_from_file, parse_geometry
+
+LOST_IMAGINARY_MODE_LIMIT = -20.0
+LINEAR_GEOMETRY_TOLERANCE = 1e-3
 
 
 class XTBParser(ESSAdapter, ABC):
@@ -118,6 +121,101 @@ class XTBParser(ESSAdapter, ABC):
     def parse_frequencies(self) -> np.ndarray | None:
         """
         Parse the frequencies from a freq job output file.
+
+        Returns: np.ndarray | None
+            The parsed frequencies (in cm^-1), ``None`` if the list of the job lost an imaginary mode.
+        """
+        return None if self._is_imaginary_mode_lost() else self._parse_listed_frequencies()
+
+    def _get_hessian_file_modes(self, xyz: dict[str, tuple]) -> tuple[np.ndarray, np.ndarray]:
+        """
+        Get the modes of the ``hessian`` file beside the output file, imaginary modes as negative numbers.
+
+        The number of rotations is the rank of the mass-weighted rotation vectors of the geometry, where
+        a vector smaller than ``LINEAR_GEOMETRY_TOLERANCE`` of the largest one is the axis of a linear molecule.
+
+        Args:
+            xyz (dict[str, tuple]): The geometry, in the Cartesian frame of the ``hessian`` file.
+
+        Raises:
+            ValueError: If the file does not hold (3N)^2 finite numbers.
+
+        Returns: tuple[np.ndarray, np.ndarray]
+            All 3N mass-weighted modes, and all 3N modes with translations and rotations projected out (in cm^-1).
+        """
+        with open(os.path.join(os.path.dirname(self.log_file_path), 'hessian'), 'r') as f:
+            header, *numbers = f.read().split() or ['']
+        hessian = np.array([float(number) for number in numbers], dtype=np.float64)
+        size = 3 * len(xyz['symbols'])
+        if header != '$hessian' or hessian.size != size ** 2 or not np.isfinite(hessian).all():
+            raise ValueError(f'the file does not hold {size ** 2} finite numbers')
+        masses = np.array([atomic_masses[numbers_by_symbol[symbol]] for symbol in xyz['symbols']], dtype=np.float64)
+        roots = np.repeat(np.sqrt(masses), 3)
+        hessian = hessian.reshape(size, size) / np.outer(roots, roots)
+        hessian = (hessian + hessian.T) / 2
+        coords = np.array(xyz['coords'], dtype=np.float64)
+        coords -= np.average(coords, axis=0, weights=masses)
+        translations = np.tile(np.eye(3), (len(masses), 1)) * roots[:, None] / np.sqrt(masses.sum())
+        rotations = np.array([np.cross(axis, coords).ravel() for axis in np.eye(3)]).T * roots[:, None]
+        vectors, sizes, _ = np.linalg.svd(rotations, full_matrices=False)
+        rigid = np.hstack([translations, vectors[:, sizes > LINEAR_GEOMETRY_TOLERANCE * sizes.max()]])
+        projector = np.eye(size) - rigid @ rigid.T
+        to_wavenumber = math.sqrt(E_h / amu) / a0 / (2 * math.pi * c * 100)
+        weighted, projected = (np.sign(values) * np.sqrt(np.abs(values)) * to_wavenumber for values in
+                               (np.linalg.eigvalsh(hessian), np.linalg.eigvalsh(projector @ hessian @ projector)))
+        return weighted, projected
+
+    def _is_imaginary_mode_lost(self) -> bool:
+        """
+        Check whether an imaginary mode of the ``hessian`` file is missing from the mode list of the output file.
+
+        For a linear species xTB sets the five lowest eigenvalues of the Hessian to zero whatever their sign,
+        so a list may hold a rotation in place of an imaginary mode. The number of modes of the file that are
+        under ``LOST_IMAGINARY_MODE_LIMIT`` with translations and rotations projected out is compared with the
+        number of negative modes of the list. The limit is -20 cm^-1, since the numerical noise under zero is
+        about 0.4 cm^-1 and the smallest imaginary mode that ARC takes for a TS is 75 cm^-1. A lost mode between
+        0 and -20 cm^-1 is not seen.
+
+        The list is not checked, and no mode counts as lost, if there is no ``hessian`` file or no geometry, if the
+        file is not whole, or if a listed mode is not among the mass-weighted modes of the file, which then belongs
+        to another job.
+
+        Returns: bool
+            Whether an imaginary mode is lost. The frequencies, the normal modes, and the zero-point energy of
+            such a job are all wrong.
+        """
+        path = os.path.join(os.path.dirname(self.log_file_path), 'hessian')
+        try:
+            xyz = self.parse_geometry_in_normal_mode_frame() if os.path.isfile(path) else None
+            if xyz is None:
+                logger.debug(f'The mode list of {self.log_file_path} was not checked for a lost imaginary mode, '
+                             f'there is no hessian file or no geometry beside it.')
+                return False
+            weighted, projected = self._get_hessian_file_modes(xyz=xyz)
+            freqs = self._parse_listed_frequencies()
+            listed = freqs if freqs is not None else np.zeros(0)
+            distances = np.abs(listed[:, None] - weighted).min(axis=1)
+            if not (distances <= np.maximum(1.0, 0.001 * np.abs(listed))).all():
+                raise ValueError('the file does not hold the listed modes')
+        except Exception as e:
+            logger.warning(f'The mode list of {self.log_file_path} was not checked for a lost imaginary mode, '
+                           f'could not use {path}: {e}')
+            return False
+        imaginary, listed_imaginary = projected[projected < LOST_IMAGINARY_MODE_LIMIT], listed[listed < 0]
+        n_imaginary = len(imaginary)
+        if n_imaginary <= len(listed_imaginary):
+            return False
+        for mode in listed_imaginary:
+            imaginary = np.delete(imaginary, np.abs(imaginary - mode).argmin())
+        logger.error(f'The xTB output file {self.log_file_path} lists {len(listed_imaginary)} imaginary mode(s), but '
+                     f'the hessian file beside it holds {n_imaginary} imaginary mode(s). The lowest lost mode is at '
+                     f'{imaginary.min():.1f} cm^-1. The frequencies, normal modes, and zero-point energy of this job '
+                     f'are not used.')
+        return True
+
+    def _parse_listed_frequencies(self) -> np.ndarray | None:
+        """
+        Parse the mode list of a freq job output file.
         xTB prints frequencies twice (once after the Hessian and once in the
         Frequency Printout section). This method reads ALL eigval blocks and
         returns only the last complete one to ensure we get the final values.
@@ -210,8 +308,11 @@ class XTBParser(ESSAdapter, ABC):
         mode, and differs from the value in the file's ``Red. masses`` column.
 
         Returns: tuple[np.ndarray | None, np.ndarray | None]
-            The frequencies (in cm^-1) and the normal mode displacements.
+            The frequencies (in cm^-1) and the normal mode displacements,
+            both ``None`` if the list of the job lost an imaginary mode.
         """
+        if self._is_imaginary_mode_lost():
+            return None, None
         g98_path = self.get_normal_mode_file_path()
         if g98_path is None:
             return None, None
@@ -324,8 +425,10 @@ class XTBParser(ESSAdapter, ABC):
         Determine the calculated ZPE correction (E0 - e_elect) from a frequency output file.
 
         Returns: float | None
-            The calculated zero point energy in kJ/mol.
+            The calculated zero point energy in kJ/mol, ``None`` if the list of the job lost an imaginary mode.
         """
+        if self._is_imaginary_mode_lost():
+            return None
         import re
         zpe = None
         with open(self.log_file_path, 'r') as f:
