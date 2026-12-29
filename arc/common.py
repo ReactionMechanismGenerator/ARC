@@ -542,8 +542,8 @@ def absolute_project_directory(project_directory: str, base: str) -> str:
     return os.path.abspath(os.path.join(base, expanded))
 
 
-PROJECT_SUBFOLDER = re.compile(r'/(?:calcs/(?:Species|TSs|TS_guesses|batches)|output/(?:Species|rxns))(?=/)')
-PIPE_RUN_FOLDER = re.compile(r'/calcs/(?:batches|(?:Species|TSs)/[^/]+/pipe_[^/]+)/')
+PROJECT_SUBFOLDER = re.compile(r'(?:^|/)(?:calcs/(?:Species|TSs|TS_guesses|batches)|output/(?:Species|rxns))(?=/)')
+PIPE_RUN_FOLDER = re.compile(r'(?:^|/)calcs/(?:batches|(?:Species|TSs)/[^/]+/pipe_[^/]+)/')
 
 
 def is_inside(path: str, directory: str) -> bool:
@@ -552,8 +552,9 @@ def is_inside(path: str, directory: str) -> bool:
 
 
 def is_of_project(path: str, project_directory: str) -> bool:
-    """Whether one of the project subfolders comes directly after the project directory in a path."""
-    return path.startswith(project_directory) and bool(PROJECT_SUBFOLDER.match(path, len(project_directory)))
+    """Whether one of the project subfolders comes directly after the project directory in an absolute path."""
+    return os.path.isabs(path) and path.startswith(project_directory) \
+        and bool(PROJECT_SUBFOLDER.match(path, len(project_directory)))
 
 
 def list_project_directories(path: str) -> list[str]:
@@ -561,7 +562,7 @@ def list_project_directories(path: str) -> list[str]:
     List each folder that can be the project directory of a path, the outermost first. A folder in a pipe run
     is not one of them, since each task of the run has a ``calcs`` folder of its own.
     """
-    directories = [path[:match.start()] for match in PROJECT_SUBFOLDER.finditer(path)] if os.path.isabs(path) else []
+    directories = [path[:match.start()] for match in PROJECT_SUBFOLDER.finditer(path)]
     return [directory for directory in directories if not PIPE_RUN_FOLDER.search(directory)]
 
 
@@ -633,6 +634,7 @@ def replace_left_path(path: str, project_directory: str, replaced: list[str]) ->
     """
     Replace a path that was left in another project by the path at the same place in the current project,
     if its file is missing there and the current project has one. Any other path is returned as it is.
+    The file of a relative path is looked for from the working directory, in the ARC folder and in its ``Projects``.
 
     Args:
         path (str): The path, one that ARC saved and not one that a user gave.
@@ -643,10 +645,11 @@ def replace_left_path(path: str, project_directory: str, replaced: list[str]) ->
         str: The path to use.
     """
     project_directory = project_directory.rstrip('/')
-    if is_of_project(path, project_directory) or os.path.isfile(path):
+    if is_of_project(path, project_directory) \
+            or any(os.path.isfile(os.path.join(base, path)) for base in ('', ARC_PATH, f'{ARC_PATH}/Projects')):
         return path
     for directory in list_project_directories(path):
-        local = project_directory + path[len(directory):]
+        local = f'{project_directory}/{path[len(directory):].lstrip("/")}'
         if os.path.isfile(local):
             replaced.append(path)
             return local
@@ -731,7 +734,7 @@ def find_old_project_directory(content: dict, project_directory: str) -> str | N
                       if os.path.isabs(job.get('project_directory') or ''))
     map_strings(content.get('output'), saved.append)
     directories = [(path, find_project_directory(path, project_directory, list(stated))) for path in saved
-                   if list_project_directories(path)]
+                   if os.path.isabs(path) and list_project_directories(path)]
     found = {directory for _, directory in directories if directory is not None}
     for path, directory in directories:
         if directory is None:
@@ -764,7 +767,7 @@ def count_species_directories(species: list[dict] | None, project_directory: str
     saved, files, counts = list(), dict(), Counter()
     for spc in species or list():
         map_saved_species_paths(spc, saved.append)
-    for path in filter(list_project_directories, saved):
+    for path in filter(list_project_directories, filter(os.path.isabs, saved)):
         directory = find_project_directory(path, project_directory)
         files.setdefault(list_project_directories(path)[0] if directory is None else directory, set()).add(path)
     for directory, paths in files.items():
