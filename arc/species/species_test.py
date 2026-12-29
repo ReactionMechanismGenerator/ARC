@@ -2455,6 +2455,7 @@ H      -1.69944700    0.93441600   -0.11271200"""
         """Test that atom ids are saved properly when loading both xyz and smiles (1)."""
         mol = self.spc6.mol
         mol_list = self.spc6.mol_list
+        atoms = list(mol.atoms)
 
         self.assertEqual(len(mol_list), 1)
         res = mol_list[0]
@@ -2462,8 +2463,12 @@ H      -1.69944700    0.93441600   -0.11271200"""
         self.assertTrue(mol.atom_ids_valid())
         self.assertTrue(res.atom_ids_valid())
 
-        self.assertTrue(mol.is_isomorphic(res))
-        self.assertTrue(mol.is_identical(res))
+        mol_copy, res_copy = mol.copy(deep=True), res.copy(deep=True)
+        self.assertTrue(mol_copy.is_isomorphic(res_copy))
+        self.assertTrue(mol_copy.is_identical(res_copy))
+
+        self.assertEqual(len(self.spc6.mol.atoms), len(atoms))
+        self.assertTrue(all(atom is original for atom, original in zip(self.spc6.mol.atoms, atoms)))
 
     def test_mol_from_xyz_atom_id_2(self):
         """Test that atom ids are saved properly when loading both xyz and smiles (2)."""
