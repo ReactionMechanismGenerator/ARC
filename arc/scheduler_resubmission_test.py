@@ -1346,6 +1346,66 @@ class TestOneLookPerRound(_FakeQueueTestCase):
         self.assertEqual(len(logged), len(looks))
         self.assertTrue(logged[0].endswith(' 1 jobs.'), logged[0])
 
+    def test_a_job_that_ends_before_a_submission_ends_in_the_next_round(self):
+        """The job limit check takes no ID out of the list, so a job that ended meanwhile is read a round later."""
+        self.new_run(plan={'N2H4': [('good', 5)], 'NH2': [('good', 5)], 'sp': [('good', 5)]})
+        sent, lists = list(), list()
+
+        def end_one_and_send_one(sched):
+            ended = self.queue.jobs.pop('101')
+            self.queue.write_log(ended, ended.result)
+            sent.append(self.send_second_job(sched))
+            lists.append(list(sched.server_job_ids))
+        self.after_the_first_look(end_one_and_send_one)
+        ends = self.record_calls(Scheduler, 'end_job', lambda sched, job, label, job_name: (job.job_id, self.passes))
+        reads = self.record_calls(Scheduler, 'parse_opt_geo', lambda sched, label, job: label)
+        self.kill_at_sleep(3)
+        with patch.dict(settings['servers']['server2'], {'max_simultaneous_jobs': 10}):
+            self.run_arc('server2', self.BOTH, expect=_Killed)
+        self.assertEqual(self.queue.accepted[0].label, 'N2H4')
+        self.assertIn('101', lists[0])
+        self.assertIn(sent[0].job_id, lists[0])
+        self.assertEqual(ends, [('101', 1)])
+        self.assertEqual(reads, ['N2H4'])
+        self.assertEqual(len(self.queue.accepted), 3)
+        self.assert_second_job_runs(sent[0])
+
+
+class TestOneLookBeforeASubmission(unittest.TestCase):
+    """The job limit check looks at the job's own server alone, and takes no ID out of the list."""
+
+    def check(self, limit, answers):
+        """
+        Check the job limit of ``zeus`` while the list holds the IDs 7 and 21.
+
+        Returns:
+            tuple: The check's answer, the server of each look, the seconds of each sleep, and the list after it.
+        """
+        sched = SimpleNamespace(server_job_ids=['7', '21'], queue_query_failures=dict(),
+                                unreadable_queue_servers=dict(), queue_clock=time.monotonic,
+                                queue_outage_limit=4 * 3600)
+        looks = list()
+
+        def get_server_job_ids(specific_server=None):
+            looks.append(specific_server)
+            sched.server_job_ids = list(answers[min(len(looks), len(answers)) - 1])
+        sched.get_server_job_ids = get_server_job_ids
+        with patch.dict('arc.scheduler.servers_dict', {'zeus': {'max_simultaneous_jobs': limit}}), \
+                patch('time.sleep') as sleep:
+            answer = Scheduler.check_max_simultaneous_jobs_limit(sched, 'zeus')
+        return answer, looks, [call.args[0] for call in sleep.call_args_list], sched.server_job_ids
+
+    def test_a_free_slot_costs_one_look(self):
+        """The IDs of the answer join the list, and no other server is asked."""
+        self.assertEqual(self.check(limit=3, answers=[['21', '30']]), ('submit', ['zeus'], [], ['7', '21', '30']))
+
+    def test_a_full_queue_is_looked_at_again_after_the_pause(self):
+        """The wait is the pause of the main loop, but not under 90 seconds."""
+        for value, expected in ((None, 90), (60, 90), (180, 180)):
+            with self.subTest(value=value), poll_interval(value):
+                self.assertEqual(self.check(limit=2, answers=[['21', '30'], ['30']]),
+                                 ('submit', ['zeus', 'zeus'], [expected], ['7', '21', '30']))
+
 
 if __name__ == '__main__':
     unittest.main()

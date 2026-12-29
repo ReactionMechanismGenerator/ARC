@@ -452,6 +452,10 @@ login node is busy, set a longer pause in your ``~/.arc/settings.py``:
 The pause is the same for all servers, so a longer one also makes ARC slower to see
 the end of local jobs and pipe runs.
 
+On a server with ``max_simultaneous_jobs``, ARC reads the queue once more before each
+submission, and while the queue is full it reads it again after this pause, but not
+sooner than after 90 seconds.
+
 Troubleshooting
 ---------------
 

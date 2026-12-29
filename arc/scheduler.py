@@ -210,6 +210,7 @@ times the single bond length of its two elements.
 """
 
 QUEUE_QUERY_COOLDOWN = 60
+FULL_QUEUE_WAIT = 90
 QUEUE_OUTAGE_WARNING_INTERVAL = 600
 UNREADABLE_QUEUE_ERROR = 'The queue on {server} was unreadable past the outage limit, ' \
                          'jobs {job_names} were left running for a restart; '
@@ -8077,10 +8078,12 @@ class Scheduler(object):
         """
         Check if the number of running jobs on the server is not above the set server limit.
 
-        While the server's queue answers and is full, ARC waits for a slot. While the queue cannot be read, ARC does not
+        While the server's queue answers and is full, ARC waits for a slot, and looks again after the pause of the main
+        loop, but not sooner than after ``FULL_QUEUE_WAIT`` seconds. While the queue cannot be read, ARC does not
         wait: the job is put off and the main loop goes on. Once the queue has been unreadable past the outage limit,
-        the job is held back for a restart. A job put off or held back leaves ``server_job_ids`` as the check found it,
-        with no query of the other servers.
+        the job is held back for a restart. A job put off or held back leaves ``server_job_ids`` as the check found it.
+        Otherwise the IDs that the server listed join it, and none leaves it: a job that ended meanwhile is seen in the
+        next round. No other server is queried.
 
         Args:
             server (str): The server name.
@@ -8101,10 +8104,11 @@ class Scheduler(object):
                     self.server_job_ids = pass_job_ids
                     return REFUSE if self.queue_clock() - failure['since'] >= self.queue_outage_limit else DEFER
                 if len(self.server_job_ids) >= servers_dict[server]['max_simultaneous_jobs']:
-                    time.sleep(90)
+                    time.sleep(max(FULL_QUEUE_WAIT, configured_queue_poll_interval()))
                 else:
                     continue_lopping = False
-            self.get_server_job_ids()
+            self.server_job_ids = pass_job_ids + [job_id for job_id in self.server_job_ids
+                                                  if job_id not in pass_job_ids]
         return SUBMIT
 
 
