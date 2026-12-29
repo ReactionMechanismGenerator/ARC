@@ -969,15 +969,14 @@ class TestSSHPoolFallback(unittest.TestCase):
         with adapter._open_or_borrow_ssh() as client:
             return client
 
-    def test_a_factory_failure_falls_back_to_a_one_shot_client(self):
-        """The pool builds its client on the first borrow, which is where a dead server shows."""
-        def _factory(server):
-            raise ServerError(f'Could not connect to server {server}')
-        set_default_pool(SSHConnectionPool(factory=_factory))
-        client = self._borrow(_MinimalAdapter(server='server2', execution_type='queue'))
-        self.assertEqual(len(self.opened), 1)
-        self.assertIs(client, self.opened[0])
-        self.assertEqual(client.server, 'server2')
+    def test_a_server_error_of_the_factory_reaches_the_caller(self):
+        """The pool builds its client on the first borrow, and a server it gave up on is not tried again."""
+        error = ServerError('Could not connect to server server2')
+        set_default_pool(SSHConnectionPool(factory=MagicMock(side_effect=error)))
+        with self.assertRaises(ServerError) as cm:
+            self._borrow(_MinimalAdapter(server='server2', execution_type='queue'))
+        self.assertIs(cm.exception, error)
+        self.assertEqual(self.opened, list())
 
     def test_an_unusable_pool_falls_back_too(self):
         """Any failure to lease is a failure to lease, whatever the pool object is."""

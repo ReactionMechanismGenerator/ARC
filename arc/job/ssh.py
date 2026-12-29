@@ -25,7 +25,9 @@ from arc.common import get_logger
 from arc.exceptions import InputError, QueueQueryError, ServerError
 from arc.imports import settings
 from arc.job.lost_submission import DIALECTS, SubmissionLookup, read_printed_job_id
-from arc.job.queue_status import MISSING_COMMAND_EXIT_STATUS, configured_queue_query_timeout, run_queue_query
+from arc.job.queue_status import (MISSING_COMMAND_EXIT_STATUS, configured_queue_query_timeout,
+                                  configured_ssh_connect_limit, configured_ssh_connect_max_wait, run_queue_query)
+from arc.job.ssh_gate import ConnectGateDeferred, ConnectGateError, acquire, get_gate_commands, report
 
 
 logger = get_logger()
@@ -38,6 +40,7 @@ KNOWN_HOSTS_PATH = '~/.ssh/known_hosts'
 PLACEHOLDER_ADDRESS_SUFFIX = '.host.edu'
 PLACEHOLDER_USERNAME = '<username>'
 SUBMISSION_CAP_WAIT_SECONDS = 5 * 60
+FIRST_CONNECT_WAITS_SECONDS = (60, 120, 240, 480)
 NEVER_SUBMITTED_EXIT_STATUSES = (126, MISSING_COMMAND_EXIT_STATUS)
 
 
@@ -204,9 +207,10 @@ class SSHClient(object):
 
     Args:
         server (str): The server name as specified in ARCs's settings file under ``servers`` as a key.
-        connection_attempts (int, optional): The number of times to try connecting to the server,
-                                             waiting a minute between attempts. The default keeps trying
-                                             for 24 hours, which is appropriate while jobs are running.
+        connection_attempts (int | None, optional): The most rounds of connecting to the server, with a
+                                             growing wait between them. With the default, ``None``, only
+                                             the ``ssh_connect_limit_hrs`` setting (24 hours by default)
+                                             ends the tries, which is appropriate while jobs are running.
                                              Pass a low number where blocking is worse than giving up.
                                              A permanent failure raises on the first attempt whatever
                                              this is set to, see :meth:`connect`.
@@ -220,7 +224,7 @@ class SSHClient(object):
                           identity is offered and paramiko falls back to a running ssh-agent and
                           then to the default key paths (``~/.ssh/id_rsa``, ``~/.ssh/id_ecdsa``,
                           ``~/.ssh/id_ed25519``), which is how agent-based setups authenticate.
-        connection_attempts (int): The number of times to try connecting to the server.
+        connection_attempts (int | None): The most rounds of connecting, ``None`` for no such number.
         _ssh (paramiko.SSHClient): A high-level representation of a session with an SSH server.
         _sftp (paramiko.sftp_client.SFTPClient): SFTP client used to perform remote file operations.
         _keepalive_interval (int | None): The keepalive interval this client was asked for, which
@@ -231,7 +235,7 @@ class SSHClient(object):
     """
     def __init__(self,
                  server: str = '',
-                 connection_attempts: int = 1440,
+                 connection_attempts: int | None = None,
                  ) -> None:
         if server == '':
             raise ValueError('A server name must be specified')
@@ -625,9 +629,17 @@ class SSHClient(object):
         holds whatever ``connection_attempts`` is set to, since no number of retries can resolve
         them. A configured ``key`` file that does not exist is permanent for the same reason, and
         is told apart from the transport-level ``OSError``s by :meth:`_is_a_missing_key_file`.
-        Every other failure is transport-level, and is retried once a minute until
-        ``connection_attempts`` attempts have been made (24 hours by default). No interval is
-        waited out after the last attempt, so a client asked for a single attempt fails at once.
+        Every other failure is transport-level, and is retried after 1, 2, 4 and 8 minutes, and then
+        after ``ssh_connect_max_wait_min`` minutes (15 by default), which also caps the first waits.
+        The tries end with the first round that fails ``ssh_connect_limit_hrs`` hours (24 by
+        default) or more after the start of this call, or with round ``connection_attempts``. The
+        last wait is cut to that limit, and no wait follows the last round, so a client asked for a
+        single round fails at once. Only the first round connects a second time at once, and only
+        where the server has no ``connect_gate``.
+
+        A connection gate that says "not now" fails the round too. The wait after it is the refill
+        time that the gate printed, where that is longer, and is cut to the limit like any other. A
+        gate that refuses, or that cannot be run, ends the tries at once.
 
         A contradicted host key raises the :class:`HostKeyMismatchError` subclass of
         ``ServerError`` rather than a plain one, and is reported at the error level naming both
@@ -635,16 +647,17 @@ class SSHClient(object):
         one more failed connection.
 
         Raises:
+            ConnectGateError: The server's connection gate refused, could not be run, or is misconfigured.
             HostKeyMismatchError: The server's host key contradicts the one in ``known_hosts``.
-            ServerError: Cannot connect to the server with maximum times to try,
+            ServerError: Cannot connect to the server within the time limit or the number of rounds,
                          or the failure is permanent.
         """
-        times_tried = 0
-        interval = 60  # wait 60 sec between trials
-        while times_tried < self.connection_attempts:
-            times_tried += 1
+        start, times_tried = time.monotonic(), 0
+        limit, longest_wait = configured_ssh_connect_limit(), configured_ssh_connect_max_wait()
+        while self.connection_attempts is None or times_tried < self.connection_attempts:
+            times_tried, refill_wait = times_tried + 1, 0
             try:
-                self._sftp, self._ssh = self._connect()
+                self._sftp, self._ssh = self._connect(try_twice=times_tried == 1)
             except paramiko.BadHostKeyException as e:
                 raise self._host_key_mismatch_error(e) from e
             except PERMANENT_CONNECTION_ERRORS as e:
@@ -657,15 +670,25 @@ class SSHClient(object):
                                       f'exist. Either correct the "key" entry of this server in the '
                                       f'settings, or remove it to authenticate via a running '
                                       f'ssh-agent or the default key paths.') from e
-                self._report_a_failed_connection_attempt(e, times_tried)
+                error = f'{type(e).__name__}: {e}'
+            except ConnectGateError:
+                raise
+            except ConnectGateDeferred as e:
+                error, refill_wait = f'{type(e).__name__}: {e}', e.retry_after or 0
             except Exception as e:
-                self._report_a_failed_connection_attempt(e, times_tried)
+                error = f'{type(e).__name__}: {e}'
             else:
                 self._apply_keepalive()
                 logger.debug(f'Successfully connected to {self.server} at the {times_tried} trial.')
                 return
-            if times_tried < self.connection_attempts:
-                time.sleep(interval)
+            time_left = limit - (time.monotonic() - start)
+            if time_left <= 0 or times_tried == self.connection_attempts:
+                self._report_a_failed_connection_attempt(error, times_tried)
+                break
+            growing_wait = min([*FIRST_CONNECT_WAITS_SECONDS[times_tried - 1:times_tried], longest_wait])
+            wait = min(max(growing_wait, refill_wait), time_left)
+            self._report_a_failed_connection_attempt(error, times_tried, wait)
+            time.sleep(wait)
         raise ServerError(f'Could not connect to server {self.server} even after {times_tried} trials.')
 
     def _apply_keepalive(self) -> bool:
@@ -690,24 +713,17 @@ class SSHClient(object):
         transport.set_keepalive(self._keepalive_interval)
         return True
 
-    def _report_a_failed_connection_attempt(self, error: Exception, times_tried: int) -> None:
+    def _report_a_failed_connection_attempt(self, error: str, times_tried: int, wait: float | None = None) -> None:
         """
-        Report a connection attempt that failed and will be retried.
-
-        Every tenth attempt goes to the log, and the ones in between are printed, so that a run
-        that spends hours retrying leaves a bounded trail in the log file while still showing
-        progress on the terminal.
+        Log a failed round of connecting, at the info level.
 
         Args:
-            error (Exception): The failure to report.
-            times_tried (int): The number of attempts made so far, including this one.
+            error (str): The failure to report.
+            times_tried (int): The number of rounds made so far, including this one.
+            wait (float, optional): Seconds to the next round, ``None`` where no other round follows.
         """
-        message = f'Tried connecting to {self.server} {times_tried} times with no success...' \
-                  f'\nGot: {error}'
-        if not times_tried % 10:
-            logger.info(message)
-        else:
-            print(message)
+        next_try = '' if wait is None else f'\nThe next try is in {round(wait / 60, 2):g} min.'
+        logger.info(f'Could not connect to {self.server} in round {times_tried}. Got: {error}{next_try}')
 
     def _is_a_missing_key_file(self, error: OSError) -> bool:
         """
@@ -762,7 +778,7 @@ class SSHClient(object):
         logger.error(message)
         return HostKeyMismatchError(message)
 
-    def _connect(self) -> tuple[paramiko.sftp_client.SFTPClient, paramiko.SSHClient]:
+    def _connect(self, try_twice: bool = True) -> tuple[paramiko.sftp_client.SFTPClient, paramiko.SSHClient]:
         """
         Connect via paramiko, and open an SSH session as well as a SFTP session.
 
@@ -808,27 +824,48 @@ class SSHClient(object):
         discarded the first exception so that a bad key or username surfaced as the retry's error
         instead of its own.
 
+        A server's ``connect_gate`` runs as the last step before the connection, one call for one
+        connection, so there is no second attempt with a gate. ``connect_gate_success`` runs after
+        the sessions are open, and ``connect_gate_failure`` after a failure that is not permanent.
+
+        Args:
+            try_twice (bool, optional): Whether to connect a second time at once after a transport-level failure.
+                                        It has no effect where the server has a ``connect_gate``.
+
         Returns: tuple[paramiko.sftp_client.SFTPClient, paramiko.SSHClient]
             - An SFTP client used to perform remote file operations.
             - A high-level representation of a session with an SSH server.
         """
+        gate = success_report = failure_report = None
+        if servers[self.server].get('connect_gate') is not None:
+            gate, success_report, failure_report = get_gate_commands(servers[self.server])
         ssh = paramiko.SSHClient()
         ssh.load_system_host_keys()
         if servers[self.server].get('strict_host_key_checking', False):
             ssh.set_missing_host_key_policy(RejectUnknownHostKeyPolicy())
         else:
             ssh.set_missing_host_key_policy(LogAndAcceptHostKeyPolicy())
+        if gate is not None:
+            try_twice = False
+            acquire(self.server, gate)
         try:
-            ssh.connect(hostname=self.address, username=self.un, banner_timeout=200, key_filename=self.key)
-        except PERMANENT_CONNECTION_ERRORS:
-            raise
-        except (paramiko.SSHException, OSError) as e:
-            if isinstance(e, OSError) and self._is_a_missing_key_file(e):
+            try:
+                ssh.connect(hostname=self.address, username=self.un, banner_timeout=200, key_filename=self.key)
+            except PERMANENT_CONNECTION_ERRORS:
                 raise
-            logger.debug(f'First SSH connection attempt to {self.server} failed with '
-                         f'{type(e).__name__}: {e}. Retrying once.')
-            ssh.connect(hostname=self.address, username=self.un, banner_timeout=200, key_filename=self.key)
-        sftp = ssh.open_sftp()
+            except (paramiko.SSHException, OSError) as e:
+                if not try_twice or isinstance(e, OSError) and self._is_a_missing_key_file(e):
+                    raise
+                logger.debug(f'First SSH connection attempt to {self.server} failed with '
+                             f'{type(e).__name__}: {e}. Retrying once.')
+                ssh.connect(hostname=self.address, username=self.un, banner_timeout=200, key_filename=self.key)
+            sftp = ssh.open_sftp()
+        except Exception as e:
+            if not isinstance(e, PERMANENT_CONNECTION_ERRORS) \
+                    and not (isinstance(e, OSError) and self._is_a_missing_key_file(e)):
+                report(self.server, failure_report, 'failure')
+            raise
+        report(self.server, success_report, 'success')
         return sftp, ssh
 
     def close(self) -> None:
@@ -1209,11 +1246,12 @@ def delete_check_files_on_servers(remote_project_paths: dict) -> None:
     Errors are only logged and never raised: this runs once ARC is done with the science,
     an unreachable server at that point is an inconvenience, not a reason to lose a run.
 
-    Each server is reached through its own single-attempt client rather than through the
-    connection pool (:mod:`arc.job.ssh_pool`), for the same reason: both the pool's factory and
-    the fallback in :func:`~arc.job.ssh_pool.borrow_ssh_client` build a client with the default
-    24-hour retry, so borrowing here would let a server that has gone away hold up the end of a
-    run indefinitely. A cleanup that cannot reach a server must give up, not wait.
+    Each server is reached through its own client of a single round rather than through the
+    connection pool (:mod:`arc.job.ssh_pool`), for the same reason: a client of the pool keeps
+    trying to connect for ``ssh_connect_limit_hrs`` hours, so borrowing here would let a server that
+    has gone away hold up the end of a run that long. A cleanup that cannot reach a server must
+    give up, not wait. The single round connects a second time at once after a transport failure,
+    unless the server has a ``connect_gate``.
 
     Args:
         remote_project_paths (dict): Keys are server names, values are the respective remote paths

@@ -13,6 +13,11 @@ adapter in arc/job/adapter_test.py.
 import unittest
 from unittest.mock import patch
 
+import paramiko
+
+import arc.job.queue_status as queue_status
+import arc.job.ssh as ssh
+from arc.exceptions import ServerError
 from arc.job.ssh_pool import (
     KEEPALIVE_INTERVAL_SECONDS,
     SSHConnectionPool,
@@ -23,6 +28,7 @@ from arc.job.ssh_pool import (
     set_keepalive,
     _default_factory,
 )
+from arc.job.ssh_test import StandInClock
 
 
 class _FakeTransport(object):
@@ -322,6 +328,41 @@ class TestBorrowSSHClientFallback(unittest.TestCase):
 
         self.assertRaises(ValueError, borrow_and_raise)
         self.assertEqual(self.one_shot, list())
+
+
+class TestBorrowFromARefusingServer(unittest.TestCase):
+    """The default pool with its real factory gives up once on a server that it cannot connect to."""
+
+    def setUp(self):
+        """Start from a clean pool, on a clock that stands in for the real one, with neither setting set."""
+        reset_default_pool()
+        self.addCleanup(reset_default_pool)
+        server = {'address': 'host.example.edu', 'un': 'user', 'key': '/dev/null', 'cluster_soft': 'PBS'}
+        for patcher in [patch.object(ssh, 'servers', {'srv': server}),
+                        patch.object(ssh, 'time', StandInClock()),
+                        patch.dict('arc.job.queue_status._resolved_query_timeout', clear=True),
+                        patch.dict('arc.job.queue_status.settings')]:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        for name in ('ssh_connect_limit_hrs', 'ssh_connect_max_wait_min'):
+            queue_status.settings.pop(name, None)
+
+    def _rounds_of_a_borrow(self, error):
+        """Borrow a client while each round fails with ``error``, and return the number of rounds."""
+        with patch.object(ssh.SSHClient, '_connect', side_effect=error) as connect, \
+                self.assertRaises(ServerError):
+            with borrow_ssh_client('srv'):
+                self.fail('A client was leased.')
+        return connect.call_count
+
+    def test_a_refusing_server_is_given_up_once(self):
+        self.assertEqual(self._rounds_of_a_borrow(paramiko.SSHException('refused')), 100)
+
+    def test_a_rejected_login_reaches_the_server_once(self):
+        self.assertEqual(self._rounds_of_a_borrow(paramiko.AuthenticationException('no')), 1)
+
+    def test_a_refused_host_key_is_met_once(self):
+        self.assertEqual(self._rounds_of_a_borrow(ssh.UnknownHostKeyError('no')), 1)
 
 
 if __name__ == '__main__':

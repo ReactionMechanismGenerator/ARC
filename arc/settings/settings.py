@@ -10,6 +10,11 @@ and its folder, before it submits the job again. It asks for the folder with the
 the queue is looked for a second time after ``lost_submission_wait`` seconds (default 10, e.g.
 ``lost_submission_wait = 60`` in ~/.arc/settings.py). Set a longer wait where a new job takes longer to show in the
 queue: a job that shows only after the second look is submitted twice.
+
+When a server refuses the SSH connection, ARC tries again after 1, 2, 4 and 8 minutes, and then each time after
+``ssh_connect_max_wait_min`` minutes (default 15, e.g. ``ssh_connect_max_wait_min = 30`` in ~/.arc/settings.py), and
+gives up ``ssh_connect_limit_hrs`` hours after it began (default 24, e.g. ``ssh_connect_limit_hrs = 48``). Set a longer
+wait where a site allows only a few connects an hour. A step that is longer than the longest wait is cut to it.
 """
 
 import glob

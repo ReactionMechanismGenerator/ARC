@@ -8,6 +8,7 @@ This module contains unit tests of the arc.job.queue_status module
 import unittest
 from unittest.mock import patch
 
+import arc.job.queue_status as queue_status
 from arc.exceptions import QueueQueryError, ServerError
 from arc.job.queue_status import (QUEUE_OUTAGE_LIMIT_HRS, QUEUE_QUERY_RETRY_DELAYS, QUEUE_QUERY_TIMEOUT,
                                   configured_lost_submission_wait, configured_queue_query_timeout,
@@ -163,6 +164,40 @@ class TestLostSubmissionWait(unittest.TestCase):
                 for _ in range(3):
                     self.assertEqual(configured_lost_submission_wait(), 10)
         self.assertEqual(len(logged.output), 1)
+
+
+class TestSSHConnectSettings(unittest.TestCase):
+    """
+    Contains unit tests for configured_ssh_connect_limit() and configured_ssh_connect_max_wait()
+    """
+
+    def setUp(self):
+        """Forget the resolved settings, and take both settings out"""
+        for patcher in (patch.dict('arc.job.queue_status._resolved_query_timeout', clear=True),
+                        patch.dict('arc.job.queue_status.settings')):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        for name in ('ssh_connect_limit_hrs', 'ssh_connect_max_wait_min'):
+            queue_status.settings.pop(name, None)
+
+    def _check(self, name, read, default, half):
+        """Check one reader: its default in seconds, and what it makes of a setting of 0.5"""
+        with self.assertNoLogs('arc', level='WARNING'):
+            self.assertEqual(read(), default)
+        for value in ('24', True, 0, -1, float('nan'), float('inf'), [24]):
+            with patch.dict('arc.job.queue_status.settings', {name: value}):
+                with self.assertLogs('arc', level='WARNING') as logged:
+                    self.assertEqual([read() for _ in range(3)], [default] * 3, value)
+            self.assertEqual(len(logged.output), 1, value)
+            self.assertIn(name, logged.output[0])
+        with patch.dict('arc.job.queue_status.settings', {name: 0.5}), self.assertNoLogs('arc', level='WARNING'):
+            self.assertEqual(read(), half)
+
+    def test_the_limit_is_read_in_hours(self):
+        self._check('ssh_connect_limit_hrs', queue_status.configured_ssh_connect_limit, 86400, 1800)
+
+    def test_the_longest_wait_is_read_in_minutes(self):
+        self._check('ssh_connect_max_wait_min', queue_status.configured_ssh_connect_max_wait, 900, 30)
 
 
 class TestRunQueueQuery(unittest.TestCase):

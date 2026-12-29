@@ -41,6 +41,8 @@ The keys that affect the SSH connection itself are:
   **private key** to authenticate with;
 * ``strict_host_key_checking`` - optional, ``False`` by default. See
   `Host Key Verification`_.
+* ``connect_gate``, ``connect_gate_success``, ``connect_gate_failure`` - optional.
+  See `Connection Gate`_.
 
 Authentication
 --------------
@@ -96,9 +98,8 @@ Set ``key`` to the path of the private key:
 
 The path must exist and be readable **on the machine running ARC**, and it must
 name the private key, not the public ``.pub`` half and not ``known_hosts``.
-paramiko raises if it cannot read the file, and ARC then retries the connection for
-up to 24 hours, so a wrong path shows up as a run that appears to hang rather than
-as an immediate error.
+If there is no file at that path, ARC stops trying at once, with a ``ServerError``
+that names the path.
 
 ``~/.ssh/config`` is not read
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -193,6 +194,61 @@ checks ``known_hosts`` at startup (see `Startup Checks`_), so an unseeded host i
 named before any calculation is submitted, and
 ``'strict_host_key_checking': True`` remains available per server for anyone who
 wants the connection refused instead.
+
+Connection Gate
+---------------
+
+Some cluster accounts allow only a fixed number of SSH connections per hour, shared by
+every machine that uses the account. ARC opens its connections itself through paramiko,
+so a limiter that wraps the ``ssh`` command never sees them, and on a transport error ARC
+retries after a growing wait, for up to 24 hours by default (see `Troubleshooting`_). A
+server may therefore name an external command that ARC runs before every connection it
+opens, each retry included:
+
+.. code-block:: python
+
+   servers = {
+       'cluster_a': {
+           'cluster_soft': 'PBS',
+           'address': 'login.cluster.edu',
+           'un': 'my_user',
+           'connect_gate': ['conn-budget', 'acquire', '--host', 'workstation'],
+           'connect_gate_success': ['conn-budget', 'report-success', '--host', 'workstation'],
+           'connect_gate_failure': ['conn-budget', 'report-failure', '--host', 'workstation'],
+       },
+   }
+
+Each entry is a list of argv words, run without a shell and with a 60 second timeout. A
+string is refused rather than split. Without ``connect_gate``, ARC connects exactly as
+before. The exit code of ``connect_gate`` decides the attempt:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 22 78
+
+   * - Exit code
+     - Behavior
+   * - ``0``
+     - ARC connects.
+   * - ``75``
+     - ARC does not connect now. The attempt counts as a failed one, and the next is made
+       after the same growing wait, or later if the command printed a longer refill time:
+       either ``retry_after=<seconds>`` or a local time stamp ``YYYY-MM-DD HH:MM:SS``. A
+       refill time is capped at one hour, and no wait goes beyond the time after which ARC
+       gives up. What the command printed is in the log, with the failed attempt.
+   * - any other, or the command cannot be run or times out
+     - ARC refuses with a ``ServerError`` naming the command, without connecting and
+       without retrying. A configured gate is never bypassed.
+
+``connect_gate_success`` runs after a connection opens, and ``connect_gate_failure``
+after a transport failure. They are best-effort: whatever they do is logged, never
+raised. A permanent failure (a rejected key or a host key mismatch) is reported as before
+and runs neither.
+
+With a gate set, each attempt is a single connection: ARC does not make the immediate
+second try that otherwise follows the first transport failure, and connects again only
+after the growing wait. A pooled connection that is reused takes no gate call; only
+opening a new one does.
 
 Running in the Docker Image
 ---------------------------
@@ -446,17 +502,28 @@ file is at ``$HOME/.arc/settings.py`` and imports cleanly with
 ``python -c "import sys; sys.path.insert(0, '$HOME/.arc'); import settings"``.
 Inside a container, check the mount target is ``/home/mambauser/.arc``.
 
-**The run appears to hang while connecting.** ARC retries a failed connection every
-60 seconds, up to 1440 times, so a full 24 hours -- but only a transport-level one,
-such as a login node that is down or a ``key`` pointing at a missing file. The
-reason is reported on every attempt, but only every tenth attempt goes through the
-logger, at info level; the others are written straight to standard output, so look
-there as well as in the log if the run seems stuck.
+**The run appears to hang while connecting.** ARC retries a failed connection after
+1, 2, 4 and 8 minutes, and then every 15 minutes, until 24 hours have passed -- but
+only a transport-level one, such as a login node that is down or refuses the
+connection. Each failure is in the log, at info level, with its reason and the time to
+the next try. Two settings in ``~/.arc/settings.py`` change this, the longest wait
+between two tries in minutes (15 by default) and the time after which ARC gives up in
+hours (24 by default):
+
+.. code-block:: python
+
+   ssh_connect_max_wait_min = 30
+   ssh_connect_limit_hrs = 48
+
+Set a longer wait for a site that allows only a small number of connects an hour, since
+it may lock an account that connects more often. With a longest wait of 30 minutes, a
+server that refuses gets 7 connects in the first hour, or 6 where a gate is set.
 
 Failures that retrying cannot resolve are not retried at all: a rejected identity
-(a wrong username, or a key the server does not accept), a host key that contradicts
-``known_hosts``, and a rejected host key under ``strict_host_key_checking`` raise a
-``ServerError`` naming the cause on the first attempt.
+(a wrong username, or a key the server does not accept), a ``key`` that points to a
+missing file, a host key that contradicts ``known_hosts``, and a rejected host key
+under ``strict_host_key_checking`` raise a ``ServerError`` naming the cause on the
+first attempt.
 
 **Permission denied, or the forwarded agent is not usable.** Pass
 ``-e PUID=$(id -u) -e PGID=$(id -g)``. Without it the container user's UID does not
