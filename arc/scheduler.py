@@ -6568,6 +6568,7 @@ class Scheduler(object):
             self.queue_query_failures.pop(server, None)
             if not exempt_127:
                 self.answered_queue_servers.add(server)
+                logger.debug(f'Read the queue on {server}: {len(server_job_ids)} jobs.')
             self.clear_job_query_failures_seen_running(server, server_job_ids)
             self.server_job_ids.extend(server_job_ids)
         if specific_server is None:

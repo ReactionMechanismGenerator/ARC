@@ -1326,6 +1326,26 @@ class TestOneLookPerRound(_FakeQueueTestCase):
                 self.assertEqual(pauses, [expected] * 3)
                 self.assert_converged()
 
+    def test_each_look_is_logged(self):
+        """While no job ends, each command that reads the queue has its record."""
+        self.new_run(plan={'N2H4': [('good', 3)]})
+        records = list()
+
+        @contextlib.contextmanager
+        def at_debug_level(name, level):
+            with unittest.TestCase.assertLogs(self, name, level='DEBUG') as logged:
+                yield logged
+            records.extend(logged.records)
+        looks = self.record_calls(self.queue, 'listing', lambda slurm: self.passes)
+        self.kill_at_sleep(3)
+        with patch.object(self, 'assertLogs', new=at_debug_level):
+            self.run_arc('server2', expect=_Killed)
+        logged = [record.getMessage() for record in records if record.levelno == logging.DEBUG
+                  and record.getMessage().startswith('Read the queue on server2: ')]
+        self.assertEqual(looks, [0, 1, 2])
+        self.assertEqual(len(logged), len(looks))
+        self.assertTrue(logged[0].endswith(' 1 jobs.'), logged[0])
+
 
 if __name__ == '__main__':
     unittest.main()
