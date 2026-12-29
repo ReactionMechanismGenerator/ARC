@@ -643,7 +643,7 @@ class ARC(object):
                                    )
 
         self.output = self.scheduler.output
-        record_harmonic_fallback_warnings(self.output, self.scheduler.species_dict)
+        record_harmonic_fallback_warnings(self.output, self.scheduler.species_dict, self.project_directory)
         save_yaml_file(path=os.path.join(self.project_directory, 'output', 'status.yml'), content=self.output)
 
         self.clean_check_files(remote_project_paths=self.scheduler.cleanable_remote_project_paths(),
