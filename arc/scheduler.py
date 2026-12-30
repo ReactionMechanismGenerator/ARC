@@ -3579,6 +3579,9 @@ class Scheduler(object):
         # Useful for TS species where xyz might not be given at the outset to perceive a .mol attribute.
         if label in self.output.keys() and self.species_dict[label].mol is None:
             self.species_dict[label].mol_from_xyz()
+            if self.species_dict[label].is_ts and self.species_dict[label].mol is None and self.job_types['rotors']:
+                logger.warning(f'Could not perceive the bonds of {label} from its geometry, so none of its rotors is '
+                               f'scanned.')
 
         # Spawn scan jobs.
         if self.job_types['rotors'] and self.species_dict[label].irc_label is None:
@@ -5156,6 +5159,8 @@ class Scheduler(object):
     def switch_ts(self, label: str):
         """
         Try the next optimized TS guess in line if a previous TS guess was found to be wrong.
+        The molecular graph is cleared unless the species has ``keep_mol``, since it holds the bonds of the abandoned
+        geometry. ``spawn_post_opt_jobs()`` perceives the new one, from which the rotors are found.
 
         Args:
             label (str): The TS species label.
@@ -5173,6 +5178,8 @@ class Scheduler(object):
             # rotors_dict=None is a sentinel meaning "skip rotor scans"; preserve it.
             self.species_dict[label].rotors_dict = {}
             self.species_dict[label].number_of_rotors = 0
+        if not self.species_dict[label].keep_mol:
+            self.species_dict[label].mol, self.species_dict[label].mol_list = None, None
         if not self.species_dict[label].ts_guesses_exhausted and self.species_dict[label].chosen_ts is not None:
             logger.info(f'Optimizing species {label} again using a different TS guess: '
                         f'conformer {self.species_dict[label].chosen_ts}')

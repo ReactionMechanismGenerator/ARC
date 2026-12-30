@@ -7734,6 +7734,124 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         # rotors_dict=None must be preserved — do not re-enable rotor scans.
         self.assertIsNone(sched2.species_dict[ts_label2].rotors_dict)
 
+    @patch('arc.scheduler.Scheduler.run_scan_jobs')
+    @patch('arc.scheduler.Scheduler.run_job')
+    def test_the_rotors_after_a_ts_switch_come_from_the_new_geometry(self, mock_run_job, mock_run_scan_jobs):
+        """After a switch, also with a restart, the rotors are those that the new geometry has without a switch."""
+        ethyl = str_to_xyz("""C      -0.69264500    0.00364500   -0.00100200
+                              C       0.79282000    0.00010800   -0.01657500
+                              H      -1.10630100    0.98728300   -0.26763500
+                              H      -1.11188000   -0.74282000   -0.69723900
+                              H       1.36549100    0.92877700    0.03677300
+                              H       1.34714600   -0.94047900    0.03497100
+                              H      -1.09551000   -0.25528200    0.99859400""")
+        h_addition = str_to_xyz("""C       0.56149500    0.00049600   -0.23712600
+                                   C      -0.74921700   -0.00011500    0.05013900
+                                   H       1.10371500   -0.92978100   -0.42764600
+                                   H       1.10358500    0.93156500   -0.42393100
+                                   H      -1.30466100   -0.93228300    0.18383400
+                                   H      -1.30468400    0.93150400    0.18755100
+                                   H       1.52838000   -0.00329300    1.60211300""")
+        acetyl = str_to_xyz("""C       1.16541500   -0.08825400    0.00027200
+                               H       1.29859000   -0.73652600    0.88070800
+                               H       1.30734400   -0.69857800   -0.90559100
+                               H       1.90356300    0.72144800    0.02033500
+                               C      -0.24874000    0.44374100    0.00054500
+                               O      -1.25119300   -0.17740900   -0.00004400""")
+        ch3_addition = str_to_xyz("""C       1.55998900    0.09499500    0.00000100
+                                     C      -0.61315100   -0.56684000   -0.00000800
+                                     O      -1.35499100    0.29717700    0.00000000
+                                     H       1.54563200    0.66226700   -0.93346000
+                                     H       2.06759600   -0.87042100   -0.00024700
+                                     H       1.54567100    0.66180700    0.93374300""")
+        for first, second, before, after in [(ethyl, h_addition, [[1, 2]], []), (h_addition, ethyl, [], [[1, 2]]),
+                                             (acetyl, ch3_addition, [[1, 5]], [[1, 2]])]:
+            for restart in (False, True):
+                with self.subTest(before=before, after=after, restart=restart):
+                    sched = self.get_scheduler_of_two_ts_guesses(first, second)
+                    self.assertEqual(self.get_ts_pivots_after_opt(sched, first), before)
+                    sched.switch_ts('TS0')
+                    if restart:
+                        ts = ARCSpecies(species_dict=copy.deepcopy(sched.species_dict['TS0'].as_dict()))
+                        sched = self.get_scheduler_of_two_ts_guesses(first, second, ts=ts)
+                    self.assertEqual(self.get_ts_pivots_after_opt(sched, second), after)
+                    restored = ARCSpecies(species_dict=copy.deepcopy(sched.species_dict['TS0'].as_dict()))
+                    self.assertEqual([rotor['pivots'] for rotor in find_internal_rotors(restored.mol)], after)
+
+    @patch('arc.scheduler.Scheduler.run_scan_jobs')
+    @patch('arc.scheduler.Scheduler.run_job')
+    def test_a_ts_whose_bonds_are_not_perceived_says_that_no_rotor_is_scanned(self, mock_run_job, mock_run_scan_jobs):
+        """A TS switched to a geometry with no perceived graph gets no rotor, and a warning."""
+        xyz = str_to_xyz(TS0_XYZ) if isinstance(TS0_XYZ, str) else TS0_XYZ
+        sched = self.get_scheduler_of_two_ts_guesses(xyz, xyz)
+        self.get_ts_pivots_after_opt(sched, xyz)
+        sched.switch_ts('TS0')
+        with patch('arc.species.species.perceive_molecule_from_xyz', return_value=None), \
+                self.assertLogs('arc', level='WARNING') as logs:
+            self.assertEqual(self.get_ts_pivots_after_opt(sched, xyz), [])
+        self.assertEqual([record.getMessage() for record in logs.records
+                          if record.levelno == logging.WARNING and 'bonds of TS0' in record.getMessage()],
+                         ['Could not perceive the bonds of TS0 from its geometry, so none of its rotors is scanned.'])
+
+    @patch('arc.scheduler.Scheduler.run_job')
+    def test_a_ts_switch_keeps_a_graph_that_is_to_be_kept(self, mock_run_job):
+        """A species with keep_mol has the same graph after a TS switch."""
+        xyz = str_to_xyz(TS0_XYZ) if isinstance(TS0_XYZ, str) else TS0_XYZ
+        sched = self.get_scheduler_of_two_ts_guesses(xyz, xyz)
+        sched.species_dict['TS0'].mol_from_xyz()
+        sched.species_dict['TS0'].keep_mol = True
+        mol = sched.species_dict['TS0'].mol
+        self.assertIsNotNone(mol)
+        sched.switch_ts('TS0')
+        self.assertIs(sched.species_dict['TS0'].mol, mol)
+
+    def get_scheduler_of_two_ts_guesses(self, first, second, ts=None):
+        """
+        Get a Scheduler with one TS that has two optimized guesses, the first one chosen.
+
+        Args:
+            first (dict): The coordinates of the first guess.
+            second (dict): The coordinates of the second guess.
+            ts (ARCSpecies, optional): The TS to use, e.g., one from a restart file.
+
+        Returns:
+            Scheduler: The Scheduler.
+        """
+        if ts is None:
+            ts = ARCSpecies(label='TS0', is_ts=True, multiplicity=2, charge=0, compute_thermo=False)
+            ts.ts_guesses = [TSGuess(index=i, method='heuristics', success=True, energy=100.0 + i, xyz=xyz,
+                                     execution_time='0:00:01') for i, xyz in enumerate((first, second))]
+            for guess, xyz in zip(ts.ts_guesses, (first, second)):
+                guess.opt_xyz, guess.imaginary_freqs = xyz, [-500.0]
+            ts.chosen_ts, ts.chosen_ts_list, ts.ts_guesses_exhausted, ts.initial_xyz = 0, [0], False, first
+        job_types = {job_type: job_type in ('opt', 'rotors') for job_type in initialize_job_types()}
+        project_directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        return Scheduler(project='test_ts_graph', ess_settings=self.ess_settings, species_list=[ts],
+                         opt_level=Level(repr=default_levels_of_theory['opt']),
+                         freq_level=Level(repr=default_levels_of_theory['freq']),
+                         sp_level=Level(repr=default_levels_of_theory['sp']),
+                         ts_guess_level=Level(repr=default_levels_of_theory['ts_guesses']),
+                         project_directory=project_directory, testing=True, job_types=job_types)
+
+    def get_ts_pivots_after_opt(self, sched, xyz):
+        """
+        Spawn the jobs that follow the optimization of the TS, and get the pivots of the rotors that are found.
+
+        Args:
+            sched (Scheduler): The Scheduler.
+            xyz (dict): The optimized coordinates.
+
+        Returns:
+            list[list[int]]: The pivots of each rotor.
+        """
+        sched.species_dict['TS0'].final_xyz = xyz
+        sched.output['TS0']['job_types']['opt'] = True
+        sched.job_dict['TS0'] = {'opt': {}, 'freq': {}, 'sp': {}}
+        sched.running_jobs['TS0'] = []
+        sched.spawn_post_opt_jobs('TS0', job_name='opt_a1')
+        return [rotor['pivots'] for rotor in sched.species_dict['TS0'].rotors_dict.values()]
+
     def setup_ts_scheduler_for_freq_check(self, project, chosen_ts, chosen_ts_list=None):
         """
         Set up a Scheduler with a single TS species whose TSGuess ``index`` (identity) and
