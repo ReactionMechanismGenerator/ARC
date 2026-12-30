@@ -5181,8 +5181,8 @@ class Scheduler(object):
                            f'({exception_summary_line(e)}).')
             return
         if used != new:
-            logger.warning(f'The rotors of {label} are those of its geometry before the optimization, with pivots '
-                           f'{used}. The optimized geometry has rotors with pivots {new}.')
+            logger.warning(f'The rotors of {label} come from a graph of it that has rotors with pivots {used}. '
+                           f'The optimized geometry has rotors with pivots {new}.')
 
     def switch_ts(self, label: str):
         """

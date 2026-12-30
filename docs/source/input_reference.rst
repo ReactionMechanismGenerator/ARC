@@ -165,6 +165,9 @@ Conformers, rotors, and geometry controls:
 * ``multi_species`` - multi-species label.
 * ``keep_mol`` - preserve the molecule object, i.e., keep the given 2D graph instead of the one perceived from
   the coordinates. Not needed for a serialized ``mol`` graph, which is kept regardless (see the note above).
+  The atoms of the kept graph are put into the order of the coordinates, and ARC stops with an error if the two do
+  not fit. The graph of a TS is not ordered: give its atoms in the order of the coordinates. For a TS without a
+  given graph the key has no effect.
 * ``project_directory`` - species-specific project directory metadata.
 
 Reaction Entries

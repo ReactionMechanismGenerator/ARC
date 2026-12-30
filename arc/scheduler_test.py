@@ -7805,6 +7805,20 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         sched.switch_ts('TS0')
         self.assertIs(sched.species_dict['TS0'].mol, mol)
 
+    @patch('arc.scheduler.Scheduler.run_job')
+    def test_a_ts_switch_after_a_restart_keeps_a_graph_that_is_to_be_kept(self, mock_run_job):
+        """A species with keep_mol has the same graph after a restart and a TS switch."""
+        xyz = str_to_xyz(TS0_XYZ) if isinstance(TS0_XYZ, str) else TS0_XYZ
+        sched = self.get_scheduler_of_two_ts_guesses(xyz, xyz)
+        sched.species_dict['TS0'].mol_from_xyz()
+        sched.species_dict['TS0'].keep_mol = True
+        ts = ARCSpecies(species_dict=copy.deepcopy(sched.species_dict['TS0'].as_dict()))
+        sched = self.get_scheduler_of_two_ts_guesses(xyz, xyz, ts=ts)
+        mol = sched.species_dict['TS0'].mol
+        self.assertIsNotNone(mol)
+        sched.switch_ts('TS0')
+        self.assertIs(sched.species_dict['TS0'].mol, mol)
+
     @patch('arc.scheduler.Scheduler.run_scan_jobs')
     @patch('arc.scheduler.Scheduler.run_job')
     def test_a_ts_whose_rotors_change_in_its_optimization_is_named(self, mock_run_job, mock_run_scan_jobs):
@@ -7823,9 +7837,9 @@ H      -0.38158795    1.01273118   -0.02607927""")),
                                    H      -1.30466100   -0.93228300    0.18383400
                                    H      -1.30468400    0.93150400    0.18755100
                                    H       1.52838000   -0.00329300    1.60211300""")
-        for optimized, warnings in ((h_addition, ['The rotors of TS0 are those of its geometry before the '
-                                                  'optimization, with pivots [[1, 2]]. The optimized geometry has '
-                                                  'rotors with pivots [].']), (ethyl, list())):
+        for optimized, warnings in ((h_addition, ['The rotors of TS0 come from a graph of it that has rotors with '
+                                                  'pivots [[1, 2]]. The optimized geometry has rotors with '
+                                                  'pivots [].']), (ethyl, list())):
             with self.subTest(warnings=len(warnings)):
                 sched = self.get_scheduler_of_two_ts_guesses(ethyl, ethyl)
                 sched.species_dict['TS0'].mol_from_xyz()

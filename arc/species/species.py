@@ -840,6 +840,8 @@ class ARCSpecies(object):
             species_dict['adaptive_lot_n_heavy'] = self.adaptive_lot_n_heavy
         if not self.include_in_thermo_lib:
             species_dict['include_in_thermo_lib'] = self.include_in_thermo_lib
+        if self.keep_mol:
+            species_dict['keep_mol'] = self.keep_mol
         species_dict['number_of_rotors'] = self.number_of_rotors
         if self.external_symmetry is not None and 'external_symmetry' not in self.statmech_derived:
             species_dict['external_symmetry'] = self.external_symmetry
@@ -993,7 +995,8 @@ class ARCSpecies(object):
         A helper function for loading this object from a dictionary in a YAML file for restarting ARC.
 
         The 2D graph is taken from the dictionary as-is whenever it was serialized by ``as_dict()``
-        (see ``dict_repr_is_authoritative()``), and is otherwise perceived from the coordinates.
+        (see ``dict_repr_is_authoritative()``), and is otherwise perceived from the coordinates,
+        unless ``keep_mol`` is set. A ``keep_mol`` of ``None`` counts as not given.
         """
         species_dict = lift_legacy_extension_keys(species_dict)
         try:
@@ -1011,6 +1014,8 @@ class ARCSpecies(object):
         self.active = species_dict['active'] if 'active' in species_dict else None
         self.arkane_file = species_dict['arkane_file'] if 'arkane_file' in species_dict else None
         self.yml_path = species_dict['yml_path'] if 'yml_path' in species_dict else None
+        if species_dict.get('keep_mol') is not None:
+            self.keep_mol = species_dict['keep_mol']
         self.rxn_label = species_dict['rxn_label'] if 'rxn_label' in species_dict else None
         self.rxn_index = species_dict['rxn_index'] if 'rxn_index' in species_dict else None
         self._radius = species_dict['radius'] if 'radius' in species_dict else None
@@ -2137,10 +2142,17 @@ class ARCSpecies(object):
         For TSs, the perceived molecule is accepted without enforcing
         2D-graph isomorphism, since TS connectivity is not strictly defined.
         If ``xyz`` is not given, the species xyz attribute will be used.
+        With ``keep_mol``, the graph of a species that is no TS keeps its bond orders, charges and radicals,
+        and only its atoms are put into the order of the coordinates. If no graph is perceived, or for a TS, the atoms
+        stay as they are, and their elements must be in the order of the coordinates.
+        A TS without a given graph has none to keep: ``keep_mol`` is cleared, and its graph follows the geometry.
 
         Args:
             xyz (dict, optional): Alternative coordinates to use.
             get_cheap (bool, optional): Whether to generate conformers if the species has no xyz data.
+
+        Raises:
+            SpeciesError: If the graph and the coordinates do not fit each other.
         """
         if xyz is None:
             xyz = self.get_xyz(generate=get_cheap, return_format='dict')
@@ -2193,6 +2205,17 @@ class ARCSpecies(object):
                                 order_atoms(ref_mol=perceived_mol, mol=self.mol)
                             except SanitizationError:
                                 self.mol = perceived_mol
+                    else:
+                        try:
+                            order_atoms(ref_mol=perceived_mol, mol=self.mol)
+                        except SanitizationError as e:
+                            raise SpeciesError(f'The kept 2D graph of {self.label} does not fit its xyz.') from e
+            if self.keep_mol:
+                if tuple(atom.element.symbol for atom in self.mol.atoms) != tuple(xyz['symbols']):
+                    raise SpeciesError(f'The elements of the kept 2D graph of {self.label} do not fit its xyz.')
+                if perceived_mol is None and not self.is_ts:
+                    logger.warning(f'The kept 2D graph of {self.label} could not be compared with its coordinates, '
+                                   f'since none was perceived from them. The order of its atoms is not checked.')
         else:
             perceived_mol = perceive_molecule_from_xyz(xyz,
                                                        charge=self.charge,
@@ -2208,7 +2231,7 @@ class ARCSpecies(object):
                                                            n_fragments=2,
                                                            )
             if perceived_mol is not None:
-                self.mol = perceived_mol
+                self.mol, self.keep_mol = perceived_mol, self.keep_mol and not self.is_ts
             else:
                 logger.error(f'Could not infer a 2D graph for species {self.label}')
 
