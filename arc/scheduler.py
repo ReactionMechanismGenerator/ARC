@@ -1204,12 +1204,17 @@ class Scheduler(object):
     def check_directed_rotors(self) -> None:
         """
         Check that the program of each directed rotor scan runs its type (see ``DIRECTED_SCAN_KINDS_BY_ESS``).
+        The types are those of the rotors in ``rotors_dict`` that have no result yet, where a rotor with no type is
+        an ``ess`` one. If ``rotors_dict`` is empty, they are the types in ``directed_rotors`` that have an entry. A
+        species with such a type and no molecular graph, e.g., a TS with no geometry or only a guess of it, is refused:
+        its rotors are not known.
         The ``ess`` type is not checked, nor is a species that runs no scan: one that is loaded from an Arkane YAML
         file, one whose ``rotors_dict`` is ``None``, or a converged one, unless a restart still owes it a scan that
-        never ran. A TS whose atoms are not known yet has no adaptive level to check.
+        never ran.
 
         Raises:
             InputError: If a directed scan type does not work with its program. The message names all such scans.
+                        Also if directed scans are given for a species whose rotors are not known yet.
         """
         if not self.job_types['rotors']:
             return
@@ -1220,10 +1225,18 @@ class Scheduler(object):
             if self.output[species.label]['convergence'] \
                     and not self.rotor_scans_pending_on_restart(species, include_failed=False):
                 continue
-            if self.adaptive_levels is not None and species.adaptive_lot_n_heavy is None \
-                    and species.number_of_heavy_atoms is None:
-                continue
-            for scan_type in species.directed_rotors:
+            if species.rotors_dict:
+                scan_types = [rotor.get('directed_scan_type') or 'ess' for rotor in species.rotors_dict.values()
+                              if rotor['success'] is None]
+            else:
+                scan_types = [scan_type for scan_type, pivots in species.directed_rotors.items() if len(pivots)]
+                if scan_types and species.mol is None:
+                    message = f'Directed rotor scans were given for {species.label}, which has no molecular graph ' \
+                              f'yet, so its rotors are not known. Give it a geometry whose bonds ARC can recognize, ' \
+                              f'or remove its directed_rotors.'
+                    logger.error(message)
+                    raise InputError(message)
+            for scan_type in dict.fromkeys(scan_types):
                 kind = get_directed_scan_kind(scan_type)
                 if kind == 'ess':
                     continue
@@ -1233,11 +1246,11 @@ class Scheduler(object):
                 if kind not in DIRECTED_SCAN_KINDS_BY_ESS.get(software, tuple()):
                     wrong_scans.append(f'{species.label}: {scan_type} with {software}')
         if wrong_scans:
+            wrong = '\n'.join(wrong_scans)
             works = '\n'.join(f'{ess}: {", ".join(kinds)}' for ess, kinds in DIRECTED_SCAN_KINDS_BY_ESS.items())
-            message = '\n'.join(['ARC does not run these directed rotor scans, since the program does not support '
-                                 'the scan type:', *wrong_scans,
-                                 'The supported scan types by program (sp: brute_force_sp; opt: brute_force_opt and '
-                                 'cont_opt; each also with _diagonal):', works])
+            message = f'ARC does not run these directed rotor scans, since the program does not support the scan ' \
+                      f'type:\n{wrong}\nThe supported scan types by program (sp: brute_force_sp; ' \
+                      f'opt: brute_force_opt and cont_opt; each also with _diagonal):\n{works}'
             logger.error(message)
             raise InputError(message)
 

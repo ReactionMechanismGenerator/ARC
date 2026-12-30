@@ -1679,7 +1679,7 @@ class ARCSpecies(object):
             for i, rotor_dict in enumerate(list(self.rotors_dict.values())):
                 new_rotors_dict[i] = rotor_dict
             self.rotors_dict = new_rotors_dict
-            self.number_of_rotors = i + 1
+            self.number_of_rotors = len(self.rotors_dict)
 
             # Replace pivots with four-atom scans.
             for key, vals in directed_rotors.items():

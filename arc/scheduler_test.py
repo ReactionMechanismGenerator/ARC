@@ -8,6 +8,7 @@ This module contains unit tests for the arc.scheduler module
 import contextlib
 import copy
 import csv
+import itertools
 import logging
 import shlex
 import tempfile
@@ -14126,16 +14127,19 @@ class TestDirectedScanPairs(unittest.TestCase):
                       for software in ('gaussian', 'orca', 'molpro', 'cfour', 'pyscf', 'qchem', 'terachem')}
         cls.levels.update({'ase': Level(method='uma'), 'xtb': Level(method='gfn2')})
 
-    def start(self, software, *scan_types, rotors=True, yml_path=None, prepare=None, **kwargs):
+    def start(self, software, *scan_types, rotors=True, yml_path=None, smiles='CCO', is_ts=False, prepare=None,
+              **kwargs):
         """
-        Start a testing Scheduler with run_job patched, with one species of ethanol for each directed scan type.
+        Start a testing Scheduler with run_job patched, with one species for each directed scan type.
         The Scheduler is kept in ``self.scheduler``.
 
         Args:
             software (str): The program of the scan level.
             scan_types (str): The directed scan type of each species, which is also the end of its label.
             rotors (bool, optional): Whether rotor scans are asked for.
-            yml_path (str, optional): The Arkane YAML file that each species is read from, in place of ethanol.
+            yml_path (str, optional): The Arkane YAML file that each species is read from, in place of the SMILES.
+            smiles (str, optional): The SMILES of each species, ethanol by default.
+            is_ts (bool, optional): Whether each species is a TS with no geometry, in place of the SMILES.
             prepare (Callable, optional): A function that changes each of these species before the start.
 
         Returns:
@@ -14143,8 +14147,8 @@ class TestDirectedScanPairs(unittest.TestCase):
         """
         project_directory = tempfile.mkdtemp(prefix='arc_test_directed_scan_pairs_')
         self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
-        species = [ARCSpecies(label=f'spc_{scan_type}', smiles=None if yml_path else 'CCO', yml_path=yml_path,
-                              directed_rotors={scan_type: ['all']}) for scan_type in scan_types]
+        species = [ARCSpecies(label=f'spc_{scan_type}', smiles=None if yml_path or is_ts else smiles, yml_path=yml_path,
+                              is_ts=is_ts, directed_rotors={scan_type: ['all']}) for scan_type in scan_types]
         for spc in species if prepare is not None else list():
             prepare(spc)
         with patch.object(Scheduler, 'run_job') as run_job:
@@ -14217,17 +14221,49 @@ class TestDirectedScanPairs(unittest.TestCase):
                      'errors': '', 'info': '', 'convergence': True}
         self.start('orca', 'cont_opt', output={'H': copy.deepcopy(converged), 'spc_cont_opt': converged})
 
-    def test_a_species_with_unknown_atoms_has_no_adaptive_level_to_check(self):
-        """ARC starts with adaptive levels and a species whose heavy atoms are not known yet, e.g., a TS."""
-        with patch.object(ARCSpecies, 'number_of_heavy_atoms', None):
-            self.start('orca', 'cont_opt', adaptive_levels={(0, 'inf'): dict()})
+    def test_the_whole_message_of_a_wrong_pair(self):
+        """The message names the wrong pair, and then the scan types that each program runs."""
+        self.assertEqual(self.refuse('orca', 'cont_opt'),
+                         'ARC does not run these directed rotor scans, since the program does not support the scan '
+                         'type:\nspc_cont_opt: cont_opt with orca\nThe supported scan types by program (sp: '
+                         'brute_force_sp; opt: brute_force_opt and cont_opt; each also with _diagonal):\n'
+                         'gaussian: sp, opt\norca: sp\nmolpro: sp\ncfour: sp\npyscf: sp\nase: opt')
+
+    def test_a_type_that_is_given_no_rotor_is_not_checked(self):
+        """A directed scan type with an empty list of rotors starts with each program, since nothing is scanned."""
+        for software in ('orca', 'gaussian'):
+            with self.subTest(software=software):
+                run_job = self.start(software, 'cont_opt',
+                                     prepare=lambda spc: setattr(spc, 'directed_rotors', {'cont_opt': list()}))
+                self.assertEqual([call.kwargs['label'] for call in run_job.call_args_list], ['H'])
+
+    def test_a_ts_with_no_geometry_is_refused(self):
+        """A TS with directed rotors and no geometry, or only a guess of it, gets an error that says so."""
+        for software, pivots, adaptive_levels, xyz in itertools.product(
+                ('gaussian', 'orca'), ('all', [1, 2]), (None, {(0, 'inf'): dict()}), (None, 'C 0 0 0\nO 1.4 0 0')):
+            with self.subTest(software=software, pivots=pivots, adaptive_levels=adaptive_levels, xyz=xyz):
+                def prepare(spc):
+                    """Set the directed rotors, and add the guess."""
+                    spc.directed_rotors = {'cont_opt': [pivots]}
+                    spc.ts_guesses.extend([TSGuess(xyz=xyz)] if xyz is not None else list())
+
+                message = self.refuse(software, 'cont_opt', is_ts=True, adaptive_levels=adaptive_levels,
+                                      prepare=prepare)
+                self.assertEqual(message, 'Directed rotor scans were given for spc_cont_opt, which has no molecular '
+                                          'graph yet, so its rotors are not known. Give it a geometry whose bonds '
+                                          'ARC can recognize, or remove its directed_rotors.')
+
+    def test_a_species_with_no_rotor_starts(self):
+        """A species that has no rotor starts with directed scans of all its rotors, and its count is zero."""
+        self.start('gaussian', 'cont_opt', smiles='C')
+        self.assertEqual(self.scheduler.species_dict['spc_cont_opt'].number_of_rotors, 0)
 
     def test_a_species_marked_for_no_rotor_scans_is_not_checked(self):
         """A wrong pair does not stop ARC for a species whose rotors_dict is None, since it runs no scan."""
         run_job = self.start('orca', 'cont_opt', prepare=lambda spc: setattr(spc, 'rotors_dict', None))
         self.assertEqual([call.kwargs['label'] for call in run_job.call_args_list], ['H'])
 
-    def restart_converged(self, method, success, scan_path):
+    def restart_converged(self, method, success, scan_path, edit=None):
         """
         Restart ARC with a wrong pair on a converged species, next to a hydrogen atom that has not run yet.
 
@@ -14235,6 +14271,7 @@ class TestDirectedScanPairs(unittest.TestCase):
             method (Callable): Either ``self.start`` or ``self.refuse``.
             success (bool | None): The result of each rotor of the species.
             scan_path (str): The path to the scan of each rotor of the species.
+            edit (Callable, optional): A function that changes the species after its rotors have these values.
 
         Returns:
             MagicMock | str: What ``method`` returns.
@@ -14245,6 +14282,8 @@ class TestDirectedScanPairs(unittest.TestCase):
             self.assertEqual(len(spc.rotors_dict), 2)
             for rotor in spc.rotors_dict.values():
                 rotor.update({'success': success, 'scan_path': scan_path})
+            if edit is not None:
+                edit(spc)
 
         output = {label: {'paths': {'geo': geo}, 'job_types': {'sp': converged, 'composite': False}, 'restart': '',
                           'errors': '', 'info': '', 'convergence': converged}
@@ -14254,6 +14293,31 @@ class TestDirectedScanPairs(unittest.TestCase):
     def test_a_converged_species_that_owes_a_scan_is_checked(self):
         """A wrong pair on a converged species stops ARC if a rotor was never scanned, since the restart scans it."""
         self.assertIn('spc_cont_opt', self.restart_converged(self.refuse, success=None, scan_path=''))
+
+    def test_the_rotors_on_record_decide_the_types(self):
+        """A wrong type on a rotor that waits for its scan stops ARC, also if the species input names no type."""
+        self.assertIn('spc_cont_opt', self.restart_converged(
+            self.refuse, success=None, scan_path='', edit=lambda spc: setattr(spc, 'directed_rotors', dict())))
+
+    def test_one_rotor_that_waits_for_its_scan_is_enough(self):
+        """A wrong type stops ARC if one rotor waits for its scan and the other one has a good scan."""
+        self.assertIn('spc_cont_opt', self.restart_converged(
+            self.refuse, success=None, scan_path='',
+            edit=lambda spc: spc.rotors_dict[1].update({'success': True, 'scan_path': __file__})))
+
+    def test_a_rejected_scan_is_not_checked(self):
+        """A wrong pair on a converged species does not stop ARC if the scan of each rotor was rejected."""
+        run_job = self.restart_converged(self.start, success=False, scan_path=__file__)
+        self.assertEqual([call.kwargs['label'] for call in run_job.call_args_list], ['H'])
+
+    def test_a_rejected_scan_is_not_checked_next_to_a_rotor_that_waits(self):
+        """A wrong type on a rotor with a rejected scan does not stop ARC if the rotor that waits has a right type."""
+        def edit(spc):
+            """Leave the first rotor to be scanned by the program itself."""
+            spc.directed_rotors = dict()
+            spc.rotors_dict[0].update({'success': None, 'scan_path': '', 'directed_scan_type': 'ess'})
+
+        self.restart_converged(self.start, success=False, scan_path=__file__, edit=edit)
 
     def test_a_converged_species_that_owes_no_scan_is_not_checked(self):
         """A wrong pair on a converged species does not stop ARC if each of its rotors has a scan."""
