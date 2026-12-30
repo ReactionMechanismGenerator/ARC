@@ -1621,6 +1621,30 @@ H      -0.57000001    0.25001318    0.00000000"""
         oh = perceive_molecule_from_xyz(str_to_xyz('O 0 0 0.6131\nH 0 0 -0.6131'), charge=0, multiplicity=2)
         self.assertEqual([len(atom.bonds) for atom in oh.atoms], [1, 1])
 
+    def test_fragments_that_cannot_be_combined(self):
+        """A TS geometry whose fragments cannot be combined has no graph, and raises no error."""
+        xyz = str_to_xyz("""C -2.15067 -0.80092 -1.63201
+                            C -1.17722 -0.07061 -0.85132
+                            C -1.09157 0.33705 0.68399
+                            C 0.06915 1.40323 0.86608
+                            C 1.30131 1.04866 0.13109
+                            C 1.21871 -0.98465 0.42424
+                            C 2.23823 -1.70326 0.62775
+                            H -2.54192 -0.38455 -2.53674
+                            H -2.45066 -1.81020 -1.37654
+                            H -0.97520 0.86747 -1.39265
+                            H -0.93954 -0.49576 1.39099
+                            H -2.05087 0.85014 0.98129
+                            H -0.34062 2.38027 0.54883
+                            H 0.31928 1.47435 1.92492
+                            H 1.23032 0.99841 -0.95076
+                            H 2.14907 1.68306 0.41461
+                            H -0.23497 -0.73682 -0.73926
+                            H 3.18989 -1.52128 0.14602
+                            H 2.23729 -2.53457 1.33946""")
+        self.assertIsNone(perceive_molecule_from_xyz(xyz, charge=0, multiplicity=1, n_fragments=2))
+        self.assertIsNone(ARCSpecies(label='TS0', is_ts=True, xyz=xyz, multiplicity=1).mol)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -45,7 +45,7 @@ def perceive_molecule_from_xyz(
         (3) Identify connected components (fragments) and drop pure-H fragments.
         (4) If multiple fragments remain:
               • If their count matches `n_fragments`, rebuild using `_combine_fragments`.
-              • Otherwise return None.
+              • Otherwise, or if they cannot be combined, return None.
         (5) For a single fragment, attempt bond-order assignment via
             `generate_lewis_structure`; if that fails, fall back to octet adjustment
             and formal charge assignment.
@@ -120,7 +120,10 @@ def perceive_molecule_from_xyz(
     # if we expected multiple fragments, hand off to the multi‐frag helper
     if len(fragments) != 1:
         if len(fragments) == n_fragments:
-            return _combine_fragments(symbols, coords, fragments, charge)
+            try:
+                return _combine_fragments(symbols, coords, fragments, charge)
+            except (RuntimeError, ValueError) as e:
+                logger.debug(f'Could not combine the graphs of {n_fragments} fragments: {e}')
         return None
 
     # otherwise fall back on the existing single‐molecule code
