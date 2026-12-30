@@ -911,6 +911,23 @@ class TestTrsh(unittest.TestCase):
         self.assertEqual(len(ladder_exhausted_messages), 1)
         self.assertTrue(ladder_exhausted_messages[0].endswith('; '))
 
+    def test_trsh_ess_job_gaussian_cartesian(self):
+        """Test that only a job type that is a plain optimization in Gaussian gets Cartesian coordinates."""
+        integral, both = ['int=(Acc2E=14)'], ['opt=(cartesian)', 'int=(Acc2E=14)']
+        for job_type, used_methods, methods, keywords in [('directed_scan', [], integral, integral),
+                                                          ('scan', [], integral, integral),
+                                                          ('conf_opt', ['cartesian'], None, both),
+                                                          ('optfreq', ['cartesian'], None, both),
+                                                          ('opt', [], ['cartesian'] + integral, both),
+                                                          ('opt', ['cartesian'], ['cartesian'] + integral, both)]:
+            with self.subTest(job_type=job_type, used_methods=used_methods):
+                job_status = {'status': 'errored', 'keywords': ['InternalCoordinateError'], 'error': ''}
+                result = trsh.trsh_ess_job('ethanol', {'method': 'wb97xd', 'basis': 'def2tzvp'}, 'server1', job_status,
+                                           job_type, 'gaussian', False, 16, 3, 8, list(used_methods))
+                self.assertEqual(result[7], keywords)
+                if methods is not None:
+                    self.assertEqual(result[1], methods)
+
     def test_trsh_ess_job_gaussian_memory_alternation_terminates(self):
         """
         Test that alternating 'GaussianMemoryAllocation' and 'Memory' troubleshooting statuses

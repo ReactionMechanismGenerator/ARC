@@ -48,6 +48,11 @@ delete_command, gaussian_memory_headroom_fractions, inconsistency_ab, inconsiste
     settings['rotor_scan_resolution'], settings['servers'], settings['submit_filenames'], \
     settings['default_job_settings']
 
+# Job types the Gaussian adapter writes as a plain optimisation; a scan uses modredundant, which Gaussian cannot combine with cartesian.
+GAUSSIAN_CARTESIAN_JOB_TYPES = {'opt', 'conf_opt', 'optfreq', 'composite'}
+# Job types whose Gaussian route carries an opt keyword, so earlier opt remedies may be appended to it.
+GAUSSIAN_OPT_KEYWORD_JOB_TYPES = GAUSSIAN_CARTESIAN_JOB_TYPES | {'scan'}
+
 
 def determine_ess_status(output_path: str,
                          species_label: str,
@@ -1888,15 +1893,17 @@ def trsh_keyword_intaccuracy(ess_trsh_methods, trsh_keyword, couldnt_trsh) -> tu
 
 def trsh_keyword_cartesian(job_status, ess_trsh_methods, job_type, trsh_keyword: list, couldnt_trsh: bool) -> tuple[list, list, bool]:
     """
-    Check if the job requires change of cartesian coordinate
+    Check if the job requires change of cartesian coordinate. Only a plain optimization can have it, so the arguments
+    are returned unchanged for a job type that is not in ``GAUSSIAN_CARTESIAN_JOB_TYPES``.
     """
+    if job_type not in GAUSSIAN_CARTESIAN_JOB_TYPES:
+        return ess_trsh_methods, trsh_keyword, couldnt_trsh
     if 'InternalCoordinateError' in job_status['keywords'] \
                 and 'cartesian' not in ess_trsh_methods:
         ess_trsh_methods.append('cartesian')
         trsh_keyword.append('opt=(cartesian)')
         couldnt_trsh = False
-    elif 'cartesian' in ess_trsh_methods and \
-            job_type == 'opt' and 'cartesian' not in trsh_keyword:
+    elif 'cartesian' in ess_trsh_methods and 'cartesian' not in trsh_keyword:
         trsh_keyword.append('opt=(cartesian)')
         couldnt_trsh = False
 
