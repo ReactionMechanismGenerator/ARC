@@ -10,6 +10,7 @@ import shutil
 import tempfile
 import unittest
 import warnings
+from unittest.mock import patch
 
 from arc.molecule.molecule import Molecule
 
@@ -31,7 +32,13 @@ class TestRestart(unittest.TestCase):
         warnings.filterwarnings(action='ignore', module='.*matplotlib.*')
 
     def setUp(self):
-        """Run each test from a scratch working directory so that ESS helper programs do not write into the repo."""
+        """
+        Run each test from a scratch working directory so that ESS helper programs do not write into the repo,
+        and replace the submission of a job, so that no job is sent to a queue.
+        """
+        submit_patch = patch('arc.job.adapter.submit_job', return_value=(None, None))
+        self.submit_job = submit_patch.start()
+        self.addCleanup(submit_patch.stop)
         working_directory = tempfile.mkdtemp(prefix='arc_test_restart_cwd_')
         original_directory = os.getcwd()
         os.chdir(working_directory)
@@ -188,6 +195,7 @@ class TestRestart(unittest.TestCase):
         input_dict['project'], input_dict['project_directory'] = project, project_directory
         arc1 = ARC(**input_dict)
         arc1.execute()
+        self.assertEqual(self.submit_job.call_count, 2)
 
         kinetics_library_path = os.path.join(project_directory, 'output', 'RMG libraries', 'kinetics', 'reactions.py')
 

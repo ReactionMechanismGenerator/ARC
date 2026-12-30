@@ -95,13 +95,18 @@ _pipe_patches = []
 
 
 def setUpModule():
-    """Enable pipe mode for all tests in this module."""
+    """Enable pipe mode for all tests in this module, and replace the submission of a pipe run and of a job."""
     global _pipe_patches
     pipe_vals = {'enabled': True, 'min_tasks': 10, 'max_workers': 100,
                  'max_attempts': 3, 'lease_duration_hrs': 24}
     for target in ('arc.job.pipe.pipe_coordinator.pipe_settings',
                     'arc.job.pipe.pipe_planner.pipe_settings'):
         p = patch.dict(target, pipe_vals)
+        p.start()
+        _pipe_patches.append(p)
+    for target, answer in (('arc.job.pipe.pipe_run.PipeRun.submit_to_scheduler', ('errored', None)),
+                           ('arc.job.adapter.submit_job', (None, None))):
+        p = patch(target, return_value=answer)
         p.start()
         _pipe_patches.append(p)
 
@@ -172,6 +177,14 @@ class TestSubmitPipeRun(unittest.TestCase):
         tasks = [_make_task_spec('task_0')]
         pipe = self.sched.pipe_coordinator.submit_pipe_run('run_pbs', tasks, cluster_software='pbs')
         self.assertEqual(pipe.cluster_software, 'pbs')
+
+    def test_submit_does_not_reach_the_submit_command(self):
+        """The module replaces the submission, also on a machine that has the command."""
+        with patch('arc.job.local.submit_job', return_value=(None, None)) as submit_job, \
+                patch('shutil.which', return_value='/bin/true'):
+            self.sched.pipe_coordinator.submit_pipe_run('run_replaced', [_make_task_spec('task_0')],
+                                                        cluster_software='pbs')
+        submit_job.assert_not_called()
 
     def test_submit_default_cluster_software(self):
         tasks = [_make_task_spec('task_0')]
@@ -434,6 +447,16 @@ class TestIngestPipeResults(unittest.TestCase):
                 self.sched.pipe_coordinator.ingest_pipe_results(pipe)
             warning_calls = [str(c) for c in mock_logger.warning.call_args_list]
             self.assertTrue(any('cancelled' in c.lower() for c in warning_calls))
+
+    def test_a_task_that_is_sent_again_does_not_reach_the_submit_command(self):
+        """A cancelled conformer is run again as a single job, whose submission the module replaces."""
+        task = _make_task_spec('task_again', species_label='H2O', conformer_index=0)
+        pipe = PipeRun(project_directory=self.tmpdir, run_id='again_test', tasks=[task], cluster_software='slurm')
+        pipe.stage()
+        update_task_state(pipe.pipe_root, 'task_again', new_status=TaskState.CANCELLED, ended_at=time.time())
+        with patch('arc.job.local.execute_command', return_value=(['Submitted batch job 1'], [])) as execute_command:
+            self.sched.pipe_coordinator.ingest_pipe_results(pipe)
+        execute_command.assert_not_called()
 
     def test_ingest_skips_unknown_species(self):
         pipe, _ = self._make_pipe_with_completed_task(

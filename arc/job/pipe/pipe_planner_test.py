@@ -20,7 +20,7 @@ _pipe_patches = []
 
 
 def setUpModule():
-    """Enable pipe mode for all tests in this module."""
+    """Enable pipe mode for all tests in this module, and replace the submission of a pipe run."""
     global _pipe_patches
     pipe_vals = {'enabled': True, 'min_tasks': 10, 'max_workers': 100,
                  'max_attempts': 3, 'lease_duration_hrs': 24}
@@ -29,6 +29,9 @@ def setUpModule():
         p = patch.dict(target, pipe_vals)
         p.start()
         _pipe_patches.append(p)
+    p = patch('arc.job.pipe.pipe_run.PipeRun.submit_to_scheduler', return_value=('errored', None))
+    p.start()
+    _pipe_patches.append(p)
 
 
 def tearDownModule():
@@ -116,6 +119,13 @@ class TestTryPipeConformers(unittest.TestCase):
         self.assertIn('conformer_index', spec.ingestion_metadata)
         self.assertIsNotNone(spec.level)
         self.assertIn('species_dicts', spec.input_payload)
+
+    def test_piping_does_not_reach_the_submit_command(self):
+        """The module replaces the submission, also on a machine that has the command."""
+        with patch('arc.job.local.submit_job', return_value=(None, None)) as submit_job, \
+                patch('shutil.which', return_value='/bin/true'):
+            self.assertEqual(self.planner.try_pipe_conformers('H2O'), set(range(12)))
+        submit_job.assert_not_called()
 
 
 class TestTryPipeConfSp(unittest.TestCase):
