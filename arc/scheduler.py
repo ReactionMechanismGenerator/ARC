@@ -47,16 +47,20 @@ from arc.exceptions import (DependencyError,
                             SpeciesError,
                             TrshError,
                             )
-from arc.imports import settings
+from arc.imports import local_settings_keys, repo_default_ts_adapters, settings
 from arc.job.adapters.common import (adopted_reference_is_unrestricted,
-                                      all_families_ts_adapters,
-                                      default_incore_adapters,
-                                      derived_reference_is_unrestricted,
-                                      job_scf_reference_is_restricted,
-                                      level_admits_a_broken_symmetry_reference,
-                                      REFERENCE_CHANGE_AVAILABLE_KEY,
-                                      ts_adapters_by_rmg_family,
-                                      ts_adapters_for_unknown_unimolecular)
+                                     all_families_ts_adapters,
+                                     default_incore_adapters,
+                                     derived_reference_is_unrestricted,
+                                     job_scf_reference_is_restricted,
+                                     level_admits_a_broken_symmetry_reference,
+                                     REFERENCE_CHANGE_AVAILABLE_KEY,
+                                     resolve_ts_adapters,
+                                     ts_adapter_install_targets,
+                                     ts_adapters_by_rmg_family,
+                                     ts_adapters_for_unknown_unimolecular)
+from arc.job.adapters.ts.availability import ts_adapter_unavailable_reason
+from arc.job.adapters.ts.crest import setting_unavailable_reason as crest_setting_unavailable_reason
 from arc.job.factory import job_factory
 from arc.job.local import check_running_jobs_ids
 from arc.job.pipe.pipe_coordinator import PipeCoordinator
@@ -129,6 +133,7 @@ LOWEST_MAJOR_TS_FREQ, HIGHEST_MAJOR_TS_FREQ, default_job_settings, \
     settings['rotor_scan_resolution'], settings['servers']
 
 WRONG_FREQ_MESSAGE = 'wrong number of negative frequencies; '
+NO_FREQ_MESSAGE = 'no usable frequencies in the output of a frequency calculation; '
 
 CONFORMER_ISOMORPHISM_TRSH_NOTE = 'Troubleshooting conformer isomorphism at {level}; '
 CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED = 'Error: No conformer was found to be isomorphic with the 2D graph representation!; '
@@ -760,8 +765,7 @@ class Scheduler(object):
         self.rotor_scan_resolution = rotor_scan_resolution
         self.kinetics_adapter = kinetics_adapter
         self.freq_scale_factor = freq_scale_factor
-        self.ts_adapters = ts_adapters if ts_adapters is not None else default_ts_adapters
-        self.ts_adapters = [ts_adapter.lower() for ts_adapter in self.ts_adapters]
+        self.ts_adapters, self.ts_adapters_source, self.absent_ts_adapters = list(), None, dict()
         self.output = output or dict()
         self.output_multi_spc = dict()
         self.report_e_elect = report_e_elect
@@ -779,6 +783,9 @@ class Scheduler(object):
             if 'running_jobs' in self.restart_dict:
                 self.restore_running_jobs()
         self.initialize_output_dict()
+        for species in self.species_list:
+            if species.edited_state and self.has_ts_results(species):
+                species.check_edited_state()
         for species_output in self.output.values():
             if isinstance(species_output, dict):
                 species_output.pop('unreadable_queue', None)
@@ -870,6 +877,13 @@ class Scheduler(object):
                                 ts_species.rxn_label = rxn.label
                             if ts_species.rxn_index is None:
                                 ts_species.rxn_index = rxn.index
+                            if ts_species.yml_path is None:
+                                electrons = [reactant.get_number_of_electrons() for reactant
+                                             in rxn.get_reactants_and_products(return_copies=False)[0]]
+                                n_electrons = sum(electrons) if electrons and None not in electrons else None
+                                ts_species.take_state_of_reaction(rxn.charge, rxn.multiplicity, rxn.label,
+                                                                  n_electrons=n_electrons,
+                                                                  has_results=self.has_ts_results(ts_species))
                             break
                 if ts_species is None:
                     raise SchedulerError(f'Could not identify a TS species for {rxn}')
@@ -885,8 +899,23 @@ class Scheduler(object):
                     )
                 rxn.check_atom_balance()
                 rxn.check_done_opt_r_n_p()
+            for rxn in self.rxn_list:
+                ts_species = rxn.ts_species
+                if (ts_species.ts_guesses or ts_species.get_xyz(generate=False)) \
+                        and ts_species.yml_path is None and 'multiplicity' in ts_species.deduced_state \
+                        and 'multiplicity' not in ts_species.state_sources:
+                    raise SpeciesError(f'The multiplicity of the reaction {rxn.label} cannot be determined, and none '
+                                       f'was given for its TS {ts_species.label}. Give the multiplicity of '
+                                       f'{ts_species.label} or of the reaction.')
             logger.info('\n\n')
+        self.resolve_ts_adapters(ts_adapters)
 
+        for species in self.species_list:
+            if species.is_ts and species.multiplicity is None and species.rxn_label is None:
+                raise SpeciesError(f'Specify the multiplicity of {species.label}: it has no reaction and no xyz.')
+            if 'charge' in species.deduced_state or species.edited_state:
+                species.check_multiplicity_parity()
+                species.edited_state = dict()
         for species in self.species_list:
             if not isinstance(species, ARCSpecies):
                 raise SpeciesError(f"Each species in 'species_list' must be an ARCSpecies object. "
@@ -3575,6 +3604,9 @@ class Scheduler(object):
         # Useful for TS species where xyz might not be given at the outset to perceive a .mol attribute.
         if label in self.output.keys() and self.species_dict[label].mol is None:
             self.species_dict[label].mol_from_xyz()
+            if self.species_dict[label].is_ts and self.species_dict[label].mol is None and self.job_types['rotors']:
+                logger.warning(f'Could not perceive the bonds of {label} from its geometry, so none of its rotors is '
+                               f'scanned.')
 
         # Spawn scan jobs.
         if self.job_types['rotors'] and self.species_dict[label].irc_label is None:
@@ -3622,6 +3654,68 @@ class Scheduler(object):
         if label in self.output.keys() and not self.species_dict[label].is_ts:
             self.spawn_ts_jobs()
 
+    def resolve_ts_adapters(self, ts_adapters: list[str] | None) -> None:
+        """
+        Resolve the TS adapters of this run, log them with their source, and list the absent engines once.
+
+        Args:
+            ts_adapters (list, optional): The input file's ``ts_adapters``, ``None`` if it sets none.
+        """
+        self.ts_adapters, self.ts_adapters_source, removed = resolve_ts_adapters(
+            input_ts_adapters=ts_adapters, settings_ts_adapters=default_ts_adapters,
+            local_settings_keys=local_settings_keys, repo_default=repo_default_ts_adapters)
+        logger.info(f'TS adapters for this run (from the {self.ts_adapters_source}): {self.ts_adapters}')
+        if removed and self.ts_adapters_source != 'repo default':
+            logger.warning(f'ts_adapters from the {self.ts_adapters_source} leaves out ARC\'s default '
+                           f'adapter(s) {removed}; they will not run for any reaction.')
+        self.absent_ts_adapters = dict()
+        if not self.rxn_list:
+            return
+        for adapter in self.ts_adapters:
+            if not any(self.ts_adapter_admission(adapter, rxn) for rxn in self.rxn_list):
+                continue
+            reason = ts_adapter_unavailable_reason(adapter, ess_settings=self.ess_settings)
+            if reason is not None:
+                self.absent_ts_adapters[adapter] = reason
+        if self.absent_ts_adapters:
+            lines = list()
+            for adapter, reason in self.absent_ts_adapters.items():
+                targets = ts_adapter_install_targets.get(adapter)
+                if adapter == 'crest' and crest_setting_unavailable_reason() is not None:
+                    install = "Correct the setting: CREST needs a 'local' server in servers, with a cluster_soft " \
+                              "that it can use"
+                elif targets:
+                    install = f'Install: make {targets[0]}' + ''.join(f' (or make {target})' for target in targets[1:])
+                elif adapter == 'orca_neb':
+                    install = "No make target: map 'orca' to a server that runs Orca in the ESS settings"
+                else:
+                    install = 'No make target'
+                lines.append(f'  {adapter!r}: {reason}. {install}')
+            logger.warning('TS search engines not available on this machine; ARC skips these adapters for '
+                           'every reaction in this run that could use them:\n' + '\n'.join(lines))
+
+    @staticmethod
+    def ts_adapter_admission(method: str, rxn: 'ARCReaction') -> str | None:
+        """
+        Report whether a TS adapter may run for a reaction, and by which rule.
+
+        Args:
+            method (str): The lowercased TS adapter name.
+            rxn (ARCReaction): The reaction.
+
+        Returns:
+            str | None: ``'unknown family'`` if admitted by the unknown-unimolecular rule, ``'admitted'`` if
+                        admitted otherwise, and ``None`` if the adapter may not run for this reaction.
+        """
+        family_known = rxn.family is not None and rxn.family in ts_adapters_by_rmg_family
+        if method in all_families_ts_adapters \
+                or (family_known and method in ts_adapters_by_rmg_family[rxn.family]) \
+                or 'mock' in method:
+            return 'admitted'
+        if not family_known and method in ts_adapters_for_unknown_unimolecular and rxn.is_unimolecular():
+            return 'unknown family'
+        return None
+
     def spawn_ts_jobs(self):
         """
         Check if any new reaction has all of its reactants and products optimized,
@@ -3635,7 +3729,11 @@ class Scheduler(object):
         so :meth:`save_restart_dict` saves it with ``tsg_spawned`` unset; the restart file is saved once
         all of them were launched. An adapter whose TS-search job is already in ``job_dict`` (restored
         from the restart file of an earlier session) is not launched again, and new TS-search jobs are
-        numbered after the restored ones.
+        numbered after the restored ones. An adapter that has a job, launched or restored, is not in the
+        ``skipped_methods`` of the TS.
+
+        If no adapter has a job and there is no TS guess, the TS search ends as not converged, unless the TS has a
+        geometry of its own (``initial_xyz``, ``final_xyz`` or an Arkane YAML file), which ARC goes on with.
         """
         for rxn in self.rxn_list:
             rxn.check_done_opt_r_n_p()
@@ -3650,17 +3748,15 @@ class Scheduler(object):
                     restored_tsg_jobs = self.job_dict.get(rxn.ts_label, dict()).get('tsg', dict())
                     restored_methods = [str(job.job_adapter).lower() for job in restored_tsg_jobs.values()]
                     tsg_index = max(restored_tsg_jobs) + 1 if restored_tsg_jobs else 0
-                    eligible_methods = list()
+                    eligible_methods, unavailable = list(), dict()
+                    running, rolled_back = list(restored_methods), list()
+                    for method in restored_methods:
+                        rxn.ts_species.skipped_methods.pop(method, None)
                     family_known = rxn.family is not None and rxn.family in ts_adapters_by_rmg_family
                     for method in self.ts_adapters:
-                        admit_unknown_family = (not family_known
-                                                and method in ts_adapters_for_unknown_unimolecular
-                                                and rxn.is_unimolecular())
-                        if method in all_families_ts_adapters \
-                                or (family_known and method in ts_adapters_by_rmg_family[rxn.family]) \
-                                or admit_unknown_family \
-                                or 'mock' in method:
-                            if admit_unknown_family:
+                        admission = self.ts_adapter_admission(method, rxn)
+                        if admission is not None:
+                            if admission == 'unknown family':
                                 logger.info(f'Admitting TS adapter {method!r} for reaction {rxn.label} '
                                             f'via ts_adapters_for_unknown_unimolecular '
                                             f'(RMG family is {rxn.family!r}).')
@@ -3669,6 +3765,15 @@ class Scheduler(object):
                                 logger.info(f'Not re-running the {method!r} TS search adapter for reaction '
                                             f'{rxn.label}: its job was restored from a previous session.')
                                 continue
+                            unavailable_reason = ts_adapter_unavailable_reason(method, ess_settings=self.ess_settings)
+                            if unavailable_reason is not None:
+                                unavailable[method] = unavailable_reason
+                                if self.absent_ts_adapters.get(method) != unavailable_reason:
+                                    logger.warning(f'TS search adapter {method!r} skipped for reaction {rxn.label}: '
+                                                   f'{unavailable_reason}.')
+                                rxn.ts_species.skipped_methods[method] = unavailable_reason
+                                continue
+                            rxn.ts_species.skipped_methods.pop(method, None)
                             try:
                                 self.run_job(job_type='tsg',
                                              job_adapter=method,
@@ -3680,7 +3785,9 @@ class Scheduler(object):
                                 # record it and carry on so one missing dependency can't abort the run.
                                 logger.error(f'The {method!r} TS search adapter is not available and '
                                              f'was skipped for reaction {rxn.label}: {e}')
-                                self._roll_back_failed_tsg_job(rxn=rxn, method=method, tsg_index=tsg_index)
+                                unavailable[method] = str(e)
+                                rxn.ts_species.skipped_methods[method] = str(e)
+                                self._roll_back_tsg_job(rxn=rxn, tsg_index=tsg_index)
                                 continue
                             except Exception as e:
                                 # The one boundary between the Scheduler and a TS search adapter: a bug in
@@ -3695,23 +3802,32 @@ class Scheduler(object):
                                      'exception_type': type(e).__name__,
                                      'message': exception_summary_line(e)})
                                 if not submitted:
+                                    rolled_back.append(method)
                                     self._roll_back_failed_tsg_job(rxn=rxn, method=method, tsg_index=tsg_index)
                                     continue
+                            running.append(method)
                             tsg_index += 1
-                    if not tsg_index and not rxn.ts_species.ts_guesses:
+                    if unavailable:
+                        self.save_restart_dict()
+                    if eligible_methods:
+                        logger.info(f'TS search for reaction {rxn.label}: '
+                                    + (f'running {running}' if running else 'no TS search job runs')
+                                    + (f'; raised an exception: {rolled_back}' if rolled_back else '')
+                                    + (f'; skipped (engine absent): {list(unavailable)}' if unavailable else ''))
+                    if not tsg_index and not rxn.ts_species.ts_guesses and rxn.ts_species.yml_path is None:
                         # No adapter ran and no user guess was given, and tsg_spawned is already
                         # latched True, so warn explicitly rather than fail silently much later.
                         eligible = ts_adapters_by_rmg_family.get(rxn.family) if family_known else None
                         raised = [failure['adapter'] for failure in rxn.ts_species.ts_adapter_failures]
-                        unavailable = [m for m in eligible_methods if m not in raised]
+                        causes = '; '.join(f'{method!r}: {cause}' for method, cause in unavailable.items())
                         if raised:
                             reason = (f'its eligible adapters {raised} raised an exception (see the errors '
-                                      f'above)' + (f' and {unavailable} are unavailable on this machine'
-                                                   if unavailable else '')
+                                      f'above)' + (f' and {list(unavailable)} are unavailable on this machine '
+                                                   f'({causes})' if unavailable else '')
                                       + '. Fix the reported error, or add another eligible adapter')
                         elif eligible_methods:
                             reason = (f'all of its eligible adapters {eligible_methods} are unavailable '
-                                      f'on this machine (see the errors above). Install one of them, or add '
+                                      f'on this machine ({causes}). Install one of them, or add '
                                       f'an eligible adapter that is installed')
                         else:
                             reason = (f'none of the configured ts_adapters {self.ts_adapters} is eligible for it. '
@@ -3721,10 +3837,17 @@ class Scheduler(object):
                                          f'and it did not qualify for {ts_adapters_for_unknown_unimolecular} '
                                          f'(is_unimolecular={rxn.is_unimolecular()}).')
                                       + ' Add an eligible adapter to ts_adapters')
-                        logger.warning(f'Not spawning any TS search job for reaction {rxn.label}: {reason} '
+                        if rxn.ts_species.initial_xyz is not None or rxn.ts_species.final_xyz is not None:
+                            logger.warning(f'No TS search runs for reaction {rxn.label}: {reason} (in the input file '
+                                           f'or in ~/.arc/settings.py) to search for other TS geometries. '
+                                           f'ARC goes on with the geometry that was given for {rxn.ts_label}.')
+                        else:
+                            message = (f'Not spawning any TS search job for reaction {rxn.label}: {reason} '
                                        f'(in the input file or in ~/.arc/settings.py) to compute this TS. '
                                        f'No TS guess will be generated and this reaction will be reported '
                                        f'as not converged.')
+                            logger.error(message)
+                            self.end_ts_search_without_guesses(label=rxn.ts_label, message=message)
                     elif not tsg_index and not all('user guess' in tsg.method for tsg in rxn.ts_species.ts_guesses):
                         # An adapter saved guesses and then raised, so its job was rolled back. No tracked
                         # job is left whose completion would start the TS conformer jobs, so start them here.
@@ -3734,6 +3857,21 @@ class Scheduler(object):
                 if all('user guess' in tsg.method for tsg in rxn.ts_species.ts_guesses):
                     rxn.ts_species.tsg_spawned = True
                     self.run_conformer_jobs(labels=[rxn.ts_label])
+
+    def end_ts_search_without_guesses(self, label: str, message: str) -> None:
+        """
+        End the TS search of a TS species that no adapter could run for, recording why in its output.
+
+        Args:
+            label (str): The TS species label.
+            message (str): The reason, naming the reaction and its adapters.
+        """
+        if label in self.species_dict:
+            self.species_dict[label].ts_guesses_exhausted = True
+        if label in self.output:
+            self.output[label]['convergence'] = False
+            self.output[label]['errors'] = f"{self.output[label].get('errors') or ''}{message}; "
+        self.save_restart_dict()
 
     def _tsg_job_was_submitted(self, rxn: ARCReaction, tsg_index: int) -> bool:
         """
@@ -3752,9 +3890,7 @@ class Scheduler(object):
 
     def _roll_back_failed_tsg_job(self, rxn: ARCReaction, method: str, tsg_index: int) -> None:
         """
-        Mark a TS search adapter that failed for a reaction as unsuccessful, and roll back the job
-        ``run_job()`` registered before it raised, so a never-run 'tsg<i>' entry isn't serialized
-        and parsed as completed.
+        Mark a TS search adapter that raised for a reaction as unsuccessful, and roll back its job.
 
         Args:
             rxn (ARCReaction): The reaction the adapter failed for.
@@ -3763,6 +3899,16 @@ class Scheduler(object):
         """
         if method not in rxn.ts_species.unsuccessful_methods:
             rxn.ts_species.unsuccessful_methods.append(method)
+        self._roll_back_tsg_job(rxn=rxn, tsg_index=tsg_index)
+
+    def _roll_back_tsg_job(self, rxn: ARCReaction, tsg_index: int) -> None:
+        """
+        Roll back the job ``run_job()`` registered before it raised, and remove its 'tsg<i>' entry.
+
+        Args:
+            rxn (ARCReaction): The reaction of the job.
+            tsg_index (int): The index of the TS guess job to roll back.
+        """
         if f'tsg{tsg_index}' in self.running_jobs.get(rxn.ts_label, list()):
             self.running_jobs[rxn.ts_label].remove(f'tsg{tsg_index}')
         self.job_dict.get(rxn.ts_label, dict()).get('tsg', dict()).pop(tsg_index, None)
@@ -4700,7 +4846,8 @@ class Scheduler(object):
                 if not self.species_dict[label].is_ts and self.trsh_ess_jobs:
                     # Only trsh neg freq here for non TS species, trsh TS species is done in check_negative_freq().
                     self.troubleshoot_negative_freq(label=label, job=job)
-                self.output[label]['warnings'] += WRONG_FREQ_MESSAGE
+                if vibfreqs is not None:
+                    self.output[label]['warnings'] += WRONG_FREQ_MESSAGE
         if job.job_status[1]['status'] != 'done' or (not freq_ok and not self.species_dict[label].is_ts):
             self.troubleshoot_ess(label=label, job=job, level_of_theory=job.level)
 
@@ -4767,8 +4914,8 @@ class Scheduler(object):
                             f'Searching for a better TS conformer...')
                 self.switch_ts(label)
                 switch_ts = True
-        if WRONG_FREQ_MESSAGE in self.output[label]['warnings']:
-            self.output[label]['warnings'] = ''.join(self.output[label]['warnings'].split(WRONG_FREQ_MESSAGE))
+        for message in [WRONG_FREQ_MESSAGE, NO_FREQ_MESSAGE]:
+            self.output[label]['warnings'] = self.output[label]['warnings'].replace(message, '')
         if not switch_ts and species_has_sp(self.output[label], self.species_dict[label].yml_path):
             self.check_rxn_e0_by_spc(label)
         return True, switch_ts
@@ -4780,6 +4927,10 @@ class Scheduler(object):
                             ) -> tuple[bool, bool]:
         """
         A helper function for determining the number of negative frequencies. Also logs appropriate errors.
+
+        A TS guess with no usable frequencies (``vibfreqs`` is ``None``) cannot be confirmed: it is recorded as
+        tried, so that it is not selected again, and a different TS guess is looked for. If no guess was chosen
+        and the optimized one cannot be named, no guess is switched.
 
         Args:
             label (str): The species label.
@@ -4793,7 +4944,20 @@ class Scheduler(object):
         if vibfreqs is None:
             logger.error(f'Could not parse frequencies for {label} from the freq job output file '
                          f'{job.local_path_to_output_file}. Treating the freq job as unsuccessful.')
-            return False, False
+            if NO_FREQ_MESSAGE not in self.output[label]['warnings']:
+                self.output[label]['warnings'] += NO_FREQ_MESSAGE
+            if not self.species_dict[label].is_ts:
+                return False, False
+            chosen_tsg = self.get_chosen_tsg(label=label)
+            if chosen_tsg is None and self.species_dict[label].chosen_ts is None:
+                return False, False
+            refused_index = self.species_dict[label].chosen_ts if chosen_tsg is None else chosen_tsg.index
+            if chosen_tsg is not None and refused_index not in self.species_dict[label].chosen_ts_list:
+                self.species_dict[label].chosen_ts_list.append(refused_index)
+            logger.warning(f'No frequencies of TS guess {refused_index} of {label} could be used, so this guess cannot '
+                           f'be confirmed. Looking for another TS guess for {label}...')
+            self.switch_ts(label=label)
+            return False, True
         if len(vibfreqs) == 0 and not self.species_dict[label].is_ts and self.species_dict[label].number_of_atoms > 1:
             logger.error(f'The freq job for {label} yielded no frequencies, but {label} is a polyatomic non-TS '
                          f'species and should have vibrational modes. Treating the freq job as unsuccessful.')
@@ -5038,6 +5202,8 @@ class Scheduler(object):
     def switch_ts(self, label: str):
         """
         Try the next optimized TS guess in line if a previous TS guess was found to be wrong.
+        The molecular graph is cleared unless the species has ``keep_mol``, since it holds the bonds of the abandoned
+        geometry. ``spawn_post_opt_jobs()`` perceives the new one, from which the rotors are found.
 
         Args:
             label (str): The TS species label.
@@ -5055,6 +5221,8 @@ class Scheduler(object):
             # rotors_dict=None is a sentinel meaning "skip rotor scans"; preserve it.
             self.species_dict[label].rotors_dict = {}
             self.species_dict[label].number_of_rotors = 0
+        if not self.species_dict[label].keep_mol:
+            self.species_dict[label].mol, self.species_dict[label].mol_list = None, None
         if not self.species_dict[label].ts_guesses_exhausted and self.species_dict[label].chosen_ts is not None:
             logger.info(f'Optimizing species {label} again using a different TS guess: '
                         f'conformer {self.species_dict[label].chosen_ts}')
@@ -6600,6 +6768,17 @@ class Scheduler(object):
                          cpu_cores=cpu_cores,
                          shift=shift,
                          )
+        elif self.species_dict[label].is_ts and job.job_type == 'scan':
+            rotor = (self.species_dict[label].rotors_dict or dict()).get(job.rotor_index)
+            if rotor is not None:
+                reason = f'Scan job {job.job_name} failed ({job.job_status[1]["error"]}) ' \
+                         f'and could not be troubleshot; '
+                rotor['success'] = False
+                if reason not in (rotor.get('invalidation_reason') or ''):
+                    rotor['invalidation_reason'] = (rotor.get('invalidation_reason') or '') + reason
+            logger.warning(f'Could not troubleshoot scan job {job.job_name} of TS {label} '
+                           f'(rotor {rotor["pivots"] if rotor is not None else job.rotor_index}). '
+                           f'Leaving this rotor as a harmonic mode; not switching the TS guess.')
         elif self.species_dict[label].is_ts and not self.species_dict[label].ts_guesses_exhausted \
                 and conformer is None:
             # Only switch TS guess when a full optimization fails, not when a single
@@ -6830,6 +7009,10 @@ class Scheduler(object):
                             break
                     else:
                         raise SchedulerError(f'Could not find species {spc_label} in the restart file')
+                    if spc_label in (job_description.get('species_labels') or list()):
+                        species.check_edited_state()
+                    if 'charge' in species.deduced_state:
+                        species.check_multiplicity_parity()
                     job_description['species'] = [self.species_dict[label] for label in job_description['species_labels']] \
                         if 'species_labels' in job_description else None
                     if 'species_labels' in job_description:
@@ -7073,12 +7256,17 @@ class Scheduler(object):
         Initialize self.output.
         Do not initialize keys that will contain paths ('geo', 'freq', 'sp', 'composite'),
         their existence indicate the job was terminated for restarting purposes.
-        If ``label`` is not ``None``, will initialize for a specific species, otherwise will initialize for all species.
+        If ``label`` is not ``None``, will initialize for a specific species, otherwise will initialize for all species,
+        or, if ``self.output`` holds results already, only for the species that have no entry in it.
 
         Args:
             label (str, optional): A species label.
         """
-        if label is not None or not self._does_output_dict_contain_info():
+        if label is None and self._does_output_dict_contain_info():
+            for species in self.species_list:
+                if species.label not in self.output:
+                    self.initialize_output_dict(label=species.label)
+        else:
             for species in self.species_list:
                 if label is None or species.label == label:
                     if species.label not in self.output:
@@ -7117,6 +7305,27 @@ class Scheduler(object):
                             else:
                                 self.output[species.label][key] = ''
 
+    def has_ts_results(self, species: ARCSpecies) -> bool:
+        """
+        Determine whether jobs of a TS have run, or run now, so that its charge and multiplicity may not change.
+        A job that searches for a TS guess does not count: it runs on the reaction and has no species.
+
+        Args:
+            species (ARCSpecies): The TS.
+
+        Returns:
+            bool: Whether the TS has a file path, a finished job type, a job of its own, or an optimized guess.
+        """
+        output = self.output.get(species.label) or dict()
+        if any((output.get('paths') or dict()).values()) \
+                or any(value is True for job_type, value in (output.get('job_types') or dict()).items()
+                       if job_type not in ['rotors', 'bde']):
+            return True
+        for jobs in self.job_dict.get(species.label, dict()).values():
+            if any(species in (job.species or list()) for job in jobs.values()):
+                return True
+        return any(guess.energy is not None or guess.opt_xyz is not None for guess in species.ts_guesses)
+
     def _does_output_dict_contain_info(self):
         """
         Determine whether self.output contains any information other than the initialized structure.
@@ -7150,6 +7359,7 @@ class Scheduler(object):
                 ts_dict['run_time'] = str(species.run_time)
                 ts_dict['successful_methods'] = species.successful_methods
                 ts_dict['unsuccessful_methods'] = species.unsuccessful_methods
+                ts_dict['skipped_methods'] = species.skipped_methods
                 ts_dict['chosen_ts'] = species.chosen_ts
                 ts_dict['chosen_ts_list'] = species.chosen_ts_list
                 ts_dict['ts_guesses_exhausted'] = species.ts_guesses_exhausted
