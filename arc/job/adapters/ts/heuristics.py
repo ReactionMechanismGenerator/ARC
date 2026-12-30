@@ -1274,6 +1274,9 @@ def extract_reactant_and_indices(reaction: ARCReaction,
             - h1: The reactive hydrogen from water
             - h2: The other hydrogen from water (not reactive).
 
+    The o and h1 indices refer to a TS guess that lists the non-water reactant's atoms followed by o, h1 and h2,
+    regardless of the order in which the water species lists its atoms.
+
     Args:
         reaction: An ARCReaction instance.
         product_dict: Dictionary containing reaction product information and atom mappings.
@@ -1471,29 +1474,47 @@ def get_main_reactant_atom_index(reaction: ARCReaction,
     return reactants_index - cum_sizes[species_index]
 
 
+def get_water_atom_indices(water: ARCSpecies) -> list[int]:
+    """
+    Get the atom indices of a water species in the order in which hydrolysis TS guesses are built: o, h1, h2.
+    The hydrogen that the species lists first is h1.
+
+    Args:
+        water (ARCSpecies): The water species.
+
+    Returns:
+        list[int]: The indices of o, h1 and h2 in ``water.mol.atoms``.
+    """
+    return sorted(range(len(water.mol.atoms)), key=lambda i: not water.mol.atoms[i].is_oxygen())
+
+
 def order_hydrolysis_guesses_by_reactants(reaction: ARCReaction,
                                           xyz_guesses: list[dict],
                                           guesses_indices: list[list[int | None]],
                                           ) -> tuple[list[dict], list[list[int | None]]]:
     """
-    Reorder hydrolysis TS guesses, which list the non-water reactant's atoms followed by water's atoms,
+    Reorder hydrolysis TS guesses, which list the non-water reactant's atoms followed by o, h1 and h2 of water,
     to the atom order of the reaction's concatenated reactants, and convert their atom indices accordingly.
-    The guesses and indices are returned as given if water is the last reactant.
+    The guesses and indices are returned as given if they already follow the order of the reactants.
 
     Args:
         reaction (ARCReaction): The hydrolysis reaction.
-        xyz_guesses (list[dict]): The TS guesses, with water's atoms last.
+        xyz_guesses (list[dict]): The TS guesses, with o, h1 and h2 of water last.
         guesses_indices (list[list[int | None]]): The atom indices of each guess. ``None`` entries are kept.
 
     Returns:
         tuple[list[dict], list[list[int | None]]]: The TS guesses and their atom indices in reactant atom order.
     """
     reactants = reaction.get_reactants_and_products(return_copies=False)[0]
-    if reactants[-1].is_water():
+    water_is_last = reactants[-1].is_water()
+    main_reactant, water = reactants if water_is_last else reversed(reactants)
+    n_main = len(main_reactant.mol.atoms)
+    main_part = list(range(n_main))
+    water_atom_indices = get_water_atom_indices(water)
+    water_part = [n_main + water_atom_indices.index(i) for i in range(len(water_atom_indices))]
+    atom_map = main_part + water_part if water_is_last else water_part + main_part
+    if atom_map == list(range(len(atom_map))):
         return xyz_guesses, guesses_indices
-    n_main = len(reactants[-1].mol.atoms)
-    n_water = len(reactants[0].mol.atoms)
-    atom_map = list(range(n_main, n_main + n_water)) + list(range(n_main))
     ordered_xyzs = [order_xyz_by_atom_map(xyz=xyz, atom_map=atom_map) for xyz in xyz_guesses]
     ordered_indices = [[atom_map.index(index) if index is not None else None for index in indices]
                        for indices in guesses_indices]
@@ -1769,6 +1790,7 @@ def generate_hydrolysis_ts_guess(initial_xyz: dict,
                                  ) -> tuple[list[dict], list[dict]]:
     """
     Generate Z-matrices and Cartesian coordinates for transition state (TS) guesses.
+    Each guess lists the atoms of ``initial_xyz`` followed by o, h1 and h2 of water.
 
     Args:
         initial_xyz (dict): The initial coordinates of the reactant.
@@ -1788,13 +1810,14 @@ def generate_hydrolysis_ts_guess(initial_xyz: dict,
         tuple[list[dict], list[dict]]: Unique TS guesses (XYZ coords and Z-matrices).
     """
     xyz_guesses = []
+    water_symbols = [water.mol.atoms[i].element.symbol for i in get_water_atom_indices(water)]
 
     for index, d_value in enumerate(d_values):
         xyz_guess = copy.deepcopy(initial_xyz)
         for i in range(3):
             xyz_guess = add_atom_to_xyz_using_internal_coords(
                 xyz=xyz_guess,
-                element=water.mol.atoms[i].element.symbol,
+                element=water_symbols[i],
                 r_index=r_atoms[i],
                 a_indices=a_atoms[i],
                 d_indices=d_atoms[i],
