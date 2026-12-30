@@ -628,6 +628,17 @@ class TestSpecies(unittest.TestCase):
             Species(label='spc', smiles='CC', charge='neutral')
         self.assertIn('charge', str(cm.exception))
 
+    def test_bdes_accepts_the_bare_all_h_string(self):
+        """Test that bdes: all_h is accepted and normalized to the one-entry list form"""
+        self.assertIsNone(Species(label='spc', smiles='CC').bdes)
+        self.assertEqual(Species(label='spc', smiles='CC', bdes='all_h').bdes, ['all_h'])
+        self.assertEqual(Species(label='spc', smiles='CC', bdes=['all_h', [1, 2]]).bdes, ['all_h', [1, 2]])
+        dumped = ARCInput(project='bde_proj', species=[{'label': 'spc', 'smiles': 'CC', 'bdes': 'all_h'}]).as_input_dict()
+        self.assertEqual(dumped['species'][0]['bdes'], ['all_h'])
+        for bad in ['all', 'ALL_H', '']:
+            with self.assertRaises(ValidationError):
+                Species(label='spc', smiles='CC', bdes=bad)
+
     def test_strict_int_fields_reject_quoted_strings(self):
         """Test that int fields reject quoted numeric strings instead of laxly coercing them"""
         with self.assertRaises(ValidationError) as cm:
@@ -919,6 +930,17 @@ class TestSchemaDrift(unittest.TestCase):
         self.assertTrue(emitted_keys.issubset(set(Species.model_fields)),
                         (f'ARC writes a species key the schema does not model — add it to arc/schema.py or '
                          f'restarts will break. Unmodeled: {sorted(emitted_keys - set(Species.model_fields))}'))
+
+    def test_the_deduced_state_of_a_ts_survives_validation(self):
+        """Test that a restarted TS still knows, after validation, which of its values the user did not state"""
+        ts = ARCSpecies(species_dict={'label': 'TS0', 'is_ts': True, 'xyz': 'O 0 0 0\nH 0 0 1\nH 0 1 0'})
+        validated = validate_input_dict({'project': 'listed_ts', 'species': [ts.as_dict()]})['species'][0]
+        self.assertEqual(validated['deduced_state'], {'charge': 0, 'multiplicity': 1})
+        self.assertEqual(ARCSpecies(species_dict=validated).deduced_state, ['charge', 'multiplicity'])
+        for deduced_state in (['charge', 'multiplicity'], {'charge': -1, 'multiplicity': None}):
+            validated = validate_input_dict({'project': 'listed_ts',
+                                             'species': [{**ts.as_dict(), 'deduced_state': deduced_state}]})
+            self.assertEqual(validated['species'][0]['deduced_state'], deduced_state)
 
     def test_reaction_as_dict_keys_are_modeled(self):
         """Drift guard: every key ARCReaction.as_dict() writes must be modeled by Reaction"""
