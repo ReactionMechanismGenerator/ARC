@@ -8728,6 +8728,7 @@ class RestartableStubJob(StubJob):
                  killed_adapters: tuple = (), **kwargs):
         super().__init__(job_type=job_type, job_adapter=job_adapter)
         self.tsg = tsg
+        self.species = None
         self.killed = job_adapter in killed_adapters
 
     def as_dict(self) -> dict:
@@ -12371,8 +12372,11 @@ class TestSchedulerListedTSState(unittest.TestCase):
         ts_dict = {'xyz': self.dianion['xyz'], 'multiplicity': 1}
         saved_dict = ARCSpecies(species_dict={'label': 'TS0', 'is_ts': True, **ts_dict}).as_dict()
         guess = saved_dict['ts_guesses'][0]
+        output = self.get_finished_output(*self.dianion['smiles'], 'TS0')
+        path_only = {**output, 'TS0': {**output['TS0'], 'job_types': dict.fromkeys(output['TS0']['job_types'], False)}}
         for results, ts_dict, restart_dict in (
-                ('finished jobs', ts_dict, {'output': self.get_finished_output(*self.dianion['smiles'], 'TS0')}),
+                ('finished jobs', ts_dict, {'output': output}),
+                ('the path of a file', ts_dict, {'output': path_only}),
                 ('a running job', ts_dict, self.get_running_opt_job(ts_dict)),
                 ('the energy of a guess', {**saved_dict, 'ts_guesses': [{**guess, 'energy': 0.0}]}, None),
                 ('the optimized geometry of a guess',

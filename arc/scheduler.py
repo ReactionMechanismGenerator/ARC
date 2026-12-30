@@ -7271,7 +7271,7 @@ class Scheduler(object):
     def has_ts_results(self, species: ARCSpecies) -> bool:
         """
         Determine whether jobs of a TS have run, or run now, so that its charge and multiplicity may not change.
-        A job under ``'tsg'`` does not count, since it searches for a TS guess and runs on the reaction.
+        A job that searches for a TS guess does not count: it runs on the reaction and has no species.
 
         Args:
             species (ARCSpecies): The TS.
@@ -7284,8 +7284,8 @@ class Scheduler(object):
                 or any(value is True for job_type, value in (output.get('job_types') or dict()).items()
                        if job_type not in ['rotors', 'bde']):
             return True
-        for job_type, jobs in self.job_dict.get(species.label, dict()).items():
-            if job_type != 'tsg' and any(species in (job.species or list()) for job in jobs.values()):
+        for jobs in self.job_dict.get(species.label, dict()).values():
+            if any(species in (job.species or list()) for job in jobs.values()):
                 return True
         return any(guess.energy is not None or guess.opt_xyz is not None for guess in species.ts_guesses)
 
