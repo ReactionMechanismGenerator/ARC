@@ -464,6 +464,13 @@ class TestLeaseHeartbeat(unittest.TestCase):
         time.sleep(0.2)
         self.assertEqual(read_task_state(self.tmpdir, 'hb_renew').lease_expires_at, stopped_at)
 
+    def test_default_interval_is_capped(self):
+        """The default interval is a third of the lease, at most 5 min, so several failed renewals fit in a lease."""
+        for lease_seconds, expected in ((0.9, 0.3), (60, 20), (3600, 300), (86400, 300)):
+            with self.subTest(lease_seconds=lease_seconds):
+                beat = LeaseHeartbeat(self.tmpdir, 'hb', 'w', 't', lease_seconds=lease_seconds)
+                self.assertAlmostEqual(beat.interval, expected)
+
     def test_heartbeat_stops_when_ownership_is_lost(self):
         _, token = self._claim('hb_lost', lease_seconds=60)
         with LeaseHeartbeat(self.tmpdir, 'hb_lost', 'worker-A', token, lease_seconds=60, interval=0.05) as beat:

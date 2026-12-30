@@ -100,6 +100,10 @@ def setup_logging(log_path: str) -> None:
     logger.setLevel(logging.INFO)
 
 
+MAX_RENEWAL_INTERVAL_S = 300.0
+STOP_TIMEOUT_S = 35.0
+
+
 def lease_duration_seconds() -> float:
     """
     The lease a worker holds on a task, in seconds, from ``pipe_settings['lease_duration_hrs']``.
@@ -114,9 +118,9 @@ class LeaseHeartbeat(threading.Thread):
     """
     A background thread that renews a worker's lease on a task while the task runs.
 
-    It renews the lease every ``interval`` seconds (a third of the lease by default) under the task's
-    lock. It ends when it is stopped, or when the worker no longer owns the task, which sets ``lost``.
-    Use it as a context manager around the task's execution.
+    It renews the lease every ``interval`` seconds (by default a third of the lease, at most
+    ``MAX_RENEWAL_INTERVAL_S``) under the task's lock. It ends when it is stopped, or when the worker no
+    longer owns the task, which sets ``lost``. Use it as a context manager around the task's execution.
     """
 
     def __init__(self,
@@ -134,13 +138,14 @@ class LeaseHeartbeat(threading.Thread):
             worker_id (str): The worker that holds the claim.
             claim_token (str): The claim token the worker received at claim time.
             lease_seconds (float, optional): The lease length each renewal sets. Default: the pipe settings lease.
-            interval (float, optional): Seconds between renewals. Default: a third of ``lease_seconds``.
+            interval (float, optional): Seconds between renewals. Default: a third of ``lease_seconds``,
+                                        at most ``MAX_RENEWAL_INTERVAL_S``.
         """
         super().__init__(name=f'lease-heartbeat-{task_id}', daemon=True)
         self.pipe_root, self.task_id = pipe_root, task_id
         self.worker_id, self.claim_token = worker_id, claim_token
         self.lease_seconds = lease_seconds if lease_seconds is not None else lease_duration_seconds()
-        self.interval = interval if interval is not None else self.lease_seconds / 3
+        self.interval = interval if interval is not None else min(self.lease_seconds / 3, MAX_RENEWAL_INTERVAL_S)
         self.lost = False
         self._stop_event = threading.Event()
 
@@ -157,10 +162,10 @@ class LeaseHeartbeat(threading.Thread):
                 logger.warning(f'Task {self.task_id}: could not renew the lease ({e}); will retry.')
 
     def stop(self) -> None:
-        """Stop renewing and wait for the thread to end."""
+        """Stop renewing and wait for the thread to end, at most ``STOP_TIMEOUT_S`` seconds."""
         self._stop_event.set()
         if self.is_alive():
-            self.join()
+            self.join(timeout=STOP_TIMEOUT_S)
 
     def __enter__(self) -> 'LeaseHeartbeat':
         self.start()

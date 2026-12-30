@@ -4029,7 +4029,8 @@ def _get_rejected_torsions(spc,
     troubleshooting, or scanning against a previous/lower conformer — and
     is *not* a rejection; ``False`` means ARC genuinely rejected the rotor
     (invalidated after convergence, or determined not to be a torsion at
-    all); ``True`` means it succeeded. Only ``success is False`` belongs
+    all) or that the scan job of the rotor failed and could not be
+    troubleshot; ``True`` means it succeeded. Only ``success is False`` belongs
     here; ``None`` rotors go to :func:`_get_unresolved_torsions`. A
     species can converge with rotors still ``None`` (rotor convergence is
     not gated on species convergence), so treating "not True" as
@@ -4102,7 +4103,9 @@ def _get_unresolved_torsions(spc,
 
     Emits every rotor whose ``success`` is ``None`` or absent: not yet
     scanned, still being troubleshot, reset after a lower conformer was
-    found, failed at the ESS level, a multi-dimensional ESS scan that
+    found, a scan that failed at the ESS level at the troubleshooting attempt
+    limit (any other scan that could not be troubleshot sets ``success`` to
+    ``False``), a multi-dimensional ESS scan that
     finished (one that ended with an ``Internal coordinate error`` has
     ``success`` ``False``), or a brute-force or continuous directed-scan
     rotor, whose scan result sets no ``success``. Arkane treats such a rotor

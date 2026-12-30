@@ -1572,7 +1572,7 @@
       "additionalProperties": false
     },
     "rejected_torsion": {
-      "description": "A rotor ARC evaluated and genuinely rejected (rotors_dict entry whose 'success' is False), carried so a consumer can tell 'no rotors' from 'rotors found and rejected, for these reasons' rather than losing the rejected rotor entirely. Pending or never-attempted rotors ('success' is None) are not carried here -- ARC has not decided their fate yet; they are in unresolved_torsions. This rotor never contributes a rotor_scans record -- rejected rotors are excluded from rotor_scans entirely -- so source_log records the raw scan-log path directly rather than referencing a rotor_scans key.",
+      "description": "A rotor ARC evaluated and genuinely rejected, or a rotor whose scan job failed and could not be troubleshot (rotors_dict entry whose 'success' is False), carried so a consumer can tell 'no rotors' from 'rotors found and rejected, for these reasons' rather than losing the rejected rotor entirely. Pending or never-attempted rotors ('success' is None) are not carried here -- ARC has not decided their fate yet; they are in unresolved_torsions. This rotor never contributes a rotor_scans record -- rejected rotors are excluded from rotor_scans entirely -- so source_log records the raw scan-log path directly rather than referencing a rotor_scans key.",
       "type": "object",
       "required": [
         "rotor_index",
@@ -1615,7 +1615,7 @@
       "additionalProperties": false
     },
     "unresolved_torsion": {
-      "description": "A rotor whose rotors_dict 'success' is None: not yet started, still being troubleshot, reset after a lower conformer was found, failed at the ESS level, a multi-dimensional ESS scan that finished (its result is not evaluated; one that ended with an 'Internal coordinate error' has success false and is in rejected_torsions), or a brute-force or continuous directed-scan rotor (no evaluation of a directed scan sets success). Arkane treats it as a harmonic mode. For the success values ARC writes (true, false, and null or absent), torsions, rejected_torsions and unresolved_torsions hold every rotors_dict entry exactly once. A rotor whose success is any other value, such as 1 or 'True' from a hand-edited restart file, is in none of the three lists, although Arkane, which includes every rotor whose success is truthy, may treat it as a hindered rotor.",
+      "description": "A rotor whose rotors_dict 'success' is None: not yet started, still being troubleshot, reset after a lower conformer was found, a scan that failed at the ESS level at the troubleshooting attempt limit (any other scan that could not be troubleshot has success false and is in rejected_torsions), a multi-dimensional ESS scan that finished (its result is not evaluated; one that ended with an 'Internal coordinate error' has success false and is in rejected_torsions), or a brute-force or continuous directed-scan rotor (no evaluation of a directed scan sets success). Arkane treats it as a harmonic mode. For the success values ARC writes (true, false, and null or absent), torsions, rejected_torsions and unresolved_torsions hold every rotors_dict entry exactly once. A rotor whose success is any other value, such as 1 or 'True' from a hand-edited restart file, is in none of the three lists, although Arkane, which includes every rotor whose success is truthy, may treat it as a hindered rotor.",
       "type": "object",
       "required": [
         "rotor_index",

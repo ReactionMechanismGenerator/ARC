@@ -8,6 +8,7 @@ This module contains unit tests for the arc.main module
 import inspect
 import logging
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -22,6 +23,7 @@ from arc.job.adapters.gaussian import GaussianAdapter
 from arc.job.ssh import SSHClient
 from arc.level import Level
 from arc.main import ARC, process_adaptive_levels, ts_adapter_failure_lines, warn_if_arkane_level_differs
+from arc.plotter import save_thermo_lib
 from arc.scheduler import Scheduler
 from arc.settings.settings import default_levels_of_theory as repo_default_levels_of_theory
 from arc.species.converter import str_to_xyz
@@ -842,6 +844,21 @@ class TestARC(unittest.TestCase):
         self.assertTrue(status_dict['spc1'])
         self.assertTrue(any('different SCF references' in record for record in captured.output))
         self.assertTrue(any('external_instability' in record for record in captured.output))
+
+    def test_two_spin_states_of_the_input_file_have_their_own_thermo_entries(self):
+        """Test that the thermo library holds singlet and triplet CH2, each with its own structure"""
+        project_directory = os.path.join(self.scratch_dir, 'arc_test_ch2')
+        arc0 = ARC(project='arc_test_ch2', project_directory=project_directory, calc_freq_factor=False,
+                   species=[{'label': 'CH2_S', 'smiles': '[CH2]', 'multiplicity': 1},
+                            {'label': 'CH2_T', 'smiles': '[CH2]', 'multiplicity': 3}])
+        for spc in arc0.species:
+            spc.final_xyz = {'symbols': ('C', 'H', 'H'), 'isotopes': (12, 1, 1),
+                             'coords': ((0.0, 0.0, 0.173), (0.0, 0.862, -0.518), (0.0, -0.862, -0.518))}
+            spc.thermo = SimpleNamespace(data=f'"{spc.label}"', comment='')
+        save_thermo_lib(arc0.species, path=project_directory, name='ch2', lib_long_desc='')
+        with open(os.path.join(project_directory, 'thermo', 'species_dictionary.txt')) as f:
+            entries = re.findall(r'(CH2_[ST])\n(?:multiplicity \d\n)?1 +C (u\d p\d)', f.read())
+        self.assertEqual(entries, [('CH2_S', 'u0 p1'), ('CH2_T', 'u2 p0')])
 
 
 class TestWarnIfArkaneLevelDiffers(unittest.TestCase):
