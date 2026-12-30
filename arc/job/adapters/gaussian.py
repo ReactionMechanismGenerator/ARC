@@ -17,6 +17,7 @@ from arc.imports import incore_commands, settings
 from arc.job.adapter import JobAdapter, constraint_type_dict
 from arc.job.adapters.common import (_initialize_adapter,
                                      is_restricted,
+                                     species_may_read_previous_orbitals,
                                      update_input_dict_with_args,
                                      which,
                                      combine_parameters
@@ -46,6 +47,8 @@ default_job_settings, gaussian_memory_headroom_fractions, global_ess_settings, i
 # reservation constant.
 GAUSSIAN_MEMORY_HEADROOM_FRACTION = gaussian_memory_headroom_fractions[0]
 
+STABILITY_KEYWORD = 'stable=(rext,noopt)'
+
 
 # job_type_1: '' for sp, irc, or composite methods, 'opt=calcfc', 'opt=(calcfc,ts,noeigen)',
 # job_type_2: '' or 'freq iop(7/33=1)' (cannot be combined with CBS-QB3)
@@ -68,6 +71,19 @@ ${xyz}${scan}${scan_trsh}${block}
 
 
 """
+
+
+def get_gaussian_basis(basis: str) -> str:
+    """
+    Get the name that Gaussian uses for a basis set, e.g., ``def2tzvp`` for ``def2-TZVP``.
+
+    Args:
+        basis (str): The basis set name.
+
+    Returns:
+        str: The Gaussian basis set name.
+    """
+    return re.sub('def2-', 'def2', basis.lower())
 
 
 class GaussianAdapter(JobAdapter):
@@ -213,13 +229,13 @@ class GaussianAdapter(JobAdapter):
                             xyz=xyz,
                             )
         if isinstance(self.level, Level) and self.level.basis is not None:
-            self.level.basis = re.sub('def2-', 'def2', self.level.basis.lower())
+            self.level.basis = get_gaussian_basis(self.level.basis)
 
-        if self.checkfile is None:
-            if os.path.isfile(os.path.join(self.local_path, 'check.chk')):
-                self.checkfile = os.path.join(self.local_path, 'check.chk')
-            elif self.species[0].checkfile is not None and os.path.isfile(self.species[0].checkfile):
-                self.checkfile = self.species[0].checkfile
+        if self.checkfile is None and species_may_read_previous_orbitals(self.species[0]):
+            if os.path.isfile(os.path.join(self.local_path, self.check_file_name)):
+                self.checkfile = self.readable_checkfile(os.path.join(self.local_path, self.check_file_name))
+            elif self.species[0].checkfile is not None:
+                self.checkfile = self.readable_checkfile(self.species[0].checkfile)
 
     def write_input_file(self) -> None:
         """
@@ -328,6 +344,13 @@ class GaussianAdapter(JobAdapter):
                 input_dict['trsh'] += ' '
             input_dict['trsh'] += 'scf=(tight, direct)'
 
+        elif self.job_type == 'stability':
+            input_dict['job_type_1'] = f'{STABILITY_KEYWORD} ' \
+                                       f'integral=(grid=ultrafine, {integral_algorithm})'
+            if input_dict['trsh']:
+                input_dict['trsh'] += ' '
+            input_dict['trsh'] += 'scf=(tight, direct)'
+
         elif self.job_type == 'scan':
             scans, scans_strings = list(), list()
             if self.rotor_index is not None and self.species[0].rotors_dict:
@@ -376,12 +399,16 @@ class GaussianAdapter(JobAdapter):
                 
             input_dict['job_type_1'] = f'irc=(CalcAll, {self.irc_direction}, maxpoints=50, stepsize=7)'
 
+        if integral_algorithm == 'Acc2E=14' \
+                and not any('Acc2E' in input_dict[key] for key in ['fine', 'job_type_1', 'job_type_2']):
+            input_dict['trsh'] = f"{input_dict['trsh']} int=(Acc2E=14)".strip()
+
         for constraint_tuple in self.constraints:
             constraint_type = constraint_type_dict[len(constraint_tuple[0])]
             constraint_atom_indices = ' '.join([str(atom_index) for atom_index in constraint_tuple[0]])
             input_dict['scan'] = '\n\n' if not input_dict['scan'] else input_dict['scan']
             input_dict['scan'] += f"{constraint_type} {constraint_atom_indices} ={constraint_tuple[1]:.2f} B\n" \
-                                  f"{constraint_type} {constraint_atom_indices} F"
+                                  f"{constraint_type} {constraint_atom_indices} F\n"
 
         if self.level.solvation_method is not None:
             input_dict['job_type_1'] += f' SCRF=({self.level.solvation_method}, Solvent={self.level.solvent})'

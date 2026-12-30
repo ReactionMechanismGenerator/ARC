@@ -9,8 +9,8 @@ import numpy as np
 from typing import TYPE_CHECKING
 
 from arc.parser import parser
-from arc.checks.common import is_ts_check_exempt
-from arc.checks.nmd import analyze_ts_normal_mode_displacement
+from arc.checks.common import get_index_of_abs_largest_neg_freq, is_ts_check_exempt, record_ts_check_warning
+from arc.checks.nmd import DEFAULT_AMPLITUDE, analyze_ts_normal_mode_displacement
 from arc.common import (ARC_PATH,
                         convert_list_index_0_to_1,
                         extremum_list,
@@ -85,14 +85,31 @@ def check_ts(reaction: ARCReaction,
                                       output=output,
                                       sp_level=sp_level,
                                       freq_scale_factor=freq_scale_factor)
-            reaction.copy_e0_values(rxn_copy)
-        check_rxn_e0(reaction=reaction, verbose=verbose)
+            if rxn_copy is not None:
+                reaction.copy_e0_values(rxn_copy)
+                if rxn_copy.ts_species.e0 is not None:
+                    reaction.ts_species.e0 = rxn_copy.ts_species.e0
+                check_rxn_e0(reaction=rxn_copy, verbose=verbose)
+                reaction.ts_species.ts_checks['E0'] = rxn_copy.ts_species.ts_checks['E0']
+                if reaction.ts_species.ts_checks['E0'] is None:
+                    missing = list(dict.fromkeys(spc.label for spc in
+                                                 rxn_copy.r_species + rxn_copy.p_species + [rxn_copy.ts_species]
+                                                 if spc.e0 is None))
+                    logger.warning(f'Could not compute E0 values for all species of reaction {reaction.label}, '
+                                   f'E0 is missing for: {", ".join(missing)}. '
+                                   f'The E0 check of TS {reaction.ts_species.label} is left undetermined.')
+            else:
+                reaction.ts_species.ts_checks['E0'] = None
+                logger.warning(f'Could not compute E0 values under the same settings for all species of reaction '
+                               f'{reaction.label}, e.g., because a freq calculation is not done, a species E0 is '
+                               f'taken from a yml file, or the statmech inputs are missing. '
+                               f'The E0 check of TS {reaction.ts_species.label} is left undetermined.')
         if reaction.ts_species.ts_checks['E0'] is None and not reaction.ts_species.ts_checks['e_elect']:
-            check_rxn_e_elect(reaction=reaction, verbose=verbose)
+            check_rxn_e_elect(reaction=reaction, verbose=verbose, check_e0=False)
 
     if 'NMD' in checks and not reaction.ts_species.ts_checks['NMD']:
         check_normal_mode_displacement(reaction, job=job)
-        if skip_nmd and not reaction.ts_species.ts_checks['NMD']:
+        if skip_nmd and reaction.ts_species.ts_checks['NMD'] is False:
             logger.warning(f'Skipping failed normal mode displacement check for TS {reaction.ts_species.label}')
             reaction.ts_species.ts_checks['NMD'] = True
 
@@ -109,9 +126,11 @@ def ts_passed_checks(species: ARCSpecies,
     """
     Check whether the TS species passes all checks other than ones specified in ``exemptions``.
 
-    The 'IRC' check is three-valued: ``True`` means the IRC endpoints correspond to the requested wells,
-    ``False`` means they positively do not, and ``None`` means the check was not performed
-    (e.g., IRC jobs were not requested). Only a ``False`` IRC verdict is considered a failure here.
+    The 'IRC' and 'NMD' checks are three-valued: ``True`` means the check was performed and passed,
+    ``False`` means it was performed and positively failed, and ``None`` means it was not performed
+    (IRC jobs were not requested; the ESS reported no normal mode displacements; the TS atom order does
+    not follow the reactant order). Only a ``False`` verdict is considered a failure for those two, so
+    that a check which could not run does not silently withhold the actions a passing TS receives.
 
     A failed 'e_elect' check is excused once 'E0' passed, as determined by
     ``checks.common.is_ts_check_exempt()``.
@@ -126,7 +145,7 @@ def ts_passed_checks(species: ARCSpecies,
     """
     exemptions = exemptions or list()
     for check, value in species.ts_checks.items():
-        if check in exemptions or (check == 'IRC' and value is None):
+        if check in exemptions or (check in ['IRC', 'NMD'] and value is None):
             continue
         if not value and not is_ts_check_exempt(check, species.ts_checks):
             if verbose:
@@ -137,6 +156,7 @@ def ts_passed_checks(species: ARCSpecies,
 
 def check_rxn_e_elect(reaction: ARCReaction,
                       verbose: bool = True,
+                      check_e0: bool = True,
                       ) -> None:
     """
     Check that the TS electronic energy is above both reactant and product wells in a ``reaction``.
@@ -145,10 +165,12 @@ def check_rxn_e_elect(reaction: ARCReaction,
     Args:
         reaction (ARCReaction): The reaction for which the TS is checked.
         verbose (bool, optional): Whether to print logging messages.
+        check_e0 (bool, optional): Whether to run the E0 check first, and skip this check if the E0 check passed.
     """
-    check_rxn_e0(reaction=reaction, verbose=verbose)
-    if reaction.ts_species.ts_checks['E0']:
-        return
+    if check_e0:
+        check_rxn_e0(reaction=reaction, verbose=verbose)
+        if reaction.ts_species.ts_checks['E0']:
+            return
     r_ee = sum_list_entries([r.e_elect for r in reaction.r_species],
                             multipliers=[reaction.get_species_count(species=r, well=0) for r in reaction.r_species])
     p_ee = sum_list_entries([p.e_elect for p in reaction.p_species],
@@ -170,8 +192,8 @@ def check_rxn_e_elect(reaction: ARCReaction,
         logger.info('\n')
         logger.warning(f"Could not get electronic energy for all species in reaction {reaction.label}.\n")
     reaction.ts_species.ts_checks['e_elect'] = None
-    if 'Could not determine TS e_elect relative to the wells; ' not in reaction.ts_species.ts_checks['warnings']:
-        reaction.ts_species.ts_checks['warnings'] += 'Could not determine TS e_elect relative to the wells; '
+    record_ts_check_warning(species=reaction.ts_species,
+                            warning='Could not determine TS e_elect relative to the wells; ')
 
 
 def compute_rxn_e0(reaction: ARCReaction,
@@ -184,7 +206,10 @@ def compute_rxn_e0(reaction: ARCReaction,
                    ) -> ARCReaction | None:
     """
     Checking the E0 values between wells and a TS in a ``reaction`` using ZPE from statmech.
-    This function computed E0 values and populates them in a copy of the given reaction instance.
+    This function computes the E0 values of the wells and of the TS in a single statmech run, without bond
+    additivity corrections, and populates them in a copy of the given reaction instance.
+    E0 values already set on the given reaction are ignored and left unchanged.
+    The E0 of a species with a ``yml_path`` is taken from that file as is.
 
     Args:
         reaction (ARCReaction): The reaction for which the TS is checked.
@@ -206,23 +231,27 @@ def compute_rxn_e0(reaction: ARCReaction,
         freq_path = os.path.join(project_directory, 'output', folder, spc.label, 'geometry', 'freq.out')
         if not spc.yml_path and not os.path.isfile(freq_path) and not species_dict[spc.label].is_monoatomic():
             return None
-    considered_labels = list()
     rxn_copy = reaction.copy()
     species_list = rxn_copy.r_species + rxn_copy.p_species + [rxn_copy.ts_species]
+    unique_species = dict()
     for species in species_list:
-        if species.label in considered_labels or species.e0:
-            continue
-        considered_labels.append(species.label)
+        species.e0 = None
+        unique_species.setdefault(species.label, species)
+        if species.yml_path:
+            logger.warning(f'The E0 of {species.label} is taken from its yml file as is, '
+                           f'and may include bond additivity corrections.')
     statmech_adapter = statmech_factory(statmech_adapter_label=kinetics_adapter,
                                         output_directory=os.path.join(project_directory, 'output'),
                                         calcs_directory=os.path.join(project_directory, 'calcs'),
                                         output_dict=output,
-                                        species=[spc for spc in species_list if spc.label in considered_labels],
+                                        species=list(unique_species.values()),
                                         bac_type=None,
                                         sp_level=sp_level,
                                         freq_scale_factor=freq_scale_factor,
                                         )
     statmech_adapter.compute_thermo(e0_only=True, skip_rotors=True)
+    for species in species_list:
+        species.e0 = unique_species[species.label].e0
     return rxn_copy
 
 
@@ -293,7 +322,7 @@ def report_ts_and_wells_energy(r_e: float,
 def check_normal_mode_displacement(reaction: ARCReaction,
                                    job: JobAdapter | None,
                                    amplitude: float | list | None = None,
-                                   ):
+                                   ) -> None:
     """
     Check the normal mode displacement by identifying bonds that break and form
     and comparing them to the expected RMG template, if available.
@@ -301,10 +330,14 @@ def check_normal_mode_displacement(reaction: ARCReaction,
     Args:
         reaction (ARCReaction): The reaction for which the TS is checked.
         job (JobAdapter): The frequency job object instance.
-        amplitude (float | list): The amplitude of the normal mode displacement motion to check.
-                                        If a list, all possible results are returned.
+        amplitude (float | list | None): The amplitude of the normal mode displacement motion to check.
+                                        If a list, each amplitude is tried in order, and the check passes
+                                        if the displacement at any one of them passes.
+                                        ``None`` selects ``DEFAULT_AMPLITUDE``; any other value is passed
+                                        through as given, including ``0`` and an empty list, which both
+                                        leave no amplitude to probe.
     """
-    amplitude = amplitude or 0.25
+    amplitude = DEFAULT_AMPLITUDE if amplitude is None else amplitude
     reaction.ts_species.ts_checks['NMD'] = analyze_ts_normal_mode_displacement(reaction=reaction,
                                                                                job=job,
                                                                                amplitude=amplitude,
@@ -353,8 +386,13 @@ def invalidate_rotors_with_both_pivots_in_a_reactive_zone(reaction: ARCReaction,
                                                      as the reaction zone. Automatically determined if not given.
     """
     rxn_zone_atom_indices = rxn_zone_atom_indices or get_rxn_zone_atom_indices(reaction, job)
+    if not rxn_zone_atom_indices:
+        logger.warning(f'No reaction zone could be determined for TS {reaction.ts_species.label}, so no rotor of '
+                       f'it was invalidated for having both pivots in the reaction zone. A rotor along the '
+                       f'reaction coordinate, if there is one, is treated as an ordinary hindered rotor.')
+        return
     if not reaction.ts_species.rotors_dict:
-        reaction.ts_species.determine_rotors()
+        reaction.ts_species.determine_rotors(reaction=reaction)
     rxn_zone_atom_indices_1 = convert_list_index_0_to_1(rxn_zone_atom_indices)
     for key, rotor in reaction.ts_species.rotors_dict.items():
         if rotor['pivots'][0] in rxn_zone_atom_indices_1 and rotor['pivots'][1] in rxn_zone_atom_indices_1:
@@ -377,9 +415,14 @@ def get_rxn_zone_atom_indices(reaction: ARCReaction,
     Returns:
         list[int]: The indices of the atoms participating in the reaction.
                    The indices are 0-indexed and sorted in an increasing order.
+                   An empty list is returned when the output file yields no normal mode displacements,
+                   since the reaction zone is derived from them alone.
     """
-    freqs, normal_mode_disp = parser.parse_normal_mode_displacement(log_file_path=job.local_path_to_output_file,
-                                                                    raise_error=False)
+    parsed_modes = parser.get_normal_mode_displacement(log_file_path=job.local_path_to_output_file,
+                                                       label=reaction.ts_species.label)
+    if parsed_modes is None:
+        return list()
+    freqs, normal_mode_disp = parsed_modes
     normal_mode_disp_rms = get_rms_from_normal_mode_disp(normal_mode_disp, freqs, reaction=reaction)
     num_of_atoms = get_expected_num_atoms_with_largest_normal_mode_disp(normal_mode_disp_rms=normal_mode_disp_rms,
                                                                         ts_guesses=reaction.ts_species.ts_guesses,
@@ -412,21 +455,6 @@ def get_rms_from_normal_mode_disp(normal_mode_disp: np.ndarray,
     for i, entry in enumerate(nmd):
         rms.append(((entry[0] ** 2 + entry[1] ** 2 + entry[2] ** 2) ** 0.5) * masses[i] ** 0.55)
     return rms
-
-
-def get_index_of_abs_largest_neg_freq(freqs: np.ndarray) -> int | None:
-    """
-    Get the index of the |largest| negative frequency.
-
-    Args:
-        freqs (np.ndarray): Entries are frequency values.
-
-    Returns:
-        int | None: The 0-index of the largest absolute negative frequency.
-    """
-    if not len(freqs) or all(freq > 0 for freq in freqs):
-        return None
-    return list(freqs).index(min(freqs))
 
 
 def get_expected_num_atoms_with_largest_normal_mode_disp(normal_mode_disp_rms: list[float],

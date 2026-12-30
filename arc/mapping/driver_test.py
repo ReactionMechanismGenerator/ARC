@@ -7,8 +7,10 @@ This module contains unit tests of the arc.mapping.driver module
 
 import os
 import unittest
+import unittest.mock as mock
 
 from arc.common import ARC_PATH, logger
+from arc.imports import settings
 from arc.family import get_reaction_family_products
 from arc.mapping.driver import *
 from arc.reaction import ARCReaction
@@ -16,6 +18,11 @@ from arc.mapping.engine import check_atom_map, label_species_atoms, map_pairs
 from arc.species.species import ARCSpecies
 
 from itertools import permutations
+
+
+def sorted_bonds(bonds: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """A list of bonds as a sorted list of sorted index pairs."""
+    return sorted(tuple(sorted(bond)) for bond in bonds)
 
 
 class TestMappingDriver(unittest.TestCase):
@@ -859,6 +866,93 @@ class TestMappingDriver(unittest.TestCase):
         self.assertIn(rxn_4.atom_map[:5], [[0, 1, 2, 8, 7], [0, 1, 2, 7, 8]])
         self.assertIn(tuple(rxn_4.atom_map[5: 8]), list(permutations([3, 4, 5])))
         self.assertEqual(rxn_4.atom_map[8:], [6, 9])
+
+    def test_a_pinned_family_found_only_in_reverse_sets_the_map(self):
+        """Test that a reaction mapped through its flipped copy keeps the family named for it, so the atom map follows
+        that family's recipe. R_Addition_MultipleBond_Disprop is outside 'default' and matches this reaction only in
+        reverse, while Disproportionation, which 'default' includes, matches it too."""
+        def build_rxn(family=None):
+            return ARCReaction(r_species=[ARCSpecies(label='A', smiles='[Li]OC(=O)OCC'), ARCSpecies(label='B', smiles='C=C')],
+                               p_species=[ARCSpecies(label='C', smiles='[Li]OC(=O)OC[CH2]'),
+                                          ARCSpecies(label='D', smiles='C[CH2]')],
+                               family=family)
+        with mock.patch.dict(settings, {'rmg_family_set': 'default'}):
+            pinned = build_rxn(family='R_Addition_MultipleBond_Disprop')
+            self.assertTrue(all(pd['discovered_in_reverse'] for pd in pinned.product_dicts))
+            flipped = prepare_flipped_reaction(pinned)
+            self.assertEqual(flipped.family, 'R_Addition_MultipleBond_Disprop')
+            self.assertEqual(flipped.family_source, 'input')
+            self.assertEqual({(pd['family'], pd['discovered_in_reverse']) for pd in flipped.product_dicts},
+                             {('R_Addition_MultipleBond_Disprop', False)})
+            recipe_formed, recipe_broken, _ = flipped.get_reactive_bonds_from_family()
+            flipped.atom_map = map_reaction(flipped)
+            map_formed, map_broken = flipped.get_formed_and_broken_bonds()
+            self.assertEqual((sorted_bonds(map_formed), sorted_bonds(map_broken)),
+                             (sorted_bonds(recipe_formed), sorted_bonds(recipe_broken)))
+            pinned_formed, pinned_broken = pinned.get_formed_and_broken_bonds()
+            self.assertEqual((sorted_bonds(pinned_formed), sorted_bonds(pinned_broken)), ([(3, 13)], [(4, 5)]))
+            unpinned = build_rxn()
+            self.assertEqual(unpinned.family, 'Disproportionation')
+            self.assertNotEqual(unpinned.atom_map, pinned.atom_map)
+
+    def test_prepare_flipped_reaction_with_a_named_family_that_does_not_match(self):
+        """Test that no flipped reaction is returned, rather than one with another family, when the family named for
+        the reaction does not match it flipped."""
+        rxn = ARCReaction(r_species=[ARCSpecies(label='C2H5Cl', smiles='CCCl')],
+                          p_species=[ARCSpecies(label='C2H4', smiles='C=C'), ARCSpecies(label='HCl', smiles='Cl')])
+        rxn.family = 'H_Abstraction'
+        self.assertIsNone(prepare_flipped_reaction(rxn))
+
+    def test_map_reaction_with_a_named_family_that_matches_in_neither_direction(self):
+        """Test that mapping returns None, without raising, when the flipped copy of a reaction whose named family
+        matches it in neither direction is not made."""
+        rxn = ARCReaction(r_species=[ARCSpecies(label='C2H5Cl', smiles='CCCl')],
+                          p_species=[ARCSpecies(label='C2H4', smiles='C=C'), ARCSpecies(label='HCl', smiles='Cl')])
+        rxn.family = 'H_Abstraction'
+        self.assertIsNone(map_reaction(rxn, flip=True))
+
+    def test_prepare_flipped_reaction_seeds_a_forward_template(self):
+        """Test that the flipped reaction is given a family that matches it in the forward direction.
+
+        ``flip_reaction`` resets the family, so the flipped copy would otherwise re-derive its product
+        dictionaries with the default family set, come back empty, and leave the flip retry with nothing.
+        """
+        rxn = ARCReaction(r_species=[ARCSpecies(label='C2H5Cl', smiles='CCCl')],
+                          p_species=[ARCSpecies(label='C2H4', smiles='C=C'),
+                                     ARCSpecies(label='HCl', smiles='Cl')])
+        rxn.product_dicts = rxn.get_product_dicts(rmg_family_set='all')
+        flipped = prepare_flipped_reaction(rxn)
+        self.assertEqual(flipped.family, 'XY_Addition_MultipleBond')
+        self.assertTrue(flipped.product_dicts)
+        self.assertFalse(flipped.product_dicts[0]['discovered_in_reverse'])
+        # Only the chosen family's dictionaries survive, so a recipe can never be paired with another
+        # family's label map.
+        self.assertEqual({pd['family'] for pd in flipped.product_dicts}, {'XY_Addition_MultipleBond'})
+        # The template products of a forward discovery are isomorphic to that reaction's own products.
+        template_products = flipped.product_dicts[0]['products']
+        self.assertEqual(len(template_products), len(flipped.p_species))
+        self.assertTrue(any(flipped.p_species[0].is_isomorphic(mol) for mol in template_products))
+
+    def test_map_reaction_with_a_reverse_discovered_template(self):
+        """Test mapping an elimination whose family only matches it in the addition direction.
+
+        ``XY_Addition_MultipleBond`` matches HX elimination only in reverse, so the template's 'products'
+        are isomorphic to the reaction's reactants. Both ``get_template_product_order`` and
+        ``reorder_p_label_map`` compare against the reaction's products, so the forward attempt fails until
+        the reaction is flipped first.
+        """
+        rxn = ARCReaction(r_species=[ARCSpecies(label='C2H5Cl', smiles='CCCl')],
+                          p_species=[ARCSpecies(label='C2H4', smiles='C=C'),
+                                     ARCSpecies(label='HCl', smiles='Cl')])
+        rxn.product_dicts = rxn.get_product_dicts(rmg_family_set='all')
+        rxn.family = rxn.product_dicts[0]['family']
+        rxn.family_own_reverse = rxn.product_dicts[0]['own_reverse']
+        self.assertEqual(rxn.family, 'XY_Addition_MultipleBond')
+        self.assertTrue(rxn.product_dicts[0]['discovered_in_reverse'])
+        atom_map = map_reaction(rxn=rxn, backend='ARC')
+        self.assertIsNotNone(atom_map)
+        self.assertEqual(sorted(atom_map), list(range(len(atom_map))))
+        self.assertTrue(check_atom_map(rxn))
 
     def test_map_flipped_reaction(self):
         """Test the map_flipped_reaction() function."""
@@ -1813,6 +1907,91 @@ class TestMappingDriver(unittest.TestCase):
             else:
                 self.assertIn(atom_map[int(atom.label)], c_symmetry_h_2 if atom.symbol == "C" else h_symmetry2)
         self.assertTrue(check_atom_map(rxn=rxn))
+
+
+
+    def test_hydrogens_stay_on_their_heavy_atom_in_cycloadditions(self):
+        """Test that a cycloaddition map does not move hydrogens between heavy atoms"""
+        # No X-H bond changes in a cycloaddition, so a correct map obeys
+        # parent_P(map[h]) == map[parent_R(h)] for every hydrogen h. Both reactions below add across a
+        # symmetric ethene, where several backbone candidates tie and the family template has to settle
+        # the choice; the template's labeled atoms must carry their hydrogens with them.
+        ch2_adj = """1 *3 C u0 p1 c0 {2,S} {3,S}
+2    H u0 p0 c0 {1,S}
+3    H u0 p0 c0 {1,S}"""
+        c2h4_adj = """1 *1 C u0 p0 c0 {2,D} {3,S} {6,S}
+2 *2 C u0 p0 c0 {1,D} {4,S} {5,S}
+3    H u0 p0 c0 {1,S}
+4    H u0 p0 c0 {2,S}
+5    H u0 p0 c0 {2,S}
+6    H u0 p0 c0 {1,S}"""
+        c3h6_adj = """1 *3 C u0 p0 c0 {2,S} {3,S} {4,S} {5,S}
+2 *1 C u0 p0 c0 {1,S} {3,S} {6,S} {9,S}
+3 *2 C u0 p0 c0 {1,S} {2,S} {7,S} {8,S}
+4    H u0 p0 c0 {1,S}
+5    H u0 p0 c0 {1,S}
+6    H u0 p0 c0 {2,S}
+7    H u0 p0 c0 {3,S}
+8    H u0 p0 c0 {3,S}
+9    H u0 p0 c0 {2,S}"""
+        c4h6_adj = """1  *5 C u0 p0 c0 {2,S} {3,D} {5,S}
+2  *4 C u0 p0 c0 {1,S} {4,D} {6,S}
+3  *6 C u0 p0 c0 {1,D} {7,S} {8,S}
+4  *3 C u0 p0 c0 {2,D} {9,S} {10,S}
+5     H u0 p0 c0 {1,S}
+6     H u0 p0 c0 {2,S}
+7     H u0 p0 c0 {3,S}
+8     H u0 p0 c0 {3,S}
+9     H u0 p0 c0 {4,S}
+10    H u0 p0 c0 {4,S}"""
+        c6h10_adj = """1  *2 C u0 p0 c0 {2,S} {3,S} {7,S} {8,S}
+2  *1 C u0 p0 c0 {1,S} {4,S} {9,S} {10,S}
+3  *6 C u0 p0 c0 {1,S} {5,S} {11,S} {12,S}
+4  *3 C u0 p0 c0 {2,S} {6,S} {13,S} {14,S}
+5  *5 C u0 p0 c0 {3,S} {6,D} {15,S}
+6  *4 C u0 p0 c0 {4,S} {5,D} {16,S}
+7     H u0 p0 c0 {1,S}
+8     H u0 p0 c0 {1,S}
+9     H u0 p0 c0 {2,S}
+10    H u0 p0 c0 {2,S}
+11    H u0 p0 c0 {3,S}
+12    H u0 p0 c0 {3,S}
+13    H u0 p0 c0 {4,S}
+14    H u0 p0 c0 {4,S}
+15    H u0 p0 c0 {5,S}
+16    H u0 p0 c0 {6,S}"""
+
+        def hydrogen_parents(species_list):
+            """Return a hydrogen index to parent heavy atom index dict, in running atom indices"""
+            parents, offset = dict(), 0
+            for spc in species_list:
+                atoms = spc.mol.atoms
+                index = {atom: i for i, atom in enumerate(atoms)}
+                for i, atom in enumerate(atoms):
+                    if atom.element.symbol == 'H':
+                        heavy = [index[n] + offset for n in atom.edges if n.element.symbol != 'H']
+                        if len(heavy) == 1:
+                            parents[i + offset] = heavy[0]
+                offset += len(atoms)
+            return parents
+
+        for r_adjlists, p_adjlists, expected_family in [([ch2_adj, c2h4_adj], [c3h6_adj], '1+2_Cycloaddition'),
+                                                        ([c4h6_adj, c2h4_adj], [c6h10_adj], 'Diels_alder_addition')]:
+            rxn = ARCReaction(r_species=[ARCSpecies(label=f'r{i}', adjlist=adj)
+                                         for i, adj in enumerate(r_adjlists)],
+                              p_species=[ARCSpecies(label=f'p{i}', adjlist=adj)
+                                         for i, adj in enumerate(p_adjlists)])
+            self.assertEqual(rxn.family, expected_family)
+            atom_map = map_reaction(rxn)
+            self.assertIsNotNone(atom_map)
+            self.assertTrue(check_atom_map(rxn))
+            reactants, products = rxn.get_reactants_and_products(return_copies=True)
+            r_parents, p_parents = hydrogen_parents(reactants), hydrogen_parents(products)
+            for h, parent in r_parents.items():
+                self.assertEqual(p_parents[atom_map[h]], atom_map[parent],
+                                 msg=f'In {rxn.label}, H {h} sits on heavy atom {parent} but maps to '
+                                     f'H {atom_map[h]}, which sits on {p_parents[atom_map[h]]}, '
+                                     f'while {parent} maps to {atom_map[parent]}.')
 
 
     @classmethod

@@ -33,7 +33,8 @@ Top-Level Keys
 Project and execution:
 
 * ``project`` - project name. Required for new projects.
-* ``project_directory`` - local directory for project output.
+* ``project_directory`` - local directory for project output. A relative path is counted from the folder of the
+  input file, and ``~`` is the home folder.
 * ``verbose`` - logging level.
 * ``running_jobs`` - restart state for submitted jobs.
 * ``output`` - restart/status state for species.
@@ -114,10 +115,39 @@ Identity and structure:
 * ``mol`` - RMG Molecule object when using the Python API.
 * ``species_dict`` - dictionary representation used in restarts/API workflows.
 
+.. note::
+
+    When a species is given as a dictionary (a ``species_dict``, or a mapping in the ``species`` list of the
+    input file) whose ``mol`` key holds a serialized graph - the nested mapping of atoms, edges and
+    ``atom_order`` that ARC writes to ``restart.yml``, not an adjacency list string - that graph is used as
+    given and is not re-perceived from the coordinates. This keeps a restarted or copied species identical to
+    the one that was saved, since perception may return a different resonance structure or connectivity for
+    the same coordinates.
+
+    Copying a ``mol`` block out of a restart file and into an input file therefore carries its bond orders,
+    formal charges and atom order into the new run, including into rotor identification, bond corrections and
+    atom mapping, and coordinates that disagree with it are no longer rejected at load time. Give ``smiles``,
+    ``inchi`` or ``adjlist`` instead to have the graph perceived from the coordinates.
+
 Charge, spin, and TS metadata:
 
-* ``charge`` - integer charge.
-* ``multiplicity`` - spin multiplicity.
+* ``charge`` - integer charge. A TS of a reaction takes the reaction's charge if it is not given, and a
+  charge that differs from the reaction's stops ARC. A species that is not a TS takes the net charge of its
+  ``smiles``, ``inchi`` or ``adjlist`` if it is not given; with coordinates only, or beside a ``mol``, it is
+  then 0.
+* ``multiplicity`` - spin multiplicity. A TS of a reaction takes the reaction's multiplicity if it is not
+  given, and one that differs from the reaction's is used with a warning. A TS that serves two reactions of a
+  different charge or multiplicity, and that does not state the value, stops ARC.
+  ARC also stops, before any job, if a TS has coordinates, here or as the ``ts_xyz_guess`` of its reaction, and
+  its multiplicity is neither given nor known from one of its reactions.
+  A ``smiles`` or ``inchi`` with a multiplicity gives the structure of that state if its radicals sit on one
+  atom. For another singlet, for example singlet O2, the structure stays that of the triplet.
+  The rules of ``charge`` and ``multiplicity`` do not touch a TS with a ``yml_path``. The search for a TS guess
+  runs at the charge and multiplicity of the reaction, and the TS's own jobs run at the given ones.
+* ``deduced_state`` - written by ARC for a TS, not set by the user: the ``charge`` and the ``multiplicity`` that
+  ARC took itself, with their values. A value that is edited in the restart file counts as given.
+  A TS with results keeps its state: ARC stops if the reaction would change it, or if a value was edited after
+  jobs had finished. In a restart file of an older ARC, which holds no values here, ARC cannot see such an edit.
 * ``number_of_radicals`` - radical count override.
 * ``is_ts`` - whether this species is a transition state.
 * ``ts_number`` - TS index.
@@ -131,7 +161,7 @@ Thermo and output behavior:
 * ``include_in_thermo_lib`` - include species in output thermo library.
 * ``e0_only`` - compute/store only E0 where applicable.
 * ``bond_corrections`` - custom bond correction data.
-* ``bdes`` - bond dissociation energy atom-pair list.
+* ``bdes`` - bond dissociation energy atom-pair list; ``all_h`` (alone or as a list entry) adds every X-H bond.
 * ``checkfile`` - ESS checkfile path.
 * ``run_time`` - restart/runtime metadata.
 
@@ -143,10 +173,14 @@ Conformers, rotors, and geometry controls:
 * ``consider_all_diastereomers`` - consider all diastereomers during conformer generation.
 * ``fragments`` - fragment atom indices.
 * ``active`` - active-space metadata.
-* ``external_symmetry`` - external symmetry number.
-* ``optical_isomers`` - number of optical isomers.
+* ``external_symmetry`` - external symmetry number (not including rotor symmetries). Passed to Arkane when
+  given; otherwise Arkane derives it from the point group of the optimized conformer.
+* ``optical_isomers`` - number of optical isomers (1 or 2) that Arkane multiplies the partition function by.
+  Passed to Arkane when given; otherwise Arkane derives it from the point group of the optimized conformer
+  (2 for a chiral point group).
 * ``multi_species`` - multi-species label.
-* ``keep_mol`` - preserve the molecule object.
+* ``keep_mol`` - preserve the molecule object, i.e., keep the given 2D graph instead of the one perceived from
+  the coordinates. Not needed for a serialized ``mol`` graph, which is kept regardless (see the note above).
 * ``project_directory`` - species-specific project directory metadata.
 
 Reaction Entries
@@ -203,7 +237,8 @@ Accepted level dictionary keys are:
 * ``compatible_ess``
 * ``solvation_method``
 * ``solvent``
-* ``solvation_scheme_level``
+* ``solvation_scheme_level``: ARC computes single-point energies at this level with and without
+  solvation, but does not yet apply them to thermo or kinetics.
 * ``args``
 * ``year``
 
@@ -223,6 +258,7 @@ Current job type keys are:
 * ``rotors``
 * ``irc``
 * ``orbitals``
+* ``stability``
 * ``onedmin``
 * ``bde``
 
@@ -242,6 +278,46 @@ Example:
      freq: true
      sp: true
      rotors: false
+     stability: false
+
+``conf_opt``, ``opt``, ``fine``, ``freq``, ``sp``, ``rotors`` and ``irc`` default to
+``true`` when omitted; ``conf_sp``, ``orbitals``, ``stability``, ``onedmin`` and ``bde``
+default to ``false``.
+
+Wavefunction Stability Analysis
+-------------------------------
+
+``stability`` is off by default and is opt-in through ``job_types``. ARC has implemented
+the analysis for Gaussian and for ORCA so far; other ESSs are not wired up yet, and a run
+whose optimization jobs go to another ESS is told so once per ESS in the log rather than
+silently producing nothing. The two ESSs test the same space and agree on the verdict; in
+ORCA the analysis always follows an instability it finds, since ORCA 6.0.0 aborts rather
+than merely reporting one, and the sector of a restricted reference's instability is read
+off the solution it relaxes into.
+
+It runs once per species, as soon as that species' optimization converges and before the
+frequency job, the single point, the IRC and the rotor scans, so that those jobs inherit
+the reference and the geometry the verdict settles on. It runs only for a transition state
+or for a species whose optimization actually ran with a restricted reference - a restricted
+reference is the only one the analysis can inform, since a restricted solution gives the
+same energy as an unrestricted one if and only if it is stable. It is further limited to
+DFT and Hartree-Fock optimization levels, and needs the checkfile the optimization job
+wrote, so that the SCF under test is the converged one the later jobs build on.
+
+What it buys you: a verdict recorded in the log and in ``output.yml`` saying whether the
+converged wavefunction is a genuine minimum in the space of orbital rotations, together
+with the label and eigenvalue of any negative stability-matrix root, and whether the
+analytic frequencies are invalidated by it. For a transition state the verdict can also
+decide the restricted-versus-unrestricted reference of the jobs that follow. See
+:ref:`Advanced Features <advanced>` for the full treatment, including which instabilities
+invalidate analytic frequencies and what an adopted verdict does and does not correct.
+
+``specific_job_type`` cannot be used to request it. That key replaces ``job_types``
+wholesale with a dictionary in which only the named job type is ``true``, so
+``specific_job_type: stability`` switches off the ``opt``, ``freq`` and ``sp`` jobs the
+analysis is spawned from and nothing runs at all (``bde`` is special-cased to re-enable
+them; ``stability`` is not). Any other value of ``specific_job_type`` likewise sets
+``stability`` to ``false``. Request it through ``job_types``.
 
 ESS Settings
 ------------

@@ -8,6 +8,10 @@ repository. Install ARC on every machine that will execute ARC itself. Electroni
 structure software can be local to that machine or available on remote servers
 that ARC reaches over SSH.
 
+Conda itself comes from `Miniforge <https://conda-forge.org/download/>`_ or
+`Miniconda <https://www.anaconda.com/docs/getting-started/miniconda/install>`_.
+Install one of them first if ``conda`` is not already available.
+
 ARC currently targets Python 3.14 through ``environment.yml`` and
 ``pyproject.toml``. Linux and macOS are the supported practical targets. Windows
 is not expected to be smooth unless used through a Linux-like environment.
@@ -30,11 +34,15 @@ Compile ARC's Cython extensions:
 
    make compile
 
-Run the unit tests when you want to verify the installation:
+To verify the installation, run the unit tests after ``make install-rmg``, which
+installs the RMG database that they need:
 
 .. code-block:: bash
 
+   make install-rmg
    make test
+
+The tests of optional programs that are not installed are skipped.
 
 If you only need the Docker image, see :ref:`docker`.
 
@@ -80,6 +88,11 @@ Useful Make targets include:
    make install-torchani  # TorchANI support
    make install-ob        # OpenBabel support
    make install-all       # install the full external stack
+
+``make install-rmg`` creates a separate ``rmg_env`` with the conda ``rmg`` 4.0.0
+package (which bundles RMG-database 4.0.0) on Python 3.11, apart from ``arc_env``'s
+Python 3.14. If an ``rmg_env`` on another Python or RMG version already exists, the
+installer stops and prints the command to remove it, rather than changing it in place.
 
 The RMG installer accepts flags:
 
@@ -171,18 +184,28 @@ configuration:
 Most users should keep a short ``~/.arc/settings.py`` containing only changed
 values, such as ``servers``, ``global_ess_settings``, ``levels_ess``, and job
 defaults. Missing values fall back to ARC's repository defaults.
+For ``default_job_types``, ``default_levels_of_theory`` and ``preserve_params_in_scan``,
+a key that the local file leaves out takes ARC's default. Only the name-keyed mapping
+``default_levels_of_theory['freq_for_composite']`` also merges per method name, retaining
+omitted methods. Each level of theory, including a level given as a dictionary, replaces
+the whole default level; other nested values also replace their defaults whole.
+Every other setting in the local file replaces ARC's whole.
 
 Remote Servers and SSH
 ----------------------
 
-Use SSH keys for remote servers. A remote server entry needs:
+Remote servers are reached over SSH. A remote server entry needs:
 
 * ``cluster_soft`` - one of the cluster software names configured in ARC;
 * ``address`` - SSH hostname;
 * ``un`` - username;
-* ``key`` - path to the private SSH key on the machine running ARC.
+* ``path`` - the absolute path on the server holding the user directories, under which
+  ARC runs. See :doc:`remote_submission`.
 
-Example:
+Authentication is by SSH key. The recommended setup is to load the key into an
+ssh-agent and leave the server entry without a ``key``, in which case ARC falls back
+to the agent and then to the default key paths (``~/.ssh/id_rsa``,
+``~/.ssh/id_ecdsa``, ``~/.ssh/id_ed25519``):
 
 .. code-block:: python
 
@@ -190,12 +213,39 @@ Example:
        'my_slurm': {
            'cluster_soft': 'Slurm',
            'address': 'login.cluster.edu',
+           'path': '/home',
            'un': 'my_user',
-           'key': '/home/my_user/.ssh/id_rsa',
            'cpus': 32,
            'memory': 128,
        },
    }
+
+Two optional keys control the connection:
+
+* ``key`` - the path, on the machine running ARC, of the SSH **private** key to
+  authenticate with. Set it only when you are not using an agent. The file must
+  exist and be readable, or the connection fails.
+* ``strict_host_key_checking`` - ``False`` by default, meaning a host that is
+  absent from ``known_hosts`` is only warned about. Set it to ``True`` to refuse
+  such hosts outright, having first seeded ``~/.ssh/known_hosts``.
+
+.. code-block:: python
+
+   servers = {
+       'my_slurm': {
+           'cluster_soft': 'Slurm',
+           'address': 'login.cluster.edu',
+           'path': '/home',
+           'un': 'my_user',
+           'key': '/home/my_user/.ssh/id_ed25519',
+           'strict_host_key_checking': True,
+           'cpus': 32,
+           'memory': 128,
+       },
+   }
+
+See :ref:`remote_submission` for the full details, including how to do this from
+the Docker image.
 
 Local and HPC Execution
 -----------------------
@@ -264,6 +314,7 @@ After activating ``arc_env``:
 .. code-block:: bash
 
    make compile
+   make install-rmg
    make test
 
 For a smaller functional check, run a minimal YAML project from :ref:`examples`.

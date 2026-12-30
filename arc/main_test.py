@@ -7,19 +7,26 @@ This module contains unit tests for the arc.main module
 
 import logging
 import os
+import re
 import shutil
 import subprocess
 import tempfile
 import unittest
-from unittest import mock
+from types import SimpleNamespace
+from unittest.mock import patch
 
-from arc.common import ARC_PATH, get_logger
+from arc.common import ARC_INPUT_SCHEMA_VERSION, ARC_TESTING_PATH, VERSION, get_logger, read_yaml_file
 from arc.exceptions import InputError
 from arc.imports import settings
+from arc.job.adapters.common import ts_adapters_by_rmg_family
 from arc.job.adapters.gaussian import GaussianAdapter
 from arc.job.ssh import SSHClient
 from arc.level import Level
-from arc.main import ARC, process_adaptive_levels
+from arc.main import ARC, process_adaptive_levels, ts_adapter_failure_lines
+from arc.parser.parser import parse_geometry
+from arc.plotter import save_thermo_lib
+from arc.scheduler import Scheduler
+from arc.settings.settings import default_levels_of_theory as repo_default_levels_of_theory
 from arc.species.species import ARCSpecies
 
 servers = settings['servers']
@@ -36,6 +43,8 @@ class TestARC(unittest.TestCase):
         A method that is run before all unit tests in this class.
         """
         cls.maxDiff = None
+        cls.scratch_dir = tempfile.mkdtemp(prefix='arc_test_main_')
+        cls.addClassCleanup(shutil.rmtree, cls.scratch_dir, ignore_errors=True)
         cls.servers = servers.keys()
         cls.job_types1 = {'conf_opt': True,
                           'opt': True,
@@ -48,12 +57,6 @@ class TestARC(unittest.TestCase):
                           'lennard_jones': False,
                           'bde': True,
                           }
-        projects = ['arc_project_for_testing_delete_after_usage_test_from_dict',
-                    'arc_model_chemistry_test', 'arc_test', 'test', 'unit_test_specific_job', 'wrong']
-        for project in projects:
-            project_directory = os.path.join(ARC_PATH, 'Projects', project)
-            if os.path.isdir(project_directory):
-                shutil.rmtree(project_directory, ignore_errors=True)
 
     def test_as_dict(self):
         """Test the as_dict() method of ARC"""
@@ -62,6 +65,7 @@ class TestARC(unittest.TestCase):
                           compute_thermo=False,
                           )
         arc0 = ARC(project='arc_test',
+                   project_directory=os.path.join(self.scratch_dir, 'arc_test'),
                    job_types=self.job_types1,
                    species=[spc1],
                    level_of_theory='ccsd(t)-f12/cc-pvdz-f12//b3lyp/6-311+g(3df,2p)',
@@ -74,7 +78,9 @@ class TestARC(unittest.TestCase):
         self.assertIn("'C-C': 1", long_thermo_description)
         self.assertIn("'C-H': 6", long_thermo_description)
         # mol.atoms are not tested since all id's (including connectivity) changes depending on how the test is run.
-        expected_dict = {'arkane_level_of_theory': {'basis': 'cc-pvdz-f12',
+        expected_dict = {'schema_version': ARC_INPUT_SCHEMA_VERSION,
+                         'arc_version': VERSION,
+                         'arkane_level_of_theory': {'basis': 'cc-pvdz-f12',
                                                     'method': 'ccsd(t)-f12',
                                                     'method_type': 'wavefunction',
                                                     'software': 'molpro'},
@@ -123,7 +129,8 @@ class TestARC(unittest.TestCase):
                                        'opt': True,
                                        'orbitals': False,
                                        'rotors': False,
-                                       'sp': True},
+                                       'sp': True,
+                                       'stability': False},
                          'max_job_time': 120,
                          'opt_level': {'basis': '6-311+g(3df,2p)',
                                        'method': 'b3lyp',
@@ -178,10 +185,12 @@ class TestARC(unittest.TestCase):
                                      'optical_isomers': 1,
                                      'rotors_dict': {},
                                      'xyzs': []}],
-                        'project_directory': os.path.join(ARC_PATH, 'Projects',
-                                                          'arc_project_for_testing_delete_after_usage_test_from_dict'),
+                        'project_directory': os.path.join(
+                            self.scratch_dir, 'arc_project_for_testing_delete_after_usage_test_from_dict'),
                         }
-        arc1 = ARC(project='wrong', freq_scale_factor=0.95)
+        arc1 = ARC(project='wrong',
+                   project_directory=os.path.join(self.scratch_dir, 'wrong'),
+                   freq_scale_factor=0.95)
         self.assertEqual(arc1.freq_scale_factor, 0.95)  # user input
         arc2 = ARC(**restart_dict)
         self.assertEqual(arc2.freq_scale_factor, 0.96)  # loaded from the restart dict
@@ -199,12 +208,63 @@ class TestARC(unittest.TestCase):
         """Test the from_dict() method of ARC"""
         restart_dict = {'specific_job_type': 'bde',
                         'project': 'unit_test_specific_job',
-                        'project_directory': os.path.join(ARC_PATH, 'Projects', 'unit_test_specific_job'),
+                        'project_directory': os.path.join(self.scratch_dir, 'unit_test_specific_job'),
                         }
         arc1 = ARC(**restart_dict)
         job_type_expected = {'conf_opt': False, 'conf_sp': False, 'opt': True, 'freq': True, 'sp': True, 'rotors': False,
-                             'orbitals': False, 'bde': True, 'onedmin': False, 'fine': True, 'irc': False}
+                             'orbitals': False, 'bde': True, 'onedmin': False, 'fine': True, 'irc': False,
+                             'stability': False}
         self.assertEqual(arc1.job_types, job_type_expected)
+
+    def test_rotor_scan_resolution_input_key(self):
+        """Test the rotor_scan_resolution input key is parsed, stored, and round-tripped."""
+        arc0 = ARC(project='arc_test_scan_res',
+                   project_directory=os.path.join(self.scratch_dir, 'arc_test_scan_res'),
+                   rotor_scan_resolution=4.0)
+        self.assertEqual(arc0.rotor_scan_resolution, 4.0)
+        self.assertEqual(arc0.as_dict()['rotor_scan_resolution'], 4.0)
+        # Absent the key, the attribute is None and it is not written to the restart dict,
+        # so an existing project's restart file is byte-identical to before this change.
+        arc1 = ARC(project='arc_test_no_scan_res',
+                   project_directory=os.path.join(self.scratch_dir, 'arc_test_no_scan_res'))
+        self.assertIsNone(arc1.rotor_scan_resolution)
+        self.assertNotIn('rotor_scan_resolution', arc1.as_dict())
+
+    def test_rotor_scan_resolution_guard(self):
+        """Test that a rotor scan resolution coarser than 20 degrees is refused."""
+        with self.assertRaises(InputError):
+            ARC(project='arc_test_coarse_scan_res',
+                project_directory=os.path.join(self.scratch_dir, 'arc_test_coarse_scan_res'),
+                rotor_scan_resolution=30.0)
+        with self.assertRaises(InputError):
+            ARC(project='arc_test_nonpositive_scan_res',
+                project_directory=os.path.join(self.scratch_dir, 'arc_test_nonpositive_scan_res'),
+                rotor_scan_resolution=0.0)
+        # A non-numeric type (e.g. a quoted YAML value) is refused with a consistent InputError
+        # rather than raising a raw TypeError from the numeric comparison.
+        with self.assertRaises(InputError):
+            ARC(project='arc_test_str_scan_res',
+                project_directory=os.path.join(self.scratch_dir, 'arc_test_str_scan_res'),
+                rotor_scan_resolution='4.0')
+        # A bool is an int subclass; it must be refused rather than silently read as 1 or 0.
+        with self.assertRaises(InputError):
+            ARC(project='arc_test_true_scan_res',
+                project_directory=os.path.join(self.scratch_dir, 'arc_test_true_scan_res'),
+                rotor_scan_resolution=True)
+        with self.assertRaises(InputError):
+            ARC(project='arc_test_false_scan_res',
+                project_directory=os.path.join(self.scratch_dir, 'arc_test_false_scan_res'),
+                rotor_scan_resolution=False)
+        # A value that does not divide 360 evenly leaves a fractional final step and is refused.
+        with self.assertRaises(InputError):
+            ARC(project='arc_test_indivisible_scan_res',
+                project_directory=os.path.join(self.scratch_dir, 'arc_test_indivisible_scan_res'),
+                rotor_scan_resolution=7.0)
+        # Exactly 20 degrees (18 points) is the coarsest still accepted.
+        arc0 = ARC(project='arc_test_boundary_scan_res',
+                   project_directory=os.path.join(self.scratch_dir, 'arc_test_boundary_scan_res'),
+                   rotor_scan_resolution=20.0)
+        self.assertEqual(arc0.rotor_scan_resolution, 20.0)
 
     def test_check_project_name(self):
         """Test project name invalidity"""
@@ -219,56 +279,145 @@ class TestARC(unittest.TestCase):
 
     def test_determine_model_chemistry_and_freq_scale_factor(self):
         """Test determining the model chemistry and the frequency scaling factor"""
-        arc0 = ARC(project='arc_model_chemistry_test', level_of_theory='CBS-QB3')
+        arc0 = ARC(project='arc_model_chemistry_test',
+                   project_directory=os.path.join(self.scratch_dir, 'arc_model_chemistry_test'),
+                   level_of_theory='CBS-QB3')
         self.assertEqual(str(arc0.arkane_level_of_theory), "cbs-qb3, software: gaussian")
         self.assertEqual(arc0.freq_scale_factor, 1.004)
 
-        arc1 = ARC(project='arc_model_chemistry_test', level_of_theory='cbs-qb3-paraskevas')
+        arc1 = ARC(project='arc_model_chemistry_test',
+                   project_directory=os.path.join(self.scratch_dir, 'arc_model_chemistry_test'),
+                   level_of_theory='cbs-qb3-paraskevas')
         self.assertEqual(str(arc1.arkane_level_of_theory), 'cbs-qb3-paraskevas, software: gaussian')
         self.assertEqual(arc1.freq_scale_factor, 1.004)
         self.assertEqual(arc1.bac_type, 'p')
 
         arc2 = ARC(project='arc_model_chemistry_test',
+                   project_directory=os.path.join(self.scratch_dir, 'arc_model_chemistry_test'),
                    level_of_theory='ccsd(t)-f12/cc-pvtz-f12//m062x/cc-pvtz')
         self.assertEqual(str(arc2.arkane_level_of_theory), 'ccsd(t)-f12/cc-pvtz-f12, software: molpro')
         self.assertEqual(arc2.freq_scale_factor, 0.955)
 
         arc3 = ARC(project='arc_model_chemistry_test',
+                   project_directory=os.path.join(self.scratch_dir, 'arc_model_chemistry_test'),
                    sp_level='ccsd(t)-f12/cc-pvtz-f12', opt_level='wb97xd/def2tzvp')
         self.assertEqual(str(arc3.arkane_level_of_theory), 'ccsd(t)-f12/cc-pvtz-f12, software: molpro')
         self.assertEqual(arc3.freq_scale_factor, 0.988)
+
+    def test_g4_composite_takes_its_prescribed_freq_level_and_scale_factor(self):
+        """Test that ARC pairs the G4 composite with the level the shipped settings prescribe.
+
+        Patched with the repository's own mapping rather than read live: ``arc/imports.py`` overlays
+        ``~/.arc/settings.py``, which may still carry the pre-mapping ``'B3LYP/CBSB7'`` string, and
+        G4 would then silently take CBS-QB3's frequency level. Asserting against the repository
+        default is what makes this a check on the shipped data instead of on local configuration.
+        """
+        with patch.dict('arc.level.default_levels_of_theory',
+                        {'freq_for_composite': repo_default_levels_of_theory['freq_for_composite']}):
+            arc_g4 = ARC(project='test',
+                         project_directory=os.path.join(self.scratch_dir, 'test'),
+                         composite_method='g4')
+        self.assertEqual(arc_g4.composite_method.simple(), 'g4')
+        self.assertEqual(arc_g4.freq_level.simple(), 'b3lyp/6-31g(2df,p)')
+        self.assertEqual(arc_g4.freq_scale_factor, 0.9992)
+        self.assertIsNone(arc_g4.sp_level)
+
+    _SP_ONLY_JOB_TYPES = {'conf_opt': False, 'conf_sp': False, 'opt': False, 'freq': False, 'sp': True,
+                          'rotors': False, 'irc': False, 'orbitals': False, 'lennard_jones': False, 'bde': False}
+
+    def _composite_arc(self, **kwargs):
+        """Initialize a composite ARC against the repository's own freq_for_composite mapping.
+
+        ``calc_freq_factor=False`` for the same reason the composite cases in
+        ``test_determine_model_chemistry_for_job_types`` use it: G3 has no entry in
+        ``data/freq_scale_factors.yml``, and ``check_freq_scaling_factor()`` would then spawn Truhlar
+        scale-factor QM jobs for small species nobody asked for - an hour of them, and unrelated to
+        what is under test here.
+
+        Args:
+            **kwargs: Passed to ``ARC``.
+
+        Returns:
+            ARC: The initialized object.
+        """
+        with patch.dict('arc.level.default_levels_of_theory',
+                        {'freq_for_composite': repo_default_levels_of_theory['freq_for_composite']}):
+            return ARC(project='test',
+                       project_directory=os.path.join(self.scratch_dir, 'test'),
+                       calc_freq_factor=False, compute_thermo=False, compute_rates=False,
+                       **kwargs)
+
+    def test_a_composite_run_without_frequencies_needs_no_prescribed_freq_level(self):
+        """A composite with no prescribed frequency level must not abort a run that asks for no frequencies.
+
+        ARC refuses to guess a composite's frequency level, because the scale factor stored for a composite
+        is that protocol's own ZPE factor. That refusal belongs where the level is actually used: the
+        non-composite path leaves freq_level unset when 'freq' is off, while a single-point-only composite
+        run used to raise at initialization, before any job existed to be mispaired.
+        """
+        arc_sp = self._composite_arc(composite_method='g3', job_types=self._SP_ONLY_JOB_TYPES)
+        self.assertEqual(arc_sp.composite_method.simple(), 'g3')
+        self.assertIsNone(arc_sp.freq_level)
+
+    def test_a_composite_run_with_frequencies_still_refuses_an_unprescribed_freq_level(self):
+        """Requesting frequencies for a composite ARC has no level for must still raise, not guess one"""
+        with self.assertRaises(ValueError):
+            self._composite_arc(composite_method='g3', job_types=dict(self._SP_ONLY_JOB_TYPES, freq=True))
+
+    def test_a_composite_irc_run_still_needs_a_prescribed_freq_level(self):
+        """An IRC run needs the composite's frequency level even with no frequency job requested.
+
+        ``opt_level`` is None for a composite run, so ``spawn_post_irc_jobs()`` optimizes its endpoint
+        species at ``freq_level``. Gating this resolution on job_types['freq'] alone would hand that call
+        a None level instead of raising here, where the message says what to do about it.
+        """
+        with self.assertRaises(ValueError):
+            self._composite_arc(composite_method='g3', job_types=dict(self._SP_ONLY_JOB_TYPES, irc=True))
 
     def test_determine_model_chemistry_for_job_types(self):
         """Test determining the model chemistry specification dictionary for job types"""
         # Test conflicted inputs: specify both level_of_theory and composite_method
         with self.assertRaises(InputError):
-            ARC(project='test', level_of_theory='ccsd(t)-f12/cc-pvtz-f12//wb97x-d/aug-cc-pvtz',
+            ARC(project='test',
+                project_directory=os.path.join(self.scratch_dir, 'test'),
+                level_of_theory='ccsd(t)-f12/cc-pvtz-f12//wb97x-d/aug-cc-pvtz',
                 composite_method='cbs-qb3')
 
         # Test illegal level of theory specification (method contains multiple slashes)
         with self.assertRaises(ValueError):
-            ARC(project='test', level_of_theory='dlpno-mp2-f12/D/cc-pVDZ(fi/sf/fw)//b3lyp/G/def2svp')
+            ARC(project='test',
+                project_directory=os.path.join(self.scratch_dir, 'test'),
+                level_of_theory='dlpno-mp2-f12/D/cc-pVDZ(fi/sf/fw)//b3lyp/G/def2svp')
 
         # Test illegal job level specification (method contains multiple slashes)
         with self.assertRaises(ValueError):
-            ARC(project='test', opt_level='b3lyp/d/def2tzvp/def2tzvp/c')
+            ARC(project='test',
+                project_directory=os.path.join(self.scratch_dir, 'test'),
+                opt_level='b3lyp/d/def2tzvp/def2tzvp/c')
 
         # Test illegal job level specification (method contains empty space)
         with self.assertRaises(ValueError):
-            ARC(project='test', opt_level='b3lyp/def2tzvp def2tzvp/c')
+            ARC(project='test',
+                project_directory=os.path.join(self.scratch_dir, 'test'),
+                opt_level='b3lyp/def2tzvp def2tzvp/c')
 
         # Test direct job level specification conflicts with level of theory specification
         with self.assertRaises(InputError):
-            ARC(project='test', level_of_theory='b3lyp/sto-3g', opt_level='wb97xd/def2tzvp')
+            ARC(project='test',
+                project_directory=os.path.join(self.scratch_dir, 'test'),
+                level_of_theory='b3lyp/sto-3g', opt_level='wb97xd/def2tzvp')
 
         # Test deduce levels from default method from settings.py
-        arc1 = ARC(project='test')
+        arc1 = ARC(project='test',
+                   project_directory=os.path.join(self.scratch_dir, 'test'))
         self.assertEqual(arc1.opt_level.simple(), 'wb97xd/def2tzvp')
         self.assertEqual(arc1.freq_level.simple(), 'wb97xd/def2tzvp')
         self.assertEqual(arc1.sp_level.simple(), 'ccsd(t)-f12/cc-pvtz-f12')
 
         # Test deduce levels from composite method specification
-        arc2 = ARC(project='test', composite_method='cbs-qb3')
+        arc2 = ARC(project='test',
+                   project_directory=os.path.join(self.scratch_dir, 'test'),
+                   composite_method='cbs-qb3')
         self.assertIsNotNone(arc2.opt_level)
         self.assertIsNone(arc2.sp_level)
         self.assertIsNone(arc2.orbitals_level)
@@ -277,35 +426,47 @@ class TestARC(unittest.TestCase):
         self.assertEqual(arc2.composite_method.simple(), 'cbs-qb3')
 
         # Test deduce levels from level of theory specification
-        arc3 = ARC(project='test', level_of_theory='ccsd(t)-f12/cc-pvtz-f12//wb97m-v/def2tzvpd', freq_scale_factor=1)
+        arc3 = ARC(project='test',
+                   project_directory=os.path.join(self.scratch_dir, 'test'),
+                   level_of_theory='ccsd(t)-f12/cc-pvtz-f12//wb97m-v/def2tzvpd', freq_scale_factor=1)
         self.assertEqual(arc3.opt_level.simple(), 'wb97m-v/def2tzvpd')
         self.assertEqual(arc3.freq_level.simple(), 'wb97m-v/def2tzvpd')
         self.assertEqual(arc3.sp_level.simple(), 'ccsd(t)-f12/cc-pvtz-f12')
         self.assertEqual(arc3.scan_level.simple(), 'wb97m-v/def2tzvpd')
         self.assertIsNone(arc3.orbitals_level)
 
-        arc4 = ARC(project='test', opt_level='wb97x-d3/6-311++G(3df,3pd)', freq_level='m062x/def2-tzvpp',
+        arc4 = ARC(project='test',
+                   project_directory=os.path.join(self.scratch_dir, 'test'),
+                   opt_level='wb97x-d3/6-311++G(3df,3pd)', freq_level='m062x/def2-tzvpp',
                    sp_level='ccsd(t)f12/aug-cc-pvqz', calc_freq_factor=False, compute_thermo=False)
         self.assertEqual(arc4.opt_level.simple(), 'wb97x-d3/6-311++g(3df,3pd)')
         self.assertEqual(arc4.freq_level.simple(), 'm062x/def2-tzvpp')
         self.assertEqual(arc4.sp_level.simple(), 'ccsd(t)f12/aug-cc-pvqz')
 
         # Test deduce freq level from opt level
-        arc7 = ARC(project='test', opt_level='wb97xd/aug-cc-pvtz', calc_freq_factor=False)
+        arc7 = ARC(project='test',
+                   project_directory=os.path.join(self.scratch_dir, 'test'),
+                   opt_level='wb97xd/aug-cc-pvtz', calc_freq_factor=False)
         self.assertEqual(arc7.opt_level.simple(), 'wb97xd/aug-cc-pvtz')
         self.assertEqual(arc7.freq_level.simple(), 'wb97xd/aug-cc-pvtz')
 
         # Test a level not supported by Arkane does not raise error if compute_thermo is False
-        arc8 = ARC(project='test', sp_level='method/unsupported', calc_freq_factor=False, compute_thermo=False)
+        arc8 = ARC(project='test',
+                   project_directory=os.path.join(self.scratch_dir, 'test'),
+                   sp_level='method/unsupported', calc_freq_factor=False, compute_thermo=False)
         self.assertEqual(arc8.sp_level.simple(), 'method/unsupported')
         self.assertEqual(arc8.freq_level.simple(), 'wb97xd/def2tzvp')
 
         # Test that a level not supported by Arkane does raise an error if compute_thermo is True (default)
         with self.assertRaises(ValueError):
-            ARC(project='test', sp_level='method/unsupported', calc_freq_factor=False)
+            ARC(project='test',
+                project_directory=os.path.join(self.scratch_dir, 'test'),
+                sp_level='method/unsupported', calc_freq_factor=False)
 
         # Test dictionary format specification with auxiliary basis and DFT dispersion
-        arc9 = ARC(project='test', opt_level={},
+        arc9 = ARC(project='test',
+                   project_directory=os.path.join(self.scratch_dir, 'test'),
+                   opt_level={},
                    freq_level={'method': 'B3LYP/G', 'basis': 'cc-pVDZ(fi/sf/fw)', 'auxiliary_basis': 'def2-svp/C',
                                'dispersion': 'DEF2-tzvp/c'},
                    sp_level={'method': 'DLPNO-CCSD(T)-F12', 'basis': 'cc-pVTZ-F12',
@@ -319,33 +480,43 @@ class TestARC(unittest.TestCase):
                          'cabs: cc-pvtz-f12-cabs, software: orca')
 
         # Test using default frequency and orbital level for composite job, also forbid rotors job
-        arc10 = ARC(project='test', composite_method='cbs-qb3', calc_freq_factor=False,
+        arc10 = ARC(project='test',
+                    project_directory=os.path.join(self.scratch_dir, 'test'),
+                    composite_method='cbs-qb3', calc_freq_factor=False,
                     job_types={'rotors': False, 'orbitals': True})
         self.assertEqual(arc10.freq_level.simple(), 'b3lyp/cbsb7')
         self.assertIsNone(arc10.scan_level)
         self.assertEqual(arc10.orbitals_level.simple(), 'b3lyp/cbsb7')
 
         # Test using specified frequency, scan, and orbital for composite job
-        arc11 = ARC(project='test', composite_method='cbs-qb3', freq_level='wb97xd/6-311g', scan_level='apfd/def2svp',
+        arc11 = ARC(project='test',
+                    project_directory=os.path.join(self.scratch_dir, 'test'),
+                    composite_method='cbs-qb3', freq_level='wb97xd/6-311g', scan_level='apfd/def2svp',
                     orbitals_level='hf/sto-3g', job_types={'orbitals': True}, calc_freq_factor=False)
         self.assertEqual(arc11.scan_level.simple(), 'apfd/def2svp')
         self.assertEqual(arc11.freq_level.simple(), 'wb97xd/6-311g')
         self.assertEqual(arc11.orbitals_level.simple(), 'hf/sto-3g')
 
         # Test using default frequency and orbital level for job specified from level of theory, also forbid rotors job
-        arc12 = ARC(project='test', level_of_theory='b3lyp/sto-3g', calc_freq_factor=False,
+        arc12 = ARC(project='test',
+                    project_directory=os.path.join(self.scratch_dir, 'test'),
+                    level_of_theory='b3lyp/sto-3g', calc_freq_factor=False,
                     job_types={'rotors': False, 'orbitals': True}, compute_thermo=False)
         self.assertIsNone(arc12.scan_level)
         self.assertEqual(arc12.freq_level.simple(), 'b3lyp/sto-3g')
         self.assertEqual(arc12.orbitals_level.simple(), 'wb97x-d3/def2tzvp')
 
         # Test using specified scan level
-        arc13 = ARC(project='test', level_of_theory='b3lyp/sto-3g', calc_freq_factor=False, scan_level='apfd/def2svp',
+        arc13 = ARC(project='test',
+                    project_directory=os.path.join(self.scratch_dir, 'test'),
+                    level_of_theory='b3lyp/sto-3g', calc_freq_factor=False, scan_level='apfd/def2svp',
                     job_types={'rotors': True}, compute_thermo=False)
         self.assertEqual(arc13.scan_level.simple(), 'apfd/def2svp')
 
         # Test specifying semi-empirical and force-field methods using dictionary
-        arc14 = ARC(project='test', opt_level={'method': 'AM1'}, freq_level={'method': 'PM6'},
+        arc14 = ARC(project='test',
+                    project_directory=os.path.join(self.scratch_dir, 'test'),
+                    opt_level={'method': 'AM1'}, freq_level={'method': 'PM6'},
                     sp_level={'method': 'AMBER'}, calc_freq_factor=False, compute_thermo=False)
         self.assertEqual(arc14.opt_level.simple(), 'am1')
         self.assertEqual(arc14.freq_level.simple(), 'pm6')
@@ -353,6 +524,7 @@ class TestARC(unittest.TestCase):
 
         # Test explicit year in arkane_level_of_theory dictionary
         arc15 = ARC(project='test',
+                    project_directory=os.path.join(self.scratch_dir, 'test'),
                     sp_level='wb97xd/def2tzvp',
                     opt_level='wb97xd/def2tzvp',
                     arkane_level_of_theory={'method': 'wb97xd', 'basis': 'def2tzvp', 'year': 2023},
@@ -362,6 +534,7 @@ class TestARC(unittest.TestCase):
 
         # Test warning when year is specified on sp_level instead of arkane_level_of_theory
         arc16 = ARC(project='test',
+                    project_directory=os.path.join(self.scratch_dir, 'test'),
                     sp_level={'method': 'wb97xd', 'basis': 'def2tzvp', 'year': 2023},
                     opt_level='wb97xd/def2tzvp',
                     calc_freq_factor=False, compute_thermo=False)
@@ -374,7 +547,9 @@ class TestARC(unittest.TestCase):
         spc0 = ARCSpecies(label='spc0', smiles='CC', compute_thermo=False)
         spc1 = ARCSpecies(label='spc1', smiles='CC', compute_thermo=False)
         spc2 = ARCSpecies(label='spc2', smiles='CC', compute_thermo=False)
-        arc0 = ARC(project='arc_test', job_types=self.job_types1, species=[spc0, spc1, spc2],
+        arc0 = ARC(project='arc_test',
+                   project_directory=os.path.join(self.scratch_dir, 'arc_test'),
+                   job_types=self.job_types1, species=[spc0, spc1, spc2],
                    level_of_theory='ccsd(t)-f12/cc-pvdz-f12//b3lyp/6-311+g(3df,2p)')
         self.assertEqual(arc0.unique_species_labels, ['spc0', 'spc1', 'spc2'])
         spc3 = ARCSpecies(label='spc0', smiles='CC', compute_thermo=False)
@@ -385,13 +560,17 @@ class TestARC(unittest.TestCase):
     def test_add_hydrogen_for_bde(self):
         """Test the add_hydrogen_for_bde method"""
         spc0 = ARCSpecies(label='spc0', smiles='CC', compute_thermo=False)
-        arc0 = ARC(project='arc_test', job_types=self.job_types1, species=[spc0],
+        arc0 = ARC(project='arc_test',
+                   project_directory=os.path.join(self.scratch_dir, 'arc_test'),
+                   job_types=self.job_types1, species=[spc0],
                    level_of_theory='ccsd(t)-f12/cc-pvdz-f12//b3lyp/6-311+g(3df,2p)')
         arc0.add_hydrogen_for_bde()
         self.assertEqual(len(arc0.species), 1)
 
         spc1 = ARCSpecies(label='spc1', smiles='CC', compute_thermo=False, bdes=['all_h'])
-        arc1 = ARC(project='arc_test', job_types=self.job_types1, species=[spc1],
+        arc1 = ARC(project='arc_test',
+                   project_directory=os.path.join(self.scratch_dir, 'arc_test'),
+                   job_types=self.job_types1, species=[spc1],
                    level_of_theory='ccsd(t)-f12/cc-pvdz-f12//b3lyp/6-311+g(3df,2p)')
         arc1.add_hydrogen_for_bde()
         self.assertEqual(len(arc1.species), 2)
@@ -428,7 +607,9 @@ class TestARC(unittest.TestCase):
         self.assertEqual(processed_2[(1, 'inf')][('sp',)].simple(), 'b3lyp/6-311+g(d,p)')
 
         # Restart round-trip: as_dict() must emit the list form and reproduce the same structure.
-        arc0 = ARC(project='adaptive_levels_test', adaptive_levels=adaptive_levels_1)
+        arc0 = ARC(project='adaptive_levels_test',
+                   project_directory=os.path.join(self.scratch_dir, 'adaptive_levels_test'),
+                   adaptive_levels=adaptive_levels_1)
         restart_levels = arc0.as_dict()['adaptive_levels']
         self.assertIsInstance(restart_levels, list)
         reprocessed = process_adaptive_levels(restart_levels)
@@ -473,16 +654,22 @@ class TestARC(unittest.TestCase):
         """
         Tests the process_level_of_theory function.
         """
-        arc0 = ARC(project='test_0', level_of_theory='ccsd(t)-f12/cc-pvdz-f12//b3lyp/6-311+g(3df,2p)',
+        arc0 = ARC(project='test_0',
+                   project_directory=os.path.join(self.scratch_dir, 'test_0'),
+                   level_of_theory='ccsd(t)-f12/cc-pvdz-f12//b3lyp/6-311+g(3df,2p)',
                    bac_type=None, freq_scale_factor=1)
-        arc1 = ARC(project='test_1', level_of_theory='wb97xd/6-311+g(2d,2p)',
+        arc1 = ARC(project='test_1',
+                   project_directory=os.path.join(self.scratch_dir, 'test_1'),
+                   level_of_theory='wb97xd/6-311+g(2d,2p)',
                    arkane_level_of_theory="b3lyp/6-311+g(3df,2p)",
                    bac_type=None,
                    freq_scale_factor=1,
                    job_types={"freq": True,
                               "sp": True,
                               "opt": False})
-        arc2 = ARC(project='test_2', sp_level='wb97xd/6-311+g(2d,2p)',
+        arc2 = ARC(project='test_2',
+                   project_directory=os.path.join(self.scratch_dir, 'test_2'),
+                   sp_level='wb97xd/6-311+g(2d,2p)',
                    opt_level='wb97xd/6-311+g(2d,2p)',
                    arkane_level_of_theory="b3lyp/6-311+g(3df,2p)",
                    bac_type=None,
@@ -490,7 +677,9 @@ class TestARC(unittest.TestCase):
                    job_types={"freq": True,
                               "sp": False,
                               "opt": False})
-        arc3 = ARC(project='test_3', sp_level='wb97xd/6-311+g(2d,2p)',
+        arc3 = ARC(project='test_3',
+                   project_directory=os.path.join(self.scratch_dir, 'test_3'),
+                   sp_level='wb97xd/6-311+g(2d,2p)',
                    opt_level='wb97xd/6-311+g(2d,2p)',
                    arkane_level_of_theory="b3lyp/6-311+g(3df,2p)",
                    bac_type=None,
@@ -513,24 +702,178 @@ class TestARC(unittest.TestCase):
                           )
         with self.assertRaises(InputError):
             arc0 = ARC(project='arc_test',
+                       project_directory=os.path.join(self.scratch_dir, 'arc_test'),
                        job_types=self.job_types1,
                        species=[spc1],
                        level_of_theory='ccsd(t)-f12/cc-pvdz-f12//b3lyp/6-311+g(3df,2p)',
                        ts_adapters=['WRONG ADAPTER', 'AutoTST', 'GCN', 'xtb_gsm'],
                        )
 
-    @classmethod
-    def tearDownClass(cls):
+    def test_ts_adapter_listed_in_the_family_map_is_accepted_without_a_module(self):
+        """Test that a TS adapter the family map lists is accepted even when this build has no module for it.
+
+        Such an adapter is dropped for each reaction at TS search time with a named warning.
         """
-        A function that is run ONCE after all unit tests in this class.
-        Delete all project directories created during these unit tests
-        """
-        projects = ['arc_project_for_testing_delete_after_usage_test_from_dict',
-                    'arc_model_chemistry_test', 'arc_test', 'test', 'unit_test_specific_job', 'wrong']
-        for project in projects:
-            project_directory = os.path.join(ARC_PATH, 'Projects', project)
-            if os.path.isdir(project_directory):
-                shutil.rmtree(project_directory, ignore_errors=True)
+        unregistered = 'absent_unregistered_ts_adapter'
+        family_map = {'H_Abstraction': ts_adapters_by_rmg_family['H_Abstraction'] + [unregistered]}
+        with patch.dict(ts_adapters_by_rmg_family, family_map):
+            arc0 = ARC(project='arc_test',
+                       job_types=self.job_types1,
+                       species=[ARCSpecies(label='spc1', smiles='CC', compute_thermo=False)],
+                       level_of_theory='ccsd(t)-f12/cc-pvdz-f12//b3lyp/6-311+g(3df,2p)',
+                       ts_adapters=[unregistered, 'linear'],
+                       )
+        self.assertEqual(arc0.ts_adapters, [unregistered, 'linear'])
+
+    def test_summary_reports_the_warnings_of_a_converged_species(self):
+        """Test that the run summary prints the warnings of a species that converged"""
+        arc0 = ARC(project='arc_test',
+                   project_directory=os.path.join(self.scratch_dir, 'arc_test'),
+                   job_types=self.job_types1,
+                   species=[ARCSpecies(label='spc1', smiles='CC', compute_thermo=False)],
+                   level_of_theory='ccsd(t)-f12/cc-pvdz-f12//b3lyp/6-311+g(3df,2p)',
+                   )
+        arc0.output = {'spc1': {'convergence': True,
+                                'job_types': {},
+                                'info': '',
+                                'warnings': 'the electronic energy and the ZPE were computed with different '
+                                            'SCF references; ',
+                                'errors': '',
+                                'wavefunction_stability': 'external_instability (RHF-->UHF, -0.0312)',
+                                }}
+        with self.assertLogs(logger=get_logger(), level=logging.INFO) as captured:
+            status_dict = arc0.summary()
+        self.assertTrue(status_dict['spc1'])
+        self.assertTrue(any('different SCF references' in record for record in captured.output))
+        self.assertTrue(any('external_instability' in record for record in captured.output))
+
+    def test_two_spin_states_of_the_input_file_have_their_own_thermo_entries(self):
+        """Test that the thermo library holds singlet and triplet CH2, each with its own structure"""
+        project_directory = os.path.join(self.scratch_dir, 'arc_test_ch2')
+        arc0 = ARC(project='arc_test_ch2', project_directory=project_directory, calc_freq_factor=False,
+                   species=[{'label': 'CH2_S', 'smiles': '[CH2]', 'multiplicity': 1},
+                            {'label': 'CH2_T', 'smiles': '[CH2]', 'multiplicity': 3}])
+        for spc in arc0.species:
+            spc.final_xyz = {'symbols': ('C', 'H', 'H'), 'isotopes': (12, 1, 1),
+                             'coords': ((0.0, 0.0, 0.173), (0.0, 0.862, -0.518), (0.0, -0.862, -0.518))}
+            spc.thermo = SimpleNamespace(data=f'"{spc.label}"', comment='')
+        save_thermo_lib(arc0.species, path=project_directory, name='ch2', lib_long_desc='')
+        with open(os.path.join(project_directory, 'thermo', 'species_dictionary.txt')) as f:
+            entries = re.findall(r'(CH2_[ST])\n(?:multiplicity \d\n)?1 +C (u\d p\d)', f.read())
+        self.assertEqual(entries, [('CH2_S', 'u0 p1'), ('CH2_T', 'u2 p0')])
+
+class TestExecuteReleasesPooledConnections(unittest.TestCase):
+    """The SSH connections a run holds open must be released by the run, not by interpreter exit."""
+
+    @staticmethod
+    def _arc():
+        """An ARC object without the project setup __init__ does, which this does not need."""
+        return ARC.__new__(ARC)
+
+    def test_the_pool_is_released_when_the_run_finishes(self):
+        """A consumer that never goes through ARC.py must still release its connections."""
+        with patch.object(ARC, '_execute', return_value={'spc': 'converged'}), \
+                patch('arc.main.reset_default_pool') as released:
+            status = self._arc().execute()
+        self.assertEqual(status, {'spc': 'converged'})
+        released.assert_called_once()
+
+    def test_the_pool_is_released_when_the_run_raises(self):
+        """An interrupted or failed run is exactly when connections would otherwise be left open."""
+        with patch.object(ARC, '_execute', side_effect=ValueError('the run went wrong')), \
+                patch('arc.main.reset_default_pool') as released:
+            self.assertRaises(ValueError, self._arc().execute)
+        released.assert_called_once()
+
+    def test_the_pool_is_released_on_a_keyboard_interrupt(self):
+        """Ctrl-C is how a long run usually ends, and it is not an Exception."""
+        with patch.object(ARC, '_execute', side_effect=KeyboardInterrupt), \
+                patch('arc.main.reset_default_pool') as released:
+            self.assertRaises(KeyboardInterrupt, self._arc().execute)
+        released.assert_called_once()
+
+
+class TestOutputYmlNebLevel(unittest.TestCase):
+    """
+    Contains unit tests for the NEB level that output.yml records.
+    """
+
+    def test_neb_level_follows_the_scheduler_ts_adapters(self):
+        """Test that the NEB level is resolved from the run's resolved adapters when the input sets none."""
+        scratch_dir = tempfile.mkdtemp(prefix='arc_test_neb_level_')
+        self.addCleanup(shutil.rmtree, scratch_dir, ignore_errors=True)
+        arc0 = ARC(project='arc_test_neb_level_from_scheduler', calc_freq_factor=False,
+                   project_directory=os.path.join(scratch_dir, 'arc_test_neb_level_from_scheduler'))
+        self.assertIsNone(arc0.ts_adapters)
+        scheduler = SimpleNamespace(ts_adapters=['heuristics', 'orca_neb'], ts_adapters_source='repo default',
+                                    output=dict(), species_dict=dict(), rxn_list=list(), remote_project_paths=dict(),
+                                    cleanable_remote_project_paths=lambda: dict(),
+                                    keeps_local_check_files=lambda: False)
+        neb_settings = dict(settings, orca_neb_settings={'level': 'wb97xd/def2svp'})
+        with patch('arc.main.Scheduler', return_value=scheduler), \
+                patch('arc.processor.settings', neb_settings), \
+                patch('arc.main.process_arc_project'), \
+                patch('arc.main.write_output_yml') as write_output_yml, \
+                patch.object(ARC, 'clean_check_files'), \
+                patch.object(ARC, 'summary', return_value=dict()):
+            arc0.execute()
+        neb_level = write_output_yml.call_args.kwargs['neb_level']
+        self.assertEqual(neb_level, Level(repr='wb97xd/def2svp'))
+        self.assertEqual(write_output_yml.call_args.kwargs['ts_adapters'], ['heuristics', 'orca_neb'])
+
+
+class TestServerMappingBorrowsItsConnection(unittest.TestCase):
+    """The connection the ESS survey opens is the one the run's jobs then need."""
+
+    REMOTE = {'zeus': {'cluster_soft': 'PBS', 'address': 'z.example.edu', 'un': 'u'}}
+
+    def _map_servers(self, found):
+        """Survey the remote servers with every find_package() answering ``found``."""
+        arc_object = ARC.__new__(ARC)
+        arc_object.ess_settings = dict()
+        with patch('arc.main.servers', self.REMOTE), \
+                patch('arc.main.borrow_ssh_client') as borrow:
+            borrow.return_value.__enter__.return_value.find_package.return_value = found
+            arc_object.determine_ess_settings()
+        return arc_object, borrow
+
+    def test_one_connection_is_borrowed_per_server(self):
+        """The survey asks after five packages, and used to open one connection for all of them."""
+        _, borrow = self._map_servers(found=[])
+        borrow.assert_called_once_with('zeus')
+
+    def test_the_borrowed_connection_is_released(self):
+        _, borrow = self._map_servers(found=[])
+        borrow.return_value.__exit__.assert_called_once()
+
+    def test_what_the_survey_finds_is_unchanged(self):
+        """Borrowing instead of opening must not change the answer the survey gives."""
+        arc_object, _ = self._map_servers(found=['/usr/bin/g16'])
+        self.assertEqual(arc_object.ess_settings['gaussian'], ['zeus'])
+        self.assertEqual(arc_object.ess_settings['orca'], ['zeus'])
+
+
+class ReachedTheCleanup(Exception):
+    """Raised to stop a run right after its check file cleanup, so the rest of the run is not needed."""
+
+
+class SchedulerStub(object):
+    """Stands in for a Scheduler that has finished running a project's jobs on a server."""
+
+    cleanable_remote_project_paths = Scheduler.cleanable_remote_project_paths
+    keeps_local_check_files = Scheduler.keeps_local_check_files
+
+    def __init__(self,
+                 remote_project_paths: dict,
+                 unreadable_queue_servers: dict | None = None,
+                 stranded_jobs: dict | None = None,
+                 ):
+        self.remote_project_paths = remote_project_paths
+        self.unreadable_queue_servers = unreadable_queue_servers or dict()
+        self.stranded_jobs = stranded_jobs or dict()
+        self.output = dict()
+        self.species_dict = dict()
+        self.rxn_list = list()
 
 
 class TestCheckFileCleanup(unittest.TestCase):
@@ -558,19 +901,22 @@ class TestCheckFileCleanup(unittest.TestCase):
         A method that is run before each unit test in this class.
         Set up a fake remote server: a temporary directory in which the commands ARC would have sent
         to a server are actually executed, so that the real cleanup code path is exercised.
+        The server definition is pinned so that neither a user settings file nor a missing 'server2'
+        entry can change the remote path this test builds and cleans.
         """
         self.remote_root = tempfile.mkdtemp()
-        self.project_directory = os.path.join(tempfile.mkdtemp(), self.project)
-        # Pin the server definition so that neither a user settings file nor a missing 'server2'
-        # entry can change the remote path this test builds and cleans.
-        for patch in [mock.patch.dict('arc.job.adapter.servers', {self.server: self.server_settings}),
-                      mock.patch.dict('arc.job.ssh.servers', {self.server: self.server_settings}),
-                      mock.patch.object(SSHClient, 'connect', lambda ssh_client: None),
-                      mock.patch.object(SSHClient, '_send_command_to_server',
-                                        lambda ssh_client, command, remote_path='':
-                                        self.send_command_to_fake_server(command, remote_path))]:
-            patch.start()
-            self.addCleanup(patch.stop)
+        local_root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.remote_root, ignore_errors=True)
+        self.addCleanup(shutil.rmtree, local_root, ignore_errors=True)
+        self.project_directory = os.path.join(local_root, self.project)
+        for patcher in [patch.dict('arc.job.adapter.servers', {self.server: self.server_settings}),
+                        patch.dict('arc.job.ssh.servers', {self.server: self.server_settings}),
+                        patch.object(SSHClient, 'connect', lambda ssh_client: None),
+                        patch.object(SSHClient, '_send_command_to_server',
+                                     lambda ssh_client, command, remote_path='':
+                                     self.send_command_to_fake_server(command, remote_path))]:
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def send_command_to_fake_server(self, command: str, remote_path: str = '') -> tuple:
         """
@@ -645,12 +991,12 @@ class TestCheckFileCleanup(unittest.TestCase):
         return arc0
 
     def test_check_files_are_deleted_locally_and_remotely(self):
-        """Test that check files are deleted on the server as well as locally when keep_checks is False"""
+        """Test that check files are deleted on the server as well as locally when keep_checks is False,
+        and that only check files, and only those under this project's own remote directory, are deleted"""
         arc0 = self.set_up_arc_and_check_files(keep_checks=False)
         arc0.clean_check_files(remote_project_paths=self.remote_project_paths)
         self.assertFalse(os.path.isfile(self.local_check_path))
         self.assertFalse(os.path.isfile(self.remote_check_path))
-        # Only check files, and only under this project's own remote directory, are deleted:
         self.assertTrue(os.path.isfile(self.remote_output_path))
         self.assertTrue(os.path.isfile(self.other_project_check_path))
 
@@ -670,6 +1016,55 @@ class TestCheckFileCleanup(unittest.TestCase):
         self.assertFalse(os.path.isfile(self.local_check_path))
         self.assertTrue(os.path.isfile(self.remote_check_path))
 
+    def test_a_run_reaches_the_remote_cleanup_with_the_scheduler_remote_paths(self):
+        """Test that executing a project actually deletes the server's check files, the cleanup is wired"""
+        arc0 = self.set_up_arc_and_check_files(keep_checks=False)
+        scheduler = SchedulerStub(remote_project_paths=self.remote_project_paths)
+        with patch('arc.main.Scheduler', return_value=scheduler), \
+                patch.object(ARC, 'delete_leftovers', side_effect=ReachedTheCleanup):
+            with self.assertRaises(ReachedTheCleanup):
+                arc0.execute()
+        self.assertFalse(os.path.isfile(self.local_check_path))
+        self.assertFalse(os.path.isfile(self.remote_check_path))
+        self.assertTrue(os.path.isfile(self.remote_output_path))
+        self.assertTrue(os.path.isfile(self.other_project_check_path))
+
+    def test_a_run_keeps_the_check_files_of_jobs_left_on_an_unreadable_queue(self):
+        """Jobs left on a remote queue that stayed unreadable keep both their remote and the local check files"""
+        arc0 = self.set_up_arc_and_check_files(keep_checks=False)
+        scheduler = SchedulerStub(remote_project_paths=self.remote_project_paths,
+                                  unreadable_queue_servers={self.server: dict()},
+                                  stranded_jobs={'spc': ['opt_a7']})
+        with patch('arc.main.Scheduler', return_value=scheduler), \
+                patch.object(ARC, 'delete_leftovers', side_effect=ReachedTheCleanup):
+            with self.assertRaises(ReachedTheCleanup):
+                arc0.execute()
+        self.assertTrue(os.path.isfile(self.remote_check_path))
+        self.assertTrue(os.path.isfile(self.local_check_path))
+
+    def test_a_run_keeps_the_local_check_file_a_held_back_job_names(self):
+        """A job held back before its server was recorded as unreadable still reads its checkpoint from calcs"""
+        arc0 = self.set_up_arc_and_check_files(keep_checks=False)
+        scheduler = SchedulerStub(remote_project_paths=self.remote_project_paths,
+                                  stranded_jobs={'spc': ['sp_a8']})
+        with patch('arc.main.Scheduler', return_value=scheduler), \
+                patch.object(ARC, 'delete_leftovers', side_effect=ReachedTheCleanup):
+            with self.assertRaises(ReachedTheCleanup):
+                arc0.execute()
+        self.assertTrue(os.path.isfile(self.local_check_path))
+
+    def test_a_run_keeps_the_local_check_files_when_the_local_queue_was_unreadable(self):
+        """Jobs left running on the local queue run from the project's calcs directory"""
+        arc0 = self.set_up_arc_and_check_files(keep_checks=False)
+        scheduler = SchedulerStub(remote_project_paths=self.remote_project_paths,
+                                  unreadable_queue_servers={'local': dict()})
+        with patch('arc.main.Scheduler', return_value=scheduler), \
+                patch.object(ARC, 'delete_leftovers', side_effect=ReachedTheCleanup):
+            with self.assertRaises(ReachedTheCleanup):
+                arc0.execute()
+        self.assertTrue(os.path.isfile(self.local_check_path))
+        self.assertFalse(os.path.isfile(self.remote_check_path))
+
     def tearDown(self):
         """
         A method that is run after each unit test in this class.
@@ -683,6 +1078,192 @@ class TestCheckFileCleanup(unittest.TestCase):
                 arc_logger.removeHandler(handler)
         shutil.rmtree(self.remote_root, ignore_errors=True)
         shutil.rmtree(os.path.dirname(self.project_directory), ignore_errors=True)
+
+
+class TestSpOnlyProject(unittest.TestCase):
+    """A project that asks only for an sp takes no energy from the optimization of an earlier run."""
+
+    label = 'iC3H7'
+    opt_log = os.path.join(ARC_TESTING_PATH, 'opt', 'iC3H7.out')
+    energy = -307146.9602811004
+
+    def setUp(self):
+        """
+        A method that is run before each unit test. The run neither processes results nor reads the known hosts.
+        """
+        self.folder = tempfile.mkdtemp(prefix='sp_only_')
+        self.addCleanup(shutil.rmtree, self.folder, ignore_errors=True)
+        self.addCleanup(self.close_log_file)
+        for name in ('process_arc_project', 'write_output_yml', 'check_servers_known_hosts'):
+            patcher = patch(f'arc.main.{name}')
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def close_log_file():
+        """Detach ARC's log file handler before the directory it writes into is removed."""
+        arc_logger = get_logger()
+        for handler in arc_logger.handlers[:]:
+            if isinstance(handler, logging.FileHandler):
+                handler.close()
+                arc_logger.removeHandler(handler)
+
+    def execute_sp_only_project(self, level, active=None, opt_level=None):
+        """
+        Execute a project that asks only for the sp of a species that an earlier run optimized. No job is submitted.
+
+        Args:
+            level (str): The level of theory.
+            active (dict, optional): The active space of the species.
+            opt_level (str, optional): The recorded level of the optimization of the species.
+
+        Returns:
+            tuple[ARC, list]: The project, and the label, type and method of each job it asked for.
+        """
+        output = {'paths': {'geo': self.opt_log, 'freq': '', 'sp': '', 'composite': ''},
+                  'job_types': {'opt': True, 'fine': True, 'freq': False, 'sp': False, 'composite': False},
+                  'convergence': None, 'conformers': '', 'isomorphism': '', 'restart': '', 'errors': '',
+                  'warnings': '', 'info': ''}
+        arc0 = ARC(project='sp_only',
+                   project_directory=tempfile.mkdtemp(dir=self.folder),
+                   species=[ARCSpecies(label=self.label, smiles='C[CH]C', xyz=parse_geometry(self.opt_log),
+                                       active=active)],
+                   output={self.label: output},
+                   ess_settings={'molpro': ['local']},
+                   level_of_theory=level,
+                   specific_job_type='sp',
+                   compute_thermo=False,
+                   compute_rates=False)
+        arc0.species[0].opt_level = opt_level
+        with patch.object(Scheduler, 'run_job') as run_job:
+            arc0.execute()
+        return arc0, [(call.kwargs['label'], call.kwargs['job_type'], Level(repr=call.kwargs['level_of_theory']).method)
+                      for call in run_job.call_args_list]
+
+    def test_an_sp_only_project_asks_for_the_sp_job(self):
+        """Test that the sp is asked for, after a CCSD job for MRCI, and that the energy of the old log is not stored"""
+        for level, active, method in (('ccsd(t)/cc-pvtz', None, 'ccsd(t)'),
+                                      ('mrci/cc-pvtz', {'e_o': (7, 4), 'occ': [13], 'closed': [9]}, 'ccsd')):
+            with self.subTest(level=level):
+                arc0, jobs = self.execute_sp_only_project(level=level, active=active)
+                self.assertIsNone(arc0.scheduler.species_dict[self.label].e_elect)
+                self.assertEqual(jobs, [(self.label, 'sp', method)])
+                self.assertEqual(arc0.output[self.label]['paths']['sp'], '')
+                self.assertFalse(arc0.output[self.label]['convergence'])
+
+    def test_output_yml_names_the_level_at_which_the_optimization_ran(self):
+        """Test that the opt level given to output.yml is the configured one only if the optimizations are at it"""
+        configured, other = 'ccsd(t)/cc-pvtz', 'b3lyp/6-31g(d)'
+        for ran in (other, None):
+            with self.subTest(opt=False, ran=ran), patch('arc.main.write_output_yml') as write_output_yml:
+                arc0, _ = self.execute_sp_only_project(level=configured, opt_level=ran)
+                written = write_output_yml.call_args.kwargs['opt_level']
+                self.assertIsNone(written, str(written))
+        for opt, ran, composite, is_named in ((False, [configured], None, True),
+                                              (True, [None], None, True),
+                                              (True, [configured, other], None, False),
+                                              (True, [None], Level(repr='cbs-qb3'), False)):
+            with self.subTest(opt=opt, ran=ran, composite=str(composite)):
+                arc0.job_types['opt'], arc0.composite_method = opt, composite
+                arc0.scheduler = SimpleNamespace(
+                    species_dict={f'species_{i}': SimpleNamespace(opt_level=level) for i, level in enumerate(ran)})
+                self.assertIs(arc0.get_performed_opt_level(), arc0.opt_level if is_named else None)
+
+    def test_performed_opt_level_is_compared_by_what_decides_the_energy(self):
+        """Test that the name of a basis may differ in its spelling, and that other levels that ran are named"""
+        for configured, ran, is_named in (('wb97xd/def2-TZVP', 'wb97xd/def2tzvp', True),
+                                          ('ccsd(t)/cc-pvtz', 'b3lyp/6-31g(d)', False)):
+            with self.subTest(ran=ran):
+                arc0 = SimpleNamespace(opt_level=Level(repr=configured), composite_method=None, job_types={'opt': True},
+                                       scheduler=SimpleNamespace(species_dict={'X': SimpleNamespace(opt_level=ran)}))
+                with self.assertLogs('arc', level='WARNING') as captured:
+                    get_logger().warning('Start')
+                    self.assertIs(ARC.get_performed_opt_level(arc0), arc0.opt_level if is_named else None)
+                self.assertEqual([ran in record.getMessage() for record in captured.records],
+                                 [False] if is_named else [False, True])
+
+    def restart_finished_project(self, sp_path=None, has_sp=True, **kwargs):
+        """
+        Execute a project whose species has all its results from an earlier run. No job is submitted.
+        Get the project, the type and level of each job it asked for, and its warnings on an sp energy.
+        """
+        species = ARCSpecies(label=self.label, smiles='C[CH]C', xyz=parse_geometry(self.opt_log))
+        species.final_xyz, species.e_elect, species.opt_level = species.get_xyz(), self.energy, 'b3lyp/6-31g(d)'
+        output = {'paths': {'geo': self.opt_log, 'freq': self.opt_log, 'sp': sp_path or self.opt_log, 'composite': ''},
+                  'job_types': {'opt': True, 'fine': True, 'freq': True, 'sp': True, 'composite': False},
+                  'convergence': True, 'conformers': '', 'isomorphism': '', 'restart': '', 'errors': '',
+                  'warnings': '', 'info': ''}
+        if not has_sp:
+            output['paths']['sp'], output['job_types']['sp'] = '', False
+        arc0 = ARC(project='sp_restart',project_directory=tempfile.mkdtemp(dir=self.folder), species=[species],
+                   output={self.label: output}, ess_settings={'molpro': ['local'], 'gaussian': ['local']},
+                   freq_scale_factor=1.0, compute_thermo=False, compute_rates=False, **kwargs)
+        with patch.object(Scheduler, 'run_job') as run_job, self.assertLogs('arc', level='INFO') as captured:
+            arc0.execute()
+        return arc0, [(call.kwargs['job_type'], Level(repr=call.kwargs['level_of_theory']).simple())
+                      for call in run_job.call_args_list], \
+            [record.getMessage() for record in captured.records
+             if record.levelno == logging.WARNING
+             and any(text in record.getMessage() for text in ('stored sp energy', 'No sp ran', 'with no sp'))]
+
+    def test_a_finished_project_runs_the_sp_at_another_level(self):
+        """Test that only the sp runs, whether the restart asks for the sp alone or for the full project"""
+        dft, cc = 'b3lyp/6-31g(d)', 'ccsd(t)/cc-pvtz'
+        for row, kwargs in (('sp only', {'level_of_theory': cc, 'specific_job_type': 'sp'}),
+                            ('full project', {'opt_level': dft, 'freq_level': dft, 'scan_level': dft,
+                                              'conformer_opt_level': dft, 'sp_level': cc,
+                                              'job_types': {'rotors': False, 'conf_opt': False, 'opt': True,
+                                                            'fine': True, 'freq': True, 'sp': True}})):
+            with self.subTest(row=row):
+                arc0, jobs, _ = self.restart_finished_project(**kwargs)
+                self.assertEqual(jobs, [('sp', cc)])
+                self.assertIsNone(arc0.scheduler.species_dict[self.label].e_elect)
+                self.assertFalse(arc0.output[self.label]['convergence'])
+
+    def test_a_project_that_finished_with_no_sp_runs_it_when_asked(self):
+        """Test that only the sp runs, with one warning on the species and one at the end of the run"""
+        dft, cc = 'b3lyp/6-31g(d)', 'ccsd(t)/cc-pvtz'
+        arc0, jobs, warnings = self.restart_finished_project(
+            has_sp=False, opt_level=dft, freq_level=dft, scan_level=dft, conformer_opt_level=dft, sp_level=cc,
+            job_types={'rotors': False, 'conf_opt': False, 'opt': True, 'fine': True, 'freq': True, 'sp': True})
+        self.assertEqual(jobs, [('sp', cc)])
+        self.assertIsNone(arc0.scheduler.species_dict[self.label].e_elect)
+        self.assertEqual(warnings, [
+            f'No sp ran for {self.label}, its energy is from the optimization at {dft}. Running its sp at {cc}.',
+            f'These species had converged with no sp, and this run asked for it: {self.label}.'])
+
+    def test_a_finished_project_keeps_an_energy_of_the_same_or_an_unknown_level(self):
+        """Test that no job runs, and that an energy of an unknown level is named again at the end of the run"""
+        sp_path = os.path.join(ARC_TESTING_PATH, 'sp', 'mehylamine_CCSD(T).out')
+        for level, path, count in (('b3lyp/6-31g(d)', None, 0), ('ccsd(t)/cc-pvtz', sp_path, 1)):
+            with self.subTest(level=level):
+                arc0, jobs, warnings = self.restart_finished_project(sp_path=path, level_of_theory=level,
+                                                                     specific_job_type='sp')
+                self.assertEqual(jobs, list())
+                self.assertEqual(arc0.scheduler.species_dict[self.label].e_elect, self.energy)
+                self.assertTrue(arc0.output[self.label]['convergence'])
+                self.assertEqual(len(warnings), 2 * count, warnings)
+                self.assertEqual(warnings[1:], count * [f'The level of the stored sp energy of these species is not '
+                                                        f'known: {self.label}.'])
+
+
+class TestTsAdapterFailureLines(unittest.TestCase):
+    """The run summary lists every TS adapter failure the Scheduler caught."""
+
+    def test_one_line_per_failure(self):
+        """Each caught failure gives one line naming the reaction, the adapter, and the exception."""
+        rxn_1 = SimpleNamespace(label='HCN + H2O <=> HN_CHOH', ts_species=SimpleNamespace(ts_adapter_failures=[
+            {'adapter': 'heuristics', 'exception_type': 'KeyError', 'message': 'None'},
+            {'adapter': 'kinbot', 'exception_type': 'ValueError', 'message': 'bad'}]))
+        rxn_2 = SimpleNamespace(label='OH + CH4 <=> H2O + CH3', ts_species=SimpleNamespace(ts_adapter_failures=[]))
+        rxn_3 = SimpleNamespace(label='A <=> B', ts_species=None)
+        self.assertEqual(ts_adapter_failure_lines([rxn_1, rxn_2, rxn_3]),
+                         ["HCN + H2O <=> HN_CHOH: TS adapter 'heuristics' raised KeyError: None",
+                          "HCN + H2O <=> HN_CHOH: TS adapter 'kinbot' raised ValueError: bad"])
+
+    def test_no_failures_give_no_lines(self):
+        """A run with no caught failure adds nothing to the summary."""
+        self.assertEqual(ts_adapter_failure_lines([]), [])
 
 
 if __name__ == '__main__':

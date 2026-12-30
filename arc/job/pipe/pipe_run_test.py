@@ -7,17 +7,22 @@ This module contains unit tests for the arc.job.pipe_run module
 
 import json
 import os
+import re
 import shutil
+import sys
 import tempfile
 import time
 import unittest
 from unittest import mock
 
+import arc.job.local as local_module
 import arc.job.pipe.pipe_run as pipe_run_module
+from arc.job.ssh import SUBMISSION_CAP_WAIT_SECONDS
 from arc.job.adapters.mockter import MockAdapter
 from arc.job.pipe.pipe_state import (TaskState, TaskStateRecord, PipeRunState, TaskSpec, get_task_attempt_dir,
                                      read_task_state, update_task_state)
-from arc.job.pipe.pipe_run import PipeRun, local_cpu_budget, local_worker_limit, worker_cpu_cores
+from arc.job.pipe.pipe_run import (PipeRun, build_rotor_scan_1d_tasks, local_cpu_budget,
+                                   local_worker_limit, worker_cpu_cores)
 import arc.parser.parser as parser
 from arc.common import ARC_TESTING_PATH
 from arc.level import Level
@@ -311,6 +316,144 @@ class TestPipeRunEnvPreamble(unittest.TestCase):
         self.assertIn('module load openbabel/3.1', content)
 
 
+    def test_local_scratch_follows_pipe_root_under_calcs(self):
+        """Local runs scratch under scratch_base using pipe_root relative to <project>/calcs."""
+        run = self._make_run('local')
+        with mock.patch.dict('arc.job.pipe.pipe_run.pipe_settings', {'scratch_base': '/scratch'}):
+            preamble = run._build_env_preamble()
+        rel_root = os.path.relpath(run.pipe_root, os.path.join(self.tmpdir, 'calcs'))
+        self.assertIn(f'export TMPDIR="/scratch/{rel_root}/$WORKER_ID"', preamble)
+
+    def test_local_scratch_falls_back_to_run_id_when_project_moved(self):
+        """A pipe_root outside the recorded project directory scratches under run_id, never a '..' path."""
+        run = self._make_run('local')
+        moved = tempfile.mkdtemp(prefix='pipe_env_moved_')
+        self.addCleanup(shutil.rmtree, moved, ignore_errors=True)
+        run.project_directory = moved
+        with mock.patch.dict('arc.job.pipe.pipe_run.pipe_settings', {'scratch_base': '/scratch'}):
+            preamble = run._build_env_preamble()
+        self.assertIn('export TMPDIR="/scratch/env_test/$WORKER_ID"', preamble)
+        self.assertNotIn('..', preamble)
+
+
+class TestPipeRunQueueLimit(unittest.TestCase):
+    """Tests that a pipe array shrinks to fit the per-user job limit of the queue."""
+
+    CAP_LINE = "qsub: would exceed queue generic's per-user limit"
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix='pipe_run_queue_limit_')
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        self.sizes_tried = list()
+        self.wait_on_cap_args = list()
+        self.sleeps = list()
+        self.free = None
+        self.allowance = None
+        for patcher in (mock.patch('arc.job.local.submit_job', side_effect=self._fake_submit_job),
+                        mock.patch.object(pipe_run_module, 'discover_job_allowance',
+                                          side_effect=lambda **kwargs: self.allowance),
+                        mock.patch.object(pipe_run_module.time, 'sleep', side_effect=self.sleeps.append),
+                        mock.patch.dict(pipe_run_module.settings['submit_command'], {'PBS': sys.executable}),
+                        mock.patch.dict(pipe_run_module.pipe_settings, {'max_queued_jobs': None})):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _fake_submit_job(self, path, cluster_soft=None, submit_filename=None, wait_on_cap=True, **kwargs):
+        """A scheduler that refuses a PBS array larger than the free slots, as Zeus does."""
+        with open(os.path.join(path, submit_filename)) as f:
+            size = int(re.search(r'#PBS -J 1-(\d+)', f.read()).group(1))
+        self.sizes_tried.append(size)
+        self.wait_on_cap_args.append(wait_on_cap)
+        free = self.free() if callable(self.free) else self.free
+        if free is not None and size > free:
+            return local_module.SUBMISSION_CAP_REACHED, None
+        return 'running', f'{1000 + len(self.sizes_tried)}[].zeus'
+
+    def _make_run(self, n_tasks=80, max_workers=100):
+        run = PipeRun(project_directory=self.tmpdir, run_id='qlimit', tasks=[_make_spec(f't_{i}') for i in range(n_tasks)],
+                      cluster_software='pbs', max_workers=max_workers)
+        run.stage()
+        return run
+
+    def test_array_larger_than_the_limit_shrinks_without_waiting(self):
+        self.free = 40
+        run = self._make_run()
+        status, job_id = run.submit_to_scheduler()
+        self.assertEqual(status, 'running')
+        self.assertEqual(self.sizes_tried, [80, 40])
+        self.assertEqual(self.wait_on_cap_args, [False, False])
+        self.assertEqual(run.array_size, 40)
+        self.assertEqual(self.sleeps, list())
+        with open(os.path.join(run.pipe_root, 'submit.sh')) as f:
+            self.assertIn('#PBS -J 1-40', f.read())
+
+    def test_array_is_not_larger_than_the_tasks(self):
+        run = self._make_run(n_tasks=7)
+        run.submit_to_scheduler()
+        self.assertEqual(self.sizes_tried, [7])
+
+    def test_partially_free_allowance_admits_a_smaller_array(self):
+        self.free = 12
+        run = self._make_run()
+        run.submit_to_scheduler()
+        self.assertEqual(self.sizes_tried, [80, 40, 20, 10])
+        self.assertEqual(self.sleeps, list())
+
+    def test_temporarily_full_queue_waits_instead_of_settling_for_one_worker(self):
+        free_slots = iter([0, 0, 0, 0, 0, 0, 0, 0, 40])
+        self.free = lambda: next(free_slots)
+        run = self._make_run()
+        status, _ = run.submit_to_scheduler()
+        self.assertEqual(status, 'running')
+        self.assertEqual(self.sizes_tried, [80, 40, 20, 10, 5, 2, 1, 80, 40])
+        self.assertEqual(self.sleeps, [SUBMISSION_CAP_WAIT_SECONDS])
+        self.assertEqual(run.array_size, 40)
+
+    def test_discovered_allowance_sizes_the_first_attempt(self):
+        self.allowance = 34
+        self.free = 40
+        run = self._make_run()
+        run.submit_to_scheduler()
+        self.assertEqual(self.sizes_tried, [34])
+
+    def test_no_allowance_left_waits_with_a_single_worker_array(self):
+        self.allowance = 0
+        free_slots = iter([0, 5])
+        self.free = lambda: next(free_slots)
+        run = self._make_run()
+        run.submit_to_scheduler()
+        self.assertEqual(self.sizes_tried, [1, 1])
+        self.assertEqual(self.sleeps, [SUBMISSION_CAP_WAIT_SECONDS])
+
+    def test_override_setting_is_passed_to_the_discovery(self):
+        run = self._make_run(n_tasks=3)
+        with mock.patch.dict(pipe_run_module.pipe_settings, {'max_queued_jobs': 25}), \
+                mock.patch.object(pipe_run_module, 'discover_job_allowance', return_value=None) as discover:
+            run.submit_to_scheduler()
+        self.assertEqual(discover.call_args.kwargs['limit_override'], 25)
+        self.assertEqual(discover.call_args.kwargs['cluster_software'], 'PBS')
+
+    def test_non_cap_failure_is_returned_without_shrinking(self):
+        run = self._make_run()
+        with mock.patch('arc.job.local.submit_job', return_value=(None, None)) as submit:
+            self.assertEqual(run.submit_to_scheduler(), (None, None))
+        self.assertEqual(submit.call_count, 1)
+
+    def test_array_size_survives_a_restart_from_disk(self):
+        self.free = 40
+        run = self._make_run()
+        run.submit_to_scheduler()
+        run._save_run_metadata()
+        self.assertEqual(PipeRun.from_dir(run.pipe_root).array_size, 40)
+
+    def test_fewer_workers_than_tasks_still_counts_every_task(self):
+        self.free = 4
+        run = self._make_run(n_tasks=10)
+        run.submit_to_scheduler()
+        self.assertEqual(run.array_size, 2)
+        self.assertEqual(run._count_task_states().get('PENDING', 0), 10)
+
+
 class TestPipeRunReconcile(unittest.TestCase):
 
     def setUp(self):
@@ -397,6 +540,25 @@ class TestPipeRunReconcile(unittest.TestCase):
         state = read_task_state(run.pipe_root, 't1')
         self.assertEqual(state.status, 'FAILED_TERMINAL')
         self.assertEqual(run.status, PipeRunState.COMPLETED_PARTIAL)
+
+    def test_a_lease_renewed_after_the_coordinator_read_is_not_orphaned(self):
+        """The expiry is checked again under the lock, so a renewal that lands after the read is kept."""
+        run = PipeRun(project_directory=self.tmpdir, run_id='renewed',
+                      tasks=[_make_spec('t0')], cluster_software='pbs', max_attempts=1)
+        run.stage()
+        now = time.time()
+        update_task_state(run.pipe_root, 't0', new_status=TaskState.CLAIMED,
+                          claimed_by='w', claim_token='tok', claimed_at=now - 7200,
+                          lease_expires_at=now - 10)
+        update_task_state(run.pipe_root, 't0', new_status=TaskState.RUNNING, started_at=now - 7200)
+        stale = read_task_state(run.pipe_root, 't0')
+        update_task_state(run.pipe_root, 't0', lease_expires_at=now + 3600)
+        with mock.patch.object(pipe_run_module, 'read_task_state', return_value=stale):
+            counts = run.reconcile()
+        state = read_task_state(run.pipe_root, 't0')
+        self.assertEqual(state.status, 'RUNNING')
+        self.assertEqual(state.claim_token, 'tok')
+        self.assertEqual(counts['RUNNING'], 1)
 
 
 class TestPipeRunResubmission(unittest.TestCase):
@@ -781,6 +943,32 @@ class TestIngestTsOpt(unittest.TestCase):
             self.assertIsNone(tsg.opt_xyz)
             self.assertIsNone(tsg.energy)
         self.assertEqual(sorted(tsg.index for tsg in self.ts_species.ts_guesses), [3, 7])
+
+
+class TestBuildRotorScan1dTasks(unittest.TestCase):
+    """Unit tests for build_rotor_scan_1d_tasks: one task per rotor and scan_res propagation."""
+
+    def setUp(self):
+        self.spc = ARCSpecies(label='propane', smiles='CCC')
+        # Two rotors, set explicitly to keep the test hermetic (no conformer generation).
+        self.spc.rotors_dict = {0: {'torsion': [3, 0, 1, 2], 'pivots': [1, 2]},
+                                1: {'torsion': [1, 2, 3, 8], 'pivots': [2, 3]}}
+        self.level_dict = {'method': 'uma-s-1p2'}
+
+    def test_one_task_per_rotor(self):
+        tasks = build_rotor_scan_1d_tasks(self.spc, 'propane', [0, 1], self.level_dict, 'ase', 4096)
+        self.assertEqual([t.task_id for t in tasks], ['propane_scan_r0', 'propane_scan_r1'])
+        self.assertTrue(all(t.task_family == 'rotor_scan_1d' and t.engine == 'ase' for t in tasks))
+        self.assertEqual([t.input_payload['rotor_index'] for t in tasks], [0, 1])
+
+    def test_scan_res_carried_into_payload_when_given(self):
+        tasks = build_rotor_scan_1d_tasks(self.spc, 'propane', [0, 1], self.level_dict, 'ase', 4096,
+                                          scan_res=8.0)
+        self.assertTrue(all(t.input_payload['scan_res'] == 8.0 for t in tasks))
+
+    def test_scan_res_omitted_when_none(self):
+        tasks = build_rotor_scan_1d_tasks(self.spc, 'propane', [0], self.level_dict, 'ase', 4096)
+        self.assertNotIn('scan_res', tasks[0].input_payload)
 
 
 if __name__ == '__main__':

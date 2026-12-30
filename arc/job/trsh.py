@@ -24,18 +24,18 @@ from arc.exceptions import InputError, SpeciesError, TrshError
 from arc.imports import settings
 from arc.level import Level
 from arc.job.local import execute_command
-from arc.job.ssh import SSHClient
+from arc.job.ssh_pool import borrow_ssh_client
 from arc.species import ARCSpecies
 from arc.species.conformers import determine_smallest_atom_index_in_scan
 from arc.species.converter import (displace_xyz, ics_to_scan_constraints)
 from arc.species.species import determine_rotor_symmetry
 from arc.species.vectors import calculate_dihedral_angle, calculate_distance
-from arc.parser.parser import (parse_1d_scan_coords,
+from arc.parser.parser import (determine_ess,
+                               get_normal_mode_displacement,
+                               parse_1d_scan_coords,
                                parse_geometry,
-                               parse_normal_mode_displacement,
                                parse_scan_args,
                                parse_scan_conformers,
-                               determine_ess
                                )
 
 
@@ -48,6 +48,10 @@ delete_command, gaussian_memory_headroom_fractions, inconsistency_ab, inconsiste
     settings['rotor_scan_resolution'], settings['servers'], settings['submit_filenames'], \
     settings['default_job_settings']
 
+# Job types the Gaussian adapter writes as a plain optimisation; a scan uses modredundant, which Gaussian cannot combine with cartesian.
+GAUSSIAN_CARTESIAN_JOB_TYPES = {'opt', 'conf_opt', 'optfreq', 'composite'}
+# Job types whose Gaussian route carries an opt keyword, so earlier opt remedies may be appended to it.
+GAUSSIAN_OPT_KEYWORD_JOB_TYPES = GAUSSIAN_CARTESIAN_JOB_TYPES | {'scan'}
 
 def determine_ess_status(output_path: str,
                          species_label: str,
@@ -598,10 +602,11 @@ def trsh_negative_freq(label: str,
     factors = [0.25, 0.50, 0.75, 1.0, 1.5, 2.5]
     factor = factors[0]
     max_times_to_trsh_neg_freq = len(factors) + 1
-    freqs, normal_modes_disp = parse_normal_mode_displacement(log_file_path=log_file, raise_error=False)
-    if not len(normal_modes_disp):
+    parsed_modes = get_normal_mode_displacement(log_file_path=log_file, label=label)
+    if parsed_modes is None:
         logger.error(f'Could not troubleshoot negative frequency for species {label}.')
         return [], [], output_errors, []
+    freqs, normal_modes_disp = parsed_modes
     if len(neg_freqs_trshed) > max_times_to_trsh_neg_freq:
         logger.error(f'Species {label} was troubleshooted for negative frequencies too many times.')
         if 'rotors' not in job_types:
@@ -959,7 +964,7 @@ def trsh_ess_job(label: str,
 
         # Check if InternalCoordinateError is in the keyword or opt=(cartesian)
         ess_trsh_methods, trsh_keyword, couldnt_trsh = trsh_keyword_cartesian(job_status, ess_trsh_methods, job_type, trsh_keyword,couldnt_trsh)
-        if 'cartesian' in ess_trsh_methods:
+        if 'opt=(cartesian)' in trsh_keyword:
             logger_info.append('using opt=cartesian')
         ess_trsh_methods, trsh_keyword, couldnt_trsh = trsh_keyword_intaccuracy(ess_trsh_methods, trsh_keyword, couldnt_trsh)
         if 'int=(Acc2E=14)' in ess_trsh_methods:
@@ -992,7 +997,7 @@ def trsh_ess_job(label: str,
 
         # Troubleshoot by increasing opt max cycles
         #P opt=(calcfc,maxstep=5,tight,maxcycle=200) guess=mix wb97xd/def2tzvp integral=(grid=ultrafine, Acc2E=14) IOp(2/9=2000) scf=(direct,tight,maxcycle=512) iop(3/33=1)
-        ess_trsh_methods, trsh_keyword, couldnt_trsh = trsh_keyword_opt_maxcycles(job_status, ess_trsh_methods, trsh_keyword, couldnt_trsh)
+        ess_trsh_methods, trsh_keyword, couldnt_trsh = trsh_keyword_opt_maxcycles(job_status, ess_trsh_methods, trsh_keyword, couldnt_trsh, job_type)
         # print out any words that beging with 'opt='
         opt_list = [i for i in ess_trsh_methods if i.startswith('opt=')]
         if opt_list:
@@ -1480,13 +1485,13 @@ def trsh_job_on_server(server: str,
         execute_command(cmd)
         return None, True
     else:
-        with SSHClient(server) as ssh:
+        with borrow_ssh_client(server) as ssh:
             ssh.delete_job(job_id)
 
     # find available node
     logger.error('Troubleshooting by changing node.')
-    ssh = SSHClient(server)
-    nodes = ssh.list_available_nodes()
+    with borrow_ssh_client(server) as ssh:
+        nodes = ssh.list_available_nodes()
     for node in nodes:
         if node not in server_nodes:
             server_nodes.append(node)
@@ -1499,7 +1504,7 @@ def trsh_job_on_server(server: str,
 
     # modify the submit file
     remote_submit_file = os.path.join(remote_path, submit_filenames[cluster_soft])
-    with SSHClient(server) as ssh:
+    with borrow_ssh_client(server) as ssh:
         content = ssh.read_remote_file(remote_file_path=remote_submit_file)
     if cluster_soft.lower() == 'oge':
         node_assign = '#$ -l h='
@@ -1509,19 +1514,19 @@ def trsh_job_on_server(server: str,
         insert_line_num = 5
     else:
         # Other software?
-        logger.denug(f'Unknown cluster software {cluster_soft} is encountered when '
+        logger.debug(f'Unknown cluster software {cluster_soft} is encountered when '
                      f'troubleshooting by changing node.')
         return None, False
     for i, line in enumerate(content):
         if node_assign in line:
             content[i] = node_assign + node
-        break
+            break
     else:
         content.insert(insert_line_num, node_assign + node)
     content = ''.join(content)  # convert list into a single string, not to upset paramiko
 
     # resubmit
-    with SSHClient(server) as ssh:
+    with borrow_ssh_client(server) as ssh:
         ssh.upload_file(remote_file_path=os.path.join(remote_path,
                         submit_filenames[cluster_soft]), file_string=content)
     return node, True
@@ -1888,13 +1893,14 @@ def trsh_keyword_cartesian(job_status, ess_trsh_methods, job_type, trsh_keyword:
     """
     Check if the job requires change of cartesian coordinate
     """
+    if job_type not in GAUSSIAN_CARTESIAN_JOB_TYPES:
+        return ess_trsh_methods, trsh_keyword, couldnt_trsh
     if 'InternalCoordinateError' in job_status['keywords'] \
                 and 'cartesian' not in ess_trsh_methods:
         ess_trsh_methods.append('cartesian')
         trsh_keyword.append('opt=(cartesian)')
         couldnt_trsh = False
-    elif 'cartesian' in ess_trsh_methods and \
-            job_type == 'opt' and 'cartesian' not in trsh_keyword:
+    elif 'cartesian' in ess_trsh_methods and 'cartesian' not in trsh_keyword:
         trsh_keyword.append('opt=(cartesian)')
         couldnt_trsh = False
 
@@ -1970,7 +1976,8 @@ def trsh_keyword_nosymm(job_status, ess_trsh_methods, trsh_keyword, couldnt_trsh
     return ess_trsh_methods, trsh_keyword, couldnt_trsh
 
 
-def trsh_keyword_opt_maxcycles(job_status, ess_trsh_methods, trsh_keyword, couldnt_trsh) -> tuple[list, list, bool]:
+def trsh_keyword_opt_maxcycles(job_status, ess_trsh_methods, trsh_keyword, couldnt_trsh,
+                               job_type: str | None = None) -> tuple[list, list, bool]:
     """
     Check if the job requires change of opt(maxcycle=200)
     """
@@ -1998,10 +2005,16 @@ def trsh_keyword_opt_maxcycles(job_status, ess_trsh_methods, trsh_keyword, could
         if opt_list:
 
             filtered_methods = prioritize_opt_methods(opt_list)
+            if job_type in GAUSSIAN_CARTESIAN_JOB_TYPES and 'opt=(cartesian)' in trsh_keyword \
+                    and 'cartesian' not in filtered_methods:
+                filtered_methods.append('cartesian')
 
             new_opt_keyword = 'opt=(' + ','.join(filtered_methods) + ')'
 
-            trsh_keyword = [kw if not kw.startswith('opt') else new_opt_keyword for kw in trsh_keyword]
+            if any(kw.startswith('opt') for kw in trsh_keyword):
+                trsh_keyword = [kw if not kw.startswith('opt') else new_opt_keyword for kw in trsh_keyword]
+            elif job_type in GAUSSIAN_OPT_KEYWORD_JOB_TYPES:
+                trsh_keyword.append(new_opt_keyword)
     
     return ess_trsh_methods, trsh_keyword, couldnt_trsh
 

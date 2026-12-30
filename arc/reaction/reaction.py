@@ -2,18 +2,26 @@
 A module for representing a reaction.
 """
 
+import copy
+
+from rdkit import Chem
+
 from arc.common import get_element_mass, get_logger
-from arc.exceptions import ReactionError, InputError
-from arc.family.family import ReactionFamily, get_reaction_family_products, check_family_name
+from arc.exceptions import ReactionError, InputError, RecipeError
+from arc.family.family import (ReactionFamily, family_is_defined, get_all_families, get_reaction_family,
+                               get_reaction_family_products, get_undecided_family_ties)
 from arc.molecule.resonance import generate_resonance_structures_safely
+from arc.species.conformers import embed_rdkit
 from arc.species.converter import (check_xyz_dict,
                                    sort_xyz_using_indices,
+                                   to_rdkit_mol,
                                    translate_to_center_of_mass,
                                    translate_xyz,
                                    xyz_to_str,
                                    )
+from arc.mapping.cluster import map_reaction_clusters
 from arc.mapping.driver import map_reaction
-from arc.species.species import ARCSpecies, check_atom_balance, check_label
+from arc.species.species import ARCSpecies, check_atom_balance, check_extensions, check_label
 
 
 logger = get_logger()
@@ -52,12 +60,29 @@ class ARCReaction(object):
         kinetics (dict[str, float | tuple[float, str]], optional): The high pressure limit rate coefficient
                                                                          calculated by ARC. Keys are 'A' (value, unit),
                                                                          n (value), and Ea (value, unit).
+        extensions (dict, optional): Data owned by a downstream tool, keyed by the tool's name (e.g., ``'t3'``).
+                                     ARC does not read it, and writes it back to the restart file verbatim.
 
     Attributes:
         label (str): The reaction's label in the format `r1 + r2 <=> p1 + p2`
                      (or unimolecular on either side, as appropriate).
         family (str): The RMG kinetic family, if applicable.
         family_own_reverse (bool): Whether the RMG family is its own reverse.
+        family_source (str): How the family was chosen: ``'input'`` (set by the user), ``'rule'`` (chosen by
+                             the family ranking of prioritize_family_product_dicts()), or ``'restart_legacy'``
+                             (restored from a restart file written before this record existed).
+                             ``None`` if no family is known, or if code set it with no known source.
+        family_candidates (list[dict]): Every family that matched after the direction gate, in ranked order,
+                                        as ``{'family': str, 'dropped_by': None | 'radical gate'}``.
+        n_family_candidates (int): The number of families that matched after both gates.
+        family_tie (dict): Set when the family was chosen among families that describe different reaction
+                           channels and that the most specific family rule does not order, as
+                           ``{'families': [...], 'searched': str, 'not_searched': [...]}``, also for a family
+                           restored from a legacy restart file. ``None`` otherwise, including when the user set
+                           the family.
+        unavailable_families (dict[str, str]): Families that could not be used for this reaction because their
+                                               recipe is malformed, keyed by label, with the cause as the value.
+                                               Not saved in the restart file.
         reactants (list[str]): A list of reactants labels corresponding to an :ref:`ARCSpecies <species>`.
         products (list[str]): A list of products labels corresponding to an :ref:`ARCSpecies <species>`.
         r_species (list[ARCSpecies]): A list of reactants :ref:`ARCSpecies <species>` objects.
@@ -67,6 +92,7 @@ class ARCReaction(object):
         kinetics (dict[str, float | tuple[float, str]]): The high pressure limit rate coefficient
                                                                calculated by ARC. Keys are 'A' (value, unit),
                                                                n (value), and Ea (value, unit).
+        extensions (dict): Data owned by a downstream tool, keyed by the tool's name, kept verbatim.
         rmg_kinetics (list[dict[str, float]]): The Arrhenius kinetics from RMG's libraries and families.
                                                Each dict has 'A' in cm-s-mol units, 'n', and 'Ea' in kJ/mol as keys,
                                                and a 'comment' key with a description of the source of the kinetics.
@@ -101,28 +127,39 @@ class ARCReaction(object):
                  species_list: list[ARCSpecies] | None = None,
                  preserve_param_in_scan: list | None = None,
                  kinetics: dict[str, float | tuple[float, str]] = None,
+                 extensions: dict[str, dict] | None = None,
                  ):
         self.arrow = ' <=> '
         self.plus = ' + '
         self.r_species = r_species or list()
         self.p_species = p_species or list()
         self.kinetics = kinetics
+        self.extensions = check_extensions(extensions)
         self.rmg_kinetics = None
         self.long_kinetic_description = ''
         self._family = None
         self._family_determined = False
+        self._family_own_reverse = None
+        self._family_source = None
+        self._family_candidates = None
+        self._n_family_candidates = None
+        self._family_tie = None
+        self._family_candidates_attempted = False
+        self._product_dicts = None
+        self.unavailable_families: dict[str, str] = {}
+        self._identity_reaction_warned = False
         if family is not None:
-            if check_family_name(family):
+            if family_is_defined(family):
                 self.family = family
+                self._family_source = 'input'
             else:
                 raise ValueError(f"Invalid family name: {family}")
-        self._family_own_reverse = False
         self.ts_label = ts_label
         self.dh_rxn298 = None
         self.ts_xyz_guess = ts_xyz_guess or xyz or list()
         self.preserve_param_in_scan = preserve_param_in_scan
-        self._product_dicts = None
         self._atom_map = None
+        self._atom_map_clusters = None
         self._charge = charge
         self._multiplicity = multiplicity
         if reaction_dict is not None:
@@ -151,12 +188,22 @@ class ARCReaction(object):
             self.ts_xyz_guess = [self.ts_xyz_guess]
         self.remove_dup_species()
         self.check_atom_balance()
+        self.check_charge_balance()
 
     @property
     def atom_map(self):
-        """The reactants to products atom map"""
+        """
+        The reactants to products atom map.
+
+        Warning:
+            Mapping requires 3D coordinates, so reading this property generates a cheap conformer
+            (an RDKit embedding followed by a force field optimization) for every reactant and
+            product that has none, storing it on the species. Until check_atom_balance() stopped
+            generating a conformer for every species this was guaranteed to be a no-op here, and
+            the cost merely moved rather than appeared.
+        """
         if self._atom_map is None \
-                and all(species.get_xyz(generate=False) is not None for species in self.r_species + self.p_species):
+                and all(species.get_xyz(generate=True) is not None for species in self.r_species + self.p_species):
             _atom_map = map_reaction(rxn=self, backend='ARC')
             if _atom_map is not None:
                 self._atom_map = _atom_map
@@ -170,16 +217,81 @@ class ARCReaction(object):
         self._atom_map = value
 
     @property
+    def atom_map_clusters(self):
+        """The distinct reaction channels of this reaction, as clustered atom maps.
+
+        Each entry is an ``arc.mapping.cluster.MapCluster``: one chemically distinct channel, hence one
+        transition state to search for, whose ``degeneracy`` is that channel's reaction path degeneracy.
+        More than one cluster is uncommon - it was seen for 1 of 293 mapped reactions of the benchmark
+        corpus - and marks a reaction for which ``atom_map`` picked one channel by an arbitrary tie-break.
+
+        This is much more expensive than ``atom_map``: it sweeps every RMG template product dictionary, in
+        both reaction directions, and every superimposable backbone candidate per scissored fragment. It is
+        therefore computed lazily, on first access only, and is never triggered by ``atom_map``. The result
+        is cached even when empty, so a failed attempt is not silently repaid on every access; assign
+        ``None`` to force a recomputation.
+
+        Not persisted by ``as_dict``, unlike ``atom_map`` - it is a derived quantity that can always be
+        recomputed from the species.
+        """
+        if self._atom_map_clusters is None:
+            if not all(species.get_xyz(generate=False) is not None
+                       for species in self.r_species + self.p_species):
+                # Not yet computable rather than failed: without geometries no mapping was attempted, so
+                # this must stay distinguishable from a genuine failure and must not be reported as one.
+                logger.debug(f'Not clustering atom maps for {self}: not all species have geometries yet.')
+                return None
+            self._atom_map_clusters = map_reaction_clusters(rxn=self, backend='ARC')
+            if not self._atom_map_clusters:
+                # Logged once, here, immediately after the attempt that failed. The empty result is cached,
+                # so later accesses return it without repeating this.
+                logger.error(f"The requested ARC reaction {self} could not be atom mapped into channels.")
+        return self._atom_map_clusters
+
+    @atom_map_clusters.setter
+    def atom_map_clusters(self, value):
+        """Allow setting or resetting the atom map clusters"""
+        self._atom_map_clusters = value
+
+    @property
     def product_dicts(self):
-        """The RMG reaction family product dictionaries"""
+        """The RMG reaction family product dictionaries, all belonging to this reaction's family"""
         if self._product_dicts is None:
-            self._product_dicts = self.get_product_dicts()
+            dropped_families = dict()
+            self._product_dicts = self.restrict_product_dicts_to_family(
+                self.get_product_dicts(rmg_family_set=self.family_set_with_pinned_family(),
+                                       dropped_families=dropped_families),
+                dropped_families=dropped_families)
         return self._product_dicts
+
+    def family_set_with_pinned_family(self) -> list[str] | None:
+        """
+        The family set to search for this reaction's product dictionaries: the configured set
+        (``settings['rmg_family_set']``), with this reaction's family added if it is defined but not in that set and
+        was not chosen by the ranking rule (``family_source`` 'rule'), which ranks only the configured set. A family
+        restored from a restart file that predates the source record ('restart_legacy') is added as well.
+
+        Returns:
+            list[str] | None: ``None`` (search the configured set) if the reaction has no family, the rule chose it,
+                              or it is in the configured set or is not defined; otherwise the configured set and the
+                              family.
+        """
+        if self._family is None or self._family_source == 'rule':
+            return None
+        family_set = get_all_families()
+        if self._family in family_set or self.get_reaction_family_object(family=self._family) is None:
+            return None
+        return family_set + [self._family]
 
     @product_dicts.setter
     def product_dicts(self, value):
-        """Allow setting family"""
+        """
+        Allow setting the product dictionaries. They may come from another family set or be restricted
+        already, so the family candidates recorded for the previous ones are cleared, and left unknown.
+        """
         self._product_dicts = value
+        self._family_candidates, self._n_family_candidates, self._family_tie = None, None, None
+        self._family_candidates_attempted = False
 
     @property
     def charge(self):
@@ -203,7 +315,7 @@ class ARCReaction(object):
             self._multiplicity = self.get_rxn_multiplicity()
             if self._multiplicity is not None:
                 logger.info(f'Setting multiplicity of reaction {self.label} to {self._multiplicity}')
-            else:
+            elif len(self.r_species) and len(self.p_species):
                 logger.error(f'Could not determine multiplicity for the reaction: {self.label}')
         return self._multiplicity
 
@@ -218,29 +330,79 @@ class ARCReaction(object):
     def family(self):
         """The RMG reaction family"""
         if not self._family_determined:
-            self._family, self._family_own_reverse = self.determine_family()
+            self._family = self.determine_family()[0]
             self._family_determined = True
         return self._family
 
     @family.setter
     def family(self, value):
-        """Allow setting family"""
-        self._family = value
-        self._family_determined = True
+        """
+        Allow setting family. Product dictionaries that were already generated are restricted to the
+        new family, and are discarded so that they are regenerated on demand if none of them belong
+        to it. The family source is cleared, callers that know it (user input, a restart file) set it.
+        """
         if value is not None and not isinstance(value, str):
             raise InputError(f'Reaction family must be a string, got {value} which is a {type(value)}.')
+        self._family = value
+        self._family_determined = True
+        self._family_own_reverse = None
+        self._family_source = None
+        self._family_tie = None
+        self._family_candidates_attempted = False
+        if self._product_dicts is not None and value is not None:
+            self._product_dicts = [product_dict for product_dict in self._product_dicts
+                                   if product_dict['family'] == value] or None
 
     @property
     def family_own_reverse(self):
         """The RMG reaction family's own reverse property"""
         if self._family_own_reverse is None:
-            self._family, self._family_own_reverse = self.determine_family()
+            self._family_own_reverse = self.get_family_own_reverse()
         return self._family_own_reverse
 
     @family_own_reverse.setter
     def family_own_reverse(self, value):
         """Allow setting family_own_reverse"""
         self._family_own_reverse = bool(value)
+
+    @property
+    def family_source(self):
+        """How the RMG reaction family was chosen"""
+        if not self._family_determined:
+            _ = self.family
+        return self._family_source
+
+    @property
+    def family_candidates(self):
+        """Every RMG family that matched after the direction gate, and the gate that dropped it, if any"""
+        self.ensure_family_candidates()
+        return self._family_candidates
+
+    @property
+    def n_family_candidates(self):
+        """The number of RMG families that matched after both gates"""
+        self.ensure_family_candidates()
+        return self._n_family_candidates
+
+    @property
+    def family_tie(self):
+        """The families tied with the one used, that the most specific family rule did not decide, if any"""
+        self.ensure_family_candidates()
+        return self._family_tie
+
+    def ensure_family_candidates(self):
+        """
+        Generate the product dictionaries, which records the family candidates, unless already done
+        or already attempted since the family or the product dictionaries were last set. A family that
+        was set and that the reaction does not match leaves the candidates unknown, the error is raised
+        again wherever the product dictionaries are used.
+        """
+        if self._family_candidates is None and self._product_dicts is None and not self._family_candidates_attempted:
+            self._family_candidates_attempted = True
+            try:
+                _ = self.product_dicts
+            except ReactionError as e:
+                logger.debug(f'Could not determine the family candidates of reaction {self.label}: {e}')
 
     def __str__(self) -> str:
         """Return a string representation of the object"""
@@ -290,6 +452,12 @@ class ARCReaction(object):
         if report_family:
             if self.family is not None:
                 reaction_dict['family'] = self.family
+                reaction_dict['family_source'] = self._family_source
+                if self._family_candidates is not None:
+                    reaction_dict['family_candidates'] = self._family_candidates
+                    reaction_dict['n_family_candidates'] = self._n_family_candidates
+                if self._family_tie is not None:
+                    reaction_dict['family_tie'] = self._family_tie
             if self.family_own_reverse:
                 reaction_dict['family_own_reverse'] = self.family_own_reverse
         if self.long_kinetic_description:
@@ -297,6 +465,8 @@ class ARCReaction(object):
         if len(self.ts_xyz_guess):
             reaction_dict['ts_xyz_guess'] = self.ts_xyz_guess
         reaction_dict['label'] = self.label
+        if self.extensions:
+            reaction_dict['extensions'] = copy.deepcopy(self.extensions)
         if self.ts_label is not None:
             reaction_dict['ts_label'] = self.ts_label
         return reaction_dict
@@ -309,14 +479,24 @@ class ARCReaction(object):
         A helper function for loading this object from a dictionary in a YAML file for restarting ARC.
         """
         self.index = reaction_dict['index'] if 'index' in reaction_dict else None
+        self.extensions = copy.deepcopy(check_extensions(reaction_dict.get('extensions'))) or None
         self.label = reaction_dict['label'] if 'label' in reaction_dict else ''
         self.multiplicity = reaction_dict['multiplicity'] if 'multiplicity' in reaction_dict else None
-        self.charge = reaction_dict['charge'] if 'charge' in reaction_dict else 0
+        self.charge = reaction_dict.get('charge')
         self.reactants = reaction_dict.get('reactants') or list()
         self.products = reaction_dict.get('products') or list()
         if 'family' in reaction_dict and reaction_dict['family'] is not None:
             self.family = reaction_dict['family']
-        self.family_own_reverse = reaction_dict['family_own_reverse'] if 'family_own_reverse' in reaction_dict else False
+            if 'family_source' in reaction_dict:
+                self._family_source = reaction_dict['family_source']
+            else:
+                # as_dict() always writes the species, a reaction written by a user normally does not.
+                self._family_source = 'restart_legacy' if 'r_species' in reaction_dict else 'input'
+            self._family_candidates = reaction_dict.get('family_candidates')
+            self._n_family_candidates = reaction_dict.get('n_family_candidates')
+            self._family_tie = reaction_dict.get('family_tie')
+        if 'family_own_reverse' in reaction_dict:
+            self.family_own_reverse = reaction_dict['family_own_reverse']
         self.set_label_reactants_products(species_list)
         if not (len(self.reactants) * len(self.products)):
             raise InputError(f'Cannot determine reactants and/or products labels for reaction {self.label}')
@@ -360,7 +540,9 @@ class ARCReaction(object):
             ARCReaction: A copy of this object instance.
         """
         reaction_dict = self.as_dict(reset_atom_ids=True)
-        return ARCReaction(reaction_dict=reaction_dict)
+        copied_rxn = ARCReaction(reaction_dict=reaction_dict)
+        copied_rxn._identity_reaction_warned = self._identity_reaction_warned
+        return copied_rxn
 
     def flip_reaction(self, report_family: bool = True):
         """
@@ -373,7 +555,8 @@ class ARCReaction(object):
             ARCReaction: A copy of this object instance with flipped reactants and products.
         """
         reaction_dict = self.as_dict(reset_atom_ids=True, report_family=report_family)
-        reset_keys = ['label', 'index', 'atom_map', 'family', 'family_own_reverse', 'long_kinetic_description']
+        reset_keys = ['label', 'index', 'atom_map', 'family', 'family_own_reverse', 'family_source',
+                      'family_candidates', 'n_family_candidates', 'family_tie', 'long_kinetic_description']
         if 'r_species' in reaction_dict.keys() and 'p_species' in reaction_dict.keys():
             reaction_dict['r_species'], reaction_dict['p_species'] = reaction_dict['p_species'], reaction_dict['r_species']
         else:
@@ -389,6 +572,7 @@ class ARCReaction(object):
         reaction_dict['label'] = self.arrow.join([label_splits[1], label_splits[0]])
         flipped_rxn = ARCReaction(reaction_dict=reaction_dict)
         flipped_rxn.set_label_reactants_products()
+        flipped_rxn._identity_reaction_warned = self._identity_reaction_warned
         return flipped_rxn
 
     def is_isomerization(self):
@@ -410,6 +594,26 @@ class ARCReaction(object):
         """
         reactants, products = self.get_reactants_and_products(return_copies=False)
         return len(reactants) == 1 or len(products) == 1
+
+    def is_identity_reaction(self) -> bool:
+        """
+        Determine whether the reactants and the products are the same species (e.g., [CH2]CCC <=> [CH2]CCC),
+        including their stereochemistry. A species whose structure is unknown is not considered the same as any other.
+
+        Returns:
+            bool: Whether this is an identity reaction.
+        """
+        reactants, products = self.get_reactants_and_products(return_copies=False)
+        if not len(reactants) or len(reactants) != len(products):
+            return False
+        unmatched = list(products)
+        for reactant in reactants:
+            index = next((i for i, product in enumerate(unmatched)
+                          if reactant.is_isomorphic(product) and have_same_stereochemistry(reactant, product)), None)
+            if index is None:
+                return False
+            del unmatched[index]
+        return True
 
     def set_label_reactants_products(self, species_list: list[ARCSpecies] | None = None):
         """A helper function for settings the label, reactants, and products attributes for a Reaction"""
@@ -462,23 +666,37 @@ class ARCReaction(object):
             raise ReactionError(f'Both the reactants and products must be specified for a reaction, '
                                 f'got: reactants = {self.reactants}, products = {self.products}.')
 
-    def get_rxn_charge(self):
-        """A helper function for determining the surface charge"""
-        if len(self.r_species):
-            return sum([r.charge for r in self.r_species])
+    def get_rxn_charge(self) -> int | None:
+        """
+        Get the net charge of the reaction PES as the stoichiometric sum of the reactant charges.
 
-    def get_rxn_multiplicity(self):
-        """A helper function for determining the surface multiplicity"""
+        Returns:
+            int | None: The reaction charge, ``None`` if the reactant species are not set.
+        """
+        if len(self.r_species):
+            return sum(r.charge * self.get_species_count(species=r, well=0) for r in self.r_species)
+        return None
+
+    def get_rxn_multiplicity(self) -> int | None:
+        """
+        Determine the surface multiplicity from the multiplicities of the reactant and product species.
+
+        Returns:
+            int | None: The reaction multiplicity, ``None`` if it cannot be determined, e.g., if the
+                        species needed to determine it are not attached yet.
+        """
         reactants, products = self.get_reactants_and_products()
         multiplicity = None
-        ordered_r_mult_list, ordered_p_mult_list = list(), list()
-        if len(reactants):
-            if len(reactants) == 1:
-                return reactants[0].multiplicity
-            if len(products) == 1:
-                return products[0].multiplicity
-            ordered_r_mult_list = sorted([r_spc.multiplicity for r_spc in reactants])
-            ordered_p_mult_list = sorted([p_spc.multiplicity for p_spc in products])
+        if not len(reactants):
+            return None
+        if len(reactants) == 1:
+            return reactants[0].multiplicity
+        if len(products) == 1:
+            return products[0].multiplicity
+        if not len(products):
+            return None
+        ordered_r_mult_list = sorted([r_spc.multiplicity for r_spc in reactants])
+        ordered_p_mult_list = sorted([p_spc.multiplicity for p_spc in products])
 
         for list_1, list_2 in [(ordered_r_mult_list, ordered_p_mult_list),
                                (ordered_p_mult_list, ordered_r_mult_list)]:
@@ -526,10 +744,11 @@ class ARCReaction(object):
         return multiplicity
 
     def get_product_dicts(self,
-                          rmg_family_set: str = 'default',
+                          rmg_family_set: list[str] | str | None = None,
                           consider_rmg_families: bool = True,
                           consider_arc_families: bool = True,
                           discover_own_reverse_rxns_in_reverse: bool = False,
+                          dropped_families: dict[str, str] | None = None,
                           ) -> list[dict]:
         """
         A helper function for getting the RMG family product_dicts using the ARC family module.
@@ -547,6 +766,16 @@ class ARCReaction(object):
               'discovered_in_reverse': bool: Whether the reaction was discovered in reverse},
              ]
 
+        Args:
+            rmg_family_set (list[str] | str, optional): The RMG family set to use.
+                                                        ``None`` (the default) means ``settings['rmg_family_set']``,
+                                                        read on every call.
+            consider_rmg_families (bool, optional): Whether to consider RMG's families in addition to ARC's.
+            consider_arc_families (bool, optional): Whether to consider ARC's families in addition to RMG's.
+            discover_own_reverse_rxns_in_reverse (bool, optional): Whether to discover own reverse reactions in reverse.
+            dropped_families (dict[str, str], optional): If given, filled with the families that matched after the
+                                                         direction gate but were dropped by a later gate.
+
         Returns:
             list[dict]: A list of dictionaries with the RMG reaction family products.
         """
@@ -555,20 +784,202 @@ class ARCReaction(object):
                                                      consider_rmg_families=consider_rmg_families,
                                                      consider_arc_families=consider_arc_families,
                                                      discover_own_reverse_rxns_in_reverse=discover_own_reverse_rxns_in_reverse,
+                                                     dropped_families=dropped_families,
                                                      )
         return product_dicts
 
+    def restrict_product_dicts_to_family(self,
+                                         product_dicts: list[dict],
+                                         dropped_families: dict[str, str] | None = None,
+                                         ) -> list[dict]:
+        """
+        Restrict family product dictionaries to the entries of a single reaction family,
+        and record every family that matched and how the family was chosen.
+
+        The retained family is this reaction's family if one was set, otherwise the family of the
+        first entry, which prioritize_family_product_dicts() ranked first. Entries of any other family
+        are dropped, so that a family recipe is only ever combined with an atom label map generated by
+        that same family.
+
+        Args:
+            product_dicts (list[dict]): The family product dictionaries to restrict, in ranked order.
+            dropped_families (dict[str, str], optional): The families that matched after the direction gate
+                                                         but were dropped by a later gate, mapped to that gate.
+
+        Raises:
+            ReactionError: If this reaction's family was set and none of the entries belong to it,
+                           unless that family is unavailable.
+
+        Returns:
+            list[dict]: The product dictionaries belonging to a single family,
+                        empty if this reaction's family was set and is unavailable.
+        """
+        families = list()
+        for product_dict in product_dicts:
+            if product_dict['family'] not in families:
+                families.append(product_dict['family'])
+        if not len(families):
+            if self._family is not None and self.get_reaction_family_object(family=self._family) is None:
+                self._family_candidates, self._n_family_candidates, self._family_tie = None, None, None
+            else:
+                self._family_candidates, self._n_family_candidates, self._family_tie = list(), 0, None
+            return product_dicts
+        family = self._family if self._family is not None else families[0]
+        restricted = [product_dict for product_dict in product_dicts if product_dict['family'] == family]
+        if not len(restricted):
+            if self.get_reaction_family_object(family=family) is None:
+                self._family_candidates, self._n_family_candidates, self._family_tie = None, None, None
+                return restricted
+            raise ReactionError(f'Reaction {self.label} was assigned the {family} family, but it does not match '
+                                f'this family. The families it does match are: {families}.')
+        self._family_candidates = [{'family': candidate, 'dropped_by': None} for candidate in families] \
+            + [{'family': candidate, 'dropped_by': gate} for candidate, gate in (dropped_families or dict()).items()]
+        self._n_family_candidates = len(families)
+        dropped = f' The {list(dropped_families)} families also matched, and were dropped by the ' \
+                  f'{sorted(set(dropped_families.values()))}.' if dropped_families else ''
+        if self._family is None:
+            self._family_source = 'rule'
+            tied = get_undecided_family_ties(product_dicts)
+            self._family_tie = {'families': [family] + tied, 'searched': family, 'not_searched': tied} if tied else None
+            if tied:
+                logger.warning(f'Reaction {self.label} matches the {[family] + tied} families through different bond '
+                               f'changes. This is an overlap tie that the most specific family rule does not decide, '
+                               f'so {family} is used by the fewest bond changes and then the family order, and the '
+                               f'{tied} channel(s) will not be searched. Set the "family" attribute of this reaction '
+                               f'to choose the channel to search.{dropped}')
+            elif len(families) > 1:
+                logger.warning(f'Reaction {self.label} matches several reaction families: {families}. '
+                               f'Using {family}, ranked first by the most specific family rule, then by the '
+                               f'fewest bond changes. Set the "family" attribute of this reaction to choose a '
+                               f'different one.{dropped}')
+            else:
+                logger.info(f'Reaction {self.label} matches the {family} family.{dropped}')
+        else:
+            if self._family_source in ('rule', 'restart_legacy'):
+                tied = get_undecided_family_ties(product_dicts, head=family)
+                self._family_tie = {'families': [family] + tied, 'searched': family, 'not_searched': tied} if tied else None
+                if family != families[0]:
+                    logger.info(f'Reaction {self.label} keeps the {family} family that was chosen before, although '
+                                f'{families[0]} is now ranked first.')
+            if len(families) > 1 or dropped:
+                logger.info(f'Reaction {self.label} was assigned the {family} family, '
+                            f'it also matches {[f for f in families if f != family]}.{dropped}')
+        self.warn_if_identity_reaction(family=family)
+        return restricted
+
+    def adopt_product_dicts(self,
+                            product_dicts: list[dict],
+                            dropped_families: dict[str, str] | None = None,
+                            ) -> list[dict]:
+        """
+        Adopt family product dictionaries generated outside the cached ``product_dicts`` property,
+        e.g., from a wider RMG family set, as this reaction's product dictionaries.
+
+        The entries are first restricted by restrict_product_dicts_to_family(), so a preset family is
+        never replaced: only its own entries are kept, and none are kept if it is unavailable. If no
+        family was set, the family ranked first is chosen, and its source, candidates, and tie are
+        recorded as they would be when the product dictionaries are generated on demand.
+
+        Args:
+            product_dicts (list[dict]): The family product dictionaries to adopt, in ranked order.
+            dropped_families (dict[str, str], optional): The families that matched after the direction gate
+                                                         but were dropped by a later gate, mapped to that gate.
+
+        Raises:
+            ReactionError: If this reaction's family was set, is available, and none of the entries belong to it.
+
+        Returns:
+            list[dict]: The adopted product dictionaries, empty if none belong to this reaction's family.
+        """
+        restricted = self.restrict_product_dicts_to_family(product_dicts, dropped_families=dropped_families)
+        if len(restricted):
+            self._product_dicts = restricted
+            if self._family is None:
+                self._family = restricted[0]['family']
+                self._family_own_reverse = None
+                self._family_determined = True
+        return restricted
+
+    def warn_if_identity_reaction(self, family: str):
+        """
+        Warn once, when the family is chosen or before the TS search of a preset or restored family, if this is
+        an identity reaction, since the IRC end points then do not discriminate the channel. An unavailable family
+        is named with its cause, as not searched. Copies and flipped copies of this reaction do not warn again.
+
+        Args:
+            family (str): The family to be searched.
+        """
+        if self._identity_reaction_warned or not self.is_identity_reaction():
+            return
+        self._identity_reaction_warned = True
+        if self.get_reaction_family_object(family=family) is None and family in self.unavailable_families:
+            channel = f'The {family} family is unavailable, not searched: {self.unavailable_families[family]}'
+        else:
+            channel = f'The {family} family will be searched.'
+        logger.warning(f'Reaction {self.label} is an identity reaction (its reactants and products are the same '
+                       f'species), so the IRC end points do not discriminate the channel. {channel} Set the '
+                       f'"family" attribute of this reaction to search another channel.')
+
+    def get_family_own_reverse(self) -> bool:
+        """
+        Get whether this reaction's family template also represents its own reverse.
+
+        Returns:
+            bool: Whether the family's template also represents its own reverse.
+        """
+        family = self.family
+        if family is None:
+            return False
+        try:
+            reaction_family = self.get_reaction_family_object()
+        except FileNotFoundError:
+            logger.error(f'Could not find the groups file of the {family} family of reaction {self.label}, '
+                         f'assuming that this family is not its own reverse.')
+            return False
+        return reaction_family.own_reverse if reaction_family is not None else False
+
+    def get_reaction_family_object(self, family: str | None = None) -> ReactionFamily | None:
+        """
+        Get the ReactionFamily object of this reaction's family, or of another family.
+
+        A family whose recipe is malformed is recorded in ``unavailable_families`` with its cause,
+        so this reaction is treated as having no usable family and other reactions are unaffected.
+        If it is this reaction's family, its candidates, count, and tie are left unknown, since it was not searched.
+
+        Args:
+            family (str, optional): The family label. Defaults to the reaction's own family.
+
+        Returns:
+            ReactionFamily | None: The family object, ``None`` if there is no family or it is unavailable.
+        """
+        family = family or self.family
+        if family is None:
+            return None
+        try:
+            return get_reaction_family(label=family)
+        except RecipeError as e:
+            if family not in self.unavailable_families:
+                logger.warning(f'Reaction {self.label} cannot use the {family} family, which is unavailable: {e}')
+            self.unavailable_families[family] = str(e)
+            if family == self._family:
+                self._family_candidates, self._n_family_candidates, self._family_tie = None, None, None
+            return None
+
     def determine_family(self,
-                         rmg_family_set: str = 'default',
+                         rmg_family_set: list[str] | str | None = None,
                          consider_rmg_families: bool = True,
                          consider_arc_families: bool = True,
                          discover_own_reverse_rxns_in_reverse: bool = False,
                          ):
         """
         Determine the RMG reaction family.
+        When all arguments are left at their defaults, the cached ``product_dicts`` property is used
+        instead of generating a new product dicts list.
 
         Args:
-            rmg_family_set (str, optional): The RMG family set to use.
+            rmg_family_set (list[str] | str, optional): The RMG family set to use.
+                                                        ``None`` (the default) means ``settings['rmg_family_set']``,
+                                                        read on every call.
             consider_rmg_families (bool, optional): Whether to consider RMG's families in addition to ARC's.
             consider_arc_families (bool, optional): Whether to consider ARC's families in addition to RMG's.
             discover_own_reverse_rxns_in_reverse (bool, optional): Whether to discover own reverse reactions in reverse.
@@ -577,8 +988,7 @@ class ARCReaction(object):
             tuple[str | None, bool | None]: The reaction family label,
                 and whether the family's template also represents its own reverse.
         """
-        if rmg_family_set == 'default' and consider_rmg_families and consider_arc_families and not discover_own_reverse_rxns_in_reverse:
-            # these are the default values, don't bother generating a new product_dicts list, use the property
+        if rmg_family_set is None and consider_rmg_families and consider_arc_families and not discover_own_reverse_rxns_in_reverse:
             product_dicts = self.product_dicts
         else:
             product_dicts = get_reaction_family_products(rxn=self,
@@ -693,18 +1103,18 @@ class ARCReaction(object):
 
         for reactant in self.r_species:
             count = self.get_species_count(species=reactant, well=0)
-            xyz = reactant.get_xyz(generate=True)
-            if xyz is not None and xyz:
-                r_well += (xyz_to_str(xyz) + '\n') * count
+            entry = _get_atom_balance_entry(species=reactant)
+            if entry:
+                r_well += (entry + '\n') * count
             else:
                 r_well = ''
                 break
 
         for product in self.p_species:
             count = self.get_species_count(species=product, well=1)
-            xyz = product.get_xyz(generate=True)
-            if xyz is not None and xyz:
-                p_well += (xyz_to_str(xyz) + '\n') * count
+            entry = _get_atom_balance_entry(species=product)
+            if entry:
+                p_well += (entry + '\n') * count
             else:
                 p_well = ''
                 break
@@ -752,6 +1162,24 @@ class ARCReaction(object):
             return False
 
         return True
+
+    def check_charge_balance(self) -> None:
+        """
+        Check that the reactants and products carry the same net charge, and that it matches the reaction charge.
+
+        Raises:
+            ReactionError: If the reactant and product charges differ, or the reaction charge does not match them.
+        """
+        if not len(self.r_species) or not len(self.p_species):
+            return
+        r_charge = self.get_rxn_charge()
+        p_charge = sum(p.charge * self.get_species_count(species=p, well=1) for p in self.p_species)
+        if r_charge != p_charge:
+            raise ReactionError(f'Reaction {self.label} is not charge balanced: the reactants carry a net charge of '
+                                f'{r_charge}, the products {p_charge}.')
+        if self.charge != r_charge:
+            raise ReactionError(f'Reaction {self.label} was given charge {self.charge}, '
+                                f'but its reactants and products carry a net charge of {r_charge}.')
 
     def get_species_count(self,
                           species: ARCSpecies | None = None,
@@ -820,10 +1248,9 @@ class ARCReaction(object):
             tuple[list[tuple[int, int]], list[tuple[int, int]]]:
                 A list of tuples of atom indices representing breaking and forming bonds.
         """
-        family = family or self.family
-        if family is None:
+        reaction_family = self.get_reaction_family_object(family=family)
+        if reaction_family is None:
             return None, None
-        reaction_family = ReactionFamily(label=family)
         # E.g.: [['BREAK_BOND', '*1', 1, '*2'], ['FORM_BOND', '*2', 1, '*3'], ['GAIN_RADICAL', '*1', '1']]
         expected_breaking_bonds = [tuple(sorted([r_label_dict[action[1]], r_label_dict[action[3]]]))
                                    for action in reaction_family.actions if action[0] == 'BREAK_BOND']
@@ -838,9 +1265,9 @@ class ARCReaction(object):
         Returns:
             int: The number of atoms that participate in the reaction zone.
         """
-        if self.family is None:
+        family = self.get_reaction_family_object()
+        if family is None:
             return None
-        family = ReactionFamily(label=self.family)
         # E.g.: [['BREAK_BOND', '*1', 1, '*2'], ['FORM_BOND', '*2', 1, '*3'], ['GAIN_RADICAL', '*1', '1']
         labels = list()
         for action in family.actions:
@@ -873,6 +1300,8 @@ class ARCReaction(object):
     def get_reactants_xyz(self, return_format='str') -> dict | str:
         """
         Get a combined string/dict representation of the cartesian coordinates of all reactant species.
+        A species participating more than once in the reactant well contributes its atoms once per
+        occurrence.
 
         Args:
             return_format (str): Either ``'dict'`` to return a dict format or ``'str'`` to return a string format.
@@ -885,15 +1314,17 @@ class ARCReaction(object):
             Orient the fragments according to the reactive site.
         """
         xyz_dict = dict()
-        if len(self.r_species) == 1:
-            xyz_dict = self.r_species[0].get_xyz()
-        elif len(self.r_species) >= 2:
+        reactants = [spc for spc in self.r_species
+                     for _ in range(self.get_species_count(species=spc, well=0))]
+        if len(reactants) == 1:
+            xyz_dict = reactants[0].get_xyz()
+        elif len(reactants) >= 2:
             xyz_dict = {'symbols': tuple(), 'isotopes': tuple(), 'coords': tuple()}
-            for i, reactant in enumerate(self.r_species):
+            for i, reactant in enumerate(reactants):
                 xyz = translate_to_center_of_mass(reactant.get_xyz())
                 if i:
                     xyz = translate_xyz(xyz_dict=xyz,
-                                        translation=(sum(spc.radius for spc in self.r_species[:i]) * 1.1 * i, 0, 0))
+                                        translation=(sum(spc.radius for spc in reactants[:i]) * 1.1 * i, 0, 0))
                 xyz_dict['symbols'] += xyz['symbols']
                 xyz_dict['isotopes'] += xyz['isotopes']
                 xyz_dict['coords'] += xyz['coords']
@@ -906,6 +1337,8 @@ class ARCReaction(object):
         """
         Get a combined string/dict representation of the cartesian coordinates of all product species.
         The resulting coordinates are ordered as the reactants using an atom map.
+        A species participating more than once in the product well contributes its atoms once per
+        occurrence.
 
         Args:
             return_format (str): Either ``'dict'`` to return a dict format or ``'str'`` to return a string format.
@@ -917,15 +1350,17 @@ class ARCReaction(object):
         Todo:
             Orient the fragments according to the reactive site.
         """
-        if len(self.p_species) == 1:
-            xyz_dict = self.p_species[0].get_xyz()
+        products = [spc for spc in self.p_species
+                    for _ in range(self.get_species_count(species=spc, well=1))]
+        if len(products) == 1:
+            xyz_dict = products[0].get_xyz()
         else:
             xyz_dict = {'symbols': tuple(), 'isotopes': tuple(), 'coords': tuple()}
-            for i, product in enumerate(self.p_species):
+            for i, product in enumerate(products):
                 xyz = translate_to_center_of_mass(product.get_xyz())
                 if i:
                     xyz = translate_xyz(xyz_dict=xyz,
-                                        translation=(sum(spc.radius for spc in self.p_species[:i]) * 1.1 * i, 0, 0))
+                                        translation=(sum(spc.radius for spc in products[:i]) * 1.1 * i, 0, 0))
                 xyz_dict['symbols'] += xyz['symbols']
                 xyz_dict['isotopes'] += xyz['isotopes']
                 xyz_dict['coords'] += xyz['coords']
@@ -962,8 +1397,6 @@ class ARCReaction(object):
                 A length-2 tuple is which entries represent reactants and product information, respectively.
                 Each entry is a list of tuples, each represents a bond and contains sorted atom indices.
         """
-        if self.atom_map is None:
-            raise ReactionError('Cannot get bonds without an atom map.')
         reactants, products = self.get_reactants_and_products()
         r_bonds, p_bonds = list(), list()
         len_atoms = 0
@@ -977,6 +1410,8 @@ class ARCReaction(object):
         len_atoms = 0
         if r_bonds_only:
             return r_bonds, p_bonds
+        if self.atom_map is None:
+            raise ReactionError('Cannot get product bonds without an atom map.')
         for spc in products:
             for i, atom_1 in enumerate(spc.mol.atoms):
                 for atom2, bond12 in atom_1.edges.items():
@@ -985,10 +1420,92 @@ class ARCReaction(object):
                     if bond not in p_bonds:
                         p_bonds.append(bond)
             len_atoms += spc.number_of_atoms
-        mapped_p_bonds = list()
-        for p_bond in p_bonds:
-            mapped_p_bonds.append(tuple([self.atom_map.index(p_bond[0]), self.atom_map.index(p_bond[1])]))
         return r_bonds, p_bonds
+
+    def get_reactive_bonds_from_family(
+        self,
+    ) -> tuple[list[tuple[int, int]], list[tuple[int, int]], list[tuple[int, int]]] | None:
+        """
+        Derive formed, broken, and order-changed bonds directly from the RMG family's
+        recipe actions and ``r_label_map``, bypassing ``atom_map``.
+
+        All returned tuples are in reactant global index space. This is the canonical source
+        used elsewhere in ARC (see ``arc.mapping.engine.find_all_breaking_bonds``),
+        and is sufficient for NMD validation which only needs reactive-atom roles.
+
+        Only a product dict of the reaction's family that was discovered in the forward
+        direction is used. A product dict discovered in reverse carries an ``r_label_map``
+        in *product* global index space and recipe actions that describe the reverse
+        direction, so it cannot express reactant-space bonds and is skipped.
+
+        Returns:
+            tuple[formed, broken, changed] | None: ``None`` when the family is unavailable,
+            when no forward-discovered product dict of the reaction's family exists, or when
+            a recipe label cannot be resolved, in which case the label-based path cannot be
+            taken and the caller falls back to atom-map-derived bonds.
+        """
+        if self.family is None or not self.product_dicts:
+            return None
+        product_dict = next((product_dict for product_dict in self.product_dicts
+                             if product_dict.get('family') == self.family
+                             and not product_dict.get('discovered_in_reverse', False)), None)
+        if product_dict is None:
+            return None
+        r_label_map = product_dict.get('r_label_map')
+        if not r_label_map:
+            return None
+        reaction_family = self.get_reaction_family_object()
+        if reaction_family is None:
+            return None
+        actions = reaction_family.actions
+        formed, broken, changed = list(), list(), list()
+        for action in actions:
+            kind = action[0].upper()
+            if kind not in ('BREAK_BOND', 'FORM_BOND', 'CHANGE_BOND'):
+                continue
+            label_1, label_2 = action[1], action[3]
+            idx_1 = self._resolve_label_index(r_label_map, label_1, preferred_occurrence=0)
+            idx_2 = self._resolve_label_index(
+                r_label_map, label_2,
+                preferred_occurrence=1 if label_1 == label_2 else 0,
+            )
+            if idx_1 is None or idx_2 is None or idx_1 == idx_2:
+                return None
+            bond = tuple(sorted((idx_1, idx_2)))
+            if kind == 'FORM_BOND':
+                formed.append(bond)
+            elif kind == 'BREAK_BOND':
+                broken.append(bond)
+            else:
+                changed.append(bond)
+        return formed, broken, changed
+
+    @staticmethod
+    def _resolve_label_index(
+        label_map: dict[str, int],
+        label: str,
+        preferred_occurrence: int = 0,
+    ) -> int | None:
+        """
+        Resolve an RMG label (e.g. ``'*1'``) to a global atom index in ``label_map``.
+
+        When the same label appears twice in a recipe (e.g. ``R_Recombination``),
+        the label map disambiguates duplicates via suffixed keys (``'*'``, ``'*_2'``).
+        The matching keys are ordered, and ``preferred_occurrence`` selects among them,
+        clamped to the last one when it exceeds the number of matches.
+
+        Args:
+            label_map (dict[str, int]): A mapping of RMG labels to global atom indices.
+            label (str): The RMG label to resolve.
+            preferred_occurrence (int, optional): Which of the matching keys to resolve to.
+
+        Returns:
+            int | None: The global atom index, ``None`` if ``label`` matches no key of ``label_map``.
+        """
+        keys = sorted(k for k in label_map if k == label or k.startswith(f'{label}_'))
+        if not keys:
+            return None
+        return label_map[keys[min(preferred_occurrence, len(keys) - 1)]]
 
     def get_formed_and_broken_bonds(self) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
         """
@@ -996,6 +1513,15 @@ class ARCReaction(object):
         Returns:
             tuple[list[tuple[int, int]], list[tuple[int, int]]]: The formed and broken bonds.
         """
+        if self.atom_map is None and self.family and self.product_dicts:
+            family_bonds = self.get_reactive_bonds_from_family()
+            if family_bonds is not None:
+                formed, broken, _changed = family_bonds
+                logger.warning(
+                    f'Using RMG-family-derived formed/broken bonds for reaction {self} '
+                    f'because no atom map is available.'
+                )
+                return formed, broken
         r_bonds, p_bonds = self.get_bonds()
         r_bonds, p_bonds = set(r_bonds), set(p_bonds)
         formed_bonds, broken_bonds = p_bonds - r_bonds, r_bonds - p_bonds
@@ -1007,6 +1533,11 @@ class ARCReaction(object):
         Returns:
             list[tuple[int, int]]: The bonds that change their bond order.
         """
+        if self.atom_map is None and self.family and self.product_dicts:
+            family_bonds = self.get_reactive_bonds_from_family()
+            if family_bonds is not None:
+                _formed, _broken, changed = family_bonds
+                return changed
         r_bonds, p_bonds = self.get_bonds()
         r_bonds, p_bonds = set(r_bonds), set(p_bonds)
         shared_bonds = p_bonds.intersection(r_bonds)
@@ -1078,6 +1609,123 @@ class ARCReaction(object):
                                  got: reactants: {smiles_r}
                                       products: {smiles_p}""")
         return ".".join(smiles_r)+">>"+".".join(smiles_p)
+
+
+def has_potential_stereo_element(species: ARCSpecies) -> bool:
+    """
+    Determine whether the graph of a species allows a stereo center or a stereo double bond.
+
+    Args:
+        species (ARCSpecies): The species.
+
+    Returns:
+        bool: Whether the species may have a stereo element, ``True`` if its graph cannot be read.
+    """
+    try:
+        return bool(len(Chem.FindPotentialStereo(to_rdkit_mol(species.mol))))
+    except Exception:
+        return True
+
+
+def get_stereo_geometry(species: ARCSpecies) -> dict | None:
+    """
+    Get a geometry of a species that carries its stereochemistry. The cheap conformer is embedded from a graph
+    with no stereochemistry, so its descriptors are arbitrary, and it is not used.
+
+    Args:
+        species (ARCSpecies): The species.
+
+    Returns:
+        dict | None: The optimized, initial, most stable, or first conformer geometry, ``None`` if there is none.
+    """
+    conformer = species.conformers[0] if species.conformers else None
+    return species.final_xyz or species.initial_xyz or species.most_stable_conformer or conformer
+
+
+def get_isomeric_smiles(species: ARCSpecies) -> str | None:
+    """
+    Get the canonical isomeric SMILES of a species, with the stereochemistry (R/S, E/Z) assigned from its geometry.
+
+    Args:
+        species (ARCSpecies): The species.
+
+    Returns:
+        str | None: The canonical isomeric SMILES, ``None`` if the species has no geometry that carries its
+                    stereochemistry, or if RDKit cannot build it or assign its stereochemistry.
+    """
+    xyz = get_stereo_geometry(species)
+    if xyz is None:
+        return None
+    try:
+        rd_mol = embed_rdkit(label=species.label, mol=species.mol, xyz=xyz)
+        if rd_mol is None or not rd_mol.GetNumConformers():
+            return None
+        rd_mol.UpdatePropertyCache(strict=False)
+        Chem.rdmolops.AssignStereochemistryFrom3D(rd_mol, 0)
+        return Chem.MolToSmiles(rd_mol, isomericSmiles=True)
+    except Exception:
+        return None
+
+
+def have_same_stereochemistry(species_1: ARCSpecies, species_2: ARCSpecies) -> bool:
+    """
+    Determine whether two isomorphic species are the same stereoisomer.
+    If both have a geometry that carries their stereochemistry, their canonical isomeric SMILES built from these
+    geometries must be equal, and a SMILES that RDKit cannot build makes them different. Otherwise, the stereochemistry
+    is unknown: they are the same if neither graph allows a stereo element, and are not considered the same if one does.
+
+    Args:
+        species_1 (ARCSpecies): A species.
+        species_2 (ARCSpecies): A species isomorphic with ``species_1``.
+
+    Returns:
+        bool: Whether the two species are the same stereoisomer.
+    """
+    if get_stereo_geometry(species_1) is not None and get_stereo_geometry(species_2) is not None:
+        smiles_1, smiles_2 = get_isomeric_smiles(species_1), get_isomeric_smiles(species_2)
+        return smiles_1 is not None and smiles_1 == smiles_2
+    return not has_potential_stereo_element(species_1) and not has_potential_stereo_element(species_2)
+
+
+def _get_atom_balance_entry(species: ARCSpecies) -> str:
+    """
+    Get an xyz string representation of a species to be used in an atom balance check.
+
+    An atom balance check only counts element symbols, it never uses the coordinates.
+    Therefore, an already available geometry is used if the species has one, and otherwise the
+    element symbols are read off the species' 2D graph and given placeholder coordinates.
+    This avoids cheaply generating a 3D conformer (an RDKit embedding followed by a force field
+    optimization, by far the most expensive step of an atom balance check) merely to count atoms.
+
+    Warning:
+        In the 2D graph case every atom is placed at the origin, so the returned string is a
+        fabricated geometry. It must only ever be used for counting elements, which is why this
+        function is private to this module.
+
+    Note:
+        The conditions under which coordinates and a 2D graph are considered mirror
+        ``ARCSpecies.get_xyz(generate=True)``: a TS species only ever reports the coordinates of
+        its TS guesses, the ``mol_list`` fallback matches that method's
+        ``self.mol is not None or self.mol_list is not None`` guard, and the resulting element
+        counts are identical to those of a generated conformer, which is embedded from the very
+        same 2D graph.
+
+    Args:
+        species (ARCSpecies): The species to represent.
+
+    Returns:
+        str: An xyz string representation of the species,
+             or an empty string if the species has neither coordinates nor a 2D graph.
+    """
+    xyz = species.get_xyz(generate=False)
+    if xyz is not None and xyz:
+        return xyz_to_str(xyz)
+    if species.is_ts:
+        return ''
+    mol = species.mol if species.mol is not None else (species.mol_list[0] if species.mol_list else None)
+    if mol is None or not len(mol.atoms):
+        return ''
+    return '\n'.join(f'{atom.element.symbol} 0.0 0.0 0.0' for atom in mol.atoms)
 
 
 def remove_dup_species(species_list: list[ARCSpecies]) -> list[ARCSpecies]:

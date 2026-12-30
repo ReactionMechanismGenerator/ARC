@@ -5,17 +5,21 @@
 This module contains unit tests for the arc.job.adapters.ts.orca_neb module.
 """
 
+import math
 import os
 import shutil
+import tempfile
 import datetime
 import unittest
 import unittest.mock
 import pytest
 
-from arc.common import ARC_TESTING_PATH
+from arc.common import ARC_TESTING_PATH, almost_equal_coords
+from arc.exceptions import SettingsError
 from arc.job.adapters.ts.orca_neb import OrcaNEBAdapter
 from arc.level import Level
 from arc.reaction import ARCReaction
+from arc.species.converter import str_to_xyz
 from arc.species.species import ARCSpecies
 
 
@@ -31,21 +35,24 @@ class TestOrcaNEB(unittest.TestCase):
         """
         cls.maxDiff = None
         
-        cls.project_directory = os.path.join(ARC_TESTING_PATH, 'test_OrcaNEBAdapter')
-        if os.path.exists(cls.project_directory):
-            shutil.rmtree(cls.project_directory)
+        cls.project_directory = tempfile.mkdtemp(prefix='test_OrcaNEBAdapter_')
         cls.addClassCleanup(shutil.rmtree, cls.project_directory, ignore_errors=True)
-        os.makedirs(cls.project_directory)
 
         # Mock objects for both orca_neb and orca/adapter modules
         mock_input_filenames = {'orca_neb': 'input.in', 'orca': 'input.in'}
         mock_output_filenames = {'orca_neb': 'input.log', 'orca': 'input.log'}
-        mock_servers = {'local': {'cluster_soft': 'local', 'un': 'user', 'queues': {}}}
-        mock_submit_filenames = {'local': 'submit.sub'}
+        mock_servers = {'local': {'cluster_soft': 'local', 'un': 'user', 'queues': {}},
+                        'remote_server': {'cluster_soft': 'PBS', 'un': 'user', 'path': '/home/user',
+                                          'address': 'remote.host.edu', 'queues': {'q': '24:00:00'}},
+                        'server_without_a_path': {'cluster_soft': 'PBS', 'un': 'user',
+                                                  'address': 'remote.host.edu', 'queues': {'q': '24:00:00'}}}
+        mock_submit_filenames = {'local': 'submit.sub', 'PBS': 'submit.sub'}
         mock_orca_neb_settings = {'keyword': {'interpolation': 'IDPP', 'nnodes': 15, 'preopt': 'true'}}
         mock_default_job_settings = {'job_total_memory_gb': 14, 'job_cpu_cores': 8}
-        mock_t_max_format = {'local': 'hours'}
-        mock_submit_scripts = {'local': {'orca': 'mock submit script content'}}
+        mock_t_max_format = {'local': 'hours', 'PBS': 'hours'}
+        mock_submit_scripts = {'local': {'orca': 'mock submit script content'},
+                               'remote_server': {'orca': 'mock submit script content'},
+                               'server_without_a_path': {'orca': 'mock submit script content'}}
 
         # 1. Mock settings in orca_neb module
         cls.settings_patcher = unittest.mock.patch('arc.job.adapters.ts.orca_neb.settings', {
@@ -88,6 +95,13 @@ class TestOrcaNEB(unittest.TestCase):
         # Also need to mock output_filenames in orca_neb global scope if it was imported as such
         cls.orca_neb_output_filenames_patcher = unittest.mock.patch('arc.job.adapters.ts.orca_neb.output_filenames', mock_output_filenames)
         cls.mock_orca_neb_output_filenames = cls.orca_neb_output_filenames_patcher.start()
+
+        cls.orca_neb_servers_patcher = unittest.mock.patch('arc.job.adapters.ts.orca_neb.servers', mock_servers)
+        cls.mock_orca_neb_servers = cls.orca_neb_servers_patcher.start()
+
+        cls.orca_neb_submit_filenames_patcher = unittest.mock.patch('arc.job.adapters.ts.orca_neb.submit_filenames',
+                                                                    mock_submit_filenames)
+        cls.mock_orca_neb_submit_filenames = cls.orca_neb_submit_filenames_patcher.start()
 
         # 4. Setup species and reaction
         cls.r_species = ARCSpecies(label='i-C3H7', smiles='C[CH]C')
@@ -138,6 +152,70 @@ class TestOrcaNEB(unittest.TestCase):
             self.assertIn('reactant.xyz', content)
             self.assertIn('product.xyz', content)
 
+    def test_task_1b_a_remote_server_resolves_the_endpoint_files_on_the_server(self):
+        """Orca reads reactant.xyz and product.xyz on the machine the job runs on."""
+        job = OrcaNEBAdapter(project='test_orca_neb',
+                             job_type='tsg',
+                             project_directory=self.project_directory,
+                             reactions=[self.reaction],
+                             level=self.level,
+                             server='remote_server')
+        abs_path = job._get_abs_path()
+        self.assertEqual(abs_path, job.remote_path)
+        self.assertNotEqual(abs_path, job.local_path)
+        self.assertTrue(os.path.isabs(abs_path))
+        job.write_input_file()
+        with open(os.path.join(job.local_path, 'input.in'), 'r') as f:
+            content = f.read()
+        self.assertIn(f'{job.remote_path}/reactant.xyz', content)
+        self.assertIn(f'{job.remote_path}/product.xyz', content)
+        self.assertNotIn(job.local_path, content)
+
+    def test_task_1c_a_relative_remote_path_is_refused(self):
+        """A server without a configured path yields a relative remote path Orca cannot follow."""
+        job = OrcaNEBAdapter(project='test_orca_neb',
+                             job_type='tsg',
+                             project_directory=self.project_directory,
+                             reactions=[self.reaction],
+                             level=self.level,
+                             server='remote_server')
+        job.remote_path = os.path.join('runs', 'ARC_Projects', 'test_orca_neb')
+        with self.assertRaises(SettingsError):
+            job.write_input_file()
+
+    def test_task_1e_a_server_without_a_path_is_refused_at_construction(self):
+        """
+        The backstop for a server that startup validation did not see, such as one a job was
+        moved to by troubleshooting. It reports the same condition as the startup check and with
+        the same error type, so the two read as one settings problem rather than two faults.
+        """
+        with self.assertRaises(SettingsError):
+            OrcaNEBAdapter(project='test_orca_neb',
+                           job_type='tsg',
+                           project_directory=self.project_directory,
+                           reactions=[self.reaction],
+                           level=self.level,
+                           server='server_without_a_path')
+
+    def test_task_1f_the_refusal_names_the_server_and_the_setting_to_fix(self):
+        """A refusal the reader cannot act on costs a support round."""
+        job = OrcaNEBAdapter(project='test_orca_neb',
+                             job_type='tsg',
+                             project_directory=self.project_directory,
+                             reactions=[self.reaction],
+                             level=self.level,
+                             server='remote_server')
+        job.remote_path = os.path.join('runs', 'ARC_Projects', 'test_orca_neb')
+        with self.assertRaises(SettingsError) as raised:
+            job.write_input_file()
+        self.assertIn('remote_server', str(raised.exception))
+        self.assertIn('path', str(raised.exception))
+
+    def test_task_1d_the_local_server_still_resolves_locally(self):
+        """A local job reads the endpoint files from the directory ARC wrote them to."""
+        self.assertTrue(os.path.isabs(self.job.remote_path))
+        self.assertEqual(self.job._get_abs_path(), self.job.local_path)
+
     def test_task_2_post_processing(self):
         """
         Task 2: Post processing parts.
@@ -168,6 +246,76 @@ class TestOrcaNEB(unittest.TestCase):
         # C -1.406738 -0.055989 0.104836
         self.assertAlmostEqual(tsg.initial_xyz['coords'][0][0], -1.406738, places=5)
 
+    def test_neb_incore_interruption_before_first_ts_cycle(self):
+        """Incore processing retains the climbing image rather than the product minimum."""
+        path = os.path.join(ARC_TESTING_PATH, 'neb', 'killed', 'neb_killed_before_ts_cycle.log')
+        shutil.copy(path, self.job.local_path_to_output_file)
+        self.job.reactions[0].ts_species.ts_guesses = []
+        self.job.initial_time = datetime.datetime(2026, 2, 16, 10)
+        self.job.final_time = datetime.datetime(2026, 2, 16, 11)
+        self.job.process_run()
+        tsg, = self.job.reactions[0].ts_species.ts_guesses
+        expected = str_to_xyz("""C -1.418476 -0.060465 0.002272
+                                 C -0.021913 0.550356 -0.045914
+                                 C 1.243473 -0.318881 -0.019816
+                                 H -0.842487 0.646685 0.981788
+                                 H -1.502985 -1.119285 0.256347
+                                 H -2.222036 0.406717 -0.573499
+                                 H 0.041176 1.524310 -0.543710
+                                 H 1.439351 -0.747827 0.977821
+                                 H 2.122621 0.278796 -0.304938
+                                 H 1.161276 -1.160406 -0.730350""")
+        self.assertTrue(tsg.success)
+        self.assertTrue(almost_equal_coords(tsg.initial_xyz, expected))
+        coords = tsg.initial_xyz['coords']
+        self.assertAlmostEqual(math.dist(coords[0], coords[3]), 1.338, places=2)
+        self.assertAlmostEqual(math.dist(coords[1], coords[3]), 1.319, places=2)
+        self.assertGreater(abs(math.dist(coords[0], coords[3]) - 2.16), 0.5)
+        self.assertIn('during the TS optimization', tsg.errors)
+        self.assertEqual(tsg.execution_time, datetime.timedelta(hours=1))
+
+    def test_neb_incore_without_post_convergence_geometry(self):
+        """Incore processing records a failure when only endpoint or stale geometry exists."""
+        path = os.path.join(ARC_TESTING_PATH, 'neb', 'killed', 'neb_killed_before_ts_cycle.log')
+        with open(path) as f:
+            log = f.read()
+        before_saddle = log.split('  SADDLE POINT (ANGSTROEM)')[0]
+        partial_saddle = before_saddle + '  SADDLE POINT (ANGSTROEM)\n-----\nC -1.418476 -0.060465 0.002272\n'
+        no_coordinates = '* O   R   C   A *\nTHE NEB OPTIMIZATION HAS CONVERGED\n'
+        for content in (before_saddle, partial_saddle, partial_saddle + '\n', log + before_saddle, no_coordinates):
+            with self.subTest(tail=content[-80:]):
+                with open(self.job.local_path_to_output_file, 'w') as f:
+                    f.write(content)
+                self.job.reactions[0].ts_species.ts_guesses = []
+                self.job.initial_time = datetime.datetime(2026, 2, 16, 10)
+                self.job.final_time = datetime.datetime(2026, 2, 16, 11)
+                self.job.process_run()
+                tsg, = self.job.reactions[0].ts_species.ts_guesses
+                self.assertFalse(tsg.success)
+                self.assertIsNone(tsg.initial_xyz)
+                self.assertIn('geometry', tsg.errors)
+                self.assertIn('during the TS optimization', tsg.errors)
+
+    def test_process_killed_neb_runs(self):
+        """Incore processing rejects endpoint minima and retains post-NEB TS guesses."""
+        for name, usable in [('neb_killed_preopt_reactant.log', False),
+                             ('neb_killed_preopt_product.log', False),
+                             ('neb_killed_neb_iterations.log', False),
+                             ('neb_killed_ts_opt.log', True),
+                             ('neb_killed_after_ts_opt.log', True)]:
+            with self.subTest(name=name):
+                shutil.copy(os.path.join(ARC_TESTING_PATH, 'neb', 'killed', name),
+                            self.job.local_path_to_output_file)
+                self.job.reactions[0].ts_species.ts_guesses = []
+                self.job.initial_time = datetime.datetime(2026, 2, 16, 10)
+                self.job.final_time = datetime.datetime(2026, 2, 16, 11)
+                self.job.process_run()
+                tsg, = self.job.reactions[0].ts_species.ts_guesses
+                self.assertIs(tsg.success, usable)
+                self.assertEqual(tsg.initial_xyz is not None, usable)
+                self.assertIn('orca_neb did not finish:', tsg.errors)
+                self.assertEqual(tsg.execution_time, datetime.timedelta(hours=1))
+
     @classmethod
     def tearDownClass(cls):
         """
@@ -181,6 +329,8 @@ class TestOrcaNEB(unittest.TestCase):
         cls.adapter_t_max_format_patcher.stop()
         cls.adapter_output_filenames_patcher.stop()
         cls.orca_neb_output_filenames_patcher.stop()
+        cls.orca_neb_servers_patcher.stop()
+        cls.orca_neb_submit_filenames_patcher.stop()
 
 
 if __name__ == '__main__':
