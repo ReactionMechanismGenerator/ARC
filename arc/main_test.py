@@ -804,6 +804,7 @@ class TestARC(unittest.TestCase):
                            keep_failed_irc_rates=keep)
                 scheduler = SchedulerStub(remote_project_paths=dict())
                 scheduler.output = {'spc1': {'convergence': True, 'job_types': {}}}
+                scheduler.ts_adapters, scheduler.ts_adapters_source = list(), None
                 with patch('arc.main.Scheduler', return_value=scheduler), \
                         patch('arc.main.process_arc_project') as process, patch('arc.main.write_output_yml'):
                     arc0.execute()
