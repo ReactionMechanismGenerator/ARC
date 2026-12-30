@@ -347,6 +347,7 @@ class ARCSpecies(object):
         _radius (float): The species radius in Angstrom.
         _is_linear (bool): Whether the species is linear. ``True`` if it is.
         opt_level (str): Level of theory for geometry optimization. Saved for archiving.
+        sp_level (str): The level of theory of ``e_elect``, without the program. ``None`` if it is not known.
         _number_of_atoms (int): The number of atoms in the species/TS.
         mol (Molecule): An ``RMG Molecule`` object used for BAC determination.
                         Atom order corresponds to the order in .initial_xyz
@@ -611,6 +612,7 @@ class ARCSpecies(object):
             self.e0_only = e0_only
             self.long_thermo_description = ''
             self.opt_level = None
+            self.sp_level = None
             self.ts_report = ''
             self.yml_path = self.yml_path or yml_path
             if self.is_ts and self.yml_path is None:
@@ -1044,6 +1046,8 @@ class ARCSpecies(object):
             species_dict['stability_reoptimized'] = self.stability_reoptimized
         if self.opt_level is not None:
             species_dict['opt_level'] = self.opt_level
+        if self.sp_level is not None:
+            species_dict['sp_level'] = self.sp_level
         if self.directed_rotors:
             species_dict['directed_rotors'] = self.directed_rotors
         if self.conf_is_isomorphic is not None:
@@ -1223,6 +1227,7 @@ class ARCSpecies(object):
         self.stability_reoptimized = species_dict['stability_reoptimized'] \
             if 'stability_reoptimized' in species_dict else False
         self.opt_level = species_dict['opt_level'] if 'opt_level' in species_dict else None
+        self.sp_level = species_dict['sp_level'] if 'sp_level' in species_dict else None
         self.number_of_rotors = species_dict['number_of_rotors'] if 'number_of_rotors' in species_dict else 0
         self.external_symmetry = species_dict['external_symmetry'] if 'external_symmetry' in species_dict else None
         self.irc_label = species_dict['irc_label'] if 'irc_label' in species_dict else None

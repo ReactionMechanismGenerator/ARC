@@ -2933,6 +2933,7 @@ def _spc_to_dict(spc, output_dict: dict, project_directory: str,
     paths (``opt_input``, ``freq_input``, ``sp_input``) alongside the
     log paths. When omitted (the back-compat path), the input fields
     come out as ``None`` and downstream consumers proceed with logs only.
+    A job that the map names no program for takes the program of its log.
 
     ``freq_level`` is the frequency job's level of theory, needed to state
     ``freq_hessian_method`` for an ESS that does not print which Hessian it
@@ -2946,6 +2947,9 @@ def _spc_to_dict(spc, output_dict: dict, project_directory: str,
     entry = output_dict.get(label, {})
     converged = entry.get('convergence') is True
     paths = entry.get('paths', {})
+    if not all(software_by_job.values()):
+        ess_software = _get_ess_software(paths, project_directory) or {}
+        software_by_job = {job: software or ess_software.get(job) for job, software in software_by_job.items()}
 
     d: dict[str, Any] = {
         'label': label,

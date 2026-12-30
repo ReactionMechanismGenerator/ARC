@@ -209,6 +209,19 @@ ${xyz}${scan}${scan_trsh}${block}
 """
 
 
+def get_gaussian_basis(basis: str) -> str:
+    """
+    Get the name that Gaussian uses for a basis set, e.g., ``def2tzvp`` for ``def2-TZVP``.
+
+    Args:
+        basis (str): The basis set name.
+
+    Returns:
+        str: The Gaussian basis set name.
+    """
+    return re.sub('def2-', 'def2', basis.lower())
+
+
 class GaussianAdapter(JobAdapter):
     """
     A class for executing Gaussian jobs.
@@ -408,7 +421,7 @@ class GaussianAdapter(JobAdapter):
             input_dict[key] = ''
         update_input_dict_with_args(args=self.args, input_dict=input_dict)
         input_dict['auxiliary_basis'] = self.level.auxiliary_basis or ''
-        input_dict['basis'] = re.sub('def2-', 'def2', self.level.basis.lower()) if self.level.basis else ''
+        input_dict['basis'] = get_gaussian_basis(self.level.basis) if self.level.basis else ''
         input_dict['charge'] = self.charge
         input_dict['checkfile'] = '%chk=check.chk'
         input_dict['cpus'] = self.cpu_cores
