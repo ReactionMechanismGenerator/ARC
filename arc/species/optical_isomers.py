@@ -19,8 +19,8 @@ import numpy as np
 
 from arc.common import get_logger
 from arc.mapping.cluster import ComplexGraph, core_automorphisms
-from arc.species.conformers import (get_graph_stereocenters, get_neighbors, get_reachable, get_ts_bonds,
-                                    is_ring_twist, is_ts_graph_out_of_order)
+from arc.species.conformers import (get_graph_stereocenters, get_linear_atoms, get_neighbors, get_reachable,
+                                    get_ts_bonds, is_ring_twist, is_ts_graph_out_of_order, walk_linear_chain)
 from arc.species.species import USER_OPTICAL_ISOMERS_CAUSE
 from arc.species.vectors import (LINEAR_ANGLE_THRESHOLD, apply_rodrigues_rotation, calculate_angle,
                                  calculate_dihedral_angles, get_normal, unit_vector)
@@ -725,41 +725,6 @@ def flatten_centers(coords: np.ndarray, neighbors: dict[int, set[int]], centers:
         normal = np.array(get_normal(p1 - p0, p2 - p0))
         new_coords[center] = coords[center] - np.dot(coords[center] - p0, normal) * normal
     return new_coords
-
-
-def get_linear_atoms(coords: list, neighbors: dict[int, set[int]]) -> set[int]:
-    """
-    Get the atoms in the middle of a linear chain: atoms with two neighbors and a bond angle above
-    ``LINEAR_ANGLE_THRESHOLD`` between them (e.g., the sp C atoms of C#C, or the central C of an allene).
-
-    Args:
-        coords (list): The coordinates.
-        neighbors (dict[int, set[int]]): The neighbors of each atom.
-
-    Returns:
-        set[int]: The linear atoms.
-    """
-    return {j for j, nbrs in neighbors.items() if len(nbrs) == 2
-            and calculate_angle(coords, [min(nbrs), j, max(nbrs)]) > LINEAR_ANGLE_THRESHOLD}
-
-
-def walk_linear_chain(neighbors: dict[int, set[int]], linear: set[int], start: int, back: int) -> tuple[int, int]:
-    """
-    Walk from a linear atom along its chain, away from one of its neighbors, to the first non-linear atom.
-
-    Args:
-        neighbors (dict[int, set[int]]): The neighbors of each atom.
-        linear (set[int]): The linear atoms (see ``get_linear_atoms``).
-        start (int): The linear atom to start from.
-        back (int): The neighbor of ``start`` to walk away from.
-
-    Returns:
-        tuple[int, int]: The first non-linear atom, and the chain atom just before it.
-    """
-    previous, current = back, start
-    while current in linear:
-        previous, current = current, next(iter(neighbors[current] - {previous}))
-    return current, previous
 
 
 def get_axis_torsions(neighbors: dict[int, set[int]], linear: set[int]) -> list[tuple[int, int, int, int]]:
