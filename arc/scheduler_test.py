@@ -3247,6 +3247,51 @@ H       1.27889520   -0.81548721   -0.12940984"""
         # An empty freqs list for a polyatomic non-TS species must not sneak through as successful.
         self.assertFalse(self.sched1.check_negative_freq(label=label, job=self.job3, vibfreqs=list())[0])
 
+    def check_c2h6_freq_output(self, *path) -> str:
+        """
+        Check a freq job of a stable species that ended with a stored output file.
+
+        Args:
+            path (str): The parts of the path of the output file under the folder of the freq test files.
+
+        Returns: str
+            The warnings of the species after the check.
+        """
+        self.job3.local_path_to_output_file = os.path.join(ARC_TESTING_PATH, 'freq', *path)
+        self.job3.job_status = ['done', {'status': 'done', 'keywords': list(), 'error': '', 'line': ''}]
+        with patch.object(self.sched1, 'troubleshoot_ess'):
+            self.sched1.check_freq_job(label='C2H6', job=self.job3)
+        return self.sched1.output['C2H6']['warnings']
+
+    def test_a_freq_job_without_usable_freqs_says_so_in_the_warnings(self):
+        """Test that the warnings name the missing frequencies once, and no wrong number of negative ones"""
+        self.check_c2h6_freq_output('xtb_modes', 'H2O_linear', 'output.out')
+        warnings = self.check_c2h6_freq_output('xtb_modes', 'H2O_linear', 'output.out')
+        self.assertEqual(warnings.count('no usable frequencies'), 1, msg=warnings)
+        self.assertNotIn('wrong number of negative frequencies', warnings)
+
+    @patch('arc.scheduler.Scheduler.switch_ts')
+    def test_a_ts_freq_job_without_usable_freqs_says_so_in_the_warnings(self, mock_switch_ts):
+        """Test that the warnings of a TS name the missing frequencies once, and no wrong number of negative ones"""
+        sched, ts_label, _ = self.setup_ts_scheduler_for_freq_check(
+            project='test_ts_no_freqs_warning', chosen_ts=2, chosen_ts_list=[2])
+        job = self.get_freq_job_without_usable_freqs()
+        job.local_path_to_output_file = os.path.join(ARC_TESTING_PATH, 'freq', 'xtb_modes', 'H2O_linear', 'output.out')
+        sched.check_freq_job(label=ts_label, job=job)
+        sched.check_freq_job(label=ts_label, job=job)
+        self.assertEqual(mock_switch_ts.call_count, 2)
+        warnings = sched.output[ts_label]['warnings']
+        self.assertEqual(warnings.count('no usable frequencies'), 1, msg=warnings)
+        self.assertNotIn('wrong number of negative frequencies', warnings)
+
+    def test_a_good_freq_job_takes_the_warnings_of_the_one_before_out(self):
+        """Test that no warning about the frequencies stays after a freq job that gave good ones"""
+        self.assertNotEqual(self.check_c2h6_freq_output('xtb_modes', 'H2O_linear', 'output.out'), '')
+        warnings = self.check_c2h6_freq_output('C2H6_freq_QChem.out')
+        self.assertTrue(self.sched1.output['C2H6']['job_types']['freq'])
+        self.assertNotIn('no usable frequencies', warnings)
+        self.assertNotIn('wrong number of negative frequencies', warnings)
+
     def test_post_freq_actions(self):
         """
         Test the post_freq_actions() method.
