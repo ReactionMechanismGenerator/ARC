@@ -18,26 +18,29 @@ from IPython.display import display
 from arc.common import (ARC_INPUT_SCHEMA_VERSION,
                         VERSION,
                         ARC_PATH,
+                        absolute_project_directory,
                         check_ess_settings,
                         delete_check_files,
                         get_logger,
-                        globalize_path,
                         initialize_job_types,
                         initialize_log,
                         log_footer,
+                        replace_left_path,
                         save_yaml_file,
                         time_lapse,
+                        warn_of_replaced_paths,
                         )
 from arc.exceptions import InputError, SettingsError, SpeciesError
 from arc.imports import settings
 from arc.level import Level, assign_frequency_scale_factor, get_freq_level_for_composite_method
+from arc.job.adapters.common import ts_adapters_used_by_the_map
 from arc.job.factory import get_registered_job_adapters
 from arc.job.ssh import check_servers_known_hosts, delete_check_files_on_servers
 from arc.job.ssh_pool import borrow_ssh_client, reset_default_pool
 from arc.output import write_output_yml
 from arc.processor import process_arc_project, resolve_neb_level
 from arc.reaction import ARCReaction
-from arc.scheduler import Scheduler
+from arc.scheduler import Scheduler, get_level_name
 from arc.species.converter import str_to_xyz
 from arc.species.species import ARCSpecies
 from arc.statmech.adapter import StatmechEnum
@@ -287,7 +290,7 @@ class ARC(object):
 
         self.__version__ = VERSION
         self.verbose = verbose
-        self.project_directory = project_directory if project_directory is not None \
+        self.project_directory = absolute_project_directory(project_directory, base=os.getcwd()) if project_directory \
             else os.path.join(ARC_PATH, 'Projects', self.project)
         os.makedirs(self.project_directory, exist_ok=True)
         self.output = output
@@ -337,8 +340,9 @@ class ARC(object):
         self.report_e_elect = report_e_elect
         self.skip_nmd = skip_nmd
         registered_job_adapters = get_registered_job_adapters()
+        mapped_ts_adapters = ts_adapters_used_by_the_map(registered=None)
         for ts_adapter in self.ts_adapters or list():
-            if ts_adapter.lower() not in registered_job_adapters.keys():
+            if ts_adapter.lower() not in registered_job_adapters.keys() and ts_adapter.lower() not in mapped_ts_adapters:
                 raise InputError(f'Unknown TS adapter: "{ts_adapter}"')
 
         # attributes related to level of theory specifications
@@ -679,7 +683,7 @@ class ARC(object):
         _yml_scale = assign_frequency_scale_factor(level=_freq_level_for_lookup) if _freq_level_for_lookup is not None else None
         _user_provided_scale = (_yml_scale is None or _yml_scale != self.freq_scale_factor)
 
-        neb_level = resolve_neb_level(self.ts_adapters)
+        neb_level = resolve_neb_level(self.scheduler.ts_adapters)
 
         try:
             write_output_yml(
@@ -688,7 +692,7 @@ class ARC(object):
                 species_dict=self.scheduler.species_dict,
                 reactions=self.scheduler.rxn_list,
                 output_dict=self.output,
-                opt_level=self.opt_level,
+                opt_level=self.get_performed_opt_level(),
                 freq_level=self.freq_level,
                 sp_level=self.sp_level,
                 neb_level=neb_level,
@@ -700,6 +704,8 @@ class ARC(object):
                 arkane_level_of_theory=self.arkane_level_of_theory,
                 irc_requested=self.job_types.get('irc', True),
                 t0=self.t0,
+                ts_adapters=self.scheduler.ts_adapters,
+                ts_adapters_source=self.scheduler.ts_adapters_source,
             )
         except Exception as e:
             logger.error(f'Could not write output.yml: {e}')
@@ -707,6 +713,23 @@ class ARC(object):
         status_dict = self.summary()
         log_footer(execution_time=self.execution_time)
         return status_dict
+
+    def get_performed_opt_level(self) -> Level | None:
+        """
+        Get the configured opt level if all recorded optimizations ran at it, or if one is requested and none recorded.
+        A warning names the levels that ran if one of them is another level.
+
+        Returns:
+            Level | None: The level, or ``None`` if it is not known. It is always ``None`` for a composite method.
+        """
+        if self.composite_method is not None or self.opt_level is None:
+            return None
+        ran = {species.opt_level for species in self.scheduler.species_dict.values()} - {None}
+        if {get_level_name(level) for level in ran} - {get_level_name(self.opt_level.simple())}:
+            logger.warning(f'The configured opt level is {self.opt_level.simple()}, but the optimizations ran at '
+                           f'{", ".join(sorted(ran))}. The output file names no opt level.')
+            return None
+        return self.opt_level if ran or self.job_types['opt'] else None
 
     def save_project_info_file(self):
         """
@@ -821,6 +844,12 @@ class ARC(object):
         if failure_lines:
             logger.error('TS search adapters raised an exception (tracebacks are logged above):\n  '
                          + '\n  '.join(failure_lines) + '\n')
+        unknown = getattr(self.scheduler, 'labels_with_unknown_sp_level', None)
+        if unknown:
+            logger.warning(f'The level of the stored sp energy of these species is not known: {", ".join(unknown)}.')
+        no_sp = getattr(self.scheduler, 'labels_with_no_sp', None)
+        if no_sp:
+            logger.warning(f'These species had converged with no sp, and this run asked for it: {", ".join(no_sp)}.')
         return status_dict
 
     def determine_ess_settings(self, diagnostics=False):
@@ -1318,6 +1347,7 @@ class ARC(object):
         Standardize the paths in the output dictionary.
         """
         if self.output is not None and self.output:
+            replaced = list()
             for label, spc_output in self.output.items():
                 if 'paths' in spc_output:
                     for key, val in spc_output['paths'].items():
@@ -1328,10 +1358,10 @@ class ARC(object):
                                     self.output[label]['paths'][key] = os.path.join(ARC_PATH, val)
                                 elif os.path.isfile(os.path.join(ARC_PATH, 'Projects', val)):
                                     self.output[label]['paths'][key] = os.path.join(ARC_PATH, 'Projects', val)
-                                elif os.path.isfile(os.path.join(globalize_path(
-                                        string=val, project_directory=self.project_directory))):
-                                    self.output[label]['paths'][key] = globalize_path(
-                                        string=val, project_directory=self.project_directory)
+                                else:
+                                    self.output[label]['paths'][key] = replace_left_path(
+                                        path=val, project_directory=self.project_directory, replaced=replaced)
+            warn_of_replaced_paths(replaced=replaced, project_directory=self.project_directory)
             logger.debug(f'output dictionary successfully parsed:\n{self.output}')
         elif self.output is None:
             self.output = dict()
