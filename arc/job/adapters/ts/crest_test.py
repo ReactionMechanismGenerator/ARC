@@ -1382,8 +1382,8 @@ class TestCrestEngineAvailability(CrestTestCase):
     """Tests for engine_unavailable_reason()."""
 
     def reason(self, servers=None, crest_path='/usr/bin/crest', crest_env_path=None, xtb='/usr/bin/xtb',
-               submit_scripts_=None, submit_filenames=None):
-        """Return engine_unavailable_reason() under the given settings."""
+               submit_scripts_=None, submit_filenames=None, function='engine_unavailable_reason'):
+        """Return the reason the given function of the CREST module reports under the given settings."""
         settings_ = {'submit_filenames': submit_filenames or dict(SUBMIT_FILENAMES)}
         with patch.object(crest_mod, 'SERVERS', servers if servers is not None else {'local': dict(LOCAL_SERVER)}), \
                 patch.object(crest_mod, 'settings', settings_), \
@@ -1391,7 +1391,7 @@ class TestCrestEngineAvailability(CrestTestCase):
                 patch.object(crest_mod, 'CREST_PATH', crest_path), \
                 patch.object(crest_mod, 'CREST_ENV_PATH', crest_env_path), \
                 patch.object(crest_mod, 'find_xtb_executable', return_value=xtb):
-            return crest_mod.engine_unavailable_reason()
+            return getattr(crest_mod, function)()
 
     def test_a_usable_crest_has_no_reason(self):
         """A local PBS or HTCondor server with a crest and its xtb leaves nothing to report."""
@@ -1422,6 +1422,18 @@ class TestCrestEngineAvailability(CrestTestCase):
                       self.reason(servers=servers, submit_scripts_={'local': {'crest': '#!/bin/bash\n'}},
                                   submit_filenames={'PBS': 'submit.sh'}))
         self.assertIn('submit_filenames', self.reason(submit_filenames={'HTCondor': 'submit.sub'}))
+
+    def test_only_a_wrong_server_setting_is_reported_as_a_setting(self):
+        """A missing local server or an unusable cluster_soft is a setting; a missing executable is not."""
+        slurm = {'local': dict(LOCAL_SERVER, cluster_soft='Slurm')}
+        for kwargs, expected in (({'servers': dict()}, "'local' server"), ({'servers': slurm}, 'cluster_soft'),
+                                 ({'crest_path': None}, None), ({'xtb': None}, None), (dict(), None)):
+            with self.subTest(kwargs=kwargs), patch.object(crest_mod, 'get_crest_paths', return_value=(None, None)):
+                reason = self.reason(function='setting_unavailable_reason', **kwargs)
+                if expected is None:
+                    self.assertIsNone(reason)
+                else:
+                    self.assertIn(expected, reason)
 
     def test_crest_is_located_lazily_when_not_configured(self):
         """Without configured paths the executable is looked up, under the configured standalone directory."""

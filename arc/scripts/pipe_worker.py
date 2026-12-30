@@ -33,6 +33,7 @@ from arc.job.pipe.pipe_state import (
     get_task_attempt_dir,
     read_task_spec,
     read_task_state,
+    renew_lease,
     update_task_state,
     write_result_json,
 )
@@ -99,73 +100,74 @@ def setup_logging(log_path: str) -> None:
     logger.setLevel(logging.INFO)
 
 
-LEASE_RENEWALS_PER_LEASE = 3
-MAX_RENEWAL_INTERVAL_S = 300.0
-RENEWAL_LOCK_TIMEOUT_S = 30.0
+def lease_duration_seconds() -> float:
+    """
+    The lease a worker holds on a task, in seconds, from ``pipe_settings['lease_duration_hrs']``.
 
-
-def get_lease_duration_s() -> float:
-    """Return the worker lease duration in seconds (``lease_duration_hrs`` setting, default 1 h)."""
+    Returns:
+        float: The lease duration in seconds.
+    """
     return pipe_settings.get('lease_duration_hrs', 1) * 3600
 
 
-class LeaseHeartbeat:
+class LeaseHeartbeat(threading.Thread):
     """
-    Daemon thread that keeps a claimed task's lease alive while the worker computes.
+    A background thread that renews a worker's lease on a task while the task runs.
 
-    Every ``interval`` seconds it moves ``lease_expires_at`` to ``now + lease_duration`` through a
-    field-only, ownership-guarded ``update_task_state`` call. It stops, logging once, when the task is
-    no longer held by this claim. A worker that dies stops renewing, so the lease still expires.
-
-    Args:
-        pipe_root (str): Root directory of the pipe run.
-        task_id (str): The task identifier.
-        worker_id (str): This worker's id.
-        claim_token (str): The claim token of this worker's claim.
-        lease_duration (float, optional): Lease length in seconds. Defaults to the setting.
-        interval (float, optional): Seconds between renewals. Defaults to ``min(lease_duration / 3, 300)``.
+    It renews the lease every ``interval`` seconds (a third of the lease by default) under the task's
+    lock. It ends when it is stopped, or when the worker no longer owns the task, which sets ``lost``.
+    Use it as a context manager around the task's execution.
     """
 
-    def __init__(self, pipe_root: str, task_id: str, worker_id: str, claim_token: str,
-                 lease_duration: float | None = None, interval: float | None = None):
-        self.pipe_root = os.path.abspath(pipe_root)
-        self.task_id = task_id
-        self.worker_id = worker_id
-        self.claim_token = claim_token
-        self.lease_duration = get_lease_duration_s() if lease_duration is None else lease_duration
-        self.interval = min(self.lease_duration / LEASE_RENEWALS_PER_LEASE, MAX_RENEWAL_INTERVAL_S) \
-            if interval is None else interval
-        self.lock_timeout = min(RENEWAL_LOCK_TIMEOUT_S, self.interval)
-        self._stop = threading.Event()
-        self._thread = threading.Thread(target=self._run, name=f'lease-heartbeat-{task_id}', daemon=True)
+    def __init__(self,
+                 pipe_root: str,
+                 task_id: str,
+                 worker_id: str,
+                 claim_token: str,
+                 lease_seconds: float | None = None,
+                 interval: float | None = None,
+                 ):
+        """
+        Args:
+            pipe_root (str): Root directory of the pipe run.
+            task_id (str): The task identifier.
+            worker_id (str): The worker that holds the claim.
+            claim_token (str): The claim token the worker received at claim time.
+            lease_seconds (float, optional): The lease length each renewal sets. Default: the pipe settings lease.
+            interval (float, optional): Seconds between renewals. Default: a third of ``lease_seconds``.
+        """
+        super().__init__(name=f'lease-heartbeat-{task_id}', daemon=True)
+        self.pipe_root, self.task_id = pipe_root, task_id
+        self.worker_id, self.claim_token = worker_id, claim_token
+        self.lease_seconds = lease_seconds if lease_seconds is not None else lease_duration_seconds()
+        self.interval = interval if interval is not None else self.lease_seconds / 3
+        self.lost = False
+        self._stop_event = threading.Event()
 
-    def start(self) -> 'LeaseHeartbeat':
-        """Start the renewal thread and return this heartbeat."""
-        self._thread.start()
-        return self
-
-    def stop(self) -> None:
-        """Stop renewing and wait for the thread to exit."""
-        self._stop.set()
-        if self._thread.is_alive():
-            self._thread.join(timeout=self.lock_timeout + 5)
-
-    def _run(self) -> None:
-        failing = False
-        while not self._stop.wait(self.interval):
+    def run(self) -> None:
+        """Renew the lease every ``interval`` seconds until stopped or until ownership is lost."""
+        while not self._stop_event.wait(self.interval):
             try:
-                update_task_state(self.pipe_root, self.task_id,
-                                  lock_timeout=self.lock_timeout,
-                                  require_owner=(self.worker_id, self.claim_token),
-                                  lease_expires_at=time.time() + self.lease_duration)
-                failing = False
+                renew_lease(self.pipe_root, self.task_id, self.worker_id, self.claim_token, self.lease_seconds)
             except TaskOwnershipError as e:
-                logger.warning(f'Task {self.task_id}: lease heartbeat stopping, {e}')
+                self.lost = True
+                logger.warning(f'Task {self.task_id}: stopped renewing the lease, ownership lost ({e}).')
                 return
             except (ValueError, TimeoutError, OSError) as e:
-                if not failing:
-                    logger.warning(f'Task {self.task_id}: lease renewal failed ({type(e).__name__}: {e}); retrying.')
-                failing = True
+                logger.warning(f'Task {self.task_id}: could not renew the lease ({e}); will retry.')
+
+    def stop(self) -> None:
+        """Stop renewing and wait for the thread to end."""
+        self._stop_event.set()
+        if self.is_alive():
+            self.join()
+
+    def __enter__(self) -> 'LeaseHeartbeat':
+        self.start()
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback) -> None:
+        self.stop()
 
 
 def claim_task(pipe_root: str, worker_id: str):
@@ -195,7 +197,7 @@ def claim_task(pipe_root: str, worker_id: str):
                                         claimed_by=worker_id,
                                         claim_token=token,
                                         claimed_at=now,
-                                        lease_expires_at=now + get_lease_duration_s())
+                                        lease_expires_at=now + lease_duration_seconds())
             logger.info(f'Claimed task {task_id}')
             return task_id, updated, token
         except (ValueError, TimeoutError):
@@ -244,31 +246,31 @@ def run_task(pipe_root: str, task_id: str, state: TaskStateRecord,
 
     Detects ESS-level errors (non-convergence) even when the adapter returns
     without exception. Saves ESS error diagnostics into result.json for
-    downstream troubleshooting decisions.
+    downstream troubleshooting decisions. The lease is renewed in the background
+    while the task executes, and every state write checks this worker's claim
+    under the task's lock.
     """
     attempt_dir = get_task_attempt_dir(pipe_root, task_id, state.attempt_index)
     os.makedirs(attempt_dir, exist_ok=True)
     setup_logging(os.path.join(attempt_dir, 'worker.log'))
 
     started_at = time.time()
+    owner = {'expected_claimed_by': worker_id, 'expected_claim_token': claim_token}
     try:
-        update_task_state(pipe_root, task_id, new_status=TaskState.RUNNING, started_at=started_at)
+        update_task_state(pipe_root, task_id, new_status=TaskState.RUNNING, started_at=started_at, **owner)
     except (ValueError, TimeoutError) as e:
         logger.warning(f'Task {task_id}: could not transition to RUNNING ({e}), skipping.')
         return
 
-    heartbeat = LeaseHeartbeat(pipe_root, task_id, worker_id, claim_token).start()
     scratch_dir = None
     try:
         spec = read_task_spec(pipe_root, task_id)
         scratch_dir = tempfile.mkdtemp(prefix=f'pipe_{task_id}_')
         result = _make_result_template(task_id, state.attempt_index, started_at)
-        try:
+        with LeaseHeartbeat(pipe_root, task_id, worker_id, claim_token):
             input_options = _dispatch_execution(spec, scratch_dir)
-        finally:
-            heartbeat.stop()
-        result['input_options'] = input_options if isinstance(input_options, dict) else None
-        _copy_outputs(scratch_dir, attempt_dir)
+            result['input_options'] = input_options if isinstance(input_options, dict) else None
+            _copy_outputs(scratch_dir, attempt_dir)
         ended_at = time.time()
         result['ended_at'] = ended_at
         result['canonical_output_path'] = _find_canonical_output(attempt_dir, spec.engine)
@@ -284,8 +286,6 @@ def run_task(pipe_root: str, task_id: str, state: TaskStateRecord,
             logger.warning(f'Task {task_id}: ESS did not converge '
                            f'(keywords={ess_info["keywords"]}, '
                            f'{"deterministic" if is_deterministic else "transient"})')
-            if not _verify_ownership(pipe_root, task_id, worker_id, claim_token):
-                return
             try:
                 if is_deterministic:
                     target = TaskState.FAILED_ESS
@@ -295,17 +295,20 @@ def run_task(pipe_root: str, task_id: str, state: TaskStateRecord,
                         if current_state.attempt_index + 1 < current_state.max_attempts \
                         else TaskState.FAILED_TERMINAL
                 update_task_state(pipe_root, task_id, new_status=target,
-                                  ended_at=ended_at, failure_class=result['failure_class'])
+                                  ended_at=ended_at, failure_class=result['failure_class'], **owner)
+            except TaskOwnershipError as exc:
+                _log_lost_ownership(task_id, exc)
             except (ValueError, TimeoutError) as exc:
                 logger.warning(f'Task {task_id}: could not mark failed ({exc}).')
             return
 
         result['status'] = 'COMPLETED'
         write_result_json(attempt_dir, result)
-        if not _verify_ownership(pipe_root, task_id, worker_id, claim_token):
-            return
         try:
-            update_task_state(pipe_root, task_id, new_status=TaskState.COMPLETED, ended_at=ended_at)
+            update_task_state(pipe_root, task_id, new_status=TaskState.COMPLETED, ended_at=ended_at, **owner)
+        except TaskOwnershipError as e:
+            _log_lost_ownership(task_id, e)
+            return
         except (ValueError, TimeoutError) as e:
             logger.warning(f'Task {task_id}: could not mark COMPLETED ({e}). '
                            f'Task may have been orphaned concurrently.')
@@ -332,8 +335,6 @@ def run_task(pipe_root: str, task_id: str, state: TaskStateRecord,
                     result['failure_class'] = 'ess_error'
                     is_deterministic_ess = True
         write_result_json(attempt_dir, result)
-        if not _verify_ownership(pipe_root, task_id, worker_id, claim_token):
-            return
         try:
             if is_deterministic_ess:
                 target = TaskState.FAILED_ESS
@@ -342,12 +343,13 @@ def run_task(pipe_root: str, task_id: str, state: TaskStateRecord,
                 target = TaskState.FAILED_RETRYABLE if current_state.attempt_index + 1 < current_state.max_attempts \
                     else TaskState.FAILED_TERMINAL
             update_task_state(pipe_root, task_id, new_status=target,
-                              ended_at=ended_at, failure_class=failure_class)
+                              ended_at=ended_at, failure_class=failure_class, **owner)
+        except TaskOwnershipError as e:
+            _log_lost_ownership(task_id, e)
         except (ValueError, TimeoutError) as e:
             logger.warning(f'Task {task_id}: could not mark failed ({e}). '
                            f'Task may have been orphaned concurrently.')
     finally:
-        heartbeat.stop()
         if scratch_dir:
             shutil.rmtree(scratch_dir, ignore_errors=True)
 
@@ -490,30 +492,15 @@ def _run_adapter(spec: TaskSpec, scratch_dir: str, job_type: str, **extra_kwargs
 # Helpers
 # ---------------------------------------------------------------------------
 
-def _verify_ownership(pipe_root: str, task_id: str,
-                      worker_id: str, claim_token: str) -> bool:
+def _log_lost_ownership(task_id: str, error: TaskOwnershipError) -> None:
     """
-    Verify this worker still owns the task.
+    Log that a worker kept its hands off a task it no longer owns.
 
-    Checks claimed_by, claim_token, AND that the current status is still
-    RUNNING or CLAIMED (not ORPHANED by the coordinator due to lease expiry).
+    Args:
+        task_id (str): The task identifier.
+        error (TaskOwnershipError): The ownership error raised under the task's lock.
     """
-    try:
-        current = read_task_state(pipe_root, task_id)
-    except (FileNotFoundError, ValueError, KeyError):
-        logger.warning(f'Task {task_id}: could not read state for ownership check')
-        return False
-    if current.claimed_by != worker_id or current.claim_token != claim_token:
-        logger.warning(f'Task {task_id}: ownership lost '
-                       f'(claimed_by={current.claimed_by}, token={current.claim_token}, '
-                       f'expected={worker_id}/{claim_token}). Not writing terminal state.')
-        return False
-    current_status = TaskState(current.status)
-    if current_status not in (TaskState.RUNNING, TaskState.CLAIMED):
-        logger.warning(f'Task {task_id}: status is {current_status.value} (expected RUNNING/CLAIMED). '
-                       f'Task may have been orphaned. Not writing terminal state.')
-        return False
-    return True
+    logger.warning(f'Task {task_id}: ownership lost ({error}). Not writing terminal state.')
 
 
 def _find_canonical_output(attempt_dir: str, engine: str) -> str | None:
@@ -556,6 +543,7 @@ def main(argv=None):
     parser.add_argument('--pipe_root', required=True, help='Root directory of the pipe run.')
     parser.add_argument('--worker_id', required=True, help='Worker identifier.')
     args = parser.parse_args(argv)
+    args.pipe_root = os.path.abspath(args.pipe_root)
 
     tasks_completed = 0
     while True:

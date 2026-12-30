@@ -43,7 +43,9 @@ ARC recognizes these current job type keys:
 * ``conf_sp`` - conformer single-point jobs;
 * ``opt`` - geometry optimization;
 * ``fine`` - fine-grid optimization;
-* ``freq`` - frequency calculation;
+* ``freq`` - frequency calculation. With xTB the symmetry search of the program is switched off, so
+  the entropy and the free energy in xTB's own thermo table are computed with a symmetry number
+  of 1. ARC does not use them;
 * ``sp`` - single-point energy;
 * ``rotors`` - rotor scans;
 * ``irc`` - intrinsic reaction coordinate;

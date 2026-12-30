@@ -7,8 +7,11 @@ This module contains unit tests of the arc.job.local module
 
 import datetime
 import errno
+import fcntl
+import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -28,6 +31,98 @@ SLURM_LISTING = ['             JOBID PARTITION     NAME     USER ST       TIME  
                  '              4242     short      a42     user  R       0:01      1 node01']
 
 REAL_SLEEP = time.sleep
+
+
+STAND_IN_FOR_ARC = '''
+import json, os, signal, subprocess, sys
+from concurrent.futures import ThreadPoolExecutor
+
+watched, during, communicate = signal.SIGTERM, list(), subprocess.Popen.communicate
+
+
+def own_handler(signum, frame):
+    raise SystemExit(5)
+
+
+def handler():
+    current = signal.getsignal(watched)
+    return getattr(current, 'name', None) or current.__name__
+
+
+def watched_communicate(process, *args, **kwargs):
+    during.append(handler())
+    return communicate(process, *args, **kwargs)
+
+
+def run(*arguments, timeout=30, capture=True):
+    try:
+        return run_with_timeout([sys.executable, *arguments], shell=False, executable=None, timeout=timeout,
+                                capture=capture).returncode
+    except TimeoutError:
+        return 'TimeoutError'
+
+
+{setup}
+from arc.job.local import execute_command, run_with_timeout
+subprocess.Popen.communicate = watched_communicate
+before = handler()
+result = {call}
+print(json.dumps(dict(before=before, during=during, after=handler(), result=result)))
+'''
+
+
+def write_program_with_a_child(folder: str, ending: str | None = None) -> str:
+    """
+    Write a Python program that starts a second program and waits for it.
+    The second program locks the file ``lock`` and writes its process number into it, then makes the file ``ready``,
+    then sleeps for 60 seconds.
+
+    Args:
+        folder (str): The existing folder for the program and for the two files.
+        ending (str, optional): A statement that the program runs once ``ready`` is there, in place of the wait
+                                for the second program.
+
+    Returns:
+        str: The path to the program.
+    """
+    ready = os.path.join(folder, 'ready')
+    child = '\n'.join(['import fcntl, os, time',
+                       f'lock = open({os.path.join(folder, "lock")!r}, "w")',
+                       'fcntl.flock(lock, fcntl.LOCK_EX)',
+                       'print(os.getpid(), file=lock, flush=True)',
+                       f'open({ready!r}, "w").close()',
+                       'time.sleep(60)'])
+    lines = ['import os, signal, subprocess, sys, time', f'child = subprocess.Popen([sys.executable, "-c", {child!r}])']
+    if ending is None:
+        lines.append('child.wait()')
+    else:
+        lines.extend([f'while not os.path.isfile({ready!r}):', '    time.sleep(0.1)', ending])
+    path = os.path.join(folder, 'program_with_a_child.py')
+    with open(path, 'w') as f:
+        f.write('\n'.join(lines) + '\n')
+    return path
+
+
+def child_has_ended(folder: str) -> bool:
+    """
+    Check whether the second program of ``write_program_with_a_child()`` ends within 10 seconds.
+    The system frees the lock of a program that is gone.
+
+    Args:
+        folder (str): The folder that the program was written into.
+
+    Returns:
+        bool: Whether the lock is free.
+    """
+    deadline = time.monotonic() + 10
+    with open(os.path.join(folder, 'lock')) as lock:
+        while time.monotonic() < deadline:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return True
+            except BlockingIOError:
+                REAL_SLEEP(0.1)
+    return False
 
 
 class TestLocal(unittest.TestCase):
@@ -535,6 +630,32 @@ class TestLocalQueueQueryExitStatus(unittest.TestCase):
         REAL_SLEEP(2)
         self.assertFalse(os.path.exists(marker))
 
+    def test_run_with_timeout_ends_the_group_when_it_is_interrupted(self):
+        """An interrupt ends every program of the command, and is raised again"""
+        ready, communicate, calls = os.path.join(self.tmp, 'ready'), local.subprocess.Popen.communicate, list()
+
+        def interrupted_communicate(process, *args, **kwargs):
+            calls.append(process)
+            if len(calls) > 1:
+                return communicate(process, *args, **kwargs)
+            deadline = time.monotonic() + 10
+            while not os.path.isfile(ready) and time.monotonic() < deadline:
+                REAL_SLEEP(0.1)
+            raise KeyboardInterrupt
+
+        command = [sys.executable, write_program_with_a_child(self.tmp)]
+        with patch('arc.job.local.subprocess.Popen.communicate', new=interrupted_communicate):
+            with self.assertRaises(KeyboardInterrupt):
+                local.run_with_timeout(command, shell=False, executable=None, timeout=30)
+        self.assertTrue(os.path.isfile(ready))
+        self.assertTrue(child_has_ended(self.tmp))
+
+    def test_run_with_timeout_leaves_the_output_alone_when_asked(self):
+        """The output of the command is not kept when capture is False"""
+        completed = local.run_with_timeout([sys.executable, '-c', 'raise SystemExit(3)'], shell=False,
+                                           executable=None, timeout=30, capture=False)
+        self.assertEqual((completed.returncode, completed.stdout, completed.stderr), (3, None, None))
+
     def test_every_local_status_query_passes_the_timeout(self):
         with patch.dict(local.servers, {'local': {'cluster_soft': 'Slurm'}}), \
                 patch('arc.job.local.configured_queue_query_timeout', return_value=42), \
@@ -555,6 +676,100 @@ class TestLocalQueueQueryExitStatus(unittest.TestCase):
         self.assertEqual(self._query(os.path.join(self.tmp, 'no_such_squeue') + ' -u $USER'), list())
         self.assertEqual(self._query(self._stub(stderr='squeue: introuvable\\n', exit_status=127)), list())
         self.assertEqual(self.own_sleeps, list())
+
+
+class TestRunWithTimeoutAndSignals(unittest.TestCase):
+    """What a signal to ARC, or to the command, leaves behind. A stand-in for ARC gets the signals."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def _start_stand_in(self, call: str, setup: str = '', **kwargs) -> subprocess.Popen:
+        """Start a program in a group of its own that runs ``setup``, imports ARC and evaluates ``call``."""
+        path = os.path.join(self.tmp, 'stand_in.py')
+        with open(path, 'w') as f:
+            f.write(STAND_IN_FOR_ARC.format(setup=setup, call=call))
+        stand_in = subprocess.Popen([sys.executable, path], start_new_session=True,
+                                    env={**os.environ, 'PYTHONPATH': ARC_PATH}, **kwargs)
+        self.addCleanup(stand_in.wait)
+        self.addCleanup(stand_in.kill)
+        return stand_in
+
+    def _output_of_stand_in(self, call: str, setup: str = '') -> tuple[list[str], dict]:
+        """Get the lines that the stand-in and its command print, and the results in its last line."""
+        stand_in = self._start_stand_in(call, setup, stdout=subprocess.PIPE, text=True)
+        lines = stand_in.communicate(timeout=120)[0].splitlines()
+        self.assertEqual(stand_in.returncode, 0)
+        return lines[:-1], json.loads(lines[-1])
+
+    def test_a_signal_that_ends_arc_ends_the_programs_of_the_command(self):
+        """ARC ends by the signal, and no program of the command runs on"""
+        setup = 'signal.signal(signal.SIGTERM, signal.SIG_DFL)\nsignal.signal(signal.SIGHUP, signal.SIG_DFL)'
+        for name, signum, send in (('TERM to the group', signal.SIGTERM, os.killpg),
+                                   ('HUP to the group', signal.SIGHUP, os.killpg),
+                                   ('TERM to ARC alone', signal.SIGTERM, os.kill)):
+            with self.subTest(name):
+                folder = tempfile.mkdtemp(dir=self.tmp)
+                program = write_program_with_a_child(folder)
+                stand_in = self._start_stand_in(f'run({program!r}, timeout=50, capture=False)', setup,
+                                                stdout=subprocess.DEVNULL)
+                deadline = time.monotonic() + 60
+                while not os.path.isfile(os.path.join(folder, 'ready')) and time.monotonic() < deadline:
+                    time.sleep(0.1)
+                self.assertTrue(os.path.isfile(os.path.join(folder, 'ready')))
+                send(stand_in.pid, signum)
+                self.assertEqual(stand_in.wait(timeout=30), -signum)
+                self.assertTrue(child_has_ended(folder))
+
+    def test_an_ignored_signal_stays_ignored(self):
+        """A HUP that is ignored, as under nohup, is ignored during the wait and after it"""
+        setup = 'watched = signal.SIGHUP\nsignal.signal(watched, signal.SIG_IGN)'
+        results = self._output_of_stand_in('run("-c", "pass")', setup)[1]
+        self.assertEqual(results, {'before': 'SIG_IGN', 'during': ['SIG_IGN'], 'after': 'SIG_IGN', 'result': 0})
+
+    def test_the_old_handler_is_back_after_the_call(self):
+        """A handler that ARC's user set is replaced during the wait only"""
+        for name, call, result in (('ends by itself', 'run("-c", "pass")', 0),
+                                   ('over its limit', 'run("-c", "import time; time.sleep(30)", timeout=1)',
+                                    'TimeoutError'),
+                                   ('a queue query', 'execute_command("echo listed", timeout=30)[0]', ['listed'])):
+            with self.subTest(name):
+                results = self._output_of_stand_in(call, 'signal.signal(watched, own_handler)')[1]
+                self.assertEqual((results['before'], results['after'], results['result']),
+                                 ('own_handler', 'own_handler', result))
+                self.assertTrue(results['during'])
+                self.assertNotIn('own_handler', results['during'])
+
+    def test_a_call_in_another_thread_sets_no_handler(self):
+        """Only the main thread can set a handler, and a call in another one works without"""
+        results = self._output_of_stand_in('ThreadPoolExecutor().submit(run, "-c", "pass").result()',
+                                           'signal.signal(watched, own_handler)')[1]
+        self.assertEqual(results, {'before': 'own_handler', 'during': ['own_handler'], 'after': 'own_handler',
+                                   'result': 0})
+
+    def test_the_output_goes_where_the_output_of_arc_goes(self):
+        """The line that the command prints is in ARC's own output when capture is False"""
+        lines, results = self._output_of_stand_in('run("-c", "print(6 * 7)", capture=False)')
+        self.assertIn('42', lines)
+        self.assertEqual(results['result'], 0)
+
+    def test_a_command_that_a_signal_ended_leaves_no_program(self):
+        """The rest of the group is ended when the command is killed"""
+        command = [sys.executable, write_program_with_a_child(self.tmp, 'os.kill(os.getpid(), signal.SIGKILL)')]
+        completed = local.run_with_timeout(command, shell=False, executable=None, timeout=50, capture=False)
+        self.assertEqual(completed.returncode, -signal.SIGKILL)
+        self.assertTrue(child_has_ended(self.tmp))
+
+    def test_a_command_that_ended_by_itself_may_leave_a_program(self):
+        """The rest of the group runs on when the command ended with an exit code"""
+        command = [sys.executable, write_program_with_a_child(self.tmp, 'sys.exit()')]
+        completed = local.run_with_timeout(command, shell=False, executable=None, timeout=50, capture=False)
+        self.assertEqual(completed.returncode, 0)
+        self.assertFalse(child_has_ended(self.tmp))
+        with open(os.path.join(self.tmp, 'lock')) as f:
+            os.kill(int(f.read()), signal.SIGKILL)
+        self.assertTrue(child_has_ended(self.tmp))
 
 
 if __name__ == '__main__':

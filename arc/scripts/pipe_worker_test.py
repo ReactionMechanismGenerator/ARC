@@ -17,6 +17,7 @@ from unittest.mock import patch
 
 from arc.job.pipe.pipe_run import PipeRun
 from arc.job.pipe.pipe_state import (
+    TaskOwnershipError,
     TaskState,
     TaskSpec,
     generate_claim_token,
@@ -25,7 +26,7 @@ from arc.job.pipe.pipe_state import (
     read_task_state,
     update_task_state,
 )
-from arc.scripts.pipe_worker import (LeaseHeartbeat, claim_task, get_lease_duration_s, run_task, main,
+from arc.scripts.pipe_worker import (LeaseHeartbeat, claim_task, lease_duration_seconds, run_task, main,
                                      logger as worker_logger, _dispatch_execution, _get_family_extra_kwargs)
 from arc.species import ARCSpecies
 
@@ -48,166 +49,6 @@ def _make_h2o_spec(task_id='sp_h2o', task_family='conf_opt'):
     )
 
 
-class TestLeaseHeartbeat(unittest.TestCase):
-
-    LEASE = 0.9
-
-    def setUp(self):
-        self.tmpdir = tempfile.mkdtemp(prefix='pipe_heartbeat_test_')
-        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
-        patcher = patch('arc.scripts.pipe_worker._parse_ess_error', return_value=None)
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        patcher = patch('arc.scripts.pipe_worker.get_lease_duration_s', return_value=self.LEASE)
-        patcher.start()
-        self.addCleanup(patcher.stop)
-
-    def _stage(self, task_id='hb'):
-        run = PipeRun(project_directory=self.tmpdir, run_id='hb_run',
-                      tasks=[_make_h2o_spec(task_id)], cluster_software='slurm')
-        run.stage()
-        now = time.time()
-        token = generate_claim_token()
-        state = update_task_state(run.pipe_root, task_id, new_status=TaskState.CLAIMED,
-                                  claimed_by='w', claim_token=token, claimed_at=now,
-                                  lease_expires_at=now + self.LEASE)
-        return run, state, token
-
-    def _run_in_thread(self, run, state, token, dispatch):
-        patcher = patch('arc.scripts.pipe_worker._dispatch_execution', side_effect=dispatch)
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        t = threading.Thread(target=run_task, args=(run.pipe_root, 'hb', state, 'w', token), daemon=True)
-        t.start()
-        self.addCleanup(t.join, 10)
-        return t
-
-    def _heartbeat_threads(self):
-        return [t for t in threading.enumerate() if t.name.startswith('lease-heartbeat-')]
-
-    def test_interval_capped(self):
-        for lease, expected in ((0.9, 0.3), (3600, 300), (60, 20)):
-            hb = LeaseHeartbeat(self.tmpdir, 'hb', 'w', 't', lease_duration=lease)
-            self.assertAlmostEqual(hb.interval, expected)
-            self.assertLess(hb.interval, lease)
-
-    def test_relative_pipe_root_survives_chdir(self):
-        run, state, token = self._stage()
-        original = os.getcwd()
-        os.chdir(os.path.dirname(run.pipe_root))
-        self.addCleanup(os.chdir, original)
-        hb = LeaseHeartbeat(os.path.basename(run.pipe_root), 'hb', 'w', token,
-                            lease_duration=self.LEASE, interval=0.1)
-        self.assertTrue(os.path.isabs(hb.pipe_root))
-        other = tempfile.mkdtemp(prefix='pipe_heartbeat_cwd_')
-        self.addCleanup(shutil.rmtree, other, ignore_errors=True)
-        os.chdir(other)
-        hb.start()
-        time.sleep(0.5)
-        hb.stop()
-        self.assertGreater(read_task_state(run.pipe_root, 'hb').lease_expires_at, state.lease_expires_at)
-
-    def test_transient_failure_retries_with_single_warning(self):
-        run, state, token = self._stage()
-        hb = LeaseHeartbeat(run.pipe_root, 'hb', 'w', token, lease_duration=self.LEASE, interval=0.1)
-        real = update_task_state
-        calls = []
-
-        def flaky(*args, **kwargs):
-            calls.append(1)
-            if len(calls) <= 2:
-                raise TimeoutError('slow lock')
-            return real(*args, **kwargs)
-
-        with patch('arc.scripts.pipe_worker.update_task_state', side_effect=flaky):
-            with self.assertLogs(worker_logger, level='WARNING') as logs:
-                hb.start()
-                time.sleep(0.8)
-                hb.stop()
-        self.assertEqual(len(logs.output), 1)
-        self.assertGreater(len(calls), 2)
-        self.assertGreater(read_task_state(run.pipe_root, 'hb').lease_expires_at, state.lease_expires_at)
-
-    def test_lease_renewed_while_task_runs_and_not_orphaned(self):
-        run, state, token = self._stage()
-        release = threading.Event()
-        self.addCleanup(release.set)
-        first_lease = state.lease_expires_at
-        thread = self._run_in_thread(run, state, token, lambda spec, scratch: release.wait(10))
-        time.sleep(self.LEASE * 2.5)
-        mid = read_task_state(run.pipe_root, 'hb')
-        self.assertEqual(mid.status, 'RUNNING')
-        self.assertGreater(mid.lease_expires_at, first_lease + self.LEASE)
-        self.assertGreater(mid.lease_expires_at, time.time())
-        run.reconcile()
-        after = read_task_state(run.pipe_root, 'hb')
-        self.assertEqual(after.status, 'RUNNING')
-        self.assertEqual(after.claim_token, token)
-        release.set()
-        thread.join(10)
-        self.assertEqual(read_task_state(run.pipe_root, 'hb').status, 'COMPLETED')
-
-    def test_heartbeat_stops_after_completion(self):
-        run, state, token = self._stage()
-        thread = self._run_in_thread(run, state, token, lambda spec, scratch: None)
-        thread.join(10)
-        self.assertEqual(self._heartbeat_threads(), [])
-        lease = read_task_state(run.pipe_root, 'hb').lease_expires_at
-        time.sleep(self.LEASE)
-        self.assertEqual(read_task_state(run.pipe_root, 'hb').lease_expires_at, lease)
-
-    def test_heartbeat_stops_after_exception(self):
-        run, state, token = self._stage()
-
-        def boom(spec, scratch):
-            raise RuntimeError('boom')
-
-        thread = self._run_in_thread(run, state, token, boom)
-        thread.join(10)
-        self.assertEqual(self._heartbeat_threads(), [])
-        self.assertIn(read_task_state(run.pipe_root, 'hb').status, ('FAILED_RETRYABLE', 'FAILED_TERMINAL'))
-
-    def test_heartbeat_stops_without_writing_when_reclaimed(self):
-        run, state, token = self._stage()
-        hb = LeaseHeartbeat(run.pipe_root, 'hb', 'w', token, lease_duration=self.LEASE, interval=0.1)
-        update_task_state(run.pipe_root, 'hb', new_status=TaskState.ORPHANED, claimed_by=None, claim_token=None,
-                          lease_expires_at=None)
-        update_task_state(run.pipe_root, 'hb', new_status=TaskState.PENDING)
-        now = time.time()
-        other = update_task_state(run.pipe_root, 'hb', new_status=TaskState.CLAIMED, claimed_by='other',
-                                  claim_token='other_token', claimed_at=now, lease_expires_at=now + 5)
-        with self.assertLogs(worker_logger, level='WARNING') as logs:
-            hb.start()
-            time.sleep(0.5)
-            hb.stop()
-        self.assertEqual(len(logs.output), 1)
-        self.assertEqual(self._heartbeat_threads(), [])
-        final = read_task_state(run.pipe_root, 'hb')
-        self.assertEqual(final.lease_expires_at, other.lease_expires_at)
-        self.assertEqual(final.claim_token, 'other_token')
-
-    def test_heartbeat_stops_without_writing_when_cancelled(self):
-        run, state, token = self._stage()
-        hb = LeaseHeartbeat(run.pipe_root, 'hb', 'w', token, lease_duration=self.LEASE, interval=0.1)
-        cancelled = update_task_state(run.pipe_root, 'hb', new_status=TaskState.CANCELLED, ended_at=time.time())
-        with self.assertLogs(worker_logger, level='WARNING'):
-            hb.start()
-            time.sleep(0.5)
-            hb.stop()
-        self.assertEqual(self._heartbeat_threads(), [])
-        self.assertEqual(read_task_state(run.pipe_root, 'hb').lease_expires_at, cancelled.lease_expires_at)
-
-    def test_dead_worker_is_orphaned_after_lease(self):
-        run, state, token = self._stage()
-        hb = LeaseHeartbeat(run.pipe_root, 'hb', 'w', token, lease_duration=self.LEASE, interval=0.1).start()
-        time.sleep(0.5)
-        hb.stop()
-        time.sleep(self.LEASE + 0.3)
-        run.reconcile()
-        self.assertNotEqual(read_task_state(run.pipe_root, 'hb').claim_token, token)
-        self.assertIn(read_task_state(run.pipe_root, 'hb').status, ('ORPHANED', 'PENDING'))
-
-
 class TestClaimTask(unittest.TestCase):
 
     def setUp(self):
@@ -218,7 +59,7 @@ class TestClaimTask(unittest.TestCase):
 
     def test_default_lease_duration(self):
         with patch.dict('arc.scripts.pipe_worker.pipe_settings', {}, clear=True):
-            self.assertEqual(get_lease_duration_s(), 3600)
+            self.assertEqual(lease_duration_seconds(), 3600)
 
     def test_claim_sets_lease_from_setting(self):
         initialize_task(self.tmpdir, _make_h2o_spec('task_l'))
@@ -365,9 +206,67 @@ class TestRunTask(unittest.TestCase):
         update_task_state(self.tmpdir, 'sp_stolen', new_status=TaskState.CLAIMED,
                           claimed_by='worker-B', claim_token=token_b,
                           claimed_at=now + 1, lease_expires_at=now + 86401)
-        from arc.scripts.pipe_worker import _verify_ownership
-        self.assertFalse(_verify_ownership(self.tmpdir, 'sp_stolen', 'worker-A', token_a))
-        self.assertTrue(_verify_ownership(self.tmpdir, 'sp_stolen', 'worker-B', token_b))
+        with self.assertRaises(TaskOwnershipError):
+            update_task_state(self.tmpdir, 'sp_stolen', new_status=TaskState.RUNNING, started_at=now + 2,
+                              expected_claimed_by='worker-A', expected_claim_token=token_a)
+        update_task_state(self.tmpdir, 'sp_stolen', new_status=TaskState.RUNNING, started_at=now + 2,
+                          expected_claimed_by='worker-B', expected_claim_token=token_b)
+        self.assertEqual(read_task_state(self.tmpdir, 'sp_stolen').claimed_by, 'worker-B')
+
+    def _check_reassignment_is_kept(self, task_id, write, new_attempt_status):
+        """
+        Run a task as worker-A, reassign it to worker-B just before worker-A writes a status, and check that
+        the attempt of worker-B is kept.
+
+        Args:
+            task_id (str): The task identifier.
+            write (TaskState): The status whose write by worker-A comes too late.
+            new_attempt_status (TaskState): The status of worker-B's attempt then, ``CLAIMED`` or ``RUNNING``.
+        """
+        initialize_task(self.tmpdir, _make_h2o_spec(task_id))
+        state, token = self._claim(task_id, worker_id='worker-A')
+        token_b = generate_claim_token()
+        writes = list()
+
+        def reassign_then_write(pipe_root, task_id, new_status=None, **kwargs):
+            writes.append(new_status)
+            if new_status == write:
+                now = time.time()
+                update_task_state(pipe_root, task_id, new_status=TaskState.ORPHANED, claimed_by=None,
+                                  claim_token=None, claimed_at=None, lease_expires_at=None)
+                update_task_state(pipe_root, task_id, new_status=TaskState.PENDING, attempt_index=1,
+                                  started_at=None)
+                update_task_state(pipe_root, task_id, new_status=TaskState.CLAIMED, claimed_by='worker-B',
+                                  claim_token=token_b, claimed_at=now, lease_expires_at=now + 86400)
+                if new_attempt_status == TaskState.RUNNING:
+                    update_task_state(pipe_root, task_id, new_status=TaskState.RUNNING, started_at=now)
+            return update_task_state(pipe_root, task_id, new_status=new_status, **kwargs)
+
+        with patch('arc.scripts.pipe_worker.update_task_state', side_effect=reassign_then_write):
+            run_task(self.tmpdir, task_id, state, 'worker-A', token)
+        final = read_task_state(self.tmpdir, task_id)
+        self.assertEqual((final.status, final.claimed_by, final.claim_token, final.attempt_index),
+                         (new_attempt_status.value, 'worker-B', token_b, 1))
+        self.assertEqual(writes[-1], write)
+
+    def test_reassignment_just_before_the_terminal_write_is_not_overwritten(self):
+        """A task reassigned between the worker's ownership check and its terminal write keeps the new attempt."""
+        self._check_reassignment_is_kept('sp_race', TaskState.COMPLETED, TaskState.RUNNING)
+
+    def test_reassignment_just_before_the_running_write_is_not_overwritten(self):
+        """A task reassigned just before the worker marks it RUNNING keeps the new claim."""
+        self._check_reassignment_is_kept('sp_race_running', TaskState.RUNNING, TaskState.CLAIMED)
+
+    def test_reassignment_just_before_the_ess_failure_write_is_not_overwritten(self):
+        """A task reassigned just before the worker marks an ESS failure keeps the new attempt."""
+        ess_info = {'status': 'errored', 'keywords': ['SCF'], 'error': 'no SCF convergence', 'line': ''}
+        with patch('arc.scripts.pipe_worker._parse_ess_error', return_value=ess_info):
+            self._check_reassignment_is_kept('sp_race_ess', TaskState.FAILED_ESS, TaskState.RUNNING)
+
+    def test_reassignment_just_before_the_exception_failure_write_is_not_overwritten(self):
+        """A task reassigned just before the worker marks a failure of its execution keeps the new attempt."""
+        with patch('arc.scripts.pipe_worker._dispatch_execution', side_effect=RuntimeError('execution failed')):
+            self._check_reassignment_is_kept('sp_race_exception', TaskState.FAILED_RETRYABLE, TaskState.RUNNING)
 
     def test_scratch_cleanup(self):
         spec = _make_h2o_spec('sp_clean')
@@ -534,6 +433,68 @@ class TestRunTask(unittest.TestCase):
                     self.assertIsNot(returned, job_options)
 
 
+class TestLeaseHeartbeat(unittest.TestCase):
+    """The worker keeps renewing its lease while its task runs."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix='pipe_heartbeat_test_')
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        patcher = patch('arc.scripts.pipe_worker._parse_ess_error', return_value=None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _claim(self, task_id, lease_seconds):
+        initialize_task(self.tmpdir, _make_h2o_spec(task_id))
+        now = time.time()
+        token = generate_claim_token()
+        state = update_task_state(self.tmpdir, task_id, new_status=TaskState.CLAIMED, claimed_by='worker-A',
+                                  claim_token=token, claimed_at=now, lease_expires_at=now + lease_seconds)
+        return state, token
+
+    def test_heartbeat_renews_until_stopped(self):
+        _, token = self._claim('hb_renew', lease_seconds=1)
+        first = read_task_state(self.tmpdir, 'hb_renew').lease_expires_at
+        with LeaseHeartbeat(self.tmpdir, 'hb_renew', 'worker-A', token, lease_seconds=60, interval=0.05) as beat:
+            time.sleep(0.3)
+            renewed = read_task_state(self.tmpdir, 'hb_renew').lease_expires_at
+            self.assertGreater(renewed, first + 50)
+            self.assertFalse(beat.lost)
+        self.assertFalse(beat.is_alive())
+        stopped_at = read_task_state(self.tmpdir, 'hb_renew').lease_expires_at
+        time.sleep(0.2)
+        self.assertEqual(read_task_state(self.tmpdir, 'hb_renew').lease_expires_at, stopped_at)
+
+    def test_heartbeat_stops_when_ownership_is_lost(self):
+        _, token = self._claim('hb_lost', lease_seconds=60)
+        with LeaseHeartbeat(self.tmpdir, 'hb_lost', 'worker-A', token, lease_seconds=60, interval=0.05) as beat:
+            update_task_state(self.tmpdir, 'hb_lost', new_status=TaskState.ORPHANED, claimed_by=None,
+                              claim_token=None, claimed_at=None, lease_expires_at=None)
+            beat.join(timeout=2)
+            self.assertFalse(beat.is_alive())
+            self.assertTrue(beat.lost)
+        state = read_task_state(self.tmpdir, 'hb_lost')
+        self.assertEqual((state.status, state.lease_expires_at), ('ORPHANED', None))
+
+    def test_a_task_longer_than_its_lease_keeps_an_unexpired_lease(self):
+        """run_task() renews the lease, so a task outliving the claim-time lease is not orphaned mid-run."""
+        state, token = self._claim('hb_long', lease_seconds=0.6)
+        seen = list()
+
+        def slow_dispatch(spec, scratch_dir):
+            for _ in range(6):
+                time.sleep(0.25)
+                current = read_task_state(self.tmpdir, 'hb_long')
+                seen.append(current.lease_expires_at - time.time())
+
+        with patch('arc.scripts.pipe_worker._dispatch_execution', side_effect=slow_dispatch), \
+                patch.dict('arc.scripts.pipe_worker.pipe_settings', {'lease_duration_hrs': 0.6 / 3600}):
+            run_task(self.tmpdir, 'hb_long', state, 'worker-A', token)
+        self.assertEqual(len(seen), 6)
+        for remaining in seen:
+            self.assertGreater(remaining, 0)
+        self.assertEqual(read_task_state(self.tmpdir, 'hb_long').status, 'COMPLETED')
+
+
 class TestWorkerLoop(unittest.TestCase):
 
     def setUp(self):
@@ -561,6 +522,36 @@ class TestWorkerLoop(unittest.TestCase):
             initialize_task(self.tmpdir, _make_h2o_spec(f'task_log_{i}'))
         main(['--pipe_root', self.tmpdir, '--worker_id', 'worker-log'])
         self.assertLessEqual(len(worker_logger.handlers), 2)
+
+    def test_main_with_a_relative_root_renews_the_lease_while_the_task_runs(self):
+        """The lease renewal finds the task although the task's execution changes the working directory."""
+        lease_seconds, renewals_to_see, limit = 0.3, 3, 10
+        initialize_task(self.tmpdir, _make_h2o_spec('task_rel'))
+        start_dir = os.path.dirname(self.tmpdir)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(start_dir)
+        leases, run_dirs = list(), list()
+
+        def execute():
+            run_dirs.append(os.getcwd())
+            deadline = time.monotonic() + limit
+            while len(leases) <= renewals_to_see and time.monotonic() < deadline:
+                lease = read_task_state(self.tmpdir, 'task_rel').lease_expires_at
+                if lease not in leases:
+                    leases.append(lease)
+                time.sleep(0.01)
+
+        def make_job(**kwargs):
+            return SimpleNamespace(local_path=kwargs['project_directory'], execute=execute)
+
+        with patch('arc.scripts.pipe_worker.job_factory', side_effect=make_job), \
+                patch.dict('arc.scripts.pipe_worker.pipe_settings', {'lease_duration_hrs': lease_seconds / 3600}):
+            main(['--pipe_root', os.path.relpath(self.tmpdir), '--worker_id', 'worker-rel'])
+        self.assertEqual(len(run_dirs), 1)
+        self.assertNotEqual(os.path.realpath(run_dirs[0]), os.path.realpath(start_dir))
+        self.assertGreater(len(leases), renewals_to_see, 'the lease on disk was not renewed while the task ran')
+        self.assertEqual(leases, sorted(leases))
+        self.assertEqual(read_task_state(self.tmpdir, 'task_rel').status, 'COMPLETED')
 
 
 class TestFamilyExtraKwargs(unittest.TestCase):

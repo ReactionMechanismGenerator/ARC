@@ -195,9 +195,10 @@ class ARCSpecies(object):
                                      conformers will be re-run with the fitted force field (recommended for drug-like
                                      species and species with many heteroatoms). Another option is specifying 'cheap',
                                      and the "old" RDKit embedding method will be used.
-        bdes (list, optional): Specifying for which bonds should bond dissociation energies be calculated.
+        bdes (list | str, optional): Specifying for which bonds should bond dissociation energies be calculated.
                                Entries are bonded atom indices tuples (1-indexed). An 'all_h' string entry is also
                                allowed, triggering BDE calculations for all hydrogen atoms in the molecule.
+                               The bare string 'all_h' is read as ['all_h'].
         directed_rotors (dict): Execute a directed internal rotation scan (i.e., a series of sp or constrained opt jobs)
                                 for the pivots of interest. The optional primary keys are:
                                 - 'brute_force_sp'
@@ -362,6 +363,8 @@ class ARCSpecies(object):
         ts_guesses (list): A list of TSGuess objects for each of the specified methods.
         successful_methods (list): Methods used to generate a TS guess that successfully generated an XYZ guess.
         unsuccessful_methods (list): Methods used to generate a TS guess that were unsuccessfully.
+        skipped_methods (dict): TS adapters that did not run because their engine is not available, keyed by
+                                adapter, with the cause as value. Never also in ``unsuccessful_methods``.
         ts_adapter_failures (list[dict]): TS adapters that raised an exception for this TS, each recorded
                                           by its ``adapter``, ``exception_type`` and one-line ``message``.
         chosen_ts (int): The TSGuess index corresponding to the chosen TS conformer used for optimization.
@@ -458,7 +461,7 @@ class ARCSpecies(object):
     def __init__(self,
                  active: dict | None = None,
                  adjlist: str = '',
-                 bdes: list | None = None,
+                 bdes: list | str | None = None,
                  bond_corrections: dict | None = None,
                  charge: int | None = None,
                  checkfile: str | None = None,
@@ -577,7 +580,7 @@ class ARCSpecies(object):
             self.arkane_rotor_modes = None
             self.arkane_file = None
             self.conf_is_isomorphic = None
-            self.bdes = bdes
+            self.bdes = normalize_bdes(bdes)
             self.directed_rotors = directed_rotors if directed_rotors is not None else dict()
             self.consider_all_diastereomers = consider_all_diastereomers
             self.zmat = None
@@ -586,6 +589,7 @@ class ARCSpecies(object):
             self.rxn_index = rxn_index
             self.successful_methods = list()
             self.unsuccessful_methods = list()
+            self.skipped_methods = dict()
             self.ts_adapter_failures = list()
             self.chosen_ts_method = None
             self.chosen_ts_list = list()
@@ -959,6 +963,8 @@ class ARCSpecies(object):
                 species_dict['successful_methods'] = self.successful_methods
             if len(self.unsuccessful_methods):
                 species_dict['unsuccessful_methods'] = self.unsuccessful_methods
+            if self.skipped_methods:
+                species_dict['skipped_methods'] = self.skipped_methods
             if len(self.ts_adapter_failures):
                 species_dict['ts_adapter_failures'] = self.ts_adapter_failures
             if self.chosen_ts_method is not None:
@@ -1147,6 +1153,8 @@ class ARCSpecies(object):
                 if 'successful_methods' in species_dict else list()
             self.unsuccessful_methods = species_dict['unsuccessful_methods'] \
                 if 'unsuccessful_methods' in species_dict else list()
+            self.skipped_methods = dict(species_dict['skipped_methods']) \
+                if isinstance(species_dict.get('skipped_methods'), dict) else dict()
             self.ts_adapter_failures = species_dict.get('ts_adapter_failures', list())
             self.chosen_ts_method = species_dict['chosen_ts_method'] if 'chosen_ts_method' in species_dict else None
             self.chosen_ts = species_dict['chosen_ts'] if 'chosen_ts' in species_dict else None
@@ -1259,7 +1267,7 @@ class ARCSpecies(object):
         self.directed_rotors = species_dict['directed_rotors'] if 'directed_rotors' in species_dict else dict()
         self.consider_all_diastereomers = species_dict['consider_all_diastereomers'] \
             if 'consider_all_diastereomers' in species_dict else True
-        self.bdes = species_dict['bdes'] if 'bdes' in species_dict else None
+        self.bdes = normalize_bdes(species_dict.get('bdes'))
         if self.bdes is not None and not isinstance(self.bdes, list):
             raise SpeciesError(f'The .bdes argument must be a list, got {self.bdes} which is a {type(self.bdes)}')
         self.rotors_dict = dict()
@@ -2238,6 +2246,9 @@ class ARCSpecies(object):
                 self.ts_report += '\nMethods that were unsuccessfully in generating a TS guess:\n'
                 for unsuccessful_method in self.unsuccessful_methods:
                     self.ts_report += unsuccessful_method + ','
+            if self.skipped_methods:
+                self.ts_report += '\nMethods skipped because their engine is not available:\n'
+                self.ts_report += ', '.join(f'{method} ({cause})' for method, cause in self.skipped_methods.items())
             if not self.ts_guesses_exhausted:
                 self.ts_report += f'\nThe method that generated the best TS guess and its output used for the ' \
                                   f'optimization: {self.chosen_ts_method}\n'
@@ -3732,6 +3743,19 @@ def check_extensions(extensions: dict | None) -> dict | None:
             or not all(isinstance(tool, str) and isinstance(block, dict) for tool, block in extensions.items()):
         raise InputError(f'extensions must map tool names to dictionaries, got: {extensions!r}')
     return extensions
+
+
+def normalize_bdes(bdes: list | str | None) -> list | str | None:
+    """
+    Normalize the ``bdes`` shorthand ``'all_h'`` to its list form ``['all_h']``.
+
+    Args:
+        bdes (list | str | None): The ``bdes`` value as given.
+
+    Returns:
+        list | str | None: ``['all_h']`` for the bare string ``'all_h'``, otherwise ``bdes`` unchanged.
+    """
+    return ['all_h'] if bdes == 'all_h' else bdes
 
 
 def lift_legacy_extension_keys(species_dict: dict) -> dict:
