@@ -54,7 +54,7 @@ from arc.job.adapters.ts.seed_hub import (H_ATOM_BOND_CUTOFF,
                                           get_wrapper_constraints,
                                           )
 from arc.reaction import ARCReaction
-from arc.species.converter import str_to_xyz, zmat_to_xyz, zmat_from_xyz
+from arc.species.converter import order_xyz_by_atom_map, str_to_xyz, zmat_to_xyz, zmat_from_xyz
 from arc.species.species import ARCSpecies, TSGuess
 from arc.species.vectors import calculate_angle, calculate_dihedral_angle, calculate_distance
 from arc.species.zmat import _compare_zmats, get_parameter_from_atom_indices
@@ -2547,6 +2547,90 @@ H      -0.00000000   -0.75477000   -0.47632400""")
                                   return_value=(np.array([-1000.0]), np.array([mode]))):
                         result = analyze_ts_normal_mode_displacement(
                             reaction=rxn, job=SimpleNamespace(local_path_to_output_file='freq.log'), amplitude=0.25)
+                        self.assertIs(result, expected)
+
+    def _get_water_with_atom_order(self, atom_order: tuple[int, int, int]) -> ARCSpecies:
+        """Return water given by coordinates that list the atoms of ``self.water`` in ``atom_order``."""
+        return ARCSpecies(label='H2O', smiles='O',
+                          xyz=order_xyz_by_atom_map(xyz=self.water.get_xyz(), atom_map=list(atom_order)))
+
+    def test_hydrolysis_guesses_do_not_depend_on_the_water_atom_order(self):
+        """
+        Test that hydrolysis() builds the guesses of an O, H, H water for a water listed as H, O, H or H, H, O and for
+        either reactant order, with the atoms and the atom indices of each guess following the order of the reactants.
+        """
+        all_families = set()
+        cases = [('methyl_formate', self.methylformate, [self.formicacid, self.methanol]),
+                 ('allyl_methyl_ether', self.allylmethylether, [self.allylalcohol, self.methanol]),
+                 ('acetonitrile', self.acetonitrile, [self.imidic_acid]),
+                 ]
+        for name, main_reactant, products in cases:
+            n_main = len(main_reactant.mol.atoms)
+            reference_xyzs, reference_families, reference_indices = hydrolysis(
+                reaction=ARCReaction(r_species=[main_reactant, self.water], p_species=products))
+            self.assertGreater(len(reference_xyzs), 0)
+            all_families.update(reference_families)
+            for water_symbols, water_order in ((('H', 'O', 'H'), (1, 0, 2)), (('H', 'H', 'O'), (1, 2, 0))):
+                water = self._get_water_with_atom_order(water_order)
+                self.assertEqual(tuple(atom.element.symbol for atom in water.mol.atoms), water_symbols)
+                water_part = [n_main + i for i in water_order]
+                for order, r_species, atom_map in (
+                        ('water_second', [main_reactant, water], list(range(n_main)) + water_part),
+                        ('water_first', [water, main_reactant], water_part + list(range(n_main)))):
+                    with self.subTest(reaction=name, water=water_symbols, order=order):
+                        rxn = ARCReaction(r_species=r_species, p_species=products)
+                        xyzs, families, indices = hydrolysis(reaction=rxn)
+                        self.assertEqual(families, reference_families)
+                        self.assertEqual(len(xyzs), len(reference_xyzs))
+                        r_symbols = rxn.get_reactants_xyz(return_format='dict')['symbols']
+                        for xyz, reference_xyz in zip(xyzs, reference_xyzs):
+                            self.assertEqual(xyz['symbols'], r_symbols)
+                            expected_xyz = order_xyz_by_atom_map(xyz=reference_xyz, atom_map=atom_map)
+                            self.assertEqual(xyz['symbols'], expected_xyz['symbols'])
+                            self.assertEqual(xyz['isotopes'], expected_xyz['isotopes'])
+                            self.assertTrue(almost_equal_coords(xyz, expected_xyz))
+                        self.assertEqual(indices, [[None if i is None else atom_map.index(i) for i in guess_indices]
+                                                   for guess_indices in reference_indices])
+                        for xyz, (_, _, _, o, h1, _) in zip(xyzs, indices):
+                            self.assertEqual((xyz['symbols'][o], xyz['symbols'][h1]), ('O', 'H'))
+                        seed = {'xyz': xyzs[0], 'family': families[0], 'metadata': {'indices': indices[0]}}
+                        constraints = get_wrapper_constraints(wrapper='crest', reaction=rxn, seed=seed)
+                        a, b, _, o, h1, _ = indices[0]
+                        self.assertEqual(constraints['atoms'], (a, b, o, h1))
+        self.assertEqual(all_families, {'carbonyl_based_hydrolysis', 'ether_hydrolysis', 'nitrile_hydrolysis'})
+
+    def test_hydrolysis_guess_of_any_water_atom_order_passes_the_nmd_check(self):
+        """
+        Test that the normal mode displacement check of a hydrolysis TS guess accepts the mode transferring h1 from
+        o to b while o attacks a, and rejects the mode moving the other water H, for any atom order of water.
+        """
+        for water_order in ((1, 0, 2), (1, 2, 0)):
+            water = self._get_water_with_atom_order(water_order)
+            for order, r_species in (('water_second', [self.acetonitrile, water]),
+                                     ('water_first', [water, self.acetonitrile])):
+                with self.subTest(water_order=water_order, order=order):
+                    rxn = ARCReaction(r_species=r_species, p_species=[self.imidic_acid])
+                    seed = get_ts_seeds(reaction=rxn)[0]
+                    xyz, atoms = seed['xyz'], seed['metadata']['reactive_atoms']
+                    water_start = 0 if order == 'water_first' else len(self.acetonitrile.mol.atoms)
+                    o, h1 = water_start + water_order.index(0), water_start + water_order.index(1)
+                    h2 = water_start + water_order.index(2)
+                    self.assertEqual((atoms['o'], atoms['h1']), (o, h1))
+                    rxn.ts_species = ARCSpecies(label='TS', is_ts=True, xyz=xyz, charge=0, multiplicity=1)
+                    coords = np.array(xyz['coords'])
+                    reactive_mode = np.zeros_like(coords)
+                    reactive_mode[h1] = coords[atoms['b']] - coords[o]
+                    reactive_mode[o] = 0.5 * (coords[atoms['a']] - coords[o])
+                    reactive_mode[atoms['b']] = 0.5 * (coords[atoms['b']] - coords[atoms['a']])
+                    spectator_mode = np.zeros_like(coords)
+                    spectator_mode[h2] = coords[h2] - coords[o]
+                    for mode, expected in ((reactive_mode, True), (spectator_mode, False)):
+                        with patch('arc.checks.nmd.parser.parse_geometry_in_normal_mode_frame', return_value=xyz), \
+                                patch('arc.checks.nmd.parser.get_normal_mode_displacement',
+                                      return_value=(np.array([-1000.0]), np.array([mode]))):
+                            result = analyze_ts_normal_mode_displacement(
+                                reaction=rxn, job=SimpleNamespace(local_path_to_output_file='freq.log'),
+                                amplitude=0.25)
                         self.assertIs(result, expected)
 
     def test_process_hydrolysis_reaction(self):
