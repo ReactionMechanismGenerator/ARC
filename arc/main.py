@@ -343,7 +343,10 @@ class ARC(object):
         self.ts_adapters = ts_adapters
         self.report_e_elect = report_e_elect
         self.skip_nmd = skip_nmd
-        self.keep_failed_irc_rates = keep_failed_irc_rates
+        self.keep_failed_irc_rates = False if keep_failed_irc_rates is None else keep_failed_irc_rates
+        if not isinstance(self.keep_failed_irc_rates, bool):
+            raise InputError(f'keep_failed_irc_rates must be True or False, got {keep_failed_irc_rates!r} '
+                             f'of type {type(keep_failed_irc_rates).__name__}')
         registered_job_adapters = get_registered_job_adapters()
         for ts_adapter in self.ts_adapters or list():
             if ts_adapter.lower() not in registered_job_adapters.keys():
@@ -803,15 +806,22 @@ class ARC(object):
         reference, an analytic Hessian outside the range in which it is defined and a
         spin-contaminated wavefunction are all raised on a species that converges.
 
+        A converged TS that failed its IRC check is named as such, and its status is ``False``
+        unless ``keep_failed_irc_rates`` is ``True``, as the info file reports its reaction.
+
         Returns: dict
             Status dictionary indicating which species converged successfully.
         """
         status_dict = {}
+        failed_irc_labels = {spc.label for spc in self.species + [rxn.ts_species for rxn in self.reactions]
+                             if get_ts_validation_comment(spc) is not None}
         logger.info(f'\n\n\nAll jobs terminated. Summary for project {self.project}:\n')
         for label, output in self.output.items():
             if output['convergence']:
-                status_dict[label] = True
-                logger.info(f'Species {label} converged successfully')
+                status_dict[label] = label not in failed_irc_labels or self.keep_failed_irc_rates is True
+                outcome = 'converged, but it failed its IRC check: it is not a TS of its reaction' \
+                    if label in failed_irc_labels else 'converged successfully'
+                logger.info(f'Species {label} {outcome}')
                 if output.get('wavefunction_stability'):
                     logger.info(f'  Wavefunction stability: {output["wavefunction_stability"]}')
                 if output.get('warnings'):
