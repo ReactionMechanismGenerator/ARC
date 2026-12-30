@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 
 from pydantic import ValidationError
 
-from arc.common import read_yaml_file
+from arc.common import absolute_project_directory, read_yaml_file
 from arc.main import ARC
 from arc.schema import validate_input_dict
 
@@ -166,6 +166,8 @@ def main():
     except ValidationError as e:
         print(f'Invalid ARC input file "{input_file}":\n{e}', file=sys.stderr)
         sys.exit(1)
+    validated_input_dict['project_directory'] = absolute_project_directory(validated_input_dict['project_directory'],
+                                                                           base=project_directory)
     arc_object = ARC(**validated_input_dict)
     arc_object.execute()
     if tckdb_settings is not None:

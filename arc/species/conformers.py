@@ -1429,7 +1429,7 @@ def openbabel_force_field(label, mol, num_confs=None, xyz=None, force_field='GAF
         ff.GetCoordinates(obmol)
 
     elif num_confs is not None:
-        obmol, ob_atom_ids = to_ob_mol(mol, return_mapping=True)
+        obmol, ob_atom_ids = to_ob_mol(mol, return_mapping=True, save_order=True)
         pybmol = pyb.Molecule(obmol)
         pybmol.make3D()
         obmol = pybmol.OBMol
