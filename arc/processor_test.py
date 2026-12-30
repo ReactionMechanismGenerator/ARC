@@ -9,6 +9,7 @@ import os
 import shutil
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import arc.processor as processor
@@ -200,6 +201,32 @@ class TestProcessor(unittest.TestCase):
                         self.assertIn(f'label = "{rxn.label}"', f.read())
                 else:
                     self.assertFalse(os.path.isdir(os.path.dirname(reactions_path)))
+                log_path = os.path.join(project_directory, 'output', 'unconverged_species.log')
+                self.assertEqual(os.path.isfile(log_path), not keep)
+                if not keep:
+                    with open(log_path, 'r') as f:
+                        self.assertEqual(f.read(), 'Reactions left out of the kinetics library, their TS failed the '
+                                                   f'IRC check:\n{rxn.label}\n')
+
+    def test_write_unconverged_log_ends_each_reaction_with_a_new_line(self):
+        """Each unconverged reaction ends its own line in the log"""
+        log_path = os.path.join(self.scratch_dir, 'unconverged_species.log')
+        processor.write_unconverged_log(unconverged_species=list(),
+                                        unconverged_rxns=[SimpleNamespace(label=label)
+                                                          for label in ('A <=> B', 'C <=> D')],
+                                        log_file_path=log_path)
+        with open(log_path, 'r') as f:
+            self.assertEqual(f.read(), 'Reactions:A <=> B\nC <=> D\n')
+
+    def test_write_unconverged_log_removes_the_log_of_an_earlier_session(self):
+        """A log that no longer holds is removed when there is nothing to report"""
+        log_path = os.path.join(self.scratch_dir, 'earlier', 'unconverged_species.log')
+        os.makedirs(os.path.dirname(log_path))
+        for failed_irc_rxns in ([SimpleNamespace(label='A <=> B')], list(), list()):
+            processor.write_unconverged_log(unconverged_species=list(), unconverged_rxns=list(),
+                                            log_file_path=log_path, failed_irc_rxns=failed_irc_rxns)
+            self.assertEqual(os.path.isfile(log_path), bool(failed_irc_rxns))
+
 
 if __name__ == '__main__':
     unittest.main(testRunner=unittest.TextTestRunner(verbosity=2))
