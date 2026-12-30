@@ -415,7 +415,8 @@ class PipeRun:
     def reconcile(self) -> dict[str, int]:
         """
         Poll all tasks, detect orphans, schedule retries, and check for completion.
-        Does not regress an already-terminal run status.
+        Does not regress an already-terminal run status. A task state is read without the task's lock, so
+        an expired lease is checked again under the lock: its worker may have renewed it in between.
 
         Returns:
             dict[str, int]: Counts of tasks in each state.
@@ -449,6 +450,7 @@ class PipeRun:
                 try:
                     update_task_state(self.pipe_root, task_id,
                                      new_status=TaskState.ORPHANED,
+                                     lease_expired_before=now,
                                      claimed_by=None, claim_token=None,
                                      claimed_at=None, lease_expires_at=None)
                     current = TaskState.ORPHANED
