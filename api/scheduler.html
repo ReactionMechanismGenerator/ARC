@@ -162,6 +162,7 @@
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.get_server_job_ids"><code class="docutils literal notranslate"><span class="pre">Scheduler.get_server_job_ids()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.has_pending_pipe_work"><code class="docutils literal notranslate"><span class="pre">Scheduler.has_pending_pipe_work()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.has_running_conformer_jobs"><code class="docutils literal notranslate"><span class="pre">Scheduler.has_running_conformer_jobs()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.has_ts_results"><code class="docutils literal notranslate"><span class="pre">Scheduler.has_ts_results()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.initialize_output_dict"><code class="docutils literal notranslate"><span class="pre">Scheduler.initialize_output_dict()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.is_solvation_scheme_sp"><code class="docutils literal notranslate"><span class="pre">Scheduler.is_solvation_scheme_sp()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.job_ids_in_query_cooldown"><code class="docutils literal notranslate"><span class="pre">Scheduler.job_ids_in_query_cooldown()</span></code></a></li>
@@ -1829,12 +1830,31 @@ one left on an unreadable queue, or one held back from an unreadable queue.</p>
 </dd></dl>
 
 <dl class="py method">
+<dt class="sig sig-object py" id="arc.scheduler.Scheduler.has_ts_results">
+<span class="sig-name descname"><span class="pre">has_ts_results</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">species</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#Scheduler.has_ts_results"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.Scheduler.has_ts_results" title="Link to this definition"></a></dt>
+<dd><p>Determine whether jobs of a TS have run, or run now, so that its charge and multiplicity may not change.
+A job that searches for a TS guess does not count: it runs on the reaction and has no species.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><p><strong>species</strong> (<a class="reference internal" href="species.html#arc.species.species.ARCSpecies" title="arc.species.species.ARCSpecies"><em>ARCSpecies</em></a>) – The TS.</p>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>Whether the TS has a file path, a finished job type, a job of its own, or an optimized guess.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>bool</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py method">
 <dt class="sig sig-object py" id="arc.scheduler.Scheduler.initialize_output_dict">
 <span class="sig-name descname"><span class="pre">initialize_output_dict</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">label</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#Scheduler.initialize_output_dict"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.Scheduler.initialize_output_dict" title="Link to this definition"></a></dt>
 <dd><p>Initialize self.output.
 Do not initialize keys that will contain paths (‘geo’, ‘freq’, ‘sp’, ‘composite’),
 their existence indicate the job was terminated for restarting purposes.
-If <code class="docutils literal notranslate"><span class="pre">label</span></code> is not <code class="docutils literal notranslate"><span class="pre">None</span></code>, will initialize for a specific species, otherwise will initialize for all species.</p>
+If <code class="docutils literal notranslate"><span class="pre">label</span></code> is not <code class="docutils literal notranslate"><span class="pre">None</span></code>, will initialize for a specific species, otherwise will initialize for all species,
+or, if <code class="docutils literal notranslate"><span class="pre">self.output</span></code> holds results already, only for the species that have no entry in it.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><p><strong>label</strong> (<em>str</em><em>, </em><em>optional</em>) – A species label.</p>
@@ -2978,7 +2998,9 @@ marked unconverged meanwhile is dropped, not submitted, since the main loop no l
 <dl class="py method">
 <dt class="sig sig-object py" id="arc.scheduler.Scheduler.switch_ts">
 <span class="sig-name descname"><span class="pre">switch_ts</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">label</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#Scheduler.switch_ts"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.Scheduler.switch_ts" title="Link to this definition"></a></dt>
-<dd><p>Try the next optimized TS guess in line if a previous TS guess was found to be wrong.</p>
+<dd><p>Try the next optimized TS guess in line if a previous TS guess was found to be wrong.
+The molecular graph is cleared unless the species has <code class="docutils literal notranslate"><span class="pre">keep_mol</span></code>, since it holds the bonds of the abandoned
+geometry. <code class="docutils literal notranslate"><span class="pre">spawn_post_opt_jobs()</span></code> perceives the new one, from which the rotors are found.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><p><strong>label</strong> (<em>str</em>) – The TS species label.</p>

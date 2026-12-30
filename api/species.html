@@ -69,6 +69,9 @@
 <li class="toctree-l4"><a class="reference internal" href="#arc.species.species.ARCSpecies.original_label"><code class="docutils literal notranslate"><span class="pre">ARCSpecies.original_label</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.species.species.ARCSpecies.multiplicity"><code class="docutils literal notranslate"><span class="pre">ARCSpecies.multiplicity</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.species.species.ARCSpecies.charge"><code class="docutils literal notranslate"><span class="pre">ARCSpecies.charge</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="#arc.species.species.ARCSpecies.deduced_state"><code class="docutils literal notranslate"><span class="pre">ARCSpecies.deduced_state</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="#arc.species.species.ARCSpecies.edited_state"><code class="docutils literal notranslate"><span class="pre">ARCSpecies.edited_state</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="#arc.species.species.ARCSpecies.state_sources"><code class="docutils literal notranslate"><span class="pre">ARCSpecies.state_sources</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.species.species.ARCSpecies.number_of_radicals"><code class="docutils literal notranslate"><span class="pre">ARCSpecies.number_of_radicals</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.species.species.ARCSpecies.derived_stability_verdict"><code class="docutils literal notranslate"><span class="pre">ARCSpecies.derived_stability_verdict</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.species.species.ARCSpecies.scf_references"><code class="docutils literal notranslate"><span class="pre">ARCSpecies.scf_references</span></code></a></li>
@@ -149,6 +152,7 @@
 <li class="toctree-l4"><a class="reference internal" href="#arc.species.species.ARCSpecies.index"><code class="docutils literal notranslate"><span class="pre">ARCSpecies.index</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.species.species.ARCSpecies.append_ts_guess"><code class="docutils literal notranslate"><span class="pre">ARCSpecies.append_ts_guess()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.species.species.ARCSpecies.as_dict"><code class="docutils literal notranslate"><span class="pre">ARCSpecies.as_dict()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="#arc.species.species.ARCSpecies.check_edited_state"><code class="docutils literal notranslate"><span class="pre">ARCSpecies.check_edited_state()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.species.species.ARCSpecies.check_multiplicity_parity"><code class="docutils literal notranslate"><span class="pre">ARCSpecies.check_multiplicity_parity()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.species.species.ARCSpecies.check_reactive_ring_rotors"><code class="docutils literal notranslate"><span class="pre">ARCSpecies.check_reactive_ring_rotors()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.species.species.ARCSpecies.check_xyz_isomorphism"><code class="docutils literal notranslate"><span class="pre">ARCSpecies.check_xyz_isomorphism()</span></code></a></li>
@@ -167,6 +171,7 @@
 <li class="toctree-l4"><a class="reference internal" href="#arc.species.species.ARCSpecies.get_number_of_electrons"><code class="docutils literal notranslate"><span class="pre">ARCSpecies.get_number_of_electrons()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.species.species.ARCSpecies.get_resonance_hybrid"><code class="docutils literal notranslate"><span class="pre">ARCSpecies.get_resonance_hybrid()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.species.species.ARCSpecies.get_symmetry_number"><code class="docutils literal notranslate"><span class="pre">ARCSpecies.get_symmetry_number()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="#arc.species.species.ARCSpecies.get_way_to_clear_results"><code class="docutils literal notranslate"><span class="pre">ARCSpecies.get_way_to_clear_results()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.species.species.ARCSpecies.get_xyz"><code class="docutils literal notranslate"><span class="pre">ARCSpecies.get_xyz()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.species.species.ARCSpecies.has_user_optical_isomers"><code class="docutils literal notranslate"><span class="pre">ARCSpecies.has_user_optical_isomers()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.species.species.ARCSpecies.initialize_directed_rotors"><code class="docutils literal notranslate"><span class="pre">ARCSpecies.initialize_directed_rotors()</span></code></a></li>
@@ -192,6 +197,7 @@
 <li class="toctree-l4"><a class="reference internal" href="#arc.species.species.ARCSpecies.set_dihedral"><code class="docutils literal notranslate"><span class="pre">ARCSpecies.set_dihedral()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.species.species.ARCSpecies.set_mol_list"><code class="docutils literal notranslate"><span class="pre">ARCSpecies.set_mol_list()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.species.species.ARCSpecies.set_transport_data"><code class="docutils literal notranslate"><span class="pre">ARCSpecies.set_transport_data()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="#arc.species.species.ARCSpecies.take_state_of_reaction"><code class="docutils literal notranslate"><span class="pre">ARCSpecies.take_state_of_reaction()</span></code></a></li>
 </ul>
 </li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.species.species.SYMMETRY_SECOND_CRITERION_MIN_BARRIER"><code class="docutils literal notranslate"><span class="pre">SYMMETRY_SECOND_CRITERION_MIN_BARRIER</span></code></a></li>
@@ -360,8 +366,10 @@ If the species is a transition state (TS), its <code class="docutils literal not
 The file paths could direct to either a .xyz file, ARC conformers
 (w/ or w/o energies), or an ESS log/input files.</p></li>
 <li><p><strong>multiplicity</strong> (<em>int</em><em>, </em><em>optional</em>) – The species’ electron spin multiplicity. Can be determined from the
-adjlist/smiles/xyz (If unspecified, assumed to be either a singlet or a doublet).</p></li>
-<li><p><strong>charge</strong> (<em>int</em><em>, </em><em>optional</em>) – The species’ net charge. Assumed to be 0 if unspecified.</p></li>
+adjlist/smiles/xyz (If unspecified, assumed to be either a singlet or a doublet).
+A TS of a reaction takes a missing value from its reaction.</p></li>
+<li><p><strong>charge</strong> (<em>int</em><em>, </em><em>optional</em>) – The species’ net charge. Assumed to be 0 if unspecified.
+A TS of a reaction takes a missing value from its reaction.</p></li>
 <li><p><strong>smiles</strong> (<em>str</em><em>, </em><em>optional</em>) – A <a class="reference external" href="https://en.wikipedia.org/wiki/Simplified_molecular-input_line-entry_system">SMILES</a>
 representation for the species 2D graph.</p></li>
 <li><p><strong>adjlist</strong> (<em>str</em><em>, </em><em>optional</em>) – An <a class="reference external" href="https://reactionmechanismgenerator.github.io/RMG-Py/reference/molecule/adjlist.html">RMG adjacency list</a>
@@ -498,7 +506,8 @@ will only have one conformer considered (n_confs set to 1).</p></li>
 <dt class="sig sig-object py" id="arc.species.species.ARCSpecies.multiplicity">
 <span class="sig-name descname"><span class="pre">multiplicity</span></span><a class="headerlink" href="#arc.species.species.ARCSpecies.multiplicity" title="Link to this definition"></a></dt>
 <dd><p>The species’ electron spin multiplicity. Can be determined from the adjlist/smiles/xyz
-(If unspecified, assumed to be either a singlet or a doublet).</p>
+(If unspecified, assumed to be either a singlet or a doublet).
+A TS of a reaction takes a missing value from its reaction.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Type<span class="colon">:</span></dt>
 <dd class="field-odd"><p>int</p>
@@ -509,10 +518,50 @@ will only have one conformer considered (n_confs set to 1).</p></li>
 <dl class="py attribute">
 <dt class="sig sig-object py" id="arc.species.species.ARCSpecies.charge">
 <span class="sig-name descname"><span class="pre">charge</span></span><a class="headerlink" href="#arc.species.species.ARCSpecies.charge" title="Link to this definition"></a></dt>
-<dd><p>The species’ net charge. Assumed to be 0 if unspecified.</p>
+<dd><p>The species’ net charge. Assumed to be 0 if unspecified.
+A TS of a reaction takes a missing value from its reaction.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Type<span class="colon">:</span></dt>
 <dd class="field-odd"><p>int</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py attribute">
+<dt class="sig sig-object py" id="arc.species.species.ARCSpecies.deduced_state">
+<span class="sig-name descname"><span class="pre">deduced_state</span></span><a class="headerlink" href="#arc.species.species.ARCSpecies.deduced_state" title="Link to this definition"></a></dt>
+<dd><p>Which of <code class="docutils literal notranslate"><span class="pre">'charge'</span></code> and <code class="docutils literal notranslate"><span class="pre">'multiplicity'</span></code> the user did not state for a TS, so that they
+are taken from its reaction. Empty for a species that is not a TS. The restart file
+holds a dictionary of these names and their values; a value that differs there from
+the TS’s own was edited, and counts as given. In the older form, a list of names,
+every value that is present counts as given.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>list</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py attribute">
+<dt class="sig sig-object py" id="arc.species.species.ARCSpecies.edited_state">
+<span class="sig-name descname"><span class="pre">edited_state</span></span><a class="headerlink" href="#arc.species.species.ARCSpecies.edited_state" title="Link to this definition"></a></dt>
+<dd><p>The values that ARC took for a TS and that were then edited in the restart file.
+Not written to the restart file.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>dict</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py attribute">
+<dt class="sig sig-object py" id="arc.species.species.ARCSpecies.state_sources">
+<span class="sig-name descname"><span class="pre">state_sources</span></span><a class="headerlink" href="#arc.species.species.ARCSpecies.state_sources" title="Link to this definition"></a></dt>
+<dd><p>The label of the reaction that gave each value in <code class="docutils literal notranslate"><span class="pre">deduced_state</span></code>. Keys are
+<code class="docutils literal notranslate"><span class="pre">'charge'</span></code> and <code class="docutils literal notranslate"><span class="pre">'multiplicity'</span></code>. Not written to the restart file.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>dict</p>
 </dd>
 </dl>
 </dd></dl>
@@ -1478,14 +1527,28 @@ different object instances.</p>
 </dd></dl>
 
 <dl class="py method">
+<dt class="sig sig-object py" id="arc.species.species.ARCSpecies.check_edited_state">
+<span class="sig-name descname"><span class="pre">check_edited_state</span></span><span class="sig-paren">(</span><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/species/species.html#ARCSpecies.check_edited_state"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.species.species.ARCSpecies.check_edited_state" title="Link to this definition"></a></dt>
+<dd><p>Check that no value that ARC took for this TS was edited in the restart file. Only for a TS with results.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Raises<span class="colon">:</span></dt>
+<dd class="field-odd"><p><strong>SpeciesError</strong> – If the charge or the multiplicity was edited.</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py method">
 <dt class="sig sig-object py" id="arc.species.species.ARCSpecies.check_multiplicity_parity">
-<span class="sig-name descname"><span class="pre">check_multiplicity_parity</span></span><span class="sig-paren">(</span><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/species/species.html#ARCSpecies.check_multiplicity_parity"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.species.species.ARCSpecies.check_multiplicity_parity" title="Link to this definition"></a></dt>
+<span class="sig-name descname"><span class="pre">check_multiplicity_parity</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">n_electrons</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/species/species.html#ARCSpecies.check_multiplicity_parity"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.species.species.ARCSpecies.check_multiplicity_parity" title="Link to this definition"></a></dt>
 <dd><p>Verify that the requested spin multiplicity is consistent with the electron count.</p>
 <p>Uses <a class="reference internal" href="common.html#arc.common.is_multiplicity_parity_valid" title="arc.common.is_multiplicity_parity_valid"><code class="xref py py-func docutils literal notranslate"><span class="pre">arc.common.is_multiplicity_parity_valid()</span></code></a>. Does nothing when the multiplicity,
 the charge, or the electron count is not yet known.</p>
 <dl class="field-list simple">
-<dt class="field-odd">Raises<span class="colon">:</span></dt>
-<dd class="field-odd"><p><strong>SpeciesError</strong> – If the requested multiplicity is inconsistent with the electron count.</p>
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><p><strong>n_electrons</strong> (<em>int</em><em> | </em><em>None</em><em>, </em><em>optional</em>) – The number of electrons to use if the species has no atoms yet.</p>
+</dd>
+<dt class="field-even">Raises<span class="colon">:</span></dt>
+<dd class="field-even"><p><strong>SpeciesError</strong> – If the requested multiplicity is inconsistent with the electron count.</p>
 </dd>
 </dl>
 </dd></dl>
@@ -1615,7 +1678,10 @@ also when the rotors dictionary already exists.</p>
 <span class="sig-name descname"><span class="pre">from_dict</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">species_dict</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/species/species.html#ARCSpecies.from_dict"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.species.species.ARCSpecies.from_dict" title="Link to this definition"></a></dt>
 <dd><p>A helper function for loading this object from a dictionary in a YAML file for restarting ARC.</p>
 <p>The 2D graph is taken from the dictionary as-is whenever it was serialized by <code class="docutils literal notranslate"><span class="pre">as_dict()</span></code>
-(see <code class="docutils literal notranslate"><span class="pre">dict_repr_is_authoritative()</span></code>), and is otherwise perceived from the coordinates.</p>
+(see <code class="docutils literal notranslate"><span class="pre">dict_repr_is_authoritative()</span></code>), and is otherwise perceived from the coordinates.
+The graph of a SMILES or InChI takes a stated <code class="docutils literal notranslate"><span class="pre">multiplicity</span></code> if pairing electrons of one atom
+reaches it (see <code class="docutils literal notranslate"><span class="pre">reconcile_mol_multiplicity()</span></code>). A missing <code class="docutils literal notranslate"><span class="pre">charge</span></code> is the net charge of the
+structure, but 0 beside a ‘mol’ key and for a TS.</p>
 </dd></dl>
 
 <dl class="py method">
@@ -1739,6 +1805,12 @@ Populates the .symmetry_number attribute if it is not already set.</p>
 <dd class="field-even"><p>int</p>
 </dd>
 </dl>
+</dd></dl>
+
+<dl class="py method">
+<dt class="sig sig-object py" id="arc.species.species.ARCSpecies.get_way_to_clear_results">
+<span class="sig-name descname"><span class="pre">get_way_to_clear_results</span></span><span class="sig-paren">(</span><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/species/species.html#ARCSpecies.get_way_to_clear_results"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.species.species.ARCSpecies.get_way_to_clear_results" title="Link to this definition"></a></dt>
+<dd><p>Get the part of an error text that says how to clear the results of this TS</p>
 </dd></dl>
 
 <dl class="py method">
@@ -2118,6 +2190,28 @@ The mol_list attribute is used for identifying rotors and generating conformers.
 <li><p><strong>freq_path</strong> (<em>str</em><em>, </em><em>optional</em>) – The path to a frequencies job output file.</p></li>
 <li><p><strong>freq_level</strong> (<a class="reference internal" href="level.html#arc.level.Level" title="arc.level.Level"><em>Level</em></a><em>, </em><em>optional</em>) – The frequencies level of theory.</p></li>
 </ul>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py method">
+<dt class="sig sig-object py" id="arc.species.species.ARCSpecies.take_state_of_reaction">
+<span class="sig-name descname"><span class="pre">take_state_of_reaction</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">charge</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">multiplicity</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">rxn_label</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">n_electrons</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">has_results</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">False</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/species/species.html#ARCSpecies.take_state_of_reaction"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.species.species.ARCSpecies.take_state_of_reaction" title="Link to this definition"></a></dt>
+<dd><p>Give this TS the charge and multiplicity of its reaction where the user did not state them.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>charge</strong> (<em>int</em><em> | </em><em>None</em>) – The reaction charge.</p></li>
+<li><p><strong>multiplicity</strong> (<em>int</em><em> | </em><em>None</em>) – The reaction multiplicity.</p></li>
+<li><p><strong>rxn_label</strong> (<em>str</em>) – The reaction label.</p></li>
+<li><p><strong>n_electrons</strong> (<em>int</em><em> | </em><em>None</em><em>, </em><em>optional</em>) – The number of electrons of the reactants, used if this TS has no atoms.</p></li>
+<li><p><strong>has_results</strong> (<em>bool</em><em>, </em><em>optional</em>) – Whether jobs of this TS have run, so that its state may not change.</p></li>
+</ul>
+</dd>
+<dt class="field-even">Raises<span class="colon">:</span></dt>
+<dd class="field-even"><p><strong>SpeciesError</strong> – If a stated charge differs, if another reaction gave this TS a different charge or
+    multiplicity, if the state of a TS with results would change, or if the multiplicity
+    does not fit the electron count.</p>
 </dd>
 </dl>
 </dd></dl>
