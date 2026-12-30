@@ -9941,6 +9941,19 @@ class TestSpEnergyFromTheOptOutput(unittest.TestCase):
         self.assertIn('dispersion d3', inputs[1])
         self.assertEqual(*inputs)
 
+    def test_the_recorded_opt_level_is_the_level_of_the_job(self):
+        """Test that an adaptive level is recorded as the opt level, and that the configured basis name is kept"""
+        adaptive_levels = {(1, 5): {('opt',): Level(repr=self.dft_level)},
+                           (6, 'inf'): {('opt',): Level(repr=self.pople_level)}}
+        for level, adaptive, recorded in ((self.pople_level, adaptive_levels, 'wb97xd/def2tzvp'),
+                                          (self.dft_level, None, 'wb97xd/def2-tzvp')):
+            with self.subTest(recorded=recorded):
+                sched = self.build_scheduler(level)
+                sched.adaptive_levels = adaptive
+                sched.run_opt_job(self.label)
+                self.finish_opt(sched, *sched.job_dict[self.label]['opt'].values())
+                self.assertEqual(sched.species_dict[self.label].opt_level, recorded)
+
 
 class TestGetServerJobIds(unittest.TestCase):
     """The status poll runs every cycle for every job, so it is the hottest SSH caller there is."""

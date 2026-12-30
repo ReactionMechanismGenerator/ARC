@@ -1106,6 +1106,19 @@ class TestSpOnlyProject(unittest.TestCase):
                     species_dict={f'species_{i}': SimpleNamespace(opt_level=level) for i, level in enumerate(ran)})
                 self.assertIs(arc0.get_performed_opt_level(), arc0.opt_level if is_named else None)
 
+    def test_performed_opt_level_is_compared_by_what_decides_the_energy(self):
+        """Test that the name of a basis may differ in its spelling, and that other levels that ran are named"""
+        for configured, ran, is_named in (('wb97xd/def2-TZVP', 'wb97xd/def2tzvp', True),
+                                          ('ccsd(t)/cc-pvtz', 'b3lyp/6-31g(d)', False)):
+            with self.subTest(ran=ran):
+                arc0 = SimpleNamespace(opt_level=Level(repr=configured), composite_method=None, job_types={'opt': True},
+                                       scheduler=SimpleNamespace(species_dict={'X': SimpleNamespace(opt_level=ran)}))
+                with self.assertLogs('arc', level='WARNING') as captured:
+                    get_logger().warning('Start')
+                    self.assertIs(ARC.get_performed_opt_level(arc0), arc0.opt_level if is_named else None)
+                self.assertEqual([ran in record.getMessage() for record in captured.records],
+                                 [False] if is_named else [False, True])
+
     def restart_finished_project(self, sp_path=None, has_sp=True, **kwargs):
         """
         Execute a project whose species has all its results from an earlier run. No job is submitted.

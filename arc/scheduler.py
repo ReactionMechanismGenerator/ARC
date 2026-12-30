@@ -4723,7 +4723,9 @@ class Scheduler(object):
         self.output[spc_label]['job_types']['opt'] = True
         if self.job_types['fine']:
             self.output[spc_label]['job_types']['fine'] = True
-        self.species_dict[spc_label].opt_level = self.opt_level.simple()
+        configured, ran = self.opt_level.simple() if self.opt_level is not None else '', job.level.simple()
+        same_level = get_level_name(configured) == get_level_name(ran)
+        self.species_dict[spc_label].opt_level = configured if same_level else ran
         plotter.save_geo(species=self.species_dict[spc_label], project_directory=self.project_directory)
         if self.species_dict[spc_label].is_ts:
             rxn_str = f' of reaction {self.species_dict[spc_label].rxn_label}' \

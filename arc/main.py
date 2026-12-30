@@ -37,7 +37,7 @@ from arc.job.ssh_pool import borrow_ssh_client, reset_default_pool
 from arc.output import write_output_yml
 from arc.processor import process_arc_project, resolve_neb_level
 from arc.reaction import ARCReaction
-from arc.scheduler import Scheduler
+from arc.scheduler import Scheduler, get_level_name
 from arc.species.converter import str_to_xyz
 from arc.species.species import ARCSpecies
 from arc.statmech.adapter import StatmechEnum
@@ -711,6 +711,7 @@ class ARC(object):
     def get_performed_opt_level(self) -> Level | None:
         """
         Get the configured opt level if all recorded optimizations ran at it, or if one is requested and none recorded.
+        A warning names the levels that ran if one of them is another level.
 
         Returns:
             Level | None: The level, or ``None`` if it is not known. It is always ``None`` for a composite method.
@@ -718,7 +719,11 @@ class ARC(object):
         if self.composite_method is not None or self.opt_level is None:
             return None
         ran = {species.opt_level for species in self.scheduler.species_dict.values()} - {None}
-        return self.opt_level if ran == {self.opt_level.simple()} or not ran and self.job_types['opt'] else None
+        if {get_level_name(level) for level in ran} - {get_level_name(self.opt_level.simple())}:
+            logger.warning(f'The configured opt level is {self.opt_level.simple()}, but the optimizations ran at '
+                           f'{", ".join(sorted(ran))}. The output file names no opt level.')
+            return None
+        return self.opt_level if ran or self.job_types['opt'] else None
 
     def save_project_info_file(self):
         """
