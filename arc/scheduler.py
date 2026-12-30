@@ -83,6 +83,7 @@ from arc.species.species import (ARCSpecies,
                                  determine_rotor_symmetry,
                                  is_reactive_ring_rejection,
                                  TSGuess)
+from arc.species.conformers import find_internal_rotors
 from arc.species.converter import (check_isomorphism,
                                    compare_confs,
                                    xyz_to_coords_list,
@@ -3585,6 +3586,7 @@ class Scheduler(object):
 
         # Spawn scan jobs.
         if self.job_types['rotors'] and self.species_dict[label].irc_label is None:
+            self.warn_if_ts_rotors_changed(label)
             self.species_dict[label].determine_rotors(reaction=self.rxn_dict.get(self.species_dict[label].rxn_index))
             self.run_scan_jobs(label)
 
@@ -5155,6 +5157,19 @@ class Scheduler(object):
         logger.info(f'Carrying the external instability found for {label} over to its next TS guess, without the '
                     f'stability-matrix detail of the abandoned geometry: the next guess runs unrestricted from '
                     f'its first job.')
+
+    def warn_if_ts_rotors_changed(self, label: str) -> None:
+        """Warn if the graph of a TS, from which its rotors are found, has other rotors than its present geometry."""
+        ts = self.species_dict[label]
+        if not ts.is_ts or ts.mol is None or ts.rotors_dict is None:
+            return
+        mol = ARCSpecies(label=label, is_ts=True, xyz=ts.get_xyz(), charge=ts.charge,
+                         multiplicity=ts.multiplicity).mol
+        if mol is not None:
+            used, new = (sorted(r['pivots'] for r in find_internal_rotors(m.copy(deep=True))) for m in (ts.mol, mol))
+            if used != new:
+                logger.warning(f'The rotors of {label} are those of its geometry before the optimization, with pivots '
+                               f'{used}. The optimized geometry has rotors with pivots {new}.')
 
     def switch_ts(self, label: str):
         """

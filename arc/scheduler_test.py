@@ -7805,6 +7805,36 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         sched.switch_ts('TS0')
         self.assertIs(sched.species_dict['TS0'].mol, mol)
 
+    @patch('arc.scheduler.Scheduler.run_scan_jobs')
+    @patch('arc.scheduler.Scheduler.run_job')
+    def test_a_ts_whose_rotors_change_in_its_optimization_is_named(self, mock_run_job, mock_run_scan_jobs):
+        """A TS keeps the rotors of its first graph, and a warning says so if the optimized geometry has others."""
+        ethyl = str_to_xyz("""C      -0.69264500    0.00364500   -0.00100200
+                              C       0.79282000    0.00010800   -0.01657500
+                              H      -1.10630100    0.98728300   -0.26763500
+                              H      -1.11188000   -0.74282000   -0.69723900
+                              H       1.36549100    0.92877700    0.03677300
+                              H       1.34714600   -0.94047900    0.03497100
+                              H      -1.09551000   -0.25528200    0.99859400""")
+        h_addition = str_to_xyz("""C       0.56149500    0.00049600   -0.23712600
+                                   C      -0.74921700   -0.00011500    0.05013900
+                                   H       1.10371500   -0.92978100   -0.42764600
+                                   H       1.10358500    0.93156500   -0.42393100
+                                   H      -1.30466100   -0.93228300    0.18383400
+                                   H      -1.30468400    0.93150400    0.18755100
+                                   H       1.52838000   -0.00329300    1.60211300""")
+        for optimized, warnings in ((h_addition, ['The rotors of TS0 are those of its geometry before the '
+                                                  'optimization, with pivots [[1, 2]]. The optimized geometry has '
+                                                  'rotors with pivots [].']), (ethyl, list())):
+            with self.subTest(warnings=len(warnings)):
+                sched = self.get_scheduler_of_two_ts_guesses(ethyl, ethyl)
+                sched.species_dict['TS0'].mol_from_xyz()
+                with self.assertLogs('arc', level='INFO') as logs:
+                    self.assertEqual(self.get_ts_pivots_after_opt(sched, optimized), [[1, 2]])
+                    sched.switch_ts('TS0')
+                self.assertEqual([record.getMessage() for record in logs.records if record.levelno == logging.WARNING
+                                  and 'The rotors of TS0' in record.getMessage()], warnings)
+
     def get_scheduler_of_two_ts_guesses(self, first, second, ts=None):
         """
         Get a Scheduler with one TS that has two optimized guesses, the first one chosen.
