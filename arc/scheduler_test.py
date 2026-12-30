@@ -46,7 +46,7 @@ from arc.job.adapters.common import (adopted_reference_is_unrestricted, default_
                                       ts_adapters_by_rmg_family, ts_adapters_for_unknown_unimolecular)
 from arc.job.adapters.ts.crest import engine_unavailable_reason as crest_engine_unavailable_reason
 from arc.job.factory import job_factory
-from arc.job.pipe.pipe_coordinator import PipeCoordinator
+from arc.job.pipe.pipe_coordinator import PipeCoordinator, PipedJobView
 from arc.job.pipe.pipe_run import build_rotor_scan_1d_tasks
 from arc.job.pipe.pipe_state import TaskState, initialize_task, update_task_state
 from arc.job.ssh import SSHClient
@@ -3255,6 +3255,51 @@ H       1.27889520   -0.81548721   -0.12940984"""
         self.assertFalse(self.sched1.check_negative_freq(label=label, job=self.job3, vibfreqs=None)[0])
         # An empty freqs list for a polyatomic non-TS species must not sneak through as successful.
         self.assertFalse(self.sched1.check_negative_freq(label=label, job=self.job3, vibfreqs=list())[0])
+
+    def check_c2h6_freq_output(self, *path) -> str:
+        """
+        Check a freq job of a stable species that ended with a stored output file.
+
+        Args:
+            path (str): The parts of the path of the output file under the folder of the freq test files.
+
+        Returns: str
+            The warnings of the species after the check.
+        """
+        self.job3.local_path_to_output_file = os.path.join(ARC_TESTING_PATH, 'freq', *path)
+        self.job3.job_status = ['done', {'status': 'done', 'keywords': list(), 'error': '', 'line': ''}]
+        with patch.object(self.sched1, 'troubleshoot_ess'):
+            self.sched1.check_freq_job(label='C2H6', job=self.job3)
+        return self.sched1.output['C2H6']['warnings']
+
+    def test_a_freq_job_without_usable_freqs_says_so_in_the_warnings(self):
+        """Test that the warnings name the missing frequencies once, and no wrong number of negative ones"""
+        self.check_c2h6_freq_output('xtb_modes', 'H2O_linear', 'output.out')
+        warnings = self.check_c2h6_freq_output('xtb_modes', 'H2O_linear', 'output.out')
+        self.assertEqual(warnings.count('no usable frequencies'), 1, msg=warnings)
+        self.assertNotIn('wrong number of negative frequencies', warnings)
+
+    @patch('arc.scheduler.Scheduler.switch_ts')
+    def test_a_ts_freq_job_without_usable_freqs_says_so_in_the_warnings(self, mock_switch_ts):
+        """Test that the warnings of a TS name the missing frequencies once, and no wrong number of negative ones"""
+        sched, ts_label, _ = self.setup_ts_scheduler_for_freq_check(
+            project='test_ts_no_freqs_warning', chosen_ts=2, chosen_ts_list=[2])
+        job = self.get_freq_job_without_usable_freqs()
+        job.local_path_to_output_file = os.path.join(ARC_TESTING_PATH, 'freq', 'xtb_modes', 'H2O_linear', 'output.out')
+        sched.check_freq_job(label=ts_label, job=job)
+        sched.check_freq_job(label=ts_label, job=job)
+        self.assertEqual(mock_switch_ts.call_count, 2)
+        warnings = sched.output[ts_label]['warnings']
+        self.assertEqual(warnings.count('no usable frequencies'), 1, msg=warnings)
+        self.assertNotIn('wrong number of negative frequencies', warnings)
+
+    def test_a_good_freq_job_takes_the_warnings_of_the_one_before_out(self):
+        """Test that no warning about the frequencies stays after a freq job that gave good ones"""
+        self.assertNotEqual(self.check_c2h6_freq_output('xtb_modes', 'H2O_linear', 'output.out'), '')
+        warnings = self.check_c2h6_freq_output('C2H6_freq_QChem.out')
+        self.assertTrue(self.sched1.output['C2H6']['job_types']['freq'])
+        self.assertNotIn('no usable frequencies', warnings)
+        self.assertNotIn('wrong number of negative frequencies', warnings)
 
     def test_post_freq_actions(self):
         """
@@ -7952,6 +7997,90 @@ H      -0.38158795    1.01273118   -0.02607927""")),
         self.assertTrue(all(tsg.imaginary_freqs is None for tsg in tsgs.values()))
         self.assertNotEqual(sched.species_dict[ts_label].ts_checks['freq'], True)
         self.assertFalse(sched.output[ts_label]['job_types']['freq'])
+
+    def get_freq_job_without_usable_freqs(self):
+        """
+        Get a freq job that ended well, and whose real output lost the imaginary mode of the TS.
+
+        Returns:
+            MagicMock: The job.
+        """
+        job = MagicMock()
+        job.job_status = ['done', {'status': 'done'}]
+        job.local_path_to_output_file = os.path.join(ARC_TESTING_PATH, 'freq', 'xtb_modes', 'ClHCl', 'output.out')
+        return job
+
+    @patch('arc.scheduler.Scheduler.run_opt_job')
+    def test_ts_without_usable_freqs_goes_on_to_the_next_guess(self, mock_run_opt):
+        """Test that ARC optimizes the next TS guess, and says why, if a freq job gave no frequencies."""
+        sched, ts_label, tsgs = self.setup_ts_scheduler_for_freq_check(
+            project='test_ts_no_freqs_next_guess', chosen_ts=2, chosen_ts_list=[2])
+        with self.assertLogs('arc', level=logging.DEBUG) as captured:
+            sched.check_freq_job(label=ts_label, job=self.get_freq_job_without_usable_freqs())
+        self.assertEqual(sched.species_dict[ts_label].chosen_ts, 1)
+        mock_run_opt.assert_called_once()
+        self.assertNotEqual(sched.species_dict[ts_label].ts_checks['freq'], True)
+        self.assertFalse(sched.output[ts_label]['job_types']['freq'])
+        warnings = [record.getMessage() for record in captured.records
+                    if record.levelno == logging.WARNING and 'frequencies' in record.getMessage()]
+        self.assertEqual(len(warnings), 1, msg=warnings)
+        self.assertIn(ts_label, warnings[0])
+        self.assertIn('TS guess 2', warnings[0])
+        self.assertIsNone(tsgs[2].imaginary_freqs)
+
+    @patch('arc.scheduler.Scheduler.run_opt_job')
+    def test_ts_without_usable_freqs_for_any_guess_ends_after_the_last_guess(self, mock_run_opt):
+        """Test that each TS guess is tried once, and no more, if none of the freq jobs gave frequencies."""
+        sched, ts_label, _ = self.setup_ts_scheduler_for_freq_check(
+            project='test_ts_no_freqs_any_guess', chosen_ts=2, chosen_ts_list=[2])
+        sched.check_freq_job(label=ts_label, job=self.get_freq_job_without_usable_freqs())
+        sched.check_freq_job(label=ts_label, job=self.get_freq_job_without_usable_freqs())
+        self.assertEqual(sched.species_dict[ts_label].chosen_ts_list, [2, 1])
+        self.assertTrue(sched.species_dict[ts_label].ts_guesses_exhausted)
+        mock_run_opt.assert_called_once()
+
+    @patch('arc.scheduler.Scheduler.run_opt_job')
+    def test_ts_without_usable_freqs_does_not_optimize_its_sole_guess_again(self, mock_run_opt):
+        """Test that a sole TS guess that went straight to its optimization is not taken a second time."""
+        sched, ts_label, tsgs = self.setup_ts_scheduler_for_freq_check(
+            project='test_ts_no_freqs_sole_guess', chosen_ts=None)
+        sched.species_dict[ts_label].ts_guesses = [tsgs[0], tsgs[2]]
+        sched.check_freq_job(label=ts_label, job=self.get_freq_job_without_usable_freqs())
+        mock_run_opt.assert_not_called()
+        self.assertTrue(sched.species_dict[ts_label].ts_guesses_exhausted)
+
+    @patch('arc.scheduler.Scheduler.run_opt_job')
+    def test_ts_without_usable_freqs_keeps_its_geometry_if_no_guess_can_be_named(self, mock_run_opt):
+        """Test that no TS guess is switched if none was chosen and several may be the refused one."""
+        sched, ts_label, _ = self.setup_ts_scheduler_for_freq_check(
+            project='test_ts_no_freqs_no_named_guess', chosen_ts=None)
+        with self.assertLogs('arc', level=logging.DEBUG) as captured:
+            sched.check_freq_job(label=ts_label, job=self.get_freq_job_without_usable_freqs())
+        self.assertTrue(any(record.levelno == logging.ERROR and 'Could not parse frequencies' in record.getMessage()
+                            for record in captured.records))
+        mock_run_opt.assert_not_called()
+        self.assertIsNone(sched.species_dict[ts_label].chosen_ts)
+        self.assertFalse(sched.species_dict[ts_label].ts_guesses_exhausted)
+
+    @patch('arc.scheduler.Scheduler.run_opt_job')
+    def test_ts_without_usable_freqs_goes_on_if_the_chosen_index_matches_no_guess(self, mock_run_opt):
+        """Test that ARC optimizes one of the TS guesses if the chosen index belongs to none of them."""
+        sched, ts_label, _ = self.setup_ts_scheduler_for_freq_check(
+            project='test_ts_no_freqs_no_match', chosen_ts=99)
+        sched.check_freq_job(label=ts_label, job=self.get_freq_job_without_usable_freqs())
+        self.assertIn(sched.species_dict[ts_label].chosen_ts, [1, 2])
+        mock_run_opt.assert_called_once()
+
+    @patch('arc.scheduler.Scheduler.run_opt_job')
+    def test_ts_without_usable_freqs_from_a_pipe_run_goes_on_to_the_next_guess(self, mock_run_opt):
+        """Test that a freq task of a pipe run that gave no frequencies makes ARC optimize the next TS guess."""
+        sched, ts_label, _ = self.setup_ts_scheduler_for_freq_check(
+            project='test_ts_no_freqs_pipe', chosen_ts=2, chosen_ts_list=[2])
+        job = PipedJobView(self.get_freq_job_without_usable_freqs().local_path_to_output_file)
+        vibfreqs = parser.parse_frequencies(log_file_path=job.local_path_to_output_file)
+        self.assertEqual(sched.post_freq_actions(label=ts_label, job=job, vibfreqs=vibfreqs), (False, True))
+        self.assertEqual(sched.species_dict[ts_label].chosen_ts, 1)
+        mock_run_opt.assert_called_once()
 
     @patch('arc.scheduler.Scheduler.switch_ts')
     def test_check_negative_freq_no_chosen_ts_judges_the_freqs_directly(self, mock_switch_ts):

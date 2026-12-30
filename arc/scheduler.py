@@ -133,6 +133,7 @@ LOWEST_MAJOR_TS_FREQ, HIGHEST_MAJOR_TS_FREQ, default_job_settings, \
     settings['rotor_scan_resolution'], settings['servers']
 
 WRONG_FREQ_MESSAGE = 'wrong number of negative frequencies; '
+NO_FREQ_MESSAGE = 'no usable frequencies in the output of a frequency calculation; '
 
 CONFORMER_ISOMORPHISM_TRSH_NOTE = 'Troubleshooting conformer isomorphism at {level}; '
 CONFORMER_ISOMORPHISM_TRSH_EXHAUSTED = 'Error: No conformer was found to be isomorphic with the 2D graph representation!; '
@@ -4845,7 +4846,8 @@ class Scheduler(object):
                 if not self.species_dict[label].is_ts and self.trsh_ess_jobs:
                     # Only trsh neg freq here for non TS species, trsh TS species is done in check_negative_freq().
                     self.troubleshoot_negative_freq(label=label, job=job)
-                self.output[label]['warnings'] += WRONG_FREQ_MESSAGE
+                if vibfreqs is not None:
+                    self.output[label]['warnings'] += WRONG_FREQ_MESSAGE
         if job.job_status[1]['status'] != 'done' or (not freq_ok and not self.species_dict[label].is_ts):
             self.troubleshoot_ess(label=label, job=job, level_of_theory=job.level)
 
@@ -4912,8 +4914,8 @@ class Scheduler(object):
                             f'Searching for a better TS conformer...')
                 self.switch_ts(label)
                 switch_ts = True
-        if WRONG_FREQ_MESSAGE in self.output[label]['warnings']:
-            self.output[label]['warnings'] = ''.join(self.output[label]['warnings'].split(WRONG_FREQ_MESSAGE))
+        for message in [WRONG_FREQ_MESSAGE, NO_FREQ_MESSAGE]:
+            self.output[label]['warnings'] = self.output[label]['warnings'].replace(message, '')
         if not switch_ts and species_has_sp(self.output[label], self.species_dict[label].yml_path):
             self.check_rxn_e0_by_spc(label)
         return True, switch_ts
@@ -4925,6 +4927,10 @@ class Scheduler(object):
                             ) -> tuple[bool, bool]:
         """
         A helper function for determining the number of negative frequencies. Also logs appropriate errors.
+
+        A TS guess with no usable frequencies (``vibfreqs`` is ``None``) cannot be confirmed: it is recorded as
+        tried, so that it is not selected again, and a different TS guess is looked for. If no guess was chosen
+        and the optimized one cannot be named, no guess is switched.
 
         Args:
             label (str): The species label.
@@ -4938,7 +4944,20 @@ class Scheduler(object):
         if vibfreqs is None:
             logger.error(f'Could not parse frequencies for {label} from the freq job output file '
                          f'{job.local_path_to_output_file}. Treating the freq job as unsuccessful.')
-            return False, False
+            if NO_FREQ_MESSAGE not in self.output[label]['warnings']:
+                self.output[label]['warnings'] += NO_FREQ_MESSAGE
+            if not self.species_dict[label].is_ts:
+                return False, False
+            chosen_tsg = self.get_chosen_tsg(label=label)
+            if chosen_tsg is None and self.species_dict[label].chosen_ts is None:
+                return False, False
+            refused_index = self.species_dict[label].chosen_ts if chosen_tsg is None else chosen_tsg.index
+            if chosen_tsg is not None and refused_index not in self.species_dict[label].chosen_ts_list:
+                self.species_dict[label].chosen_ts_list.append(refused_index)
+            logger.warning(f'No frequencies of TS guess {refused_index} of {label} could be used, so this guess cannot '
+                           f'be confirmed. Looking for another TS guess for {label}...')
+            self.switch_ts(label=label)
+            return False, True
         if len(vibfreqs) == 0 and not self.species_dict[label].is_ts and self.species_dict[label].number_of_atoms > 1:
             logger.error(f'The freq job for {label} yielded no frequencies, but {label} is a polyatomic non-TS '
                          f'species and should have vibrational modes. Treating the freq job as unsuccessful.')
