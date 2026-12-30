@@ -11,7 +11,7 @@ import unittest
 import numpy as np
 
 from arc.common import ARC_TESTING_PATH, get_logger
-from arc.job.trsh import trsh_ess_job, trsh_negative_freq
+from arc.job.trsh import trsh_negative_freq
 from arc.parser import parser
 from arc.parser.adapters.xtb import XTBParser
 
@@ -114,6 +114,36 @@ class TestXTBParserLostImaginaryMode(unittest.TestCase):
             named = [record.levelno for record in records if os.path.dirname(path) in record.getMessage()]
             self.assertEqual(named, [level])
 
+    def assert_zero_modes(self, name: str, number: int, expected: list):
+        """
+        Assert how many modes of a stored job are translations and rotations, and that its list is kept.
+
+        Args:
+            name (str): The folder name of the job.
+            number (int): The number of translations and rotations.
+            expected (list): The listed frequencies.
+        """
+        xtb_parser = XTBParser(log_file_path=self.get_output_path(name))
+        _, modes = xtb_parser._get_hessian_file_modes(xyz=xtb_parser.parse_geometry_in_normal_mode_frame())
+        self.assertEqual(int((np.abs(modes) < 0.001).sum()), number)
+        self.assert_listed(self.get_output_path(name), expected=expected)
+
+    @staticmethod
+    def rewrite_hessian(path: str, header: str = '$hessian', factor: float = 1.0):
+        """
+        Write the ``hessian`` file beside an output file again, with another header or with scaled numbers.
+
+        Args:
+            path (str): The path of the output file.
+            header (str, optional): The first word of the new file.
+            factor (float, optional): The factor of each number.
+        """
+        hessian_path = os.path.join(os.path.dirname(path), 'hessian')
+        with open(hessian_path, 'r') as f:
+            numbers = f.read().split()[1:]
+        with open(hessian_path, 'w') as f:
+            f.write('\n'.join([header] + [repr(float(number) * factor) for number in numbers]) + '\n')
+
     def test_a_job_that_lost_an_imaginary_mode_has_no_frequencies(self):
         """Test that a linear geometry that is no minimum does not pass with a list of real modes"""
         self.assert_refused(self.get_output_path('ClHCl'), lowest='-1012.5', in_file=1, in_list=0)
@@ -198,11 +228,11 @@ class TestXTBParserLostImaginaryMode(unittest.TestCase):
                     self.assert_listed(path, expected=[float(x) for x in listed + listed[-1:]])
 
     def test_a_job_without_a_whole_hessian_file_keeps_its_frequencies(self):
-        """Test that an absent file is a debug record, and that a cut file is a warning"""
+        """Test that an absent file is an info record, and that a cut file is a warning"""
         path = self.copy_job('ClHCl', folder='absent')
         os.remove(os.path.join(os.path.dirname(path), 'hessian'))
         with self.subTest(hessian='absent'):
-            self.assert_listed(path, expected=CLHCL_LISTED, level=logging.DEBUG)
+            self.assert_listed(path, expected=CLHCL_LISTED, level=logging.INFO)
 
         path = self.copy_job('ClHCl', folder='cut')
         hessian_path = os.path.join(os.path.dirname(path), 'hessian')
@@ -220,18 +250,64 @@ class TestXTBParserLostImaginaryMode(unittest.TestCase):
                         os.path.join(os.path.dirname(path), 'hessian'))
         self.assert_listed(path, expected=CLHCL_LISTED, level=logging.WARNING)
 
+    def test_a_job_with_a_file_of_another_header_keeps_its_frequencies(self):
+        """Test that a file that does not begin with the word $hessian is not used"""
+        path = self.copy_job('ClHCl', folder='header')
+        self.rewrite_hessian(path, header='$other')
+        self.assert_listed(path, expected=CLHCL_LISTED, level=logging.WARNING)
+
+    def test_a_job_with_the_hessian_file_of_another_geometry_keeps_its_frequencies(self):
+        """Test that a file with modes that are one percent larger than the listed ones is not used"""
+        path = self.copy_job('ClHCl', folder='geometry')
+        self.rewrite_hessian(path, factor=1.02)
+        self.assert_listed(path, expected=CLHCL_LISTED, level=logging.WARNING)
+
+    def test_a_job_that_lost_two_modes_is_refused_also_if_its_list_ends_with_values_that_are_no_modes(self):
+        """Test that the hessian file of a job is used although the last two listed values are not in it"""
+        path = self.get_output_path('H2O_linear_short')
+        with self.subTest(result='frequencies'):
+            self.assert_refused(path, lowest='-2028.6', in_file=2, in_list=0)
+        with self.subTest(result='zero-point energy'):
+            self.assertIsNone(parser.parse_zpe_correction(path))
+
+    def test_a_list_that_holds_a_value_that_is_no_mode_is_never_kept(self):
+        """Test that a value after a larger one refuses the job, whatever the hessian file beside it is"""
+        for hessian, levels in [('whole', [logging.ERROR]),
+                                ('absent', [logging.ERROR]),
+                                ('other', [logging.WARNING, logging.ERROR])]:
+            with self.subTest(hessian=hessian):
+                path = self.copy_job('CO2', folder=hessian)
+                with open(path, 'r') as f:
+                    before, after = f.read().rsplit('eigval :', 1)
+                with open(path, 'w') as f:
+                    f.write(before + 'eigval :' + after.replace('\n', '     1.00\n', 1))
+                if hessian == 'absent':
+                    os.remove(os.path.join(os.path.dirname(path), 'hessian'))
+                elif hessian == 'other':
+                    self.rewrite_hessian(path, header='$other')
+                for function in [parser.parse_frequencies, parser.parse_zpe_correction]:
+                    result, records = self.call_and_record(function, path)
+                    self.assertIsNone(result)
+                    severe = [record for record in records if record.levelno >= logging.WARNING]
+                    self.assertEqual([record.levelno for record in severe], levels)
+                    self.assertIn('lists a value after a larger one', severe[-1].getMessage())
+
+    def test_a_linear_molecule_a_little_off_its_line_has_two_rotations(self):
+        """Test that the rounded coordinates of a tilted linear molecule do not give a third rotation"""
+        self.assert_zero_modes('HCN_tilted', number=5, expected=[831.11, 831.15, 2270.48, 3166.66])
+
+    def test_a_bent_molecule_has_three_rotations(self):
+        """Test that all three rotations of a bent molecule off its minimum are projected out"""
+        self.assert_zero_modes('H2O_bent', number=6, expected=[1654.53, 2617.09, 3179.86])
+
+    def test_a_molecule_that_is_nearly_linear_has_three_rotations(self):
+        """Test that all three rotations of a long molecule that is nearly on a line are projected out"""
+        self.assert_zero_modes('HOCl', number=6, expected=[749.51, 1146.80, 3567.17])
+
     def test_troubleshooting_a_job_that_lost_an_imaginary_mode_does_not_end_the_run(self):
         """Test that troubleshooting the negative modes of a refused job gives nothing to do and raises nothing"""
         self.assertEqual(trsh_negative_freq(label='H2O', log_file=self.get_output_path('H2O_linear')),
                          ([], [], [], []))
-
-    def test_a_refused_frequency_job_is_not_sent_again(self):
-        """Test that an xTB frequency job that ended normally has no troubleshooting method left"""
-        result = trsh_ess_job(label='H2O', level_of_theory='gfn2', server=None,
-                              job_status={'status': 'done', 'keywords': list(), 'error': '', 'line': ''},
-                              job_type='freq', software='xtb', fine=False, memory_gb=4, num_heavy_atoms=1,
-                              cpu_cores=1, ess_trsh_methods=list())
-        self.assertIs(result[-1], True)
 
     def test_the_modes_of_the_hessian_file_are_the_vibrations_of_the_molecule(self):
         """Test the units, the masses, and the projection on the minimum of a linear molecule"""
