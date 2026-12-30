@@ -451,7 +451,7 @@ indexing. `conformer_levels`, `conformer_energy_kind`, `conformer_energy_level`,
 |---|---|---|
 | `sp_energy_hartree` | `float?` | Single-point electronic energy (Hartree), **as the ESS reported it** — no atom-energy or bond-additivity correction has been applied. The corrections are reported separately under `energy_corrections`, which is also where their sign and unit conventions are stated. With a solvation scheme, it is the energy of the original sp job (`levels.sp`), not of the extra scheme jobs |
 | `sp_energy_method_taken` | `str?` | **Optional in the schema**: this writer always emits it, but a document written before it existed lacks it. Which energy ARC's Molpro parser took for `sp_energy_hartree`, named by the line it read from the log the energy came from (`sp_log`, or `opt_log` when no sp log is recorded). The parser classifies the log first, from the top: a line naming CCSD and F12; a basis line naming a VDZ/VTZ basis (F12a) or a VQZ to V8Z basis (F12b); a line naming MRCI, which clears the F12a/F12b flags that basis lines above it set (a later basis line sets them again). It then reads the lines from the last one up and takes the first that yields an energy: `"ccsd(t)-f12a"` and `"ccsd(t)-f12b"` for a `CCSD(T)-F12a` or `CCSD(T)-F12b` energy line, the open-shell `RHF-UCCSD(T)-F12a`/`RHF-UCCSD(T)-F12b` lines included, and for Molpro's closing `CCSD(T)-F12/<basis> energy=` line (also `UCCSD(T)-F12/` and `RCCSD(T)-F12/`) when its value equals that of the log's own last `CCSD(T)-F12a` or last `CCSD(T)-F12b` energy line (relative tolerance `1e-9`) and not both. A complete log prints the closing line after both, so the parser takes it; in the real logs ARC tests with, its value is the F12b one, whatever the basis. `"mrci+q"` for the Davidson-corrected, relaxed-reference MRCI energy (`Cluster corrected energies ... (Davidson, relaxed reference)`); `"mrci"` for the first value under a closing summary table headed `MRCI`, `MULTI` and `HF-SCF`, the MRCI energy without a cluster correction. That header echoes the program names of the input: `{hf;` and `{multi;` give `MRCI MULTI HF-SCF`, which the parser reaches before the Davidson line, while `{rhf;` and `{casscf;` give `MRCI CASSCF RHF-SCF`, which it passes, so it takes the Davidson line. It is written from the same code path that picks the energy, and only when the energy that path takes from that log equals the exported one. `null` for a log that is not Molpro's; for a log in which a line names `MRCI-F12` (ARC writes `{mrci-f12;`), whose energy the parser does not tell apart from an MRCI one; for a closing `CCSD(T)-F12/` line that equals neither or both of those lines; when the line the parser read does not name its method (a `!RHF STATE  1.1 Energy` line, a `Total energy:` line, or a closing `energy=` line of another CCSD method); when the energies differ (for example an energy restored from a restart or given in the input); when the log is missing or cannot be read; and whenever `sp_energy_hartree` is `null` |
-| `zpe_hartree` | `float?` | Zero-point energy (Hartree), **unscaled** — `freq_scale_factor` has *not* been applied, exactly as for `statmech.harmonic_frequencies_cm1`. It *has* been applied to `statmech.e0_kj_mol`, so `sp_energy_hartree + zpe_hartree` will not reproduce `e0_kj_mol`: the two differ by the applied energy corrections and by the unscaled ZPE excess `(1 - freq_scale_factor) * ZPE`. `null` for monoatomic |
+| `zpe_hartree` | `float?` | Zero-point energy (Hartree), **unscaled** — `freq_scale_factor` has *not* been applied, exactly as for `statmech.harmonic_frequencies_cm1`. It *has* been applied to `statmech.e0_kj_mol`, so `sp_energy_hartree + zpe_hartree` will not reproduce `e0_kj_mol`: the two differ by the applied energy corrections and by the unscaled ZPE excess `(1 - freq_scale_factor) * ZPE`. `null` for monoatomic, and when the frequency log gives none, e.g., an xTB log whose mode list lost an imaginary mode |
 | `opt_converged` | `bool?` | Whether geometry optimization converged |
 
 ### Optimization Details
@@ -1170,7 +1170,9 @@ they are listed in `unresolved_torsions` (see below), and
 `rotor_scans_enabled` states whether the species was in scope for rotor
 scans at all. `False` means
 ARC genuinely rejected the rotor, either after convergence invalidated it or
-because it determined the coordinate isn't a torsion at all. Only
+because it determined the coordinate isn't a torsion at all, or that the scan
+job of a TS rotor failed and could not be troubleshot (`invalidation_reason`
+then names the job and its error; ARC keeps the TS guess). Only
 `success is False` rotors appear here.
 
 A rejected rotor never gets a `rotor_scans` record — `rotor_scans` (see above)
@@ -1219,7 +1221,8 @@ rejected one. `success` stays `None` for a rotor that was never scanned (scans
 not yet started when the run ended, or a rotor added to `restart.yml` by
 hand), a rotor whose scan the quality check flagged and sent to
 troubleshooting, a rotor reset because a lower conformer was found, a scan job
-that failed at the ESS level and was not recovered, a rejected rotor whose
+of a non-TS species that failed at the ESS level and was not recovered (such a
+rotor of a TS is set to `False` and is in `rejected_torsions`), a rejected rotor whose
 scan log was found missing and is being scanned again, a multi-dimensional
 ESS scan that finished, whose result `Scheduler.check_scan_job` does not
 evaluate (one that ended with an `Internal coordinate error` is set to

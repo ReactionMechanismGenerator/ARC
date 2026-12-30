@@ -1230,6 +1230,33 @@ class TestARCReaction(unittest.TestCase):
                             p_species=[ARCSpecies(label='NO', smiles='[N]=O'), ARCSpecies(label='NH', smiles='[NH]')])
         self.assertEqual(rxn_5.multiplicity, 4)
 
+    def test_a_reaction_with_a_well_that_has_no_species_yet_has_no_multiplicity(self):
+        """Test that the multiplicity stays unknown, with no error, while a well has no species"""
+        label = 'H + OH <=> H2O'
+        reactants = {'r_species': [ARCSpecies(label='H', smiles='[H]'), ARCSpecies(label='OH', smiles='[OH]')]}
+        products = {'p_species': [ARCSpecies(label='H2O', smiles='O')]}
+        for well in (products, reactants):
+            with self.subTest(given=list(well)):
+                self.assertIsNone(ARCReaction(label=label, **well).get_rxn_multiplicity())
+        for well in (dict(), reactants):
+            with self.subTest('no error', given=list(well)), self.assertNoLogs('arc', level='ERROR'):
+                self.assertIsNone(ARCReaction(label=label, **well).multiplicity)
+
+    def test_a_multiplicity_that_the_species_leave_open_is_reported_as_an_error(self):
+        """Test that a reaction whose species allow several multiplicities has none, and that the log names it"""
+        label = 'O+ + O2 <=> O2+ + O'
+        species = [ARCSpecies(label=spc_label, smiles=smiles, charge=charge, multiplicity=multiplicity)
+                   for spc_label, smiles, charge, multiplicity in (('O+', '[O+]', 1, 4), ('O2', '[O][O]', 0, 3),
+                                                                   ('O2+', '[O][O+]', 1, 2), ('O', '[O]', 0, 3))]
+        rxn = ARCReaction(label=label, r_species=species[:2], p_species=species[2:])
+        self.assertEqual([len(well) for well in rxn.get_reactants_and_products()], [2, 2])
+        with self.assertLogs('arc', level='INFO') as logs:
+            self.assertIsNone(rxn.multiplicity)
+        errors = [record.getMessage() for record in logs.records if record.levelno == logging.ERROR]
+        self.assertTrue(errors)
+        for error in errors:
+            self.assertIn(label, error)
+
     def test_check_charge_balance(self):
         """Test the Reaction check_charge_balance method and the stoichiometric reaction charge"""
         ho = ARCSpecies(label='HO-', smiles='[OH-]', charge=-1)
