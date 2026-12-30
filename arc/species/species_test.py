@@ -1082,6 +1082,13 @@ H      -1.67091600   -1.35164600   -0.93286400"""
             ARCSpecies(species_dict={**species_dict, 'multiplicity': 2})
         self.assertIn('Impossible multiplicity for species restart_spc', str(cm.exception))
 
+    def test_check_multiplicity_parity_ts_with_a_stated_charge(self):
+        """Test that the constructor alone refuses a TS whose multiplicity does not fit its stated charge"""
+        xyz = 'C 0.0 0.0 0.0\nH 1.3 0.0 0.0\nO 2.5 0.0 0.0\nH 2.8 0.9 0.0\n' \
+              'H -0.4 1.0 0.0\nH -0.4 -0.5 0.87\nH -0.4 -0.5 -0.87'
+        with self.assertRaisesRegex(SpeciesError, 'Impossible multiplicity for species TS0'):
+            ARCSpecies(species_dict={'label': 'TS0', 'is_ts': True, 'xyz': xyz, 'charge': 0, 'multiplicity': 1})
+
     def test_get_number_of_electrons(self):
         """Test the get_number_of_electrons() method (atomic number sum less the net charge)."""
         self.assertEqual(ARCSpecies(label='eth', smiles='C=C', compute_thermo=False).get_number_of_electrons(), 16)
@@ -1290,6 +1297,69 @@ H      -1.67091600   -1.35164600   -0.93286400"""
         species_dict = ts.as_dict()
         species_dict['ts_checks'] = {'IRC': None}
         self.assertEqual(ARCSpecies(species_dict=species_dict).ts_checks['warnings'], '')
+
+    def test_deduced_state_of_a_ts(self):
+        """Test which of the charge and multiplicity of a TS are recorded as not stated by the user"""
+        ts_dict = {'label': 'TS0', 'is_ts': True, 'xyz': 'O 0 0 0\nH 0 0 1\nH 0 1 0'}
+        both = ['charge', 'multiplicity']
+        for stated, deduced_state in ((dict(), both), ({'charge': 0}, ['multiplicity']),
+                                      ({'multiplicity': 1}, ['charge']), ({'charge': 0, 'multiplicity': 1}, list()),
+                                      ({'charge': None, 'multiplicity': None}, both)):
+            with self.subTest(stated=stated):
+                self.assertEqual(ARCSpecies(**ts_dict, **stated).deduced_state, deduced_state)
+                ts = ARCSpecies(species_dict={**ts_dict, **stated})
+                self.assertEqual(ts.deduced_state, deduced_state)
+                self.assertEqual(ts.as_dict().get('deduced_state', dict()),
+                                 {name: {'charge': 0, 'multiplicity': 1}[name] for name in deduced_state})
+                self.assertEqual(ts.as_dict().get('charge'), stated.get('charge'))
+                self.assertEqual(ts.copy().deduced_state, deduced_state)
+        with self.subTest('values that the dictionary marks as deduced'):
+            ts = ARCSpecies(species_dict={**ts_dict, 'charge': 0, 'multiplicity': 1,
+                                          'deduced_state': {'charge': 0, 'multiplicity': 1}})
+            self.assertEqual(ts.deduced_state, both)
+            ts.take_state_of_reaction(charge=None, multiplicity=None, rxn_label='A <=> B')
+            self.assertEqual((ts.charge, ts.multiplicity), (0, 1))
+        with self.subTest('values that differ from those that the dictionary marks as deduced'):
+            ts = ARCSpecies(species_dict={**ts_dict, 'charge': 0, 'multiplicity': 3,
+                                          'deduced_state': {'charge': 0, 'multiplicity': 1}})
+            self.assertEqual(ts.deduced_state, ['charge'])
+            self.assertEqual(ts.as_dict()['deduced_state'], {'charge': 0})
+        with self.subTest('a list of names, which says nothing about values'):
+            ts = ARCSpecies(species_dict={**ts_dict, 'charge': 0, 'multiplicity': 1, 'deduced_state': both})
+            self.assertEqual(ts.deduced_state, list())
+            self.assertNotIn('deduced_state', ts.as_dict())
+        with self.subTest('an Arkane YAML file'):
+            yml_path = os.path.join(ARC_TESTING_PATH, 'yml_testing', 'N4H6.yml')
+            self.assertEqual(ARCSpecies(label='TS0', is_ts=True, yml_path=yml_path).deduced_state, list())
+
+    def test_a_ts_takes_each_missing_value_once(self):
+        """Test that a second reaction may repeat a charge or multiplicity that a first one gave, but not change it"""
+        def get_ts(**stated):
+            """Get a TS with the given stated values that has the state of the reaction A <=> B"""
+            ts = ARCSpecies(label='TS0', is_ts=True, xyz='O 0 0 0\nH 0 0 1\nH 0 1 0', **stated)
+            ts.take_state_of_reaction(charge=0, multiplicity=1, rxn_label='A <=> B')
+            return ts
+
+        for stated, name, second_state, values in (({'multiplicity': 1}, 'charge', (2, 1), (0, 2)),
+                                                   ({'charge': 0}, 'multiplicity', (0, 3), (1, 3))):
+            with self.subTest(differs=name):
+                ts = get_ts(**stated)
+                with self.assertRaises(SpeciesError) as cm:
+                    ts.take_state_of_reaction(*second_state, rxn_label='C <=> D')
+                self.assertRegex(str(cm.exception), rf'TS0.*A <=> B.*{name} of {values[0]}\b.*'
+                                                    rf'C <=> D.*{name} of {values[1]}\b')
+                self.assertEqual((ts.charge, ts.multiplicity), (0, 1))
+        with self.subTest(differs=None):
+            ts = get_ts()
+            ts.take_state_of_reaction(charge=0, multiplicity=1, rxn_label='C <=> D')
+            self.assertEqual((ts.charge, ts.multiplicity), (0, 1))
+
+    def test_the_dictionary_of_a_species_that_is_no_ts_has_no_deduced_state(self):
+        """Test that neither ``deduced_state`` nor a charge of 0 is written for a species that is not a TS"""
+        for species in (ARCSpecies(label='OH', smiles='[OH]'),
+                        ARCSpecies(species_dict={'label': 'OH', 'smiles': '[OH]', 'charge': 0})):
+            self.assertNotIn('deduced_state', species.as_dict())
+            self.assertNotIn('charge', species.as_dict())
 
     def test_from_dict(self):
         """Test Species.from_dict()"""
@@ -1891,6 +1961,65 @@ H      -1.67091600   -1.35164600   -0.93286400"""
         spc = ARCSpecies(species_dict=species_dict)
         self.assertTrue(spc.is_ts)
 
+    def test_from_dict_gives_the_structure_of_the_stated_multiplicity(self):
+        """Test that a species read from a dictionary has the structure that the same keywords give"""
+        singlet_adjlist = '1 C u0 p1 c0 {2,S} {3,S}\n2 H u0 p0 c0 {1,S}\n3 H u0 p0 c0 {1,S}'
+        xyz = 'C 0.0 0.0 0.173\nH 0.0 0.862 -0.518\nH 0.0 -0.862 -0.518'
+        for keywords, multiplicity in (({'smiles': '[CH2]', 'multiplicity': 1}, 1),
+                                       ({'smiles': '[O]', 'multiplicity': 1}, 1),
+                                       ({'smiles': '[NH]', 'multiplicity': 1}, 1),
+                                       ({'inchi': 'InChI=1S/CH2/h1H2', 'multiplicity': 1}, 1),
+                                       ({'smiles': '[CH2]', 'multiplicity': 1, 'xyz': xyz}, 1),
+                                       ({'adjlist': singlet_adjlist, 'multiplicity': 1}, 1),
+                                       ({'smiles': '[CH2]', 'multiplicity': 3}, 3),
+                                       ({'smiles': '[CH2]'}, 3),
+                                       ({'smiles': '[O][O]', 'multiplicity': 1}, 3),
+                                       ({'smiles': '[CH2]', 'multiplicity': 1, 'number_of_radicals': 2}, 3)):
+            with self.subTest(**keywords):
+                spc = ARCSpecies(species_dict={'label': 'A', **keywords})
+                self.assertEqual((spc.mol.multiplicity, spc.mol_list[0].multiplicity), (multiplicity, multiplicity))
+                self.assertTrue(spc.mol.is_isomorphic(ARCSpecies(label='A', **keywords).mol))
+                self.assertEqual(spc.copy().mol.multiplicity, multiplicity)
+
+    def test_from_dict_keeps_a_saved_structure_and_that_of_a_ts(self):
+        """Test that a stated multiplicity changes neither a structure under the 'mol' key nor that of a TS"""
+        saved_dict = {**ARCSpecies(label='A', smiles='[CH2]').as_dict(), 'smiles': '[CH2]', 'multiplicity': 1}
+        ts_dict = {'label': 'TS0', 'is_ts': True, 'smiles': '[CH2]', 'multiplicity': 1}
+        for name, species_dict in (('saved', saved_dict), ('TS', ts_dict)):
+            with self.subTest(name):
+                self.assertEqual(ARCSpecies(species_dict=species_dict).mol.multiplicity, 3)
+
+    def test_from_dict_takes_the_charge_of_the_structure(self):
+        """Test that a species read from a dictionary with no charge has the net charge of its structure"""
+        xyz = 'O 0.0 0.0 0.0\nH 0.0 0.0 0.96'
+        for keywords, charge, multiplicity in (({'smiles': '[O-][O-]'}, -2, 1),
+                                               ({'smiles': '[NH3+]CC[NH3+]'}, 2, 1),
+                                               ({'smiles': '[OH-]'}, -1, 1),
+                                               ({'smiles': '[OH-]', 'xyz': xyz}, -1, 1),
+                                               ({'smiles': '[O-][O-]', 'charge': -2}, -2, 1),
+                                               ({'smiles': '[NH3+]CC(=O)[O-]'}, 0, 1),
+                                               ({'smiles': 'C'}, 0, 1),
+                                               ({'xyz': xyz}, 0, 2),
+                                               ({'smiles': '[OH-]', 'charge': None}, -1, 1),
+                                               ({'smiles': '[OH-]', 'charge': None, 'xyz': xyz}, -1, 1)):
+            with self.subTest(**keywords):
+                spc = ARCSpecies(species_dict={'label': 'A', **keywords})
+                for species in (spc, spc.copy()):
+                    self.assertEqual((species.charge, species.multiplicity), (charge, multiplicity))
+
+    def test_from_dict_keeps_the_charge_of_a_saved_structure_and_of_a_ts(self):
+        """Test that a missing charge is 0 beside a 'mol' key and for a TS, and that an empty one is not"""
+        saved_dict = ARCSpecies(label='A', smiles='[O-][O-]').as_dict()
+        self.assertEqual(saved_dict.pop('charge'), -2)
+        ts_dict = {'label': 'TS0', 'is_ts': True, 'smiles': '[O-][O-]'}
+        for name, species_dict in (('saved', saved_dict), ('TS', ts_dict)):
+            with self.subTest(name, charge='missing'):
+                spc = ARCSpecies(species_dict=species_dict)
+                self.assertEqual(spc.charge, 0)
+                self.assertEqual('charge' in spc.deduced_state, spc.is_ts)
+            with self.subTest(name, charge='empty'):
+                self.assertEqual(ARCSpecies(species_dict={**species_dict, 'charge': None}).charge, -2)
+
     def test_label_atoms(self):
         """Test the label_atoms method"""
         spc_copy = self.spc6.copy()
@@ -2326,6 +2455,7 @@ H      -1.69944700    0.93441600   -0.11271200"""
         """Test that atom ids are saved properly when loading both xyz and smiles (1)."""
         mol = self.spc6.mol
         mol_list = self.spc6.mol_list
+        atoms = list(mol.atoms)
 
         self.assertEqual(len(mol_list), 1)
         res = mol_list[0]
@@ -2333,8 +2463,12 @@ H      -1.69944700    0.93441600   -0.11271200"""
         self.assertTrue(mol.atom_ids_valid())
         self.assertTrue(res.atom_ids_valid())
 
-        self.assertTrue(mol.is_isomorphic(res))
-        self.assertTrue(mol.is_identical(res))
+        mol_copy, res_copy = mol.copy(deep=True), res.copy(deep=True)
+        self.assertTrue(mol_copy.is_isomorphic(res_copy))
+        self.assertTrue(mol_copy.is_identical(res_copy))
+
+        self.assertEqual(len(self.spc6.mol.atoms), len(atoms))
+        self.assertTrue(all(atom is original for atom, original in zip(self.spc6.mol.atoms, atoms)))
 
     def test_mol_from_xyz_atom_id_2(self):
         """Test that atom ids are saved properly when loading both xyz and smiles (2)."""

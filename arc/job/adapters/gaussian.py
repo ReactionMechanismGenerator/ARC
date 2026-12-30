@@ -82,6 +82,19 @@ ${xyz}${scan}${scan_trsh}${block}
 """
 
 
+def get_gaussian_basis(basis: str) -> str:
+    """
+    Get the name that Gaussian uses for a basis set, e.g., ``def2tzvp`` for ``def2-TZVP``.
+
+    Args:
+        basis (str): The basis set name.
+
+    Returns:
+        str: The Gaussian basis set name.
+    """
+    return re.sub('def2-', 'def2', basis.lower())
+
+
 def set_cc_maxcyc(method: str, cycles: int) -> str:
     """
     Set ``MaxCyc=N`` in the option list of an iterative coupled-cluster, QCI, Brueckner or CI method.
@@ -306,7 +319,7 @@ class GaussianAdapter(JobAdapter):
                             xyz=xyz,
                             )
         if isinstance(self.level, Level) and self.level.basis is not None:
-            self.level.basis = re.sub('def2-', 'def2', self.level.basis.lower())
+            self.level.basis = get_gaussian_basis(self.level.basis)
 
         if self.checkfile is None and species_may_read_previous_orbitals(self.species[0]):
             if os.path.isfile(os.path.join(self.local_path, self.check_file_name)):
