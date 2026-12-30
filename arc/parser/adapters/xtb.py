@@ -238,7 +238,7 @@ class XTBParser(ESSAdapter, ABC):
                 floats_list, block_atomic_numbers = list(), list()
                 while i < len(lines):
                     next_line = lines[i].strip()
-                    if not next_line or next_line.startswith('----'):
+                    if not next_line or next_line.startswith('----') or next_line.startswith('Frequencies --'):
                         break
                     splits = next_line.split()
                     parts = splits[2:]
