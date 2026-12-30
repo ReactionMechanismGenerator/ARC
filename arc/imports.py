@@ -2,6 +2,7 @@
 This module contains functionality to import user settings and fill in default values from ARC's settings.
 """
 
+import copy
 import logging
 import os
 import sys
@@ -26,6 +27,44 @@ _OVERRIDDEN_DEPENDENTS = (
     ('GOFLOW_REPO_PATH', 'GOFLOW_FEAT_DICT_PATH', find_goflow_feat_dict),
     ('RITS_REPO_PATH', 'RITS_CKPT_PATH', find_rits_ckpt),
 )
+
+SETTINGS_MERGED_ONTO_DEFAULTS = ('default_job_types', 'default_levels_of_theory', 'preserve_params_in_scan')
+
+
+def _merge_settings_dict(defaults: dict, overrides: dict) -> dict:
+    """Merge local settings onto defaults without changing either input.
+
+    Only ``freq_for_composite``, a mapping from method names to levels, merges
+    one level deeper, with method names normalized to lowercase for lookup.
+    Each level is a single value, so a local level dictionary replaces the
+    whole default level rather than inheriting omitted fields.
+
+    Args:
+        defaults (dict): ARC's default values.
+        overrides (dict): Local values, which replace defaults except in the name-keyed mapping.
+
+    Raises:
+        ValueError: If local composite method keys differ only by case but specify different levels.
+
+    Returns:
+        dict: The combined settings, with missing keys supplied by the defaults.
+    """
+    merged = defaults.copy()
+    for key, value in overrides.items():
+        if key == 'freq_for_composite' and isinstance(value, dict) and isinstance(defaults.get(key), dict):
+            frequencies = {method.lower(): level for method, level in defaults[key].items()}
+            local_methods = {}
+            for method, level in value.items():
+                normalized = method.lower()
+                if normalized in local_methods and frequencies[normalized] != level:
+                    raise ValueError(f'Conflicting freq_for_composite keys {local_methods[normalized]!r} '
+                                     f'and {method!r} differ only by case but specify different levels.')
+                local_methods[normalized] = method
+                frequencies[normalized] = level
+            merged[key] = frequencies
+        else:
+            merged[key] = value
+    return merged
 
 
 def resolve_overridden_dependents(settings: dict, local_settings_dict: dict) -> None:
@@ -57,6 +96,34 @@ def resolve_overridden_dependents(settings: dict, local_settings_dict: dict) -> 
 
 
 _UNUSABLE_OVERLAYS_REPORTED = set()
+
+
+def overridden_setting_names(local_settings_dict: dict, default_settings: dict) -> frozenset:
+    """
+    Get the names a local settings overlay overrides: those it adds, and those whose value differs from the default.
+    A name the overlay re-exports unchanged (e.g., by ``from arc.settings.settings import *``) is not overridden.
+
+    Args:
+        local_settings_dict (dict): The overlay's settings.
+        default_settings (dict): ARC's default settings, as a snapshot taken before the overlay was imported.
+
+    Returns:
+        frozenset: The overridden setting names. A value that cannot be compared counts as overridden.
+    """
+    overridden = set()
+    for key, value in local_settings_dict.items():
+        if key not in default_settings:
+            overridden.add(key)
+            continue
+        default = default_settings[key]
+        if value is default:
+            continue
+        try:
+            if bool(value != default):
+                overridden.add(key)
+        except Exception:
+            overridden.add(key)
+    return frozenset(overridden)
 
 
 def _report_unusable_overlay(path: str, module: str, error: ImportError, what: str = '') -> None:
@@ -125,7 +192,15 @@ _skip_local = _local_overlays_disabled()
 
 local_arc_settings_path = os.path.join(local_arc_path, 'settings.py')
 settings = {key: val for key, val in vars(arc_settings).items() if '__' not in key}
+repo_default_ts_adapters = list(arc_settings.ts_adapters)
+local_settings_keys = frozenset()
 if not _skip_local and os.path.isfile(local_arc_settings_path):
+    default_settings_snapshot = dict()
+    for key, val in settings.items():
+        try:
+            default_settings_snapshot[key] = copy.deepcopy(val)
+        except Exception:
+            default_settings_snapshot[key] = val
     local_settings = dict()
     if local_arc_path not in sys.path:
         sys.path.insert(1, local_arc_path)
@@ -135,7 +210,11 @@ if not _skip_local and os.path.isfile(local_arc_settings_path):
         _report_unusable_overlay(local_arc_settings_path, 'settings', e)
     if local_settings:
         local_settings_dict = {key: val for key, val in vars(local_settings).items() if '__' not in key}
+        local_settings_keys = overridden_setting_names(local_settings_dict, default_settings_snapshot)
         settings.update(local_settings_dict)
+        for key in SETTINGS_MERGED_ONTO_DEFAULTS:
+            if isinstance(local_settings_dict.get(key), dict):
+                settings[key] = _merge_settings_dict(getattr(arc_settings, key), local_settings_dict[key])
         resolve_overridden_dependents(settings, local_settings_dict)
         # Set global_ess_settings to None if using a local settings file (ARC's defaults are dummies)
         settings['global_ess_settings'] = local_settings_dict['global_ess_settings'] \
