@@ -65,8 +65,6 @@ _BAEYER_VILLIGER_H_TRANSFER_TARGET: float = 1.40
 
 _OH_MIGRATION_EARLY_TS_CO_DISTANCE: float = 2.08
 
-# Retro-ene bridging-H interior angle (degrees); the six-ring strain minimum
-# for this builder's seed distances.
 _RETROENE_H_BRIDGE_ANGLE: float = 126.0
 
 
@@ -1242,7 +1240,9 @@ def build_retroene_ts(r_xyz: dict,
     ``*3`` are read from ``breaking_bonds``. ``*4`` is first repositioned by
     two-sphere triangulation so the ``*3``-``*4`` sigma bond stretches while
     the ``*4``-``*5`` pi bond contracts, the ring is then folded until the
-    donor-acceptor separation matches a relaxed hydrogen bridge, and the
+    donor-acceptor separation matches a relaxed hydrogen bridge (an interior
+    angle of ``_RETROENE_H_BRIDGE_ANGLE`` degrees at ``*6``, the six-ring strain
+    minimum for the seed distances used here), and the
     migrating H is finally triangulated between donor and acceptor at
     element-specific Pauling-elongated distances, on the side of the
     donor-acceptor axis opposite the rest of the ring.

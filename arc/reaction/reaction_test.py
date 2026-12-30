@@ -6,20 +6,24 @@ This module contains unit tests of the arc.reaction.reaction module
 """
 
 from itertools import permutations
+import logging
 import os
 import shutil
+import tempfile
 import time
+import tracemalloc
 import unittest
 import unittest.mock as mock
 
 from arc.common import ARC_PATH, ARC_TESTING_PATH, almost_equal_lists, read_yaml_file
-from arc.exceptions import ReactionError
+from arc.exceptions import InputError, ReactionError
 from arc.family.family import get_all_families, get_rmg_recommended_family_sets
 from arc.imports import settings
 from arc.main import ARC
-from arc.reaction.reaction import ARCReaction, remove_dup_species
+from arc.reaction.reaction import ARCReaction, _get_atom_balance_entry, get_stereo_geometry, remove_dup_species
 from arc.scheduler import Scheduler
 from arc.species import ARCSpecies
+from arc.species.converter import xyz_to_str
 from arc.mapping.engine import check_atom_map
 
 
@@ -187,14 +191,13 @@ class TestARCReaction(unittest.TestCase):
         rxn_dict_1 = self.rxn1.as_dict()
         # mol.atoms are not tested since all id's (including connectivity) changes depending on how the test is run.
         expected_dict_1 = {'family': 'H_Abstraction',
+                           'family_candidates': [{'family': 'H_Abstraction', 'dropped_by': None}],
                            'family_own_reverse': True,
+                           'family_source': 'rule',
+                           'n_family_candidates': 1,
                            'label': 'CH4 + OH <=> CH3 + H2O',
                            'multiplicity': 2,
                            'p_species': [{'bond_corrections': {'C-H': 3},
-                                          'cheap_conformer': 'C       0.00000000    0.00000001   -0.00000000\n'
-                                                             'H       1.06690511   -0.17519582    0.05416493\n'
-                                                             'H      -0.68531716   -0.83753536   -0.02808565\n'
-                                                             'H      -0.38158795    1.01273118   -0.02607927',
                                           'label': 'CH3',
                                           'long_thermo_description': "Bond corrections: {'C-H': 3}\n",
                                           'mol': {'atom_order': rxn_dict_1['p_species'][0]['mol']['atom_order'],
@@ -204,9 +207,6 @@ class TestARCReaction(unittest.TestCase):
                                           'multiplicity': 2,
                                           'number_of_rotors': 0},
                                          {'bond_corrections': {'H-O': 2},
-                                          'cheap_conformer': 'O      -0.00032832    0.39781490    0.00000000\n'
-                                                             'H      -0.76330345   -0.19953755    0.00000000\n'
-                                                             'H       0.76363177   -0.19827735    0.00000000',
                                           'label': 'H2O',
                                           'long_thermo_description': "Bond corrections: {'H-O': 2}\n",
                                           'mol': {'atom_order': rxn_dict_1['p_species'][1]['mol']['atom_order'],
@@ -217,11 +217,6 @@ class TestARCReaction(unittest.TestCase):
                                           'number_of_rotors': 0}],
                            'products': ['CH3', 'H2O'],
                            'r_species': [{'bond_corrections': {'C-H': 4},
-                                          'cheap_conformer': 'C      -0.00000000   -0.00000000    0.00000000\n'
-                                                             'H      -0.63306457   -0.78034118   -0.42801448\n'
-                                                             'H      -0.38919244    0.98049560   -0.28294367\n'
-                                                             'H       0.00329661   -0.09013273    1.08846898\n'
-                                                             'H       1.01896040   -0.11002169   -0.37751083',
                                           'label': 'CH4',
                                           'long_thermo_description': "Bond corrections: {'C-H': 4}\n",
                                           'mol': {'atom_order': rxn_dict_1['r_species'][0]['mol']['atom_order'],
@@ -231,8 +226,6 @@ class TestARCReaction(unittest.TestCase):
                                           'multiplicity': 1,
                                           'number_of_rotors': 0},
                                          {'bond_corrections': {'H-O': 1},
-                                          'cheap_conformer': 'O       0.00000000    0.00000000    0.61310000\n'
-                                                             'H       0.00000000    0.00000000   -0.61310000',
                                           'label': 'OH',
                                           'long_thermo_description': "Bond corrections: {'H-O': 1}\n",
                                           'mol': {'atom_order': rxn_dict_1['r_species'][1]['mol']['atom_order'],
@@ -249,12 +242,11 @@ class TestARCReaction(unittest.TestCase):
         # The ``long_thermo_description`` attribute isn't deterministic (order could change)
         expected_dict_6 = {'label': 'NH2 + N2H3 <=> NH3 + H2NN[S]',
                            'family': 'Disproportionation',
+                           'family_candidates': [{'family': 'Disproportionation', 'dropped_by': None}],
+                           'family_source': 'rule',
+                           'n_family_candidates': 1,
                            'multiplicity': 1,
                            'p_species': [{'bond_corrections': {'H-N': 3},
-                                          'cheap_conformer': 'N       0.00064924   -0.00099698    0.29559292\n'
-                                                             'H      -0.41786606    0.84210396   -0.09477452\n'
-                                                             'H      -0.52039228   -0.78225292   -0.10002797\n'
-                                                             'H       0.93760911   -0.05885406   -0.10079043',
                                           'label': 'NH3',
                                           'long_thermo_description': "Bond corrections: {'H-N': 3}\n",
                                           'mol': {'atom_order': rxn_dict_6['p_species'][0]['mol']['atom_order'],
@@ -269,10 +261,6 @@ class TestARCReaction(unittest.TestCase):
 3 H u0 p0 c0 {1,S}
 4 H u0 p0 c0 {1,S}""",
                                           'bond_corrections': {'H-N': 2, 'N=N': 1},
-                                          'cheap_conformer': 'N      -0.09608641    0.00717098   -0.00429305\n'
-                                                             'N       1.31984473   -0.09850040   -0.31487335\n'
-                                                             'H      -0.59122841   -0.74658751    0.47254546\n'
-                                                             'H      -0.63252990    0.83791693   -0.25485633',
                                           'label': 'H2NN[S]',
                                           'long_thermo_description': rxn_dict_6['p_species'][1]['long_thermo_description'],
                                           'mol': {'atom_order': rxn_dict_6['p_species'][1]['mol']['atom_order'],
@@ -284,9 +272,6 @@ class TestARCReaction(unittest.TestCase):
                                           'original_label': 'H2NN(S)'}],
                            'products': ['H2NN[S]', 'NH3'],
                            'r_species': [{'bond_corrections': {'H-N': 2},
-                                          'cheap_conformer': 'N       0.00016375    0.40059499    0.00000000\n'
-                                                             'H      -0.83170922   -0.19995756    0.00000000\n'
-                                                             'H       0.83154548   -0.20063742    0.00000000',
                                           'label': 'NH2',
                                           'long_thermo_description': "Bond corrections: {'H-N': 2}\n",
                                           'mol': {'atom_order': rxn_dict_6['r_species'][0]['mol']['atom_order'],
@@ -296,11 +281,6 @@ class TestARCReaction(unittest.TestCase):
                                           'multiplicity': 2,
                                           'number_of_rotors': 0},
                                          {'bond_corrections': {'H-N': 3, 'N-N': 1},
-                                          'cheap_conformer': 'N      -0.46751749    0.03795671    0.31180026\n'
-                                                             'N       0.79325823   -0.46038094   -0.24114357\n'
-                                                             'H      -1.19307188   -0.63034971    0.05027053\n'
-                                                             'H      -0.69753009    0.90231202   -0.17907452\n'
-                                                             'H       1.56486123    0.15046192    0.05814730',
                                           'label': 'N2H3',
                                           'long_thermo_description': rxn_dict_6['r_species'][1]['long_thermo_description'],
                                           'mol': {'atom_order': rxn_dict_6['r_species'][1]['mol']['atom_order'],
@@ -326,6 +306,71 @@ class TestARCReaction(unittest.TestCase):
         self.assertEqual(rxn.reactants, ['CH4', 'OH'])
         self.assertEqual(rxn.products, ['CH3', 'H2O'])
         self.assertIsNone(rxn.index)
+
+    def test_from_dict_charge(self):
+        """Test that ARCReaction.from_dict() derives, preserves and round-trips the charge."""
+        rxn = ARCReaction(label='HO- + CH3OH <=> H2O + CH3O-',
+                          r_species=[ARCSpecies(label='HO-', smiles='[OH-]', charge=-1),
+                                     ARCSpecies(label='CH3OH', smiles='CO')],
+                          p_species=[ARCSpecies(label='H2O', smiles='O'),
+                                     ARCSpecies(label='CH3O-', smiles='C[O-]', charge=-1)])
+        self.assertEqual(rxn.charge, -1)
+        rxn_dict = rxn.as_dict()
+        self.assertEqual(rxn_dict['charge'], -1)
+
+        round_trip = ARCReaction(reaction_dict=rxn_dict)
+        self.assertEqual(round_trip.charge, -1)
+        self.assertEqual(ARCReaction(reaction_dict=round_trip.as_dict()).charge, -1)
+
+        rxn_dict.pop('charge')
+        restored = ARCReaction(reaction_dict=rxn_dict)
+        self.assertEqual(restored.charge, -1)
+
+        rxn_dict['charge'] = 0
+        with self.assertRaises(ReactionError):
+            ARCReaction(reaction_dict=rxn_dict)
+
+        neutral_dict = self.rxn1.as_dict()
+        self.assertNotIn('charge', neutral_dict)
+        self.assertEqual(ARCReaction(reaction_dict=neutral_dict).charge, 0)
+
+    def test_extensions_round_trip(self):
+        """Test that a reaction's extensions block is kept verbatim through as_dict(), from_dict() and copy()"""
+        extensions = {'t3': {'t3_index': 3, 'reactant_keys': [1, 2], 'is_pressure_dependent': False}}
+        rxn = ARCReaction(r_species=[ARCSpecies(label='H', smiles='[H]'), ARCSpecies(label='O2', smiles='[O][O]')],
+                          p_species=[ARCSpecies(label='HO2', smiles='O[O]')], extensions=extensions)
+        reaction_dict = rxn.as_dict()
+        self.assertEqual(reaction_dict['extensions'], extensions)
+        self.assertEqual(ARCReaction(reaction_dict=reaction_dict).extensions, extensions)
+        self.assertEqual(rxn.copy().extensions, extensions)
+        self.assertNotIn('extensions', ARCReaction(label='H + O2 <=> HO2').as_dict())
+
+    def test_malformed_extensions_raise_input_error(self):
+        """Test that a malformed reaction extensions block raises InputError from the constructor and from a dict"""
+        for bad in (5, 'abc', ['t3'], {'t3': 5}):
+            with self.assertRaises(InputError):
+                ARCReaction(label='H + O2 <=> HO2', extensions=bad)
+            with self.assertRaises(InputError):
+                ARCReaction(reaction_dict={'label': 'H + O2 <=> HO2', 'extensions': bad})
+
+    def test_copy_of_a_subclass_is_a_plain_arc_reaction(self):
+        """Test that copy() of an ARCReaction subclass returns a plain ARCReaction without the subclass's keys.
+        T3 relies on this: it hands ARC reaction.copy(), so T3Reaction's flat keys never reach restart.yml"""
+        class DownstreamReaction(ARCReaction):
+            """A subclass that adds a flat key to its dictionary representation"""
+            def as_dict(self, *args, **kwargs) -> dict:
+                """Return the ARCReaction dictionary plus a flat downstream key"""
+                reaction_dict = super().as_dict(*args, **kwargs)
+                reaction_dict['t3_index'] = 3
+                return reaction_dict
+
+        rxn = DownstreamReaction(r_species=[ARCSpecies(label='H', smiles='[H]'),
+                                            ARCSpecies(label='O2', smiles='[O][O]')],
+                                 p_species=[ARCSpecies(label='HO2', smiles='O[O]')])
+        self.assertIn('t3_index', rxn.as_dict())
+        rxn_copy = rxn.copy()
+        self.assertIs(type(rxn_copy), ARCReaction)
+        self.assertNotIn('t3_index', rxn_copy.as_dict())
 
     def test_copy(self):
         """Test the copy() method."""
@@ -553,6 +598,68 @@ class TestARCReaction(unittest.TestCase):
             self.assertTrue(len(wider_product_dicts))
             self.assertEqual({pd['family'] for pd in wider_product_dicts}, {'H2_Loss'})
 
+    def test_a_pinned_family_outside_the_family_set_is_searched(self):
+        """Test that a family set on the reaction is searched with the configured family set when that set does not
+        include it. OH + HO2 <=> H2O2 + O matches the directory-only Substitution_O, which is outside 'default'."""
+        def build_rxn():
+            return ARCReaction(r_species=[ARCSpecies(label='OH', smiles='[OH]'),
+                                          ARCSpecies(label='HO2', smiles='[O]O')],
+                               p_species=[ARCSpecies(label='H2O2', smiles='OO'),
+                                          ARCSpecies(label='O', smiles='[O]')])
+        with mock.patch.dict(settings, {'rmg_family_set': 'default'}):
+            pinned = build_rxn()
+            pinned.family = 'Substitution_O'
+            self.assertEqual(pinned.family_set_with_pinned_family(), get_all_families() + ['Substitution_O'])
+            self.assertEqual([pd['family'] for pd in pinned.product_dicts], ['Substitution_O'])
+            self.assertTrue({'H_Abstraction', 'Substitution_O'}.issubset(
+                {candidate['family'] for candidate in pinned.family_candidates}))
+            unpinned = build_rxn()
+            self.assertIsNone(unpinned.family_set_with_pinned_family())
+            self.assertEqual({pd['family'] for pd in unpinned.product_dicts}, {'H_Abstraction'})
+            recommended = build_rxn()
+            recommended.family = 'H_Abstraction'
+            self.assertIsNone(recommended.family_set_with_pinned_family())
+
+    def test_the_constructor_accepts_a_family_outside_the_family_set(self):
+        """Test that the constructor's family argument accepts a family outside the configured family set, which is
+        then searched, and still rejects an undefined name."""
+        with mock.patch.dict(settings, {'rmg_family_set': 'default'}):
+            rxn = ARCReaction(r_species=[ARCSpecies(label='OH', smiles='[OH]'), ARCSpecies(label='HO2', smiles='[O]O')],
+                              p_species=[ARCSpecies(label='H2O2', smiles='OO'), ARCSpecies(label='O', smiles='[O]')],
+                              family='Substitution_O')
+            self.assertEqual(rxn.family_source, 'input')
+            self.assertEqual([pd['family'] for pd in rxn.product_dicts], ['Substitution_O'])
+            with self.assertRaises(ValueError):
+                ARCReaction(r_species=[ARCSpecies(label='OH', smiles='[OH]')],
+                            p_species=[ARCSpecies(label='OH', smiles='[OH]')], family='Not_A_Family')
+
+    def test_an_input_file_reaction_with_a_family_outside_the_family_set(self):
+        """Test the route of an input file, ``ARCReaction(reaction_dict=..., species_list=...)`` as main.py builds it,
+        with a family outside the configured family set."""
+        species = [ARCSpecies(label='OH', smiles='[OH]'), ARCSpecies(label='HO2', smiles='[O]O'),
+                   ARCSpecies(label='H2O2', smiles='OO'), ARCSpecies(label='O', smiles='[O]')]
+        with mock.patch.dict(settings, {'rmg_family_set': 'default'}):
+            rxn = ARCReaction(reaction_dict={'label': 'OH + HO2 <=> H2O2 + O', 'family': 'Substitution_O'},
+                              species_list=species)
+            self.assertEqual(rxn.family_source, 'input')
+            self.assertEqual([pd['family'] for pd in rxn.product_dicts], ['Substitution_O'])
+
+    def test_a_restarted_reaction_keeps_a_family_outside_the_family_set(self):
+        """Test that a reaction restored from a restart file searches a family outside the configured family set,
+        both when the file records the family's source and when it predates that record ('restart_legacy')."""
+        with mock.patch.dict(settings, {'rmg_family_set': 'default'}):
+            rxn = ARCReaction(r_species=[ARCSpecies(label='OH', smiles='[OH]'), ARCSpecies(label='HO2', smiles='[O]O')],
+                              p_species=[ARCSpecies(label='H2O2', smiles='OO'), ARCSpecies(label='O', smiles='[O]')],
+                              family='Substitution_O')
+            restart_dict = rxn.as_dict()
+            restored = ARCReaction(reaction_dict=restart_dict)
+            self.assertEqual(restored.family_source, 'input')
+            self.assertEqual([pd['family'] for pd in restored.product_dicts], ['Substitution_O'])
+            del restart_dict['family_source']
+            legacy = ARCReaction(reaction_dict=restart_dict)
+            self.assertEqual(legacy.family_source, 'restart_legacy')
+            self.assertEqual([pd['family'] for pd in legacy.product_dicts], ['Substitution_O'])
+
     def test_product_dicts_all_belong_to_the_reaction_family(self):
         """Test that the product dicts of a reaction that matches several families are restricted to one family"""
         rxn = ARCReaction(r_species=[ARCSpecies(label='R', smiles='[CH]1C=Cc2ccccc21')],
@@ -600,6 +707,338 @@ class TestARCReaction(unittest.TestCase):
                           family='intra_H_migration')
         with self.assertRaises(ReactionError):
             _ = rxn.product_dicts
+
+    def test_the_cope_rearrangement_records_both_families_and_the_rule_choice(self):
+        """3-methyl-1,5-hexadiene <=> 1,5-heptadiene matches the [1,3] and the [3,3] shift families;
+        the [3,3] one is used, and its atom label map breaks C2-C3 and bonds C0 to C6"""
+        rxn = ARCReaction(r_species=[ARCSpecies(label='R', smiles='C=CCC(C)C=C')],
+                          p_species=[ARCSpecies(label='P', smiles='CC=CCCC=C')])
+        with self.assertLogs('arc', level='WARNING') as captured:
+            self.assertEqual(rxn.family, '6_membered_central_C-C_shift')
+        self.assertIn("['6_membered_central_C-C_shift', '1,3_sigmatropic_rearrangement']", '\n'.join(captured.output))
+        self.assertIn('Using 6_membered_central_C-C_shift', '\n'.join(captured.output))
+        self.assertEqual(rxn.family_source, 'rule')
+        self.assertEqual(rxn.family_candidates, [{'family': '6_membered_central_C-C_shift', 'dropped_by': None},
+                                                 {'family': '1,3_sigmatropic_rearrangement', 'dropped_by': None}])
+        self.assertEqual(rxn.n_family_candidates, 2)
+        breaking_bonds, forming_bonds = rxn.get_expected_changing_bonds(
+            r_label_dict=rxn.product_dicts[0]['r_label_map'])
+        self.assertEqual([tuple(sorted(bond)) for bond in breaking_bonds], [(2, 3)])
+        self.assertEqual([tuple(sorted(bond)) for bond in forming_bonds], [(0, 6)])
+
+    def test_a_single_family_reaction_records_one_candidate(self):
+        """A reaction that matches one family keeps it, and the record lists only that family"""
+        rxn = ARCReaction(r_species=[ARCSpecies(label='CH4', smiles='C'), ARCSpecies(label='OH', smiles='[OH]')],
+                          p_species=[ARCSpecies(label='CH3', smiles='[CH3]'), ARCSpecies(label='H2O', smiles='O')])
+        self.assertEqual(rxn.family, 'H_Abstraction')
+        self.assertEqual(rxn.family_source, 'rule')
+        self.assertEqual(rxn.family_candidates, [{'family': 'H_Abstraction', 'dropped_by': None}])
+        self.assertEqual(rxn.n_family_candidates, 1)
+
+    def test_a_family_dropped_by_the_radical_gate_is_recorded(self):
+        """The pentadienyl cyclization also matches a concerted cycloaddition and an intramolecular R-H addition,
+        which the radical gate drops"""
+        with mock.patch.dict(settings, {'rmg_family_set': 'all'}):
+            rxn = ARCReaction(r_species=[ARCSpecies(label='R', smiles='[CH2]C=CC=C')],
+                              p_species=[ARCSpecies(label='P', smiles='[CH2]C1C=CC1')])
+            self.assertEqual(rxn.family, 'Intra_R_Add_Exocyclic')
+        self.assertEqual(rxn.family_candidates, [{'family': 'Intra_R_Add_Exocyclic', 'dropped_by': None},
+                                                 {'family': 'Intra_2+2_cycloaddition_Cd', 'dropped_by': 'radical gate'},
+                                                 {'family': 'Intra_RH_Add_Endocyclic', 'dropped_by': 'radical gate'}])
+        self.assertEqual(rxn.n_family_candidates, 1)
+
+    def test_an_overlap_tie_is_recorded_with_the_channel_not_searched(self):
+        """The degenerate 1,4-H shift of n-butyl also matches a 1,2 carbon shift that the most specific family
+        rule cannot order against it. Both families are recorded, the tie is warned about, and the record names
+        the channel that was searched and the one that was not"""
+        rxn = ARCReaction(r_species=[ARCSpecies(label='R', smiles='[CH2]CCC')],
+                          p_species=[ARCSpecies(label='P', smiles='[CH2]CCC')])
+        with self.assertLogs('arc', level='WARNING') as captured:
+            family = rxn.family
+        self.assertIn('overlap tie', '\n'.join(captured.output))
+        self.assertEqual({candidate['family'] for candidate in rxn.family_candidates}, {'intra_H_migration', '1,2_shiftC'})
+        self.assertEqual(rxn.n_family_candidates, 2)
+        self.assertEqual(rxn.family_source, 'rule')
+        other = ({'intra_H_migration', '1,2_shiftC'} - {family}).pop()
+        self.assertEqual(rxn.family_tie, {'families': [family, other], 'searched': family, 'not_searched': [other]})
+        self.assertEqual(ARCReaction(reaction_dict=rxn.as_dict()).family_tie, rxn.family_tie)
+        pinned = ARCReaction(r_species=[ARCSpecies(label='R', smiles='[CH2]CCC')],
+                             p_species=[ARCSpecies(label='P', smiles='[CH2]CCC')], family='intra_H_migration')
+        self.assertEqual(pinned.family, 'intra_H_migration')
+        self.assertIsNone(pinned.family_tie)
+
+    def test_is_identity_reaction(self):
+        """Reactants and products that are the same species, counted with stoichiometry, make an identity reaction"""
+        n_butyl = ARCReaction(r_species=[ARCSpecies(label='R', smiles='[CH2]CCC')],
+                              p_species=[ARCSpecies(label='P', smiles='[CH2]CCC')])
+        self.assertTrue(n_butyl.is_identity_reaction())
+        self.assertIsNotNone(n_butyl.family_tie)
+        n_nonyl = ARCReaction(r_species=[ARCSpecies(label='R', smiles='[CH2]CCCCCCCC')],
+                              p_species=[ARCSpecies(label='P', smiles='[CH2]CCCCCCCC')])
+        self.assertTrue(n_nonyl.is_identity_reaction())
+        self.assertEqual(n_nonyl.family, '1,2_shiftC')
+        self.assertEqual(n_nonyl.n_family_candidates, 1)
+        swap = ARCReaction(r_species=[ARCSpecies(label='CH3', smiles='[CH3]'), ARCSpecies(label='CH4', smiles='C')],
+                           p_species=[ARCSpecies(label='CH4_b', smiles='C'), ARCSpecies(label='CH3_b', smiles='[CH3]')])
+        self.assertTrue(swap.is_identity_reaction())
+        isomerization = ARCReaction(r_species=[ARCSpecies(label='R', smiles='[CH2]CCCC')],
+                                    p_species=[ARCSpecies(label='P', smiles='C[CH]CCC')])
+        self.assertFalse(isomerization.is_identity_reaction())
+        abstraction = ARCReaction(r_species=[ARCSpecies(label='CH4', smiles='C'),
+                                             ARCSpecies(label='OH', smiles='[OH]')],
+                                  p_species=[ARCSpecies(label='CH3', smiles='[CH3]'),
+                                             ARCSpecies(label='H2O', smiles='O')])
+        self.assertFalse(abstraction.is_identity_reaction())
+        unknown = ARCReaction(r_species=[ARCSpecies(label='R', smiles='[CH2]CCC')],
+                              p_species=[ARCSpecies(label='P', smiles='[CH2]CCC')])
+        unknown.p_species[0].mol = None
+        self.assertFalse(unknown.is_identity_reaction())
+
+    def test_an_identity_reaction_requires_the_same_stereochemistry(self):
+        """Wells that differ only in stereochemistry are not the same species, and a well whose stereochemistry
+        cannot be read from a geometry is not declared the same as another"""
+        cis_xyz = """C    1.5644   -0.4769    0.1209
+                     C    0.7126    0.7144   -0.1762
+                     C   -0.6277    0.7853   -0.1960
+                     C   -1.6088   -0.3090    0.0740
+                     H    2.2055   -0.2651    0.9824
+                     H    2.2084   -0.6920   -0.7375
+                     H    0.9910   -1.3787    0.3439
+                     H    1.2676    1.6248   -0.4012
+                     H   -1.0768    1.7488   -0.4359
+                     H   -1.1406   -1.2659    0.3124
+                     H   -2.2492   -0.0294    0.9165
+                     H   -2.2463   -0.4563   -0.8034"""
+        trans_xyz = """C    1.9453    0.0776   -0.1114
+                       C    0.4915    0.0438   -0.4545
+                       C   -0.4915   -0.0438    0.4545
+                       C   -1.9453   -0.0776    0.1114
+                       H    2.4588   -0.7661   -0.5824
+                       H    2.1176    0.0228    0.9681
+                       H    2.3939    1.0043   -0.4821
+                       H    0.2468    0.0948   -1.5133
+                       H   -0.2468   -0.0948    1.5133
+                       H   -2.4588    0.7661    0.5824
+                       H   -2.3939   -1.0043    0.4821
+                       H   -2.1176   -0.0228   -0.9681"""
+        cis_to_trans = ARCReaction(r_species=[ARCSpecies(label='cis', xyz=cis_xyz)],
+                                   p_species=[ARCSpecies(label='trans', xyz=trans_xyz)])
+        self.assertTrue(cis_to_trans.r_species[0].is_isomorphic(cis_to_trans.p_species[0]))
+        self.assertFalse(cis_to_trans.is_identity_reaction())
+        same_well = ARCReaction(r_species=[ARCSpecies(label='cis', xyz=cis_xyz)],
+                                p_species=[ARCSpecies(label='cis_b', xyz=cis_xyz)])
+        self.assertTrue(same_well.is_identity_reaction())
+        no_xyz = ARCReaction(r_species=[ARCSpecies(label='R', smiles='C/C=C\\C')],
+                             p_species=[ARCSpecies(label='P', smiles='C/C=C\\C')])
+        self.assertFalse(no_xyz.is_identity_reaction())
+
+    def test_n_butyl_from_smiles_is_flagged_at_family_selection(self):
+        """The 1,4-H shift of n-butyl, given as SMILES with no geometry, has no possible stereo element, so it is an
+        identity reaction by isomorphism alone, and the early WARNING is logged when its family is chosen"""
+        rxn = ARCReaction(r_species=[ARCSpecies(label='R', smiles='[CH2]CCC')],
+                          p_species=[ARCSpecies(label='P', smiles='[CH2]CCC')], family='intra_H_migration')
+        self.assertIsNone(get_stereo_geometry(rxn.r_species[0]))
+        self.assertIsNone(get_stereo_geometry(rxn.p_species[0]))
+        with self.assertLogs('arc', level='WARNING') as captured:
+            _ = rxn.product_dicts
+        warnings = [record.getMessage() for record in captured.records if 'identity reaction' in record.getMessage()]
+        self.assertEqual(len(warnings), 1, warnings)
+        self.assertIn('The intra_H_migration family will be searched', warnings[0])
+
+    def test_a_2_eicosanol_sized_identity_check_is_bounded(self):
+        """The identity check of a well with a stereo center and many equivalent hydrogens finishes fast,
+        with bounded memory"""
+        reactant = ARCSpecies(label='R', smiles='CCCCCCCCCCCCCCCCCCC(C)O')
+        xyz = reactant.get_xyz()
+        reactant.initial_xyz = xyz
+        product = ARCSpecies(label='P', smiles='CCCCCCCCCCCCCCCCCCC(C)O', xyz=xyz)
+        rxn = ARCReaction(r_species=[reactant], p_species=[product])
+        tracemalloc.start()
+        t0 = time.time()
+        try:
+            is_identity = rxn.is_identity_reaction()
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertTrue(is_identity)
+        self.assertLess(time.time() - t0, 10)
+        self.assertLess(peak, 50 * 1024 ** 2)
+
+    def test_an_identity_reaction_is_warned_about_once_when_its_family_is_chosen(self):
+        """One WARNING per identity reaction, logged when the family is chosen, names the family searched, and is
+        not repeated by a flipped copy, a copy, or a reset of the product dicts"""
+        for smiles, expected_family in (('[CH2]CCC', None), ('[CH2]CCCCCCCC', '1,2_shiftC')):
+            rxn = ARCReaction(r_species=[ARCSpecies(label='R', smiles=smiles)],
+                              p_species=[ARCSpecies(label='P', smiles=smiles)])
+            with self.assertLogs('arc', level='DEBUG') as captured:
+                family = rxn.family
+                _ = rxn.product_dicts
+                flipped = rxn.flip_reaction()
+                _ = flipped.family, flipped.product_dicts
+                copied = rxn.copy()
+                _ = copied.family, copied.product_dicts
+                rxn.product_dicts = None
+                _ = rxn.product_dicts
+            warnings = [record.getMessage() for record in captured.records
+                        if record.levelno == logging.WARNING and 'identity reaction' in record.getMessage()]
+            self.assertEqual(len(warnings), 1, warnings)
+            self.assertIn(rxn.label, warnings[0])
+            self.assertIn('do not discriminate the channel', warnings[0])
+            self.assertIn(f'The {family} family will be searched', warnings[0])
+            if expected_family is not None:
+                self.assertEqual(family, expected_family)
+        control = ARCReaction(r_species=[ARCSpecies(label='R', smiles='[CH2]CCCC')],
+                              p_species=[ARCSpecies(label='P', smiles='C[CH]CCC')])
+        with self.assertLogs('arc', level='DEBUG') as captured:
+            _ = control.family, control.product_dicts
+        self.assertFalse(any('identity reaction' in record.getMessage() for record in captured.records))
+
+    def test_the_identity_warning_of_an_unavailable_family_says_it_is_not_searched(self):
+        """The early WARNING of an identity reaction pinned to an unavailable family names the cause"""
+        rxn = ARCReaction(r_species=[ARCSpecies(label='R', smiles='[CH2]CCC')],
+                          p_species=[ARCSpecies(label='P', smiles='[CH2]CCC')], family='intra_H_migration')
+        rxn.unavailable_families['intra_H_migration'] = 'Malformed recipe action, line 17'
+        with mock.patch.object(rxn, 'get_reaction_family_object', return_value=None), \
+                self.assertLogs('arc', level='WARNING') as captured:
+            rxn.warn_if_identity_reaction(family='intra_H_migration')
+        self.assertEqual(len(captured.records), 1)
+        self.assertIn('The intra_H_migration family is unavailable, not searched: Malformed recipe action, line 17',
+                      captured.records[0].getMessage())
+        self.assertNotIn('will be searched', captured.records[0].getMessage())
+
+    def test_a_restored_rule_choice_recomputes_its_tie(self):
+        """A rule choice restored from a restart file keeps its family, and its tie is recomputed from the
+        families that match now: dropped when the other channel no longer matches, restored when it does"""
+        rxn = ARCReaction(r_species=[ARCSpecies(label='R', smiles='[CH2]CCC')],
+                          p_species=[ARCSpecies(label='P', smiles='[CH2]CCC')])
+        family, tie = rxn.family, rxn.family_tie
+        self.assertIsNotNone(tie)
+        with mock.patch.dict(settings, {'rmg_family_set': [family]}):
+            narrowed = ARCReaction(reaction_dict=rxn.as_dict())
+            self.assertEqual(len(narrowed.product_dicts), len(rxn.product_dicts))
+        self.assertEqual(narrowed.family, family)
+        self.assertEqual(narrowed.n_family_candidates, 1)
+        self.assertIsNone(narrowed.family_tie)
+        untied_dict = rxn.as_dict()
+        untied_dict['family_tie'] = None
+        restored = ARCReaction(reaction_dict=untied_dict)
+        _ = restored.product_dicts
+        self.assertEqual(restored.family_source, 'rule')
+        self.assertEqual(restored.family_tie, tie)
+        with mock.patch.dict(settings, {'rmg_family_set': ['H_Abstraction']}):
+            unmatched = ARCReaction(reaction_dict=rxn.as_dict())
+            self.assertEqual(unmatched.product_dicts, list())
+        self.assertEqual(unmatched.n_family_candidates, 0)
+        self.assertIsNone(unmatched.family_tie)
+
+    def test_a_restored_rule_choice_the_rule_now_ranks_lower_is_not_a_tie(self):
+        """A restart file whose rule choice was the [1,3] shift, made before the Cope family was in the set, keeps
+        it; the Cope family that the rule now ranks first is not reported as an undecided tie"""
+        rxn = ARCReaction(r_species=[ARCSpecies(label='R', smiles='C=CCC(C)C=C')],
+                          p_species=[ARCSpecies(label='P', smiles='CC=CCCC=C')])
+        _ = rxn.family
+        reaction_dict = rxn.as_dict()
+        reaction_dict.update({'family': '1,3_sigmatropic_rearrangement', 'family_tie': None})
+        restored = ARCReaction(reaction_dict=reaction_dict)
+        _ = restored.product_dicts
+        self.assertEqual(restored.family, '1,3_sigmatropic_rearrangement')
+        self.assertEqual(restored.family_source, 'rule')
+        self.assertEqual(restored.n_family_candidates, 2)
+        self.assertIsNone(restored.family_tie)
+
+    def test_a_restored_rule_choice_behind_only_by_family_order_keeps_its_tie(self):
+        """When the restored rule choice is not ranked first only because of the family order, the two families
+        are still an overlap tie, now with the other one not searched"""
+        rxn = ARCReaction(r_species=[ARCSpecies(label='R', smiles='[CH2]CCC')],
+                          p_species=[ARCSpecies(label='P', smiles='[CH2]CCC')])
+        first = rxn.family
+        other = rxn.family_tie['not_searched'][0]
+        reaction_dict = rxn.as_dict()
+        reaction_dict.update({'family': other, 'family_tie': None})
+        restored = ARCReaction(reaction_dict=reaction_dict)
+        _ = restored.product_dicts
+        self.assertEqual(restored.family, other)
+        self.assertEqual(restored.family_tie, {'families': [other, first], 'searched': other, 'not_searched': [first]})
+
+    def test_a_legacy_restart_family_from_an_overlap_tie_gets_the_caveat(self):
+        """A restart file from before the record existed may hold a family that the old ranking took from an
+        overlap tie, so the caveat is recomputed for it; a family set in the input is the user's choice of channel"""
+        rxn = ARCReaction(r_species=[ARCSpecies(label='R', smiles='[CH2]CCC')],
+                          p_species=[ARCSpecies(label='P', smiles='[CH2]CCC')])
+        family, tie = rxn.family, rxn.family_tie
+        legacy_dict = {key: val for key, val in rxn.as_dict().items()
+                       if key not in ('family_source', 'family_candidates', 'n_family_candidates', 'family_tie')}
+        legacy = ARCReaction(reaction_dict=legacy_dict)
+        _ = legacy.product_dicts
+        self.assertEqual(legacy.family_source, 'restart_legacy')
+        self.assertEqual(legacy.family, family)
+        self.assertEqual(legacy.family_tie, tie)
+        pinned = ARCReaction(r_species=[ARCSpecies(label='R', smiles='[CH2]CCC')],
+                             p_species=[ARCSpecies(label='P', smiles='[CH2]CCC')], family=family)
+        _ = pinned.product_dicts
+        self.assertIsNone(pinned.family_tie)
+
+    def test_the_korcek_step1_family_keeps_its_place_against_a_ring_path_family(self):
+        """Intra_RH_Add_Exocyclic labels more atoms than Korcek_step1, but only on a ring path its recipe
+        does not act on, so it is not more specific, and the two make the same bond changes"""
+        with mock.patch.dict(settings, {'rmg_family_set': 'all'}):
+            rxn = ARCReaction(r_species=[ARCSpecies(label='R', smiles='CC(OO)CC(C)=O')],
+                              p_species=[ARCSpecies(label='P', smiles='CC1CC(C)(O)OO1')])
+            self.assertEqual(rxn.family, 'Korcek_step1')
+        self.assertEqual(rxn.n_family_candidates, 2)
+        self.assertIsNone(rxn.family_tie)
+
+    def test_a_user_family_wins_and_is_recorded_as_input(self):
+        """A family set by the user is kept over the rule's choice, and the record says so"""
+        rxn = ARCReaction(r_species=[ARCSpecies(label='R', smiles='C=CCC(C)C=C')],
+                          p_species=[ARCSpecies(label='P', smiles='CC=CCCC=C')],
+                          family='1,3_sigmatropic_rearrangement')
+        self.assertEqual(rxn.family, '1,3_sigmatropic_rearrangement')
+        self.assertEqual({product_dict['family'] for product_dict in rxn.product_dicts}, {'1,3_sigmatropic_rearrangement'})
+        self.assertEqual(rxn.family_source, 'input')
+        self.assertEqual([candidate['family'] for candidate in rxn.family_candidates],
+                         ['6_membered_central_C-C_shift', '1,3_sigmatropic_rearrangement'])
+        from_input = ARCReaction(reaction_dict={'label': 'R <=> P', 'family': '1,3_sigmatropic_rearrangement'},
+                                 species_list=rxn.r_species + rxn.p_species)
+        self.assertEqual(from_input.family_source, 'input')
+
+    def test_the_family_record_survives_a_restart(self):
+        """as_dict() and from_dict() keep the family source and candidates, and a restart dict
+        written before the record existed is marked as legacy rather than as user input"""
+        rxn = ARCReaction(r_species=[ARCSpecies(label='R', smiles='C=CCC(C)C=C')],
+                          p_species=[ARCSpecies(label='P', smiles='CC=CCCC=C')])
+        _ = rxn.family
+        reaction_dict = rxn.as_dict()
+        self.assertEqual(reaction_dict['family_source'], 'rule')
+        restored = ARCReaction(reaction_dict=reaction_dict)
+        self.assertEqual(restored.family, '6_membered_central_C-C_shift')
+        self.assertEqual(restored.family_source, 'rule')
+        self.assertEqual(restored.family_candidates, rxn.family_candidates)
+        self.assertEqual(restored.n_family_candidates, 2)
+        legacy_dict = {key: val for key, val in reaction_dict.items()
+                       if key not in ('family_source', 'family_candidates', 'n_family_candidates')}
+        legacy_dict['family'] = '1,3_sigmatropic_rearrangement'
+        legacy = ARCReaction(reaction_dict=legacy_dict)
+        self.assertEqual(legacy.family, '1,3_sigmatropic_rearrangement')
+        self.assertEqual(legacy.family_source, 'restart_legacy')
+
+    def test_replacing_the_product_dicts_clears_the_family_candidates(self):
+        """Product dicts set from elsewhere leave the candidate record unknown rather than stale"""
+        rxn = ARCReaction(r_species=[ARCSpecies(label='R', smiles='C=CCC(C)C=C')],
+                          p_species=[ARCSpecies(label='P', smiles='CC=CCCC=C')])
+        self.assertEqual(rxn.n_family_candidates, 2)
+        rxn.product_dicts = rxn.product_dicts[:1]
+        self.assertIsNone(rxn.family_candidates)
+        self.assertIsNone(rxn.n_family_candidates)
+
+    def test_setting_a_family_in_code_clears_its_source(self):
+        """A family assigned after the rule chose one has no known source"""
+        rxn = ARCReaction(r_species=[ARCSpecies(label='R', smiles='C=CCC(C)C=C')],
+                          p_species=[ARCSpecies(label='P', smiles='CC=CCCC=C')])
+        self.assertEqual(rxn.family_source, 'rule')
+        rxn.family = '1,3_sigmatropic_rearrangement'
+        self.assertIsNone(rxn.family_source)
+        self.assertEqual({product_dict['family'] for product_dict in rxn.product_dicts}, {'1,3_sigmatropic_rearrangement'})
 
     def test_family_own_reverse_is_derived_from_a_pinned_family(self):
         """Test that pinning a family also determines whether that family is its own reverse"""
@@ -662,6 +1101,33 @@ class TestARCReaction(unittest.TestCase):
         rxn_5 = ARCReaction(r_species=[ARCSpecies(label='N', smiles='[N]'), ARCSpecies(label='HNO', smiles='N=O')],
                             p_species=[ARCSpecies(label='NO', smiles='[N]=O'), ARCSpecies(label='NH', smiles='[NH]')])
         self.assertEqual(rxn_5.multiplicity, 4)
+
+    def test_check_charge_balance(self):
+        """Test the Reaction check_charge_balance method and the stoichiometric reaction charge"""
+        ho = ARCSpecies(label='HO-', smiles='[OH-]', charge=-1)
+        ch3oh = ARCSpecies(label='CH3OH', smiles='CO')
+        h2o = ARCSpecies(label='H2O', smiles='O')
+        ch3o_anion = ARCSpecies(label='CH3O-', smiles='C[O-]', charge=-1)
+        ch3o_radical = ARCSpecies(label='CH3O.', smiles='C[O]')
+
+        rxn = ARCReaction(label='HO- + CH3OH <=> H2O + CH3O-', r_species=[ho, ch3oh], p_species=[h2o, ch3o_anion])
+        self.assertEqual(rxn.charge, -1)
+        self.assertIsNone(rxn.check_charge_balance())
+
+        with self.assertRaises(ReactionError):
+            ARCReaction(label='HO- + CH3OH <=> H2O + CH3O.', r_species=[ho, ch3oh], p_species=[h2o, ch3o_radical])
+
+        with self.assertRaises(ReactionError):
+            ARCReaction(label='HO- + CH3OH <=> H2O + CH3O-', r_species=[ho, ch3oh], p_species=[h2o, ch3o_anion],
+                        charge=0)
+
+        dimerization = ARCReaction(label='NH4+ + NH4+ <=> H2 + N2H62+',
+                                   r_species=[ARCSpecies(label='NH4+', smiles='[NH4+]', charge=1)],
+                                   p_species=[ARCSpecies(label='H2', smiles='[H][H]'),
+                                              ARCSpecies(label='N2H62+', smiles='[NH3+][NH3+]', charge=2)])
+        self.assertEqual(len(dimerization.r_species), 1)
+        self.assertEqual(dimerization.get_rxn_charge(), 2)
+        self.assertEqual(dimerization.charge, 2)
 
     def test_check_atom_balance(self):
         """Test the Reaction check_atom_balance method"""
@@ -729,6 +1195,206 @@ class TestARCReaction(unittest.TestCase):
                                    ARCSpecies(label='OH', smiles='[OH]')],
                         p_species=[ARCSpecies(label='CH4', smiles='C'),
                                    ARCSpecies(label='H2O', smiles='O')])
+
+    def test_check_atom_balance_does_not_generate_conformers(self):
+        """Test that the Reaction check_atom_balance method does not generate a 3D conformer"""
+        def explode(*args, **kwargs):
+            raise AssertionError('check_atom_balance generated a 3D conformer')
+
+        original_get_cheap_conformer = ARCSpecies.get_cheap_conformer
+        original_generate_conformers = ARCSpecies.generate_conformers
+        ARCSpecies.get_cheap_conformer, ARCSpecies.generate_conformers = explode, explode
+        try:
+            ch4 = ARCSpecies(label='CH4', smiles='C')
+            oh = ARCSpecies(label='OH', smiles='[OH]')
+            ch3 = ARCSpecies(label='CH3', smiles='[CH3]')
+            h2o = ARCSpecies(label='H2O', smiles='O')
+            rxn = ARCReaction(r_species=[ch4, oh], p_species=[ch3, h2o])
+            self.assertTrue(rxn.check_atom_balance())
+            # None of the species were given coordinates, and none were generated either.
+            for spc in [ch4, oh, ch3, h2o]:
+                self.assertIsNone(spc.cheap_conformer)
+                self.assertIsNone(spc.get_xyz(generate=False))
+            # An imbalance is still detected without any coordinates.
+            with self.assertRaises(ReactionError):
+                ARCReaction(r_species=[ARCSpecies(label='CH4', smiles='C'), ARCSpecies(label='OH', smiles='[OH]')],
+                            p_species=[ARCSpecies(label='CH4', smiles='C'), ARCSpecies(label='H2O', smiles='O')])
+        finally:
+            ARCSpecies.get_cheap_conformer = original_get_cheap_conformer
+            ARCSpecies.generate_conformers = original_generate_conformers
+
+    def test_check_atom_balance_when_conformer_generation_fails(self):
+        """Test that an imbalance is caught even for a species no conformer can be generated for.
+
+        A species whose graph is valid but which the force field cannot embed, e.g. a strained cage,
+        leaves get_xyz(generate=True) returning None. The check used to empty the well and pass such
+        a reaction silently; it now reads the element symbols off the 2D graph, which is what they
+        were going to be counted from anyway, and catches the imbalance.
+        """
+        def fail_to_generate(*args, **kwargs):
+            return None
+
+        original_get_cheap_conformer = ARCSpecies.get_cheap_conformer
+        original_generate_conformers = ARCSpecies.generate_conformers
+        ARCSpecies.get_cheap_conformer, ARCSpecies.generate_conformers = fail_to_generate, fail_to_generate
+        try:
+            unembeddable = ARCSpecies(label='CH4', smiles='C')
+            self.assertIsNone(unembeddable.get_xyz(generate=True))
+            with self.assertRaises(ReactionError):
+                ARCReaction(r_species=[unembeddable, ARCSpecies(label='OH', smiles='[OH]')],
+                            p_species=[ARCSpecies(label='CH4', smiles='C'), ARCSpecies(label='H2O', smiles='O')])
+            # A balanced reaction built from the same unembeddable species is still accepted.
+            rxn = ARCReaction(r_species=[ARCSpecies(label='CH4', smiles='C'), ARCSpecies(label='OH', smiles='[OH]')],
+                              p_species=[ARCSpecies(label='CH3', smiles='[CH3]'), ARCSpecies(label='H2O', smiles='O')])
+            self.assertTrue(rxn.check_atom_balance())
+        finally:
+            ARCSpecies.get_cheap_conformer = original_get_cheap_conformer
+            ARCSpecies.generate_conformers = original_generate_conformers
+
+    def test_check_atom_balance_species_shapes(self):
+        """Test the Reaction check_atom_balance method for all species shapes that reach it"""
+        h2o_xyz = {'symbols': ('O', 'H', 'H'), 'isotopes': (16, 1, 1),
+                   'coords': ((0.0, 0.0, 0.1), (0.0, 0.8, -0.5), (0.0, -0.8, -0.5))}
+        ch4_adjlist = """1 C u0 p0 c0 {2,S} {3,S} {4,S} {5,S}
+2 H u0 p0 c0 {1,S}
+3 H u0 p0 c0 {1,S}
+4 H u0 p0 c0 {1,S}
+5 H u0 p0 c0 {1,S}"""
+
+        # 1. Species with a 2D graph and no coordinates (the common case, e.g., from SMILES).
+        rxn = ARCReaction(r_species=[ARCSpecies(label='CH4', smiles='C'), ARCSpecies(label='OH', smiles='[OH]')],
+                          p_species=[ARCSpecies(label='CH3', smiles='[CH3]'), ARCSpecies(label='H2O', smiles='O')])
+        self.assertTrue(rxn.check_atom_balance())
+
+        # 2. Species defined by an adjacency list.
+        rxn = ARCReaction(r_species=[ARCSpecies(label='CH4', adjlist=ch4_adjlist),
+                                     ARCSpecies(label='OH', smiles='[OH]')],
+                          p_species=[ARCSpecies(label='CH3', smiles='[CH3]'), ARCSpecies(label='H2O', smiles='O')])
+        self.assertTrue(rxn.check_atom_balance())
+
+        # 3. A species defined only by coordinates, with no 2D graph at all.
+        h2o_no_mol = ARCSpecies(label='H2O', xyz=h2o_xyz)
+        h2o_no_mol.mol, h2o_no_mol.mol_list = None, None
+        self.assertIsNone(h2o_no_mol.mol)
+        rxn = ARCReaction(r_species=[ARCSpecies(label='CH4', smiles='C'), ARCSpecies(label='OH', smiles='[OH]')],
+                          p_species=[ARCSpecies(label='CH3', smiles='[CH3]'), h2o_no_mol])
+        self.assertTrue(rxn.check_atom_balance())
+        h2o_no_mol_2 = ARCSpecies(label='H2O', xyz=h2o_xyz)
+        h2o_no_mol_2.mol, h2o_no_mol_2.mol_list = None, None
+        with self.assertRaises(ReactionError):
+            ARCReaction(r_species=[ARCSpecies(label='CH4', smiles='C'), ARCSpecies(label='OH', smiles='[OH]')],
+                        p_species=[ARCSpecies(label='CH4', smiles='C'), h2o_no_mol_2])
+
+        # 4. A species with neither coordinates nor a 2D graph: the check is skipped, as before.
+        empty = ARCSpecies(label='H2O', xyz=h2o_xyz)
+        empty.mol, empty.mol_list, empty.final_xyz, empty.initial_xyz, empty.conformers = None, None, None, None, list()
+        empty.most_stable_conformer, empty.cheap_conformer = None, None
+        self.assertEqual(empty.get_xyz(generate=False), None)
+        rxn = ARCReaction(r_species=[ARCSpecies(label='CH4', smiles='C'), ARCSpecies(label='OH', smiles='[OH]')],
+                          p_species=[ARCSpecies(label='CH4', smiles='C'), empty])
+        self.assertTrue(rxn.check_atom_balance())
+
+        # 5. A species with resonance structures: element counts are invariant under resonance.
+        c4h7 = ARCSpecies(label='C4H7', smiles='[CH2]C=CC')
+        self.assertGreater(len(c4h7.mol_list), 1)
+        for mol in c4h7.mol_list:
+            self.assertEqual(len(mol.atoms), len(c4h7.mol.atoms))
+        rxn = ARCReaction(r_species=[c4h7, ARCSpecies(label='OH', smiles='[OH]')],
+                          p_species=[ARCSpecies(label='C4H6', smiles='C=CC=C'),
+                                     ARCSpecies(label='H2O', smiles='O')])
+        self.assertTrue(rxn.check_atom_balance())
+
+        # 6. A TS species, both with and without coordinates.
+        rxn = ARCReaction(r_species=[ARCSpecies(label='CH4', smiles='C'), ARCSpecies(label='OH', smiles='[OH]')],
+                          p_species=[ARCSpecies(label='CH3', smiles='[CH3]'), ARCSpecies(label='H2O', smiles='O')])
+        ts_xyz = {'symbols': ('C', 'H', 'H', 'H', 'H', 'O', 'H'), 'isotopes': (12, 1, 1, 1, 1, 16, 1),
+                  'coords': ((0.0, 0.0, 0.0), (1.09, 0.0, 0.0), (-0.36, 1.03, 0.0), (-0.36, -0.51, 0.89),
+                             (-0.36, -0.51, -0.89), (0.0, 0.0, 2.5), (0.0, 0.0, 3.5))}
+        rxn.ts_species = ARCSpecies(label='TS', is_ts=True, xyz=ts_xyz)
+        self.assertTrue(rxn.check_atom_balance())
+        rxn.ts_species = ARCSpecies(label='TS', is_ts=True)
+        self.assertTrue(rxn.check_atom_balance())
+
+        # 7. A TS species in a well: it reports no coordinates, and its graph is not used as a
+        #    fallback, so the well is empty and the check is skipped even though the graph would
+        #    have made the reaction unbalanced. This mirrors ARCSpecies.get_xyz(generate=True).
+        ts_in_well = ARCSpecies(label='ts_in_well', is_ts=True, smiles='CC')
+        self.assertIsNone(ts_in_well.get_xyz(generate=False))
+        rxn = ARCReaction(r_species=[ts_in_well, ARCSpecies(label='OH', smiles='[OH]')],
+                          p_species=[ARCSpecies(label='CH4', smiles='C'), ARCSpecies(label='H2O', smiles='O')])
+        self.assertTrue(rxn.check_atom_balance())
+
+        # 8. Species carrying coordinates use them, not the graph.
+        rxn = ARCReaction(r_species=[ARCSpecies(label='CH4', smiles='C', xyz=self.ch4_xyz),
+                                     ARCSpecies(label='OH', smiles='[OH]', xyz=self.oh_xyz)],
+                          p_species=[ARCSpecies(label='CH3', smiles='[CH3]', xyz=self.ch3_xyz),
+                                     ARCSpecies(label='H2O', xyz=h2o_xyz)])
+        self.assertTrue(rxn.check_atom_balance())
+
+    def test_get_atom_balance_entry(self):
+        """Test the _get_atom_balance_entry() function"""
+        # From a 2D graph, without generating a conformer.
+        ch4 = ARCSpecies(label='CH4', smiles='C')
+        entry = _get_atom_balance_entry(species=ch4)
+        self.assertEqual(sorted(line.split()[0] for line in entry.splitlines()), ['C', 'H', 'H', 'H', 'H'])
+        self.assertIsNone(ch4.cheap_conformer)
+
+        # From available coordinates.
+        ch4_with_xyz = ARCSpecies(label='CH4', smiles='C', xyz=self.ch4_xyz)
+        self.assertEqual(_get_atom_balance_entry(species=ch4_with_xyz),
+                         xyz_to_str(ch4_with_xyz.get_xyz(generate=False)))
+
+        # From ``mol_list`` when ``mol`` was cleared, mirroring the
+        # ``self.mol is not None or self.mol_list is not None`` guard of ARCSpecies.get_xyz().
+        mol_list_only = ARCSpecies(label='CH4', smiles='C')
+        mol_list_only.mol = None
+        self.assertIsNotNone(mol_list_only.mol_list)
+        self.assertEqual(sorted(line.split()[0] for line in
+                                _get_atom_balance_entry(species=mol_list_only).splitlines()),
+                         ['C', 'H', 'H', 'H', 'H'])
+        # The same state on a monoatomic, which reaches check_atom_balance() through a whole
+        # reaction. A monoatomic is served from its coordinates rather than from its graph, since
+        # ARCSpecies populates final_xyz for one on construction, so only the element is asserted.
+        h_mol_list_only = ARCSpecies(label='H', smiles='[H]')
+        h_mol_list_only.mol = None
+        self.assertEqual([line.split()[0] for line in
+                          _get_atom_balance_entry(species=h_mol_list_only).splitlines()], ['H'])
+        rxn = ARCReaction(r_species=[ARCSpecies(label='CH4', smiles='C'), h_mol_list_only],
+                          p_species=[ARCSpecies(label='CH3', smiles='[CH3]'),
+                                     ARCSpecies(label='H2', smiles='[H][H]')])
+        self.assertTrue(rxn.check_atom_balance())
+
+        # Neither coordinates nor a graph.
+        empty = ARCSpecies(label='CH4', smiles='C')
+        empty.mol, empty.mol_list = None, None
+        self.assertEqual(_get_atom_balance_entry(species=empty), '')
+
+        # A TS without coordinates never falls back to its graph.
+        ts = ARCSpecies(label='ts_no_xyz', is_ts=True, smiles='C')
+        self.assertEqual(_get_atom_balance_entry(species=ts), '')
+
+    def test_check_atom_balance_does_not_seed_coordinates(self):
+        """Test that constructing a reaction leaves its graph-only species without coordinates.
+
+        check_atom_balance() used to call get_xyz(generate=True) on every species, so every
+        reaction species silently acquired a force field geometry on construction. The scheduler
+        reads exactly that state through get_xyz(generate=False) when deciding whether to run
+        conformer jobs or to go straight to freq/sp, so the absence of the side effect is a
+        contract rather than an implementation detail.
+        """
+        r_species = [ARCSpecies(label='CH4', smiles='C'), ARCSpecies(label='OH', smiles='[OH]')]
+        p_species = [ARCSpecies(label='CH3', smiles='[CH3]'), ARCSpecies(label='H2O', smiles='O')]
+        rxn = ARCReaction(r_species=r_species, p_species=p_species)
+        self.assertTrue(rxn.check_atom_balance())
+        for species in r_species + p_species:
+            self.assertIsNone(species.get_xyz(generate=False), msg=f'{species.label} got coordinates')
+            self.assertIsNone(species.cheap_conformer, msg=f'{species.label} got a cheap conformer')
+            self.assertEqual(species.conformers, list(), msg=f'{species.label} got conformers')
+
+        # A monoatomic is the documented exception: ARCSpecies populates its final_xyz on
+        # construction, before any reaction exists, since an atom has nothing to optimize.
+        h = ARCSpecies(label='H', smiles='[H]')
+        self.assertIsNotNone(h.get_xyz(generate=False))
 
     def test_get_species_count(self):
         """Test the get_species_count() method"""
@@ -1289,7 +1955,9 @@ H       1.12853146   -0.86793870    0.06973060"""
 
     def test_load_ts_xyz_user_guess_from_files(self):
         """Test various loading a reaction and populating the TS ARCSpecies with user xyz guesses from files"""
-        project_directory = os.path.join(ARC_TESTING_PATH, 'reactions', 'methanoate_hydrolysis')
+        project_directory = os.path.join(tempfile.mkdtemp(prefix='arc_test_reaction_'), 'methanoate_hydrolysis')
+        self.addCleanup(shutil.rmtree, os.path.dirname(project_directory), ignore_errors=True)
+        shutil.copytree(os.path.join(ARC_TESTING_PATH, 'reactions', 'methanoate_hydrolysis'), project_directory)
         input_dict = read_yaml_file(path=os.path.join(project_directory, 'input_1.yml'))
         input_dict['project_directory'] = project_directory
         arc_object = ARC(**input_dict)
@@ -1365,15 +2033,6 @@ H       1.12853146   -0.86793870    0.06973060"""
     @classmethod
     def tearDownClass(cls):
         """A function that is run ONCE after all unit tests in this class."""
-        project_directory = os.path.join(ARC_TESTING_PATH, 'reactions', 'methanoate_hydrolysis')
-        sub_folders = ['log_and_restart_archive', 'output']
-        files_to_remove = ['arc.log']
-        for sub_folder in sub_folders:
-            shutil.rmtree(os.path.join(project_directory, sub_folder), ignore_errors=True)
-        for file_path in files_to_remove:
-            full_file_path = os.path.join(project_directory, file_path)
-            if os.path.isfile(full_file_path):
-                os.remove(full_file_path)
         file_paths = [os.path.join(ARC_PATH, 'arc', 'reaction', 'nul'), os.path.join(ARC_PATH, 'arc', 'reaction', 'run.out')]
         for file_path in file_paths:
             if os.path.isfile(file_path):
