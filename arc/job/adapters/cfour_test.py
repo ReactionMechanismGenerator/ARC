@@ -7,6 +7,7 @@ This module contains unit tests of the arc.job.adapters.cfour module
 
 import math
 import os
+import re
 import shutil
 import tempfile
 import unittest
@@ -17,6 +18,7 @@ from arc.job.adapters.cfour import CFourAdapter
 from arc.level import Level
 from arc.settings.settings import input_filenames, output_filenames
 from arc.species import ARCSpecies
+from arc.species.converter import modify_coords
 
 
 class TestCFourAdapter(unittest.TestCase):
@@ -120,6 +122,30 @@ R8=0.9724
 
 """
         self.assertEqual(content_1, job_1_expected_input_file)
+
+    def test_a_scan_point_without_optimization_is_a_single_point(self):
+        """The input of a scan point is that of a single point at the geometry of the job, not of the species."""
+        species = ARCSpecies(label='HOOH', xyz="""H       0.86000   -0.03000    0.62000
+                                                  O       0.10000    0.00000    0.00000
+                                                  O      -1.10000    0.00000    0.00000
+                                                  H      -1.30000    0.94000    0.00000""")
+        xyz = modify_coords(coords=species.get_xyz(), indices=[0, 1, 2, 3], new_value=60.0,
+                            modification_type='groups', mol=species.mol)
+        contents = list()
+        for job_type in ('directed_scan', 'sp'):
+            job = CFourAdapter(execution_type='queue', job_type=job_type, project='test', testing=True,
+                               level=Level(method='CCSD(T)', basis='cc-pVTZ'),
+                               project_directory=os.path.join(self.scratch_dir, f'test_scan_point_{job_type}'),
+                               directed_scan_type='brute_force_sp', torsions=[[0, 1, 2, 3]], dihedrals=[60.0],
+                               species=[species], xyz=xyz)
+            job.write_input_file()
+            with open(os.path.join(job.local_path, input_filenames[job.job_adapter]), 'r') as f:
+                contents.append(f.read())
+        dihedrals = [float(value) for value in re.findall(r'^D\d+=(.+)$', contents[0], flags=re.MULTILINE)]
+        self.assertEqual(len(dihedrals), 1)
+        self.assertAlmostEqual(dihedrals[0], 60.0, delta=0.1)
+        self.assertNotIn('METHOD=', contents[0])
+        self.assertEqual(contents[0], contents[1])
 
     def test_set_files(self):
         """Test setting files"""

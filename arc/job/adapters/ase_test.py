@@ -16,9 +16,10 @@ import numpy as np
 from ase import Atoms
 from ase.calculators.emt import EMT
 
-from arc.common import read_yaml_file, save_yaml_file
+from arc.common import almost_equal_coords, read_yaml_file, save_yaml_file
 from arc.job.adapters.ase_adapter import ASEAdapter, servers, submit_filenames
 from arc.parser.parser import parse_1d_scan_coords, parse_1d_scan_energies
+from arc.species.converter import modify_coords
 from arc.species.species import ARCSpecies
 from arc.job.adapters.scripts.ase_script import (apply_constraints,
                                                  is_linear,
@@ -304,6 +305,23 @@ class TestASEAdapter(unittest.TestCase):
                          testing=True)
         # torsions are 0-indexed; the returned constraint must be 1-indexed, as xTB/Gaussian expect.
         self.assertEqual(job.determine_constraints(), [([1, 2, 3, 4], 60.0)])
+
+    def test_a_scan_point_with_optimization_holds_its_angle_at_the_geometry_of_the_job(self):
+        """The input of a scan point holds its angle and the geometry of the job, not that of the species."""
+        species = ARCSpecies(label='ethane', xyz=ETHANE_XYZ)
+        xyz = modify_coords(coords=ETHANE_XYZ, indices=[2, 0, 1, 5], new_value=100.0,
+                            modification_type='groups', mol=species.mol)
+        job = ASEAdapter(execution_type='incore', job_type='directed_scan', project='test_point', testing=True,
+                         project_directory=os.path.join(self.project_directory, 'test_point'),
+                         args={'keyword': {'calculator': 'uma', 'model': 'uma-s-1p2'}},
+                         directed_scan_type='cont_opt', torsions=[[2, 0, 1, 5]], dihedrals=[100.0],
+                         species=[species], xyz=xyz)
+        job.write_input_file()
+        data = read_yaml_file(os.path.join(job.local_path, 'input.yml'))
+        self.assertEqual(data['job_type'], 'directed_scan')
+        self.assertEqual([(list(atoms), angle) for atoms, angle in data['constraints']], [([3, 1, 2, 6], 100.0)])
+        self.assertTrue(almost_equal_coords(data['xyz'], xyz))
+        self.assertFalse(almost_equal_coords(data['xyz'], species.get_xyz()))
 
     def test_apply_constraints_converts_to_zero_indexed(self):
         """Test that apply_constraints translates ARC's 1-indexed dihedral to ASE's 0-indexed FixInternals"""

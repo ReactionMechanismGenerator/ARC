@@ -57,6 +57,8 @@ from arc.job.adapters.common import (adopted_reference_is_unrestricted,
                                      all_families_ts_adapters,
                                      default_incore_adapters,
                                      derived_reference_is_unrestricted,
+                                     DIRECTED_SCAN_KINDS_BY_ESS,
+                                     get_directed_scan_kind,
                                      job_scf_reference_is_restricted,
                                      level_admits_a_broken_symmetry_reference,
                                      nested_torsions,
@@ -963,6 +965,10 @@ class Scheduler(object):
         self.scan_level = scan_level
         self.irc_level = irc_level
         self.orbitals_level = orbitals_level
+        if getattr(self.sp_level, 'solvation_scheme_level', None) is not None:
+            logger.warning(f'The sp level carries the solvation scheme level {self.sp_level.solvation_scheme_level}. '
+                           f'ARC computes its solvated and gas-phase single-point energies, but does not apply '
+                           f'them to thermo or kinetics.')
         self.unique_species_labels = list()
         self.stability_unimplemented_ess = set()
         self.unbreakable_reference_ess = set()
@@ -1043,6 +1049,7 @@ class Scheduler(object):
             logger.info('\n\n')
         self.resolve_ts_adapters(ts_adapters)
 
+        self.check_directed_rotors()
         for species in self.species_list:
             if not isinstance(species, ARCSpecies):
                 raise SpeciesError(f"Each species in 'species_list' must be an ARCSpecies object. "
@@ -1115,7 +1122,7 @@ class Scheduler(object):
                         and species.irc_label is None:
                     if self.job_types['freq']:
                         self.run_freq_job(species.label)
-                    if self.job_types['sp']:
+                    if self.job_types['sp'] and not self.is_solvation_scheme_sp(species.label):
                         self.run_sp_job(species.label)
                     if self.job_types['rotors']:
                         self.run_sp_job(species.label, level=self.scan_level)
@@ -1164,6 +1171,9 @@ class Scheduler(object):
                         if self.rotor_scans_pending_on_restart(species):
                             # Additional restart-related checks are performed within run_scan_jobs().
                             self.run_scan_jobs(species.label)
+                if self.is_solvation_scheme_sp(species.label):
+                    # ARC may have stopped after the main sp was done and before both scheme sps were spawned
+                    self.spawn_solvation_scheme_sps(species.label)
             else:
                 # Species is loaded from an Arkane YAML file (no need to execute any job)
                 self.output[species.label]['convergence'] = True
@@ -1190,6 +1200,59 @@ class Scheduler(object):
         self.warn_on_piped_queue_commands()
         if not self.testing:
             self.schedule_jobs()
+
+    def check_directed_rotors(self) -> None:
+        """
+        Check that the program of each directed rotor scan runs its type (see ``DIRECTED_SCAN_KINDS_BY_ESS``).
+        The types are those of the rotors in ``rotors_dict`` that have no result yet, where a rotor with no type is
+        an ``ess`` one. If ``rotors_dict`` is empty, they are the types in ``directed_rotors`` that have an entry. A
+        species with such a type and no molecular graph, e.g., a TS with no geometry or only a guess of it, is refused:
+        its rotors are not known.
+        The ``ess`` type is not checked, nor is a species that runs no scan: one that is loaded from an Arkane YAML
+        file, one whose ``rotors_dict`` is ``None``, or a converged one, unless a restart still owes it a scan that
+        never ran.
+
+        Raises:
+            InputError: If a directed scan type does not work with its program. The message names all such scans.
+                        Also if directed scans are given for a species whose rotors are not known yet.
+        """
+        if not self.job_types['rotors']:
+            return
+        wrong_scans = list()
+        for species in self.species_list:
+            if species.yml_path is not None or species.rotors_dict is None:
+                continue
+            if self.output[species.label]['convergence'] \
+                    and not self.rotor_scans_pending_on_restart(species, include_failed=False):
+                continue
+            if species.rotors_dict:
+                scan_types = [rotor.get('directed_scan_type') or 'ess' for rotor in species.rotors_dict.values()
+                              if rotor['success'] is None]
+            else:
+                scan_types = [scan_type for scan_type, pivots in species.directed_rotors.items() if len(pivots)]
+                if scan_types and species.mol is None:
+                    message = f'Directed rotor scans were given for {species.label}, which has no molecular graph ' \
+                              f'yet, so its rotors are not known. Give it a geometry whose bonds ARC can recognize, ' \
+                              f'or remove its directed_rotors.'
+                    logger.error(message)
+                    raise InputError(message)
+            for scan_type in dict.fromkeys(scan_types):
+                kind = get_directed_scan_kind(scan_type)
+                if kind == 'ess':
+                    continue
+                level = self.get_job_level(label=species.label, level_of_theory=self.scan_level,
+                                           job_type='directed_scan')
+                software = self.deduce_job_adapter(level=Level(repr=level), job_type='directed_scan')
+                if kind not in DIRECTED_SCAN_KINDS_BY_ESS.get(software, tuple()):
+                    wrong_scans.append(f'{species.label}: {scan_type} with {software}')
+        if wrong_scans:
+            wrong = '\n'.join(wrong_scans)
+            works = '\n'.join(f'{ess}: {", ".join(kinds)}' for ess, kinds in DIRECTED_SCAN_KINDS_BY_ESS.items())
+            message = f'ARC does not run these directed rotor scans, since the program does not support the scan ' \
+                      f'type:\n{wrong}\nThe supported scan types by program (sp: brute_force_sp; ' \
+                      f'opt: brute_force_opt and cont_opt; each also with _diagonal):\n{works}'
+            logger.error(message)
+            raise InputError(message)
 
     def cancel_reactive_ring_scan_jobs(self, label: str) -> None:
         """
@@ -5588,7 +5651,8 @@ class Scheduler(object):
             job (JobAdapter): The single point job object.
         """
         if ('mrci' in self.sp_level.method or 'rs2' in self.sp_level.method) and job.level is not None \
-                and 'mrci' not in job.level.method and 'rs2' not in job.level.method:
+                and 'mrci' not in job.level.method and 'rs2' not in job.level.method \
+                and not self.is_solvation_scheme_sp(label):
             self.output[label]['paths']['sp'] = job.local_path_to_output_file
             self.run_sp_job(label)
         elif job.job_status[1]['status'] == 'done':
@@ -5637,9 +5701,15 @@ class Scheduler(object):
             level (Level, optional): The level of theory used for the sp job.
             job (JobAdapter, optional): The job whose log the electronic energy is read from.
         """
+        if self.is_solvation_scheme_sp(label):
+            # A scheme-level sp only stores its path; the species keeps its main-level sp results.
+            if level is not None and level.solvation_method is not None:
+                self.output[label]['paths']['sp_sol'] = sp_path
+            else:
+                self.output[label]['paths']['sp_no_sol'] = sp_path
+            return
         if job is not None:
             self.record_scf_reference(label=label, job=job, reference_key='sp')
-        original_sp_path = self.output[label]['paths']['sp'] if 'sp' in self.output[label]['paths'] else None
         self.output[label]['paths']['sp'] = sp_path
         if self.sp_level is not None and 'ccsd' in self.sp_level.method:
             self.species_dict[label].t1 = parser.parse_t1(self.output[label]['paths']['sp'])
@@ -5657,22 +5727,12 @@ class Scheduler(object):
             logger.info(f'Species {label} has a T1 diagnostic parameter of {self.species_dict[label].t1}{txt}')
             self.output[label]['info'] += f'T1 = {self.species_dict[label].t1}; '
 
-        if self.sp_level is not None and self.sp_level.solvation_scheme_level is not None:
-            # a complex solvation correction behavior was requested for the single-point energy value
-            if not self.output[label]['job_types']['sp']:
-                # this is the first "original" sp job, spawn two more at the sp_level.solvation_scheme_level level,
-                # with and without solvation corrections
-                solvation_sp_level = self.sp_level.solvation_scheme_level.copy()
-                solvation_sp_level.solvation_method = self.sp_level.solvation_method
-                solvation_sp_level.solvent = self.sp_level.solvent
-                self.run_sp_job(label=label, level=solvation_sp_level)
-                self.run_sp_job(label=label, level=self.sp_level.solvation_scheme_level)
-            else:
-                if level is not None and level.solvation_method is not None:
-                    self.output[label]['paths']['sp_sol'] = sp_path
-                else:
-                    self.output[label]['paths']['sp_no_sol'] = sp_path
-                self.output[label]['paths']['sp'] = original_sp_path  # restore the original path
+        has_scheme_level = getattr(self.sp_level, 'solvation_scheme_level', None) is not None
+        if has_scheme_level:
+            # Mark the main sp done before the E0 check: a TS switch there saves the restart file, and a restart
+            # spawns the missing scheme sps only of a species whose main sp is marked done. It must also precede
+            # the scheme sps: one that reuses the opt output returns within run_sp_job()
+            self.output[label]['job_types']['sp'] = True
 
         if species_has_freq(self.output[label], self.species_dict[label].yml_path):
             self.check_rxn_e0_by_spc(label)
@@ -5680,8 +5740,48 @@ class Scheduler(object):
         if self.report_e_elect:
             self.save_e_elect(label)
 
-        # set *at the end* to differentiate between sp jobs when using complex solvation corrections
-        self.output[label]['job_types']['sp'] = True
+        # only while this sp is still in force: a TS switch above clears it for the next guess
+        if self.output[label]['paths']['sp'] == sp_path:
+            self.output[label]['job_types']['sp'] = True
+            if has_scheme_level:
+                # last, since run_job() saves the restart file, and the E0 check is not repeated after a restart
+                self.spawn_solvation_scheme_sps(label)
+
+    def spawn_solvation_scheme_sps(self, label: str):
+        """
+        Spawn the two solvation-scheme sps of a species whose main sp is done: at the scheme level, with and
+        without solvation. A scheme sp that is done or running, as may be the case after a restart, is not spawned.
+
+        Args:
+            label (str): The species label.
+        """
+        scheme_level = self.sp_level.solvation_scheme_level
+        solvated_scheme_level = scheme_level.copy()
+        solvated_scheme_level.solvation_method = self.sp_level.solvation_method
+        solvated_scheme_level.solvent = self.sp_level.solvent
+        running = [job.level.solvation_method for job_name, job in self.job_dict[label].get('sp', dict()).items()
+                   if job_name in self.running_jobs.get(label, list())]
+        for path_key, level in [('sp_sol', solvated_scheme_level), ('sp_no_sol', scheme_level)]:
+            if not self.output[label]['paths'].get(path_key) and level.solvation_method not in running:
+                self.run_sp_job(label=label, level=level)
+
+    def is_solvation_scheme_sp(self, label: str) -> bool:
+        """
+        Whether an sp job that returned for a species is one of its two solvation-scheme sps.
+
+        With ``sp_level.solvation_scheme_level`` set, the main sp spawns two more sps at the scheme
+        level, one with and one without solvation. The main sp is the one that returns before
+        ``output[label]['job_types']['sp']`` is set, which ``post_sp_actions`` does before it spawns
+        the scheme sps.
+
+        Args:
+            label (str): The species label.
+
+        Returns:
+            bool: Whether the sp is a solvation-scheme sp.
+        """
+        return getattr(self.sp_level, 'solvation_scheme_level', None) is not None \
+            and bool(self.output[label]['job_types']['sp'])
 
     def spawn_post_irc_jobs(self,
                             label: str,
@@ -7007,12 +7107,15 @@ class Scheduler(object):
     def reset_rotors(self, label: str):
         """
         Drop the outcome of each rotor scan of a species whose geometry changes, so that its rotors are scanned again.
+        Of the ``trsh_methods`` only the 'change conformer' records are kept. The ``trsh_counter`` is not changed.
 
         Args:
             label (str): The species label.
         """
         for rotor in (self.species_dict[label].rotors_dict or dict()).values():
             rotor.update(scan_path='', invalidation_reason='', success=None, symmetry=None)
+            rotor['trsh_methods'] = [trsh_method for trsh_method in rotor.get('trsh_methods') or list()
+                                     if 'change conformer' in trsh_method]
 
     def troubleshoot_negative_freq(self,
                                    label: str,
@@ -7021,7 +7124,8 @@ class Scheduler(object):
         """
         Troubleshooting cases where non-TS species have negative frequencies.
         Run newly generated conformers, logging the previous set's isomorphism troubleshooting history and marking
-        its end before submitting any replacement job.
+        its end before submitting any replacement job. If there is a new geometry, the ``trsh_counter`` of each rotor
+        is set to 0, so that the scans of the new geometry can be troubleshot.
 
         Args:
             label (str): The species label.
@@ -7050,6 +7154,8 @@ class Scheduler(object):
             logger.info(f'conformers:')
             self.delete_all_species_jobs(label)
             self.reset_rotors(label)
+            for rotor in (self.species_dict[label].rotors_dict or dict()).values():
+                rotor['trsh_counter'] = 0
             conformers_note = self.output[label]['conformers']
             history = get_conformer_isomorphism_trsh_history(conformers_note)
             if history or is_conformer_isomorphism_trsh_exhausted(conformers_note):
@@ -7159,8 +7265,6 @@ class Scheduler(object):
                 for rotor in self.species_dict[label].rotors_dict.values():
                     if rotor['scan'] == torsions_to_scans(job.torsions)[0]:
                         rotor['times_dihedral_set'] += 1
-                    rotor['trsh_methods'] = [trsh_method for trsh_method in rotor['trsh_methods']
-                                             if 'change conformer' in trsh_method]
                 trsh_success = True
                 actual_actions = {'change conformer': new_xyz,
                                   'energy_gap': methods.get('energy_gap'),
@@ -7189,6 +7293,8 @@ class Scheduler(object):
             # Get the scan_list, useful for freezing or increasing the scan resolution.
             scan_list = [rotor_dict['scan'] for rotor_dict in
                          self.species_dict[label].rotors_dict.values()]
+            refused = f'Not troubleshooting the rotor scan of {label} between pivots ' \
+                      f'{self.species_dict[label].rotors_dict[job.rotor_index]["pivots"]}'
             try:
                 scan_trsh, scan_res = trsh_scan_job(label=label,
                                                     scan_res=job.scan_res,
@@ -7202,12 +7308,16 @@ class Scheduler(object):
                              f'{self.species_dict[label].rotors_dict[job.rotor_index]["pivots"]} for '
                              f'{label} failed. Got:\n{e}\nJob info:\n{job}')
             except InputError as e:
-                logger.debug(f'Got invalid input for trsh_scan_job: {e}\nJob info:\n{job}')
+                logger.warning(f'{refused}: {e}')
+            except NotImplementedError:
+                logger.warning(f'{refused}: ARC can freeze coordinates only in a Gaussian scan.')
             else:
                 if scan_trsh or job.scan_res != scan_res:
                     for action in used_trsh_methods:
                         if isinstance(action, dict) and 'scan_trsh' in action and 'scan_res' in action  \
                                 and action['scan_trsh'] == scan_trsh and action['scan_res'] == scan_res:
+                            logger.warning(f'{refused}: a scan every {scan_res:g} degrees with '
+                                           f'{"the same" if scan_trsh else "no"} frozen coordinates was already tried.')
                             break
                     else:
                         # Valid troubleshooting method for freezing or increasing resolution.
@@ -7222,6 +7332,8 @@ class Scheduler(object):
                                      trsh={'scan_res': scan_res} if scan_res is not None else None,
                                      rotor_index=job.rotor_index,
                                      )
+                else:
+                    logger.warning(f'{refused}: a scan every {scan_res:g} degrees is already the finest.')
         return trsh_success, actual_actions
 
     def troubleshoot_opt_jobs(self, label):
