@@ -8,7 +8,7 @@ as a YAML file consumable by ARC's RitSAdapter.
 This script must be invoked from inside the ``rits_env`` conda environment
 (it does NOT import ``megalodon`` directly — RitS's own
 ``scripts/sample_transition_state.py`` does that). The parent ARC process
-shells out to this script via ``subprocess.run`` so that ARC's main env
+runs this script as a program of its own so that ARC's main env
 does not have to carry the heavy ML dependency stack.
 
 Input file (``input.yml``)

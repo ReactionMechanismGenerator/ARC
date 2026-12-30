@@ -629,6 +629,17 @@ class TestSpecies(unittest.TestCase):
             Species(label='spc', smiles='CC', charge='neutral')
         self.assertIn('charge', str(cm.exception))
 
+    def test_bdes_accepts_the_bare_all_h_string(self):
+        """Test that bdes: all_h is accepted and normalized to the one-entry list form"""
+        self.assertIsNone(Species(label='spc', smiles='CC').bdes)
+        self.assertEqual(Species(label='spc', smiles='CC', bdes='all_h').bdes, ['all_h'])
+        self.assertEqual(Species(label='spc', smiles='CC', bdes=['all_h', [1, 2]]).bdes, ['all_h', [1, 2]])
+        dumped = ARCInput(project='bde_proj', species=[{'label': 'spc', 'smiles': 'CC', 'bdes': 'all_h'}]).as_input_dict()
+        self.assertEqual(dumped['species'][0]['bdes'], ['all_h'])
+        for bad in ['all', 'ALL_H', '']:
+            with self.assertRaises(ValidationError):
+                Species(label='spc', smiles='CC', bdes=bad)
+
     def test_strict_int_fields_reject_quoted_strings(self):
         """Test that int fields reject quoted numeric strings instead of laxly coercing them"""
         with self.assertRaises(ValidationError) as cm:
@@ -1023,6 +1034,17 @@ class TestRoundTrip(TmpDirTestCase):
                     self.assertEqual(dumped[key], original.lower())
                 else:
                     self.assertEqual(_normalize(dumped[key]), _normalize(original), f'{restart_file}: {key}')
+
+    def test_a_restart_species_with_skipped_methods_validates(self):
+        """Test that a TS whose skipped_methods is recorded validates on restart and restores the map"""
+        ts = ARCSpecies(label='TS0', is_ts=True)
+        ts.skipped_methods = {'autotst': 'AUTOTST_PYTHON is not set'}
+        species_dict = yaml.safe_load(yaml.dump(ts.as_dict()))
+        self.assertIn('skipped_methods', species_dict)
+        validated = validate_input_dict({'project': 'p', 'species': [species_dict]})
+        self.assertEqual(validated['species'][0]['skipped_methods'], {'autotst': 'AUTOTST_PYTHON is not set'})
+        restored = ARCSpecies(species_dict=validated['species'][0])
+        self.assertEqual(restored.skipped_methods, {'autotst': 'AUTOTST_PYTHON is not set'})
 
     def test_restart_thermo_runtime_keys_preserved(self):
         """Test that runtime restart keys survive validation as modeled fields"""

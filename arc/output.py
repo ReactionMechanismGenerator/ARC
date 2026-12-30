@@ -37,7 +37,7 @@ from arc.common import (
 from arc.constants import E_h_kJmol, bohr_to_angstrom
 from arc.exceptions import InputError
 from arc.imports import settings
-from arc.job.adapters.common import open_shell_character_source
+from arc.job.adapters.common import open_shell_character_source, TS_ADAPTERS_SOURCES
 from arc.job.adapters.orca import ORCA_METHOD_ALIASES, _format_orca_method
 from arc.job.input_options import gaussian_route_sections, orca_input_sections
 from arc.job.env_run import rmg_env_command
@@ -198,6 +198,8 @@ def write_output_yml(
     t0: float | None = None,
     adaptive_levels: dict | None = None,
     arc_aec_yml_sha256s: list[str] | None = None,
+    ts_adapters: list[str] | None = None,
+    ts_adapters_source: str | None = None,
 ) -> None:
     """
     Write the consolidated output.yml to <project_directory>/output/output.yml.
@@ -244,6 +246,9 @@ def write_output_yml(
             with the E0 of every exported species and TS (``e0_aec_yml_sha256``, which covers the E0 computed by the TS
             check) is collected with them. ``None`` or empty when none was recorded (and for a run restarted from
             before the digest was recorded).
+        ts_adapters (list, optional): The TS adapters the run used. Not recorded when ``None``.
+        ts_adapters_source (str, optional): Where ``ts_adapters`` came from: 'repo default',
+            '~/.arc/settings.py', or 'input file'. Without a known source ``ts_adapters`` is not recorded.
     """
     doc: dict[str, Any] = {}
 
@@ -271,6 +276,12 @@ def write_output_yml(
     doc['sp_level'] = _requested_level_to_dict(sp_level)
     if neb_level is not None:
         doc['neb_level'] = _requested_level_to_dict(neb_level, program='orca')
+    if ts_adapters is not None:
+        if ts_adapters_source in TS_ADAPTERS_SOURCES:
+            doc['ts_adapters'] = {'adapters': list(ts_adapters), 'source': ts_adapters_source}
+        else:
+            logger.warning(f'Not recording ts_adapters in output.yml: ts_adapters_source must be one of '
+                           f'{TS_ADAPTERS_SOURCES}, got {ts_adapters_source!r}.')
     doc['scan_level'] = _requested_level_to_dict(scan_level)
     doc['irc_level'] = _requested_level_to_dict(irc_level)
     doc['conformer_opt_level'] = _requested_level_to_dict(conformer_opt_level)
@@ -3215,6 +3226,8 @@ def _spc_to_dict(spc, output_dict: dict, project_directory: str,
     if spc.is_ts:
         d['chosen_ts_method'] = getattr(spc, 'chosen_ts_method', None)
         d['successful_ts_methods'] = getattr(spc, 'successful_methods', None) or None
+        skipped = getattr(spc, 'skipped_methods', None)
+        d['skipped_ts_methods'] = dict(skipped) if isinstance(skipped, dict) and skipped else None
         d['neb_log'] = _make_rel_path(paths.get('neb') or None, project_directory)
         d['gsm_log'] = _make_rel_path(paths.get('gsm') or None, project_directory)
 

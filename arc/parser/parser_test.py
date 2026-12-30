@@ -478,6 +478,21 @@ class TestParser(unittest.TestCase):
         hydrogen_amplitude = float(np.linalg.norm(disp[oh_stretch, 2]))
         self.assertAlmostEqual(oxygen_amplitude / hydrogen_amplitude, 1.0 / 16.0, places=2)
 
+    def test_parse_normal_mode_displacement_reads_all_modes_of_a_linear_molecule_from_xtb(self):
+        """Test that the last mode of a linear molecule, which stands alone in its block, is read as well."""
+        path = os.path.join(ARC_TESTING_PATH, 'normal_mode', 'CO2', 'output.out')
+        freqs, disp = parser.parse_normal_mode_displacement(log_file_path=path)
+        self.assertEqual(len(freqs), 4)
+        np.testing.assert_allclose(freqs, [599.47, 599.47, 1425.91, 2595.15], rtol=0, atol=0.01)
+        self.assertEqual(disp.shape, (4, 3, 3))
+        np.testing.assert_allclose(np.linalg.norm(disp.reshape(4, -1), axis=1), np.ones(4), rtol=0, atol=1e-10)
+
+        oxygen_1, carbon, oxygen_2 = disp[int(np.argmax(freqs))]
+        expected_ratio = 2 * atomic_masses[atomic_numbers['O']] / atomic_masses[atomic_numbers['C']]
+        for oxygen in [oxygen_1, oxygen_2]:
+            self.assertLess(np.dot(carbon, oxygen), 0)
+            self.assertAlmostEqual(np.linalg.norm(carbon) / np.linalg.norm(oxygen), expected_ratio, delta=0.1)
+
     def test_get_normal_mode_displacement_returns_the_parsed_displacements(self):
         """Test that the frequencies and normal mode displacements are returned unchanged."""
         for log_file_path in [os.path.join(ARC_TESTING_PATH, 'freq', 'TS_CH4_OH.log'),

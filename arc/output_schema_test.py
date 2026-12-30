@@ -15,6 +15,7 @@ anything.
 
 import copy
 import json
+import logging
 import os
 import shutil
 import tempfile
@@ -27,7 +28,7 @@ from jsonschema.validators import validator_for
 
 from arc.checks.common import (IRC_JOB_FAILED_WARNING, IRC_NOT_CONFIRMED_CAUSES, TS_IRC_NOT_CONFIRMED_MARKER,
                                get_ts_validation_caution)
-from arc.common import ARC_PATH, ARC_TESTING_PATH, read_yaml_file
+from arc.common import ARC_PATH, ARC_TESTING_PATH, get_logger, read_yaml_file
 from arc.constants import E_h_kJmol
 from arc.level import Level
 from arc.output import ArkaneProvenance, EnergyCorrections, write_output_yml
@@ -237,6 +238,7 @@ def make_transition_state() -> ARCSpecies:
     ts.chosen_ts = 0
     ts.chosen_ts_method = 'xtb_gsm'
     ts.successful_methods = ['xtb_gsm']
+    ts.skipped_methods = {'kinbot': 'KINBOT_PYTHON is not set'}
     guess = TSGuess(method='xtb_gsm', xyz=ts.get_xyz())
     guess.index = 0
     guess.method_sources = ['xtb_gsm']
@@ -564,6 +566,8 @@ class TestRichDocumentValidates(SchemaAssertionMixin, unittest.TestCase):
             freq_scale_factor=0.975,
             bac_type='p',
             t0=1700000000.0,
+            ts_adapters=['heuristics', 'linear', 'xtb_gsm'],
+            ts_adapters_source='~/.arc/settings.py',
         )
 
     def test_document_validates(self):
@@ -593,6 +597,14 @@ class TestRichDocumentValidates(SchemaAssertionMixin, unittest.TestCase):
         self.assertIs(reaction['reversible'], True)
         self.assertEqual(reaction['kinetics']['comment'], 'Fitted to 50 data points; dA = *|/ 1.48')
         self.assertIsNone(reaction['kinetics']['ts_validation'])
+
+    def test_the_run_records_its_ts_adapters_and_skipped_methods(self):
+        """The run-level ts_adapters record and the TS's skipped adapters reach the document."""
+        self.assertEqual(self.document['ts_adapters'],
+                         {'adapters': ['heuristics', 'linear', 'xtb_gsm'], 'source': '~/.arc/settings.py'})
+        ts = self.document['transition_states'][0]
+        self.assertEqual(ts['skipped_ts_methods'], {'kinbot': 'KINBOT_PYTHON is not set'})
+        self.assertEqual(ts['successful_ts_methods'], ['xtb_gsm'])
 
     def test_the_rich_shapes_are_actually_present(self):
         """Guard the guard: a document missing these would validate vacuously."""
@@ -824,9 +836,22 @@ class TestSparseDocumentValidates(SchemaAssertionMixin, unittest.TestCase):
         """A run with no levels, no reactions, and no results still validates."""
         self.assert_valid(self.document)
 
+    def test_ts_adapters_without_a_known_source_is_left_out_with_a_warning(self):
+        """The writer leaves out a ts_adapters record the schema would reject, and still writes the rest."""
+        for source in (None, 'somewhere'):
+            with self.subTest(source=source), self.assertLogs(logger=get_logger(), level=logging.WARNING) as captured:
+                document = build_output_document(project_directory=self.tmp_dir,
+                                                 species_dict={'Ar': ARCSpecies(label='Ar', smiles='[Ar]')},
+                                                 output_dict={'Ar': {'convergence': True, 'paths': {}, 'job_types': {}}},
+                                                 ts_adapters=['linear'], ts_adapters_source=source)
+                self.assertNotIn('ts_adapters', document)
+                self.assertTrue(any('ts_adapters_source' in line for line in captured.output))
+                self.assert_valid(document)
+
     def test_omitted_and_null_fields_are_as_the_contract_states(self):
-        """``neb_level`` is absent; the per-species result fields are null."""
+        """``neb_level`` and ``ts_adapters`` are absent; the per-species result fields are null."""
         self.assertNotIn('neb_level', self.document)
+        self.assertNotIn('ts_adapters', self.document)
         self.assertIsNone(self.document['opt_level'])
         by_label = {entry['label']: entry for entry in self.document['species']}
         self.assertIsNone(by_label['failed']['statmech'])
@@ -1234,7 +1259,7 @@ class TestSchema14AddsOnlyTheRingAndRotorKeys(unittest.TestCase):
     ``delocalised``, ``sp_energy_method_taken``, ``ess_native_logs`` and ``conformer_ess_native_log`` existed, plus
     ``is_cyclic`` on species records, ``internal_rotors``, ``sp_energy_method_taken`` and ``ess_native_logs`` on
     species and TS records, ``conformer_ess_native_log`` on those with conformers, ``delocalised`` on each statmech
-    rotor, the new ``schema_version``, and ``optical_isomers_cause``,
+    rotor, the new ``schema_version``, ``skipped_ts_methods`` on TS records, and ``optical_isomers_cause``,
     ``ring_check_dropped_bonds``, ``harmonic_fallback_torsions``, ``n_harmonic_fallback_torsions`` and
     ``n_ring_torsions`` on each statmech.
 
@@ -1284,6 +1309,8 @@ class TestSchema14AddsOnlyTheRingAndRotorKeys(unittest.TestCase):
             if 'conformers' in record:
                 keys += ('conformer_ess_native_log',)
             stripped = {key: record.pop(key) for key in keys}
+            if record['is_ts']:
+                stripped['skipped_ts_methods'] = record.pop('skipped_ts_methods')
             statmech = record.get('statmech') or dict()
             stripped['delocalised_marks'] = [entry.pop('delocalised')
                                              for key in ('torsions', 'rejected_torsions', 'unresolved_torsions')
@@ -1327,7 +1354,7 @@ class TestSchema14AddsOnlyTheRingAndRotorKeys(unittest.TestCase):
              'ess_native_logs': None, 'conformer_ess_native_log': [None], 'delocalised_marks': [],
              'fallback_causes': ['user choice']},
             {'internal_rotors': not_searched, 'sp_energy_method_taken': None, 'ess_native_logs': None,
-             'delocalised_marks': [],
+             'skipped_ts_methods': None, 'delocalised_marks': [],
              'fallback_causes': ['user choice']},
         ])
 
@@ -1360,7 +1387,8 @@ class TestSchema14AddsOnlyTheRingAndRotorKeys(unittest.TestCase):
             {'internal_rotors': {'searched': False, 'identified': None, 'delocalised': None, 'succeeded': None,
                                  'failed': None, 'not_run': None},
              'sp_energy_method_taken': None,
-             'ess_native_logs': None, 'delocalised_marks': [None], 'fallback_causes': ['scan not completed']},
+             'ess_native_logs': None, 'skipped_ts_methods': {'kinbot': 'KINBOT_PYTHON is not set'},
+             'delocalised_marks': [None], 'fallback_causes': ['scan not completed']},
         ])
 
 
@@ -2180,6 +2208,16 @@ class TestSchemaRejectsInvalidDocuments(SchemaAssertionMixin, unittest.TestCase)
         for key in ('conformers', 'conformer_energies', 'conformers_isotopes'):
             del document['species'][0][key]
         self.assert_invalid(document, 'conformer_ess_software')
+
+    def test_an_unknown_ts_adapters_source_is_rejected(self):
+        """The ts_adapters source vocabulary is closed."""
+        self.document['ts_adapters'] = {'adapters': ['linear'], 'source': 'somewhere'}
+        self.assert_invalid(self.document, 'somewhere')
+
+    def test_a_skipped_ts_method_without_a_cause_is_rejected(self):
+        """A skipped adapter always names why it was skipped."""
+        self.ts['skipped_ts_methods'] = {'kinbot': None}
+        self.assert_invalid(self.document, 'kinbot')
 
     def test_zero_based_scan_index_is_rejected(self):
         """``index_base`` is pinned to 1: a 0 would silently shift every atom."""
