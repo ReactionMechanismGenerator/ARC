@@ -212,12 +212,13 @@ class Level(object):
         """
         Returns a minimal dictionary representation from which the object can be reconstructed.
         Useful for ARC restart files.
+        A nested ``solvation_scheme_level`` is given as a dictionary too, so a YAML file can hold the result.
         """
         original_dict = self.__dict__
         clean_dict = {}
         for key, val in original_dict.items():
             if (val is not None and key != 'args') or (key == 'args' and any(v for v in self.args.values())):
-                clean_dict[key] = val
+                clean_dict[key] = val.as_dict() if isinstance(val, Level) else val
         return clean_dict
 
     def build(self):
