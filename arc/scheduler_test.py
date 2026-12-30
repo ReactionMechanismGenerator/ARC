@@ -10549,7 +10549,7 @@ H       1.27889520   -0.81548721   -0.22940984"""
         job = self._running(sched)
         with self.assertLogs('arc', level='WARNING') as logged:
             self._outage(sched, 3.9)
-        self.assertFalse(any('ERROR' in line for line in logged.output))
+        self.assertFalse(any(record.levelno >= logging.ERROR for record in logged.records))
         self.assertEqual(sched.running_jobs['methylamine'], [job.job_name])
         self.assertIn(4242, sched.server_job_ids)
         self.assertEqual(sched.stranded_jobs, dict())
