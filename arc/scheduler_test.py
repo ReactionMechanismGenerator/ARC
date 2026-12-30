@@ -38,7 +38,7 @@ from arc.common import (ARC_PATH, ARC_TESTING_PATH, almost_equal_coords_lists, i
                         save_yaml_file)
 from arc.constants import E_h_kJmol
 from arc.exceptions import (DependencyError, InputError, QueueQueryError, ReactionError, ServerError,
-                            SettingsError)
+                            SettingsError, SpeciesError)
 from arc.job.adapter import JobAdapter
 from arc.job.adapters.common import (adopted_reference_is_unrestricted, default_incore_adapters,
                                       derived_instability_breaks_spin_symmetry, is_restricted,
@@ -7834,6 +7834,43 @@ H      -0.38158795    1.01273118   -0.02607927""")),
                     sched.switch_ts('TS0')
                 self.assertEqual([record.getMessage() for record in logs.records if record.levelno == logging.WARNING
                                   and 'The rotors of TS0' in record.getMessage()], warnings)
+
+    @patch('arc.scheduler.Scheduler.run_scan_jobs')
+    @patch('arc.scheduler.Scheduler.run_job')
+    def test_the_comparison_of_the_rotors_of_a_ts_raises_no_error(self, mock_run_job, mock_run_scan_jobs):
+        """A TS whose optimized geometry has colliding atoms goes on, and a warning says that nothing was compared."""
+        ethyl = str_to_xyz('C -0.69 0 0\nC 0.79 0 0\nH -1.11 0.99 -0.27\nH -1.11 -0.74 -0.70\n'
+                           'H 1.37 0.93 0.04\nH 1.35 -0.94 0.03\nH -1.10 -0.26 1.00')
+        colliding = {**ethyl, 'coords': ethyl['coords'][:-1] + ((-0.69, 0.0, 0.3),)}
+        with self.assertRaises(SpeciesError):
+            ARCSpecies(label='TS0', is_ts=True, xyz=colliding, multiplicity=2)
+        sched = self.get_scheduler_of_two_ts_guesses(ethyl, ethyl)
+        sched.species_dict['TS0'].mol_from_xyz()
+        with self.assertLogs('arc', level='WARNING') as logs:
+            self.assertEqual(self.get_ts_pivots_after_opt(sched, colliding), [[1, 2]])
+        messages = [record.getMessage() for record in logs.records if 'rotors of TS0' in record.getMessage()]
+        self.assertEqual(len(messages), 1)
+        self.assertIn('Could not compare the rotors of TS0', messages[0])
+
+    @patch('arc.scheduler.Scheduler.run_scan_jobs')
+    @patch('arc.scheduler.Scheduler.run_job')
+    def test_the_rotors_of_a_ts_are_compared_with_its_own_settings(self, mock_run_job, mock_run_scan_jobs):
+        """A TS with fragments or a number of radicals gets no warning if its geometry did not change."""
+        vinoxy = str_to_xyz('C -0.60 -0.31 0.16\nC 0.56 0.28 -0.15\nO 1.73 -0.19 -0.22\n'
+                            'H -0.62 -1.37 0.41\nH -1.52 0.25 0.17\nH 0.45 1.34 -0.38')
+        ethyl_and_h2o2 = str_to_xyz('C -0.69 0 0\nC 0.79 0 -0.02\nH -1.11 0.99 -0.27\nH -1.11 -0.74 -0.70\n'
+                                    'H 1.37 0.93 0.04\nH 1.35 -0.94 0.03\nH -1.10 -0.26 1.00\n'
+                                    'O 0.59 -0.43 2.09\nO -0.58 0.43 2.12\nH 1.19 0.20 1.66\nH -1.20 -0.21 1.72')
+        for xyz, name, value in ((vinoxy, 'number_of_radicals', 3), (ethyl_and_h2o2, 'fragments', [list(range(11))])):
+            with self.subTest(setting=name):
+                sched = self.get_scheduler_of_two_ts_guesses(xyz, xyz)
+                setattr(sched.species_dict['TS0'], name, value)
+                sched.species_dict['TS0'].mol_from_xyz()
+                with self.assertLogs('arc', level='INFO') as logs:
+                    self.get_ts_pivots_after_opt(sched, xyz)
+                    sched.switch_ts('TS0')
+                self.assertEqual([record.getMessage() for record in logs.records if record.levelno == logging.WARNING
+                                  and 'rotors of TS0' in record.getMessage()], list())
 
     def get_scheduler_of_two_ts_guesses(self, first, second, ts=None):
         """

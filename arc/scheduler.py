@@ -5159,17 +5159,26 @@ class Scheduler(object):
                     f'its first job.')
 
     def warn_if_ts_rotors_changed(self, label: str) -> None:
-        """Warn if the graph of a TS, from which its rotors are found, has other rotors than its present geometry."""
+        """
+        Warn if the graph of a TS, from which its rotors are found, has other rotors than its present geometry.
+        If the two cannot be compared, a warning says so. This check raises no error.
+        """
         ts = self.species_dict[label]
         if not ts.is_ts or ts.mol is None or ts.rotors_dict is None:
             return
-        mol = ARCSpecies(label=label, is_ts=True, xyz=ts.get_xyz(), charge=ts.charge,
-                         multiplicity=ts.multiplicity).mol
-        if mol is not None:
+        try:
+            mol = ARCSpecies(label=label, is_ts=True, xyz=ts.get_xyz(), charge=ts.charge, multiplicity=ts.multiplicity,
+                             number_of_radicals=ts.number_of_radicals, fragments=ts.fragments).mol
+            if mol is None:
+                return
             used, new = (sorted(r['pivots'] for r in find_internal_rotors(m.copy(deep=True))) for m in (ts.mol, mol))
-            if used != new:
-                logger.warning(f'The rotors of {label} are those of its geometry before the optimization, with pivots '
-                               f'{used}. The optimized geometry has rotors with pivots {new}.')
+        except Exception as e:
+            logger.warning(f'Could not compare the rotors of {label} with those of its optimized geometry '
+                           f'({exception_summary_line(e)}).')
+            return
+        if used != new:
+            logger.warning(f'The rotors of {label} are those of its geometry before the optimization, with pivots '
+                           f'{used}. The optimized geometry has rotors with pivots {new}.')
 
     def switch_ts(self, label: str):
         """
