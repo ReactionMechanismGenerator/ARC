@@ -26,6 +26,7 @@ from arc.family.family import (ReactionFamily,
                                determine_possible_reaction_products_from_family,
                                filter_products_by_reaction,
                                get_reaction_family_products,
+                               family_is_defined,
                                get_all_families,
                                get_rmg_family_directories,
                                get_entries,
@@ -1954,6 +1955,16 @@ H       1.24252625    0.91583948   -0.84155142"""
         self.assertTrue(check_family_name(None))
         with self.assertRaises(TypeError):
             check_family_name(123)
+
+    def test_family_is_defined(self):
+        """Test that a family is defined if it is in the configured family set or in any other RMG or ARC set"""
+        with mock.patch.dict(settings, {'rmg_family_set': 'default'}):
+            self.assertTrue(family_is_defined('H_Abstraction'))
+            self.assertFalse(check_family_name('Substitution_O'))
+            self.assertTrue(family_is_defined('Substitution_O'))
+            self.assertTrue(family_is_defined('ether_hydrolysis'))
+            self.assertFalse(family_is_defined('Not_A_Family'))
+            self.assertTrue(family_is_defined(None))
 
 
 class TestFamilyChoiceGates(unittest.TestCase):

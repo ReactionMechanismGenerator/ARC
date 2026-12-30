@@ -1734,3 +1734,17 @@ def check_family_name(family: str
     if not isinstance(family, str) and family is not None:
         raise TypeError("Family name must be a string or None.")
     return family in get_all_families() or family is None
+
+
+def family_is_defined(family: str) -> bool:
+    """
+    Check whether a family name is defined in any family set: the configured one (see ``check_family_name()``)
+    or among all RMG and ARC families.
+
+    Args:
+        family (str): The family name.
+
+    Returns:
+        bool: Whether the family is defined.
+    """
+    return check_family_name(family) or family in get_all_families(rmg_family_set='all')
