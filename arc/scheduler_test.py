@@ -14635,6 +14635,11 @@ class TestChangeConformerReopt(unittest.TestCase):
                                               'rotors': True, 'fine': False})
         cls.scan = [3, 1, 2, 4]
         cls.nc3h7_log = os.path.join(ARC_TESTING_PATH, 'opt', 'nC3H7.out')
+        cls.h2o2_log = os.path.join(ARC_TESTING_PATH, 'rotor_scans', 'H2O2.out')
+        cls.orca_log = os.path.join(ARC_TESTING_PATH, 'rotor_scans', 'orca', 'cc.txt')
+        cls.finer = {'scan_trsh': '', 'scan_res': 4}
+        cls.frozen = {'scan_trsh': 'D 1 2 3 4 F\n', 'scan_res': 4}
+        cls.changed = {'change conformer': ARCSpecies(label='H2O2', smiles='OO').get_xyz(), 'verified': True}
 
     def make_sched(self, name: str, composite: bool = False) -> Scheduler:
         """
@@ -15779,6 +15784,149 @@ class TestChangeConformerReopt(unittest.TestCase):
                 if verified is False:
                     self.assertIn('energy change 0.00 kJ/mol, dihedral not compared',
                                   sched.output[label]['conformer_verified_cause'])
+
+    def make_rotors(self, label: str, count: int, methods: list) -> tuple[Scheduler, dict]:
+        """
+        Make a Scheduler with an H2O2 species that has two rotors. The second one was troubleshot three times.
+
+        Args:
+            label (str): The species label.
+            count (int): The troubleshooting count of the first rotor.
+            methods (list): The troubleshooting records of the first rotor.
+
+        Returns:
+            tuple[Scheduler, dict]: The Scheduler and the rotors of the species.
+        """
+        sched = self.make_sched(label)
+        rotors = sched.species_dict[label].rotors_dict
+        rotors[0].update(dimensions=1, trsh_counter=count, trsh_methods=copy.deepcopy(methods))
+        rotors[1] = dict(rotors[0], scan=[4, 2, 1, 3], torsion=[3, 1, 0, 2], trsh_counter=3,
+                         trsh_methods=copy.deepcopy([self.frozen, self.changed]))
+        return sched, rotors
+
+    def rotor_scan_job(self, sched: Scheduler, label: str, scan_res: float = 8.0,
+                       log: str | None = None) -> SimpleNamespace:
+        """
+        Make a stand-in for a completed scan job of the first rotor.
+
+        Args:
+            sched (Scheduler): The Scheduler object.
+            label (str): The species label.
+            scan_res (float): The scan resolution in degrees.
+            log (str, optional): The output file, a Gaussian scan of H2O2 by default.
+
+        Returns:
+            SimpleNamespace: The job stand-in.
+        """
+        return SimpleNamespace(species_label=label, rotor_index=0, torsions=[[2, 0, 1, 3]], job_name='scan_a300',
+                               job_adapter='gaussian', is_ts=False, level=sched.scan_level, scan_res=scan_res,
+                               xyz=sched.species_dict[label].final_xyz, job_status=['done', {'status': 'done'}],
+                               local_path_to_output_file=log or self.h2o2_log)
+
+    @contextlib.contextmanager
+    def captured_warnings(self):
+        """Yield a list that holds the messages that ARC logged at the WARNING level when the context ends."""
+        lines = list()
+        with self.assertLogs('arc', level=logging.WARNING) as logs:
+            logging.getLogger('arc').warning('start')
+            yield lines
+        lines.extend(record.getMessage() for record in logs.records[1:] if record.levelno == logging.WARNING)
+
+    def ask(self, sched: Scheduler, label: str, methods: dict | None = None, **job_kwargs) -> tuple:
+        """
+        Ask for a remedy for the scan of the first rotor, by default for a finer resolution.
+
+        Args:
+            sched (Scheduler): The Scheduler object.
+            label (str): The species label.
+            methods (dict, optional): The methods to try.
+            job_kwargs: Arguments of ``rotor_scan_job()``.
+
+        Returns:
+            tuple: The result of troubleshoot_scan_job(), the types of the jobs it sent, and its warnings.
+        """
+        job = self.rotor_scan_job(sched, label, **job_kwargs)
+        with patch('arc.scheduler.Scheduler.run_job') as run_job, self.captured_warnings() as lines:
+            result = sched.troubleshoot_scan_job(job=job, methods=methods or {'inc_res': None})
+        return result, [call.kwargs['job_type'] for call in run_job.call_args_list], lines
+
+    def imaginary_frequency(self, sched: Scheduler, label: str) -> None:
+        """Troubleshoot an imaginary frequency of species ``label`` that gives one new geometry."""
+        confs = [sched.species_dict[label].final_xyz]
+        with patch('arc.scheduler.trsh_negative_freq', return_value=([-300.0], confs, [], [])), \
+                patch('arc.scheduler.Scheduler.run_job'):
+            sched.troubleshoot_negative_freq(label=label, job=SimpleNamespace(
+                job_name='freq_a301', local_path_to_output_file=self.nc3h7_log))
+
+    def test_rotor_gets_a_used_remedy_again_after_an_imaginary_frequency(self):
+        """A remedy that the scan of the old geometry used is sent for the scan of the new geometry."""
+        label = 'neg_used'
+        sched = self.make_sched(label)
+        rotor = sched.species_dict[label].rotors_dict[0]
+        (success, action), _, _ = self.ask(sched, label)
+        self.assertTrue(success)
+        rotor['trsh_methods'].append(action)
+        self.imaginary_frequency(sched, label)
+        result, jobs, _ = self.ask(sched, label)
+        self.assertEqual((result, jobs, rotor['trsh_counter']), ((True, self.finer), ['scan'], 1))
+
+    def test_rotor_at_the_bound_is_troubleshot_again_after_an_imaginary_frequency(self):
+        """A rotor that used up its count gets a remedy again at the new geometry."""
+        label = 'neg_count'
+        sched = self.make_sched(label)
+        rotor = sched.species_dict[label].rotors_dict[0]
+        rotor['trsh_counter'] = 4
+        self.imaginary_frequency(sched, label)
+        result, jobs, _ = self.ask(sched, label)
+        self.assertEqual((result, jobs, rotor['trsh_counter']), ((True, self.finer), ['scan'], 1))
+
+    def test_imaginary_frequency_keeps_only_the_change_conformer_records(self):
+        """Each rotor starts the new geometry with a count of 0 and only its 'change conformer' records."""
+        sched, rotors = self.make_rotors('neg_records', count=0, methods=[self.changed, self.finer])
+        self.imaginary_frequency(sched, 'neg_records')
+        self.assertEqual([(rotor['trsh_counter'], rotor['trsh_methods']) for rotor in rotors.values()],
+                         [(0, [self.changed]), (0, [self.changed])])
+
+    def test_change_conformer_keeps_the_count_of_each_rotor(self):
+        """A change of conformer drops the old remedies of each rotor and keeps the counts, which bound the changes."""
+        label = 'cc_count'
+        sched, rotors = self.make_rotors(label, count=2, methods=[self.finer])
+        rotors[1]['trsh_methods'] = [self.frozen]
+        with patch('arc.scheduler.Scheduler.run_job'):
+            self.change_conformer(sched, label, self.new_xyz(sched, label))
+        self.assertEqual([rotor['trsh_counter'] for rotor in rotors.values()], [3, 3])
+        self.assertEqual([len(rotor['trsh_methods']) for rotor in rotors.values()], [1, 0])
+        self.assertIn('change conformer', rotors[0]['trsh_methods'][0])
+
+    def test_conformer_is_not_tried_twice_across_an_imaginary_frequency(self):
+        """A conformer tried before an imaginary frequency is refused after it."""
+        label = 'cc_neg_twice'
+        sched = self.make_sched(label)
+        new_xyz = self.new_xyz(sched, label)
+        with patch('arc.scheduler.Scheduler.run_job'):
+            self.change_conformer(sched, label, new_xyz)
+            self.imaginary_frequency(sched, label)
+            success, actions = sched.troubleshoot_scan_job(
+                job=self.scan_job(label)[0], methods={'change conformer': new_xyz, 'energy_gap': 3.2})
+        self.assertEqual((success, actions), (False, dict()))
+        self.assertIs(sched.output[label]['conformer_verified'], False)
+
+    def test_repeated_imaginary_frequencies_end_the_new_counts(self):
+        """The count is set to 0 for each of the eight new geometries, and not when the species is given up."""
+        label = 'neg_bound'
+        sched = self.make_sched(label)
+        spc, counts = sched.species_dict[label], list()
+        modes = (np.array([-300.0, 100.0]), np.zeros((2, 4, 3)))
+        with patch('arc.job.trsh.get_normal_mode_displacement', return_value=modes), \
+                patch('arc.job.trsh.parse_geometry', return_value=spc.final_xyz), \
+                patch('arc.scheduler.Scheduler.run_job'):
+            for _ in range(12):
+                spc.rotors_dict[0]['trsh_counter'] = 4
+                sched.troubleshoot_negative_freq(label=label, job=SimpleNamespace(
+                    job_name='freq_a301', local_path_to_output_file=self.nc3h7_log))
+                counts.append(spc.rotors_dict[0]['trsh_counter'])
+        self.assertEqual(counts, [0] * 8 + [4] * 4)
+        self.assertIs(sched.output[label]['convergence'], False)
 
     def test_check_scan_job_change_conformer_rescans_the_rotor(self):
         """After a successful conformer change the triggering rotor keeps no scan path and is scanned again."""

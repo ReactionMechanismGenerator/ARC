@@ -7094,12 +7094,15 @@ class Scheduler(object):
     def reset_rotors(self, label: str):
         """
         Drop the outcome of each rotor scan of a species whose geometry changes, so that its rotors are scanned again.
+        Of the ``trsh_methods`` only the 'change conformer' records are kept. The ``trsh_counter`` is not changed.
 
         Args:
             label (str): The species label.
         """
         for rotor in (self.species_dict[label].rotors_dict or dict()).values():
             rotor.update(scan_path='', invalidation_reason='', success=None, symmetry=None)
+            rotor['trsh_methods'] = [trsh_method for trsh_method in rotor.get('trsh_methods') or list()
+                                     if 'change conformer' in trsh_method]
 
     def troubleshoot_negative_freq(self,
                                    label: str,
@@ -7108,7 +7111,8 @@ class Scheduler(object):
         """
         Troubleshooting cases where non-TS species have negative frequencies.
         Run newly generated conformers, logging the previous set's isomorphism troubleshooting history and marking
-        its end before submitting any replacement job.
+        its end before submitting any replacement job. If there is a new geometry, the ``trsh_counter`` of each rotor
+        is set to 0, so that the scans of the new geometry can be troubleshot.
 
         Args:
             label (str): The species label.
@@ -7137,6 +7141,8 @@ class Scheduler(object):
             logger.info(f'conformers:')
             self.delete_all_species_jobs(label)
             self.reset_rotors(label)
+            for rotor in (self.species_dict[label].rotors_dict or dict()).values():
+                rotor['trsh_counter'] = 0
             conformers_note = self.output[label]['conformers']
             history = get_conformer_isomorphism_trsh_history(conformers_note)
             if history or is_conformer_isomorphism_trsh_exhausted(conformers_note):
@@ -7246,8 +7252,6 @@ class Scheduler(object):
                 for rotor in self.species_dict[label].rotors_dict.values():
                     if rotor['scan'] == torsions_to_scans(job.torsions)[0]:
                         rotor['times_dihedral_set'] += 1
-                    rotor['trsh_methods'] = [trsh_method for trsh_method in rotor['trsh_methods']
-                                             if 'change conformer' in trsh_method]
                 trsh_success = True
                 actual_actions = {'change conformer': new_xyz,
                                   'energy_gap': methods.get('energy_gap'),
