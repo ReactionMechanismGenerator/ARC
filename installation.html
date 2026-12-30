@@ -256,7 +256,13 @@ cp<span class="w"> </span>arc/settings/inputs.py<span class="w"> </span>~/.arc/i
 </div>
 <p>Most users should keep a short <code class="docutils literal notranslate"><span class="pre">~/.arc/settings.py</span></code> containing only changed
 values, such as <code class="docutils literal notranslate"><span class="pre">servers</span></code>, <code class="docutils literal notranslate"><span class="pre">global_ess_settings</span></code>, <code class="docutils literal notranslate"><span class="pre">levels_ess</span></code>, and job
-defaults. Missing values fall back to ARC’s repository defaults.</p>
+defaults. Missing values fall back to ARC’s repository defaults.
+For <code class="docutils literal notranslate"><span class="pre">default_job_types</span></code>, <code class="docutils literal notranslate"><span class="pre">default_levels_of_theory</span></code> and <code class="docutils literal notranslate"><span class="pre">preserve_params_in_scan</span></code>,
+a key that the local file leaves out takes ARC’s default. Only the name-keyed mapping
+<code class="docutils literal notranslate"><span class="pre">default_levels_of_theory['freq_for_composite']</span></code> also merges per method name, retaining
+omitted methods. Each level of theory, including a level given as a dictionary, replaces
+the whole default level; other nested values also replace their defaults whole.
+Every other setting in the local file replaces ARC’s whole.</p>
 </section>
 <section id="remote-servers-and-ssh">
 <h2>Remote Servers and SSH<a class="headerlink" href="#remote-servers-and-ssh" title="Link to this heading"></a></h2>
