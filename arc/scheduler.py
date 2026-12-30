@@ -1237,13 +1237,8 @@ class Scheduler(object):
                     logger.error(message)
                     raise InputError(message)
             for scan_type in dict.fromkeys(scan_types):
-                kind = get_directed_scan_kind(scan_type)
-                if kind == 'ess':
-                    continue
-                level = self.get_job_level(label=species.label, level_of_theory=self.scan_level,
-                                           job_type='directed_scan')
-                software = self.deduce_job_adapter(level=Level(repr=level), job_type='directed_scan')
-                if kind not in DIRECTED_SCAN_KINDS_BY_ESS.get(software, tuple()):
+                software = self.get_program_without_scan_type(species.label, scan_type)
+                if software is not None:
                     wrong_scans.append(f'{species.label}: {scan_type} with {software}')
         if wrong_scans:
             wrong = '\n'.join(wrong_scans)
@@ -1253,6 +1248,24 @@ class Scheduler(object):
                       f'opt: brute_force_opt and cont_opt; each also with _diagonal):\n{works}'
             logger.error(message)
             raise InputError(message)
+
+    def get_program_without_scan_type(self, label: str, scan_type: str) -> str | None:
+        """
+        Get the program of the directed scans of a species if it does not run a scan type.
+
+        Args:
+            label (str): The species label.
+            scan_type (str): The directed scan type. The ``ess`` type is not checked, nor is a missing one.
+
+        Returns:
+            str | None: The program, or None if it runs this type.
+        """
+        kind = get_directed_scan_kind(scan_type)
+        if kind in (None, 'ess'):
+            return None
+        level = self.get_job_level(label=label, level_of_theory=self.scan_level, job_type='directed_scan')
+        software = self.deduce_job_adapter(level=Level(repr=level), job_type='directed_scan')
+        return software if kind not in DIRECTED_SCAN_KINDS_BY_ESS.get(software, tuple()) else None
 
     def cancel_reactive_ring_scan_jobs(self, label: str) -> None:
         """
@@ -2918,6 +2931,8 @@ class Scheduler(object):
         A continuous directed scan that has no unfinished job starts here, at its first point. Its counter, start
         angles and results are emptied first, since they can belong to another geometry. So if a restart finds no job
         of a continuous scan, the whole scan begins again.
+        A directed scan whose type its program does not run is not sent, and its rotor is invalidated with an error.
+        ``check_directed_rotors()`` does not see it if the rotor had a result when ARC started.
 
         Args:
             label (str): The species label.
@@ -2961,6 +2976,13 @@ class Scheduler(object):
 
                 if directed_scan_type != 'ess':
                     # This is a directed scan.
+                    software = self.get_program_without_scan_type(label, directed_scan_type)
+                    if software is not None:
+                        rotor['success'] = False
+                        rotor['invalidation_reason'] = f'{software} does not run {directed_scan_type} scans'
+                        logger.error(f'Not scanning the rotor of {label} with pivots {rotor["pivots"]}, since '
+                                     f'{rotor["invalidation_reason"]}.')
+                        continue
                     # Check that this job isn't already running on the server (from a restarted project).
                     if 'directed_scan' not in self.job_dict[label].keys():
                         # We're spawning the first brute force scan jobs for this species.

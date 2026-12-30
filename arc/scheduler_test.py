@@ -14263,6 +14263,32 @@ class TestDirectedScanPairs(unittest.TestCase):
         run_job = self.start('orca', 'cont_opt', prepare=lambda spc: setattr(spc, 'rotors_dict', None))
         self.assertEqual([call.kwargs['label'] for call in run_job.call_args_list], ['H'])
 
+    def test_a_rotor_with_a_result_is_checked_when_its_scan_is_sent_again(self):
+        """A scan is not sent to a program that does not run its type if its file is lost or its rotor is reset."""
+        for software, reset in itertools.product(('orca', 'gaussian'), (False, True)):
+            with self.subTest(software=software, reset=reset):
+                def prepare(spc):
+                    """Give each rotor of the species a good scan."""
+                    spc.determine_rotors()
+                    for rotor in spc.rotors_dict.values():
+                        rotor.update({'success': True, 'scan_path': __file__ if reset else 'lost.log'})
+
+                self.start(software, 'cont_opt', prepare=prepare)
+                rotors = self.scheduler.species_dict['spc_cont_opt'].rotors_dict
+                if reset:
+                    self.scheduler.reset_rotors('spc_cont_opt')
+                with patch.object(Scheduler, 'run_job') as run_job, self.assertLogs('arc', level='INFO') as captured:
+                    logging.getLogger('arc').info('start')
+                    self.scheduler.run_scan_jobs('spc_cont_opt')
+                messages = [record.getMessage() for record in captured.records if record.levelno == logging.ERROR]
+                works = software == 'gaussian'
+                self.assertEqual([call.kwargs['job_type'] for call in run_job.call_args_list],
+                                 ['directed_scan'] * 2 if works else list())
+                self.assertEqual([rotor['success'] for rotor in rotors.values()], [None if works else False] * 2)
+                self.assertEqual(messages, list() if works else [
+                    f'Not scanning the rotor of spc_cont_opt with pivots {rotor["pivots"]}, since orca does not run '
+                    f'cont_opt scans.' for rotor in rotors.values()])
+
     def restart_converged(self, method, success, scan_path, edit=None):
         """
         Restart ARC with a wrong pair on a converged species, next to a hydrogen atom that has not run yet.
