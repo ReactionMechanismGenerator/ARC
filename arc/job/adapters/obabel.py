@@ -100,7 +100,7 @@ class OpenbabelAdapter(JobAdapter):
         xyz (dict, optional): The 3D coordinates to use. If not give, species.get_xyz() will be used.
     """
 
-    solvation_support = SolvationSupport.exempt
+    solvation_support = SolvationSupport.models
 
     def __init__(self,
                  project: str,

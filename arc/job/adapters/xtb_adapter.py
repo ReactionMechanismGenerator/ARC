@@ -292,21 +292,33 @@ class xTBAdapter(JobAdapter):
             with open(os.path.join(self.local_path, input_filenames[self.job_adapter]), 'w') as f:
                 f.write(self.long_command)
 
-    def check_solvation_support(self) -> None:
+    @classmethod
+    def get_solvation_refusal(cls,
+                              level: Level | None,
+                              job_type: str | None = None,
+                              is_ts: bool = False,
+                              ) -> str | None:
         """
-        Refuse a solvation model xTB cannot apply, see :meth:`JobAdapter.check_solvation_support`.
+        Get the reason xTB refuses the solvation model of a level, see :meth:`JobAdapter.get_solvation_refusal`.
 
         A TS optimization runs through Sella with a gas-phase xTB calculator, so it refuses any solvated level.
 
-        Raises:
-            InputError: If the level has a solvation model this job cannot apply.
+        Args:
+            level (Level): The level of theory.
+            job_type (str, optional): The job's type.
+            is_ts (bool, optional): Whether the job is of a TS.
+
+        Returns:
+            str | None: The error message, or ``None`` if xTB does not refuse the level.
         """
-        super().check_solvation_support()
-        if self.is_opt_ts_job() and self.level is not None and self.level.solvation_method is not None:
-            raise InputError(f'The xTBAdapter job adapter cannot apply the solvation method '
-                             f'"{self.level.solvation_method}" (solvent "{self.level.solvent}") to a TS '
-                             f'optimization: it runs through Sella in the gas phase. Choose a gas-phase level for the '
-                             f'TS optimization, or an adapter that applies "{self.level.solvation_method}".')
+        refusal = super().get_solvation_refusal(level, job_type=job_type, is_ts=is_ts)
+        method = getattr(level, 'solvation_method', None)
+        if refusal is None and method is not None and is_ts and job_type in ['opt', 'conf_opt']:
+            refusal = f'The xTBAdapter job adapter cannot apply the solvation method ' \
+                      f'"{method}" (solvent "{level.solvent}") to a TS ' \
+                      f'optimization: it runs through Sella in the gas phase. Choose a gas-phase level for the ' \
+                      f'TS optimization, or an adapter that applies "{method}".'
+        return refusal
 
     def is_opt_ts_job(self) -> bool:
         """

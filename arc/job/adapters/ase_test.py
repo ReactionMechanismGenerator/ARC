@@ -123,11 +123,15 @@ class TestASEAdapter(unittest.TestCase):
                 self.assertIn('smd', str(raised.exception))
                 self.assertIn('ASEAdapter', str(raised.exception))
 
-    def test_an_ml_calculator_stays_exempt_from_solvation(self):
-        """UMA and TorchANI are machine-learned potentials, exempt as in the scope ruling."""
-        self._solvated_ase_job(name='uma', method='uma')
-        self._solvated_ase_job(name='torchani', args={'keyword': {'calculator': 'torchani'}})
-        self._solvated_ase_job(name='fairchem', args={'keyword': {'calculator': 'fairchem'}})
+    def test_a_machine_learned_calculator_refuses_a_solvated_level(self):
+        """UMA, TorchANI and fairchem get no solvent either, so a solvated level raises."""
+        for name, kwargs in {'uma': {'method': 'uma'},
+                             'torchani': {'args': {'keyword': {'calculator': 'torchani'}}},
+                             'fairchem': {'args': {'keyword': {'calculator': 'fairchem'}}}}.items():
+            with self.subTest(calculator=name):
+                with self.assertRaises(InputError) as raised:
+                    self._solvated_ase_job(name=name, **kwargs)
+                self.assertIn('ASEAdapter', str(raised.exception))
 
     def test_get_python_executable(self):
         """Test resolving the python executable environment"""

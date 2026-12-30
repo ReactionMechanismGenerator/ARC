@@ -414,7 +414,7 @@ class TestDirectedScanSurvivesTheRestartFile(unittest.TestCase):
 
 
 EXPECTED_SOLVATION_SUPPORT = {
-    'orca': ('models', ('smd', 'pcm', 'cpcm')),
+    'orca': ('models', ('smd', 'cpcm')),
     'xtb': ('models', ('alpb', 'gbsa')),
     'cfour': ('models', ()),
     'molpro': ('models', ()),
@@ -434,9 +434,9 @@ EXPECTED_SOLVATION_SUPPORT = {
     'kinbot': ('exempt', ()),
     'linear': ('exempt', ()),
     'mockter': ('exempt', ()),
-    'openbabel': ('exempt', ()),
+    'openbabel': ('models', ()),
     'rits': ('exempt', ()),
-    'torchani': ('exempt', ()),
+    'torchani': ('models', ()),
 }
 
 

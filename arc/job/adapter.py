@@ -163,7 +163,7 @@ class SolvationSupport(str, Enum):
 
     ``models``: applies the models in ``solvation_models`` and refuses any other.
     ``pass_through``: hands the model name to the engine as written, and the engine validates it.
-    ``exempt``: does no electronic structure, so a solvation model does not apply.
+    ``exempt``: computes no energy of the level, so a solvation model does not apply.
     ``warn``: drops the model with a warning; used by TS-guess adapters whose guess is refined later.
     """
     models = 'models'
@@ -483,15 +483,22 @@ class JobAdapter(ABC):
         return checkfile
 
     @classmethod
-    def get_solvation_refusal(cls, level: Level | None) -> str | None:
+    def get_solvation_refusal(cls,
+                              level: Level | None,
+                              job_type: str | None = None,
+                              is_ts: bool = False,
+                              ) -> str | None:
         """
         Get the reason this adapter refuses the solvation model of a level, by the adapter's declaration.
+        The input check, the pipe planner and each job ask this method.
 
         Every adapter declares ``solvation_support``, see :class:`SolvationSupport`. An adapter that
-        declares nothing refuses any solvated level.
+        declares nothing refuses any solvated level. An adapter whose answer depends on the job overrides this method.
 
         Args:
             level (Level): The level of theory.
+            job_type (str, optional): The job's type.
+            is_ts (bool, optional): Whether the job is of a TS.
 
         Returns:
             str | None: The error message, or ``None`` if the adapter does not refuse the level.
@@ -515,13 +522,14 @@ class JobAdapter(ABC):
     def check_solvation_support(self) -> None:
         """
         Refuse a solvation model this adapter cannot apply, before any input file is written,
-        see :meth:`get_solvation_refusal`.
+        see :meth:`get_solvation_refusal`. A job with no species, such as a TS search, is no job of a TS.
 
         Raises:
             InputError: If the level has a solvation model the adapter cannot apply.
         """
-        level = getattr(self, 'level', None)
-        refusal = self.get_solvation_refusal(level)
+        level, species = getattr(self, 'level', None), getattr(self, 'species', None)
+        refusal = self.get_solvation_refusal(level, job_type=getattr(self, 'job_type', None),
+                                             is_ts=bool(species) and species[0].is_ts)
         if refusal is not None:
             raise InputError(refusal)
         method = getattr(level, 'solvation_method', None)

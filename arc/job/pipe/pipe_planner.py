@@ -29,8 +29,10 @@ from typing import TYPE_CHECKING
 from collections.abc import Callable
 
 from arc.common import get_logger
+from arc.exceptions import InputError
 from arc.imports import settings
 from arc.job.adapters.common import default_incore_adapters
+from arc.job.factory import get_registered_job_adapters
 from arc.level import Level
 
 from arc.job.pipe.pipe_run import (
@@ -98,6 +100,9 @@ class PipePlanner:
         Returns ``True`` if the batch was submitted, ``False`` otherwise.
         Family wrappers translate this bool into the appropriate handled-subset
         return value (all-or-nothing for families routed through this helper).
+
+        Raises:
+            InputError: If the job adapter cannot apply the solvation model of the level.
         """
         job_adapter = self.sched.deduce_job_adapter(level=Level(repr=level), job_type=job_type)
         if job_adapter in default_incore_adapters:
@@ -105,6 +110,12 @@ class PipePlanner:
         tasks = build_tasks_fn(job_adapter)
         if not self.coordinator.should_use_pipe(tasks):
             return False
+        adapter_class = get_registered_job_adapters().get(job_adapter)
+        if adapter_class is not None:
+            is_ts = any(task.input_payload['species_dicts'][0].get('is_ts', False) for task in tasks)
+            refusal = adapter_class.get_solvation_refusal(Level(repr=level), job_type=job_type, is_ts=is_ts)
+            if refusal is not None:
+                raise InputError(refusal)
         cs = derive_cluster_software(self.sched.ess_settings, job_adapter)
         logger.info(f'{log_msg} (engine={job_adapter}, cluster={cs}).')
         self.coordinator.submit_pipe_run(run_id, tasks, cluster_software=cs)

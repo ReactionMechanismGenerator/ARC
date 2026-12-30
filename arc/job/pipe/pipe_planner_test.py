@@ -10,8 +10,10 @@ import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
+from arc.exceptions import InputError
 from arc.job.pipe.pipe_coordinator import PipeCoordinator
 from arc.job.pipe.pipe_planner import PipePlanner, rotor_scan_resolution
+from arc.job.pipe.pipe_run import PipeRun
 from arc.level import Level
 from arc.species import ARCSpecies
 
@@ -126,6 +128,38 @@ class TestTryPipeConformers(unittest.TestCase):
                 patch('shutil.which', return_value='/bin/true'):
             self.assertEqual(self.planner.try_pipe_conformers('H2O'), set(range(12)))
         submit_job.assert_not_called()
+
+    def _pipe_conformers(self, adapter: str, **solvation) -> set[int]:
+        """
+        Pipe the conformers at a level of a method that no ESS is deduced for.
+
+        Args:
+            adapter (str): The job adapter.
+
+        Returns:
+            set[int]: The conformer indices that were piped.
+        """
+        self.sched.deduce_job_adapter.return_value = adapter
+        self.sched.ess_settings = {adapter: ['local']}
+        self.sched.conformer_opt_level = Level(method='newdft', basis='def2tzvp', **solvation)
+        return self.planner.try_pipe_conformers('H2O')
+
+    def test_a_solvation_model_the_adapter_cannot_apply_is_refused(self):
+        """The pipe run is refused before it is submitted."""
+        with patch.object(PipeRun, 'submit_to_scheduler', return_value=('errored', None)) as submit:
+            with self.assertRaises(InputError) as raised:
+                self._pipe_conformers('qchem', solvation_method='smd', solvent='water')
+        self.assertIn('QChemAdapter', str(raised.exception))
+        self.assertEqual(self.coord.active_pipes, dict())
+        submit.assert_not_called()
+
+    def test_a_level_the_adapter_can_apply_is_piped(self):
+        """A gas-phase level, and a solvation model that the adapter hands on."""
+        for adapter, solvation in [('qchem', dict()),
+                                   ('gaussian', {'solvation_method': 'smd', 'solvent': 'water'})]:
+            with self.subTest(adapter=adapter), \
+                    patch.object(PipeRun, 'submit_to_scheduler', return_value=('errored', None)):
+                self.assertEqual(self._pipe_conformers(adapter, **solvation), set(range(12)))
 
 
 class TestTryPipeConfSp(unittest.TestCase):

@@ -171,7 +171,7 @@ class OrcaAdapter(JobAdapter):
     """
 
     solvation_support = SolvationSupport.models
-    solvation_models = ('smd', 'pcm', 'cpcm')
+    solvation_models = ('smd', 'cpcm')
 
     check_file_name = 'input.gbw'
     guess_file_name = 'guess.gbw'
@@ -594,7 +594,7 @@ end
 end
 """,
                                 key1='block')
-            elif self.level.solvation_method.lower() in ['pcm', 'cpcm']:
+            elif self.level.solvation_method.lower() == 'cpcm':
                 self.add_to_args(val=f"""
 !CPCM({self.level.solvent})
 """,
