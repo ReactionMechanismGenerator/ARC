@@ -7837,6 +7837,28 @@ H      -0.38158795    1.01273118   -0.02607927""")),
 
     @patch('arc.scheduler.Scheduler.run_scan_jobs')
     @patch('arc.scheduler.Scheduler.run_job')
+    def test_a_ts_whose_graph_is_not_valid_gets_a_warning(self, mock_run_job, mock_run_scan_jobs):
+        """A TS with no valid graph has the rotors of the graph of its distances, and one warning says so."""
+        h_shift = str_to_xyz("""C      -0.42159400    0.55067600    0.00373900
+                                N      -1.13317000   -0.42198000    0.02446900
+                                H      -0.32685800    1.63865800   -0.02146200
+                                O       1.12707500   -0.12845300   -0.10804700
+                                H       0.16463200   -0.89039300   -0.04037400
+                                H       1.60738200   -0.07083400    0.73249900""")
+        vinoxy = str_to_xyz('C -0.60 -0.31 0.16\nC 0.56 0.28 -0.15\nO 1.73 -0.19 -0.22\n'
+                            'H -0.62 -1.37 0.41\nH -1.52 0.25 0.17\nH 0.45 1.34 -0.38')
+        for xyz, multiplicity, pivots, count in ((h_shift, 1, [[1, 4]], 1), (vinoxy, 2, [], 0)):
+            with self.subTest(pivots=pivots):
+                sched = self.get_scheduler_of_two_ts_guesses(xyz, xyz)
+                sched.species_dict['TS0'].multiplicity = multiplicity
+                with self.assertLogs('arc', level='INFO') as logs:
+                    self.assertEqual(self.get_ts_pivots_after_opt(sched, xyz), pivots)
+                    sched.switch_ts('TS0')
+                self.assertEqual(len([record for record in logs.records if record.levelno == logging.WARNING
+                                      and '2D graph of TS0 is not a valid' in record.getMessage()]), count)
+
+    @patch('arc.scheduler.Scheduler.run_scan_jobs')
+    @patch('arc.scheduler.Scheduler.run_job')
     def test_the_comparison_of_the_rotors_of_a_ts_raises_no_error(self, mock_run_job, mock_run_scan_jobs):
         """A TS whose optimized geometry has colliding atoms goes on, and a warning says that nothing was compared."""
         ethyl = str_to_xyz('C -0.69 0 0\nC 0.79 0 0\nH -1.11 0.99 -0.27\nH -1.11 -0.74 -0.70\n'

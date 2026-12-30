@@ -896,8 +896,10 @@ def alternative_perception(
         (1) Remove all formal charges and call `_resurrect_molecule` to adjust radicals/lone pairs.
         (2) Apply hard-coded fixes for known edge cases (e.g., N2H2 triplet).
         (3) Rebuild from 3D geometry: export `xyz` to OpenBabel/pybel → InChI → RMG `Molecule`
-            and attempt to map atoms back to the original.
-        (4) As a last resort, derive SMILES from `xyz` and rebuild `Molecule`.
+            and map its atoms back to the original.
+        (4) As a last resort, derive SMILES from `xyz`, rebuild `Molecule`, and map its atoms as well.
+
+    A molecule from (3) or (4) is used only if its atoms are in the order of `xyz`.
 
     Args:
         mol (Molecule): Initial molecule, possibly invalid.
@@ -949,10 +951,8 @@ def alternative_perception(
         except (AtomTypeError, ValueError, KeyError, TypeError):
             mol_3 = None
         if mol_3 is not None:
-            try:
-                order_atoms(ref_mol=mol_2, mol=mol_3)
-            except SanitizationError:
-                pass
+            mol_3 = _fit_to_coordinates(mol_3, ref_mol=mol_2, xyz=xyz)
+        if mol_3 is not None:
             mol_3.multiplicity = multiplicity
             mol_3 = _resurrect_molecule(mol_3, n_radicals)
             if is_mol_valid(mol_3, total_charge, multiplicity, n_radicals):
@@ -960,11 +960,38 @@ def alternative_perception(
 
     # (4.) use xyz_to_smiles
     smiles_list = xyz_to_smiles(xyz=xyz, charge=total_charge)
-    mol_4 = Molecule(smiles=smiles_list[0]) if smiles_list else None
+    mol_4 = _fit_to_coordinates(Molecule(smiles=smiles_list[0]), ref_mol=mol_2, xyz=xyz) if smiles_list else None
     mol_4 = _resurrect_molecule(mol_4, n_radicals)
     if is_mol_valid(mol_4, total_charge, multiplicity, n_radicals):
         return mol_4
 
+    return mol
+
+
+def _fit_to_coordinates(mol: Molecule, ref_mol: Molecule, xyz: dict) -> Molecule | None:
+    """
+    Put the atoms of a molecule into the order of the coordinates.
+    If the molecule cannot be mapped to the reference, e.g., since a stretched bond is missing in the reference, its
+    atoms stay as they are if they fit the coordinates: the same elements, and no bond between atoms far apart.
+
+    Args:
+        mol (Molecule): The molecule. Its atoms may be reordered.
+        ref_mol (Molecule): A molecule whose atoms are in the order of the coordinates.
+        xyz (dict): The coordinates.
+
+    Returns:
+        Molecule | None: The molecule, or None if its atoms do not fit the coordinates.
+    """
+    try:
+        order_atoms(ref_mol=ref_mol, mol=mol)
+    except SanitizationError:
+        symbols, coords = tuple(atom.element.symbol for atom in mol.atoms), xyz['coords']
+        if symbols != tuple(xyz['symbols']):
+            return None
+        for bond in mol.get_all_edges():
+            i, j = mol.atoms.index(bond.vertex1), mol.atoms.index(bond.vertex2)
+            if dist(coords[i], coords[j]) > 1.5 * get_single_bond_length(symbols[i], symbols[j]):
+                return None
     return mol
 
 

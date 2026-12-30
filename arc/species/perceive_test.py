@@ -1565,6 +1565,62 @@ H      -0.57000001    0.25001318    0.00000000"""
         self.assertEqual(mol_c4h6.multiplicity, 1)
         self.assertEqual(mol_c4h6.get_net_charge(), 0)
 
+    def test_the_atoms_of_a_ts_graph_are_in_the_order_of_its_coordinates(self):
+        """A graph that comes from an InChI or a SMILES is used only in the order of the coordinates."""
+        h_shift = str_to_xyz("""C -0.42159 0.55067 0.00373
+                                N -1.13317 -0.42198 0.02446
+                                H -0.32685 1.63865 -0.02146
+                                O 1.12707 -0.12845 -0.10804
+                                H 0.16463 -0.89039 -0.04037
+                                H 1.60738 -0.07083 0.73249""")
+        c6h8 = str_to_xyz("""C -1.23171 1.59792 -0.35534
+                             C -1.29581 0.11222 -0.37247
+                             C -0.29786 -0.69089 -0.99769
+                             C 1.00338 -0.66885 -0.58205
+                             C 1.78902 0.52770 -0.48567
+                             C 1.25346 1.64492 0.17048
+                             H -2.04235 2.05779 0.33207
+                             H -1.51981 2.00467 -1.41049
+                             H -2.06916 -0.52787 0.16185
+                             H -0.45834 -1.16198 -1.95702
+                             H 1.30575 -1.54672 -0.05049
+                             H 2.71436 0.35948 -1.05107
+                             H 1.80544 2.69289 -0.19259
+                             H 1.83688 1.85010 1.35466""")
+        c7h12 = str_to_xyz("""C 2.19872 -0.49908 -0.60938
+                              C 1.18763 -1.09522 0.13584
+                              C 0.41235 0.30320 1.12468
+                              C 0.04001 1.55286 0.31743
+                              C -0.69006 0.92999 -0.87142
+                              C -1.17090 -0.28998 -0.23543
+                              C -2.23978 -1.00082 0.04051
+                              H 2.88296 0.22795 -0.16310
+                              H 2.29570 -0.68897 -1.67978
+                              H 1.33426 -1.62474 1.08746
+                              H 1.37172 0.43842 1.65115
+                              H -0.32249 0.02936 1.89407
+                              H 0.92104 2.13430 0.01477
+                              H -0.61393 2.20758 0.91481
+                              H 0.10195 0.64508 -1.59688
+                              H -1.44308 1.52949 -1.41064
+                              H 0.46676 -1.68486 -0.45126
+                              H -3.23989 -0.69025 -0.29652
+                              H -2.18280 -1.92894 0.62249""")
+        for name, xyz, bonds in (('h_shift', h_shift, {(0, 1), (0, 2), (0, 3), (3, 5)}), ('c6h8', c6h8, None),
+                                 ('c7h12', c7h12, None)):
+            with self.subTest(name=name):
+                mol = perceive_molecule_from_xyz(xyz, charge=0, multiplicity=1, n_fragments=2)
+                self.assertEqual(tuple(atom.element.symbol for atom in mol.atoms), xyz['symbols'])
+                indices = {atom: i for i, atom in enumerate(mol.atoms)}
+                pairs = {tuple(sorted((indices[atom_1], indices[atom_2])))
+                         for atom_1 in mol.atoms for atom_2 in atom_1.bonds}
+                distances = [np.linalg.norm(np.subtract(xyz['coords'][i], xyz['coords'][j])) for i, j in pairs]
+                self.assertLess(max(distances), 2.0)
+                if bonds is not None:
+                    self.assertEqual(pairs, bonds)
+        oh = perceive_molecule_from_xyz(str_to_xyz('O 0 0 0.6131\nH 0 0 -0.6131'), charge=0, multiplicity=2)
+        self.assertEqual([len(atom.bonds) for atom in oh.atoms], [1, 1])
+
 
 if __name__ == '__main__':
     unittest.main()

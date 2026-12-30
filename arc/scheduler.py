@@ -90,7 +90,7 @@ from arc.species.converter import (check_isomorphism,
                                    xyz_to_dmat,
                                    xyz_to_str,
                                    )
-from arc.species.perceive import perceive_molecule_from_xyz
+from arc.species.perceive import is_mol_valid, perceive_molecule_from_xyz
 from arc.species.vectors import get_angle, calculate_dihedral_angle
 
 if TYPE_CHECKING:
@@ -5161,12 +5161,16 @@ class Scheduler(object):
     def warn_if_ts_rotors_changed(self, label: str) -> None:
         """
         Warn if the graph of a TS, from which its rotors are found, has other rotors than its present geometry.
-        If the two cannot be compared, a warning says so. This check raises no error.
+        If the two cannot be compared, a warning says so. Another one says if the graph is not a valid structure.
+        This check raises no error.
         """
         ts = self.species_dict[label]
         if not ts.is_ts or ts.mol is None or ts.rotors_dict is None:
             return
         try:
+            if not is_mol_valid(ts.mol, ts.charge, ts.multiplicity, ts.number_of_radicals):
+                logger.warning(f'The 2D graph of {label} is not a valid structure, so ARC may miss a rotor of it '
+                               f'or scan a wrong one.')
             mol = ARCSpecies(label=label, is_ts=True, xyz=ts.get_xyz(), charge=ts.charge, multiplicity=ts.multiplicity,
                              number_of_radicals=ts.number_of_radicals, fragments=ts.fragments).mol
             if mol is None:
