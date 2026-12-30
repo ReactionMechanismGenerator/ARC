@@ -8,9 +8,11 @@ This module contains unit tests of the arc.job.adapters.cfour module
 import math
 import os
 import shutil
+import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
-from arc.common import ARC_TESTING_PATH
 from arc.job.adapters.cfour import CFourAdapter
 from arc.level import Level
 from arc.settings.settings import input_filenames, output_filenames
@@ -27,6 +29,8 @@ class TestCFourAdapter(unittest.TestCase):
         A method that is run before all unit tests in this class.
         """
         cls.maxDiff = None
+        cls.scratch_dir = tempfile.mkdtemp(prefix='arc_test_cfour_')
+        cls.addClassCleanup(shutil.rmtree, cls.scratch_dir, ignore_errors=True)
         xyz = {'symbols': ('O', 'C', 'C', 'C', 'H', 'H', 'H', 'H', 'H', 'H', 'H', 'H'),
                'isotopes': (16, 12, 12, 12, 1, 1, 1, 1, 1, 1, 1, 1),
                'coords': ((2.094965350070438, -0.6820312883655302, 0.41738812543556636),
@@ -45,7 +49,7 @@ class TestCFourAdapter(unittest.TestCase):
                                  job_type='sp',
                                  level=Level(method='CCSD(T)', basis='cc-pVTZ'),
                                  project='test',
-                                 project_directory=os.path.join(ARC_TESTING_PATH, 'test_CFourAdapter'),
+                                 project_directory=os.path.join(cls.scratch_dir, 'test_CFourAdapter'),
                                  species=[ARCSpecies(label='spc1', xyz=xyz)],
                                  testing=True,
                                  )
@@ -138,13 +142,54 @@ R8=0.9724
         self.assertEqual(self.job_1.files_to_upload, job_1_files_to_upload)
         self.assertEqual(self.job_1.files_to_download, job_1_files_to_download)
 
-    @classmethod
-    def tearDownClass(cls):
+
+class TestCFourQueueSubmissionSharesAConnection(unittest.TestCase):
+    """CFour overrides execute_queue(), so it needs the shared borrow path of its own accord."""
+
+    @staticmethod
+    def _adapter(server):
         """
-        A function that is run ONCE after all unit tests in this class.
-        Delete all project directories created during these unit tests
+        A stand-in carrying only what ``execute_queue()`` reads, with the borrow path mocked.
+
+        A real adapter is not built here because constructing one runs the whole adapter
+        initialization for a test about which connection the submission uses. Naming the
+        attributes explicitly also states what ``execute_queue()`` is allowed to touch, so a
+        method that starts reading something else fails here rather than passing on a mock
+        that answers to anything.
         """
-        shutil.rmtree(os.path.join(ARC_TESTING_PATH, 'test_CFourAdapter'), ignore_errors=True)
+        return SimpleNamespace(server=server,
+                               remote_path='/remote/job',
+                               local_path='/local/job',
+                               job_status=['initializing', {'status': 'initializing'}],
+                               job_id=0,
+                               _log_job_execution=lambda: None,
+                               _open_or_borrow_ssh=MagicMock())
+
+    def test_a_remote_submission_borrows_its_connection(self):
+        """Submitting used to open a second connection right after the upload used one."""
+        adapter = self._adapter('zeus')
+        ssh = MagicMock()
+        ssh.submit_job.return_value = ('running', 4242)
+        adapter._open_or_borrow_ssh.return_value.__enter__.return_value = ssh
+        CFourAdapter.execute_queue(adapter)
+        adapter._open_or_borrow_ssh.assert_called_once()
+        ssh.submit_job.assert_called_once_with(remote_path='/remote/job')
+        self.assertEqual((adapter.job_status[0], adapter.job_id), ('running', 4242))
+
+    def test_the_borrowed_connection_is_released(self):
+        adapter = self._adapter('zeus')
+        adapter._open_or_borrow_ssh.return_value.__enter__.return_value.submit_job.return_value = \
+            ('running', 1)
+        CFourAdapter.execute_queue(adapter)
+        adapter._open_or_borrow_ssh.return_value.__exit__.assert_called_once()
+
+    def test_a_local_submission_opens_no_connection(self):
+        """A local queue job is submitted with a local command and must not touch SSH."""
+        adapter = self._adapter('local')
+        with patch('arc.job.adapters.cfour.submit_job', return_value=('running', 9)) as submitted:
+            CFourAdapter.execute_queue(adapter)
+        adapter._open_or_borrow_ssh.assert_not_called()
+        submitted.assert_called_once_with(path='/local/job')
 
 
 if __name__ == '__main__':

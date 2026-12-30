@@ -7,18 +7,192 @@ This module contains unit tests for the plotter functions
 
 import os
 import shutil
+import subprocess
+import tempfile
 import unittest
+from unittest.mock import patch
 
 import arc.plotter as plotter
-from arc.common import ARC_PATH, ARC_TESTING_PATH, read_yaml_file, safe_copy_file
+from arc.common import ARC_TESTING_PATH, read_yaml_file, safe_copy_file
+from arc.reaction import ARCReaction
 from arc.species.converter import str_to_xyz
 from arc.species.species import ARCSpecies
+
+
+OH_ADJLIST = """1 O u1 p2 c0 {2,S}
+2 H u0 p0 c0 {1,S}"""
+
+OH_NASA = ("NASA(polynomials=[NASAPolynomial(coeffs=[3.49683, 0.000188285, -1.03135e-06, 1.63951e-09, "
+           "-6.45157e-13, 2675.74, 1.48391], Tmin=(10,'K'), Tmax=(974.045,'K')), "
+           "NASAPolynomial(coeffs=[3.44056, -0.000267412, 7.28022e-07, -2.88523e-10, 3.54839e-14, 2719.28, "
+           "1.92114], Tmin=(974.045,'K'), Tmax=(3000,'K'))], Tmin=(10,'K'), Tmax=(3000,'K'))")
+
+
+def _rmg_env_available() -> bool:
+    """Check whether the rmg_env conda environment is available."""
+    try:
+        result = subprocess.run(['conda', 'run', '-n', 'rmg_env', 'python', '-c', 'import rmgpy'],
+                                capture_output=True, timeout=60)
+        return result.returncode == 0
+    except Exception:
+        return False
+
+
+RMG_ENV = _rmg_env_available()
+
+
+def _make_oh_species(label: str) -> ARCSpecies:
+    """Return an OH ARCSpecies carrying enough computed thermo to be written to a library."""
+    spc = ARCSpecies(label=label, smiles='[OH]', multiplicity=2)
+    spc.final_xyz = str_to_xyz("""O 0.0 0.0 0.0\nH 0.0 0.0 0.97""")
+    spc.external_symmetry, spc.optical_isomers = 1, 1
+    spc.thermo.data = OH_NASA
+    spc.thermo.H298, spc.thermo.S298 = 30.93, 178.17
+    return spc
+
+
+class TestSaveThermoLibDuplicates(unittest.TestCase):
+    """
+    A reaction whose two reactants are the same species reaches save_thermo_lib as two separately
+    labeled entries with identical adjacency lists. RMG refuses to load a library containing both.
+    """
+
+    def setUp(self):
+        self.tmp_dir = tempfile.mkdtemp(prefix='test_thermo_lib_')
+        self.addCleanup(shutil.rmtree, self.tmp_dir, ignore_errors=True)
+
+    def _lib_path(self, name='aa_project'):
+        return os.path.join(self.tmp_dir, 'thermo', f'{name}.py')
+
+    def test_identical_species_written_once(self):
+        """The A+A duplicate is omitted from the library; the distinct species are both kept."""
+        r1, r2 = _make_oh_species('R1'), _make_oh_species('R2')
+        p1 = ARCSpecies(label='P1', smiles='O', multiplicity=1)
+        p1.final_xyz = str_to_xyz("""O 0.0 0.0 0.0\nH 0.0 0.0 0.96\nH 0.93 0.0 -0.24""")
+        p1.external_symmetry, p1.optical_isomers = 2, 1
+        p1.thermo.data = OH_NASA
+        p1.thermo.H298, p1.thermo.S298 = -240.63, 188.62
+        plotter.save_thermo_lib([r1, r2, p1], path=self.tmp_dir, name='aa_project', lib_long_desc='test')
+        with open(self._lib_path(), 'r') as f:
+            content = f.read()
+        self.assertIn('label = "R1"', content)
+        self.assertNotIn('label = "R2"', content)
+        self.assertIn('label = "P1"', content)
+        self.assertEqual(content.count('entry('), 2)
+
+    def test_distinct_species_all_written(self):
+        """Regression: species that are not duplicates are all written."""
+        a = _make_oh_species('A')
+        b = ARCSpecies(label='B', smiles='O', multiplicity=1)
+        b.final_xyz = str_to_xyz("""O 0.0 0.0 0.0\nH 0.0 0.0 0.96\nH 0.93 0.0 -0.24""")
+        b.external_symmetry, b.optical_isomers = 2, 1
+        b.thermo.data = OH_NASA
+        b.thermo.H298, b.thermo.S298 = -240.63, 188.62
+        plotter.save_thermo_lib([a, b], path=self.tmp_dir, name='distinct', lib_long_desc='test')
+        with open(self._lib_path('distinct'), 'r') as f:
+            content = f.read()
+        self.assertEqual(content.count('entry('), 2)
+        self.assertIn('label = "A"', content)
+        self.assertIn('label = "B"', content)
+
+    @unittest.skipUnless(RMG_ENV, 'rmg_env not available')
+    def test_generated_library_loads_in_rmg(self):
+        """The generated library must actually load with RMG, not merely look right."""
+        r1, r2 = _make_oh_species('R1'), _make_oh_species('R2')
+        plotter.save_thermo_lib([r1, r2], path=self.tmp_dir, name='aa_project', lib_long_desc='test')
+        loader = os.path.join(self.tmp_dir, 'load_lib.py')
+        with open(loader, 'w') as f:
+            f.write('import sys\n'
+                    'from rmgpy.data.thermo import ThermoLibrary\n'
+                    'from rmgpy.thermo import NASA, NASAPolynomial, ThermoData, Wilhoit\n'
+                    'local_context = {"ThermoData": ThermoData, "Wilhoit": Wilhoit,\n'
+                    '                 "NASAPolynomial": NASAPolynomial, "NASA": NASA}\n'
+                    'lib = ThermoLibrary()\n'
+                    f'lib.load({self._lib_path()!r}, local_context, {{}})\n'
+                    'sys.stdout.write("LOADED %d\\n" % len(lib.entries))\n')
+        result = subprocess.run(['conda', 'run', '-n', 'rmg_env', 'python', loader],
+                                capture_output=True, text=True, timeout=300)
+        self.assertEqual(result.returncode, 0,
+                         f'RMG could not load the generated thermo library:\n{result.stdout}\n{result.stderr}')
+        self.assertIn('LOADED 1', result.stdout)
+
+
+class TestSaveKineticsLibRotorNote(unittest.TestCase):
+    """The kinetics library states "No rotors considered" exactly when no TS rotor was treated."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix='test_kinetics_lib_rotors_')
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+
+    def save_and_read(self, rotors_dict, long_thermo_description='', saves=1):
+        """Save a one-reaction library whose TS carries ``rotors_dict`` and return its reactions.py text.
+
+        ``saves`` repeats the export on the SAME reaction object, which is what an ARC run does across
+        repeated exports and restarts: ``long_thermo_description`` is a persisted species attribute, not
+        a local, so anything appended to it survives into the next save.
+        """
+        rxn = ARCReaction(r_species=[ARCSpecies(label='nitroethane', smiles='CC[N+](=O)[O-]')],
+                          p_species=[ARCSpecies(label='ethyl_nitrite', smiles='CCON=O')])
+        rxn.ts_species = ARCSpecies(label='TS0', is_ts=True, xyz=str_to_xyz("""C 0.0 0.0 0.0
+                                                                                H 0.0 0.0 1.09"""))
+        rxn.ts_species.final_xyz = rxn.ts_species.get_xyz()
+        rxn.ts_species.rotors_dict = rotors_dict
+        rxn.ts_species.long_thermo_description = long_thermo_description
+        rxn.kinetics = {'A': (5.0, 's^-1'), 'n': 1.0, 'Ea': (20.0, 'kJ/mol')}
+        for _ in range(saves):
+            plotter.save_kinetics_lib(rxn_list=[rxn], path=self.tmpdir, name='test', lib_long_desc='')
+        with open(os.path.join(self.tmpdir, 'kinetics', 'reactions.py'), 'r') as f:
+            return f.read()
+
+    def test_treated_rotor_is_not_reported_as_absent(self):
+        """A TS with a successfully treated rotor must not be described as having none."""
+        content = self.save_and_read(rotors_dict={0: {'pivots': [1, 2], 'success': True}})
+        self.assertNotIn('No rotors considered for this TS.', content)
+
+    def test_untreated_rotors_are_reported_even_if_the_description_mentions_rotors(self):
+        """Rotors that were rejected or never completed count as untreated, whatever the free text says."""
+        content = self.save_and_read(rotors_dict={0: {'pivots': [1, 2], 'success': False},
+                                                  1: {'pivots': [2, 3], 'success': None}},
+                                     long_thermo_description='Hindered rotors were scanned at B3LYP.')
+        self.assertIn('No rotors considered for this TS.', content)
+
+    def test_ts_without_rotors_dict_is_reported(self):
+        """A TS that never had a rotors_dict is described as having no rotors."""
+        content = self.save_and_read(rotors_dict=None)
+        self.assertIn('No rotors considered for this TS.', content)
+
+    def test_the_note_is_written_once_however_often_the_library_is_saved(self):
+        """Exporting the same reaction repeatedly must not stack the sentence up.
+
+        The note is appended to ``long_thermo_description``, which persists on the species and through
+        restart.yml, so an unconditional append writes it once per save. The substring guard this
+        replaced happened to prevent that; deciding from the rotor data has to prevent it explicitly.
+        """
+        content = self.save_and_read(rotors_dict={0: {'pivots': [1, 2], 'success': None}}, saves=3)
+        self.assertEqual(content.count('No rotors considered for this TS.'), 1)
+
+    def test_a_stale_note_is_dropped_once_a_rotor_is_treated(self):
+        """A note left by an earlier export must not outlive the condition that produced it.
+
+        A TS whose rotor failed in one session and succeeded in the next carries the old sentence in
+        its description, which would then contradict the model actually shipped -- the same class of
+        error as the substring guard this change replaced, just in the other direction.
+        """
+        content = self.save_and_read(rotors_dict={0: {'pivots': [1, 2], 'success': True}},
+                                     long_thermo_description='\nNo rotors considered for this TS.')
+        self.assertNotIn('No rotors considered for this TS.', content)
 
 
 class TestPlotter(unittest.TestCase):
     """
     Contains unit tests for the parser functions
     """
+
+    def setUp(self):
+        """A method that is run before each unit test in this class."""
+        self.scratch_dir = tempfile.mkdtemp(prefix='arc_test_plotter_')
+        self.addCleanup(shutil.rmtree, self.scratch_dir, ignore_errors=True)
+        self.project_directory = os.path.join(self.scratch_dir, 'arc_project_for_testing_delete_after_usage')
 
     def test_save_geo(self):
         """Test saving the geometry files for a species"""
@@ -31,8 +205,7 @@ H       1.12173564   -0.45689176    0.87930074
 H      -1.16115119    0.31478894    0.81506145
 H      -1.16115119    0.31478894   -0.81506145""")
         spc.opt_level = 'opt/level'
-        project = 'arc_project_for_testing_delete_after_usage'
-        project_directory = os.path.join(ARC_PATH, 'Projects', project)
+        project_directory = self.project_directory
         xyz_path = os.path.join(project_directory, 'output', 'Species', spc.label, 'geometry', 'methylamine.xyz')
         gjf_path = os.path.join(project_directory, 'output', 'Species', spc.label, 'geometry', 'methylamine.gjf')
         plotter.save_geo(species=spc, project_directory=project_directory)
@@ -68,8 +241,7 @@ H      -1.16115119    0.31478894   -0.81506145
 
     def test_augment_arkane_yml_file_with_mol_repr(self):
         """Test the augment_arkane_yml_file_with_mol_repr() function"""
-        project = 'arc_project_for_testing_delete_after_usage'
-        project_directory = os.path.join(ARC_PATH, 'Projects', project)
+        project_directory = self.project_directory
         n4h6_yml_path = os.path.join(ARC_TESTING_PATH, 'yml_testing', 'N4H6.yml')
         n4h6_yml_path_copy = os.path.join(project_directory, 'Species', 'N4H6', 'N4H6.yml')
         os.makedirs(os.path.join(project_directory, 'Species', 'N4H6'), exist_ok=True)
@@ -83,8 +255,7 @@ H      -1.16115119    0.31478894   -0.81506145
 
     def test_save_conformers_file(self):
         """test the save_conformers_file function"""
-        project = 'arc_project_for_testing_delete_after_usage'
-        project_directory = os.path.join(ARC_PATH, 'Projects', project)
+        project_directory = self.project_directory
         label = 'butanol'
         spc1 = ARCSpecies(label=label, smiles='CCCCO')
         spc1.generate_conformers(n_confs=3)
@@ -100,11 +271,10 @@ H      -1.16115119    0.31478894   -0.81506145
 
     def test_save_rotor_text_file(self):
         """Test the save_rotor_text_file function"""
-        project = 'arc_project_for_testing_delete_after_usage'
         angles = [0, 90, 180, 270, 360]
         energies = [0, 10, 0, 10, 0]
         pivots = [1, 2]
-        path = os.path.join(ARC_PATH, 'Projects', project, 'rotors', '{0}_directed_scan.txt'.format(pivots))
+        path = os.path.join(self.project_directory, 'rotors', '{0}_directed_scan.txt'.format(pivots))
         plotter.save_rotor_text_file(angles, energies, path)
         self.assertTrue(os.path.isfile(path))
         with open(path, 'r') as f:
@@ -113,7 +283,7 @@ H      -1.16115119    0.31478894   -0.81506145
 
     def test_log_bde_report(self):
         """Test the log_bde_report() function"""
-        path = os.path.join(ARC_TESTING_PATH, 'bde_report_test.txt')
+        path = os.path.join(self.scratch_dir, 'bde_report_test.txt')
         bde_report = {'aniline': {(1, 2): 431.43, (5, 8): 465.36, (6, 9): 458.70, (3, 10): 463.16, (4, 11): 463.16,
                                   (7, 12): 458.70, (1, 13): 372.31, (1, 14): 372.31, (5, 6): 'N/A'}}
         xyz = """N       2.28116100   -0.20275000   -0.29653100
@@ -178,62 +348,57 @@ H      -1.16115119    0.31478894   -0.81506145
     def test_make_multi_species_output_file(self):
         """Test the make_multi_species_output_file function"""
         # The xyzs used in the ARCSpecies are dummy xyzs, they are not the actual xyzs used in the output file
+        path = os.path.join(self.scratch_dir, 'mltspc_output.out')
+        safe_copy_file(source=os.path.join(ARC_TESTING_PATH, 'mltspc_output.out'), destination=path)
         plotter.make_multi_species_output_file(species_list=[ARCSpecies(label='water', smiles='O', multi_species='mltspc1'),
                                                              ARCSpecies(label='acetylene', smiles='C#C', multi_species='mltspc1'),
                                                              ARCSpecies(label='N-Valeric_Acid', smiles='CCCCC(O)=O', multi_species='mltspc1')],
                                                label='mltspc1',
-                                               path=os.path.join(ARC_TESTING_PATH, 'mltspc_output.out'),
+                                               path=path,
                                                )
-        self.assertTrue(os.path.isfile(os.path.join(ARC_TESTING_PATH, 'water.log')))
-        self.assertTrue(os.path.isfile(os.path.join(ARC_TESTING_PATH, 'acetylene.log')))
-        self.assertTrue(os.path.isfile(os.path.join(ARC_TESTING_PATH, 'N-Valeric_Acid.log')))
+        self.assertTrue(os.path.isfile(os.path.join(self.scratch_dir, 'water.log')))
+        self.assertTrue(os.path.isfile(os.path.join(self.scratch_dir, 'acetylene.log')))
+        self.assertTrue(os.path.isfile(os.path.join(self.scratch_dir, 'N-Valeric_Acid.log')))
 
     def test_delete_multi_species_output_file(self):
         """Test the delete_multi_species_output_file function"""
         # The xyzs used in the ARCSpecies are dummy xyzs, they are not the actual xyzs used in the output file
+        path = os.path.join(self.scratch_dir, 'mltspc_output.out')
+        safe_copy_file(source=os.path.join(ARC_TESTING_PATH, 'mltspc_output.out'), destination=path)
         species_list = [ARCSpecies(label='water', smiles='O', multi_species='mltspc1'),
                         ARCSpecies(label='acetylene', smiles='C#C', multi_species='mltspc1'),
                         ARCSpecies(label='N-Valeric_Acid', smiles='CCCCC(O)=O', multi_species='mltspc1')]
         multi_species_path_dict = plotter.make_multi_species_output_file(species_list=species_list,
                                                                          label='mltspc1',
-                                                                         path=os.path.join(ARC_TESTING_PATH, 'mltspc_output.out'),
+                                                                         path=path,
                                                                          )
-        self.assertTrue(os.path.isfile(os.path.join(ARC_TESTING_PATH, 'water.log')))
-        self.assertTrue(os.path.isfile(os.path.join(ARC_TESTING_PATH, 'acetylene.log')))
-        self.assertTrue(os.path.isfile(os.path.join(ARC_TESTING_PATH, 'N-Valeric_Acid.log')))
+        self.assertTrue(os.path.isfile(os.path.join(self.scratch_dir, 'water.log')))
+        self.assertTrue(os.path.isfile(os.path.join(self.scratch_dir, 'acetylene.log')))
+        self.assertTrue(os.path.isfile(os.path.join(self.scratch_dir, 'N-Valeric_Acid.log')))
         plotter.delete_multi_species_output_file(species_list=species_list,
                                                  label='mltspc1',
                                                  multi_species_path_dict=multi_species_path_dict,
                                                  )
-        self.assertFalse(os.path.isfile(os.path.join(ARC_TESTING_PATH, 'water.log')))
-        self.assertFalse(os.path.isfile(os.path.join(ARC_TESTING_PATH, 'acetylene.log')))
-        self.assertFalse(os.path.isfile(os.path.join(ARC_TESTING_PATH, 'N-Valeric_Acid.log')))
+        self.assertFalse(os.path.isfile(os.path.join(self.scratch_dir, 'water.log')))
+        self.assertFalse(os.path.isfile(os.path.join(self.scratch_dir, 'acetylene.log')))
+        self.assertFalse(os.path.isfile(os.path.join(self.scratch_dir, 'N-Valeric_Acid.log')))
 
     def test_save_irc_traj_animation(self):
         """Test the save_irc_traj_animation function"""
         irc_f_path = os.path.join(ARC_TESTING_PATH, 'irc', 'rxn_1_irc_1.out')
         irc_r_path = os.path.join(ARC_TESTING_PATH, 'irc', 'rxn_1_irc_2.out')
-        out_path = os.path.join(ARC_TESTING_PATH, 'irc', 'rxn_1_irc_animation.out')
+        out_path = os.path.join(self.scratch_dir, 'irc', 'rxn_1_irc_animation.out')
+        os.makedirs(os.path.dirname(out_path), exist_ok=True)
         self.assertFalse(os.path.isfile(out_path))
         plotter.save_irc_traj_animation(irc_f_path, irc_r_path, out_path)
         self.assertTrue(os.path.isfile(out_path))
 
-
-    @classmethod
-    def tearDownClass(cls):
-        """A function that is run ONCE after all unit tests in this class."""
-        project = 'arc_project_for_testing_delete_after_usage'
-        project_directory = os.path.join(ARC_PATH, 'Projects', project)
-        shutil.rmtree(project_directory, ignore_errors=True)
-        files_to_remove = [os.path.join(ARC_TESTING_PATH, 'bde_report_test.txt'),
-                           os.path.join(ARC_TESTING_PATH, 'water.log'),
-                           os.path.join(ARC_TESTING_PATH, 'acetylene.log'),
-                           os.path.join(ARC_TESTING_PATH, 'N-Valeric_Acid.log'),
-                           os.path.join(ARC_TESTING_PATH, 'irc', 'rxn_1_irc_animation.out'),
-                           ]
-        for file_path in files_to_remove:
-            if os.path.isfile(file_path):
-                os.remove(file_path)
+    def test_draw_kinetics_plots_bare_scalar_t_max(self):
+        """Regression test: a bare scalar T_max must be used as-is, not silently replaced by T_min
+        (a prior bug normalized T_max to (T_min, 'K') instead of (T_max, 'K'))"""
+        with patch.object(plotter.np, 'linspace') as mock_linspace:
+            plotter.draw_kinetics_plots(rxn_list=[], T_min=500, T_max=3000, T_count=10)
+        mock_linspace.assert_called_once_with(500, 3000, 10)
 
 
 if __name__ == '__main__':

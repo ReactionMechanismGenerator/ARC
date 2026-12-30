@@ -3,6 +3,12 @@ ARC's settings
 
 You may keep a short version of this file in a local ".arc" folder under your home folder.
 Any definitions made to the local file will take precedence over this file.
+
+``ts_adapters`` lists the TS search methods to try for a reaction; user guesses are always allowed. The default is
+every adapter registered in ``ts_adapters_by_rmg_family`` (arc/job/adapters/common.py) except ``opt_in_ts_adapters``.
+A listed adapter runs only if it is registered for the RMG family of the reaction. For a unimolecular reaction
+without a registered family, the ones in ``ts_adapters_for_unknown_unimolecular`` run.
+The seed builder of the XY_Addition_MultipleBond family runs only if 'crest' is listed.
 """
 
 import glob
@@ -21,6 +27,12 @@ from arc.settings.external_paths import (
 # Users should update the following server dictionary.
 # Instructions for RSA key generation can be found here:
 # https://www.digitalocean.com/community/tutorials/how-to-set-up-ssh-keys--2
+# 'key' is the path to the SSH *private* key to authenticate with, and is optional:
+# omit it to authenticate via a running ssh-agent (including a forwarded one) or via the
+# default key paths '~/.ssh/id_rsa', '~/.ssh/id_ecdsa' and '~/.ssh/id_ed25519'.
+# ARC does not read '~/.ssh/config', so IdentityFile/ProxyJump/ProxyCommand have no effect.
+# Set 'strict_host_key_checking': True on a server to refuse hosts absent from known_hosts
+# instead of only warning about them.
 # If ARC is being executed on a server, and ESS are available on that server, define a server named 'local',
 # for which only the cluster software and username are required.
 # servers = {
@@ -28,7 +40,6 @@ from arc.settings.external_paths import (
 #         'cluster_soft': 'OGE',  # Oracle Grid Engine (Sun Grin Engine)
 #         'address': 'pharos.mit.edu',
 #         'un': '<username>',
-#         'key': '/home/<username>/.ssh/known_hosts',
 #     },
 #     'rmg': {
 #         'cluster_soft': 'Slurm',  # Simple Linux Utility for Resource Management
@@ -46,6 +57,7 @@ servers = {
     'server1': {
         'cluster_soft': 'OGE',
         'address': 'server1.host.edu',
+        'path': '/home',  # an absolute path on the server holding the user directories; ARC runs under <path>/<un>/runs/ARC_Projects/
         'un': '<username>',
         'key': 'path_to_rsa_key',
         'max_simultaneous_jobs': 10,  # optional, "check_status_command" must be set to only return jobs for your user
@@ -53,6 +65,7 @@ servers = {
     'server2': {
         'cluster_soft': 'Slurm',
         'address': 'server2.host.edu',
+        'path': '/home',  # an absolute path on the server holding the user directories; ARC runs under <path>/<un>/runs/ARC_Projects/
         'un': '<username>',
         'key': 'path_to_rsa_key',
         'cpus': 24,  # number of cpu's per node, optional (default: 8)
@@ -61,6 +74,7 @@ servers = {
     'server3': {
         'cluster_soft': 'PBS',
         'address': 'server3.host.edu',
+        'path': '/home',  # an absolute path on the server holding the user directories; ARC runs under <path>/<un>/runs/ARC_Projects/
         'un': '<username>',
         'key': 'path_to_rsa_key',
     },
@@ -107,11 +121,7 @@ global_ess_settings = {
 # Electronic structure software ARC may access (use lowercase):
 supported_ess = ['cfour', 'gaussian', 'mockter', 'molpro', 'orca', 'qchem', 'terachem', 'onedmin', 'xtb', 'torchani', 'openbabel', 'ase', 'pyscf']
 
-# TS methods to try when appropriate for a reaction (other than user guesses which are always allowed):
-# Note: 'goflow' and 'rits' are intentionally NOT in the default — their envs
-# (goflow_env / rits_env + pretrained checkpoints) are heavyweight, so users
-# opt in explicitly via ``ts_adapters: ['goflow', ...]`` in their input.yml.
-ts_adapters = ['heuristics', 'linear', 'AutoTST', 'GCN', 'xtb_gsm', 'orca_neb']
+ts_adapters = ['heuristics', 'linear', 'autotst', 'gcn', 'xtb_gsm', 'orca_neb', 'kinbot', 'goflow']
 
 # List here job types to execute by default
 default_job_types = {'conf_opt': True,        # defaults to True if not specified
@@ -123,6 +133,7 @@ default_job_types = {'conf_opt': True,        # defaults to True if not specifie
                      'rotors': True,          # defaults to True if not specified
                      'irc': True,             # defaults to True if not specified
                      'orbitals': False,       # defaults to False if not specified
+                     'stability': False,
                      'lennard_jones': False,  # defaults to False if not specified
                      'bde': False,            # defaults to False if not specified
                      }
@@ -146,6 +157,16 @@ levels_ess = {
     # PySCF is opt-in: request it explicitly (e.g. Level(..., software='pyscf')).
 }
 
+# Status commands. Exit status 0 is an answer, also for an empty queue; any other exit status is an unreadable queue.
+# Exit status 127 (command not installed) raises a SettingsError if the server's queue has not answered once in this
+# run; on the local machine it reads as no jobs while ARC tracks no local queue job and the local server sets no
+# `max_simultaneous_jobs`. A pipeline exits with its last command's status, e.g., `grep` exits with 1 on no match.
+# While a server's queue is unreadable, ARC keeps the jobs it tracks there running, and puts off new submissions there
+# if the server sets `max_simultaneous_jobs`.
+# After `queue_outage_limit_hrs` hours (default 4, e.g. `queue_outage_limit_hrs = 12` in ~/.arc/settings.py), ARC stops
+# polling that server and leaves its jobs in restart.yml for a restart.
+# A status command attempt that does not answer within `queue_query_timeout` seconds (default 120) is stopped and
+# counts as a failed attempt.
 check_status_command = {'OGE': 'export SGE_ROOT=/opt/sge; /opt/sge/bin/lx24-amd64/qstat -u $USER',
                         'Slurm': '/usr/bin/squeue -u $USER',
                         'PBS': '/usr/local/bin/qstat -u $USER',
@@ -198,6 +219,7 @@ input_filenames = {'ase': 'input.yml',
 
 output_filenames = {'ase': 'output.yml',
                     'cfour': 'output.out',
+                    'crest': 'output.yml',
                     'gaussian': 'input.log',
                     'gcn': 'output.yml',
                     'goflow': 'output.yml',
@@ -226,7 +248,17 @@ default_levels_of_theory = {'conformer': 'wb97xd/def2svp',  # it's recommended t
                             'irc': 'wb97xd/def2tzvp',  # should be the same level as opt
                             'orbitals': 'wb97x-d3/def2tzvp',  # save orbitals for visualization
                             'scan_for_composite': 'B3LYP/CBSB7',  # This is the frequency level of CBS-QB3
-                            'freq_for_composite': 'B3LYP/CBSB7',  # This is the frequency level of CBS-QB3
+                            # Keyed by composite method. Each composite protocol prescribes its own
+                            # frequency level, and data/freq_scale_factors.yml stores that protocol's
+                            # own ZPE scale factor x 1.014 (see the 'note' fields there). Pairing a
+                            # composite with another protocol's frequency level therefore applies a
+                            # factor fitted against a different basis -- silently, in a job that
+                            # converges and terminates normally. A composite absent from this mapping
+                            # raises rather than defaulting; set `freq_level` explicitly to override.
+                            'freq_for_composite': {'cbs-qb3': 'B3LYP/CBSB7',
+                                                   'cbs-qb3-paraskevas': 'B3LYP/CBSB7',
+                                                   'g4': 'B3LYP/6-31G(2df,p)',  # G4's prescribed level
+                                                   },
                             'irc_for_composite': 'B3LYP/CBSB7',  # This is the frequency level of CBS-QB3
                             'orbitals_for_composite': 'B3LYP/CBSB7',  # This is the frequency level of CBS-QB3
                             }
@@ -360,6 +392,8 @@ pipe_settings = {
     'enabled': False,          # Set to True to enable pipe mode (it is off by default, use it for large compute campaigns).
     'min_tasks': 10,           # Minimum batch size to trigger pipe mode.
     'max_workers': 100,        # Upper bound on array worker slots per PipeRun.
+    'max_queued_jobs': None,   # The per-user job limit of the queue, if you know it (e.g., 40). None lets ARC read it from
+                               # the scheduler and, whatever it reads, shrink a job array the queue refuses.
     'run_locally': False,      # Run the pipe array as a local pool of worker processes instead of
                                # submitting it to a queue. Use on a workstation with no queueing
                                # system (e.g., to parallelize local PySCF jobs).
@@ -367,7 +401,7 @@ pipe_settings = {
                                # budget (the 'local' server's 'cpus') and available memory. Set an
                                # int to override; note an explicit value wins outright and can exceed
                                # the CPU budget, so total cores may pass servers['local']['cpus'].
-    'max_attempts': 3,         # Retry budget per task before terminal failure.
+    'max_attempts': 3,         # Retry budget per task before terminal failure; also the submission attempts of a pipe job array.
     'lease_duration_hrs': 1,   # Worker lease duration in hours (default 1h).
     'env_setup': {},           # Engine-specific shell setup commands, e.g.,
                                # {'gaussian': 'source /usr/local/g09/setup.sh',
@@ -401,6 +435,14 @@ kinbot_uma_settings = {
 
 # ARC families folder path
 ARC_FAMILIES_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), 'data', 'families')
+
+# The RMG reaction family set ARC uses to determine and validate reaction families whenever a
+# family set is not given explicitly. 'default' considers only RMG's recommended families, as is
+# appropriate for mechanism generation. Any other family set defined in
+# RMG-database/input/kinetics/families/recommended.py may be used (e.g. 'halogens'), as may 'all',
+# which unions the sets whose label does not contain 'surface' with the families that exist as RMG
+# database directories.
+rmg_family_set = 'default'
 
 # Default environment names for sister repos
 TS_GCN_PYTHON, TANI_PYTHON, UMA_PYTHON, AUTOTST_PYTHON, KINBOT_PYTHON, GOFLOW_PYTHON, GOFLOW_REPO_PATH, \
@@ -571,3 +613,14 @@ for path in rmg_db_candidates:
     if path and os.path.isdir(path):
         RMG_DB_PATH = path
         break
+
+# CREST (an opt-in TS-search wrapper, see docs/source/TS_search.rst).
+# CREST_PATH is the crest executable, CREST_ENV_PATH a shell line that activates the environment
+# providing it (either one is sufficient). Leave both as None to have ARC locate CREST when it is
+# first used: it then looks for versioned standalone builds under CREST_STANDALONE_DIR (or the
+# ARC_CREST_STANDALONE_DIR environment variable), then in the common conda/mamba 'crest_env'
+# locations under the home directory, and finally on PATH.
+CREST_PATH = None
+CREST_ENV_PATH = None
+CREST_STANDALONE_DIR = None
+

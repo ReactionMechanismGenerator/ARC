@@ -9,12 +9,13 @@ import importlib.util
 import os
 import shutil
 import subprocess
+import tempfile
 import unittest
 from unittest.mock import patch
 
 from arc.common import ARC_PATH, ARC_TESTING_PATH, read_yaml_file
+from arc.exceptions import DependencyError
 import arc.job.adapters.ts.gcn_ts as ts_gcn
-from arc.job.adapters.ts.gcn_ts import GCNAdapter
 from arc.reaction import ARCReaction
 from arc.species.converter import str_to_xyz
 from arc.species.species import ARCSpecies, TSGuess
@@ -72,8 +73,7 @@ class TestGCNAdapter(unittest.TestCase):
         Tests run in parallel (pytest-xdist), so each test gets its own directory.
         """
         self.maxDiff = None
-        self.output_dir = os.path.join(ARC_TESTING_PATH, f'GCN_{self._testMethodName}')
-        os.makedirs(self.output_dir, exist_ok=True)
+        self.output_dir = tempfile.mkdtemp(prefix='arc_test_gcn_')
         self.addCleanup(shutil.rmtree, self.output_dir, ignore_errors=True)
         self.reactant_path = os.path.join(self.output_dir, 'react.sdf')
         self.product_path = os.path.join(self.output_dir, 'prod.sdf')
@@ -85,16 +85,16 @@ class TestGCNAdapter(unittest.TestCase):
         return ARCReaction(r_species=[ARCSpecies(label='nC3H7', smiles='[CH2]CC')],
                            p_species=[ARCSpecies(label='iC3H7', smiles='C[CH]C')])
 
-    def get_adapter(self, rxn: ARCReaction) -> GCNAdapter:
+    def get_adapter(self, rxn: ARCReaction) -> ts_gcn.GCNAdapter:
         """Get a GCNAdapter instance for testing."""
         project_dir = os.path.join(self.output_dir, 'project')
-        return GCNAdapter(job_type='tsg',
-                          reactions=[rxn],
-                          testing=True,
-                          project='test_GCNAdapter',
-                          project_directory=project_dir,
-                          dihedral_increment=1,
-                          )
+        return ts_gcn.GCNAdapter(job_type='tsg',
+                                 reactions=[rxn],
+                                 testing=True,
+                                 project='test_GCNAdapter',
+                                 project_directory=project_dir,
+                                 dihedral_increment=1,
+                                 )
 
     def test_gcn_available(self):
         """Test the gcn_available() function."""
@@ -175,7 +175,7 @@ class TestGCNAdapter(unittest.TestCase):
         rxn = self.get_reaction()
         adapter = self.get_adapter(rxn)
         with patch.object(ts_gcn, 'TS_GCN_PYTHON', '/fake/envs/ts_gcn/bin/python'), \
-                patch.object(ts_gcn, 'gcn_available', return_value=True), \
+                patch.object(ts_gcn, 'engine_unavailable_reason', return_value=None), \
                 patch.object(ts_gcn, 'run_in_conda_env',
                              side_effect=fake_run_in_conda_env_factory()) as mock_run:
             adapter.execute_incore()
@@ -199,14 +199,23 @@ class TestGCNAdapter(unittest.TestCase):
         self.assertTrue(all(tsg.success for tsg in rxn.ts_species.ts_guesses))
 
     def test_execute_incore_gcn_unavailable(self):
-        """Test that execution degrades gracefully (no crash, no subprocess) when the ts_gcn env is missing."""
+        """Test that execution raises a DependencyError naming the cause, with no subprocess, when the ts_gcn env is missing."""
         rxn = self.get_reaction()
         adapter = self.get_adapter(rxn)
         with patch.object(ts_gcn, 'TS_GCN_PYTHON', None), \
                 patch.object(ts_gcn, 'run_in_conda_env') as mock_run:
-            adapter.execute_incore()
+            with self.assertRaisesRegex(DependencyError, 'TS_GCN_PYTHON'):
+                adapter.execute_incore()
         mock_run.assert_not_called()
         self.assertTrue(rxn.ts_species is None or len(rxn.ts_species.ts_guesses) == 0)
+
+    def test_execute_incore_reports_the_reason_it_checked(self):
+        """Test that the guard checks the engine once and raises with the reason from that check."""
+        adapter = self.get_adapter(self.get_reaction())
+        with patch.object(ts_gcn, 'engine_unavailable_reason', side_effect=['the env vanished', None]) as reason_mock:
+            with self.assertRaisesRegex(DependencyError, 'GCN is not available: the env vanished'):
+                adapter.execute_incore()
+        self.assertEqual(reason_mock.call_count, 1)
 
     def test_process_tsg(self):
         """Test the process_tsg() function."""
@@ -227,6 +236,34 @@ class TestGCNAdapter(unittest.TestCase):
         self.assertEqual(len(ts_species.ts_guesses), 1)
 
 
+    def test_process_tsg_duplicate_credits_gcn_in_method_sources(self):
+        """A GCN guess that matches an existing guess adds 'gcn' to that guess's method_sources."""
+        ts_xyz = str_to_xyz(os.path.join(ARC_TESTING_PATH, 'opt', 'TS_nC3H7-iC3H7.out'))
+        ts_species = ARCSpecies(label='TS', is_ts=True)
+        existing = TSGuess(method='KinBot', method_direction='F', index=0, success=True, xyz=ts_xyz)
+        ts_species.ts_guesses.append(existing)
+        ts_gcn.process_tsg(direction='R',
+                           ts_xyz=ts_xyz,
+                           local_path=self.output_dir,
+                           ts_species=ts_species,
+                           tsg=TSGuess(method='GCN', method_direction='R', index=1),
+                           )
+        self.assertEqual(len(ts_species.ts_guesses), 1)
+        self.assertEqual(ts_species.ts_guesses[0].method_sources, ['kinbot', 'gcn'])
+
+    def test_process_tsg_skips_earlier_guess_without_coordinates(self):
+        """An earlier successful guess with no coordinates does not stop GCN from adding its guess."""
+        ts_species = ARCSpecies(label='TS', is_ts=True)
+        ts_species.ts_guesses.append(TSGuess(method='GoFlow', index=0, success=True))
+        ts_gcn.process_tsg(direction='R',
+                           ts_xyz=str_to_xyz(os.path.join(ARC_TESTING_PATH, 'opt', 'TS_nC3H7-iC3H7.out')),
+                           local_path=self.output_dir,
+                           ts_species=ts_species,
+                           tsg=TSGuess(method='GCN', method_direction='R', index=1),
+                           )
+        self.assertTrue(ts_species.ts_guesses[-1].success)
+        self.assertEqual(len(ts_species.ts_guesses), 2)
+
 class TestGCNScript(unittest.TestCase):
     """
     Contains unit tests for the standalone gcn_script.py
@@ -238,8 +275,7 @@ class TestGCNScript(unittest.TestCase):
         A method that is run before each unit test in this class.
         """
         self.maxDiff = None
-        self.output_dir = os.path.join(ARC_TESTING_PATH, f'GCN_script_{self._testMethodName}')
-        os.makedirs(self.output_dir, exist_ok=True)
+        self.output_dir = tempfile.mkdtemp(prefix='arc_test_gcn_script_')
         self.addCleanup(shutil.rmtree, self.output_dir, ignore_errors=True)
         self.gcn_script = load_gcn_script()
 

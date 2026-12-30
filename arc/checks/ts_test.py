@@ -8,7 +8,8 @@ This module contains unit tests for the arc.checks.ts module
 import unittest
 import os
 import shutil
-from unittest.mock import patch
+import tempfile
+from unittest.mock import Mock, patch
 
 import numpy as np
 
@@ -33,6 +34,8 @@ class TestTSChecks(unittest.TestCase):
         A method that is run before all unit tests in this class.
         """
         cls.maxDiff = None
+        cls.scratch_dir = tempfile.mkdtemp(prefix='arc_test_ts_checks_')
+        cls.addClassCleanup(shutil.rmtree, cls.scratch_dir, ignore_errors=True)
 
         cls.rms_list_1 = [0.01414213562373095, 0.05, 0.04, 0.5632938842203065, 0.7993122043357026, 0.08944271909999159,
                           0.10677078252031312, 0.09000000000000001, 0.05, 0.09433981132056604]
@@ -105,9 +108,7 @@ class TestTSChecks(unittest.TestCase):
                                job_type='composite',
                                level=Level(method='CBS-QB3'),
                                project='test_project',
-                               project_directory=os.path.join(ARC_PATH,
-                                                              'Projects',
-                                                              'arc_project_for_testing_delete_after_usage4'),
+                               project_directory=os.path.join(cls.scratch_dir, 'job1_project'),
                                )
 
         cls.rxn_3 = ARCReaction(r_species=[ARCSpecies(label='NH3', smiles='N'), ARCSpecies(label='H', smiles='[H]')],
@@ -215,7 +216,7 @@ class TestTSChecks(unittest.TestCase):
                                    (-1.1265684046717404, -0.2344009055503307, -1.0127644068816903))}
 
         cls.species_dict_8 = {spc.label: spc for spc in cls.rxn_8.r_species + cls.rxn_8.p_species + [cls.rxn_8.ts_species]}
-        cls.project_directory_8 = os.path.join(ts.ARC_PATH, 'Projects', 'arc_project_for_testing_delete_after_usage5')
+        cls.project_directory_8 = os.path.join(cls.scratch_dir, 'rxn_8_project')
         cls.output_dict_8 = {'iC3H7': {'paths': {'freq': os.path.join(ARC_TESTING_PATH, 'freq', 'iC3H7.out'),
                                                  'sp': os.path.join(ARC_TESTING_PATH, 'opt', 'iC3H7.out'),
                                                  'opt': os.path.join(ARC_TESTING_PATH, 'opt', 'iC3H7.out'),
@@ -391,6 +392,178 @@ class TestTSChecks(unittest.TestCase):
         ts.check_rxn_e0(reaction=rxn_copy, verbose=True)
         self.assertTrue(rxn_copy.ts_species.ts_checks['E0'])
 
+    def _make_project_with_freq_files(self, labels, species_dict, output_dict, copy_files=True):
+        """Create a temporary project directory that holds a real freq.out for each of ``labels``."""
+        project_directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, project_directory, ignore_errors=True)
+        if copy_files:
+            for label in labels:
+                folder = 'rxns' if species_dict[label].is_ts else 'Species'
+                base_path = os.path.join(project_directory, 'output', folder, label, 'geometry')
+                os.makedirs(base_path)
+                shutil.copy(src=next(iter(output_dict.values()))['paths']['freq'],
+                            dst=os.path.join(base_path, 'freq.out'))
+        return project_directory
+
+    def _fake_statmech_factory(self, e0_by_label, calls):
+        """Return a ``statmech_factory`` replacement whose ``compute_thermo()`` sets E0 values by species label."""
+        def factory(**kwargs):
+            calls.append(kwargs)
+            adapter = Mock()
+            def compute_thermo(e0_only=False, skip_rotors=False):
+                for spc in kwargs['species']:
+                    if spc.label in e0_by_label:
+                        spc.e0 = e0_by_label[spc.label]
+            adapter.compute_thermo.side_effect = compute_thermo
+            return adapter
+        return factory
+
+    def _rxn_8_with_preset_e0(self, well_e0=500.0, ts_e0=None):
+        """Return a copy of rxn_8 whose wells (and optionally TS) carry preset E0 values."""
+        rxn = self.rxn_8.copy()
+        rxn.ts_species.populate_ts_checks()
+        for spc in rxn.r_species + rxn.p_species:
+            spc.e0 = well_e0
+        rxn.ts_species.e0 = ts_e0
+        return rxn
+
+    def _compute_rxn_8_e0(self, rxn, e0_by_label, calls, project_directory):
+        with patch.object(ts, 'statmech_factory', side_effect=self._fake_statmech_factory(e0_by_label, calls)):
+            return ts.compute_rxn_e0(reaction=rxn,
+                                     species_dict=self.species_dict_8,
+                                     project_directory=project_directory,
+                                     kinetics_adapter='arkane',
+                                     output=self.output_dict_8,
+                                     sp_level=Level(repr='cbs-qb3'),
+                                     freq_scale_factor=1.0,
+                                     )
+
+    def test_compute_rxn_e0_ignores_preset_e0_values(self):
+        """Test that compute_rxn_e0() computes E0 for all participants and leaves the given reaction untouched."""
+        rxn = self._rxn_8_with_preset_e0()
+        project_directory = self._make_project_with_freq_files(['nC3H7', 'iC3H7', 'TS8'],
+                                                               self.species_dict_8, self.output_dict_8)
+        calls = list()
+        rxn_copy = self._compute_rxn_8_e0(rxn, {'nC3H7': 100.0, 'iC3H7': 90.0, 'TS8': 200.0}, calls,
+                                          project_directory)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(sorted(spc.label for spc in calls[0]['species']), ['TS8', 'iC3H7', 'nC3H7'])
+        self.assertIsNone(calls[0]['bac_type'])
+        self.assertAlmostEqual(rxn_copy.r_species[0].e0, 100.0)
+        self.assertAlmostEqual(rxn_copy.p_species[0].e0, 90.0)
+        self.assertAlmostEqual(rxn_copy.ts_species.e0, 200.0)
+        self.assertAlmostEqual(rxn.r_species[0].e0, 500.0)
+        self.assertAlmostEqual(rxn.p_species[0].e0, 500.0)
+        self.assertIsNone(rxn.ts_species.e0)
+
+    def test_compute_rxn_e0_does_not_keep_a_preset_e0_the_statmech_run_did_not_produce(self):
+        """Test that a preset well E0 is dropped, not kept, when the statmech run yields no E0 for that well."""
+        rxn = self._rxn_8_with_preset_e0()
+        project_directory = self._make_project_with_freq_files(['nC3H7', 'iC3H7', 'TS8'],
+                                                               self.species_dict_8, self.output_dict_8)
+        rxn_copy = self._compute_rxn_8_e0(rxn, {'iC3H7': 90.0, 'TS8': 200.0}, list(), project_directory)
+        self.assertIsNone(rxn_copy.r_species[0].e0)
+        self.assertAlmostEqual(rxn_copy.p_species[0].e0, 90.0)
+        self.assertAlmostEqual(rxn.r_species[0].e0, 500.0)
+
+    def test_compute_rxn_e0_passes_each_label_once(self):
+        """Test that compute_rxn_e0() gives the statmech run one object per label for an identity reaction."""
+        ch3, ch4, ts_spc = (ARCSpecies(label='CH3', smiles='[CH3]'), ARCSpecies(label='CH4', smiles='C'),
+                            ARCSpecies(label='TS_id', is_ts=True))
+        rxn = ARCReaction(r_species=[ch3, ch4],
+                          p_species=[ARCSpecies(label='CH4', smiles='C'), ARCSpecies(label='CH3', smiles='[CH3]')])
+        rxn.ts_species = ts_spc
+        rxn.ts_label = 'TS_id'
+        species_dict = {'CH3': ch3, 'CH4': ch4, 'TS_id': ts_spc}
+        output_dict = {label: {'paths': {'freq': self.output_dict_8['nC3H7']['paths']['freq']}}
+                       for label in species_dict}
+        project_directory = self._make_project_with_freq_files(list(species_dict), species_dict, output_dict)
+        calls = list()
+        with patch.object(ts, 'statmech_factory',
+                          side_effect=self._fake_statmech_factory({'CH3': 10.0, 'CH4': 20.0, 'TS_id': 30.0}, calls)):
+            rxn_copy = ts.compute_rxn_e0(reaction=rxn, species_dict=species_dict,
+                                         project_directory=project_directory, kinetics_adapter='arkane',
+                                         output=output_dict, sp_level=Level(repr='cbs-qb3'), freq_scale_factor=1.0)
+        self.assertEqual(sorted(spc.label for spc in calls[0]['species']), ['CH3', 'CH4', 'TS_id'])
+        self.assertEqual([spc.e0 for spc in rxn_copy.r_species + rxn_copy.p_species], [10.0, 20.0, 20.0, 10.0])
+
+    def test_check_ts_energy_compares_e0_values_computed_with_the_same_settings(self):
+        """Test that the E0 check ignores well and TS E0 values that came from a run with different corrections."""
+        rxn = self._rxn_8_with_preset_e0(ts_e0=999.0)
+        project_directory = self._make_project_with_freq_files(['nC3H7', 'iC3H7', 'TS8'],
+                                                               self.species_dict_8, self.output_dict_8)
+        with patch.object(ts, 'statmech_factory',
+                          side_effect=self._fake_statmech_factory({'nC3H7': 100.0, 'iC3H7': 90.0, 'TS8': 200.0},
+                                                                  list())):
+            ts.check_ts(reaction=rxn,
+                        checks=['energy'],
+                        species_dict=self.species_dict_8,
+                        project_directory=project_directory,
+                        kinetics_adapter='arkane',
+                        output=self.output_dict_8,
+                        sp_level=Level(repr='cbs-qb3'),
+                        freq_scale_factor=1.0,
+                        verbose=False,
+                        )
+        self.assertIs(rxn.ts_species.ts_checks['E0'], True)
+        self.assertAlmostEqual(rxn.r_species[0].e0, 500.0)
+        self.assertAlmostEqual(rxn.p_species[0].e0, 500.0)
+        self.assertAlmostEqual(rxn.ts_species.e0, 200.0)
+
+    def test_check_ts_energy_does_not_compare_preset_e0_values_when_they_cannot_be_recomputed(self):
+        """Test that preset E0 values are never compared if the consistent E0 values cannot be computed."""
+        rxn = self._rxn_8_with_preset_e0(ts_e0=200.0)
+        project_directory = self._make_project_with_freq_files(['nC3H7', 'iC3H7', 'TS8'],
+                                                               self.species_dict_8, self.output_dict_8,
+                                                               copy_files=False)
+        with patch.object(ts, 'statmech_factory') as factory, patch.object(ts.logger, 'warning') as warning:
+            ts.check_ts(reaction=rxn,
+                        checks=['energy'],
+                        species_dict=self.species_dict_8,
+                        project_directory=project_directory,
+                        kinetics_adapter='arkane',
+                        output=self.output_dict_8,
+                        sp_level=Level(repr='cbs-qb3'),
+                        freq_scale_factor=1.0,
+                        verbose=False,
+                        )
+        factory.assert_not_called()
+        self.assertIsNone(rxn.ts_species.ts_checks['E0'])
+        self.assertTrue(any('left undetermined' in str(call.args[0]) for call in warning.call_args_list))
+
+    def test_check_ts_energy_does_not_compare_preset_e0_values_when_statmech_yields_nothing(self):
+        """Test that an empty statmech result leaves the E0 check undetermined instead of failing it."""
+        rxn = self._rxn_8_with_preset_e0(ts_e0=200.0)
+        project_directory = self._make_project_with_freq_files(['nC3H7', 'iC3H7', 'TS8'],
+                                                               self.species_dict_8, self.output_dict_8)
+        with patch.object(ts, 'statmech_factory', side_effect=self._fake_statmech_factory(dict(), list())):
+            ts.check_ts(reaction=rxn,
+                        checks=['energy'],
+                        species_dict=self.species_dict_8,
+                        project_directory=project_directory,
+                        kinetics_adapter='arkane',
+                        output=self.output_dict_8,
+                        sp_level=Level(repr='cbs-qb3'),
+                        freq_scale_factor=1.0,
+                        verbose=False,
+                        )
+        self.assertIsNone(rxn.ts_species.ts_checks['E0'])
+
+    def test_check_ts_energy_names_the_species_whose_e0_is_missing(self):
+        """Test that an E0 check left undetermined by a partial statmech result names the species lacking an E0."""
+        rxn = self._rxn_8_with_preset_e0(ts_e0=200.0)
+        rxn_copy = rxn.copy()
+        rxn_copy.r_species[0].e0 = None
+        rxn_copy.p_species[0].e0 = 90.0
+        rxn_copy.ts_species.e0 = 200.0
+        with patch.object(ts, 'compute_rxn_e0', return_value=rxn_copy), \
+                self.assertLogs(ts.logger, level='WARNING') as logs:
+            ts.check_ts(reaction=rxn, checks=['energy'], verbose=False)
+        self.assertIsNone(rxn.ts_species.ts_checks['E0'])
+        undetermined = [line for line in logs.output if 'E0 check of TS TS8 is left undetermined' in line]
+        self.assertEqual(len(undetermined), 1)
+        self.assertIn('E0 is missing for: nC3H7.', undetermined[0])
+
     def test_check_normal_mode_displacement(self):
         """Test the check_normal_mode_displacement() function."""
         self.rxn_2a.ts_species.populate_ts_checks()
@@ -551,8 +724,106 @@ class TestTSChecks(unittest.TestCase):
         ts.check_normal_mode_displacement(reaction=self.rxn_3, job=self.job1)
         self.assertTrue(self.rxn_3.ts_species.ts_checks['NMD'])
 
+    def make_c3h7_intra_h_rxn(self):
+        """A helper for building the C[CH]C <=> [CH2]CC reaction with a fresh TS species."""
+        rxn = ARCReaction(r_species=[ARCSpecies(label='C[CH]C', smiles='C[CH]C', xyz=self.r_xyz_2a)],
+                          p_species=[ARCSpecies(label='[CH2]CC', smiles='[CH2]CC', xyz=self.p_xyz_2)])
+        rxn.ts_species = ARCSpecies(label='TS', is_ts=True, xyz=self.ts_xyz_2)
+        rxn.ts_species.mol_from_xyz()
+        return rxn
+
+    def test_check_normal_mode_displacement_only_defaults_a_none_amplitude(self):
+        """Test that only ``None`` selects the default amplitude, while other values reach the analysis as given."""
+        self.job1.local_path_to_output_file = os.path.join(ARC_TESTING_PATH, 'composite',
+                                                           'TS_intra_H_migration_CBS-QB3.out')
+        requested_amplitudes = [None, 0, 0.0, [], [0.25, 0.5]]
+        forwarded = list()
+
+        def record_amplitude(reaction, job, amplitude):
+            forwarded.append(amplitude)
+            return None
+
+        with patch('arc.checks.ts.analyze_ts_normal_mode_displacement', side_effect=record_amplitude):
+            for requested in requested_amplitudes:
+                rxn = self.make_c3h7_intra_h_rxn()
+                rxn.ts_species.populate_ts_checks()
+                ts.check_normal_mode_displacement(reaction=rxn, job=self.job1, amplitude=requested)
+        self.assertEqual(forwarded, [ts.DEFAULT_AMPLITUDE, 0, 0.0, [], [0.25, 0.5]])
+
+    def test_check_normal_mode_displacement_with_an_amplitude_that_probes_nothing(self):
+        """Test that an amplitude leaving no displacement to probe does not fall through to the default."""
+        self.job1.local_path_to_output_file = os.path.join(ARC_TESTING_PATH, 'composite',
+                                                           'TS_intra_H_migration_CBS-QB3.out')
+        rxn = self.make_c3h7_intra_h_rxn()
+        rxn.ts_species.final_xyz = parse_geometry(log_file_path=self.job1.local_path_to_output_file)
+        rxn.ts_species.populate_ts_checks()
+        ts.check_normal_mode_displacement(reaction=rxn, job=self.job1)
+        self.assertIs(rxn.ts_species.ts_checks['NMD'], True)
+        for amplitude in [0, []]:
+            rxn.ts_species.populate_ts_checks()
+            ts.check_normal_mode_displacement(reaction=rxn, job=self.job1, amplitude=amplitude)
+            self.assertIs(rxn.ts_species.ts_checks['NMD'], False, msg=f'amplitude {amplitude}')
+
+    def test_check_ts_does_not_promote_an_unknown_nmd_verdict_when_skipping(self):
+        """Test that skip_nmd promotes a failed NMD check and leaves an unperformed one unknown."""
+        self.job1.local_path_to_output_file = os.path.join(ARC_TESTING_PATH, 'freq', 'orca_neg_freq_ts.out')
+        rxn = self.make_c3h7_intra_h_rxn()
+        rxn.ts_species.populate_ts_checks()
+        ts.check_ts(reaction=rxn, job=self.job1, checks=['NMD'], skip_nmd=True)
+        self.assertIsNone(rxn.ts_species.ts_checks['NMD'])
+
+        def fail_the_check(reaction, job, amplitude):
+            return False
+
+        rxn = self.make_c3h7_intra_h_rxn()
+        rxn.ts_species.populate_ts_checks()
+        with patch('arc.checks.ts.analyze_ts_normal_mode_displacement', side_effect=fail_the_check):
+            ts.check_ts(reaction=rxn, job=self.job1, checks=['NMD'], skip_nmd=True)
+        self.assertIs(rxn.ts_species.ts_checks['NMD'], True)
+
+    def test_check_ts_reaches_the_rotor_block_for_an_ess_reporting_no_normal_modes(self):
+        """Test that a TS whose ESS reports no normal mode displacements does not end the run."""
+        self.job1.local_path_to_output_file = os.path.join(ARC_TESTING_PATH, 'freq', 'orca_neg_freq_ts.out')
+        for skip_nmd in [True, False]:
+            rxn = self.make_c3h7_intra_h_rxn()
+            rxn.ts_species.populate_ts_checks()
+            for check in ['E0', 'e_elect', 'freq']:
+                rxn.ts_species.ts_checks[check] = True
+            ts.check_ts(reaction=rxn, job=self.job1, checks=['NMD'], skip_nmd=skip_nmd)
+            self.assertIsNone(rxn.ts_species.ts_checks['NMD'], msg=f'skip_nmd={skip_nmd}')
+            self.assertTrue(ts.ts_passed_checks(species=rxn.ts_species, exemptions=['E0', 'warnings']))
+
+    def test_get_rxn_zone_atom_indices_for_an_ess_reporting_no_normal_modes(self):
+        """Test that a log file yielding no normal mode displacements yields an empty reaction zone."""
+        self.job1.local_path_to_output_file = os.path.join(ARC_TESTING_PATH, 'freq', 'orca_neg_freq_ts.out')
+        rxn = self.make_c3h7_intra_h_rxn()
+        with patch.object(ts.parser, 'get_normal_mode_displacement', return_value=None):
+            self.assertEqual(ts.get_rxn_zone_atom_indices(reaction=rxn, job=self.job1), list())
+            ts.invalidate_rotors_with_both_pivots_in_a_reactive_zone(rxn, self.job1)
+        self.assertEqual([key for key, rotor in rxn.ts_species.rotors_dict.items()
+                          if 'pivTS' in rotor['invalidation_reason']], list())
+
+    def test_ts_passed_checks_nmd(self):
+        """Test that ts_passed_checks() treats the three-valued NMD check correctly."""
+        spc = ARCSpecies(label='TS', is_ts=True)
+        spc.populate_ts_checks()
+        for key in ['E0', 'e_elect', 'IRC', 'freq']:
+            spc.ts_checks[key] = True
+
+        spc.ts_checks['NMD'] = True
+        self.assertTrue(ts.ts_passed_checks(spc, exemptions=['warnings']))
+
+        spc.ts_checks['NMD'] = None
+        self.assertTrue(ts.ts_passed_checks(spc, exemptions=['warnings']))
+
+        spc.ts_checks['NMD'] = False
+        self.assertFalse(ts.ts_passed_checks(spc, exemptions=['warnings']))
+
     def test_invalidate_rotors_with_both_pivots_in_a_reactive_zone(self):
-        """Test the invalidate_rotors_with_both_pivots_in_a_reactive_zone() function."""
+        """
+        Test the invalidate_rotors_with_both_pivots_in_a_reactive_zone() function. In the 1,2 H-shift TS the
+        migrating H bridges the pivots of rotor [2, 3], so it lies in the reactive ring.
+        """
         ts_spc_1 = ARCSpecies(label='TS', is_ts=True, xyz=self.ts_xyz_1, multiplicity=2)
         ts_spc_1.mol_from_xyz()
         ts_spc_1.determine_rotors()
@@ -591,6 +862,7 @@ class TestTSChecks(unittest.TestCase):
         self.assertEqual(self.rxn_2a.ts_species.rotors_dict[1]['pivots'], [2, 3])
         self.assertEqual(self.rxn_2a.ts_species.rotors_dict[1]['scan'], [1, 2, 3, 9])
         self.assertEqual(self.rxn_2a.ts_species.rotors_dict[1]['invalidation_reason'],
+                         'Torsion lies in the TS reactive ring (code: reactive ring). '
                          'Pivots participate in the TS reaction zone (code: pivTS). ')
         self.assertEqual(self.rxn_2a.ts_species.rotors_dict[1]['success'], False)
 
@@ -641,16 +913,6 @@ class TestTSChecks(unittest.TestCase):
                                                  0.9804112316882941,     # 14 * (the abstracted H)
                                                  0.12176444538905733,    # 15
                                                  0.12462988320468919]))  # 16
-
-    def test_get_index_of_abs_largest_neg_freq(self):
-        """Test the get_index_of_abs_largest_neg_freq() function."""
-        self.assertIsNone(ts.get_index_of_abs_largest_neg_freq(np.array([], np.float64)))
-        self.assertIsNone(ts.get_index_of_abs_largest_neg_freq(np.array([1, 320.5], np.float64)))
-        self.assertEqual(ts.get_index_of_abs_largest_neg_freq(np.array([-1], np.float64)), 0)
-        self.assertEqual(ts.get_index_of_abs_largest_neg_freq(np.array([-1, 320.5], np.float64)), 0)
-        self.assertEqual(ts.get_index_of_abs_largest_neg_freq(np.array([320.5, -1], np.float64)), 1)
-        self.assertEqual(ts.get_index_of_abs_largest_neg_freq(np.array([320.5, -1, -80, -90, 5000], np.float64)), 3)
-        self.assertEqual(ts.get_index_of_abs_largest_neg_freq(np.array([-320.5, -1, -80, -90, 5000], np.float64)), 0)
 
     def test_get_expected_num_atoms_with_largest_normal_mode_disp(self):
         """Test the get_expected_num_atoms_with_largest_normal_mode_disp() function"""
@@ -950,12 +1212,8 @@ class TestTSChecks(unittest.TestCase):
     def tearDownClass(cls):
         """
         A function that is run ONCE after all unit tests in this class.
-        Delete all project directories created during these unit tests
+        Delete files created during these unit tests
         """
-        projects = ['arc_project_for_testing_delete_after_usage4', 'arc_project_for_testing_delete_after_usage5']
-        for project in projects:
-            project_directory = os.path.join(ARC_PATH, 'Projects', project)
-            shutil.rmtree(project_directory, ignore_errors=True)
         file_paths = [os.path.join(ARC_PATH, 'arc', 'checks', 'nul'), os.path.join(ARC_PATH, 'arc', 'checks', 'run.out')]
         for file_path in file_paths:
             if os.path.isfile(file_path):
