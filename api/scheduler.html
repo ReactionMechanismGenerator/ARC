@@ -150,6 +150,7 @@
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.determine_most_stable_conformer"><code class="docutils literal notranslate"><span class="pre">Scheduler.determine_most_stable_conformer()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.end_irc_job"><code class="docutils literal notranslate"><span class="pre">Scheduler.end_irc_job()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.end_job"><code class="docutils literal notranslate"><span class="pre">Scheduler.end_job()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.end_ts_search_without_guesses"><code class="docutils literal notranslate"><span class="pre">Scheduler.end_ts_search_without_guesses()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.fail_sp_with_no_active_space"><code class="docutils literal notranslate"><span class="pre">Scheduler.fail_sp_with_no_active_space()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.flush_pending_pipe_batches"><code class="docutils literal notranslate"><span class="pre">Scheduler.flush_pending_pipe_batches()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.generate_final_ts_guess_report"><code class="docutils literal notranslate"><span class="pre">Scheduler.generate_final_ts_guess_report()</span></code></a></li>
@@ -187,6 +188,7 @@
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.refuse_job_on_unreadable_queue"><code class="docutils literal notranslate"><span class="pre">Scheduler.refuse_job_on_unreadable_queue()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.release_held_stability_work"><code class="docutils literal notranslate"><span class="pre">Scheduler.release_held_stability_work()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.report_running_jobs_snapshot"><code class="docutils literal notranslate"><span class="pre">Scheduler.report_running_jobs_snapshot()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.resolve_ts_adapters"><code class="docutils literal notranslate"><span class="pre">Scheduler.resolve_ts_adapters()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.respawn_conformers"><code class="docutils literal notranslate"><span class="pre">Scheduler.respawn_conformers()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.restart_command"><code class="docutils literal notranslate"><span class="pre">Scheduler.restart_command()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.restore_running_jobs"><code class="docutils literal notranslate"><span class="pre">Scheduler.restore_running_jobs()</span></code></a></li>
@@ -226,6 +228,7 @@
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.troubleshoot_negative_freq"><code class="docutils literal notranslate"><span class="pre">Scheduler.troubleshoot_negative_freq()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.troubleshoot_opt_jobs"><code class="docutils literal notranslate"><span class="pre">Scheduler.troubleshoot_opt_jobs()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.troubleshoot_scan_job"><code class="docutils literal notranslate"><span class="pre">Scheduler.troubleshoot_scan_job()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.ts_adapter_admission"><code class="docutils literal notranslate"><span class="pre">Scheduler.ts_adapter_admission()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.unfinished_job_names"><code class="docutils literal notranslate"><span class="pre">Scheduler.unfinished_job_names()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.warn_on_collapsible_unrestricted_reference"><code class="docutils literal notranslate"><span class="pre">Scheduler.warn_on_collapsible_unrestricted_reference()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.scheduler.Scheduler.warn_on_piped_queue_commands"><code class="docutils literal notranslate"><span class="pre">Scheduler.warn_on_piped_queue_commands()</span></code></a></li>
@@ -1617,6 +1620,20 @@ the main loop sleeps after this pass as though no job ended.</p>
 </dd></dl>
 
 <dl class="py method">
+<dt class="sig sig-object py" id="arc.scheduler.Scheduler.end_ts_search_without_guesses">
+<span class="sig-name descname"><span class="pre">end_ts_search_without_guesses</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">label</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">message</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#Scheduler.end_ts_search_without_guesses"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.Scheduler.end_ts_search_without_guesses" title="Link to this definition"></a></dt>
+<dd><p>End the TS search of a TS species that no adapter could run for, recording why in its output.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>label</strong> (<em>str</em>) – The TS species label.</p></li>
+<li><p><strong>message</strong> (<em>str</em>) – The reason, naming the reaction and its adapters.</p></li>
+</ul>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py method">
 <dt class="sig sig-object py" id="arc.scheduler.Scheduler.fail_sp_with_no_active_space">
 <span class="sig-name descname"><span class="pre">fail_sp_with_no_active_space</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">label</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">level</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">prelim_path</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#Scheduler.fail_sp_with_no_active_space"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.Scheduler.fail_sp_with_no_active_space" title="Link to this definition"></a></dt>
 <dd><p>Record that the multireference sp of a species cannot run since no active space is known.
@@ -2314,6 +2331,17 @@ heartbeat is logged to ARC.log.</p>
 </dd></dl>
 
 <dl class="py method">
+<dt class="sig sig-object py" id="arc.scheduler.Scheduler.resolve_ts_adapters">
+<span class="sig-name descname"><span class="pre">resolve_ts_adapters</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">ts_adapters</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#Scheduler.resolve_ts_adapters"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.Scheduler.resolve_ts_adapters" title="Link to this definition"></a></dt>
+<dd><p>Resolve the TS adapters of this run, log them with their source, and list the absent engines once.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><p><strong>ts_adapters</strong> (<em>list</em><em>, </em><em>optional</em>) – The input file’s <code class="docutils literal notranslate"><span class="pre">ts_adapters</span></code>, <code class="docutils literal notranslate"><span class="pre">None</span></code> if it sets none.</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py method">
 <dt class="sig sig-object py" id="arc.scheduler.Scheduler.respawn_conformers">
 <span class="sig-name descname"><span class="pre">respawn_conformers</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">label</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">level_of_theory</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">conformers</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#Scheduler.respawn_conformers"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.Scheduler.respawn_conformers" title="Link to this definition"></a></dt>
 <dd><p>Submit conf_opt jobs at a conformer isomorphism troubleshooting level for conformers that have no job,
@@ -2869,7 +2897,10 @@ guesses are ingested when it completes, and the TS conformer jobs wait for it.</
 so <a class="reference internal" href="#arc.scheduler.Scheduler.save_restart_dict" title="arc.scheduler.Scheduler.save_restart_dict"><code class="xref py py-meth docutils literal notranslate"><span class="pre">save_restart_dict()</span></code></a> saves it with <code class="docutils literal notranslate"><span class="pre">tsg_spawned</span></code> unset; the restart file is saved once
 all of them were launched. An adapter whose TS-search job is already in <code class="docutils literal notranslate"><span class="pre">job_dict</span></code> (restored
 from the restart file of an earlier session) is not launched again, and new TS-search jobs are
-numbered after the restored ones.</p>
+numbered after the restored ones. An adapter that has a job, launched or restored, is not in the
+<code class="docutils literal notranslate"><span class="pre">skipped_methods</span></code> of the TS.</p>
+<p>If no adapter has a job and there is no TS guess, the TS search ends as not converged, unless the TS has a
+geometry of its own (<code class="docutils literal notranslate"><span class="pre">initial_xyz</span></code>, <code class="docutils literal notranslate"><span class="pre">final_xyz</span></code> or an Arkane YAML file), which ARC goes on with.</p>
 </dd></dl>
 
 <dl class="py method">
@@ -3039,6 +3070,30 @@ Using the following methods:
 <li><p><code class="docutils literal notranslate"><span class="pre">True</span></code> if the troubleshooting is valid.</p></li>
 <li><p>The actions are applied in the troubleshooting.</p></li>
 </ul>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py method">
+<dt class="sig sig-object py" id="arc.scheduler.Scheduler.ts_adapter_admission">
+<span class="property"><span class="k"><span class="pre">static</span></span><span class="w"> </span></span><span class="sig-name descname"><span class="pre">ts_adapter_admission</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">method</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">rxn</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/scheduler.html#Scheduler.ts_adapter_admission"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.scheduler.Scheduler.ts_adapter_admission" title="Link to this definition"></a></dt>
+<dd><p>Report whether a TS adapter may run for a reaction, and by which rule.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>method</strong> (<em>str</em>) – The lowercased TS adapter name.</p></li>
+<li><p><strong>rxn</strong> (<em>ARCReaction</em>) – The reaction.</p></li>
+</ul>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p><dl class="simple">
+<dt><code class="docutils literal notranslate"><span class="pre">'unknown</span> <span class="pre">family'</span></code> if admitted by the unknown-unimolecular rule, <code class="docutils literal notranslate"><span class="pre">'admitted'</span></code> if</dt><dd><p>admitted otherwise, and <code class="docutils literal notranslate"><span class="pre">None</span></code> if the adapter may not run for this reaction.</p>
+</dd>
+</dl>
+</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>str | None</p>
 </dd>
 </dl>
 </dd></dl>

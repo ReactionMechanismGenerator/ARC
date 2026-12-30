@@ -523,11 +523,13 @@ reactant + product 2D graphs (SMILES + RDKit features). The model was trained on
 <a class="reference external" href="https://zenodo.org/records/13328872">RDB7</a> database of single-step organic reactions.</p>
 <section id="supported-domain">
 <h4>Supported domain<a class="headerlink" href="#supported-domain" title="Link to this heading"></a></h4>
-<p>GoFlow is <strong>opt-in only</strong> — its inference stack (<code class="docutils literal notranslate"><span class="pre">goflow_env</span></code> + pretrained
-checkpoint) is heavyweight, so it is intentionally absent from the default
-<code class="docutils literal notranslate"><span class="pre">ts_adapters</span></code> list. When enabled, the adapter skips cleanly at runtime if
-<code class="docutils literal notranslate"><span class="pre">goflow_env</span></code> or the checkpoint is not installed, and it enforces a runtime
-domain guard:</p>
+<p>GoFlow is in the default <code class="docutils literal notranslate"><span class="pre">ts_adapters</span></code> list. It runs incore and blocks ARC
+while it runs, up to 600 s per reaction, with no queue polling in between.
+To leave it out, list the adapters you want without it, in the input file
+(<code class="docutils literal notranslate"><span class="pre">ts_adapters</span></code>) or in <code class="docutils literal notranslate"><span class="pre">~/.arc/settings.py</span></code>.
+When <code class="docutils literal notranslate"><span class="pre">goflow_env</span></code> or the checkpoint is not installed, ARC skips it
+with one warning that names the missing piece, and the other adapters still run.
+It enforces a runtime domain guard:</p>
 <ul class="simple">
 <li><p>Molecularity: unimolecular reactions only (one side has a single species), the
 same scope as the Linear adapter. <code class="docutils literal notranslate"><span class="pre">A</span> <span class="pre">+</span> <span class="pre">B</span> <span class="pre">&lt;=&gt;</span> <span class="pre">C</span></code> qualifies; a 2↔2 reaction
@@ -543,7 +545,7 @@ skipped with a warning instead of being attempted with out-of-distribution input
 </section>
 <section id="id1">
 <h4>How it is used<a class="headerlink" href="#id1" title="Link to this heading"></a></h4>
-<p>To enable GoFlow, install its environment and request it explicitly:</p>
+<p>To use GoFlow, install its environment once:</p>
 <ol class="arabic">
 <li><p>Install the dedicated conda env and download the pretrained checkpoint:</p>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>make<span class="w"> </span>install-goflow
@@ -554,15 +556,8 @@ skipped with a warning instead of being attempted with out-of-distribution input
 (<a class="reference external" href="https://doi.org/10.5281/zenodo.20073635">10.5281/zenodo.20073635</a>), and verifies
 its SHA-256.</p>
 </li>
-<li><p>Add <code class="docutils literal notranslate"><span class="pre">goflow</span></code> to <code class="docutils literal notranslate"><span class="pre">ts_adapters</span></code> in the input file:</p>
-<div class="highlight-yaml notranslate"><div class="highlight"><pre><span></span><span class="nt">ts_adapters</span><span class="p">:</span>
-<span class="w">  </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">heuristics</span>
-<span class="w">  </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">goflow</span>
-</pre></div>
-</div>
-<p>Once requested, GoFlow is invoked automatically for every reaction within its
-supported domain.</p>
-</li>
+<li><p>Keep <code class="docutils literal notranslate"><span class="pre">goflow</span></code> in <code class="docutils literal notranslate"><span class="pre">ts_adapters</span></code> (it is in the default list). GoFlow is then
+invoked automatically for every reaction within its supported domain.</p></li>
 <li><p>(Optional) Override the default checkpoint or feature-dictionary location via env vars:</p>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="nb">export</span><span class="w"> </span><span class="nv">ARC_GOFLOW_CKPT</span><span class="o">=</span>/path/to/your/epoch_&lt;NNN&gt;.ckpt
 <span class="nb">export</span><span class="w"> </span><span class="nv">ARC_GOFLOW_FEAT_DICT</span><span class="o">=</span>/path/to/your/feat_dict_organic.pkl
@@ -617,9 +612,16 @@ as <code class="docutils literal notranslate"><span class="pre">CH4</span> <span
 the adapter declines anything bimolecular at runtime with a warning.</p>
 <section id="id4">
 <h4>How it is used<a class="headerlink" href="#id4" title="Link to this heading"></a></h4>
-<p>RitS is <strong>opt-in only</strong> — its inference stack is heavyweight, so it is
-intentionally absent from the default <code class="docutils literal notranslate"><span class="pre">ts_adapters</span></code> list. To enable it,
-install its environment once and request it in the ARC input file:</p>
+<p>RitS is <strong>opt-in only</strong>: it is not in the default <code class="docutils literal notranslate"><span class="pre">ts_adapters</span></code> list. It runs
+incore and blocks ARC while it runs, up to 600 s per reaction, with no queue
+polling in between. Enable it with one line that lists it with the adapters you want,
+in the input file, e.g.
+<code class="docutils literal notranslate"><span class="pre">ts_adapters:</span> <span class="pre">['heuristics',</span> <span class="pre">'linear',</span> <span class="pre">'autotst',</span> <span class="pre">'gcn',</span> <span class="pre">'xtb_gsm',</span> <span class="pre">'orca_neb',</span> <span class="pre">'kinbot',</span> <span class="pre">'goflow',</span> <span class="pre">'rits']</span></code>,
+or in <code class="docutils literal notranslate"><span class="pre">~/.arc/settings.py</span></code>, e.g.
+<code class="docutils literal notranslate"><span class="pre">ts_adapters</span> <span class="pre">=</span> <span class="pre">['heuristics',</span> <span class="pre">'linear',</span> <span class="pre">'autotst',</span> <span class="pre">'gcn',</span> <span class="pre">'xtb_gsm',</span> <span class="pre">'orca_neb',</span> <span class="pre">'kinbot',</span> <span class="pre">'goflow',</span> <span class="pre">'rits']</span></code>.
+When enabled but its environment or checkpoint is not installed, ARC skips it
+with one warning that names the missing piece. To enable it, install its
+environment once and request it:</p>
 <ol class="arabic">
 <li><p>Install the dedicated conda env and download the pretrained checkpoint:</p>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>make<span class="w"> </span>install-rits
