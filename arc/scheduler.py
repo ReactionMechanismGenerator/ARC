@@ -4446,6 +4446,9 @@ class Scheduler(object):
         """
         Determine the most likely TS conformer.
         Save the resulting xyz as the ``.initial_xyz`` attribute of the TS Species.
+        The graph is cleared unless the species has ``keep_mol``, since it holds the bonds of another geometry:
+        that of the abandoned guess, or that of the first guess after a restart. The rotors are cleared as well, unless
+        ``rotors_dict`` is ``None``, which means that none is scanned. ``spawn_post_opt_jobs()`` finds both again.
 
         A successful guess credits its method and every method listed in its ``method_sources``
         to the species' ``successful_methods``, deduplicated case-insensitively. A guess's method
@@ -4523,6 +4526,10 @@ class Scheduler(object):
                     self.species_dict[label].chosen_ts_method = tsg.method
                     self.species_dict[label].initial_xyz = tsg.opt_xyz
                     self.species_dict[label].final_xyz = None
+                    if self.job_types['rotors'] and self.species_dict[label].rotors_dict is not None:
+                        self.species_dict[label].rotors_dict, self.species_dict[label].number_of_rotors = dict(), 0
+                    if not self.species_dict[label].keep_mol:
+                        self.species_dict[label].mol, self.species_dict[label].mol_list = None, None
                     self.species_dict[label].ts_guesses_exhausted = False
                     paths_key, log_path = _ts_guess_path_provenance(tsg)
                     if paths_key and log_path:
@@ -5187,8 +5194,6 @@ class Scheduler(object):
     def switch_ts(self, label: str):
         """
         Try the next optimized TS guess in line if a previous TS guess was found to be wrong.
-        The molecular graph is cleared unless the species has ``keep_mol``, since it holds the bonds of the abandoned
-        geometry. ``spawn_post_opt_jobs()`` perceives the new one, from which the rotors are found.
 
         Args:
             label (str): The TS species label.
@@ -5201,13 +5206,6 @@ class Scheduler(object):
         if os.path.isfile(freq_path):
             os.remove(freq_path)
         self.species_dict[label].populate_ts_checks()  # Restart the TS checks dict.
-        if self.job_types['rotors'] and self.species_dict[label].rotors_dict is not None:
-            # Reset rotors so they are re-determined from the new TS geometry.
-            # rotors_dict=None is a sentinel meaning "skip rotor scans"; preserve it.
-            self.species_dict[label].rotors_dict = {}
-            self.species_dict[label].number_of_rotors = 0
-        if not self.species_dict[label].keep_mol:
-            self.species_dict[label].mol, self.species_dict[label].mol_list = None, None
         if not self.species_dict[label].ts_guesses_exhausted and self.species_dict[label].chosen_ts is not None:
             logger.info(f'Optimizing species {label} again using a different TS guess: '
                         f'conformer {self.species_dict[label].chosen_ts}')
