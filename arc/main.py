@@ -31,6 +31,7 @@ from arc.common import (ARC_INPUT_SCHEMA_VERSION,
 from arc.exceptions import InputError, SettingsError, SpeciesError
 from arc.imports import settings
 from arc.level import Level, assign_frequency_scale_factor, get_freq_level_for_composite_method
+from arc.job.adapter import SolvationSupport
 from arc.job.factory import get_registered_job_adapters
 from arc.job.ssh import check_servers_known_hosts, delete_check_files_on_servers
 from arc.job.ssh_pool import borrow_ssh_client, reset_default_pool
@@ -419,6 +420,7 @@ class ARC(object):
 
         self.set_levels_of_theory()  # All level of theories should be Level types after this call.
         self.check_solvation_of_levels()
+        self.warn_on_gas_phase_ts_searches()
         self._warn_year_on_non_arkane_levels()
         if self.thermo_adapter == 'arkane':
             self.check_arkane_level_of_theory()
@@ -1268,47 +1270,70 @@ class ARC(object):
 
     def check_solvation_of_levels(self):
         """
-        Refuse a configured level with a solvation model that its job adapter cannot apply, before any job is made.
+        Refuse a level with a solvation model that its job adapter cannot apply, before any job is made.
 
-        Every job is also checked when it is made, see :meth:`JobAdapter.check_solvation_support`. These are left
-        to that check: a level with no known software, an ASE level (its calculator decides), and a level that
-        the adaptive levels replace for some species.
+        Each requested role is checked with its job type and, if its jobs may be of a TS, as a TS job. Conformer jobs
+        at ``conformer_opt_level`` are never of a TS. With adaptive levels, the level that each atom range gives the
+        job type is checked, or the configured level if the range gives none.
+        The ``solvation_scheme_level`` is checked with the solvation model of the ``sp_level``, as it is run.
+
+        Every job is also checked when it is made, see :meth:`JobAdapter.check_solvation_support`. A level with no
+        known software is left to that check.
 
         Raises:
             InputError: If the job adapter of a level cannot apply the solvation model of the level.
         """
         composite = self.composite_method is not None
         has_ts = bool(self.reactions) or any(spc.is_ts for spc in self.species)
-        # Entries are the level's role, the job type the scheduler runs it with, and whether such jobs are requested.
-        roles = [('conformer_opt_level', 'conf_opt', self.job_types['conf_opt']),
-                 ('conformer_sp_level', 'conf_sp', self.job_types['conf_sp']),
-                 ('ts_guess_level', 'conf_opt', self.job_types['conf_opt'] and has_ts),
-                 ('composite_method', 'composite', composite),
-                 ('opt_level', 'opt', self.job_types['opt'] and not composite),
-                 ('freq_level', 'freq', self.job_types['freq']),
-                 ('sp_level', 'sp', self.job_types['sp'] and not composite),
-                 ('scan_level', 'scan', self.job_types['rotors']),
-                 ('irc_level', 'irc', self.job_types['irc'] and has_ts),
-                 ('orbitals_level', 'orbitals', self.job_types['orbitals'])]
-        # process_adaptive_levels() makes each key of the levels a tuple of job types, e.g., ('opt', 'freq').
-        # A string key would be split here into characters, and no level would be skipped.
-        adaptive_job_types = {job_type for levels in (self.adaptive_levels or dict()).values()
-                              for job_types in levels for job_type in job_types}
-        for role, job_type, requested in roles:
-            level = getattr(self, role)
-            if not requested or job_type in adaptive_job_types or level is None or level.solvation_method is None:
+        sp_requested = self.job_types['sp'] and not composite
+        scheme_level = self.sp_level.solvation_scheme_level if self.sp_level is not None else None
+        if scheme_level is not None:
+            scheme_level = scheme_level.copy()
+            scheme_level.solvation_method, scheme_level.solvent = self.sp_level.solvation_method, self.sp_level.solvent
+        for role, level, job_type, is_ts, requested in [
+                ('conformer_opt_level', self.conformer_opt_level, 'conf_opt', False, self.job_types['conf_opt']),
+                ('conformer_sp_level', self.conformer_sp_level, 'conf_sp', has_ts, self.job_types['conf_sp']),
+                ('ts_guess_level', self.ts_guess_level, 'conf_opt', has_ts, has_ts),
+                ('composite_method', self.composite_method, 'composite', has_ts, composite),
+                ('opt_level', self.opt_level, 'opt', has_ts, self.job_types['opt'] and not composite),
+                ('freq_level', self.freq_level, 'freq', has_ts, self.job_types['freq']),
+                ('sp_level', self.sp_level, 'sp', has_ts, sp_requested),
+                ('solvation_scheme_level', scheme_level, 'sp', has_ts, sp_requested),
+                ('scan_level', self.scan_level, 'scan', has_ts, self.job_types['rotors']),
+                ('irc_level', self.irc_level, 'irc', has_ts, self.job_types['irc'] and has_ts),
+                ('orbitals_level', self.orbitals_level, 'orbitals', has_ts, self.job_types['orbitals'])]:
+            if not requested or level is None:
                 continue
-            level = level.copy()  # deduce_software() changes the level.
-            try:
-                level.deduce_software(job_type=job_type)
-            except ValueError:
-                continue
-            adapter_class = get_registered_job_adapters().get(level.software)
-            if adapter_class is None or level.software == 'ase':
-                continue
-            refusal = adapter_class.get_solvation_refusal(level)
-            if refusal is not None:
-                raise InputError(f'Cannot use the given {role}. {refusal}')
+            for atom_range, adaptive_levels in (self.adaptive_levels or {None: dict()}).items():
+                name, used_level = role, level
+                for job_types, adaptive_level in adaptive_levels.items():
+                    if job_type in job_types:
+                        name, used_level = f'{job_type} level of the adaptive_levels for {atom_range}', adaptive_level
+                        break
+                used_level = used_level.copy()
+                try:
+                    used_level.deduce_software(job_type=job_type)
+                except ValueError:
+                    continue
+                adapter_class = get_registered_job_adapters().get(used_level.software)
+                refusal = adapter_class.get_solvation_refusal(used_level, job_type=job_type, is_ts=is_ts) \
+                    if adapter_class is not None else None
+                if refusal is not None:
+                    raise InputError(f'Cannot use the given {name}. {refusal}')
+
+    def warn_on_gas_phase_ts_searches(self):
+        """
+        Warn if TS guesses of a reaction are searched in the gas phase although a level of the project is solvated.
+        """
+        roles = [role for role in ('ts_guess_level', 'composite_method', 'opt_level', 'sp_level')
+                 if getattr(getattr(self, role), 'solvation_method', None) is not None]
+        registered = get_registered_job_adapters()
+        ts_adapters = settings['ts_adapters'] if self.ts_adapters is None else self.ts_adapters
+        gas_phase_adapters = [ts_adapter for ts_adapter in ts_adapters if getattr(
+            registered.get(ts_adapter.lower()), 'solvation_support', None) == SolvationSupport.warn]
+        if self.reactions and roles and gas_phase_adapters:
+            logger.warning(f'The TS guesses of {", ".join(gas_phase_adapters)} are searched in the gas phase, '
+                           f'although a solvation model is given for {", ".join(roles)}.')
 
     def _warn_year_on_non_arkane_levels(self):
         """

@@ -479,9 +479,14 @@ Solvation is specified on a level of theory with the top-level fields
      solvation_method: pcm
      solvent: diethylether
 
-Support is adapter-dependent. Gaussian, ORCA, and xTB currently have solvation
-handling in their job adapters; always choose method and solvent names in the
-format expected by the selected ESS.
+Support depends on the program. Gaussian gets the model name as you write it.
+ORCA applies ``smd`` and ``cpcm``, and xTB applies ``alpb`` and ``gbsa``. ARC
+refuses another model on ORCA or xTB when it reads the input, also ``pcm`` on
+ORCA, which has its own conductor-like model ``cpcm``. It refuses any solvated
+level on every other program, UMA, fairchem and TorchANI included. A TS
+optimization by xTB runs in the gas phase, so a solvated level is refused for it
+too. The TS guesses of CREST, xTB-GSM and ORCA NEB are searched in the gas phase;
+ARC says so in a warning.
 
 Adaptive Levels
 ---------------
