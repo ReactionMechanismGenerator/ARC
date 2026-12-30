@@ -40,7 +40,7 @@ from arc.job.ssh_pool import borrow_ssh_client, reset_default_pool
 from arc.output import write_output_yml
 from arc.processor import process_arc_project, resolve_neb_level
 from arc.reaction import ARCReaction
-from arc.scheduler import Scheduler
+from arc.scheduler import Scheduler, get_level_name
 from arc.species.converter import str_to_xyz
 from arc.species.species import ARCSpecies
 from arc.statmech.adapter import StatmechEnum
@@ -704,7 +704,7 @@ class ARC(object):
                 species_dict=self.scheduler.species_dict,
                 reactions=self.scheduler.rxn_list,
                 output_dict=self.output,
-                opt_level=self.opt_level,
+                opt_level=self.get_performed_opt_level(),
                 freq_level=self.freq_level,
                 sp_level=self.sp_level,
                 neb_level=neb_level,
@@ -734,6 +734,23 @@ class ARC(object):
         status_dict = self.summary()
         log_footer(execution_time=self.execution_time)
         return status_dict
+
+    def get_performed_opt_level(self) -> Level | None:
+        """
+        Get the configured opt level if all recorded optimizations ran at it, or if one is requested and none recorded.
+        A warning names the levels that ran if one of them is another level.
+
+        Returns:
+            Level | None: The level, or ``None`` if it is not known. It is always ``None`` for a composite method.
+        """
+        if self.composite_method is not None or self.opt_level is None:
+            return None
+        ran = {species.opt_level for species in self.scheduler.species_dict.values()} - {None}
+        if {get_level_name(level) for level in ran} - {get_level_name(self.opt_level.simple())}:
+            logger.warning(f'The configured opt level is {self.opt_level.simple()}, but the optimizations ran at '
+                           f'{", ".join(sorted(ran))}. The output file names no opt level.')
+            return None
+        return self.opt_level if ran or self.job_types['opt'] else None
 
     def save_project_info_file(self):
         """
@@ -857,6 +874,12 @@ class ARC(object):
         if failure_lines:
             logger.error('TS search adapters raised an exception (tracebacks are logged above):\n  '
                          + '\n  '.join(failure_lines) + '\n')
+        unknown = getattr(self.scheduler, 'labels_with_unknown_sp_level', None)
+        if unknown:
+            logger.warning(f'The level of the stored sp energy of these species is not known: {", ".join(unknown)}.')
+        no_sp = getattr(self.scheduler, 'labels_with_no_sp', None)
+        if no_sp:
+            logger.warning(f'These species had converged with no sp, and this run asked for it: {", ".join(no_sp)}.')
         return status_dict
 
     def determine_ess_settings(self, diagnostics=False):

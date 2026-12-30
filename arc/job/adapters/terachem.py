@@ -233,13 +233,10 @@ class TeraChemAdapter(JobAdapter):
         # TeraChem does not accept "wb97xd3", it expects to get "wb97x" as the method and "d3" as the dispersion
         if self.level.method[-2:] == 'd2':
             input_dict['dispersion'] = 'd2'
-            self.level.method = self.level.method[:-2]
         elif self.level.method[-2:] == 'd3':
             input_dict['dispersion'] = 'd3'
-            self.level.method = self.level.method[:-2]
         elif self.level.method[-1:] == 'd':
             input_dict['dispersion'] = 'yes'
-            self.level.method = self.level.method[:-2]
         else:
             input_dict['dispersion'] = 'no'
 

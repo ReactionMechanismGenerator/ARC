@@ -355,6 +355,19 @@ def needs_broken_symmetry_guess(species: ARCSpecies, restricted: bool) -> bool:
     return adopted_reference_is_unrestricted(species)
 
 
+def get_gaussian_basis(basis: str) -> str:
+    """
+    Get the name that Gaussian uses for a basis set, e.g., ``def2tzvp`` for ``def2-TZVP``.
+
+    Args:
+        basis (str): The basis set name.
+
+    Returns:
+        str: The Gaussian basis set name.
+    """
+    return re.sub('def2-', 'def2', basis.lower())
+
+
 class GaussianAdapter(JobAdapter):
     """
     A class for executing Gaussian jobs.
@@ -591,7 +604,7 @@ class GaussianAdapter(JobAdapter):
                                  lambda trsh_args: upgrade_legacy_gaussian_trsh_args(trsh_args, self.ess_trsh_methods))
         method = 'cbs-qb3' if self.level.method == 'cbs-qb3-paraskevas' else self.level.method
         input_dict['auxiliary_basis'] = self.level.auxiliary_basis or ''
-        input_dict['basis'] = re.sub('def2-', 'def2', self.level.basis.lower()) if self.level.basis else ''
+        input_dict['basis'] = get_gaussian_basis(self.level.basis) if self.level.basis else ''
         input_dict['charge'] = self.charge
         input_dict['checkfile'] = '%chk=check.chk'
         input_dict['cpus'] = self.cpu_cores

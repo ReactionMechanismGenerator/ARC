@@ -406,7 +406,7 @@ species' jobs run at a level chosen by its heavy-atom count. Use the record's `l
 | Field | Type | Description |
 |---|---|---|
 | `composite_method` | `dict?` | Composite method level (e.g. CBS-QB3, G4); `null` when no composite method was used |
-| `opt_level` | `dict?` | Geometry optimization level |
+| `opt_level` | `dict?` | Geometry optimization level. `null` when a species' optimization ran at another level, e.g. under `adaptive_levels`, and when a composite method was used |
 | `freq_level` | `dict?` | Frequency calculation level |
 | `sp_level` | `dict?` | Single-point energy level |
 | `scan_level` | `dict?` | The requested level of the rotor scans (the level the scan jobs are submitted at, before troubleshooting). `null` when rotor scans were not requested (`job_types.rotors` false). It is a run-level value: a species without rotors ran no scan at this level. `null` also when an `adaptive_levels` entry names `scan`, since the scan level then depends on the species |

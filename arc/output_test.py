@@ -100,6 +100,7 @@ from arc.output import (
 import arc.checks.ts as ts_checks
 from arc.checks.common import get_index_of_abs_largest_neg_freq
 from arc.family.family import get_reaction_family
+from arc.imports import settings
 from arc.molecule.resonance import generate_resonance_structures_safely
 from arc.parser.adapters.molpro import MolproParser
 from arc.parser.parser import get_normal_mode_displacement, parse_e_elect, parse_frequencies
@@ -2976,6 +2977,26 @@ class TestSpcToDict(unittest.TestCase):
         result = _spc_to_dict(spc, output_dict, '/abs')
         self.assertIn('freq_hessian_method', result)
         self.assertIsNone(result['freq_hessian_method'])
+
+    def test_the_log_names_the_program_of_an_input_file_if_the_level_names_none(self):
+        """Test that both input files are found by the program of their own log, unless a level names another program"""
+        scratch = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, scratch, True)
+        paths, decks = dict(), dict()
+        for key, program, log in (('geo', 'gaussian', os.path.join('opt', 'iC3H7.out')),
+                                  ('sp', 'molpro', os.path.join('sp', 'mehylamine_CCSD(T).out'))):
+            decks[key] = os.path.join(key, settings['input_filenames'][program])
+            os.makedirs(os.path.join(scratch, key))
+            paths[key] = shutil.copy(os.path.join(ARC_TESTING_PATH, log), os.path.join(scratch, key, 'output.out'))
+            shutil.copy(paths[key], os.path.join(scratch, decks[key]))
+        output_dict = {'CH4': {'convergence': True, 'paths': paths, 'job_types': {'opt': True}}}
+        for opt, sp, sp_input in ((None, None, decks['sp']),
+                                  ('gaussian', 'molpro', decks['sp']),
+                                  (None, 'gaussian', None)):
+            with self.subTest(opt=opt, sp=sp):
+                result = _spc_to_dict(self._make_spc_mock(), output_dict, scratch,
+                                      software_by_job={'opt': opt, 'freq': None, 'sp': sp})
+                self.assertEqual((result['opt_input'], result['sp_input']), (decks['geo'], sp_input))
 
     def test_non_converged_species(self):
         spc = self._make_spc_mock(converged=False)

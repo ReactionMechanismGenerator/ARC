@@ -15,7 +15,7 @@ import tempfile
 import unittest.mock
 from types import SimpleNamespace
 
-from arc.common import ARC_INPUT_SCHEMA_VERSION, VERSION, get_logger
+from arc.common import ARC_INPUT_SCHEMA_VERSION, ARC_TESTING_PATH, VERSION, get_logger, read_yaml_file
 from arc.exceptions import InputError
 from arc.imports import settings
 from arc.job.adapters.common import ts_adapters_by_rmg_family
@@ -23,6 +23,7 @@ from arc.job.adapters.gaussian import GaussianAdapter
 from arc.job.ssh import SSHClient
 from arc.level import Level
 from arc.main import ARC, process_adaptive_levels, ts_adapter_failure_lines, warn_if_arkane_level_differs
+from arc.parser.parser import parse_geometry
 from arc.plotter import save_thermo_lib
 from arc.scheduler import Scheduler
 from arc.settings.settings import default_levels_of_theory as repo_default_levels_of_theory
@@ -1651,6 +1652,173 @@ class TestRestartRoundTrip(unittest.TestCase):
         restart_dict = arc0.as_dict()
         self.assertNotIn('completed_job_records', restart_dict)
         self.assertEqual(ARC(**restart_dict).completed_job_records, list())
+
+
+class TestSpOnlyProject(unittest.TestCase):
+    """A project that asks only for an sp takes no energy from the optimization of an earlier run."""
+
+    label = 'iC3H7'
+    opt_log = os.path.join(ARC_TESTING_PATH, 'opt', 'iC3H7.out')
+    energy = -307146.9602811004
+
+    def setUp(self):
+        """
+        A method that is run before each unit test. The run neither processes results nor reads the known hosts.
+        """
+        self.folder = tempfile.mkdtemp(prefix='sp_only_')
+        self.addCleanup(shutil.rmtree, self.folder, ignore_errors=True)
+        self.addCleanup(self.close_log_file)
+        for name in ('process_arc_project', 'write_output_yml', 'check_servers_known_hosts'):
+            patcher = unittest.mock.patch(f'arc.main.{name}')
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def close_log_file():
+        """Detach ARC's log file handler before the directory it writes into is removed."""
+        arc_logger = get_logger()
+        for handler in arc_logger.handlers[:]:
+            if isinstance(handler, logging.FileHandler):
+                handler.close()
+                arc_logger.removeHandler(handler)
+
+    def execute_sp_only_project(self, level, active=None, opt_level=None):
+        """
+        Execute a project that asks only for the sp of a species that an earlier run optimized. No job is submitted.
+
+        Args:
+            level (str): The level of theory.
+            active (dict, optional): The active space of the species.
+            opt_level (str, optional): The recorded level of the optimization of the species.
+
+        Returns:
+            tuple[ARC, list]: The project, and the label, type and method of each job it asked for.
+        """
+        output = {'paths': {'geo': self.opt_log, 'freq': '', 'sp': '', 'composite': ''},
+                  'job_types': {'opt': True, 'fine': True, 'freq': False, 'sp': False, 'composite': False},
+                  'convergence': None, 'conformers': '', 'isomorphism': '', 'restart': '', 'errors': '',
+                  'warnings': '', 'info': ''}
+        arc0 = ARC(project='sp_only',
+                   project_directory=tempfile.mkdtemp(dir=self.folder),
+                   species=[ARCSpecies(label=self.label, smiles='C[CH]C', xyz=parse_geometry(self.opt_log),
+                                       active=active)],
+                   output={self.label: output},
+                   ess_settings={'molpro': ['local']},
+                   level_of_theory=level,
+                   specific_job_type='sp',
+                   compute_thermo=False,
+                   compute_rates=False)
+        arc0.species[0].opt_level = opt_level
+        with unittest.mock.patch.object(Scheduler, 'run_job') as run_job:
+            arc0.execute()
+        return arc0, [(call.kwargs['label'], call.kwargs['job_type'], Level(repr=call.kwargs['level_of_theory']).method)
+                      for call in run_job.call_args_list]
+
+    def test_an_sp_only_project_asks_for_the_sp_job(self):
+        """Test that the sp is asked for, after a CCSD job for MRCI, and that the energy of the old log is not stored"""
+        for level, active, method in (('ccsd(t)/cc-pvtz', None, 'ccsd(t)'),
+                                      ('mrci/cc-pvtz', {'e_o': (7, 4), 'occ': [13], 'closed': [9]}, 'ccsd')):
+            with self.subTest(level=level):
+                arc0, jobs = self.execute_sp_only_project(level=level, active=active)
+                self.assertIsNone(arc0.scheduler.species_dict[self.label].e_elect)
+                self.assertEqual(jobs, [(self.label, 'sp', method)])
+                self.assertEqual(arc0.output[self.label]['paths']['sp'], '')
+                self.assertFalse(arc0.output[self.label]['convergence'])
+
+    def test_output_yml_names_the_level_at_which_the_optimization_ran(self):
+        """Test that the opt level given to output.yml is the configured one only if the optimizations are at it"""
+        configured, other = 'ccsd(t)/cc-pvtz', 'b3lyp/6-31g(d)'
+        for ran in (other, None):
+            with self.subTest(opt=False, ran=ran), unittest.mock.patch('arc.main.write_output_yml') as write_output_yml:
+                arc0, _ = self.execute_sp_only_project(level=configured, opt_level=ran)
+                written = write_output_yml.call_args.kwargs['opt_level']
+                self.assertIsNone(written, str(written))
+        for opt, ran, composite, is_named in ((False, [configured], None, True),
+                                              (True, [None], None, True),
+                                              (True, [configured, other], None, False),
+                                              (True, [None], Level(repr='cbs-qb3'), False)):
+            with self.subTest(opt=opt, ran=ran, composite=str(composite)):
+                arc0.job_types['opt'], arc0.composite_method = opt, composite
+                arc0.scheduler = SimpleNamespace(
+                    species_dict={f'species_{i}': SimpleNamespace(opt_level=level) for i, level in enumerate(ran)})
+                self.assertIs(arc0.get_performed_opt_level(), arc0.opt_level if is_named else None)
+
+    def test_performed_opt_level_is_compared_by_what_decides_the_energy(self):
+        """Test that the name of a basis may differ in its spelling, and that other levels that ran are named"""
+        for configured, ran, is_named in (('wb97xd/def2-TZVP', 'wb97xd/def2tzvp', True),
+                                          ('ccsd(t)/cc-pvtz', 'b3lyp/6-31g(d)', False)):
+            with self.subTest(ran=ran):
+                arc0 = SimpleNamespace(opt_level=Level(repr=configured), composite_method=None, job_types={'opt': True},
+                                       scheduler=SimpleNamespace(species_dict={'X': SimpleNamespace(opt_level=ran)}))
+                with self.assertLogs('arc', level='WARNING') as captured:
+                    get_logger().warning('Start')
+                    self.assertIs(ARC.get_performed_opt_level(arc0), arc0.opt_level if is_named else None)
+                self.assertEqual([ran in record.getMessage() for record in captured.records],
+                                 [False] if is_named else [False, True])
+
+    def restart_finished_project(self, sp_path=None, has_sp=True, **kwargs):
+        """
+        Execute a project whose species has all its results from an earlier run. No job is submitted.
+        Get the project, the type and level of each job it asked for, and its warnings on an sp energy.
+        """
+        species = ARCSpecies(label=self.label, smiles='C[CH]C', xyz=parse_geometry(self.opt_log))
+        species.final_xyz, species.e_elect, species.opt_level = species.get_xyz(), self.energy, 'b3lyp/6-31g(d)'
+        output = {'paths': {'geo': self.opt_log, 'freq': self.opt_log, 'sp': sp_path or self.opt_log, 'composite': ''},
+                  'job_types': {'opt': True, 'fine': True, 'freq': True, 'sp': True, 'composite': False},
+                  'convergence': True, 'conformers': '', 'isomorphism': '', 'restart': '', 'errors': '',
+                  'warnings': '', 'info': ''}
+        if not has_sp:
+            output['paths']['sp'], output['job_types']['sp'] = '', False
+        arc0 = ARC(project='sp_restart',project_directory=tempfile.mkdtemp(dir=self.folder), species=[species],
+                   output={self.label: output}, ess_settings={'molpro': ['local'], 'gaussian': ['local']},
+                   freq_scale_factor=1.0, compute_thermo=False, compute_rates=False, **kwargs)
+        with unittest.mock.patch.object(Scheduler, 'run_job') as run_job, self.assertLogs('arc', level='INFO') as captured:
+            arc0.execute()
+        return arc0, [(call.kwargs['job_type'], Level(repr=call.kwargs['level_of_theory']).simple())
+                      for call in run_job.call_args_list], \
+            [record.getMessage() for record in captured.records
+             if record.levelno == logging.WARNING
+             and any(text in record.getMessage() for text in ('stored sp energy', 'No sp ran', 'with no sp'))]
+
+    def test_a_finished_project_runs_the_sp_at_another_level(self):
+        """Test that only the sp runs, whether the restart asks for the sp alone or for the full project"""
+        dft, cc = 'b3lyp/6-31g(d)', 'ccsd(t)/cc-pvtz'
+        for row, kwargs in (('sp only', {'level_of_theory': cc, 'specific_job_type': 'sp'}),
+                            ('full project', {'opt_level': dft, 'freq_level': dft, 'scan_level': dft,
+                                              'conformer_opt_level': dft, 'sp_level': cc,
+                                              'job_types': {'rotors': False, 'conf_opt': False, 'opt': True,
+                                                            'fine': True, 'freq': True, 'sp': True}})):
+            with self.subTest(row=row):
+                arc0, jobs, _ = self.restart_finished_project(**kwargs)
+                self.assertEqual(jobs, [('sp', cc)])
+                self.assertIsNone(arc0.scheduler.species_dict[self.label].e_elect)
+                self.assertFalse(arc0.output[self.label]['convergence'])
+
+    def test_a_project_that_finished_with_no_sp_runs_it_when_asked(self):
+        """Test that only the sp runs, with one warning on the species and one at the end of the run"""
+        dft, cc = 'b3lyp/6-31g(d)', 'ccsd(t)/cc-pvtz'
+        arc0, jobs, warnings = self.restart_finished_project(
+            has_sp=False, opt_level=dft, freq_level=dft, scan_level=dft, conformer_opt_level=dft, sp_level=cc,
+            job_types={'rotors': False, 'conf_opt': False, 'opt': True, 'fine': True, 'freq': True, 'sp': True})
+        self.assertEqual(jobs, [('sp', cc)])
+        self.assertIsNone(arc0.scheduler.species_dict[self.label].e_elect)
+        self.assertEqual(warnings, [
+            f'No sp ran for {self.label}, its energy is from the optimization at {dft}. Running its sp at {cc}.',
+            f'These species had converged with no sp, and this run asked for it: {self.label}.'])
+
+    def test_a_finished_project_keeps_an_energy_of_the_same_or_an_unknown_level(self):
+        """Test that no job runs, and that an energy of an unknown level is named again at the end of the run"""
+        sp_path = os.path.join(ARC_TESTING_PATH, 'sp', 'mehylamine_CCSD(T).out')
+        for level, path, count in (('b3lyp/6-31g(d)', None, 0), ('ccsd(t)/cc-pvtz', sp_path, 1)):
+            with self.subTest(level=level):
+                arc0, jobs, warnings = self.restart_finished_project(sp_path=path, level_of_theory=level,
+                                                                     specific_job_type='sp')
+                self.assertEqual(jobs, list())
+                self.assertEqual(arc0.scheduler.species_dict[self.label].e_elect, self.energy)
+                self.assertTrue(arc0.output[self.label]['convergence'])
+                self.assertEqual(len(warnings), 2 * count, warnings)
+                self.assertEqual(warnings[1:], count * [f'The level of the stored sp energy of these species is not '
+                                                        f'known: {self.label}.'])
 
 
 class TestTsAdapterFailureLines(unittest.TestCase):
