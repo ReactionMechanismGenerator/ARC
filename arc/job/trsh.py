@@ -1747,10 +1747,11 @@ def scan_quality_check(label: str,
                            f'two consecutive points. ARC will attempt to troubleshoot this rotor scan.')
                 logger.error(message)
                 if any(['scan_res' in used_method for used_method in used_methods]):
-                    if not any([used_method['scan_trsh'] != '' for used_method in used_methods]):
+                    if not any([used_method.get('scan_trsh', '') != '' for used_method in used_methods]):
                         actions = {'inc_res': None, 'freeze': 'all'}
                     else:
-                        pass
+                        logger.warning(f'No other way to troubleshoot the rotor scan of {label} between pivots '
+                                       f'{pivots}: a finer resolution and frozen torsions were already tried')
                 else:
                     actions = {'inc_res': None}
                 return invalidate, invalidation_reason, message, actions

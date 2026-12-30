@@ -15959,6 +15959,94 @@ class TestChangeConformerReopt(unittest.TestCase):
         self.assertTrue(sched.output['cc_keep']['job_types']['opt'])
         self.assertEqual(sched.output['cc_keep']['paths']['geo'], self.nc3h7_log)
 
+    def check_refused(self, label: str, asked: tuple, reason: str) -> None:
+        """Check that ``ask()`` returned a refusal with one warning that names the species, pivots and reason."""
+        result, jobs, lines = asked
+        self.assertEqual((result, jobs, len(lines)), ((False, dict()), [], 1), lines)
+        for text in (label, '[1, 2]', reason):
+            self.assertIn(text, lines[0])
+
+    def test_refused_used_remedy_is_logged(self):
+        """A remedy that a record of the rotor already holds is refused with a warning."""
+        label = 'refuse_used'
+        sched, rotors = self.make_rotors(label, count=0, methods=[])
+        for methods, frozen in (({'inc_res': None}, 'no'), ({'inc_res': None, 'freeze': 'all'}, 'the same')):
+            with self.subTest(frozen=frozen):
+                (success, action), _, _ = self.ask(sched, label, methods=dict(methods))
+                self.assertTrue(success)
+                rotors[0]['trsh_methods'].append(action)
+                self.check_refused(label, self.ask(sched, label, methods=dict(methods)),
+                                   f'a scan every 4 degrees with {frozen} frozen coordinates was already tried')
+
+    def test_refused_finest_scan_is_logged(self):
+        """A scan that cannot get finer is refused with a warning."""
+        sched = self.make_sched('refuse_finest')
+        self.check_refused('refuse_finest', self.ask(sched, 'refuse_finest', scan_res=1.0),
+                           'a scan every 1 degrees is already the finest')
+
+    def test_refused_invalid_input_is_logged(self):
+        """A freeze request that names no coordinates is refused with a warning."""
+        sched = self.make_sched('refuse_input')
+        self.check_refused('refuse_input', self.ask(sched, 'refuse_input', methods={'freeze': []}),
+                           'no information is given')
+
+    def test_refused_frozen_coordinates_of_an_orca_scan_are_logged(self):
+        """Frozen torsions are refused with a warning for an Orca scan."""
+        sched, _ = self.make_rotors('refuse_orca', count=0, methods=[])
+        asked = self.ask(sched, 'refuse_orca', methods={'inc_res': None, 'freeze': 'all'}, log=self.orca_log)
+        self.check_refused('refuse_orca', asked, 'ARC can freeze coordinates only in a Gaussian scan')
+
+    def test_frozen_coordinates_are_sent_for_a_gaussian_scan(self):
+        """The other torsion is frozen in a finer Gaussian scan."""
+        sched, _ = self.make_rotors('freeze_gaussian', count=0, methods=[])
+        result, jobs, _ = self.ask(sched, 'freeze_gaussian', methods={'inc_res': None, 'freeze': 'all'})
+        self.assertEqual((result, jobs), ((True, {'scan_trsh': 'D 4 2 1 3 F\n', 'scan_res': 4}), ['scan']))
+
+    def check_energy_profile(self, label: str, methods: list, energies: list, log: str | None = None) -> tuple:
+        """
+        Run check_scan_job() on a scan of the first rotor that is judged by its energies only.
+
+        Args:
+            label (str): The species label.
+            methods (list): The troubleshooting records of the rotor.
+            energies (list): The scan energies in kJ/mol.
+            log (str, optional): The output file.
+
+        Returns:
+            tuple: The rotor, the types of the jobs that were sent, and the warnings.
+        """
+        sched, rotors = self.make_rotors(label, count=0, methods=methods)
+        with patch('arc.scheduler.parser.parse_1d_scan_energies_from_specific_angle',
+                   return_value=(energies, [8.0 * i for i in range(len(energies))])), \
+                patch('arc.job.trsh.parse_scan_conformers', return_value=None), patch('arc.scheduler.plotter'), \
+                patch('arc.scheduler.Scheduler.run_job') as run_job, self.captured_warnings() as lines:
+            sched.check_scan_job(label=label, job=self.rotor_scan_job(sched, label, log=log))
+        return rotors[0], [call.kwargs['job_type'] for call in run_job.call_args_list], lines
+
+    def test_check_scan_job_after_a_change_of_conformer_and_a_finer_scan(self):
+        """A 'change conformer' record counts as one that froze nothing, so the other torsions are frozen next."""
+        rotor, jobs, _ = self.check_energy_profile('profile_freeze', [self.changed, self.finer], [0, 1, 30, 2, 1, 0])
+        self.assertEqual(jobs, ['scan'])
+        self.assertEqual(rotor['trsh_methods'][-1], {'scan_trsh': 'D 4 2 1 3 F\n', 'scan_res': 4})
+
+    def test_check_scan_job_with_both_remedies_used(self):
+        """A rotor whose scan was made finer and had torsions frozen is given up with one line."""
+        rotor, jobs, lines = self.check_energy_profile('profile_both', [self.finer, self.frozen], [0, 1, 30, 2, 1, 0])
+        self.assertEqual((jobs, rotor['success']), ([], False))
+        self.assertEqual(sum('No other way' in line for line in lines), 1, lines)
+
+    def test_check_scan_job_after_a_change_of_conformer(self):
+        """After a change of conformer alone, the first remedy of a rough scan is a finer resolution."""
+        rotor, jobs, _ = self.check_energy_profile('profile_finer', [self.changed], [0, 1, 30, 2, 1, 0])
+        self.assertEqual((jobs, rotor['trsh_methods'][-1]), (['scan'], self.finer))
+
+    def test_check_scan_job_of_an_orca_scan_with_inconsistent_ends(self):
+        """An Orca scan whose ends differ is given up without an error, since its torsions cannot be frozen."""
+        rotor, jobs, lines = self.check_energy_profile('profile_orca', [], [0, 1, 2, 3, 20, 25], log=self.orca_log)
+        self.assertEqual((jobs, rotor['success']), ([], False))
+        self.assertTrue(rotor['invalidation_reason'].endswith('unable to propose troubleshooting methods.'))
+        self.assertEqual(sum('only in a Gaussian scan' in line for line in lines), 1, lines)
+
     @patch('arc.scheduler.Scheduler.run_opt_job')
     def test_switch_ts_resets_the_conformer_verdict(self, mock_run_opt):
         """A replacement TS guess drops the previous guess's not-verified verdict."""

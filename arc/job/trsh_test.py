@@ -5,6 +5,7 @@
 This module contains unit tests of the arc.job.trsh module
 """
 
+import logging
 import numpy as np
 import os
 import shutil
@@ -1069,6 +1070,24 @@ class TestTrsh(unittest.TestCase):
                           (-3.635246, -0.06902, -0.477369), (-2.971297, 0.353777, 1.121854),
                           (-2.692729, 1.430409, -0.273456), (3.12969, 0.581231, -0.659714))}
         self.assertEqual(actions, {'change conformer': xyz})
+
+    def test_scan_quality_check_after_a_change_of_conformer(self):
+        """Test that a rough energy profile gets frozen torsions after a change of conformer and a finer scan"""
+        used_methods = [{'change conformer': None, 'verified': True}, {'scan_trsh': '', 'scan_res': 4}]
+        actions = trsh.scan_quality_check(label='H2O2', pivots=[1, 2], energies=[0, 1, 30, 2, 1, 0],
+                                          used_methods=used_methods)[-1]
+        self.assertEqual(actions, {'inc_res': None, 'freeze': 'all'})
+
+    def test_scan_quality_check_with_both_remedies_used(self):
+        """Test that a rough energy profile gets no remedy and one warning after both remedies were used"""
+        used_methods = [{'scan_trsh': '', 'scan_res': 4}, {'scan_trsh': 'D 1 2 3 4 F\n', 'scan_res': 4}]
+        with self.assertLogs(trsh.logger, level=logging.WARNING) as logs:
+            actions = trsh.scan_quality_check(label='H2O2', pivots=[1, 2], energies=[0, 1, 30, 2, 1, 0],
+                                              used_methods=used_methods)[-1]
+        self.assertEqual(actions, dict())
+        self.assertEqual([record.getMessage() for record in logs.records if record.levelno == logging.WARNING],
+                         ['No other way to troubleshoot the rotor scan of H2O2 between pivots [1, 2]: '
+                          'a finer resolution and frozen torsions were already tried'])
 
     def test_trsh_scan_job(self):
         """Test troubleshooting problematic 1D rotor scan"""

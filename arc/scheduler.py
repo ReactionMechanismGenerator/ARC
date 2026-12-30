@@ -7280,6 +7280,8 @@ class Scheduler(object):
             # Get the scan_list, useful for freezing or increasing the scan resolution.
             scan_list = [rotor_dict['scan'] for rotor_dict in
                          self.species_dict[label].rotors_dict.values()]
+            refused = f'Not troubleshooting the rotor scan of {label} between pivots ' \
+                      f'{self.species_dict[label].rotors_dict[job.rotor_index]["pivots"]}'
             try:
                 scan_trsh, scan_res = trsh_scan_job(label=label,
                                                     scan_res=job.scan_res,
@@ -7293,12 +7295,16 @@ class Scheduler(object):
                              f'{self.species_dict[label].rotors_dict[job.rotor_index]["pivots"]} for '
                              f'{label} failed. Got:\n{e}\nJob info:\n{job}')
             except InputError as e:
-                logger.debug(f'Got invalid input for trsh_scan_job: {e}\nJob info:\n{job}')
+                logger.warning(f'{refused}: {e}')
+            except NotImplementedError:
+                logger.warning(f'{refused}: ARC can freeze coordinates only in a Gaussian scan.')
             else:
                 if scan_trsh or job.scan_res != scan_res:
                     for action in used_trsh_methods:
                         if isinstance(action, dict) and 'scan_trsh' in action and 'scan_res' in action  \
                                 and action['scan_trsh'] == scan_trsh and action['scan_res'] == scan_res:
+                            logger.warning(f'{refused}: a scan every {scan_res:g} degrees with '
+                                           f'{"the same" if scan_trsh else "no"} frozen coordinates was already tried.')
                             break
                     else:
                         # Valid troubleshooting method for freezing or increasing resolution.
@@ -7313,6 +7319,8 @@ class Scheduler(object):
                                      trsh={'scan_res': scan_res} if scan_res is not None else None,
                                      rotor_index=job.rotor_index,
                                      )
+                else:
+                    logger.warning(f'{refused}: a scan every {scan_res:g} degrees is already the finest.')
         return trsh_success, actual_actions
 
     def troubleshoot_opt_jobs(self, label):
