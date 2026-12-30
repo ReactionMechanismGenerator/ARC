@@ -79,6 +79,7 @@
 <li class="toctree-l2"><a class="reference internal" href="processor.html">arc.processor</a></li>
 <li class="toctree-l2 current"><a class="current reference internal" href="#">arc.common</a><ul>
 <li class="toctree-l3"><a class="reference internal" href="#arc.common.ARCYAMLLoader"><code class="docutils literal notranslate"><span class="pre">ARCYAMLLoader</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="#arc.common.absolute_project_directory"><code class="docutils literal notranslate"><span class="pre">absolute_project_directory()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.common.almost_equal_coords"><code class="docutils literal notranslate"><span class="pre">almost_equal_coords()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.common.almost_equal_coords_lists"><code class="docutils literal notranslate"><span class="pre">almost_equal_coords_lists()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.common.almost_equal_lists"><code class="docutils literal notranslate"><span class="pre">almost_equal_lists()</span></code></a></li>
@@ -92,12 +93,14 @@
 <li class="toctree-l3"><a class="reference internal" href="#arc.common.convert_list_index_0_to_1"><code class="docutils literal notranslate"><span class="pre">convert_list_index_0_to_1()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.common.convert_to_hours"><code class="docutils literal notranslate"><span class="pre">convert_to_hours()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.common.count_electrons"><code class="docutils literal notranslate"><span class="pre">count_electrons()</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="#arc.common.count_species_directories"><code class="docutils literal notranslate"><span class="pre">count_species_directories()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.common.delete_check_files"><code class="docutils literal notranslate"><span class="pre">delete_check_files()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.common.determine_top_group_indices"><code class="docutils literal notranslate"><span class="pre">determine_top_group_indices()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.common.dfs"><code class="docutils literal notranslate"><span class="pre">dfs()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.common.distance_matrix"><code class="docutils literal notranslate"><span class="pre">distance_matrix()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.common.estimate_orca_mem_cpu_requirement"><code class="docutils literal notranslate"><span class="pre">estimate_orca_mem_cpu_requirement()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.common.extremum_list"><code class="docutils literal notranslate"><span class="pre">extremum_list()</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="#arc.common.find_old_project_directory"><code class="docutils literal notranslate"><span class="pre">find_old_project_directory()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.common.from_yaml"><code class="docutils literal notranslate"><span class="pre">from_yaml()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.common.get_angle_in_180_range"><code class="docutils literal notranslate"><span class="pre">get_angle_in_180_range()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.common.get_atom_radius"><code class="docutils literal notranslate"><span class="pre">get_atom_radius()</span></code></a></li>
@@ -113,8 +116,6 @@
 <li class="toctree-l3"><a class="reference internal" href="#arc.common.get_ordered_intersection_of_two_lists"><code class="docutils literal notranslate"><span class="pre">get_ordered_intersection_of_two_lists()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.common.get_ordinal_indicator"><code class="docutils literal notranslate"><span class="pre">get_ordinal_indicator()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.common.get_single_bond_length"><code class="docutils literal notranslate"><span class="pre">get_single_bond_length()</span></code></a></li>
-<li class="toctree-l3"><a class="reference internal" href="#arc.common.globalize_path"><code class="docutils literal notranslate"><span class="pre">globalize_path()</span></code></a></li>
-<li class="toctree-l3"><a class="reference internal" href="#arc.common.globalize_paths"><code class="docutils literal notranslate"><span class="pre">globalize_paths()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.common.initialize_job_types"><code class="docutils literal notranslate"><span class="pre">initialize_job_types()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.common.initialize_log"><code class="docutils literal notranslate"><span class="pre">initialize_log()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.common.is_angle_linear"><code class="docutils literal notranslate"><span class="pre">is_angle_linear()</span></code></a></li>
@@ -130,8 +131,12 @@
 <li class="toctree-l3"><a class="reference internal" href="#arc.common.key_by_val"><code class="docutils literal notranslate"><span class="pre">key_by_val()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.common.log_footer"><code class="docutils literal notranslate"><span class="pre">log_footer()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.common.log_header"><code class="docutils literal notranslate"><span class="pre">log_header()</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="#arc.common.map_saved_species_paths"><code class="docutils literal notranslate"><span class="pre">map_saved_species_paths()</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="#arc.common.map_strings"><code class="docutils literal notranslate"><span class="pre">map_strings()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.common.read_element_dicts"><code class="docutils literal notranslate"><span class="pre">read_element_dicts()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.common.read_yaml_file"><code class="docutils literal notranslate"><span class="pre">read_yaml_file()</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="#arc.common.rebase_restart_paths"><code class="docutils literal notranslate"><span class="pre">rebase_restart_paths()</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="#arc.common.replace_left_path"><code class="docutils literal notranslate"><span class="pre">replace_left_path()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.common.safe_copy_file"><code class="docutils literal notranslate"><span class="pre">safe_copy_file()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.common.save_yaml_file"><code class="docutils literal notranslate"><span class="pre">save_yaml_file()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.common.signed_angular_diff"><code class="docutils literal notranslate"><span class="pre">signed_angular_diff()</span></code></a></li>
@@ -143,6 +148,7 @@
 <li class="toctree-l3"><a class="reference internal" href="#arc.common.timedelta_from_str"><code class="docutils literal notranslate"><span class="pre">timedelta_from_str()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.common.to_yaml"><code class="docutils literal notranslate"><span class="pre">to_yaml()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.common.torsions_to_scans"><code class="docutils literal notranslate"><span class="pre">torsions_to_scans()</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="#arc.common.warn_of_replaced_paths"><code class="docutils literal notranslate"><span class="pre">warn_of_replaced_paths()</span></code></a></li>
 </ul>
 </li>
 <li class="toctree-l2"><a class="reference internal" href="level.html">arc.level</a></li>
@@ -200,6 +206,26 @@ booleans just like <code class="docutils literal notranslate"><span class="pre">
 (hydroxylamine) or an element symbol such as <code class="docutils literal notranslate"><span class="pre">No</span></code> (nobelium) into <code class="docutils literal notranslate"><span class="pre">False</span></code> before ARC ever
 sees it. Here only the YAML 1.2 spellings <code class="docutils literal notranslate"><span class="pre">true</span></code> and <code class="docutils literal notranslate"><span class="pre">false</span></code> resolve as booleans, and
 every other alias loads as the string the user wrote.</p>
+</dd></dl>
+
+<dl class="py function">
+<dt class="sig sig-object py" id="arc.common.absolute_project_directory">
+<span class="sig-prename descclassname"><span class="pre">arc.common.</span></span><span class="sig-name descname"><span class="pre">absolute_project_directory</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">project_directory</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">base</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/common.html#absolute_project_directory"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.common.absolute_project_directory" title="Link to this definition"></a></dt>
+<dd><p>Get the absolute path of a project directory that a user stated. Symbolic links in it are kept.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>project_directory</strong> (<em>str</em>) – The stated project directory. It may be relative, or begin with <code class="docutils literal notranslate"><span class="pre">~</span></code> or <code class="docutils literal notranslate"><span class="pre">~user</span></code>.</p></li>
+<li><p><strong>base</strong> (<em>str</em>) – The directory that a relative project directory is counted from.</p></li>
+</ul>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>The absolute project directory.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>str</p>
+</dd>
+</dl>
 </dd></dl>
 
 <dl class="py function">
@@ -494,6 +520,28 @@ returned value is the neutral-composition electron count.</p>
 </dd></dl>
 
 <dl class="py function">
+<dt class="sig sig-object py" id="arc.common.count_species_directories">
+<span class="sig-prename descclassname"><span class="pre">arc.common.</span></span><span class="sig-name descname"><span class="pre">count_species_directories</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">species</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">project_directory</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/common.html#count_species_directories"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.common.count_species_directories" title="Link to this definition"></a></dt>
+<dd><p>Count the files of each project directory among the paths that ARC saved in the species of a restart file.
+Only files that are at the same place in the current project directory count, since a path that a user gave
+can be in another project. If no directory counts, those whose files are all missing are logged in a warning.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>species</strong> (<em>list</em><em>[</em><em>dict</em><em>] </em><em>| </em><em>None</em>) – The species in the restart file.</p></li>
+<li><p><strong>project_directory</strong> (<em>str</em>) – The current project directory. It is always in the result if a path is in it.</p></li>
+</ul>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>The number of files by project directory.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>Counter</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py function">
 <dt class="sig sig-object py" id="arc.common.delete_check_files">
 <span class="sig-prename descclassname"><span class="pre">arc.common.</span></span><span class="sig-name descname"><span class="pre">delete_check_files</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">project_directory</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/common.html#delete_check_files"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.common.delete_check_files" title="Link to this definition"></a></dt>
 <dd><p>Delete local ESS checkfiles. They usually take up lots of space and are not needed after ARC terminates.
@@ -616,6 +664,30 @@ where some entries could be <code class="docutils literal notranslate"><span cla
 </dl>
 <dl class="simple">
 <dt>Returns: int | None</dt><dd><p>The entry with the minimal/maximal value.</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py function">
+<dt class="sig sig-object py" id="arc.common.find_old_project_directory">
+<span class="sig-prename descclassname"><span class="pre">arc.common.</span></span><span class="sig-name descname"><span class="pre">find_old_project_directory</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">content</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">project_directory</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/common.html#find_old_project_directory"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.common.find_old_project_directory" title="Link to this definition"></a></dt>
+<dd><p>Find the project directory a restart file was written in: the absolute one that its running jobs state,
+otherwise the most common one among the paths in <code class="docutils literal notranslate"><span class="pre">output</span></code>, or, if it has none, among the paths that ARC saved
+in the species. If the project was moved, a choice between several is logged as a warning, and so is any other
+project in <code class="docutils literal notranslate"><span class="pre">output</span></code> if the running jobs state one.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>content</strong> (<em>dict</em>) – The content of the restart file.</p></li>
+<li><p><strong>project_directory</strong> (<em>str</em>) – The current project directory, returned if the running jobs state it, or if they
+state none and the paths searched have it, since the project was not moved.</p></li>
+</ul>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>The old project directory without a trailing slash, or <code class="docutils literal notranslate"><span class="pre">None</span></code> if none is found.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>str | None</p>
 </dd>
 </dl>
 </dd></dl>
@@ -908,45 +980,6 @@ where some entries could be <code class="docutils literal notranslate"><span cla
 </dd></dl>
 
 <dl class="py function">
-<dt class="sig sig-object py" id="arc.common.globalize_path">
-<span class="sig-prename descclassname"><span class="pre">arc.common.</span></span><span class="sig-name descname"><span class="pre">globalize_path</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">string</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">project_directory</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/common.html#globalize_path"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.common.globalize_path" title="Link to this definition"></a></dt>
-<dd><p>Rebase an absolute file path on the current project path.
-Useful when restarting an ARC project in a different folder or on a different machine.</p>
-<dl class="field-list simple">
-<dt class="field-odd">Parameters<span class="colon">:</span></dt>
-<dd class="field-odd"><ul class="simple">
-<li><p><strong>string</strong> (<em>str</em>) – A string containing a path to rebase.</p></li>
-<li><p><strong>project_directory</strong> (<em>str</em>) – The current project directory to rebase upon.</p></li>
-</ul>
-</dd>
-</dl>
-<dl class="simple">
-<dt>Returns: str</dt><dd><p>A string with the rebased path.</p>
-</dd>
-</dl>
-</dd></dl>
-
-<dl class="py function">
-<dt class="sig sig-object py" id="arc.common.globalize_paths">
-<span class="sig-prename descclassname"><span class="pre">arc.common.</span></span><span class="sig-name descname"><span class="pre">globalize_paths</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">file_path</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">project_directory</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/common.html#globalize_paths"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.common.globalize_paths" title="Link to this definition"></a></dt>
-<dd><p>Rebase all file paths in the contents of the given file on the current project path.
-Useful when restarting an ARC project in a different folder or on a different machine.</p>
-<dl class="field-list simple">
-<dt class="field-odd">Parameters<span class="colon">:</span></dt>
-<dd class="field-odd"><ul class="simple">
-<li><p><strong>file_path</strong> (<em>str</em>) – A path to the file to check.
-The contents of this file will be changed and saved as a different file.</p></li>
-<li><p><strong>project_directory</strong> (<em>str</em>) – The current project directory to rebase upon.</p></li>
-</ul>
-</dd>
-</dl>
-<dl class="simple">
-<dt>Returns: str</dt><dd><p>A path to the respective file with rebased absolute file paths.</p>
-</dd>
-</dl>
-</dd></dl>
-
-<dl class="py function">
 <dt class="sig sig-object py" id="arc.common.initialize_job_types">
 <span class="sig-prename descclassname"><span class="pre">arc.common.</span></span><span class="sig-name descname"><span class="pre">initialize_job_types</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">job_types</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">specific_job_type</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">''</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/common.html#initialize_job_types"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.common.initialize_job_types" title="Link to this definition"></a></dt>
 <dd><p>A helper function for initializing job_types.
@@ -1222,6 +1255,46 @@ Does not check for value unicity.</p>
 </dd></dl>
 
 <dl class="py function">
+<dt class="sig sig-object py" id="arc.common.map_saved_species_paths">
+<span class="sig-prename descclassname"><span class="pre">arc.common.</span></span><span class="sig-name descname"><span class="pre">map_saved_species_paths</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">species</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">function</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/common.html#map_saved_species_paths"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.common.map_saved_species_paths" title="Link to this definition"></a></dt>
+<dd><p>Apply a function to each path that ARC saved in a species of a restart file, and not to those that a user gave.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>species</strong> (<em>Any</em>) – The species. If it is not a dictionary, it is returned as it is.</p></li>
+<li><p><strong>function</strong> (<em>Callable</em><em>[</em><em>[</em><em>str</em><em>]</em><em>, </em><em>str</em><em>]</em>) – The function to apply.</p></li>
+</ul>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>A copy of the species with the results.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>Any</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py function">
+<dt class="sig sig-object py" id="arc.common.map_strings">
+<span class="sig-prename descclassname"><span class="pre">arc.common.</span></span><span class="sig-name descname"><span class="pre">map_strings</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">value</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">function</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/common.html#map_strings"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.common.map_strings" title="Link to this definition"></a></dt>
+<dd><p>Apply a function to each string value in nested dictionaries, lists and tuples. Dictionary keys are not changed.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>value</strong> (<em>Any</em>) – The value to go through.</p></li>
+<li><p><strong>function</strong> (<em>Callable</em><em>[</em><em>[</em><em>str</em><em>]</em><em>, </em><em>str</em><em>]</em>) – The function to apply.</p></li>
+</ul>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>A copy of the value with the results.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>Any</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py function">
 <dt class="sig sig-object py" id="arc.common.read_element_dicts">
 <span class="sig-prename descclassname"><span class="pre">arc.common.</span></span><span class="sig-name descname"><span class="pre">read_element_dicts</span></span><span class="sig-paren">(</span><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/common.html#read_element_dicts"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.common.read_element_dicts" title="Link to this definition"></a></dt>
 <dd><p>Read the element dictionaries from the elements.yml data file.</p>
@@ -1245,12 +1318,62 @@ and return the parameters as python variables.</p>
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">
 <li><p><strong>path</strong> (<em>str</em>) – The YAML file path to read.</p></li>
-<li><p><strong>project_directory</strong> (<em>str</em><em>, </em><em>optional</em>) – The current project directory to rebase upon.</p></li>
+<li><p><strong>project_directory</strong> (<em>str</em><em>, </em><em>optional</em>) – The current project directory. If given, the paths of a restart file
+are rebased on it (see <code class="docutils literal notranslate"><span class="pre">rebase_restart_paths</span></code>).</p></li>
 </ul>
 </dd>
 </dl>
 <dl class="simple">
 <dt>Returns: dict | list</dt><dd><p>The content read from the file.</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py function">
+<dt class="sig sig-object py" id="arc.common.rebase_restart_paths">
+<span class="sig-prename descclassname"><span class="pre">arc.common.</span></span><span class="sig-name descname"><span class="pre">rebase_restart_paths</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">content</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">project_directory</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/common.html#rebase_restart_paths"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.common.rebase_restart_paths" title="Link to this definition"></a></dt>
+<dd><p>Rebase the paths in the content of a restart file on the current project directory.
+Useful when restarting an ARC project in a different folder or on a different machine.</p>
+<p>A restart file has a non-empty <code class="docutils literal notranslate"><span class="pre">output</span></code> or <code class="docutils literal notranslate"><span class="pre">running_jobs</span></code>. Any other content, e.g., of a new input file,
+is returned as it is. In a restart file, each string value that is the old project directory or a path inside it
+is rebased, and the project directory of the file and of each running job becomes the current one.
+If the old project directory is the root folder, only paths in <code class="docutils literal notranslate"><span class="pre">/calcs</span></code> and <code class="docutils literal notranslate"><span class="pre">/output</span></code> are rebased.
+Then, also in a project that was not moved, each path that ARC saved in <code class="docutils literal notranslate"><span class="pre">output</span></code> or in a species and that was
+left in another project is replaced if its file is only in the current one (see <code class="docutils literal notranslate"><span class="pre">replace_left_path</span></code>).</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>content</strong> (<em>dict</em><em> | </em><em>list</em>) – The content of the file.</p></li>
+<li><p><strong>project_directory</strong> (<em>str</em>) – The current project directory to rebase upon.</p></li>
+</ul>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>The content with the rebased paths.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>dict | list</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py function">
+<dt class="sig sig-object py" id="arc.common.replace_left_path">
+<span class="sig-prename descclassname"><span class="pre">arc.common.</span></span><span class="sig-name descname"><span class="pre">replace_left_path</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">path</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">project_directory</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">replaced</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/common.html#replace_left_path"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.common.replace_left_path" title="Link to this definition"></a></dt>
+<dd><p>Replace a path that was left in another project by the path at the same place in the current project,
+if its file is missing there and the current project has one. Any other path is returned as it is.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>path</strong> (<em>str</em>) – The path, one that ARC saved and not one that a user gave.</p></li>
+<li><p><strong>project_directory</strong> (<em>str</em>) – The current project directory.</p></li>
+<li><p><strong>replaced</strong> (<em>list</em><em>[</em><em>str</em><em>]</em>) – The paths that were replaced so far. The path is added to it if it is replaced.</p></li>
+</ul>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>The path to use.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>str</p>
 </dd>
 </dl>
 </dd></dl>
@@ -1275,6 +1398,11 @@ and return the parameters as python variables.</p>
 <dt class="sig sig-object py" id="arc.common.save_yaml_file">
 <span class="sig-prename descclassname"><span class="pre">arc.common.</span></span><span class="sig-name descname"><span class="pre">save_yaml_file</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">path</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">content</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/common.html#save_yaml_file"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.common.save_yaml_file" title="Link to this definition"></a></dt>
 <dd><p>Save a YAML file (usually an input / restart file, but also conformers file).</p>
+<p>The content is written to a temporary file in the same directory, flushed and fsynced, and then
+renamed onto <code class="docutils literal notranslate"><span class="pre">path</span></code>, so a crash mid-write leaves either the old file or the new one, never a
+truncated file. An existing file keeps its permission bits: its replacement is owner-only until it gets
+them, before any content is written, so others can never read a private file. If <code class="docutils literal notranslate"><span class="pre">path</span></code> is a
+symbolic link, the file it points to is replaced and the link stays.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">
@@ -1461,6 +1589,20 @@ This function converts one format to the other.</p>
 </dd>
 <dt class="field-odd">Return type<span class="colon">:</span></dt>
 <dd class="field-odd"><p>list[list[int]] | None</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py function">
+<dt class="sig sig-object py" id="arc.common.warn_of_replaced_paths">
+<span class="sig-prename descclassname"><span class="pre">arc.common.</span></span><span class="sig-name descname"><span class="pre">warn_of_replaced_paths</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">replaced</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">project_directory</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/common.html#warn_of_replaced_paths"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.common.warn_of_replaced_paths" title="Link to this definition"></a></dt>
+<dd><p>Log one warning with all the paths that <code class="docutils literal notranslate"><span class="pre">replace_left_path</span></code> replaced, if there are any.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>replaced</strong> (<em>list</em><em>[</em><em>str</em><em>]</em>) – The paths that were replaced, as they were before.</p></li>
+<li><p><strong>project_directory</strong> (<em>str</em>) – The current project directory.</p></li>
+</ul>
 </dd>
 </dl>
 </dd></dl>

@@ -289,9 +289,10 @@
 <span class="sd">                                     conformers will be re-run with the fitted force field (recommended for drug-like</span>
 <span class="sd">                                     species and species with many heteroatoms). Another option is specifying 'cheap',</span>
 <span class="sd">                                     and the "old" RDKit embedding method will be used.</span>
-<span class="sd">        bdes (list, optional): Specifying for which bonds should bond dissociation energies be calculated.</span>
+<span class="sd">        bdes (list | str, optional): Specifying for which bonds should bond dissociation energies be calculated.</span>
 <span class="sd">                               Entries are bonded atom indices tuples (1-indexed). An 'all_h' string entry is also</span>
 <span class="sd">                               allowed, triggering BDE calculations for all hydrogen atoms in the molecule.</span>
+<span class="sd">                               The bare string 'all_h' is read as ['all_h'].</span>
 <span class="sd">        directed_rotors (dict): Execute a directed internal rotation scan (i.e., a series of sp or constrained opt jobs)</span>
 <span class="sd">                                for the pivots of interest. The optional primary keys are:</span>
 <span class="sd">                                - 'brute_force_sp'</span>
@@ -505,7 +506,7 @@
     <span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span>
                  <span class="n">active</span><span class="p">:</span> <span class="nb">dict</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
                  <span class="n">adjlist</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s1">''</span><span class="p">,</span>
-                 <span class="n">bdes</span><span class="p">:</span> <span class="nb">list</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+                 <span class="n">bdes</span><span class="p">:</span> <span class="nb">list</span> <span class="o">|</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
                  <span class="n">bond_corrections</span><span class="p">:</span> <span class="nb">dict</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
                  <span class="n">charge</span><span class="p">:</span> <span class="nb">int</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
                  <span class="n">checkfile</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
@@ -612,7 +613,7 @@
             <span class="bp">self</span><span class="o">.</span><span class="n">e0</span> <span class="o">=</span> <span class="kc">None</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">arkane_file</span> <span class="o">=</span> <span class="kc">None</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">conf_is_isomorphic</span> <span class="o">=</span> <span class="kc">None</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">bdes</span> <span class="o">=</span> <span class="n">bdes</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">bdes</span> <span class="o">=</span> <span class="n">normalize_bdes</span><span class="p">(</span><span class="n">bdes</span><span class="p">)</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">directed_rotors</span> <span class="o">=</span> <span class="n">directed_rotors</span> <span class="k">if</span> <span class="n">directed_rotors</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="nb">dict</span><span class="p">()</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">consider_all_diastereomers</span> <span class="o">=</span> <span class="n">consider_all_diastereomers</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">zmat</span> <span class="o">=</span> <span class="kc">None</span>
@@ -1251,7 +1252,7 @@
         <span class="bp">self</span><span class="o">.</span><span class="n">directed_rotors</span> <span class="o">=</span> <span class="n">species_dict</span><span class="p">[</span><span class="s1">'directed_rotors'</span><span class="p">]</span> <span class="k">if</span> <span class="s1">'directed_rotors'</span> <span class="ow">in</span> <span class="n">species_dict</span> <span class="k">else</span> <span class="nb">dict</span><span class="p">()</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">consider_all_diastereomers</span> <span class="o">=</span> <span class="n">species_dict</span><span class="p">[</span><span class="s1">'consider_all_diastereomers'</span><span class="p">]</span> \
             <span class="k">if</span> <span class="s1">'consider_all_diastereomers'</span> <span class="ow">in</span> <span class="n">species_dict</span> <span class="k">else</span> <span class="kc">True</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">bdes</span> <span class="o">=</span> <span class="n">species_dict</span><span class="p">[</span><span class="s1">'bdes'</span><span class="p">]</span> <span class="k">if</span> <span class="s1">'bdes'</span> <span class="ow">in</span> <span class="n">species_dict</span> <span class="k">else</span> <span class="kc">None</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">bdes</span> <span class="o">=</span> <span class="n">normalize_bdes</span><span class="p">(</span><span class="n">species_dict</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'bdes'</span><span class="p">))</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">bdes</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">bdes</span><span class="p">,</span> <span class="nb">list</span><span class="p">):</span>
             <span class="k">raise</span> <span class="n">SpeciesError</span><span class="p">(</span><span class="sa">f</span><span class="s1">'The .bdes argument must be a list, got </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">bdes</span><span class="si">}</span><span class="s1"> which is a </span><span class="si">{</span><span class="nb">type</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">bdes</span><span class="p">)</span><span class="si">}</span><span class="s1">'</span><span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">rotors_dict</span> <span class="o">=</span> <span class="nb">dict</span><span class="p">()</span>
@@ -3602,6 +3603,22 @@
             <span class="ow">or</span> <span class="ow">not</span> <span class="nb">all</span><span class="p">(</span><span class="nb">isinstance</span><span class="p">(</span><span class="n">tool</span><span class="p">,</span> <span class="nb">str</span><span class="p">)</span> <span class="ow">and</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">block</span><span class="p">,</span> <span class="nb">dict</span><span class="p">)</span> <span class="k">for</span> <span class="n">tool</span><span class="p">,</span> <span class="n">block</span> <span class="ow">in</span> <span class="n">extensions</span><span class="o">.</span><span class="n">items</span><span class="p">()):</span>
         <span class="k">raise</span> <span class="n">InputError</span><span class="p">(</span><span class="sa">f</span><span class="s1">'extensions must map tool names to dictionaries, got: </span><span class="si">{</span><span class="n">extensions</span><span class="si">!r}</span><span class="s1">'</span><span class="p">)</span>
     <span class="k">return</span> <span class="n">extensions</span></div>
+
+
+
+<div class="viewcode-block" id="normalize_bdes">
+<a class="viewcode-back" href="../../../api/species.html#arc.species.species.normalize_bdes">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">normalize_bdes</span><span class="p">(</span><span class="n">bdes</span><span class="p">:</span> <span class="nb">list</span> <span class="o">|</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">list</span> <span class="o">|</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""</span>
+<span class="sd">    Normalize the ``bdes`` shorthand ``'all_h'`` to its list form ``['all_h']``.</span>
+
+<span class="sd">    Args:</span>
+<span class="sd">        bdes (list | str | None): The ``bdes`` value as given.</span>
+
+<span class="sd">    Returns:</span>
+<span class="sd">        list | str | None: ``['all_h']`` for the bare string ``'all_h'``, otherwise ``bdes`` unchanged.</span>
+<span class="sd">    """</span>
+    <span class="k">return</span> <span class="p">[</span><span class="s1">'all_h'</span><span class="p">]</span> <span class="k">if</span> <span class="n">bdes</span> <span class="o">==</span> <span class="s1">'all_h'</span> <span class="k">else</span> <span class="n">bdes</span></div>
 
 
 

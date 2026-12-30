@@ -151,6 +151,7 @@
 <li class="toctree-l2"><a class="reference internal" href="species.html#arc.species.species.enumerate_bonds"><code class="docutils literal notranslate"><span class="pre">enumerate_bonds()</span></code></a></li>
 <li class="toctree-l2"><a class="reference internal" href="species.html#arc.species.species.is_reactive_ring_rejection"><code class="docutils literal notranslate"><span class="pre">is_reactive_ring_rejection()</span></code></a></li>
 <li class="toctree-l2"><a class="reference internal" href="species.html#arc.species.species.lift_legacy_extension_keys"><code class="docutils literal notranslate"><span class="pre">lift_legacy_extension_keys()</span></code></a></li>
+<li class="toctree-l2"><a class="reference internal" href="species.html#arc.species.species.normalize_bdes"><code class="docutils literal notranslate"><span class="pre">normalize_bdes()</span></code></a></li>
 <li class="toctree-l2"><a class="reference internal" href="species.html#arc.species.species.process_run_time"><code class="docutils literal notranslate"><span class="pre">process_run_time()</span></code></a></li>
 <li class="toctree-l2"><a class="reference internal" href="species.html#arc.species.species.rmg_mol_from_dict_repr"><code class="docutils literal notranslate"><span class="pre">rmg_mol_from_dict_repr()</span></code></a></li>
 <li class="toctree-l2"><a class="reference internal" href="species.html#arc.species.species.rmg_mol_to_dict_repr"><code class="docutils literal notranslate"><span class="pre">rmg_mol_to_dict_repr()</span></code></a></li>
@@ -487,6 +488,7 @@
 </li>
 <li class="toctree-l1"><a class="reference internal" href="common.html">arc.common</a><ul>
 <li class="toctree-l2"><a class="reference internal" href="common.html#arc.common.ARCYAMLLoader"><code class="docutils literal notranslate"><span class="pre">ARCYAMLLoader</span></code></a></li>
+<li class="toctree-l2"><a class="reference internal" href="common.html#arc.common.absolute_project_directory"><code class="docutils literal notranslate"><span class="pre">absolute_project_directory()</span></code></a></li>
 <li class="toctree-l2"><a class="reference internal" href="common.html#arc.common.almost_equal_coords"><code class="docutils literal notranslate"><span class="pre">almost_equal_coords()</span></code></a></li>
 <li class="toctree-l2"><a class="reference internal" href="common.html#arc.common.almost_equal_coords_lists"><code class="docutils literal notranslate"><span class="pre">almost_equal_coords_lists()</span></code></a></li>
 <li class="toctree-l2"><a class="reference internal" href="common.html#arc.common.almost_equal_lists"><code class="docutils literal notranslate"><span class="pre">almost_equal_lists()</span></code></a></li>
@@ -500,12 +502,14 @@
 <li class="toctree-l2"><a class="reference internal" href="common.html#arc.common.convert_list_index_0_to_1"><code class="docutils literal notranslate"><span class="pre">convert_list_index_0_to_1()</span></code></a></li>
 <li class="toctree-l2"><a class="reference internal" href="common.html#arc.common.convert_to_hours"><code class="docutils literal notranslate"><span class="pre">convert_to_hours()</span></code></a></li>
 <li class="toctree-l2"><a class="reference internal" href="common.html#arc.common.count_electrons"><code class="docutils literal notranslate"><span class="pre">count_electrons()</span></code></a></li>
+<li class="toctree-l2"><a class="reference internal" href="common.html#arc.common.count_species_directories"><code class="docutils literal notranslate"><span class="pre">count_species_directories()</span></code></a></li>
 <li class="toctree-l2"><a class="reference internal" href="common.html#arc.common.delete_check_files"><code class="docutils literal notranslate"><span class="pre">delete_check_files()</span></code></a></li>
 <li class="toctree-l2"><a class="reference internal" href="common.html#arc.common.determine_top_group_indices"><code class="docutils literal notranslate"><span class="pre">determine_top_group_indices()</span></code></a></li>
 <li class="toctree-l2"><a class="reference internal" href="common.html#arc.common.dfs"><code class="docutils literal notranslate"><span class="pre">dfs()</span></code></a></li>
 <li class="toctree-l2"><a class="reference internal" href="common.html#arc.common.distance_matrix"><code class="docutils literal notranslate"><span class="pre">distance_matrix()</span></code></a></li>
 <li class="toctree-l2"><a class="reference internal" href="common.html#arc.common.estimate_orca_mem_cpu_requirement"><code class="docutils literal notranslate"><span class="pre">estimate_orca_mem_cpu_requirement()</span></code></a></li>
 <li class="toctree-l2"><a class="reference internal" href="common.html#arc.common.extremum_list"><code class="docutils literal notranslate"><span class="pre">extremum_list()</span></code></a></li>
+<li class="toctree-l2"><a class="reference internal" href="common.html#arc.common.find_old_project_directory"><code class="docutils literal notranslate"><span class="pre">find_old_project_directory()</span></code></a></li>
 <li class="toctree-l2"><a class="reference internal" href="common.html#arc.common.from_yaml"><code class="docutils literal notranslate"><span class="pre">from_yaml()</span></code></a></li>
 <li class="toctree-l2"><a class="reference internal" href="common.html#arc.common.get_angle_in_180_range"><code class="docutils literal notranslate"><span class="pre">get_angle_in_180_range()</span></code></a></li>
 <li class="toctree-l2"><a class="reference internal" href="common.html#arc.common.get_atom_radius"><code class="docutils literal notranslate"><span class="pre">get_atom_radius()</span></code></a></li>
@@ -521,8 +525,6 @@
 <li class="toctree-l2"><a class="reference internal" href="common.html#arc.common.get_ordered_intersection_of_two_lists"><code class="docutils literal notranslate"><span class="pre">get_ordered_intersection_of_two_lists()</span></code></a></li>
 <li class="toctree-l2"><a class="reference internal" href="common.html#arc.common.get_ordinal_indicator"><code class="docutils literal notranslate"><span class="pre">get_ordinal_indicator()</span></code></a></li>
 <li class="toctree-l2"><a class="reference internal" href="common.html#arc.common.get_single_bond_length"><code class="docutils literal notranslate"><span class="pre">get_single_bond_length()</span></code></a></li>
-<li class="toctree-l2"><a class="reference internal" href="common.html#arc.common.globalize_path"><code class="docutils literal notranslate"><span class="pre">globalize_path()</span></code></a></li>
-<li class="toctree-l2"><a class="reference internal" href="common.html#arc.common.globalize_paths"><code class="docutils literal notranslate"><span class="pre">globalize_paths()</span></code></a></li>
 <li class="toctree-l2"><a class="reference internal" href="common.html#arc.common.initialize_job_types"><code class="docutils literal notranslate"><span class="pre">initialize_job_types()</span></code></a></li>
 <li class="toctree-l2"><a class="reference internal" href="common.html#arc.common.initialize_log"><code class="docutils literal notranslate"><span class="pre">initialize_log()</span></code></a></li>
 <li class="toctree-l2"><a class="reference internal" href="common.html#arc.common.is_angle_linear"><code class="docutils literal notranslate"><span class="pre">is_angle_linear()</span></code></a></li>
@@ -538,8 +540,12 @@
 <li class="toctree-l2"><a class="reference internal" href="common.html#arc.common.key_by_val"><code class="docutils literal notranslate"><span class="pre">key_by_val()</span></code></a></li>
 <li class="toctree-l2"><a class="reference internal" href="common.html#arc.common.log_footer"><code class="docutils literal notranslate"><span class="pre">log_footer()</span></code></a></li>
 <li class="toctree-l2"><a class="reference internal" href="common.html#arc.common.log_header"><code class="docutils literal notranslate"><span class="pre">log_header()</span></code></a></li>
+<li class="toctree-l2"><a class="reference internal" href="common.html#arc.common.map_saved_species_paths"><code class="docutils literal notranslate"><span class="pre">map_saved_species_paths()</span></code></a></li>
+<li class="toctree-l2"><a class="reference internal" href="common.html#arc.common.map_strings"><code class="docutils literal notranslate"><span class="pre">map_strings()</span></code></a></li>
 <li class="toctree-l2"><a class="reference internal" href="common.html#arc.common.read_element_dicts"><code class="docutils literal notranslate"><span class="pre">read_element_dicts()</span></code></a></li>
 <li class="toctree-l2"><a class="reference internal" href="common.html#arc.common.read_yaml_file"><code class="docutils literal notranslate"><span class="pre">read_yaml_file()</span></code></a></li>
+<li class="toctree-l2"><a class="reference internal" href="common.html#arc.common.rebase_restart_paths"><code class="docutils literal notranslate"><span class="pre">rebase_restart_paths()</span></code></a></li>
+<li class="toctree-l2"><a class="reference internal" href="common.html#arc.common.replace_left_path"><code class="docutils literal notranslate"><span class="pre">replace_left_path()</span></code></a></li>
 <li class="toctree-l2"><a class="reference internal" href="common.html#arc.common.safe_copy_file"><code class="docutils literal notranslate"><span class="pre">safe_copy_file()</span></code></a></li>
 <li class="toctree-l2"><a class="reference internal" href="common.html#arc.common.save_yaml_file"><code class="docutils literal notranslate"><span class="pre">save_yaml_file()</span></code></a></li>
 <li class="toctree-l2"><a class="reference internal" href="common.html#arc.common.signed_angular_diff"><code class="docutils literal notranslate"><span class="pre">signed_angular_diff()</span></code></a></li>
@@ -551,6 +557,7 @@
 <li class="toctree-l2"><a class="reference internal" href="common.html#arc.common.timedelta_from_str"><code class="docutils literal notranslate"><span class="pre">timedelta_from_str()</span></code></a></li>
 <li class="toctree-l2"><a class="reference internal" href="common.html#arc.common.to_yaml"><code class="docutils literal notranslate"><span class="pre">to_yaml()</span></code></a></li>
 <li class="toctree-l2"><a class="reference internal" href="common.html#arc.common.torsions_to_scans"><code class="docutils literal notranslate"><span class="pre">torsions_to_scans()</span></code></a></li>
+<li class="toctree-l2"><a class="reference internal" href="common.html#arc.common.warn_of_replaced_paths"><code class="docutils literal notranslate"><span class="pre">warn_of_replaced_paths()</span></code></a></li>
 </ul>
 </li>
 <li class="toctree-l1"><a class="reference internal" href="level.html">arc.level</a><ul>

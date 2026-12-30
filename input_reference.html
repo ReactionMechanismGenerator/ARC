@@ -136,7 +136,8 @@ see the API reference pages for <a class="reference internal" href="api/main.htm
 <p>Project and execution:</p>
 <ul class="simple">
 <li><p><code class="docutils literal notranslate"><span class="pre">project</span></code> - project name. Required for new projects.</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">project_directory</span></code> - local directory for project output.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">project_directory</span></code> - local directory for project output. A relative path is counted from the folder of the
+input file, and <code class="docutils literal notranslate"><span class="pre">~</span></code> is the home folder.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">verbose</span></code> - logging level.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">running_jobs</span></code> - restart state for submitted jobs.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">output</span></code> - restart/status state for species.</p></li>
@@ -246,7 +247,7 @@ atom mapping, and coordinates that disagree with it are no longer rejected at lo
 <li><p><code class="docutils literal notranslate"><span class="pre">include_in_thermo_lib</span></code> - include species in output thermo library.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">e0_only</span></code> - compute/store only E0 where applicable.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">bond_corrections</span></code> - custom bond correction data.</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">bdes</span></code> - bond dissociation energy atom-pair list.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">bdes</span></code> - bond dissociation energy atom-pair list; <code class="docutils literal notranslate"><span class="pre">all_h</span></code> (alone or as a list entry) adds every X-H bond.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">checkfile</span></code> - ESS checkfile path.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">run_time</span></code> - restart/runtime metadata.</p></li>
 </ul>

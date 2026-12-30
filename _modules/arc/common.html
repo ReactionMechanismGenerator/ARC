@@ -111,14 +111,16 @@
 <span class="kn">import</span><span class="w"> </span><span class="nn">pprint</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">re</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">shutil</span>
+<span class="kn">import</span><span class="w"> </span><span class="nn">stat</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">subprocess</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">sys</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">time</span>
+<span class="kn">import</span><span class="w"> </span><span class="nn">uuid</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">warnings</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">yaml</span>
-<span class="kn">from</span><span class="w"> </span><span class="nn">collections</span><span class="w"> </span><span class="kn">import</span> <span class="n">deque</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">collections</span><span class="w"> </span><span class="kn">import</span> <span class="n">Counter</span><span class="p">,</span> <span class="n">deque</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">TYPE_CHECKING</span><span class="p">,</span> <span class="n">Any</span>
-<span class="kn">from</span><span class="w"> </span><span class="nn">collections.abc</span><span class="w"> </span><span class="kn">import</span> <span class="n">Sequence</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">collections.abc</span><span class="w"> </span><span class="kn">import</span> <span class="n">Callable</span><span class="p">,</span> <span class="n">Sequence</span>
 
 <span class="kn">import</span><span class="w"> </span><span class="nn">numpy</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">np</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">pandas</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">pd</span>
@@ -570,19 +572,20 @@
 
 <span class="sd">    Args:</span>
 <span class="sd">        path (str): The YAML file path to read.</span>
-<span class="sd">        project_directory (str, optional): The current project directory to rebase upon.</span>
+<span class="sd">        project_directory (str, optional): The current project directory. If given, the paths of a restart file</span>
+<span class="sd">                                           are rebased on it (see ``rebase_restart_paths``).</span>
 
 <span class="sd">    Returns: dict | list</span>
 <span class="sd">        The content read from the file.</span>
 <span class="sd">    """</span>
-    <span class="k">if</span> <span class="n">project_directory</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-        <span class="n">path</span> <span class="o">=</span> <span class="n">globalize_paths</span><span class="p">(</span><span class="n">path</span><span class="p">,</span> <span class="n">project_directory</span><span class="p">)</span>
     <span class="k">if</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">path</span><span class="p">,</span> <span class="nb">str</span><span class="p">):</span>
         <span class="k">raise</span> <span class="n">InputError</span><span class="p">(</span><span class="sa">f</span><span class="s1">'path must be a string, got </span><span class="si">{</span><span class="n">path</span><span class="si">}</span><span class="s1"> which is a </span><span class="si">{</span><span class="nb">type</span><span class="p">(</span><span class="n">path</span><span class="p">)</span><span class="si">}</span><span class="s1">'</span><span class="p">)</span>
     <span class="k">if</span> <span class="ow">not</span> <span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">isfile</span><span class="p">(</span><span class="n">path</span><span class="p">):</span>
         <span class="k">raise</span> <span class="n">InputError</span><span class="p">(</span><span class="sa">f</span><span class="s1">'Could not find the YAML file </span><span class="si">{</span><span class="n">path</span><span class="si">}</span><span class="s1">'</span><span class="p">)</span>
     <span class="k">with</span> <span class="nb">open</span><span class="p">(</span><span class="n">path</span><span class="p">,</span> <span class="s1">'r'</span><span class="p">)</span> <span class="k">as</span> <span class="n">f</span><span class="p">:</span>
         <span class="n">content</span> <span class="o">=</span> <span class="n">yaml</span><span class="o">.</span><span class="n">load</span><span class="p">(</span><span class="n">stream</span><span class="o">=</span><span class="n">f</span><span class="p">,</span> <span class="n">Loader</span><span class="o">=</span><span class="n">ARCYAMLLoader</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">project_directory</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="n">content</span> <span class="o">=</span> <span class="n">rebase_restart_paths</span><span class="p">(</span><span class="n">content</span><span class="p">,</span> <span class="n">project_directory</span><span class="p">)</span>
     <span class="k">return</span> <span class="n">content</span></div>
 
 
@@ -595,6 +598,12 @@
 <span class="w">    </span><span class="sd">"""</span>
 <span class="sd">    Save a YAML file (usually an input / restart file, but also conformers file).</span>
 
+<span class="sd">    The content is written to a temporary file in the same directory, flushed and fsynced, and then</span>
+<span class="sd">    renamed onto ``path``, so a crash mid-write leaves either the old file or the new one, never a</span>
+<span class="sd">    truncated file. An existing file keeps its permission bits: its replacement is owner-only until it gets</span>
+<span class="sd">    them, before any content is written, so others can never read a private file. If ``path`` is a</span>
+<span class="sd">    symbolic link, the file it points to is replaced and the link stays.</span>
+
 <span class="sd">    Args:</span>
 <span class="sd">        path (str): The YAML file path to save.</span>
 <span class="sd">        content (list, dict): The content to save.</span>
@@ -604,8 +613,25 @@
     <span class="n">yaml_str</span> <span class="o">=</span> <span class="n">to_yaml</span><span class="p">(</span><span class="n">py_content</span><span class="o">=</span><span class="n">content</span><span class="p">)</span>
     <span class="k">if</span> <span class="s1">'/'</span> <span class="ow">in</span> <span class="n">path</span> <span class="ow">and</span> <span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">dirname</span><span class="p">(</span><span class="n">path</span><span class="p">)</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">exists</span><span class="p">(</span><span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">dirname</span><span class="p">(</span><span class="n">path</span><span class="p">)):</span>
         <span class="n">os</span><span class="o">.</span><span class="n">makedirs</span><span class="p">(</span><span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">dirname</span><span class="p">(</span><span class="n">path</span><span class="p">))</span>
-    <span class="k">with</span> <span class="nb">open</span><span class="p">(</span><span class="n">path</span><span class="p">,</span> <span class="s1">'w'</span><span class="p">)</span> <span class="k">as</span> <span class="n">f</span><span class="p">:</span>
-        <span class="n">f</span><span class="o">.</span><span class="n">write</span><span class="p">(</span><span class="n">yaml_str</span><span class="p">)</span></div>
+    <span class="n">path</span> <span class="o">=</span> <span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">realpath</span><span class="p">(</span><span class="n">path</span><span class="p">)</span>
+    <span class="n">tmp_path</span> <span class="o">=</span> <span class="sa">f</span><span class="s1">'</span><span class="si">{</span><span class="n">path</span><span class="si">}</span><span class="s1">.</span><span class="si">{</span><span class="n">uuid</span><span class="o">.</span><span class="n">uuid4</span><span class="p">()</span><span class="o">.</span><span class="n">hex</span><span class="si">}</span><span class="s1">.tmp'</span>
+    <span class="n">mode</span> <span class="o">=</span> <span class="n">stat</span><span class="o">.</span><span class="n">S_IMODE</span><span class="p">(</span><span class="n">os</span><span class="o">.</span><span class="n">stat</span><span class="p">(</span><span class="n">path</span><span class="p">)</span><span class="o">.</span><span class="n">st_mode</span><span class="p">)</span> <span class="k">if</span> <span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">isfile</span><span class="p">(</span><span class="n">path</span><span class="p">)</span> <span class="k">else</span> <span class="kc">None</span>
+    <span class="k">try</span><span class="p">:</span>
+        <span class="k">if</span> <span class="n">mode</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">f</span> <span class="o">=</span> <span class="nb">open</span><span class="p">(</span><span class="n">tmp_path</span><span class="p">,</span> <span class="s1">'x'</span><span class="p">)</span>
+        <span class="k">else</span><span class="p">:</span>
+            <span class="n">f</span> <span class="o">=</span> <span class="n">os</span><span class="o">.</span><span class="n">fdopen</span><span class="p">(</span><span class="n">os</span><span class="o">.</span><span class="n">open</span><span class="p">(</span><span class="n">tmp_path</span><span class="p">,</span> <span class="n">os</span><span class="o">.</span><span class="n">O_WRONLY</span> <span class="o">|</span> <span class="n">os</span><span class="o">.</span><span class="n">O_CREAT</span> <span class="o">|</span> <span class="n">os</span><span class="o">.</span><span class="n">O_EXCL</span><span class="p">,</span> <span class="mo">0o600</span><span class="p">),</span> <span class="s1">'w'</span><span class="p">)</span>
+        <span class="k">with</span> <span class="n">f</span><span class="p">:</span>
+            <span class="k">if</span> <span class="n">mode</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+                <span class="n">os</span><span class="o">.</span><span class="n">fchmod</span><span class="p">(</span><span class="n">f</span><span class="o">.</span><span class="n">fileno</span><span class="p">(),</span> <span class="n">mode</span><span class="p">)</span>
+            <span class="n">f</span><span class="o">.</span><span class="n">write</span><span class="p">(</span><span class="n">yaml_str</span><span class="p">)</span>
+            <span class="n">f</span><span class="o">.</span><span class="n">flush</span><span class="p">()</span>
+            <span class="n">os</span><span class="o">.</span><span class="n">fsync</span><span class="p">(</span><span class="n">f</span><span class="o">.</span><span class="n">fileno</span><span class="p">())</span>
+        <span class="n">os</span><span class="o">.</span><span class="n">replace</span><span class="p">(</span><span class="n">tmp_path</span><span class="p">,</span> <span class="n">path</span><span class="p">)</span>
+    <span class="k">except</span> <span class="ne">BaseException</span><span class="p">:</span>
+        <span class="k">if</span> <span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">exists</span><span class="p">(</span><span class="n">tmp_path</span><span class="p">):</span>
+            <span class="n">os</span><span class="o">.</span><span class="n">remove</span><span class="p">(</span><span class="n">tmp_path</span><span class="p">)</span>
+        <span class="k">raise</span></div>
 
 
 
@@ -641,74 +667,234 @@
 
 
 
-<div class="viewcode-block" id="globalize_paths">
-<a class="viewcode-back" href="../../api/common.html#arc.common.globalize_paths">[docs]</a>
-<span class="k">def</span><span class="w"> </span><span class="nf">globalize_paths</span><span class="p">(</span><span class="n">file_path</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span>
-                    <span class="n">project_directory</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span>
-                    <span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
+<div class="viewcode-block" id="absolute_project_directory">
+<a class="viewcode-back" href="../../api/common.html#arc.common.absolute_project_directory">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">absolute_project_directory</span><span class="p">(</span><span class="n">project_directory</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">base</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
 <span class="w">    </span><span class="sd">"""</span>
-<span class="sd">    Rebase all file paths in the contents of the given file on the current project path.</span>
-<span class="sd">    Useful when restarting an ARC project in a different folder or on a different machine.</span>
+<span class="sd">    Get the absolute path of a project directory that a user stated. Symbolic links in it are kept.</span>
 
 <span class="sd">    Args:</span>
-<span class="sd">        file_path (str): A path to the file to check.</span>
-<span class="sd">                         The contents of this file will be changed and saved as a different file.</span>
-<span class="sd">        project_directory (str): The current project directory to rebase upon.</span>
+<span class="sd">        project_directory (str): The stated project directory. It may be relative, or begin with ``~`` or ``~user``.</span>
+<span class="sd">        base (str): The directory that a relative project directory is counted from.</span>
 
-<span class="sd">    Returns: str</span>
-<span class="sd">        A path to the respective file with rebased absolute file paths.</span>
+<span class="sd">    Returns:</span>
+<span class="sd">        str: The absolute project directory.</span>
 <span class="sd">    """</span>
-    <span class="n">modified</span> <span class="o">=</span> <span class="kc">False</span>
-    <span class="n">new_lines</span> <span class="o">=</span> <span class="nb">list</span><span class="p">()</span>
-    <span class="k">if</span> <span class="n">project_directory</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span> <span class="o">!=</span> <span class="s1">'/'</span><span class="p">:</span>
-        <span class="n">project_directory</span> <span class="o">+=</span> <span class="s1">'/'</span>
-    <span class="k">with</span> <span class="nb">open</span><span class="p">(</span><span class="n">file_path</span><span class="p">,</span> <span class="s1">'r'</span><span class="p">)</span> <span class="k">as</span> <span class="n">f</span><span class="p">:</span>
-        <span class="n">lines</span> <span class="o">=</span> <span class="n">f</span><span class="o">.</span><span class="n">readlines</span><span class="p">()</span>
-    <span class="k">for</span> <span class="n">line</span> <span class="ow">in</span> <span class="n">lines</span><span class="p">:</span>
-        <span class="n">new_line</span> <span class="o">=</span> <span class="n">globalize_path</span><span class="p">(</span><span class="n">line</span><span class="p">,</span> <span class="n">project_directory</span><span class="p">)</span>
-        <span class="n">modified</span> <span class="o">=</span> <span class="n">modified</span> <span class="ow">or</span> <span class="n">new_line</span> <span class="o">!=</span> <span class="n">line</span>
-        <span class="n">new_lines</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">new_line</span><span class="p">)</span>
-    <span class="k">if</span> <span class="n">modified</span><span class="p">:</span>
-        <span class="n">base_name</span><span class="p">,</span> <span class="n">file_name</span> <span class="o">=</span> <span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">split</span><span class="p">(</span><span class="n">file_path</span><span class="p">)</span>
-        <span class="n">file_name_splits</span> <span class="o">=</span> <span class="n">file_name</span><span class="o">.</span><span class="n">split</span><span class="p">(</span><span class="s1">'.'</span><span class="p">)</span>
-        <span class="n">new_file_name</span> <span class="o">=</span> <span class="s1">'.'</span><span class="o">.</span><span class="n">join</span><span class="p">(</span><span class="n">file_name_splits</span><span class="p">[:</span><span class="o">-</span><span class="mi">1</span><span class="p">])</span> <span class="o">+</span> <span class="s1">'_globalized.'</span> <span class="o">+</span> <span class="nb">str</span><span class="p">(</span><span class="n">file_name_splits</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">])</span>
-        <span class="n">new_path</span> <span class="o">=</span> <span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">join</span><span class="p">(</span><span class="n">base_name</span><span class="p">,</span> <span class="n">new_file_name</span><span class="p">)</span>
-        <span class="k">with</span> <span class="nb">open</span><span class="p">(</span><span class="n">new_path</span><span class="p">,</span> <span class="s1">'w'</span><span class="p">)</span> <span class="k">as</span> <span class="n">f</span><span class="p">:</span>
-            <span class="n">f</span><span class="o">.</span><span class="n">writelines</span><span class="p">(</span><span class="n">new_lines</span><span class="p">)</span>
-        <span class="k">return</span> <span class="n">new_path</span>
-    <span class="k">else</span><span class="p">:</span>
-        <span class="k">return</span> <span class="n">file_path</span></div>
+    <span class="n">expanded</span> <span class="o">=</span> <span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">expanduser</span><span class="p">(</span><span class="n">project_directory</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">expanded</span><span class="o">.</span><span class="n">startswith</span><span class="p">(</span><span class="s1">'~'</span><span class="p">):</span>
+        <span class="k">raise</span> <span class="n">InputError</span><span class="p">(</span><span class="sa">f</span><span class="s1">'Could not find the home directory in the project directory "</span><span class="si">{</span><span class="n">project_directory</span><span class="si">}</span><span class="s1">"'</span><span class="p">)</span>
+    <span class="k">return</span> <span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">abspath</span><span class="p">(</span><span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">join</span><span class="p">(</span><span class="n">base</span><span class="p">,</span> <span class="n">expanded</span><span class="p">))</span></div>
 
 
 
-<div class="viewcode-block" id="globalize_path">
-<a class="viewcode-back" href="../../api/common.html#arc.common.globalize_path">[docs]</a>
-<span class="k">def</span><span class="w"> </span><span class="nf">globalize_path</span><span class="p">(</span><span class="n">string</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span>
-                   <span class="n">project_directory</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span>
-                   <span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
+<span class="n">PROJECT_SUBFOLDER_PATH</span> <span class="o">=</span> <span class="n">re</span><span class="o">.</span><span class="n">compile</span><span class="p">(</span><span class="sa">r</span><span class="s1">'(?=/)(.*?)/(?:calcs/(?:Species|TSs|TS_guesses|batches)|output/(?:Species|rxns))/'</span><span class="p">)</span>
+
+
+<div class="viewcode-block" id="rebase_restart_paths">
+<a class="viewcode-back" href="../../api/common.html#arc.common.rebase_restart_paths">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">rebase_restart_paths</span><span class="p">(</span><span class="n">content</span><span class="p">:</span> <span class="nb">dict</span> <span class="o">|</span> <span class="nb">list</span><span class="p">,</span> <span class="n">project_directory</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">dict</span> <span class="o">|</span> <span class="nb">list</span><span class="p">:</span>
 <span class="w">    </span><span class="sd">"""</span>
-<span class="sd">    Rebase an absolute file path on the current project path.</span>
+<span class="sd">    Rebase the paths in the content of a restart file on the current project directory.</span>
 <span class="sd">    Useful when restarting an ARC project in a different folder or on a different machine.</span>
 
+<span class="sd">    A restart file has a non-empty ``output`` or ``running_jobs``. Any other content, e.g., of a new input file,</span>
+<span class="sd">    is returned as it is. In a restart file, each string value that is the old project directory or a path inside it</span>
+<span class="sd">    is rebased, and the project directory of the file and of each running job becomes the current one.</span>
+<span class="sd">    If the old project directory is the root folder, only paths in ``/calcs`` and ``/output`` are rebased.</span>
+<span class="sd">    Then, also in a project that was not moved, each path that ARC saved in ``output`` or in a species and that was</span>
+<span class="sd">    left in another project is replaced if its file is only in the current one (see ``replace_left_path``).</span>
+
 <span class="sd">    Args:</span>
-<span class="sd">        string (str): A string containing a path to rebase.</span>
+<span class="sd">        content (dict | list): The content of the file.</span>
 <span class="sd">        project_directory (str): The current project directory to rebase upon.</span>
 
-<span class="sd">    Returns: str</span>
-<span class="sd">        A string with the rebased path.</span>
+<span class="sd">    Returns:</span>
+<span class="sd">        dict | list: The content with the rebased paths.</span>
 <span class="sd">    """</span>
-    <span class="k">if</span> <span class="s1">'/calcs/Species/'</span> <span class="ow">in</span> <span class="n">string</span> <span class="ow">or</span> <span class="s1">'/calcs/TSs/'</span> <span class="ow">in</span> <span class="n">string</span> <span class="ow">and</span> <span class="n">project_directory</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">string</span><span class="p">:</span>
-        <span class="n">splits</span> <span class="o">=</span> <span class="n">string</span><span class="o">.</span><span class="n">split</span><span class="p">(</span><span class="s1">'/calcs/'</span><span class="p">)</span>
-        <span class="n">prefix</span> <span class="o">=</span> <span class="n">splits</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span><span class="o">.</span><span class="n">split</span><span class="p">(</span><span class="s1">'/'</span><span class="p">)[</span><span class="mi">0</span><span class="p">]</span>
-        <span class="n">new_string</span> <span class="o">=</span> <span class="n">prefix</span> <span class="o">+</span> <span class="n">project_directory</span>
-        <span class="n">new_string</span> <span class="o">+=</span> <span class="s1">'/'</span> <span class="k">if</span> <span class="n">new_string</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span> <span class="o">!=</span> <span class="s1">'/'</span> <span class="k">else</span> <span class="s1">''</span>
-        <span class="n">new_string</span> <span class="o">+=</span> <span class="s1">'calcs/'</span> <span class="o">+</span> <span class="n">splits</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span>
-        <span class="k">return</span> <span class="n">new_string</span>
-    <span class="k">if</span> <span class="s1">'project_directory: '</span> <span class="ow">in</span> <span class="n">string</span><span class="p">:</span>
-        <span class="n">splits</span> <span class="o">=</span> <span class="n">string</span><span class="o">.</span><span class="n">split</span><span class="p">()</span>
-        <span class="n">old_dir</span> <span class="o">=</span> <span class="n">splits</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span>
-        <span class="n">string</span> <span class="o">=</span> <span class="n">string</span><span class="o">.</span><span class="n">replace</span><span class="p">(</span><span class="n">old_dir</span><span class="p">,</span> <span class="n">project_directory</span><span class="p">)</span>
-    <span class="k">return</span> <span class="n">string</span></div>
+    <span class="k">if</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">content</span><span class="p">,</span> <span class="nb">dict</span><span class="p">)</span> <span class="ow">or</span> <span class="ow">not</span> <span class="p">(</span><span class="n">content</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'output'</span><span class="p">)</span> <span class="ow">or</span> <span class="n">content</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'running_jobs'</span><span class="p">)):</span>
+        <span class="k">return</span> <span class="n">content</span>
+    <span class="n">new</span> <span class="o">=</span> <span class="n">project_directory</span><span class="o">.</span><span class="n">rstrip</span><span class="p">(</span><span class="s1">'/'</span><span class="p">)</span>
+    <span class="n">old</span> <span class="o">=</span> <span class="n">find_old_project_directory</span><span class="p">(</span><span class="n">content</span><span class="p">,</span> <span class="n">new</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">old</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">old</span> <span class="o">!=</span> <span class="n">new</span><span class="p">:</span>
+        <span class="n">inside_old</span> <span class="o">=</span> <span class="n">re</span><span class="o">.</span><span class="n">compile</span><span class="p">(</span><span class="n">re</span><span class="o">.</span><span class="n">escape</span><span class="p">(</span><span class="n">old</span><span class="p">)</span> <span class="o">+</span> <span class="p">(</span><span class="sa">r</span><span class="s1">'(?:/|\Z)'</span> <span class="k">if</span> <span class="n">old</span> <span class="k">else</span> <span class="s1">'/(?:calcs|output)/'</span><span class="p">))</span>
+        <span class="n">content</span> <span class="o">=</span> <span class="n">map_strings</span><span class="p">(</span><span class="n">content</span><span class="p">,</span> <span class="k">lambda</span> <span class="n">value</span><span class="p">:</span> <span class="n">new</span> <span class="o">+</span> <span class="n">value</span><span class="p">[</span><span class="nb">len</span><span class="p">(</span><span class="n">old</span><span class="p">):]</span> <span class="k">if</span> <span class="n">inside_old</span><span class="o">.</span><span class="n">match</span><span class="p">(</span><span class="n">value</span><span class="p">)</span> <span class="k">else</span> <span class="n">value</span><span class="p">)</span>
+    <span class="k">for</span> <span class="n">entry</span> <span class="ow">in</span> <span class="p">[</span><span class="n">content</span><span class="p">]</span> <span class="o">+</span> <span class="p">[</span><span class="n">job</span> <span class="k">for</span> <span class="n">jobs</span> <span class="ow">in</span> <span class="p">(</span><span class="n">content</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'running_jobs'</span><span class="p">)</span> <span class="ow">or</span> <span class="nb">dict</span><span class="p">())</span><span class="o">.</span><span class="n">values</span><span class="p">()</span> <span class="k">for</span> <span class="n">job</span> <span class="ow">in</span> <span class="n">jobs</span><span class="p">]:</span>
+        <span class="k">if</span> <span class="s1">'project_directory'</span> <span class="ow">in</span> <span class="n">entry</span><span class="p">:</span>
+            <span class="n">entry</span><span class="p">[</span><span class="s1">'project_directory'</span><span class="p">]</span> <span class="o">=</span> <span class="n">new</span>
+    <span class="n">replaced</span> <span class="o">=</span> <span class="nb">list</span><span class="p">()</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">replace</span><span class="p">(</span><span class="n">value</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
+        <span class="k">return</span> <span class="n">replace_left_path</span><span class="p">(</span><span class="n">value</span><span class="p">,</span> <span class="n">new</span><span class="p">,</span> <span class="n">replaced</span><span class="p">)</span>
+
+    <span class="k">if</span> <span class="n">content</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'output'</span><span class="p">):</span>
+        <span class="n">content</span><span class="p">[</span><span class="s1">'output'</span><span class="p">]</span> <span class="o">=</span> <span class="n">map_strings</span><span class="p">(</span><span class="n">content</span><span class="p">[</span><span class="s1">'output'</span><span class="p">],</span> <span class="n">replace</span><span class="p">)</span>
+    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">content</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'species'</span><span class="p">),</span> <span class="nb">list</span><span class="p">):</span>
+        <span class="n">content</span><span class="p">[</span><span class="s1">'species'</span><span class="p">]</span> <span class="o">=</span> <span class="p">[</span><span class="n">map_saved_species_paths</span><span class="p">(</span><span class="n">spc</span><span class="p">,</span> <span class="n">replace</span><span class="p">)</span> <span class="k">for</span> <span class="n">spc</span> <span class="ow">in</span> <span class="n">content</span><span class="p">[</span><span class="s1">'species'</span><span class="p">]]</span>
+    <span class="n">warn_of_replaced_paths</span><span class="p">(</span><span class="n">replaced</span><span class="p">,</span> <span class="n">new</span><span class="p">)</span>
+    <span class="k">return</span> <span class="n">content</span></div>
+
+
+
+<div class="viewcode-block" id="replace_left_path">
+<a class="viewcode-back" href="../../api/common.html#arc.common.replace_left_path">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">replace_left_path</span><span class="p">(</span><span class="n">path</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">project_directory</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">replaced</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="nb">str</span><span class="p">])</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""</span>
+<span class="sd">    Replace a path that was left in another project by the path at the same place in the current project,</span>
+<span class="sd">    if its file is missing there and the current project has one. Any other path is returned as it is.</span>
+
+<span class="sd">    Args:</span>
+<span class="sd">        path (str): The path, one that ARC saved and not one that a user gave.</span>
+<span class="sd">        project_directory (str): The current project directory.</span>
+<span class="sd">        replaced (list[str]): The paths that were replaced so far. The path is added to it if it is replaced.</span>
+
+<span class="sd">    Returns:</span>
+<span class="sd">        str: The path to use.</span>
+<span class="sd">    """</span>
+    <span class="n">match</span> <span class="o">=</span> <span class="n">PROJECT_SUBFOLDER_PATH</span><span class="o">.</span><span class="n">match</span><span class="p">(</span><span class="n">path</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">match</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">or</span> <span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">isfile</span><span class="p">(</span><span class="n">path</span><span class="p">):</span>
+        <span class="k">return</span> <span class="n">path</span>
+    <span class="n">local</span> <span class="o">=</span> <span class="n">project_directory</span><span class="o">.</span><span class="n">rstrip</span><span class="p">(</span><span class="s1">'/'</span><span class="p">)</span> <span class="o">+</span> <span class="n">path</span><span class="p">[</span><span class="nb">len</span><span class="p">(</span><span class="n">match</span><span class="o">.</span><span class="n">group</span><span class="p">(</span><span class="mi">1</span><span class="p">)):]</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">isfile</span><span class="p">(</span><span class="n">local</span><span class="p">):</span>
+        <span class="k">return</span> <span class="n">path</span>
+    <span class="n">replaced</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">path</span><span class="p">)</span>
+    <span class="k">return</span> <span class="n">local</span></div>
+
+
+
+<div class="viewcode-block" id="warn_of_replaced_paths">
+<a class="viewcode-back" href="../../api/common.html#arc.common.warn_of_replaced_paths">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">warn_of_replaced_paths</span><span class="p">(</span><span class="n">replaced</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="nb">str</span><span class="p">],</span> <span class="n">project_directory</span><span class="p">:</span> <span class="nb">str</span><span class="p">):</span>
+<span class="w">    </span><span class="sd">"""</span>
+<span class="sd">    Log one warning with all the paths that ``replace_left_path`` replaced, if there are any.</span>
+
+<span class="sd">    Args:</span>
+<span class="sd">        replaced (list[str]): The paths that were replaced, as they were before.</span>
+<span class="sd">        project_directory (str): The current project directory.</span>
+<span class="sd">    """</span>
+    <span class="k">if</span> <span class="n">replaced</span><span class="p">:</span>
+        <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span><span class="sa">f</span><span class="s1">'The files of the following paths are missing. Taking the files at the same places in the '</span>
+                       <span class="sa">f</span><span class="s1">'current project "</span><span class="si">{</span><span class="n">project_directory</span><span class="si">}</span><span class="s1">" instead:</span><span class="se">\n</span><span class="s1">'</span> <span class="o">+</span> <span class="s1">'</span><span class="se">\n</span><span class="s1">'</span><span class="o">.</span><span class="n">join</span><span class="p">(</span><span class="nb">dict</span><span class="o">.</span><span class="n">fromkeys</span><span class="p">(</span><span class="n">replaced</span><span class="p">)))</span></div>
+
+
+
+<div class="viewcode-block" id="map_saved_species_paths">
+<a class="viewcode-back" href="../../api/common.html#arc.common.map_saved_species_paths">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">map_saved_species_paths</span><span class="p">(</span><span class="n">species</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span> <span class="n">function</span><span class="p">:</span> <span class="n">Callable</span><span class="p">[[</span><span class="nb">str</span><span class="p">],</span> <span class="nb">str</span><span class="p">])</span> <span class="o">-&gt;</span> <span class="n">Any</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""</span>
+<span class="sd">    Apply a function to each path that ARC saved in a species of a restart file, and not to those that a user gave.</span>
+
+<span class="sd">    Args:</span>
+<span class="sd">        species (Any): The species. If it is not a dictionary, it is returned as it is.</span>
+<span class="sd">        function (Callable[[str], str]): The function to apply.</span>
+
+<span class="sd">    Returns:</span>
+<span class="sd">        Any: A copy of the species with the results.</span>
+<span class="sd">    """</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">apply</span><span class="p">(</span><span class="n">entry</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span> <span class="o">*</span><span class="n">fields</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Any</span><span class="p">:</span>
+        <span class="k">return</span> <span class="p">{</span><span class="n">key</span><span class="p">:</span> <span class="n">map_strings</span><span class="p">(</span><span class="n">val</span><span class="p">,</span> <span class="n">function</span><span class="p">)</span> <span class="k">if</span> <span class="n">key</span> <span class="ow">in</span> <span class="n">fields</span> <span class="k">else</span> <span class="n">val</span> <span class="k">for</span> <span class="n">key</span><span class="p">,</span> <span class="n">val</span> <span class="ow">in</span> <span class="n">entry</span><span class="o">.</span><span class="n">items</span><span class="p">()}</span> \
+            <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">entry</span><span class="p">,</span> <span class="nb">dict</span><span class="p">)</span> <span class="k">else</span> <span class="n">entry</span>
+
+    <span class="n">species</span> <span class="o">=</span> <span class="n">apply</span><span class="p">(</span><span class="n">species</span><span class="p">,</span> <span class="s1">'checkfile'</span><span class="p">)</span>
+    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">species</span><span class="p">,</span> <span class="nb">dict</span><span class="p">):</span>
+        <span class="k">if</span> <span class="s1">'derived_stability_verdict'</span> <span class="ow">in</span> <span class="n">species</span><span class="p">:</span>
+            <span class="n">species</span><span class="p">[</span><span class="s1">'derived_stability_verdict'</span><span class="p">]</span> <span class="o">=</span> <span class="n">apply</span><span class="p">(</span><span class="n">species</span><span class="p">[</span><span class="s1">'derived_stability_verdict'</span><span class="p">],</span> <span class="s1">'log'</span><span class="p">)</span>
+        <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">guesses</span> <span class="o">:=</span> <span class="n">species</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'ts_guesses'</span><span class="p">),</span> <span class="nb">list</span><span class="p">):</span>
+            <span class="n">species</span><span class="p">[</span><span class="s1">'ts_guesses'</span><span class="p">]</span> <span class="o">=</span> <span class="p">[</span><span class="n">apply</span><span class="p">(</span><span class="n">guess</span><span class="p">,</span> <span class="s1">'log_path'</span><span class="p">,</span> <span class="s1">'method_source_paths'</span><span class="p">)</span> <span class="k">for</span> <span class="n">guess</span> <span class="ow">in</span> <span class="n">guesses</span><span class="p">]</span>
+        <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">rotors</span> <span class="o">:=</span> <span class="n">species</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'rotors_dict'</span><span class="p">),</span> <span class="nb">dict</span><span class="p">):</span>
+            <span class="n">species</span><span class="p">[</span><span class="s1">'rotors_dict'</span><span class="p">]</span> <span class="o">=</span> <span class="p">{</span><span class="n">key</span><span class="p">:</span> <span class="n">apply</span><span class="p">(</span><span class="n">rotor</span><span class="p">,</span> <span class="s1">'scan_path'</span><span class="p">)</span> <span class="k">for</span> <span class="n">key</span><span class="p">,</span> <span class="n">rotor</span> <span class="ow">in</span> <span class="n">rotors</span><span class="o">.</span><span class="n">items</span><span class="p">()}</span>
+    <span class="k">return</span> <span class="n">species</span></div>
+
+
+
+<div class="viewcode-block" id="map_strings">
+<a class="viewcode-back" href="../../api/common.html#arc.common.map_strings">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">map_strings</span><span class="p">(</span><span class="n">value</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span> <span class="n">function</span><span class="p">:</span> <span class="n">Callable</span><span class="p">[[</span><span class="nb">str</span><span class="p">],</span> <span class="nb">str</span><span class="p">])</span> <span class="o">-&gt;</span> <span class="n">Any</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""</span>
+<span class="sd">    Apply a function to each string value in nested dictionaries, lists and tuples. Dictionary keys are not changed.</span>
+
+<span class="sd">    Args:</span>
+<span class="sd">        value (Any): The value to go through.</span>
+<span class="sd">        function (Callable[[str], str]): The function to apply.</span>
+
+<span class="sd">    Returns:</span>
+<span class="sd">        Any: A copy of the value with the results.</span>
+<span class="sd">    """</span>
+    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">value</span><span class="p">,</span> <span class="nb">dict</span><span class="p">):</span>
+        <span class="k">return</span> <span class="p">{</span><span class="n">key</span><span class="p">:</span> <span class="n">map_strings</span><span class="p">(</span><span class="n">val</span><span class="p">,</span> <span class="n">function</span><span class="p">)</span> <span class="k">for</span> <span class="n">key</span><span class="p">,</span> <span class="n">val</span> <span class="ow">in</span> <span class="n">value</span><span class="o">.</span><span class="n">items</span><span class="p">()}</span>
+    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">value</span><span class="p">,</span> <span class="p">(</span><span class="nb">list</span><span class="p">,</span> <span class="nb">tuple</span><span class="p">)):</span>
+        <span class="k">return</span> <span class="nb">type</span><span class="p">(</span><span class="n">value</span><span class="p">)(</span><span class="n">map_strings</span><span class="p">(</span><span class="n">val</span><span class="p">,</span> <span class="n">function</span><span class="p">)</span> <span class="k">for</span> <span class="n">val</span> <span class="ow">in</span> <span class="n">value</span><span class="p">)</span>
+    <span class="k">return</span> <span class="n">function</span><span class="p">(</span><span class="n">value</span><span class="p">)</span> <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">value</span><span class="p">,</span> <span class="nb">str</span><span class="p">)</span> <span class="k">else</span> <span class="n">value</span></div>
+
+
+
+<div class="viewcode-block" id="find_old_project_directory">
+<a class="viewcode-back" href="../../api/common.html#arc.common.find_old_project_directory">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">find_old_project_directory</span><span class="p">(</span><span class="n">content</span><span class="p">:</span> <span class="nb">dict</span><span class="p">,</span> <span class="n">project_directory</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""</span>
+<span class="sd">    Find the project directory a restart file was written in: the absolute one that its running jobs state,</span>
+<span class="sd">    otherwise the most common one among the paths in ``output``, or, if it has none, among the paths that ARC saved</span>
+<span class="sd">    in the species. If the project was moved, a choice between several is logged as a warning, and so is any other</span>
+<span class="sd">    project in ``output`` if the running jobs state one.</span>
+
+<span class="sd">    Args:</span>
+<span class="sd">        content (dict): The content of the restart file.</span>
+<span class="sd">        project_directory (str): The current project directory, returned if the running jobs state it, or if they</span>
+<span class="sd">                                 state none and the paths searched have it, since the project was not moved.</span>
+
+<span class="sd">    Returns:</span>
+<span class="sd">        str | None: The old project directory without a trailing slash, or ``None`` if none is found.</span>
+<span class="sd">    """</span>
+    <span class="n">stated</span><span class="p">,</span> <span class="n">inferred</span> <span class="o">=</span> <span class="n">Counter</span><span class="p">(),</span> <span class="n">Counter</span><span class="p">()</span>
+    <span class="k">for</span> <span class="n">jobs</span> <span class="ow">in</span> <span class="p">(</span><span class="n">content</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'running_jobs'</span><span class="p">)</span> <span class="ow">or</span> <span class="nb">dict</span><span class="p">())</span><span class="o">.</span><span class="n">values</span><span class="p">():</span>
+        <span class="n">stated</span><span class="o">.</span><span class="n">update</span><span class="p">(</span><span class="n">job</span><span class="p">[</span><span class="s1">'project_directory'</span><span class="p">]</span><span class="o">.</span><span class="n">rstrip</span><span class="p">(</span><span class="s1">'/'</span><span class="p">)</span> <span class="k">for</span> <span class="n">job</span> <span class="ow">in</span> <span class="n">jobs</span>
+                      <span class="k">if</span> <span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">isabs</span><span class="p">(</span><span class="n">job</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'project_directory'</span><span class="p">)</span> <span class="ow">or</span> <span class="s1">''</span><span class="p">))</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">infer</span><span class="p">(</span><span class="n">value</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
+        <span class="k">if</span> <span class="p">(</span><span class="n">match</span> <span class="o">:=</span> <span class="n">PROJECT_SUBFOLDER_PATH</span><span class="o">.</span><span class="n">match</span><span class="p">(</span><span class="n">value</span><span class="p">))</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">inferred</span><span class="p">[</span><span class="n">match</span><span class="o">.</span><span class="n">group</span><span class="p">(</span><span class="mi">1</span><span class="p">)]</span> <span class="o">+=</span> <span class="mi">1</span>
+        <span class="k">return</span> <span class="n">value</span>
+
+    <span class="n">map_strings</span><span class="p">(</span><span class="n">content</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'output'</span><span class="p">),</span> <span class="n">infer</span><span class="p">)</span>
+    <span class="n">candidates</span> <span class="o">=</span> <span class="n">stated</span> <span class="ow">or</span> <span class="n">inferred</span> <span class="ow">or</span> <span class="n">count_species_directories</span><span class="p">(</span><span class="n">content</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'species'</span><span class="p">),</span> <span class="n">project_directory</span><span class="p">)</span>
+    <span class="n">old</span> <span class="o">=</span> <span class="n">project_directory</span> <span class="k">if</span> <span class="n">project_directory</span> <span class="ow">in</span> <span class="n">candidates</span> <span class="k">else</span> <span class="nb">next</span><span class="p">(</span><span class="nb">iter</span><span class="p">(</span><span class="nb">dict</span><span class="p">(</span><span class="n">candidates</span><span class="o">.</span><span class="n">most_common</span><span class="p">())),</span> <span class="kc">None</span><span class="p">)</span>
+    <span class="n">others</span> <span class="o">=</span> <span class="p">[</span><span class="n">directory</span> <span class="k">for</span> <span class="n">directory</span><span class="p">,</span> <span class="n">_</span> <span class="ow">in</span> <span class="p">(</span><span class="n">inferred</span> <span class="k">if</span> <span class="n">stated</span> <span class="k">else</span> <span class="n">candidates</span><span class="p">)</span><span class="o">.</span><span class="n">most_common</span><span class="p">()</span>
+              <span class="k">if</span> <span class="n">directory</span> <span class="ow">not</span> <span class="ow">in</span> <span class="p">(</span><span class="n">old</span><span class="p">,</span> <span class="n">project_directory</span><span class="p">)]</span>
+    <span class="k">if</span> <span class="n">others</span> <span class="ow">and</span> <span class="n">old</span> <span class="o">!=</span> <span class="n">project_directory</span><span class="p">:</span>
+        <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span><span class="sa">f</span><span class="s1">'The restart file has paths of several projects. Rebasing only the paths in "</span><span class="si">{</span><span class="n">old</span><span class="si">}</span><span class="s1">" '</span>
+                       <span class="sa">f</span><span class="s1">'on "</span><span class="si">{</span><span class="n">project_directory</span><span class="si">}</span><span class="s1">". Paths in </span><span class="si">{</span><span class="n">others</span><span class="si">}</span><span class="s1"> are not rebased by this step.'</span><span class="p">)</span>
+    <span class="k">return</span> <span class="n">old</span></div>
+
+
+
+<div class="viewcode-block" id="count_species_directories">
+<a class="viewcode-back" href="../../api/common.html#arc.common.count_species_directories">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">count_species_directories</span><span class="p">(</span><span class="n">species</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="nb">dict</span><span class="p">]</span> <span class="o">|</span> <span class="kc">None</span><span class="p">,</span> <span class="n">project_directory</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Counter</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""</span>
+<span class="sd">    Count the files of each project directory among the paths that ARC saved in the species of a restart file.</span>
+<span class="sd">    Only files that are at the same place in the current project directory count, since a path that a user gave</span>
+<span class="sd">    can be in another project. If no directory counts, those whose files are all missing are logged in a warning.</span>
+
+<span class="sd">    Args:</span>
+<span class="sd">        species (list[dict] | None): The species in the restart file.</span>
+<span class="sd">        project_directory (str): The current project directory. It is always in the result if a path is in it.</span>
+
+<span class="sd">    Returns:</span>
+<span class="sd">        Counter: The number of files by project directory.</span>
+<span class="sd">    """</span>
+    <span class="n">saved</span><span class="p">,</span> <span class="n">files</span><span class="p">,</span> <span class="n">counts</span> <span class="o">=</span> <span class="nb">list</span><span class="p">(),</span> <span class="nb">dict</span><span class="p">(),</span> <span class="n">Counter</span><span class="p">()</span>
+    <span class="k">for</span> <span class="n">spc</span> <span class="ow">in</span> <span class="n">species</span> <span class="ow">or</span> <span class="nb">list</span><span class="p">():</span>
+        <span class="n">map_saved_species_paths</span><span class="p">(</span><span class="n">spc</span><span class="p">,</span> <span class="n">saved</span><span class="o">.</span><span class="n">append</span><span class="p">)</span>
+    <span class="k">for</span> <span class="n">match</span> <span class="ow">in</span> <span class="nb">filter</span><span class="p">(</span><span class="kc">None</span><span class="p">,</span> <span class="nb">map</span><span class="p">(</span><span class="n">PROJECT_SUBFOLDER_PATH</span><span class="o">.</span><span class="n">match</span><span class="p">,</span> <span class="n">saved</span><span class="p">)):</span>
+        <span class="n">files</span><span class="o">.</span><span class="n">setdefault</span><span class="p">(</span><span class="n">match</span><span class="o">.</span><span class="n">group</span><span class="p">(</span><span class="mi">1</span><span class="p">),</span> <span class="nb">set</span><span class="p">())</span><span class="o">.</span><span class="n">add</span><span class="p">(</span><span class="n">match</span><span class="o">.</span><span class="n">string</span><span class="p">)</span>
+    <span class="k">for</span> <span class="n">directory</span><span class="p">,</span> <span class="n">paths</span> <span class="ow">in</span> <span class="n">files</span><span class="o">.</span><span class="n">items</span><span class="p">():</span>
+        <span class="n">found</span> <span class="o">=</span> <span class="p">[</span><span class="n">path</span> <span class="k">for</span> <span class="n">path</span> <span class="ow">in</span> <span class="n">paths</span>
+                 <span class="k">if</span> <span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">isfile</span><span class="p">(</span><span class="n">project_directory</span> <span class="o">+</span> <span class="n">path</span><span class="p">[</span><span class="nb">len</span><span class="p">(</span><span class="n">directory</span><span class="p">):])]</span>
+        <span class="k">if</span> <span class="n">found</span> <span class="ow">or</span> <span class="n">directory</span> <span class="o">==</span> <span class="n">project_directory</span><span class="p">:</span>
+            <span class="n">counts</span><span class="p">[</span><span class="n">directory</span><span class="p">]</span> <span class="o">=</span> <span class="nb">len</span><span class="p">(</span><span class="n">found</span><span class="p">)</span>
+    <span class="n">missing</span> <span class="o">=</span> <span class="p">[</span><span class="n">directory</span> <span class="k">for</span> <span class="n">directory</span><span class="p">,</span> <span class="n">paths</span> <span class="ow">in</span> <span class="n">files</span><span class="o">.</span><span class="n">items</span><span class="p">()</span> <span class="k">if</span> <span class="ow">not</span> <span class="nb">any</span><span class="p">(</span><span class="nb">map</span><span class="p">(</span><span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">isfile</span><span class="p">,</span> <span class="n">paths</span><span class="p">))]</span>
+    <span class="k">if</span> <span class="n">missing</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">counts</span><span class="p">:</span>
+        <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span><span class="sa">f</span><span class="s1">'Could not find the files of the old project in </span><span class="si">{</span><span class="n">missing</span><span class="si">}</span><span class="s1">. Leaving their paths as they are.'</span><span class="p">)</span>
+    <span class="k">return</span> <span class="n">counts</span></div>
 
 
 

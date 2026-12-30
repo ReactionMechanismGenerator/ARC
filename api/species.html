@@ -251,6 +251,7 @@
 <li class="toctree-l3"><a class="reference internal" href="#arc.species.species.enumerate_bonds"><code class="docutils literal notranslate"><span class="pre">enumerate_bonds()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.species.species.is_reactive_ring_rejection"><code class="docutils literal notranslate"><span class="pre">is_reactive_ring_rejection()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.species.species.lift_legacy_extension_keys"><code class="docutils literal notranslate"><span class="pre">lift_legacy_extension_keys()</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="#arc.species.species.normalize_bdes"><code class="docutils literal notranslate"><span class="pre">normalize_bdes()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.species.species.process_run_time"><code class="docutils literal notranslate"><span class="pre">process_run_time()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.species.species.rmg_mol_from_dict_repr"><code class="docutils literal notranslate"><span class="pre">rmg_mol_from_dict_repr()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#arc.species.species.rmg_mol_to_dict_repr"><code class="docutils literal notranslate"><span class="pre">rmg_mol_to_dict_repr()</span></code></a></li>
@@ -407,9 +408,10 @@ generated, then force field parameters will be fitted for this molecule and
 conformers will be re-run with the fitted force field (recommended for drug-like
 species and species with many heteroatoms). Another option is specifying ‘cheap’,
 and the “old” RDKit embedding method will be used.</p></li>
-<li><p><strong>bdes</strong> (<em>list</em><em>, </em><em>optional</em>) – Specifying for which bonds should bond dissociation energies be calculated.
+<li><p><strong>bdes</strong> (<em>list</em><em> | </em><em>str</em><em>, </em><em>optional</em>) – Specifying for which bonds should bond dissociation energies be calculated.
 Entries are bonded atom indices tuples (1-indexed). An ‘all_h’ string entry is also
-allowed, triggering BDE calculations for all hydrogen atoms in the molecule.</p></li>
+allowed, triggering BDE calculations for all hydrogen atoms in the molecule.
+The bare string ‘all_h’ is read as [‘all_h’].</p></li>
 <li><p><strong>directed_rotors</strong> (<em>dict</em>) – Execute a directed internal rotation scan (i.e., a series of sp or constrained opt jobs)
 for the pivots of interest. The optional primary keys are:
 - ‘brute_force_sp’
@@ -2879,6 +2881,23 @@ No scan of such a rotor is submitted, continued, or used.</p>
 </dd>
 <dt class="field-even">Return type<span class="colon">:</span></dt>
 <dd class="field-even"><p>dict</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py function">
+<dt class="sig sig-object py" id="arc.species.species.normalize_bdes">
+<span class="sig-prename descclassname"><span class="pre">arc.species.species.</span></span><span class="sig-name descname"><span class="pre">normalize_bdes</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">bdes</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/species/species.html#normalize_bdes"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.species.species.normalize_bdes" title="Link to this definition"></a></dt>
+<dd><p>Normalize the <code class="docutils literal notranslate"><span class="pre">bdes</span></code> shorthand <code class="docutils literal notranslate"><span class="pre">'all_h'</span></code> to its list form <code class="docutils literal notranslate"><span class="pre">['all_h']</span></code>.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><p><strong>bdes</strong> (<em>list</em><em> | </em><em>str</em><em> | </em><em>None</em>) – The <code class="docutils literal notranslate"><span class="pre">bdes</span></code> value as given.</p>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p><code class="docutils literal notranslate"><span class="pre">['all_h']</span></code> for the bare string <code class="docutils literal notranslate"><span class="pre">'all_h'</span></code>, otherwise <code class="docutils literal notranslate"><span class="pre">bdes</span></code> unchanged.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>list | str | None</p>
 </dd>
 </dl>
 </dd></dl>
