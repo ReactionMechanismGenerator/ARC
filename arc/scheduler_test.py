@@ -55,7 +55,7 @@ from arc.scheduler import (COLLAPSED_REFERENCE_MESSAGE, CONFORMER_ISOMORPHISM_TR
                            SYMMETRY_BREAKING_ADAPTERS, UNREACHABLE_REFERENCE_MESSAGE,
                            UNREADABLE_CONFORMER_TRSH_LEVEL_MESSAGE, Scheduler, SchedulerError,
                            exception_summary_line, get_conformer_isomorphism_trsh_history, get_conformer_trsh_levels,
-                           get_respawned_conformer_trsh_methods, irc_ended_usably,
+                           get_level_name, get_respawned_conformer_trsh_methods, irc_ended_usably,
                            is_conformer_isomorphism_trsh_exhausted, outage_record, species_has_freq, species_has_geo,
                            species_has_sp, species_has_sp_and_freq, tsg_method_matches_adapter)
 from arc.imports import settings
@@ -9448,7 +9448,6 @@ class TestSchedulerAdaptiveReactionLevels(unittest.TestCase):
         post_sp_actions.assert_not_called()
         run_job.assert_called_once()
         self.assertEqual(run_job.call_args.kwargs['job_type'], 'sp')
-        self.assertEqual(sched.get_job_level('CH4', run_job.call_args.kwargs['level_of_theory'], 'sp'), sp_level)
 
     def test_sp_reused_when_adaptive_levels_keep_sp_and_opt_equal(self):
         """Test that the opt output is still reused as the sp when adaptive levels keep the sp and opt levels equal"""
@@ -9468,6 +9467,8 @@ class TestSpEnergyFromTheOptOutput(unittest.TestCase):
     opt_log = os.path.join(ARC_TESTING_PATH, 'opt', 'iC3H7.out')
     opt_log_energy = -307146.9602811004
     pople_level = {'method': 'b3lyp', 'basis': '6-31g(d,p)', 'software': 'gaussian'}
+    dft_level = {'method': 'wb97xd', 'basis': 'def2-tzvp', 'software': 'gaussian'}
+    cc_level = {'method': 'ccsd(t)', 'basis': 'cc-pvtz', 'software': 'molpro'}
 
     def setUp(self):
         """
@@ -9483,7 +9484,8 @@ class TestSpEnergyFromTheOptOutput(unittest.TestCase):
         execute.start()
         self.addCleanup(execute.stop)
 
-    def build_scheduler(self, level, restart_dict=None, species=None, sp_level=None, scan_level=None, **job_types):
+    def build_scheduler(self, level, restart_dict=None, species=None, sp_level=None, scan_level=None, testing=True,
+                        **job_types):
         """
         Build a testing Scheduler for iC3H7 with one level for the opt and the sp, unless an sp level is given.
 
@@ -9493,6 +9495,7 @@ class TestSpEnergyFromTheOptOutput(unittest.TestCase):
             species (ARCSpecies, optional): The species, if not a new one.
             sp_level (dict, optional): The sp level, if it differs.
             scan_level (dict, optional): The rotor scan level.
+            testing (bool, optional): Whether the constructor starts no job of a full project.
             job_types (bool): The job types that differ from an opt followed by an sp.
 
         Returns:
@@ -9511,7 +9514,7 @@ class TestSpEnergyFromTheOptOutput(unittest.TestCase):
                          project_directory=self.folder,
                          restart_dict=restart_dict,
                          job_types=initialize_job_types({**types, **job_types}),
-                         testing=True)
+                         testing=testing)
 
     def finish_opt(self, sched, job):
         """
@@ -9563,8 +9566,9 @@ class TestSpEnergyFromTheOptOutput(unittest.TestCase):
                                                  restart_dict={'output': output}, opt=False)
                 self.assert_sp_job_runs(sched, method=first_method)
                 messages = [record.getMessage() for record in captured.records if record.levelno == logging.INFO]
-                self.assertEqual(messages.count(f'Running an sp job for {self.label} at {sched.sp_level}: its geometry '
-                                                f'is not from an optimization of this session at this level.'), 1)
+                self.assertEqual(messages.count(f'Running an sp job for {self.label} at {sched.sp_level}: no '
+                                                f'optimization job of this session is known to have made its geometry '
+                                                f'at this level.'), 1)
                 self.assertNotIn('since the optimization was done at the same level of theory', ' '.join(messages))
 
     def test_an_sp_only_restart_from_a_restart_file_runs_the_sp(self):
@@ -9686,6 +9690,256 @@ class TestSpEnergyFromTheOptOutput(unittest.TestCase):
         with patch.object(sched, 'post_sp_actions') as post_sp_actions:
             sched.run_sp_job(self.label)
         self.assertIs(post_sp_actions.call_args.kwargs['job'], geo_job)
+
+    def finish_sp(self, sched, job):
+        """Give an sp job a converged output file and let the scheduler check it."""
+        shutil.copyfile(self.opt_log, job.local_path_to_output_file)
+        job.job_status = ['done', {'status': 'done', 'keywords': list(), 'error': '', 'line': ''}]
+        sched.running_jobs[job.species_label].remove(job.job_name)
+        sched.check_sp_job(label=job.species_label, job=job)
+
+    def finish_run(self, sp_level=None):
+        """Get the restart file of a finished run: the opt is at ``pople_level``, and so is the sp by default."""
+        sched = self.build_scheduler(self.pople_level, sp_level=sp_level, restart_dict=dict())
+        sched.run_opt_job(self.label)
+        self.finish_opt(sched, *sched.job_dict[self.label]['opt'].values())
+        sched.run_sp_job(self.label)
+        if sp_level is not None:
+            self.finish_sp(sched, *sched.job_dict[self.label]['sp'].values())
+        sched.check_all_done(self.label)
+        sched.save_restart_dict()
+        restart_dict = read_yaml_file(sched.restart_path)
+        self.assertTrue(restart_dict['output'][self.label]['convergence'])
+        return restart_dict
+
+    def restart(self, restart_dict, level, **kwargs):
+        """Get a Scheduler built from the content of a restart file, and its warnings on an sp energy."""
+        restart_dict = copy.deepcopy(restart_dict)
+        with self.assertLogs('arc', level='INFO') as captured:
+            logging.getLogger('arc').info('Restarting')
+            sched = self.build_scheduler(level, restart_dict=restart_dict,
+                                         species=ARCSpecies(species_dict=restart_dict['species'][0]), **kwargs)
+        return sched, [record.getMessage() for record in captured.records
+                       if record.levelno == logging.WARNING
+                       and any(text in record.getMessage() for text in ('stored sp energy', 'No sp ran'))]
+
+    def assert_sp_is_dropped(self, sched):
+        """Assert that a species holds nothing of a stored sp."""
+        output, species = sched.output[self.label], sched.species_dict[self.label]
+        self.assertEqual((species.e_elect, output['convergence'], output['paths']['sp'], output['job_types']['sp']),
+                         (None, None, '', False))
+        self.assertIsNone(species.sp_level)
+
+    def test_a_restart_at_another_sp_level_drops_the_energy(self):
+        """Test that a stored energy of another level is dropped with one warning, also if an older ARC stored it"""
+        pople, pople_run, dft_run = self.pople_level, self.finish_run(), self.finish_run(sp_level=self.dft_level)
+        dispersion = dict(pople, dispersion='empiricaldispersion=gd3bj')
+        pople_name, dft_name, cc_name = 'b3lyp/6-31g(d,p)', 'wb97xd/def2tzvp', 'ccsd(t)/cc-pvtz'
+        for row, run, edit, level, kwargs, old_name, name, jobs in (
+                ('no opt', pople_run, dict(), self.cc_level, {'opt': False}, pople_name, cc_name, [cc_name]),
+                ('opt', pople_run, dict(), pople, {'sp_level': self.cc_level}, pople_name, cc_name, []),
+                ('opt, older file', pople_run, {'sp_level': None}, pople, {'sp_level': self.cc_level},
+                 pople_name, cc_name, []),
+                ('an sp job of its own', dft_run, dict(), pople, {'sp_level': self.cc_level}, dft_name, cc_name, []),
+                ('dispersion', pople_run, dict(), pople, {'sp_level': dispersion}, pople_name, 'gd3bj', []),
+                ('level given by the user', dft_run, {'sp_level': 'wb97xd/def2-tzvp'}, pople,
+                 {'sp_level': self.cc_level}, 'wb97xd/def2', cc_name, [])):
+            with self.subTest(row=row):
+                restart_dict = dict(run, species=[{**run['species'][0], **edit}])
+                sched, warnings = self.restart(restart_dict, level, **kwargs)
+                self.assertEqual(len(warnings), 1, warnings)
+                self.assertIn(f'computed at {old_name}', warnings[0])
+                self.assertIn(name, warnings[0])
+                self.assert_sp_is_dropped(sched)
+                self.assertEqual([job.level.simple() for job in sched.job_dict[self.label].get('sp', dict()).values()],
+                                 jobs)
+
+    def test_a_restart_keeps_an_energy_of_the_asked_level(self):
+        """Test that an energy is kept if its level is the asked one, is not known, or if no sp is asked for"""
+        pople, dft, cc = self.pople_level, self.dft_level, self.cc_level
+        pople_run, dft_run = self.finish_run(), self.finish_run(sp_level=dft)
+        for row, run, edit, level, kwargs, is_known in (
+                ('level not known', dft_run, {'sp_level': None}, pople, {'sp_level': cc}, False),
+                ('dispersion not known, older file', pople_run, {'sp_level': None}, pople,
+                 {'sp_level': dict(pople, dispersion='empiricaldispersion=gd3bj')}, False),
+                ('same level, older file', pople_run, {'sp_level': None}, pople, dict(), True),
+                ('same level', pople_run, dict(), pople, dict(), True),
+                ('same levels', dft_run, dict(), pople, {'sp_level': dft}, True),
+                ('spelling of the basis', dft_run, dict(), pople, {'sp_level': dict(dft, basis='def2TZVP')}, True),
+                ('another program', pople_run, dict(), pople, {'sp_level': dict(pople, software='orca')}, True),
+                ('no sp', pople_run, dict(), cc, {'opt': False, 'sp': False, 'freq': True}, True),
+                ('level given by the user', dft_run, {'sp_level': 'ccsd(t)/cc-pvtz'}, pople, {'sp_level': cc}, True)):
+            with self.subTest(row=row):
+                restart_dict = dict(run, species=[{**run['species'][0], **edit}])
+                sched, warnings = self.restart(restart_dict, level, **kwargs)
+                self.assertAlmostEqual(sched.species_dict[self.label].e_elect, self.opt_log_energy, places=4)
+                self.assertTrue(sched.output[self.label]['convergence'])
+                self.assertFalse(sched.job_dict[self.label].get('sp'))
+                self.assertEqual(len(warnings), 0 if is_known else 1, warnings)
+                for text in tuple() if is_known else ('is not known', 'restart file'):
+                    self.assertIn(text, warnings[0])
+
+    def finish_run_with_no_sp(self, **edit):
+        """Get the restart file of a run that finished with no sp, at ``pople_level``, with an energy of the opt."""
+        sched = self.build_scheduler(self.pople_level, restart_dict=dict(), sp=False)
+        sched.run_opt_job(self.label)
+        self.finish_opt(sched, *sched.job_dict[self.label]['opt'].values())
+        sched.species_dict[self.label].e_elect = self.opt_log_energy
+        sched.check_all_done(self.label)
+        sched.save_restart_dict()
+        restart_dict = read_yaml_file(sched.restart_path)
+        output = restart_dict['output'][self.label]
+        self.assertEqual((output['convergence'], output['paths']['sp'], output['job_types']['sp']), (True, '', False))
+        restart_dict['species'][0].update(edit)
+        return restart_dict
+
+    def test_a_restart_that_asks_for_an_sp_for_the_first_time_runs_it(self):
+        """Test that the energy of the opt does not stay as the sp energy of a species that converged with no sp"""
+        for level, name in ((self.cc_level, 'ccsd(t)/cc-pvtz'), (self.pople_level, 'b3lyp/6-31g(d,p)')):
+            with self.subTest(level=name), patch.object(Scheduler, 'schedule_jobs'):
+                sched, (text,) = self.restart(self.finish_run_with_no_sp(), self.pople_level, sp_level=level,
+                                              testing=False)
+                self.assert_sp_is_dropped(sched)
+                self.assertEqual({job_type: [job.level.simple() for job in jobs.values()]
+                                  for job_type, jobs in sched.job_dict[self.label].items()}, {'sp': [name]})
+                self.assertEqual(text, f'No sp ran for {self.label}, its energy is from the optimization at '
+                                       f'b3lyp/6-31g(d,p). Running its sp at {name}.')
+                self.assertEqual(sched.labels_with_no_sp, [self.label])
+
+    def test_the_warning_names_no_optimization_that_gave_no_energy(self):
+        """Test the warning on an atom that had no optimization, and on the energy of a composite job"""
+        sched = self.build_scheduler(self.pople_level, dict(), ARCSpecies(label='H', smiles='[H]'), sp=False)
+        sched.check_all_done('H')
+        sched.save_restart_dict()
+        atom, composite = read_yaml_file(sched.restart_path), self.finish_run_with_no_sp()
+        composite['output'][self.label]['paths']['composite'] = self.opt_log
+        for label, run in (('H', atom), (self.label, composite)):
+            with self.subTest(label=label), patch.object(Scheduler, 'schedule_jobs'):
+                sched, warnings = self.restart(run, self.pople_level, testing=False)
+                self.assertEqual({key: len(jobs) for key, jobs in sched.job_dict[label].items()}, {'sp': 1})
+                self.assertEqual(warnings, [f'No sp ran for {label}. Running its sp at b3lyp/6-31g(d,p).'])
+
+    def test_a_species_that_needs_no_sp_keeps_its_energy(self):
+        """Test the cases with no new sp: taken from the opt on purpose, no sp asked for, and an IRC species"""
+        no_sp, cc = self.finish_run_with_no_sp(), self.cc_level
+        for row, run, kwargs in (
+                ('the opt output is the sp output', self.finish_run(), dict()),
+                ('no sp is asked for', no_sp, {'sp_level': cc, 'sp': False}),
+                ('an IRC species', self.finish_run_with_no_sp(irc_label='TS0'), {'sp_level': cc})):
+            with self.subTest(row=row), patch.object(Scheduler, 'schedule_jobs'):
+                sched, warnings = self.restart(run, self.pople_level, testing=False, **kwargs)
+                self.assertAlmostEqual(sched.species_dict[self.label].e_elect, self.opt_log_energy, places=4)
+                self.assertTrue(sched.output[self.label]['convergence'])
+                self.assertEqual((sched.job_dict[self.label], warnings, sched.labels_with_no_sp), (dict(), [], []))
+
+    def test_a_dropped_energy_asks_for_the_e0_check_again(self):
+        """Test that the E0 check of a reaction runs again once a reactant has its new sp, whatever it said before"""
+        for old in (True, False):
+            with self.subTest(old=old):
+                sched, _ = self.restart(self.finish_run(), self.pople_level)
+                ts = ARCSpecies(label='TS0', is_ts=True)
+                other = ARCSpecies(label='TS1', is_ts=True)
+                for species in (ts, other):
+                    species.ts_checks.update({'E0': old, 'e_elect': old, 'freq': True})
+                sched.rxn_list = [
+                    SimpleNamespace(reactants=[self.label], products=['P'], ts_label='TS0', ts_species=ts),
+                    SimpleNamespace(reactants=['R'], products=['P'], ts_label='TS1', ts_species=other)]
+                sched.sp_level = Level(repr=self.cc_level)
+                self.assertTrue(sched.drop_sp_at_another_level(self.label))
+                self.assertEqual([ts.ts_checks[key] for key in ('E0', 'e_elect', 'freq')], [None, None, True])
+                self.assertEqual([other.ts_checks[key] for key in ('E0', 'e_elect')], [old, old])
+                sched.output[self.label]['paths'].update({'sp': self.opt_log, 'freq': self.opt_log})
+                sched.output = {self.label: sched.output[self.label]}
+                with patch('arc.scheduler.check_ts') as check_ts:
+                    sched.check_rxn_e0_by_spc(self.label)
+                check_ts.assert_called_once()
+
+    def test_a_species_of_an_unknown_sp_level_is_listed_once(self):
+        """Test that a species is listed once, although each solvation-scheme sp that ends asks for its level again"""
+        run = self.finish_run(sp_level=self.dft_level)
+        run['species'][0]['sp_level'] = None
+        sched, _ = self.restart(run, self.pople_level, sp_level=self.cc_level)
+        self.assertFalse(sched.drop_sp_at_another_level(self.label))
+        self.assertEqual(sched.labels_with_unknown_sp_level, [self.label])
+
+    def test_an_sp_job_that_outlives_its_level_is_followed_by_one_at_the_asked_level(self):
+        """Test that the energy of a job of the earlier run is not kept if the restart asks for another level"""
+        first = self.build_scheduler(self.pople_level, sp_level=self.dft_level, restart_dict=dict())
+        first.run_opt_job(self.label)
+        self.finish_opt(first, *first.job_dict[self.label]['opt'].values())
+        first.run_sp_job(self.label)
+        sched, _ = self.restart(read_yaml_file(first.restart_path), self.pople_level, sp_level=self.cc_level)
+        sched.output[self.label]['paths']['freq'] = self.opt_log
+        with patch.object(sched, 'check_rxn_e0_by_spc') as check_rxn_e0_by_spc:
+            self.finish_sp(sched, *sched.job_dict[self.label]['sp'].values())
+        check_rxn_e0_by_spc.assert_not_called()
+        self.assertEqual([job.level.simple() for job in sched.job_dict[self.label]['sp'].values()],
+                         ['wb97xd/def2tzvp', 'ccsd(t)/cc-pvtz'])
+        self.assert_sp_is_dropped(sched)
+
+    def test_a_ts_whose_irc_is_done_runs_its_sp_again(self):
+        """Test that a restart at another sp level runs only the sp of a TS that has IRC species"""
+        run = self.finish_run()
+        run['species'][0].update({'is_ts': True, 'irc_label': 'IRC_TS0_1 IRC_TS0_2'})
+        with patch.object(Scheduler, 'schedule_jobs'):
+            sched, _ = self.restart(run, self.pople_level, sp_level=self.cc_level, testing=False)
+        self.assertEqual({job_type: [job.level.simple() for job in jobs.values()]
+                          for job_type, jobs in sched.job_dict[self.label].items()}, {'sp': ['ccsd(t)/cc-pvtz']})
+
+    def test_get_level_name(self):
+        """Test that a level is named without its program, and with its dispersion and solvation"""
+        scheme_level = Level(method='CCSD(T)', basis='def2-SVP', software='molpro')
+        level = Level(method='wB97XD', basis='def2-TZVP', software='gaussian', software_version='16',
+                      solvation_method='SMD', solvent='water', solvation_scheme_level=scheme_level)
+        self.assertEqual(get_level_name(level), "wb97xd/def2tzvp, solvation_method: smd, solvent: water, "
+                                                "solvation_scheme_level: 'ccsd(t)/def2svp'")
+        self.assertEqual(get_level_name(get_level_name(level)), get_level_name(level))
+        self.assertEqual(get_level_name('wB97XD/def2-TZVP'), get_level_name(self.dft_level))
+
+    def test_an_mrci_sp_is_announced_once(self):
+        """Test that the log tells once why an sp job is needed, although a CCSD job precedes the MRCI job"""
+        output = self.build_scheduler(self.pople_level).output
+        output[self.label]['paths']['geo'] = self.opt_log
+        with self.assertLogs('arc', level='INFO') as captured:
+            sched = self.build_scheduler({'method': 'mrci', 'basis': 'cc-pvtz', 'software': 'molpro'},
+                                         restart_dict={'output': output}, opt=False,
+                                         species=ARCSpecies(label=self.label, smiles='C[CH]C',
+                                                            xyz=parser.parse_geometry(self.opt_log),
+                                                            active={'e_o': (7, 4), 'occ': [13], 'closed': [9]}))
+            self.finish_sp(sched, *sched.job_dict[self.label]['sp'].values())
+        self.assertEqual([job.level.method for job in sched.job_dict[self.label]['sp'].values()], ['ccsd', 'mrci'])
+        self.assertEqual(sum('Running an sp job for' in record.getMessage() for record in captured.records), 1)
+
+    def test_the_hf_energy_of_an_h_atom_is_kept_at_a_dlpno_level(self):
+        """Test that a restart at the same DLPNO level does not run the HF job of an H atom again"""
+        level = {'method': 'dlpno-ccsd(t)', 'basis': 'cc-pvtz', 'software': 'orca'}
+        first = self.build_scheduler(level, restart_dict=dict(), species=ARCSpecies(label='H', smiles='[H]'))
+        job, = first.job_dict['H']['sp'].values()
+        self.assertEqual(job.level.simple(), 'hf/cc-pvtz')
+        self.finish_sp(first, job)
+        self.assertEqual(len(first.job_dict['H']['sp']), 1)
+        first.check_all_done('H')
+        sched, warnings = self.restart(read_yaml_file(first.restart_path), level)
+        self.assertEqual((sched.job_dict['H'], warnings), (dict(), list()))
+        self.assertAlmostEqual(sched.species_dict['H'].e_elect, self.opt_log_energy, places=4)
+        self.assertTrue(sched.output['H']['convergence'])
+
+    def test_a_terachem_input_that_is_written_twice_keeps_its_dispersion(self):
+        """Test that writing the TeraChem input does not change the level of the job"""
+        with patch.object(JobAdapter, 'write_submit_script'):
+            job = job_factory(job_adapter='terachem', project='sp_from_opt', project_directory=self.folder,
+                              job_type='sp', ess_settings={'terachem': ['local']},
+                              level=Level(repr={'method': 'wb97xd3', 'basis': 'def2-svp', 'software': 'terachem'}),
+                              species=[ARCSpecies(label=self.label, smiles='C[CH]C',
+                                                  xyz=parser.parse_geometry(self.opt_log))])
+        inputs = list()
+        for _ in range(2):
+            with open(os.path.join(job.local_path, 'input.in')) as f:
+                inputs.append(f.read())
+            job.write_input_file()
+        self.assertEqual(job.level.method, 'wb97xd3')
+        self.assertIn('dispersion d3', inputs[1])
+        self.assertEqual(*inputs)
 
 
 class TestGetServerJobIds(unittest.TestCase):

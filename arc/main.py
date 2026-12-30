@@ -833,6 +833,12 @@ class ARC(object):
         if failure_lines:
             logger.error('TS search adapters raised an exception (tracebacks are logged above):\n  '
                          + '\n  '.join(failure_lines) + '\n')
+        unknown = getattr(self.scheduler, 'labels_with_unknown_sp_level', None)
+        if unknown:
+            logger.warning(f'The level of the stored sp energy of these species is not known: {", ".join(unknown)}.')
+        no_sp = getattr(self.scheduler, 'labels_with_no_sp', None)
+        if no_sp:
+            logger.warning(f'These species had converged with no sp, and this run asked for it: {", ".join(no_sp)}.')
         return status_dict
 
     def determine_ess_settings(self, diagnostics=False):

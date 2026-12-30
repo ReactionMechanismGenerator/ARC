@@ -1022,6 +1022,7 @@ class TestSpOnlyProject(unittest.TestCase):
 
     label = 'iC3H7'
     opt_log = os.path.join(ARC_TESTING_PATH, 'opt', 'iC3H7.out')
+    energy = -307146.9602811004
 
     def setUp(self):
         """
@@ -1104,6 +1105,70 @@ class TestSpOnlyProject(unittest.TestCase):
                 arc0.scheduler = SimpleNamespace(
                     species_dict={f'species_{i}': SimpleNamespace(opt_level=level) for i, level in enumerate(ran)})
                 self.assertIs(arc0.get_performed_opt_level(), arc0.opt_level if is_named else None)
+
+    def restart_finished_project(self, sp_path=None, has_sp=True, **kwargs):
+        """
+        Execute a project whose species has all its results from an earlier run. No job is submitted.
+        Get the project, the type and level of each job it asked for, and its warnings on an sp energy.
+        """
+        species = ARCSpecies(label=self.label, smiles='C[CH]C', xyz=parse_geometry(self.opt_log))
+        species.final_xyz, species.e_elect, species.opt_level = species.get_xyz(), self.energy, 'b3lyp/6-31g(d)'
+        output = {'paths': {'geo': self.opt_log, 'freq': self.opt_log, 'sp': sp_path or self.opt_log, 'composite': ''},
+                  'job_types': {'opt': True, 'fine': True, 'freq': True, 'sp': True, 'composite': False},
+                  'convergence': True, 'conformers': '', 'isomorphism': '', 'restart': '', 'errors': '',
+                  'warnings': '', 'info': ''}
+        if not has_sp:
+            output['paths']['sp'], output['job_types']['sp'] = '', False
+        arc0 = ARC(project='sp_restart',project_directory=tempfile.mkdtemp(dir=self.folder), species=[species],
+                   output={self.label: output}, ess_settings={'molpro': ['local'], 'gaussian': ['local']},
+                   freq_scale_factor=1.0, compute_thermo=False, compute_rates=False, **kwargs)
+        with patch.object(Scheduler, 'run_job') as run_job, self.assertLogs('arc', level='INFO') as captured:
+            arc0.execute()
+        return arc0, [(call.kwargs['job_type'], Level(repr=call.kwargs['level_of_theory']).simple())
+                      for call in run_job.call_args_list], \
+            [record.getMessage() for record in captured.records
+             if record.levelno == logging.WARNING
+             and any(text in record.getMessage() for text in ('stored sp energy', 'No sp ran', 'with no sp'))]
+
+    def test_a_finished_project_runs_the_sp_at_another_level(self):
+        """Test that only the sp runs, whether the restart asks for the sp alone or for the full project"""
+        dft, cc = 'b3lyp/6-31g(d)', 'ccsd(t)/cc-pvtz'
+        for row, kwargs in (('sp only', {'level_of_theory': cc, 'specific_job_type': 'sp'}),
+                            ('full project', {'opt_level': dft, 'freq_level': dft, 'scan_level': dft,
+                                              'conformer_opt_level': dft, 'sp_level': cc,
+                                              'job_types': {'rotors': False, 'conf_opt': False, 'opt': True,
+                                                            'fine': True, 'freq': True, 'sp': True}})):
+            with self.subTest(row=row):
+                arc0, jobs, _ = self.restart_finished_project(**kwargs)
+                self.assertEqual(jobs, [('sp', cc)])
+                self.assertIsNone(arc0.scheduler.species_dict[self.label].e_elect)
+                self.assertFalse(arc0.output[self.label]['convergence'])
+
+    def test_a_project_that_finished_with_no_sp_runs_it_when_asked(self):
+        """Test that only the sp runs, with one warning on the species and one at the end of the run"""
+        dft, cc = 'b3lyp/6-31g(d)', 'ccsd(t)/cc-pvtz'
+        arc0, jobs, warnings = self.restart_finished_project(
+            has_sp=False, opt_level=dft, freq_level=dft, scan_level=dft, conformer_opt_level=dft, sp_level=cc,
+            job_types={'rotors': False, 'conf_opt': False, 'opt': True, 'fine': True, 'freq': True, 'sp': True})
+        self.assertEqual(jobs, [('sp', cc)])
+        self.assertIsNone(arc0.scheduler.species_dict[self.label].e_elect)
+        self.assertEqual(warnings, [
+            f'No sp ran for {self.label}, its energy is from the optimization at {dft}. Running its sp at {cc}.',
+            f'These species had converged with no sp, and this run asked for it: {self.label}.'])
+
+    def test_a_finished_project_keeps_an_energy_of_the_same_or_an_unknown_level(self):
+        """Test that no job runs, and that an energy of an unknown level is named again at the end of the run"""
+        sp_path = os.path.join(ARC_TESTING_PATH, 'sp', 'mehylamine_CCSD(T).out')
+        for level, path, count in (('b3lyp/6-31g(d)', None, 0), ('ccsd(t)/cc-pvtz', sp_path, 1)):
+            with self.subTest(level=level):
+                arc0, jobs, warnings = self.restart_finished_project(sp_path=path, level_of_theory=level,
+                                                                     specific_job_type='sp')
+                self.assertEqual(jobs, list())
+                self.assertEqual(arc0.scheduler.species_dict[self.label].e_elect, self.energy)
+                self.assertTrue(arc0.output[self.label]['convergence'])
+                self.assertEqual(len(warnings), 2 * count, warnings)
+                self.assertEqual(warnings[1:], count * [f'The level of the stored sp energy of these species is not '
+                                                        f'known: {self.label}.'])
 
 
 class TestTsAdapterFailureLines(unittest.TestCase):
