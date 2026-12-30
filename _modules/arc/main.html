@@ -137,7 +137,7 @@
 <span class="kn">from</span><span class="w"> </span><span class="nn">arc.output</span><span class="w"> </span><span class="kn">import</span> <span class="n">write_output_yml</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">arc.processor</span><span class="w"> </span><span class="kn">import</span> <span class="n">process_arc_project</span><span class="p">,</span> <span class="n">resolve_neb_level</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">arc.reaction</span><span class="w"> </span><span class="kn">import</span> <span class="n">ARCReaction</span>
-<span class="kn">from</span><span class="w"> </span><span class="nn">arc.scheduler</span><span class="w"> </span><span class="kn">import</span> <span class="n">Scheduler</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">arc.scheduler</span><span class="w"> </span><span class="kn">import</span> <span class="n">Scheduler</span><span class="p">,</span> <span class="n">get_level_name</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">arc.species.converter</span><span class="w"> </span><span class="kn">import</span> <span class="n">str_to_xyz</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">arc.species.species</span><span class="w"> </span><span class="kn">import</span> <span class="n">ARCSpecies</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">arc.statmech.adapter</span><span class="w"> </span><span class="kn">import</span> <span class="n">StatmechEnum</span>
@@ -800,7 +800,7 @@
                 <span class="n">species_dict</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">scheduler</span><span class="o">.</span><span class="n">species_dict</span><span class="p">,</span>
                 <span class="n">reactions</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">scheduler</span><span class="o">.</span><span class="n">rxn_list</span><span class="p">,</span>
                 <span class="n">output_dict</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">output</span><span class="p">,</span>
-                <span class="n">opt_level</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">opt_level</span><span class="p">,</span>
+                <span class="n">opt_level</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">get_performed_opt_level</span><span class="p">(),</span>
                 <span class="n">freq_level</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">freq_level</span><span class="p">,</span>
                 <span class="n">sp_level</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">sp_level</span><span class="p">,</span>
                 <span class="n">neb_level</span><span class="o">=</span><span class="n">neb_level</span><span class="p">,</span>
@@ -821,6 +821,26 @@
         <span class="n">status_dict</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">summary</span><span class="p">()</span>
         <span class="n">log_footer</span><span class="p">(</span><span class="n">execution_time</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">execution_time</span><span class="p">)</span>
         <span class="k">return</span> <span class="n">status_dict</span>
+
+<div class="viewcode-block" id="ARC.get_performed_opt_level">
+<a class="viewcode-back" href="../../api/main.html#arc.main.ARC.get_performed_opt_level">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">get_performed_opt_level</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Level</span> <span class="o">|</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""</span>
+<span class="sd">        Get the configured opt level if all recorded optimizations ran at it, or if one is requested and none recorded.</span>
+<span class="sd">        A warning names the levels that ran if one of them is another level.</span>
+
+<span class="sd">        Returns:</span>
+<span class="sd">            Level | None: The level, or ``None`` if it is not known. It is always ``None`` for a composite method.</span>
+<span class="sd">        """</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">composite_method</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">opt_level</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="k">return</span> <span class="kc">None</span>
+        <span class="n">ran</span> <span class="o">=</span> <span class="p">{</span><span class="n">species</span><span class="o">.</span><span class="n">opt_level</span> <span class="k">for</span> <span class="n">species</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">scheduler</span><span class="o">.</span><span class="n">species_dict</span><span class="o">.</span><span class="n">values</span><span class="p">()}</span> <span class="o">-</span> <span class="p">{</span><span class="kc">None</span><span class="p">}</span>
+        <span class="k">if</span> <span class="p">{</span><span class="n">get_level_name</span><span class="p">(</span><span class="n">level</span><span class="p">)</span> <span class="k">for</span> <span class="n">level</span> <span class="ow">in</span> <span class="n">ran</span><span class="p">}</span> <span class="o">-</span> <span class="p">{</span><span class="n">get_level_name</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">opt_level</span><span class="o">.</span><span class="n">simple</span><span class="p">())}:</span>
+            <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span><span class="sa">f</span><span class="s1">'The configured opt level is </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">opt_level</span><span class="o">.</span><span class="n">simple</span><span class="p">()</span><span class="si">}</span><span class="s1">, but the optimizations ran at '</span>
+                           <span class="sa">f</span><span class="s1">'</span><span class="si">{</span><span class="s2">", "</span><span class="o">.</span><span class="n">join</span><span class="p">(</span><span class="nb">sorted</span><span class="p">(</span><span class="n">ran</span><span class="p">))</span><span class="si">}</span><span class="s1">. The output file names no opt level.'</span><span class="p">)</span>
+            <span class="k">return</span> <span class="kc">None</span>
+        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">opt_level</span> <span class="k">if</span> <span class="n">ran</span> <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">job_types</span><span class="p">[</span><span class="s1">'opt'</span><span class="p">]</span> <span class="k">else</span> <span class="kc">None</span></div>
+
 
 <div class="viewcode-block" id="ARC.save_project_info_file">
 <a class="viewcode-back" href="../../api/main.html#arc.main.ARC.save_project_info_file">[docs]</a>
@@ -940,6 +960,12 @@
         <span class="k">if</span> <span class="n">failure_lines</span><span class="p">:</span>
             <span class="n">logger</span><span class="o">.</span><span class="n">error</span><span class="p">(</span><span class="s1">'TS search adapters raised an exception (tracebacks are logged above):</span><span class="se">\n</span><span class="s1">  '</span>
                          <span class="o">+</span> <span class="s1">'</span><span class="se">\n</span><span class="s1">  '</span><span class="o">.</span><span class="n">join</span><span class="p">(</span><span class="n">failure_lines</span><span class="p">)</span> <span class="o">+</span> <span class="s1">'</span><span class="se">\n</span><span class="s1">'</span><span class="p">)</span>
+        <span class="n">unknown</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">scheduler</span><span class="p">,</span> <span class="s1">'labels_with_unknown_sp_level'</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">unknown</span><span class="p">:</span>
+            <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span><span class="sa">f</span><span class="s1">'The level of the stored sp energy of these species is not known: </span><span class="si">{</span><span class="s2">", "</span><span class="o">.</span><span class="n">join</span><span class="p">(</span><span class="n">unknown</span><span class="p">)</span><span class="si">}</span><span class="s1">.'</span><span class="p">)</span>
+        <span class="n">no_sp</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">scheduler</span><span class="p">,</span> <span class="s1">'labels_with_no_sp'</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">no_sp</span><span class="p">:</span>
+            <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span><span class="sa">f</span><span class="s1">'These species had converged with no sp, and this run asked for it: </span><span class="si">{</span><span class="s2">", "</span><span class="o">.</span><span class="n">join</span><span class="p">(</span><span class="n">no_sp</span><span class="p">)</span><span class="si">}</span><span class="s1">.'</span><span class="p">)</span>
         <span class="k">return</span> <span class="n">status_dict</span></div>
 
 

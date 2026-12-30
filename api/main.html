@@ -127,6 +127,7 @@
 <li class="toctree-l4"><a class="reference internal" href="#arc.main.ARC.determine_ess_settings"><code class="docutils literal notranslate"><span class="pre">ARC.determine_ess_settings()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.main.ARC.determine_unique_species_labels"><code class="docutils literal notranslate"><span class="pre">ARC.determine_unique_species_labels()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.main.ARC.execute"><code class="docutils literal notranslate"><span class="pre">ARC.execute()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="#arc.main.ARC.get_performed_opt_level"><code class="docutils literal notranslate"><span class="pre">ARC.get_performed_opt_level()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.main.ARC.process_level_of_theory"><code class="docutils literal notranslate"><span class="pre">ARC.process_level_of_theory()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.main.ARC.save_project_info_file"><code class="docutils literal notranslate"><span class="pre">ARC.save_project_info_file()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#arc.main.ARC.set_levels_of_theory"><code class="docutils literal notranslate"><span class="pre">ARC.set_levels_of_theory()</span></code></a></li>
@@ -985,6 +986,21 @@ is interrupted, and so a consumer that drives ARC in-process rather than through
 <code class="docutils literal notranslate"><span class="pre">ARC.py</span></code> – a library caller, a test, a pipe worker – releases them too.</p>
 <dl class="simple">
 <dt>Returns: dict</dt><dd><p>Status dictionary indicating which species converged successfully.</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py method">
+<dt class="sig sig-object py" id="arc.main.ARC.get_performed_opt_level">
+<span class="sig-name descname"><span class="pre">get_performed_opt_level</span></span><span class="sig-paren">(</span><span class="sig-paren">)</span><a class="reference internal" href="../_modules/arc/main.html#ARC.get_performed_opt_level"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#arc.main.ARC.get_performed_opt_level" title="Link to this definition"></a></dt>
+<dd><p>Get the configured opt level if all recorded optimizations ran at it, or if one is requested and none recorded.
+A warning names the levels that ran if one of them is another level.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Returns<span class="colon">:</span></dt>
+<dd class="field-odd"><p>The level, or <code class="docutils literal notranslate"><span class="pre">None</span></code> if it is not known. It is always <code class="docutils literal notranslate"><span class="pre">None</span></code> for a composite method.</p>
+</dd>
+<dt class="field-even">Return type<span class="colon">:</span></dt>
+<dd class="field-even"><p><a class="reference internal" href="level.html#arc.level.Level" title="arc.level.Level">Level</a> | None</p>
 </dd>
 </dl>
 </dd></dl>

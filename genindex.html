@@ -444,6 +444,8 @@
 </li>
       <li><a href="api/scheduler.html#arc.scheduler.Scheduler.check_directed_scan_job">check_directed_scan_job() (arc.scheduler.Scheduler method)</a>
 </li>
+      <li><a href="api/species.html#arc.species.species.ARCSpecies.check_edited_state">check_edited_state() (arc.species.species.ARCSpecies method)</a>
+</li>
       <li><a href="api/common.html#arc.common.check_ess_settings">check_ess_settings() (in module arc.common)</a>
 </li>
       <li><a href="api/species.html#arc.species.species.check_extensions">check_extensions() (in module arc.species.species)</a>
@@ -652,6 +654,8 @@
 </li>
       <li><a href="api/level.html#arc.level.Level.deduce_software">deduce_software() (arc.level.Level method)</a>
 </li>
+      <li><a href="api/species.html#arc.species.species.ARCSpecies.deduced_state">deduced_state (arc.species.species.ARCSpecies attribute)</a>
+</li>
       <li><a href="api/scheduler.html#arc.scheduler.Scheduler.defer_job_on_unreadable_queue">defer_job_on_unreadable_queue() (arc.scheduler.Scheduler method)</a>
 </li>
       <li><a href="api/ssh.html#arc.job.ssh.delete_all_arc_jobs">delete_all_arc_jobs() (in module arc.job.ssh)</a>
@@ -710,10 +714,10 @@
 </li>
       <li><a href="api/scheduler.html#arc.scheduler.Scheduler.determine_most_likely_ts_conformer">determine_most_likely_ts_conformer() (arc.scheduler.Scheduler method)</a>
 </li>
-  </ul></td>
-  <td style="width: 33%; vertical-align: top;"><ul>
       <li><a href="api/scheduler.html#arc.scheduler.Scheduler.determine_most_stable_conformer">determine_most_stable_conformer() (arc.scheduler.Scheduler method)</a>
 </li>
+  </ul></td>
+  <td style="width: 33%; vertical-align: top;"><ul>
       <li><a href="api/species.html#arc.species.species.ARCSpecies.determine_multiplicity">determine_multiplicity() (arc.species.species.ARCSpecies method)</a>
 </li>
       <li><a href="api/species.html#arc.species.species.ARCSpecies.determine_multiplicity_from_descriptors">determine_multiplicity_from_descriptors() (arc.species.species.ARCSpecies method)</a>
@@ -780,6 +784,10 @@
 </li>
       <li><a href="api/plotter.html#arc.plotter.draw_thermo_parity_plots">draw_thermo_parity_plots() (in module arc.plotter)</a>
 </li>
+      <li><a href="api/scheduler.html#arc.scheduler.Scheduler.drop_sp">drop_sp() (arc.scheduler.Scheduler method)</a>
+</li>
+      <li><a href="api/scheduler.html#arc.scheduler.Scheduler.drop_sp_at_another_level">drop_sp_at_another_level() (arc.scheduler.Scheduler method)</a>
+</li>
       <li><a href="api/zmat.html#arc.species.zmat.drop_symbol_and_coords_row_0">drop_symbol_and_coords_row_0() (in module arc.species.zmat)</a>
 </li>
   </ul></td>
@@ -800,6 +808,8 @@
       </ul></li>
       <li><a href="api/species.html#arc.species.species.ARCSpecies.e_elect">e_elect (arc.species.species.ARCSpecies attribute)</a>
 </li>
+      <li><a href="api/species.html#arc.species.species.ARCSpecies.edited_state">edited_state (arc.species.species.ARCSpecies attribute)</a>
+</li>
       <li><a href="api/converter.html#arc.species.converter.elementize">elementize() (in module arc.species.converter)</a>
 </li>
       <li><a href="api/conformers.html#arc.species.conformers.embed_rdkit">embed_rdkit() (in module arc.species.conformers)</a>
@@ -812,10 +822,10 @@
 </li>
       <li><a href="api/species.html#arc.species.species.TSGuess.energy">energy (arc.species.species.TSGuess attribute)</a>
 </li>
-      <li><a href="api/species.html#arc.species.species.enumerate_bonds">enumerate_bonds() (in module arc.species.species)</a>
-</li>
   </ul></td>
   <td style="width: 33%; vertical-align: top;"><ul>
+      <li><a href="api/species.html#arc.species.species.enumerate_bonds">enumerate_bonds() (in module arc.species.species)</a>
+</li>
       <li><a href="api/species.html#arc.species.species.TSGuess.errors">errors (arc.species.species.TSGuess attribute)</a>
 </li>
       <li><a href="api/main.html#arc.main.ARC.ess_settings">ess_settings (arc.main.ARC attribute)</a>
@@ -942,6 +952,8 @@
 </li>
       <li><a href="api/level.html#arc.level.Level.get_args">get_args() (arc.level.Level method)</a>
 </li>
+      <li><a href="api/scheduler.html#arc.scheduler.Scheduler.get_asked_sp_level">get_asked_sp_level() (arc.scheduler.Scheduler method)</a>
+</li>
       <li><a href="api/zmat.html#arc.species.zmat.get_atom_connectivity_from_mol">get_atom_connectivity_from_mol() (in module arc.species.zmat)</a>
 </li>
       <li><a href="api/zmat.html#arc.species.zmat.get_atom_indices_from_zmat_parameter">get_atom_indices_from_zmat_parameter() (in module arc.species.zmat)</a>
@@ -1000,15 +1012,17 @@
 </li>
       <li><a href="api/conformers.html#arc.species.conformers.get_graph_stereocenters">get_graph_stereocenters() (in module arc.species.conformers)</a>
 </li>
-  </ul></td>
-  <td style="width: 33%; vertical-align: top;"><ul>
       <li><a href="api/ssh.html#arc.job.ssh.get_host_key_fingerprint">get_host_key_fingerprint() (in module arc.job.ssh)</a>
 </li>
+  </ul></td>
+  <td style="width: 33%; vertical-align: top;"><ul>
       <li><a href="api/scheduler.html#arc.scheduler.get_irc_path_progress">get_irc_path_progress() (in module arc.scheduler)</a>
 </li>
       <li><a href="api/scheduler.html#arc.scheduler.Scheduler.get_job_level">get_job_level() (arc.scheduler.Scheduler method)</a>
 </li>
       <li><a href="api/local.html#arc.job.local.get_last_modified_time">get_last_modified_time() (in module arc.job.local)</a>
+</li>
+      <li><a href="api/scheduler.html#arc.scheduler.get_level_name">get_level_name() (in module arc.scheduler)</a>
 </li>
       <li><a href="api/common.html#arc.common.get_logger">get_logger() (in module arc.common)</a>
 </li>
@@ -1034,11 +1048,15 @@
 </li>
       <li><a href="api/common.html#arc.common.get_number_with_ordinal_indicator">get_number_with_ordinal_indicator() (in module arc.common)</a>
 </li>
+      <li><a href="api/scheduler.html#arc.scheduler.Scheduler.get_opt_job_for_sp">get_opt_job_for_sp() (arc.scheduler.Scheduler method)</a>
+</li>
       <li><a href="api/common.html#arc.common.get_ordered_intersection_of_two_lists">get_ordered_intersection_of_two_lists() (in module arc.common)</a>
 </li>
       <li><a href="api/common.html#arc.common.get_ordinal_indicator">get_ordinal_indicator() (in module arc.common)</a>
 </li>
       <li><a href="api/zmat.html#arc.species.zmat.get_parameter_from_atom_indices">get_parameter_from_atom_indices() (in module arc.species.zmat)</a>
+</li>
+      <li><a href="api/main.html#arc.main.ARC.get_performed_opt_level">get_performed_opt_level() (arc.main.ARC method)</a>
 </li>
       <li><a href="api/vectors.html#arc.species.vectors.get_perpendicular_axes">get_perpendicular_axes() (in module arc.species.vectors)</a>
 </li>
@@ -1080,6 +1098,8 @@
 </li>
       <li><a href="api/vectors.html#arc.species.vectors.get_vector_length">get_vector_length() (in module arc.species.vectors)</a>
 </li>
+      <li><a href="api/species.html#arc.species.species.ARCSpecies.get_way_to_clear_results">get_way_to_clear_results() (arc.species.species.ARCSpecies method)</a>
+</li>
       <li><a href="api/conformers.html#arc.species.conformers.get_wells">get_wells() (in module arc.species.conformers)</a>
 </li>
       <li><a href="api/species.html#arc.species.species.ARCSpecies.get_xyz">get_xyz() (arc.species.species.ARCSpecies method)</a>
@@ -1108,6 +1128,8 @@
 </li>
   </ul></td>
   <td style="width: 33%; vertical-align: top;"><ul>
+      <li><a href="api/scheduler.html#arc.scheduler.Scheduler.has_ts_results">has_ts_results() (arc.scheduler.Scheduler method)</a>
+</li>
       <li><a href="api/species.html#arc.species.species.ARCSpecies.has_user_optical_isomers">has_user_optical_isomers() (arc.species.species.ARCSpecies method)</a>
 </li>
       <li><a href="api/scheduler.html#arc.scheduler.hidden_failure_forms">hidden_failure_forms() (in module arc.scheduler)</a>
@@ -1278,6 +1300,10 @@
 </li>
       <li><a href="api/species.html#arc.species.species.ARCSpecies.label_atoms">label_atoms() (arc.species.species.ARCSpecies method)</a>
 </li>
+      <li><a href="api/scheduler.html#arc.scheduler.Scheduler.labels_with_no_sp">labels_with_no_sp (arc.scheduler.Scheduler attribute)</a>
+</li>
+      <li><a href="api/scheduler.html#arc.scheduler.Scheduler.labels_with_unknown_sp_level">labels_with_unknown_sp_level (arc.scheduler.Scheduler attribute)</a>
+</li>
       <li><a href="api/scheduler.html#arc.scheduler.Scheduler.lacks_active_space">lacks_active_space() (arc.scheduler.Scheduler method)</a>
 </li>
       <li><a href="api/level.html#arc.level.Level">Level (class in arc.level)</a>
@@ -1290,10 +1316,10 @@
 </li>
       <li><a href="api/ssh.html#arc.job.ssh.SSHClient.list_available_nodes">list_available_nodes() (arc.job.ssh.SSHClient method)</a>
 </li>
-      <li><a href="api/ssh.html#arc.job.ssh.SSHClient.list_dir">list_dir() (arc.job.ssh.SSHClient method)</a>
-</li>
   </ul></td>
   <td style="width: 33%; vertical-align: top;"><ul>
+      <li><a href="api/ssh.html#arc.job.ssh.SSHClient.list_dir">list_dir() (arc.job.ssh.SSHClient method)</a>
+</li>
       <li><a href="api/plotter.html#arc.plotter.log_bde_report">log_bde_report() (in module arc.plotter)</a>
 </li>
       <li><a href="api/common.html#arc.common.log_footer">log_footer() (in module arc.common)</a>
@@ -1675,6 +1701,8 @@
 </li>
       <li><a href="api/zmat.html#arc.species.zmat.renumber_params">renumber_params() (in module arc.species.zmat)</a>
 </li>
+      <li><a href="api/scheduler.html#arc.scheduler.Scheduler.replace_dlpno_of_h_atom">replace_dlpno_of_h_atom() (arc.scheduler.Scheduler method)</a>
+</li>
       <li><a href="api/common.html#arc.common.replace_left_path">replace_left_path() (in module arc.common)</a>
 </li>
       <li><a href="api/conformers.html#arc.species.conformers.replace_n_with_c_in_mol">replace_n_with_c_in_mol() (in module arc.species.conformers)</a>
@@ -1872,6 +1900,8 @@
       <ul>
         <li><a href="api/scheduler.html#arc.scheduler.Scheduler.sp_level">(arc.scheduler.Scheduler attribute)</a>
 </li>
+        <li><a href="api/species.html#arc.species.species.ARCSpecies.sp_level">(arc.species.species.ARCSpecies attribute)</a>
+</li>
       </ul></li>
       <li><a href="api/scheduler.html#arc.scheduler.Scheduler.sp_reuses_opt_output">sp_reuses_opt_output() (arc.scheduler.Scheduler method)</a>
 </li>
@@ -1926,6 +1956,8 @@
       <li><a href="api/main.html#arc.main.ARC.standardize_output_paths">standardize_output_paths() (arc.main.ARC method)</a>
 </li>
       <li><a href="api/converter.html#arc.species.converter.standardize_xyz_string">standardize_xyz_string() (in module arc.species.converter)</a>
+</li>
+      <li><a href="api/species.html#arc.species.species.ARCSpecies.state_sources">state_sources (arc.species.species.ARCSpecies attribute)</a>
 </li>
       <li><a href="api/species.html#arc.species.species.ARCSpecies.statmech_derived">statmech_derived (arc.species.species.ARCSpecies attribute)</a>
 </li>
@@ -1993,6 +2025,8 @@
 </li>
       <li><a href="api/main.html#arc.main.ARC.T_min">T_min (arc.main.ARC attribute)</a>
 </li>
+      <li><a href="api/species.html#arc.species.species.ARCSpecies.take_state_of_reaction">take_state_of_reaction() (arc.species.species.ARCSpecies method)</a>
+</li>
       <li><a href="api/scheduler.html#arc.scheduler.Scheduler.testing">testing (arc.scheduler.Scheduler attribute)</a>
 </li>
       <li><a href="api/plotter.html#arc.plotter.text_plotter">text_plotter() (in module arc.plotter)</a>
@@ -2051,14 +2085,14 @@
 </li>
       <li><a href="api/trsh.html#arc.job.trsh.trsh_ess_job">trsh_ess_job() (in module arc.job.trsh)</a>
 </li>
+  </ul></td>
+  <td style="width: 33%; vertical-align: top;"><ul>
       <li><a href="api/main.html#arc.main.ARC.trsh_ess_jobs">trsh_ess_jobs (arc.main.ARC attribute)</a>
 
       <ul>
         <li><a href="api/scheduler.html#arc.scheduler.Scheduler.trsh_ess_jobs">(arc.scheduler.Scheduler attribute)</a>
 </li>
       </ul></li>
-  </ul></td>
-  <td style="width: 33%; vertical-align: top;"><ul>
       <li><a href="api/trsh.html#arc.job.trsh.trsh_job_on_server">trsh_job_on_server() (in module arc.job.trsh)</a>
 </li>
       <li><a href="api/trsh.html#arc.job.trsh.trsh_job_queue">trsh_job_queue() (in module arc.job.trsh)</a>
