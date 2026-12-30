@@ -5,21 +5,30 @@
 This module contains unit tests of the arc.reaction.family module
 """
 
+import ast
+import logging
 import os
 import unittest
+import unittest.mock as mock
+import warnings
 
 from arc.common import is_equal_family_product_dicts
+from arc.exceptions import ReactionError, RecipeError, SpeciesError
 from arc.family.family import (ReactionFamily,
+                               REACTION_FAMILY_CACHE,
                                ARC_FAMILIES_PATH,
                                RMG_DB_PATH,
                                get_rmg_db_subpath,
+                               _get_inchi,
                                add_labels_to_molecule,
                                check_product_isomorphism,
                                descent_complex_group,
                                determine_possible_reaction_products_from_family,
                                filter_products_by_reaction,
                                get_reaction_family_products,
+                               family_is_defined,
                                get_all_families,
+                               get_rmg_family_directories,
                                get_entries,
                                split_entries,
                                get_group_adjlist,
@@ -27,16 +36,27 @@ from arc.family.family import (ReactionFamily,
                                get_isomorphic_subgraph,
                                get_product_num,
                                get_reactant_groups_from_template,
+                               get_reaction_family,
                                get_recipe_actions,
                                get_rmg_recommended_family_sets,
+                               get_recipe_bond_changes,
+                               get_recipe_center,
+                               get_subsumed_families,
+                               get_undecided_family_ties,
+                               count_recipe_bond_changes,
+                               has_radical_recipe_action,
+                               prioritize_family_product_dicts,
                                is_own_reverse,
                                is_reversible,
                                check_family_name,
                                read_groups_file_lines,
                                )
+from arc.imports import settings
+from arc.mapping.engine import find_all_breaking_bonds
 from arc.molecule import Group, Molecule
 from arc.molecule.resonance import generate_resonance_structures_safely
 from arc.reaction.reaction import ARCReaction
+from arc.settings.settings import rmg_family_set as shipped_rmg_family_set
 from arc.species.species import ARCSpecies
 
 
@@ -697,6 +717,27 @@ H      -0.83821148   -0.26602407    0.00000000"""
                      ARCSpecies(label="P2", smiles="N[NH]", is_ts=False, multiplicity=2, charge=0)]
         self.assertTrue(check_product_isomorphism(products, p_species))
 
+    def test_check_product_isomorphism_keeps_species_atom_order(self):
+        """check_product_isomorphism keeps the atom order of the species' mol and of its mol_list."""
+        xyz = """H 0.0 0.0 0.0
+O 0.96 0.0 0.0
+C 1.4 1.35 0.0
+H 1.0 1.85 0.89
+H 1.0 1.85 -0.89
+C 2.9 1.35 0.0
+H 3.3 0.35 0.0
+H 3.3 1.85 0.89
+H 3.3 1.85 -0.89"""
+        for own_mol_in_list in (False, True):
+            spc = ARCSpecies(label='EtOH', xyz=xyz)
+            if own_mol_in_list:
+                spc.mol_list = [spc.mol]
+            mol_order = list(spc.mol.atoms)
+            list_orders = [list(mol.atoms) for mol in spc.mol_list]
+            self.assertTrue(check_product_isomorphism([Molecule(smiles='CCO')], [spc]))
+            self.assertEqual(spc.mol.atoms, mol_order, msg=f'own_mol_in_list={own_mol_in_list}')
+            self.assertEqual([mol.atoms for mol in spc.mol_list], list_orders, msg=f'own_mol_in_list={own_mol_in_list}')
+
     def test_get_all_families(self):
         """Test getting all families from RMG and/or ARC"""
         families = get_all_families(consider_arc_families=False)
@@ -717,10 +758,101 @@ H      -0.83821148   -0.26602407    0.00000000"""
         families = get_all_families(rmg_family_set=['H_Abstraction'])
         self.assertEqual(families, ['H_Abstraction'])
 
+    def test_get_all_families_is_deterministically_ordered(self):
+        """Test that the family order within each tier does not depend on set or file system iteration order"""
+        rmg_families = get_all_families(consider_arc_families=False)
+        arc_families = get_all_families(consider_rmg_families=False)
+        self.assertEqual(rmg_families, sorted(rmg_families))
+        self.assertEqual(arc_families, sorted(arc_families))
+        self.assertEqual(get_all_families(), rmg_families + arc_families)
+        recommended = set()
+        for family_set_label, families in get_rmg_recommended_family_sets().items():
+            if 'surface' not in family_set_label:
+                recommended.update(families)
+        all_families = get_all_families(rmg_family_set='all', consider_arc_families=False)
+        self.assertEqual(len(all_families), len(set(all_families)))
+        recommended_tier = [family for family in all_families if family in recommended]
+        directory_tier = [family for family in all_families if family not in recommended]
+        self.assertEqual(recommended_tier, sorted(recommended_tier))
+        self.assertEqual(directory_tier, sorted(directory_tier))
+        self.assertLess(all_families.index('Intra_Diels_alder_monocyclic'), all_families.index('Intra_R_Add_Exocyclic'))
+
     def test_get_all_families_rejects_unknown_set_name(self):
         """An unknown family-set string should raise ValueError, not fall through to KeyError."""
         with self.assertRaises(ValueError):
             get_all_families(rmg_family_set='not_a_real_family_set', consider_arc_families=False)
+
+    def test_rmg_family_set_setting_ships_as_default(self):
+        """ARC ships with the 'default' family set, so an untouched installation considers
+        only RMG's recommended families."""
+        self.assertEqual(shipped_rmg_family_set, 'default')
+        with mock.patch.dict(settings, {'rmg_family_set': 'default'}):
+            self.assertEqual(get_all_families(consider_arc_families=False),
+                             get_all_families(rmg_family_set='default', consider_arc_families=False))
+            self.assertIn('H_Abstraction', get_all_families(consider_arc_families=False))
+
+    def test_bare_calls_honour_the_rmg_family_set_setting(self):
+        """get_all_families() and check_family_name() consider the configured family set when no
+        set is named at the call site, rather than a hard-coded 'default'."""
+        with mock.patch.dict(settings, {'rmg_family_set': 'default'}):
+            default_families = get_all_families(consider_arc_families=False)
+            self.assertNotIn('Br_Abstraction', default_families)
+            self.assertFalse(check_family_name('Br_Abstraction'))
+        with mock.patch.dict(settings, {'rmg_family_set': 'all'}):
+            all_families = get_all_families(consider_arc_families=False)
+            self.assertIn('Br_Abstraction', all_families)
+            self.assertTrue(check_family_name('Br_Abstraction'))
+            self.assertEqual(get_all_families(rmg_family_set='default', consider_arc_families=False),
+                             default_families)
+        with mock.patch.dict(settings, {'rmg_family_set': 'default'}):
+            self.assertEqual(get_all_families(consider_arc_families=False), default_families)
+            self.assertFalse(check_family_name('Br_Abstraction'))
+
+    def test_all_includes_database_directory_families(self):
+        """'all' includes families that exist in the RMG database as directories but belong to no
+        recommended family set, e.g. Intra_RH_Add_Exocyclic, without introducing duplicates."""
+        directory_families = get_rmg_family_directories()
+        self.assertIsInstance(directory_families, list)
+        self.assertIn('Intra_RH_Add_Exocyclic', directory_families)
+        self.assertIn('Intra_RH_Add_Endocyclic', directory_families)
+        all_families = get_all_families(rmg_family_set='all', consider_arc_families=False)
+        default_families = get_all_families(rmg_family_set='default', consider_arc_families=False)
+        self.assertTrue(set(default_families).issubset(set(all_families)))
+        for family in directory_families:
+            self.assertIn(family, all_families)
+        self.assertEqual(len(all_families), len(set(all_families)))
+        self.assertNotIn('Intra_RH_Add_Exocyclic', default_families)
+        self.assertIn('Surface_Proton_Electron_Reduction_Alpha', all_families)
+
+    def test_directory_only_families_are_ordered_last(self):
+        """Under 'all', every family reachable only as an RMG database directory is positioned after
+        every family a recommended family set contributes, and the result is not alphabetically
+        sorted. Sorting the result or de-duplicating it through a set would break this."""
+        all_families = get_all_families(rmg_family_set='all', consider_arc_families=False)
+        recommended = set()
+        for family_set_label, families in get_rmg_recommended_family_sets().items():
+            if 'surface' not in family_set_label:
+                recommended.update(families)
+        recommended_positions = [i for i, fam in enumerate(all_families) if fam in recommended]
+        directory_only_positions = [i for i, fam in enumerate(all_families) if fam not in recommended]
+        self.assertTrue(len(recommended_positions))
+        self.assertTrue(len(directory_only_positions))
+        self.assertLess(max(recommended_positions), min(directory_only_positions))
+        self.assertLess(all_families.index('Intra_R_Add_Exocyclic'),
+                        all_families.index('Intra_RH_Add_Endocyclic'))
+        self.assertLess(all_families.index('Intra_R_Add_Exocyclic'),
+                        all_families.index('Intra_RH_Add_Exocyclic'))
+        self.assertNotEqual(all_families, sorted(all_families))
+
+    def test_rmg_family_set_setting_reaches_a_directory_only_family(self):
+        """Setting rmg_family_set to 'all' makes a family that exists only as a database directory
+        reachable through the bare call and through check_family_name()."""
+        with mock.patch.dict(settings, {'rmg_family_set': 'default'}):
+            self.assertNotIn('Intra_RH_Add_Exocyclic', get_all_families(consider_arc_families=False))
+            self.assertFalse(check_family_name('Intra_RH_Add_Exocyclic'))
+        with mock.patch.dict(settings, {'rmg_family_set': 'all'}):
+            self.assertIn('Intra_RH_Add_Exocyclic', get_all_families(consider_arc_families=False))
+            self.assertTrue(check_family_name('Intra_RH_Add_Exocyclic'))
 
     def test_get_rmg_recommended_family_sets(self):
         """Test getting RMG recommended family sets"""
@@ -728,6 +860,9 @@ H      -0.83821148   -0.26602407    0.00000000"""
         self.assertIn('default', recommended_families)
         self.assertIn('ch_pyrolysis', recommended_families)
         self.assertIn('liquid_peroxide', recommended_families)
+        for family_set in recommended_families.values():
+            self.assertIsInstance(family_set, tuple)
+        self.assertIn('H_Abstraction', recommended_families['default'])
 
     def test_load(self):
         """Test loading a reaction family from the RMG database"""
@@ -794,8 +929,8 @@ H      -0.83821148   -0.26602407    0.00000000"""
                                          'Y_rad': '1 *3 R u1'})
         self.assertEqual(fam_3.actions, [['BREAK_BOND', '*1', 1, '*2'],
                                          ['FORM_BOND', '*2', 1, '*3'],
-                                         ['GAIN_RADICAL', '*1', '1'],
-                                         ['LOSE_RADICAL', '*3', '1']])
+                                         ['GAIN_RADICAL', '*1', 1],
+                                         ['LOSE_RADICAL', '*3', 1]])
 
     def test_reaction_family_cache_returns_same_instance(self):
         """Test that ReactionFamily instances are cached per (label, consider_arc_families) key."""
@@ -1023,23 +1158,137 @@ H       1.24252625    0.91583948   -0.84155142"""
             "['GAIN_RADICAL', '*1', '1'],",
             "['LOSE_RADICAL', '*3', '1'],",
             "])"]
-        actions = get_recipe_actions(recipe_lines)
+        actions = get_recipe_actions(recipe_lines, 'test_family')
         self.assertEqual(actions, [['BREAK_BOND', '*1', 1, '*2'],
                                    ['FORM_BOND', '*2', 1, '*3'],
-                                   ['GAIN_RADICAL', '*1', '1'],
-                                   ['LOSE_RADICAL', '*3', '1']])
+                                   ['GAIN_RADICAL', '*1', 1],
+                                   ['LOSE_RADICAL', '*3', 1]])
 
         fam_1 = ReactionFamily('6_membered_central_C-C_shift')
         groups_path = get_rmg_db_subpath('kinetics', 'families', fam_1.label, 'groups.py', must_exist=True)
         with open(groups_path, 'r') as f:
             groups = f.readlines()
-        actions = get_recipe_actions(groups)
+        actions = get_recipe_actions(groups, fam_1.label)
         self.assertEqual(actions, [['BREAK_BOND', '*3', 1, '*4'],
                                    ['CHANGE_BOND', '*1', -1, '*2'],
                                    ['CHANGE_BOND', '*5', -1, '*6'],
                                    ['CHANGE_BOND', '*2', 1, '*3'],
                                    ['CHANGE_BOND', '*4', 1, '*5'],
                                    ['FORM_BOND', '*1', 1, '*6']])
+
+    def test_get_recipe_actions_comma_less_last_line(self):
+        """Test that a last recipe action without a trailing comma is read as a whole action"""
+        recipe_lines = ["recipe(actions=[",
+                        "    ['LOSE_PAIR', '*1', '1'],",
+                        "    ['LOSE_PAIR', '*2', '1'],",
+                        "    ['FORM_BOND', '*1', 1, '*2'],",
+                        "    ['CHANGE_BOND', '*1', 1, '*2']",
+                        "])"]
+        self.assertEqual(get_recipe_actions(recipe_lines, 'test_family'),
+                         [['LOSE_PAIR', '*1', 1], ['LOSE_PAIR', '*2', 1],
+                          ['FORM_BOND', '*1', 1, '*2'], ['CHANGE_BOND', '*1', 1, '*2']])
+        self.assertEqual(get_recipe_actions(["recipe(actions=[['BREAK_BOND', '*1', 1, '*2']])"], 'test_family'),
+                         [['BREAK_BOND', '*1', 1, '*2']])
+        self.assertEqual(get_recipe_actions(["recipe(actions=[", "    ['BREAK_BOND', '*1', 1, '*2'],",
+                                             "    ['FORM_BOND',", "     '*1', 1, '*3']])"], 'test_family'),
+                         [['BREAK_BOND', '*1', 1, '*2'], ['FORM_BOND', '*1', 1, '*3']])
+        actions = get_recipe_actions(read_groups_file_lines('halocarbene_recombination_double'),
+                                     'halocarbene_recombination_double')
+        self.assertEqual(actions, [['LOSE_PAIR', '*1', 1], ['LOSE_PAIR', '*2', 1],
+                                   ['FORM_BOND', '*1', 1, '*2'], ['CHANGE_BOND', '*1', 1, '*2']])
+
+    def test_get_recipe_actions_finds_the_recipe_call(self):
+        """Test that only the one top-level recipe() call is read, however it is spelled"""
+        lines = ['longDesc = u"""', "recipe(actions=[])", '"""', "recipe (actions=[['BREAK_BOND', '*1', 1, '*2']]); x = 1"]
+        self.assertEqual(get_recipe_actions(lines, 'fam'), [['BREAK_BOND', '*1', 1, '*2']])
+        self.assertEqual(get_recipe_actions(["recipe([['break_bond', '*1', 1, '*2']])"], 'fam'),
+                         [['BREAK_BOND', '*1', 1, '*2']])
+        with self.assertRaises(RecipeError) as cm:
+            get_recipe_actions(["recipe(actions=[['BREAK_BOND', '*1', 1, '*2']])"] * 2, 'fam')
+        self.assertIn('2 recipe() calls', str(cm.exception))
+        for bad_call in ["recipe(actions=('BREAK_BOND', '*1', 1, '*2'))",
+                         "recipe([], actions=[['LOSE_PAIR', '*1', 1]])",
+                         "recipe(actions=[], actions=[['LOSE_PAIR', '*1', 1]])",
+                         "recipe(steps=[['LOSE_PAIR', '*1', 1]])"]:
+            with self.subTest(bad_call=bad_call):
+                with self.assertRaises(RecipeError) as cm:
+                    get_recipe_actions([bad_call], 'fam')
+                self.assertIn('line 1', str(cm.exception))
+
+    def test_get_recipe_actions_string_bond_order(self):
+        """Test that a bond-order change written as a string is read as an int change, not an absolute order"""
+        recipe_lines = ["recipe(actions=[", "    ['CHANGE_BOND', '*2', '-1', '*3'],",
+                        "    ['CHANGE_BOND', '*1', '+1', '*2'],", "])"]
+        self.assertEqual(get_recipe_actions(recipe_lines, 'test_family'),
+                         [['CHANGE_BOND', '*2', -1, '*3'], ['CHANGE_BOND', '*1', 1, '*2']])
+        family = ReactionFamily('Intra_RH_Add_Endocyclic')
+        self.assertIn(['CHANGE_BOND', '*2', -1, '*3'], family.actions)
+        products = family.generate_products(reactants=[ARCSpecies(label='butene', smiles='C=CCC')])
+        product_mols = [mol for paths in products.values() for mols, _ in paths for mol in mols]
+        self.assertTrue(len(product_mols))
+        for mol in product_mols:
+            self.assertTrue(all(bond.order > 0 for bond in mol.get_all_edges()))
+            self.assertTrue(all(atom.charge == 0 for atom in mol.atoms))
+
+    def test_get_recipe_actions_malformed(self):
+        """Test that a malformed recipe raises a RecipeError naming the family and the line"""
+        self.assertEqual(get_recipe_actions(["recipe(actions=[", "    ['GAIN_RADICAL', '*1', 1],", "])"], 'fam'),
+                         [['GAIN_RADICAL', '*1', 1]])
+        self.assertFalse(issubclass(RecipeError, (ValueError, KeyError)))
+        header = ['name = "fam"', '', 'recipe(actions=[', "    ['BREAK_BOND', '*1', 1, '*2'],"]
+        bad_lines = {"    ['CHANGE_BOND', '*1', 'S', '*2'],": 'S',
+                     "    ['CHANGE_BOND', '*1', 1.5, '*2'],": '1.5',
+                     "    ['CHANGE_BOND', '*1', True, '*2'],": 'True',
+                     "    ['CHANGE_BOND', '*1', '-x', '*2'],": '-x',
+                     "    ['MOVE_BOND', '*1', 1, '*2'],": 'MOVE_BOND',
+                     "    ['CHANGE_BOND', '*1', 1],": 'CHANGE_BOND',
+                     "    ['GAIN_RADICAL', '*1', 1, '*2'],": 'GAIN_RADICAL',
+                     "    ['BREAK_BOND', 1, 1, '*2'],": 'BREAK_BOND',
+                     "    'CHANGE_BOND',": 'CHANGE_BOND',
+                     "    [],": '[]',
+                     "    some_name,": 'some_name',
+                     }
+        for bad_line, token in bad_lines.items():
+            with self.subTest(bad_line=bad_line):
+                with self.assertRaises(RecipeError) as cm:
+                    get_recipe_actions(header + [bad_line, '])'], 'fam')
+                msg = str(cm.exception)
+                self.assertIn('fam', msg)
+                self.assertIn('line 5', msg)
+                self.assertIn(bad_line.strip(), msg)
+                self.assertIn(token, msg)
+        trailing_entries = ['', 'entry(', '    index = 1,', '    label = "X",', ')'] * 2000
+        for bad_line in ["    ['BREAK_BOND', '*1', 1 '*2'],", "    ['BREAK_BOND', '*1', 1, '*2')],"]:
+            with self.subTest(bad_line=bad_line):
+                with self.assertRaises(RecipeError) as cm:
+                    get_recipe_actions(header + [bad_line, '])'] + trailing_entries, 'fam')
+                self.assertIn('fam', str(cm.exception))
+                self.assertIn('line 5', str(cm.exception))
+                self.assertIn(bad_line.strip(), str(cm.exception))
+        with self.assertRaises(RecipeError) as cm:
+            get_recipe_actions(header, 'fam')
+        self.assertIn('fam', str(cm.exception))
+        self.assertIn('line 3', str(cm.exception))
+        with self.assertRaises(RecipeError) as cm:
+            get_recipe_actions(['name = "fam"', 'entry(label="X")'], 'fam')
+        self.assertIn('fam', str(cm.exception))
+
+    def test_all_recipes_parse_completely(self):
+        """Test that every RMG and ARC family recipe is parsed into exactly the actions the file declares"""
+        family_dir = get_rmg_db_subpath('kinetics', 'families', must_exist=True)
+        paths = {label: os.path.join(family_dir, label, 'groups.py') for label in sorted(os.listdir(family_dir))
+                 if os.path.isfile(os.path.join(family_dir, label, 'groups.py'))}
+        paths.update({os.path.splitext(f)[0]: os.path.join(ARC_FAMILIES_PATH, f)
+                      for f in sorted(os.listdir(ARC_FAMILIES_PATH)) if f.endswith('.py') and not f.startswith('_')})
+        self.assertGreater(len(paths), 100)
+        for label, path in paths.items():
+            with self.subTest(family=label):
+                with open(path, 'r') as f:
+                    lines = f.readlines()
+                expected = [[int(x) if i == 2 else x for i, x in enumerate(action)]
+                            for action in exec_recipe_actions(''.join(lines))]
+                self.assertTrue(len(expected))
+                self.assertEqual(get_recipe_actions(lines, label), expected)
 
     def test_get_entries(self):
         """Test getting entries from a family"""
@@ -1461,6 +1710,108 @@ H       1.24252625    0.91583948   -0.84155142"""
         spc_b = ARCSpecies(label='test', smiles='O=C=C(O)C=O')
         self.assertTrue(check_product_isomorphism([mol_a], [spc_b]))
 
+    def test_check_product_isomorphism_inchi_fallback_accepts_different_lewis_structures(self):
+        """Test that the InChI fallback still matches two Lewis structures of the same molecule.
+        O=C[C-](O)C#[O+] and O=C=C(O)C=O share a standard InChI and place every hydrogen on the
+        same heavy atom. No resonance structure of either is graph-isomorphic to the other, so
+        the fallback is the only path that admits this pair."""
+        mol_a = Molecule(smiles='O=C[C-](O)C#[O+]')
+        spc_b = ARCSpecies(label='test', smiles='O=C=C(O)C=O')
+        self.assertEqual(mol_a.to_inchi(), spc_b.mol.to_inchi())
+        res_a = generate_resonance_structures_safely(mol_a) or [mol_a]
+        res_b = spc_b.mol_list or [spc_b.mol]
+        self.assertFalse(any(mol_b.is_isomorphic(res) for res in res_a for mol_b in res_b))
+        self.assertTrue(check_product_isomorphism([mol_a], [spc_b]))
+
+    def test_check_product_isomorphism_inchi_fallback_rejects_tautomers(self):
+        """Test that the InChI fallback rejects N-H and O-H tautomers.
+        The mobile-H layer of the standard InChI collapses tautomers onto a single string,
+        while they are distinct molecules that place their hydrogens on different heavy atoms."""
+        for smiles_a, smiles_b in [('NNNN=NN', 'NNNNN=N'),
+                                   ('NN=NN', 'NNN=N'),
+                                   ('NC=O', 'N=CO')]:
+            mol_a = Molecule(smiles=smiles_a)
+            spc_b = ARCSpecies(label='test', smiles=smiles_b)
+            self.assertEqual(mol_a.to_inchi(), spc_b.mol.to_inchi())
+            self.assertEqual(mol_a.multiplicity, spc_b.mol.multiplicity)
+            self.assertFalse(check_product_isomorphism([mol_a], [spc_b]),
+                             f'{smiles_a} must not match the tautomer {smiles_b}')
+
+    def test_check_product_isomorphism_inchi_fallback_rejects_tautomers_with_equal_h_counts(self):
+        """Test that the InChI fallback rejects tautomers that carry the same number of hydrogens
+        on every heavy atom.
+        H2N-NH-N=N-NH-NH2 and H2N-NH-NH-N=N-NH2 share a standard InChI and both place two
+        hydrogens on each terminal nitrogen, one on two of the internal nitrogens and none on the
+        remaining two, yet they are different molecules."""
+        mol_a = Molecule(smiles='NNN=NNN')
+        spc_b = ARCSpecies(label='test', smiles='NNNN=NN')
+        self.assertEqual(mol_a.to_inchi(), spc_b.mol.to_inchi())
+        h_counts_a = sorted(sum(1 for nb in atom.edges if nb.is_hydrogen())
+                            for atom in mol_a.atoms if not atom.is_hydrogen())
+        h_counts_b = sorted(sum(1 for nb in atom.edges if nb.is_hydrogen())
+                            for atom in spc_b.mol.atoms if not atom.is_hydrogen())
+        self.assertEqual(h_counts_a, h_counts_b)
+        self.assertFalse(check_product_isomorphism([mol_a], [spc_b]))
+
+    def test_check_product_isomorphism_does_not_generate_inchi_for_rejected_candidates(self):
+        """Test that a candidate the connectivity comparison rejects never reaches InChI generation.
+        [N-]1O[NH+]=C=C1 is a template-generated tautomer of the oxadiazole c1cnon1: the two share a
+        molecular formula and a multiplicity, but one places a hydrogen on a nitrogen where the other
+        places it on a carbon, so the connectivity comparison rejects the pair on its own. The
+        cumulated C=C=N in a five-membered ring is valence-legal yet geometrically impossible, and
+        neither RDKit nor OpenBabel can convert it, so generating its InChI only logs an error and a
+        traceback for a candidate that is rejected either way."""
+        mol_a = Molecule(smiles='[N-]1O[NH+]=C=C1')
+        spc_b = ARCSpecies(label='test', smiles='c1cnon1')
+        self.assertEqual(mol_a.fingerprint, spc_b.mol.fingerprint)
+        self.assertEqual(mol_a.multiplicity, spc_b.mol.multiplicity)
+        with mock.patch('arc.molecule.translator.to_inchi') as mock_to_inchi:
+            self.assertFalse(check_product_isomorphism([mol_a], [spc_b]))
+            self.assertEqual(mock_to_inchi.call_count, 0)
+
+    def test_check_product_isomorphism_inchi_fallback_rejects_charge_isomers(self):
+        """Test that the InChI fallback rejects a cation matched against the corresponding anion.
+        The connectivity comparison ignores Atom.charge and the fingerprint counts elements only, so
+        the two carry the same connectivity and the same multiplicity and differ only in the /q layer
+        of the standard InChI, which the fallback must therefore keep comparing."""
+        for smiles_a, smiles_b in [('[CH3+]', '[CH3-]'),
+                                   ('C=[CH+]', 'C=[CH-]')]:
+            mol_a = Molecule(smiles=smiles_a)
+            spc_b = ARCSpecies(label='test', smiles=smiles_b)
+            self.assertTrue(mol_a.is_isomorphic(spc_b.mol, save_order=True, strict=False))
+            self.assertEqual(mol_a.multiplicity, spc_b.mol.multiplicity)
+            self.assertNotEqual(mol_a.copy(deep=True).to_inchi(), spc_b.mol.copy(deep=True).to_inchi())
+            self.assertFalse(check_product_isomorphism([mol_a], [spc_b]),
+                             f'{smiles_a} must not match {smiles_b}')
+
+    def test_get_inchi_caches_per_molecule(self):
+        """Test that _get_inchi gives each molecule its own cache entry.
+        Two molecules that share a cache entry would be reported as having the same InChI, so a
+        cached InChI must belong to the molecule it was generated from and to no other."""
+        cache = dict()
+        mol_a, mol_b = Molecule(smiles='C'), Molecule(smiles='CC')
+        inchi_a, inchi_b = _get_inchi(mol_a, cache), _get_inchi(mol_b, cache)
+        self.assertEqual(len(cache), 2)
+        self.assertEqual(inchi_a, Molecule(smiles='C').copy(deep=True).to_inchi())
+        self.assertEqual(inchi_b, Molecule(smiles='CC').copy(deep=True).to_inchi())
+        self.assertNotEqual(inchi_a, inchi_b)
+        self.assertEqual(_get_inchi(mol_a, cache), inchi_a)
+        self.assertEqual(_get_inchi(mol_b, cache), inchi_b)
+
+    def test_check_product_isomorphism_does_not_reorder_the_given_molecules(self):
+        """Test that check_product_isomorphism leaves the atom order of both the given products and
+        the molecules of the given species untouched, including on a pair the InChI fallback admits.
+        Molecule.to_inchi reorders the molecule it is given, and the caller of this function goes on
+        to use these molecules to build an atom map and a TS guess."""
+        products = [Molecule(smiles='O=C[C-](O)C#[O+]')]
+        p_species = [ARCSpecies(label='test', smiles='O=C=C(O)C=O')]
+        order_before = ([[atom.element.symbol for atom in mol.atoms] for mol in products],
+                        [[atom.element.symbol for atom in spc.mol.atoms] for spc in p_species])
+        self.assertTrue(check_product_isomorphism(products, p_species))
+        order_after = ([[atom.element.symbol for atom in mol.atoms] for mol in products],
+                       [[atom.element.symbol for atom in spc.mol.atoms] for spc in p_species])
+        self.assertEqual(order_before, order_after)
+
     def test_check_product_isomorphism_length_mismatch(self):
         """Test that check_product_isomorphism returns False for length mismatch."""
         mol = Molecule(smiles='C')
@@ -1605,6 +1956,369 @@ H       1.24252625    0.91583948   -0.84155142"""
         with self.assertRaises(TypeError):
             check_family_name(123)
 
+    def test_family_is_defined(self):
+        """Test that a family is defined if it is in the configured family set or in any other RMG or ARC set"""
+        with mock.patch.dict(settings, {'rmg_family_set': 'default'}):
+            self.assertTrue(family_is_defined('H_Abstraction'))
+            self.assertFalse(check_family_name('Substitution_O'))
+            self.assertTrue(family_is_defined('Substitution_O'))
+            self.assertTrue(family_is_defined('ether_hydrolysis'))
+            self.assertFalse(family_is_defined('Not_A_Family'))
+            self.assertTrue(family_is_defined(None))
+
+
+class TestFamilyChoiceGates(unittest.TestCase):
+    """Unit tests for the non-lexical gates that choose between co-matching families"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.maxDiff = None
+        cls.radical_rxn = ARCReaction(r_species=[ARCSpecies(label='R', smiles='[CH2]C=CC=C')],
+                                      p_species=[ARCSpecies(label='P', smiles='[CH2]C1C=CC1')])
+        cls.closed_shell_rxn = ARCReaction(r_species=[ARCSpecies(label='R', smiles='C=CC(=C)N')],
+                                           p_species=[ARCSpecies(label='P', smiles='NC1=CCC1')])
+        cls.abstraction_rxn = ARCReaction(r_species=[ARCSpecies(label='C2H5', smiles='C[CH2]'),
+                                                     ARCSpecies(label='C2H3', smiles='[CH]=C')],
+                                          p_species=[ARCSpecies(label='C2H4', smiles='C=C'),
+                                                     ARCSpecies(label='C2H4b', smiles='[CH]C')])
+
+    @staticmethod
+    def make_product_dicts(*entries) -> list[dict]:
+        """Build minimal product dicts, each entry being a (family, discovered_in_reverse) tuple
+        or a (family, discovered_in_reverse, group_labels) tuple."""
+        product_dicts = list()
+        for entry in entries:
+            family, reverse = entry[0], entry[1]
+            product_dicts.append({'family': family,
+                                  'group_labels': entry[2] if len(entry) > 2 else ('a', 'b'),
+                                  'products': list(),
+                                  'r_label_map': dict(),
+                                  'p_label_map': dict(),
+                                  'own_reverse': False,
+                                  'discovered_in_reverse': reverse,
+                                  })
+        return product_dicts
+
+    def test_has_radical_recipe_action(self):
+        """Test identifying the recipes that change an unpaired electron count"""
+        self.assertTrue(has_radical_recipe_action(get_reaction_family(label='Intra_R_Add_Exocyclic').actions))
+        self.assertTrue(has_radical_recipe_action(get_reaction_family(label='H_Abstraction').actions))
+        self.assertFalse(has_radical_recipe_action(get_reaction_family(label='Intra_RH_Add_Endocyclic').actions))
+        self.assertFalse(has_radical_recipe_action(get_reaction_family(label='Intra_2+2_cycloaddition_Cd').actions))
+        self.assertFalse(has_radical_recipe_action(list()))
+
+    def test_count_recipe_bond_changes(self):
+        """Test counting the bond changes a recipe prescribes"""
+        self.assertEqual(count_recipe_bond_changes(get_reaction_family(label='H_Abstraction').actions), (2, 0))
+        self.assertEqual(count_recipe_bond_changes(get_reaction_family(label='Disproportionation').actions), (2, 1))
+        self.assertEqual(count_recipe_bond_changes(get_reaction_family(label='Intra_R_Add_Exocyclic').actions), (1, 1))
+        self.assertEqual(count_recipe_bond_changes(get_reaction_family(label='Intra_RH_Add_Endocyclic').actions), (3, 1))
+        self.assertEqual(count_recipe_bond_changes(list()), (0, 0))
+
+    def test_forward_matches_are_preferred_over_reverse_discovered_matches(self):
+        """A match discovered in reverse carries a label map of the flipped reaction,
+        so it is dropped whenever a forward match exists"""
+        product_dicts = self.make_product_dicts(('R_Addition_MultipleBond', True), ('Retroene', False))
+        prioritized = prioritize_family_product_dicts(rxn=self.radical_rxn, product_dicts=product_dicts)
+        self.assertEqual([product_dict['family'] for product_dict in prioritized], ['Retroene'])
+
+    def test_reverse_discovered_matches_are_kept_when_no_forward_match_exists(self):
+        """Nothing is dropped when every match was discovered in reverse"""
+        product_dicts = self.make_product_dicts(('Intra_2+2_cycloaddition_Cd', True), ('Intra_R_Add_Exocyclic', True))
+        prioritized = prioritize_family_product_dicts(rxn=self.closed_shell_rxn, product_dicts=product_dicts)
+        self.assertEqual([product_dict['family'] for product_dict in prioritized],
+                         ['Intra_R_Add_Exocyclic', 'Intra_2+2_cycloaddition_Cd'])
+
+    def test_a_radical_reactant_requires_a_recipe_that_accounts_for_the_radical(self):
+        """A family whose recipe leaves the unpaired electron untouched is dropped
+        when the reactants carry one and a family that accounts for it also matches"""
+        product_dicts = self.make_product_dicts(('Intra_2+2_cycloaddition_Cd', False), ('Intra_R_Add_Exocyclic', False))
+        prioritized = prioritize_family_product_dicts(rxn=self.radical_rxn, product_dicts=product_dicts)
+        self.assertEqual([product_dict['family'] for product_dict in prioritized], ['Intra_R_Add_Exocyclic'])
+
+    def test_the_radical_gate_keeps_all_matches_when_no_recipe_accounts_for_the_radical(self):
+        """The radical gate does not empty the candidates when no recipe changes a radical count"""
+        product_dicts = self.make_product_dicts(('Intra_2+2_cycloaddition_Cd', False),
+                                                ('Intra_RH_Add_Endocyclic', False))
+        prioritized = prioritize_family_product_dicts(rxn=self.radical_rxn, product_dicts=product_dicts)
+        self.assertEqual({product_dict['family'] for product_dict in prioritized},
+                         {'Intra_2+2_cycloaddition_Cd', 'Intra_RH_Add_Endocyclic'})
+
+    def test_the_radical_gate_is_silent_for_closed_shell_reactants(self):
+        """Closed-shell reactants keep every family match, whatever its recipe does to radicals"""
+        product_dicts = self.make_product_dicts(('Intra_2+2_cycloaddition_Cd', False), ('Intra_R_Add_Exocyclic', False))
+        prioritized = prioritize_family_product_dicts(rxn=self.closed_shell_rxn, product_dicts=product_dicts)
+        self.assertEqual({product_dict['family'] for product_dict in prioritized},
+                         {'Intra_2+2_cycloaddition_Cd', 'Intra_R_Add_Exocyclic'})
+
+    def test_the_fewest_bond_changes_win_the_tie_break(self):
+        """Two families that both account for the radical are ordered by the bond changes
+        their recipes prescribe, before any lexical consideration"""
+        product_dicts = self.make_product_dicts(('Disproportionation', False), ('H_Abstraction', False))
+        prioritized = prioritize_family_product_dicts(rxn=self.abstraction_rxn, product_dicts=product_dicts)
+        self.assertEqual([product_dict['family'] for product_dict in prioritized],
+                         ['H_Abstraction', 'Disproportionation'])
+
+    def test_matches_of_the_same_family_keep_their_relative_order(self):
+        """Ordering the families does not reorder the label maps within a family"""
+        product_dicts = self.make_product_dicts(('Intra_2+2_cycloaddition_Cd', False, ('c1', 'c2')),
+                                                ('Intra_R_Add_Exocyclic', False, ('r1', 'r2')),
+                                                ('Intra_2+2_cycloaddition_Cd', False, ('c3', 'c4')),
+                                                ('Intra_R_Add_Exocyclic', False, ('r3', 'r4')))
+        prioritized = prioritize_family_product_dicts(rxn=self.closed_shell_rxn, product_dicts=product_dicts)
+        self.assertEqual([product_dict['group_labels'] for product_dict in prioritized],
+                         [('r1', 'r2'), ('r3', 'r4'), ('c1', 'c2'), ('c3', 'c4')])
+
+    def test_a_single_match_is_returned_as_is(self):
+        """A single match is returned unchanged, radical reactants notwithstanding"""
+        product_dicts = self.make_product_dicts(('Intra_2+2_cycloaddition_Cd', True))
+        self.assertEqual(prioritize_family_product_dicts(rxn=self.radical_rxn, product_dicts=product_dicts),
+                         product_dicts)
+        self.assertEqual(prioritize_family_product_dicts(rxn=self.radical_rxn, product_dicts=list()), list())
+
+    def test_a_radical_cyclization_is_not_labeled_as_a_cycloaddition(self):
+        """The pentadienyl radical cyclization matches both a concerted cycloaddition and a radical
+        addition, and resolves to the radical addition although the cycloaddition sorts first"""
+        with mock.patch.dict(settings, {'rmg_family_set': 'all'}):
+            concerted = determine_possible_reaction_products_from_family(
+                rxn=self.radical_rxn, family_label='Intra_2+2_cycloaddition_Cd')
+            self.assertTrue(len(concerted))
+            all_families = get_all_families(rmg_family_set='all')
+            self.assertLess(all_families.index('Intra_2+2_cycloaddition_Cd'),
+                            all_families.index('Intra_R_Add_Exocyclic'))
+            product_dicts = get_reaction_family_products(rxn=self.radical_rxn, rmg_family_set='all')
+            self.assertEqual({product_dict['family'] for product_dict in product_dicts}, {'Intra_R_Add_Exocyclic'})
+
+    def test_the_direction_gate_holds_when_a_recipe_cannot_be_read(self):
+        """The direction gate reads only 'discovered_in_reverse', so an unreadable recipe must not
+        resurrect a reverse-discovered match, and only the recipe-based gates degrade"""
+        product_dicts = self.make_product_dicts(('Intra_R_Add_Exocyclic', True),
+                                                ('Intra_2+2_cycloaddition_Cd', False),
+                                                ('Intra_RH_Add_Endocyclic', False))
+        with mock.patch('arc.family.family.get_reaction_family',
+                        side_effect=FileNotFoundError('groups.py')):
+            prioritized = prioritize_family_product_dicts(rxn=self.radical_rxn, product_dicts=product_dicts)
+        self.assertEqual([product_dict['family'] for product_dict in prioritized],
+                         ['Intra_2+2_cycloaddition_Cd', 'Intra_RH_Add_Endocyclic'])
+
+    def test_an_unreadable_recipe_is_reported_as_a_warning(self):
+        """Losing the radical gate and the bond-change ordering degrades the family choice,
+        so it is reported above the debug level"""
+        product_dicts = self.make_product_dicts(('Intra_2+2_cycloaddition_Cd', False),
+                                                ('Intra_R_Add_Exocyclic', False))
+        with mock.patch('arc.family.family.get_reaction_family',
+                        side_effect=FileNotFoundError('groups.py')):
+            with self.assertLogs('arc', level='WARNING') as captured:
+                prioritize_family_product_dicts(rxn=self.radical_rxn, product_dicts=product_dicts)
+        self.assertIn('Could not read the recipe', '\n'.join(captured.output))
+
+    def test_a_recipe_is_not_read_for_a_reverse_discovered_match(self):
+        """The direction gate runs first, so a match it drops cannot disable the remaining gates"""
+        product_dicts = self.make_product_dicts(('Intra_R_Add_Exocyclic', True),
+                                                ('Intra_2+2_cycloaddition_Cd', False),
+                                                ('Intra_RH_Add_Endocyclic', False))
+        with mock.patch('arc.family.family.get_reaction_family',
+                        wraps=get_reaction_family) as mocked_get_reaction_family:
+            prioritize_family_product_dicts(rxn=self.radical_rxn, product_dicts=product_dicts)
+        self.assertEqual({call.kwargs['label'] for call in mocked_get_reaction_family.call_args_list},
+                         {'Intra_2+2_cycloaddition_Cd', 'Intra_RH_Add_Endocyclic'})
+
+    def test_the_direction_gate_holds_for_a_caller_that_did_not_ask_for_reverse_discovery(self):
+        """The allyl + propene addition matches R_Addition_MultipleBond in the forward direction and
+        Retroene in the reverse one. Retroene's label map indexes the product, so it is dropped even
+        though 'discover_own_reverse_rxns_in_reverse' never admitted it in the first place"""
+        rxn = ARCReaction(r_species=[ARCSpecies(label='allyl', smiles='C=C[CH2]'),
+                                     ARCSpecies(label='propene', smiles='CC=C')],
+                          p_species=[ARCSpecies(label='P', smiles='C=CCC(C)[CH2]')])
+        product_dicts = get_reaction_family_products(rxn=rxn, rmg_family_set='all',
+                                                     discover_own_reverse_rxns_in_reverse=False)
+        self.assertEqual({product_dict['family'] for product_dict in product_dicts},
+                         {'R_Addition_MultipleBond'})
+        self.assertFalse(any(product_dict['discovered_in_reverse'] for product_dict in product_dicts))
+
+    def test_asking_for_reverse_discovery_does_not_defeat_the_direction_gate(self):
+        """'discover_own_reverse_rxns_in_reverse' widens the search, it does not license a label map of
+        the flipped reaction, so a forward match still wins. H_Abstraction is its own reverse, so the
+        flag admits two reverse-discovered matches that the gate then drops"""
+        rxn = ARCReaction(r_species=[ARCSpecies(label='CH4', smiles='C'),
+                                     ARCSpecies(label='OH', smiles='[OH]')],
+                          p_species=[ARCSpecies(label='CH3', smiles='[CH3]'),
+                                     ARCSpecies(label='H2O', smiles='O')])
+        product_dicts = get_reaction_family_products(rxn=rxn, rmg_family_set='all',
+                                                     discover_own_reverse_rxns_in_reverse=True)
+        self.assertTrue(len(product_dicts))
+        self.assertEqual({product_dict['family'] for product_dict in product_dicts}, {'H_Abstraction'})
+        self.assertFalse(any(product_dict['discovered_in_reverse'] for product_dict in product_dicts))
+
+
+class TestMostSpecificFamily(unittest.TestCase):
+    """Unit tests for preferring the family whose reaction center contains another matched family's"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.maxDiff = None
+        cls.cope_rxn = ARCReaction(r_species=[ARCSpecies(label='R', smiles='C=CCC(C)C=C')],
+                                   p_species=[ARCSpecies(label='P', smiles='CC=CCCC=C')])
+        cls.radical_rxn = ARCReaction(r_species=[ARCSpecies(label='R', smiles='[CH2]C=CC=C')],
+                                      p_species=[ARCSpecies(label='P', smiles='[CH2]C1C=CC1')])
+
+    @staticmethod
+    def make_product_dicts(*entries) -> list[dict]:
+        """Build minimal product dicts, each entry being a (family, reaction center indices) tuple."""
+        return [{'family': family,
+                 'group_labels': ('a', 'b'),
+                 'products': list(),
+                 'r_label_map': {f'*{i + 1}': index for i, index in enumerate(center)},
+                 'p_label_map': dict(),
+                 'own_reverse': True,
+                 'discovered_in_reverse': False,
+                 } for family, center in entries]
+
+    @staticmethod
+    def every_label_acts(product_dicts: list[dict]) -> dict[str, list[list]]:
+        """A recipe for every family in product_dicts that acts on all of the labels *1 to *8."""
+        recipe = [['CHANGE_BOND', f'*{i}', 1, f'*{i + 1}'] for i in range(1, 8)]
+        return {product_dict['family']: recipe for product_dict in product_dicts}
+
+    def test_get_subsumed_families_of_no_matches(self):
+        """No matches subsume nothing"""
+        self.assertEqual(get_subsumed_families(list(), dict()), set())
+
+    def test_the_reaction_center_holds_only_the_atoms_the_recipe_acts_on(self):
+        """Template labels that no recipe action names, like a ring path, are not part of the center"""
+        actions = get_reaction_family(label='Intra_RH_Add_Exocyclic').actions
+        product_dict = self.make_product_dicts(('Intra_RH_Add_Exocyclic', (3, 5, 7, 12, 2, 1, 4)))[0]
+        self.assertEqual(get_recipe_center(product_dict, actions), frozenset({3, 5, 7, 12}))
+        self.assertEqual(get_recipe_center(self.make_product_dicts(('Intra_RH_Add_Exocyclic', ()))[0], actions), frozenset())
+
+    def test_get_recipe_bond_changes(self):
+        """The bond changes of a match are its recipe actions in reactant atom indices"""
+        actions = get_reaction_family(label='1,2_shiftC').actions
+        product_dict = self.make_product_dicts(('1,2_shiftC', (0, 1, 2)))[0]
+        self.assertEqual(get_recipe_bond_changes(product_dict, actions),
+                         frozenset({('BREAK_BOND', frozenset({0, 1}), None), ('FORM_BOND', frozenset({0, 2}), None)}))
+        self.assertEqual(get_recipe_bond_changes(self.make_product_dicts(('1,2_shiftC', (0,)))[0], actions), frozenset())
+
+    def test_a_contained_reaction_center_is_subsumed(self):
+        """The [1,3] shift's center is a strict subset of the Cope center"""
+        product_dicts = self.make_product_dicts(('1,3_sigmatropic_rearrangement', (2, 3, 5, 6)),
+                                                ('6_membered_central_C-C_shift', (0, 1, 2, 3, 5, 6)),
+                                                ('6_membered_central_C-C_shift', (6, 5, 3, 2, 1, 0)))
+        self.assertEqual(get_subsumed_families(product_dicts, self.every_label_acts(product_dicts)),
+                         {'1,3_sigmatropic_rearrangement'})
+
+    def test_overlapping_or_equal_reaction_centers_are_not_subsumed(self):
+        """Centers that overlap without nesting, or that are equal, leave the ranking to the other keys"""
+        overlapping = self.make_product_dicts(('H_Abstraction', (1, 5, 7)), ('Disproportionation', (0, 1, 2, 7)))
+        self.assertEqual(get_subsumed_families(overlapping, self.every_label_acts(overlapping)), set())
+        equal = self.make_product_dicts(('R_Addition_COm', (4, 0, 5)), ('R_Addition_MultipleBond', (4, 5, 0)))
+        self.assertEqual(get_subsumed_families(equal, self.every_label_acts(equal)), set())
+
+    def test_mutual_subsumption_and_empty_centers(self):
+        """Two families that each contain the other through different matches are tied, so neither is
+        subsumed, and an empty label map is never compared"""
+        mutual = self.make_product_dicts(('A', (0, 1)), ('B', (0, 1, 2)), ('B', (3, 4)), ('A', (3, 4, 5)))
+        self.assertEqual(get_subsumed_families(mutual, self.every_label_acts(mutual)), set())
+        empty = self.make_product_dicts(('A', ()), ('B', (0, 1, 2)))
+        self.assertEqual(get_subsumed_families(empty, self.every_label_acts(empty)), set())
+
+    def test_a_containment_cycle_of_three_families_subsumes_none_of_them(self):
+        """B contains A, C contains B, and A contains C, each through a different match, so the three are tied"""
+        cycle = self.make_product_dicts(('A', (0, 1)), ('A', (6, 7, 8)), ('B', (0, 1, 2)), ('B', (3, 4)),
+                                        ('C', (3, 4, 5)), ('C', (6, 7)))
+        self.assertEqual(get_subsumed_families(cycle, self.every_label_acts(cycle)), set())
+        chain = self.make_product_dicts(('A', (0, 1)), ('B', (0, 1, 2)), ('C', (0, 1, 2, 3)))
+        self.assertEqual(get_subsumed_families(chain, self.every_label_acts(chain)), {'A', 'B'})
+
+    def test_a_mutually_subsuming_pair_does_not_promote_an_unrelated_family(self):
+        """A family that nests with nothing does not jump ahead of two families that merely contain each other,
+        so the bond-change ordering still decides: H_Abstraction (2, 0) ranks before Disproportionation (2, 1)
+        and before 1,3_sigmatropic_rearrangement (2, 2)"""
+        product_dicts = self.make_product_dicts(('1,3_sigmatropic_rearrangement', (9, 10, 11, 12)),
+                                                ('H_Abstraction', (0, 1)), ('Disproportionation', (0, 1, 2)),
+                                                ('Disproportionation', (3, 4)), ('H_Abstraction', (3, 4, 5)))
+        prioritized = prioritize_family_product_dicts(rxn=self.cope_rxn, product_dicts=product_dicts)
+        self.assertEqual(list(dict.fromkeys(product_dict['family'] for product_dict in prioritized)),
+                         ['H_Abstraction', 'Disproportionation', '1,3_sigmatropic_rearrangement'])
+
+    def test_the_most_specific_family_ranks_first(self):
+        """A subsumed family ranks below the family that contains it, even with fewer bond-order changes,
+        and matches of one family keep their relative order"""
+        product_dicts = self.make_product_dicts(('1,3_sigmatropic_rearrangement', (2, 3, 5, 6)),
+                                                ('6_membered_central_C-C_shift', (0, 1, 2, 3, 5, 6)),
+                                                ('6_membered_central_C-C_shift', (6, 5, 3, 2, 1, 0)))
+        prioritized = prioritize_family_product_dicts(rxn=self.cope_rxn, product_dicts=product_dicts)
+        self.assertEqual([product_dict['family'] for product_dict in prioritized],
+                         ['6_membered_central_C-C_shift', '6_membered_central_C-C_shift',
+                          '1,3_sigmatropic_rearrangement'])
+        self.assertEqual(prioritized[0]['r_label_map']['*1'], 0)
+
+    def test_the_cope_rearrangement_is_assigned_the_cope_family(self):
+        """3-methyl-1,5-hexadiene <=> 1,5-heptadiene matches both families, and the [3,3] family heads the list"""
+        product_dicts = get_reaction_family_products(rxn=self.cope_rxn)
+        self.assertEqual(product_dicts[0]['family'], '6_membered_central_C-C_shift')
+        self.assertEqual({product_dict['family'] for product_dict in product_dicts},
+                         {'6_membered_central_C-C_shift', '1,3_sigmatropic_rearrangement'})
+
+    def test_a_degenerate_hydrogen_shift_is_an_undecided_overlap_tie(self):
+        """The 1,4-H shift of n-butyl gives n-butyl again, and so does a 1,2 carbon shift. The atoms the two
+        recipes act on overlap without nesting, so the most specific family rule does not decide, and the
+        two families are reported as tied"""
+        rxn = ARCReaction(r_species=[ARCSpecies(label='R', smiles='[CH2]CCC')],
+                          p_species=[ARCSpecies(label='P', smiles='[CH2]CCC')])
+        product_dicts = get_reaction_family_products(rxn=rxn)
+        families = list(dict.fromkeys(product_dict['family'] for product_dict in product_dicts))
+        self.assertEqual(set(families), {'intra_H_migration', '1,2_shiftC'})
+        self.assertEqual(get_undecided_family_ties(product_dicts), [families[1]])
+
+    def test_a_ring_path_does_not_make_a_family_more_specific(self):
+        """Under the 'all' set, Korcek_step1 and Intra_RH_Add_Exocyclic act on the same four atoms and make the
+        same bond changes; the latter's extra ring-path labels neither subsume Korcek_step1 nor make a tie"""
+        rxn = ARCReaction(r_species=[ARCSpecies(label='R', smiles='CC(OO)CC(C)=O')],
+                          p_species=[ARCSpecies(label='P', smiles='CC1CC(C)(O)OO1')])
+        product_dicts = get_reaction_family_products(rxn=rxn, rmg_family_set='all')
+        self.assertEqual(list(dict.fromkeys(product_dict['family'] for product_dict in product_dicts)),
+                         ['Korcek_step1', 'Intra_RH_Add_Exocyclic'])
+        self.assertEqual(get_undecided_family_ties(product_dicts), list())
+
+    def test_a_label_the_recipe_names_twice_counts_both_atoms(self):
+        """R_Recombination labels both radical sites '*', which ARC stores as '*' and '*_2'; its center has both
+        atoms, so the biradical recombination of CN with NCN, which acts on the same two atoms, does not subsume it"""
+        rxn = ARCReaction(r_species=[ARCSpecies(label='CN', smiles='[C]#N'), ARCSpecies(label='NCN', smiles='[N]=C=[N]')],
+                          p_species=[ARCSpecies(label='NCNCN', smiles='[N]=C=NC#N')])
+        product_dicts = get_reaction_family_products(rxn=rxn, rmg_family_set=['Birad_R_Recombination', 'R_Recombination'])
+        recombination = [product_dict for product_dict in product_dicts if product_dict['family'] == 'R_Recombination']
+        actions = get_reaction_family(label='R_Recombination').actions
+        self.assertTrue(recombination)
+        for product_dict in recombination:
+            atoms = frozenset(product_dict['r_label_map'].values())
+            self.assertEqual(len(atoms), 2)
+            self.assertEqual(get_recipe_center(product_dict, actions), atoms)
+            self.assertEqual(get_recipe_bond_changes(product_dict, actions), frozenset({('FORM_BOND', atoms, None)}))
+        actions_by_family = {family: get_reaction_family(label=family).actions
+                             for family in ('R_Recombination', 'Birad_R_Recombination')}
+        self.assertEqual(get_subsumed_families(product_dicts, actions_by_family), set())
+        self.assertEqual(list(dict.fromkeys(product_dict['family'] for product_dict in product_dicts)),
+                         ['Birad_R_Recombination', 'R_Recombination'])
+        self.assertEqual(get_undecided_family_ties(product_dicts), list())
+
+    def test_the_cope_rearrangement_is_not_a_tie(self):
+        """The rule decides the Cope rearrangement, so nothing is reported as tied"""
+        self.assertEqual(get_undecided_family_ties(get_reaction_family_products(rxn=self.cope_rxn)), list())
+        self.assertEqual(get_undecided_family_ties(list()), list())
+
+    def test_the_families_dropped_by_the_radical_gate_are_reported(self):
+        """A caller-supplied dict collects the families the radical gate dropped, and nothing else"""
+        dropped = dict()
+        product_dicts = get_reaction_family_products(rxn=self.radical_rxn, rmg_family_set='all',
+                                                     dropped_families=dropped)
+        self.assertEqual({product_dict['family'] for product_dict in product_dicts}, {'Intra_R_Add_Exocyclic'})
+        self.assertEqual(dropped, {'Intra_2+2_cycloaddition_Cd': 'radical gate',
+                                   'Intra_RH_Add_Endocyclic': 'radical gate'})
+        dropped = dict()
+        get_reaction_family_products(rxn=self.cope_rxn, dropped_families=dropped)
+        self.assertEqual(dropped, dict())
+
 
 class TestSplitEntries(unittest.TestCase):
     """Unit tests for :func:`arc.family.family.split_entries` parser."""
@@ -1655,6 +2369,382 @@ class TestSplitEntries(unittest.TestCase):
         text = """entry(label="he said 'hi)' today")"""
         self.assertEqual(split_entries(text),
                          ["""label="he said 'hi)' today\""""])
+
+
+# (cause, a fragment of the outcome every training reaction of the family must show for that cause)
+TERMOLECULAR_CAUSE = ('termolecular training reactions; family matching supports 1 or 2 reactants', 'no match')
+CATION_CAUSE = ('ARCReaction rejects the training reactions as not charge balanced; apply_recipe lacks LOSE_CHARGE',
+                'not charge balanced')
+PROTON_ELECTRON_CAUSE = ('ARCSpecies rejects the electron/surface species multiplicity; apply_recipe lacks LOSE_CHARGE',
+                         'Impossible multiplicity')
+
+
+class TestRecipeErrorIsolation(unittest.TestCase):
+    """
+    Contains unit tests for isolating a family whose groups file has a malformed recipe.
+    """
+
+    broken_label = 'H_Abstraction'
+
+    def setUp(self):
+        """Corrupt one recipe action of the broken family"""
+        self.corrupted: dict[str, tuple[str, ...]] = dict()
+
+        def fake_read(label, consider_arc_families=True):
+            return self.corrupted.get(label) or read_groups_file_lines(label, consider_arc_families)
+
+        patcher = mock.patch('arc.family.family.read_groups_file_lines', side_effect=fake_read)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(self.evict)
+        self.break_family(self.broken_label)
+
+    def break_family(self, label: str):
+        """
+        Make the line-17 GAIN_RADICAL action of a family's recipe malformed, and evict the family from both caches.
+
+        Args:
+            label (str): The family label.
+        """
+        real_lines = read_groups_file_lines(label)
+        corrupted = tuple(line.replace("'1'],", "'x'],") if line.lstrip().startswith("['GAIN_RADICAL'") else line
+                          for line in real_lines)
+        self.assertNotEqual(corrupted, real_lines)
+        self.corrupted[label] = corrupted
+        self.evict()
+
+    def evict(self):
+        """Drop every cached object of the broken families"""
+        for cache in (REACTION_FAMILY_CACHE, ReactionFamily._cache):
+            for key in [key for key in cache if key[0] in self.corrupted]:
+                del cache[key]
+
+    @staticmethod
+    def errors(cm) -> list[str]:
+        """Return the ERROR messages captured by assertLogs"""
+        return [record.getMessage() for record in cm.records if record.levelno == logging.ERROR]
+
+    def test_broken_family_isolated_over_two_reactions(self):
+        """Test that a broken family is reported once and other reactions still get their family"""
+        family_set = [self.broken_label, 'intra_H_migration']
+        rxn_a = ARCReaction(r_species=[ARCSpecies(label='CH4', smiles='C'), ARCSpecies(label='OH', smiles='[OH]')],
+                            p_species=[ARCSpecies(label='CH3', smiles='[CH3]'), ARCSpecies(label='H2O', smiles='O')])
+        rxn_b = ARCReaction(r_species=[ARCSpecies(label='CCC[O]', smiles='CCC[O]')],
+                            p_species=[ARCSpecies(label='C[CH]CO', smiles='C[CH]CO')])
+        with self.assertLogs('arc', level='DEBUG') as cm:
+            family_a = rxn_a.determine_family(rmg_family_set=family_set)[0]
+            family_b = rxn_b.determine_family(rmg_family_set=family_set)[0]
+        self.assertIsNone(family_a)
+        self.assertEqual(family_b, 'intra_H_migration')
+        self.assertIn(self.broken_label, rxn_a.unavailable_families)
+        self.assertIn('line 17', rxn_a.unavailable_families[self.broken_label])
+        errors = self.errors(cm)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn(self.broken_label, errors[0])
+        self.assertIn('line 17', errors[0])
+
+    def test_cached_failure_not_relogged(self):
+        """Test that every lookup of a broken family raises, and that it is logged once"""
+        with self.assertLogs('arc', level='DEBUG') as cm:
+            for _ in range(2):
+                with self.assertRaises(RecipeError):
+                    get_reaction_family(label=self.broken_label)
+            with self.assertRaises(RecipeError):
+                ReactionFamily(label=self.broken_label)
+        self.assertEqual(len(self.errors(cm)), 1)
+        self.assertNotIn((self.broken_label, True), ReactionFamily._cache)
+
+    def test_preset_broken_family_fails_alone(self):
+        """Test that a reaction preset to a broken family fails alone, naming the cause"""
+        rxn_c = ARCReaction(r_species=[ARCSpecies(label='CH4', smiles='C'), ARCSpecies(label='OH', smiles='[OH]')],
+                            p_species=[ARCSpecies(label='CH3', smiles='[CH3]'), ARCSpecies(label='H2O', smiles='O')],
+                            family=self.broken_label)
+        rxn_d = ARCReaction(r_species=[ARCSpecies(label='CCC[O]', smiles='CCC[O]')],
+                            p_species=[ARCSpecies(label='C[CH]CO', smiles='C[CH]CO')])
+        with self.assertLogs('arc', level='DEBUG') as cm:
+            self.assertFalse(rxn_c.family_own_reverse)
+            self.assertIsNone(rxn_c.get_number_of_atoms_in_reaction_zone())
+            self.assertEqual(rxn_c.get_expected_changing_bonds(r_label_dict={}), (None, None))
+            rxn_c.product_dicts = [{'family': self.broken_label, 'r_label_map': {'*1': 0}}]
+            self.assertIsNone(find_all_breaking_bonds(rxn_c, r_direction=True))
+            self.assertEqual(rxn_c.as_dict()['family'], self.broken_label)
+            family_d = rxn_d.determine_family(rmg_family_set=[self.broken_label, 'intra_H_migration'])[0]
+        self.assertEqual(family_d, 'intra_H_migration')
+        self.assertIn(self.broken_label, rxn_c.unavailable_families)
+        self.assertIn('line 17', rxn_c.unavailable_families[self.broken_label])
+        self.assertEqual(len(self.errors(cm)), 1, self.errors(cm))
+
+    def test_preset_broken_family_with_other_matches(self):
+        """Test that a reaction preset to a broken family keeps no product dicts when another family matches"""
+        rxn = ARCReaction(r_species=[ARCSpecies(label='CCC[O]', smiles='CCC[O]')],
+                          p_species=[ARCSpecies(label='C[CH]CO', smiles='C[CH]CO')],
+                          family=self.broken_label)
+        other_match = [{'family': 'intra_H_migration', 'discovered_in_reverse': False}]
+        with self.assertLogs('arc', level='DEBUG'):
+            self.assertEqual(rxn.restrict_product_dicts_to_family(other_match), [])
+        self.assertIn(self.broken_label, rxn.unavailable_families)
+
+    def test_preset_broken_family_with_no_match_leaves_record_unknown(self):
+        """Test that a reaction preset to a broken family that no other family matches leaves its record unknown"""
+        rxn = ARCReaction(r_species=[ARCSpecies(label='CH4', smiles='C'), ARCSpecies(label='OH', smiles='[OH]')],
+                          p_species=[ARCSpecies(label='CH3', smiles='[CH3]'), ARCSpecies(label='H2O', smiles='O')],
+                          family=self.broken_label)
+        self.assertEqual(rxn.restrict_product_dicts_to_family(list()), list())
+        self.assertIsNone(rxn.family_candidates)
+        self.assertIsNone(rxn.n_family_candidates)
+        self.assertIsNone(rxn.family_tie)
+        self.assertIn('line 17', rxn.unavailable_families[self.broken_label])
+
+    def test_wider_retry_warns_once_per_lost_family(self):
+        """Test that a default-set search followed by the wider-set retry warns once about a lost family"""
+        rxn = ARCReaction(r_species=[ARCSpecies(label='CH4', smiles='C'), ARCSpecies(label='OH', smiles='[OH]')],
+                          p_species=[ARCSpecies(label='CH3', smiles='[CH3]'), ARCSpecies(label='H2O', smiles='O')])
+        with self.assertLogs('arc', level='DEBUG') as cm:
+            rxn.get_product_dicts()
+            rxn.get_product_dicts(rmg_family_set='all')
+        warnings_ = [record.getMessage() for record in cm.records
+                     if record.levelno == logging.WARNING and self.broken_label in record.getMessage()]
+        self.assertEqual(len(warnings_), 1, warnings_)
+        self.assertEqual(list(rxn.unavailable_families), [self.broken_label])
+
+    def test_lost_family_warned_when_another_matches(self):
+        """Test that a reaction whose candidate set lost a family is warned about even when another family matches"""
+        self.break_family('intra_H_migration')
+        rxn = ARCReaction(r_species=[ARCSpecies(label='iC4H9', smiles='[CH2]C(C)C')],
+                          p_species=[ARCSpecies(label='sC4H9', smiles='C[CH]CC')])
+        with self.assertLogs('arc', level='DEBUG') as cm:
+            family = rxn.determine_family(rmg_family_set=['intra_H_migration', '1,2_shiftC'])[0]
+        self.assertEqual(family, '1,2_shiftC')
+        self.assertIn('intra_H_migration', rxn.unavailable_families)
+        warnings_ = [record.getMessage() for record in cm.records if record.levelno == logging.WARNING]
+        self.assertTrue(any(rxn.label in w and 'intra_H_migration' in w and 'line 17' in w for w in warnings_),
+                        warnings_)
+
+    def test_a_broken_family_of_an_overlap_tie_is_unavailable_and_not_tied(self):
+        """Test that when one family of an overlap tie is broken, the other is used with no tie, and the lost
+        family is recorded as unavailable and warned about once"""
+        self.break_family('intra_H_migration')
+        rxn = ARCReaction(r_species=[ARCSpecies(label='R', smiles='[CH2]CCC')],
+                          p_species=[ARCSpecies(label='P', smiles='[CH2]CCC')])
+        with self.assertLogs('arc', level='DEBUG') as cm:
+            family = rxn.family
+        self.assertEqual(family, '1,2_shiftC')
+        self.assertEqual(rxn.family_source, 'rule')
+        self.assertEqual(rxn.family_candidates, [{'family': '1,2_shiftC', 'dropped_by': None}])
+        self.assertEqual(rxn.n_family_candidates, 1)
+        self.assertIsNone(rxn.family_tie)
+        self.assertIn('line 17', rxn.unavailable_families['intra_H_migration'])
+        warnings_ = [record.getMessage() for record in cm.records if record.levelno == logging.WARNING]
+        self.assertEqual(len([w for w in warnings_ if rxn.label in w and 'intra_H_migration' in w]), 1, warnings_)
+        self.assertFalse(any('overlap tie' in w for w in warnings_), warnings_)
+        reaction_dict = rxn.as_dict()
+        self.assertNotIn('unavailable_families', reaction_dict)
+        restored = ARCReaction(reaction_dict=reaction_dict)
+        self.assertEqual(restored.family, '1,2_shiftC')
+        self.assertEqual(restored.family_source, 'rule')
+        self.assertEqual(restored.family_candidates, rxn.family_candidates)
+
+    def test_a_restored_family_that_is_now_broken_leaves_its_record_unknown(self):
+        """Test that a reaction restored with a tied family whose recipe is now broken does not keep the saved
+        candidates and tie, which describe a search that no longer happens"""
+        rxn = ARCReaction(r_species=[ARCSpecies(label='R', smiles='[CH2]CCC')],
+                          p_species=[ARCSpecies(label='P', smiles='[CH2]CCC')])
+        _ = rxn.family
+        self.assertIsNotNone(rxn.family_tie)
+        reaction_dict = rxn.as_dict()
+        reaction_dict['family'] = 'intra_H_migration'
+        self.break_family('intra_H_migration')
+        restored = ARCReaction(reaction_dict=reaction_dict)
+        with self.assertLogs('arc', level='DEBUG'):
+            self.assertEqual(restored.product_dicts, list())
+        self.assertIn('intra_H_migration', restored.unavailable_families)
+        self.assertIsNone(restored.family_candidates)
+        self.assertIsNone(restored.n_family_candidates)
+        self.assertIsNone(restored.family_tie)
+        for key in ('family_candidates', 'n_family_candidates', 'family_tie'):
+            self.assertIsNone(restored.as_dict().get(key))
+
+
+class TestFamiliesReproduceTrainingReactions(unittest.TestCase):
+    """
+    Every RMG family under ``rmg_family_set='all'`` must reproduce at least one of its own training reactions
+    (or, for a rules-only family, its reaction in RULES_ONLY_REACTIONS) when searched alone.
+    """
+    # Families whose training reactions ARC cannot reproduce for a reason other than its recipe parser.
+    # Each one is asserted to still fail, so a fixed family cannot hide here.
+    EXCEPTIONS = {
+        'Baeyer-Villiger_step1_cat': TERMOLECULAR_CAUSE,
+        'Cation_Addition_MultipleBond': CATION_CAUSE,
+        'Cation_Addition_MultipleBond_Disprop': CATION_CAUSE,
+        'Cation_Li_Abstraction': CATION_CAUSE,
+        'Cation_NO_Ring_Opening': CATION_CAUSE,
+        'Cation_NO_Substitution': CATION_CAUSE,
+        'Cation_R_Recombination': CATION_CAUSE,
+        'Surface_Proton_Electron_Reduction_Alpha': PROTON_ELECTRON_CAUSE,
+        'Surface_Proton_Electron_Reduction_Alpha_vdW': PROTON_ELECTRON_CAUSE,
+        'Surface_Proton_Electron_Reduction_Beta_vdW': PROTON_ELECTRON_CAUSE,
+    }
+    # Rules-only families checked against one reaction that matches a node of their rules.py.
+    RULES_ONLY_REACTIONS = {
+        'Intra_RH_Add_Endocyclic': (['C=CCC'], ['C1CCC1']),  # rules node R4 H-C-C-C=C
+    }
+    # Rules-only families with no reaction to check.
+    NO_TRAINING = {'1,2_XY_interchange', '1,2_shiftS', 'Cyclic_Thioether_Formation', 'Intra_RH_Add_Exocyclic',
+                   'Intra_R_Add_ExoTetCyclic', 'Intra_Retro_Diels_alder_bicyclic', 'Korcek_step1',
+                   'Korcek_step1_cat', 'Korcek_step2', 'Surface_Proton_Electron_Reduction_Beta',
+                   'Surface_Proton_Electron_Reduction_Beta_Dissociation', 'intra_substitutionCS_cyclization',
+                   'lone_electron_pair_bond'}
+    MAX_CANDIDATES = 8
+
+    def test_recipe_fix_families_reproduce(self):
+        """Test the two families whose recipes ARC used to misread"""
+        self.assertIn('match', [match_outcome('halocarbene_recombination_double', r, p)
+                                for r, p in read_training_reactions('halocarbene_recombination_double')])
+        rxn = ARCReaction(r_species=[ARCSpecies(label='R0', smiles='C=CCC')],
+                          p_species=[ARCSpecies(label='P0', smiles='C1CCC1')])
+        product_dicts = get_reaction_family_products(rxn, rmg_family_set=['Intra_RH_Add_Endocyclic'])
+        self.assertIn('Intra_RH_Add_Endocyclic', [pd['family'] for pd in product_dicts])
+
+    def test_families_reproduce_own_training_reactions(self):
+        """Test that every family in the 'all' set reproduces one of its own training reactions"""
+        families = get_all_families(rmg_family_set='all', consider_arc_families=False)
+        self.assertGreater(len(families), 90)
+        named = set(self.EXCEPTIONS) | set(self.RULES_ONLY_REACTIONS) | self.NO_TRAINING
+        self.assertEqual(named - set(families), set(), 'Named families that are not in the "all" set')
+        failed, untested = list(), list()
+        for family in families:
+            if family in self.RULES_ONLY_REACTIONS:
+                rs, ps = self.RULES_ONLY_REACTIONS[family]
+                candidates = [([Molecule(smiles=smi) for smi in rs], [Molecule(smiles=smi) for smi in ps])]
+            else:
+                candidates = read_training_reactions(family)[:self.MAX_CANDIDATES]
+            if not candidates:
+                if family not in self.NO_TRAINING:
+                    untested.append(family)
+                continue
+            self.assertNotIn(family, self.NO_TRAINING)
+            outcomes = [match_outcome(family, r, p) for r, p in candidates]
+            if family in self.EXCEPTIONS:
+                fragment = self.EXCEPTIONS[family][1]
+                self.assertTrue(all(fragment in outcome for outcome in outcomes),
+                                f'{family} no longer fails only for its stated cause: {outcomes}')
+            elif 'match' not in outcomes:
+                failed.append((family, outcomes))
+        self.assertEqual(untested, [], 'families with no training reactions; add a reaction or name them')
+        self.assertEqual(failed, [], 'families that reproduce none of their own training reactions')
+
+
+class StubNamespace(dict):
+    """A namespace in which every undefined name is a callable that does nothing."""
+
+    def __missing__(self, key: str):
+        """
+        Return a do-nothing callable for an undefined name.
+
+        Args:
+            key (str): The undefined name.
+
+        Returns:
+            Callable: A function that accepts anything and returns None.
+        """
+        return lambda *args, **kwargs: None
+
+
+def exec_recipe_actions(groups_text: str) -> list[list]:
+    """
+    Read a family's recipe actions the way RMG does, by executing its groups file. Independent of get_recipe_actions.
+
+    Args:
+        groups_text (str): The content of a family groups file.
+
+    Returns:
+        list[list]: The recipe actions, as written in the file.
+    """
+    captured = list()
+    namespace = StubNamespace(recipe=lambda actions, **kwargs: captured.extend(actions))
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', SyntaxWarning)
+        exec(groups_text, {'__builtins__': {}}, namespace)
+    return captured
+
+
+def read_training_reactions(family: str) -> list[tuple[list[Molecule], list[Molecule]]]:
+    """
+    Read the distinct training reactions of an RMG family, smallest reactant atom count first.
+
+    Args:
+        family (str): The family label.
+
+    Returns:
+        list[tuple[list[Molecule], list[Molecule]]]: (reactants, products) per reaction, atom labels removed.
+    """
+    path = os.path.join(get_rmg_db_subpath('kinetics', 'families', family, must_exist=True), 'training', 'reactions.py')
+    if not os.path.isfile(path):
+        return list()
+    with open(path, 'r') as f, warnings.catch_warnings():
+        warnings.simplefilter('ignore', SyntaxWarning)
+        tree = ast.parse(f.read())
+    labels = list()
+    for node in tree.body:
+        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call) \
+                and getattr(node.value.func, 'id', '') == 'entry':
+            for kw in node.value.keywords:
+                if kw.arg == 'label' and kw.value.value not in labels:
+                    labels.append(kw.value.value)
+    if not labels:
+        return list()
+    adjlists = dict()
+    with open(os.path.join(os.path.dirname(path), 'dictionary.txt'), 'r') as f:
+        for block in f.read().strip().split('\n\n'):
+            lines = [line for line in block.strip().splitlines() if line.strip()]
+            if lines:
+                adjlists[lines[0].strip()] = '\n'.join(lines[1:])
+
+    reactions = list()
+    for label in labels:
+        arrow = next(a for a in ('<=>', '=>', '=') if a in label)
+        reactions.append(tuple([unlabeled_molecule(adjlists[name.strip()]) for name in side.split('+')]
+                               for side in label.split(arrow)))
+    return sorted(reactions, key=lambda rxn: sum(len(mol.atoms) for mol in rxn[0]))
+
+
+def unlabeled_molecule(adjlist: str) -> Molecule:
+    """
+    Build a molecule from an adjacency list and remove its atom labels.
+
+    Args:
+        adjlist (str): The adjacency list.
+
+    Returns:
+        Molecule: The molecule.
+    """
+    mol = Molecule().from_adjacency_list(adjlist)
+    for atom in mol.atoms:
+        atom.label = ''
+    return mol
+
+
+def match_outcome(family: str, reactants: list[Molecule], products: list[Molecule]) -> str:
+    """
+    Whether a family, searched alone, matches a reaction.
+
+    Args:
+        family (str): The family label.
+        reactants (list[Molecule]): The reactants.
+        products (list[Molecule]): The products.
+
+    Returns:
+        str: 'match', 'no match', or the error raised while ARC builds the reaction.
+    """
+    try:
+        rxn = ARCReaction(r_species=[ARCSpecies(label=f'R{i}', adjlist=mol.to_adjacency_list(),
+                                                multiplicity=mol.multiplicity) for i, mol in enumerate(reactants)],
+                          p_species=[ARCSpecies(label=f'P{i}', adjlist=mol.to_adjacency_list(),
+                                                multiplicity=mol.multiplicity) for i, mol in enumerate(products)])
+    except (ReactionError, SpeciesError) as e:
+        return f'{type(e).__name__}: {e}'
+    product_dicts = get_reaction_family_products(rxn, rmg_family_set=[family])
+    return 'match' if any(pd['family'] == family for pd in product_dicts) else 'no match'
 
 
 if __name__ == '__main__':

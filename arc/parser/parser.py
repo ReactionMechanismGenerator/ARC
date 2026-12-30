@@ -10,8 +10,8 @@ from collections.abc import Callable
 import numpy as np
 import pandas as pd
 
-from arc.common import get_logger
-from arc.exceptions import InputError, ParserError
+from arc.common import get_angle_in_180_range, get_logger
+from arc.exceptions import ConverterError, InputError, ParserError
 from arc.parser.factory import ess_factory
 from arc.species.converter import str_to_xyz
 
@@ -231,10 +231,33 @@ parse_1d_scan_coords = make_parser(
     error_message='Could not parse 1d scan coords from {path}',
 )
 
+parse_1d_scan_energies_hartree = make_parser(
+    parse_method='parse_1d_scan_energies_hartree',
+    return_type=tuple[list[float] | None, list[float] | None],
+    error_message='Could not parse 1d scan absolute energies (Hartree) from {path}',
+)
+
 parse_irc_traj = make_parser(
     parse_method='parse_irc_traj',
     return_type=list[dict[str, tuple]] | None,
     error_message='Could not parse IRC trajectory from {path}',
+)
+
+# Rich IRC parser. Sibling of parse_irc_traj — emits per-point dicts with
+# energy, reaction coordinate, gradients, direction, and xyz so consumers
+# don't have to align fields across multiple narrow parses. ESS adapters
+# that don't implement parse_irc_path get None back from make_parser
+# (graceful fallback to the geometry-only parse_irc_traj at call sites).
+parse_irc_path = make_parser(
+    parse_method='parse_irc_path',
+    return_type=list[dict] | None,
+    error_message='Could not parse rich IRC path from {path}',
+)
+
+parse_irc_ts_energy = make_parser(
+    parse_method='parse_irc_ts_energy',
+    return_type=float | None,
+    error_message='Could not parse the energy of the IRC TS from {path}',
 )
 
 parse_scan_conformers = make_parser(
@@ -273,6 +296,46 @@ parse_ess_version = make_parser(
     error_message='Could not parse ESS version from {path}',
 )
 
+parse_wavefunction_stability = make_parser(
+    parse_method='parse_wavefunction_stability',
+    return_type=dict | None,
+    error_message='Could not parse a wavefunction stability analysis from {path}',
+)
+
+parse_s_squared = make_parser(
+    parse_method='parse_s_squared',
+    return_type=dict | None,
+    error_message='Could not parse S**2 spin diagnostic from {path}',
+)
+
+
+def s_squared_expected_from_multiplicity(multiplicity: int | float | None) -> float | None:
+    """
+    Compute the ideal (spin-pure) expectation value ``S(S+1)`` of the total-spin
+    operator from a spin multiplicity.
+
+    For a spin state of multiplicity ``m`` the total spin is ``S = (m - 1) / 2``
+    and the ideal ``<S**2>`` is ``S * (S + 1)`` (e.g. doublet ``m=2`` → 0.75,
+    triplet ``m=3`` → 2.0).
+
+    Args:
+        multiplicity (int | float | None): The spin multiplicity.
+
+    Returns: float | None
+        The ideal ``S(S+1)`` value, or ``None`` if ``multiplicity`` is missing
+        or not a positive number.
+    """
+    if multiplicity is None:
+        return None
+    try:
+        m = float(multiplicity)
+    except (TypeError, ValueError):
+        return None
+    if m < 1:
+        return None
+    s = (m - 1.0) / 2.0
+    return s * (s + 1.0)
+
 
 def get_normal_mode_displacement(log_file_path: str,
                                  label: str = '',
@@ -309,6 +372,126 @@ def get_normal_mode_displacement(log_file_path: str,
                        f'displacements.')
         return None
     return freqs, normal_mode_disp
+
+
+def parse_1d_scan_full_result(log_file_path: str) -> dict:
+    """
+    Parse a 1D rotor scan log into a single bundle of derived quantities suitable
+    for both ARC-internal use and TCKDB upload.
+
+    The returned dict aggregates what individual narrow parsers expose so that
+    callers (in particular the ``output.yml`` writer) don't have to re-walk the
+    log file three times. Fields are populated independently — any of them may
+    be ``None`` if the underlying parser cannot extract that information for the
+    given ESS log.
+
+    The wrapper never raises: a path that is missing, unreadable or not
+    recognisable as any ESS output, and a narrow parser that raises on a
+    malformed log, each yield ``None`` for the affected fields and are reported
+    at debug level. Every key is present in the returned dict in all cases, so
+    a caller needs no exception handling of its own.
+
+    Args:
+        log_file_path (str): Path to the ESS scan log.
+
+    Returns: dict
+        ``{
+            'angles_deg': list[float] | None,
+            'relative_energies_kj_mol': list[float] | None,
+            'absolute_energies_hartree': list[float] | None,
+            'zero_energy_reference_hartree': float | None,   # min absolute energy
+            'geometries': list[dict[str, tuple]] | None,
+        }``
+
+        ``angles_deg`` is taken from the relative-energies parse (the
+        established source of truth) when available, else from the absolute
+        parse. ``zero_energy_reference_hartree`` is the minimum of
+        ``absolute_energies_hartree`` when present, else ``None``.
+    """
+    readable = bool(log_file_path) and os.path.isfile(log_file_path)
+    if not readable:
+        logger.debug(f'Cannot parse a 1D scan result: {log_file_path!r} is not a file.')
+
+    def _call(parser_function):
+        """Run one narrow parser, degrading to ``None`` instead of raising."""
+        if not readable:
+            return None
+        try:
+            return parser_function(log_file_path=log_file_path)
+        except Exception:
+            logger.debug(f'Parsing a 1D scan result from {log_file_path!r} raised', exc_info=True)
+            return None
+
+    def _call_pair(parser_function):
+        """Run one narrow parser that reports a pair, degrading to ``(None, None)``."""
+        result = _call(parser_function)
+        if isinstance(result, tuple) and len(result) == 2:
+            return result
+        return None, None
+
+    rel_energies, rel_angles = _call_pair(parse_1d_scan_energies)
+    abs_energies, abs_angles = _call_pair(parse_1d_scan_energies_hartree)
+    geometries = _call(parse_1d_scan_coords)
+
+    def _to_list(x):
+        """Coerce a numpy sequence to plain floats so YAML/JSON serialisers
+        downstream never see a numpy scalar; ``None`` for anything else."""
+        if x is None:
+            return None
+        try:
+            return [float(v) for v in x]
+        except (TypeError, ValueError):
+            return None
+
+    rel_energies = _to_list(rel_energies)
+    rel_angles = _to_list(rel_angles)
+    abs_energies = _to_list(abs_energies)
+    abs_angles = _to_list(abs_angles)
+
+    angles = rel_angles if rel_angles is not None else abs_angles
+
+    zero_ref = None
+    if abs_energies:
+        zero_ref = min(abs_energies)
+
+    return {
+        'angles_deg': angles,
+        'relative_energies_kj_mol': rel_energies,
+        'absolute_energies_hartree': abs_energies,
+        'zero_energy_reference_hartree': zero_ref,
+        'geometries': geometries,
+    }
+
+
+def scan_angles_to_displacement(angles) -> list[float]:
+    """
+    Convert absolute scan-coordinate values into displacements from the first sample.
+
+    ESSs report the scanned dihedral on their own origin: Gaussian echoes the
+    running internal-coordinate value, Orca tabulates the requested surface
+    coordinate on a -180 to 180 range. ARC's scan contract is a displacement
+    from the scan's first point, so every adapter routes its raw angles through
+    this function and downstream consumers see one convention.
+
+    The displacement is accumulated from the per-step differences, each taken in
+    the -180 to +180 degree range. It starts at zero, retains the sign of the scan
+    direction (negative for a scan with a negative step size), and is not folded
+    into the 0-360 degree range, so a sweep that completes a full turn ends at
+    +/-360 degrees. Consecutive scan points are assumed to be less than 180 degrees
+    apart.
+
+    Args:
+        angles (list[float] | np.ndarray): The scanned coordinate values in degrees,
+                                           in source order.
+
+    Returns: list[float]
+        The displacement of each sample from the first, in degrees.
+    """
+    angle_arr = np.array(angles, float)
+    if not angle_arr.size:
+        return list()
+    steps = [get_angle_in_180_range(step, round_to=None) for step in np.diff(angle_arr)]
+    return np.concatenate(([0.0], np.cumsum(steps))).tolist() if len(steps) else [0.0]
 
 
 def parse_1d_scan_energies_from_specific_angle(log_file_path: str,
@@ -469,7 +652,11 @@ def parse_trajectory(path: str) -> list[dict[str, tuple]] | None:
         Entries are xyz's on the trajectory.
     """
     ess_file, traj = False, None
-    if path.split('.')[-1] != 'xyz':
+    # GSM emits stringfile.xyz0000, stringfile.xyz0001, ... — the four-digit
+    # suffix is the GSM iteration index, not a different format. Treat any
+    # ``.xyz`` followed by optional digits as a plain XYZ trajectory and skip
+    # the ESS sniff (which would warn benignly on a non-ESS file).
+    if not re.search(r'\.xyz\d*$', path):
         ess_file = bool(determine_ess(log_file_path=path, raise_error=False))
     if ess_file:
         try:
@@ -514,6 +701,180 @@ def parse_trajectory(path: str) -> list[dict[str, tuple]] | None:
         logger.error(f'Could not parse trajectory from {path}')
         return None
     return traj
+
+
+def parse_gsm_stringfile_energies(path: str) -> list[float] | None:
+    """
+    Parse the per-frame energy values from the comment lines of a GSM
+    (Growing String Method) ``stringfile.xyzNNNN`` trajectory.
+
+    ``molecularGSM`` writes each node as a standard XYZ block whose second
+    (comment) line holds that node's energy **relative to the first node**,
+    conventionally in kcal/mol (so the first node is ``0.000000``). This
+    helper returns one float per frame, in frame order.
+
+    This is intentionally separate from :func:`parse_trajectory` (which
+    only returns coordinates and is shared by scan / IRC / ESS callers) so
+    that adding energy extraction here cannot change the behavior of any
+    existing ``parse_trajectory`` caller.
+
+    Note:
+        Some ``molecularGSM`` builds/configurations write ``0.000000`` for
+        every comment line (no energy emitted — this is the case for ARC's
+        current xtb_gsm build). This function faithfully returns those
+        zeros; the caller must decide whether an all-zero column is a real
+        (degenerate) profile or the "no energy written" sentinel.
+
+    Args:
+        path (str): The stringfile path.
+
+    Returns: list[float] | None
+        Per-frame comment-line energies (frame order), or ``None`` if the
+        file is absent or any frame's comment line is not a leading float
+        (i.e. the file does not carry a per-frame energy column at all).
+    """
+    if not os.path.isfile(path):
+        return None
+    lines = _get_lines_from_file(path)
+    energies: list[float] = []
+    i, n = 0, len(lines)
+    while i < n:
+        header = lines[i].strip().split()
+        # An XYZ atom-count header is a single all-digit token; anything
+        # else (blank/partial trailing lines) is skipped.
+        if len(header) == 1 and header[0].isdigit():
+            num_atoms = int(header[0])
+            comment_idx = i + 1
+            if comment_idx >= n:
+                break
+            comment_tokens = lines[comment_idx].strip().split()
+            if not comment_tokens:
+                return None
+            try:
+                energies.append(float(comment_tokens[0]))
+            except ValueError:
+                # No numeric energy in the comment column — this file is a
+                # plain geometry trajectory, not an energy-bearing GSM
+                # stringfile. Report ``None`` rather than a partial list.
+                return None
+            i = comment_idx + 1 + num_atoms
+        else:
+            i += 1
+    return energies or None
+
+
+def parse_neb_ts_geometry(log_file_path: str) -> dict[str, tuple] | None:
+    """
+    Parse the latest complete post-convergence geometry of the last ORCA NEB run.
+
+    The climbing image is printed as a ``SADDLE POINT (ANGSTROEM)`` block; later TS
+    optimization geometries use ``CARTESIAN COORDINATES (ANGSTROEM)`` blocks.
+    Endpoint coordinates before NEB convergence are never returned. Incomplete or
+    malformed blocks do not replace an earlier usable geometry from the same run.
+
+    Args:
+        log_file_path (str): The path to the ORCA NEB-TS output file.
+
+    Raises:
+        InputError: If the file could not be found.
+
+    Returns: dict[str, tuple] | None
+        The last complete eligible geometry, or ``None`` if no such block exists.
+    """
+    lines = _get_lines_from_file(log_file_path)
+    converged, xyz, atom_count = False, None, None
+    for i, line in enumerate(lines):
+        if '* O   R   C   A *' in line:
+            converged, xyz, atom_count = False, None, None
+        elif 'Number of atoms' in line:
+            match = re.search(r'Number of atoms\s+\.+\s+(\d+)', line)
+            if match:
+                atom_count = int(match.group(1))
+        elif 'THE NEB OPTIMIZATION HAS CONVERGED' in line:
+            converged = True
+        elif ('SADDLE POINT (ANGSTROEM)' in line
+              or 'CARTESIAN COORDINATES (ANGSTROEM)' in line):
+            j = i + 2
+            start = j
+            while j < len(lines) and lines[j].strip() and not lines[j].strip().startswith('---'):
+                j += 1
+            if j == len(lines) or j == start or (atom_count is not None and j - start != atom_count):
+                continue
+            if any(len(row.split()) != 4 for row in lines[start:j]):
+                continue
+            try:
+                candidate = str_to_xyz(''.join(lines[start:j]))
+            except (ConverterError, ValueError, KeyError):
+                continue
+            if not np.isfinite(candidate['coords']).all():
+                continue
+            atom_count = len(candidate['symbols'])
+            if converged:
+                xyz = candidate
+    return xyz
+
+
+def parse_neb_ts_failure(log_file_path: str, require_finished: bool = True) -> str | None:
+    """
+    Determine whether an ORCA NEB-TS run finished, from the markers ORCA prints in its log.
+
+    A run finished only if the log reports that the NEB converged, that the TS optimization after
+    the NEB converged, and that ORCA terminated normally. The geometry in the log is not used.
+    Otherwise the returned cause names the furthest phase the log reached:
+    before the NEB calculation started, the endpoint pre-optimization (before the NEB iterations),
+    the NEB iterations, the TS optimization, or the steps after the TS optimization.
+    With ``require_finished=False``, only NEB convergence is checked; subsequent TS optimization
+    and normal termination are not required. Callers must independently obtain a usable
+    post-convergence geometry with ``parse_neb_ts_geometry`` before accepting a TS guess.
+    An ORCA error-termination line, if present, is appended to the cause.
+    If the file holds several ORCA runs, only the last one is judged.
+
+    Args:
+        log_file_path (str): The path to the ORCA NEB-TS output file.
+        require_finished (bool): Whether TS convergence and normal termination are also required.
+
+    Raises:
+        InputError: If the file could not be found.
+
+    Returns: str | None
+        ``None`` if the required convergence markers are present, otherwise a cause starting with
+        ``'orca_neb did not finish:'``.
+    """
+    neb_setup = neb_started = neb_converged = ts_converged = terminated_normally = False
+    error_line = None
+    for line in _get_lines_from_file(log_file_path):
+        if '* O   R   C   A *' in line:
+            neb_setup = neb_started = neb_converged = ts_converged = terminated_normally = False
+            error_line = None
+        elif 'Nudged Elastic Band Calculation' in line:
+            neb_setup = True
+        elif line.strip() == 'NEB OPTIMIZATION':
+            neb_started = True
+        elif 'THE NEB OPTIMIZATION HAS CONVERGED' in line:
+            neb_started = neb_converged = True
+        elif 'THE TS OPTIMIZATION HAS CONVERGED' in line:
+            ts_converged = True
+        elif 'ORCA TERMINATED NORMALLY' in line:
+            terminated_normally = True
+        elif 'ORCA finished by error termination' in line:
+            error_line = line.strip()
+    if neb_converged and (not require_finished or (ts_converged and terminated_normally)):
+        return None
+    if not neb_setup and not neb_started:
+        cause = 'it stopped before the NEB iterations, before the NEB calculation started'
+    elif not neb_started:
+        cause = 'it stopped before the NEB iterations, during the endpoint pre-optimization'
+    elif not neb_converged:
+        cause = 'it stopped during the NEB iterations; the NEB did not converge'
+    elif not ts_converged:
+        cause = 'it stopped during the TS optimization after the NEB; the TS did not converge'
+    else:
+        cause = 'it stopped after the TS optimization, before ORCA terminated normally'
+    if terminated_normally:
+        cause = f'ORCA terminated normally, but {cause}'
+    if error_line is not None:
+        cause += f' ({error_line})'
+    return f'orca_neb did not finish: {cause}'
 
 
 def _get_lines_from_file(path: str) -> list[str]:

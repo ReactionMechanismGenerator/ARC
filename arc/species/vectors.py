@@ -1,5 +1,8 @@
 """
 A module for manipulating vectors
+
+``LINEAR_ANGLE_THRESHOLD`` is the bond angle (degrees) above which callers that compare the torsions of two
+structures treat a segment as linear. ``is_torsion_linear()`` has a stricter default tolerance.
 """
 
 import math
@@ -9,6 +12,8 @@ from arc.common import is_angle_linear, logger
 from arc.exceptions import VectorsError
 from arc.molecule.molecule import Molecule
 from arc.species._zmat_kernels import lib as _ck, available as _ck_available
+
+LINEAR_ANGLE_THRESHOLD = 165.0
 
 
 def get_normal(v1: list[float],
@@ -352,6 +357,34 @@ def calculate_dihedral_angle(coords: list | tuple | dict,
     return get_dihedral(v1, v2, v3, units=units)
 
 
+def calculate_dihedral_angles(coords: list | tuple | np.ndarray,
+                              torsions: list | tuple | np.ndarray,
+                              tol: float = 1e-8,
+                              ) -> np.ndarray:
+    """
+    Calculate the dihedral angles of many torsions at once, as ``calculate_dihedral_angle()`` does for one.
+
+    Args:
+        coords (list, tuple, np.ndarray): The array-format coordinates.
+        torsions (list, tuple, np.ndarray): Rows of four 0-indexed atoms.
+        tol (float, optional): The tolerance below which a cross product is zero (three collinear atoms).
+
+    Returns: np.ndarray
+        The dihedral angles in degrees, in a 0-360 range, ``NaN`` where three of the atoms are collinear.
+    """
+    coords = np.asarray(coords, dtype=np.float64)
+    index = np.asarray(torsions, dtype=int).reshape(-1, 4)
+    v1, v2, v3 = (coords[index[:, k + 1]] - coords[index[:, k]] for k in range(3))
+    n1, n2 = np.cross(v2, v1), np.cross(v3, v2)
+    norm1, norm2 = np.linalg.norm(n1, axis=1), np.linalg.norm(n2, axis=1)
+    collinear = (norm1 < tol) | (norm2 < tol)
+    with np.errstate(invalid='ignore', divide='ignore'):
+        cosine = np.clip(np.sum(n1 * n2, axis=1) / (norm1 * norm2), -1.0, 1.0)
+    dihedrals = np.degrees(np.arccos(cosine))
+    dihedrals = np.where(np.sum(n1 * v3, axis=1) > 0, 360.0 - dihedrals, dihedrals)
+    return np.where(collinear, np.nan, dihedrals)
+
+
 def calculate_param(coords: list | tuple | dict,
                     atoms: list,
                     index: int = 0,
@@ -580,6 +613,7 @@ def get_delta_angle(a1: float,
 
 def is_torsion_linear(xyz: dict,
                       torsion: list[int],
+                      tolerance: float = 0.9,
                       ) -> bool:
     """
     Determine whether a torsion spans a linear segment: a ~180 degree angle over either of the
@@ -589,9 +623,10 @@ def is_torsion_linear(xyz: dict,
     Args:
         xyz (dict): The 3D coordinates.
         torsion (list[int]): The 0-indexed torsion atom indices.
+        tolerance (float, optional): The deviation from linearity to tolerate, in degrees.
 
     Returns:
         bool: Whether the torsion contains a linear segment.
     """
-    return is_angle_linear(calculate_angle(coords=xyz, atoms=torsion[:3], index=0)) \
-        or is_angle_linear(calculate_angle(coords=xyz, atoms=torsion[1:], index=0))
+    return any(is_angle_linear(calculate_angle(coords=xyz, atoms=atoms, index=0), tolerance=tolerance)
+               for atoms in (torsion[:3], torsion[1:]))
